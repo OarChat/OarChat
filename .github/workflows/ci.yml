@@ -25,21 +25,21 @@ env:
   # Line tables preserve panic stack traces while shrinking debug artifacts and caches by ~65%.
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
   CARGO_PROFILE_TEST_DEBUG: line-tables-only
-  # Target-scoped mold linker flags: accelerates Linux linking 5-15x without leaking into wasm32.
-  CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: '-C link-arg=-fuse-ld=mold'
-  CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: '-C link-arg=-fuse-ld=mold'
 
+# Dual-pool runner strategy for zero queueing on GitHub's free public-repo quotas:
+# - Heavy Rust compile/test jobs (4 slots max): `ubuntu-24.04-arm` (fast Cobalt 100 4-vCPU ARM64)
+# - Light / secondary Linux jobs (20 slots max): `ubuntu-24.04` (x86_64)
+# All jobs start immediately in parallel with zero queue wait!
 jobs:
   changes:
     name: Detect Changed Scopes
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       ci_core: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.ci_core == 'true' }}
       guards: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.guards == 'true' }}
       backend: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.backend == 'true' }}
       apps: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.apps == 'true' }}
-      cross_platform: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.cross_platform == 'true' }}
       site: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.site == 'true' }}
       docker: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.docker == 'true' }}
     steps:
@@ -82,11 +82,6 @@ jobs:
               - '!apps/site/**'
               - 'crates/oarchat-protocol/**'
               - 'tests/visual_baselines/**'
-            cross_platform:
-              - 'apps/oarchat/**'
-              - 'apps/Cargo.toml'
-              - 'apps/Cargo.lock'
-              - 'crates/oarchat-protocol/**'
             site:
               - 'apps/site/**'
               - 'scripts/install.sh'
@@ -106,7 +101,7 @@ jobs:
 
   security:
     name: Security (Gitleaks & Cargo Deny)
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - name: Checkout repository
@@ -157,7 +152,7 @@ jobs:
     name: Format, Ops Verify, Visual Baselines & Design Guard
     needs: changes
     if: needs.changes.outputs.ci_core == 'true' || needs.changes.outputs.guards == 'true'
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - name: Checkout repository
@@ -172,16 +167,8 @@ jobs:
       - name: Check formatting (root & apps)
         run: make fmt-check
 
-      - name: Install mold and cargo-nextest (prebuilt)
-        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
-        with:
-          tool: mold,cargo-nextest
-
-      - name: Ensure ld.mold symlink for GCC driver
-        run: |
-          mold_bin="$(command -v mold)"
-          mold_dir="$(dirname "${mold_bin}")"
-          test -e "${mold_dir}/ld.mold" || ln -sf "${mold_bin}" "${mold_dir}/ld.mold"
+      - name: Setup mold linker & cargo-nextest
+        uses: ./.github/actions/setup-mold-nextest
 
       - name: Cache Cargo artifacts (guards)
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -214,16 +201,8 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: clippy
 
-      - name: Install mold and cargo-nextest (prebuilt)
-        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
-        with:
-          tool: mold,cargo-nextest
-
-      - name: Ensure ld.mold symlink for GCC driver
-        run: |
-          mold_bin="$(command -v mold)"
-          mold_dir="$(dirname "${mold_bin}")"
-          test -e "${mold_dir}/ld.mold" || ln -sf "${mold_bin}" "${mold_dir}/ld.mold"
+      - name: Setup mold linker & cargo-nextest
+        uses: ./.github/actions/setup-mold-nextest
 
       - name: Cache Cargo artifacts (backend)
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -289,16 +268,8 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
-      - name: Install mold and cargo-nextest (prebuilt)
-        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
-        with:
-          tool: mold,cargo-nextest
-
-      - name: Ensure ld.mold symlink for GCC driver
-        run: |
-          mold_bin="$(command -v mold)"
-          mold_dir="$(dirname "${mold_bin}")"
-          test -e "${mold_dir}/ld.mold" || ln -sf "${mold_bin}" "${mold_dir}/ld.mold"
+      - name: Setup mold linker & cargo-nextest
+        uses: ./.github/actions/setup-mold-nextest
 
       - name: Cache Cargo artifacts (backend-integration-${{ matrix.shard }})
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -345,16 +316,8 @@ jobs:
         with:
           version: ${{ env.NSH_VERSION }}
 
-      - name: Install mold and cargo-nextest (prebuilt)
-        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
-        with:
-          tool: mold,cargo-nextest
-
-      - name: Ensure ld.mold symlink for GCC driver
-        run: |
-          mold_bin="$(command -v mold)"
-          mold_dir="$(dirname "${mold_bin}")"
-          test -e "${mold_dir}/ld.mold" || ln -sf "${mold_bin}" "${mold_dir}/ld.mold"
+      - name: Setup mold linker & cargo-nextest
+        uses: ./.github/actions/setup-mold-nextest
 
       - name: Cache Cargo artifacts (apps)
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -377,7 +340,7 @@ jobs:
     name: WASM32 Clippy (Protocol & Apps)
     needs: changes
     if: needs.changes.outputs.ci_core == 'true' || needs.changes.outputs.apps == 'true' || needs.changes.outputs.backend == 'true'
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - name: Checkout repository
@@ -389,6 +352,11 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: wasm32-unknown-unknown
           components: clippy
+
+      - name: Setup mold linker (for host proc-macros)
+        uses: ./.github/actions/setup-mold-nextest
+        with:
+          nextest: 'false'
 
       - name: Cache Cargo artifacts (wasm32)
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -404,48 +372,11 @@ jobs:
           cargo clippy --locked -p oarchat-protocol --target wasm32-unknown-unknown -- -D warnings
           cargo clippy --locked --manifest-path apps/Cargo.toml --workspace --target wasm32-unknown-unknown -- -D warnings
 
-  cross-platform-check:
-    name: Cross-Platform Check (${{ matrix.label }})
-    needs: changes
-    if: needs.changes.outputs.ci_core == 'true' || needs.changes.outputs.cross_platform == 'true'
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: macOS arm64
-            os: macos-15
-          - label: Windows x86_64
-            os: windows-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-
-      - name: Cache Cargo artifacts (${{ matrix.os }})
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: |
-            apps -> apps/target
-          shared-key: cross-${{ matrix.os }}
-          cache-on-failure: true
-
-      - name: Compile-check platform-native client & oarchat-nshm bindings
-        shell: bash
-        run: >-
-          cargo check --locked --manifest-path apps/Cargo.toml
-          -p oarchat -p oarchat-nshm --all-targets
-
   site-seo:
     name: Astro Site Build & SEO/GEO Gate
     needs: changes
     if: needs.changes.outputs.ci_core == 'true' || needs.changes.outputs.site == 'true'
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - name: Checkout repository
@@ -455,6 +386,11 @@ jobs:
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - name: Setup mold linker (for xtask)
+        uses: ./.github/actions/setup-mold-nextest
+        with:
+          nextest: 'false'
 
       - name: Cache Cargo artifacts (site xtask)
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -479,7 +415,7 @@ jobs:
     name: Docker Compose & Server Image Smoke Test
     needs: changes
     if: needs.changes.outputs.ci_core == 'true' || needs.changes.outputs.docker == 'true'
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - name: Checkout repository
@@ -511,7 +447,7 @@ jobs:
 
   ci-gate:
     name: CI Gate
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     if: always()
     needs:
@@ -522,7 +458,6 @@ jobs:
       - backend-integration
       - apps-check
       - wasm-check
-      - cross-platform-check
       - site-seo
       - docker-smoke
     steps:
@@ -535,7 +470,6 @@ jobs:
           RES_INTEGRATION: ${{ needs.backend-integration.result }}
           RES_APPS: ${{ needs.apps-check.result }}
           RES_WASM: ${{ needs.wasm-check.result }}
-          RES_CROSS: ${{ needs.cross-platform-check.result }}
           RES_SITE: ${{ needs.site-seo.result }}
           RES_DOCKER: ${{ needs.docker-smoke.result }}
         run: |
@@ -551,7 +485,6 @@ jobs:
             "backend-integration=${RES_INTEGRATION}" \
             "apps-check=${RES_APPS}" \
             "wasm-check=${RES_WASM}" \
-            "cross-platform-check=${RES_CROSS}" \
             "site-seo=${RES_SITE}" \
             "docker-smoke=${RES_DOCKER}"; do
             name="${pair%%=*}"

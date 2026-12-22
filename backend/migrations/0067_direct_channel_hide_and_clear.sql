@@ -15,7 +15,10 @@ ALTER TABLE channel_members
 DO $$
 BEGIN
     IF NOT EXISTS (
-        SELECT 1 FROM pg_constraint WHERE conname = 'channel_members_cleared_before_seq_nonneg'
+        SELECT 1
+        FROM pg_constraint
+        WHERE conrelid = 'channel_members'::regclass
+          AND conname = 'channel_members_cleared_before_seq_nonneg'
     ) THEN
         ALTER TABLE channel_members
             ADD CONSTRAINT channel_members_cleared_before_seq_nonneg

@@ -16,10 +16,37 @@ paths = [
 ]
 
 [[allowlists]]
+description = "Synthetic integration test fixtures & contract snapshots (generic/PEM rules only; provider key rules stay enforced)"
+rules = [
+    "generic-api-key",
+    "private-key",
+]
+paths = [
+    '''^backend/src/integration_tests\.rs$''',
+    '''^backend/tests/''',
+    '''^contracts/''',
+]
+
+[[allowlists]]
 description = "Synthetic 4-byte PEM placeholder stub in push.rs unit test"
+rules = ["private-key"]
 paths = [
     '''^backend/src/push\.rs$''',
 ]
 regexes = [
     '''-----BEGIN PRIVATE KEY-----\\nMIIB\\n-----END PRIVATE KEY-----''',
+]
+
+[[allowlists]]
+description = "Known non-secret config field names, i18n keys, and synthetic test placeholders"
+stopwords = [
+    "ci-dummy-",
+    "vapid_private_key_pkcs8",
+    "importSrcMattermostFormats",
+    "QuietPrecision2026",
+    "gml_secret123",
+    "rt_legacy_123",
+    "rt_legacy_456",
+    "tok-1234567890",
+    "oar_siem_0123456789abcdef",
 ]

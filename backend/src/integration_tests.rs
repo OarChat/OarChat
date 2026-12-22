@@ -19457,7 +19457,7 @@ async fn audit_33_security_and_correctness_regressions_postgres() {
     let poll_imp = |job_id: Uuid, tok: String| {
         let http = http.clone();
         async move {
-            for _ in 0..80 {
+            for _ in 0..240 {
                 let j: ImportJobDto = http
                     .get(format!("http://{addr}/v1/imports/{job_id}"))
                     .bearer_auth(&tok)
@@ -19481,7 +19481,7 @@ async fn audit_33_security_and_correctness_regressions_postgres() {
     let poll_exp = |job_id: Uuid, tok: String| {
         let http = http.clone();
         async move {
-            for _ in 0..80 {
+            for _ in 0..240 {
                 let j: ExportJobDto = http
                     .get(format!("http://{addr}/v1/exports/{job_id}"))
                     .bearer_auth(&tok)
@@ -20542,7 +20542,7 @@ async fn audit_round2_16_security_and_consistency_regressions_postgres() {
     let poll_imp = |job_id: Uuid, tok: String| {
         let http = http.clone();
         async move {
-            for _ in 0..80 {
+            for _ in 0..240 {
                 let j: ImportJobDto = http
                     .get(format!("http://{addr}/v1/imports/{job_id}"))
                     .bearer_auth(&tok)

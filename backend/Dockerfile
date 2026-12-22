@@ -17,8 +17,12 @@ COPY apps/ops_console ./apps/ops_console
 COPY backend ./backend
 
 # Fail fast if ops_console_dist is missing, stale relative to ops_console sources, or tampered with
-RUN cargo run --release --locked -p xtask -- ops-verify backend/assets/ops_console_dist
-RUN cargo build --release --locked -p oarchat-server --bin oarchat-server --features require-ops-dist
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,target=/usr/src/oarchat/target,sharing=locked \
+    cargo run --locked -p xtask -- ops-verify backend/assets/ops_console_dist \
+    && cargo build --release --locked -p oarchat-server --bin oarchat-server --features require-ops-dist \
+    && cp /usr/src/oarchat/target/release/oarchat-server /usr/local/bin/oarchat-server
 
 FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS runtime
 RUN apt-get update \
@@ -29,7 +33,7 @@ RUN apt-get update \
     && chown -R oarchat:oarchat /data
 
 WORKDIR /app
-COPY --from=builder /usr/src/oarchat/target/release/oarchat-server /usr/local/bin/oarchat-server
+COPY --from=builder /usr/local/bin/oarchat-server /usr/local/bin/oarchat-server
 
 USER oarchat
 ENV PORT=8091 \
