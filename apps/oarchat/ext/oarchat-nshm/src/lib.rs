@@ -1,0 +1,1912 @@
+//! Pure Rust NSH Native Module (`oarchat-nshm`) consolidating platform glue.
+
+pub mod share;
+pub use share::{
+    NativeShareResult, copy_local_image_to_clipboard, export_document_to_user,
+    save_media_to_photos, share_local_file,
+};
+
+use oarchat_core::{
+    CoreError, CoreResult, CredentialStore, ParsedOarChatLink, StoredCredentials,
+    parse_oarchat_link,
+};
+use oarchat_ui::WindowChromeInsets;
+use serde::{Deserialize, Serialize};
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+
+pub struct LegacyUpgradeIdentifiers;
+#[allow(dead_code)]
+type Ids = LegacyUpgradeIdentifiers;
+macro_rules! st {
+    ($e:expr; $($m:ident $(($($a:tt)*))?),+ $(,)?) => {{ #[allow(unused_mut)] let mut v = $e; $(let v = v.$m($($($a)*)?);)+ v }};
+}
+macro_rules! str_consts { ($($k:ident = $v:literal;)+) => { $(pub const $k: &'static str = $v;)+ }; }
+impl LegacyUpgradeIdentifiers {
+    str_consts! {
+        MACOS_BUNDLE_ID = "com.omachat.omachatApp"; IOS_BUNDLE_ID = "com.oarchat.app";
+        ANDROID_APPLICATION_ID = "com.omachat.omachat_app"; ANDROID_KEYSTORE_ALIAS = "oarchat_session_aes_gcm_key";
+        CUSTOM_URL_SCHEME = "oarchat"; LEGACY_SESSION_BUNDLE_KEY = "oarchat.session.bundle";
+        LEGACY_TOKEN_KEY = "oarchat.token"; SESSION_V2_ACCOUNT = "oarchat.session.v2";
+    }
+}
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "linux",
+    target_os = "android"
+))]
+const ACCTS: [&str; 3] = [
+    Ids::SESSION_V2_ACCOUNT,
+    Ids::LEGACY_SESSION_BUNDLE_KEY,
+    Ids::LEGACY_TOKEN_KEY,
+];
+
+macro_rules! def_backends {
+    ($($v:ident => $n:literal);+ $(;)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+        pub enum VideoPlaybackBackend { $($v),+ }
+        impl VideoPlaybackBackend {
+            pub const fn display_name(self) -> &'static str { match self { $(Self::$v => $n),+ } }
+        }
+    };
+}
+
+def_backends! {
+    AvPlayerNative => "AVPlayer (Native)";
+    MediaFoundationOrLibmpv => "Media Foundation / libmpv";
+    GStreamerOrLibmpv => "GStreamer / libmpv";
+    ExoPlayerNative => "ExoPlayer (Native)";
+    Html5VideoElement => "HTML5 Video";
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApnsDeviceRegistration {
+    pub platform: &'static str,
+    pub device_token_hex: String,
+    pub sandbox: bool,
+}
+
+pub const fn platform_window_chrome_insets() -> WindowChromeInsets {
+    #[cfg(target_os = "macos")]
+    return WindowChromeInsets::macos_windowed(69.0);
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    return WindowChromeInsets::windows_app_controls();
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    WindowChromeInsets::linux_ssd()
+}
+
+pub const fn active_video_backend() -> VideoPlaybackBackend {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    return VideoPlaybackBackend::AvPlayerNative;
+    #[cfg(target_os = "windows")]
+    return VideoPlaybackBackend::MediaFoundationOrLibmpv;
+    #[cfg(target_os = "linux")]
+    return VideoPlaybackBackend::GStreamerOrLibmpv;
+    #[cfg(target_os = "android")]
+    return VideoPlaybackBackend::ExoPlayerNative;
+    #[cfg(target_arch = "wasm32")]
+    VideoPlaybackBackend::Html5VideoElement
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn non_empty_env(k: &str) -> Option<String> {
+    st!(std::env::var(k).ok(); map(|v| v.trim().to_string()), filter(|v| !v.is_empty()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn platform_app_data_dir() -> Option<PathBuf> {
+    if let Some(d) = non_empty_env("OARCHAT_DATA_DIR") {
+        return Some(d.into());
+    }
+    let home = std::env::var("HOME").ok();
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    if let Some(h) = &home {
+        let id = if cfg!(target_os = "macos") {
+            Ids::MACOS_BUNDLE_ID
+        } else {
+            Ids::IOS_BUNDLE_ID
+        };
+        return Some(format!("{h}/Library/Application Support/{id}").into());
+    }
+    #[cfg(target_os = "windows")]
+    if let Ok(b) = std::env::var("LOCALAPPDATA").or_else(|_| std::env::var("APPDATA")) {
+        return Some(PathBuf::from(b).join("OarChat"));
+    }
+    #[cfg(target_os = "android")]
+    {
+        if let Some(d) = android_keystore::app_files_dir() {
+            return Some(d);
+        }
+        if let Some(d) = non_empty_env("ANDROID_DATA_DIR").or_else(|| non_empty_env("FILESDIR")) {
+            return Some(d.into());
+        }
+        let p = PathBuf::from(format!(
+            "/data/user/0/{}/files",
+            Ids::ANDROID_APPLICATION_ID
+        ));
+        if p.exists() || p.parent().is_some_and(|x| x.exists()) {
+            return Some(p);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(d) = non_empty_env("XDG_DATA_HOME")
+        .or_else(|| home.as_ref().map(|h| format!("{h}/.local/share")))
+    {
+        return Some(format!("{d}/oarchat").into());
+    }
+    home.map(|h| PathBuf::from(h).join(".oarchat"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn legacy_drift_candidate_paths() -> Vec<PathBuf> {
+    const DBS: &str = "oarchat_local.sqlite oarchat_local.db oarchat.sqlite oarchat_cache.sqlite app_database.sqlite";
+    let mut dirs: Vec<PathBuf> = platform_app_data_dir().into_iter().collect();
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "ios"))]
+    if let Ok(h) = std::env::var("HOME") {
+        #[cfg(target_os = "macos")]
+        {
+            let (id, c) = (
+                Ids::MACOS_BUNDLE_ID,
+                format!("{h}/Library/Containers/{}/Data", Ids::MACOS_BUNDLE_ID),
+            );
+            dirs.push(format!("{h}/Documents").into());
+            dirs.push(format!("{c}/Documents").into());
+            dirs.push(format!("{c}/Library/Application Support/{id}").into());
+        }
+        #[cfg(target_os = "linux")]
+        for sub in [Ids::MACOS_BUNDLE_ID, "oarchat_app"] {
+            dirs.push(format!("{h}/.local/share/{sub}").into());
+        }
+        #[cfg(target_os = "ios")]
+        dirs.push(format!("{h}/Documents").into());
+    }
+    #[cfg(target_os = "windows")]
+    for v in ["APPDATA", "LOCALAPPDATA"] {
+        if let Ok(b) = std::env::var(v) {
+            dirs.push(PathBuf::from(b).join("com.omachat").join("omachat_app"));
+        }
+    }
+    #[cfg(target_os = "android")]
+    {
+        if let Some(files_dir) = platform_app_data_dir()
+            && let Some(app_root) = files_dir.parent()
+        {
+            for sub in ["app_flutter", "databases"] {
+                dirs.push(app_root.join(sub));
+            }
+        }
+        for sub in ["app_flutter", "databases"] {
+            let p = PathBuf::from(format!(
+                "/data/user/0/{}/{sub}",
+                Ids::ANDROID_APPLICATION_ID
+            ));
+            if !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+    }
+    dirs.into_iter()
+        .flat_map(|d| DBS.split_whitespace().map(move |n| d.join(n)))
+        .collect()
+}
+
+#[derive(Default)]
+pub struct PlatformCredentialStore {
+    state: Mutex<(bool, Option<StoredCredentials>)>,
+}
+static GLOBAL_CRED_STORE: OnceLock<PlatformCredentialStore> = OnceLock::new();
+pub fn global_credential_store() -> &'static PlatformCredentialStore {
+    GLOBAL_CRED_STORE.get_or_init(PlatformCredentialStore::new)
+}
+#[allow(dead_code)]
+fn cred_err(e: impl std::fmt::Display) -> CoreError {
+    CoreError::CredentialsUnavailable(e.to_string())
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+impl PlatformCredentialStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    fn os_keychain_enabled() -> bool {
+        #[cfg(all(target_os = "macos", debug_assertions))]
+        return std::env::var("OARCHAT_FORCE_OS_KEYCHAIN")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
+        #[cfg(target_os = "linux")]
+        return linux_libsecret::is_available();
+        #[cfg(target_os = "android")]
+        return android_keystore::is_available();
+        #[cfg(not(any(
+            all(target_os = "macos", debug_assertions),
+            target_os = "linux",
+            target_os = "android"
+        )))]
+        true
+    }
+    fn normalize_legacy_api_base_url(raw: Option<&str>) -> String {
+        let c = raw.map(|s| s.trim().trim_end_matches('/')).unwrap_or("");
+        let legacy = "https://oarchat.com https://www.oarchat.com https://app.oarchat.com";
+        if c.is_empty() || legacy.split_whitespace().any(|d| c.eq_ignore_ascii_case(d)) {
+            "https://api.oarchat.com".into()
+        } else {
+            c.into()
+        }
+    }
+    fn parse_legacy_session_json(raw: &str) -> Option<StoredCredentials> {
+        let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+        let pick = |ks: &[&str]| ks.iter().find_map(|k| val.get(*k).and_then(|v| v.as_str()));
+        let refresh_token =
+            st!(pick(&["refresh_token", "refreshToken"]); filter(|s| !s.is_empty()))?.to_string();
+        let api_base_url =
+            Self::normalize_legacy_api_base_url(pick(&["api_base_url", "apiBaseUrl", "base_url"]));
+        let user_id = pick(&["user_id", "userId"]).and_then(|s| uuid::Uuid::parse_str(s).ok());
+        Some(StoredCredentials {
+            refresh_token,
+            api_base_url,
+            user_id,
+        })
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PlatformCredentialStore {
+    fn migrate_loaded<K: Copy>(
+        v2: K,
+        bundles: &[K],
+        tokens: &[K],
+        mut read: impl FnMut(K) -> CoreResult<Option<String>>,
+    ) -> CoreResult<Option<StoredCredentials>> {
+        if let Some(txt) = read(v2)?
+            && let Ok(mut c) = serde_json::from_str::<StoredCredentials>(txt.trim())
+        {
+            let norm = Self::normalize_legacy_api_base_url(Some(&c.api_base_url));
+            if norm != c.api_base_url {
+                c.api_base_url = norm;
+                let _ = Self::save_os_keychain(&c);
+            }
+            return Ok(Some(c));
+        }
+        for &k in bundles {
+            if let Some(txt) = read(k)?
+                && let Some(m) = Self::parse_legacy_session_json(txt.trim())
+            {
+                let _ = Self::save_os_keychain(&m);
+                return Ok(Some(m));
+            }
+        }
+        for &k in tokens {
+            if let Some(rt) =
+                st!(read(k)?; map(|s| s.trim().to_string()), filter(|s| !s.is_empty()))
+            {
+                let m = StoredCredentials {
+                    refresh_token: rt,
+                    api_base_url: "https://api.oarchat.com".into(),
+                    user_id: None,
+                };
+                let _ = Self::save_os_keychain(&m);
+                return Ok(Some(m));
+            }
+        }
+        Ok(None)
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+impl PlatformCredentialStore {
+    fn keychain_service() -> &'static str {
+        [Ids::IOS_BUNDLE_ID, Ids::MACOS_BUNDLE_ID][cfg!(target_os = "macos") as usize]
+    }
+    fn keychain_services() -> [&'static str; 3] {
+        let m = cfg!(target_os = "macos") as usize;
+        [
+            [Ids::IOS_BUNDLE_ID, Ids::MACOS_BUNDLE_ID][m],
+            [Ids::MACOS_BUNDLE_ID, Ids::IOS_BUNDLE_ID][m],
+            "oarchat",
+        ]
+    }
+    fn is_keychain_access_denied(code: i32) -> bool {
+        matches!(code, -128 | -25293 | -25308)
+    }
+    fn apple_read((svc, acct): (&str, &str)) -> CoreResult<Option<String>> {
+        match security_framework::passwords::get_generic_password(svc, acct) {
+            Ok(b) => Ok(String::from_utf8(b).ok()),
+            Err(e) if e.code() == -25300 => Ok(None),
+            Err(e) => Err(cred_err(e)),
+        }
+    }
+    fn load_os_keychain() -> CoreResult<Option<StoredCredentials>> {
+        let s = Self::keychain_services();
+        let (b, t) = (s.map(|x| (x, ACCTS[1])), s.map(|x| (x, ACCTS[2])));
+        Self::migrate_loaded(
+            (Self::keychain_service(), ACCTS[0]),
+            &b,
+            &t,
+            Self::apple_read,
+        )
+    }
+    fn save_os_keychain(creds: &StoredCredentials) -> CoreResult<()> {
+        let p = serde_json::to_vec(creds).map_err(|e| CoreError::Storage(e.to_string()))?;
+        security_framework::passwords::set_generic_password(Self::keychain_service(), ACCTS[0], &p)
+            .map_err(cred_err)
+    }
+    fn clear_os_keychain() -> CoreResult<()> {
+        let (service, mut err_out) = (Self::keychain_service(), None);
+        for svc in Self::keychain_services() {
+            for acct in ACCTS {
+                if let Err(e) = security_framework::passwords::delete_generic_password(svc, acct) {
+                    if Self::is_keychain_access_denied(e.code()) {
+                        return Err(cred_err(e));
+                    }
+                    if e.code() != -25300 && svc == service && acct == ACCTS[0] {
+                        err_out = Some(cred_err(e));
+                    }
+                }
+            }
+        }
+        err_out.map_or(Ok(()), Err)
+    }
+}
+
+#[cfg(target_os = "windows")]
+const WIN_KEYS: [&str; 6] = [
+    "OarChat:session.v2",
+    "oarchat.session.bundle",
+    "OarChat:oarchat.session.bundle",
+    "com.omachat.omachatApp:oarchat.session.bundle",
+    "oarchat.token",
+    "OarChat:oarchat.token",
+];
+
+#[cfg(target_os = "windows")]
+impl PlatformCredentialStore {
+    fn read_windows_cred(name: &str) -> CoreResult<Option<String>> {
+        use windows_sys::Win32::Foundation::{ERROR_NOT_FOUND, GetLastError};
+        use windows_sys::Win32::Security::Credentials::{
+            CRED_TYPE_GENERIC, CREDENTIALW, CredFree, CredReadW,
+        };
+        let target: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        let mut ptr: *mut CREDENTIALW = std::ptr::null_mut();
+        if unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut ptr) } == 0
+            || ptr.is_null()
+        {
+            let code = unsafe { GetLastError() };
+            return if code == ERROR_NOT_FOUND {
+                Ok(None)
+            } else {
+                Err(cred_err(format!("Windows CredReadW failed ({code})")))
+            };
+        }
+        let bytes = unsafe {
+            let c = &*ptr;
+            if c.CredentialBlob.is_null() || c.CredentialBlobSize == 0 {
+                Vec::new()
+            } else {
+                std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize).to_vec()
+            }
+        };
+        unsafe { CredFree(ptr as *const core::ffi::c_void) };
+        Ok(String::from_utf8(bytes).ok())
+    }
+    fn load_os_keychain() -> CoreResult<Option<StoredCredentials>> {
+        Self::migrate_loaded(
+            WIN_KEYS[0],
+            &WIN_KEYS[1..4],
+            &WIN_KEYS[4..],
+            Self::read_windows_cred,
+        )
+    }
+    fn save_os_keychain(creds: &StoredCredentials) -> CoreResult<()> {
+        use windows_sys::Win32::Security::Credentials::{
+            CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredWriteW,
+        };
+        let mut target: Vec<u16> = "OarChat:session.v2\0".encode_utf16().collect();
+        let mut user: Vec<u16> = "oarchat\0".encode_utf16().collect();
+        let mut blob = serde_json::to_vec(creds).map_err(|e| CoreError::Storage(e.to_string()))?;
+        let mut cred: CREDENTIALW = unsafe { core::mem::zeroed() };
+        (cred.Type, cred.Persist) = (CRED_TYPE_GENERIC, CRED_PERSIST_LOCAL_MACHINE);
+        (cred.TargetName, cred.UserName) = (target.as_mut_ptr(), user.as_mut_ptr());
+        (cred.CredentialBlobSize, cred.CredentialBlob) = (blob.len() as u32, blob.as_mut_ptr());
+        (unsafe { CredWriteW(&cred, 0) } != 0)
+            .then_some(())
+            .ok_or_else(|| cred_err("Windows CredWriteW failed"))
+    }
+    fn clear_os_keychain() -> CoreResult<()> {
+        use windows_sys::Win32::Foundation::{ERROR_NOT_FOUND, GetLastError};
+        use windows_sys::Win32::Security::Credentials::{CRED_TYPE_GENERIC, CredDeleteW};
+        let mut err_out = None;
+        for n in WIN_KEYS {
+            let t: Vec<u16> = n.encode_utf16().chain([0]).collect();
+            if unsafe { CredDeleteW(t.as_ptr(), CRED_TYPE_GENERIC, 0) } == 0 && n == WIN_KEYS[0] {
+                let code = unsafe { GetLastError() };
+                if code != ERROR_NOT_FOUND {
+                    err_out = Some(cred_err(format!("Windows CredDeleteW failed ({code})")));
+                }
+            }
+        }
+        err_out.map_or(Ok(()), Err)
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_libsecret {
+    use core::ffi::{CStr, c_char, c_int, c_uint, c_void};
+    use std::ffi::CString;
+    use std::ptr;
+    use std::sync::OnceLock;
+
+    const RTLD_LAZY: c_int = 1;
+    const RTLD_LOCAL: c_int = 0;
+    const SECRET_SCHEMA_DONT_MATCH_NAME: c_int = 1 << 1;
+    const SECRET_SCHEMA_ATTRIBUTE_STRING: c_int = 0;
+
+    #[repr(C)]
+    struct GError {
+        domain: c_uint,
+        code: c_int,
+        message: *mut c_char,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SecretSchemaAttribute {
+        name: *const c_char,
+        attr_type: c_int,
+    }
+
+    #[repr(C)]
+    struct SecretSchema {
+        name: *const c_char,
+        flags: c_int,
+        attributes: [SecretSchemaAttribute; 32],
+        reserved: c_int,
+        reserved1: *mut c_void,
+        reserved2: *mut c_void,
+        reserved3: *mut c_void,
+        reserved4: *mut c_void,
+        reserved5: *mut c_void,
+        reserved6: *mut c_void,
+        reserved7: *mut c_void,
+    }
+
+    // SAFETY: `SecretSchema` holds only static NUL-terminated C strings and null pointers.
+    unsafe impl Sync for SecretSchema {}
+
+    static SCHEMA: SecretSchema = {
+        let mut attrs = [SecretSchemaAttribute {
+            name: ptr::null(),
+            attr_type: 0,
+        }; 32];
+        attrs[0] = SecretSchemaAttribute {
+            name: c"application".as_ptr(),
+            attr_type: SECRET_SCHEMA_ATTRIBUTE_STRING,
+        };
+        attrs[1] = SecretSchemaAttribute {
+            name: c"key".as_ptr(),
+            attr_type: SECRET_SCHEMA_ATTRIBUTE_STRING,
+        };
+        SecretSchema {
+            name: c"org.freedesktop.Secret.Generic".as_ptr(),
+            flags: SECRET_SCHEMA_DONT_MATCH_NAME,
+            attributes: attrs,
+            reserved: 0,
+            reserved1: ptr::null_mut(),
+            reserved2: ptr::null_mut(),
+            reserved3: ptr::null_mut(),
+            reserved4: ptr::null_mut(),
+            reserved5: ptr::null_mut(),
+            reserved6: ptr::null_mut(),
+            reserved7: ptr::null_mut(),
+        }
+    };
+
+    unsafe extern "C" {
+        fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+
+    type LookupSyncFn = unsafe extern "C" fn(
+        *const SecretSchema,
+        *mut c_void,
+        *mut *mut GError,
+        ...
+    ) -> *mut c_char;
+    type StoreSyncFn = unsafe extern "C" fn(
+        *const SecretSchema,
+        *const c_char,
+        *const c_char,
+        *const c_char,
+        *mut c_void,
+        *mut *mut GError,
+        ...
+    ) -> c_int;
+    type ClearSyncFn =
+        unsafe extern "C" fn(*const SecretSchema, *mut c_void, *mut *mut GError, ...) -> c_int;
+    type FreePasswordFn = unsafe extern "C" fn(*mut c_char);
+    type FreeGErrorFn = unsafe extern "C" fn(*mut GError);
+
+    struct LibSecretApi {
+        lookup_sync: LookupSyncFn,
+        store_sync: StoreSyncFn,
+        clear_sync: ClearSyncFn,
+        free_password: FreePasswordFn,
+        free_gerror: FreeGErrorFn,
+    }
+
+    // SAFETY: Function pointers loaded from `libsecret-1.so.0` are process-global and immutable.
+    unsafe impl Send for LibSecretApi {}
+    unsafe impl Sync for LibSecretApi {}
+
+    fn api() -> Option<&'static LibSecretApi> {
+        static API: OnceLock<Option<LibSecretApi>> = OnceLock::new();
+        API.get_or_init(|| {
+            // SAFETY: Loading the standard system `libsecret-1.so.0` shared object and resolving
+            // its documented C ABI entry points.
+            unsafe {
+                let handle = dlopen(c"libsecret-1.so.0".as_ptr(), RTLD_LAZY | RTLD_LOCAL);
+                if handle.is_null() {
+                    return None;
+                }
+                let lookup = dlsym(handle, c"secret_password_lookup_sync".as_ptr());
+                let store = dlsym(handle, c"secret_password_store_sync".as_ptr());
+                let clear = dlsym(handle, c"secret_password_clear_sync".as_ptr());
+                let free_pw = dlsym(handle, c"secret_password_free".as_ptr());
+                let free_err = dlsym(handle, c"g_error_free".as_ptr());
+                if lookup.is_null()
+                    || store.is_null()
+                    || clear.is_null()
+                    || free_pw.is_null()
+                    || free_err.is_null()
+                {
+                    return None;
+                }
+                Some(LibSecretApi {
+                    lookup_sync: core::mem::transmute::<*mut c_void, LookupSyncFn>(lookup),
+                    store_sync: core::mem::transmute::<*mut c_void, StoreSyncFn>(store),
+                    clear_sync: core::mem::transmute::<*mut c_void, ClearSyncFn>(clear),
+                    free_password: core::mem::transmute::<*mut c_void, FreePasswordFn>(free_pw),
+                    free_gerror: core::mem::transmute::<*mut c_void, FreeGErrorFn>(free_err),
+                })
+            }
+        })
+        .as_ref()
+    }
+
+    pub(super) fn is_available() -> bool {
+        std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() && api().is_some()
+    }
+
+    fn take_gerror(api: &LibSecretApi, err: *mut GError) -> String {
+        // SAFETY: `err` is a non-null `GError*` returned by libsecret and freed via `g_error_free`.
+        unsafe {
+            let msg = if !(*err).message.is_null() {
+                CStr::from_ptr((*err).message)
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                format!("libsecret error code {}", (*err).code)
+            };
+            (api.free_gerror)(err);
+            msg
+        }
+    }
+
+    pub(super) fn lookup(key: &str) -> Result<Option<String>, String> {
+        let api = api().ok_or_else(|| "libsecret-1.so.0 unavailable".to_string())?;
+        let key_c = CString::new(key).map_err(|e| e.to_string())?;
+        let mut err: *mut GError = ptr::null_mut();
+        // SAFETY: Passing static schema and valid NUL-terminated key/value pairs terminated by NULL.
+        let pw = unsafe {
+            (api.lookup_sync)(
+                &SCHEMA,
+                ptr::null_mut(),
+                &mut err,
+                c"application".as_ptr(),
+                c"oarchat".as_ptr(),
+                c"key".as_ptr(),
+                key_c.as_ptr(),
+                ptr::null::<c_char>(),
+            )
+        };
+        if !err.is_null() {
+            return Err(take_gerror(api, err));
+        }
+        if pw.is_null() {
+            return Ok(None);
+        }
+        // SAFETY: `pw` is a valid NUL-terminated UTF-8 secret allocated by libsecret.
+        let out = unsafe { CStr::from_ptr(pw).to_string_lossy().into_owned() };
+        unsafe { (api.free_password)(pw) };
+        Ok(Some(out))
+    }
+
+    pub(super) fn store(key: &str, secret: &str) -> Result<(), String> {
+        let api = api().ok_or_else(|| "libsecret-1.so.0 unavailable".to_string())?;
+        let key_c = CString::new(key).map_err(|e| e.to_string())?;
+        let sec_c = CString::new(secret).map_err(|e| e.to_string())?;
+        let mut err: *mut GError = ptr::null_mut();
+        // SAFETY: Passing static schema, default collection, label, secret, and NULL-terminated attrs.
+        let ok = unsafe {
+            (api.store_sync)(
+                &SCHEMA,
+                c"default".as_ptr(),
+                c"OarChat Session".as_ptr(),
+                sec_c.as_ptr(),
+                ptr::null_mut(),
+                &mut err,
+                c"application".as_ptr(),
+                c"oarchat".as_ptr(),
+                c"key".as_ptr(),
+                key_c.as_ptr(),
+                ptr::null::<c_char>(),
+            )
+        };
+        if !err.is_null() {
+            return Err(take_gerror(api, err));
+        }
+        if ok == 0 {
+            return Err("libsecret_password_store_sync returned false".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn clear(key: &str) -> Result<(), String> {
+        let api = api().ok_or_else(|| "libsecret-1.so.0 unavailable".to_string())?;
+        let key_c = CString::new(key).map_err(|e| e.to_string())?;
+        let mut err: *mut GError = ptr::null_mut();
+        // SAFETY: Passing static schema and NULL-terminated attribute pairs.
+        let _ = unsafe {
+            (api.clear_sync)(
+                &SCHEMA,
+                ptr::null_mut(),
+                &mut err,
+                c"application".as_ptr(),
+                c"oarchat".as_ptr(),
+                c"key".as_ptr(),
+                key_c.as_ptr(),
+                ptr::null::<c_char>(),
+            )
+        };
+        if !err.is_null() {
+            return Err(take_gerror(api, err));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl PlatformCredentialStore {
+    fn load_os_keychain() -> CoreResult<Option<StoredCredentials>> {
+        Self::migrate_loaded(ACCTS[0], &[ACCTS[1]], &[ACCTS[2]], |k| {
+            linux_libsecret::lookup(k).map_err(cred_err)
+        })
+    }
+    fn save_os_keychain(creds: &StoredCredentials) -> CoreResult<()> {
+        let p = serde_json::to_string(creds).map_err(|e| CoreError::Storage(e.to_string()))?;
+        linux_libsecret::store(ACCTS[0], &p).map_err(cred_err)
+    }
+    fn clear_os_keychain() -> CoreResult<()> {
+        let mut err_out = None;
+        for k in ACCTS {
+            let res = linux_libsecret::clear(k);
+            if k == ACCTS[0]
+                && let Err(e) = res
+            {
+                err_out = Some(cred_err(e));
+            }
+        }
+        err_out.map_or(Ok(()), Err)
+    }
+}
+
+#[cfg(target_os = "android")]
+mod android_keystore {
+    use super::Ids;
+    use jni::JNIEnv;
+    use jni::objects::{JByteArray, JObject, JString, JValue};
+    use std::mem::ManuallyDrop;
+    use std::path::PathBuf;
+
+    const PREFS_NAME: &str = "oarchat_secure_session";
+    const LEGACY_FLUTTER_PREFS_NAME: &str = "FlutterSecureStorage";
+    const LEGACY_FLUTTER_KEY_PREFIX: &str =
+        "VGhpcyBpcyB0aGUgcHJlZml4IGZvciBhIHNlY3VyZSBzdG9yYWdlCg";
+    const LEGACY_FLUTTER_AES_KEY_PREF: &str =
+        "VGhpcyBpcyB0aGUga2V5IGZvciBhIHNlY3VyZSBzdG9yYWdlIEFFUyBLZXkK";
+    const LEGACY_FLUTTER_RSA_ALIASES: [&str; 2] = [
+        "flutter_secure_storage_service",
+        "com.omachat.omachat_app.FlutterSecureStoragePluginKey",
+    ];
+    const CIPHER_PREFIX: &str = "v1:";
+    const AES_GCM_IV_LEN: usize = 12;
+    const AES_CBC_IV_LEN: usize = 16;
+
+    fn encode_b64(input: &[u8]) -> String {
+        const B: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for c in input.chunks(3) {
+            let (b0, b1, b2) = (c[0], *c.get(1).unwrap_or(&0), *c.get(2).unwrap_or(&0));
+            out.push(B[(b0 >> 2) as usize] as char);
+            out.push(B[(((b0 & 3) << 4) | (b1 >> 4)) as usize] as char);
+            out.push(if c.len() > 1 {
+                B[(((b1 & 15) << 2) | (b2 >> 6)) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if c.len() > 2 {
+                B[(b2 & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    fn decode_b64(input: &str) -> Option<Vec<u8>> {
+        let val = |b: u8| -> Option<u8> {
+            match b {
+                b'A'..=b'Z' => Some(b - b'A'),
+                b'a'..=b'z' => Some(b - b'a' + 26),
+                b'0'..=b'9' => Some(b - b'0' + 52),
+                b'+' => Some(62),
+                b'/' => Some(63),
+                _ => None,
+            }
+        };
+        let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+        if bytes.len() % 4 != 0 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+        for chunk in bytes.chunks_exact(4) {
+            let (a, b) = (val(chunk[0])?, val(chunk[1])?);
+            out.push((a << 2) | (b >> 4));
+            if chunk[2] != b'=' {
+                let c = val(chunk[2])?;
+                out.push((b << 4) | (c >> 2));
+                if chunk[3] != b'=' {
+                    let d = val(chunk[3])?;
+                    out.push((c << 6) | d);
+                }
+            }
+        }
+        Some(out)
+    }
+
+    pub(super) fn is_available() -> bool {
+        let ctx = ndk_context::android_context();
+        !ctx.vm().is_null() && !ctx.context().is_null()
+    }
+
+    fn with_android_ctx<T>(
+        f: impl FnOnce(&mut JNIEnv<'_>, &JObject<'_>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let ctx = ndk_context::android_context();
+        if ctx.vm().is_null() || ctx.context().is_null() {
+            return Err("Android ndk_context is not initialized".into());
+        }
+        // SAFETY: `nsh-platform-android` initializes `ndk_context` with a valid JavaVM and
+        // global Application Context reference before running any Rust extension code.
+        let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }
+            .map_err(|e| format!("JavaVM::from_raw failed: {e}"))?;
+        let mut env = vm
+            .attach_current_thread()
+            .map_err(|e| format!("JNI attach_current_thread failed: {e}"))?;
+        // Wrap global context ref in ManuallyDrop so dropping never deletes the host's global ref.
+        let app_ctx = ManuallyDrop::new(unsafe { JObject::from_raw(ctx.context().cast()) });
+        let res = f(&mut env, &app_ctx);
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+        res
+    }
+
+    pub(super) fn app_files_dir() -> Option<PathBuf> {
+        with_android_ctx(|env, app_ctx| {
+            let file_obj = env
+                .call_method(app_ctx, "getFilesDir", "()Ljava/io/File;", &[])
+                .map_err(|e| e.to_string())?
+                .l()
+                .map_err(|e| e.to_string())?;
+            if file_obj.is_null() {
+                return Err("getFilesDir returned null".into());
+            }
+            let path_obj = env
+                .call_method(&file_obj, "getAbsolutePath", "()Ljava/lang/String;", &[])
+                .map_err(|e| e.to_string())?
+                .l()
+                .map_err(|e| e.to_string())?;
+            let path_str: String = env
+                .get_string(&JString::from(path_obj))
+                .map_err(|e| e.to_string())?
+                .into();
+            Ok(PathBuf::from(path_str))
+        })
+        .ok()
+    }
+
+    fn get_or_create_secret_key<'a>(env: &mut JNIEnv<'a>) -> Result<JObject<'a>, String> {
+        let ks_type = env
+            .new_string("AndroidKeyStore")
+            .map_err(|e| e.to_string())?;
+        let ks = env
+            .call_static_method(
+                "java/security/KeyStore",
+                "getInstance",
+                "(Ljava/lang/String;)Ljava/security/KeyStore;",
+                &[JValue::Object(&ks_type)],
+            )
+            .map_err(|e| e.to_string())?
+            .l()
+            .map_err(|e| e.to_string())?;
+        env.call_method(
+            &ks,
+            "load",
+            "(Ljava/security/KeyStore$LoadStoreParameter;)V",
+            &[JValue::Object(&JObject::null())],
+        )
+        .map_err(|e| e.to_string())?;
+
+        let alias_j = env
+            .new_string(Ids::ANDROID_KEYSTORE_ALIAS)
+            .map_err(|e| e.to_string())?;
+        let exists = env
+            .call_method(
+                &ks,
+                "containsAlias",
+                "(Ljava/lang/String;)Z",
+                &[JValue::Object(&alias_j)],
+            )
+            .map_err(|e| e.to_string())?
+            .z()
+            .map_err(|e| e.to_string())?;
+        if exists {
+            let key = env
+                .call_method(
+                    &ks,
+                    "getKey",
+                    "(Ljava/lang/String;[C)Ljava/security/Key;",
+                    &[JValue::Object(&alias_j), JValue::Object(&JObject::null())],
+                )
+                .map_err(|e| e.to_string())?
+                .l()
+                .map_err(|e| e.to_string())?;
+            if !key.is_null() {
+                return Ok(key);
+            }
+        }
+
+        // Generate a hardware-backed AES-256-GCM key inside AndroidKeyStore (minSdk >= 26).
+        let alg = env.new_string("AES").map_err(|e| e.to_string())?;
+        let kg = env
+            .call_static_method(
+                "javax/crypto/KeyGenerator",
+                "getInstance",
+                "(Ljava/lang/String;Ljava/lang/String;)Ljavax/crypto/KeyGenerator;",
+                &[JValue::Object(&alg), JValue::Object(&ks_type)],
+            )
+            .map_err(|e| e.to_string())?
+            .l()
+            .map_err(|e| e.to_string())?;
+
+        // PURPOSE_ENCRYPT (1) | PURPOSE_DECRYPT (2) = 3
+        let builder = env
+            .new_object(
+                "android/security/keystore/KeyGenParameterSpec$Builder",
+                "(Ljava/lang/String;I)V",
+                &[JValue::Object(&alias_j), JValue::Int(3)],
+            )
+            .map_err(|e| e.to_string())?;
+        let gcm_str = env.new_string("GCM").map_err(|e| e.to_string())?;
+        let block_modes = env
+            .new_object_array(1, "java/lang/String", &gcm_str)
+            .map_err(|e| e.to_string())?;
+        let nopad_str = env.new_string("NoPadding").map_err(|e| e.to_string())?;
+        let paddings = env
+            .new_object_array(1, "java/lang/String", &nopad_str)
+            .map_err(|e| e.to_string())?;
+
+        let b1 = env
+            .call_method(
+                &builder,
+                "setBlockModes",
+                "([Ljava/lang/String;)Landroid/security/keystore/KeyGenParameterSpec$Builder;",
+                &[JValue::Object(&block_modes)],
+            )
+            .map_err(|e| e.to_string())?
+            .l()
+            .map_err(|e| e.to_string())?;
+        let b2 = env
+            .call_method(
+                &b1,
+                "setEncryptionPaddings",
+                "([Ljava/lang/String;)Landroid/security/keystore/KeyGenParameterSpec$Builder;",
+                &[JValue::Object(&paddings)],
+            )
+            .map_err(|e| e.to_string())?
+            .l()
+            .map_err(|e| e.to_string())?;
+        let b3 = env
+            .call_method(
+                &b2,
+                "setKeySize",
+                "(I)Landroid/security/keystore/KeyGenParameterSpec$Builder;",
+                &[JValue::Int(256)],
+            )
+            .map_err(|e| e.to_string())?
+            .l()
+            .map_err(|e| e.to_string())?;
+        let spec = env
+            .call_method(
+                &b3,
+                "build",
+                "()Landroid/security/keystore/KeyGenParameterSpec;",
+                &[],
+            )
+            .map_err(|e| e.to_string())?
+            .l()
+            .map_err(|e| e.to_string())?;
+
+        env.call_method(
+            &kg,
+            "init",
+            "(Ljava/security/spec/AlgorithmParameterSpec;)V",
+            &[JValue::Object(&spec)],
+        )
+        .map_err(|e| e.to_string())?;
+        env.call_method(&kg, "generateKey", "()Ljavax/crypto/SecretKey;", &[])
+            .map_err(|e| e.to_string())?
+            .l()
+            .map_err(|e| e.to_string())
+    }
+
+    fn encrypt_value(env: &mut JNIEnv<'_>, plaintext: &[u8]) -> Result<String, String> {
+        let key = get_or_create_secret_key(env)?;
+        let xform = env
+            .new_string("AES/GCM/NoPadding")
+            .map_err(|e| e.to_string())?;
+        let cipher = env
+            .call_static_method(
+                "javax/crypto/Cipher",
+                "getInstance",
+                "(Ljava/lang/String;)Ljavax/crypto/Cipher;",
+                &[JValue::Object(&xform)],
+            )
+            .map_err(|e| e.to_string())?
+            .l()
+            .map_err(|e| e.to_string())?;
+        // Cipher.ENCRYPT_MODE = 1
+        env.call_method(
+            &cipher,
+            "init",
+            "(ILjava/security/Key;)V",
+            &[JValue::Int(1), JValue::Object(&key)],
+        )
+        .map_err(|e| e.to_string())?;
+        let pt_arr = env
+            .byte_array_from_slice(plaintext)
+            .map_err(|e| e.to_string())?;
+        let ct_obj = env
+            .call_method(&cipher, "doFinal", "([B)[B", &[JValue::Object(&pt_arr)])
+            .map_err(|e| e.to_string())?
+            .l()
+            .map_err(|e| e.to_string())?;
+        let iv_obj = env
+            .call_method(&cipher, "getIV", "()[B", &[])
+            .map_err(|e| e.to_string())?
+            .l()
+            .map_err(|e| e.to_string())?;
+        let iv = env
+            .convert_byte_array(JByteArray::from(iv_obj))
+            .map_err(|e| e.to_string())?;
+        let ct = env
+            .convert_byte_array(JByteArray::from(ct_obj))
+            .map_err(|e| e.to_string())?;
+        if iv.len() != AES_GCM_IV_LEN {
+            return Err(format!(
+                "unexpected AndroidKeyStore GCM IV length {}",
+                iv.len()
+            ));
+        }
+        let mut combined = Vec::with_capacity(iv.len() + ct.len());
+        combined.extend_from_slice(&iv);
+        combined.extend_from_slice(&ct);
+        Ok(format!("{CIPHER_PREFIX}{}", encode_b64(&combined)))
+    }
+
+    fn decrypt_value(env: &mut JNIEnv<'_>, encoded: &str) -> Result<Option<String>, String> {
+        let Some(b64) = encoded.strip_prefix(CIPHER_PREFIX) else {
+            return Ok(None);
+        };
+        let Some(raw) = decode_b64(b64) else {
+            return Ok(None);
+        };
+        if raw.len() <= AES_GCM_IV_LEN + 16 {
+            return Ok(None);
+        }
+        let (iv, ct) = raw.split_at(AES_GCM_IV_LEN);
+        let key = get_or_create_secret_key(env)?;
+        let xform = env
+            .new_string("AES/GCM/NoPadding")
+            .map_err(|e| e.to_string())?;
+        let cipher = env
+            .call_static_method(
+                "javax/crypto/Cipher",
+                "getInstance",
+                "(Ljava/lang/String;)Ljavax/crypto/Cipher;",
+                &[JValue::Object(&xform)],
+            )
+            .map_err(|e| e.to_string())?
+            .l()
+            .map_err(|e| e.to_string())?;
+        let iv_arr = env.byte_array_from_slice(iv).map_err(|e| e.to_string())?;
+        let gcm_spec = env
+            .new_object(
+                "javax/crypto/spec/GCMParameterSpec",
+                "(I[B)V",
+                &[JValue::Int(128), JValue::Object(&iv_arr)],
+            )
+            .map_err(|e| e.to_string())?;
+        // Cipher.DECRYPT_MODE = 2
+        env.call_method(
+            &cipher,
+            "init",
+            "(ILjava/security/Key;Ljava/security/spec/AlgorithmParameterSpec;)V",
+            &[
+                JValue::Int(2),
+                JValue::Object(&key),
+                JValue::Object(&gcm_spec),
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        let ct_arr = env.byte_array_from_slice(ct).map_err(|e| e.to_string())?;
+        let pt_obj = env
+            .call_method(&cipher, "doFinal", "([B)[B", &[JValue::Object(&ct_arr)])
+            .map_err(|e| e.to_string())?
+            .l()
+            .map_err(|e| e.to_string())?;
+        let pt = env
+            .convert_byte_array(JByteArray::from(pt_obj))
+            .map_err(|e| e.to_string())?;
+        Ok(String::from_utf8(pt).ok())
+    }
+
+    fn open_named_prefs<'a>(
+        env: &mut JNIEnv<'a>,
+        app_ctx: &JObject<'_>,
+        prefs_name: &str,
+    ) -> Result<JObject<'a>, String> {
+        let name = env.new_string(prefs_name).map_err(|e| e.to_string())?;
+        env.call_method(
+            app_ctx,
+            "getSharedPreferences",
+            "(Ljava/lang/String;I)Landroid/content/SharedPreferences;",
+            &[JValue::Object(&name), JValue::Int(0)],
+        )
+        .map_err(|e| e.to_string())?
+        .l()
+        .map_err(|e| e.to_string())
+    }
+
+    fn open_prefs<'a>(env: &mut JNIEnv<'a>, app_ctx: &JObject<'_>) -> Result<JObject<'a>, String> {
+        open_named_prefs(env, app_ctx, PREFS_NAME)
+    }
+
+    fn prefs_get_string(
+        env: &mut JNIEnv<'_>,
+        prefs: &JObject<'_>,
+        key: &str,
+    ) -> Result<Option<String>, String> {
+        let k = env.new_string(key).map_err(|e| e.to_string())?;
+        let val = env
+            .call_method(
+                prefs,
+                "getString",
+                "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+                &[JValue::Object(&k), JValue::Object(&JObject::null())],
+            )
+            .map_err(|e| e.to_string())?
+            .l()
+            .map_err(|e| e.to_string())?;
+        if val.is_null() {
+            return Ok(None);
+        }
+        let raw: String = env
+            .get_string(&JString::from(val))
+            .map_err(|e| e.to_string())?
+            .into();
+        Ok(Some(raw))
+    }
+
+    /// Best-effort read of legacy Flutter `flutter_secure_storage` Android entries
+    /// (`FlutterSecureStorage` SharedPreferences with AndroidKeyStore RSA-wrapped AES key,
+    /// supporting both AES/GCM/NoPadding and AES/CBC/PKCS7Padding) so users upgrading
+    /// from the legacy Flutter Android client retain their session and Drift migration owner.
+    fn read_legacy_flutter_entry(
+        env: &mut JNIEnv<'_>,
+        app_ctx: &JObject<'_>,
+        key: &str,
+    ) -> Option<String> {
+        let prefs = open_named_prefs(env, app_ctx, LEGACY_FLUTTER_PREFS_NAME).ok()?;
+        let pref_key = format!("{LEGACY_FLUTTER_KEY_PREFIX}_{key}");
+        let encoded_val = prefs_get_string(env, &prefs, &pref_key).ok().flatten()?;
+        let wrapped_key_b64 = prefs_get_string(env, &prefs, LEGACY_FLUTTER_AES_KEY_PREF)
+            .ok()
+            .flatten()?;
+        let wrapped_key_bytes = decode_b64(&wrapped_key_b64)?;
+        let raw_val = decode_b64(&encoded_val)?;
+
+        let ks_type = env.new_string("AndroidKeyStore").ok()?;
+        let ks = env
+            .call_static_method(
+                "java/security/KeyStore",
+                "getInstance",
+                "(Ljava/lang/String;)Ljava/security/KeyStore;",
+                &[JValue::Object(&ks_type)],
+            )
+            .ok()?
+            .l()
+            .ok()?;
+        env.call_method(
+            &ks,
+            "load",
+            "(Ljava/security/KeyStore$LoadStoreParameter;)V",
+            &[JValue::Object(&JObject::null())],
+        )
+        .ok()?;
+
+        let mut private_key = None;
+        for alias in LEGACY_FLUTTER_RSA_ALIASES {
+            let alias_j = env.new_string(alias).ok()?;
+            let k = env
+                .call_method(
+                    &ks,
+                    "getKey",
+                    "(Ljava/lang/String;[C)Ljava/security/Key;",
+                    &[JValue::Object(&alias_j), JValue::Object(&JObject::null())],
+                )
+                .ok()
+                .and_then(|v| v.l().ok());
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+                continue;
+            }
+            if let Some(obj) = k
+                && !obj.is_null()
+            {
+                private_key = Some(obj);
+                break;
+            }
+        }
+        let rsa_key = private_key?;
+
+        let mut aes_key_obj = None;
+        let aes_alg = env.new_string("AES").ok()?;
+        let wrapped_arr = env.byte_array_from_slice(&wrapped_key_bytes).ok()?;
+        for rsa_xform in [
+            "RSA/ECB/PKCS1Padding",
+            "RSA/ECB/OAEPWithSHA-256AndMGF1Padding",
+        ] {
+            let xf = env.new_string(rsa_xform).ok()?;
+            let cipher = match env
+                .call_static_method(
+                    "javax/crypto/Cipher",
+                    "getInstance",
+                    "(Ljava/lang/String;)Ljavax/crypto/Cipher;",
+                    &[JValue::Object(&xf)],
+                )
+                .and_then(|v| v.l())
+            {
+                Ok(c) => c,
+                Err(_) => {
+                    let _ = env.exception_clear();
+                    continue;
+                }
+            };
+            // Cipher.UNWRAP_MODE = 4, Cipher.SECRET_KEY = 3
+            let unwrapped = env
+                .call_method(
+                    &cipher,
+                    "init",
+                    "(ILjava/security/Key;)V",
+                    &[JValue::Int(4), JValue::Object(&rsa_key)],
+                )
+                .and_then(|_| {
+                    env.call_method(
+                        &cipher,
+                        "unwrap",
+                        "([BLjava/lang/String;I)Ljava/security/Key;",
+                        &[
+                            JValue::Object(&wrapped_arr),
+                            JValue::Object(&aes_alg),
+                            JValue::Int(3),
+                        ],
+                    )
+                })
+                .and_then(|v| v.l());
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+                continue;
+            }
+            if let Ok(k) = unwrapped
+                && !k.is_null()
+            {
+                aes_key_obj = Some(k);
+                break;
+            }
+        }
+        let aes_key = aes_key_obj?;
+
+        // Try AES/GCM/NoPadding (12-byte IV) first, then legacy AES/CBC/PKCS7Padding (16-byte IV).
+        if raw_val.len() > AES_GCM_IV_LEN + 16 {
+            let (iv, ct) = raw_val.split_at(AES_GCM_IV_LEN);
+            if let (Ok(xf), Ok(iv_arr), Ok(ct_arr)) = (
+                env.new_string("AES/GCM/NoPadding"),
+                env.byte_array_from_slice(iv),
+                env.byte_array_from_slice(ct),
+            ) && let Ok(cipher) = env
+                .call_static_method(
+                    "javax/crypto/Cipher",
+                    "getInstance",
+                    "(Ljava/lang/String;)Ljavax/crypto/Cipher;",
+                    &[JValue::Object(&xf)],
+                )
+                .and_then(|v| v.l())
+                && let Ok(spec) = env.new_object(
+                    "javax/crypto/spec/GCMParameterSpec",
+                    "(I[B)V",
+                    &[JValue::Int(128), JValue::Object(&iv_arr)],
+                )
+                && env
+                    .call_method(
+                        &cipher,
+                        "init",
+                        "(ILjava/security/Key;Ljava/security/spec/AlgorithmParameterSpec;)V",
+                        &[
+                            JValue::Int(2),
+                            JValue::Object(&aes_key),
+                            JValue::Object(&spec),
+                        ],
+                    )
+                    .is_ok()
+                && let Ok(pt_obj) = env
+                    .call_method(&cipher, "doFinal", "([B)[B", &[JValue::Object(&ct_arr)])
+                    .and_then(|v| v.l())
+                && !env.exception_check().unwrap_or(false)
+                && let Ok(pt) = env.convert_byte_array(JByteArray::from(pt_obj))
+                && let Ok(s) = String::from_utf8(pt)
+            {
+                return Some(s);
+            }
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+        }
+        if raw_val.len() > AES_CBC_IV_LEN {
+            let (iv, ct) = raw_val.split_at(AES_CBC_IV_LEN);
+            if let (Ok(xf), Ok(iv_arr), Ok(ct_arr)) = (
+                env.new_string("AES/CBC/PKCS7Padding"),
+                env.byte_array_from_slice(iv),
+                env.byte_array_from_slice(ct),
+            ) && let Ok(cipher) = env
+                .call_static_method(
+                    "javax/crypto/Cipher",
+                    "getInstance",
+                    "(Ljava/lang/String;)Ljavax/crypto/Cipher;",
+                    &[JValue::Object(&xf)],
+                )
+                .and_then(|v| v.l())
+                && let Ok(spec) = env.new_object(
+                    "javax/crypto/spec/IvParameterSpec",
+                    "([B)V",
+                    &[JValue::Object(&iv_arr)],
+                )
+                && env
+                    .call_method(
+                        &cipher,
+                        "init",
+                        "(ILjava/security/Key;Ljava/security/spec/AlgorithmParameterSpec;)V",
+                        &[
+                            JValue::Int(2),
+                            JValue::Object(&aes_key),
+                            JValue::Object(&spec),
+                        ],
+                    )
+                    .is_ok()
+                && let Ok(pt_obj) = env
+                    .call_method(&cipher, "doFinal", "([B)[B", &[JValue::Object(&ct_arr)])
+                    .and_then(|v| v.l())
+                && !env.exception_check().unwrap_or(false)
+                && let Ok(pt) = env.convert_byte_array(JByteArray::from(pt_obj))
+                && let Ok(s) = String::from_utf8(pt)
+            {
+                return Some(s);
+            }
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+        }
+        None
+    }
+
+    pub(super) fn read(key: &str) -> Result<Option<String>, String> {
+        with_android_ctx(|env, app_ctx| {
+            let prefs = open_prefs(env, app_ctx)?;
+            if let Some(raw) = prefs_get_string(env, &prefs, key)?
+                && let Some(dec) = decrypt_value(env, &raw)?
+            {
+                return Ok(Some(dec));
+            }
+            if let Some(legacy) = read_legacy_flutter_entry(env, app_ctx, key) {
+                return Ok(Some(legacy));
+            }
+            Ok(None)
+        })
+    }
+
+    pub(super) fn write(key: &str, plaintext: &str) -> Result<(), String> {
+        with_android_ctx(|env, app_ctx| {
+            let encrypted = encrypt_value(env, plaintext.as_bytes())?;
+            let prefs = open_prefs(env, app_ctx)?;
+            let editor = env
+                .call_method(
+                    &prefs,
+                    "edit",
+                    "()Landroid/content/SharedPreferences$Editor;",
+                    &[],
+                )
+                .map_err(|e| e.to_string())?
+                .l()
+                .map_err(|e| e.to_string())?;
+            let k = env.new_string(key).map_err(|e| e.to_string())?;
+            let v = env.new_string(&encrypted).map_err(|e| e.to_string())?;
+            let ed2 = env
+                .call_method(
+                    &editor,
+                    "putString",
+                    "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/SharedPreferences$Editor;",
+                    &[JValue::Object(&k), JValue::Object(&v)],
+                )
+                .map_err(|e| e.to_string())?
+                .l()
+                .map_err(|e| e.to_string())?;
+            let committed = env
+                .call_method(&ed2, "commit", "()Z", &[])
+                .map_err(|e| e.to_string())?
+                .z()
+                .map_err(|e| e.to_string())?;
+            if !committed {
+                return Err("Android SharedPreferences.Editor.commit() returned false".into());
+            }
+            Ok(())
+        })
+    }
+
+    pub(super) fn remove(key: &str) -> Result<(), String> {
+        with_android_ctx(|env, app_ctx| {
+            let prefs = open_prefs(env, app_ctx)?;
+            let editor = env
+                .call_method(
+                    &prefs,
+                    "edit",
+                    "()Landroid/content/SharedPreferences$Editor;",
+                    &[],
+                )
+                .map_err(|e| e.to_string())?
+                .l()
+                .map_err(|e| e.to_string())?;
+            let k = env.new_string(key).map_err(|e| e.to_string())?;
+            let ed2 = env
+                .call_method(
+                    &editor,
+                    "remove",
+                    "(Ljava/lang/String;)Landroid/content/SharedPreferences$Editor;",
+                    &[JValue::Object(&k)],
+                )
+                .map_err(|e| e.to_string())?
+                .l()
+                .map_err(|e| e.to_string())?;
+            let committed = env
+                .call_method(&ed2, "commit", "()Z", &[])
+                .map_err(|e| e.to_string())?
+                .z()
+                .map_err(|e| e.to_string())?;
+            if !committed {
+                return Err("Android SharedPreferences.Editor.commit() returned false".into());
+            }
+            Ok(())
+        })
+    }
+}
+
+#[cfg(target_os = "android")]
+impl PlatformCredentialStore {
+    fn load_os_keychain() -> CoreResult<Option<StoredCredentials>> {
+        Self::migrate_loaded(ACCTS[0], &[ACCTS[1]], &[ACCTS[2]], |k| {
+            android_keystore::read(k).map_err(cred_err)
+        })
+    }
+    fn save_os_keychain(creds: &StoredCredentials) -> CoreResult<()> {
+        let p = serde_json::to_string(creds).map_err(|e| CoreError::Storage(e.to_string()))?;
+        android_keystore::write(ACCTS[0], &p).map_err(cred_err)
+    }
+    fn clear_os_keychain() -> CoreResult<()> {
+        let mut err_out = None;
+        for k in ACCTS {
+            let res = android_keystore::remove(k);
+            if k == ACCTS[0]
+                && let Err(e) = res
+            {
+                err_out = Some(cred_err(e));
+            }
+        }
+        err_out.map_or(Ok(()), Err)
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl PlatformCredentialStore {
+    fn load_os_keychain() -> CoreResult<Option<StoredCredentials>> {
+        Ok(None)
+    }
+    fn save_os_keychain(_: &StoredCredentials) -> CoreResult<()> {
+        Err(cred_err("memory-only credential store on this target"))
+    }
+    fn clear_os_keychain() -> CoreResult<()> {
+        Ok(())
+    }
+}
+
+impl PlatformCredentialStore {
+    /// Loads credentials using `reader` on first access, caching ONLY successful
+    /// reads (`Ok(Some(_))` or definitively missing `Ok(None)`). Temporary errors
+    /// (`Err(_)`) are propagated directly without marking the cache loaded or empty
+    /// so subsequent retries re-query the underlying credential store.
+    pub fn load_with_reader(
+        &self,
+        reader: impl FnOnce() -> CoreResult<Option<StoredCredentials>>,
+    ) -> CoreResult<Option<StoredCredentials>> {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.0 {
+            let loaded = reader()?;
+            g.0 = true;
+            g.1 = loaded;
+        }
+        Ok(g.1.clone())
+    }
+
+    /// Updates in-memory credentials and persists via `writer`, propagating any
+    /// underlying OS keychain error so callers can retry flushing instead of
+    /// silently losing a rotated refresh token.
+    pub fn save_with_writer(
+        &self,
+        creds: &StoredCredentials,
+        writer: impl FnOnce(&StoredCredentials) -> CoreResult<()>,
+    ) -> CoreResult<()> {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = (true, Some(creds.clone()));
+        writer(creds)
+    }
+}
+
+impl CredentialStore for PlatformCredentialStore {
+    fn is_persistent(&self) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
+        return Self::os_keychain_enabled();
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android")))]
+        cfg!(any(target_os = "ios", target_os = "windows"))
+    }
+    fn load(&self) -> CoreResult<Option<StoredCredentials>> {
+        if !cfg!(test) && Self::os_keychain_enabled() {
+            self.load_with_reader(Self::load_os_keychain)
+        } else if cfg!(test) {
+            self.load_with_reader(|| Ok(None))
+        } else {
+            // Native OS credential store is temporarily unavailable (e.g. Linux
+            // without DBUS/libsecret or debug macOS without OS Keychain):
+            // return any in-memory credentials without permanently caching empty.
+            let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(g.1.clone())
+        }
+    }
+    fn save(&self, creds: &StoredCredentials) -> CoreResult<()> {
+        self.save_with_writer(creds, |c| {
+            if !cfg!(test) && Self::os_keychain_enabled() {
+                Self::save_os_keychain(c)
+            } else {
+                Ok(())
+            }
+        })
+    }
+    fn clear(&self) -> CoreResult<()> {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = (true, None);
+        if cfg!(test) || !Self::os_keychain_enabled() {
+            Ok(())
+        } else {
+            Self::clear_os_keychain()
+        }
+    }
+}
+
+pub fn sync_app_badge(unread_count: u32) {
+    nsh_core::prelude::set_badge(unread_count);
+}
+
+pub fn dispatch_native_notification(id: &str, title: &str, body: &str, silent: bool) {
+    let notif = nsh_core::notifications::Notification::new(id, title, body).silent(silent);
+    nsh_core::prelude::spawn(async move {
+        let _ = nsh_core::prelude::show_notification(notif).await;
+    });
+}
+
+pub fn setup_desktop_tray(tooltip: &str, show_label: &str, quit_label: &str) {
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    {
+        use nsh_core::element::{
+            ImageSrc,
+            desktop::{MenuItem as MI, main_window, quit, set_tray, tray},
+        };
+        const SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M8.5 14.5c2-3.5 5-5 7-5"/></svg>"##;
+        let show = || {
+            let w = main_window();
+            w.show();
+            w.focus();
+        };
+        let m = [
+            MI::new(show_label).on_select(show),
+            MI::separator(),
+            MI::new(quit_label).on_select(quit),
+        ];
+        set_tray(
+            st!(tray(); icon(ImageSrc::svg_markup(SVG)), tooltip(tooltip), on_click(move |_| show()), menu(m)),
+        );
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    let _ = (tooltip, show_label, quit_label);
+}
+
+pub fn parse_incoming_deep_link(raw_url: &str) -> Option<ParsedOarChatLink> {
+    parse_oarchat_link(raw_url)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeNavPopOutcome {
+    /// UIKit started a native `UINavigationController` pop transition while keeping
+    /// the outgoing screen's subviews intact; NSH will emit `on_dismiss` when done.
+    Popped,
+    /// A navigation transition is already in flight; duplicate tap was ignored to
+    /// prevent double-pop / deferred second animation.
+    InFlight,
+    /// No active poppable native navigation stack exists on this platform or state;
+    /// caller should execute its Rust route-state fallback directly.
+    Unavailable,
+}
+
+/// Triggers a native iOS `UINavigationController::popViewControllerAnimated`
+/// so custom mobile `←` buttons run the exact same live-view transition as
+/// native interactive swipe-back instead of tearing down subviews before
+/// `setViewControllers:animated:` runs.
+pub fn pop_native_navigation_screen<F>(animated: bool, on_result: F)
+where
+    F: FnOnce(NativeNavPopOutcome) + Send + 'static,
+{
+    #[cfg(target_os = "ios")]
+    {
+        dispatch2::DispatchQueue::main().exec_async(move || {
+            on_result(ios_pop_active_nav_controller(animated));
+        });
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = animated;
+        on_result(NativeNavPopOutcome::Unavailable);
+    }
+}
+
+#[cfg(target_os = "ios")]
+fn ios_pop_active_nav_controller(animated: bool) -> NativeNavPopOutcome {
+    use objc2::{
+        msg_send,
+        rc::Retained,
+        runtime::{AnyClass, AnyObject, Bool},
+    };
+
+    unsafe fn find_poppable_nav(
+        vc: &AnyObject,
+        nav_cls: &AnyClass,
+        depth: usize,
+    ) -> Option<Retained<AnyObject>> {
+        if depth == 0 {
+            return None;
+        }
+        let loaded: Bool = unsafe { msg_send![vc, isViewLoaded] };
+        if !loaded.as_bool() {
+            return None;
+        }
+        let view: Option<Retained<AnyObject>> = unsafe { msg_send![vc, viewIfLoaded] };
+        let view = view?;
+        let hidden: Bool = unsafe { msg_send![&*view, isHidden] };
+        let window: Option<Retained<AnyObject>> = unsafe { msg_send![&*view, window] };
+        if hidden.as_bool() || window.is_none() {
+            return None;
+        }
+        let children: Option<Retained<AnyObject>> = unsafe { msg_send![vc, childViewControllers] };
+        if let Some(children) = children {
+            let count: usize = unsafe { msg_send![&*children, count] };
+            for i in (0..count).rev() {
+                let child: Option<Retained<AnyObject>> =
+                    unsafe { msg_send![&*children, objectAtIndex: i] };
+                if let Some(child) = child
+                    && let Some(found) = unsafe { find_poppable_nav(&child, nav_cls, depth - 1) }
+                {
+                    return Some(found);
+                }
+            }
+        }
+        let is_nav: Bool = unsafe { msg_send![vc, isKindOfClass: nav_cls] };
+        if is_nav.as_bool() {
+            let vcs: Option<Retained<AnyObject>> = unsafe { msg_send![vc, viewControllers] };
+            let vc_count: usize = vcs.map_or(0, |a| unsafe { msg_send![&*a, count] });
+            if vc_count > 1 {
+                return unsafe { Retained::retain(vc as *const AnyObject as *mut AnyObject) };
+            }
+        }
+        None
+    }
+
+    unsafe fn pick_active_window(app: &AnyObject) -> Option<Retained<AnyObject>> {
+        let ws_cls = AnyClass::get(c"UIWindowScene");
+        let scenes_set: Option<Retained<AnyObject>> = unsafe { msg_send![app, connectedScenes] };
+        let mut fallback_win: Option<Retained<AnyObject>> = None;
+        if let (Some(ws_cls), Some(scenes_set)) = (ws_cls, scenes_set) {
+            let scenes: Option<Retained<AnyObject>> =
+                unsafe { msg_send![&*scenes_set, allObjects] };
+            if let Some(scenes) = scenes {
+                let s_count: usize = unsafe { msg_send![&*scenes, count] };
+                for si in 0..s_count {
+                    let scene: Option<Retained<AnyObject>> =
+                        unsafe { msg_send![&*scenes, objectAtIndex: si] };
+                    let Some(scene) = scene else { continue };
+                    let is_ws: Bool = unsafe { msg_send![&*scene, isKindOfClass: ws_cls] };
+                    if !is_ws.as_bool() {
+                        continue;
+                    }
+                    let state: isize = unsafe { msg_send![&*scene, activationState] };
+                    let windows: Option<Retained<AnyObject>> =
+                        unsafe { msg_send![&*scene, windows] };
+                    let Some(windows) = windows else { continue };
+                    let w_count: usize = unsafe { msg_send![&*windows, count] };
+                    for wi in 0..w_count {
+                        let win: Option<Retained<AnyObject>> =
+                            unsafe { msg_send![&*windows, objectAtIndex: wi] };
+                        let Some(win) = win else { continue };
+                        let hidden: Bool = unsafe { msg_send![&*win, isHidden] };
+                        if hidden.as_bool() {
+                            continue;
+                        }
+                        let is_key: Bool = unsafe { msg_send![&*win, isKeyWindow] };
+                        if is_key.as_bool() && state == 0 {
+                            return Some(win);
+                        }
+                        if is_key.as_bool() || fallback_win.is_none() {
+                            fallback_win = Some(win);
+                        }
+                    }
+                }
+            }
+        }
+        fallback_win.or_else(|| unsafe { msg_send![app, keyWindow] })
+    }
+
+    let (Some(app_cls), Some(nav_cls)) = (
+        AnyClass::get(c"UIApplication"),
+        AnyClass::get(c"UINavigationController"),
+    ) else {
+        return NativeNavPopOutcome::Unavailable;
+    };
+    let app: Option<Retained<AnyObject>> = unsafe { msg_send![app_cls, sharedApplication] };
+    let Some(app) = app else {
+        return NativeNavPopOutcome::Unavailable;
+    };
+    let Some(window) = (unsafe { pick_active_window(&app) }) else {
+        return NativeNavPopOutcome::Unavailable;
+    };
+    let root: Option<Retained<AnyObject>> = unsafe { msg_send![&*window, rootViewController] };
+    let Some(mut top_vc) = root else {
+        return NativeNavPopOutcome::Unavailable;
+    };
+    for _ in 0..16 {
+        let presented: Option<Retained<AnyObject>> =
+            unsafe { msg_send![&*top_vc, presentedViewController] };
+        let Some(next) = presented else {
+            break;
+        };
+        let dismissing: Bool = unsafe { msg_send![&*next, isBeingDismissed] };
+        if dismissing.as_bool() {
+            break;
+        }
+        top_vc = next;
+    }
+    let Some(nav) = (unsafe { find_poppable_nav(&top_vc, nav_cls, 16) }) else {
+        return NativeNavPopOutcome::Unavailable;
+    };
+    let coordinator: Option<Retained<AnyObject>> =
+        unsafe { msg_send![&*nav, transitionCoordinator] };
+    if coordinator.is_some() {
+        return NativeNavPopOutcome::InFlight;
+    }
+    let top: Option<Retained<AnyObject>> = unsafe { msg_send![&*nav, topViewController] };
+    if let Some(top) = top {
+        let top_view: Option<Retained<AnyObject>> = unsafe { msg_send![&*top, viewIfLoaded] };
+        if let Some(view) = top_view {
+            let _: Bool = unsafe { msg_send![&*view, endEditing: Bool::YES] };
+        }
+    }
+    let popped: Option<Retained<AnyObject>> =
+        unsafe { msg_send![&*nav, popViewControllerAnimated: Bool::new(animated)] };
+    if popped.is_some() {
+        NativeNavPopOutcome::Popped
+    } else {
+        NativeNavPopOutcome::Unavailable
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_exact_legacy_bundle_and_keystore_identifiers() {
+        assert_eq!(
+            LegacyUpgradeIdentifiers::MACOS_BUNDLE_ID,
+            "com.omachat.omachatApp"
+        );
+        assert_eq!(LegacyUpgradeIdentifiers::IOS_BUNDLE_ID, "com.oarchat.app");
+        assert_eq!(
+            LegacyUpgradeIdentifiers::ANDROID_APPLICATION_ID,
+            "com.omachat.omachat_app"
+        );
+        assert_eq!(
+            LegacyUpgradeIdentifiers::ANDROID_KEYSTORE_ALIAS,
+            "oarchat_session_aes_gcm_key"
+        );
+    }
+
+    #[test]
+    fn resolves_platform_chrome_insets_consistent_with_design_proposal() {
+        let insets = platform_window_chrome_insets();
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(insets.titlebar_height, 28.0);
+            assert!(insets.top_leading_inset >= 78.0);
+            assert_eq!(insets.top_trailing_inset, 0.0);
+        }
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        {
+            assert_eq!(insets.titlebar_height, 32.0);
+            assert_eq!(insets.top_trailing_inset, 150.0);
+            assert_eq!(
+                insets.controls_side,
+                oarchat_ui::WindowControlsSide::Trailing
+            );
+        }
+        let _ = insets;
+    }
+
+    #[test]
+    fn credential_store_parses_legacy_flutter_session_bundle_and_clears_cleanly() {
+        let legacy = r#"{"refreshToken":"rt_legacy_123","apiBaseUrl":"https://oarchat.com"}"#;
+        let parsed = PlatformCredentialStore::parse_legacy_session_json(legacy)
+            .expect("legacy session bundle parsed");
+        assert_eq!(parsed.refresh_token, "rt_legacy_123");
+        assert_eq!(parsed.api_base_url, "https://api.oarchat.com");
+
+        let missing_origin = r#"{"refreshToken":"rt_legacy_456"}"#;
+        let parsed_default = PlatformCredentialStore::parse_legacy_session_json(missing_origin)
+            .expect("legacy session bundle without apiBaseUrl parsed");
+        assert_eq!(parsed_default.api_base_url, "https://api.oarchat.com");
+
+        let store = PlatformCredentialStore::new();
+        store.save(&parsed).expect("save in memory");
+        assert_eq!(store.load().expect("load"), Some(parsed));
+        store.clear().expect("clear");
+        assert_eq!(store.load().expect("load after clear"), None);
+    }
+
+    #[test]
+    fn credential_store_temporary_read_error_is_not_cached_and_retries_cleanly() {
+        let store = PlatformCredentialStore::new();
+        let calls = std::cell::Cell::new(0u32);
+        let err = store.load_with_reader(|| {
+            calls.set(calls.get() + 1);
+            Err(cred_err("temporary keychain denial (-25308)"))
+        });
+        assert!(
+            err.is_err(),
+            "temporary keychain failure must propagate Err instead of returning Ok(None)"
+        );
+        assert_eq!(calls.get(), 1);
+
+        let expected = StoredCredentials {
+            refresh_token: "rt_recovered_after_unlock".into(),
+            api_base_url: "https://api.oarchat.com".into(),
+            user_id: Some(uuid::Uuid::from_u128(0xC001)),
+        };
+        let recovered = store
+            .load_with_reader(|| {
+                calls.set(calls.get() + 1);
+                Ok(Some(expected.clone()))
+            })
+            .expect("retry after temporary failure must re-query reader");
+        assert_eq!(calls.get(), 2);
+        assert_eq!(recovered, Some(expected.clone()));
+
+        // Subsequent reads hit the cache without re-invoking the reader.
+        let cached = store
+            .load_with_reader(|| {
+                calls.set(calls.get() + 1);
+                Ok(None)
+            })
+            .expect("cached load succeeds");
+        assert_eq!(calls.get(), 2);
+        assert_eq!(cached, Some(expected));
+
+        // Definitively missing credentials (`Ok(None)`) cache empty cleanly.
+        let empty_store = PlatformCredentialStore::new();
+        let empty_calls = std::cell::Cell::new(0u32);
+        assert_eq!(
+            empty_store
+                .load_with_reader(|| {
+                    empty_calls.set(empty_calls.get() + 1);
+                    Ok(None)
+                })
+                .expect("missing credentials return Ok(None)"),
+            None
+        );
+        assert_eq!(
+            empty_store
+                .load_with_reader(|| {
+                    empty_calls.set(empty_calls.get() + 1);
+                    Err(cred_err("should not be called once definitively empty"))
+                })
+                .expect("definitively empty result is cached"),
+            None
+        );
+        assert_eq!(empty_calls.get(), 1);
+    }
+
+    #[test]
+    fn save_with_writer_propagates_os_keychain_errors_while_updating_memory() {
+        let store = PlatformCredentialStore::new();
+        let creds = StoredCredentials {
+            refresh_token: "rt_rotated_v2".into(),
+            api_base_url: "https://api.oarchat.com".into(),
+            user_id: Some(uuid::Uuid::from_u128(0xABCD)),
+        };
+        let err = store.save_with_writer(&creds, |_| Err(cred_err("keychain locked (-25308)")));
+        assert!(
+            err.is_err(),
+            "OS keychain write failure must propagate so callers can retry"
+        );
+        // In-memory state must still hold the rotated token for the running session.
+        assert_eq!(store.load().unwrap(), Some(creds.clone()));
+        assert!(store.save_with_writer(&creds, |_| Ok(())).is_ok());
+    }
+
+    #[test]
+    fn video_backend_reports_clean_display_name() {
+        assert!(!active_video_backend().display_name().is_empty());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[test]
+    fn apple_keychain_services_are_unique_and_denial_codes_short_circuit() {
+        let services = PlatformCredentialStore::keychain_services();
+        let unique: std::collections::BTreeSet<_> = services.iter().copied().collect();
+        assert_eq!(unique.len(), services.len());
+        assert!(PlatformCredentialStore::is_keychain_access_denied(-128));
+        assert!(PlatformCredentialStore::is_keychain_access_denied(-25293));
+        assert!(PlatformCredentialStore::is_keychain_access_denied(-25308));
+        assert!(!PlatformCredentialStore::is_keychain_access_denied(-25300));
+    }
+}

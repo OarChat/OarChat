@@ -1,0 +1,3 @@
+# Database configuration is loaded from the shell environment or backend/.env.
+# Setting DATABASE_URL here would be exported by Cargo before dotenvy runs and
+# would make it impossible to switch between local Postgres and Docker ports.

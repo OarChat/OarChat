@@ -1,0 +1,52 @@
+OarChat Commercial Licensing, Optional Push Relay & AGPLv3 Exemption Notice
+===========================================================================
+
+OarChat is open-source software licensed under the GNU Affero General Public
+License, Version 3.0 (`AGPL-3.0-only`), with optional managed services and
+commercial AGPLv3 exemptions available from OarChat:
+
+1. Open-Source Self-Hosted Software (AGPL-3.0-only · $0 Forever)
+----------------------------------------------------------------
+All source code in this repository is free and open-source software licensed
+under `AGPL-3.0-only`. See the root `LICENSE` file for the full license text.
+
+Under `AGPL-3.0-only`, any individual, startup, or enterprise may self-host,
+run, study, and modify OarChat for personal or commercial use for $0 forever
+with unlimited members, unlimited searchable history, SAML 2.0 / OIDC SSO,
+SCIM provisioning, Magic Link guests, SIEM audit export, and own-disk or S3/R2
+storage (`OARCHAT_SELF_HOSTED=true`), subject to the copyleft and network
+source-disclosure requirements of AGPLv3.
+
+2. Optional Official Push Relay Pack (Managed Relay Credential)
+---------------------------------------------------------------
+Self-hosted AGPLv3 servers include free browser VAPID Web Push, free Android
+UnifiedPush (ntfy), and 1,500 free monthly official ID-Only zero-payload mobile
+push relay alerts (reset every UTC calendar month) for our official Apple App
+Store and Google Play apps.
+
+Teams requiring high-volume official mobile push relay capacity without
+maintaining their own Apple/Google developer builds may optionally subscribe to
+the Official Push Relay Pack:
+
+  - Official Push Relay Pack: $9/month or $90/year (net USD, excl. VAT/GST;
+    raises the self-hosted ID-Only mobile push relay cap to 500,000/month)
+
+Push relay credentials are issued as Ed25519-signed `.oar-license` tokens
+verified locally (`crates/oarchat-license/`). If a subscription expires,
+OarChat provides a 14-day grace period and then gracefully falls back to the
+1,500/month free AGPLv3 quota without ever locking, deleting, or restricting
+access to your channels, messages, files, or data exports. In the event of a
+full refund or chargeback, the credential's unique token identifier (`jti`) may
+be added to the push relay revocation list.
+
+3. Commercial AGPLv3 Exemption, OEM & Enterprise Licensing
+----------------------------------------------------------
+Organizations whose legal or compliance policies prohibit AGPLv3 software, or
+vendors wishing to embed, redistribute, or white-label OarChat under a
+proprietary commercial license without AGPLv3 obligations (or requiring custom
+enterprise SLAs / GDPR DPA execution), may obtain a Commercial AGPLv3 Exemption
+or OEM License directly from OarChat.
+
+Contact:
+  Email:   admin@oarchat.com
+  Website: https://oarchat.com/pricing/

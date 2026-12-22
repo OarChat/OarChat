@@ -1,0 +1,119 @@
+# OarChat V1.0 Self-Hosted Stack (2 containers: single Rust binary + PostgreSQL 16)
+# Production quick start (place behind a TLS reverse proxy such as Caddy/Nginx):
+#   export JWT_SECRET=$(openssl rand -hex 32)
+#   export POSTGRES_PASSWORD=$(openssl rand -hex 24)  # URL-safe chars only (interpolated into DATABASE_URL)
+#   export APP_BASE_URL=https://chat.example.com
+#   export RESEND_API_KEY=re_xxxxxxxxx
+#   export MAIL_FROM="OarChat <noreply@mail.example.com>"
+#   docker compose up -d
+# Local development override (no TLS / no mail webhook required):
+#   APP_ENV=development APP_BASE_URL=http://127.0.0.1:8091 docker compose up -d
+# Save JWT_SECRET and POSTGRES_PASSWORD in your deployment environment (or .env, gitignored) for subsequent runs.
+# Optional multi-node scaling: set REDIS_URL=redis://...; single-node runs in-memory out of the box.
+
+services:
+  postgres:
+    image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
+    restart: unless-stopped
+    environment:
+      # Preserved from the pre-rebrand stack so in-place Compose upgrades keep
+      # mounting existing PostgreSQL roles, databases, and volumes.
+      POSTGRES_USER: ${POSTGRES_USER:-omachat}
+      # Must use URL-safe characters (e.g. hex from `openssl rand -hex 24`) because
+      # POSTGRES_PASSWORD is interpolated directly into DATABASE_URL below.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD to a strong URL-safe password}
+      POSTGRES_DB: ${POSTGRES_DB:-omachat}
+    volumes:
+      - omachat-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-omachat} -d $${POSTGRES_DB:-omachat}"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  # Preserved from the pre-rebrand stack so `docker compose up -d` replaces the
+  # existing container in place without port 8091 conflicts.
+  omachat:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      # Bind loopback by default so plain HTTP is not accidentally exposed on 0.0.0.0;
+      # terminate TLS in a reverse proxy or explicitly set OARCHAT_BIND if needed.
+      - "${OARCHAT_BIND:-${OMACHAT_BIND:-127.0.0.1}}:${PORT:-8091}:8091"
+      # Official Web Admin Console is bound strictly to container loopback (127.0.0.1:9091) by default
+      # so sibling containers on the Docker bridge CANNOT reach it. To access remotely, prefer an
+      # isolated management network or `docker compose exec` tunnel. If publishing the host port below,
+      # you MUST ALSO set `OARCHAT_ADMIN_BIND=0.0.0.0:9091` (since container loopback cannot receive
+      # bridge-forwarded host traffic) AND list only exact gateway/VPN /32 CIDRs in ADMIN_ALLOWED_CIDRS:
+      # - "127.0.0.1:${ADMIN_PORT:-9091}:9091"
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-omachat}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD to a strong URL-safe password}@postgres:5432/${POSTGRES_DB:-omachat}
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET to a random value of at least 32 characters}
+      PORT: "8091"
+      # AGPLv3 Self-Hosted ($0 forever): unlocks full workspace capabilities and own-disk storage
+      # instead of Official Cloud Free quotas. Official Managed Cloud sets OARCHAT_SELF_HOSTED=false.
+      OARCHAT_SELF_HOSTED: ${OARCHAT_SELF_HOSTED:-true}
+      OARCHAT_ADMIN_BIND: ${OARCHAT_ADMIN_BIND:-127.0.0.1:9091}
+      # Leave empty by default so first boot does not permanently seed loopback-only CIDRs into
+      # platform_settings (which would ignore later .env updates). When binding OARCHAT_ADMIN_BIND
+      # to a non-loopback address, the backend refuses to start unless exact VPN/proxy CIDRs are set.
+      ADMIN_ALLOWED_CIDRS: ${ADMIN_ALLOWED_CIDRS:-}
+      CONFIG_MASTER_KEY: ${CONFIG_MASTER_KEY:-}
+      DB_MANAGED_CONFIG: ${DB_MANAGED_CONFIG:-false}
+      ADMIN_BOOTSTRAP_EMAIL: ${ADMIN_BOOTSTRAP_EMAIL:-}
+      ADMIN_BOOTSTRAP_PASSWORD: ${ADMIN_BOOTSTRAP_PASSWORD:-}
+      ADMIN_BOOTSTRAP_NAME: ${ADMIN_BOOTSTRAP_NAME:-Official Owner}
+      APP_ENV: ${APP_ENV:-production}
+      # Required in production unless DB_MANAGED_CONFIG=true (where APP_BASE_URL can be configured
+      # dynamically in the Official Web Admin Console; Config::from_env strictly enforces
+      # APP_BASE_URL whenever DB_MANAGED_CONFIG is false).
+      APP_BASE_URL: ${APP_BASE_URL:-}
+      PUBLIC_API_BASE_URL: ${PUBLIC_API_BASE_URL:-${APP_BASE_URL:-}}
+      ALLOWED_APP_BASE_HOSTS: ${ALLOWED_APP_BASE_HOSTS:-}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
+      SEED_DEMO: ${SEED_DEMO:-false}
+      TRUST_PROXY_HEADERS: ${TRUST_PROXY_HEADERS:-false}
+      # Required in production/staging whenever TRUST_PROXY_HEADERS=true (empty by default so the
+      # server fails fast instead of silently trusting container loopback 127.0.0.1/32).
+      # IMPORTANT (Docker bridge): requests forwarded from a host Nginx/Caddy arrive from the Docker
+      # bridge gateway IP (e.g. 172.18.0.1/32), NOT 127.0.0.1/32. Set TRUSTED_PROXY_CIDRS to your
+      # exact reverse-proxy / bridge gateway /32 CIDR when enabling TRUST_PROXY_HEADERS=true.
+      TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-}
+      METRICS_BEARER_TOKEN: ${METRICS_BEARER_TOKEN:-}
+      STORAGE_BACKEND: ${STORAGE_BACKEND:-local}
+      FILES_DIR: /data/files
+      REDIS_URL: ${REDIS_URL:-}
+      S3_ENDPOINT: ${S3_ENDPOINT:-}
+      S3_ALLOW_PRIVATE_ENDPOINT: ${S3_ALLOW_PRIVATE_ENDPOINT:-false}
+      S3_HTTPS_PROXY: ${S3_HTTPS_PROXY:-}
+      ALLOWED_STORAGE_ENDPOINT_HOSTS: ${ALLOWED_STORAGE_ENDPOINT_HOSTS:-}
+      S3_BUCKET: ${S3_BUCKET:-}
+      S3_REGION: ${S3_REGION:-auto}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      # Optional out-of-band billing trust pinning in production (when set, Ops Console cannot override):
+      WAFFO_ENVIRONMENT: ${WAFFO_ENVIRONMENT:-}
+      WAFFO_WEBHOOK_PUBLIC_KEY: ${WAFFO_WEBHOOK_PUBLIC_KEY:-}
+      # Required when APP_ENV=production: configure RESEND_API_KEY + MAIL_FROM,
+      # or MAIL_WEBHOOK_URL (with ALLOWED_MAIL_WEBHOOK_HOSTS). Leave unset only when APP_ENV=development.
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      RESEND_API_URL: ${RESEND_API_URL:-}
+      MAIL_WEBHOOK_URL: ${MAIL_WEBHOOK_URL:-}
+      MAIL_WEBHOOK_ALLOW_PRIVATE: ${MAIL_WEBHOOK_ALLOW_PRIVATE:-false}
+      MAIL_HTTPS_PROXY: ${MAIL_HTTPS_PROXY:-}
+      ALLOWED_MAIL_WEBHOOK_HOSTS: ${ALLOWED_MAIL_WEBHOOK_HOSTS:-}
+      MAIL_FROM: ${MAIL_FROM:-}
+    volumes:
+      - omachat-files:/data/files
+
+volumes:
+  # Keep original volume identifiers so existing deployments retain DB & uploads on upgrade.
+  omachat-postgres:
+  omachat-files:

@@ -1,0 +1,33 @@
+[package]
+name = "oarchat"
+version = "1.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+nsh-base = { version = "=0.10.1", default-features = false, features = ["editor", "highlight", "rich-editor"] }
+nsh-core = { version = "=0.10.1", features = ["shader", "svg"] }
+oarchat-core = { path = "../crates/oarchat-core" }
+oarchat-i18n = { path = "../crates/oarchat-i18n" }
+oarchat-nshm = { path = "ext/oarchat-nshm" }
+oarchat-theme = { path = "../crates/oarchat-theme" }
+oarchat-ui = { path = "../crates/oarchat-ui" }
+oarchat-views = { path = "../crates/oarchat-views" }
+
+[target.'cfg(any(target_os = "macos", target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))))'.dependencies]
+nsh-core = { version = "=0.10.1", features = ["shader", "svg", "updater"] }
+nsh-updater = { version = "=0.10.1" }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+web-sys = { version = "0.3", features = ["History", "Location", "Window"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+nsh-engine = { version = "=0.10.1", default-features = false }
+nsh-testing = { version = "=0.10.1", default-features = false }

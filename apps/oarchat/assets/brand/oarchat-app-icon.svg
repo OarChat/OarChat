@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" fill="none">
+  <defs>
+    <linearGradient id="carbonBg" x1="160" y1="64" x2="864" y2="960" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#242422"/>
+      <stop offset="48%" stop-color="#171716"/>
+      <stop offset="100%" stop-color="#10100F"/>
+    </linearGradient>
+  </defs>
+  <rect width="1024" height="1024" rx="228" fill="url(#carbonBg)"/>
+  <rect x="3" y="3" width="1018" height="1018" rx="225" stroke="#FFFFFF" stroke-opacity="0.11" stroke-width="6"/>
+  <g transform="translate(152 152) scale(11.25)">
+    <path d="M 10.161,41.953 A 24.000 24.000 0 0 1 40.405,9.520 A 4.550 4.550 0 0 1 40.066,18.155 C 26.800,21.959 18.095,29.657 15.144,41.495 A 2.650 2.650 0 0 1 10.161,41.953 Z" fill="#FFFFFF"/>
+    <path d="M 53.839,22.047 A 24.000 24.000 0 0 1 23.595,54.480 A 4.550 4.550 0 0 1 23.934,45.845 C 37.200,42.041 45.905,34.343 48.856,22.505 A 2.650 2.650 0 0 1 53.839,22.047 Z" fill="#FFFFFF"/>
+  </g>
+</svg>

@@ -1,0 +1,4394 @@
+//! Shared workspace navigation & conversation chrome views used by both the
+//! Desktop Floating Island shell (`shells/desktop_island.rs`) and Mobile Hub
+//! shell (`shells/mobile_hub.rs`), preserving `>= 92%` shared code and 1:1 parity.
+
+use crate::composer::message_composer;
+use crate::message_stream::message_stream;
+use crate::panels::right_inspector_panel;
+use crate::state::{
+    ActiveOverlay as Ov, ChannelItem, ClientStore, MemberItem, MessageDensity as MD,
+    MobileMessagesSegment as MMSeg, RailView as RV, RightPanel as RP, SettingsSection as SSec,
+    SidebarDragPayload as DragP, SidebarDropTarget as DropT, ThemePreference as TP,
+    reactive_avatar,
+};
+use crate::{
+    icon_btn_press_wash, row_hover_wash, row_press_wash, with_icon_btn_feedback,
+    with_icon_btn_feedback_store, with_row_press_feedback, with_sheet_row_feedback,
+};
+use nsh_core::ScrollbarSetting;
+use nsh_core::element::ElementRef;
+use nsh_core::prelude::*;
+use nsh_core::{AuxClickButton, CanDrop, DragEvent, DragValue, Haptic, PointerEvents};
+use oarchat_theme::{OpsToastTone, TideMotion as M, TideRadius as R, TideTypography as T};
+use oarchat_ui::{
+    BottomSheetSpec, K_MOBILE_TOP_BAR_HEIGHT, OarChatButtonVariant as BVar, SheetBadgeTone,
+    SheetHeader, SheetRow, TideAdaptivePalette as P, TideIcon as I, ViewportProfile,
+    WindowControlsSide, enter_modal_sheet, enter_popover, fade_backdrop, mobile_avatar_stack,
+    oarchat_badge, oarchat_bottom_sheet_overlay, oarchat_button, oarchat_confirm_dialog,
+    oarchat_tooltip, tide_avatar, tide_avatar_status, tide_icon, ui_col, ui_divider, ui_pressable,
+    ui_row, ui_txt,
+};
+use std::collections::HashSet;
+use std::sync::Arc;
+
+#[derive(Clone, PartialEq, Eq)]
+struct ChStub {
+    id: uuid::Uuid,
+    name: String,
+    kind: String,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct CatStub {
+    id: uuid::Uuid,
+    display_name: String,
+    collapsed: bool,
+    is_default_channels: bool,
+    is_custom: bool,
+    channels: Vec<ChStub>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SidebarStruct {
+    compact: bool,
+    sections: Vec<CatStub>,
+    direct_cat_id: uuid::Uuid,
+    direct_title: String,
+    dms_open: bool,
+    dms: Vec<ChStub>,
+}
+
+fn tm(s: impl IntoReactive<SharedString>, sz: f32, c: AdaptiveColor) -> Text {
+    ui_txt(s, sz, FontWeight::MEDIUM, c)
+}
+fn tsb(s: impl IntoReactive<SharedString>, sz: f32, c: AdaptiveColor) -> Text {
+    ui_txt(s, sz, FontWeight::SEMIBOLD, c)
+}
+fn tb(s: impl IntoReactive<SharedString>, sz: f32, c: AdaptiveColor) -> Text {
+    ui_txt(s, sz, FontWeight::BOLD, c)
+}
+fn tc(s: impl IntoReactive<SharedString>, sz: f32, c: AdaptiveColor) -> Text {
+    text(s).text_size(px(sz)).text_color(c)
+}
+fn trunc_f(t: Text) -> Text {
+    t.flex_1().min_w(px(0.0)).truncate()
+}
+fn center_v(v: View) -> View {
+    v.items_center().justify_center()
+}
+fn flex_min0(v: View) -> View {
+    v.flex_1().min_w(px(0.0)).overflow_hidden()
+}
+fn shrink_el(c: impl IntoElement) -> View {
+    view().flex_shrink_0().child(c)
+}
+fn with_tip(v: View, st: ClientStore, k: &'static str) -> View {
+    v.tooltip(oarchat_tooltip(move || SharedString::from(st.tr(k))))
+}
+fn fmt_cap99(n: usize) -> String {
+    match n > 99 {
+        true => "99+".into(),
+        false => n.to_string(),
+    }
+}
+fn dm_peer_of(st: ClientStore, is_dm: bool, nm: &str) -> Option<Arc<MemberItem>> {
+    is_dm
+        .then(|| st.member_index_memo.with(|ix| ix.by_name(nm).cloned()))
+        .flatten()
+}
+fn active_ws_name(st: ClientStore) -> String {
+    st.active_workspace()
+        .map_or_else(|| st.tr("workspaceFallbackName"), |w| w.name)
+}
+fn user_status_text(st: ClientStore) -> String {
+    let f = st.focus_mode.get();
+    if f.active {
+        if let Some(until) = f.until {
+            let hm = oarchat_core::FocusModeState::format_until_hm(until);
+            return st.tr_args("settingsNotificationsFocusStatus", &[("time", &hm)]);
+        }
+        return st.tr("statusFocusing");
+    }
+    if let Some((em, tx, _)) = st.active_user_status() {
+        return match (em.is_empty(), tx.is_empty()) {
+            (false, false) => format!("{em} {tx}"),
+            (false, true) => em,
+            _ => tx,
+        };
+    }
+    if st.is_connection_online() {
+        st.tr("online")
+    } else {
+        st.tr("offline")
+    }
+}
+
+fn focus_status_label(st: ClientStore, until: Option<chrono::DateTime<chrono::Utc>>) -> String {
+    if let Some(dt) = until {
+        let hm = oarchat_core::FocusModeState::format_until_hm(dt);
+        st.tr_args("settingsNotificationsFocusStatus", &[("time", &hm)])
+    } else {
+        st.tr("statusFocusing")
+    }
+}
+
+fn desktop_user_menu_overlay(store: ClientStore, anchor: &ElementRef, align: Align) -> Overlay {
+    let close = move || store.user_menu_source.set(0);
+    let active_status = store.active_user_status();
+    let status_lbl = match active_status {
+        Some((em, tx, _)) => {
+            let combined = match (em.is_empty(), tx.is_empty()) {
+                (false, false) => format!("{em} {tx}"),
+                (false, true) => em,
+                _ => tx,
+            };
+            format!("{} ({combined})", store.tr("settingsAccountStatusSet"))
+        }
+        None => store.tr("settingsAccountStatusSet"),
+    };
+    let focus_active = store.focus_mode.get_untracked().active;
+
+    let mk = move |id: &str, ic: I, lbl: String, danger: bool, cb: Box<dyn Fn()>| {
+        let (fg, icc) = if danger {
+            (P::red(), P::red())
+        } else {
+            (P::ink(), P::ink2())
+        };
+        let row = ui_pressable(id, move || {
+            close();
+            cb();
+        })
+        .w_full()
+        .min_h(px(34.0))
+        .px(px(10.0))
+        .py(px(6.0))
+        .rounded(px(R::XS));
+        with_sheet_row_feedback(row, false, false, danger)
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(tide_icon(ic, 14.5, icc))
+            .child(tm(lbl, 13.0, fg).truncate())
+    };
+
+    let mut col = ui_col(2.0)
+        .w_full()
+        .child(mk(
+            "user-menu-status",
+            I::Smile,
+            status_lbl,
+            false,
+            Box::new(move || store.open_custom_status_editor()),
+        ))
+        .child(mk(
+            "user-menu-avatar",
+            I::Camera,
+            store.tr("settingsAccountChangeAvatar"),
+            false,
+            Box::new(move || store.open_avatar_picker()),
+        ))
+        .child(view().w_full().py(px(3.0)).child(ui_divider()))
+        .child(mk(
+            "user-menu-focus-30m",
+            I::Moon,
+            store.tr("settingsNotificationsFocusPause30m"),
+            false,
+            Box::new(move || store.set_focus_duration_mins(30)),
+        ))
+        .child(mk(
+            "user-menu-focus-1h",
+            I::Moon,
+            store.tr("settingsNotificationsFocusPause1h"),
+            false,
+            Box::new(move || store.set_focus_duration_mins(60)),
+        ))
+        .child(mk(
+            "user-menu-focus-2h",
+            I::Moon,
+            store.tr("settingsNotificationsFocusPause2h"),
+            false,
+            Box::new(move || store.set_focus_duration_mins(120)),
+        ))
+        .child(mk(
+            "user-menu-focus-tomorrow",
+            I::Clock,
+            store.tr("settingsNotificationsFocusUntilTomorrow"),
+            false,
+            Box::new(move || store.set_focus_until_tomorrow()),
+        ));
+
+    if focus_active {
+        col = col.child(mk(
+            "user-menu-focus-end",
+            I::Sun,
+            store.tr("settingsNotificationsFocusEnd"),
+            false,
+            Box::new(move || store.clear_focus()),
+        ));
+    }
+
+    col = col
+        .child(view().w_full().py(px(3.0)).child(ui_divider()))
+        .child(mk(
+            "user-menu-settings",
+            I::Settings,
+            store.tr("settings"),
+            false,
+            Box::new(move || {
+                batch(|| {
+                    store.workspace_menu_open.set(false);
+                    store.open_settings_index();
+                });
+            }),
+        ))
+        .child(view().w_full().py(px(3.0)).child(ui_divider()))
+        .child(mk(
+            "user-menu-logout",
+            I::LogOut,
+            store.tr("logoutTooltip"),
+            true,
+            Box::new(move || store.overlay.set(Some(Ov::ConfirmSignOut))),
+        ));
+
+    let menu = view()
+        .test_id("desktop-user-menu")
+        .w(px(224.0))
+        .p(px(5.0))
+        .rounded(px(R::MD))
+        .bg(P::menu_surface())
+        .border_1()
+        .border_color(P::menu_border())
+        .shadow_lg()
+        .flex_col()
+        .on_press(|_: &()| {})
+        .child(col);
+
+    overlay()
+        .anchor(anchor)
+        .placement(Placement::Top)
+        .align(align)
+        .offset(Points(6.0))
+        .margin(Points(8.0))
+        .on_press_outside(move |_: &Point<Points>| close())
+        .on_cancel(move |_: &()| close())
+        .child(menu)
+}
+fn first_upper(s: &str, fb: &'static str) -> String {
+    s.chars()
+        .next()
+        .map_or_else(|| fb.to_string(), |c| c.to_uppercase().to_string())
+}
+
+fn mobile_circle_btn(id: &str, ic: I, isz: f32, cb: impl Fn() + 'static) -> View {
+    let b = ui_pressable(id, cb).flex_shrink_0().w(px(44.0)).h(px(44.0));
+    let b = b.rounded(px(R::FULL)).bg(P::surface()).border_1();
+    let b = b.border_color(P::line()).active(|s| s.opacity(0.82));
+    let b = b.hover(|s| s.bg(P::subtle()).border_color(P::line_strong()));
+    center_v(b).child(tide_icon(ic, isz, P::ink()))
+}
+
+fn collect_regular_sections(store: ClientStore) -> Vec<CatStub> {
+    let map_ch = |c: ChannelItem| ChStub {
+        id: c.id,
+        name: c.name,
+        kind: c.kind,
+    };
+    store
+        .resolved_regular_channel_sections()
+        .into_iter()
+        .map(|(cat, chs)| CatStub {
+            id: cat.id,
+            display_name: cat.display_name(store),
+            collapsed: cat.collapsed,
+            is_default_channels: cat.is_default_channels(),
+            is_custom: cat.is_custom(),
+            channels: chs.into_iter().map(map_ch).collect(),
+        })
+        .collect()
+}
+
+fn anchored_end_popover(
+    anchor: &ElementRef,
+    open: Signal<bool>,
+    tid: &str,
+    w: f32,
+    rm: bool,
+    body: View,
+) -> Overlay {
+    let m = ui_col(2.0).test_id(tid).w(px(w)).p(px(5.0));
+    let m = m.rounded(px(12.0)).bg(P::menu_surface()).border_1();
+    let m = enter_popover(m.shadow_md().border_color(P::menu_border()).child(body), rm);
+    let ov = overlay().anchor(anchor).placement(Placement::Bottom);
+    let ov = ov.align(Align::End).offset(Points(4.0)).margin(Points(8.0));
+    let ov = ov.on_press_outside(move |_: &Point<Points>| open.set(false));
+    ov.on_cancel(move |_: &()| open.set(false)).child(m)
+}
+
+fn mobile_sheet_overlay(
+    tids: (&str, &str),
+    store: ClientStore,
+    open: Signal<bool>,
+    bg: AdaptiveColor,
+    pads: (f32, f32),
+    body: View,
+) -> View {
+    let rm = store.viewport.get_untracked().reduce_motion;
+    let grab = view().w(px(36.0)).h(px(4.0)).rounded(px(R::FULL));
+    let grab_r = view().w_full().pb(px(pads.1)).items_center();
+    let grab_r = grab_r.child(grab.bg(P::line_strong()));
+    let sh = view().test_id(tids.0).relative().w_full().max_w(px(520.0));
+    let sh = sh.rounded_t(px(24.0)).bg(bg).border_t_1();
+    let sh = sh.border_color(P::line()).shadow_lg().px(px(pads.0));
+    let sh = sh.pt(px(10.0)).flex_col().on_press(|_: &()| {});
+    let sh = sh.pb(move || px(16.0 + store.viewport.get().chrome.safe_bottom));
+    let sh = enter_modal_sheet(sh.child(grab_r).child(body), rm);
+
+    let scrim_bg = fade_backdrop(
+        view()
+            .absolute()
+            .inset_0()
+            .bg(P::backdrop())
+            .pointer_events(PointerEvents::None),
+        rm,
+    );
+    let sc = view().test_id(tids.1).relative().flex_1().w_full();
+    let sc = sc.on_press(move |_: &()| open.set(false));
+    let wrap = view().absolute().inset_0().flex_col();
+    let wrap = wrap.items_center().on_press(move |_: &()| open.set(false));
+    wrap.child(scrim_bg).child(sc).child(sh)
+}
+
+fn drag_insertion_line(vis: impl Fn() -> bool + 'static, bottom: bool) -> View {
+    let dot = view().w(px(6.0)).h(px(6.0)).rounded(px(R::FULL));
+    let bar = view().flex_1().h(px(2.0)).rounded(px(1.0));
+    let b = ui_row(0.0).absolute().left(px(6.0)).right(px(6.0));
+    let b = b.h(px(6.0)).pointer_events(PointerEvents::None);
+    let b = b.opacity(move || [0.0_f32, 1.0_f32][vis() as usize]);
+    let b = b
+        .child(dot.bg(P::brand_surface()))
+        .child(bar.bg(P::brand_surface()));
+    if bottom {
+        b.bottom(px(0.0))
+    } else {
+        b.top(px(0.0))
+    }
+}
+
+fn drag_pill(gap: f32, lead: View, name: String, max_w: f32, sz: f32) -> View {
+    let t = tsb(name, sz, P::ink()).max_w(px(max_w)).truncate();
+    let v = ui_row(gap).px(px(11.0)).py(px(6.0)).rounded(px(8.5));
+    let v = v.bg(P::surface()).border_1();
+    v.border_color(P::accent_border())
+        .shadow_md()
+        .child(lead)
+        .child(t)
+}
+
+fn is_cat_bucket(st: ClientStore, cid: uuid::Uuid) -> bool {
+    matches!(st.sidebar_drop_target.get(), Some(DropT::CategoryBucket { category_id, .. }) if category_id == cid)
+}
+fn bucket_bg(v: View, st: ClientStore, cid: uuid::Uuid) -> View {
+    v.bg(move || [P::transparent(), P::accent_soft()][is_cat_bucket(st, cid) as usize])
+}
+fn bucket_bd(v: View, st: ClientStore, cid: uuid::Uuid, base: AdaptiveColor) -> View {
+    v.border_color(move || [base, P::accent_border()][is_cat_bucket(st, cid) as usize])
+}
+fn drag_p(val: &DragValue) -> Option<DragP> {
+    val.downcast_ref::<DragP>().copied()
+}
+fn drag_after(ev: &DragEvent) -> bool {
+    ev.position.y.0 >= ev.size.height.0 / 2.0
+}
+fn set_drop_if_changed(st: ClientStore, next: Option<DropT>) {
+    if st.sidebar_drop_target.get_untracked() != next {
+        st.sidebar_drop_target.set(next);
+    }
+}
+
+fn is_row_drop_hit(
+    t: Option<DropT>,
+    is_dm: bool,
+    ids: (uuid::Uuid, uuid::Uuid),
+    want: Option<bool>,
+) -> bool {
+    match t {
+        Some(DropT::ChannelRow {
+            target_channel_id: tc,
+            category_id: cc,
+            after,
+            ..
+        }) if !is_dm => tc == ids.0 && cc == ids.1 && want.is_none_or(|w| after == w),
+        Some(DropT::DirectRow {
+            target_channel_id: tc,
+            after,
+            ..
+        }) if is_dm => tc == ids.0 && want.is_none_or(|w| after == w),
+        _ => false,
+    }
+}
+
+fn attach_row_dnd(
+    v: View,
+    st: ClientStore,
+    ids: (uuid::Uuid, uuid::Uuid, usize),
+    is_dm: bool,
+    prev: View,
+) -> View {
+    let (cid, cat_id, row_idx) = ids;
+    let pair = (cid, cat_id);
+    let payload = [DragP::Channel(cid), DragP::Direct(cid)][is_dm as usize];
+    let match_src = move |p: Option<DragP>| match (is_dm, p) {
+        (false, Some(src @ DragP::Channel(s))) if s != cid => Some((src, s)),
+        (true, Some(src @ DragP::Direct(s))) if s != cid => Some((src, s)),
+        _ => None,
+    };
+    let line = |w: bool| {
+        let vis = move || is_row_drop_hit(st.sidebar_drop_target.get(), is_dm, pair, Some(w));
+        drag_insertion_line(vis, w)
+    };
+    let v = v.opacity(move || {
+        let hit = st
+            .sidebar_drop_target
+            .get()
+            .is_some_and(|t| t.source() == payload);
+        [1.0_f32, 0.38_f32][hit as usize]
+    });
+    let v = v.drag_value(DragValue::new(payload)).drag_preview(prev);
+    let v = v.can_drop(CanDrop::new(move |val: &DragValue| {
+        match_src(drag_p(val)).is_some()
+    }));
+    let v = v.on_drag_over(move |ev: &DragEvent| {
+        if let Some((source, _)) = match_src(drag_p(&ev.value)) {
+            if matches!(st.overlay.get_untracked(), Some(Ov::ChannelContextMenu(_))) {
+                st.overlay.set(None);
+            }
+            let (after, target_channel_id, category_id) = (drag_after(ev), cid, cat_id);
+            let next = if is_dm {
+                Some(DropT::DirectRow {
+                    source,
+                    target_channel_id,
+                    after,
+                })
+            } else {
+                Some(DropT::ChannelRow {
+                    source,
+                    target_channel_id,
+                    category_id,
+                    after,
+                })
+            };
+            set_drop_if_changed(st, next);
+        }
+    });
+    let v = v.on_drag_leave(move |_: &DragEvent| {
+        if is_row_drop_hit(st.sidebar_drop_target.get_untracked(), is_dm, pair, None) {
+            st.sidebar_drop_target.set(None);
+        }
+    });
+    let v = v.on_drop(move |ev: &DragEvent| {
+        st.sidebar_drop_target.set(None);
+        if let Some((_, sid)) = match_src(drag_p(&ev.value)) {
+            let idx = row_idx + usize::from(drag_after(ev));
+            crate::live_api_ext::move_channel_to_category_at(st, sid, cat_id, Some(idx));
+        }
+    });
+    v.child(line(false)).child(line(true))
+}
+
+fn attach_channel_row_dnd(
+    v: View,
+    st: ClientStore,
+    ids: (uuid::Uuid, uuid::Uuid, usize),
+    ic: I,
+    name: String,
+) -> View {
+    let prev = drag_pill(7.0, tide_icon(ic, 14.0, P::ink()), name, 184.0, 13.0);
+    attach_row_dnd(v, st, ids, false, prev)
+}
+
+fn attach_dm_row_dnd(
+    v: View,
+    st: ClientStore,
+    ids: (uuid::Uuid, uuid::Uuid, usize),
+    name: String,
+    av: Option<String>,
+    online: bool,
+) -> View {
+    let lead = tide_avatar(&name, av.as_deref(), 18.0, true, Some(online));
+    attach_row_dnd(v, st, ids, true, drag_pill(7.0, lead, name, 176.0, 13.0))
+}
+
+fn attach_category_header_dnd(v: View, st: ClientStore, cat_id: uuid::Uuid, title: String) -> View {
+    let payload = DragP::Category(cat_id);
+    let line = |want: bool| {
+        let vis = move || matches!(st.sidebar_drop_target.get(), Some(DropT::CategoryEdge { target_category_id: tc, after, .. }) if tc == cat_id && after == want);
+        drag_insertion_line(vis, want)
+    };
+    let fld_ic = tide_icon(I::Folder, 13.0, P::accent());
+    let v = v.drag_value(DragValue::new(payload));
+    let v = v.drag_preview(drag_pill(6.0, fld_ic, title, 180.0, 12.5));
+    let v = v.can_drop(CanDrop::new(move |val: &DragValue| match drag_p(val) {
+        Some(DragP::Channel(_)) => true,
+        Some(DragP::Category(s)) => s != cat_id,
+        _ => false,
+    }));
+    let v = v.on_drag_over(move |ev: &DragEvent| {
+        let next = match drag_p(&ev.value) {
+            Some(source @ DragP::Channel(_)) => Some(DropT::CategoryBucket {
+                source,
+                category_id: cat_id,
+            }),
+            Some(source @ DragP::Category(sc)) if sc != cat_id => {
+                let (target_category_id, after) = (cat_id, drag_after(ev));
+                Some(DropT::CategoryEdge {
+                    source,
+                    target_category_id,
+                    after,
+                })
+            }
+            _ => return,
+        };
+        set_drop_if_changed(st, next);
+    });
+    let v = v.on_drag_leave(move |_: &DragEvent| {
+        let mine = match st.sidebar_drop_target.get_untracked() {
+            Some(DropT::CategoryBucket { category_id, .. }) => category_id == cat_id,
+            Some(DropT::CategoryEdge {
+                target_category_id: tc,
+                ..
+            }) => tc == cat_id,
+            _ => false,
+        };
+        if mine {
+            st.sidebar_drop_target.set(None);
+        }
+    });
+    let v = v.on_drop(move |ev: &DragEvent| {
+        st.sidebar_drop_target.set(None);
+        match drag_p(&ev.value) {
+            Some(DragP::Channel(sid)) => {
+                crate::live_api_ext::move_channel_to_category_at(st, sid, cat_id, None);
+            }
+            Some(DragP::Category(sc)) if sc != cat_id => {
+                crate::live_api_ext::move_category_to_position(st, sc, cat_id, drag_after(ev));
+            }
+            _ => {}
+        }
+    });
+    v.child(line(false)).child(line(true))
+}
+
+fn attach_empty_cat_dnd(v: View, st: ClientStore, cat_id: uuid::Uuid) -> View {
+    let v = v.can_drop(CanDrop::new(|val: &DragValue| {
+        matches!(drag_p(val), Some(DragP::Channel(_)))
+    }));
+    let v = v.on_drag_over(move |ev: &DragEvent| {
+        if let Some(source @ DragP::Channel(_)) = drag_p(&ev.value) {
+            set_drop_if_changed(
+                st,
+                Some(DropT::CategoryBucket {
+                    source,
+                    category_id: cat_id,
+                }),
+            );
+        }
+    });
+    let v = v.on_drag_leave(move |_: &DragEvent| {
+        if matches!(st.sidebar_drop_target.get_untracked(), Some(DropT::CategoryBucket { category_id, .. }) if category_id == cat_id) {
+            st.sidebar_drop_target.set(None);
+        }
+    });
+    v.on_drop(move |ev: &DragEvent| {
+        st.sidebar_drop_target.set(None);
+        if let Some(DragP::Channel(sid)) = drag_p(&ev.value) {
+            crate::live_api_ext::move_channel_to_category_at(st, sid, cat_id, Some(0));
+        }
+    })
+}
+
+fn render_cat_actions_pop(
+    store: ClientStore,
+    banch: &ElementRef,
+    open: Signal<bool>,
+    cat_id: uuid::Uuid,
+    cat_title: &str,
+    flags: (bool, bool, bool),
+    menu_tid: &str,
+) -> Overlay {
+    let (is_direct, is_custom, touch) = flags;
+    let t = touch as usize;
+    let mw = if touch {
+        (store.viewport.get_untracked().width - 24.0).clamp(184.0, 224.0)
+    } else {
+        196.0
+    };
+    let act_row = move |spec: (&str, I, &'static str, bool), cb: Box<dyn Fn()>| {
+        let (pfx, ic, tr_k, danger) = spec;
+        let d = danger as usize;
+        let b = ui_pressable(&format!("cat-action-{pfx}-{cat_id}"), move || {
+            open.set(false);
+            cb();
+        });
+        let b = b.w_full().min_h(px([32.0, 44.0][t])).px(px(10.0));
+        let b = with_sheet_row_feedback(b.rounded(px(7.0)), touch, false, danger);
+        let ic_v = shrink_el(tide_icon(ic, [14.0, 16.0][t], [P::ink2(), P::red()][d]));
+        let txt = trunc_f(tm(store.tr(tr_k), [13.0, 14.0][t], [P::ink(), P::red()][d]));
+        let b = b.flex_row().items_center().gap(px(9.0));
+        b.child(ic_v).child(txt)
+    };
+
+    let (ren_t, del_t) = (cat_title.to_string(), cat_title.to_string());
+    let mut col = view().flex_col().gap(px(2.0));
+    if is_direct {
+        let cb = Box::new(move || store.overlay.set(Some(Ov::StartDirectMessage)));
+        col = col.child(act_row(("add", I::Chat, "newDirectMessage", false), cb));
+    } else {
+        let c1 = Box::new(move || store.open_create_channel(Some(cat_id)));
+        let c2 = Box::new(move || {
+            crate::live_api_ext::fetch_channel_directory(store);
+            store.overlay.set(Some(Ov::ChannelDirectory));
+        });
+        col = col.child(act_row(("add", I::Plus, "newChannel", false), c1));
+        col = col.child(act_row(("browse", I::Compass, "browseChannels", false), c2));
+    }
+    let c_new = Box::new(move || {
+        store.new_category_name_input.set(String::new());
+        store.overlay.set(Some(Ov::CreateCategory));
+    });
+    let c_ren = Box::new(move || {
+        store.rename_category_name_input.set(ren_t.clone());
+        let name = ren_t.clone();
+        store.overlay.set(Some(Ov::RenameCategory {
+            category_id: cat_id,
+            name,
+        }));
+    });
+    col = col.child(ui_divider().my(px(3.0)));
+    col = col.child(act_row(("new-cat", I::Folder, "newCategory", false), c_new));
+    col = col.child(act_row(("rename", I::Edit, "renameCategory", false), c_ren));
+    if is_custom {
+        let c_del = Box::new(move || {
+            let name = del_t.clone();
+            store.overlay.set(Some(Ov::ConfirmDeleteCategory {
+                category_id: cat_id,
+                name,
+            }));
+        });
+        col = col.child(ui_divider().my(px(3.0)));
+        col = col.child(act_row(("delete", I::Trash, "deleteCategory", true), c_del));
+    }
+    anchored_end_popover(
+        banch,
+        open,
+        menu_tid,
+        mw,
+        store.viewport.get_untracked().reduce_motion,
+        col,
+    )
+}
+
+fn category_actions_menu_button(
+    store: ClientStore,
+    cat: (uuid::Uuid, String),
+    flags: (bool, bool, bool),
+    tids: (String, String),
+) -> View {
+    let (cat_id, cat_title) = cat;
+    let touch = flags.2;
+    let (btn_tid, menu_tid) = tids;
+    let open = signal(false);
+    let bref = element_ref();
+    let banch = bref;
+    let t = touch as usize;
+    let sz = [22.0, 44.0][t];
+
+    let trig = ui_pressable(&btn_tid, move || open.set(!open.get()));
+    let trig = trig
+        .element_ref(&bref)
+        .w(px(sz))
+        .h(px(sz))
+        .rounded(px(R::FULL));
+    let trig = center_v(with_icon_btn_feedback(trig, touch));
+    let mut trig = trig.child(tide_icon(I::Plus, [14.0, 16.0][t], P::ink3()));
+    if !touch {
+        trig = with_tip(trig, store, "categoryActions");
+    }
+    let pop = when(
+        move || open.get(),
+        move || render_cat_actions_pop(store, &banch, open, cat_id, &cat_title, flags, &menu_tid),
+    );
+    shrink_el(trig).child(pop)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SidebarChromeLayout {
+    pub rail_width: f32,
+    pub channel_width: f32,
+    pub channel_left_pad: f32,
+    pub rail_top_inset: f32,
+    pub header_top_inset: f32,
+}
+
+impl SidebarChromeLayout {
+    pub const BASE_ICON_RAIL_WIDTH: f32 = 54.0;
+    pub const MACOS_CENTERED_RAIL_WIDTH: f32 = 78.0;
+    pub const CHANNEL_INNER_WIDTH: f32 = 212.0;
+    pub const CHANNEL_RIGHT_PAD: f32 = 10.0;
+    pub const SIDEBAR_HEADER_HEIGHT: f32 = 36.0;
+    pub const RAIL_LOGO_SIZE: f32 = 34.0;
+
+    pub fn resolve(profile: &ViewportProfile) -> Self {
+        let off = (Self::SIDEBAR_HEADER_HEIGHT - Self::RAIL_LOGO_SIZE) / 2.0;
+        if profile.chrome.controls_side == WindowControlsSide::Leading {
+            let lpad = 2.0;
+            let tbh = if profile.chrome.titlebar_height > 0.0 {
+                profile.chrome.titlebar_height
+            } else {
+                28.0
+            };
+            let r_top = tbh + 8.0;
+            Self {
+                rail_width: Self::MACOS_CENTERED_RAIL_WIDTH,
+                channel_width: Self::CHANNEL_INNER_WIDTH + lpad + Self::CHANNEL_RIGHT_PAD,
+                channel_left_pad: lpad,
+                rail_top_inset: r_top,
+                header_top_inset: (r_top - off).max(0.0),
+            }
+        } else {
+            Self {
+                rail_width: Self::BASE_ICON_RAIL_WIDTH,
+                channel_width: Self::CHANNEL_INNER_WIDTH + 6.0 + Self::CHANNEL_RIGHT_PAD,
+                channel_left_pad: 6.0,
+                rail_top_inset: 8.0 + off,
+                header_top_inset: 8.0,
+            }
+        }
+    }
+}
+
+fn rail_nav_button(
+    spec: (&str, I, RV, &'static str),
+    store: ClientStore,
+    badge: fn(ClientStore) -> u32,
+) -> View {
+    let (id, ic, dst, tip_k) = spec;
+    let act = move || store.rail_view.get() == dst;
+    let b = ui_pressable(id, move || {
+        if dst == RV::Files {
+            store.open_workspace_files(None);
+            return;
+        }
+        store.workspace_menu_open.set(false);
+        store.user_menu_source.set(0);
+        store.rail_view.set(dst);
+        store.context_menu_message_id.set(None);
+        store.hover_menu_open.set(false);
+        store.hovered_message_id.set(None);
+        if dst == RV::Mentions {
+            crate::live_api::fetch_mentions(store, None);
+        } else if dst == RV::Threads {
+            crate::live_api::fetch_threads(store);
+        } else if dst == RV::Saved {
+            crate::live_api::fetch_saved_items(store);
+        }
+    });
+    let b = b.relative().w(px(36.0)).h(px(36.0)).rounded(px(10.0));
+    let b = with_tip(center_v(b.bg(P::transparent())), store, tip_k);
+    let b = b.hover(move |s| s.bg(move || [P::subtle(), P::transparent()][act() as usize]));
+    let pill = when(act, move || {
+        let p = view().absolute().inset_0().rounded(px(10.0));
+        let p = p.bg(P::active_pill()).border_1();
+        p.border_color(P::line()).shadow_2xs()
+    });
+    let icon = tide_icon(ic, 18.0, move || [P::ink3(), P::ink()][act() as usize]);
+    let bdg = when(
+        move || badge(store) > 0 && !act(),
+        move || {
+            let lbl = move || SharedString::from(fmt_cap99(badge(store) as usize));
+            let p = view().absolute().top(px(-2.0)).right(px(-3.0));
+            let p = p.min_w(px(16.0)).h(px(16.0)).px(px(4.0));
+            let p = center_v(p.rounded(px(R::FULL)).bg(P::brand_surface()));
+            p.child(tb(lbl, 10.0, P::on_brand()).tabular_nums())
+        },
+    );
+    b.child(pill).child(icon).child(bdg)
+}
+
+fn header_tool_btn(
+    spec: (&str, I, &'static str),
+    store: ClientStore,
+    act: impl Fn() -> bool + Copy + 'static,
+    cb: impl Fn() + 'static,
+) -> View {
+    let (id, ic, tip_k) = spec;
+    let b = ui_pressable(id, cb).min_w(px(30.0)).h(px(30.0)).px(px(7.0));
+    let b = b.rounded(px(8.0)).border_1().active(|s| s.opacity(0.80));
+    let b = b.bg(move || [P::transparent(), P::accent_soft()][act() as usize]);
+    let b = b.border_color(move || [P::transparent(), P::accent_border()][act() as usize]);
+    let b = b.hover(move |s| s.bg(move || [P::subtle(), P::accent_soft()][act() as usize]));
+    let icon = tide_icon(ic, 15.5, move || [P::ink2(), P::accent()][act() as usize]);
+    with_tip(center_v(b), store, tip_k).child(icon)
+}
+
+pub fn workspace_icon_rail(store: ClientStore, _top_inset: f32) -> View {
+    let layout = SidebarChromeLayout::resolve(&store.viewport.get_untracked());
+
+    let ws_logo = dynamic(move || {
+        let ws_name = active_ws_name(store);
+        let init = first_upper(&ws_name, "A");
+        let b = ui_pressable("rail-ws-active", move || {
+            let open = store.workspace_menu_open.get();
+            let sb = store.workspace_menu_anchor_sidebar.get();
+            store.user_menu_source.set(0);
+            store.workspace_menu_anchor_sidebar.set(false);
+            store.workspace_menu_open.set(!(open && !sb));
+        });
+        let sz = SidebarChromeLayout::RAIL_LOGO_SIZE;
+        let b = b.relative().w(px(sz)).h(px(sz)).rounded(px(10.0));
+        let b = b.bg(P::ink()).shadow_xs().hover(|s| s.opacity(0.90));
+        let b = b.active(|s| s.opacity(0.82));
+        center_v(b.tooltip(oarchat_tooltip(ws_name))).child(tb(init, 15.0, P::on_ink()))
+    });
+
+    let zero_u = |_: ClientStore| 0u32;
+    let nav = |id, ic, rv, k, f| rail_nav_button((id, ic, rv, k), store, f);
+    let f_tot = ClientStore::total_unread;
+    let f_men = ClientStore::unread_mentions_count;
+    let f_lat = |s: ClientStore| s.later_ids.with(HashSet::len) as u32;
+    let f_thr = ClientStore::unread_threads_count;
+    let n1 = nav("rail-nav-home", I::Home, RV::Home, "railHome", f_tot);
+    let n2 = nav(
+        "rail-nav-mentions",
+        I::At,
+        RV::Mentions,
+        "mentionsTitle",
+        f_men,
+    );
+    let n3 = nav("rail-nav-later", I::Clock, RV::Later, "railLater", f_lat);
+    let n4 = nav(
+        "rail-nav-threads",
+        I::Threads,
+        RV::Threads,
+        "railThreads",
+        f_thr,
+    );
+    let n5 = nav("rail-nav-files", I::Folder, RV::Files, "railFiles", zero_u);
+    let n6 = nav(
+        "rail-nav-saved",
+        I::Bookmark,
+        RV::Saved,
+        "railSaved",
+        zero_u,
+    );
+    let navs = ui_col(6.0).items_center().child([n1, n2, n3, n4, n5, n6]);
+    let top_col = view().flex_col().items_center().child(ws_logo);
+    let top_col = top_col.child(view().h(px(12.0))).child(navs);
+
+    let rail_ic = |id: &str, tip_k: &'static str, body: View, cb: Box<dyn Fn()>| {
+        let b = ui_pressable(id, cb).w(px(34.0)).h(px(34.0));
+        let b = b.rounded(px(9.0)).hover(|s| s.bg(P::subtle()));
+        let b = with_tip(b.active(|s| s.opacity(0.80)), store, tip_k);
+        center_v(b).child(body)
+    };
+    let th_ic = view().child(dynamic(move || {
+        let dark = (store.theme.get() == TP::Dark) as usize;
+        tide_icon([I::Moon, I::Sun][dark], 18.0, P::ink3())
+    }));
+    let th_cb = Box::new(move || store.toggle_quick_theme());
+    let th_btn = rail_ic("rail-theme-toggle", "settingsTheme", th_ic, th_cb);
+    let st_cb = Box::new(move || {
+        batch(|| {
+            store.workspace_menu_open.set(false);
+            store.user_menu_source.set(0);
+            store.open_settings_index();
+        });
+    });
+    let st_ic = tide_icon(I::Sliders, 18.0, P::ink3());
+    let st_btn = rail_ic("rail-open-settings", "settings", st_ic, st_cb);
+
+    let av_ref = element_ref();
+    let av_act = move || store.user_menu_source.get() == 1;
+    let av_btn = ui_pressable("rail-user-avatar", move || {
+        store.workspace_menu_open.set(false);
+        let next = if store.user_menu_source.get_untracked() == 1 {
+            0
+        } else {
+            1
+        };
+        store.user_menu_source.set(next);
+    })
+    .element_ref(&av_ref)
+    .p(px(1.0))
+    .rounded(px(11.0))
+    .bg(move || [P::transparent(), icon_btn_press_wash()][av_act() as usize])
+    .hover(|s| s.bg(row_hover_wash()))
+    .active(|s| s.opacity(1.0).bg(icon_btn_press_wash()));
+    let av_btn =
+        with_tip(av_btn, store, "settingsNotificationsFocusMenu").child(dynamic(move || {
+            let nm = store.current_user_name.get();
+            let av = store.resolved_avatar_shared(store.current_user_avatar_url.get().as_deref());
+            let online = store.is_connection_online();
+            let focus = store.focus_mode.get().active;
+            tide_avatar_status(
+                &nm,
+                av.as_ref(),
+                32.0,
+                false,
+                Some(online),
+                focus,
+                P::canvas(),
+            )
+        }));
+    let av_pop = when(av_act, move || {
+        desktop_user_menu_overlay(store, &av_ref, Align::Start)
+    });
+    let av_slot = view().child(av_btn).child(av_pop);
+    let bot_col = view().flex_col().items_center();
+    let bot_col = bot_col.child([
+        crate::desktop_updater::desktop_updater_rail_button(store),
+        th_btn,
+        view().h(px(4.0)),
+        st_btn,
+        view().h(px(8.0)),
+        av_slot,
+    ]);
+
+    let root = view()
+        .test_id("desktop-workspace-rail")
+        .w(px(layout.rail_width));
+    let root = root.h_full().pt(px(layout.rail_top_inset)).pb(px(9.0));
+    let root = root.items_center().justify_between().flex_col();
+    root.window_drag(true).child(top_col).child(bot_col)
+}
+
+fn render_ws_menu_overlay(store: ClientStore) -> View {
+    let layout = SidebarChromeLayout::resolve(&store.viewport.get_untracked());
+    let (m_left, m_top) = if store.workspace_menu_anchor_sidebar.get() {
+        (
+            layout.rail_width + layout.channel_left_pad,
+            layout.header_top_inset + SidebarChromeLayout::SIDEBAR_HEADER_HEIGHT + 4.0,
+        )
+    } else {
+        (
+            (layout.rail_width - SidebarChromeLayout::RAIL_LOGO_SIZE) / 2.0,
+            layout.rail_top_inset + SidebarChromeLayout::RAIL_LOGO_SIZE + 4.0,
+        )
+    };
+
+    let item = move |tid: &str, ic: I, lbl: String, sel: Option<bool>, cb: Box<dyn Fn()>| {
+        let b = ui_pressable(tid, move || {
+            store.workspace_menu_open.set(false);
+            cb();
+        });
+        let b = b.w_full().min_h(px(34.0)).px(px(9.0)).py(px(5.0));
+        let b = b.rounded(px(R::XS)).bg(P::transparent());
+        let b = b.hover(|s| s.bg(P::subtle())).flex_row().items_center();
+        let is_sel = sel == Some(true);
+        let fw = [FontWeight::NORMAL, FontWeight::SEMIBOLD][is_sel as usize];
+        let txt = ui_txt(lbl, 13.0, fw, P::ink()).truncate();
+        let ic_v = tide_icon(ic, 15.0, P::ink2());
+        if sel.is_some() {
+            let l = ui_row(9.0).flex_1().min_w(px(0.0)).child(ic_v).child(txt);
+            let chk = is_sel.then(|| tide_icon(I::Check, 15.0, P::ink()));
+            b.justify_between().gap(px(8.0)).child(l).child(chk)
+        } else {
+            b.gap(px(9.0)).child(ic_v).child(txt)
+        }
+    };
+
+    let active_id = store.active_workspace_id.get();
+    let active_nm = active_ws_name(store);
+    let mut ws_list = view().w_full().flex_col();
+    for ws in store.workspaces.get() {
+        let (wid, sel) = (ws.id, ws.id == active_id);
+        let tid = ["ws-menu-item-switch", "ws-menu-item-active"][sel as usize];
+        let cb = Box::new(move || {
+            if !sel {
+                store.switch_workspace(wid);
+            }
+        });
+        ws_list = ws_list.child(item(tid, I::Building, ws.name, Some(sel), cb));
+    }
+
+    let mdiv = || view().w_full().px(px(5.0)).py(px(4.0)).child(ui_divider());
+    let c_ren = Box::new(move || store.open_rename_workspace_dialog());
+    let l_ren = store.tr("settingsWorkspaceRenameMenu");
+    let l_set = store.tr("settingsWorkspaceSettingsMenu");
+    let l_inv = store.tr_args("inviteWorkspaceMenu", &[("name", &active_nm)]);
+    let l_join = store.tr("settingsJoinWorkspaceMenu");
+    let r_ren = item("ws-menu-rename", I::Edit, l_ren, None, c_ren);
+    let c_inv = Box::new(move || store.open_invite_workspace());
+    let r_inv = item("ws-menu-invite", I::UserPlus, l_inv, None, c_inv);
+    let c_set = Box::new(move || {
+        store.open_settings_section_direct(SSec::Workspace);
+    });
+    let r_set = item("ws-menu-settings", I::Settings, l_set, None, c_set);
+    let c_join = Box::new(move || store.overlay.set(Some(Ov::JoinWorkspace)));
+    let r_join = item("ws-menu-join", I::Plus, l_join, None, c_join);
+
+    let pop = view().test_id("workspace-menu-popover").absolute();
+    let pop = pop.top(px(m_top)).left(px(m_left)).w(px(220.0)).p(px(5.0));
+    let pop = pop.rounded(px(R::MD)).bg(P::menu_surface()).border_1();
+    let pop = pop.border_color(P::menu_border()).shadow_lg().flex_col();
+    let pop = pop.on_press(|_: &()| {}).child([ws_list, mdiv(), r_ren]);
+    let pop = enter_popover(
+        pop.child([r_inv, r_set, mdiv(), r_join]),
+        store.viewport.get_untracked().reduce_motion,
+    );
+
+    let bg = view().test_id("workspace-menu-backdrop").absolute();
+    bg.inset_0()
+        .on_press(move |_: &()| store.workspace_menu_open.set(false))
+        .child(pop)
+}
+
+pub fn workspace_menu_overlay(store: ClientStore) -> impl IntoElement {
+    when(
+        move || store.workspace_menu_open.get(),
+        move || render_ws_menu_overlay(store),
+    )
+}
+
+fn sidebar_cat_toggle(
+    store: ClientStore,
+    cat_id: uuid::Uuid,
+    open_flag: bool,
+    title: String,
+) -> View {
+    let b = ui_pressable("", move || {
+        crate::live_api_ext::toggle_category_collapsed(store, cat_id);
+    });
+    let b = flex_min0(b).px(px(2.0)).py(px(2.0)).rounded(px(R::XS));
+    let b = b.flex_row().items_center().gap(px(3.0));
+    let ic = [I::ChevronRight, I::ChevronDown][open_flag as usize];
+    let chev = shrink_el(tide_icon(ic, 13.0, P::ink3())).opacity([1.0, 0.55][open_flag as usize]);
+    b.child(chev).child(trunc_f(tsb(title, 12.0, P::ink3())))
+}
+
+fn sidebar_row_shell(
+    store: ClientStore,
+    tid: String,
+    sel: Memo<bool>,
+    cid: uuid::Uuid,
+    row_h: f32,
+) -> View {
+    let r = ui_pressable(&tid, move || store.select_channel(cid)).relative();
+    let r = r.w_full().h(px(row_h)).px(px(8.0)).rounded(px(8.5));
+    let r = r
+        .border_1()
+        .bg(move || [P::transparent(), P::active_pill()][sel.get() as usize]);
+    let r = r.border_color(move || [P::transparent(), P::line()][sel.get() as usize]);
+    let r = r.hover(move |s| s.bg(move || [P::subtle(), P::active_pill()][sel.get() as usize]));
+    let r = r.active(|s| s.opacity(0.86)).flex_row().items_center();
+    let r = r.justify_between().gap(px(6.0));
+    r.on_context_menu(move |_: &ContextMenuEvent| {
+        store.overlay.set(Some(Ov::ChannelContextMenu(cid)));
+    })
+}
+
+fn sidebar_emph_name(nm: String, emph: Memo<bool>) -> View {
+    flex_min0(view()).child(dynamic(move || {
+        let e = emph.get() as usize;
+        let fw = [FontWeight::NORMAL, FontWeight::SEMIBOLD][e];
+        ui_txt(nm.clone(), 13.0, fw, [P::ink2(), P::ink()][e]).truncate()
+    }))
+}
+
+fn ch_sel_unread(store: ClientStore, cid: uuid::Uuid) -> (Memo<bool>, Memo<u32>, Memo<bool>) {
+    let sel =
+        computed(move || store.rail_view.get() == RV::Home && store.active_channel_id.get() == cid);
+    let u_cnt = computed(move || {
+        if store.focus_mode.get().active || sel.get() {
+            0u32
+        } else {
+            store
+                .channel_unread_map_memo
+                .with(|m| m.get(&cid).map_or(0, |&(u, _)| u))
+        }
+    });
+    (sel, u_cnt, computed(move || sel.get() || u_cnt.get() > 0))
+}
+
+fn render_sidebar_ch_row(
+    store: ClientStore,
+    ch: &ChStub,
+    cat_id: uuid::Uuid,
+    ri: usize,
+    row_h: f32,
+) -> View {
+    let cid = ch.id;
+    let (sel, u_cnt, emph) = ch_sel_unread(store, cid);
+    let ic = [I::Hash, I::Lock][(ch.kind == "private") as usize];
+    let r = sidebar_row_shell(store, format!("sidebar-ch-{}", ch.name), sel, cid, row_h);
+    let r = r.on_aux_click(move |ev: &AuxClickEvent| {
+        if ev.button == AuxClickButton::Middle {
+            store.open_channel_settings(cid);
+        }
+    });
+    let r = attach_channel_row_dnd(r, store, (cid, cat_id, ri), ic, ch.name.clone());
+    let lead = shrink_el(tide_icon(ic, 15.0, move || {
+        [P::ink3(), P::ink()][emph.get() as usize]
+    }));
+    let left = flex_min0(ui_row(8.0))
+        .child(lead)
+        .child(sidebar_emph_name(ch.name.clone(), emph));
+    let mk_dot = || {
+        let d = view().flex_shrink_0().w(px(6.0)).h(px(6.0));
+        d.rounded(px(R::FULL)).bg(P::brand_surface())
+    };
+    r.child(left).child(when(move || u_cnt.get() > 0, mk_dot))
+}
+
+fn is_self_user(
+    me_id: Option<uuid::Uuid>,
+    me_name: &str,
+    uid: uuid::Uuid,
+    display_name: &str,
+) -> bool {
+    me_id.is_some_and(|id| id == uid)
+        || (me_id.is_none()
+            && !me_name.trim().is_empty()
+            && display_name.trim().eq_ignore_ascii_case(me_name.trim()))
+}
+
+fn render_sidebar_dm_row(
+    store: ClientStore,
+    dm: &ChStub,
+    dcat: uuid::Uuid,
+    di: usize,
+    row_h: f32,
+    compact: bool,
+) -> View {
+    let cid = dm.id;
+    let (nm, nm_m, nm_av) = (dm.name.clone(), dm.name.clone(), dm.name.clone());
+    let (sel, u_cnt, emph) = ch_sel_unread(store, cid);
+    let peer_memo = computed(move || {
+        let now = chrono::Utc::now();
+        let me_id = store.current_user_id.get();
+        let me_name = store.current_user_name.get();
+        let ch_opt = store
+            .channels
+            .with(|chs| chs.iter().find(|c| c.id == cid).cloned());
+        let muted = ch_opt
+            .as_ref()
+            .is_some_and(|c| c.notify_level == "none" || c.notify_level == "muted");
+        let single_part = ch_opt.as_ref().and_then(|c| {
+            let others: Vec<_> = c
+                .participants
+                .iter()
+                .filter(|p| !is_self_user(me_id, &me_name, p.id, &p.display_name))
+                .collect();
+            (others.len() == 1).then(|| others[0].clone())
+        });
+        let mem = store.member_index_memo.with(|ix| {
+            single_part
+                .as_ref()
+                .and_then(|p| ix.by_id(p.id).cloned())
+                .or_else(|| ix.by_name(&nm_m).cloned())
+        });
+        let uid = mem
+            .as_ref()
+            .map(|m| m.id)
+            .or_else(|| single_part.as_ref().map(|p| p.id));
+        let raw_av = mem
+            .as_ref()
+            .and_then(|m| m.avatar_url.clone())
+            .or_else(|| single_part.as_ref().and_then(|p| p.avatar_url.clone()));
+        let active_emoji = mem
+            .as_ref()
+            .and_then(|m| {
+                let alive = m.status_expires_at.is_none_or(|exp| exp > now);
+                alive
+                    .then(|| m.status_emoji.as_deref().map(str::trim))
+                    .flatten()
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            })
+            .or_else(|| {
+                single_part.as_ref().and_then(|p| {
+                    let alive = p.status_expires_at.is_none_or(|exp| exp > now);
+                    alive
+                        .then(|| p.status_emoji.as_deref().map(str::trim))
+                        .flatten()
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                })
+            });
+        (uid, raw_av, active_emoji, muted)
+    });
+    let has_draft = computed(move || store.channel_draft_preview(cid).is_some());
+    let (i_uid, i_raw, _, _) = peer_memo.get_untracked();
+    let i_av = store
+        .resolved_avatar_shared_untracked(i_raw.as_deref())
+        .map(|s| s.to_string());
+    let i_on = i_uid.is_some_and(|u| store.is_user_online_untracked(u));
+
+    let r = sidebar_row_shell(store, format!("sidebar-dm-{nm}"), sel, cid, row_h);
+    let r = r.on_aux_click(move |ev: &AuxClickEvent| {
+        if ev.button == AuxClickButton::Middle {
+            store.select_channel(cid);
+            store.right_panel.set(RP::ChannelSettings);
+        }
+    });
+    let r = attach_dm_row_dnd(r, store, (cid, dcat, di), nm.clone(), i_av, i_on);
+    let av_sz = [22.0, 18.0][compact as usize];
+    let av_el = shrink_el(dynamic(move || {
+        let (uid, raw, _, _) = peer_memo.get();
+        reactive_avatar(store, &nm_av, raw.as_deref(), av_sz, true, uid)
+    }));
+    let nm_el = flex_min0(view()).child(dynamic(move || {
+        let e = emph.get();
+        let muted = peer_memo.with(|(_, _, _, m)| *m);
+        let fw = [FontWeight::NORMAL, FontWeight::SEMIBOLD][e as usize];
+        let col = if muted && !sel.get() {
+            P::ink4()
+        } else {
+            [P::ink2(), P::ink()][e as usize]
+        };
+        ui_txt(nm.clone(), 13.0, fw, col).truncate()
+    }));
+    let emoji_el = dynamic(move || {
+        peer_memo.with(|(_, _, em, _)| {
+            em.as_ref().map_or_else(view, |e| {
+                view()
+                    .flex_shrink_0()
+                    .child(tc(e.clone(), 11.5, P::ink2()).line_height(px(14.0)))
+            })
+        })
+    });
+    let left = flex_min0(ui_row(7.0))
+        .child(av_el)
+        .child(nm_el)
+        .child(emoji_el);
+    let trailing = ui_row(4.0)
+        .flex_shrink_0()
+        .child(when(
+            move || has_draft.get(),
+            move || {
+                view()
+                    .test_id(&format!("sidebar-dm-draft-{cid}"))
+                    .flex_shrink_0()
+                    .px(px(4.5))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(P::amber_soft())
+                    .child(
+                        tsb(move || store.tr("draftBadge"), 10.0, P::amber_text())
+                            .line_height(px(13.0)),
+                    )
+            },
+        ))
+        .child(when(
+            move || peer_memo.with(|(_, _, _, m)| *m),
+            move || shrink_el(tide_icon(I::BellOff, 12.0, P::ink4())),
+        ))
+        .child(when(
+            move || u_cnt.get() > 0 && !peer_memo.with(|(_, _, _, m)| *m),
+            move || {
+                shrink_el(dynamic(move || {
+                    oarchat_badge(u_cnt.get().to_string(), false)
+                }))
+            },
+        ));
+    r.child(left).child(trailing)
+}
+
+fn render_sidebar_cat_list(store: ClientStore, st: &SidebarStruct) -> View {
+    let row_h = [32.0, 24.0][st.compact as usize];
+    let mut col = ui_col(1.0).mt(px(4.0));
+
+    for (sec_i, cat) in st.sections.iter().enumerate() {
+        let (cat_id, cat_title) = (cat.id, cat.display_name.clone());
+        let btn_tid = if cat.is_default_channels {
+            "sidebar-create-channel".to_string()
+        } else {
+            format!("cat-actions-{cat_id}")
+        };
+        let tids = (btn_tid, format!("cat-actions-menu-{cat_id}"));
+        let cat_p = (cat_id, cat_title.clone());
+        let acts = category_actions_menu_button(store, cat_p, (false, cat.is_custom, false), tids);
+        let drag_c = DragP::Category(cat_id);
+        let hdr = ui_row(4.0).test_id(&format!("sidebar-cat-header-{cat_id}"));
+        let hdr = hdr.relative().w_full().h(px(26.0)).px(px(6.0));
+        let hdr = bucket_bg(hdr.rounded(px(6.0)).border_1(), store, cat_id);
+        let hdr = bucket_bd(hdr, store, cat_id, P::transparent());
+        let hdr = hdr.hover(|s| s.bg(P::subtle())).justify_between();
+        let hdr = hdr.opacity(move || {
+            let hit = store
+                .sidebar_drop_target
+                .get()
+                .is_some_and(|t| t.source() == drag_c);
+            [1.0_f32, 0.40_f32][hit as usize]
+        });
+        let hdr = attach_category_header_dnd(hdr, store, cat_id, cat_title.clone());
+        let tog = sidebar_cat_toggle(store, cat_id, !cat.collapsed, cat_title);
+        let mut hdr = hdr.child(tog).child(acts);
+        if sec_i > 0 {
+            hdr = hdr.mt(px(8.0));
+        }
+        col = col.child(hdr);
+
+        if !cat.collapsed {
+            if cat.channels.is_empty() && !cat.is_default_channels {
+                let emp = ui_row(0.0).test_id(&format!("sidebar-cat-empty-{cat_id}"));
+                let emp = emp.w_full().h(px(28.0)).px(px(10.0)).rounded(px(7.0));
+                let emp = bucket_bg(emp.border_1(), store, cat_id);
+                let emp = bucket_bd(emp, store, cat_id, P::transparent());
+                let emp = attach_empty_cat_dnd(emp, store, cat_id);
+                let no_ch = tc(move || store.tr("noChannels"), T::MICRO, P::ink4()).truncate();
+                col = col.child(emp.child(no_ch));
+            } else {
+                for (ri, ch) in cat.channels.iter().enumerate() {
+                    col = col.child(render_sidebar_ch_row(store, ch, cat_id, ri, row_h));
+                }
+            }
+        }
+    }
+
+    if !st.dms.is_empty() {
+        let (dcat, dtitle, dopen) = (st.direct_cat_id, st.direct_title.clone(), st.dms_open);
+        let tids = (
+            "sidebar-create-dm".into(),
+            format!("cat-actions-menu-{dcat}"),
+        );
+        let acts =
+            category_actions_menu_button(store, (dcat, dtitle.clone()), (true, false, false), tids);
+        let dhdr = ui_row(4.0).w_full().h(px(26.0)).px(px(6.0)).mt(px(14.0));
+        let dhdr = dhdr.rounded(px(6.0)).hover(|s| s.bg(P::subtle()));
+        let tog = sidebar_cat_toggle(store, dcat, dopen, dtitle);
+        col = col.child(dhdr.justify_between().child(tog).child(acts));
+        if dopen {
+            for (di, dm) in st.dms.iter().enumerate() {
+                col = col.child(render_sidebar_dm_row(
+                    store, dm, dcat, di, row_h, st.compact,
+                ));
+            }
+        }
+    }
+    col
+}
+
+pub fn workspace_channel_sidebar(store: ClientStore, _top_inset: f32) -> View {
+    let layout = SidebarChromeLayout::resolve(&store.viewport.get_untracked());
+
+    let struct_memo = computed(move || {
+        let _loc = store.locale.get();
+        let compact = store.density.get() == MD::Compact;
+        let sections = collect_regular_sections(store);
+        let (direct_cat_id, dms_full) = store.resolved_dm_section();
+        let map_ch = |c: ChannelItem| ChStub {
+            id: c.id,
+            name: c.name,
+            kind: c.kind,
+        };
+        let dms = dms_full.into_iter().map(map_ch).collect();
+        let by_cat = store.channel_categories.with(|cs| {
+            cs.iter()
+                .find(|c| c.kind == "direct")
+                .map(|c| c.display_name(store))
+        });
+        let direct_title = by_cat.unwrap_or_else(|| store.tr("directMessages"));
+        let dms_open = store.dms_expanded.get();
+        let s = SidebarStruct {
+            compact,
+            sections,
+            direct_cat_id,
+            direct_title,
+            dms_open,
+            dms,
+        };
+        Arc::new(s)
+    });
+    let channel_list = dynamic(move || render_sidebar_cat_list(store, &struct_memo.get()));
+
+    let name_ref = element_ref();
+    let name_act = move || store.user_menu_source.get() == 2;
+    let name_content = dynamic(move || {
+        let _loc = store.locale.get();
+        let nm = store.current_user_name.get();
+        let focus_on = store.focus_mode.get().active;
+        let title_opt = (!focus_on).then(|| store.normalized_user_title()).flatten();
+        let mut r = ui_row(6.0).w_full().min_w(px(0.0)).overflow_hidden().child(
+            view()
+                .min_w(px(0.0))
+                .flex_shrink(1.0)
+                .child(tsb(nm, 13.0, P::ink()).truncate()),
+        );
+        if let Some(ttl) = title_opt {
+            r = r.child(
+                view().min_w(px(0.0)).flex_shrink(1.0).child(
+                    tc(ttl, 12.0, P::ink3())
+                        .test_id("sidebar-user-title")
+                        .truncate(),
+                ),
+            );
+        }
+        r
+    });
+    let user_trig = ui_pressable("sidebar-user-trigger", move || {
+        store.workspace_menu_open.set(false);
+        let next = if store.user_menu_source.get_untracked() == 2 {
+            0
+        } else {
+            2
+        };
+        store.user_menu_source.set(next);
+    })
+    .element_ref(&name_ref)
+    .flex_1()
+    .min_w(px(0.0))
+    .px(px(4.0))
+    .py(px(6.0))
+    .rounded(px(8.0))
+    .bg(move || [P::transparent(), row_press_wash()][name_act() as usize])
+    .hover(|s| s.bg(row_hover_wash()))
+    .active(|s| s.opacity(1.0).bg(row_press_wash()));
+    let user_trig =
+        with_tip(user_trig, store, "settingsNotificationsFocusMenu").child(name_content);
+    let name_pop = when(name_act, move || {
+        desktop_user_menu_overlay(store, &name_ref, Align::Start)
+    });
+    let left_user = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .child(user_trig)
+        .child(name_pop);
+
+    let pill_ref = element_ref();
+    let pill_act = move || store.user_menu_source.get() == 3;
+    let status_slot = dynamic(move || {
+        let _loc = store.locale.get();
+        let focus = store.focus_mode.get();
+        if focus.active {
+            let lbl = focus_status_label(store, focus.until);
+            let dot = view()
+                .flex_shrink_0()
+                .w(px(6.0))
+                .h(px(6.0))
+                .rounded(px(R::FULL))
+                .bg(P::amber());
+            let txt_el = tm(lbl, 11.0, P::ink2()).tabular_nums().truncate();
+            let b = ui_pressable("sidebar-focus-indicator", move || {
+                store.user_menu_source.set(0);
+                store.clear_focus();
+            })
+            .flex_shrink_0()
+            .max_w(px(132.0))
+            .h(px(24.0))
+            .px(px(8.0))
+            .rounded(px(R::FULL))
+            .bg(P::recessed_pill())
+            .border_1()
+            .border_color(P::line())
+            .hover(|s| {
+                s.bg(P::recessed_pill_hover())
+                    .border_color(P::line_strong())
+            })
+            .active(|s| s.opacity(0.84))
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .child(dot)
+            .child(view().min_w(px(0.0)).flex_shrink(1.0).child(txt_el));
+            return with_tip(b, store, "settingsNotificationsFocusEnd").into_element();
+        }
+
+        let online = store.is_connection_online();
+        let online_text = if online {
+            store.tr("online")
+        } else {
+            store.tr("offline")
+        };
+        let status = store.active_user_status();
+        let inner = match status {
+            Some((em, tx, _)) if !em.is_empty() => {
+                let label = if tx.is_empty() {
+                    format!("{em} {online_text}")
+                } else {
+                    format!("{em} {tx}")
+                };
+                view()
+                    .min_w(px(0.0))
+                    .flex_shrink(1.0)
+                    .child(tm(label, 12.0, P::ink2()).truncate())
+            }
+            Some((_, tx, _)) => {
+                let dot = view()
+                    .flex_shrink_0()
+                    .w(px(6.0))
+                    .h(px(6.0))
+                    .rounded(px(R::FULL))
+                    .bg(if online { P::green_dot() } else { P::ink4() });
+                let label = if tx.is_empty() { online_text } else { tx };
+                ui_row(5.0).min_w(px(0.0)).child(dot).child(
+                    view()
+                        .min_w(px(0.0))
+                        .flex_shrink(1.0)
+                        .child(tm(label, 12.0, P::ink2()).truncate()),
+                )
+            }
+            None => {
+                let dot = view()
+                    .flex_shrink_0()
+                    .w(px(6.0))
+                    .h(px(6.0))
+                    .rounded(px(R::FULL))
+                    .bg(if online { P::green_dot() } else { P::ink4() });
+                ui_row(5.0).min_w(px(0.0)).child(dot).child(
+                    view()
+                        .min_w(px(0.0))
+                        .flex_shrink(1.0)
+                        .child(tm(online_text, 12.0, P::ink2()).truncate()),
+                )
+            }
+        };
+
+        let b = ui_pressable("rail-focus-toggle", move || {
+            store.workspace_menu_open.set(false);
+            let next = if store.user_menu_source.get_untracked() == 3 {
+                0
+            } else {
+                3
+            };
+            store.user_menu_source.set(next);
+        })
+        .element_ref(&pill_ref)
+        .flex_shrink_0()
+        .max_w(px(110.0))
+        .h(px(24.0))
+        .px(px(8.5))
+        .rounded(px(R::FULL))
+        .bg(move || [P::recessed_pill(), P::recessed_pill_hover()][pill_act() as usize])
+        .border_1()
+        .border_color(P::line())
+        .hover(|s| {
+            s.bg(P::recessed_pill_hover())
+                .border_color(P::line_strong())
+        })
+        .active(|s| s.opacity(0.84))
+        .flex_row()
+        .items_center()
+        .child(inner);
+        let pop = when(pill_act, move || {
+            desktop_user_menu_overlay(store, &pill_ref, Align::End)
+        });
+        view()
+            .flex_shrink_0()
+            .child(with_tip(b, store, "settingsNotificationsFocusMenu"))
+            .child(pop)
+            .into_element()
+    });
+
+    let (lpad, rpad) = (
+        layout.channel_left_pad,
+        SidebarChromeLayout::CHANNEL_RIGHT_PAD,
+    );
+    let footer = ui_row(6.0).h(px(50.0)).ml(px(lpad)).mr(px(rpad));
+    let footer = footer.border_t_1().border_color(P::line());
+    let footer = footer
+        .justify_between()
+        .overflow_hidden()
+        .child(left_user)
+        .child(status_slot);
+
+    let ws_trig = ui_pressable("sidebar-ws-menu-trigger", move || {
+        let open = store.workspace_menu_open.get();
+        let sb = store.workspace_menu_anchor_sidebar.get();
+        store.user_menu_source.set(0);
+        store.workspace_menu_anchor_sidebar.set(true);
+        store.workspace_menu_open.set(!(open && sb));
+    });
+    let ws_trig = flex_min0(ws_trig).px(px(4.0)).py(px(4.0));
+    let ws_trig = ws_trig.rounded(px(R::SM)).hover(|s| s.bg(P::subtle()));
+    let ws_trig = ws_trig.active(|s| s.opacity(0.82));
+    let ws_trig = ws_trig.child(tb(move || active_ws_name(store), 15.0, P::ink()).truncate());
+
+    let cmd_k = ui_pressable("desktop-cmd-k-trigger", move || {
+        store.open_command_palette()
+    });
+    let cmd_k = cmd_k.flex_shrink_0().w(px(30.0)).h(px(30.0));
+    let cmd_k = cmd_k.rounded(px(9.0)).bg(P::active_pill()).border_1();
+    let cmd_k = cmd_k.border_color(P::line()).shadow_2xs();
+    let cmd_k = cmd_k.hover(|s| s.bg(P::subtle()).border_color(P::line_strong()));
+    let cmd_k = with_tip(center_v(cmd_k.active(|s| s.opacity(0.82))), store, "search");
+    let cmd_k = cmd_k.child(tide_icon(I::Search, 15.0, P::ink2()));
+
+    let top_hdr = ui_row(6.0)
+        .w_full()
+        .h(px(SidebarChromeLayout::SIDEBAR_HEADER_HEIGHT));
+    let top_hdr = top_hdr.pl(px(lpad)).pr(px(rpad)).overflow_hidden();
+    let top_hdr = top_hdr.justify_between().window_drag(true);
+    let top_hdr = top_hdr.child(ws_trig).child(cmd_k);
+
+    let body = view().w_full().pl(px(lpad)).pr(px(rpad)).pt(px(2.0));
+    let body = body.pb(px(12.0)).flex_col();
+    let body = body.child(channel_list);
+    let sc = scroll().flex_1().bounces(false);
+    let sc = sc.fading_edge_length(|| nsh_core::FadingEdge::both(px(12.0)));
+
+    let root = view()
+        .test_id("desktop-channel-sidebar")
+        .w(px(layout.channel_width));
+    let root = root.h_full().pt(px(layout.header_top_inset)).flex_col();
+    root.child(top_hdr)
+        .child(sc.child(body))
+        .child(crate::desktop_updater::desktop_updater_sidebar_card(
+            store, lpad, rpad,
+        ))
+        .child(footer)
+}
+
+fn render_island_left_inner(store: ClientStore) -> View {
+    let meta = store.active_channel_meta_memo.get().unwrap_or_default();
+    let (is_dm, is_priv) = (meta.kind == "dm", meta.kind == "private");
+    let cid = meta.id;
+    let (is_group_dm, group_part_ids): (bool, Vec<uuid::Uuid>) = if is_dm {
+        store.channels.with_untracked(|cs| {
+            cs.iter()
+                .find(|c| c.id == cid && c.is_group_direct())
+                .map_or((false, Vec::new()), |c| {
+                    (true, c.participants.iter().map(|pt| pt.id).collect())
+                })
+        })
+    } else {
+        (false, Vec::new())
+    };
+    let name = if cid.is_nil() {
+        store.tr("authAmbientChannelName")
+    } else {
+        meta.name
+    };
+    let topic = meta.topic;
+    let has_topic = !topic.trim().is_empty() && !is_dm;
+    let dm_peer = if is_group_dm {
+        None
+    } else {
+        dm_peer_of(store, is_dm, &name)
+    };
+    let unset = store.tr("settingsAccountTitleUnset");
+    let dm_ttl = dm_peer
+        .as_ref()
+        .map(|m| m.title.trim().to_string())
+        .filter(|s| !s.is_empty() && s != &unset);
+    let dm_st = dm_peer.as_ref().and_then(|m| m.active_status());
+    let has_dm_meta = is_dm && (dm_ttl.is_some() || dm_st.is_some() || is_group_dm);
+
+    let badge = if is_group_dm {
+        let b = view().flex_shrink_0().w(px(24.0)).h(px(24.0));
+        let b = b.rounded(px(R::XS)).bg(P::subtle()).border_1();
+        center_v(b.border_color(P::line())).child(tide_icon(I::Users, 13.0, P::ink2()))
+    } else if is_dm {
+        let pid = dm_peer.as_ref().map(|m| m.id);
+        let av = dm_peer.as_ref().and_then(|m| m.avatar_url.as_deref());
+        shrink_el(reactive_avatar(store, &name, av, 24.0, true, pid))
+    } else {
+        let ic = [I::Hash, I::Lock][is_priv as usize];
+        let b = view().flex_shrink_0().w(px(24.0)).h(px(24.0));
+        let b = b.rounded(px(R::XS)).bg(P::subtle()).border_1();
+        center_v(b.border_color(P::line())).child(tide_icon(ic, 13.0, P::ink2()))
+    };
+
+    let nm_txt = tb(name, 15.0, P::ink()).truncate();
+    let nm_box = if has_topic || has_dm_meta {
+        let v = view().min_w(px(0.0)).max_w(px(220.0)).overflow_hidden();
+        v.child(nm_txt)
+    } else {
+        flex_min0(view()).child(nm_txt)
+    };
+
+    let mut trig = if is_dm {
+        let pid = dm_peer.as_ref().map(|m| m.id);
+        let b = ui_row(8.0).test_id("header-dm-profile-btn").min_w(px(0.0));
+        let b = b
+            .overflow_hidden()
+            .px(px(5.0))
+            .py(px(3.0))
+            .rounded(px(R::SM));
+        let mut b = b.child(badge).child(nm_box);
+        if is_group_dm {
+            b = b
+                .role(AccessibilityRole::Button)
+                .cursor_pointer()
+                .window_drag(false)
+                .transition()
+                .hover(|s| s.bg(P::subtle()))
+                .active(|s| s.opacity(0.84))
+                .on_press(move |_: &()| store.open_channel_settings(cid));
+            let total_s = group_part_ids.len().to_string();
+            let sum = tc(
+                move || {
+                    let on = group_part_ids
+                        .iter()
+                        .filter(|id| store.watch_user_online(**id))
+                        .count();
+                    store.tr_args(
+                        "dmGroupOnlineSummary",
+                        &[("total", &total_s), ("online", &on.to_string())],
+                    )
+                },
+                T::CAPTION,
+                P::ink3(),
+            )
+            .tabular_nums()
+            .truncate();
+            b = b.child(sum);
+        } else if let Some(uid) = pid {
+            b = b.role(AccessibilityRole::Button).cursor_pointer();
+            b = b
+                .window_drag(false)
+                .transition()
+                .hover(|s| s.bg(P::subtle()));
+            b = b.active(|s| s.opacity(0.84));
+            b = b.on_press(move |_: &()| store.overlay.set(Some(Ov::MemberProfile(uid))));
+        } else if !cid.is_nil() {
+            b = b
+                .role(AccessibilityRole::Button)
+                .cursor_pointer()
+                .window_drag(false)
+                .transition()
+                .hover(|s| s.bg(P::subtle()))
+                .active(|s| s.opacity(0.84))
+                .on_press(move |_: &()| store.open_channel_settings(cid));
+        }
+        if let Some(ref dt) = dm_ttl {
+            b = b.child(crate::message_stream::render_sender_title_badge(
+                pid,
+                Some(dt.as_str()),
+            ));
+        }
+        if let Some((ref em, ref tx)) = dm_st {
+            b = b.child(crate::message_stream::render_sender_status_badge(
+                pid, em, tx,
+            ));
+        }
+        b
+    } else {
+        let cid = meta.id;
+        let b = ui_pressable("header-channel-title-btn", move || {
+            store.open_channel_settings(cid)
+        });
+        let b = b.min_w(px(0.0)).overflow_hidden().px(px(5.0)).py(px(3.0));
+        let b = b.rounded(px(R::SM)).hover(|s| s.bg(P::subtle()));
+        let b = with_tip(b, store, "channelSettingsEditTooltip");
+        let b = b.flex_row().items_center().gap(px(8.0));
+        b.child(badge).child(nm_box)
+    };
+    if !has_topic {
+        trig = trig.flex_1();
+    }
+    let left = ui_row(6.0).w_full().min_w(px(0.0)).overflow_hidden();
+    let mut left = left.child(trig);
+    if has_topic {
+        let sep = view().flex_shrink_0().w(px(1.0)).h(px(14.0)).bg(P::line());
+        let tp = flex_min0(view()).tooltip(oarchat_tooltip(topic.clone()));
+        let tp = tp.child(tc(topic, T::CAPTION, P::ink3()).truncate());
+        left = left.child(sep).child(tp);
+    }
+    left.key(if is_dm {
+        "island-hdr-dm"
+    } else {
+        "island-hdr-ch"
+    })
+}
+
+fn render_island_left_cluster(store: ClientStore) -> View {
+    flex_min0(view()).child(dynamic(move || render_island_left_inner(store)))
+}
+
+fn render_island_more_pop(
+    store: ClientStore,
+    anch: &ElementRef,
+    more_open: Signal<bool>,
+) -> Overlay {
+    let more_item = move |tid: &'static str, ic: I, lk: &'static str, cb: Box<dyn Fn()>| {
+        let b = ui_pressable(tid, move || {
+            more_open.set(false);
+            cb();
+        });
+        let b = b.w_full().h(px(34.0)).px(px(10.0)).rounded(px(7.0));
+        let b = with_sheet_row_feedback(b, false, false, false);
+        let t = ui_txt(store.t(lk), 13.0, FontWeight::NORMAL, P::ink()).truncate();
+        let b = b.flex_row().items_center().gap(px(9.0));
+        b.child(tide_icon(ic, 15.0, P::ink2())).child(t)
+    };
+    let c_th = Box::new(move || {
+        if store.right_panel.get() == RP::Thread {
+            store.right_panel.set(RP::None);
+        } else if let Some(fid) = store.active_channel_messages_memo.with_untracked(|ms| {
+            ms.iter()
+                .find(|m| m.parent_id.is_none() && m.reply_count > 0)
+                .map(|m| m.id)
+        }) {
+            store.open_thread(fid);
+        } else {
+            store.rail_view.set(RV::Threads);
+        }
+    });
+    let r_th = more_item("header-more-threads", I::Threads, "railThreads", c_th);
+    let c_fl = Box::new(move || {
+        let cid = store.active_channel_id.get_untracked();
+        store.open_workspace_files((!cid.is_nil()).then_some(cid));
+    });
+    let r_fl = more_item("header-more-files", I::Folder, "railFiles", c_fl);
+    let (is_dm, is_group_dm) = store.channels.with_untracked(|cs| {
+        let cid = store.active_channel_id.get_untracked();
+        cs.iter()
+            .find(|c| c.id == cid)
+            .map_or((false, false), |c| (c.kind == "dm", c.is_group_direct()))
+    });
+    let sep = view().w_full().h(px(1.0)).my(px(3.0)).px(px(5.0));
+    let sep = sep.child(view().size_full().bg(P::line()));
+    let c_st = Box::new(move || store.open_channel_settings(store.active_channel_id.get()));
+    let k_cs = if is_group_dm {
+        "groupDmSettingsTitle"
+    } else if is_dm {
+        "dmDetailsTitle"
+    } else {
+        "channelSettingsMenu"
+    };
+    let r_st = more_item("header-more-settings", I::Settings, k_cs, c_st);
+    let c_ex = Box::new(move || {
+        let cid = store.active_channel_id.get();
+        if cid.is_nil() {
+            return;
+        }
+        let name = store
+            .active_channel_meta_memo
+            .get_untracked()
+            .map(|m| m.name)
+            .unwrap_or_default();
+        store.overlay.set(Some(Ov::ExportChannel {
+            channel_id: cid,
+            name,
+        }));
+    });
+    let r_ex = more_item(
+        "header-more-export-channel",
+        I::Download,
+        if is_dm {
+            "dmExportMenu"
+        } else {
+            "exportChannelMenu"
+        },
+        c_ex,
+    );
+    let col = view()
+        .flex_col()
+        .gap(px(2.0))
+        .child([r_th, r_fl, sep, r_ex, r_st]);
+    anchored_end_popover(
+        anch,
+        more_open,
+        "header-more-menu",
+        214.0,
+        store.viewport.get_untracked().reduce_motion,
+        col,
+    )
+}
+
+pub fn channel_island_header(store: ClientStore) -> View {
+    let more_open = signal(false);
+    let more_ref = element_ref();
+    let more_anch = more_ref;
+
+    let m_act = move || store.right_panel.get() == RP::Members;
+    let members_btn = ui_pressable("header-btn-members", move || {
+        more_open.set(false);
+        store
+            .right_panel
+            .set([RP::Members, RP::None][m_act() as usize]);
+    });
+    let members_btn = members_btn.h(px(30.0)).pl(px(5.0)).pr(px(8.0));
+    let members_btn = members_btn.rounded(px(R::FULL)).border_1();
+    let members_btn =
+        members_btn.bg(move || [P::transparent(), P::accent_soft()][m_act() as usize]);
+    let members_btn =
+        members_btn.border_color(move || [P::transparent(), P::accent_border()][m_act() as usize]);
+    let members_btn =
+        members_btn.hover(move |s| s.bg(move || [P::subtle(), P::accent_soft()][m_act() as usize]));
+    let members_btn = members_btn.active(|s| s.opacity(0.82)).flex_row();
+    let members_btn = with_tip(
+        members_btn.items_center().gap(px(6.0)),
+        store,
+        "membersTooltip",
+    );
+    let stack_memo = computed(move || {
+        let tight =
+            store.viewport_flags_memo.get().is_narrow_header && store.right_panel.get() != RP::None;
+        let (cnt, top3) = store.members.with(|ms| {
+            let t = ms
+                .iter()
+                .take(3)
+                .map(|m| (m.display_name.clone(), m.avatar_url.clone()))
+                .collect::<Vec<_>>();
+            (ms.len(), t)
+        });
+        (tight, m_act(), cnt, top3)
+    });
+    let members_btn = members_btn.child(dynamic(move || {
+        let (tight, act, cnt, top3) = stack_memo.get();
+        let fg = [P::ink2(), P::accent()][act as usize];
+        let use_icon = tight || top3.is_empty();
+        let lead = if use_icon {
+            tide_icon(I::Users, 14.5, fg)
+        } else {
+            top3.into_iter()
+                .enumerate()
+                .fold(ui_row(0.0), |st, (i, (nm, av))| {
+                    let ring = view().rounded(px(R::FULL)).border_1();
+                    let ring = ring.border_color(P::surface());
+                    let ring =
+                        ring.child(reactive_avatar(store, &nm, av.as_deref(), 20.0, true, None));
+                    st.child(if i > 0 { ring.ml(px(-6.0)) } else { ring })
+                })
+        };
+        let cnt_t = tsb(cnt.to_string(), 12.0, fg).tabular_nums();
+        let row_key = if use_icon {
+            "hdr-mem-icon"
+        } else {
+            "hdr-mem-stack"
+        };
+        ui_row(6.0).key(row_key).child(lead).child(cnt_t)
+    }));
+
+    let p_act = move || store.right_panel.get() == RP::Pinned;
+    let pinned_cnt = dynamic(move || {
+        let cnt = store
+            .active_channel_meta_memo
+            .get()
+            .map_or(0, |m| m.pinned_count);
+        if cnt == 0 {
+            return view();
+        }
+        let fg = [P::ink3(), P::accent()][p_act() as usize];
+        view().child(tsb(cnt.to_string(), 11.5, fg).tabular_nums())
+    });
+    let pin_cb = move || {
+        more_open.set(false);
+        if p_act() {
+            store.right_panel.set(RP::None);
+        } else {
+            store.open_pinned_panel();
+        }
+    };
+    let p_sp = ("header-btn-pinned", I::Pin, "pinnedTooltip");
+    let pinned_btn = header_tool_btn(p_sp, store, p_act, pin_cb);
+    let pinned_btn = pinned_btn.flex_row().gap(px(4.0)).child(pinned_cnt);
+
+    let more_act = move || {
+        more_open.get()
+            || matches!(
+                store.right_panel.get(),
+                RP::Thread | RP::Files | RP::ChannelSettings
+            )
+    };
+    let m_sp = (
+        "header-btn-ch-settings",
+        I::MoreHoriz,
+        "channelSettingsEditTooltip",
+    );
+    let more_cb = move || {
+        store.channel_notify_menu_open.set(false);
+        more_open.set(!more_open.get());
+    };
+    let more_trig = header_tool_btn(m_sp, store, more_act, more_cb).element_ref(&more_ref);
+    let more_pop = when(
+        move || more_open.get(),
+        move || render_island_more_pop(store, &more_anch, more_open),
+    );
+
+    let offline_pill = when(
+        move || store.live_mode.get() && !store.ws_connected.get(),
+        move || {
+            let d = view().w(px(6.0)).h(px(6.0)).rounded(px(R::FULL));
+            let p = ui_row(4.0).h(px(24.0)).px(px(8.0)).mr(px(4.0));
+            let p = p
+                .rounded(px(R::FULL))
+                .bg(P::subtle())
+                .child(d.bg(P::ink4()));
+            p.child(tc(store.t("offline"), T::MICRO, P::ink3()))
+        },
+    );
+    let n_sp = (
+        "header-btn-notify",
+        I::Bell,
+        "settingsNotificationsChannelMenuTooltip",
+    );
+    let n_act = move || store.channel_notify_menu_open.get();
+    let n_cb = move || {
+        more_open.set(false);
+        store
+            .channel_notify_menu_open
+            .set(!store.channel_notify_menu_open.get());
+    };
+    let notify_btn = header_tool_btn(n_sp, store, n_act, n_cb);
+    let s_sp = ("header-btn-search", I::Search, "search");
+    let s_act = move || store.command_palette_open.get();
+    let s_cb = move || {
+        more_open.set(false);
+        store.open_command_palette();
+    };
+    let search_btn = header_tool_btn(s_sp, store, s_act, s_cb);
+    let win_sp = when(
+        move || {
+            store.viewport_flags_memo.get().win_trailing_controls
+                && store.right_panel.get() == RP::None
+        },
+        || {
+            view()
+                .test_id("channel-header-win-caption-spacer")
+                .w(px(138.0))
+                .h(px(32.0))
+        },
+    );
+    let vsep = view().w(px(1.0)).h(px(16.0)).mx(px(6.0)).bg(P::line());
+    let bar = ui_row(2.0)
+        .test_id("channel-header-toolbar")
+        .flex_shrink_0();
+    let tools = [members_btn, vsep, notify_btn, pinned_btn, search_btn];
+    let bar = bar.child(offline_pill).child(tools);
+    let bar = bar
+        .child(view().child(more_trig).child(more_pop))
+        .child(win_sp);
+
+    let hdr = ui_row(12.0).test_id("channel-island-header").w_full();
+    let hdr = hdr.h(px(52.0)).px(px(20.0)).overflow_hidden().border_b_1();
+    let hdr = hdr
+        .border_color(P::line())
+        .justify_between()
+        .window_drag(true);
+    hdr.child(render_island_left_cluster(store)).child(bar)
+}
+
+fn render_mobile_hub_ch_row(
+    store: ClientStore,
+    ch: &ChStub,
+    cat_id: uuid::Uuid,
+    ri: usize,
+) -> View {
+    let cid = ch.id;
+    let is_muted = computed(move || {
+        store.channels.with(|cs| {
+            cs.iter()
+                .find(|c| c.id == cid)
+                .is_some_and(|c| matches!(c.notify_level.as_str(), "none" | "mute" | "muted"))
+        })
+    });
+    let badge_state = computed(move || {
+        if store.focus_mode.get().active || is_muted.get() {
+            (0u32, 0u32)
+        } else {
+            store
+                .channel_unread_map_memo
+                .with(|m| m.get(&cid).copied().unwrap_or((0, 0)))
+        }
+    });
+    let has_unread = computed(move || {
+        let (u, m) = badge_state.get();
+        u > 0 || m > 0
+    });
+    let ic = [I::Hash, I::Lock][(ch.kind == "private") as usize];
+    let nm_txt = ch.name.clone();
+
+    let tap = ui_pressable(&format!("mobile-ch-{}", ch.name), move || {
+        store.trigger_haptic(Haptic::Selection);
+        store.select_channel(cid);
+        store.mobile_chat_open.set(true);
+    });
+    let tap = with_row_press_feedback(
+        tap.w_full().min_h(px(48.0)).px(px(14.0)).py(px(10.0)),
+        store,
+    )
+    .on_long_press(move |_: &()| {
+        store.trigger_haptic(Haptic::Impact(nsh_core::HapticImpact::Medium));
+        store.overlay.set(Some(Ov::ChannelContextMenu(cid)));
+    })
+    .on_context_menu(move |_: &ContextMenuEvent| {
+        store.overlay.set(Some(Ov::ChannelContextMenu(cid)));
+    });
+    let tap = tap.flex_row().items_center().justify_between().gap(px(8.0));
+
+    let sb_ic = shrink_el(tide_icon(ic, 17.0, move || {
+        if is_muted.get() {
+            P::ink4()
+        } else if has_unread.get() {
+            P::ink()
+        } else {
+            P::ink3()
+        }
+    }));
+    let sb_nm = dynamic(move || {
+        let muted = is_muted.get();
+        let fw = [FontWeight::MEDIUM, FontWeight::BOLD][has_unread.get() as usize];
+        let fg = if muted { P::ink4() } else { P::ink() };
+        ui_txt(nm_txt.clone(), 15.0, fw, fg)
+            .flex_1()
+            .min_w(px(0.0))
+            .truncate()
+    });
+    let left = flex_min0(ui_row(10.0)).child(sb_ic).child(sb_nm);
+    let muted_ic = when(
+        move || is_muted.get(),
+        move || shrink_el(tide_icon(I::BellOff, 14.0, P::ink4())),
+    );
+    let bdg = when(
+        move || has_unread.get(),
+        move || {
+            shrink_el(dynamic(move || {
+                let (u, m) = badge_state.get();
+                if m > 0 {
+                    oarchat_badge(format!("@{m}"), true)
+                } else {
+                    oarchat_badge(u.to_string(), false)
+                }
+            }))
+        },
+    );
+    let trailing = ui_row(6.0).flex_shrink_0().child(muted_ic).child(bdg);
+
+    let row = view().test_id(&format!("mobile-ch-row-{}", ch.name));
+    let row = row.relative().w_full().min_h(px(48.0));
+    let row = attach_channel_row_dnd(row, store, (cid, cat_id, ri), ic, ch.name.clone());
+    row.child(tap.child(left).child(trailing))
+}
+
+fn render_mobile_cat_card(store: ClientStore, cat: &CatStub) -> View {
+    let (cat_id, cat_title) = (cat.id, cat.display_name.clone());
+    let tids = if cat.is_default_channels {
+        (
+            "mobile-home-create-ch".into(),
+            "mobile-channels-actions-menu".into(),
+        )
+    } else {
+        (
+            format!("mobile-cat-actions-{cat_id}"),
+            format!("mobile-cat-actions-menu-{cat_id}"),
+        )
+    };
+    let acts = category_actions_menu_button(
+        store,
+        (cat_id, cat_title.clone()),
+        (false, cat.is_custom, true),
+        tids,
+    );
+    let tog = ui_pressable("", move || {
+        crate::live_api_ext::toggle_category_collapsed(store, cat_id);
+    });
+    let tog = with_row_press_feedback(
+        tog.w_full()
+            .min_h(px(46.0))
+            .pl(px(14.0))
+            .pr(px(52.0))
+            .py(px(2.0)),
+        store,
+    );
+    let tog = tog.flex_row().items_center().gap(px(6.0));
+    let chev_ic = [I::ChevronDown, I::ChevronRight][cat.collapsed as usize];
+    let chev = shrink_el(tide_icon(chev_ic, 14.0, P::ink3()));
+    let c_lbl = trunc_f(tsb(cat_title.clone(), T::CAPTION, P::ink3()));
+
+    let acts_wrap = view()
+        .absolute()
+        .top(px(0.0))
+        .bottom(px(0.0))
+        .right(px(4.0))
+        .items_center()
+        .justify_center()
+        .pointer_events(PointerEvents::BoxNone)
+        .child(acts);
+    let hdr = view().test_id(&format!("mobile-cat-header-{cat_id}"));
+    let hdr = bucket_bg(hdr.relative().w_full().min_h(px(46.0)), store, cat_id);
+    let hdr = attach_category_header_dnd(hdr, store, cat_id, cat_title);
+    let hdr = hdr.child(tog.child(chev).child(c_lbl)).child(acts_wrap);
+
+    let cat_p = DragP::Category(cat_id);
+    let card = view().w_full().rounded(px(R::LG)).bg(P::surface());
+    let card = bucket_bd(card.border_1(), store, cat_id, P::line());
+    let card = card.opacity(move || {
+        let hit = store
+            .sidebar_drop_target
+            .get()
+            .is_some_and(|t| t.source() == cat_p);
+        [1.0_f32, 0.45_f32][hit as usize]
+    });
+    let mut card = card.shadow_2xs().overflow_hidden().flex_col().child(hdr);
+
+    if !cat.collapsed {
+        if cat.channels.is_empty() && !cat.is_default_channels {
+            let emp = ui_pressable(&format!("mobile-cat-empty-{cat_id}"), move || {
+                store.open_create_channel(Some(cat_id));
+            });
+            let emp = emp.w_full().min_h(px(44.0)).px(px(16.0)).py(px(10.0));
+            let emp = with_row_press_feedback(bucket_bg(emp, store, cat_id), store);
+            let emp =
+                attach_empty_cat_dnd(emp.flex_row().items_center().gap(px(8.0)), store, cat_id);
+            let no_ch = trunc_f(tc(move || store.tr("noChannels"), T::CAPTION, P::ink4()));
+            let hash = shrink_el(tide_icon(I::Hash, 14.0, P::ink4()));
+            card = card.child(emp.child(hash).child(no_ch));
+        } else {
+            for (ri, ch) in cat.channels.iter().enumerate() {
+                if ri > 0 {
+                    card = card.child(view().w_full().px(px(14.0)).child(ui_divider()));
+                }
+                card = card.child(render_mobile_hub_ch_row(store, ch, cat_id, ri));
+            }
+        }
+    }
+    card
+}
+
+fn mobile_floating_dock_clearance(store: ClientStore) -> f32 {
+    if keyboard_height().0 > 0.5 {
+        16.0
+    } else {
+        56.0 + store.viewport.get().chrome.safe_bottom.max(10.0) + 18.0
+    }
+}
+
+pub fn mobile_home_hub_view(store: ClientStore) -> View {
+    let quick_card = |id: &str, ic: I, lk: &'static str, dst: RV| {
+        let b = ui_pressable(id, move || {
+            if dst == RV::Files {
+                store.open_workspace_files(None);
+                return;
+            }
+            store.rail_view.set(dst);
+            if dst == RV::Later {
+                crate::live_api::fetch_later_items(store);
+            } else if dst == RV::Saved {
+                crate::live_api::fetch_saved_items(store);
+            }
+        })
+        .flex_1();
+        let b = b.p(px(12.0)).rounded(px(R::LG)).bg(P::surface()).border_1();
+        let b = b.border_color(P::line()).shadow_2xs();
+        let b = b.hover(|s| s.bg(P::subtle()).border_color(P::line_strong()));
+        let b = b.active(|s| s.opacity(0.86)).flex_col().gap(px(10.0));
+        let bi = view().w(px(32.0)).h(px(32.0)).rounded(px(R::SM));
+        let bi = center_v(bi.bg(P::subtle()).border_1().border_color(P::line()));
+        let bi = bi.child(tide_icon(ic, 16.0, P::ink2()));
+        b.child(bi).child(tsb(store.t(lk), T::SUBHEAD, P::ink()))
+    };
+
+    let sections_memo = computed(move || {
+        let _loc = store.locale.get();
+        Arc::new(collect_regular_sections(store))
+    });
+    let channel_cards = dynamic(move || {
+        let s = sections_memo.get();
+        s.iter().fold(ui_col(14.0).w_full(), |c, x| {
+            c.child(render_mobile_cat_card(store, x))
+        })
+    });
+
+    let ws_btn = ui_pressable("mobile-ws-switcher-btn", move || {
+        store
+            .workspace_menu_open
+            .set(!store.workspace_menu_open.get());
+    });
+    let ws_btn = flex_min0(ws_btn).min_h(px(44.0)).rounded(px(R::SM));
+    let ws_btn = ws_btn
+        .hover(|s| s.opacity(0.80))
+        .active(|s| s.opacity(0.72));
+    let ws_btn = ws_btn.flex_col().justify_center().gap(px(2.0));
+    let ws_ttl = tb(move || active_ws_name(store), T::DISPLAY, P::ink()).truncate();
+    let ws_r1 = ui_row(6.0).w_full().min_w(px(0.0)).child(ws_ttl);
+    let ws_r1 = ws_r1.child(shrink_el(tide_icon(I::ChevronDown, 16.0, P::ink3())));
+    let ws_sub_s = move || {
+        let (st_s, u) = (user_status_text(store), store.channel_unread());
+        if u > 0 {
+            format!(
+                "{st_s} · {}",
+                store.tr_plural("unreadMessages", u as i64, &[])
+            )
+        } else {
+            st_s
+        }
+    };
+    let ws_sub = tc(ws_sub_s, T::CAPTION, P::ink3()).truncate();
+
+    let comp = mobile_circle_btn("mobile-home-compose", I::Edit, 17.0, move || {
+        store.overlay.set(Some(Ov::MobileQuickActions));
+    })
+    .shadow_2xs();
+
+    let top_bar = ui_row(8.0).test_id("mobile-top-bar").w_full();
+    let top_bar = top_bar.min_h(px(K_MOBILE_TOP_BAR_HEIGHT)).overflow_hidden();
+    let top_bar = top_bar.justify_between();
+    let top_bar = top_bar.child(ws_btn.child(ws_r1).child(ws_sub)).child(comp);
+
+    let search = ui_pressable("mobile-search-pill", move || store.open_command_palette());
+    let search = search.w_full().h(px(42.0)).px(px(14.0)).rounded(px(R::MD));
+    let search = search.bg(P::well()).hover(|s| s.opacity(0.88));
+    let search = search.active(|s| s.opacity(0.80)).flex_row();
+    let search = search.items_center().gap(px(8.0));
+    let s_ph = store.t("nshMobileSearchPlaceholder");
+    let search = search.child(tide_icon(I::Search, 16.0, P::ink3()));
+    let search = search.child(tc(s_ph, T::SUBHEAD, P::ink3()));
+
+    let q1 = quick_card("mobile-quick-files", I::Folder, "filesTitle", RV::Files);
+    let q2 = quick_card("mobile-quick-later", I::Bookmark, "railLater", RV::Later);
+    let q3 = quick_card("mobile-quick-saved", I::Saved, "railSaved", RV::Saved);
+    let quick = view().w_full().flex_row().gap(px(8.0)).child([q1, q2, q3]);
+
+    let body_top = ui_col(14.0)
+        .w_full()
+        .pl(move || px(16.0 + store.viewport.get().chrome.safe_left))
+        .pr(move || px(16.0 + store.viewport.get().chrome.safe_right))
+        .pt(move || {
+            let t = store.viewport.get().chrome.safe_top;
+            px(if t > 0.0 { t + 6.0 } else { 16.0 })
+        })
+        .pb(px(12.0))
+        .child([top_bar, search]);
+    let lifecycle = crate::billing_view::workspace_lifecycle_banner(store);
+    let body = ui_col(14.0)
+        .w_full()
+        .pl(move || px(16.0 + store.viewport.get().chrome.safe_left))
+        .pr(move || px(16.0 + store.viewport.get().chrome.safe_right))
+        .pt(px(2.0))
+        .pb(move || px(mobile_floating_dock_clearance(store)))
+        .child(quick)
+        .child(channel_cards);
+    let sc = scroll().flex_1().min_h(px(0.0)).w_full().bounces(false);
+    let sc = sc.fading_edge_length(|| nsh_core::FadingEdge::both(px(14.0)));
+    view()
+        .size_full()
+        .bg(P::canvas())
+        .flex_col()
+        .child(body_top)
+        .child(lifecycle)
+        .child(sc.child(body))
+}
+
+fn render_mobile_ws_sheet(store: ClientStore) -> View {
+    let active_id = store.active_workspace_id.get();
+    let active_nm = active_ws_name(store);
+    let inv_lbl = store.tr_args("inviteWorkspaceMenu", &[("name", &active_nm)]);
+
+    let tile = move |tid: &str, ic: I, lbl: String, muted: bool, cb: Box<dyn Fn()>| {
+        let fg = [P::ink(), P::ink2()][muted as usize];
+        let b = ui_pressable(tid, move || {
+            store.workspace_menu_open.set(false);
+            cb();
+        });
+        let b = b.w_full().min_h(px(48.0)).px(px(14.0)).py(px(8.0));
+        let b = b.rounded(px(R::LG)).bg(P::surface());
+        let b = b.border_1().border_color(P::line());
+        let b = b.hover(|s| s.bg(P::subtle()).border_color(P::line_strong()));
+        let ib = view().w(px(30.0)).h(px(30.0)).rounded(px(8.0));
+        let ib = center_v(ib.bg(P::surface()).border_1().border_color(P::line()));
+        let l = ui_row(12.0).flex_1().min_w(px(0.0));
+        let l = l
+            .child(ib.child(tide_icon(ic, 17.0, fg)))
+            .child(tm(lbl, 15.0, fg).truncate());
+        let b = b.flex_row().items_center().justify_between().gap(px(12.0));
+        b.child(l)
+            .child(tide_icon(I::ChevronRight, 16.0, P::ink3()))
+    };
+
+    let mut cards = ui_col(8.0).w_full();
+    for ws in store.workspaces.get() {
+        let (wid, sel) = (ws.id, ws.id == active_id);
+        let init = first_upper(ws.name.trim(), "O");
+        let tid = ["mobile-ws-item-switch", "mobile-ws-item-active"][sel as usize];
+        let c = ui_pressable(tid, move || {
+            store.workspace_menu_open.set(false);
+            if !sel {
+                store.switch_workspace(wid);
+            }
+        });
+        let c = c.w_full().min_h(px(60.0)).px(px(14.0)).py(px(12.0));
+        let c = c.rounded(px(R::LG));
+        let c = if sel {
+            c.bg(P::selection_card_bg())
+                .border_2()
+                .border_color(P::selection_border())
+                .active(|s| s.opacity(0.92))
+        } else {
+            with_row_press_feedback(c.bg(P::surface()).border_1().border_color(P::line()), store)
+        };
+        let m = view().w(px(36.0)).h(px(36.0)).rounded(px(10.0));
+        let m = center_v(m.bg(P::ink())).child(tb(init, 15.0, P::on_ink()));
+        let fw = [FontWeight::SEMIBOLD, FontWeight::BOLD][sel as usize];
+        let txt = ui_col(2.0).flex_1().min_w(px(0.0));
+        let txt = txt.child(ui_txt(ws.name, 15.0, fw, P::ink()).truncate());
+        let txt = txt.child(tc(ws.slug, T::CAPTION, P::ink3()).truncate());
+        let l = ui_row(12.0).flex_1().min_w(px(0.0)).child(m).child(txt);
+        let chk = sel.then(|| tide_icon(I::Check, 20.0, P::accent()));
+        let c = c.flex_row().items_center().justify_between().gap(px(12.0));
+        cards = cards.child(c.child(l).child(chk));
+    }
+
+    let ttl = view().w_full().mt(px(14.0)).mb(px(12.0)).px(px(2.0));
+    let ttl = ttl.child(tb(store.tr("settingsWorkspaceSwitchTitle"), 17.0, P::ink()));
+    let c1 = Box::new(move || store.open_rename_workspace_dialog());
+    let l1 = store.tr("settingsWorkspaceRenameMenu");
+    let l3 = store.tr("settingsWorkspaceSettingsMenu");
+    let l4 = store.tr("settingsJoinWorkspaceMenu");
+    let l5 = store.tr("createWorkspace");
+    let a1 = tile("mobile-ws-sheet-rename", I::Edit, l1, false, c1);
+    let c2 = Box::new(move || store.open_invite_workspace());
+    let a2 = tile("mobile-ws-sheet-invite", I::UserPlus, inv_lbl, false, c2);
+    let c3 = Box::new(move || {
+        store.open_settings_section_direct(SSec::Workspace);
+    });
+    let a3 = tile("mobile-ws-sheet-settings", I::Settings, l3, false, c3);
+    let c4 = Box::new(move || store.overlay.set(Some(Ov::JoinWorkspace)));
+    let a4 = tile("mobile-ws-sheet-join", I::Plus, l4, true, c4);
+    let c5 = Box::new(move || {
+        store.new_workspace_name_input.set(String::new());
+        store.overlay.set(Some(Ov::CreateWorkspace));
+    });
+    let a5 = tile("mobile-ws-sheet-create", I::Building, l5, true, c5);
+    let acts = ui_col(8.0)
+        .w_full()
+        .mt(px(12.0))
+        .child([a1, a2, a3, a4, a5]);
+    let body = view().flex_col().w_full().child([ttl, cards, acts]);
+    let tids = ("mobile-ws-switcher-sheet", "mobile-ws-sheet-backdrop");
+    let open = store.workspace_menu_open;
+    mobile_sheet_overlay(tids, store, open, P::surface(), (16.0, 0.0), body)
+}
+
+pub fn mobile_workspace_switcher_sheet(store: ClientStore) -> impl IntoElement {
+    when(
+        move || store.workspace_menu_open.get(),
+        move || render_mobile_ws_sheet(store),
+    )
+}
+
+fn render_mobile_chat_title(store: ClientStore) -> View {
+    flex_min0(view()).child(dynamic(move || {
+        let meta = store.active_channel_meta_memo.get().unwrap_or_default();
+        let (is_dm, is_priv) = (meta.kind == "dm", meta.kind == "private");
+        let (cid, pins) = (meta.id, meta.pinned_count);
+        let ch_name = if cid.is_nil() {
+            store.tr("authAmbientChannelName")
+        } else {
+            meta.name
+        };
+        let (is_group_dm, group_part_ids): (bool, Vec<uuid::Uuid>) = if is_dm {
+            store.channels.with_untracked(|cs| {
+                cs.iter()
+                    .find(|c| c.id == cid && c.is_group_direct())
+                    .map_or((false, Vec::new()), |c| {
+                        (true, c.participants.iter().map(|pt| pt.id).collect())
+                    })
+            })
+        } else {
+            (false, Vec::new())
+        };
+        let peer = if is_group_dm {
+            None
+        } else {
+            dm_peer_of(store, is_dm, &ch_name)
+        };
+        let pid = peer.as_ref().map(|m| m.id);
+        let raw_av = peer.as_ref().and_then(|m| m.avatar_url.clone());
+
+        let mut inn = ui_col(1.5).w_full().min_w(px(0.0)).min_h(px(44.0));
+        inn = inn.overflow_hidden().rounded(px(R::SM)).justify_center();
+        let btn_style = |v: View, tid: &str| {
+            let v = v.test_id(tid).role(AccessibilityRole::Button);
+            v.cursor_pointer()
+                .hover(|s| s.bg(P::subtle()))
+                .active(|s| s.opacity(0.80))
+        };
+        if (!is_dm || is_group_dm) && !cid.is_nil() {
+            inn = btn_style(
+                inn,
+                if is_group_dm {
+                    "mobile-dm-profile-btn"
+                } else {
+                    "mobile-channel-title-btn"
+                },
+            );
+            inn = inn.on_press(move |_: &()| store.open_channel_settings(cid));
+        } else if let Some(uid) = pid {
+            inn = btn_style(inn, "mobile-dm-profile-btn");
+            inn = inn.on_press(move |_: &()| {
+                store.trigger_haptic(Haptic::Selection);
+                store.overlay.set(Some(Ov::MemberProfile(uid)));
+            });
+        } else if is_dm && !cid.is_nil() {
+            inn = btn_style(inn, "mobile-dm-profile-btn");
+            inn = inn.on_press(move |_: &()| store.open_channel_settings(cid));
+        }
+
+        let unset = store.tr("settingsAccountTitleUnset");
+        let mut extra = Vec::new();
+        if let Some(ref p) = peer {
+            let t = p.title.trim();
+            if !t.is_empty() && t != unset {
+                extra.push(t.to_string());
+            }
+            if let Some((em, tx)) = p.active_status() {
+                let st = match (em.is_empty(), tx.is_empty()) {
+                    (false, false) => format!("{em} {tx}"),
+                    (false, true) => em,
+                    _ => tx,
+                };
+                extra.push(st);
+            }
+        }
+
+        let lead = if is_group_dm {
+            shrink_el(tide_icon(I::Users, 15.0, P::ink3()))
+        } else if is_dm {
+            let av_u = raw_av.as_deref();
+            shrink_el(reactive_avatar(store, &ch_name, av_u, 20.0, true, pid))
+        } else if is_priv {
+            shrink_el(tide_icon(I::Lock, 15.0, P::ink3()))
+        } else {
+            shrink_el(tide_icon(I::Hash, 15.0, P::ink3()))
+        };
+        let sb = ui_row(4.0).max_w(px(220.0)).overflow_hidden().child(lead);
+        let sb = sb.child(
+            tb(ch_name, T::TITLE, P::ink())
+                .line_height(px(19.0))
+                .min_w(px(0.0))
+                .truncate(),
+        );
+        let r1 = ui_row(0.0).w_full().min_w(px(0.0)).overflow_hidden();
+        let group_total_s = group_part_ids.len().to_string();
+        let sub = tc(
+            move || {
+                if is_group_dm {
+                    let on = group_part_ids
+                        .iter()
+                        .filter(|id| store.watch_user_online(**id))
+                        .count();
+                    store.tr_args(
+                        "dmGroupOnlineSummary",
+                        &[("total", &group_total_s), ("online", &on.to_string())],
+                    )
+                } else if is_dm {
+                    let on = pid.is_some_and(|u| store.watch_user_online(u));
+                    let mut ps = Vec::with_capacity(1 + extra.len());
+                    ps.push(store.tr(["offline", "online"][on as usize]));
+                    ps.extend(extra.iter().cloned());
+                    ps.join(" · ")
+                } else {
+                    let on_cnt = store.online_user_ids.with(HashSet::len);
+                    let (os, ps) = (on_cnt.to_string(), pins.to_string());
+                    store.tr_args("nshMobileChannelMeta", &[("online", &os), ("pinned", &ps)])
+                }
+            },
+            T::MICRO,
+            P::ink3(),
+        )
+        .line_height(px(13.0))
+        .truncate();
+        inn.key(if is_dm {
+            "mobile-hdr-dm"
+        } else {
+            "mobile-hdr-ch"
+        })
+        .child(r1.child(sb))
+        .child(sub)
+    }))
+}
+
+fn render_mobile_chat_more_pop(
+    store: ClientStore,
+    anch: &ElementRef,
+    more_open: Signal<bool>,
+) -> Overlay {
+    let more_item =
+        move |tid: &'static str, ic: I, lk: &'static str, bdg: u32, cb: Box<dyn Fn()>| {
+            let b = ui_pressable(tid, move || {
+                more_open.set(false);
+                cb();
+            });
+            let b = b.w_full().min_h(px(44.0)).px(px(12.0)).rounded(px(8.0));
+            let b =
+                with_sheet_row_feedback(b, store.viewport.get_untracked().is_touch, false, false);
+            let l = ui_row(10.0).flex_1().min_w(px(0.0));
+            let l = l
+                .child(tide_icon(ic, 16.0, P::ink2()))
+                .child(tm(store.t(lk), 14.0, P::ink()).truncate());
+            let r = b.flex_row().items_center().justify_between().gap(px(8.0));
+            let mut r = r.child(l);
+            if bdg > 0 {
+                let p = view().flex_shrink_0().h(px(20.0)).px(px(7.0));
+                let p = center_v(p.rounded(px(R::FULL)).bg(P::subtle()));
+                r = r.child(p.child(tsb(bdg.to_string(), 11.0, P::ink3()).tabular_nums()));
+            }
+            r
+        };
+    let pins = store
+        .active_channel_meta_memo
+        .get()
+        .map_or(0, |m| m.pinned_count);
+    let mw = (store.viewport.get_untracked().width - 24.0).clamp(184.0, 224.0);
+    let (is_dm, is_group_dm) = store.channels.with_untracked(|cs| {
+        let cid = store.active_channel_id.get_untracked();
+        cs.iter()
+            .find(|c| c.id == cid)
+            .map_or((false, false), |c| (c.kind == "dm", c.is_group_direct()))
+    });
+    let sep = view().w_full().h(px(1.0)).my(px(3.0)).px(px(5.0));
+    let sep = sep.child(view().size_full().bg(P::line()));
+    let k_nt = "settingsNotificationsChannelMenuTooltip";
+    let k_cs = if is_group_dm {
+        "groupDmSettingsTitle"
+    } else if is_dm {
+        "dmDetailsTitle"
+    } else {
+        "channelSettingsMenu"
+    };
+    let c1 = Box::new(move || store.channel_notify_menu_open.set(true));
+    let i1 = more_item("mobile-more-notify", I::Bell, k_nt, 0, c1);
+    let c2 = Box::new(move || store.right_panel.set(RP::Members));
+    let i2 = more_item("mobile-more-members", I::Users, "membersTooltip", 0, c2);
+    let c3 = Box::new(move || {
+        store.open_pinned_panel();
+    });
+    let i3 = more_item("mobile-more-pinned", I::Pin, "pinnedTooltip", pins, c3);
+    let c4 = Box::new(move || {
+        let cid = store.active_channel_id.get_untracked();
+        store.open_workspace_files((!cid.is_nil()).then_some(cid));
+    });
+    let i4 = more_item("mobile-more-files", I::Folder, "railFiles", 0, c4);
+    let c5 = Box::new(move || store.open_channel_settings(store.active_channel_id.get()));
+    let i5 = more_item("mobile-more-settings", I::Settings, k_cs, 0, c5);
+    let c6 = Box::new(move || {
+        let cid = store.active_channel_id.get();
+        if cid.is_nil() {
+            return;
+        }
+        let name = store
+            .active_channel_meta_memo
+            .get_untracked()
+            .map(|m| m.name)
+            .unwrap_or_default();
+        store.overlay.set(Some(Ov::ExportChannel {
+            channel_id: cid,
+            name,
+        }));
+    });
+    let i6 = more_item(
+        "mobile-more-export-channel",
+        I::Download,
+        if is_dm {
+            "dmExportMenu"
+        } else {
+            "exportChannelMenu"
+        },
+        0,
+        c6,
+    );
+    let mut col = view().flex_col().gap(px(2.0)).child(i1);
+    if !is_dm || is_group_dm {
+        col = col.child(i2);
+    }
+    let col = col.child([i3, i4, sep, i6, i5]);
+    anchored_end_popover(
+        anch,
+        more_open,
+        "mobile-chat-more-menu",
+        mw,
+        store.viewport.get_untracked().reduce_motion,
+        col,
+    )
+}
+
+pub fn mobile_channel_chat_view(store: ClientStore) -> View {
+    mobile_channel_chat_inner(store, true)
+}
+
+/// Mobile Channel Chat page hosted inside `mobile_hub_shell`'s native `NavStack`
+/// (where `RightPanel` is pushed as its own swipeable `NavPage` instead of an
+/// inline absolute overlay).
+pub fn mobile_channel_chat_page_view(store: ClientStore) -> View {
+    mobile_channel_chat_inner(store, false)
+}
+
+fn mobile_channel_chat_inner(store: ClientStore, embed_inspector: bool) -> View {
+    let more_open = signal(false);
+    let more_ref = element_ref();
+    let more_anch = more_ref;
+
+    let av_memo = computed(move || {
+        if store.viewport_flags_memo.get().is_mobile_compact_avatars {
+            return None;
+        }
+        let pairs = store.members.with(|ms| {
+            ms.iter()
+                .take(2)
+                .map(|m| (m.display_name.clone(), m.avatar_url.clone()))
+                .collect::<Vec<_>>()
+        });
+        let res = pairs
+            .into_iter()
+            .map(|(n, av)| (n, store.resolved_avatar_shared(av.as_deref())))
+            .collect::<Vec<_>>();
+        Some(res)
+    });
+    let av_slot = dynamic(move || {
+        let Some(ps) = av_memo.get() else {
+            return view().key("mobile-av-none");
+        };
+        mobile_avatar_stack("mobile-members-pill", &ps, move || {
+            more_open.set(false);
+            store.right_panel.set(RP::Members);
+        })
+        .key("mobile-av-stack")
+    });
+
+    let nav_ic = |id: &str, ic: I, sz: f32, fg: AdaptiveColor, cb: Box<dyn Fn()>| {
+        let b = ui_pressable(id, cb)
+            .w(px(44.0))
+            .h(px(44.0))
+            .rounded(px(R::MD));
+        center_v(with_icon_btn_feedback_store(b, store)).child(tide_icon(ic, sz, fg))
+    };
+
+    let more_cb = Box::new(move || more_open.set(!more_open.get()));
+    let more_trig =
+        nav_ic("mobile-chat-more", I::MoreHoriz, 19.0, P::ink2(), more_cb).element_ref(&more_ref);
+    let more_pop = when(
+        move || more_open.get(),
+        move || render_mobile_chat_more_pop(store, &more_anch, more_open),
+    );
+
+    let back_cb = Box::new(move || {
+        more_open.set(false);
+        store.pop_mobile_screen(move || {
+            store.channel_notify_menu_open.set(false);
+            store.mobile_chat_open.set(false);
+        });
+    });
+    let back_b = nav_ic("mobile-chat-back", I::ArrowLeft, 20.0, P::ink2(), back_cb).flex_shrink_0();
+    let srch_cb = Box::new(move || {
+        more_open.set(false);
+        store.open_command_palette();
+    });
+    let srch_b = nav_ic("mobile-chat-search", I::Search, 19.0, P::ink2(), srch_cb);
+
+    let t_left = flex_min0(ui_row(6.0)).child(back_b);
+    let t_left = t_left.child(render_mobile_chat_title(store));
+    let more_w = view().child(more_trig).child(more_pop);
+    let t_right = ui_row(0.0).flex_shrink_0().child(av_slot);
+    let t_right = t_right.child(srch_b).child(more_w);
+    let top_bar = ui_row(4.0)
+        .test_id("mobile-top-bar")
+        .flex_shrink_0()
+        .w_full();
+    let top_bar = top_bar
+        .h(move || px(K_MOBILE_TOP_BAR_HEIGHT + store.viewport.get().chrome.safe_top))
+        .pt(move || px(store.viewport.get().chrome.safe_top))
+        .pl(move || px(4.0 + store.viewport.get().chrome.safe_left))
+        .pr(move || px(6.0 + store.viewport.get().chrome.safe_right));
+    let top_bar = top_bar.overflow_hidden().bg(P::surface()).border_b_1();
+    let top_bar = top_bar.border_color(P::line()).justify_between();
+    let top_bar = top_bar.child(t_left).child(t_right);
+
+    let pinned_strip = dynamic(move || {
+        let meta = store.active_channel_meta_memo.get().unwrap_or_default();
+        if meta.pinned_count == 0 {
+            return view().key("mobile-pin-none");
+        }
+        let cs = meta.pinned_count.to_string();
+        let lbl = if meta.topic.trim().is_empty() {
+            store.tr_args("nshHeaderPinnedCount", &[("count", &cs)])
+        } else {
+            store.tr_args("nshMobilePinnedStrip", &[("topic", meta.topic.trim())])
+        };
+        let b = ui_pressable("mobile-pinned-strip", move || {
+            store.open_pinned_panel();
+        });
+        let b = b
+            .flex_shrink_0()
+            .w_full()
+            .min_h(px(44.0))
+            .pl(move || px(14.0 + store.viewport.get().chrome.safe_left))
+            .pr(move || px(14.0 + store.viewport.get().chrome.safe_right))
+            .py(px(4.0));
+        let b = b.bg(P::subtle()).border_b_1().border_color(P::line());
+        let b = with_row_press_feedback(b, store);
+        let pin_ic = shrink_el(tide_icon(I::Pin, 13.0, P::red())).opacity(0.8_f32);
+        let l = flex_min0(ui_row(6.0)).child(pin_ic);
+        let l = l.child(trunc_f(tc(lbl, T::CAPTION, P::ink2())));
+        let v_btn = view().test_id("mobile-pinned-view-btn").flex_shrink_0();
+        let v_btn = center_v(v_btn.px(px(2.0)));
+        let v_btn = v_btn.child(tsb(store.t("nshActionView"), T::CAPTION, P::accent()));
+        let b = b.flex_row().items_center().justify_between().gap(px(8.0));
+        b.key("mobile-pin-strip")
+            .overflow_hidden()
+            .child(l)
+            .child(v_btn)
+    });
+
+    let body_area = view()
+        .flex_1()
+        .min_h(px(0.0))
+        .w_full()
+        .pl(move || px(store.viewport.get().chrome.safe_left))
+        .pr(move || px(store.viewport.get().chrome.safe_right))
+        .flex_col()
+        .child(message_stream(store))
+        .child(message_composer(store));
+    let chat_col = view().size_full().z_index(0).flex_col();
+    let chat_col = chat_col
+        .child(top_bar)
+        .child(crate::billing_view::workspace_lifecycle_banner(store))
+        .child(pinned_strip)
+        .child(body_area);
+    let root = view()
+        .relative()
+        .size_full()
+        .bg(P::surface())
+        .child(chat_col);
+    if embed_inspector {
+        let insp = when(
+            move || store.right_panel.get() != RP::None,
+            move || {
+                let p = view().absolute().inset_0().z_index(10).bg(P::surface());
+                p.child(right_inspector_panel(store))
+            },
+        );
+        root.child(insp)
+    } else {
+        root
+    }
+}
+
+fn mobile_empty_state(
+    key: &'static str,
+    ic: I,
+    ttl: &'static str,
+    hint: &'static str,
+    cta: Option<View>,
+) -> AnyElement {
+    let gap = [8.0, 10.0][cta.is_some() as usize];
+    let c = ui_col(gap).w_full().p(px(24.0)).rounded(px(R::LG));
+    let c = c.bg(P::surface()).border_1().border_color(P::line());
+    let c = c.items_center().child(tide_icon(ic, 28.0, P::ink3()));
+    let c = c.child(tsb(ttl, T::TITLE, P::ink()));
+    let c = c.child(tc(hint, T::SUBHEAD, P::ink3())).child(cta);
+    view()
+        .key(key)
+        .test_id(key)
+        .w_full()
+        .px(px(16.0))
+        .child(c)
+        .into_element()
+}
+
+#[derive(Clone, PartialEq)]
+struct MobileDmRowData {
+    ch: ChannelItem,
+    draft: Option<crate::state::ChannelDraftPreview>,
+    activity_at: Option<chrono::DateTime<chrono::Utc>>,
+    muted: bool,
+    has_unread: bool,
+}
+
+fn format_dm_preview_parts(
+    store: ClientStore,
+    dm: &ChannelItem,
+    draft: Option<&crate::state::ChannelDraftPreview>,
+    is_group: bool,
+) -> (Option<String>, String) {
+    if let Some(d) = draft {
+        let snippet = crate::mentions_view::strip_markdown_fast(&d.text);
+        return (
+            Some(store.tr("mobileMessagesPreviewDraftTag")),
+            if snippet.is_empty() {
+                d.text.trim().to_string()
+            } else {
+                snippet
+            },
+        );
+    }
+    let me_id = store.current_user_id.get_untracked();
+    let me_name = store.current_user_name.get_untracked();
+    let preview_from_channel = dm.last_message_preview.as_ref().map(|p| {
+        (
+            p.sender_id,
+            p.sender_name.as_str(),
+            p.text.as_str(),
+            p.attachment_kind.as_deref(),
+        )
+    });
+    let local_fallback = if preview_from_channel.is_none() {
+        store.messages.with_untracked(|all| {
+            all.iter()
+                .rev()
+                .find(|m| m.channel_id == dm.id && m.parent_id.is_none())
+                .map(|m| {
+                    (
+                        m.sender_id,
+                        m.sender_name.clone(),
+                        m.body.clone(),
+                        ClientStore::channel_attachment_kind(&m.attachments),
+                    )
+                })
+        })
+    } else {
+        None
+    };
+
+    let resolved = preview_from_channel.map_or_else(
+        || {
+            local_fallback
+                .as_ref()
+                .map(|(sid, sname, txt, ak)| (*sid, sname.as_str(), txt.as_str(), ak.as_deref()))
+        },
+        Some,
+    );
+
+    if let Some((sender_id, sender_name, raw_text, att_kind)) = resolved {
+        let is_own = (sender_id.is_some() && sender_id == me_id)
+            || (me_id.is_none()
+                && !me_name.trim().is_empty()
+                && sender_name.trim().eq_ignore_ascii_case(me_name.trim()));
+        let prefix = if is_own {
+            store.tr("mobileMessagesPreviewYouPrefix")
+        } else if is_group && !sender_name.trim().is_empty() {
+            format!("{}: ", sender_name.trim())
+        } else {
+            String::new()
+        };
+        let att_tag = match att_kind {
+            Some("image") => store.tr("mobileMessagesPreviewImageTag"),
+            Some("video") => store.tr("mobileMessagesPreviewVideoTag"),
+            Some("file") => store.tr("mobileMessagesPreviewFileTag"),
+            _ => String::new(),
+        };
+        let plain = crate::mentions_view::strip_markdown_fast(raw_text);
+        let combined = match (att_tag.is_empty(), plain.is_empty()) {
+            (false, false) => format!("{att_tag} {plain}"),
+            (false, true) => att_tag,
+            (true, false) => plain,
+            (true, true) => String::new(),
+        };
+        if !combined.is_empty() {
+            return (None, format!("{prefix}{combined}"));
+        }
+    }
+
+    if is_group {
+        let count = dm.participants.len().max(2) as i64;
+        return (
+            None,
+            store.tr_plural("directMessageParticipants", count, &[]),
+        );
+    }
+    (None, store.tr("mobileMessagesPreviewNoMessages"))
+}
+
+fn render_mobile_dm_row(
+    store: ClientStore,
+    row_data: MobileDmRowData,
+    now: chrono::DateTime<chrono::Utc>,
+) -> View {
+    let dm = row_data.ch;
+    let cid = dm.id;
+    let dm_name = dm.name.clone();
+    let muted = row_data.muted;
+    let focus_active = store.focus_mode.get().active;
+    let show_u = !focus_active && !muted && dm.unread_count > 0;
+    let show_muted_dot = !focus_active && muted && dm.unread_count > 0;
+    let me_id = store.current_user_id.get_untracked();
+    let me_name = store.current_user_name.get_untracked();
+    let peers: Vec<_> = dm
+        .participants
+        .iter()
+        .filter(|p| !is_self_user(me_id, &me_name, p.id, &p.display_name))
+        .collect();
+    let is_group = peers.len() > 1;
+    let single_peer = (peers.len() == 1).then(|| peers[0]);
+    let mem = store.member_index_memo.with(|ix| {
+        single_peer
+            .and_then(|p| ix.by_id(p.id).cloned())
+            .or_else(|| (!is_group).then(|| ix.by_name(&dm_name).cloned()).flatten())
+    });
+    let p_uid = mem
+        .as_ref()
+        .map(|m| m.id)
+        .or_else(|| single_peer.map(|p| p.id));
+    let p_raw = mem
+        .as_ref()
+        .and_then(|m| m.avatar_url.clone())
+        .or_else(|| single_peer.and_then(|p| p.avatar_url.clone()));
+
+    let active_emoji = if is_group {
+        None
+    } else {
+        mem.as_ref()
+            .and_then(|m| {
+                let alive = m.status_expires_at.is_none_or(|exp| exp > now);
+                alive
+                    .then(|| m.status_emoji.as_deref().map(str::trim))
+                    .flatten()
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            })
+            .or_else(|| {
+                single_peer.and_then(|p| {
+                    let alive = p.status_expires_at.is_none_or(|exp| exp > now);
+                    alive
+                        .then(|| p.status_emoji.as_deref().map(str::trim))
+                        .flatten()
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                })
+            })
+    };
+
+    let unset_title = store.t("settingsAccountTitleUnset");
+    let role_title = if is_group {
+        None
+    } else {
+        mem.as_ref()
+            .map(|m| m.title.trim())
+            .filter(|t| !t.is_empty() && *t != unset_title)
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                single_peer
+                    .and_then(|p| p.title.as_deref())
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty() && *t != unset_title)
+                    .map(ToOwned::to_owned)
+            })
+    };
+
+    let time_label = row_data
+        .activity_at
+        .map(|ts| crate::threads_view::format_thread_timestamp(store, ts, now));
+    let (draft_tag, preview_text) =
+        format_dm_preview_parts(store, &dm, row_data.draft.as_ref(), is_group);
+
+    let tap = ui_pressable(&format!("mobile-dm-{dm_name}"), move || {
+        store.trigger_haptic(Haptic::Selection);
+        store.select_channel(cid);
+        store.mobile_chat_open.set(true);
+    });
+    let tap = with_row_press_feedback(
+        tap.w_full().min_h(px(70.0)).px(px(14.0)).py(px(11.0)),
+        store,
+    )
+    .on_long_press(move |_: &()| {
+        store.trigger_haptic(Haptic::Impact(nsh_core::HapticImpact::Medium));
+        store.overlay.set(Some(Ov::ChannelContextMenu(cid)));
+    })
+    .on_context_menu(move |_: &ContextMenuEvent| {
+        store.overlay.set(Some(Ov::ChannelContextMenu(cid)));
+    })
+    .flex_row()
+    .items_center()
+    .gap(px(12.0));
+
+    let av = shrink_el(reactive_avatar(
+        store,
+        &dm_name,
+        p_raw.as_deref(),
+        44.0,
+        false,
+        if is_group { None } else { p_uid },
+    ));
+
+    let name_fw = [FontWeight::MEDIUM, FontWeight::SEMIBOLD][show_u as usize];
+    let name_col = if muted { P::ink3() } else { P::ink() };
+    let mut name_row = flex_min0(ui_row(5.0))
+        .child(trunc_f(ui_txt(dm_name.clone(), 15.5, name_fw, name_col)).line_height(px(21.0)));
+    if let Some(em) = active_emoji {
+        name_row = name_row.child(
+            view()
+                .flex_shrink_0()
+                .child(tc(em, 13.0, P::ink()).line_height(px(16.0))),
+        );
+    }
+    if is_group {
+        let g_lbl = store.tr_args(
+            "mobileMessagesGroupCount",
+            &[("count", &dm.participants.len().max(2).to_string())],
+        );
+        name_row = name_row.child(
+            view()
+                .flex_shrink_0()
+                .px(px(5.0))
+                .py(px(1.0))
+                .rounded(px(4.0))
+                .bg(P::subtle())
+                .child(
+                    tm(g_lbl, 10.5, P::ink3())
+                        .line_height(px(14.0))
+                        .tabular_nums(),
+                ),
+        );
+    } else if let Some(title_s) = role_title {
+        name_row = name_row.child(
+            view()
+                .flex_shrink_0()
+                .max_w(px(96.0))
+                .px(px(5.5))
+                .py(px(1.0))
+                .rounded(px(4.0))
+                .bg(P::subtle())
+                .child(
+                    tm(title_s, 10.5, P::ink3())
+                        .line_height(px(14.0))
+                        .truncate(),
+                ),
+        );
+    }
+    if muted {
+        name_row = name_row.child(shrink_el(tide_icon(I::BellOff, 13.0, P::ink4())));
+    }
+
+    let top_line = ui_row(8.0)
+        .w_full()
+        .justify_between()
+        .child(name_row)
+        .child(time_label.map(|t| {
+            let t_col = if show_u { P::accent() } else { P::ink3() };
+            let t_fw = if show_u {
+                FontWeight::MEDIUM
+            } else {
+                FontWeight::NORMAL
+            };
+            ui_txt(t, 12.0, t_fw, t_col)
+                .flex_shrink_0()
+                .line_height(px(16.0))
+                .tabular_nums()
+        }));
+
+    let preview_col = if muted {
+        P::ink4()
+    } else if show_u || draft_tag.is_some() {
+        P::ink2()
+    } else {
+        P::ink3()
+    };
+    let preview_el = if let Some(d_tag) = draft_tag {
+        flex_min0(ui_row(4.0))
+            .child(
+                tsb(d_tag, 13.5, P::amber_text())
+                    .flex_shrink_0()
+                    .line_height(px(19.0)),
+            )
+            .child(trunc_f(tc(preview_text, 13.5, P::ink2())).line_height(px(19.0)))
+    } else {
+        flex_min0(ui_row(0.0))
+            .child(trunc_f(tc(preview_text, 13.5, preview_col)).line_height(px(19.0)))
+    };
+
+    let trailing_badge = if show_u {
+        Some(shrink_el(oarchat_badge(dm.unread_count.to_string(), false)))
+    } else if show_muted_dot {
+        Some(
+            view()
+                .flex_shrink_0()
+                .w(px(8.0))
+                .h(px(8.0))
+                .rounded(px(R::FULL))
+                .bg(P::ink4()),
+        )
+    } else {
+        None
+    };
+
+    let bot_line = ui_row(8.0)
+        .w_full()
+        .justify_between()
+        .child(preview_el)
+        .child(trailing_badge);
+
+    let mid = ui_col(3.0)
+        .flex_1()
+        .min_w(px(0.0))
+        .child(top_line)
+        .child(bot_line);
+
+    let row = view()
+        .test_id(&format!("mobile-dm-row-{dm_name}"))
+        .relative()
+        .w_full()
+        .min_h(px(70.0))
+        .bg(P::surface())
+        .overflow_hidden();
+    // Mobile DMs are ordered by recent activity (and may be filtered to unread),
+    // so category-index drag reordering is desktop-sidebar-only.
+    row.child(tap.child(av).child(mid))
+}
+
+fn mobile_messages_segment_thumb(
+    store: ClientStore,
+    id: &str,
+    seg: MMSeg,
+    label_key: &'static str,
+    badge_count: u32,
+    active: bool,
+) -> View {
+    let mut row = ui_row(6.0).items_center().justify_center().child(
+        ui_txt(
+            store.tr(label_key),
+            14.0,
+            if active {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::MEDIUM
+            },
+            if active { P::ink() } else { P::ink3() },
+        )
+        .min_w(px(0.0))
+        .truncate(),
+    );
+    if badge_count > 0 {
+        let lbl = if badge_count > 99 {
+            "99+".to_string()
+        } else {
+            badge_count.to_string()
+        };
+        row = row.child(
+            center_v(
+                view()
+                    .test_id(&format!("{id}-badge"))
+                    .flex_shrink_0()
+                    .min_w(px(18.0))
+                    .h(px(18.0))
+                    .px(px(5.0))
+                    .rounded(px(R::FULL))
+                    .bg(if active {
+                        P::brand_surface()
+                    } else {
+                        P::accent_soft()
+                    }),
+            )
+            .child(tb(lbl, 10.5, if active { P::on_brand() } else { P::accent() }).tabular_nums()),
+        );
+    }
+
+    center_v(
+        ui_pressable(id, move || {
+            if store.mobile_messages_segment.get_untracked() != seg {
+                store.trigger_haptic(Haptic::Selection);
+                store.mobile_messages_segment.set(seg);
+                if seg == MMSeg::Mentions {
+                    crate::live_api::fetch_mentions(store, None);
+                }
+            }
+        })
+        .flex_1()
+        .min_w(px(0.0))
+        .min_h(px(44.0))
+        .px(px(8.0))
+        .rounded(px(R::SM)),
+    )
+    .child(row)
+}
+
+fn render_mobile_dms_quick_people(
+    store: ClientStore,
+    existing_dms: &[MobileDmRowData],
+) -> Option<View> {
+    let me_id = store.current_user_id.get_untracked();
+    let me_name = store.current_user_name.get_untracked();
+    let mut existing_peer_ids: HashSet<uuid::Uuid> = HashSet::new();
+    let mut existing_names: HashSet<String> = HashSet::new();
+    for item in existing_dms {
+        existing_names.insert(item.ch.name.trim().to_ascii_lowercase());
+        let others: Vec<_> = item
+            .ch
+            .participants
+            .iter()
+            .filter(|p| !is_self_user(me_id, &me_name, p.id, &p.display_name))
+            .collect();
+        if others.len() == 1 {
+            existing_peer_ids.insert(others[0].id);
+        }
+    }
+    let candidates: Vec<MemberItem> = store.members.with(|mems| {
+        mems.iter()
+            .filter(|m| {
+                !m.deactivated
+                    && !is_self_user(me_id, &me_name, m.id, &m.display_name)
+                    && !existing_peer_ids.contains(&m.id)
+                    && !existing_names.contains(&m.display_name.trim().to_ascii_lowercase())
+            })
+            .take(6)
+            .cloned()
+            .collect()
+    });
+    if candidates.is_empty() {
+        return None;
+    }
+    let unset_title = store.t("settingsAccountTitleUnset");
+    let mut strip = ui_row(8.0).pr(px(16.0));
+    for m in candidates {
+        let uid = m.id;
+        let name = m.display_name.clone();
+        let name_cb = name.clone();
+        let role = (!m.title.trim().is_empty() && m.title.trim() != unset_title)
+            .then(|| m.title.trim().to_string());
+        let av = shrink_el(reactive_avatar(
+            store,
+            &name,
+            m.avatar_url.as_deref(),
+            34.0,
+            false,
+            Some(uid),
+        ));
+        let mut info = ui_col(1.0).min_w(px(0.0)).max_w(px(116.0)).child(
+            tsb(name.clone(), 13.0, P::ink())
+                .line_height(px(17.0))
+                .truncate(),
+        );
+        if let Some(r) = role {
+            info = info.child(tc(r, 11.0, P::ink3()).line_height(px(15.0)).truncate());
+        }
+        let chip = with_row_press_feedback(
+            ui_pressable(&format!("mobile-dms-quick-person-{uid}"), move || {
+                store.trigger_haptic(Haptic::Selection);
+                crate::live_api_ext::start_direct_message(store, uid, name_cb.clone());
+            })
+            .flex_shrink_0()
+            .min_h(px(48.0))
+            .pl(px(8.0))
+            .pr(px(12.0))
+            .py(px(7.0))
+            .rounded(px(R::LG))
+            .bg(P::surface())
+            .border_1()
+            .border_color(P::line())
+            .flex_row()
+            .items_center()
+            .gap(px(8.0)),
+            store,
+        )
+        .child(av)
+        .child(info);
+        strip = strip.child(chip);
+    }
+
+    let hdr = ui_row(8.0)
+        .w_full()
+        .px(px(4.0))
+        .pb(px(8.0))
+        .justify_between()
+        .child(tsb(store.tr("mobileMessagesQuickStart"), 12.0, P::ink3()))
+        .child(
+            center_v(
+                ui_pressable("mobile-dms-quick-all-members", move || {
+                    store.trigger_haptic(Haptic::Selection);
+                    store.overlay.set(Some(Ov::StartDirectMessage));
+                })
+                .min_h(px(32.0))
+                .px(px(4.0))
+                .rounded(px(R::XS)),
+            )
+            .child(tm(store.tr("mobileMessagesAllMembers"), 12.0, P::accent())),
+        );
+
+    Some(
+        view()
+            .test_id("mobile-dms-quick-people")
+            .w_full()
+            .pt(px(16.0))
+            .flex_col()
+            .child(hdr)
+            .child(
+                scroll()
+                    .w_full()
+                    .horizontal()
+                    .bounces(false)
+                    .scrollbar(ScrollbarSetting::Hidden)
+                    .child(strip),
+            ),
+    )
+}
+
+pub fn mobile_dms_list_view(store: ClientStore) -> View {
+    let ttl = tb(move || store.tr("mobileTabMessages"), T::DISPLAY, P::ink());
+    let search_b = mobile_circle_btn(
+        "mobile-messages-search-button",
+        I::Search,
+        18.0,
+        move || {
+            store.open_command_palette();
+        },
+    );
+    let new_b = mobile_circle_btn("mobile-dms-new-btn", I::ChatPlus, 18.0, move || {
+        store.overlay.set(Some(Ov::StartDirectMessage));
+    });
+    let hdr = ui_row(8.0).w_full().min_h(px(K_MOBILE_TOP_BAR_HEIGHT));
+    let hdr = hdr.overflow_hidden().justify_between();
+    let hdr = hdr
+        .child(trunc_f(ttl))
+        .child(ui_row(8.0).flex_shrink_0().child(search_b).child(new_b));
+
+    let prev_seg_idx: Stored<usize> = stored(usize::from(
+        store.mobile_messages_segment.get_untracked() == MMSeg::Mentions,
+    ));
+    let seg_bar = dynamic(move || {
+        let _loc = store.locale.get();
+        let cur = store.mobile_messages_segment.get();
+        let seg_idx = usize::from(cur == MMSeg::Mentions);
+        let switched = prev_seg_idx.with(|p| {
+            let changed = *p != seg_idx;
+            *p = seg_idx;
+            changed
+        });
+        let reduce_motion = store.viewport.get().reduce_motion;
+        let sum = store.unread_summary_memo.get();
+        let thumb = view()
+            .test_id("mobile-messages-segment-thumb")
+            .absolute()
+            .top(px(3.0))
+            .bottom(px(3.0))
+            .left(px(3.0))
+            .w(relative(0.5))
+            .pr(px(6.0))
+            .pointer_events(PointerEvents::None)
+            .translate_x(relative(seg_idx as f32))
+            .transition_transform()
+            .duration(if switched && !reduce_motion {
+                M::DOCK_MS
+            } else {
+                0.0_f32
+            })
+            .ease_bezier(
+                M::EASE_OUT_CUBIC[0],
+                M::EASE_OUT_CUBIC[1],
+                M::EASE_OUT_CUBIC[2],
+                M::EASE_OUT_CUBIC[3],
+            )
+            .child(
+                view()
+                    .size_full()
+                    .rounded(px(R::SM + 1.0))
+                    .bg(P::active_pill())
+                    .border_1()
+                    .border_color(P::line())
+                    .shadow_2xs(),
+            );
+        let seg_row = ui_row(0.0)
+            .relative()
+            .w_full()
+            .child(mobile_messages_segment_thumb(
+                store,
+                "mobile-messages-segment-directs",
+                MMSeg::Directs,
+                "mobileMessagesSegmentDirects",
+                sum.dm_unread,
+                cur == MMSeg::Directs,
+            ))
+            .child(mobile_messages_segment_thumb(
+                store,
+                "mobile-messages-segment-mentions",
+                MMSeg::Mentions,
+                "mobileMessagesSegmentMentions",
+                sum.unread_mentions,
+                cur == MMSeg::Mentions,
+            ));
+        view()
+            .test_id("mobile-messages-segmented-control")
+            .w_full()
+            .pl(move || px(16.0 + store.viewport.get().chrome.safe_left))
+            .pr(move || px(16.0 + store.viewport.get().chrome.safe_right))
+            .pb(px(8.0))
+            .child(
+                view()
+                    .relative()
+                    .w_full()
+                    .rounded(px(R::LG))
+                    .bg(P::well())
+                    .overflow_hidden()
+                    .child(thumb)
+                    .child(seg_row),
+            )
+    });
+
+    let dm_memo = computed(move || {
+        let _loc = store.locale.get();
+        let focus_active = store.focus_mode.get().active;
+        let (_cat_id, dms) = store.resolved_dm_section();
+        let dm_ids: HashSet<uuid::Uuid> = dms.iter().map(|c| c.id).collect();
+        let fallback_msg_times: std::collections::HashMap<
+            uuid::Uuid,
+            chrono::DateTime<chrono::Utc>,
+        > = store.messages.with(|all| {
+            let mut out = std::collections::HashMap::new();
+            for m in all.iter().rev() {
+                if m.parent_id.is_none() && dm_ids.contains(&m.channel_id) {
+                    out.entry(m.channel_id).or_insert(m.created_at);
+                    if out.len() == dm_ids.len() {
+                        break;
+                    }
+                }
+            }
+            out
+        });
+        let mut projected: Vec<(usize, MobileDmRowData)> = dms
+            .into_iter()
+            .enumerate()
+            .map(|(orig_idx, ch)| {
+                let draft = store.channel_draft_preview(ch.id);
+                let msg_at = ch
+                    .last_message_at
+                    .or_else(|| fallback_msg_times.get(&ch.id).copied());
+                let activity_at = match (msg_at, draft.as_ref().map(|d| d.updated_at)) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                let muted = ch.notify_level == "none" || ch.notify_level == "muted";
+                let has_unread = !focus_active && !muted && ch.unread_count > 0;
+                (
+                    orig_idx,
+                    MobileDmRowData {
+                        ch,
+                        draft,
+                        activity_at,
+                        muted,
+                        has_unread,
+                    },
+                )
+            })
+            .collect();
+        projected
+            .sort_by(|(ia, a), (ib, b)| b.activity_at.cmp(&a.activity_at).then_with(|| ia.cmp(ib)));
+        let rows: Vec<MobileDmRowData> = projected.into_iter().map(|(_, d)| d).collect();
+        Arc::new(rows)
+    });
+
+    let body = dynamic(move || {
+        if store.mobile_messages_segment.get() == MMSeg::Mentions {
+            return crate::mentions_view::mobile_mentions_tab_view(store).into_element();
+        }
+        let _loc = store.locale.get();
+        let all_dms = dm_memo.get();
+        if all_dms.is_empty() {
+            let vp = store.viewport.get_untracked();
+            let cb = move || store.overlay.set(Some(Ov::StartDirectMessage));
+            let lbl = store.t("nshStartDmTitle");
+            let cta_var = if store.overlay.get().is_some() {
+                BVar::Secondary
+            } else {
+                BVar::Primary
+            };
+            let cta = oarchat_button("mobile-dms-empty-start", lbl, cta_var, vp, cb);
+            let t_k = store.t("mobileMessagesNoDirectsTitle");
+            let h_k = store.t("mobileMessagesNoDirectsHint");
+            return mobile_empty_state("mobile-dms-empty", I::Chat, t_k, h_k, Some(cta));
+        }
+        let unread_only = store.mobile_dms_unread_only.get();
+        let unread_chat_cnt = all_dms.iter().filter(|d| d.has_unread).count();
+        let show_filter = unread_chat_cnt > 0 || unread_only;
+        let visible: Vec<MobileDmRowData> = if unread_only {
+            all_dms.iter().filter(|d| d.has_unread).cloned().collect()
+        } else {
+            all_dms.iter().cloned().collect()
+        };
+
+        let filter_row = show_filter.then(|| {
+            let all_chip = crate::mentions_view::filter_chip(
+                "mobile-messages-filter-all",
+                store.tr("mobileMessagesFilterAll"),
+                None,
+                !unread_only,
+                true,
+                move || {
+                    if store.mobile_dms_unread_only.get_untracked() {
+                        store.trigger_haptic(Haptic::Selection);
+                        store.mobile_dms_unread_only.set(false);
+                    }
+                },
+            );
+            let unread_chip = crate::mentions_view::filter_chip(
+                "mobile-messages-filter-unread",
+                store.tr("mobileMessagesFilterUnread"),
+                (unread_chat_cnt > 0).then_some(unread_chat_cnt),
+                unread_only,
+                true,
+                move || {
+                    if !store.mobile_dms_unread_only.get_untracked() {
+                        store.trigger_haptic(Haptic::Selection);
+                        store.mobile_dms_unread_only.set(true);
+                    }
+                },
+            );
+            let mark_all_btn = (unread_chat_cnt > 0).then(|| {
+                center_v(
+                    ui_pressable("mobile-messages-mark-all-read", move || {
+                        store.trigger_haptic(Haptic::Selection);
+                        store.overlay.set(Some(Ov::ConfirmMarkAllDmsRead));
+                    })
+                    .flex_shrink_0()
+                    .min_h(px(44.0))
+                    .px(px(6.0))
+                    .rounded(px(R::SM)),
+                )
+                .child(tm(store.tr("mobileMessagesMarkAllRead"), 13.0, P::ink3()))
+            });
+            ui_row(8.0)
+                .test_id("mobile-messages-filter-row")
+                .w_full()
+                .pl(move || px(16.0 + store.viewport.get().chrome.safe_left))
+                .pr(move || px(14.0 + store.viewport.get().chrome.safe_right))
+                .pb(px(4.0))
+                .justify_between()
+                .child(ui_row(6.0).child(all_chip).child(unread_chip))
+                .child(mark_all_btn)
+        });
+
+        let content: AnyElement = if visible.is_empty() {
+            let vp = store.viewport.get_untracked();
+            let cta = oarchat_button(
+                "mobile-dms-show-all-btn",
+                store.t("mobileMessagesShowAllAction"),
+                BVar::Secondary,
+                vp,
+                move || {
+                    store.trigger_haptic(Haptic::Selection);
+                    store.mobile_dms_unread_only.set(false);
+                },
+            );
+            mobile_empty_state(
+                "mobile-dms-unread-empty",
+                I::CheckCircle,
+                store.t("mobileMessagesEmptyUnreadTitle"),
+                store.t("mobileMessagesEmptyUnreadHint"),
+                Some(cta),
+            )
+        } else {
+            let now = chrono::Utc::now();
+            let mut card = view()
+                .test_id("mobile-dms-group-card")
+                .w_full()
+                .rounded(px(14.0))
+                .bg(P::surface())
+                .border_1()
+                .border_color(P::line())
+                .overflow_hidden()
+                .flex_col();
+            for (idx, row_data) in visible.iter().enumerate() {
+                if idx > 0 {
+                    card = card.child(
+                        view()
+                            .w_full()
+                            .pl(px(70.0))
+                            .pr(px(14.0))
+                            .bg(P::surface())
+                            .child(ui_divider()),
+                    );
+                }
+                card = card.child(render_mobile_dm_row(store, row_data.clone(), now));
+            }
+            let quick = (!unread_only && visible.len() <= 2)
+                .then(|| render_mobile_dms_quick_people(store, &all_dms))
+                .flatten();
+            let stack = ui_col(0.0)
+                .w_full()
+                .pl(move || px(16.0 + store.viewport.get().chrome.safe_left))
+                .pr(move || px(16.0 + store.viewport.get().chrome.safe_right))
+                .pt(px(2.0))
+                .pb(move || px(mobile_floating_dock_clearance(store)))
+                .child(card)
+                .child(quick);
+            scroll()
+                .key("mobile-dms-list")
+                .size_full()
+                .bounces(false)
+                .scrollbar(ScrollbarSetting::Hidden)
+                .child(stack)
+                .into_element()
+        };
+
+        view()
+            .size_full()
+            .flex_col()
+            .child(filter_row)
+            .child(view().flex_1().min_h(px(0.0)).w_full().child(content))
+            .into_element()
+    });
+
+    let top = view()
+        .w_full()
+        .pl(move || px(16.0 + store.viewport.get().chrome.safe_left))
+        .pr(move || px(16.0 + store.viewport.get().chrome.safe_right))
+        .pt(move || {
+            let t = store.viewport.get().chrome.safe_top;
+            px(if t > 0.0 { t + 6.0 } else { 16.0 })
+        })
+        .pb(px(8.0))
+        .child(hdr);
+    let list_body = view().flex_1().min_h(px(0.0)).w_full().child(body);
+    view()
+        .test_id("mobile-messages-tab")
+        .size_full()
+        .bg(P::canvas())
+        .flex_col()
+        .child(top)
+        .child(seg_bar)
+        .child(list_body)
+}
+
+pub fn mobile_threads_list_view(store: ClientStore) -> View {
+    crate::threads_view::mobile_threads_tab_view(store)
+}
+
+fn render_notify_menu_overlay(store: ClientStore) -> View {
+    let vp = store.viewport.get_untracked();
+    let mob = vp.is_touch || vp.is_compact_shell();
+    let m = mob as usize;
+    let items_body = dynamic(move || {
+        let cid = store.active_channel_id.get();
+        let cur = store
+            .active_channel_meta_memo
+            .get()
+            .map_or_else(|| "inherit".to_string(), |x| x.notify_level);
+
+        let item = |id: &str, ic: I, lk: &'static str, lv: &'static str| {
+            let sel = match lv {
+                "inherit" => {
+                    !matches!(cur.as_str(), "all" | "mentions" | "none" | "mute" | "muted")
+                }
+                "none" => matches!(cur.as_str(), "none" | "mute" | "muted"),
+                o => cur == o,
+            };
+            let b = ui_pressable(id, move || store.set_channel_notify_level(cid, lv));
+            let b = b.w_full().min_h(px([34.0, 48.0][m]));
+            let b = b.px(px([9.0, 12.0][m])).py(px([5.0, 8.0][m]));
+            let b = b.rounded(px([R::XS, R::SM][m])).bg(P::transparent());
+            let b = b.hover(|s| s.bg(P::subtle())).flex_row();
+            let b = b.items_center().justify_between();
+            let fw = [FontWeight::NORMAL, FontWeight::SEMIBOLD][sel as usize];
+            let isz = [15.0, 17.0][m];
+            let l = ui_row([9.0, 11.0][m]).child(tide_icon(ic, isz, P::ink2()));
+            let l = l.child(ui_txt(store.t(lk), [13.0, 15.0][m], fw, P::ink()));
+            b.child(l)
+                .child(sel.then(|| tide_icon(I::Check, isz, P::ink())))
+        };
+
+        let k_def = "nshNotifyUseDefault";
+        let k_men = "nshNotifyMentionsOnly";
+        let i1 = item("ch-notify-default", I::Sliders, k_def, "inherit");
+        let i2 = item("ch-notify-all", I::Bell, "nshNotifyAllMessages", "all");
+        let i3 = item("ch-notify-mentions", I::At, k_men, "mentions");
+        let i4 = item("ch-notify-mute", I::BellOff, "nshNotifyMute", "none");
+        let div = view().w_full().px(px(5.0)).py(px(4.0)).child(ui_divider());
+        let ft_t = tc(store.t("nshNotifyMuteFooter"), [11.5, 12.0][m], P::ink3());
+        let foot = view()
+            .w_full()
+            .px(px([9.0, 12.0][m]))
+            .py(px(6.0))
+            .child(ft_t);
+        let list = view().flex_col().child([i1, i2, i3, i4, div, foot]);
+
+        if mob {
+            list
+        } else {
+            let side = store.viewport.get_untracked().chrome.controls_side;
+            let off = if store.right_panel.get() != RP::None {
+                332.0
+            } else if side == WindowControlsSide::Trailing {
+                138.0
+            } else {
+                0.0
+            };
+            let card = view().test_id("channel-notify-menu").bg(P::menu_surface());
+            let card = card.shadow_lg().flex_col().on_press(|_: &()| {});
+            let card = card.absolute().top(px(56.0)).right(px(116.0 + off));
+            let card = card.w(px(220.0)).p(px(5.0)).rounded(px(R::MD)).border_1();
+            card.border_color(P::menu_border()).child(list)
+        }
+    });
+
+    let open = store.channel_notify_menu_open;
+    if mob {
+        let tids = ("channel-notify-menu", "channel-notify-menu-scrim");
+        let body = view().flex_col().w_full().child(items_body);
+        mobile_sheet_overlay(tids, store, open, P::sheet_canvas(), (14.0, 10.0), body)
+    } else {
+        let scrim = view().test_id("channel-notify-menu-scrim").absolute();
+        scrim
+            .inset_0()
+            .on_press(move |_: &()| open.set(false))
+            .child(items_body)
+    }
+}
+
+pub fn channel_notify_menu_overlay(store: ClientStore) -> impl IntoElement {
+    when(
+        move || store.channel_notify_menu_open.get(),
+        move || render_notify_menu_overlay(store),
+    )
+}
+
+fn mobile_profile_icon_badge(icon: I, bg: AdaptiveColor, fg: AdaptiveColor) -> View {
+    center_v(
+        view()
+            .flex_shrink_0()
+            .w(px(32.0))
+            .h(px(32.0))
+            .rounded(px(R::SM))
+            .bg(bg)
+            .border_1()
+            .border_color(P::line()),
+    )
+    .child(tide_icon(icon, 16.0, fg))
+}
+
+fn mobile_profile_action_row(
+    store: ClientStore,
+    id: &str,
+    icon: I,
+    label: impl IntoReactive<SharedString>,
+    trailing: Option<String>,
+    flags: (bool, bool),
+    on_press: impl Fn() + 'static,
+) -> View {
+    let (danger, show_chevron) = flags;
+    let (fg, ibg, ifg) = if danger {
+        (P::red(), P::red_soft(), P::red())
+    } else {
+        (P::ink(), P::subtle(), P::ink2())
+    };
+    let mut right = ui_row(6.0).flex_shrink_0();
+    if let Some(tr) = trailing {
+        right = right.child(
+            view()
+                .max_w(px(140.0))
+                .min_w(px(0.0))
+                .child(tc(tr, 13.0, P::ink3()).truncate()),
+        );
+    }
+    if show_chevron {
+        right = right.child(tide_icon(I::ChevronRight, 16.0, P::ink4()));
+    }
+    let row = ui_pressable(id, on_press)
+        .w_full()
+        .min_h(px(52.0))
+        .px(px(14.0))
+        .py(px(10.0));
+    with_sheet_row_feedback(row, store.viewport.get_untracked().is_touch, false, danger)
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .child(
+            ui_row(12.0)
+                .flex_1()
+                .min_w(px(0.0))
+                .child(mobile_profile_icon_badge(icon, ibg, ifg))
+                .child(tm(label, 14.5, fg).truncate()),
+        )
+        .child(right)
+}
+
+/// 1:1 Flutter `MobileProfileTabView` (`我的与偏好` / `Me & Preferences`) rendered
+/// for `MobileTab::Me` with the floating liquid glass dock visible below.
+pub fn mobile_profile_tab_view(store: ClientStore) -> View {
+    store.refresh_notification_permission();
+    let body = dynamic(move || {
+        let _loc = store.locale.get();
+        let nm = store.current_user_name.get();
+        let email = store.current_user_email.get();
+        let title_opt = store.normalized_user_title();
+        let av = store.resolved_avatar_shared(store.current_user_avatar_url.get().as_deref());
+        let online = store.is_connection_online();
+        let focus_active = computed(move || store.focus_mode.get().active);
+        let active_status = store.active_user_status();
+        let status_label =
+            active_status
+                .as_ref()
+                .map(|(em, tx, _)| match (em.is_empty(), tx.is_empty()) {
+                    (false, false) => format!("{em} {tx}"),
+                    (false, true) => em.clone(),
+                    _ => tx.clone(),
+                });
+
+        let notify_enabled = store.desktop_notifications_enabled.get();
+        let notify_denied = store.notification_permission_denied.get();
+        let notify_scope = store.notify_scope.get();
+        let notify_trailing = if !notify_enabled {
+            store.tr("mobileProfileNotifyOff")
+        } else if notify_denied {
+            store.tr("notificationPermissionOffShort")
+        } else if notify_scope == "all" {
+            store.tr("nshNotifyAllMessages")
+        } else {
+            store.tr("mobileProfileNotifyMentionsDms")
+        };
+
+        let header_row = ui_row(8.0)
+            .w_full()
+            .min_h(move || {
+                px(if store.viewport.get().chrome.safe_top > 0.0 {
+                    K_MOBILE_TOP_BAR_HEIGHT
+                } else {
+                    34.0
+                })
+            })
+            .child(tb(store.tr("mobileProfileTitle"), T::DISPLAY, P::ink()).truncate());
+        let header = view()
+            .test_id("mobile-profile-header")
+            .w_full()
+            .pl(move || px(16.0 + store.viewport.get().chrome.safe_left))
+            .pr(move || px(16.0 + store.viewport.get().chrome.safe_right))
+            .pt(move || {
+                let t = store.viewport.get().chrome.safe_top;
+                px(if t > 0.0 { t + 6.0 } else { 12.0 })
+            })
+            .pb(px(6.0))
+            .child(header_row);
+
+        // 1. Tappable Profile Card -> Account Settings
+        let nm_av = nm.clone();
+        let av_tap = ui_pressable("mobile-profile-avatar-tap", move || {
+            store.trigger_haptic(Haptic::Selection);
+            if store.has_custom_avatar() {
+                store.overlay.set(Some(Ov::AvatarActionSheet));
+            } else {
+                store.open_avatar_picker();
+            }
+        })
+        .flex_shrink_0()
+        .rounded(px(14.0))
+        .hover(|s| s.opacity(0.88))
+        .active(|s| s.opacity(0.78))
+        .child(dynamic(move || {
+            tide_avatar_status(
+                &nm_av,
+                av.as_ref(),
+                48.0,
+                false,
+                Some(online),
+                focus_active.get(),
+                P::surface(),
+            )
+        }));
+
+        let mut name_row = ui_row(6.0)
+            .w_full()
+            .flex_wrap()
+            .child(tb(nm.clone(), 16.0, P::ink()).truncate());
+        if let Some(ttl) = title_opt {
+            name_row = name_row.child(
+                view()
+                    .test_id("mobile-profile-title")
+                    .px(px(6.0))
+                    .py(px(1.5))
+                    .rounded(px(R::XS))
+                    .bg(P::subtle())
+                    .border_1()
+                    .border_color(P::line())
+                    .child(tm(ttl, 11.0, P::ink3()).truncate()),
+            );
+        }
+        let sub_el = match &status_label {
+            Some(s) => tc(s.clone(), 12.5, P::ink2()).truncate(),
+            None => tc(email, 12.5, P::ink3()).truncate(),
+        };
+        let info_col = ui_col(2.0)
+            .flex_1()
+            .min_w(px(0.0))
+            .child(name_row)
+            .child(sub_el);
+
+        let online_pill = view()
+            .test_id("mobile-profile-online-pill")
+            .flex_shrink_0()
+            .px(px(9.0))
+            .py(px(4.0))
+            .rounded(px(R::FULL))
+            .bg(if online { P::green_soft() } else { P::well() })
+            .child(tsb(
+                if online {
+                    store.tr("online")
+                } else {
+                    store.tr("offline")
+                },
+                11.0,
+                if online { P::green() } else { P::ink3() },
+            ));
+
+        let profile_main = with_row_press_feedback(
+            ui_pressable("mobile-profile-card", move || {
+                store.trigger_haptic(Haptic::Selection);
+                store.open_settings_section_direct(SSec::Account);
+            })
+            .w_full()
+            .min_h(px(76.0))
+            .pl(px(74.0))
+            .pr(px(14.0))
+            .py(px(14.0)),
+            store,
+        )
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .child(info_col)
+        .child(online_pill)
+        .child(tide_icon(I::ChevronRight, 16.0, P::ink4()));
+
+        let av_wrap = view()
+            .absolute()
+            .top(px(0.0))
+            .bottom(px(0.0))
+            .left(px(14.0))
+            .items_center()
+            .justify_center()
+            .pointer_events(PointerEvents::BoxNone)
+            .child(av_tap);
+
+        let profile_card = view()
+            .relative()
+            .w_full()
+            .rounded(px(R::LG))
+            .bg(P::surface())
+            .border_1()
+            .border_color(P::line())
+            .overflow_hidden()
+            .child(profile_main)
+            .child(av_wrap);
+
+        // 2. Update Status Card
+        let status_card = view()
+            .w_full()
+            .rounded(px(R::LG))
+            .bg(P::surface())
+            .border_1()
+            .border_color(P::line())
+            .overflow_hidden()
+            .child(mobile_profile_action_row(
+                store,
+                "mobile-profile-status",
+                I::Smile,
+                store.tr("mobileProfileUpdateStatus"),
+                Some(status_label.unwrap_or_else(|| store.tr("mobileProfileStatusUnset"))),
+                (false, true),
+                move || {
+                    store.trigger_haptic(Haptic::Selection);
+                    store.open_custom_status_editor();
+                },
+            ));
+
+        // 3. Focus Mode Switch Card (tap card -> MobileFocusSheet, switch -> toggle 1h)
+        let focus_sub = move || {
+            let f = store.focus_mode.get();
+            SharedString::from(if f.active {
+                focus_status_label(store, f.until)
+            } else {
+                store.tr("settingsNotificationsFocusPause1h")
+            })
+        };
+        let sw_dur = move || M::duration(M::CONTROL_MS, store.viewport.get().reduce_motion);
+        let focus_icon_badge = center_v(
+            view()
+                .flex_shrink_0()
+                .w(px(30.0))
+                .h(px(30.0))
+                .rounded(px(9.0))
+                .bg(move || [P::subtle(), P::amber_soft()][focus_active.get() as usize])
+                .transition_colors()
+                .duration(sw_dur)
+                .ease_out(),
+        )
+        .child(tide_icon(I::Moon, 16.0, P::amber_text()));
+        let focus_lead = with_row_press_feedback(
+            ui_pressable("mobile-focus-card", move || {
+                store.trigger_haptic(Haptic::Selection);
+                store.overlay.set(Some(Ov::MobileFocusSheet));
+            })
+            .w_full()
+            .min_h(px(56.0))
+            .pl(px(14.0))
+            .pr(px(66.0))
+            .py(px(11.0)),
+            store,
+        )
+        .flex_row()
+        .items_center()
+        .gap(px(12.0))
+        .child(focus_icon_badge)
+        .child(
+            ui_col(2.0)
+                .flex_1()
+                .min_w(px(0.0))
+                .child(tsb(store.tr("settingsNotificationsFocusTitle"), 14.5, P::ink()).truncate())
+                .child(
+                    text(focus_sub)
+                        .text_size(px(12.0))
+                        .text_color(P::ink3())
+                        .truncate()
+                        .tabular_nums(),
+                ),
+        );
+
+        let sw_thumb = view()
+            .w(px(20.0))
+            .h(px(20.0))
+            .ml(px(2.0))
+            .rounded(px(R::FULL))
+            .bg(P::surface())
+            .shadow_2xs()
+            .translate_x(move || px([0.0, 18.0][focus_active.get() as usize]))
+            .transition_transform()
+            .duration(sw_dur)
+            .ease_bezier(
+                M::EASE_OUT_CUBIC[0],
+                M::EASE_OUT_CUBIC[1],
+                M::EASE_OUT_CUBIC[2],
+                M::EASE_OUT_CUBIC[3],
+            );
+        let sw_track = ui_row(0.0)
+            .w(px(42.0))
+            .h(px(24.0))
+            .rounded(px(R::FULL))
+            .bg(move || [P::well(), P::brand_surface()][focus_active.get() as usize])
+            .transition_colors()
+            .duration(sw_dur)
+            .ease_out()
+            .child(sw_thumb);
+        let focus_switch = center_v(
+            ui_pressable("mobile-focus-switch", move || {
+                store.trigger_haptic(Haptic::Selection);
+                if store.focus_mode.with_untracked(|f| f.active) {
+                    store.clear_focus();
+                } else {
+                    store.set_focus_duration_mins(60);
+                }
+            })
+            .min_w(px(54.0))
+            .min_h(px(48.0))
+            .pr(px(12.0)),
+        )
+        .child(sw_track);
+        let focus_switch_wrap = view()
+            .absolute()
+            .top(px(0.0))
+            .bottom(px(0.0))
+            .right(px(0.0))
+            .items_center()
+            .justify_center()
+            .pointer_events(PointerEvents::BoxNone)
+            .child(focus_switch);
+
+        let focus_card = view()
+            .relative()
+            .w_full()
+            .rounded(px(R::LG))
+            .bg(P::surface())
+            .border_1()
+            .border_color(P::line())
+            .overflow_hidden()
+            .child(focus_lead)
+            .child(focus_switch_wrap);
+
+        // 4. Grouped Notifications & Settings Card
+        let settings_card = ui_col(0.0)
+            .w_full()
+            .rounded(px(R::LG))
+            .bg(P::surface())
+            .border_1()
+            .border_color(P::line())
+            .overflow_hidden()
+            .child(mobile_profile_action_row(
+                store,
+                "mobile-profile-notifications",
+                I::Bell,
+                store.tr("settingsNavNotifications"),
+                Some(notify_trailing),
+                (false, true),
+                move || {
+                    store.trigger_haptic(Haptic::Selection);
+                    store.open_settings_section_direct(SSec::Notifications);
+                },
+            ))
+            .child(
+                view()
+                    .w_full()
+                    .pl(px(56.0))
+                    .pr(px(14.0))
+                    .child(ui_divider()),
+            )
+            .child(mobile_profile_action_row(
+                store,
+                "mobile-profile-settings",
+                I::Sliders,
+                store.tr("settingsTitle"),
+                None,
+                (false, true),
+                move || {
+                    store.trigger_haptic(Haptic::Selection);
+                    store.open_settings_index();
+                },
+            ));
+
+        // 5. Sign Out Card
+        let logout_card = view()
+            .w_full()
+            .rounded(px(R::LG))
+            .bg(P::surface())
+            .border_1()
+            .border_color(P::line())
+            .overflow_hidden()
+            .child(mobile_profile_action_row(
+                store,
+                "mobile-profile-logout",
+                I::LogOut,
+                store.tr("logoutTooltip"),
+                None,
+                (true, false),
+                move || {
+                    store.trigger_haptic(Haptic::Impact(nsh_core::HapticImpact::Medium));
+                    store.overlay.set(Some(Ov::ConfirmSignOut));
+                },
+            ));
+
+        let list = ui_col(12.0)
+            .w_full()
+            .pl(move || px(16.0 + store.viewport.get().chrome.safe_left))
+            .pr(move || px(16.0 + store.viewport.get().chrome.safe_right))
+            .pt(px(4.0))
+            .pb(move || px(mobile_floating_dock_clearance(store)))
+            .child(profile_card)
+            .child(status_card)
+            .child(focus_card)
+            .child(settings_card)
+            .child(logout_card);
+
+        view()
+            .test_id("mobile-profile-tab")
+            .size_full()
+            .bg(P::canvas())
+            .flex_col()
+            .child(header)
+            .child(
+                view().flex_1().min_h(px(0.0)).w_full().child(
+                    scroll()
+                        .test_id("mobile-profile-scroll")
+                        .size_full()
+                        .bounces(false)
+                        .child(list),
+                ),
+            )
+    });
+
+    view().size_full().child(body)
+}
+
+/// Mobile Focus Mode duration bottom sheet (`ActiveOverlay::MobileFocusSheet`).
+pub fn overlay_mobile_focus_sheet(store: ClientStore) -> View {
+    let vp = store.viewport.get_untracked();
+    let focus_on = store.focus_mode.get_untracked().active;
+    let close = move || store.overlay.set(None);
+
+    let mut spec = BottomSheetSpec::new("mobile-focus-sheet")
+        .header(SheetHeader::with_icon(
+            I::Moon,
+            SheetBadgeTone::Amber,
+            store.tr("settingsNotificationsFocusTitle"),
+            None,
+            Some("mobile-focus-sheet-close".to_string()),
+            store.tr("close"),
+        ))
+        .group(vec![
+            SheetRow::action(
+                "mobile-focus-30m",
+                I::Clock,
+                store.tr("settingsNotificationsFocusPause30m"),
+                move || {
+                    store.trigger_haptic(Haptic::Selection);
+                    close();
+                    store.set_focus_duration_mins(30);
+                },
+            ),
+            SheetRow::action(
+                "mobile-focus-1h",
+                I::Clock,
+                store.tr("settingsNotificationsFocusPause1h"),
+                move || {
+                    store.trigger_haptic(Haptic::Selection);
+                    close();
+                    store.set_focus_duration_mins(60);
+                },
+            ),
+            SheetRow::action(
+                "mobile-focus-2h",
+                I::Clock,
+                store.tr("settingsNotificationsFocusPause2h"),
+                move || {
+                    store.trigger_haptic(Haptic::Selection);
+                    close();
+                    store.set_focus_duration_mins(120);
+                },
+            ),
+            SheetRow::action(
+                "mobile-focus-tomorrow",
+                I::Moon,
+                store.tr("settingsNotificationsFocusUntilTomorrow"),
+                move || {
+                    store.trigger_haptic(Haptic::Selection);
+                    close();
+                    store.set_focus_until_tomorrow();
+                },
+            ),
+        ]);
+
+    if focus_on {
+        spec = spec.group(vec![
+            SheetRow::action(
+                "mobile-focus-resume",
+                I::Bell,
+                store.tr("mobileProfileFocusResumeNow"),
+                move || {
+                    store.trigger_haptic(Haptic::Selection);
+                    close();
+                    store.clear_focus();
+                },
+            )
+            .with_badge_tone(SheetBadgeTone::Accent),
+        ]);
+    }
+
+    oarchat_bottom_sheet_overlay(
+        Some("mobile-focus-sheet-backdrop"),
+        None,
+        spec,
+        vp,
+        move || {
+            let c = store.viewport.get().chrome;
+            (c.safe_left, c.safe_right, c.safe_bottom)
+        },
+        close,
+    )
+}
+
+/// Centered confirmation dialog for bulk marking all unread direct messages as read.
+pub(crate) fn overlay_confirm_mark_all_dms_read(store: ClientStore, vp: ViewportProfile) -> View {
+    let close = move || store.overlay.set(None);
+    oarchat_confirm_dialog(
+        "confirm-mark-all-dms-read",
+        &store.tr("mobileMessagesMarkAllReadConfirmTitle"),
+        &store.tr("mobileMessagesMarkAllReadConfirmBody"),
+        store.t("cancel"),
+        store.t("mobileMessagesMarkAllRead"),
+        true,
+        vp,
+        close,
+        move || {
+            store.overlay.set(None);
+            let unread_dm_ids: Vec<uuid::Uuid> = store.channels.with_untracked(|chs| {
+                chs.iter()
+                    .filter(|c| c.kind == "dm" && (c.unread_count > 0 || c.mention_count > 0))
+                    .map(|c| c.id)
+                    .collect()
+            });
+            if !unread_dm_ids.is_empty() {
+                crate::live_api_ext::mark_channels_read_bulk(store, unread_dm_ids);
+            }
+            store.show_toast(
+                store.tr("mobileMessagesMarkedAllReadToast"),
+                OpsToastTone::Success,
+            );
+        },
+    )
+}

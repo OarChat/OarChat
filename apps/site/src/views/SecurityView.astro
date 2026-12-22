@@ -1,0 +1,224 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+import SecurityArchitectureVisual from '../components/SecurityArchitectureVisual.astro';
+import QuietSpotArt from '../components/QuietSpotArt.astro';
+import { SECURITY_PAGE } from '../data/growthPages';
+import { UI_COPY } from '../lib/i18n';
+import {
+  buildBreadcrumbNode,
+  buildCoreGraph,
+  buildFaqNode,
+  buildTechArticleNode,
+  wrapJsonLdGraph,
+} from '../lib/seo';
+import { SITE_URL, SUPPORT_EMAIL, SUPPORT_MAILTO, localizePath, type Locale } from '../lib/site';
+
+interface Props {
+  locale: Locale;
+}
+
+const { locale } = Astro.props;
+const isZh = locale === 'zh';
+const data = SECURITY_PAGE[locale];
+const copy = UI_COPY[locale];
+const origin = Astro.site?.origin ?? SITE_URL;
+const canonicalPath = localizePath('/security/', locale);
+const canonicalUrl = new URL(canonicalPath, origin).toString();
+const markdownPath = '/security.md';
+
+const jsonLd = wrapJsonLdGraph([
+  ...buildCoreGraph(locale, origin),
+  buildTechArticleNode({
+    headline: data.title,
+    description: data.description,
+    url: canonicalUrl,
+    locale,
+    origin,
+  }),
+  buildBreadcrumbNode([
+    { name: copy.common.home, url: new URL(localizePath('/', locale), origin).toString() },
+    { name: isZh ? '安全架构与 EU GDPR' : 'Security & EU GDPR', url: canonicalUrl },
+  ]),
+  buildFaqNode(data.faqs, locale),
+]);
+---
+
+<BaseLayout
+  title={data.title}
+  description={data.description}
+  locale={locale}
+  canonicalPath={canonicalPath}
+  ogType="article"
+  markdownPath={markdownPath}
+  jsonLd={jsonLd}
+>
+  <article>
+    <section class="page-hero">
+      <div class="shell">
+        <nav aria-label="Breadcrumb" style="font-size: 12.5px; color: var(--ink-3); margin-bottom: 18px;">
+          <a href={localizePath('/', locale)}>{copy.common.home}</a> /
+          <span style="color: var(--ink);">{isZh ? '安全、EU GDPR 与零 SSO 税' : 'Security, EU GDPR & SSO'}</span>
+        </nav>
+
+        <div class="section-kicker hero-enter hero-enter-1">{data.eyebrow}</div>
+        <h1 class="page-title hero-enter hero-enter-2" style="text-wrap: balance;">{data.h1}</h1>
+
+        <aside class="verdict-box hero-enter hero-enter-3" style="margin-top: 24px;" aria-label={copy.common.verdict}>
+          <div class="verdict-label">{copy.common.verdict}</div>
+          <p style="margin: 0; font-size: 15px; color: var(--ink-2); line-height: 1.72;">{data.verdict}</p>
+        </aside>
+
+        <div style="margin-top: 24px;">
+          <SecurityArchitectureVisual locale={locale} />
+        </div>
+      </div>
+    </section>
+
+    <section class="band-ruled" aria-labelledby="pillars-heading">
+      <div class="shell" data-reveal>
+        <div class="section-kicker">{isZh ? '三大可核验安全支柱' : 'Verifiable Security Pillars'}</div>
+        <h2 id="pillars-heading" class="section-heading" style="margin-bottom: 24px;">
+          {isZh ? '欧盟主权机房、跨云加密备份与零窥探架构' : 'EU-owned infrastructure, off-site backups & architectural privacy'}
+        </h2>
+
+        <div class="hairline-grid" style="grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));">
+          {
+            data.pillars.map((p, idx) => (
+              <div class="hairline-cell" data-spotlight>
+                <div class="mono" style="font-size: 10.5px; font-weight: 600; color: var(--accent); letter-spacing: 0.06em; margin-bottom: 6px;">
+                  {p.tag}
+                </div>
+                <QuietSpotArt kind={idx === 0 ? 'eu-ring' : idx === 1 ? 'r2-backup' : 'zero-peek'} />
+                <h3 style="margin: 0 0 10px; font-size: 18px; letter-spacing: -0.02em;">{p.title}</h3>
+                <p style="margin: 0 0 14px; font-size: 14px; color: var(--ink-2); line-height: 1.65;">{p.body}</p>
+                <ul style="margin: 0; padding-left: 18px; display: grid; gap: 8px; font-size: 13.5px; color: var(--ink-2); line-height: 1.58;">
+                  {p.bullets.map((b) => <li>{b}</li>)}
+                </ul>
+              </div>
+            ))
+          }
+        </div>
+      </div>
+    </section>
+
+    <section class="band-ruled" aria-labelledby="sso-heading">
+      <div class="shell" data-reveal>
+        <div class="section-kicker">{isZh ? '全系零 SSO 税' : 'Zero SSO Tax'}</div>
+        <h2 id="sso-heading" class="section-heading" style="margin-bottom: 12px;">
+          {isZh ? 'OIDC & SAML 2.0 企业单点登录支持矩阵' : 'OIDC & SAML 2.0 Enterprise SSO Support Matrix'}
+        </h2>
+        <p style="margin: 0 0 22px; max-width: 680px; font-size: 14.5px; color: var(--ink-2); line-height: 1.65;">
+          {
+            isZh
+              ? '安全登录不应成为按人头敲竹杠的借口。OarChat 在 Cloud Business（$948/年一口价）包含全员 SAML 2.0 / OIDC SSO、SCIM 自动同步与离职一键熔断，零按席位 SSO 税。'
+              : 'Enterprise authentication should never double your bill per seat. OarChat includes SAML 2.0 / OIDC SSO, SCIM provisioning, and 1-click offboarding kill-switch flat-rate for unlimited seats on Cloud Business ($948/yr).'
+          }
+        </p>
+
+        <div class="table-wrap">
+          <table class="spec-table">
+            <thead>
+              <tr>
+                <th>{isZh ? '身份提供商（IdP）' : 'Identity Provider (IdP)'}</th>
+                <th>{isZh ? '支持协议' : 'Protocol'}</th>
+                <th>{isZh ? '开源自托管（AGPLv3）' : 'Self-Hosted (AGPLv3)'}</th>
+                <th>{isZh ? '官方托管云 Business' : 'Cloud Business'}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {
+                data.ssoRows.map((row) => (
+                  <tr>
+                    <td><strong>{row.provider}</strong></td>
+                    <td class="mono">{row.protocol}</td>
+                    <td class="col-oarchat"><strong>{row.mitSelfHost}</strong></td>
+                    <td class="col-oarchat">{row.cloudBusiness}</td>
+                  </tr>
+                ))
+              }
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="band-ruled" aria-labelledby="push-heading">
+      <div class="shell" data-reveal>
+        <div class="section-kicker">{isZh ? '私有部署移动推送架构' : 'Self-Hosted Mobile Push'}</div>
+        <h2 id="push-heading" class="section-heading" style="margin-bottom: 10px;">{data.pushTitle}</h2>
+        <p style="margin: 0 0 24px; max-width: 740px; font-size: 15px; color: var(--ink-2); line-height: 1.68;">
+          {data.pushBody}
+        </p>
+
+        <div class="hairline-grid" style="grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));">
+          {
+            data.pushSteps.map((st) => (
+              <div class="hairline-cell" data-spotlight>
+                <h3 style="margin: 0 0 8px; font-size: 16px; letter-spacing: -0.015em;">{st.label}</h3>
+                <p style="margin: 0; font-size: 14px; color: var(--ink-2); line-height: 1.62;">{st.detail}</p>
+              </div>
+            ))
+          }
+        </div>
+      </div>
+    </section>
+
+    <section class="band-ruled">
+      <div class="shell">
+        <div class="faq-centered" data-reveal>
+          <div class="faq-centered-head">
+            <div class="section-kicker" style="justify-content: center;">FAQ</div>
+            <h2 class="section-heading" style="margin-bottom: 0;">
+              {isZh ? '安全、GDPR 与合规常见问题' : 'Security, GDPR & Compliance FAQ'}
+            </h2>
+          </div>
+          <div class="faq-list">
+            {
+              data.faqs.map((item, i) => (
+                <details class="faq-item" open={i === 0}>
+                  <summary>{item.question}</summary>
+                  <p class="faq-answer">{item.answer}</p>
+                </details>
+              ))
+            }
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="band-ruled cta-band">
+      <div class="shell" data-reveal>
+        <h2 class="section-heading" style="margin-bottom: 12px;">
+          {isZh ? '需要欧盟 DPA、定制合规文档或 AGPLv3 商业免除评估？' : 'Need our GDPR DPA, enterprise compliance pack, or AGPLv3 exemption?'}
+        </h2>
+        <p style="margin: 0 auto 24px; max-width: 560px; color: var(--ink-2); font-size: 15px;">
+          {
+            isZh
+              ? `直接联系原厂工程与安全支持团队 ${SUPPORT_EMAIL}，或免绑卡创建永久免费德国/欧盟 Cloud Free 工作区（5 GB）。`
+              : `Email our engineering & compliance team at ${SUPPORT_EMAIL}, or start a permanent $0 Germany/EU Cloud Free workspace (5 GB) today.`
+          }
+        </p>
+        <div style="display: flex; justify-content: center; gap: 10px; flex-wrap: wrap;">
+          <button
+            type="button"
+            class="btn btn-primary"
+            data-open-cloud-dialog={isZh ? 'Cloud Business · 欧盟原生托管' : 'Cloud Business · EU-Sovereign Hosting'}
+          >
+            <span>{isZh ? '开启欧盟原生工作区' : 'Launch EU-Sovereign Cloud'}</span>
+            <span class="btn-arrow" aria-hidden="true">→</span>
+          </button>
+          <a href={localizePath('/dpa/', locale)} class="btn">
+            {isZh ? '查看 GDPR DPA 与子处理商清单' : 'Read GDPR DPA & Subprocessors'}
+          </a>
+          <a href={localizePath('/privacy/', locale)} class="btn btn-ghost">
+            {isZh ? '隐私政策' : 'Privacy Policy'}
+          </a>
+          <a href="/.well-known/security.txt" class="btn btn-ghost mono">
+            security.txt
+          </a>
+          <a href={SUPPORT_MAILTO} class="btn btn-ghost mono">{SUPPORT_EMAIL}</a>
+        </div>
+      </div>
+    </section>
+  </article>
+</BaseLayout>

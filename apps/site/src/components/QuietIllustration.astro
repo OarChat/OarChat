@@ -1,0 +1,211 @@
+---
+import type { Locale } from '../lib/site';
+
+interface Props {
+  variant: 'calm-focus' | 'eu-sovereignty' | 'native-vs-electron' | 'single-binary-deploy';
+  locale: Locale;
+}
+
+const { variant, locale } = Astro.props;
+const isZh = locale === 'zh';
+---
+
+<div class="quiet-illus-wrap" aria-hidden="true">
+  {
+    variant === 'eu-sovereignty' && (
+      <svg class="quiet-illus-svg" viewBox="0 0 360 210" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <!-- Outer architectural brackets -->
+        <path d="M 38 36 H 24 V 168 H 38" stroke="var(--ink-4)" stroke-width="1.5" stroke-linecap="round" />
+        <path d="M 322 36 H 336 V 168 H 322" stroke="var(--ink-4)" stroke-width="1.5" stroke-linecap="round" />
+
+        <!-- Concentric EU GDPR rings -->
+        <circle class="svg-wave-mute" cx="180" cy="100" r="76" stroke="var(--ink-3)" stroke-width="1" stroke-dasharray="3 6" />
+        <circle class="svg-pulse-ring" cx="180" cy="100" r="54" stroke="var(--accent)" stroke-width="1.4" />
+
+        <!-- Left node: Germany / EU -->
+        <rect x="44" y="76" width="66" height="48" rx="11" fill="var(--paper-2)" stroke="var(--line-strong)" />
+        <text x="77" y="97" text-anchor="middle" fill="var(--ink)" font-size="10.5" font-weight="650" font-family="ui-monospace, monospace">DE · EU</text>
+        <text x="77" y="112" text-anchor="middle" fill="var(--ink-3)" font-size="8.5" font-family="ui-monospace, monospace">EU GDPR</text>
+
+        <!-- Right node: Cloudflare R2 EU encrypted backup -->
+        <rect x="250" y="76" width="66" height="48" rx="11" fill="var(--paper-2)" stroke="var(--line-strong)" />
+        <text x="283" y="97" text-anchor="middle" fill="var(--ink)" font-size="10.5" font-weight="650" font-family="ui-monospace, monospace">R2 EU</text>
+        <text x="283" y="112" text-anchor="middle" fill="var(--ink-3)" font-size="8.5" font-family="ui-monospace, monospace">AES-256</text>
+
+        <!-- Animated encrypted flow lines -->
+        <line class="svg-flow" x1="112" y1="100" x2="146" y2="100" stroke="var(--accent)" stroke-width="1.6" stroke-linecap="round" />
+        <line class="svg-flow" x1="214" y1="100" x2="248" y2="100" stroke="var(--accent)" stroke-width="1.6" stroke-linecap="round" />
+
+        <!-- Center floating Tide Slate sovereignty shield -->
+        <g class="svg-float">
+          <rect x="148" y="64" width="64" height="72" rx="16" fill="var(--accent)" />
+          <path
+            d="M 180 78 L 196 84.5 V 98 C 196 108.5 189.2 116.5 180 120 C 170.8 116.5 164 108.5 164 98 V 84.5 L 180 78 Z"
+            stroke="#ffffff"
+            stroke-width="1.8"
+            fill="rgba(255,255,255,0.12)"
+          />
+          <path
+            class="svg-check-draw"
+            d="M 173.5 99.5 L 178 104 L 187 95"
+            stroke="#ffffff"
+            stroke-width="2.1"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
+        </g>
+
+        <!-- Bottom crisp mono caption -->
+        <text x="180" y="190" text-anchor="middle" fill="var(--ink-3)" font-size="9.5" font-family="ui-monospace, monospace">
+          {isZh ? 'EU GDPR 原生托管 · 0 美国 CLOUD Act · 零窥探' : 'EU GDPR NATIVE · 0 US CLOUD ACT · ZERO-PEEK'}
+        </text>
+      </svg>
+    )
+  }
+
+  {
+    variant === 'native-vs-electron' && (
+      <svg class="quiet-illus-svg" viewBox="0 0 360 210" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <!-- Main comparison capsule -->
+        <rect x="34" y="24" width="292" height="92" rx="14" fill="var(--paper-2)" stroke="var(--line-strong)" />
+
+        <!-- Electron 1.24 GB bar -->
+        <text x="52" y="47" fill="var(--ink-3)" font-size="9" font-family="ui-monospace, monospace">
+          {isZh ? 'Electron 套壳（5 个浏览器进程）' : 'Electron Wrapper (5 Browser Processes)'}
+        </text>
+        <rect x="52" y="55" width="214" height="10" rx="5" fill="var(--line-strong)" />
+        <text x="275" y="63.5" fill="var(--ink-3)" font-size="9.5" font-weight="600" font-family="ui-monospace, monospace">1.24G</text>
+
+        <!-- OarChat 55 MB animated bar -->
+        <text x="52" y="85" fill="var(--accent)" font-size="9" font-weight="650" font-family="ui-monospace, monospace">
+          {isZh ? 'OarChat Pure Rust 真原生' : 'OarChat Pure Rust Native'}
+        </text>
+        <rect x="52" y="92" width="214" height="10" rx="5" fill="var(--paper-3)" />
+        <rect class="svg-bar-grow" x="52" y="92" width="32" height="10" rx="5" fill="var(--accent)" />
+        <circle cx="84" cy="97" r="3" fill="var(--accent)" />
+        <text x="95" y="100.5" fill="var(--accent)" font-size="10" font-weight="700" font-family="ui-monospace, monospace">55 MB</text>
+
+        <!-- Connecting sync arcs down to 3 native devices -->
+        <path class="svg-flow" d="M 118 118 V 136" stroke="var(--ink-3)" stroke-width="1.3" stroke-linecap="round" />
+        <path class="svg-flow" d="M 188 118 V 136" stroke="var(--accent)" stroke-width="1.5" stroke-linecap="round" />
+        <path class="svg-flow" d="M 248 118 V 136" stroke="var(--ink-3)" stroke-width="1.3" stroke-linecap="round" />
+
+        <!-- Laptop wireframe -->
+        <rect x="74" y="140" width="84" height="44" rx="6" fill="var(--paper)" stroke="var(--ink-3)" stroke-width="1.4" />
+        <line x1="62" y1="189" x2="170" y2="189" stroke="var(--ink-3)" stroke-width="1.5" stroke-linecap="round" />
+        <text x="116" y="166" text-anchor="middle" fill="var(--ink-3)" font-size="8.5" font-family="ui-monospace, monospace">Mac/Win/Linux</text>
+
+        <!-- Tablet wireframe -->
+        <rect x="176" y="142" width="38" height="46" rx="6" fill="var(--paper)" stroke="var(--ink-3)" stroke-width="1.4" />
+        <circle cx="195" cy="182" r="1.6" fill="var(--ink-3)" />
+
+        <!-- Native Phone wireframe highlighted in Tide Slate -->
+        <g class="svg-float">
+          <rect x="232" y="146" width="28" height="42" rx="6" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.6" />
+          <line x1="241" y1="181" x2="251" y2="181" stroke="var(--accent)" stroke-width="1.6" stroke-linecap="round" />
+        </g>
+
+        <!-- Crisp 0ms pill -->
+        <rect x="272" y="156" width="52" height="22" rx="11" fill="var(--paper)" stroke="var(--accent)" stroke-opacity="0.45" />
+        <text x="298" y="170.5" text-anchor="middle" fill="var(--accent)" font-size="9.5" font-weight="700" font-family="ui-monospace, monospace">0 ms</text>
+      </svg>
+    )
+  }
+
+  {
+    variant === 'single-binary-deploy' && (
+      <svg class="quiet-illus-svg" viewBox="0 0 360 210" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <!-- Bracket frame -->
+        <path d="M 34 36 H 22 V 168 H 34" stroke="var(--ink-4)" stroke-width="1.5" stroke-linecap="round" />
+        <path d="M 326 36 H 338 V 168 H 326" stroke="var(--ink-4)" stroke-width="1.5" stroke-linecap="round" />
+
+        <!-- Top flow arc -->
+        <path class="svg-flow" d="M 110 74 C 148 34, 212 34, 250 74" stroke="var(--accent)" stroke-width="1.5" stroke-linecap="round" />
+        <path class="svg-flow-rev" d="M 250 128 C 212 164, 148 164, 110 128" stroke="var(--ink-3)" stroke-width="1.3" stroke-linecap="round" />
+
+        <!-- Left node: Single Rust Binary -->
+        <g class="svg-float">
+          <rect x="44" y="68" width="84" height="66" rx="14" fill="var(--accent)" />
+          <rect x="64" y="84" width="44" height="12" rx="4" stroke="#ffffff" stroke-width="1.4" fill="rgba(255,255,255,0.14)" />
+          <circle cx="72" cy="90" r="1.8" fill="#ffffff" />
+          <text x="86" y="118" text-anchor="middle" fill="#ffffff" font-size="9.5" font-weight="700" font-family="ui-monospace, monospace">oarchat</text>
+        </g>
+
+        <!-- Center pill -->
+        <rect x="148" y="88" width="64" height="26" rx="13" fill="var(--paper)" stroke="var(--line-strong)" />
+        <text x="180" y="104.5" text-anchor="middle" fill="var(--accent)" font-size="9.5" font-weight="700" font-family="ui-monospace, monospace">5 min</text>
+
+        <!-- Right stack: PG16 + S3/R2 -->
+        <rect x="234" y="62" width="82" height="34" rx="9" fill="var(--paper-2)" stroke="var(--line-strong)" />
+        <circle cx="248" cy="79" r="3" fill="var(--green)" />
+        <text x="282" y="82.5" text-anchor="middle" fill="var(--ink)" font-size="10" font-weight="650" font-family="ui-monospace, monospace">PG 16</text>
+
+        <rect x="234" y="106" width="82" height="34" rx="9" fill="var(--paper-2)" stroke="var(--line-strong)" />
+        <circle cx="248" cy="123" r="3" fill="var(--accent)" />
+        <text x="282" y="126.5" text-anchor="middle" fill="var(--ink)" font-size="10" font-weight="650" font-family="ui-monospace, monospace">S3 / R2</text>
+
+        <text x="180" y="189" text-anchor="middle" fill="var(--ink-3)" font-size="9.5" font-family="ui-monospace, monospace">
+          {isZh ? 'Docker Compose 2 容器一键启动 · 欧洲 VPS $14–$32/月' : 'DOCKER COMPOSE 2 CONTAINERS · EU VPS $14–$32/MO'}
+        </text>
+      </svg>
+    )
+  }
+
+  {
+    variant === 'calm-focus' && (
+      <svg class="quiet-illus-svg" viewBox="0 0 360 210" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <!-- Serene concentric focus ripples -->
+        <circle class="svg-wave-mute" cx="180" cy="100" r="78" stroke="var(--ink-3)" stroke-width="1.1" stroke-dasharray="3 6" />
+        <circle class="svg-wave-mute" cx="180" cy="100" r="56" stroke="var(--ink-3)" stroke-width="1.1" />
+        <circle class="svg-pulse-ring" cx="180" cy="100" r="34" stroke="var(--accent)" stroke-width="1.5" />
+
+        <!-- Quiet floating workspace context nodes -->
+        <rect x="34" y="42" width="76" height="32" rx="10" fill="var(--paper-2)" stroke="var(--line-strong)" />
+        <text x="72" y="61.5" text-anchor="middle" fill="var(--ink-2)" font-size="9.5" font-weight="600" font-family="ui-monospace, monospace">
+          {isZh ? '# 频道话题' : '# Channels'}
+        </text>
+
+        <rect x="250" y="42" width="76" height="32" rx="10" fill="var(--paper-2)" stroke="var(--line-strong)" />
+        <text x="288" y="61.5" text-anchor="middle" fill="var(--ink-2)" font-size="9.5" font-weight="600" font-family="ui-monospace, monospace">
+          {isZh ? '⌘K 永久历史' : '⌘K Forever'}
+        </text>
+
+        <rect x="34" y="128" width="76" height="32" rx="10" fill="var(--paper-2)" stroke="var(--line-strong)" />
+        <text x="72" y="147.5" text-anchor="middle" fill="var(--ink-2)" font-size="9.5" font-weight="600" font-family="ui-monospace, monospace">
+          {isZh ? '55 MB 原生' : '55 MB RAM'}
+        </text>
+
+        <rect x="250" y="128" width="76" height="32" rx="10" fill="var(--paper-2)" stroke="var(--line-strong)" />
+        <text x="288" y="147.5" text-anchor="middle" fill="var(--green)" font-size="9.5" font-weight="600" font-family="ui-monospace, monospace">
+          {isZh ? '$0 / 席位' : '$0 / Seat'}
+        </text>
+
+        <!-- Animated dotted paths converging calmly to center -->
+        <path class="svg-flow" d="M 112 58 L 154 84" stroke="var(--accent)" stroke-width="1.4" stroke-linecap="round" />
+        <path class="svg-flow" d="M 248 58 L 206 84" stroke="var(--accent)" stroke-width="1.4" stroke-linecap="round" />
+        <path class="svg-flow-rev" d="M 112 144 L 154 116" stroke="var(--ink-3)" stroke-width="1.3" stroke-linecap="round" />
+        <path class="svg-flow-rev" d="M 248 144 L 206 116" stroke="var(--ink-3)" stroke-width="1.3" stroke-linecap="round" />
+
+        <!-- Center Tide Slate focus core -->
+        <g class="svg-float">
+          <circle cx="180" cy="100" r="28" fill="var(--accent)" />
+          <text
+            x="180"
+            y="108"
+            text-anchor="middle"
+            fill="#ffffff"
+            font-size="22"
+            font-weight="650"
+            font-family="-apple-system, BlinkMacSystemFont, Inter, sans-serif"
+          >
+            @
+          </text>
+        </g>
+
+        <text x="180" y="192" text-anchor="middle" fill="var(--ink-3)" font-size="9.5" font-family="ui-monospace, monospace">
+          {isZh ? '安静默认 · 离线可用 · 全档位无限成员' : 'QUIET DEFAULTS · OFFLINE READY · UNLIMITED MEMBERS'}
+        </text>
+      </svg>
+    )
+  }
+</div>

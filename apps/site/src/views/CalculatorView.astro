@@ -1,0 +1,297 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+import SlackCalculator from '../components/SlackCalculator.astro';
+import CostTrajectoryChart from '../components/CostTrajectoryChart.astro';
+import { UI_COPY } from '../lib/i18n';
+import {
+  buildBreadcrumbNode,
+  buildCoreGraph,
+  buildFaqNode,
+  buildWebApplicationNode,
+  wrapJsonLdGraph,
+  type FaqItem,
+} from '../lib/seo';
+import { SITE_URL, localizePath, type Locale } from '../lib/site';
+
+interface Props {
+  locale: Locale;
+}
+
+const { locale } = Astro.props;
+const isZh = locale === 'zh';
+const copy = UI_COPY[locale];
+const origin = Astro.site?.origin ?? SITE_URL;
+const canonicalPath = localizePath('/tools/slack-cost-calculator/', locale);
+const canonicalUrl = new URL(canonicalPath, origin).toString();
+
+const title = isZh
+  ? '2026 Slack 收费拆解与成本计算器 — 一口价测算'
+  : 'Slack Pricing (2026) & Cost Calculator — Escape Seat Taxes';
+const description = isZh
+  ? '2026 Slack 全档位真实价格与 SSO 税拆解：输入人数实时测算从 Slack 免费 90 天限制/按人头年费切换到无限成员 OarChat 每年能省多少钱。'
+  : 'How much does Slack cost in 2026? Compare Free (90-day limit), Slack Pro pricing ($7.25–$8.75) & Business+ SSO tax vs flat OarChat.';
+
+const verdict = isZh
+  ? '2026 年 Slack 真实收费拆解：免费版仅显示最近 90 天聊天与文件；Slack Pro 按人头收 $7.25/人/月（年付）或 $8.75/人/月（月付）且不含 SAML 单点登录；只要开启 Okta / Google / 微软 SAML SSO，就必须全员升级 $12.50–$15/人/月 的 Business+。对比之下，OarChat 永不按人头收费（开源自托管 AGPLv3 $0、Cloud Free 5 GB $0 永久免费、Cloud Team $288/年、Cloud Business $948/年含全员 SSO/SCIM），30–100 人团队每年通常立省 88%–96%。'
+  : 'Slack 2026 pricing summary: Slack Free hides messages and files older than 90 days. Slack Pro pricing starts at $7.25/user/mo billed annually ($8.75 monthly) and excludes SAML SSO. Requiring Okta, Google, or Microsoft SAML SSO forces every seat onto Business+ at $12.50–$15/user/mo ($7,500–$18,000/yr for 50–100 people). OarChat charges $0/seat: $0 AGPLv3 Self-Hosted, permanent $0 Cloud Free (5 GB), $288/yr Cloud Team, or $948/yr Cloud Business with unlimited SSO/SCIM.';
+
+const slackTiers = isZh
+  ? [
+      {
+        tier: 'Slack Free',
+        perSeat: '$0',
+        cost50: '$0（90 天历史锁定）',
+        cost100: '$0（90 天历史锁定）',
+        catch: '超过 90 天的消息与文件全部隐藏不可搜；仅限 10 个外部应用接入；无 SAML SSO。',
+      },
+      {
+        tier: 'Slack Pro',
+        perSeat: '$7.25 年付 / $8.75 月付',
+        cost50: '$4,350 – $5,250 / 年',
+        cost100: '$8,700 – $10,500 / 年',
+        catch: '不支持 SAML SSO；多频道外部客户与外包直接按正式席位计费；团队每招一人账单自动上涨。',
+      },
+      {
+        tier: 'Slack Business+（含 SSO）',
+        perSeat: '$12.50 年付 / $15.00 月付',
+        cost50: '$7,500 – $9,000 / 年',
+        cost100: '$15,000 – $18,000 / 年',
+        catch: '为了开企业 SAML 单点登录必须全员升级（典型 SSO 税）；不含独立欧盟数据主权自建。',
+      },
+      {
+        tier: 'OarChat Cloud Team / Business',
+        perSeat: '$0 / 人（工作区一口价）',
+        cost50: '$288 / 年（Team）或 $948（含 SSO）',
+        cost100: '$288 / 年（Team）或 $948（含 SSO）',
+        catch: '不限成员与永久历史、德国/欧盟机房 + R2 欧盟存储、零按席位 SSO 税（创始前 100 名 Team $199/年）；另有 Cloud Free 5 GB $0 与 AGPLv3 开源自托管 $0。',
+        highlight: true,
+      },
+    ]
+  : [
+      {
+        tier: 'Slack Free',
+        perSeat: '$0',
+        cost50: '$0 (90-day cutoff)',
+        cost100: '$0 (90-day cutoff)',
+        catch: 'Messages and files older than 90 days are hidden from search; capped integrations; no SAML SSO.',
+      },
+      {
+        tier: 'Slack Pro',
+        perSeat: '$7.25 annual / $8.75 monthly',
+        cost50: '$4,350 – $5,250 / yr',
+        cost100: '$8,700 – $10,500 / yr',
+        catch: 'No SAML SSO; multi-channel external guests count as paid seats; bill scales with every hire.',
+      },
+      {
+        tier: 'Slack Business+ (SSO)',
+        perSeat: '$12.50 annual / $15.00 monthly',
+        cost50: '$7,500 – $9,000 / yr',
+        cost100: '$15,000 – $18,000 / yr',
+        catch: 'Mandatory upgrade across the entire company just to enable Okta/Entra/Google SAML SSO (“SSO Tax”).',
+      },
+      {
+        tier: 'OarChat Cloud Team / Business',
+        perSeat: '$0 / seat (flat workspace)',
+        cost50: '$288 / yr (Team) · $948 (SSO)',
+        cost100: '$288 / yr (Team) · $948 (SSO)',
+        catch: 'Unlimited members, permanent history, Germany/EU hosting + R2 EU, zero per-seat SSO tax (Founding 100 Team $199/yr); plus permanent $0 Cloud Free (5 GB) & $0 AGPLv3 Self-Hosted.',
+        highlight: true,
+      },
+    ];
+
+const calcFaqs: FaqItem[] = isZh
+  ? [
+      {
+        question: '2026 年 Slack 到底要花多少钱？30 人和 100 人团队一年分别付多少？',
+        answer:
+          '按 2026 年标准牌价，30 人团队用 Slack Pro 年付约 $2,610/年（月付 $3,150），开 SAML SSO 升 Business+ 需 $4,500–$5,400/年；100 人团队则高达 $8,700–$18,000/年。换到 OarChat Cloud Team（$288/年，折 $24/月；创始前 100 名 $199/年），无论 30 人还是 100 人年费都固定不变；含全员 SSO/SCIM 的 Cloud Business 仅 $948/年，Cloud Free（5 GB）与 AGPLv3 开源自建均为 $0。',
+      },
+      {
+        question: '为什么很多创业公司觉得 Slack 太贵而选择迁走？',
+        answer:
+          '主要是三笔隐形成本叠加：① 免费版 90 天历史截断逼迫小团队早早付费；② 邀请多频道外包、实习生或甲方客户会直接按正式席位扣费；③ 只要需要企业单点登录（SSO）或合规导出，就必须全员升至 $12.50–$15/人/月 的 Business+。',
+      },
+      {
+        question: '什么是 Slack 的「SSO 税」，100 人团队每年要多付多少钱？',
+        answer:
+          'Slack Pro 不支持 SAML 单点登录。只要公司需要接入 Okta、Google Workspace 或微软 Entra ID SAML SSO，就必须将全员强制升级至 Business+。100 人团队因此年费飙升至 $15,000–$18,000，而 OarChat Cloud Business 一口价仅 $948/年，零按人头加价。',
+      },
+      {
+        question: 'OarChat 托管云不限成员人数，邀请外部客户和外包也会收费吗？',
+        answer:
+          '不会。Cloud Team 含无限单频道 Magic Link 外部访客，Cloud Business 含无限多频道外部访客与去品牌署名访客页，均不收取任何按人头席位费。',
+      },
+      {
+        question: '选择 AGPLv3 开源私有部署的实际服务器硬件成本大概是多少？',
+        answer:
+          '得益于 2 容器轻量架构（Rust + PostgreSQL 16），50–200 人团队在一台欧洲生产级 VPS（参考 $14–$32/月）上即可稳健运行，AGPLv3 开源软件授权永久 $0（含每月 1,500 条免费官方推送中继）；如需 50 万条/月官方手机推送中继，可按需选购 $9/月（$90/年）扩容包。',
+      },
+    ]
+  : [
+      {
+        question: 'How much does Slack actually cost for a 30-person or 100-person team in 2026?',
+        answer:
+          'At 2026 list prices, a 30-person team pays $2,610–$3,150/year on Slack Pro, or $4,500–$5,400/year on Business+ if SAML SSO is required. A 100-person team pays $8,700–$18,000/year. With OarChat Cloud Team ($288/yr · $24/mo; Founding 100 lock $199/yr), both a 30-person and a 100-person team pay the exact same flat workspace rate ($948/yr for Cloud Business with unlimited SSO/SCIM, or $0 on Cloud Free 5 GB & $0 AGPLv3 self-hosted).',
+      },
+      {
+        question: 'Why is Slack so expensive compared to flat-rate alternatives?',
+        answer:
+          'Three compounding traps drive Slack bills up fast: (1) the 90-day history cutoff on Free forces growing teams onto paid seats, (2) multi-channel freelancers and client guests often turn into full paid seats, and (3) basic security like SAML SSO triggers an entire-company jump to Business+ ($12.50–$15/user/mo).',
+      },
+      {
+        question: 'What is the “Slack SSO Tax” and how much does it cost a 100-person team?',
+        answer:
+          'Slack Pro ($7.25–$8.75/user/mo) excludes SAML SSO. Requiring Okta, Entra ID, or Google SAML forces your entire workspace onto Slack Business+ at $12.50–$15/user/mo—up to $18,000/year for 100 people. OarChat includes SAML 2.0 / OIDC SSO & SCIM for unlimited seats at a flat $948/yr on Cloud Business with zero per-seat markup.',
+      },
+      {
+        question: 'Can we invite clients, agencies, and freelancers to OarChat without paying per person?',
+        answer:
+          'Yes. Cloud Team includes unlimited single-channel Magic Link external guests and Cloud Business includes unlimited multi-channel guests with an unbranded portal—your flat fee never scales with headcount.',
+      },
+      {
+        question: 'What is the real infrastructure cost to self-host OarChat under AGPLv3?',
+        answer:
+          'Because OarChat runs in 2 lightweight containers (single Rust binary + PostgreSQL 16), a 50–200 person team runs smoothly on a European production VPS ($14–$32/mo). AGPLv3 Self-Hosted software is $0 forever (incl. 1,500 free/mo ID-Only mobile push relay alerts), with an optional $9/mo ($90/yr) Push Relay Pack for 500k alerts/mo.',
+      },
+    ];
+
+const jsonLd = wrapJsonLdGraph([
+  ...buildCoreGraph(locale, origin),
+  buildWebApplicationNode({
+    name: title,
+    description,
+    url: canonicalUrl,
+    locale,
+    origin,
+  }),
+  buildBreadcrumbNode([
+    { name: copy.common.home, url: new URL(localizePath('/', locale), origin).toString() },
+    { name: copy.nav.calculator, url: canonicalUrl },
+  ]),
+  buildFaqNode(calcFaqs, locale),
+]);
+---
+
+<BaseLayout
+  title={title}
+  description={description}
+  locale={locale}
+  canonicalPath={canonicalPath}
+  markdownPath="/tools/slack-cost-calculator.md"
+  jsonLd={jsonLd}
+>
+  <section class="page-hero">
+    <div class="shell">
+      <div class="section-kicker hero-enter hero-enter-1">
+        {isZh ? '2026 Slack 真实定价拆解 · 免费成本计算器' : '2026 Slack Pricing Breakdown · Free Cost Calculator'}
+      </div>
+      <h1 class="page-title hero-enter hero-enter-2" style="text-wrap: balance;">
+        {isZh ? (
+          <>
+            2026 Slack 到底要花多少钱？
+            <br />
+            一键算清席位与 SSO 税
+          </>
+        ) : (
+          'How much does Slack cost in 2026? Calculate your annual seat & SSO tax'
+        )}
+      </h1>
+      <p class="page-lead hero-enter hero-enter-3">{description}</p>
+
+      <aside class="verdict-box hero-enter hero-enter-4" style="margin-top: 22px;" aria-label={copy.common.verdict}>
+        <div class="verdict-label">{copy.common.verdict}</div>
+        <p style="margin: 0; font-size: 14.5px; color: var(--ink-2); line-height: 1.7;">{verdict}</p>
+      </aside>
+    </div>
+  </section>
+
+  <section class="band-ruled">
+    <div class="shell">
+      <SlackCalculator locale={locale} />
+
+      <div style="margin-top: 24px;">
+        <CostTrajectoryChart locale={locale} />
+      </div>
+
+      <div style="margin-top: 28px; display: flex; gap: 10px; flex-wrap: wrap;" data-reveal>
+        <a href={localizePath('/pricing/', locale)} class="btn btn-primary">
+          <span>{isZh ? '查看一口价无限成员方案' : 'View Unlimited-Member Pricing'}</span>
+          <span class="btn-arrow" aria-hidden="true">→</span>
+        </a>
+        <a href={localizePath('/migrate/from-slack/', locale)} class="btn">
+          {isZh ? '查看从 Slack 无损搬家指南' : 'How to Migrate From Slack'}
+        </a>
+        <a href={localizePath('/compare/slack/', locale)} class="btn btn-ghost">
+          {isZh ? '查看 OarChat vs Slack 完整对比' : 'OarChat vs Slack Comparison'}
+        </a>
+      </div>
+    </div>
+  </section>
+
+  <!-- Structured 2026 Slack Pricing Breakdown Table (High-Intent SEO + GEO Fact Table) -->
+  <section class="band-ruled" aria-labelledby="slack-pricing-table-heading">
+    <div class="shell" data-reveal>
+      <div class="section-kicker">{isZh ? '2026 公开牌价全景对比' : '2026 List Price Comparison'}</div>
+      <h2 id="slack-pricing-table-heading" class="section-heading" style="margin-bottom: 12px;">
+        {isZh ? 'Slack 各档位真实年费 vs OarChat 一口价工作区' : 'Slack Free, Pro & Business+ annual bills vs flat-rate OarChat'}
+      </h2>
+      <p style="margin: 0 0 24px; max-width: 680px; font-size: 14.5px; color: var(--ink-2); line-height: 1.65;">
+        {
+          isZh
+            ? '下面直接列出 50 人与 100 人团队在 Slack 各档位的年度实际支出（含月付/年付区间）以及最容易踩坑的隐藏限制。'
+            : 'Real annual totals for 50-person and 100-person teams across Slack’s 2026 tiers—alongside the exact limits (90-day cutoff, guest billing, SSO tax) that trigger surprise renewals.'
+        }
+      </p>
+
+      <div class="table-wrap">
+        <table class="spec-table">
+          <thead>
+            <tr>
+              <th>{isZh ? '方案档位' : 'Plan'}</th>
+              <th>{isZh ? '单价口径' : 'Published Rate'}</th>
+              <th>{isZh ? '50 人团队年费' : '50-Person Team / Yr'}</th>
+              <th>{isZh ? '100 人团队年费' : '100-Person Team / Yr'}</th>
+              <th>{isZh ? '关键限制与差异' : 'Key Limits & Gotchas'}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {
+              slackTiers.map((row) => (
+                <tr>
+                  <td class={row.highlight ? 'col-oarchat' : ''}><strong>{row.tier}</strong></td>
+                  <td class={`tabular ${row.highlight ? 'col-oarchat' : ''}`}>{row.perSeat}</td>
+                  <td class={`tabular ${row.highlight ? 'col-oarchat' : ''}`}>{row.cost50}</td>
+                  <td class={`tabular ${row.highlight ? 'col-oarchat' : ''}`}>{row.cost100}</td>
+                  <td class={row.highlight ? 'col-oarchat' : ''}>{row.catch}</td>
+                </tr>
+              ))
+            }
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section class="band-ruled">
+    <div class="shell">
+      <div class="faq-centered" data-reveal>
+        <div class="faq-centered-head">
+          <div class="section-kicker" style="justify-content: center;">FAQ</div>
+          <h2 class="section-heading" style="margin-bottom: 0;">
+            {isZh ? '关于 Slack 价格、90 天限制与 SSO 税的常见问题' : 'Slack Pricing, 90-Day Limit & SSO Tax FAQ'}
+          </h2>
+        </div>
+        <div class="faq-list">
+          {
+            calcFaqs.map((item, i) => (
+              <details class="faq-item" open={i === 0}>
+                <summary>{item.question}</summary>
+                <p class="faq-answer">{item.answer}</p>
+              </details>
+            ))
+          }
+        </div>
+      </div>
+    </div>
+  </section>
+</BaseLayout>

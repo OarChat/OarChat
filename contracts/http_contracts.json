@@ -1,0 +1,936 @@
+{
+  "auth_response": {
+    "expires_at": "2026-12-06T13:00:00Z",
+    "refresh_expires_at": "2027-01-05T12:00:00Z",
+    "refresh_token": "oart_contract_refresh_token_sample_0123456789",
+    "session_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.contract.signature",
+    "user": {
+      "avatar_file_id": "66666666-6666-4666-8666-666666666666",
+      "display_name": "Alice",
+      "email": "alice@oarchat.com",
+      "email_verified": true,
+      "id": "11111111-1111-4111-8111-111111111111",
+      "profile_version": 2,
+      "title": "Principal"
+    },
+    "workspaces": [
+      {
+        "id": "33333333-3333-4333-8333-333333333333",
+        "name": "Acme Studio",
+        "slug": "acme-studio",
+        "version": 1
+      }
+    ]
+  },
+  "billing_checkout_session": {
+    "checkout_url": "https://pancake.waffo.ai/store/oarchat/checkout/cs_contract_001?test=true",
+    "environment": "test",
+    "expires_at": "2026-12-07T12:00:00Z",
+    "plan_change": false,
+    "session_id": "cs_contract_001"
+  },
+  "billing_portal_link": {
+    "environment": "test",
+    "expires_at": "2026-12-06T13:00:00Z",
+    "portal_url": "https://pancake.waffo.ai/consumer/portal/store/STO_CONTRACT"
+  },
+  "channels": [
+    {
+      "can_manage": true,
+      "created_by": "11111111-1111-4111-8111-111111111111",
+      "id": "44444444-4444-4444-8444-444444444444",
+      "is_default": true,
+      "kind": "public",
+      "last_message_at": "2026-12-06T12:00:00Z",
+      "last_message_preview": {
+        "attachment_count": 1,
+        "attachment_kind": "file",
+        "sender_id": "11111111-1111-4111-8111-111111111111",
+        "sender_name": "Alice",
+        "seq": 7,
+        "text": "@Bob 请确认契约快照"
+      },
+      "last_read_seq": 6,
+      "last_seq": 7,
+      "name": "general",
+      "participants": [],
+      "pinned_count": 1,
+      "topic": "团队公告与架构同步",
+      "unread_count": 1,
+      "unread_mention_count": 1,
+      "workspace_id": "33333333-3333-4333-8333-333333333333"
+    },
+    {
+      "can_manage": false,
+      "id": "77777777-7777-4777-8777-777777777777",
+      "is_default": false,
+      "kind": "direct",
+      "last_message_at": "2026-12-06T12:00:00Z",
+      "last_message_preview": {
+        "attachment_count": 0,
+        "sender_id": "22222222-2222-4222-8222-222222222222",
+        "sender_name": "Bob",
+        "seq": 3,
+        "text": "刚才测了下，现在后台切回来不掉线了"
+      },
+      "last_read_seq": 3,
+      "last_seq": 3,
+      "name": "dm-alice-bob",
+      "participants": [
+        {
+          "avatar_file_id": "66666666-6666-4666-8666-666666666666",
+          "display_name": "Alice",
+          "id": "11111111-1111-4111-8111-111111111111",
+          "online": true,
+          "profile_version": 2,
+          "status": null,
+          "title": "Principal"
+        },
+        {
+          "avatar_file_id": null,
+          "display_name": "Bob",
+          "id": "22222222-2222-4222-8222-222222222222",
+          "online": false,
+          "profile_version": 1,
+          "status": {
+            "emoji": "🎯",
+            "text": "Reviewing PR"
+          },
+          "title": "Staff Client"
+        }
+      ],
+      "pinned_count": 0,
+      "topic": "核心研发三人组",
+      "unread_count": 0,
+      "unread_mention_count": 0,
+      "workspace_id": "33333333-3333-4333-8333-333333333333"
+    }
+  ],
+  "clear_channel_history_response": {
+    "channel_id": "77777777-7777-4777-8777-777777777777",
+    "cleared_before_seq": 3,
+    "last_read_seq": 3,
+    "ok": true
+  },
+  "complete_file_upload_request": {
+    "height": 720,
+    "lease": "77777777-7777-4777-8777-777777777777",
+    "width": 1280
+  },
+  "complete_file_upload_response": {
+    "checksum": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "file_id": "66666666-6666-4666-8666-666666666666",
+    "height": 720,
+    "ok": true,
+    "size": 1024,
+    "thumbhash": "34IBBICXmGeIh4h3iIB4h7BweA==",
+    "width": 1280
+  },
+  "create_channel_export_request_default": {
+    "format": "",
+    "include_attachments": true
+  },
+  "create_personal_export_request_default": {
+    "format": "",
+    "include_attachments": true,
+    "include_messages": true,
+    "include_profile": true
+  },
+  "create_siem_token_request_default": {
+    "name": ""
+  },
+  "create_workspace_export_request_default": {
+    "include_attachments": true,
+    "scope": ""
+  },
+  "created_guest_response": {
+    "expires_at": "2026-12-06T12:00:00Z",
+    "guest": {
+      "channels": [
+        {
+          "id": "44444444-4444-4444-8444-444444444444",
+          "kind": "public",
+          "name": "general"
+        }
+      ],
+      "deactivated": false,
+      "display_name": "External Partner",
+      "email": "partner@client.example",
+      "guest_kind": "single_channel",
+      "joined_at": "2026-12-06T12:00:00Z",
+      "last_magic_link_expires_at": "2026-12-06T12:00:00Z",
+      "pending": false,
+      "user_id": "22222222-2222-4222-8222-222222222222"
+    },
+    "mail_queued": true
+  },
+  "created_siem_token": {
+    "item": {
+      "created_at": "2026-12-06T12:00:00Z",
+      "created_by": "11111111-1111-4111-8111-111111111111",
+      "creator_name": "Alice",
+      "id": "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+      "last_used_at": "2026-12-06T12:00:00Z",
+      "name": "Datadog Prod",
+      "token_prefix": "oar_siem_••••84f2",
+      "workspace_id": "33333333-3333-4333-8333-333333333333"
+    },
+    "token": "oar_siem_0123456789abcdef0123456789abcdef"
+  },
+  "created_workspace_invite": {
+    "code": "F5D2PUGT",
+    "invite": {
+      "code": "F5D2PUGT",
+      "created_at": "2026-12-06T12:00:00Z",
+      "created_by": "11111111-1111-4111-8111-111111111111",
+      "creator_name": "Alice",
+      "expires_at": "2026-12-13T12:00:00Z",
+      "id": "88888888-8888-4888-8888-888888888888",
+      "invite_url": "https://app.oarchat.com/invite/F5D2PUGT",
+      "max_uses": 20,
+      "note": "Design team onboarding",
+      "revoked_at": null,
+      "role": "member",
+      "used_count": 2
+    },
+    "invite_url": "https://app.oarchat.com/invite/F5D2PUGT"
+  },
+  "errors": {
+    "bad_request": {
+      "body": {
+        "code": "direct_channel_immutable",
+        "message": "私信频道不可修改"
+      },
+      "status": 400
+    },
+    "conflict": {
+      "body": {
+        "code": "channel_name_taken",
+        "message": "这个频道名已经存在"
+      },
+      "status": 409
+    },
+    "rate_limited": {
+      "body": {
+        "code": "rate_limited",
+        "message": "请求过于频繁，请稍后再试"
+      },
+      "status": 429
+    },
+    "unauthorized": {
+      "body": {
+        "code": "unauthorized",
+        "message": "登录已过期，请重新登录"
+      },
+      "status": 401
+    }
+  },
+  "export_consent_remind": {
+    "reminded_count": 6
+  },
+  "export_download_url": {
+    "direct_url": "https://r2.oarchat.example/exp-dddd?X-Amz-Expires=900",
+    "expires_at": "2026-12-06T12:15:00Z",
+    "fallback_url": "/v1/exports/dddddddd-dddd-4ddd-8ddd-dddddddddddd/download",
+    "file_name": "acme-studio-20261206.oar.tar.gz.enc",
+    "job_id": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "file_download_url_direct_response": {
+    "direct_url": "https://oarchat-1250000000.cos.ap-guangzhou.myqcloud.com/66666666-6666-4666-8666-666666666666?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Expires=1800&X-Amz-Signature=deadbeef",
+    "expires_at": "2026-12-06T12:30:00Z",
+    "fallback_url": "/v1/files/66666666-6666-4666-8666-666666666666",
+    "file_id": "66666666-6666-4666-8666-666666666666"
+  },
+  "file_download_url_fallback_response": {
+    "fallback_url": "/v1/files/66666666-6666-4666-8666-666666666666",
+    "file_id": "66666666-6666-4666-8666-666666666666"
+  },
+  "import_preview": {
+    "channels": [
+      {
+        "archived": false,
+        "category": "Engineering",
+        "conflict_channel_id": "44444444-4444-4444-8444-444444444444",
+        "conflict_channel_name": "general",
+        "default_action": "merge",
+        "default_selected": true,
+        "file_count": 18,
+        "kind": "public",
+        "message_count": 1200,
+        "name": "general",
+        "source_id": "C01GEN"
+      }
+    ],
+    "encrypted": false,
+    "estimated_attachment_bytes": 8388608,
+    "has_direct_messages": true,
+    "job": {
+      "can_rollback": false,
+      "completed_at": null,
+      "created_at": "2026-12-06T12:00:00Z",
+      "error_message": null,
+      "file_name": "acme-slack-export.zip",
+      "file_size_bytes": 12582912,
+      "id": "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+      "imported_channels": 10,
+      "imported_files": 64,
+      "imported_messages": 4200,
+      "imported_threads": 148,
+      "matched_users": 5,
+      "merged_channels": 2,
+      "placeholder_users": 3,
+      "progress_detail": "done",
+      "progress_pct": 0,
+      "requested_by": "11111111-1111-4111-8111-111111111111",
+      "requester_name": "Alice",
+      "rollback_expires_at": null,
+      "rolled_back_at": null,
+      "skipped_files": 0,
+      "source": "slack",
+      "stage": "parsing",
+      "status": "previewed",
+      "total_channels": 12,
+      "total_files": 64,
+      "total_messages": 4200,
+      "total_users": 8,
+      "warnings": [],
+      "workspace_id": "33333333-3333-4333-8333-333333333333"
+    },
+    "members": [
+      {
+        "deactivated": false,
+        "default_action": "match",
+        "display_name": "Alice",
+        "email": "alice@example.com",
+        "matched_display_name": "Alice",
+        "matched_user_id": "11111111-1111-4111-8111-111111111111",
+        "source_id": "U01ALICE",
+        "username": "alice"
+      }
+    ],
+    "team_filter": "engineering",
+    "teams": [
+      {
+        "channel_count": 6,
+        "display_name": "Engineering",
+        "file_count": 32,
+        "message_count": 2100,
+        "name": "engineering"
+      }
+    ],
+    "total_files": 64,
+    "total_messages": 4200,
+    "total_threads": 148,
+    "warnings": [],
+    "zulip_topic_mode": "thread"
+  },
+  "import_report": {
+    "batch_id": "ffffffff-ffff-4fff-8fff-ffffffffffff",
+    "created_channel_ids": [
+      "44444444-4444-4444-8444-444444444444"
+    ],
+    "job": {
+      "can_rollback": true,
+      "completed_at": "2026-12-06T12:02:00Z",
+      "created_at": "2026-12-06T12:00:00Z",
+      "error_message": null,
+      "file_name": "acme-slack-export.zip",
+      "file_size_bytes": 12582912,
+      "id": "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+      "imported_channels": 10,
+      "imported_files": 64,
+      "imported_messages": 4200,
+      "imported_threads": 148,
+      "matched_users": 5,
+      "merged_channels": 2,
+      "placeholder_users": 3,
+      "progress_detail": "done",
+      "progress_pct": 100,
+      "requested_by": "11111111-1111-4111-8111-111111111111",
+      "requester_name": "Alice",
+      "rollback_expires_at": "2026-12-07T12:00:00Z",
+      "rolled_back_at": null,
+      "skipped_files": 0,
+      "source": "slack",
+      "stage": "completed",
+      "status": "completed",
+      "total_channels": 12,
+      "total_files": 64,
+      "total_messages": 4200,
+      "total_users": 8,
+      "warnings": [],
+      "workspace_id": "33333333-3333-4333-8333-333333333333"
+    },
+    "merged_channel_ids": [],
+    "skipped_items": [
+      {
+        "kind": "file",
+        "name": "expired-remote.png",
+        "reason": "remote_url_unavailable"
+      }
+    ],
+    "warnings": []
+  },
+  "invite_preview": {
+    "code": "F5D2PUGT",
+    "email_restricted": false,
+    "expires_at": "2026-12-13T12:00:00Z",
+    "inviter_name": "Alice",
+    "member_count": 5,
+    "role": "member",
+    "workspace_name": "Acme Studio",
+    "workspace_slug": "acme-studio"
+  },
+  "mark_all_threads_read_response": {
+    "cursors": [
+      {
+        "last_read_seq": 8,
+        "root_message_id": "55555555-5555-4555-8555-555555555555"
+      }
+    ],
+    "marked_count": 2
+  },
+  "message_page": {
+    "has_more": true,
+    "messages": [
+      {
+        "body": {
+          "attachments": [
+            {
+              "file_id": "66666666-6666-4666-8666-666666666666",
+              "mime": "application/pdf",
+              "name": "spec.pdf",
+              "size": 2048
+            }
+          ],
+          "text": "@Bob 请确认契约快照"
+        },
+        "channel_id": "44444444-4444-4444-8444-444444444444",
+        "client_msg_id": "66666666-6666-4666-8666-666666666666",
+        "created_at": "2026-12-06T12:00:00Z",
+        "edited_at": null,
+        "id": "55555555-5555-4555-8555-555555555555",
+        "mentions": [
+          "22222222-2222-4222-8222-222222222222"
+        ],
+        "parent_id": null,
+        "pinned": false,
+        "rank": null,
+        "reactions": [
+          {
+            "count": 2,
+            "emoji": "👍",
+            "mine": true
+          }
+        ],
+        "reply_count": 1,
+        "saved": false,
+        "sender_id": "11111111-1111-4111-8111-111111111111",
+        "sender_name": "Alice",
+        "seq": 7,
+        "webhook": false
+      }
+    ]
+  },
+  "password_change_code_response": {
+    "cooldown_seconds": 60,
+    "email": "alice@example.com",
+    "expires_in_seconds": 600,
+    "ok": true
+  },
+  "personal_exports": {
+    "jobs": [
+      {
+        "channel_count": 38,
+        "completed_at": "2026-12-06T12:02:00Z",
+        "consented_dm_users": 0,
+        "created_at": "2026-12-06T12:00:00Z",
+        "encrypted": false,
+        "expires_at": "2026-12-07T12:00:00Z",
+        "file_count": 1940,
+        "file_name": "oarchat-personal-data-20261206.zip",
+        "format": "zip_html_jsonl",
+        "id": "dddddddd-dddd-4ddd-8ddd-dddddddddd01",
+        "include_attachments": true,
+        "max_file_bytes": 262144000,
+        "message_count": 142810,
+        "progress_detail": "ready",
+        "progress_pct": 100,
+        "requested_by": "11111111-1111-4111-8111-111111111111",
+        "requester_name": "Alice",
+        "scope": "personal",
+        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "size_bytes": 4096000,
+        "status": "ready"
+      },
+      {
+        "channel_count": 1,
+        "channel_id": "44444444-4444-4444-8444-444444444444",
+        "channel_name": "general",
+        "completed_at": "2026-12-06T12:02:00Z",
+        "consented_dm_users": 0,
+        "created_at": "2026-12-06T12:00:00Z",
+        "encrypted": false,
+        "expires_at": "2026-12-07T12:00:00Z",
+        "file_count": 1940,
+        "file_name": "general-20261206.html",
+        "format": "html",
+        "id": "dddddddd-dddd-4ddd-8ddd-dddddddddd02",
+        "include_attachments": true,
+        "max_file_bytes": 262144000,
+        "message_count": 142810,
+        "progress_detail": "ready",
+        "progress_pct": 100,
+        "requested_by": "11111111-1111-4111-8111-111111111111",
+        "requester_name": "Alice",
+        "scope": "channel",
+        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "size_bytes": 4096000,
+        "status": "ready",
+        "workspace_id": "33333333-3333-4333-8333-333333333333"
+      }
+    ],
+    "next_allowed_at": "2026-12-07T12:00:00Z",
+    "self_consented": true
+  },
+  "presign_direct_file_response": {
+    "direct_upload_headers": {
+      "content-type": "image/png",
+      "x-amz-checksum-sha256": "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+    },
+    "direct_upload_lease": "77777777-7777-4777-8777-777777777777",
+    "direct_upload_url": "https://s3.example.com/oarchat/66666666-6666-4666-8666-666666666666-77777777-7777-4777-8777-777777777777?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-SignedHeaders=content-length%3Bhost%3Bx-amz-checksum-sha256&X-Amz-Signature=deadbeef",
+    "expires_at": "2026-12-06T12:15:00Z",
+    "file_id": "66666666-6666-4666-8666-666666666666",
+    "upload_url": "/v1/files/66666666-6666-4666-8666-666666666666/content"
+  },
+  "presign_file_response": {
+    "expires_at": "2026-12-06T12:15:00Z",
+    "file_id": "66666666-6666-4666-8666-666666666666",
+    "upload_url": "/v1/files/66666666-6666-4666-8666-666666666666/content"
+  },
+  "preview_import_request": {
+    "passphrase": null,
+    "team_filter": "engineering",
+    "zulip_topic_mode": "thread"
+  },
+  "push_device": {
+    "environment": "sandbox",
+    "id": "66666666-6666-4666-8666-666666666666",
+    "locale": "zh",
+    "platform": "ios",
+    "provider": "apns",
+    "updated_at": "2026-12-06T12:00:00Z"
+  },
+  "reaction_response": {
+    "channel_id": "44444444-4444-4444-8444-444444444444",
+    "message_id": "55555555-5555-4555-8555-555555555555",
+    "reactions": [
+      {
+        "count": 2,
+        "emoji": "👍",
+        "mine": true
+      }
+    ]
+  },
+  "read_receipt": {
+    "channel_id": "44444444-4444-4444-8444-444444444444",
+    "last_read_seq": 7,
+    "user_id": "11111111-1111-4111-8111-111111111111"
+  },
+  "refresh_token_response": {
+    "expires_at": "2026-12-06T14:00:00Z",
+    "refresh_expires_at": "2027-01-05T13:00:00Z",
+    "refresh_token": "oart_contract_refresh_token_rotated_9876543210",
+    "session_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.contract.refreshed"
+  },
+  "register_push_device_request": {
+    "app_version": "1.0.0",
+    "bundle_id": "com.oarchat.app",
+    "device_name": "iPhone",
+    "environment": "sandbox",
+    "locale": "zh",
+    "platform": "ios",
+    "provider": "apns",
+    "timezone_offset_minutes": 480,
+    "token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "search_response": {
+    "messages": [
+      {
+        "body": {
+          "attachments": [
+            {
+              "file_id": "66666666-6666-4666-8666-666666666666",
+              "mime": "application/pdf",
+              "name": "spec.pdf",
+              "size": 2048
+            }
+          ],
+          "text": "@Bob 请确认契约快照"
+        },
+        "channel_id": "44444444-4444-4444-8444-444444444444",
+        "client_msg_id": "66666666-6666-4666-8666-666666666666",
+        "created_at": "2026-12-06T12:00:00Z",
+        "edited_at": null,
+        "id": "55555555-5555-4555-8555-555555555555",
+        "mentions": [
+          "22222222-2222-4222-8222-222222222222"
+        ],
+        "parent_id": null,
+        "pinned": false,
+        "rank": 0.875,
+        "reactions": [
+          {
+            "count": 2,
+            "emoji": "👍",
+            "mine": true
+          }
+        ],
+        "reply_count": 1,
+        "saved": false,
+        "sender_id": "11111111-1111-4111-8111-111111111111",
+        "sender_name": "Alice",
+        "seq": 7,
+        "webhook": false
+      }
+    ],
+    "total": 1
+  },
+  "send_email_invites_response": {
+    "failed": [
+      {
+        "code": "invalid_email",
+        "email": "bad-email",
+        "message": "邮箱格式不正确"
+      }
+    ],
+    "mail_ready": true,
+    "sent": [
+      {
+        "code": "ABCD2345",
+        "created_at": "2026-12-06T12:00:00Z",
+        "created_by": "11111111-1111-4111-8111-111111111111",
+        "creator_name": "Alice",
+        "expires_at": "2026-12-13T12:00:00Z",
+        "id": "99999999-9999-4999-8999-999999999999",
+        "invite_url": "https://app.oarchat.com/invite/ABCD2345",
+        "last_sent_at": "2026-12-06T12:00:00Z",
+        "max_uses": 1,
+        "note": "Welcome aboard",
+        "revoked_at": null,
+        "role": "member",
+        "target_email": "bob@oarchat.com",
+        "used_count": 0
+      }
+    ]
+  },
+  "start_import_request": {
+    "channel_overrides": [
+      {
+        "action": "merge",
+        "prefix": null,
+        "selected": true,
+        "source_id": "C01GEN"
+      }
+    ],
+    "include_direct_messages": false,
+    "member_overrides": [
+      {
+        "action": "match",
+        "source_id": "U01ALICE",
+        "target_user_id": "11111111-1111-4111-8111-111111111111"
+      }
+    ],
+    "passphrase": null,
+    "preserve_threads_reactions_pins": true,
+    "silent_import": true,
+    "slack_token": null,
+    "team_filter": "engineering",
+    "zulip_topic_mode": "thread"
+  },
+  "thread_read_receipt": {
+    "last_read_seq": 8,
+    "root_message_id": "55555555-5555-4555-8555-555555555555",
+    "user_id": "11111111-1111-4111-8111-111111111111"
+  },
+  "threads": [
+    {
+      "body": {
+        "attachments": [
+          {
+            "file_id": "66666666-6666-4666-8666-666666666666",
+            "mime": "application/pdf",
+            "name": "spec.pdf",
+            "size": 2048
+          }
+        ],
+        "text": "@Bob 请确认契约快照"
+      },
+      "channel_id": "44444444-4444-4444-8444-444444444444",
+      "channel_name": "general",
+      "client_msg_id": "66666666-6666-4666-8666-666666666666",
+      "created_at": "2026-12-06T12:00:00Z",
+      "edited_at": null,
+      "following": true,
+      "id": "55555555-5555-4555-8555-555555555555",
+      "last_reply_at": "2026-12-06T12:03:00Z",
+      "last_reply_attachment_kind": "image",
+      "last_reply_id": "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+      "last_reply_sender_id": "22222222-2222-4222-8222-222222222222",
+      "last_reply_sender_name": "Bob",
+      "last_reply_seq": 8,
+      "last_reply_text": "收到，已确认契约快照",
+      "mentions": [
+        "22222222-2222-4222-8222-222222222222"
+      ],
+      "parent_id": null,
+      "participant_ids": [
+        "11111111-1111-4111-8111-111111111111",
+        "22222222-2222-4222-8222-222222222222"
+      ],
+      "participant_names": [
+        "Alice",
+        "Bob"
+      ],
+      "pinned": false,
+      "rank": null,
+      "reactions": [
+        {
+          "count": 2,
+          "emoji": "👍",
+          "mine": true
+        }
+      ],
+      "reply_count": 1,
+      "saved": false,
+      "sender_id": "11111111-1111-4111-8111-111111111111",
+      "sender_name": "Alice",
+      "seq": 7,
+      "unread_reply_count": 1,
+      "webhook": false
+    }
+  ],
+  "unregister_push_device_request": {
+    "provider": "apns",
+    "token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "updated_workspace": {
+    "id": "33333333-3333-4333-8333-333333333333",
+    "name": "Acme Labs",
+    "slug": "acme-studio",
+    "version": 2
+  },
+  "user": {
+    "avatar_file_id": "66666666-6666-4666-8666-666666666666",
+    "display_name": "Alice",
+    "email": "alice@oarchat.com",
+    "email_verified": true,
+    "id": "11111111-1111-4111-8111-111111111111",
+    "profile_version": 2,
+    "title": "Principal"
+  },
+  "user_sessions": [
+    {
+      "created_at": "2026-12-06T12:00:00Z",
+      "current": true,
+      "device_name": "MacBook Pro · macOS",
+      "expires_at": "2027-01-05T12:00:00Z",
+      "id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      "last_ip": "203.0.113.10",
+      "last_used_at": "2026-12-06T12:00:00Z",
+      "platform": "macos"
+    }
+  ],
+  "workspace_billing": {
+    "addons": [],
+    "billing_enabled": true,
+    "can_manage_billing": true,
+    "entitlements": {
+      "audit_export_siem": false,
+      "custom_domain": false,
+      "data_residency": false,
+      "extra_storage_addons": true,
+      "group_huddles": true,
+      "large_file_uploads": true,
+      "managed_integrations": true,
+      "multi_channel_guests": false,
+      "native_mobile_push": true,
+      "priority_support": false,
+      "retention_policies": false,
+      "scheduled_backups_export": true,
+      "single_channel_guests": true,
+      "sso_oidc_saml": false,
+      "unlimited_history": true,
+      "unlimited_members": true
+    },
+    "environment": "test",
+    "founding_lock": true,
+    "founding_lock_cap": 100,
+    "founding_lock_claimed": 12,
+    "founding_lock_remaining": 88,
+    "free_max_file_mb": 20,
+    "free_storage_gb": 5,
+    "lifecycle_status": "active",
+    "offers": [
+      {
+        "available": false,
+        "billing_period": "monthly",
+        "code": "team_founding",
+        "currency": "USD",
+        "founding_lock": true,
+        "kind": "plan",
+        "max_file_mb": 250,
+        "monthly_equivalent_display": "19.00",
+        "plan_tier": "team",
+        "price_display": "19.00",
+        "storage_gb": 100
+      },
+      {
+        "available": true,
+        "billing_period": "monthly",
+        "code": "storage_100gb_monthly",
+        "currency": "USD",
+        "founding_lock": false,
+        "kind": "storage_addon",
+        "monthly_equivalent_display": "5.00",
+        "plan_tier": "team",
+        "price_display": "5.00",
+        "storage_gb": 100,
+        "storage_packs": 1
+      }
+    ],
+    "plan_tier": "team",
+    "provider": "waffo",
+    "raw_plan_tier": "team",
+    "self_hosted_unrestricted": false,
+    "subscription": {
+      "amount_display": "29.00",
+      "billing_period": "monthly",
+      "canceled_at": null,
+      "currency": "USD",
+      "current_period_end": "2027-01-06T12:00:00Z",
+      "current_period_start": "2026-12-06T12:00:00Z",
+      "founding_lock": true,
+      "id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "kind": "plan",
+      "pending_plan_effective_at": null,
+      "pending_plan_tier": null,
+      "plan_tier": "team",
+      "product_name": "Cloud Team (Monthly)",
+      "status": "active",
+      "storage_packs": 0,
+      "waffo_order_id": "ORD_TEAM_001"
+    },
+    "trial_invite_daily_limit": 20,
+    "usage": {
+      "active_members": 14,
+      "active_webhooks": 4,
+      "base_storage_quota_bytes": 107374182400,
+      "extra_storage_pack_gb": 100,
+      "extra_storage_packs": 1,
+      "max_upload_bytes": 262144000,
+      "seat_limit": null,
+      "storage_quota_bytes": 214748364800,
+      "storage_used_bytes": 268435456,
+      "webhook_limit": 50
+    },
+    "workspace_id": "33333333-3333-4333-8333-333333333333"
+  },
+  "workspace_exports": {
+    "can_manage_siem": true,
+    "can_workspace_migration": true,
+    "consent": {
+      "consented_members": 18,
+      "self_consented": true,
+      "total_active_members": 24
+    },
+    "jobs": [
+      {
+        "channel_count": 38,
+        "completed_at": "2026-12-06T12:02:00Z",
+        "consented_dm_users": 18,
+        "created_at": "2026-12-06T12:00:00Z",
+        "encrypted": true,
+        "expires_at": "2026-12-07T12:00:00Z",
+        "file_count": 1940,
+        "file_name": "acme-studio-20261206.oar.tar.gz.enc",
+        "format": "oar_tar_gz",
+        "id": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+        "include_attachments": true,
+        "max_file_bytes": 262144000,
+        "message_count": 142810,
+        "progress_detail": "ready",
+        "progress_pct": 100,
+        "requested_by": "11111111-1111-4111-8111-111111111111",
+        "requester_name": "Alice",
+        "scope": "workspace_migration",
+        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "size_bytes": 4096000,
+        "status": "ready",
+        "workspace_id": "33333333-3333-4333-8333-333333333333"
+      }
+    ],
+    "siem_tokens": [
+      {
+        "created_at": "2026-12-06T12:00:00Z",
+        "created_by": "11111111-1111-4111-8111-111111111111",
+        "creator_name": "Alice",
+        "id": "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+        "last_used_at": "2026-12-06T12:00:00Z",
+        "name": "Datadog Prod",
+        "token_prefix": "oar_siem_••••84f2",
+        "workspace_id": "33333333-3333-4333-8333-333333333333"
+      }
+    ]
+  },
+  "workspace_imports": {
+    "can_import_external": true,
+    "can_import_oarchat": true,
+    "jobs": [
+      {
+        "can_rollback": true,
+        "completed_at": "2026-12-06T12:02:00Z",
+        "created_at": "2026-12-06T12:00:00Z",
+        "error_message": null,
+        "file_name": "acme-slack-export.zip",
+        "file_size_bytes": 12582912,
+        "id": "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+        "imported_channels": 10,
+        "imported_files": 64,
+        "imported_messages": 4200,
+        "imported_threads": 148,
+        "matched_users": 5,
+        "merged_channels": 2,
+        "placeholder_users": 3,
+        "progress_detail": "done",
+        "progress_pct": 100,
+        "requested_by": "11111111-1111-4111-8111-111111111111",
+        "requester_name": "Alice",
+        "rollback_expires_at": "2026-12-07T12:00:00Z",
+        "rolled_back_at": null,
+        "skipped_files": 0,
+        "source": "slack",
+        "stage": "completed",
+        "status": "completed",
+        "total_channels": 12,
+        "total_files": 64,
+        "total_messages": 4200,
+        "total_users": 8,
+        "warnings": [],
+        "workspace_id": "33333333-3333-4333-8333-333333333333"
+      }
+    ]
+  },
+  "workspaces": [
+    {
+      "id": "33333333-3333-4333-8333-333333333333",
+      "name": "Acme Studio",
+      "slug": "acme-studio",
+      "version": 1
+    }
+  ]
+}

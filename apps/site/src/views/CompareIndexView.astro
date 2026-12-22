@@ -1,0 +1,356 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+import ComparisonMatrix from '../components/ComparisonMatrix.astro';
+import { COMPARISONS } from '../data/comparisons';
+import { UI_COPY } from '../lib/i18n';
+import {
+  buildBreadcrumbNode,
+  buildComparisonListNode,
+  buildCoreGraph,
+  buildFaqNode,
+  wrapJsonLdGraph,
+  type FaqItem,
+} from '../lib/seo';
+import { SITE_URL, localizePath, type Locale } from '../lib/site';
+
+interface Props {
+  locale: Locale;
+}
+
+const { locale } = Astro.props;
+const isZh = locale === 'zh';
+const copy = UI_COPY[locale];
+const origin = Astro.site?.origin ?? SITE_URL;
+const canonicalPath = localizePath('/compare/', locale);
+
+const title = isZh
+  ? 'OarChat 竞品对比 — Slack/Teams/Discord'
+  : 'OarChat vs Slack, Teams, Discord, Mattermost & Zulip';
+const description = isZh
+  ? '横向实测 OarChat 与 Slack、Teams、Discord、Mattermost、Zulip、Rocket.Chat：55 MB 原生内存、0ms 切频道与无限成员一口价。'
+  : 'Side-by-side benchmarks comparing OarChat against Slack, Microsoft Teams, Discord, Mattermost, Zulip & Rocket.Chat across RAM, speed & pricing.';
+
+const hubVerdict = isZh
+  ? '横向对比结论：不同于基于 Electron 网页套壳（590–1,240 MB 内存）并按人头收取高额年费与 SSO 税的传统聊天工具，OarChat 以 100% Pure Rust（longbridge/nsh）编译六端真原生客户端（约 55 MB 内存、0ms 本地离线切频道），配 2 容器 Rust + PostgreSQL 16 后端；AGPLv3 开源自托管永久 $0、Cloud Free（5 GB）永久 $0，以及德国/欧盟托管云全档位一口价不限成员。'
+  : 'Direct comparison summary: Unlike Electron browser wrappers (590–1,240 MB RAM) that charge per-seat and SSO markups, OarChat ships 100% Pure Rust native apps via longbridge/nsh (~55 MB RAM, 0ms offline switching) with a 2-container Rust + PostgreSQL 16 backend, $0 AGPLv3 self-hosting, permanent $0 Cloud Free (5 GB), and flat-rate unlimited-member EU Cloud tiers.';
+
+const compareFaqs: FaqItem[] = isZh
+  ? [
+      {
+        question: '从 Slack、Mattermost 迁移到 OarChat 需要多久，历史记录会丢吗？',
+        answer:
+          '通常一个下午即可完成无损迁移。直接上传标准 Slack 工作区导出压缩包（ZIP），即可完整保留所有公开/私有频道、一级话题串回复、时间戳、Emoji 回应与附件文件，无需购买 Slack 昂贵的企业版导出许可。',
+      },
+      {
+        question: '开源自建选 OarChat，还是 Mattermost / Zulip / Rocket.Chat？',
+        answer:
+          '如果你希望部署极简（仅 2 容器：Rust + PostgreSQL 16，对比 Zulip 6 套服务或 Rocket.Chat MongoDB 副本集）、桌面手机真原生不卡顿（~55 MB），且 AGPLv3 开源自建永久 $0 无限人数并赠每月 1,500 条官方手机推送中继（超额按需可选 $9/月扩容包），首选 OarChat。',
+      },
+      {
+        question: '为什么 OarChat 可以做到全档位无限成员，还比按人头收费的工具更便宜？',
+        answer:
+          '因为单二进制 Rust 服务端与本地优先架构大幅压缩了云端硬件与带宽开销。我们提供永久免费的 AGPLv3 自托管（$0）与 Cloud Free（5 GB $0），成长型团队仅需工作区一口价（Cloud Team $288/年、Business $948/年），绝不把招人或邀请客户变成按月递增的席位税。',
+      },
+    ]
+  : [
+      {
+        question: 'How long does migrating from Slack or Mattermost to OarChat take?',
+        answer:
+          'Most teams migrate in a single afternoon with zero data loss. Upload a standard Slack workspace ZIP export directly in OarChat to preserve channels, threads, timestamps, reactions, and files—no pricey enterprise export tier required.',
+      },
+      {
+        question: 'For self-hosting, should we pick OarChat vs Mattermost, Zulip, or Rocket.Chat?',
+        answer:
+          'Choose OarChat if you want minimal ops (2 containers: Rust binary + PostgreSQL 16 vs Zulip’s 6-service stack or Rocket.Chat’s MongoDB Replica Set), true ~55 MB native clients instead of Electron wrappers, and $0 AGPLv3 self-hosting with 1,500 free/mo ID-Only mobile push relay alerts (optional $9/mo pack).',
+      },
+      {
+        question: 'How can OarChat offer unlimited members and history at a flat workspace price?',
+        answer:
+          'Our compiled Rust/Axum server and local-first SQLite clients consume a fraction of the cloud compute of legacy chat stacks. That enables $0 AGPLv3 self-hosting, permanent $0 Cloud Free (5 GB), and flat workspace pricing ($288/yr Cloud Team, $948/yr Cloud Business) instead of taxing every hire.',
+      },
+    ];
+
+const jsonLd = wrapJsonLdGraph([
+  ...buildCoreGraph(locale, origin),
+  buildComparisonListNode(locale, origin),
+  buildFaqNode(compareFaqs, locale),
+  buildBreadcrumbNode([
+    { name: copy.common.home, url: new URL(localizePath('/', locale), origin).toString() },
+    { name: copy.nav.compare, url: new URL(canonicalPath, origin).toString() },
+  ]),
+]);
+
+interface CompareCardMeta {
+  slug: 'slack' | 'mattermost' | 'zulip' | 'rocketchat' | 'discord' | 'microsoft-teams';
+  badge: string;
+  stats: { label: string; value: string }[];
+  summary: string;
+  data: (typeof COMPARISONS)['slack'][Locale];
+}
+
+const cards: CompareCardMeta[] = [
+  {
+    slug: 'slack',
+    badge: isZh ? '轻 22 倍 · 省 94% 年费' : '22× Lighter · Save 94%',
+    stats: isZh
+      ? [
+          { label: '待机内存', value: '55 MB vs 1.2 GB' },
+          { label: '100 人年费', value: '$288–$948 vs $18k' },
+          { label: '历史留存', value: '永久 vs 90 天' },
+        ]
+      : [
+          { label: 'Idle RAM', value: '55 MB vs 1.2 GB' },
+          { label: '100-Seat/Yr', value: '$288–$948 vs $18k' },
+          { label: 'History', value: 'Forever vs 90d' },
+        ],
+    summary: isZh
+      ? '同样顺手的频道、话题串与私信，但告别 1.2 GB 电脑卡顿、90 天免费历史过期与按人头递增的席位账单；支持一键无损导入 Slack 历史，免费自建或一口价托管。'
+      : 'Familiar channels, threads, and DMs without 1.2 GB Electron lag, 90-day free history cutoffs, or runaway per-seat bills. Import Slack cleanly in 1 click.',
+    data: COMPARISONS.slack[locale],
+  },
+  {
+    slug: 'mattermost',
+    badge: isZh ? '0ms 秒开 · 一口价 SSO' : '0ms Local · Flat SSO',
+    stats: isZh
+      ? [
+          { label: '切换频道', value: '0 ms vs 240 ms' },
+          { label: '企业 SSO', value: '$948/年 vs 按人头' },
+          { label: '待机内存', value: '55 MB vs 680 MB' },
+        ]
+      : [
+          { label: 'Switch', value: '0 ms vs 240 ms' },
+          { label: 'SAML SSO', value: '$948 Flat vs Per-Seat' },
+          { label: 'Idle RAM', value: '55 MB vs 680 MB' },
+        ],
+    summary: isZh
+      ? '同样支持私有化部署，但 OarChat 提供真原生六端客户端、断网可用的本地极速缓存，AGPLv3 开源自建永久 $0 不限人数，托管云按工作区一口价，永不按人头收费。'
+      : 'Both self-host cleanly, but OarChat delivers true native clients, offline local-first SQLite caching, $0 AGPLv3 self-hosting, and flat per-workspace Cloud pricing ($0/seat).',
+    data: COMPARISONS.mattermost[locale],
+  },
+  {
+    slug: 'zulip',
+    badge: isZh ? '2 个容器 vs 6 套组件' : '2 Containers vs 6 Apps',
+    stats: isZh
+      ? [
+          { label: '部署架构', value: 'Rust+PG vs 6 组件' },
+          { label: '待机内存', value: '55 MB vs 590 MB' },
+          { label: '上手方式', value: '直觉频道 vs 强制主题' },
+        ]
+      : [
+          { label: 'Deploy', value: '2 Containers vs 6' },
+          { label: 'Idle RAM', value: '55 MB vs 590 MB' },
+          { label: 'UX Model', value: 'Channels vs Topics' },
+        ],
+    summary: isZh
+      ? '同样重视安静异步协作，但 OarChat 用 2 个容器（Rust + PostgreSQL 16）取代 6 组件 Python/MQ 栈，并保留全员一秒上手的直觉频道 + 话题串交互，无需强迫全员学邮件式发帖。'
+      : 'Both champion calm async work, but OarChat replaces Zulip’s 6-service Python/RabbitMQ stack with 2 containers (Rust + PostgreSQL 16) and familiar zero-training channels.',
+    data: COMPARISONS.zulip[locale],
+  },
+  {
+    slug: 'rocketchat',
+    badge: isZh ? 'AGPLv3 无限人数 vs 社区限额' : 'AGPLv3 Unlimited vs Caps',
+    stats: isZh
+      ? [
+          { label: '开源人数', value: '永久无限 vs 社区封顶' },
+          { label: '数据库', value: 'PostgreSQL vs Mongo' },
+          { label: '待机内存', value: '55 MB vs 740 MB' },
+        ]
+      : [
+          { label: 'OSS Seats', value: 'Unlimited vs Capped' },
+          { label: 'Database', value: 'PostgreSQL vs Mongo' },
+          { label: 'Idle RAM', value: '55 MB vs 740 MB' },
+        ],
+    summary: isZh
+      ? '告别社区版活跃人数封顶与沉重的 Node.js + MongoDB 副本集运维。OarChat AGPLv3 自托管永久无限人数并赠 1,500 次/月推送中继，一台欧洲 VPS 即可轻松稳跑全员协作。'
+      : 'Leave behind Community Edition seat caps and heavy Node.js + MongoDB Replica Set ops. AGPLv3 OarChat has unlimited seats, 1,500 free/mo push relay alerts, and runs cleanly on one VPS.',
+    data: COMPARISONS.rocketchat[locale],
+  },
+  {
+    slug: 'discord',
+    badge: isZh ? '专业商务 · 仍不按人头' : 'Business-Ready · $0/Seat',
+    stats: isZh
+      ? [
+          { label: '定位体验', value: '安静商务 vs 游戏杂乱' },
+          { label: '单文件上限', value: '250–500 MB vs 10 MB' },
+          { label: '合规与归属', value: '自建/EU vs 消费云' },
+        ]
+      : [
+          { label: 'Workspace', value: 'Business vs Gaming' },
+          { label: 'File Upload', value: '250–500 MB vs 10 MB' },
+          { label: 'Ownership', value: 'AGPLv3/EU vs Consumer' },
+        ],
+    summary: isZh
+      ? '保留 Discord 无限成员不按人头收费的爽感，但告别私人游戏群混杂、10 MB 文件限制与弱合规，升级为拉客户大方体面、55 MB 真原生的专业团队工作区。'
+      : 'Keep Discord’s unlimited-member freedom without gaming clutter, 10 MB upload caps, or personal account risk—upgrade to a calm, client-ready workspace with EU GDPR & SSO.',
+    data: COMPARISONS.discord[locale],
+  },
+  {
+    slug: 'microsoft-teams',
+    badge: isZh ? '55 MB 清爽 vs 1 GB+ 臃肿' : '55 MB Calm vs 1 GB+ Bloat',
+    stats: isZh
+      ? [
+          { label: '待机内存', value: '55 MB vs 1 GB+' },
+          { label: '全平台原生', value: '六端含 Linux vs 网页壳' },
+          { label: '数据主权', value: '自建/EU vs 美国云' },
+        ]
+      : [
+          { label: 'Idle RAM', value: '55 MB vs 1 GB+' },
+          { label: 'Platforms', value: '6 Native vs No Linux' },
+          { label: 'Sovereignty', value: 'AGPLv3/EU vs US Cloud' },
+        ],
+    summary: isZh
+      ? '告别 Teams 启动慢、内存爆炸和 SharePoint 目录迷宫。专注做真正好用的团队沟通工具，原生支持 macOS/Windows/Linux/手机端，兼容微软 Entra ID 单点登录。'
+      : 'Escape bloated menus, sluggish Mac/Windows performance, and dropped Linux support. Purpose-built for fast, calm team messaging with Microsoft Entra ID SSO included.',
+    data: COMPARISONS['microsoft-teams'][locale],
+  },
+];
+---
+
+<BaseLayout
+  title={title}
+  description={description}
+  locale={locale}
+  canonicalPath={canonicalPath}
+  markdownPath="/compare/index.md"
+  jsonLd={jsonLd}
+>
+  <section class="page-hero">
+    <div class="shell">
+      <div class="section-kicker hero-enter hero-enter-1">{copy.nav.compare}</div>
+      <h1 class="page-title hero-enter hero-enter-2" style="text-wrap: balance;">
+        {
+          isZh
+            ? 'OarChat 与主流团队沟通工具全景对比'
+            : 'How OarChat compares to Slack, Teams, Discord & self-hosted tools'
+        }
+      </h1>
+      <p class="page-lead hero-enter hero-enter-3">{description}</p>
+
+      <aside class="verdict-box compare-hub-verdict hero-enter hero-enter-4" aria-label={isZh ? '横向对比核心结论' : 'Comparison summary'}>
+        <div class="verdict-label">{isZh ? '核心选型结论 · TL;DR' : 'Direct Comparison · TL;DR'}</div>
+        <p style="margin: 0; font-size: 14px; color: var(--ink-2); line-height: 1.68;">{hubVerdict}</p>
+      </aside>
+    </div>
+  </section>
+
+  <!-- Balanced 2×2 Hairline 1v1 Deep-Dive Comparison Hub (Zero Orphan Grid Hole!) -->
+  <section class="band-ruled" aria-labelledby="compare-cards-heading">
+    <div class="shell">
+      <div class="compare-hub-top" data-reveal>
+        <div>
+          <div class="section-kicker">{isZh ? '1v1 深度评测报告' : '1v1 Deep-Dive Benchmarks'}</div>
+          <h2 id="compare-cards-heading" class="section-heading" style="margin-bottom: 0; text-wrap: balance;">
+            {isZh ? '按你当前使用的工具，查看逐项拆解' : 'Pick your current chat tool for a full breakdown'}
+          </h2>
+        </div>
+        <a href="#compare" class="matrix-calc-link">
+          <span>{isZh ? '直达五方横向总表 ↓' : 'Jump to 5-way matrix ↓'}</span>
+        </a>
+      </div>
+
+      <div class="compare-hub-grid" data-reveal>
+        {
+          cards.map((c) => (
+            <article class="compare-hub-card" data-spotlight>
+              <div class="compare-hub-card-top">
+                <span class="mono compare-hub-vs">
+                  OARCHAT VS {c.data.competitorName.toUpperCase()}
+                </span>
+                <span class="compare-hub-pill tabular">{c.badge}</span>
+              </div>
+
+              <h3 class="compare-hub-card-title">
+                <a href={localizePath(`/compare/${c.slug}/`, locale)} class="compare-hub-title-link">
+                  {c.data.h1}
+                </a>
+              </h3>
+
+              <!-- 3-Column Scannable Key-Metric Strip -->
+              <dl class="compare-mini-stats">
+                {c.stats.map((s) => (
+                  <div class="compare-mini-stat">
+                    <dt>{s.label}</dt>
+                    <dd class="tabular">{s.value}</dd>
+                  </div>
+                ))}
+              </dl>
+
+              <p class="compare-hub-summary">{c.summary}</p>
+
+              <div class="compare-hub-foot">
+                <a href={localizePath(`/compare/${c.slug}/`, locale)} class="compare-hub-cta">
+                  <span>{isZh ? '查看完整 1v1 参数对比' : 'Read full 1v1 comparison'}</span>
+                  <span class="hairline-arrow" aria-hidden="true"> →</span>
+                </a>
+                <a
+                  href={`/compare/${c.slug}.md`}
+                  class="compare-hub-md mono"
+                  title={isZh ? '面向开发者与 AI 引擎的纯 Markdown 评测原文' : 'Raw Markdown comparison for developers & AI agents'}
+                >
+                  .md ↗
+                </a>
+              </div>
+            </article>
+          ))
+        }
+      </div>
+    </div>
+  </section>
+
+  <!-- Full 5-Way Interactive Comparison Matrix + 3v3 Honest Trade-Offs -->
+  <ComparisonMatrix locale={locale} />
+
+  <!-- High-Intent Comparison FAQ (Indexed via FAQPage JSON-LD) -->
+  <section class="band-ruled" aria-labelledby="compare-faq-heading">
+    <div class="shell">
+      <div class="faq-centered">
+        <div class="faq-centered-head" data-reveal>
+          <div class="section-kicker" style="justify-content: center;">
+            {isZh ? '选型与迁移常见疑问' : 'Selection & Migration FAQ'}
+          </div>
+          <h2 id="compare-faq-heading" class="section-heading" style="margin-bottom: 10px;">
+            {isZh ? '团队做最终选型前最常问的 3 个问题' : '3 questions teams ask before switching'}
+          </h2>
+        </div>
+
+        <div class="faq-list" data-reveal>
+          {
+            compareFaqs.map((item, i) => (
+              <details class="faq-item" open={i === 0}>
+                <summary>{item.question}</summary>
+                <p class="faq-answer">{item.answer}</p>
+              </details>
+            ))
+          }
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="band-ruled cta-band">
+    <div class="shell" data-reveal>
+      <h2 class="section-heading" style="margin-bottom: 12px;">
+        {isZh ? '直接算一算团队每年能省多少钱' : 'Calculate your exact annual SaaS savings'}
+      </h2>
+      <p style="margin: 0 auto 26px; max-width: 520px; color: var(--ink-2); font-size: 15px;">
+        {
+          isZh
+            ? '输入团队人数与当前套餐，对比无限成员 OarChat 托管云与 AGPLv3 开源自托管的真实年度总成本。'
+            : 'Plug in your active seats and SSO needs to compare flat unlimited-member OarChat Cloud & Self-Hosted TCO.'
+        }
+      </p>
+      <div style="display: flex; justify-content: center; gap: 10px; flex-wrap: wrap;">
+        <a href={localizePath('/tools/slack-cost-calculator/', locale)} class="btn btn-primary">
+          <span>{copy.nav.calculator}</span>
+          <span class="btn-arrow" aria-hidden="true">→</span>
+        </a>
+        <a href={localizePath('/pricing/', locale)} class="btn">
+          {copy.nav.pricing}
+        </a>
+        <a href={`${localizePath('/docs/', locale)}#quickstart`} class="btn btn-ghost">
+          {isZh ? '5 分钟免费私有部署' : 'Self-Host in 5 Min'}
+        </a>
+      </div>
+    </div>
+  </section>
+</BaseLayout>

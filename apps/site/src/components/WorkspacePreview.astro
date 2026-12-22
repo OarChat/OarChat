@@ -1,0 +1,2007 @@
+---
+import type { Locale } from '../lib/site';
+
+interface Props {
+  locale: Locale;
+}
+
+const { locale } = Astro.props;
+const isZh = locale === 'zh';
+
+const topTabs = isZh
+  ? [
+      { id: 'dev', label: '项目协作 · 主工作台' },
+      { id: 'design', label: '产品设计 · 文件分享' },
+      { id: 'cmdk', label: '⌘K 秒找历史' },
+      { id: 'focus', label: '专注防打扰 · 离线可用' },
+    ]
+  : [
+      { id: 'dev', label: 'Team Launch · Live Chat' },
+      { id: 'design', label: 'Design · Files & Threads' },
+      { id: 'cmdk', label: '⌘K Instant Search' },
+      { id: 'focus', label: 'Focus & Offline Mode' },
+    ];
+
+const sidebarChannels = isZh
+  ? [
+      { id: 'dev', name: '项目协作', active: true },
+      { id: 'design', name: '产品设计', unread: true },
+      { id: 'growth', name: '市场与运营', draft: true },
+      { id: 'focus', name: '管理与复盘', locked: true },
+    ]
+  : [
+      { id: 'dev', name: 'team-launch', active: true },
+      { id: 'design', name: 'product-design', unread: true },
+      { id: 'growth', name: 'ops-growth', draft: true },
+      { id: 'focus', name: 'leadership-sync', locked: true },
+    ];
+
+const dms = isZh
+  ? [
+      { name: '陈可', avatar: '/avatars/chen.webp', badge: '1' },
+      { name: '林一', avatar: '/avatars/lin.webp', typing: '输入中...' },
+      { name: '赵沐', avatar: '/avatars/zhao.webp' },
+    ]
+  : [
+      { name: 'Chen Ke', avatar: '/avatars/chen.webp', badge: '1' },
+      { name: 'Lin Yi', avatar: '/avatars/lin.webp', typing: 'typing...' },
+      { name: 'Zhao Mu', avatar: '/avatars/zhao.webp' },
+    ];
+
+const threadData = isZh
+  ? {
+      design: {
+        channel: '#产品设计',
+        parentAuthor: '苏眠',
+        parentAvatar: '/avatars/su.webp',
+        parentTime: '09:13',
+        parentText: '新版官网与客户端的深浅色高对比度方案定稿了，手机端全部单手友好，长按消息就能直接收藏或回复。',
+        replies: [
+          { author: '林一', avatar: '/avatars/lin.webp', time: '09:15', text: '深色护眼模式在晚上看文档太舒服了，长时间阅读也不刺眼。' },
+          { author: '陈可', avatar: '/avatars/chen.webp', time: '09:17', text: '苹果和安卓客户端今天同步发版，全员升级即可体验。' },
+          { author: '赵沐', avatar: '/avatars/zhao.webp', time: '09:19', text: '下午 3 点产品与运营一起过一遍新客户入驻流程！' },
+        ],
+      },
+      dev: {
+        channel: '#项目协作',
+        parentAuthor: '陈可',
+        parentAvatar: '/avatars/chen.webp',
+        parentTime: '09:45',
+        parentText: '刚用 42 秒把旧 Slack 的 142,800 条聊天记录和文件全搬过来了。电脑不再卡顿，刚拉了 18 位外部客户和外包同事进群，全员不按人头收费，一年省下 $16,200。',
+        replies: [
+          { author: '苏眠', avatar: '/avatars/su.webp', time: '09:47', text: '旧 Slack 里的话题回复、时间和历史文件全都原样保留，搜索一秒出结果。' },
+          { author: '林一', avatar: '/avatars/lin.webp', time: '09:49', text: '笔记本风扇终于安静了，之前开着旧聊天软件加浏览器动不动卡死。' },
+          { author: '赵沐', avatar: '/avatars/zhao.webp', time: '09:52', text: '产品、设计和市场同事 5 分钟就无缝切换过来了，零培训成本！' },
+        ],
+      },
+      focus: {
+        channel: '#管理与复盘',
+        parentAuthor: '苏眠',
+        parentAvatar: '/avatars/su.webp',
+        parentTime: '11:08',
+        parentText: '高铁或飞机上没网时照常查阅历史记录、写好回复点发送，恢复信号后自动送达，一条都不会丢。',
+        replies: [
+          { author: '陈可', avatar: '/avatars/chen.webp', time: '11:10', text: '开启专注模式后非紧急红点全部静音，终于能安心做深度工作了。' },
+        ],
+      },
+      growth: {
+        channel: '#市场与运营',
+        parentAuthor: '赵沐',
+        parentAvatar: '/avatars/zhao.webp',
+        parentTime: '10:02',
+        parentText: 'Q4 客户案例草稿已自动跨设备同步，手机上接着改也不用重新粘贴。',
+        replies: [
+          { author: '林一', avatar: '/avatars/lin.webp', time: '10:05', text: '刚把高清配图和 PDF 报价单也放到文件中心了，全员随时可搜。' },
+        ],
+      },
+    }
+  : {
+      design: {
+        channel: '#product-design',
+        parentAuthor: 'Su Mian',
+        parentAvatar: '/avatars/su.webp',
+        parentTime: '09:13',
+        parentText: 'Finalized both Alabaster Light & Obsidian Dark themes—crisp readability all day and thumb-friendly mobile menus.',
+        replies: [
+          { author: 'Lin Yi', avatar: '/avatars/lin.webp', time: '09:15', text: 'Dark mode feels super calm during late-night launches—zero eye strain.' },
+          { author: 'Chen Ke', avatar: '/avatars/chen.webp', time: '09:17', text: 'iOS and Android builds are live for the whole team today.' },
+          { author: 'Zhao Mu', avatar: '/avatars/zhao.webp', time: '09:19', text: 'Let’s walk through the client onboarding flow together at 3 PM.' },
+        ],
+      },
+      dev: {
+        channel: '#team-launch',
+        parentAuthor: 'Chen Ke',
+        parentAvatar: '/avatars/chen.webp',
+        parentTime: '09:45',
+        parentText: 'Moved 142,800 Slack messages & files over in 42s. Laptops stopped lagging, we invited 18 external clients at $0/seat, and saved $16,200/yr.',
+        replies: [
+          { author: 'Su Mian', avatar: '/avatars/su.webp', time: '09:47', text: 'Every thread reply, timestamp, and file came across cleanly—search is instant.' },
+          { author: 'Lin Yi', avatar: '/avatars/lin.webp', time: '09:49', text: 'My MacBook fan finally went quiet—no more 1.2 GB chat app slowing everything down.' },
+          { author: 'Zhao Mu', avatar: '/avatars/zhao.webp', time: '09:52', text: 'Design, marketing, and ops switched over in 5 minutes with zero training!' },
+        ],
+      },
+      focus: {
+        channel: '#leadership-sync',
+        parentAuthor: 'Su Mian',
+        parentAvatar: '/avatars/su.webp',
+        parentTime: '11:08',
+        parentText: 'Read history and reply on flights without Wi-Fi—messages queue safely and send automatically when you reconnect.',
+        replies: [
+          { author: 'Chen Ke', avatar: '/avatars/chen.webp', time: '11:10', text: 'Focus Mode silences noisy badges so everyone actually gets deep work done.' },
+        ],
+      },
+      growth: {
+        channel: '#ops-growth',
+        parentAuthor: 'Zhao Mu',
+        parentAvatar: '/avatars/zhao.webp',
+        parentTime: '10:02',
+        parentText: 'Q4 launch announcement draft synced automatically from my laptop to my phone.',
+        replies: [
+          { author: 'Lin Yi', avatar: '/avatars/lin.webp', time: '10:05', text: 'Dropped the press deck and pricing sheet in Files Center too.' },
+        ],
+      },
+    };
+---
+
+<div class="showcase-frame hero-enter hero-enter-5" id="oarchat-stage" data-scene="design">
+  <!-- Top Floating Interactive Scenario + Desktop/Mobile Switcher -->
+  <div class="stage-top-bar">
+    <div class="scenario-bar" role="tablist" aria-label={isZh ? '实时界面场景切换' : 'Interactive live UI scenarios'}>
+      {
+        topTabs.map((t, idx) => (
+          <button
+            type="button"
+            role="tab"
+            class={`scenario-btn ${idx === 0 ? 'is-active' : ''}`}
+            data-top-tab={t.id}
+            aria-selected={idx === 0 ? 'true' : 'false'}
+          >
+            <span class="scenario-dot" aria-hidden="true"></span>
+            <span>{t.label}</span>
+          </button>
+        ))
+      }
+    </div>
+
+    <div
+      class="ceramic-pill"
+      role="group"
+      aria-label={isZh ? '桌面端与移动端视图切换' : 'Switch Desktop and Mobile preview'}
+      id="oc-device-switch"
+    >
+      <button type="button" data-device-mode="desktop" aria-pressed="true">
+        {isZh ? '桌面端 · 悬浮岛' : 'Desktop · Island'}
+      </button>
+      <button type="button" data-device-mode="mobile" aria-pressed="false">
+        {isZh ? '移动端 · 触控原生' : 'Mobile · Touch'}
+      </button>
+    </div>
+  </div>
+
+  <!-- 1:1 Live-Drawn OarChat Desktop Application Window (Zero Static Screenshots) -->
+  <div class="oc-win" id="oc-win">
+    <!-- 1. Far-Left 48px Activity Icon Rail -->
+    <nav class="oc-rail" aria-label={isZh ? '主活动栏' : 'Activity rail'}>
+      <div class="oc-traffic" aria-hidden="true">
+        <span></span><span></span><span></span>
+      </div>
+      <div class="oc-ws-badge" title="Acme Studio">A</div>
+
+      <button type="button" class="oc-rail-btn is-active" data-oc-channel="dev" title={isZh ? '首页频道' : 'Home'}>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m3 9 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>
+      </button>
+
+      <button type="button" class="oc-rail-btn" data-oc-channel="design" title={isZh ? '提及与未读' : 'Mentions'}>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8"/></svg>
+        <span class="oc-rail-dot tabular">2</span>
+      </button>
+
+      <button type="button" class="oc-rail-btn" id="oc-rail-thread" title={isZh ? '展开话题串' : 'Toggle Thread'}>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+      </button>
+
+      <button type="button" class="oc-rail-btn" data-open-cmdk title={isZh ? '文件与检索' : 'Files & Search'}>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>
+      </button>
+
+      <button type="button" class="oc-rail-btn" data-oc-channel="focus" title={isZh ? '稍后处理' : 'Later'}>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/></svg>
+      </button>
+
+      <div class="oc-rail-bottom">
+        <button type="button" class="oc-rail-btn" id="oc-inner-theme" title={isZh ? '切换深浅色主题' : 'Switch Light / Dark'}>
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+        </button>
+        <div class="oc-rail-avatar">
+          <img loading="lazy" decoding="async" src="/avatars/su.webp" alt="Su Mian" width="26" height="26" />
+          <span class="oc-av-dot" aria-hidden="true"></span>
+        </div>
+      </div>
+    </nav>
+
+    <!-- 2. 204px Channel & DM Sidebar -->
+    <aside class="oc-sidebar" aria-label={isZh ? '工作区导航' : 'Workspace navigation'}>
+      <div class="oc-sb-head">
+        <span class="oc-sb-title">
+          Acme Studio <span class="oc-pro-tag">PRO</span>
+        </span>
+        <button type="button" class="oc-sb-compose" data-open-cmdk aria-label={isZh ? '新建或跳转' : 'Quick jump'}>
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+        </button>
+      </div>
+
+      <button type="button" class="oc-sb-search" data-open-cmdk>
+        <span>
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          {isZh ? '搜索工作区...' : 'Search workspace...'}
+        </span>
+        <kbd>⌘K</kbd>
+      </button>
+
+      <button type="button" class="oc-sb-row" data-oc-channel="dev">
+        <span class="oc-sb-row-left">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>
+          {isZh ? '收件箱与动态' : 'Inbox & Activity'}
+        </span>
+        <span class="oc-pill-num oc-pill-blue tabular">3</span>
+      </button>
+
+      <button type="button" class="oc-sb-row" data-oc-channel="focus">
+        <span class="oc-sb-row-left">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/></svg>
+          {isZh ? '稍后处理' : 'Later queue'}
+        </span>
+        <span class="oc-pill-num tabular" id="oc-later-count">2</span>
+      </button>
+
+      <div class="oc-sb-sec">
+        <span>{isZh ? '频道' : 'Channels'}</span>
+        <span>+</span>
+      </div>
+
+      {
+        sidebarChannels.map((ch) => (
+          <button
+            type="button"
+            class={`oc-sb-row ${ch.active ? 'is-active' : ''}`}
+            data-oc-channel={ch.id}
+            aria-pressed={ch.active ? 'true' : 'false'}
+          >
+            <span class="oc-sb-row-left">
+              {ch.locked ? (
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+              ) : (
+                <span style="color: var(--ink-3); font-weight: 600;">#</span>
+              )}
+              <span>{ch.name}</span>
+            </span>
+            {ch.unread && <span class="oc-unread-dot" aria-hidden="true"></span>}
+            {ch.draft && <span class="oc-draft-chip">• {isZh ? '草稿' : 'Draft'}</span>}
+          </button>
+        ))
+      }
+
+      <div class="oc-sb-sec">
+        <span>{isZh ? '私信' : 'Direct Messages'}</span>
+        <span>+</span>
+      </div>
+
+      {
+        dms.map((dm) => (
+          <div class="oc-sb-row" style="cursor: default;">
+            <span class="oc-sb-row-left">
+              <span class="oc-dm-av">
+                <img loading="lazy" decoding="async" src={dm.avatar} alt={dm.name} width="19" height="19" />
+              </span>
+              <span>{dm.name}</span>
+            </span>
+            {dm.badge && <span class="oc-pill-num oc-pill-blue tabular">{dm.badge}</span>}
+            {dm.typing && <span class="oc-typing">{dm.typing}</span>}
+          </div>
+        ))
+      }
+
+      <div class="oc-sb-foot">
+        <div style="min-width: 0;">
+          <strong style="font-size: 12px; color: var(--ink);">{isZh ? '苏眠' : 'Su Mian'}</strong>
+          <span style="color: var(--ink-3); margin-left: 4px;">Principal</span>
+        </div>
+        <button
+          type="button"
+          class="oc-presence-btn tabular"
+          id="oc-focus-toggle"
+          aria-pressed="false"
+          data-online-label={isZh ? '在线' : 'Online'}
+          data-focus-label={isZh ? '专注中 · 18:00' : 'Focus · 18:00'}
+        >
+          <span class="oc-presence-dot" aria-hidden="true"></span>
+          <span id="oc-presence-text">{isZh ? '在线' : 'Online'}</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- 3. Floating Pure Main Conversation Island -->
+    <div class="oc-island-wrap">
+      <div class="oc-island">
+        <!-- Channel Pane A: #产品设计 -->
+        <div class="oc-pane" data-oc-pane="design" hidden>
+          <div class="oc-island-head">
+            <div class="oc-ch-title-row">
+              <span class="oc-ch-hash">#</span>
+              <strong>{isZh ? '产品设计' : 'product-design'}</strong>
+              <span class="oc-ch-topic">{isZh ? '设计系统 v5.0 · 组件库 · 多端体验走查' : 'Design System v5.0 · Components · Multi-Platform'}</span>
+              <span class="oc-pin-chip">{isZh ? '2 置顶' : '2 Pinned'}</span>
+            </div>
+            <div class="oc-head-right">
+              <span class="oc-avatar-stack tabular">
+                <img loading="lazy" decoding="async" src="/avatars/lin.webp" alt="" width="18" height="18" />
+                <img loading="lazy" decoding="async" src="/avatars/chen.webp" alt="" width="18" height="18" />
+                <img loading="lazy" decoding="async" src="/avatars/su.webp" alt="" width="18" height="18" />
+                <span>12</span>
+              </span>
+              <button type="button" class="oc-head-pill" data-toggle-thread aria-pressed="false">
+                {isZh ? '话题串 3' : 'Thread 3'}
+              </button>
+            </div>
+          </div>
+
+          <div class="oc-feed" data-feed="design">
+            <div class="oc-date-divider">{isZh ? '今天 · 12月9日' : 'Today · Dec 9'}</div>
+
+            <!-- Message 1: Lin Yi with inline tokens + clickable emoji reactions -->
+            <div class="oc-msg">
+              <div class="oc-hoverbar">
+                <button type="button" class="oc-hb-btn" data-quick-react>👍</button>
+                <button type="button" class="oc-hb-btn" data-toggle-thread>{isZh ? '回复' : 'Reply'}</button>
+                <button type="button" class="oc-hb-btn" data-save-later>{isZh ? '稍后' : 'Later'}</button>
+              </div>
+              <div class="oc-av">
+                <img loading="lazy" decoding="async" src="/avatars/lin.webp" alt="Lin Yi" width="32" height="32" />
+                <span class="oc-av-dot" aria-hidden="true"></span>
+              </div>
+              <div class="oc-msg-body">
+                <div class="oc-msg-head">
+                  <strong>{isZh ? '林一' : 'Lin Yi'}</strong>
+                  <span class="oc-role-tag">Design System</span>
+                  <span class="oc-time tabular">09:06</span>
+                </div>
+                <p class="oc-text">
+                  {isZh ? (
+                    <>早上好 ☀️ <strong>新版视觉与护眼暗色模式</strong>已定稿，所有按钮、卡片与字体留白都保持极简清晰，全天办公不累眼。</>
+                  ) : (
+                    <>Morning ☀️ <strong>Alabaster Light &amp; Obsidian Dark</strong> themes are finalized—clean, calm typography designed for all-day reading.</>
+                  )}
+                </p>
+                <div class="oc-reactions tabular">
+                  <button type="button" class="oc-react-btn is-picked" data-react-pill>🎉 <span>4</span></button>
+                  <button type="button" class="oc-react-btn" data-react-pill>🙌 <span>3</span></button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Message 2: Su Mian with clickable Thread Bar -->
+            <div class="oc-msg">
+              <div class="oc-hoverbar">
+                <button type="button" class="oc-hb-btn" data-quick-react>✅</button>
+                <button type="button" class="oc-hb-btn" data-toggle-thread>{isZh ? '回复' : 'Reply'}</button>
+                <button type="button" class="oc-hb-btn" data-save-later>{isZh ? '稍后' : 'Later'}</button>
+              </div>
+              <div class="oc-av">
+                <img loading="lazy" decoding="async" src="/avatars/su.webp" alt="Su Mian" width="32" height="32" />
+                <span class="oc-av-dot" aria-hidden="true"></span>
+              </div>
+              <div class="oc-msg-body">
+                <div class="oc-msg-head">
+                  <strong>{isZh ? '苏眠' : 'Su Mian'}</strong>
+                  <span class="oc-role-tag">Principal</span>
+                  <span class="oc-time tabular">09:13</span>
+                </div>
+                <p class="oc-text">
+                  {isZh ? (
+                    <>手机端也同步优化完了：底部主菜单单手就能点到，长按任意消息可一键回复、引用或加入「稍后处理」，外出办公同样顺手。</>
+                  ) : (
+                    <>Mobile apps are updated too: easy one-hand bottom navigation and quick long-press menus to reply, quote, or save to Later.</>
+                  )}
+                </p>
+                <button type="button" class="oc-thread-pill" data-toggle-thread>
+                  <span style="display:inline-flex;align-items:center;">
+                    <img loading="lazy" decoding="async" src="/avatars/lin.webp" alt="" width="16" height="16" />
+                    <img loading="lazy" decoding="async" src="/avatars/chen.webp" alt="" width="16" height="16" />
+                    <img loading="lazy" decoding="async" src="/avatars/zhao.webp" alt="" width="16" height="16" />
+                  </span>
+                  <b>{isZh ? '3 条回复' : '3 replies'}</b>
+                  <span>{isZh ? '最后回复 09:19 · 点击展开话题串 →' : 'Last reply 09:19 · Open thread →'}</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Message 3: Lin Yi with Real File Attachment Card (tokens.v3.json) -->
+            <div class="oc-msg">
+              <div class="oc-hoverbar">
+                <button type="button" class="oc-hb-btn" data-toggle-thread>{isZh ? '回复' : 'Reply'}</button>
+                <button type="button" class="oc-hb-btn" data-save-later>{isZh ? '稍后' : 'Later'}</button>
+              </div>
+              <div class="oc-av">
+                <img loading="lazy" decoding="async" src="/avatars/lin.webp" alt="Lin Yi" width="32" height="32" />
+              </div>
+              <div class="oc-msg-body">
+                <div class="oc-msg-head">
+                  <strong>{isZh ? '林一' : 'Lin Yi'}</strong>
+                  <span class="oc-role-tag">Design System</span>
+                  <span class="oc-time tabular">09:28</span>
+                </div>
+                <p class="oc-text">
+                  {isZh ? (
+                    <>我把新版品牌手册和高清素材包传到文件中心了，直接点下面卡片预览或复制链接，不用翻聊天记录找附件。</>
+                  ) : (
+                    <>Uploaded the updated brand deck &amp; launch assets to Files Center—preview or share directly without digging through chat history.</>
+                  )}
+                </p>
+                <div class="oc-file-card">
+                  <div class="oc-file-left">
+                    <span class="oc-file-ico mono">PDF</span>
+                    <div>
+                      <strong>Q4-Launch-Brand-Kit.pdf</strong>
+                      <small>{isZh ? '4.8 MB · 已归档至团队文件中心，支持全文秒搜' : '4.8 MB · Indexed in Workspace Files Center'}</small>
+                    </div>
+                  </div>
+                  <div class="oc-file-btns">
+                    <button
+                      type="button"
+                      class="oc-mini-btn"
+                      data-copy-inline="https://workspace.oarchat.com/files/q4-launch-brand-kit.pdf"
+                      data-done-text={isZh ? '已复制 ✓' : 'Copied ✓'}
+                    >
+                      {isZh ? '复制链接' : 'Copy link'}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Message 4: Su Mian with Interactive Offline Outbox Recovery Pill -->
+            <div class="oc-msg">
+              <div class="oc-av">
+                <img loading="lazy" decoding="async" src="/avatars/su.webp" alt="Su Mian" width="32" height="32" />
+              </div>
+              <div class="oc-msg-body">
+                <div class="oc-msg-head">
+                  <strong>{isZh ? '苏眠' : 'Su Mian'}</strong>
+                  <span class="oc-time tabular">10:15</span>
+                </div>
+                <p class="oc-text">
+                  <span class="oc-mention">{isZh ? '@林一' : '@Lin'}</span>{' '}
+                  {isZh ? '刚才在地铁切网时发了一版修改建议，系统自动帮你存在本地待发队列里了。' : 'Sent review notes right as my train lost signal—saved safely in the offline queue.'}
+                </p>
+                <div class="oc-outbox-pill" data-outbox-pill>
+                  <span data-outbox-msg>
+                    {isZh ? '⚠ 网络切换瞬断，消息已安全暂存本地' : '⚠ Offline blip—reply safely queued locally'}
+                  </span>
+                  <button
+                    type="button"
+                    class="oc-retry-btn"
+                    data-outbox-retry
+                    data-synced-text={isZh ? '✓ 信号恢复，已自动送达（零丢消息）' : '✓ Reconnected—delivered with zero message loss'}
+                  >
+                    {isZh ? '立即同步 ↻' : 'Sync now ↻'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Real Interactive Bottom Composer -->
+          <form class="oc-composer-box" data-composer-form="design">
+            <div class="oc-composer">
+              <input
+                type="text"
+                name="demo_message_design"
+                class="oc-composer-input"
+                placeholder={isZh ? '发消息至 #产品设计，按 Enter 实时体验发送...' : 'Message #product-design, press Enter to try live...'}
+                aria-label={isZh ? '发消息到演示频道' : 'Send demo message'}
+              />
+              <div class="oc-composer-bar">
+                <div class="oc-composer-tools mono" aria-hidden="true">
+                  <span>+</span><span>/</span><span>Aa</span><span>@</span><span>☺</span>
+                </div>
+                <div class="oc-composer-right">
+                  <span class="hide-mobile">{isZh ? '↵ 发送 · ⇧↵ 换行' : '↵ Send · ⇧↵ Newline'}</span>
+                  <button type="submit" class="oc-send-btn" aria-label={isZh ? '发送消息' : 'Send message'}>↑</button>
+                </div>
+              </div>
+            </div>
+          </form>
+        </div>
+
+        <!-- Channel Pane B (Default Active): #项目协作 / #team-launch (Universally Relatable Team Chat + Live RAM HUD) -->
+        <div class="oc-pane is-active" data-oc-pane="dev">
+          <div class="oc-island-head">
+            <div class="oc-ch-title-row">
+              <span class="oc-ch-hash">#</span>
+              <strong>{isZh ? '项目协作' : 'team-launch'}</strong>
+              <span class="oc-ch-topic">{isZh ? '自动提醒 · 一级话题串 · 无限成员工作区' : 'Work Alerts · 1-Level Threads · Unlimited Members'}</span>
+            </div>
+            <div class="oc-head-right">
+              <span
+                class="oc-live-hud tabular"
+                title={isZh ? '仅占 54.8 MB 内存（对比传统聊天软件约 1,240 MB）' : 'Only 54.8 MB RAM (vs ~1,240 MB for Slack Desktop)'}
+              >
+                <span class="oc-live-hud-dot" aria-hidden="true"></span>
+                <span>{isZh ? '54.8 MB · 秒切' : '54.8 MB · 0ms'}</span>
+              </span>
+              <span class="oc-avatar-stack tabular">
+                <img loading="lazy" decoding="async" src="/avatars/chen.webp" alt="" width="18" height="18" />
+                <img loading="lazy" decoding="async" src="/avatars/su.webp" alt="" width="18" height="18" />
+                <img loading="lazy" decoding="async" src="/avatars/lin.webp" alt="" width="18" height="18" />
+                <span>48</span>
+              </span>
+              <button type="button" class="oc-head-pill" data-toggle-thread aria-pressed="false">
+                {isZh ? '话题串 3' : 'Thread 3'}
+              </button>
+            </div>
+          </div>
+
+          <div class="oc-feed" data-feed="dev">
+            <div class="oc-date-divider">{isZh ? '今天 · 历史消息永久留存，不限 90 天' : 'Today · Unlimited searchable history (no 90-day cutoff)'}</div>
+
+            <!-- Message 1: Clean Work Automation Alert (Relatable to Ops, Product & Eng) -->
+            <div class="oc-msg">
+              <div class="oc-hoverbar">
+                <button type="button" class="oc-hb-btn" data-quick-react>✅</button>
+                <button type="button" class="oc-hb-btn" data-save-later>{isZh ? '稍后' : 'Later'}</button>
+              </div>
+              <div class="oc-av">
+                <span
+                  style="width:32px;height:32px;border-radius:9px;background:var(--brand-surface);color:#fff;display:inline-flex;align-items:center;justify-content:center;font-weight:700;font-size:13px;"
+                  aria-hidden="true"
+                >
+                  ✓
+                </span>
+              </div>
+              <div class="oc-msg-body">
+                <div class="oc-msg-head">
+                  <strong>{isZh ? '项目发布提醒' : 'Release Bot'}</strong>
+                  <span class="oc-bot-tag">{isZh ? '自动通知' : 'ALERT'}</span>
+                  <span class="oc-time tabular">09:42</span>
+                </div>
+                <div class="oc-bot-card">
+                  <div class="oc-bot-card-top">
+                    <span>
+                      {isZh
+                        ? '✓ v2.4.0 新版本已顺利上线 · 全部 142 项检查通过'
+                        : '✓ v2.4.0 is live in production · All 142 checks passed'}
+                    </span>
+                    <span class="mono" style="font-size:11px;color:var(--green);">OK</span>
+                  </div>
+                  <div class="oc-bot-pills">
+                    <span class="oc-bot-pill">Mac · 52 MB</span>
+                    <span class="oc-bot-pill">Windows · 55 MB</span>
+                    <span class="oc-bot-pill">Linux · 54 MB</span>
+                    <span class="oc-bot-pill">{isZh ? '苹果手机推送' : 'iPhone Push'}</span>
+                    <span class="oc-bot-pill">{isZh ? '安卓手机推送' : 'Android Push'}</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Message 2: Founder/CTO Slack Migration & Unlimited Guests Win -->
+            <div class="oc-msg">
+              <div class="oc-hoverbar">
+                <button type="button" class="oc-hb-btn" data-quick-react>🎉</button>
+                <button type="button" class="oc-hb-btn" data-toggle-thread>{isZh ? '回复' : 'Reply'}</button>
+                <button type="button" class="oc-hb-btn" data-save-later>{isZh ? '稍后' : 'Later'}</button>
+              </div>
+              <div class="oc-av">
+                <img loading="lazy" decoding="async" src="/avatars/chen.webp" alt="Chen Ke" width="32" height="32" />
+                <span class="oc-av-dot" aria-hidden="true"></span>
+              </div>
+              <div class="oc-msg-body">
+                <div class="oc-msg-head">
+                  <strong>{isZh ? '陈可' : 'Chen Ke'}</strong>
+                  <span class="oc-role-tag">{isZh ? '联合创始人' : 'Co-Founder'}</span>
+                  <span class="oc-time tabular">09:45</span>
+                </div>
+                <p class="oc-text">
+                  {isZh ? (
+                    <>刚刚用 <code class="oc-code-chip">42 秒</code> 把旧 Slack 的 <strong>142,800 条聊天记录与文件</strong>完整搬过来了！大家电脑再也不卡顿，刚拉了 18 位外部客户免费进群，一年直接省下 <strong>$16,200</strong>。</>
+                  ) : (
+                    <>Moved <strong>142,800 Slack messages &amp; files</strong> over in <code class="oc-code-chip">42s</code>! Laptops stopped lagging, we invited 18 external clients at $0/seat, and saved <strong>$16,200/yr</strong>.</>
+                  )}
+                </p>
+                <div class="oc-reactions tabular">
+                  <button type="button" class="oc-react-btn is-picked" data-react-pill>🎉 <span>8</span></button>
+                  <button type="button" class="oc-react-btn" data-react-pill>🚀 <span>5</span></button>
+                  <button type="button" class="oc-thread-pill" style="margin-top:0;" data-toggle-thread>
+                    <span style="display:inline-flex;align-items:center;">
+                      <img loading="lazy" decoding="async" src="/avatars/su.webp" alt="" width="16" height="16" />
+                      <img loading="lazy" decoding="async" src="/avatars/lin.webp" alt="" width="16" height="16" />
+                      <img loading="lazy" decoding="async" src="/avatars/zhao.webp" alt="" width="16" height="16" />
+                    </span>
+                    <b>{isZh ? '3 条回复' : '3 replies'}</b>
+                    <span>{isZh ? '点击展开右侧话题串 →' : 'Open reply thread →'}</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Message 3: Plain-Language Offline & Instant Mobile Sync -->
+            <div class="oc-msg">
+              <div class="oc-hoverbar">
+                <button type="button" class="oc-hb-btn" data-save-later>{isZh ? '稍后' : 'Later'}</button>
+              </div>
+              <div class="oc-av">
+                <img loading="lazy" decoding="async" src="/avatars/su.webp" alt="Su Mian" width="32" height="32" />
+                <span class="oc-av-dot" aria-hidden="true"></span>
+              </div>
+              <div class="oc-msg-body">
+                <div class="oc-msg-head">
+                  <strong>{isZh ? '苏眠' : 'Su Mian'}</strong>
+                  <span class="oc-role-tag">{isZh ? '产品负责人' : 'Product Lead'}</span>
+                  <span class="oc-time tabular">09:51</span>
+                </div>
+                <p class="oc-text">
+                  <span class="oc-mention">{isZh ? '@陈可' : '@Chen'}</span>{' '}
+                  {isZh ? (
+                    <>刚才在高铁没网也能瞬间切换频道翻去年的项目讨论，写好的回复恢复信号后自动发出，全员手机锁屏推送秒到：</>
+                  ) : (
+                    <>Just read last year’s launch notes on a flight with zero Wi-Fi—replies send automatically when you reconnect, and mobile push arrives instantly:</>
+                  )}
+                </p>
+                <div class="oc-outbox-pill" data-outbox-pill>
+                  <span data-outbox-msg>
+                    {isZh ? '⚠ 高铁信号中断，1 条回复已安全暂存本地' : '⚠ Flight Wi-Fi dropped—1 reply safely saved locally'}
+                  </span>
+                  <button
+                    type="button"
+                    class="oc-retry-btn"
+                    data-outbox-retry
+                    data-synced-text={isZh ? '✓ 信号恢复，已自动送达（零丢消息）' : '✓ Back online—delivered automatically'}
+                  >
+                    {isZh ? '模拟恢复并发送 ↻' : 'Simulate reconnect ↻'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <form class="oc-composer-box" data-composer-form="dev">
+            <div class="oc-composer">
+              <input
+                type="text"
+                name="demo_message_dev"
+                class="oc-composer-input"
+                placeholder={isZh ? '发消息至 #项目协作，按 Enter 实时体验发送...' : 'Message #team-launch, press Enter to try live...'}
+                aria-label={isZh ? '发消息到项目协作' : 'Send message to team-launch'}
+              />
+              <div class="oc-composer-bar">
+                <div class="oc-composer-tools mono" aria-hidden="true">
+                  <span>+</span><span>/</span><span>Aa</span><span>@</span><span>☺</span>
+                </div>
+                <div class="oc-composer-right">
+                  <span class="hide-mobile">{isZh ? '↵ 发送 · ⇧↵ 换行' : '↵ Send · ⇧↵ Newline'}</span>
+                  <button type="submit" class="oc-send-btn" aria-label={isZh ? '发送消息' : 'Send message'}>↑</button>
+                </div>
+              </div>
+            </div>
+          </form>
+        </div>
+
+        <!-- Channel Pane C: #管理与复盘 (Focus & Offline) -->
+        <div class="oc-pane" data-oc-pane="focus" hidden>
+          <div class="oc-island-head">
+            <div class="oc-ch-title-row">
+              <span class="oc-ch-hash">🔒</span>
+              <strong>{isZh ? '管理与复盘' : 'leadership-sync'}</strong>
+              <span class="oc-ch-topic">{isZh ? '默认安静防打扰 · 专注模式与断网可用' : 'Quiet by Default · Focus Mode & Offline Ready'}</span>
+            </div>
+            <div class="oc-head-right">
+              <button type="button" class="oc-head-pill" data-toggle-thread aria-pressed="false">
+                {isZh ? '话题串 1' : 'Thread 1'}
+              </button>
+            </div>
+          </div>
+
+          <div class="oc-feed" data-feed="focus">
+            <div class="oc-date-divider">{isZh ? '专注模式守卫你的深度工作时间' : 'Focus Mode protects uninterrupted deep work'}</div>
+            <div class="oc-msg">
+              <div class="oc-av">
+                <img loading="lazy" decoding="async" src="/avatars/su.webp" alt="Su Mian" width="32" height="32" />
+                <span class="oc-av-dot" aria-hidden="true"></span>
+              </div>
+              <div class="oc-msg-body">
+                <div class="oc-msg-head">
+                  <strong>{isZh ? '苏眠' : 'Su Mian'}</strong>
+                  <span class="oc-role-tag">{isZh ? '产品负责人' : 'Product Lead'}</span>
+                  <span class="oc-time tabular">11:08</span>
+                </div>
+                <p class="oc-text">
+                  {isZh ? (
+                    <>开启左下角<strong>「专注中 · 18:00」</strong>后，侧边栏所有非紧急红点都会安静隐藏；高铁或飞机断网时照常查阅历史、写好回复直接点发送，恢复信号自动零丢包补发。</>
+                  ) : (
+                    <>Toggle <strong>Focus · 18:00</strong> in the bottom-left to silence non-urgent badges instantly. Offline replies queue safely and deliver the moment you reconnect.</>
+                  )}
+                </p>
+                <div class="oc-outbox-pill" data-outbox-pill>
+                  <span data-outbox-msg>
+                    {isZh ? '⚠ 高铁信号中断，1 条消息已安全暂存本地' : '⚠ Flaky Wi-Fi—1 reply safely saved locally'}
+                  </span>
+                  <button
+                    type="button"
+                    class="oc-retry-btn"
+                    data-outbox-retry
+                    data-synced-text={isZh ? '✓ 网络恢复 · 已自动无损送达' : '✓ Reconnected · Delivered cleanly'}
+                  >
+                    {isZh ? '模拟恢复并发送 ↻' : 'Simulate reconnect ↻'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <form class="oc-composer-box" data-composer-form="focus">
+            <div class="oc-composer">
+              <input
+                type="text"
+                name="demo_message_focus"
+                class="oc-composer-input"
+                placeholder={isZh ? '在专注模式下试发一条消息...' : 'Try posting a message while in Focus Mode...'}
+                aria-label={isZh ? '发消息到架构频道' : 'Send message'}
+              />
+              <div class="oc-composer-bar">
+                <div class="oc-composer-tools mono" aria-hidden="true">
+                  <span>+</span><span>/</span><span>Aa</span><span>@</span><span>☺</span>
+                </div>
+                <div class="oc-composer-right">
+                  <button type="submit" class="oc-send-btn" aria-label={isZh ? '发送消息' : 'Send'}>↑</button>
+                </div>
+              </div>
+            </div>
+          </form>
+        </div>
+
+        <!-- Channel Pane D: #增长与运营 (Synced Drafts Demo) -->
+        <div class="oc-pane" data-oc-pane="growth" hidden>
+          <div class="oc-island-head">
+            <div class="oc-ch-title-row">
+              <span class="oc-ch-hash">#</span>
+              <strong>{isZh ? '增长与运营' : 'growth-ops'}</strong>
+              <span class="oc-ch-topic">{isZh ? '跨设备草稿同步 · 文件中心' : 'Synced Cross-Device Drafts · Files Center'}</span>
+            </div>
+          </div>
+          <div class="oc-feed" data-feed="growth">
+            <div class="oc-msg">
+              <div class="oc-av">
+                <img loading="lazy" decoding="async" src="/avatars/zhao.webp" alt="Zhao Mu" width="32" height="32" />
+              </div>
+              <div class="oc-msg-body">
+                <div class="oc-msg-head">
+                  <strong>{isZh ? '赵沐' : 'Zhao Mu'}</strong>
+                  <span class="oc-role-tag">Product</span>
+                  <span class="oc-time tabular">10:02</span>
+                </div>
+                <p class="oc-text">
+                  {isZh
+                    ? '未发送的草稿会实时同步到所有桌面与移动设备，并在频道列表右侧显示琥珀色「草稿」提示，切设备接着写零断层。'
+                    : 'Unsent drafts sync across desktop and mobile automatically with a quiet amber Draft chip in the channel rail.'}
+                </p>
+              </div>
+            </div>
+          </div>
+          <form class="oc-composer-box" data-composer-form="growth">
+            <div class="oc-composer">
+              <input
+                type="text"
+                name="demo_message_growth"
+                class="oc-composer-input"
+                value={isZh ? 'v2.0.0 发布日志：55 MB 原生桌面客户端，全档位无限成员，一键导入 Slack 历史...' : 'v2.0.0 release notes: 55 MB native desktop client, unlimited members, 1-click Slack import...'}
+                aria-label={isZh ? '编辑草稿' : 'Edit draft'}
+              />
+              <div class="oc-composer-bar">
+                <div class="oc-composer-tools mono" aria-hidden="true"><span>+</span><span>/</span><span>Aa</span><span>@</span></div>
+                <div class="oc-composer-right"><button type="submit" class="oc-send-btn" aria-label={isZh ? '发送草稿' : 'Send draft'}>↑</button></div>
+              </div>
+            </div>
+          </form>
+        </div>
+      </div>
+    </div>
+
+    <!-- 4. Collapsible Docked Right 1-Level Thread Drawer -->
+    <aside class="oc-thread-wrap" aria-label={isZh ? '话题串面板' : 'Thread panel'}>
+      <div class="oc-thread">
+        <div class="oc-thread-head">
+          <div>
+            <strong>{isZh ? '话题串' : 'Thread'}</strong>
+            <small id="oc-thread-sub">{threadData.design.channel} · {threadData.design.replies.length} {isZh ? '条回复' : 'replies'}</small>
+          </div>
+          <div style="display:flex;align-items:center;gap:5px;">
+            <button
+              type="button"
+              class="oc-follow-pill"
+              id="oc-follow-btn"
+              aria-pressed="true"
+              data-on={isZh ? '关注中' : 'Following'}
+              data-off={isZh ? '关注' : 'Follow'}
+            >
+              {isZh ? '关注中' : 'Following'}
+            </button>
+            <button type="button" class="oc-thread-close" id="oc-thread-close" aria-label={isZh ? '关闭话题串' : 'Close thread'}>
+              ×
+            </button>
+          </div>
+        </div>
+
+        <div class="oc-thread-body" id="oc-thread-body">
+          <!-- Dynamically synced from active channel -->
+        </div>
+
+        <form class="oc-thread-composer" id="oc-thread-form">
+          <input
+            type="text"
+            id="oc-thread-input"
+            name="demo_thread_reply"
+            placeholder={isZh ? '回复话题串...' : 'Reply in thread...'}
+            aria-label={isZh ? '回复话题串' : 'Reply in thread'}
+          />
+          <button type="submit" class="oc-send-btn" aria-label={isZh ? '发送回复' : 'Send reply'}>↑</button>
+        </form>
+      </div>
+    </aside>
+
+    <!-- 5. Real Frosted-Blur ⌘K Command Palette (Matches 03-desktop-command-palette) -->
+    <div class="oc-cmdk" id="oc-cmdk" hidden role="dialog" aria-label={isZh ? '全局命令与检索面板' : 'Command palette'}>
+      <div class="oc-cmdk-box">
+        <div class="oc-cmdk-top">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="2"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          <input
+            type="text"
+            id="oc-cmdk-input"
+            name="demo_command_search"
+            value={isZh ? 'Slack 导入' : 'Slack import'}
+            placeholder={isZh ? '搜索任何历史消息、文件或频道...' : 'Search any message, file, or channel...'}
+            aria-label={isZh ? '搜索历史消息、文件或频道' : 'Search messages, files, or channels'}
+          />
+          <button type="button" class="oc-mini-btn" id="oc-cmdk-close">ESC</button>
+        </div>
+
+        <div class="oc-cmdk-tabs">
+          <span class="oc-cmdk-tab-on">{isZh ? '全部 4' : 'All 4'}</span>
+          <span>{isZh ? '消息 2' : 'Messages 2'}</span>
+          <span>{isZh ? '文件 1' : 'Files 1'}</span>
+          <span>{isZh ? '动作 1' : 'Actions 1'}</span>
+        </div>
+
+        <div class="oc-cmdk-list" id="oc-cmdk-list">
+          <button type="button" class="oc-cmdk-row" data-cmdk-go="dev" data-search="slack import 导入 历史 项目协作 陈可">
+            <div style="display:flex;align-items:center;gap:9px;min-width:0;">
+              <img loading="lazy" decoding="async" src="/avatars/chen.webp" alt="" width="24" height="24" style="border-radius:50%;object-fit:cover;" />
+              <div style="min-width:0;">
+                <div style="font-size:11px;color:var(--ink-3);">{isZh ? '陈可 在 #项目协作 · 09:45' : 'Chen Ke in #team-launch · 09:45'}</div>
+                <div style="font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+                  {isZh ? '42 秒完成旧 ' : 'Completed 42s '}
+                  <mark>{isZh ? 'Slack 导入' : 'Slack import'}</mark>
+                  {isZh ? '，全员无限成员年省 $16,200' : ' — saving $16,200/yr with unlimited seats'}
+                </div>
+              </div>
+            </div>
+            <span class="oc-mini-btn">{isZh ? '↵ 定位' : '↵ Jump'}</span>
+          </button>
+
+          <button type="button" class="oc-cmdk-row" data-cmdk-go="design" data-search="brand pdf 文件 产品设计 林一 slack">
+            <div style="display:flex;align-items:center;gap:9px;min-width:0;">
+              <span class="oc-file-ico mono" style="width:24px;height:24px;font-size:10px;">PDF</span>
+              <div style="min-width:0;">
+                <div style="font-size:12.5px;font-weight:600;">Q4-Launch-Brand-Kit.pdf <span style="font-weight:400;color:var(--ink-3);font-size:11px;">· 4.8 MB</span></div>
+                <div style="font-size:11px;color:var(--ink-3);">{isZh ? '已归档至团队文件中心，永久保留不过期' : 'Archived in Files Center — never expires after 90 days'}</div>
+              </div>
+            </div>
+            <span class="oc-mini-btn">{isZh ? '查看' : 'Open'}</span>
+          </button>
+
+          <button type="button" class="oc-cmdk-row" data-cmdk-go="focus" data-search="focus offline 专注 断网 管理与复盘 苏眠">
+            <div style="display:flex;align-items:center;gap:9px;min-width:0;">
+              <img loading="lazy" decoding="async" src="/avatars/su.webp" alt="" width="24" height="24" style="border-radius:50%;object-fit:cover;" />
+              <div style="min-width:0;">
+                <div style="font-size:11px;color:var(--ink-3);">{isZh ? '苏眠 在 #管理与复盘 · 11:08' : 'Su Mian in #leadership-sync · 11:08'}</div>
+                <div style="font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+                  {isZh ? '开启专注模式静音红点，断网回复自动送达' : 'Focus Mode mutes noisy badges & queues offline replies'}
+                </div>
+              </div>
+            </div>
+            <span class="oc-mini-btn">{isZh ? '跳转' : 'Jump'}</span>
+          </button>
+
+          <button type="button" class="oc-cmdk-row" data-cmdk-theme data-search="theme dark light 切换主题 深色 浅色">
+            <div style="display:flex;align-items:center;gap:9px;">
+              <span class="oc-file-ico" style="width:24px;height:24px;">◐</span>
+              <div style="font-size:12.5px;font-weight:550;">
+                {isZh ? '切换护眼主题：温润浅色 ⇄ 护眼深色' : 'Toggle Theme: Alabaster Light ⇄ Obsidian Dark'}
+              </div>
+            </div>
+            <span class="oc-mini-btn mono">⌘⇧L</span>
+          </button>
+        </div>
+
+        <div class="oc-cmdk-foot tabular">
+          <span>{isZh ? '↑↓ 上下选择 · ↵ 定位历史消息 · ESC 关闭' : '↑↓ Navigate · ↵ Jump to message · ESC Close'}</span>
+          <span style="color: var(--green); font-weight: 600;">{isZh ? '毫秒级全文检索 · 8ms' : 'Instant full-text search · 8ms'}</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 6. 1:1 Real OarChat 3-iPhone Mobile Suite (Hub + Liquid Glass Dock | Channel Chat | Thread Sheet) -->
+  <div class="oc-mobile-stage" id="oc-mobile-stage" hidden>
+    <!-- iPhone 1: Real Mobile Hub (1:1 mobile_hub_light.png + True Liquid Glass Floating Dock) -->
+    <div class="oc-iphone-col">
+    <div class="oc-iphone">
+      <div class="oc-iphone-screen">
+        <div class="oc-iphone-status tabular">
+          <span>09:41</span>
+          <span class="oc-iphone-island" aria-hidden="true"></span>
+          <span style="display:inline-flex;align-items:center;gap:4px;">
+            <span>5G</span>
+            <svg width="18" height="10" viewBox="0 0 22 12" fill="none" aria-hidden="true">
+              <rect x="0.75" y="1.25" width="18" height="9.5" rx="2.2" stroke="currentColor" stroke-width="1.3"/>
+              <rect x="2.6" y="3" width="13.5" height="6" rx="1" fill="currentColor"/>
+              <rect x="19.6" y="4" width="1.6" height="4" rx="0.8" fill="currentColor"/>
+            </svg>
+          </span>
+        </div>
+
+        <!-- On-demand Liquid Glass Push Banner (Click compose icon to preview; click banner to dismiss) -->
+        <div class="oc-mob-push-float" id="oc-mob-push-banner" hidden role="status">
+          <span class="oc-apns-ico" aria-hidden="true">
+            <svg width="15" height="15" viewBox="0 0 64 64" fill="none">
+              <path d="M 10.161,41.953 A 24.000 24.000 0 0 1 40.405,9.520 A 4.550 4.550 0 0 1 40.066,18.155 C 26.800,21.959 18.095,29.657 15.144,41.495 A 2.650 2.650 0 0 1 10.161,41.953 Z" fill="currentColor"/>
+              <path d="M 53.839,22.047 A 24.000 24.000 0 0 1 23.595,54.480 A 4.550 4.550 0 0 1 23.934,45.845 C 37.200,42.041 45.905,34.343 48.856,22.505 A 2.650 2.650 0 0 1 53.839,22.047 Z" fill="currentColor"/>
+            </svg>
+          </span>
+          <div style="min-width:0;flex:1;">
+            <div style="display:flex;justify-content:space-between;font-size:10.5px;">
+              <strong>{isZh ? '陈可 · #项目协作' : 'Chen Ke · #team-launch'}</strong>
+              <span style="color:var(--ink-3);">{isZh ? '刚刚' : 'now'}</span>
+            </div>
+            <div style="font-size:11.5px;color:var(--ink-2);line-height:1.38;margin-top:1px;">
+              {isZh ? '@苏眠 旧 Slack 14 万条历史已无损导入完成！' : '@Su 142k Slack messages imported cleanly!'}
+            </div>
+          </div>
+        </div>
+
+        <!-- Scrollable Mobile Hub Body (Scrolls right underneath the Floating Liquid Glass Dock!) -->
+        <div class="oc-mob-hub-scroll" id="oc-mob-hub-scroll">
+          <!-- Hub Pane: Home (1:1 mobile_hub_light.png) -->
+          <div class="oc-mob-pane" data-mob-pane="home">
+            <div class="oc-mob-hub-head">
+              <div>
+                <div class="oc-mob-hub-title">
+                  <span>Acme Studio</span>
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="var(--ink-3)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+                </div>
+                <div class="oc-mob-hub-sub">{isZh ? '在线 · 3 条未读' : 'Online · 3 unread'}</div>
+              </div>
+              <button type="button" class="oc-mob-compose-fab" id="oc-mob-push-trigger" title={isZh ? '点击演示手机锁屏推送' : 'Preview lock-screen push'} aria-label={isZh ? '演示手机锁屏推送' : 'Preview push'}>
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+              </button>
+            </div>
+
+            <div class="oc-mob-search-pill">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+              <span>{isZh ? '搜索工作区、频道或成员...' : 'Search workspace, channels...'}</span>
+            </div>
+
+            <div class="oc-mob-shortcuts">
+              <button type="button" class="oc-mob-shortcut" data-mob-jump-chat="design">
+                <span class="oc-mob-shortcut-ico">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>
+                </span>
+                <span>{isZh ? '文件' : 'Files'}</span>
+              </button>
+              <button type="button" class="oc-mob-shortcut" data-mob-tab-jump="threads">
+                <span class="oc-mob-shortcut-ico">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/></svg>
+                </span>
+                <span>{isZh ? '稍后处理' : 'Later'}</span>
+              </button>
+              <button type="button" class="oc-mob-shortcut" data-mob-tab-jump="dms">
+                <span class="oc-mob-shortcut-ico">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg>
+                </span>
+                <span>{isZh ? '已保存' : 'Saved'}</span>
+              </button>
+            </div>
+
+            <div class="oc-mob-group">
+              <div class="oc-mob-group-head">
+                <span>{isZh ? '频道' : 'Channels'}</span>
+                <span>+</span>
+              </div>
+              <button type="button" class="oc-mob-row is-selected" data-mob-jump-chat="dev">
+                <span class="oc-mob-row-left"><span class="oc-mob-row-hash" style="color:var(--ink-3);">#</span><span>{isZh ? '项目协作' : 'team-launch'}</span></span>
+                <span class="oc-mob-badge tabular">3</span>
+              </button>
+              <button type="button" class="oc-mob-row" data-mob-jump-chat="design">
+                <span class="oc-mob-row-left"><span class="oc-mob-row-hash" style="color:var(--ink-3);">#</span><span>{isZh ? '产品设计' : 'product-design'}</span></span>
+                <span style="font-size:11px;color:var(--ink-3);">09:48</span>
+              </button>
+              <button type="button" class="oc-mob-row" data-mob-jump-chat="growth">
+                <span class="oc-mob-row-left"><span class="oc-mob-row-hash" style="color:var(--ink-3);">#</span><span>{isZh ? '市场与运营' : 'ops-growth'}</span></span>
+                <span class="oc-draft-chip">• {isZh ? '草稿' : 'Draft'}</span>
+              </button>
+            </div>
+
+            <div class="oc-mob-group">
+              <div class="oc-mob-group-head">
+                <span>{isZh ? '最近私信' : 'Direct Messages'}</span>
+                <span>+</span>
+              </div>
+              <button type="button" class="oc-mob-row" data-mob-tab-jump="dms">
+                <span class="oc-mob-row-left">
+                  <img loading="lazy" decoding="async" src="/avatars/chen.webp" alt="Chen Ke" width="24" height="24" />
+                  <span style="min-width:0;">
+                    <span style="display:block;line-height:1.2;">{isZh ? '陈可' : 'Chen Ke'}</span>
+                    <span style="display:block;font-size:10.5px;color:var(--ink-3);font-weight:450;">{isZh ? 'Slack 14 万条历史已导入' : '142k Slack msgs imported'}</span>
+                  </span>
+                </span>
+                <span class="oc-mob-badge tabular">1</span>
+              </button>
+              <button type="button" class="oc-mob-row" data-mob-tab-jump="dms">
+                <span class="oc-mob-row-left">
+                  <img loading="lazy" decoding="async" src="/avatars/lin.webp" alt="Lin Yi" width="24" height="24" />
+                  <span style="min-width:0;">
+                    <span style="display:block;line-height:1.2;">{isZh ? '林一' : 'Lin Yi'}</span>
+                    <span style="display:block;font-size:10.5px;color:var(--ink-3);font-weight:450;">Q4-Launch-Brand-Kit.pdf</span>
+                  </span>
+                </span>
+                <span style="font-size:10.5px;color:var(--ink-3);">09:48</span>
+              </button>
+              <button type="button" class="oc-mob-row" data-mob-tab-jump="dms">
+                <span class="oc-mob-row-left">
+                  <img loading="lazy" decoding="async" src="/avatars/zhao.webp" alt="Zhao Mu" width="24" height="24" />
+                  <span style="min-width:0;">
+                    <span style="display:block;line-height:1.2;">{isZh ? '赵沐' : 'Zhao Mu'}</span>
+                    <span style="display:block;font-size:10.5px;color:var(--ink-3);font-weight:450;">{isZh ? '运营组 5 分钟切换完毕' : 'Ops switched in 5 mins'}</span>
+                  </span>
+                </span>
+                <span style="font-size:10.5px;color:var(--ink-3);">09:19</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Hub Pane: Messages / DMs -->
+          <div class="oc-mob-pane" data-mob-pane="dms" hidden>
+            <div class="oc-mob-hub-head">
+              <div>
+                <div class="oc-mob-hub-title">{isZh ? '私信消息' : 'Messages'}</div>
+                <div class="oc-mob-hub-sub">{isZh ? '1 条未读 · 实时同步' : '1 unread · Synced'}</div>
+              </div>
+            </div>
+            <div class="oc-mob-group">
+              <div class="oc-mob-row">
+                <span class="oc-mob-row-left">
+                  <img loading="lazy" decoding="async" src="/avatars/chen.webp" alt="Chen Ke" width="24" height="24" />
+                  <span><strong style="display:block;font-size:12.5px;">{isZh ? '陈可' : 'Chen Ke'}</strong><small style="color:var(--ink-3);font-weight:400;">{isZh ? '下午拉客户一起进项目群，零席位费！' : 'Adding our client team at $0/seat!'}</small></span>
+                </span>
+                <span class="oc-mob-badge">1</span>
+              </div>
+              <div class="oc-mob-row">
+                <span class="oc-mob-row-left">
+                  <img loading="lazy" decoding="async" src="/avatars/lin.webp" alt="Lin Yi" width="24" height="24" />
+                  <span><strong style="display:block;font-size:12.5px;">{isZh ? '林一' : 'Lin Yi'}</strong><small style="color:var(--ink-3);font-weight:400;">{isZh ? '发来了 Q4-Launch-Brand-Kit.pdf' : 'Shared Q4-Launch-Brand-Kit.pdf'}</small></span>
+                </span>
+                <span style="font-size:10.5px;color:var(--ink-3);">09:48</span>
+              </div>
+              <div class="oc-mob-row">
+                <span class="oc-mob-row-left">
+                  <img loading="lazy" decoding="async" src="/avatars/zhao.webp" alt="Zhao Mu" width="24" height="24" />
+                  <span><strong style="display:block;font-size:12.5px;">{isZh ? '赵沐' : 'Zhao Mu'}</strong><small style="color:var(--ink-3);font-weight:400;">{isZh ? '运营同事已经全员切换完成了' : 'Ops team switched over cleanly'}</small></span>
+                </span>
+                <span style="font-size:10.5px;color:var(--ink-3);">09:19</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Hub Pane: Threads -->
+          <div class="oc-mob-pane" data-mob-pane="threads" hidden>
+            <div class="oc-mob-hub-head">
+              <div>
+                <div class="oc-mob-hub-title">{isZh ? '话题串' : 'Threads'}</div>
+                <div class="oc-mob-hub-sub">{isZh ? '你关注的高价值讨论' : 'Discussions you follow'}</div>
+              </div>
+            </div>
+            <div class="oc-mob-group">
+              <div style="padding:6px 2px;">
+                <div style="font-size:11px;color:var(--accent);font-weight:600;margin-bottom:4px;"># {isZh ? '项目协作 · 3 条回复' : 'team-launch · 3 replies'}</div>
+                <div style="font-size:12px;color:var(--ink);line-height:1.48;">{isZh ? '旧 Slack 142,800 条历史 42 秒完整搬家完成，年省 $16,200。' : '142,800 Slack messages imported in 42s—saving $16,200/yr.'}</div>
+              </div>
+            </div>
+            <div class="oc-mob-group">
+              <div style="padding:6px 2px;">
+                <div style="font-size:11px;color:var(--ink-3);font-weight:600;margin-bottom:4px;"># {isZh ? '产品设计 · 3 条回复' : 'product-design · 3 replies'}</div>
+                <div style="font-size:12px;color:var(--ink);line-height:1.48;">{isZh ? '深浅双色护眼方案与液态玻璃底栏已全员推送升级。' : 'Light/Dark palette & Liquid Glass dock rolling out today.'}</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Hub Pane: Me / Focus -->
+          <div class="oc-mob-pane" data-mob-pane="me" hidden>
+            <div class="oc-mob-hub-head">
+              <div>
+                <div class="oc-mob-hub-title">{isZh ? '我的' : 'Me'}</div>
+                <div class="oc-mob-hub-sub">{isZh ? '专注模式与偏好设置' : 'Focus Mode & Preferences'}</div>
+              </div>
+            </div>
+            <div class="oc-mob-group">
+              <div class="oc-mob-row" style="cursor:default;">
+                <span class="oc-mob-row-left">
+                  <img loading="lazy" decoding="async" src="/avatars/su.webp" alt="Su Mian" width="28" height="28" />
+                  <span><strong style="display:block;font-size:13px;">{isZh ? '苏眠' : 'Su Mian'}</strong><small style="color:var(--green);font-weight:500;">● {isZh ? '专注中 · 18:00 结束' : 'Focus · until 18:00'}</small></span>
+                </span>
+              </div>
+              <div class="oc-mob-row" style="cursor:default;">
+                <span>{isZh ? '锁屏仅推送 @提及' : 'Lock-screen @mentions only'}</span>
+                <span style="color:var(--green);font-size:11.5px;font-weight:600;">{isZh ? '已开启' : 'On'}</span>
+              </div>
+              <div class="oc-mob-row" style="cursor:default;">
+                <span>{isZh ? '本地极速缓存' : 'Offline Local Cache'}</span>
+                <span class="mono" style="color:var(--ink-3);font-size:11px;">18 MB</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- TRUE LIQUID GLASS FLOATING 4-TAB CAPSULE DOCK (1:1 mobile_hub.rs + LiquidGlassSpec) -->
+        <div class="oc-liquid-dock-wrap">
+          <div class="oc-liquid-dock" role="tablist" aria-label={isZh ? '液态玻璃底部导航栏' : 'Liquid Glass bottom dock'}>
+            <button type="button" class="oc-liquid-tab is-active" data-mob-tab="home" aria-selected="true">
+              <span class="oc-liquid-dot-badge tabular">3</span>
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 9 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>
+              <span>{isZh ? '主页' : 'Home'}</span>
+            </button>
+            <button type="button" class="oc-liquid-tab" data-mob-tab="dms" aria-selected="false">
+              <span class="oc-liquid-dot-badge tabular">1</span>
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>
+              <span>{isZh ? '消息' : 'DMs'}</span>
+            </button>
+            <button type="button" class="oc-liquid-tab" data-mob-tab="threads" aria-selected="false">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><line x1="8" y1="9" x2="16" y2="9"/><line x1="8" y1="13" x2="13" y2="13"/></svg>
+              <span>{isZh ? '话题串' : 'Threads'}</span>
+            </button>
+            <button type="button" class="oc-liquid-tab" data-mob-tab="me" aria-selected="false">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M20 21a8 8 0 1 0-16 0"/></svg>
+              <span>{isZh ? '我的' : 'Me'}</span>
+            </button>
+          </div>
+        </div>
+        <div class="oc-iphone-homebar" aria-hidden="true"></div>
+      </div>
+    </div>
+    <div class="oc-iphone-cap">
+      <span class="oc-iphone-cap-dot" aria-hidden="true"></span>
+      <span>{isZh ? '主页工作台 · 液态玻璃底栏（可点切换）' : 'Mobile Hub · Interactive Liquid Glass Dock'}</span>
+    </div>
+    </div>
+
+    <!-- iPhone 2 (Center Hero): Real Mobile Channel Chat (1:1 mobile_chat_dark.png & 01-mobile-after-single.png) -->
+    <div class="oc-iphone-col">
+    <div class="oc-iphone">
+      <div class="oc-iphone-screen is-surface">
+        <div class="oc-iphone-status tabular">
+          <span>09:41</span>
+          <span class="oc-iphone-island" aria-hidden="true"></span>
+          <span style="display:inline-flex;align-items:center;gap:4px;">
+            <span>5G</span>
+            <svg width="18" height="10" viewBox="0 0 22 12" fill="none" aria-hidden="true">
+              <rect x="0.75" y="1.25" width="18" height="9.5" rx="2.2" stroke="currentColor" stroke-width="1.3"/>
+              <rect x="2.6" y="3" width="13.5" height="6" rx="1" fill="currentColor"/>
+              <rect x="19.6" y="4" width="1.6" height="4" rx="0.8" fill="currentColor"/>
+            </svg>
+          </span>
+        </div>
+
+        <div class="oc-mchat-nav">
+          <div class="oc-mchat-nav-left">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+            <div>
+              <div class="oc-mchat-title" id="oc-mob-chat-title"># {isZh ? '项目协作' : 'team-launch'}</div>
+              <div class="oc-mchat-meta">{isZh ? '48 位成员在线 · 2 条置顶' : '48 online · 2 pinned'}</div>
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;">
+            <span class="oc-avatar-stack tabular" style="padding:2px 5px 2px 3px;">
+              <img loading="lazy" decoding="async" src="/avatars/chen.webp" alt="" width="16" height="16" />
+              <img loading="lazy" decoding="async" src="/avatars/su.webp" alt="" width="16" height="16" />
+              <img loading="lazy" decoding="async" src="/avatars/lin.webp" alt="" width="16" height="16" />
+            </span>
+          </div>
+        </div>
+
+        <div class="oc-mchat-pin">
+          <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+            📌 {isZh ? '置顶 · 聊天记录永久留存，不限 90 天' : 'Pinned · Unlimited searchable history'}
+          </span>
+          <span style="color:var(--accent);font-weight:600;flex-shrink:0;margin-left:6px;">{isZh ? '查看' : 'View'}</span>
+        </div>
+
+        <div class="oc-mchat-feed" id="oc-mob-feed">
+          <div class="oc-date-divider" style="margin:0;">{isZh ? '今天 · 12月18日' : 'Today · Dec 18'}</div>
+
+          <div class="oc-mchat-msg">
+            <img loading="lazy" decoding="async" src="/avatars/chen.webp" alt="Chen Ke" width="28" height="28" />
+            <div style="min-width:0;flex:1;">
+              <div style="font-size:12px;font-weight:640;">
+                {isZh ? '陈可' : 'Chen Ke'} <span style="font-weight:400;color:var(--ink-3);font-size:10.5px;margin-left:3px;">09:45</span>
+              </div>
+              <p style="margin:3px 0 6px;font-size:12.2px;color:var(--ink-2);line-height:1.5;">
+                {isZh ? '刚用 42 秒把旧 Slack 14 万条历史和文件搬过来了，还拉了 18 位外部客户免费进群，一年省 $16,200！' : 'Imported 142k Slack messages in 42s & invited 18 external clients at $0/seat—saving $16,200/yr!'}
+              </p>
+              <div class="oc-reactions tabular" style="margin-top:0;gap:5px;">
+                <button type="button" class="oc-react-btn is-picked" data-react-pill style="height:22px;font-size:11px;">🎉 <span>8</span></button>
+                <button type="button" class="oc-react-btn" data-mob-focus-thread style="height:22px;font-size:11px;">💬 {isZh ? '3 条回复 ›' : '3 replies ›'}</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="oc-mchat-msg">
+            <img loading="lazy" decoding="async" src="/avatars/lin.webp" alt="Lin Yi" width="28" height="28" />
+            <div style="min-width:0;flex:1;">
+              <div style="font-size:12px;font-weight:640;">
+                {isZh ? '林一' : 'Lin Yi'} <span style="font-weight:400;color:var(--ink-3);font-size:10.5px;margin-left:3px;">09:48</span>
+              </div>
+              <p style="margin:3px 0 6px;font-size:12.2px;color:var(--ink-2);line-height:1.48;">
+                {isZh ? '新版品牌手册和高清配图传好了，大家随时点开预览。' : 'Uploaded the updated brand kit—preview or download anytime.'}
+              </p>
+              <div class="oc-file-card" style="padding:8px 9px;margin-top:0;">
+                <div class="oc-file-left" style="gap:7px;">
+                  <span class="oc-file-ico mono" style="width:24px;height:24px;font-size:9px;">PDF</span>
+                  <div style="min-width:0;">
+                    <strong style="font-size:11.5px;">Brand-Kit.pdf</strong>
+                    <small style="font-size:10px;">4.8 MB · {isZh ? '点击预览' : 'Preview'}</small>
+                  </div>
+                </div>
+                <span class="oc-mini-btn" style="font-size:10px;padding:2px 6px;">{isZh ? '下载' : 'Save'}</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="oc-mchat-msg">
+            <img loading="lazy" decoding="async" src="/avatars/su.webp" alt="Su Mian" width="28" height="28" />
+            <div style="min-width:0;flex:1;">
+              <div style="font-size:12px;font-weight:640;">
+                {isZh ? '苏眠' : 'Su Mian'} <span style="font-weight:400;color:var(--ink-3);font-size:10.5px;margin-left:3px;">09:51</span>
+              </div>
+              <p style="margin:3px 0 0;font-size:12.2px;color:var(--ink-2);line-height:1.5;">
+                <span class="oc-mention">{isZh ? '@陈可' : '@Chen'}</span>{' '}
+                {isZh ? '高铁断网也能秒翻历史，恢复信号后消息自动送达，完全不卡！' : 'Works offline on flights and syncs the instant Wi-Fi returns!'}
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <!-- Floating Liquid-Glass Pill Composer (Live Interactive!) -->
+        <div class="oc-mchat-composer-wrap">
+          <form class="oc-mchat-composer" id="oc-mob-composer-form">
+            <span class="oc-mchat-plus" aria-hidden="true">+</span>
+            <input
+              type="text"
+              class="oc-mchat-input"
+              id="oc-mob-composer-input"
+              name="demo_mobile_message"
+              placeholder={isZh ? '发消息至 #项目协作...' : 'Message #team-launch...'}
+              aria-label={isZh ? '在手机频道试发消息' : 'Send mobile demo message'}
+            />
+            <button type="submit" class="oc-send-btn" style="width:28px;height:28px;font-size:13px;flex-shrink:0;" aria-label={isZh ? '发送' : 'Send'}>↑</button>
+          </form>
+        </div>
+        <div class="oc-iphone-homebar" aria-hidden="true"></div>
+      </div>
+    </div>
+    <div class="oc-iphone-cap">
+      <span class="oc-iphone-cap-dot" aria-hidden="true"></span>
+      <span>{isZh ? '频道消息流 · 悬浮毛玻璃输入条（可试发）' : 'Channel Stream · Floating Glass Composer'}</span>
+    </div>
+    </div>
+
+    <!-- iPhone 3 (Right): Real Mobile Thread Half-Sheet (1:1 04-mobile-suite-3screens.png Screen 3) -->
+    <div class="oc-iphone-col">
+    <div class="oc-iphone" id="oc-mob-thread-phone">
+      <div class="oc-iphone-screen">
+        <div class="oc-iphone-status tabular">
+          <span>09:41</span>
+          <span class="oc-iphone-island" aria-hidden="true"></span>
+          <span style="display:inline-flex;align-items:center;gap:4px;">
+            <span>5G</span>
+            <svg width="18" height="10" viewBox="0 0 22 12" fill="none" aria-hidden="true">
+              <rect x="0.75" y="1.25" width="18" height="9.5" rx="2.2" stroke="currentColor" stroke-width="1.3"/>
+              <rect x="2.6" y="3" width="13.5" height="6" rx="1" fill="currentColor"/>
+              <rect x="19.6" y="4" width="1.6" height="4" rx="0.8" fill="currentColor"/>
+            </svg>
+          </span>
+        </div>
+
+        <div class="oc-msheet-bg">← # {isZh ? '项目协作' : 'team-launch'}</div>
+
+        <div class="oc-msheet">
+          <div class="oc-msheet-grabber" aria-hidden="true"></div>
+          <div class="oc-msheet-head">
+            <div>
+              <strong style="font-size:14px;display:block;line-height:1.2;">{isZh ? '话题串' : 'Thread'}</strong>
+              <span style="font-size:10.5px;color:var(--ink-3);">{isZh ? '#项目协作 · 3 条回复' : '#team-launch · 3 replies'}</span>
+            </div>
+            <span class="oc-mchat-plus" style="width:24px;height:24px;font-size:13px;" aria-hidden="true">×</span>
+          </div>
+
+          <div class="oc-msheet-body" id="oc-mob-thread-body">
+            <div class="oc-msheet-parent">
+              <div style="display:flex;align-items:center;gap:6px;margin-bottom:4px;">
+                <img loading="lazy" decoding="async" src="/avatars/chen.webp" alt="Chen Ke" width="18" height="18" style="border-radius:50%;object-fit:cover;" />
+                <strong style="font-size:11.5px;color:var(--ink);">{isZh ? '陈可' : 'Chen Ke'}</strong>
+                <span style="font-size:10px;color:var(--ink-3);">09:45</span>
+              </div>
+              {isZh ? '42 秒把旧 Slack 14 万条历史和文件搬过来了，拉 18 位外部客户免费进群！' : 'Imported 142k Slack messages in 42s & invited 18 clients free!'}
+            </div>
+
+            <div style="font-size:10.5px;font-weight:600;color:var(--ink-3);border-bottom:1px solid var(--line);padding-bottom:5px;">
+              {isZh ? '3 条讨论回复' : '3 replies'}
+            </div>
+
+            <div class="oc-mchat-msg">
+              <img loading="lazy" decoding="async" src="/avatars/su.webp" alt="Su Mian" width="24" height="24" />
+              <div style="min-width:0;">
+                <div style="font-size:11.5px;font-weight:630;">{isZh ? '苏眠' : 'Su Mian'} <span style="font-weight:400;color:var(--ink-3);font-size:10px;">09:47</span></div>
+                <p style="margin:2px 0 0;font-size:11.8px;color:var(--ink-2);line-height:1.48;">
+                  {isZh ? '历史话题回复和文件全都原样保留，搜索一秒出结果。' : 'Every thread reply and file came across cleanly—search is instant.'}
+                </p>
+              </div>
+            </div>
+
+            <div class="oc-mchat-msg">
+              <img loading="lazy" decoding="async" src="/avatars/lin.webp" alt="Lin Yi" width="24" height="24" />
+              <div style="min-width:0;">
+                <div style="font-size:11.5px;font-weight:630;">{isZh ? '林一' : 'Lin Yi'} <span style="font-weight:400;color:var(--ink-3);font-size:10px;">09:49</span></div>
+                <p style="margin:2px 0 0;font-size:11.8px;color:var(--ink-2);line-height:1.48;">
+                  {isZh ? '液态玻璃底栏真机质感绝了，单手切换频道丝滑省电！' : 'The Liquid Glass dock feels super native and smooth on iPhone!'}
+                </p>
+              </div>
+            </div>
+
+            <div class="oc-mchat-msg">
+              <img loading="lazy" decoding="async" src="/avatars/zhao.webp" alt="Zhao Mu" width="24" height="24" />
+              <div style="min-width:0;">
+                <div style="font-size:11.5px;font-weight:630;">{isZh ? '赵沐' : 'Zhao Mu'} <span style="font-weight:400;color:var(--ink-3);font-size:10px;">09:52</span></div>
+                <p style="margin:2px 0 0;font-size:11.8px;color:var(--ink-2);line-height:1.48;">
+                  {isZh ? '产品和运营同事 5 分钟全部无缝切换过来了🙌' : 'Product & ops switched over in 5 minutes with zero friction 🙌'}
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div class="oc-mchat-composer-wrap">
+            <form class="oc-mchat-composer" id="oc-mob-thread-form">
+              <input
+                type="text"
+                class="oc-mchat-input"
+                id="oc-mob-thread-input"
+                name="demo_mobile_thread_reply"
+                style="padding-left:8px;"
+                placeholder={isZh ? '回复陈可的话题串...' : 'Reply in thread...'}
+                aria-label={isZh ? '在手机话题串回复' : 'Reply in mobile thread'}
+              />
+              <button type="submit" class="oc-send-btn" style="width:28px;height:28px;font-size:13px;flex-shrink:0;" aria-label={isZh ? '发送回复' : 'Send reply'}>↑</button>
+            </form>
+          </div>
+        </div>
+        <div class="oc-iphone-homebar" aria-hidden="true"></div>
+      </div>
+    </div>
+    <div class="oc-iphone-cap">
+      <span class="oc-iphone-cap-dot" aria-hidden="true"></span>
+      <span>{isZh ? '半屏话题串抽屉 · 单手回复不跳页' : 'Half-Sheet Thread · Focused Replies'}</span>
+    </div>
+    </div>
+  </div>
+
+  <!-- Native 6-Platform Availability Strip -->
+  <div class="stage-platform-strip">
+    <span style="font-weight: 560; color: var(--ink);">
+      {isZh ? '一套安静体验，全平台原生覆盖：' : 'One quiet experience, native everywhere:'}
+    </span>
+    <div class="stage-platform-chips">
+      <span class="platform-chip">macOS</span>
+      <span class="platform-chip">Windows</span>
+      <span class="platform-chip">Linux</span>
+      <span class="platform-chip">iOS</span>
+      <span class="platform-chip">Android</span>
+      <span class="platform-chip">Web</span>
+    </div>
+  </div>
+</div>
+
+<script is:inline define:vars={{ threadData, isZh }}>
+  (function () {
+    var stage = document.getElementById('oarchat-stage');
+    var win = document.getElementById('oc-win');
+    if (!stage || !win) return;
+
+    var activeCh = 'dev';
+    var topTabs = stage.querySelectorAll('[data-top-tab]');
+    var sbChannels = win.querySelectorAll('[data-oc-channel]');
+    var panes = win.querySelectorAll('[data-oc-pane]');
+    var cmdk = document.getElementById('oc-cmdk');
+    var cmdkInput = document.getElementById('oc-cmdk-input');
+    var cmdkClose = document.getElementById('oc-cmdk-close');
+    var threadBody = document.getElementById('oc-thread-body');
+    var threadSub = document.getElementById('oc-thread-sub');
+    var laterCount = document.getElementById('oc-later-count');
+    var focusBtn = document.getElementById('oc-focus-toggle');
+    var presenceText = document.getElementById('oc-presence-text');
+
+    function renderThread(chId) {
+      var data = threadData[chId] || threadData.design;
+      if (!threadBody || !data) return;
+      if (threadSub) {
+        threadSub.textContent =
+          data.channel + ' · ' + data.replies.length + (isZh ? ' 条回复' : ' replies');
+      }
+      threadBody.innerHTML = '';
+
+      var parent = document.createElement('div');
+      parent.className = 'oc-thread-parent';
+      parent.innerHTML =
+        '<div style="display:flex;align-items:center;gap:7px;margin-bottom:5px;">' +
+        '<img loading="lazy" decoding="async" src="' + data.parentAvatar + '" alt="" width="20" height="20" style="border-radius:50%;object-fit:cover;" />' +
+        '<strong style="font-size:12px;color:var(--ink);">' + data.parentAuthor + '</strong>' +
+        '<span class="oc-time tabular">' + data.parentTime + '</span>' +
+        '</div><div>' + data.parentText + '</div>';
+      threadBody.appendChild(parent);
+
+      var sep = document.createElement('div');
+      sep.className = 'oc-thread-count-lbl tabular';
+      sep.textContent = data.replies.length + (isZh ? ' 条回复' : ' replies');
+      threadBody.appendChild(sep);
+
+      data.replies.forEach(function (r) {
+        var row = document.createElement('div');
+        row.className = 'oc-thread-reply';
+        var img = document.createElement('img');
+        img.src = r.avatar;
+        img.alt = r.author;
+        img.width = 24;
+        img.height = 24;
+        var box = document.createElement('div');
+        box.style.minWidth = '0';
+        var head = document.createElement('div');
+        head.className = 'oc-msg-head';
+        var st = document.createElement('strong');
+        st.style.fontSize = '12px';
+        st.textContent = r.author;
+        var tm = document.createElement('span');
+        tm.className = 'oc-time tabular';
+        tm.textContent = r.time;
+        head.appendChild(st);
+        head.appendChild(tm);
+        var p = document.createElement('p');
+        p.className = 'oc-text';
+        p.style.fontSize = '12px';
+        p.textContent = r.text;
+        box.appendChild(head);
+        box.appendChild(p);
+        row.appendChild(img);
+        row.appendChild(box);
+        threadBody.appendChild(row);
+      });
+    }
+
+    function setThreadOpen(open) {
+      win.classList.toggle('is-thread-open', open);
+      win.querySelectorAll('[data-toggle-thread]').forEach(function (b) {
+        if (b.hasAttribute('aria-pressed')) {
+          b.setAttribute('aria-pressed', open ? 'true' : 'false');
+        }
+      });
+    }
+
+    function setFocusMode(on) {
+      win.classList.toggle('focus-on', on);
+      if (focusBtn) {
+        focusBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+        if (presenceText) {
+          presenceText.textContent = on
+            ? focusBtn.getAttribute('data-focus-label') || 'Focus · 18:00'
+            : focusBtn.getAttribute('data-online-label') || 'Online';
+        }
+      }
+    }
+
+    function setCmdk(open) {
+      if (!cmdk) return;
+      cmdk.hidden = !open;
+      if (open && cmdkInput) {
+        setTimeout(function () {
+          cmdkInput.focus();
+          cmdkInput.select();
+        }, 30);
+      }
+    }
+
+    function setTopTabHighlight(tabId) {
+      stage.setAttribute('data-scene', tabId);
+      topTabs.forEach(function (t) {
+        var on = t.getAttribute('data-top-tab') === tabId;
+        t.classList.toggle('is-active', on);
+        t.setAttribute('aria-selected', on ? 'true' : 'false');
+      });
+    }
+
+    function selectChannel(chId) {
+      activeCh = chId;
+      panes.forEach(function (p) {
+        var on = p.getAttribute('data-oc-pane') === chId;
+        p.hidden = !on;
+        p.classList.toggle('is-active', on);
+      });
+      sbChannels.forEach(function (btn) {
+        if (!btn.classList.contains('oc-sb-row')) return;
+        var on = btn.getAttribute('data-oc-channel') === chId && btn.hasAttribute('aria-pressed');
+        if (btn.hasAttribute('aria-pressed')) {
+          btn.classList.toggle('is-active', on);
+          btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+        }
+      });
+      renderThread(chId);
+    }
+
+    // Top 4 Scenario Pills (Synced with BOTH Desktop AND 3-iPhone Mobile Suite!)
+    var pushHideTimer = null;
+    function switchMobileTab(tabKey) {
+      if (!mobileStage) return;
+      mobileStage.querySelectorAll('[data-mob-pane]').forEach(function (p) {
+        p.hidden = p.getAttribute('data-mob-pane') !== tabKey;
+      });
+      mobileStage.querySelectorAll('[data-mob-tab]').forEach(function (b) {
+        var on = b.getAttribute('data-mob-tab') === tabKey;
+        b.classList.toggle('is-active', on);
+        b.setAttribute('aria-selected', on ? 'true' : 'false');
+      });
+    }
+
+    function replayMobilePush() {
+      var banner = document.getElementById('oc-mob-push-banner');
+      if (!banner) return;
+      banner.hidden = false;
+      banner.style.animation = 'none';
+      void banner.offsetWidth;
+      banner.style.animation = '';
+      if (pushHideTimer) clearTimeout(pushHideTimer);
+      pushHideTimer = setTimeout(function () {
+        banner.hidden = true;
+      }, 3600);
+    }
+
+    topTabs.forEach(function (tab) {
+      tab.addEventListener('click', function () {
+        var id = tab.getAttribute('data-top-tab') || 'dev';
+        setTopTabHighlight(id);
+        var isMobileActive = mobileStage && !mobileStage.hidden;
+        if (isMobileActive) {
+          if (id === 'dev') switchMobileTab('home');
+          else if (id === 'design') switchMobileTab('threads');
+          else if (id === 'cmdk') switchMobileTab('dms');
+          else if (id === 'focus') switchMobileTab('me');
+          return;
+        }
+        if (id === 'cmdk') {
+          setCmdk(true);
+          return;
+        }
+        setCmdk(false);
+        if (id === 'design') {
+          setFocusMode(false);
+          selectChannel('design');
+          setThreadOpen(false);
+        } else if (id === 'dev') {
+          setFocusMode(false);
+          selectChannel('dev');
+          setThreadOpen(false);
+        } else if (id === 'focus') {
+          selectChannel('focus');
+          setThreadOpen(false);
+          setFocusMode(true);
+        }
+      });
+    });
+
+    // Sidebar channel switching
+    sbChannels.forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var ch = btn.getAttribute('data-oc-channel');
+        if (!ch) return;
+        setCmdk(false);
+        selectChannel(ch);
+        if (ch === 'design' || ch === 'dev' || ch === 'focus') {
+          setTopTabHighlight(ch);
+        }
+      });
+    });
+
+    // Thread open/close toggles
+    win.querySelectorAll('[data-toggle-thread]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        setThreadOpen(!win.classList.contains('is-thread-open'));
+      });
+    });
+    var railThread = document.getElementById('oc-rail-thread');
+    if (railThread) {
+      railThread.addEventListener('click', function () {
+        setThreadOpen(!win.classList.contains('is-thread-open'));
+      });
+    }
+    var threadClose = document.getElementById('oc-thread-close');
+    if (threadClose) {
+      threadClose.addEventListener('click', function () {
+        setThreadOpen(false);
+      });
+    }
+
+    // Follow thread button
+    var followBtn = document.getElementById('oc-follow-btn');
+    if (followBtn) {
+      followBtn.addEventListener('click', function () {
+        var next = followBtn.getAttribute('aria-pressed') !== 'true';
+        followBtn.setAttribute('aria-pressed', next ? 'true' : 'false');
+        followBtn.textContent = next
+          ? followBtn.getAttribute('data-on') || 'Following'
+          : followBtn.getAttribute('data-off') || 'Follow';
+      });
+    }
+
+    // Focus mode toggle button
+    if (focusBtn) {
+      focusBtn.addEventListener('click', function () {
+        setFocusMode(!win.classList.contains('focus-on'));
+      });
+    }
+
+    // Inner rail theme toggle delegates cleanly to site theme toggle
+    var innerTheme = document.getElementById('oc-inner-theme');
+    if (innerTheme) {
+      innerTheme.addEventListener('click', function () {
+        var mainToggle = document.getElementById('theme-toggle');
+        if (mainToggle) mainToggle.click();
+      });
+    }
+
+    // Emoji reaction pill toggles (covers both Desktop and Mobile!)
+    stage.querySelectorAll('[data-react-pill]').forEach(function (pill) {
+      pill.addEventListener('click', function () {
+        var num = pill.querySelector('span');
+        var picked = pill.classList.toggle('is-picked');
+        if (num) num.textContent = String((Number(num.textContent) || 1) + (picked ? 1 : -1));
+      });
+    });
+
+    // Hover bar Save to Later
+    win.querySelectorAll('[data-save-later]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        if (btn.getAttribute('data-saved') === '1') return;
+        btn.setAttribute('data-saved', '1');
+        btn.textContent = isZh ? '已存 ✓' : 'Saved ✓';
+        if (laterCount) {
+          laterCount.textContent = String((Number(laterCount.textContent) || 2) + 1);
+          laterCount.classList.add('oc-pill-blue');
+        }
+      });
+    });
+
+    // Offline Outbox Retry buttons (covers both Desktop and Mobile!)
+    stage.querySelectorAll('[data-outbox-retry]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var box = btn.closest('[data-outbox-pill]');
+        if (!box) return;
+        box.classList.add('is-synced');
+        var msg = box.querySelector('[data-outbox-msg]');
+        if (msg) msg.textContent = btn.getAttribute('data-synced-text') || '✓ Synced';
+        btn.remove();
+      });
+    });
+
+    // Inline code copy buttons
+    win.querySelectorAll('[data-copy-inline]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var text = btn.getAttribute('data-copy-inline') || '';
+        var orig = btn.textContent;
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).catch(function () {});
+        }
+        btn.textContent = btn.getAttribute('data-done-text') || 'Copied ✓';
+        setTimeout(function () {
+          btn.textContent = orig;
+        }, 1500);
+      });
+    });
+
+    // Live interactive main Composer submit!
+    win.querySelectorAll('[data-composer-form]').forEach(function (form) {
+      form.addEventListener('submit', function (ev) {
+        ev.preventDefault();
+        var input = form.querySelector('input');
+        var val = input && input.value.trim();
+        if (!val) return;
+        var ch = form.getAttribute('data-composer-form');
+        var feed = win.querySelector('[data-feed="' + ch + '"]');
+        if (feed) {
+          var msg = document.createElement('div');
+          msg.className = 'oc-msg';
+          msg.style.animation = 'ocFadeUp 220ms var(--ease-out-expo) both';
+          var av = document.createElement('div');
+          av.className = 'oc-av';
+          av.innerHTML = '<img loading="lazy" decoding="async" src="/avatars/su.webp" alt="" width="32" height="32" /><span class="oc-av-dot"></span>';
+          var body = document.createElement('div');
+          body.className = 'oc-msg-body';
+          var head = document.createElement('div');
+          head.className = 'oc-msg-head';
+          var st = document.createElement('strong');
+          st.textContent = isZh ? '苏眠' : 'Su Mian';
+          var role = document.createElement('span');
+          role.className = 'oc-role-tag';
+          role.textContent = 'Principal';
+          var tm = document.createElement('span');
+          tm.className = 'oc-time tabular';
+          tm.textContent = isZh ? '刚刚' : 'Just now';
+          head.appendChild(st);
+          head.appendChild(role);
+          head.appendChild(tm);
+          var p = document.createElement('p');
+          p.className = 'oc-text';
+          p.textContent = val;
+          body.appendChild(head);
+          body.appendChild(p);
+          msg.appendChild(av);
+          msg.appendChild(body);
+          feed.appendChild(msg);
+          feed.scrollTop = feed.scrollHeight;
+        }
+        input.value = '';
+      });
+    });
+
+    // Live interactive Thread Reply submit!
+    var threadForm = document.getElementById('oc-thread-form');
+    var threadInput = document.getElementById('oc-thread-input');
+    if (threadForm && threadInput) {
+      threadForm.addEventListener('submit', function (ev) {
+        ev.preventDefault();
+        var val = threadInput.value.trim();
+        if (!val) return;
+        var data = threadData[activeCh] || threadData.design;
+        data.replies.push({
+          author: isZh ? '苏眠' : 'Su Mian',
+          avatar: '/avatars/su.webp',
+          time: isZh ? '刚刚' : 'Just now',
+          text: val,
+        });
+        renderThread(activeCh);
+        if (threadBody) threadBody.scrollTop = threadBody.scrollHeight;
+        threadInput.value = '';
+      });
+    }
+
+    // Real ⌘K Command Palette modal & live filtering
+    win.querySelectorAll('[data-open-cmdk]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        setCmdk(true);
+        setTopTabHighlight('cmdk');
+      });
+    });
+    if (cmdkClose) {
+      cmdkClose.addEventListener('click', function () {
+        setCmdk(false);
+        setTopTabHighlight(activeCh === 'growth' ? 'design' : activeCh);
+      });
+    }
+    if (cmdk) {
+      cmdk.addEventListener('click', function (ev) {
+        if (ev.target === cmdk) {
+          setCmdk(false);
+          setTopTabHighlight(activeCh === 'growth' ? 'design' : activeCh);
+        }
+      });
+      cmdk.querySelectorAll('[data-cmdk-go]').forEach(function (row) {
+        row.addEventListener('click', function () {
+          var target = row.getAttribute('data-cmdk-go') || 'design';
+          setCmdk(false);
+          selectChannel(target);
+          setTopTabHighlight(target);
+          if (target === 'dev') setThreadOpen(true);
+        });
+      });
+      cmdk.querySelectorAll('[data-cmdk-theme]').forEach(function (row) {
+        row.addEventListener('click', function () {
+          var mainToggle = document.getElementById('theme-toggle');
+          if (mainToggle) mainToggle.click();
+          setCmdk(false);
+          setTopTabHighlight(activeCh === 'growth' ? 'design' : activeCh);
+        });
+      });
+    }
+    if (cmdkInput) {
+      cmdkInput.addEventListener('input', function () {
+        var q = cmdkInput.value.trim().toLowerCase();
+        var rows = cmdk.querySelectorAll('.oc-cmdk-row');
+        rows.forEach(function (r) {
+          var hay = (r.getAttribute('data-search') || '') + ' ' + (r.textContent || '');
+          r.style.display = !q || hay.toLowerCase().indexOf(q) >= 0 ? '' : 'none';
+        });
+      });
+    }
+    // Desktop <-> Mobile Preview Mode Switcher + Mobile Tab & Interactive Card Wiring
+    var deviceSwitch = document.getElementById('oc-device-switch');
+    var mobileStage = document.getElementById('oc-mobile-stage');
+    if (deviceSwitch && mobileStage) {
+      var deviceBtns = deviceSwitch.querySelectorAll('[data-device-mode]');
+      deviceBtns.forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var mode = btn.getAttribute('data-device-mode') || 'desktop';
+          var isMobile = mode === 'mobile';
+          deviceBtns.forEach(function (b) {
+            b.setAttribute('aria-pressed', b === btn ? 'true' : 'false');
+          });
+          win.hidden = isMobile;
+          win.style.display = isMobile ? 'none' : '';
+          mobileStage.hidden = !isMobile;
+        });
+      });
+
+      var pushBanner = document.getElementById('oc-mob-push-banner');
+      if (pushBanner) {
+        pushBanner.addEventListener('click', function () {
+          pushBanner.hidden = true;
+        });
+      }
+
+      mobileStage.querySelectorAll('[data-mob-tab]').forEach(function (tabBtn) {
+        tabBtn.addEventListener('click', function () {
+          switchMobileTab(tabBtn.getAttribute('data-mob-tab') || 'home');
+        });
+      });
+
+      mobileStage.querySelectorAll('[data-mob-tab-jump]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          switchMobileTab(btn.getAttribute('data-mob-tab-jump') || 'home');
+        });
+      });
+
+      var pushTrigger = document.getElementById('oc-mob-push-trigger');
+      if (pushTrigger) {
+        pushTrigger.addEventListener('click', replayMobilePush);
+      }
+
+      var mobChatTitle = document.getElementById('oc-mob-chat-title');
+      var mobChatInput = document.getElementById('oc-mob-composer-input');
+      mobileStage.querySelectorAll('[data-mob-jump-chat]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var ch = btn.getAttribute('data-mob-jump-chat') || 'dev';
+          var names = isZh
+            ? { dev: '# 项目协作', design: '# 产品设计', growth: '# 市场与运营' }
+            : { dev: '# team-launch', design: '# product-design', growth: '# ops-growth' };
+          var title = names[ch] || names.dev;
+          if (mobChatTitle) mobChatTitle.textContent = title;
+          if (mobChatInput) {
+            mobChatInput.placeholder = isZh ? '发消息至 ' + title + '...' : 'Message ' + title + '...';
+          }
+          mobileStage.querySelectorAll('.oc-mob-row[data-mob-jump-chat]').forEach(function (r) {
+            r.classList.toggle('is-selected', r.getAttribute('data-mob-jump-chat') === ch);
+          });
+        });
+      });
+
+      mobileStage.querySelectorAll('[data-mob-focus-thread]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var tPhone = document.getElementById('oc-mob-thread-phone');
+          var tInput = document.getElementById('oc-mob-thread-input');
+          if (tPhone) {
+            tPhone.classList.add('is-spotlight');
+            setTimeout(function () {
+              tPhone.classList.remove('is-spotlight');
+            }, 900);
+          }
+          if (tInput) tInput.focus();
+        });
+      });
+
+      var mobForm = document.getElementById('oc-mob-composer-form');
+      var mobInput = document.getElementById('oc-mob-composer-input');
+      var mobFeed = document.getElementById('oc-mob-feed');
+      if (mobForm && mobInput && mobFeed) {
+        mobForm.addEventListener('submit', function (ev) {
+          ev.preventDefault();
+          var val = mobInput.value.trim();
+          if (!val) return;
+          var row = document.createElement('div');
+          row.className = 'oc-mchat-msg';
+          row.style.animation = 'ocFadeUp 220ms var(--ease-out-expo) both';
+          var img = document.createElement('img');
+          img.src = '/avatars/su.webp';
+          img.alt = isZh ? '苏眠' : 'Su Mian';
+          img.width = 28;
+          img.height = 28;
+          var box = document.createElement('div');
+          box.style.minWidth = '0';
+          var head = document.createElement('div');
+          head.style.fontSize = '12px';
+          head.style.fontWeight = '640';
+          head.innerHTML = (isZh ? '苏眠' : 'Su Mian') + ' <span style="font-weight:400;color:var(--ink-3);font-size:10.5px;margin-left:3px;">' + (isZh ? '刚刚' : 'Just now') + '</span>';
+          var p = document.createElement('p');
+          p.style.margin = '3px 0 0';
+          p.style.fontSize = '12.2px';
+          p.style.color = 'var(--ink-2)';
+          p.style.lineHeight = '1.5';
+          p.textContent = val;
+          box.appendChild(head);
+          box.appendChild(p);
+          row.appendChild(img);
+          row.appendChild(box);
+          mobFeed.appendChild(row);
+          mobFeed.scrollTop = mobFeed.scrollHeight;
+          mobInput.value = '';
+        });
+      }
+
+      var mobThreadForm = document.getElementById('oc-mob-thread-form');
+      var mobThreadInput = document.getElementById('oc-mob-thread-input');
+      var mobThreadBody = document.getElementById('oc-mob-thread-body');
+      if (mobThreadForm && mobThreadInput && mobThreadBody) {
+        mobThreadForm.addEventListener('submit', function (ev) {
+          ev.preventDefault();
+          var val = mobThreadInput.value.trim();
+          if (!val) return;
+          var row = document.createElement('div');
+          row.className = 'oc-mchat-msg';
+          row.style.animation = 'ocFadeUp 220ms var(--ease-out-expo) both';
+          var img = document.createElement('img');
+          img.src = '/avatars/su.webp';
+          img.alt = isZh ? '苏眠' : 'Su Mian';
+          img.width = 24;
+          img.height = 24;
+          var box = document.createElement('div');
+          box.style.minWidth = '0';
+          var head = document.createElement('div');
+          head.style.fontSize = '11.5px';
+          head.style.fontWeight = '630';
+          head.innerHTML = (isZh ? '苏眠' : 'Su Mian') + ' <span style="font-weight:400;color:var(--ink-3);font-size:10px;margin-left:3px;">' + (isZh ? '刚刚' : 'Just now') + '</span>';
+          var p = document.createElement('p');
+          p.style.margin = '2px 0 0';
+          p.style.fontSize = '11.8px';
+          p.style.color = 'var(--ink-2)';
+          p.style.lineHeight = '1.48';
+          p.textContent = val;
+          box.appendChild(head);
+          box.appendChild(p);
+          row.appendChild(img);
+          row.appendChild(box);
+          mobThreadBody.appendChild(row);
+          mobThreadBody.scrollTop = mobThreadBody.scrollHeight;
+          mobThreadInput.value = '';
+        });
+      }
+    }
+
+    document.addEventListener('keydown', function (ev) {
+      if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'k') {
+        var tag = document.activeElement && document.activeElement.tagName;
+        if (tag !== 'INPUT' && tag !== 'TEXTAREA' && !win.hidden) {
+          ev.preventDefault();
+          setCmdk(true);
+          setTopTabHighlight('cmdk');
+        }
+      }
+      if (ev.key === 'Escape' && cmdk && !cmdk.hidden) {
+        setCmdk(false);
+        setTopTabHighlight(activeCh === 'growth' ? 'design' : activeCh);
+      }
+    });
+
+    // Initial render
+    renderThread('dev');
+  })();
+</script>

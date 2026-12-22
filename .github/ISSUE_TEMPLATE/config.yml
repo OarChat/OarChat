@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security Vulnerability Disclosure
+    url: https://oarchat.com/security/
+    about: Report security vulnerabilities privately via admin@oarchat.com (see SECURITY.md).
+  - name: Self-Hosting Documentation
+    url: https://oarchat.com/docs/
+    about: Check deployment guides for Docker Compose, Caddy, Cloudflare Tunnel, Railway, and Coolify.

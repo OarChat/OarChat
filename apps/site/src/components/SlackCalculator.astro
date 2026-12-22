@@ -1,0 +1,615 @@
+---
+import type { Locale } from '../lib/site';
+
+interface Props {
+  locale: Locale;
+}
+
+const { locale } = Astro.props;
+const isZh = locale === 'zh';
+
+const copy = isZh
+  ? {
+      teamSize: '团队人数（含研发、产品与外部访客）',
+      competitor: '当前对比方案',
+      ssoTitle: '需要企业单点登录与合规套件（SAML 2.0 / OIDC SSO + SCIM + 审计）',
+      ssoHint: '勾选后直观对比 Slack「SSO 税」（被迫全员升至 $15/人/月 Business+）与 OarChat 一口价托管云。',
+      presets: [15, 50, 120, 300],
+      competitorSpend: '竞品年度席位总费用',
+      oarchatCloudTeam: 'OarChat Cloud Team 年付（$288/年 · $24/月 · 无限成员 + 手机推送）',
+      oarchatCloudBiz: 'OarChat Cloud Business 年付（$948/年 · $79/月 · 含 SSO/SCIM）',
+      oarchatShRelay: 'OarChat 开源自建（AGPLv3 $0）+ 欧洲 VPS + 可选 $9/月推送中继',
+      oarchatCommunity: 'OarChat 开源自建（AGPLv3 授权 $0 · 欧洲生产级 VPS 参考 $14–$32/月）',
+      annualSavings: '切换至 OarChat 托管云每年净省',
+      threeYearSavings: '三年累计节省预算',
+      ssoTaxActive: '⚡ 已触发 Slack SSO 税：Slack Pro 无法开通 SAML SSO，被迫全员升级至 $15/人/月 Business+。',
+      shHintRelay: 'AGPLv3 授权 $0 + 可选官方手机推送中继包 $90/年（$9/月，50 万条/月）+ 欧洲 VPS 约 $240/年',
+      commHint: 'AGPLv3 开源自建授权永久 $0（含每月 1,500 条免费推送中继），仅计欧洲 VPS 约 $14–$32/月；另有 Cloud Free 5 GB 永久 $0',
+      note: '按竞品公开标价（Slack Pro $8.75/人/月、Business+ $15/人/月、Mattermost Pro $10/人/月）与 OarChat 年付净价（不含 VAT/GST，创始前 100 名 Cloud Team 更低至 $199/年）实时测算。',
+    }
+  : {
+      teamSize: 'Team size (engineers, product & external guests)',
+      competitor: 'Current chat tool',
+      ssoTitle: 'Require Enterprise SSO & Compliance (SAML 2.0 / OIDC SSO + SCIM + SIEM)',
+      ssoHint: 'Toggle to compare Slack’s “SSO Tax” (forced $15/user/mo Business+) against OarChat flat Cloud pricing.',
+      presets: [15, 50, 120, 300],
+      competitorSpend: 'Competitor annual seat spend',
+      oarchatCloudTeam: 'OarChat Cloud Team Annual ($288/yr · $24/mo · unlimited seats + mobile push)',
+      oarchatCloudBiz: 'OarChat Cloud Business Annual ($948/yr · $79/mo · SSO/SCIM)',
+      oarchatShRelay: 'OarChat Self-Hosted ($0 AGPLv3) + EU VPS + opt. $9/mo Push Relay',
+      oarchatCommunity: 'OarChat Self-Hosted ($0 AGPLv3 license · EU prod VPS ref $14–$32/mo)',
+      annualSavings: 'Annual savings with OarChat Cloud',
+      threeYearSavings: '3-year cumulative savings',
+      ssoTaxActive: '⚡ Slack SSO Tax triggered: Slack Pro locks SAML SSO behind $15/user/mo Business+ for every seat.',
+      shHintRelay: '$0 AGPLv3 software + optional $90/yr ($9/mo) 500k/mo Push Relay Pack + ~$240/yr EU prod VPS',
+      commHint: '$0 AGPLv3 software forever (incl. 1,500 free/mo push relay), ~$14–$32/mo EU VPS; or $0 Cloud Free (5 GB)',
+      note: 'Calculated from public list prices (Slack Pro $8.75/seat, Business+ $15/seat, Mattermost Pro $10/seat) vs OarChat net annual USD prices excl. VAT/GST (Founding 100 Cloud Team lock is $199/yr).',
+    };
+---
+
+<div class="island tco-card" id="slack-tco-calc" data-reveal>
+  <div class="tco-grid">
+    <!-- Left Controls -->
+    <div class="tco-controls">
+      <div class="tco-field">
+        <div class="tco-label-row">
+          <label for="tco-users">{copy.teamSize}</label>
+          <span class="tco-val tabular" id="tco-users-out">50</span>
+        </div>
+        <input id="tco-users" name="team_size" type="range" min="10" max="500" step="5" value="50" />
+        <div class="tco-presets">
+          {
+            copy.presets.map((n) => (
+              <button type="button" class="tco-preset-btn tabular" data-preset-users={n}>
+                {n}{isZh ? ' 人' : ' seats'}
+              </button>
+            ))
+          }
+        </div>
+      </div>
+
+      <div class="tco-field">
+        <span class="tco-label-txt">{copy.competitor}</span>
+        <div class="tco-plan-group" role="radiogroup" aria-label={copy.competitor}>
+          <button
+            type="button"
+            class="tco-plan-btn"
+            role="radio"
+            data-comp-plan="slack-pro"
+            data-rate="8.75"
+            aria-checked="true"
+          >
+            <strong>Slack Pro</strong>
+            <span class="tabular">$8.75/seat</span>
+          </button>
+          <button
+            type="button"
+            class="tco-plan-btn"
+            role="radio"
+            data-comp-plan="slack-biz"
+            data-rate="15"
+            aria-checked="false"
+          >
+            <strong>Slack Business+</strong>
+            <span class="tabular">$15/seat</span>
+          </button>
+          <button
+            type="button"
+            class="tco-plan-btn"
+            role="radio"
+            data-comp-plan="mattermost"
+            data-rate="10"
+            aria-checked="false"
+          >
+            <strong>Mattermost Pro</strong>
+            <span class="tabular">$10/seat</span>
+          </button>
+        </div>
+      </div>
+
+      <label class="tco-sso-box" for="tco-sso">
+        <input id="tco-sso" name="require_sso" type="checkbox" />
+        <div>
+          <strong>{copy.ssoTitle}</strong>
+          <small>{copy.ssoHint}</small>
+        </div>
+      </label>
+
+      <div id="tco-sso-alert" class="tco-sso-alert" hidden>
+        {copy.ssoTaxActive}
+      </div>
+    </div>
+
+    <!-- Right Live Animated Results -->
+    <div class="tco-results">
+      <div class="tco-hero-box">
+        <div class="tco-hero-top">
+          <span style="font-size: 12.5px; font-weight: 600; color: var(--ink-2);">
+            {copy.annualSavings}
+          </span>
+          <span class="tco-pct-badge tabular" id="tco-pct">95% {isZh ? '立省' : 'saved'}</span>
+        </div>
+        <div class="tco-big tabular" id="tco-save-yr">$4,962</div>
+        <div class="tco-sub-row tabular">
+          <span>{copy.threeYearSavings}: <strong id="tco-save-3yr">$14,886</strong></span>
+        </div>
+      </div>
+
+      <div class="tco-bars">
+        <div class="tco-bar-item">
+          <div class="tco-bar-head">
+            <span id="tco-comp-label">{copy.competitorSpend}</span>
+            <strong class="tabular" id="tco-comp-yr">$5,250 / yr</strong>
+          </div>
+          <div class="tco-bar-track">
+            <div class="tco-bar-fill tco-bar-comp" id="tco-bar-comp" style="width: 100%;" />
+          </div>
+        </div>
+
+        <div class="tco-bar-item">
+          <div class="tco-bar-head">
+            <span id="tco-cloud-label">{copy.oarchatCloudTeam}</span>
+            <strong class="tabular" style="color: var(--accent);" id="tco-cloud-yr">$288 / yr</strong>
+          </div>
+          <div class="tco-bar-track">
+            <div class="tco-bar-fill tco-bar-oar" id="tco-bar-oar" style="width: 5.5%;" />
+          </div>
+        </div>
+
+        <div class="tco-bar-item">
+          <div class="tco-bar-head">
+            <span id="tco-sh-label">{copy.oarchatShRelay}</span>
+            <strong class="tabular" style="color: var(--ink);" id="tco-sh-yr">$330 / yr</strong>
+          </div>
+          <div class="tco-bar-track">
+            <div class="tco-bar-fill tco-bar-sh" id="tco-bar-sh" style="width: 6.3%;" />
+          </div>
+          <small id="tco-sh-hint" style="display: block; margin-top: 4px; font-size: 11.5px; color: var(--ink-3);">
+            {copy.shHintRelay}
+          </small>
+        </div>
+
+        <div class="tco-bar-item">
+          <div class="tco-bar-head">
+            <span>{copy.oarchatCommunity}</span>
+            <strong class="tabular" style="color: var(--green);" id="tco-oss-yr">
+              $0 + ~$240{isZh ? ' / 年' : ' / yr'}
+            </strong>
+          </div>
+          <div class="tco-bar-track">
+            <div class="tco-bar-fill tco-bar-oss" id="tco-bar-oss" style="width: 4.6%;" />
+          </div>
+          <small style="display: block; margin-top: 4px; font-size: 11.5px; color: var(--ink-3);">
+            {copy.commHint}
+          </small>
+        </div>
+      </div>
+
+      <p class="tco-note">{copy.note}</p>
+    </div>
+  </div>
+</div>
+
+<style>
+  .tco-card {
+    padding: 32px;
+  }
+
+  .tco-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.08fr);
+    gap: 32px;
+    align-items: start;
+  }
+
+  .tco-controls {
+    display: grid;
+    gap: 20px;
+  }
+
+  .tco-field {
+    display: grid;
+    gap: 10px;
+  }
+
+  .tco-label-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 12px;
+  }
+
+  .tco-label-row label,
+  .tco-label-txt {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--ink);
+  }
+
+  .tco-val {
+    font-size: 22px;
+    font-weight: 680;
+    letter-spacing: -0.03em;
+    color: var(--accent);
+  }
+
+  .tco-field input[type='range'] {
+    width: 100%;
+    accent-color: var(--brand-surface);
+    cursor: pointer;
+    height: 6px;
+  }
+
+  .tco-presets {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .tco-preset-btn {
+    height: 28px;
+    padding: 0 10px;
+    border-radius: 999px;
+    border: 1px solid var(--line-strong);
+    background: var(--paper-2);
+    color: var(--ink-2);
+    font-size: 12px;
+    font-weight: 560;
+    cursor: pointer;
+    transition: all 140ms ease;
+  }
+
+  .tco-preset-btn:hover,
+  .tco-preset-btn.is-active {
+    border-color: var(--brand-surface);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .tco-plan-group {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .tco-plan-btn {
+    padding: 11px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--line-strong);
+    background: var(--paper-2);
+    text-align: left;
+    cursor: pointer;
+    display: grid;
+    gap: 3px;
+    transition: all 160ms var(--ease-spring);
+  }
+
+  .tco-plan-btn strong {
+    font-size: 12.5px;
+    font-weight: 620;
+    color: var(--ink);
+  }
+
+  .tco-plan-btn span {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--ink-3);
+  }
+
+  .tco-plan-btn[aria-checked='true'] {
+    border-color: var(--brand-surface);
+    background: var(--accent-soft);
+    box-shadow: 0 0 0 1px var(--brand-surface);
+  }
+
+  .tco-plan-btn[aria-checked='true'] strong,
+  .tco-plan-btn[aria-checked='true'] span {
+    color: var(--accent);
+  }
+
+  .tco-sso-box {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    padding: 14px 16px;
+    border-radius: 12px;
+    border: 1px solid var(--line-strong);
+    background: var(--paper-2);
+    cursor: pointer;
+    transition: border-color 150ms ease, background 150ms ease;
+  }
+
+  .tco-sso-box:hover {
+    border-color: var(--brand-surface);
+  }
+
+  .tco-sso-box input {
+    width: 17px;
+    height: 17px;
+    margin-top: 2px;
+    accent-color: var(--brand-surface);
+    flex-shrink: 0;
+  }
+
+  .tco-sso-box strong {
+    display: block;
+    font-size: 13.5px;
+    font-weight: 620;
+    color: var(--ink);
+    margin-bottom: 3px;
+  }
+
+  .tco-sso-box small {
+    display: block;
+    font-size: 12px;
+    color: var(--ink-2);
+    line-height: 1.5;
+  }
+
+  .tco-sso-alert {
+    padding: 10px 14px;
+    border-radius: 10px;
+    background: var(--amber-soft);
+    color: var(--amber);
+    font-size: 12.5px;
+    font-weight: 560;
+    line-height: 1.5;
+  }
+
+  .tco-results {
+    display: grid;
+    gap: 18px;
+  }
+
+  .tco-hero-box {
+    padding: 20px 22px;
+    border-radius: 14px;
+    background: linear-gradient(
+      135deg,
+      color-mix(in srgb, var(--paper-2) 86%, var(--accent-soft)) 0%,
+      var(--paper-2) 100%
+    );
+    border: 1px solid color-mix(in srgb, var(--brand-surface) 35%, var(--line));
+  }
+
+  .tco-hero-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 6px;
+  }
+
+  .tco-pct-badge {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    font-weight: 650;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: var(--green-soft);
+    color: var(--green);
+  }
+
+  .tco-big {
+    font-size: clamp(32px, 4.4vw, 44px);
+    font-weight: 700;
+    letter-spacing: -0.045em;
+    line-height: 1.05;
+    color: var(--ink);
+  }
+
+  .tco-sub-row {
+    margin-top: 8px;
+    font-size: 13px;
+    color: var(--ink-2);
+  }
+
+  .tco-sub-row strong {
+    color: var(--accent);
+    font-weight: 650;
+  }
+
+  .tco-bars {
+    display: grid;
+    gap: 14px;
+  }
+
+  .tco-bar-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 10px;
+    font-size: 12.6px;
+    color: var(--ink-2);
+    margin-bottom: 6px;
+  }
+
+  .tco-bar-head strong {
+    font-family: var(--font-mono);
+    font-size: 12.8px;
+    color: var(--ink);
+    white-space: nowrap;
+  }
+
+  .tco-bar-track {
+    height: 9px;
+    border-radius: 999px;
+    background: var(--paper-2);
+    border: 1px solid var(--line);
+    overflow: hidden;
+  }
+
+  .tco-bar-fill {
+    height: 100%;
+    border-radius: 999px;
+    transition: width 460ms var(--ease-out-expo);
+  }
+
+  .tco-bar-comp {
+    background: var(--ink-4);
+  }
+
+  .tco-bar-oar {
+    background: linear-gradient(90deg, var(--brand-surface), var(--accent));
+  }
+
+  .tco-bar-sh {
+    background: color-mix(in srgb, var(--brand-surface) 58%, var(--ink-3));
+  }
+
+  .tco-bar-oss {
+    background: var(--green);
+  }
+
+  .tco-note {
+    margin: 0;
+    font-size: 12px;
+    color: var(--ink-3);
+    line-height: 1.55;
+  }
+
+  @media (max-width: 860px) {
+    .tco-card {
+      padding: 22px;
+    }
+    .tco-grid {
+      grid-template-columns: 1fr;
+      gap: 24px;
+    }
+  }
+
+  @media (max-width: 560px) {
+    .tco-plan-group {
+      grid-template-columns: 1fr;
+    }
+  }
+</style>
+
+<script
+  is:inline
+  define:vars={{
+    isZh,
+    cloudTeamLabel: copy.oarchatCloudTeam,
+    cloudBizLabel: copy.oarchatCloudBiz,
+  }}
+>
+  (function () {
+    var root = document.getElementById('slack-tco-calc');
+    if (!root) return;
+
+    var usersEl = document.getElementById('tco-users');
+    var usersOut = document.getElementById('tco-users-out');
+    var ssoEl = document.getElementById('tco-sso');
+    var ssoAlert = document.getElementById('tco-sso-alert');
+    var planBtns = root.querySelectorAll('[data-comp-plan]');
+    var presetBtns = root.querySelectorAll('[data-preset-users]');
+
+    var compYrEl = document.getElementById('tco-comp-yr');
+    var cloudYrEl = document.getElementById('tco-cloud-yr');
+    var cloudLabelEl = document.getElementById('tco-cloud-label');
+    var shYrEl = document.getElementById('tco-sh-yr');
+    var shLabelEl = document.getElementById('tco-sh-label');
+    var shHintEl = document.getElementById('tco-sh-hint');
+    var saveYrEl = document.getElementById('tco-save-yr');
+    var save3YrEl = document.getElementById('tco-save-3yr');
+    var pctEl = document.getElementById('tco-pct');
+    var barComp = document.getElementById('tco-bar-comp');
+    var barOar = document.getElementById('tco-bar-oar');
+    var barSh = document.getElementById('tco-bar-sh');
+    var barOss = document.getElementById('tco-bar-oss');
+
+    var activePlan = 'slack-pro';
+    var baseRate = 8.75;
+
+    function fmt(n) {
+      return '$' + Math.round(n).toLocaleString('en-US');
+    }
+
+    function recalc() {
+      var users = Number(usersEl ? usersEl.value : 50);
+      var needSso = Boolean(ssoEl && ssoEl.checked);
+
+      var effectiveRate = baseRate;
+      var ssoTaxTriggered = false;
+      if (needSso && activePlan === 'slack-pro') {
+        effectiveRate = 15;
+        ssoTaxTriggered = true;
+      } else if (needSso && activePlan === 'mattermost') {
+        effectiveRate = 15;
+      }
+
+      var compYear = users * effectiveRate * 12;
+      var oarCloudYear = needSso ? 948 : 288; // Cloud Business $948/yr ($79/mo) | Cloud Team $288/yr ($24/mo)
+      var vpsRefYear = 240; // EU prod VPS ref $14-$32/mo (~$20/mo midpoint)
+      var shTotalYear = vpsRefYear + 90; // $0 AGPLv3 + optional $90/yr ($9/mo) push relay + ~$240/yr EU VPS
+      var saveYear = Math.max(0, compYear - oarCloudYear);
+      var pct = compYear > 0 ? Math.max(0, Math.round((saveYear / compYear) * 100)) : 0;
+
+      if (usersOut) usersOut.textContent = String(users) + (isZh ? ' 人' : '');
+      if (ssoAlert) ssoAlert.hidden = !ssoTaxTriggered;
+      if (cloudLabelEl) cloudLabelEl.textContent = needSso ? cloudBizLabel : cloudTeamLabel;
+      if (compYrEl) compYrEl.textContent = fmt(compYear) + (isZh ? ' / 年' : ' / yr');
+      if (cloudYrEl) cloudYrEl.textContent = fmt(oarCloudYear) + (isZh ? ' / 年' : ' / yr');
+      if (shYrEl) shYrEl.textContent = fmt(shTotalYear) + (isZh ? ' / 年' : ' / yr');
+      if (saveYrEl) saveYrEl.textContent = fmt(saveYear);
+      if (save3YrEl) save3YrEl.textContent = fmt(saveYear * 3);
+      if (pctEl) pctEl.textContent = pct + '% ' + (isZh ? '立省' : 'saved');
+
+      var maxVal = Math.max(compYear, oarCloudYear, shTotalYear, 1);
+      if (barComp) barComp.style.width = Math.max(4, (compYear / maxVal) * 100).toFixed(1) + '%';
+      if (barOar) barOar.style.width = Math.max(3, (oarCloudYear / maxVal) * 100).toFixed(1) + '%';
+      if (barSh) barSh.style.width = Math.max(3, (shTotalYear / maxVal) * 100).toFixed(1) + '%';
+      if (barOss) barOss.style.width = Math.max(2.5, (vpsRefYear / maxVal) * 100).toFixed(1) + '%';
+
+      presetBtns.forEach(function (b) {
+        b.classList.toggle('is-active', Number(b.getAttribute('data-preset-users')) === users);
+      });
+    }
+
+    if (usersEl) usersEl.addEventListener('input', recalc);
+    if (ssoEl) ssoEl.addEventListener('change', recalc);
+
+    planBtns.forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        activePlan = btn.getAttribute('data-comp-plan') || 'slack-pro';
+        baseRate = Number(btn.getAttribute('data-rate')) || 8.75;
+        planBtns.forEach(function (b) {
+          b.setAttribute('aria-checked', b === btn ? 'true' : 'false');
+        });
+        recalc();
+      });
+    });
+
+    presetBtns.forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        if (usersEl) {
+          usersEl.value = btn.getAttribute('data-preset-users') || '50';
+          recalc();
+        }
+      });
+    });
+
+    // Expose live DOM sync hook for WebMCP calculate_slack_savings tool
+    window.__oarchatCalcSync = function (users, plan, requireSso) {
+      if (usersEl && typeof users === 'number' && !Number.isNaN(users)) {
+        usersEl.value = String(Math.min(500, Math.max(10, Math.round(users))));
+      }
+      if (ssoEl && typeof requireSso === 'boolean') {
+        ssoEl.checked = requireSso;
+      }
+      if (plan) {
+        planBtns.forEach(function (b) {
+          var isMatch = b.getAttribute('data-comp-plan') === plan;
+          if (isMatch) {
+            activePlan = plan;
+            baseRate = Number(b.getAttribute('data-rate')) || 8.75;
+          }
+          b.setAttribute('aria-checked', isMatch ? 'true' : 'false');
+        });
+      }
+      recalc();
+    };
+
+    recalc();
+  })();
+</script>

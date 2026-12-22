@@ -1,0 +1,599 @@
+//! Thin Quiet Precision v5.0 Mobile Hub Outer Shell (`width < 900pt`).
+//!
+//! Uses NSH's native [`NavStack`] / [`NavPage`] (`stack()` / `screen()`) so
+//! every Level-2/Level-3 mobile screen (Channel Chat, Chat Inspector panels,
+//! Rail sub-pages, Settings Index, Settings Detail, and Fullscreen Search)
+//! participates in native iOS interactive swipe-back (`UINavigationController`
+//! screen-edge & iOS 26 content pop) and Android predictive back gestures, and
+//! owns its own full-bleed top safe-area background (`P::canvas()` for Level-1
+//! Root Tabs vs `P::surface()` for Level-2 Push Pages).
+
+use nsh_core::element::{screen, stack};
+use nsh_core::geometry::relative;
+use nsh_core::prelude::*;
+use nsh_core::{BackdropMaterial, BoxShadow, Color, ScreenAnimation};
+use oarchat_theme::{
+    BoxShadowSpec, LiquidGlassSpec, TideElevation, TideMotion as M, TidePalette, TideRadius as R,
+};
+use oarchat_ui::{
+    TideAdaptivePalette as P, TideIcon, WindowControlsSide, adaptive, enter_surface_fade,
+    tide_icon, to_nsh_color, ui_pressable, ui_row, ui_txt,
+};
+use oarchat_views::{
+    ActiveOverlay as AO, ClientStore, MobileTab, RailView, RightPanel, ThemePreference,
+    attachments::is_audio_attachment, channel_notify_menu_overlay, command_palette_overlay,
+    mobile_channel_chat_page_view, mobile_dms_list_view, mobile_home_hub_view,
+    mobile_profile_tab_view, mobile_settings_detail_view, mobile_settings_index_view,
+    mobile_threads_list_view, mobile_workspace_switcher_sheet, rail_workspace_view,
+    right_inspector_panel, wire_settings_hydration,
+};
+
+macro_rules! st {
+    ($e:expr; $($m:ident $(($($a:tt)*))?),+ $(,)?) => {{ let v = $e; $(let v = v.$m($($($a)*)?);)+ v }};
+}
+
+type TabSpec = (
+    &'static str,
+    MobileTab,
+    TideIcon,
+    &'static str,
+    fn(ClientStore) -> u32,
+);
+
+const TABS: [TabSpec; 4] = [
+    (
+        "mobile-tab-chat",
+        MobileTab::Home,
+        TideIcon::Home,
+        "railHome",
+        ClientStore::channel_unread,
+    ),
+    (
+        "mobile-tab-dms",
+        MobileTab::Dms,
+        TideIcon::Chat,
+        "mobileTabMessages",
+        ClientStore::mobile_messages_unread,
+    ),
+    (
+        "mobile-tab-threads",
+        MobileTab::Threads,
+        TideIcon::Threads,
+        "railThreads",
+        ClientStore::unread_threads_count,
+    ),
+    (
+        "mobile-tab-settings",
+        MobileTab::Me,
+        TideIcon::User,
+        "mobileTabMe",
+        |_| 0,
+    ),
+];
+
+const DOCK_HEIGHT: f32 = 56.0;
+const DOCK_RADIUS: f32 = LiquidGlassSpec::BORDER_RADIUS_PX;
+const DOCK_MAX_WIDTH: f32 = 440.0;
+const DOCK_TRACK_PAD: f32 = 4.0;
+const DOCK_ITEM_HEIGHT: f32 = 48.0;
+const DOCK_LENS_RADIUS: f32 = 24.0;
+
+fn shadow_from_spec(spec: BoxShadowSpec) -> BoxShadow {
+    BoxShadow {
+        offset_x: px(spec.offset_x),
+        offset_y: px(spec.offset_y),
+        blur: px(spec.blur_radius),
+        spread: px(spec.spread_radius),
+        color: Color::from(to_nsh_color(spec.color)),
+        inset: false,
+    }
+}
+
+fn dock_outer_shadows(is_dark: bool) -> [BoxShadow; 2] {
+    if is_dark {
+        [
+            shadow_from_spec(LiquidGlassSpec::DARK_OUTER_SHADOW),
+            BoxShadow {
+                offset_x: px(0.0),
+                offset_y: px(2.0),
+                blur: px(8.0),
+                spread: px(0.0),
+                color: Color::from(black().opacity(0.20)),
+                inset: false,
+            },
+        ]
+    } else {
+        let ink = to_nsh_color(TidePalette::light().ink);
+        [
+            BoxShadow {
+                offset_x: px(0.0),
+                offset_y: px(8.0),
+                blur: px(24.0),
+                spread: px(-4.0),
+                color: Color::from(ink.opacity(0.071)),
+                inset: false,
+            },
+            BoxShadow {
+                offset_x: px(0.0),
+                offset_y: px(2.0),
+                blur: px(6.0),
+                spread: px(0.0),
+                color: Color::from(ink.opacity(0.031)),
+                inset: false,
+            },
+        ]
+    }
+}
+
+fn tab_index(tab: MobileTab) -> usize {
+    match tab {
+        MobileTab::Home => 0,
+        MobileTab::Dms => 1,
+        MobileTab::Threads => 2,
+        MobileTab::Me => 3,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum MobileRoute {
+    Hub,
+    Rail,
+    Chat,
+    ChatInspector,
+    SettingsIndex,
+    SettingsDetail,
+    Search,
+}
+
+fn has_blocking_modal_or_sheet(store: ClientStore) -> bool {
+    store.overlay.with(Option::is_some)
+        || store.workspace_menu_open.get()
+        || store.channel_notify_menu_open.get()
+        || store.context_menu_message_id.with(Option::is_some)
+        || store.command_palette_filter_menu_open.get() != 0
+        || store.composer_emoji_open.get()
+        || store.thread_emoji_open.get()
+}
+
+fn render_tab_btn(store: ClientStore, (id, tab, icon, key, badge_fn): TabSpec) -> View {
+    let is_active = computed(move || store.mobile_tab.get() == tab);
+    let act = move || is_active.get() as usize;
+    let badge_memo = computed(move || badge_fn(store));
+    let badge_id = format!("{id}-badge");
+    let on_tap = move || {
+        if store.mobile_tab.get_untracked() != tab {
+            store.trigger_haptic(nsh_core::Haptic::Selection);
+        }
+        batch(|| {
+            store.workspace_menu_open.set(false);
+            store.mobile_chat_open.set(false);
+            store.right_panel.set(RightPanel::None);
+            store.rail_view.set(RailView::Home);
+            store.close_settings();
+            store.mobile_tab.set(tab);
+        });
+        if tab == MobileTab::Threads {
+            oarchat_views::live_api::fetch_threads(store);
+        }
+    };
+    let badge_pill = when(
+        move || badge_memo.get() > 0,
+        move || {
+            let lbl = move || {
+                let n = badge_memo.get();
+                SharedString::from(if n > 99 { "99+".into() } else { n.to_string() })
+            };
+            let t = ui_txt(lbl, 10.0, FontWeight::BOLD, P::on_brand())
+                .line_height(px(10.0))
+                .tabular_nums();
+            st!(view(); test_id(&badge_id), absolute, top(px(-4.0)), right(px(-9.0)), min_w(px(16.0)), h(px(16.0)),
+                px(px(4.0)), rounded(px(R::FULL)), bg(P::brand_surface()), items_center, justify_center, child(t))
+        },
+    );
+    let ic = tide_icon(icon, 20.0, move || [P::ink3(), P::ink()][act()]);
+    let ic_box = st!(view(); relative, w(px(20.0)), h(px(20.0)), items_center, justify_center, child(ic), child(badge_pill));
+    let lbl = dynamic(move || {
+        ui_txt(
+            move || store.tr(key),
+            10.5,
+            [FontWeight::MEDIUM, FontWeight::SEMIBOLD][act()],
+            [P::ink3(), P::ink()][act()],
+        )
+        .line_height(px(12.0))
+        .max_w(relative(1.0))
+        .truncate()
+    });
+    let ink_light = to_nsh_color(TidePalette::light().ink);
+    let hover_tint = AdaptiveColor::new(ink_light.opacity(0.03), white().opacity(0.06));
+    let press_tint = AdaptiveColor::new(ink_light.opacity(0.045), white().opacity(0.08));
+    st!(ui_pressable(id, on_tap); relative, flex_1, min_w(px(0.0)), h(px(DOCK_ITEM_HEIGHT)),
+        px(px(2.0)), rounded(px(DOCK_LENS_RADIUS)),
+        hover(move |s| s.bg(move || {
+            if is_active.get() || store.viewport.get().is_touch {
+                P::transparent()
+            } else {
+                hover_tint
+            }
+        })),
+        active(move |s| s.opacity(1.0).bg(move || {
+            if is_active.get() {
+                P::transparent()
+            } else {
+                press_tint
+            }
+        })),
+        flex_col, items_center, justify_center, gap(px(2.0)), child(ic_box), child(lbl))
+}
+
+fn render_floating_dock(store: ClientStore, reduce_motion_memo: Memo<bool>) -> View {
+    let active_idx = computed(move || tab_index(store.mobile_tab.get()));
+    let is_dark = computed(move || match store.theme.get() {
+        ThemePreference::Dark => true,
+        ThemePreference::Light => false,
+        ThemePreference::System => dark(),
+    });
+    let (lg_l, lg_d) = (
+        LiquidGlassSpec::palette(false),
+        LiquidGlassSpec::palette(true),
+    );
+    let glass_top = adaptive(lg_l.top_tint, lg_d.top_tint);
+    let glass_bot = adaptive(lg_l.bottom_tint, lg_d.bottom_tint);
+    let glass_hairline = adaptive(lg_l.outer_hairline, lg_d.outer_hairline);
+    let glass_rim = adaptive(lg_l.rim_mid, lg_d.rim_mid);
+
+    let lens_top = AdaptiveColor::new(white().opacity(0.96), white().opacity(0.18));
+    let lens_bot = AdaptiveColor::new(
+        to_nsh_color(TidePalette::light().surface()).opacity(0.88),
+        white().opacity(0.10),
+    );
+    let lens_border = AdaptiveColor::new(white(), white().opacity(0.165));
+
+    let capsule = dynamic(move || {
+        let dark_now = is_dark.get();
+        let outer_shadows = dock_outer_shadows(dark_now);
+        let lens_shadows: Vec<BoxShadow> = TideElevation::card_shadows(dark_now)
+            .iter()
+            .copied()
+            .map(shadow_from_spec)
+            .collect();
+        let rim_spec = if dark_now {
+            lg_d.rim_top_left
+        } else {
+            lg_l.rim_top_left
+        };
+        let inset_rim_shadow = BoxShadow {
+            offset_x: px(0.0),
+            offset_y: px(1.0),
+            blur: px(0.0),
+            spread: px(0.0),
+            color: Color::from(to_nsh_color(rim_spec)),
+            inset: true,
+        };
+
+        let prev_lens_idx: Stored<usize> = stored(active_idx.get_untracked());
+        let animate_lens = computed(move || {
+            let cur = active_idx.get();
+            let changed = prev_lens_idx.with(|p| {
+                let c = *p != cur;
+                *p = cur;
+                c
+            });
+            changed && !reduce_motion_memo.get()
+        });
+
+        let sliding_lens = view()
+            .test_id("mobile-bottom-tabbar-lens")
+            .absolute()
+            .top(px(0.0))
+            .bottom(px(0.0))
+            .left(px(0.0))
+            .w(relative(0.25))
+            .h_full()
+            .pointer_events(PointerEvents::None)
+            .rounded(px(DOCK_LENS_RADIUS))
+            .bg_linear_to_b()
+            .gradient_from(lens_top)
+            .gradient_to(lens_bot)
+            .border_1()
+            .border_color(lens_border)
+            .shadow(lens_shadows)
+            .translate_x(move || relative(active_idx.get() as f32))
+            .transition_transform()
+            .duration(move || {
+                if animate_lens.get() {
+                    M::DOCK_MS
+                } else {
+                    0.0_f32
+                }
+            })
+            .ease_bezier(
+                M::EASE_OUT_CUBIC[0],
+                M::EASE_OUT_CUBIC[1],
+                M::EASE_OUT_CUBIC[2],
+                M::EASE_OUT_CUBIC[3],
+            );
+
+        let tabs_row = TABS
+            .into_iter()
+            .fold(ui_row(0.0).relative().size_full(), |r, spec| {
+                r.child(render_tab_btn(store, spec))
+            });
+
+        let track = view()
+            .relative()
+            .size_full()
+            .child(sliding_lens)
+            .child(tabs_row);
+
+        let outer_hairline = view()
+            .absolute()
+            .inset_0()
+            .pointer_events(PointerEvents::None)
+            .rounded(px(DOCK_RADIUS))
+            .border(px(0.5))
+            .border_color(glass_hairline);
+
+        let inner_rim = view()
+            .absolute()
+            .inset(px(0.5))
+            .pointer_events(PointerEvents::None)
+            .rounded(px(DOCK_RADIUS - 0.5))
+            .border_1()
+            .border_color(glass_rim);
+
+        let glass = view()
+            .test_id("mobile-liquid-glass-dock")
+            .relative()
+            .w_full()
+            .h(px(DOCK_HEIGHT))
+            .rounded(px(DOCK_RADIUS))
+            .overflow_hidden()
+            .backdrop_blur(px(LiquidGlassSpec::BLUR_SIGMA))
+            .backdrop_material(BackdropMaterial::Thin)
+            .bg_linear_to_b()
+            .gradient_from(glass_top)
+            .gradient_to(glass_bot)
+            .shadow([inset_rim_shadow])
+            .p(px(DOCK_TRACK_PAD))
+            .child(track)
+            .child(inner_rim)
+            .child(outer_hairline);
+
+        view()
+            .w_full()
+            .max_w(px(DOCK_MAX_WIDTH))
+            .h(px(DOCK_HEIGHT))
+            .rounded(px(DOCK_RADIUS))
+            .shadow(outer_shadows)
+            .child(glass)
+    });
+
+    st!(view(); absolute, left_0, right_0, bottom(px(0.0)),
+        pointer_events(PointerEvents::BoxNone),
+        items_center,
+        pl(move || {
+            let vp = store.viewport.get();
+            px(if vp.width < 360.0 { 12.0 } else { 16.0 } + vp.chrome.safe_left)
+        }),
+        pr(move || {
+            let vp = store.viewport.get();
+            px(if vp.width < 360.0 { 12.0 } else { 16.0 } + vp.chrome.safe_right)
+        }),
+        pb(move || px(store.viewport.get().chrome.safe_bottom.max(10.0))),
+        child(capsule))
+}
+
+fn render_hub_page(
+    store: ClientStore,
+    is_hub_top: Memo<bool>,
+    reduce_motion_memo: Memo<bool>,
+) -> View {
+    let prev_tab: Stored<MobileTab> = stored(store.mobile_tab.get_untracked());
+    let tab_body = dynamic(move || {
+        let cur = store.mobile_tab.get();
+        let switched = prev_tab.with(|p| {
+            let changed = *p != cur;
+            *p = cur;
+            changed
+        });
+        let page = match cur {
+            MobileTab::Home => mobile_home_hub_view(store).key("mobile-screen-home"),
+            MobileTab::Dms => mobile_dms_list_view(store).key("mobile-screen-dms"),
+            MobileTab::Threads => mobile_threads_list_view(store).key("mobile-screen-threads"),
+            MobileTab::Me => mobile_profile_tab_view(store).key("mobile-screen-profile"),
+        };
+        if switched {
+            enter_surface_fade(page, reduce_motion_memo.get_untracked())
+        } else {
+            page
+        }
+    });
+    // Only hide the root floating dock / adjust hub bottom padding when Hub itself
+    // is the top route; opening a keyboard on pushed pages (Settings, Chat, Search)
+    // must never unmount Hub's dock or trigger a layout/lens replay on pop.
+    let show_dock = computed(move || !is_hub_top.get() || keyboard_height().0 <= 0.5);
+    let dock = when(
+        move || show_dock.get(),
+        move || render_floating_dock(store, reduce_motion_memo),
+    );
+    let content = st!(view(); size_full, overflow_hidden, child(tab_body));
+    st!(view(); relative, size_full, bg(P::canvas()),
+        pb(move || px(if is_hub_top.get() { keyboard_height().0.max(0.0) } else { 0.0 })),
+        child(content), child(dock))
+}
+
+pub fn mobile_hub_shell(store: ClientStore) -> View {
+    wire_settings_hydration(store);
+    let reduce_motion_memo = computed(move || store.viewport.get().reduce_motion);
+    let routes = computed(move || {
+        let mut r = Vec::with_capacity(6);
+        r.push(MobileRoute::Hub);
+        if store.mobile_chat_open.get() {
+            r.push(MobileRoute::Chat);
+        }
+        if store.right_panel.get() != RightPanel::None {
+            r.push(MobileRoute::ChatInspector);
+        }
+        if store.rail_view.get() != RailView::Home {
+            r.push(MobileRoute::Rail);
+        }
+        if store.settings_open.get() {
+            if store.mobile_settings_detail_open.get() {
+                if !store.mobile_settings_direct_detail.get() {
+                    r.push(MobileRoute::SettingsIndex);
+                }
+                r.push(MobileRoute::SettingsDetail);
+            } else {
+                r.push(MobileRoute::SettingsIndex);
+            }
+        }
+        if store.command_palette_open.get() {
+            r.push(MobileRoute::Search);
+        }
+        r
+    });
+    let is_hub_top = computed(move || routes.with(|r| r.len() <= 1));
+
+    let anim = move || {
+        if reduce_motion_memo.get() {
+            ScreenAnimation::None
+        } else {
+            ScreenAnimation::Default
+        }
+    };
+    let can_pop = move || !has_blocking_modal_or_sheet(store);
+    // Auto-hide iOS/Android system status bar during fullscreen image & video previews
+    // so edge-to-edge screenshots never collide with live OS clock/battery indicators.
+    let media_status_bar = computed(move || {
+        let hide = store.overlay.with(|ov| match ov {
+            Some(AO::ImageLightbox { .. }) => true,
+            Some(AO::VideoPlayer { title, .. }) => !is_audio_attachment(title, ""),
+            _ => false,
+        });
+        if hide {
+            StatusBarSetting::default()
+                .foreground(StatusBarStyle::Light)
+                .hidden(true)
+                .animated(true)
+        } else {
+            StatusBarSetting::default()
+                .foreground(StatusBarStyle::Default)
+                .hidden(false)
+                .animated(true)
+        }
+    });
+
+    let nav = stack().size_full().child(each(
+        move || routes.get(),
+        |route| *route,
+        move |route, _| match route.get_untracked() {
+            MobileRoute::Hub => screen()
+                .header_visible(false)
+                .status_bar(media_status_bar)
+                .animation(anim)
+                .child(render_hub_page(store, is_hub_top, reduce_motion_memo)),
+            MobileRoute::Rail => screen()
+                .header_visible(false)
+                .status_bar(media_status_bar)
+                .animation(anim)
+                .pop_on_swipe(can_pop)
+                .pop_on_back(can_pop)
+                .on_dismiss(move |_: &()| {
+                    store.rail_view.set(RailView::Home);
+                })
+                .child(
+                    view()
+                        .size_full()
+                        .bg(P::canvas())
+                        .child(rail_workspace_view(store).key("mobile-screen-rail")),
+                ),
+            MobileRoute::Chat => screen()
+                .header_visible(false)
+                .status_bar(media_status_bar)
+                .animation(anim)
+                .pop_on_swipe(can_pop)
+                .pop_on_back(can_pop)
+                .on_dismiss(move |_: &()| {
+                    store.channel_notify_menu_open.set(false);
+                    store.mobile_chat_open.set(false);
+                })
+                .child(
+                    view()
+                        .size_full()
+                        .bg(P::surface())
+                        .child(mobile_channel_chat_page_view(store).key("mobile-screen-chat")),
+                ),
+            MobileRoute::ChatInspector => screen()
+                .header_visible(false)
+                .status_bar(media_status_bar)
+                .animation(anim)
+                .pop_on_swipe(can_pop)
+                .pop_on_back(can_pop)
+                .on_dismiss(move |_: &()| {
+                    store.right_panel.set(RightPanel::None);
+                })
+                .child(
+                    view()
+                        .size_full()
+                        .bg(P::surface())
+                        .child(right_inspector_panel(store).key("mobile-screen-inspector")),
+                ),
+            MobileRoute::SettingsIndex => screen()
+                .header_visible(false)
+                .status_bar(media_status_bar)
+                .animation(anim)
+                .pop_on_swipe(can_pop)
+                .pop_on_back(can_pop)
+                .on_dismiss(move |_: &()| {
+                    store.close_settings();
+                })
+                .child(mobile_settings_index_view(store).key("mobile-screen-settings")),
+            MobileRoute::SettingsDetail => screen()
+                .header_visible(false)
+                .status_bar(media_status_bar)
+                .animation(anim)
+                .pop_on_swipe(can_pop)
+                .pop_on_back(can_pop)
+                .on_dismiss(move |_: &()| {
+                    store.back_from_mobile_settings_detail();
+                })
+                .child(mobile_settings_detail_view(store).key("mobile-screen-settings-detail")),
+            MobileRoute::Search => screen()
+                .header_visible(false)
+                .status_bar(media_status_bar)
+                .animation(anim)
+                .pop_on_swipe(can_pop)
+                .pop_on_back(can_pop)
+                .on_dismiss(move |_: &()| {
+                    store.mark_escape_consumed();
+                    store.close_command_palette();
+                })
+                .child(
+                    view()
+                        .relative()
+                        .size_full()
+                        .bg(P::surface())
+                        .child(command_palette_overlay(store).key("mobile-screen-search")),
+                ),
+        },
+    ));
+
+    let desktop_bar = when(
+        move || {
+            let vp = store.viewport.get();
+            !vp.is_touch && vp.chrome.controls_side == WindowControlsSide::Trailing
+        },
+        move || {
+            st!(view(); test_id("narrow-desktop-titlebar"), w_full, flex_shrink_0,
+                h(move || px(store.viewport.get().chrome.titlebar_height.max(32.0))),
+                bg(P::canvas()), window_drag(true))
+        },
+    );
+    let nav_wrap = st!(view(); flex_1, min_h(px(0.0)), w_full, child(nav));
+
+    st!(view(); test_id("mobile-hub-shell"), relative, size_full, bg(P::canvas()), flex_col,
+        child(desktop_bar),
+        child(nav_wrap),
+        child(mobile_workspace_switcher_sheet(store)),
+        child(channel_notify_menu_overlay(store)))
+}

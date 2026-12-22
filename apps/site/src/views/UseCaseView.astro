@@ -1,0 +1,154 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+import CopyCodeBlock from '../components/CopyCodeBlock.astro';
+import QuietIllustration from '../components/QuietIllustration.astro';
+import { USE_CASES } from '../data/useCases';
+import { UI_COPY } from '../lib/i18n';
+import {
+  buildBreadcrumbNode,
+  buildCoreGraph,
+  buildFaqNode,
+  buildTechArticleNode,
+  wrapJsonLdGraph,
+} from '../lib/seo';
+import { SITE_URL, localizePath, type Locale } from '../lib/site';
+
+interface Props {
+  locale: Locale;
+  slug: 'quiet-engineering-teams' | 'self-hosted-team-chat';
+}
+
+const { locale, slug } = Astro.props;
+const data = USE_CASES[slug][locale];
+const copy = UI_COPY[locale];
+const isZh = locale === 'zh';
+const origin = Astro.site?.origin ?? SITE_URL;
+const canonicalPath = localizePath(`/use-cases/${slug}/`, locale);
+const canonicalUrl = new URL(canonicalPath, origin).toString();
+
+const jsonLd = wrapJsonLdGraph([
+  ...buildCoreGraph(locale, origin),
+  buildBreadcrumbNode([
+    { name: copy.common.home, url: new URL(localizePath('/', locale), origin).toString() },
+    { name: data.eyebrow, url: canonicalUrl },
+  ]),
+  buildTechArticleNode({
+    headline: data.title,
+    description: data.description,
+    url: canonicalUrl,
+    locale,
+    origin,
+  }),
+  buildFaqNode(data.faqs, locale),
+]);
+---
+
+<BaseLayout
+  title={data.title}
+  description={data.description}
+  locale={locale}
+  canonicalPath={canonicalPath}
+  ogType="article"
+  markdownPath={`/use-cases/${slug}.md`}
+  jsonLd={jsonLd}
+>
+  <article>
+    <section class="page-hero">
+      <div class="shell">
+        <div class="section-kicker hero-enter hero-enter-1">{data.eyebrow}</div>
+        <h1 class="page-title hero-enter hero-enter-2">{data.h1}</h1>
+
+        <div class="compare-hero-split hero-enter hero-enter-3">
+          <div class="verdict-box">
+            <div class="verdict-label">{copy.common.verdict}</div>
+            <p style="margin: 0; font-size: 14.8px; color: var(--ink-2); line-height: 1.72;">{data.verdict}</p>
+          </div>
+          <div class="viz-card editorial-art-card">
+            <QuietIllustration
+              variant={slug === 'self-hosted-team-chat' ? 'eu-sovereignty' : 'calm-focus'}
+              locale={locale}
+            />
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="band-ruled">
+      <div class="shell">
+        <div
+          class="hairline-grid"
+          style="grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));"
+          data-reveal
+        >
+          {
+            data.highlights.map((h, idx) => (
+              <div class="hairline-cell" data-spotlight>
+                <div class="mono tabular" style="font-size: 11.5px; color: var(--accent); margin-bottom: 12px;">
+                  0{idx + 1}
+                </div>
+                <h2 style="margin: 0 0 10px; font-size: 17px; font-weight: 620; letter-spacing: -0.02em;">
+                  {h.title}
+                </h2>
+                <p style="margin: 0; font-size: 14px; color: var(--ink-2); line-height: 1.66;">
+                  {h.body}
+                </p>
+              </div>
+            ))
+          }
+        </div>
+
+        <div style="margin-top: 36px;" data-reveal>
+          <CopyCodeBlock
+            code={data.codeSnippet}
+            label={data.codeTitle}
+            copyLabel={copy.common.copyCommand}
+            copiedLabel={copy.common.copied}
+          />
+        </div>
+      </div>
+    </section>
+
+    <section class="band-ruled">
+      <div class="shell">
+        <div class="faq-centered" data-reveal>
+          <div class="faq-centered-head">
+            <div class="section-kicker" style="justify-content: center;">FAQ</div>
+            <h2 class="section-heading" style="margin-bottom: 0;">
+              {isZh ? '常见问题' : 'Frequently Asked Questions'}
+            </h2>
+          </div>
+          <div class="faq-list">
+            {
+              data.faqs.map((item, i) => (
+                <details class="faq-item" open={i === 0}>
+                  <summary>{item.question}</summary>
+                  <p class="faq-answer">{item.answer}</p>
+                </details>
+              ))
+            }
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="band-ruled cta-band">
+      <div class="shell" data-reveal>
+        <h2 class="section-heading" style="margin-bottom: 12px;">
+          {isZh ? '立即在自有服务器运行 OarChat' : 'Launch OarChat on your own infrastructure'}
+        </h2>
+        <div style="display: flex; justify-content: center; flex-wrap: wrap; gap: 10px; margin-top: 24px;">
+          <a href={`${localizePath('/docs/', locale)}#quickstart`} class="btn btn-primary">
+            <span>{isZh ? '5 分钟 AGPLv3 开源部署' : 'Self-Host Free (AGPLv3)'}</span>
+            <span class="btn-arrow" aria-hidden="true">→</span>
+          </a>
+          <a href={localizePath('/pricing/', locale)} class="btn">
+            {isZh ? '查看一口价托管云' : 'View Flat Managed Cloud'}
+          </a>
+          <a href={localizePath('/compare/slack/', locale)} class="btn btn-ghost">
+            {isZh ? '对比 Slack 架构' : 'Compare vs Slack'}
+          </a>
+        </div>
+      </div>
+    </section>
+  </article>
+</BaseLayout>

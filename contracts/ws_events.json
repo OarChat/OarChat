@@ -1,0 +1,253 @@
+{
+  "client_message_types": [
+    "message.send",
+    "typing.start",
+    "channels.sync",
+    "ping"
+  ],
+  "client_messages": [
+    {
+      "body": {
+        "attachments": [
+          {
+            "file_id": "66666666-6666-4666-8666-666666666666",
+            "mime": "application/pdf",
+            "name": "spec.pdf",
+            "size": 2048
+          }
+        ],
+        "text": "hello over ws"
+      },
+      "channel_id": "44444444-4444-4444-8444-444444444444",
+      "client_msg_id": "66666666-6666-4666-8666-666666666666",
+      "type": "message.send"
+    },
+    {
+      "channel_id": "44444444-4444-4444-8444-444444444444",
+      "type": "typing.start"
+    },
+    {
+      "type": "channels.sync"
+    },
+    {
+      "type": "ping"
+    }
+  ],
+  "server_event_types": [
+    "hello",
+    "message.ack",
+    "message.created",
+    "message.updated",
+    "message.deleted",
+    "reaction.updated",
+    "channel.read",
+    "channel.revoked",
+    "channel.granted",
+    "workspace.revoked",
+    "workspace.updated",
+    "channels.sync",
+    "channels.synced",
+    "presence.update",
+    "user.profile_updated",
+    "session.revoked",
+    "typing",
+    "pong",
+    "error"
+  ],
+  "server_events": [
+    {
+      "channels": [
+        "44444444-4444-4444-8444-444444444444"
+      ],
+      "type": "hello",
+      "user_id": "11111111-1111-4111-8111-111111111111"
+    },
+    {
+      "channel_id": "44444444-4444-4444-8444-444444444444",
+      "client_msg_id": "66666666-6666-4666-8666-666666666666",
+      "created_at": "2026-12-06T12:00:00Z",
+      "message_id": "55555555-5555-4555-8555-555555555555",
+      "seq": 7,
+      "type": "message.ack"
+    },
+    {
+      "channel_id": "44444444-4444-4444-8444-444444444444",
+      "direct_mentions": [
+        "22222222-2222-4222-8222-222222222222"
+      ],
+      "message": {
+        "body": {
+          "attachments": [
+            {
+              "file_id": "66666666-6666-4666-8666-666666666666",
+              "mime": "application/pdf",
+              "name": "spec.pdf",
+              "size": 2048
+            }
+          ],
+          "text": "@Bob 请确认契约快照"
+        },
+        "channel_id": "44444444-4444-4444-8444-444444444444",
+        "client_msg_id": "66666666-6666-4666-8666-666666666666",
+        "created_at": "2026-12-06T12:00:00Z",
+        "edited_at": null,
+        "id": "55555555-5555-4555-8555-555555555555",
+        "mentions": [
+          "22222222-2222-4222-8222-222222222222"
+        ],
+        "parent_id": null,
+        "pinned": false,
+        "rank": null,
+        "reactions": [
+          {
+            "count": 2,
+            "emoji": "👍",
+            "mine": true
+          }
+        ],
+        "reply_count": 1,
+        "saved": false,
+        "sender_id": "11111111-1111-4111-8111-111111111111",
+        "sender_name": "Alice",
+        "seq": 7,
+        "webhook": false
+      },
+      "type": "message.created"
+    },
+    {
+      "channel_id": "44444444-4444-4444-8444-444444444444",
+      "message": {
+        "body": {
+          "text": "已更新的契约消息"
+        },
+        "channel_id": "44444444-4444-4444-8444-444444444444",
+        "client_msg_id": "66666666-6666-4666-8666-666666666666",
+        "created_at": "2026-12-06T12:00:00Z",
+        "edited_at": "2026-12-06T12:05:00Z",
+        "id": "55555555-5555-4555-8555-555555555555",
+        "mentions": [
+          "22222222-2222-4222-8222-222222222222"
+        ],
+        "parent_id": null,
+        "pinned": false,
+        "rank": null,
+        "reactions": [
+          {
+            "count": 2,
+            "emoji": "👍",
+            "mine": false
+          }
+        ],
+        "reply_count": 1,
+        "saved": false,
+        "sender_id": "11111111-1111-4111-8111-111111111111",
+        "sender_name": "Alice",
+        "seq": 7,
+        "webhook": false
+      },
+      "type": "message.updated"
+    },
+    {
+      "channel_id": "44444444-4444-4444-8444-444444444444",
+      "message_id": "55555555-5555-4555-8555-555555555555",
+      "parent_id": null,
+      "type": "message.deleted"
+    },
+    {
+      "active": true,
+      "channel_id": "44444444-4444-4444-8444-444444444444",
+      "emoji": "👍",
+      "message_id": "55555555-5555-4555-8555-555555555555",
+      "reactions": [
+        {
+          "count": 2,
+          "emoji": "👍",
+          "mine": false
+        }
+      ],
+      "type": "reaction.updated",
+      "user_id": "22222222-2222-4222-8222-222222222222"
+    },
+    {
+      "channel_id": "44444444-4444-4444-8444-444444444444",
+      "last_read_seq": 7,
+      "type": "channel.read",
+      "user_id": "11111111-1111-4111-8111-111111111111"
+    },
+    {
+      "channel_id": "44444444-4444-4444-8444-444444444444",
+      "target_user_id": "11111111-1111-4111-8111-111111111111",
+      "type": "channel.revoked",
+      "user_id": "11111111-1111-4111-8111-111111111111"
+    },
+    {
+      "channel_id": "44444444-4444-4444-8444-444444444444",
+      "target_user_id": "11111111-1111-4111-8111-111111111111",
+      "type": "channel.granted",
+      "workspace_id": "33333333-3333-4333-8333-333333333333"
+    },
+    {
+      "target_user_id": "11111111-1111-4111-8111-111111111111",
+      "type": "workspace.revoked",
+      "workspace_id": "33333333-3333-4333-8333-333333333333"
+    },
+    {
+      "type": "workspace.updated",
+      "workspace": {
+        "id": "33333333-3333-4333-8333-333333333333",
+        "name": "Acme Labs",
+        "slug": "acme-studio",
+        "version": 2
+      },
+      "workspace_id": "33333333-3333-4333-8333-333333333333"
+    },
+    {
+      "target_user_id": "11111111-1111-4111-8111-111111111111",
+      "type": "channels.sync",
+      "workspace_id": "33333333-3333-4333-8333-333333333333"
+    },
+    {
+      "channels": [
+        "44444444-4444-4444-8444-444444444444"
+      ],
+      "type": "channels.synced"
+    },
+    {
+      "last_seen": "2026-12-06T12:00:00Z",
+      "status": "online",
+      "type": "presence.update",
+      "user_id": "22222222-2222-4222-8222-222222222222",
+      "workspace_id": "33333333-3333-4333-8333-333333333333"
+    },
+    {
+      "avatar_file_id": "66666666-6666-4666-8666-666666666666",
+      "display_name": "Alice",
+      "profile_version": 2,
+      "title": "Design System",
+      "type": "user.profile_updated",
+      "user_id": "11111111-1111-4111-8111-111111111111",
+      "workspace_id": "33333333-3333-4333-8333-333333333333"
+    },
+    {
+      "min_token_version": 2,
+      "reason": "password_changed",
+      "target_user_id": "11111111-1111-4111-8111-111111111111",
+      "type": "session.revoked"
+    },
+    {
+      "channel_id": "44444444-4444-4444-8444-444444444444",
+      "type": "typing",
+      "user_id": "22222222-2222-4222-8222-222222222222",
+      "user_name": "Bob"
+    },
+    {
+      "type": "pong"
+    },
+    {
+      "client_msg_id": "66666666-6666-4666-8666-666666666666",
+      "code": "rate_limited",
+      "message": "请求过于频繁，请稍后再试",
+      "type": "error"
+    }
+  ]
+}

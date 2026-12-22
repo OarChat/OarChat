@@ -1,0 +1,249 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+import CopyCodeBlock from '../components/CopyCodeBlock.astro';
+import QuietIllustration from '../components/QuietIllustration.astro';
+import { DOCS_DATA } from '../data/docs';
+import { UI_COPY } from '../lib/i18n';
+import {
+  buildBreadcrumbNode,
+  buildCoreGraph,
+  buildFaqNode,
+  buildHowToNode,
+  buildTechArticleNode,
+  wrapJsonLdGraph,
+} from '../lib/seo';
+import { SITE_URL, localizePath, type Locale } from '../lib/site';
+
+interface Props {
+  locale: Locale;
+}
+
+const { locale } = Astro.props;
+const data = DOCS_DATA[locale];
+const copy = UI_COPY[locale];
+const isZh = locale === 'zh';
+const origin = Astro.site?.origin ?? SITE_URL;
+const canonicalPath = localizePath('/docs/', locale);
+const canonicalUrl = new URL(canonicalPath, origin).toString();
+
+const jsonLd = wrapJsonLdGraph([
+  ...buildCoreGraph(locale, origin),
+  buildBreadcrumbNode([
+    { name: copy.common.home, url: new URL(localizePath('/', locale), origin).toString() },
+    { name: copy.nav.docs, url: canonicalUrl },
+  ]),
+  buildTechArticleNode({
+    headline: data.title,
+    description: data.description,
+    url: canonicalUrl,
+    locale,
+    origin,
+  }),
+  buildHowToNode({
+    name: data.h1,
+    description: data.verdict,
+    steps: data.steps.map((s) => ({ name: s.name, text: s.text })),
+    locale,
+  }),
+  buildFaqNode(data.faqs, locale),
+]);
+---
+
+<BaseLayout
+  title={data.title}
+  description={data.description}
+  locale={locale}
+  canonicalPath={canonicalPath}
+  ogType="article"
+  markdownPath="/docs/index.md"
+  jsonLd={jsonLd}
+>
+  <article>
+    <section class="page-hero">
+      <div class="shell">
+        <div class="section-kicker hero-enter hero-enter-1">{data.eyebrow}</div>
+        <h1 class="page-title hero-enter hero-enter-2">{data.h1}</h1>
+
+        <div class="compare-hero-split hero-enter hero-enter-3">
+          <div class="verdict-box">
+            <div class="verdict-label">{copy.common.verdict}</div>
+            <p style="margin: 0; font-size: 14.8px; color: var(--ink-2); line-height: 1.72;">{data.verdict}</p>
+          </div>
+          <div class="viz-card editorial-art-card">
+            <QuietIllustration variant="single-binary-deploy" locale={locale} />
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="one-click" class="band-ruled" style="scroll-margin-top: 68px;">
+      <div class="shell">
+        <div data-reveal style="max-width: 780px; margin-bottom: 20px;">
+          <div class="section-kicker">{isZh ? '一行命令与一键云模板' : '1-COMMAND & 1-CLICK DEPLOY'}</div>
+          <h2 class="section-heading" style="margin-bottom: 10px;">{data.deployTitle}</h2>
+          <p style="margin: 0; font-size: 14.8px; color: var(--ink-2); line-height: 1.68;">
+            {data.deploySubtitle}
+          </p>
+        </div>
+
+        <div data-reveal style="margin-bottom: 20px;">
+          <CopyCodeBlock
+            code="curl -fsSL https://oarchat.com/install.sh | sh"
+            label={isZh ? '一行命令自动安装 · Caddy 自动 HTTPS / Cloudflare Tunnel' : '1-Line Installer · Auto-HTTPS (Caddy) or Cloudflare Tunnel'}
+            copyLabel={copy.common.copyCommand}
+            copiedLabel={copy.common.copied}
+          />
+        </div>
+
+        <div class="addon-grid" style="margin-top: 0;">
+          {
+            data.deployOptions.map((opt, idx) => (
+              <article class="addon-card" data-reveal data-delay={String(idx + 1)} data-spotlight>
+                <div>
+                  <div class="addon-top">
+                    <div>
+                      <div class="mono" style="font-size: 11px; font-weight: 600; color: var(--accent); margin-bottom: 6px;">
+                        {opt.badge}
+                      </div>
+                      <h3 style="margin: 0 0 8px; font-size: 16.5px; font-weight: 640; letter-spacing: -0.02em;">
+                        {opt.title}
+                      </h3>
+                    </div>
+                    <div class="addon-price tabular" style="font-size: 13px; white-space: nowrap;">
+                      {opt.priceTag}
+                    </div>
+                  </div>
+                  <p style="margin: 0 0 12px; font-size: 13.2px; color: var(--ink-2); line-height: 1.62;">
+                    {opt.summary}
+                  </p>
+                  <ul class="pricing-list" style="margin-bottom: 14px;">
+                    {opt.bullets.map((b) => (
+                      <li>
+                        <svg class="pricing-check-svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <polyline points="20 6 9 17 4 12" />
+                        </svg>
+                        <span>{b}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+                <div>
+                  <a
+                    href={opt.ctaHref}
+                    class="btn btn-sm"
+                    target={opt.external ? '_blank' : undefined}
+                    rel={opt.external ? 'noopener noreferrer' : undefined}
+                  >
+                    <span>{opt.ctaLabel}</span>
+                    <span class="btn-arrow" aria-hidden="true">{opt.external ? '↗' : '→'}</span>
+                  </a>
+                </div>
+              </article>
+            ))
+          }
+        </div>
+      </div>
+    </section>
+
+    <section id="quickstart" class="band-ruled" style="scroll-margin-top: 68px;">
+      <div class="shell">
+        <div data-reveal style="margin-bottom: 28px;">
+          <div class="section-kicker">QUICKSTART</div>
+          <h2 class="section-heading" style="margin-bottom: 0;">{data.stepsTitle}</h2>
+        </div>
+
+        <div style="display: grid; gap: 20px;">
+          {
+            data.steps.map((step, idx) => (
+              <div class="island" data-reveal data-delay={String(idx + 1)}>
+                <h3 style="margin: 0 0 8px; font-size: 17.5px; letter-spacing: -0.02em;">{step.name}</h3>
+                <p style="margin: 0 0 16px; font-size: 14px; color: var(--ink-2); line-height: 1.65;">
+                  {step.text}
+                </p>
+                <CopyCodeBlock
+                  code={step.code}
+                  label="Shell"
+                  copyLabel={copy.common.copyCommand}
+                  copiedLabel={copy.common.copied}
+                />
+              </div>
+            ))
+          }
+        </div>
+      </div>
+    </section>
+
+    <section class="band-ruled">
+      <div class="shell" data-reveal>
+        <div class="section-kicker">ARCHITECTURE</div>
+        <h2 class="section-heading" style="margin-bottom: 20px;">{data.archTitle}</h2>
+        <div class="table-wrap">
+          <table class="spec-table">
+            <tbody>
+              {
+                data.archPoints.map((pt) => (
+                  <tr>
+                    <td style="width: 220px;"><strong>{pt.label}</strong></td>
+                    <td>{pt.value}</td>
+                  </tr>
+                ))
+              }
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="band-ruled">
+      <div class="shell" data-reveal>
+        <div class="section-kicker">CONFIGURATION</div>
+        <h2 class="section-heading" style="margin-bottom: 20px;">{data.envTitle}</h2>
+        <div class="table-wrap">
+          <table class="spec-table">
+            <thead>
+              <tr>
+                <th>{isZh ? '变量名' : 'Variable'}</th>
+                <th>{isZh ? '级别' : 'Requirement'}</th>
+                <th>{isZh ? '说明' : 'Description'}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {
+                data.envRows.map((row) => (
+                  <tr>
+                    <td><code class="inline-code">{row.key}</code></td>
+                    <td>{row.required}</td>
+                    <td>{row.desc}</td>
+                  </tr>
+                ))
+              }
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="band-ruled">
+      <div class="shell">
+        <div class="faq-centered" data-reveal>
+          <div class="faq-centered-head">
+            <div class="section-kicker" style="justify-content: center;">FAQ</div>
+            <h2 class="section-heading" style="margin-bottom: 0;">
+              {isZh ? '私有化部署与手机推送常见问题' : 'Self-Hosting & Mobile Push FAQ'}
+            </h2>
+          </div>
+          <div class="faq-list">
+            {
+              data.faqs.map((item, i) => (
+                <details class="faq-item" open={i === 0}>
+                  <summary>{item.question}</summary>
+                  <p class="faq-answer">{item.answer}</p>
+                </details>
+              ))
+            }
+          </div>
+        </div>
+      </div>
+    </section>
+  </article>
+</BaseLayout>

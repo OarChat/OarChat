@@ -1,0 +1,221 @@
+---
+import type { BenchmarkRow } from '../data/growthPages';
+import type { Locale } from '../lib/site';
+
+interface Props {
+  locale: Locale;
+  rows: BenchmarkRow[];
+}
+
+const { locale, rows } = Astro.props;
+const isZh = locale === 'zh';
+
+const maxCold = Math.max(...rows.map((r) => r.coldStartMs));
+const maxSwitch = Math.max(...rows.map((r) => r.channelSwitchMs));
+---
+
+<div class="viz-split-2" data-reveal>
+  <!-- Left: Interactive Animated 3-Metric Bar Chart -->
+  <div class="viz-card bench-viz-root">
+    <div class="viz-card-head" style="margin-bottom: 16px;">
+      <div>
+        <div class="mono viz-kicker">
+          {isZh ? '交互实测条形图 · 点击切换指标' : 'INTERACTIVE BENCHMARK · CLICK TO SWITCH'}
+        </div>
+        <h3 class="viz-title" style="margin-top: 4px;">
+          {isZh ? '六大桌面客户端直观对比' : '6 Desktop Apps Side-by-Side'}
+        </h3>
+      </div>
+
+      <div class="viz-seg" role="tablist" aria-label={isZh ? '性能指标切换' : 'Benchmark metric tabs'}>
+        <button type="button" class="viz-seg-btn is-active" role="tab" aria-selected="true" data-bviz-tab="ram">
+          {isZh ? '待机内存' : 'Idle RAM'}
+        </button>
+        <button type="button" class="viz-seg-btn" role="tab" aria-selected="false" data-bviz-tab="cold">
+          {isZh ? '冷启动' : 'Cold Start'}
+        </button>
+        <button type="button" class="viz-seg-btn" role="tab" aria-selected="false" data-bviz-tab="switch">
+          {isZh ? '切频道' : 'Switch'}
+        </button>
+      </div>
+    </div>
+
+    <!-- Panel 1: RAM -->
+    <div class="viz-bars" data-bviz-panel="ram">
+      {
+        rows.map((r, i) => (
+          <div class={`viz-bar-row ${r.isOarChat ? 'is-oarchat' : ''}`}>
+            <div class="viz-bar-meta">
+              <span class="viz-bar-name">
+                <strong>{r.app}</strong>
+                {r.isOarChat && <span class="viz-pill-accent">{isZh ? '真原生' : 'Native'}</span>}
+              </span>
+              <span class="mono tabular viz-bar-val">{r.idleRamDisplay}</span>
+            </div>
+            <div class="viz-bar-track">
+              <div
+                class="viz-bar-fill"
+                style={`--pct: ${Math.max(4, r.ramBarPct)}%; --delay: ${i * 65}ms;`}
+              />
+            </div>
+          </div>
+        ))
+      }
+    </div>
+
+    <!-- Panel 2: Cold Start -->
+    <div class="viz-bars" data-bviz-panel="cold" hidden>
+      {
+        rows.map((r, i) => (
+          <div class={`viz-bar-row ${r.isOarChat ? 'is-oarchat' : ''}`}>
+            <div class="viz-bar-meta">
+              <span class="viz-bar-name">
+                <strong>{r.app}</strong>
+                {r.isOarChat && <span class="viz-pill-accent">{isZh ? '快 17×' : '17× Faster'}</span>}
+              </span>
+              <span class="mono tabular viz-bar-val">{r.coldStartDisplay}</span>
+            </div>
+            <div class="viz-bar-track">
+              <div
+                class="viz-bar-fill"
+                style={`--pct: ${Math.max(5, Math.round((r.coldStartMs / maxCold) * 100))}%; --delay: ${i * 65}ms;`}
+              />
+            </div>
+          </div>
+        ))
+      }
+    </div>
+
+    <!-- Panel 3: Channel Switch -->
+    <div class="viz-bars" data-bviz-panel="switch" hidden>
+      {
+        rows.map((r, i) => (
+          <div class={`viz-bar-row ${r.isOarChat ? 'is-oarchat' : ''}`}>
+            <div class="viz-bar-meta">
+              <span class="viz-bar-name">
+                <strong>{r.app}</strong>
+                {r.isOarChat && <span class="viz-pill-accent">{isZh ? '本地直出' : 'Instant'}</span>}
+              </span>
+              <span class="mono tabular viz-bar-val">{r.channelSwitchDisplay}</span>
+            </div>
+            <div class="viz-bar-track">
+              <div
+                class="viz-bar-fill"
+                style={`--pct: ${r.channelSwitchMs === 0 ? 3 : Math.max(6, Math.round((r.channelSwitchMs / maxSwitch) * 100))}%; --delay: ${i * 65}ms;`}
+              />
+            </div>
+          </div>
+        ))
+      }
+    </div>
+  </div>
+
+  <!-- Right: Animated Process Architecture Schematic (Pure Rust Native vs Electron Browser Stack) -->
+  <div class="viz-card">
+    <div class="mono viz-kicker">
+      {isZh ? '底层进程解剖图 · 为什么差 22 倍' : 'PROCESS ANATOMY · WHY 22× LIGHTER'}
+    </div>
+    <h3 class="viz-title" style="margin: 4px 0 14px;">
+      {isZh ? '1 个原生进程 vs 5 层套壳浏览器进程' : '1 Native Binary vs 5 Browser Subprocesses'}
+    </h3>
+
+    <svg
+      class="viz-svg-chart"
+      viewBox="0 0 420 278"
+      role="img"
+      aria-label={
+        isZh
+          ? '架构对比图：Electron 聊天软件后台运行 5 个重型浏览器进程占用 1,240 MB；OarChat 仅 1 个原生进程加本地缓存占 55 MB'
+          : 'Process architecture diagram comparing Electron 5-process Chromium stack (1,240 MB) against OarChat single native OS binary (55 MB)'
+      }
+      fill="none"
+    >
+      <!-- Top Box: Electron / WebView Bloat -->
+      <rect x="6" y="8" width="408" height="122" rx="12" fill="var(--paper-2)" stroke="var(--line-strong)" />
+      <text x="20" y="28" fill="var(--ink-3)" font-family="ui-monospace, monospace" font-size="10" font-weight="600">
+        {isZh ? 'SLACK / TEAMS / MATTERMOST (ELECTRON 网页套壳)' : 'SLACK / TEAMS / MATTERMOST (ELECTRON)'}
+      </text>
+      <text x="400" y="28" text-anchor="end" fill="var(--ink-2)" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700">
+        ~1,080–1,240 MB
+      </text>
+
+      <!-- 5 stacked heavy process blocks -->
+      <g font-family="ui-monospace, monospace" font-size="9.5">
+        <rect x="20" y="40" width="116" height="34" rx="7" fill="var(--paper)" stroke="var(--line-strong)" />
+        <text x="78" y="55" text-anchor="middle" fill="var(--ink-2)" font-weight="600">Chromium UI</text>
+        <text x="78" y="67" text-anchor="middle" fill="var(--ink-3)" font-size="8.5">~420 MB</text>
+
+        <rect x="148" y="40" width="122" height="34" rx="7" fill="var(--paper)" stroke="var(--line-strong)" />
+        <text x="209" y="55" text-anchor="middle" fill="var(--ink-2)" font-weight="600">V8 JS Runtime</text>
+        <text x="209" y="67" text-anchor="middle" fill="var(--ink-3)" font-size="8.5">~310 MB</text>
+
+        <rect x="282" y="40" width="118" height="34" rx="7" fill="var(--paper)" stroke="var(--line-strong)" />
+        <text x="341" y="55" text-anchor="middle" fill="var(--ink-2)" font-weight="600">GPU Compositor</text>
+        <text x="341" y="67" text-anchor="middle" fill="var(--ink-3)" font-size="8.5">~240 MB</text>
+
+        <rect x="20" y="84" width="184" height="32" rx="7" fill="var(--paper)" stroke="var(--line-strong)" stroke-dasharray="3 3" />
+        <text x="112" y="103" text-anchor="middle" fill="var(--ink-3)" font-size="8.4">Node.js + Helpers (~180 MB)</text>
+
+        <rect x="214" y="84" width="186" height="32" rx="7" fill="var(--paper)" stroke="var(--line-strong)" stroke-dasharray="3 3" />
+        <text x="307" y="103" text-anchor="middle" fill="var(--ink-3)" font-size="8.4">DOM + Cloud Fetch (~380 ms)</text>
+      </g>
+
+      <!-- Divider VS -->
+      <line x1="20" y1="146" x2="188" y2="146" stroke="var(--line)" />
+      <text x="210" y="150" text-anchor="middle" fill="var(--ink-3)" font-family="ui-monospace, monospace" font-size="10" font-weight="600">VS</text>
+      <line x1="232" y1="146" x2="400" y2="146" stroke="var(--line)" />
+
+      <!-- Bottom Box: OarChat Native Pure Rust -->
+      <rect x="6" y="164" width="408" height="104" rx="12" fill="color-mix(in srgb, var(--accent-soft) 55%, var(--paper))" stroke="var(--accent)" stroke-opacity="0.45" />
+      <text x="20" y="185" fill="var(--accent)" font-family="ui-monospace, monospace" font-size="10" font-weight="700">
+        {isZh ? 'OARCHAT (100% PURE RUST 真原生 · 无浏览器内核)' : 'OARCHAT (100% PURE RUST NATIVE · ZERO CHROMIUM)'}
+      </text>
+      <text x="400" y="185" text-anchor="end" fill="var(--accent)" font-family="ui-monospace, monospace" font-size="11" font-weight="700">
+        ~55 MB · 0 ms
+      </text>
+
+      <!-- Single lean binary <-> SQLite WAL animated link -->
+      <rect x="20" y="200" width="164" height="50" rx="9" fill="var(--paper)" stroke="var(--accent)" stroke-width="1.3" />
+      <text x="102" y="221" text-anchor="middle" fill="var(--ink)" font-family="ui-monospace, monospace" font-size="10" font-weight="700">
+        {isZh ? '原生系统控件渲染' : 'Native OS Widgets'}
+      </text>
+      <text x="102" y="237" text-anchor="middle" fill="var(--ink-3)" font-family="ui-monospace, monospace" font-size="8.8">
+        AppKit · Win32 · GTK 4
+      </text>
+
+      <path class="svg-flow" d="M 188 225 H 232" stroke="var(--accent)" stroke-width="2" stroke-linecap="round" />
+
+      <rect x="236" y="200" width="164" height="50" rx="9" fill="var(--paper)" stroke="var(--line-strong)" />
+      <text x="318" y="221" text-anchor="middle" fill="var(--ink)" font-family="ui-monospace, monospace" font-size="10" font-weight="700">
+        {isZh ? '本地 SQLite 极速缓存' : 'Local SQLite Cache'}
+      </text>
+      <text x="318" y="237" text-anchor="middle" fill="var(--green)" font-family="ui-monospace, monospace" font-size="8.8">
+        WAL + FTS5 · 0 ms Read
+      </text>
+    </svg>
+  </div>
+</div>
+
+<script is:inline>
+  (function () {
+    document.querySelectorAll('.bench-viz-root').forEach(function (root) {
+      if (root.dataset.bvizBound) return;
+      root.dataset.bvizBound = '1';
+      var btns = root.querySelectorAll('[data-bviz-tab]');
+      var panels = root.querySelectorAll('[data-bviz-panel]');
+      btns.forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var target = btn.getAttribute('data-bviz-tab');
+          btns.forEach(function (b) {
+            var active = b === btn;
+            b.classList.toggle('is-active', active);
+            b.setAttribute('aria-selected', active ? 'true' : 'false');
+          });
+          panels.forEach(function (p) {
+            p.hidden = p.getAttribute('data-bviz-panel') !== target;
+          });
+        });
+      });
+    });
+  })();
+</script>

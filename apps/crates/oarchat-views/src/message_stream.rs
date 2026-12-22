@@ -1,0 +1,3370 @@
+use crate::state::{
+    ActiveOverlay, CachedMarkdownEntry, ChatMessageItem, ClientStore, FifoSet, MessageDensity,
+    MessageQuoteItem,
+};
+use crate::{icon_btn_press_wash, row_hover_wash};
+use nsh_base::text_view::{Block, CodeBlock, Document, PartStyle, TextViewStyles, text_view};
+use nsh_core::{
+    element::{Style, StyleRefinement, desktop::MenuItem},
+    geometry::relative,
+    prelude::*,
+};
+use oarchat_markdown::{
+    CalloutKind, InlineNode, MarkdownBlock, SmartLinkKind, TableAlignment, TableData, parse_message,
+};
+use oarchat_theme::{
+    OpsToastTone, TideFontFamilies, TideMotion as M, TideRadius as R, TideTypography as T,
+};
+use oarchat_ui::{
+    ContextMenuGroup, ContextMenuRow, ContextMenuSpec, OarChatButtonVariant as V,
+    TideAdaptivePalette as P, TideIcon as I, enter_bar_up, enter_floating_pill, enter_hover_bar,
+    enter_surface_fade, motion_reduced, oarchat_button, oarchat_context_menu_card, oarchat_tooltip,
+    skeleton_pulse, spring_control, tide_avatar_shared, tide_icon, ui_col, ui_divider,
+    ui_pressable, ui_row, ui_txt,
+};
+use std::{
+    collections::HashSet,
+    fmt::Write as _,
+    rc::Rc,
+    sync::{Arc, OnceLock},
+};
+use uuid::Uuid;
+
+type ScheduledMsgKeys = (Uuid, bool, bool, FifoSet<(u64, u64)>);
+
+#[derive(Clone, PartialEq)]
+struct MessageRowSnap {
+    stable_key: Uuid,
+    channel_id: Uuid,
+    sender_id: Option<Uuid>,
+    sender_name: String,
+    is_webhook: bool,
+    reply_to: Option<MessageQuoteItem>,
+    body: String,
+    attachments: Vec<crate::state::AttachmentItem>,
+    time_str: String,
+    date_label: Option<String>,
+    unread_divider: bool,
+    collapsed_sender: bool,
+    layout: (bool, bool, i32, MessageDensity),
+    locale: oarchat_i18n::Locale,
+}
+
+fn extract_meeting_card_from_text(body: &str) -> Option<oarchat_protocol::models::MeetingCardDto> {
+    let trimmed = body.trim();
+    let detect_provider = |url: &str| -> &'static str {
+        let lower = url.to_ascii_lowercase();
+        if lower.contains("meet.google.com") {
+            "google_meet"
+        } else if lower.contains("zoom.us") {
+            "zoom"
+        } else if lower.contains("teams.microsoft.com") || lower.contains("teams.live.com") {
+            "teams"
+        } else if lower.contains("meet.jit.si") {
+            "jitsi"
+        } else {
+            "custom"
+        }
+    };
+    let extract_host = |url: &str| -> Option<String> {
+        let after = url.strip_prefix("https://")?;
+        let host = after.split('/').next()?.split('?').next()?.trim();
+        (!host.is_empty()).then(|| host.to_string())
+    };
+    if let Some(rest) = trimmed.strip_prefix("/meet")
+        && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        let rest = rest.trim();
+        let mut parts = rest.splitn(2, char::is_whitespace);
+        let first = parts.next().unwrap_or_default().trim();
+        let tail = parts.next().unwrap_or_default().trim();
+        if first.starts_with("https://") {
+            let prov = detect_provider(first);
+            let title = if tail.is_empty() {
+                prov.replace('_', " ")
+            } else {
+                tail.to_string()
+            };
+            return Some(oarchat_protocol::models::MeetingCardDto {
+                url: first.to_string(),
+                title,
+                provider: prov.to_string(),
+                host_name: extract_host(first),
+            });
+        }
+    }
+    // Also detect server-normalized two-line meeting fallback text: "<title>\nhttps://..."
+    let mut lines = trimmed.lines();
+    let first_line = lines.next()?.trim();
+    let second_line = lines.next()?.trim();
+    if lines.next().is_none() && second_line.starts_with("https://") {
+        let prov = detect_provider(second_line);
+        if prov != "custom" {
+            return Some(oarchat_protocol::models::MeetingCardDto {
+                url: second_line.to_string(),
+                title: first_line.to_string(),
+                provider: prov.to_string(),
+                host_name: extract_host(second_line),
+            });
+        }
+    }
+    None
+}
+
+pub(crate) fn render_meeting_card(
+    store: ClientStore,
+    stable_key: Uuid,
+    body: &str,
+    touch: bool,
+) -> View {
+    let body_owned = body.to_string();
+    view().w_full().child(dynamic(move || {
+        let card = store
+            .meeting_cards
+            .with(|m| m.get(&stable_key).cloned())
+            .or_else(|| extract_meeting_card_from_text(&body_owned));
+        let Some(card) = card else {
+            return view();
+        };
+        if !card.url.starts_with("https://") {
+            return view();
+        }
+        let prov_key = match card.provider.as_str() {
+            "google_meet" => "meetingCardProviderGoogleMeet",
+            "zoom" => "meetingCardProviderZoom",
+            "teams" => "meetingCardProviderTeams",
+            "jitsi" => "meetingCardProviderJitsi",
+            _ => "meetingCardProviderCustom",
+        };
+        let host = card.host_name.clone().unwrap_or_default();
+        let url_open = card.url.clone();
+        let join_h = if touch { 44.0 } else { 32.0 };
+        let join_btn = ui_pressable(&format!("meeting-card-join-{stable_key}"), move || {
+            let u = url_open.clone();
+            spawn(async move {
+                let _ = open_url(u).await;
+            });
+        })
+        .h(px(join_h))
+        .px(px(12.0))
+        .rounded(px(R::SM))
+        .bg(P::surface())
+        .border_1()
+        .border_color(P::selection_border())
+        .hover(|s| s.bg(P::subtle()))
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .child(tide_icon(I::ExternalLink, 13.0, P::accent()))
+        .child(
+            ui_txt(
+                store.t("meetingCardJoinBtn"),
+                T::CAPTION,
+                FontWeight::SEMIBOLD,
+                P::accent(),
+            )
+            .line_height(px(18.0)),
+        );
+
+        let badge = view()
+            .px(px(8.0))
+            .py(px(2.0))
+            .rounded(px(R::FULL))
+            .bg(P::accent_soft())
+            .child(
+                ui_txt(
+                    store.t(prov_key),
+                    T::MICRO,
+                    FontWeight::SEMIBOLD,
+                    P::accent(),
+                )
+                .line_height(px(15.0)),
+            );
+        let icon_box = view()
+            .w(px(36.0))
+            .h(px(36.0))
+            .rounded(px(R::SM))
+            .bg(P::subtle())
+            .border_1()
+            .border_color(P::line())
+            .items_center()
+            .justify_center()
+            .child(tide_icon(I::Video, 17.0, P::ink2()));
+        let info = ui_col(3.0)
+            .flex_1()
+            .min_w(px(0.0))
+            .child(ui_row(8.0).items_center().child(badge))
+            .child(
+                ui_txt(card.title.clone(), 14.5, FontWeight::SEMIBOLD, P::ink())
+                    .line_height(px(21.0))
+                    .truncate(),
+            )
+            .child(
+                text(host)
+                    .text_size(px(T::CAPTION))
+                    .line_height(px(17.0))
+                    .text_color(P::ink3())
+                    .truncate(),
+            );
+
+        view()
+            .test_id(&format!("meeting-card-{stable_key}"))
+            .mt(px(6.0))
+            .max_w(px(460.0))
+            .w_full()
+            .p(px(12.0))
+            .rounded(px(R::MD))
+            .bg(P::surface())
+            .border_1()
+            .border_color(P::line())
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(
+                ui_row(12.0)
+                    .flex_1()
+                    .min_w(px(180.0))
+                    .items_center()
+                    .child(icon_box)
+                    .child(info),
+            )
+            .child(join_btn)
+    }))
+}
+
+#[derive(Clone, Copy)]
+struct InlineStyle {
+    font_size: f32,
+    line_height: f32,
+    bold: bool,
+    italic: bool,
+    strike: bool,
+    muted: bool,
+    selectable: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MentionKind {
+    Emphasized,
+    Member,
+}
+
+#[derive(Clone)]
+struct BlockCounters {
+    tasks: usize,
+    spoilers: usize,
+    details: usize,
+    math: usize,
+    code_cards: usize,
+    allow_select: bool,
+}
+
+impl BlockCounters {
+    fn new(allow_select: bool) -> Self {
+        Self {
+            tasks: 0,
+            spoilers: 0,
+            details: 0,
+            math: 0,
+            code_cards: 0,
+            allow_select,
+        }
+    }
+}
+
+const MAX_RENDER_DEPTH: usize = 24;
+
+fn flatten_inlines_plain_iter(nodes: &[InlineNode], out: &mut String) {
+    let mut stack: Vec<&InlineNode> = Vec::with_capacity(nodes.len());
+    for n in nodes.iter().rev() {
+        stack.push(n);
+    }
+    while let Some(node) = stack.pop() {
+        match node {
+            InlineNode::Text(s) | InlineNode::Code(s) | InlineNode::Math(s) => out.push_str(s),
+            InlineNode::Strong(v)
+            | InlineNode::Emphasis(v)
+            | InlineNode::Strikethrough(v)
+            | InlineNode::Spoiler(v)
+            | InlineNode::Link { label: v, .. } => {
+                for child in v.iter().rev() {
+                    stack.push(child);
+                }
+            }
+            InlineNode::SoftBreak | InlineNode::HardBreak => out.push('\n'),
+        }
+    }
+}
+
+fn flatten_blocks_plain_iter(blocks: &[MarkdownBlock]) -> String {
+    let mut out = String::new();
+    let mut stack: Vec<&MarkdownBlock> = Vec::with_capacity(blocks.len());
+    for b in blocks.iter().rev() {
+        stack.push(b);
+    }
+    while let Some(blk) = stack.pop() {
+        match blk {
+            MarkdownBlock::Paragraph(inl) | MarkdownBlock::Heading { inlines: inl, .. } => {
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                flatten_inlines_plain_iter(inl, &mut out);
+            }
+            MarkdownBlock::BlockQuote(inner) | MarkdownBlock::Callout { blocks: inner, .. } => {
+                for b in inner.iter().rev() {
+                    stack.push(b);
+                }
+            }
+            MarkdownBlock::Details {
+                summary,
+                blocks: inner,
+            } => {
+                if !summary.is_empty() {
+                    if !out.is_empty() && !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    out.push_str(summary);
+                }
+                for b in inner.iter().rev() {
+                    stack.push(b);
+                }
+            }
+            MarkdownBlock::List { items, .. } => {
+                for item in items.iter().rev() {
+                    for b in item.blocks.iter().rev() {
+                        stack.push(b);
+                    }
+                }
+            }
+            MarkdownBlock::MathBlock(t) | MarkdownBlock::CodeCard { code: t, .. } => {
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str(t);
+            }
+            MarkdownBlock::Table(td) => {
+                for row in std::iter::once(&td.headers).chain(td.rows.iter()) {
+                    if !out.is_empty() && !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    for (ci, cell) in row.iter().enumerate() {
+                        if ci > 0 {
+                            out.push_str(" | ");
+                        }
+                        flatten_inlines_plain_iter(cell, &mut out);
+                    }
+                }
+            }
+            MarkdownBlock::ThematicBreak => {}
+        }
+    }
+    out
+}
+
+fn advance_inline_counters(inlines: &[InlineNode], ctrs: &mut BlockCounters, depth: usize) {
+    if depth >= MAX_RENDER_DEPTH {
+        return;
+    }
+    for node in inlines {
+        match node {
+            InlineNode::Strong(v) | InlineNode::Emphasis(v) | InlineNode::Strikethrough(v) => {
+                advance_inline_counters(v, ctrs, depth + 1)
+            }
+            InlineNode::Spoiler(v) => {
+                ctrs.spoilers += 1;
+                advance_inline_counters(v, ctrs, depth + 1);
+            }
+            InlineNode::Link { label, .. } => advance_inline_counters(label, ctrs, depth + 1),
+            _ => {}
+        }
+    }
+}
+
+fn advance_block_counters(blocks: &[MarkdownBlock], ctrs: &mut BlockCounters, depth: usize) {
+    if depth >= MAX_RENDER_DEPTH {
+        return;
+    }
+    for blk in blocks {
+        match blk {
+            MarkdownBlock::Paragraph(inl) | MarkdownBlock::Heading { inlines: inl, .. } => {
+                advance_inline_counters(inl, ctrs, 0);
+            }
+            MarkdownBlock::BlockQuote(inner) | MarkdownBlock::Callout { blocks: inner, .. } => {
+                advance_block_counters(inner, ctrs, depth + 1);
+            }
+            MarkdownBlock::Details { blocks: inner, .. } => {
+                ctrs.details += 1;
+                advance_block_counters(inner, ctrs, depth + 1);
+            }
+            MarkdownBlock::MathBlock(_) => ctrs.math += 1,
+            MarkdownBlock::List { items, .. } => {
+                for item in items {
+                    if item.checked.is_some() {
+                        ctrs.tasks += 1;
+                    }
+                    advance_block_counters(&item.blocks, ctrs, depth + 1);
+                }
+            }
+            MarkdownBlock::Table(td) => {
+                for cell in &td.headers {
+                    advance_inline_counters(cell, ctrs, 0);
+                }
+                for row in &td.rows {
+                    for cell in row {
+                        advance_inline_counters(cell, ctrs, 0);
+                    }
+                }
+            }
+            MarkdownBlock::CodeCard { .. } => ctrs.code_cards += 1,
+            MarkdownBlock::ThematicBreak => {}
+        }
+    }
+}
+
+#[derive(Clone)]
+struct MentionContext {
+    index: Arc<crate::state::MentionNameIndex>,
+}
+
+impl MentionContext {
+    fn empty() -> Self {
+        static EMPTY: OnceLock<Arc<crate::state::MentionNameIndex>> = OnceLock::new();
+        Self {
+            index: Arc::clone(
+                EMPTY.get_or_init(|| Arc::new(crate::state::MentionNameIndex::default())),
+            ),
+        }
+    }
+    fn from_store(s: ClientStore) -> Self {
+        Self {
+            index: s.mention_names_memo.get(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InitialScrollTarget {
+    ExplicitJump(Option<usize>),
+    FirstUnread(usize),
+    SavedAnchor(usize),
+    Bottom,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ChatBottomFollowState {
+    pub(crate) scope: Uuid,
+    pub(crate) last_dist: f32,
+    pub(crate) last_offset_y: f32,
+    pub(crate) last_content_h: f32,
+    pub(crate) has_scroll_sample: bool,
+    pub(crate) opened_non_bottom: bool,
+    pub(crate) user_dragging: bool,
+    pub(crate) stick_active: bool,
+    pub(crate) stick_gen: u64,
+    pub(crate) stick_resnaps: u8,
+    pub(crate) stick_tail: Option<(usize, Uuid)>,
+}
+
+impl ChatBottomFollowState {
+    pub(crate) fn new(scope: Uuid, opened_non_bottom: bool) -> Self {
+        Self {
+            scope,
+            last_dist: 0.0,
+            last_offset_y: 0.0,
+            last_content_h: 0.0,
+            has_scroll_sample: false,
+            opened_non_bottom,
+            user_dragging: false,
+            stick_active: false,
+            stick_gen: 0,
+            stick_resnaps: 0,
+            stick_tail: None,
+        }
+    }
+
+    pub(crate) fn reset_for_scope(&mut self, scope: Uuid, opened_non_bottom: bool) {
+        self.scope = scope;
+        self.last_dist = 0.0;
+        self.last_offset_y = 0.0;
+        self.last_content_h = 0.0;
+        self.has_scroll_sample = false;
+        self.opened_non_bottom = opened_non_bottom;
+        self.user_dragging = false;
+        self.cancel_stick();
+    }
+
+    pub(crate) fn mark_non_bottom(&mut self) {
+        self.opened_non_bottom = true;
+        self.cancel_stick();
+    }
+
+    pub(crate) fn cancel_stick(&mut self) {
+        self.stick_active = false;
+        self.stick_resnaps = 0;
+        self.stick_tail = None;
+        self.stick_gen = self.stick_gen.wrapping_add(1);
+    }
+
+    pub(crate) fn expire_stick(&mut self, stick_gen: u64) {
+        if self.stick_gen == stick_gen {
+            self.stick_active = false;
+            self.stick_resnaps = 0;
+            self.stick_tail = None;
+        }
+    }
+
+    pub(crate) fn begin_scroll_to_bottom(
+        &mut self,
+        scope: Uuid,
+        prefer_animate: bool,
+        reduce_motion: bool,
+        current_tail: Option<(usize, Uuid)>,
+    ) -> (bool, u64) {
+        if self.scope != scope {
+            self.scope = scope;
+            self.last_dist = 0.0;
+            self.last_offset_y = 0.0;
+            self.last_content_h = 0.0;
+            self.has_scroll_sample = false;
+        }
+        let should_animate =
+            (prefer_animate || self.last_dist > 80.0 || self.opened_non_bottom) && !reduce_motion;
+        self.opened_non_bottom = false;
+        self.user_dragging = false;
+        self.stick_active = true;
+        self.stick_resnaps = 0;
+        self.stick_tail = current_tail;
+        self.stick_gen = self.stick_gen.wrapping_add(1);
+        (should_animate, self.stick_gen)
+    }
+
+    pub(crate) fn on_drag_start(&mut self) {
+        self.user_dragging = true;
+        self.cancel_stick();
+    }
+
+    pub(crate) fn on_drag_end(&mut self) {
+        self.user_dragging = false;
+    }
+
+    /// Updates scroll telemetry and returns `(dist_from_bottom, suppress_scrolled_up_ui)`.
+    /// Cancels programmatic stick-to-bottom the instant the user scrolls upward away from
+    /// the bottom, while ignoring composer-shrink viewport clamps at `dist <= 16pt`.
+    pub(crate) fn on_scroll(&mut self, scope: Uuid, ev: &ScrollEvent) -> (f32, bool) {
+        let dist = (ev.content_size.height.0 - (ev.offset.y.0 + ev.size.height.0)).max(0.0);
+        if self.scope != scope {
+            self.scope = scope;
+            self.has_scroll_sample = false;
+            self.cancel_stick();
+        }
+        let moved_up =
+            self.has_scroll_sample && ev.offset.y.0 + 4.0 < self.last_offset_y && dist > 16.0;
+        self.last_dist = dist;
+        self.last_offset_y = ev.offset.y.0;
+        self.last_content_h = ev.content_size.height.0;
+        self.has_scroll_sample = true;
+        if moved_up {
+            self.cancel_stick();
+        } else if dist <= 16.0 {
+            self.opened_non_bottom = false;
+        }
+        (dist, self.stick_active && !self.user_dragging)
+    }
+
+    pub(crate) fn on_scroll_end(&mut self, scope: Uuid) -> bool {
+        self.user_dragging = false;
+        if self.stick_active
+            && self.scope == scope
+            && self.last_dist > 8.0
+            && self.stick_resnaps < 4
+        {
+            self.stick_resnaps += 1;
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn on_items_changed(&mut self, scope: Uuid, tail: Option<(usize, Uuid)>) -> bool {
+        if self.stick_active
+            && self.scope == scope
+            && !self.user_dragging
+            && self.stick_tail != tail
+            && self.stick_resnaps < 4
+        {
+            self.stick_tail = tail;
+            self.stick_resnaps += 1;
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn on_content_size_change(&mut self, scope: Uuid, new_height: f32) -> bool {
+        let grew = new_height > self.last_content_h + 1.0;
+        self.last_content_h = new_height;
+        if grew
+            && self.stick_active
+            && self.scope == scope
+            && !self.user_dragging
+            && self.stick_resnaps < 4
+        {
+            self.stick_resnaps += 1;
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn should_follow_keyboard_open(&self, scope: Uuid, pill_shown: bool) -> bool {
+        self.scope == scope
+            && !self.user_dragging
+            && !pill_shown
+            && !self.opened_non_bottom
+            && self.last_dist <= 180.0
+    }
+}
+
+pub(crate) fn schedule_stick_expiry(
+    owner: nsh_core::prelude::Owner,
+    state: Stored<ChatBottomFollowState>,
+    stick_gen: u64,
+    animated: bool,
+) {
+    let ms = if animated { 600 } else { 360 };
+    owner.run(|| {
+        drop(nsh_core::prelude::spawn(async move {
+            nsh_core::prelude::timer(std::time::Duration::from_millis(ms)).await;
+            let _ = state.try_with(|st| st.expire_stick(stick_gen));
+        }));
+    });
+}
+
+macro_rules! ms_fns {
+    ($($(#[$m:meta])* $vis:vis fn $n:ident($($a:tt)*) $(-> $r:ty)? => $b:expr;)*) => {
+        $($(#[$m])* $vis fn $n($($a)*) $(-> $r)? { $b })*
+    };
+}
+
+ms_fns! {
+    fn build_cached_md(body: &str) -> CachedMarkdownEntry => CachedMarkdownEntry {
+        content: Arc::new(parse_message(body)),
+        preview_urls: Arc::new(crate::link_preview::extract_preview_urls(
+            body,
+            crate::link_preview::MAX_MESSAGE_LINK_PREVIEWS,
+        )),
+    };
+    fn copy_with_toast(s: ClientStore, txt: String, ok_msg: String) => {
+        spawn(async move {
+            if matches!(set_clipboard_text(txt).await, nsh_core::element::ClipboardWrite::Failed) {
+                s.show_toast(s.tr("toastCopyFailed"), OpsToastTone::Warning);
+            } else {
+                s.show_toast(ok_msg, OpsToastTone::Success);
+            }
+        });
+    };
+    fn open_safe_link(s: ClientStore, url: String) => {
+        if !oarchat_markdown::is_safe_link_url(&url) {
+            s.show_toast(s.tr("errLinkUnsupportedScheme"), OpsToastTone::Warning);
+        } else {
+            spawn(async move { let _ = open_url(url).await; });
+        }
+    };
+    fn open_emoji_for_msg(s: ClientStore, mid: Uuid) => {
+        s.composer_emoji_open.set(false);
+        s.emoji_target_message_id.set(Some(mid));
+        s.emoji_search_query.set(String::new());
+        s.emoji_category.set(0);
+        s.overlay.set(Some(ActiveOverlay::EmojiPicker));
+    };
+    pub(crate) fn schedule_markdown_parse(store: ClientStore, unparsed: Vec<((u64, u64), String)>) => {
+        schedule_markdown_parse_ext(store, unparsed, false);
+    };
+    pub(crate) fn schedule_markdown_parse_and_unfurl(
+        store: ClientStore,
+        unparsed: Vec<((u64, u64), String)>,
+        unfurl_links: bool,
+    ) => {
+        schedule_markdown_parse_ext(store, unparsed, unfurl_links);
+    };
+    fn schedule_markdown_parse_ext(
+        store: ClientStore,
+        unparsed: Vec<((u64, u64), String)>,
+        unfurl_links: bool,
+    ) => {
+        if unparsed.is_empty() { return; }
+        crate::live_api::spawn_app(async move {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let batch = blocking(move || unparsed.into_iter().map(|(k, b)| (k, build_cached_md(&b))).collect::<Vec<_>>())
+                    .await.unwrap_or_default();
+                let urls: Vec<String> = if unfurl_links {
+                    batch.iter().flat_map(|(_, e)| e.preview_urls.iter().cloned()).collect()
+                } else {
+                    Vec::new()
+                };
+                store.insert_parsed_markdown_batch(batch);
+                for u in urls {
+                    crate::live_api_ext::unfurl_link(store, u);
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let perf = web_sys::window().and_then(|w| w.performance());
+                let mut t0 = perf.as_ref().map_or(0.0, |p| p.now());
+                let mut out = Vec::with_capacity(8);
+                for (k, b) in unparsed {
+                    out.push((k, build_cached_md(&b)));
+                    if perf.as_ref().map_or(4.0, |p| p.now() - t0) >= 3.5 {
+                        let urls: Vec<String> = if unfurl_links {
+                            out.iter().flat_map(|(_, e)| e.preview_urls.iter().cloned()).collect()
+                        } else {
+                            Vec::new()
+                        };
+                        store.insert_parsed_markdown_batch(std::mem::take(&mut out));
+                        for u in urls {
+                            crate::live_api_ext::unfurl_link(store, u);
+                        }
+                        next_frame().await;
+                        t0 = perf.as_ref().map_or(0.0, |p| p.now());
+                    }
+                }
+                if !out.is_empty() {
+                    let urls: Vec<String> = if unfurl_links {
+                        out.iter().flat_map(|(_, e)| e.preview_urls.iter().cloned()).collect()
+                    } else {
+                        Vec::new()
+                    };
+                    store.insert_parsed_markdown_batch(out);
+                    for u in urls {
+                        crate::live_api_ext::unfurl_link(store, u);
+                    }
+                }
+            }
+        });
+    };
+    pub(crate) fn prewarm_markdown_draft(store: ClientStore, raw: &str) => {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.len() > 16 * 1024 {
+            return;
+        }
+        let body = oarchat_markdown::close_unclosed_code_block_if_needed(trimmed);
+        let key = ClientStore::markdown_content_key(&body);
+        if !store.parsed_markdown_cache.contains_key_untracked(&key) {
+            schedule_markdown_parse(store, vec![(key, body)]);
+        }
+    };
+    pub(crate) fn bind_debounced_draft_prewarm(store: ClientStore, draft: Signal<String>) => {
+        let req_gen: Stored<u64> = stored(0);
+        effect(move || {
+            let text = draft.get();
+            let my_gen = req_gen.with(|g| {
+                *g = g.wrapping_add(1);
+                *g
+            });
+            if text.trim().is_empty() || text.len() > 16 * 1024 {
+                return;
+            }
+            drop(nsh_core::prelude::spawn(async move {
+                nsh_core::prelude::timer(std::time::Duration::from_millis(200)).await;
+                if req_gen.try_with(|g| *g == my_gen) == Some(true) {
+                    prewarm_markdown_draft(store, &text);
+                }
+            }));
+        });
+    };
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_parsed_message_body_ext(
+        store: ClientStore, msg_id: Uuid, body: String, body_size: f32, body_lh: f32, text_scale: f32,
+        can_toggle_tasks: bool, allow_select: bool,
+    ) -> View => {
+        let (key, has_at) = (ClientStore::markdown_content_key(&body), body.contains('@'));
+        if !store.parsed_markdown_cache.contains_key(&key) {
+            schedule_markdown_parse(store, vec![(key, body.clone())]);
+        }
+        let pm = computed(move || store.parsed_markdown_cache.watch(key));
+        view().w_full().child(dynamic(move || match pm.get() {
+            Some(entry) => {
+                if let Some(ref j) = entry.content.jumbo_emoji {
+                    let pt = j.resolve_font_size(body_size, text_scale);
+                    let t = text(body.clone()).text_size(px(pt)).line_height(px(pt * 1.25));
+                    view().py(px(2.0)).child(if allow_select { t } else { t.select_none() })
+                } else {
+                    render_markdown_blocks_ext(
+                        store, msg_id, &entry.content.blocks, body_size, body_lh, has_at,
+                        Some(body.as_str()), can_toggle_tasks, allow_select,
+                    )
+                }
+            }
+            None => {
+                let t = text(body.clone()).text_size(px(body_size)).line_height(px(body_lh)).text_color(P::ink());
+                view().child(if allow_select { t.select_text() } else { t.select_none() })
+            }
+        }))
+    };
+    pub(crate) fn render_sender_title_badge(sender_id: Option<Uuid>, raw_title: Option<&str>) -> View => {
+        let Some(t) = raw_title.map(str::trim).filter(|s| !s.is_empty()) else { return view(); };
+        let (to, tip) = (t.to_string(), t.to_string());
+        let tid = sender_id.map_or_else(|| "sender-title-badge".into(), |id| format!("sender-title-{id}"));
+        view().test_id(&tid).max_w(px(140.0)).px(px(5.5)).py(px(1.5)).rounded(px(4.0)).bg(P::subtle())
+            .tooltip(oarchat_tooltip(move || SharedString::from(tip.clone())))
+            .child(ui_txt(to, 10.5, FontWeight::MEDIUM, P::ink3()).truncate().line_height(px(13.0)))
+    };
+    pub(crate) fn render_sender_status_badge(sender_id: Option<Uuid>, emoji: &str, status_text: &str) -> View => {
+        let (em, tx) = (emoji.trim(), status_text.trim());
+        if em.is_empty() && tx.is_empty() { return view(); }
+        let lbl = if !em.is_empty() && !tx.is_empty() { format!("{em} {tx}") } else if !em.is_empty() { em.into() } else { tx.into() };
+        let tip = lbl.clone();
+        let tid = sender_id.map_or_else(|| "sender-status-badge".into(), |id| format!("sender-status-{id}"));
+        view().test_id(&tid).max_w(px(160.0)).px(px(5.5)).py(px(1.0)).rounded(px(5.0)).bg(P::subtle())
+            .border_1().border_color(P::line()).tooltip(oarchat_tooltip(move || SharedString::from(tip.clone())))
+            .child(ui_txt(lbl, 11.0, FontWeight::MEDIUM, P::ink2()).truncate().line_height(px(13.5)))
+    };
+    pub(crate) fn render_quoted_message_preview(store: ClientStore, channel_id: Uuid, quote: &MessageQuoteItem, compact: bool) -> View => {
+        let qid = quote.message_id;
+        let sender = if quote.sender_name.trim().is_empty() { store.tr("memberDefaultName") } else { quote.sender_name.trim().to_string() };
+        let col_txt = crate::mentions_view::strip_markdown_fast(&quote.text);
+        let prv = if !col_txt.is_empty() { col_txt }
+            else if quote.attachment_count > 0 { store.tr_plural("attachmentCount", quote.attachment_count as i64, &[]) }
+            else { store.tr("nshQuotedMessageFallback") };
+        let (q_sid, q_sn, q_sn2) = (quote.sender_id, sender.clone(), sender.clone());
+        let q_av = computed(move || {
+            let (uid, mav) = store.member_index_memo.with(|idx| {
+                idx.resolve(q_sid, &q_sn)
+                    .map_or((None, None), |m| (Some(m.id), m.avatar_url.clone()))
+            });
+            let is_me = q_sid.is_some() && q_sid == store.current_user_id.get();
+            let raw = mav.or_else(|| is_me.then(|| store.current_user_avatar_url.get()).flatten());
+            let on = uid.or(q_sid).map(|u| store.watch_user_online(u));
+            (store.resolved_avatar_shared(raw.as_deref()), on)
+        });
+        let mut btn = ui_pressable(&format!("quoted-message-{qid}"), move || {
+            store.trigger_haptic(nsh_core::Haptic::Selection);
+            store.jump_to_message(channel_id, qid);
+        })
+        .min_w(px(0.0))
+        .flex_shrink(1.0);
+        btn = if compact { btn.max_w(relative(1.0)) } else { btn.max_w(px(540.0)) };
+        let btn = btn
+            .pl(px(9.0))
+            .pr(px(11.0))
+            .py(px(6.0))
+            .rounded(px(8.0))
+            .bg(P::subtle())
+            .border_1()
+            .border_color(P::line())
+            .hover(|s| s.bg(P::paper2()).border_color(P::line_strong()))
+            .flex_row()
+            .items_center()
+            .child(
+                view()
+                    .w(px(2.5))
+                    .h(px(16.0))
+                    .mr(px(7.0))
+                    .flex_shrink_0()
+                    .rounded(px(R::FULL))
+                    .bg(P::quote_accent_bar()),
+            )
+            .child(
+                view()
+                    .w(px(16.0))
+                    .h(px(16.0))
+                    .mr(px(5.5))
+                    .flex_shrink_0()
+                    .child(dynamic(move || {
+                        let (av, on) = q_av.get();
+                        tide_avatar_shared(&q_sn2, av.as_ref(), 16.0, false, on)
+                    })),
+            )
+            .child(
+                view()
+                    .min_w(px(0.0))
+                    .flex_shrink_0()
+                    .max_w(px([160.0, 110.0][compact as usize]))
+                    .mr(px(6.0))
+                    .overflow_hidden()
+                    .child(
+                        ui_txt(sender, 12.0, FontWeight::SEMIBOLD, P::ink2())
+                            .truncate()
+                            .line_height(px(15.0)),
+                    ),
+            )
+            .child(
+                view()
+                    .min_w(px(0.0))
+                    .flex_shrink(1.0)
+                    .overflow_hidden()
+                    .child(
+                        text(prv)
+                            .truncate()
+                            .text_size(px(12.0))
+                            .line_height(px(15.0))
+                            .text_color(P::ink3()),
+                    ),
+            );
+        view().w_full().min_w(px(0.0)).mt(px(3.0)).mb(px(2.0)).flex_row().child(btn)
+    };
+    fn unread_divider(s: ClientStore) -> View => {
+        ui_row(10.0).test_id("unread-divider").w_full().my(px(8.0))
+            .child(view().flex_1().h(px(1.0)).bg(P::red()))
+            .child(ui_txt(s.t("nshUnreadDivider"), T::MICRO, FontWeight::SEMIBOLD, P::red()))
+            .child(view().flex_1().h(px(1.0)).bg(P::red()))
+    };
+    fn date_divider(lbl: &str) -> View => {
+        ui_row(12.0).w_full().my(px(10.0))
+            .child(view().flex_1().h(px(1.0)).bg(P::line()))
+            .child(text(lbl.to_string()).text_size(px(T::MICRO)).tabular_nums().text_color(P::ink3()))
+            .child(view().flex_1().h(px(1.0)).bg(P::line()))
+    };
+    fn render_message_stream_skeleton(s: ClientStore) -> impl IntoElement => {
+        when(move || s.active_channel_messages_memo.with(|v| v.is_empty()) && s.history_loading.get(), move || {
+            let vp = s.viewport.get_untracked();
+            let touch = vp.is_touch || vp.is_compact_shell();
+            let compact = s.density.get_untracked() == MessageDensity::Compact && !vp.is_touch && vp.width >= 720.0;
+            let av_sz = [32.0, 20.0][compact as usize];
+            let specs: [(f32, f32, Option<f32>, bool); 5] = [
+                (82.0, 0.78, Some(0.52), false),
+                (66.0, 0.62, None, false),
+                (94.0, 0.86, Some(0.42), true),
+                (72.0, 0.54, Some(0.70), false),
+                (88.0, 0.74, None, false),
+            ];
+            let mut col = ui_col(if compact { 12.0 } else { 18.0 })
+                .test_id("message-stream-loading-skeleton")
+                .flex_1()
+                .w_full()
+                .px(px([18.0, 14.0][touch as usize]))
+                .pt(px(20.0))
+                .pb(px(16.0));
+            for (name_w, line1, line2, has_card) in specs {
+                let mut body = ui_col(7.0)
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(
+                        ui_row(8.0)
+                            .child(view().w(px(name_w)).h(px(12.0)).rounded(px(4.0)).bg(P::well()))
+                            .child(view().w(px(36.0)).h(px(10.0)).rounded(px(4.0)).bg(P::subtle())),
+                    )
+                    .child(view().w(relative(line1)).h(px(11.5)).rounded(px(4.5)).bg(P::subtle()));
+                if let Some(l2) = line2 {
+                    body = body.child(view().w(relative(l2)).h(px(11.5)).rounded(px(4.5)).bg(P::subtle()));
+                }
+                if has_card {
+                    body = body.child(
+                        view().w(relative(0.62)).max_w(px(320.0)).h(px(56.0)).mt(px(2.0))
+                            .rounded(px(R::MD)).bg(P::subtle()).border_1().border_color(P::line()),
+                    );
+                }
+                col = col.child(
+                    view().w_full().flex_row().items_start().gap(px([11.0, 9.0][touch as usize]))
+                        .child(view().flex_shrink_0().w(px(av_sz)).h(px(av_sz)).rounded(px(R::MD)).bg(P::well()))
+                        .child(body),
+                );
+            }
+            skeleton_pulse(col, vp.reduce_motion)
+        })
+    };
+    fn render_empty_channel(s: ClientStore) -> impl IntoElement => {
+        when(move || s.active_channel_messages_memo.with(|v| v.is_empty()) && !s.history_loading.get(), move || {
+            dynamic(move || {
+                let ch = s.active_channel_meta_memo.get();
+                let nm = ch.as_ref().map_or_else(|| s.tr("authAmbientChannelName"), |c| c.name.clone());
+                let topic = ch.as_ref().map(|c| c.topic.clone()).unwrap_or_default();
+                let (priv_c, dm) = (ch.as_ref().is_some_and(|c| c.kind == "private"), ch.as_ref().is_some_and(|c| c.kind == "dm"));
+                let badge = s.t(if dm { "nshWelcomeDm" } else if priv_c { "nshWelcomePrivate" } else { "publicChannelVisibility" });
+                let ic_box = view().w(px(30.0)).h(px(30.0)).rounded(px(R::SM)).bg(P::subtle()).border_1().border_color(P::line())
+                    .items_center().justify_center().child(tide_icon([I::Hash, I::Lock][priv_c as usize], 16.0, P::ink2()));
+                let mut chips = ui_row(8.0).flex_wrap();
+                if !topic.is_empty() && !dm {
+                    chips = chips.child(view().px(px(8.0)).py(px(3.0)).rounded(px(R::XS)).bg(P::subtle())
+                        .child(text(topic).text_size(px(T::CAPTION)).text_color(P::ink2())));
+                }
+                chips = chips.child(view().px(px(8.0)).py(px(3.0)).rounded(px(R::XS)).bg(P::green_soft())
+                    .child(ui_txt(badge, T::CAPTION, FontWeight::MEDIUM, P::green())));
+                view().flex_1().size_full().flex_col().px(px(24.0)).pt(px(28.0))
+                    .child(ui_col(10.0).w_full().pb(px(18.0)).border_b_1().border_color(P::line())
+                        .child(ui_row(10.0).child(ic_box).child(ui_txt(nm, 22.0, FontWeight::BOLD, P::ink())))
+                        .child(chips))
+            })
+        })
+    };
+    fn render_load_more_bar(s: ClientStore) -> impl IntoElement => {
+        when(move || {
+            let seq0 = s.active_channel_messages_memo.with(|v| v.first().map_or(0, |m| m.seq));
+            s.is_live_connected() && s.has_more_history.get() && seq0 > 1
+        }, move || {
+            let btn = ui_pressable("load-older-messages-btn", move || {
+                if let Some(seq) = s.active_channel_messages_memo.with_untracked(|v| v.first().map(|m| m.seq).filter(|&q| q > 1)) {
+                    crate::live_api::load_older_messages(s, s.active_channel_id.get_untracked(), seq);
+                }
+            }).h(px(28.0)).px(px(14.0)).rounded(px(R::FULL)).bg(P::surface()).border_1().border_color(P::line())
+              .hover(|st| st.bg(P::subtle()).border_color(P::line_strong())).items_center().justify_center()
+              .child(ui_txt(move || s.tr(if s.history_loading.get() { "nshLoadingHistory" } else { "nshLoadOlderMessages" }), T::CAPTION, FontWeight::MEDIUM, P::ink2()));
+            let hist_skel = when(move || s.history_loading.get(), move || {
+                let vp = s.viewport.get_untracked();
+                let touch = vp.is_touch || vp.is_compact_shell();
+                let mk_row = |nw: f32, lw: f32| {
+                    view().w_full().flex_row().items_start().gap(px(10.0))
+                        .child(view().flex_shrink_0().w(px(26.0)).h(px(26.0)).rounded(px(R::SM)).bg(P::well()))
+                        .child(
+                            ui_col(5.0).flex_1().min_w(px(0.0))
+                                .child(view().w(px(nw)).h(px(10.0)).rounded(px(4.0)).bg(P::well()))
+                                .child(view().w(relative(lw)).h(px(10.0)).rounded(px(4.0)).bg(P::subtle())),
+                        )
+                };
+                let sk = ui_col(10.0)
+                    .test_id("message-history-loading-skeleton")
+                    .w_full()
+                    .px(px([18.0, 14.0][touch as usize]))
+                    .pt(px(6.0))
+                    .pb(px(4.0))
+                    .child(mk_row(74.0, 0.68))
+                    .child(mk_row(60.0, 0.48));
+                skeleton_pulse(sk, vp.reduce_motion)
+            });
+            ui_col(2.0).w_full().py(px(6.0)).items_center().justify_center().child(btn).child(hist_skel)
+        })
+    };
+    fn is_grouped_with_prev(store: ClientStore, items: &[ChatMessageItem], idx: usize, fu: Option<Uuid>) -> bool => {
+        if idx == 0 { return false; }
+        let (prev, msg) = (&items[idx - 1], &items[idx]);
+        let date_d = prev.date_group != msg.date_group;
+        let unr_d = fu == Some(msg.id);
+        let same_s = match (prev.sender_id, msg.sender_id) {
+            (Some(a), Some(b)) => a == b && prev.sender_name == msg.sender_name,
+            (None, None) if !store.is_live_connected_untracked() && store.current_user_id.get_untracked().is_none() => prev.sender_name == msg.sender_name,
+            _ => false,
+        };
+        !date_d
+            && !unr_d
+            && !msg.pinned
+            && !msg.saved
+            && msg.reply_to.is_none()
+            && same_s
+            && (msg.created_at - prev.created_at).num_minutes().abs() < 5
+    };
+    fn resolve_initial_scroll_target(
+        store: ClientStore,
+        cid: Uuid,
+        items: &[ChatMessageItem],
+    ) -> InitialScrollTarget => {
+        if let Some(tid) = store.scroll_to_message_request.get_untracked() {
+            return InitialScrollTarget::ExplicitJump(items.iter().position(|m| m.id == tid));
+        }
+        if let Some(uid) = store.first_unread_message_id.get_untracked()
+            && let Some(idx) = items.iter().position(|m| m.id == uid)
+        {
+            return InitialScrollTarget::FirstUnread(idx);
+        }
+        if let Some(aid) = store.channel_scroll_anchors.with_untracked(|m| m.get(&cid).copied())
+            && let Some(idx) = items.iter().position(|m| m.id == aid)
+        {
+            return InitialScrollTarget::SavedAnchor(idx);
+        }
+        InitialScrollTarget::Bottom
+    };
+    pub fn message_stream(store: ClientStore) -> View => {
+        let (profile, list_ref) = (store.viewport.get_untracked(), element_ref());
+        let prev_anchor: Stored<Option<(Uuid, Uuid)>> = stored(None);
+        let positioned_open: Stored<Option<(Uuid, u64)>> = stored(None);
+        let last_top_visible_msg: Stored<Option<(Uuid, Uuid)>> = stored(None);
+        let sched_keys: Stored<ScheduledMsgKeys> = stored((Uuid::nil(), false, false, FifoSet::new(1024)));
+
+        // Resolve initial scroll target synchronously before frame 1 so Mobile push &
+        // Desktop mount land directly at the bottom or last-read/unread position with zero jump.
+        let stream_owner = nsh_core::prelude::Owner::current();
+        let mount_cid = store.active_channel_id.get_untracked();
+        let mount_target = store
+            .active_channel_messages_memo
+            .with_untracked(|items| {
+                (!items.is_empty()).then(|| resolve_initial_scroll_target(store, mount_cid, items))
+            });
+        let mount_non_bottom = matches!(
+            mount_target,
+            Some(
+                InitialScrollTarget::FirstUnread(_)
+                    | InitialScrollTarget::SavedAnchor(_)
+                    | InitialScrollTarget::ExplicitJump(_)
+            )
+        );
+        let follow_state: Stored<ChatBottomFollowState> =
+            stored(ChatBottomFollowState::new(mount_cid, mount_non_bottom));
+
+        effect(move || {
+            let (cid, open_seq, msgs) = (
+                store.active_channel_id.get(),
+                store.channel_open_seq.get(),
+                store.active_channel_messages_memo.get(),
+            );
+            if cid.is_nil() {
+                follow_state.with(|st| st.reset_for_scope(Uuid::nil(), false));
+                return;
+            }
+            if msgs.is_empty() {
+                if positioned_open.get().is_some_and(|(pc, po)| pc != cid || po != open_seq) {
+                    follow_state.with(|st| st.reset_for_scope(cid, false));
+                }
+                return;
+            }
+            if positioned_open.get() == Some((cid, open_seq)) {
+                return;
+            }
+            positioned_open.replace(Some((cid, open_seq)));
+            last_top_visible_msg.replace(None);
+            let target = resolve_initial_scroll_target(store, cid, &msgs);
+            let non_bottom = !matches!(target, InitialScrollTarget::Bottom);
+            follow_state.with(|st| st.reset_for_scope(cid, non_bottom));
+            match target {
+                InitialScrollTarget::ExplicitJump(_) => {}
+                InitialScrollTarget::FirstUnread(idx) => {
+                    list_ref.scroll_to_index(idx as u32, Percentage(0.08), px(0.0), false);
+                }
+                InitialScrollTarget::SavedAnchor(idx) => {
+                    list_ref.scroll_to_index(idx as u32, Percentage(0.0), px(8.0), false);
+                }
+                InitialScrollTarget::Bottom => {
+                    list_ref.scroll_to_end(false);
+                }
+            }
+        });
+
+        effect(move || {
+            let (cid, lp_on, live, msgs) = (store.active_channel_id.get(), store.link_previews_enabled.get(), store.is_live_connected(), store.active_channel_messages_memo.get());
+            let tail = msgs.last().map(|m| (msgs.len(), m.stable_key()));
+            if follow_state.with(|st| st.on_items_changed(cid, tail)) {
+                list_ref.scroll_to_end(false);
+            }
+            if let Some(m0) = msgs.first() {
+                let m0_key = m0.stable_key();
+                let sticking = follow_state.with(|st| st.stick_active && st.scope == cid);
+                if !sticking
+                    && store.show_scroll_to_bottom.get_untracked()
+                    && let Some((pc, pid)) = prev_anchor.get() && pc == cid && pid != m0_key
+                    && let Some(di) = msgs.iter().position(|m| m.stable_key() == pid) && di > 0
+                {
+                    list_ref.scroll_to_index(di as u32, Percentage(0.0), px(0.0), false);
+                }
+                prev_anchor.replace(Some((cid, m0_key)));
+            } else {
+                prev_anchor.replace(None);
+            }
+            let (mut unparsed, mut urls, mut media, mut ths) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            sched_keys.with(|(sc, slp, slive, set)| {
+                if *sc != cid { (*sc, *slp, *slive) = (cid, lp_on, live); set.clear(); }
+                else if *slp != lp_on || *slive != live {
+                    let became_ready = (!*slp && lp_on) || (!*slive && live);
+                    (*slp, *slive) = (lp_on, live);
+                    if became_ready { set.clear(); }
+                }
+                for m in &msgs[msgs.len().saturating_sub(80)..] {
+                    let k = ClientStore::markdown_content_key(&m.body);
+                    if !set.insert(k) { continue; }
+                    if let Some(cached) = store.parsed_markdown_cache.get_untracked(&k) {
+                        if live && lp_on {
+                            urls.extend(cached.preview_urls.iter().cloned());
+                        }
+                    } else {
+                        unparsed.push((k, m.body.clone()));
+                    }
+                    if live {
+                        for att in &m.attachments {
+                            if att.mime.starts_with("image/") { media.push((att.id, "thumbnail", att.mime.clone())); }
+                            if let Some(ref th) = att.thumbhash && !th.is_empty() { ths.push((att.id, th.clone())); }
+                        }
+                    }
+                }
+            });
+            schedule_markdown_parse_and_unfurl(store, unparsed, live && lp_on);
+            for u in urls { crate::live_api_ext::unfurl_link(store, u); }
+            for (id, var, mime) in media { crate::live_api::resolve_file_media_url(store, id, var, &mime); }
+            for (id, th) in ths { crate::live_api::decode_thumbhash_async(store, id, th); }
+        });
+
+        effect(move || {
+            let Some(tid) = store.scroll_to_message_request.get() else { return; };
+            let (items, more, loading) = (store.active_channel_messages_memo.get(), store.has_more_history.get(), store.history_loading.get());
+            if let Some(idx) = items.iter().position(|m| m.id == tid) {
+                follow_state.with(ChatBottomFollowState::mark_non_bottom);
+                list_ref.scroll_to_index(idx as u32, Percentage(0.5), px(0.0), true);
+                store.trigger_message_highlight(tid);
+                store.scroll_to_message_request.set(None);
+            } else if let Some(rid) = store.messages.with_untracked(|all| all.iter().find(|m| m.id == tid).and_then(|m| m.parent_id)) {
+                store.open_thread(rid);
+                store.thread_scroll_to_message_request.set(Some(tid));
+                store.scroll_to_message_request.set(Some(rid));
+            } else if store.is_live_connected() && more && !loading {
+                if let Some(seq) = items.first().map(|m| m.seq).filter(|&s| s > 1) {
+                    crate::live_api::load_older_messages(store, store.active_channel_id.get_untracked(), seq);
+                } else {
+                    store.scroll_to_message_request.set(None);
+                }
+            } else if !loading && (!store.is_live_connected() || !more) {
+                store.scroll_to_message_request.set(None);
+            }
+        });
+
+        let last_scroll_to_bottom_seq: Stored<u64> =
+            stored(store.scroll_to_bottom_seq.get_untracked());
+        effect(move || {
+            let seq = store.scroll_to_bottom_seq.get();
+            let changed = last_scroll_to_bottom_seq.with(|prev| {
+                if *prev == seq {
+                    false
+                } else {
+                    *prev = seq;
+                    true
+                }
+            });
+            if changed && seq > 0 {
+                let cid = store.active_channel_id.get_untracked();
+                let tail = store
+                    .active_channel_messages_memo
+                    .with_untracked(|v| v.last().map(|m| (v.len(), m.stable_key())));
+                let prefer_anim = store.scroll_to_bottom_animate.get_untracked();
+                let reduce_motion = store.viewport.get_untracked().reduce_motion;
+                let (anim, stick_gen) = follow_state.with(|st| {
+                    st.begin_scroll_to_bottom(cid, prefer_anim, reduce_motion, tail)
+                });
+                list_ref.scroll_to_end(anim);
+                schedule_stick_expiry(stream_owner, follow_state, stick_gen, anim);
+            }
+        });
+
+        let prev_kb_h: Stored<f32> = stored(keyboard_height().0.max(0.0));
+        effect(move || {
+            let kb = keyboard_height().0.max(0.0);
+            let grew = prev_kb_h.with(|prev| {
+                let g = kb > *prev + 0.5;
+                *prev = kb;
+                g
+            });
+            if grew {
+                let cid = store.active_channel_id.get_untracked();
+                let pill_shown = store.show_scroll_to_bottom.get_untracked()
+                    || store.unread_below_count.get_untracked() > 0;
+                if !cid.is_nil()
+                    && follow_state.with(|st| st.should_follow_keyboard_open(cid, pill_shown))
+                {
+                    list_ref.scroll_to_end(false);
+                }
+            }
+        });
+        let row_lkey = computed(move || {
+            let vf = store.viewport_flags_memo.get();
+            (vf.is_touch, vf.allow_compact_density, vf.text_scale_pct, store.density.get())
+        });
+
+        let mut vfeed = list(
+            move || store.active_channel_messages_memo.with(|v| v.len()),
+            move |pos| {
+                let cmid = computed(move || store.active_channel_messages_memo.with(|v| v.get(pos.index()).map(|m| m.id)));
+                let emid = computed(move || cmid.get().filter(|&id| store.inline_editing_message_id.get() == Some(id)));
+                let snap = computed(move || {
+                    let (idx, layout, fu, loc) = (pos.index(), row_lkey.get(), store.first_unread_message_id.get(), store.locale.get());
+                    store.active_channel_messages_memo.with(|items| {
+                        let msg = items.get(idx)?;
+                        let (date_d, unr_d) = (idx == 0 || items[idx - 1].date_group != msg.date_group, fu == Some(msg.id));
+                        let col_s = is_grouped_with_prev(store, items, idx, fu);
+                        Some(MessageRowSnap {
+                            stable_key: msg.stable_key(),
+                            channel_id: msg.channel_id,
+                            sender_id: msg.sender_id,
+                            sender_name: msg.sender_name.clone(),
+                            is_webhook: msg.is_webhook,
+                            reply_to: msg.reply_to.clone(),
+                            body: msg.body.clone(),
+                            attachments: msg.attachments.clone(),
+                            time_str: oarchat_i18n::formatters::format_chat_time(msg.created_at),
+                            date_label: date_d.then(|| store.format_date_group(msg.created_at)),
+                            unread_divider: unr_d,
+                            collapsed_sender: col_s,
+                            layout,
+                            locale: loc,
+                        })
+                    })
+                });
+                let bottom_gap = computed(move || {
+                    if store.density.get() == MessageDensity::Compact
+                        && store.viewport_flags_memo.get().allow_compact_density
+                    {
+                        return 0.0_f32;
+                    }
+                    let (idx, fu) = (pos.index(), store.first_unread_message_id.get());
+                    let next_grouped = store.active_channel_messages_memo.with(|items| {
+                        idx + 1 < items.len() && is_grouped_with_prev(store, items, idx + 1, fu)
+                    });
+                    [8.0_f32, 2.0][next_grouped as usize]
+                });
+                view().w_full().pb(move || px(bottom_gap.get())).flex_col()
+                    .child(when(move || emid.get().is_none(), move || dynamic(move || {
+                        let Some(srow) = snap.get() else { return view(); };
+                        let mut c = view().w_full().flex_col();
+                        if let Some(ref dl) = srow.date_label { c = c.child(date_divider(dl)); }
+                        if srow.unread_divider { c = c.child(unread_divider(store)); }
+                        c.child(message_row(store, srow, cmid, pos))
+                    })))
+                    .child(when(move || emid.get().is_some(), move || {
+                        let Some(mid) = emid.get_untracked() else { return view(); };
+                        let Some((msg, dd)) = store.active_channel_messages_memo.with_untracked(|items| {
+                            let i = items.iter().position(|m| m.id == mid)?;
+                            Some((items[i].clone(), i == 0 || items[i - 1].date_group != items[i].date_group))
+                        }) else { return view(); };
+                        let mut c = view().w_full().flex_col();
+                        if dd { c = c.child(date_divider(&store.format_date_group(msg.created_at))); }
+                        c.child(inline_edit_message_row(store, msg))
+                    }))
+            },
+        )
+        .test_id("message-stream-list").element_ref(&list_ref).flex_1().size_full().bounces(false)
+        .keyboard_dismiss_mode(KeyboardDismissMode::Interactive)
+        .content_padding_x(move || px([20.0, 6.0][store.viewport_flags_memo.get().is_touch_or_compact as usize]))
+        .content_padding_top(px(6.0))
+        .content_padding_bottom(px(8.0))
+        .key_at(move |i| store.active_channel_messages_memo.with(|v| v.get(i).map(|m| m.stable_key()).unwrap_or_default()))
+        .estimated_item_size(px(64.0)).follow_end(px(180.0)).fading_edge_length(|| nsh_core::FadingEdge::both(px(14.0)))
+        .on_viewable_items_change(move |v: &ViewableItems| {
+            let cid = store.active_channel_id.get_untracked();
+            if cid.is_nil() { return; }
+            let Some((first_idx, _)) = v.viewable else { return; };
+            let top_id = store
+                .active_channel_messages_memo
+                .with_untracked(|items| items.get(first_idx).map(|m| m.id));
+            if let Some(mid) = top_id {
+                last_top_visible_msg.replace(Some((cid, mid)));
+                let sticking = follow_state.with(|st| st.stick_active && st.scope == cid);
+                if !sticking
+                    && positioned_open.get() == Some((cid, store.channel_open_seq.get_untracked()))
+                    && store.show_scroll_to_bottom.get_untracked()
+                {
+                    store.save_channel_scroll_anchor(cid, Some(mid));
+                }
+            }
+        })
+        .on_prefetch(move |range: &std::ops::RangeInclusive<usize>| {
+            let (live, mut unparsed, mut pf) = (store.is_live_connected_untracked(), Vec::new(), Vec::new());
+            store.active_channel_messages_memo.with_untracked(|items| {
+                for idx in range.clone() {
+                    if let Some(m) = items.get(idx) {
+                        let k = ClientStore::markdown_content_key(&m.body);
+                        if !store.parsed_markdown_cache.contains_key(&k) { unparsed.push((k, m.body.clone())); }
+                        if live {
+                            for a in &m.attachments {
+                                if a.mime.starts_with("image/") { pf.push((a.id, "thumbnail", a.mime.clone(), a.thumbhash.clone())); }
+                            }
+                        }
+                    }
+                }
+            });
+            schedule_markdown_parse(store, unparsed);
+            for (id, var, mime, th) in pf {
+                crate::live_api::resolve_file_media_url(store, id, var, &mime);
+                if let Some(th) = th && !th.is_empty() { crate::live_api::decode_thumbhash_async(store, id, th); }
+            }
+        })
+        .on_scroll_drag_start(move |_: &Point<Points>| {
+            follow_state.with(ChatBottomFollowState::on_drag_start);
+        })
+        .on_scroll_drag_end(move |_: &Point<Points>| {
+            follow_state.with(ChatBottomFollowState::on_drag_end);
+        })
+        .on_scroll_end(move |_: &Point<Points>| {
+            let cid = store.active_channel_id.get_untracked();
+            if follow_state.with(|st| st.on_scroll_end(cid)) {
+                list_ref.scroll_to_end(false);
+            }
+        })
+        .on_content_size_change(move |sz: &Size<Points>| {
+            let cid = store.active_channel_id.get_untracked();
+            if follow_state.with(|st| st.on_content_size_change(cid, sz.height.0)) {
+                list_ref.scroll_to_end(false);
+            }
+        })
+        .on_scroll(move |ev: &ScrollEvent| {
+            let cid = store.active_channel_id.get_untracked();
+            let settled = positioned_open.get() == Some((cid, store.channel_open_seq.get_untracked()));
+            let (dist, suppress_up_ui) = follow_state.with(|st| st.on_scroll(cid, ev));
+            let up = dist > 180.0;
+            if !suppress_up_ui {
+                if store.show_scroll_to_bottom.get_untracked() != up { store.show_scroll_to_bottom.set(up); }
+                if settled && !cid.is_nil() {
+                    if up {
+                        if let Some((tc, mid)) = last_top_visible_msg.get()
+                            && tc == cid
+                        {
+                            store.save_channel_scroll_anchor(cid, Some(mid));
+                        }
+                    } else if dist <= 120.0 {
+                        store.save_channel_scroll_anchor(cid, None);
+                    }
+                }
+            } else if dist <= 120.0 && !cid.is_nil() {
+                if store.show_scroll_to_bottom.get_untracked() {
+                    store.show_scroll_to_bottom.set(false);
+                }
+                store.save_channel_scroll_anchor(cid, None);
+            }
+            if dist <= 48.0 && store.unread_below_count.get_untracked() > 0 { store.unread_below_count.set(0); }
+            if settled
+                && !suppress_up_ui
+                && ev.content_size.height.0 > ev.size.height.0 + 40.0
+                && ev.offset.y.0 <= 60.0
+                && store.is_live_connected_untracked()
+                && store.has_more_history.get_untracked()
+                && !store.history_loading.get_untracked()
+                && let Some(seq) = store.active_channel_messages_memo.with_untracked(|v| v.first().map(|m| m.seq).filter(|&s| s > 1))
+            {
+                crate::live_api::load_older_messages(store, cid, seq);
+            }
+        });
+        vfeed = match mount_target {
+            Some(
+                InitialScrollTarget::FirstUnread(idx)
+                | InitialScrollTarget::SavedAnchor(idx)
+                | InitialScrollTarget::ExplicitJump(Some(idx)),
+            ) => vfeed.initial_scroll_index(idx),
+            Some(InitialScrollTarget::ExplicitJump(None)) => vfeed,
+            Some(InitialScrollTarget::Bottom) | None => vfeed.initial_scroll_at_end(),
+        };
+
+        let feed = view().flex_1().size_full().flex_col()
+            .child(render_load_more_bar(store))
+            .child(render_message_stream_skeleton(store))
+            .child(render_empty_channel(store))
+            .child(vfeed);
+        let ms_bar = when(move || !store.multi_select_ids.with(HashSet::is_empty), move || {
+            let copy_cb = move || {
+                let merged = store.multi_select_ids.with_untracked(|ids| store.messages.with_untracked(|all| {
+                    all.iter().filter(|m| ids.contains(&m.id)).map(|m| format!("{}: {}", m.sender_name, m.body)).collect::<Vec<_>>().join("\n")
+                }));
+                copy_with_toast(store, merged, store.t("nshToastCopiedSelected").to_string());
+                store.multi_select_ids.set(HashSet::new());
+            };
+            let bar = ui_row(0.0).w_full().px(px(16.0)).py(px(8.0)).bg(P::accent_soft()).border_t_1().border_color(P::accent_border()).justify_between()
+                .child(ui_txt(move || store.tr_args("nshMultiSelectCount", &[("count", &store.multi_select_ids.with(HashSet::len).to_string())]), T::SUBHEAD, FontWeight::SEMIBOLD, P::accent()))
+                .child(ui_row(8.0)
+                    .child(oarchat_button("multiselect-copy-btn", store.t("nshMultiSelectMergeCopy"), V::Secondary, profile, copy_cb))
+                    .child(oarchat_button("multiselect-clear-btn", store.t("cancel"), V::Ghost, profile, move || store.multi_select_ids.set(HashSet::new()))));
+            enter_bar_up(bar, profile.reduce_motion)
+        });
+        let maint = dynamic(move || {
+            let Some(msg) = store.maintenance_banner.get() else { return view(); };
+            let banner = ui_row(0.0).test_id("workspace-maintenance-banner").w_full().px(px(16.0)).py(px(7.0))
+                .bg(P::amber_soft()).border_b_1().border_color(P::amber_border()).justify_between()
+                .child(ui_txt(msg, T::CAPTION, FontWeight::MEDIUM, P::amber_text()))
+                .child(ui_pressable("", move || store.maintenance_banner.set(None)).w(px(22.0)).h(px(22.0)).rounded(px(R::XS))
+                    .hover(|s| s.opacity(0.75)).items_center().justify_center().child(tide_icon(I::Close, 13.0, P::amber_text())));
+            enter_surface_fade(banner, store.viewport.get_untracked().reduce_motion)
+        });
+        let btm_pill = when(move || store.unread_below_count.get() > 0 || store.show_scroll_to_bottom.get(), move || {
+            let has_u = move || store.unread_below_count.get() > 0;
+            let touch = store.viewport_flags_memo.get_untracked().is_touch_or_compact;
+            let on_jump_btm = move || {
+                let cid = store.active_channel_id.get_untracked();
+                batch(|| {
+                    store.save_channel_scroll_anchor(cid, None);
+                    store.unread_below_count.set(0);
+                    store.first_unread_message_id.set(None);
+                    store.show_scroll_to_bottom.set(false);
+                    store.scroll_to_message_request.set(None);
+                    store.scroll_to_bottom_animate.set(true);
+                    store.scroll_to_bottom_seq.set(store.scroll_to_bottom_seq.get_untracked().wrapping_add(1));
+                });
+            };
+            let pill_label = ui_txt(move || {
+                let n = store.unread_below_count.get();
+                if n > 0 { store.tr_args("nshUnreadBelowCount", &[("count", &n.to_string())]) } else { store.tr("scrollToBottom") }
+            }, T::CAPTION, FontWeight::SEMIBOLD, P::ink()).text_color(move || [P::ink(), P::on_brand()][has_u() as usize]);
+            let pill = if touch {
+                let capsule = view().h(px(32.0)).px(px(12.0)).rounded(px(R::FULL))
+                    .bg(move || [P::surface(), P::brand_surface()][has_u() as usize])
+                    .border_1().border_color(move || [P::line_strong(), P::brand_surface()][has_u() as usize])
+                    .shadow_sm()
+                    .flex_row().items_center().gap(px(6.0))
+                    .child(pill_label);
+                ui_pressable("scroll-to-bottom-pill", on_jump_btm)
+                    .absolute().bottom(px(8.0)).right(px(14.0))
+                    .min_w(px(44.0)).min_h(px(44.0))
+                    .items_center().justify_center()
+                    .child(capsule)
+            } else {
+                ui_pressable("scroll-to-bottom-pill", on_jump_btm)
+                    .absolute().bottom(px(14.0)).right(px(20.0)).h(px(32.0)).px(px(12.0)).rounded(px(R::FULL))
+                    .bg(move || [P::surface(), P::brand_surface()][has_u() as usize])
+                    .border_1().border_color(move || [P::line_strong(), P::brand_surface()][has_u() as usize])
+                    .hover(move |s| s.bg(move || [P::subtle(), P::brand_surface_deep()][has_u() as usize]))
+                    .shadow_sm()
+                    .flex_row().items_center().gap(px(6.0))
+                    .child(pill_label)
+            };
+            enter_floating_pill(pill, store.viewport.get_untracked().reduce_motion)
+        });
+        let typing = when(move || store.typing_indicator.get().is_some(), move || {
+            view().px(px(20.0)).py(px(4.0)).child(text(move || store.typing_indicator.get().unwrap_or_default()).text_size(px(T::MICRO)).text_color(P::ink3()))
+        });
+        view().relative().flex_1().min_h(px(0.0)).w_full().overflow_hidden().flex_col()
+            .child(maint).child(feed).child(typing).child(ms_bar).child(btm_pill)
+    };
+    fn inline_edit_message_row(store: ClientStore, msg: ChatMessageItem) -> View => {
+        if store.inline_edit_composing.get_untracked() { store.inline_edit_composing.set(false); }
+        let p = store.viewport.get_untracked();
+        let (mid, compact) = (
+            msg.id,
+            store.density.get_untracked() == MessageDensity::Compact && !p.is_touch && p.width >= 720.0,
+        );
+        let (ssz, touch) = (T::scaled([T::CHAT_SENDER_DESKTOP, T::CHAT_SENDER_MOBILE][p.is_touch as usize], p.text_scale), p.is_touch || p.is_compact_shell());
+        let (t_str, asz, av) = (oarchat_i18n::formatters::format_chat_time(msg.created_at), [32.0, 20.0][compact as usize], store.resolved_avatar_shared(msg.sender_avatar_url.as_deref()));
+        let ed_handle = crate::composer_editor::CompactEditorHandle::new();
+        let ed = view().w_full().px(px(10.0)).py(px(6.0)).rounded(px(R::SM)).bg(P::surface())
+            .border_1().border_color(P::line()).transition().focus_within(|s| s.border_color(P::accent()))
+            .child(crate::composer_editor::compact_markdown_editor(
+                store,
+                "inline-edit-input",
+                ed_handle,
+                store.inline_edit_draft,
+                store.inline_edit_composing,
+                store.tr("nshComposerEditing"),
+                touch,
+                [38.0, 44.0][touch as usize],
+                180.0,
+                Rc::new(move || {
+                    store.inline_edit_composing.set(false);
+                    store.commit_inline_edit();
+                }),
+                Some(Rc::new(move || store.cancel_inline_edit())),
+            ));
+        let box_v = ui_col(8.0).test_id(&format!("inline-editor-{mid}")).w_full().p(px(10.0)).rounded(px(R::MD))
+            .bg(P::subtle()).border_1().border_color(P::accent_border()).child(ed)
+            .child(ui_row(8.0).justify_end()
+                .child(oarchat_button("inline-edit-cancel", store.t("cancel"), V::Ghost, p, move || store.cancel_inline_edit()))
+                .child(dynamic(move || {
+                    let save_var = if store.overlay.get().is_some() {
+                        V::Secondary
+                    } else {
+                        V::Primary
+                    };
+                    oarchat_button("inline-edit-save", store.t("save"), save_var, p, move || {
+                        ed_handle.commit_ime_and_run(
+                            store.markdown_source_mode.get_untracked(),
+                            store.inline_edit_composing,
+                            move || store.inline_editing_message_id.get_untracked() == Some(mid),
+                            move || store.commit_inline_edit(),
+                        );
+                    })
+                })));
+        view().test_id(&format!("msg-row-{mid}")).relative().w_full().px(px([8.0, 6.0][touch as usize])).py(px([4.0, 2.0][compact as usize]))
+            .rounded(px(R::SM)).flex_row().items_start().gap(px([11.0, 9.0][touch as usize]))
+            .child(view().flex_shrink_0().child(tide_avatar_shared(&msg.sender_name, av.as_ref(), asz, false, None)))
+            .child(ui_col(4.0).flex_1()
+                .child(ui_row(6.0).child(ui_txt(msg.sender_name, ssz, FontWeight::SEMIBOLD, P::ink()))
+                    .child(text(t_str).text_size(px(T::CAPTION)).tabular_nums().text_color(P::ink3())))
+                .child(box_v))
+    };
+    fn hover_emoji_btn(s: ClientStore, stable_key: Uuid, cmid: Memo<Option<Uuid>>, em: &'static str) -> View => {
+        ui_pressable("", move || s.toggle_reaction(cmid.get_untracked().unwrap_or(stable_key), em)).w(px(26.0)).h(px(26.0)).rounded(px(R::XS))
+            .hover(|st| st.bg(row_hover_wash())).active(|st| st.opacity(1.0).bg(icon_btn_press_wash()))
+            .items_center().justify_center().child(text(em).text_size(px(13.0)))
+    };
+    fn hover_icon_btn(id: &str, ic: I, tip: &'static str, s: ClientStore, cb: impl Fn() + 'static) -> View => {
+        ui_pressable(id, cb).w(px(26.0)).h(px(26.0)).rounded(px(R::XS))
+            .hover(|st| st.bg(row_hover_wash())).active(|st| st.opacity(1.0).bg(icon_btn_press_wash()))
+            .tooltip(oarchat_tooltip(move || SharedString::from(s.tr(tip))))
+            .items_center().justify_center().child(tide_icon(ic, 14.0, P::ink2()))
+    };
+    fn hover_text_btn(id: &str, ic: I, lbl_key: &'static str, tip_key: &'static str, s: ClientStore, cb: impl Fn() + 'static) -> View => {
+        ui_pressable(id, cb).h(px(24.0)).px(px(7.5)).rounded(px(6.0)).bg(P::subtle())
+            .hover(|st| st.bg(icon_btn_press_wash())).active(|st| st.opacity(0.86))
+            .tooltip(oarchat_tooltip(move || SharedString::from(s.tr(tip_key))))
+            .flex_row().items_center().gap(px(4.0))
+            .child(tide_icon(ic, 14.0, P::ink()))
+            .child(ui_txt(s.t(lbl_key), 12.0, FontWeight::SEMIBOLD, P::ink()).line_height(px(14.0)))
+    };
+    fn render_reactions_bar(s: ClientStore, stable_key: Uuid, cmid: Memo<Option<Uuid>>, pos: Position, touch: bool) -> View => {
+        let rx_memo = computed(move || {
+            let idx = pos.index();
+            let cur_mid = cmid.get().unwrap_or(stable_key);
+            let rxs = s.active_channel_messages_memo.with(|items| {
+                items.get(idx).filter(|m| m.stable_key() == stable_key)
+                    .or_else(|| items.iter().find(|m| m.stable_key() == stable_key || m.id == cur_mid))
+                    .map(|m| m.reactions.clone()).unwrap_or_default()
+            });
+            (cur_mid, rxs)
+        });
+        view().w_full().child(dynamic(move || {
+            let (mid, rxs) = rx_memo.get();
+            if rxs.is_empty() { return view().key("rx-empty"); }
+            let ch = [26.0, 30.0][touch as usize];
+            let row = rxs.into_iter().fold(ui_row(6.0).key("rx-bar").flex_wrap().mt(px([6.0, 2.0][touch as usize])), |r, rx| {
+                let (em, ec, mine, cnt) = (rx.emoji.clone(), rx.emoji, rx.mine, rx.count);
+                let tid = format!("rx-{mid}-{em}");
+                let on_click = move || {
+                    s.trigger_haptic(nsh_core::Haptic::Selection);
+                    s.toggle_reaction(cmid.get_untracked().unwrap_or(mid), &ec);
+                };
+                if touch {
+                    let chip = view().h(px(ch)).px(px(9.0)).rounded(px(R::FULL))
+                        .bg([P::subtle(), P::accent_soft()][mine as usize])
+                        .border_1().border_color([P::line(), P::accent_border()][mine as usize])
+                        .flex_row().items_center().gap(px(4.5))
+                        .child(text(em).text_size(px(14.5)))
+                        .child(ui_txt(cnt.to_string(), T::CAPTION, [FontWeight::MEDIUM, FontWeight::SEMIBOLD][mine as usize], [P::ink2(), P::accent()][mine as usize]).tabular_nums());
+                    r.child(ui_pressable(&tid, on_click).min_w(px(44.0)).min_h(px(44.0)).items_center().justify_center().child(chip))
+                } else {
+                    r.child(ui_pressable(&tid, on_click).h(px(ch)).px(px(9.0)).rounded(px(R::FULL))
+                        .bg([P::subtle(), P::accent_soft()][mine as usize])
+                        .border_1().border_color([P::line(), P::accent_border()][mine as usize])
+                        .hover(move |st| st.bg([P::paper2(), P::accent_soft()][mine as usize]).border_color([P::line_strong(), P::accent()][mine as usize]))
+                        .flex_row().items_center().gap(px(4.5))
+                        .child(text(em).text_size(px(14.5)))
+                        .child(ui_txt(cnt.to_string(), T::CAPTION, [FontWeight::MEDIUM, FontWeight::SEMIBOLD][mine as usize], [P::ink2(), P::accent()][mine as usize]).tabular_nums()))
+                }
+            });
+            let add_tid = format!("rx-add-{mid}");
+            let add_cb = move || {
+                s.trigger_haptic(nsh_core::Haptic::Selection);
+                open_emoji_for_msg(s, cmid.get_untracked().unwrap_or(mid));
+            };
+            if touch {
+                let chip = view().h(px(ch)).px(px(8.0)).rounded(px(R::FULL)).bg(P::subtle()).border_1().border_color(P::line())
+                    .flex_row().items_center().gap(px(2.0))
+                    .child(tide_icon(I::Smile, 13.0, P::ink3())).child(tide_icon(I::Plus, 10.0, P::ink3()));
+                row.child(ui_pressable(&add_tid, add_cb).min_w(px(44.0)).min_h(px(44.0)).items_center().justify_center()
+                    .tooltip(oarchat_tooltip(move || SharedString::from(s.tr("addReactionTooltip")))).child(chip))
+            } else {
+                row.child(ui_pressable(&add_tid, add_cb).h(px(ch)).px(px(8.0)).rounded(px(R::FULL)).bg(P::subtle()).border_1().border_color(P::line())
+                    .hover(|st| st.bg(P::paper2()).border_color(P::line_strong()))
+                    .tooltip(oarchat_tooltip(move || SharedString::from(s.tr("addReactionTooltip"))))
+                    .flex_row().items_center().gap(px(2.0))
+                    .child(tide_icon(I::Smile, 13.0, P::ink3())).child(tide_icon(I::Plus, 10.0, P::ink3())))
+            }
+        }))
+    };
+    fn render_sender_meta_row(s: ClientStore, row: &MessageRowSnap, cmid: Memo<Option<Uuid>>, pos: Position, ssz: f32) -> View => {
+        let (stable_key, sid, sname, webhook, time_str) = (row.stable_key, row.sender_id, row.sender_name.clone(), row.is_webhook, row.time_str.clone());
+        let sn_m = sname.clone();
+        let flags = computed(move || {
+            let idx = pos.index();
+            let cur_mid = cmid.get().unwrap_or(stable_key);
+            let (ed, pin, sav, pend, st_opt) = s.active_channel_messages_memo.with(|items| {
+                items.get(idx).filter(|m| m.stable_key() == stable_key)
+                    .or_else(|| items.iter().find(|m| m.stable_key() == stable_key || m.id == cur_mid))
+                    .map_or((false, false, false, false, None), |m| (m.edited, m.pinned, m.saved, m.pending_outbox, m.sender_title.clone()))
+            });
+            (cur_mid, ed, pin, sav || s.saved_ids.with(|set| set.contains(&cur_mid)), pend, st_opt)
+        });
+        let mstate = computed(move || {
+            let (cur_mid, ed, pin, sav, pend, st_m) = flags.get();
+            if webhook { return (cur_mid, None, None, None, ed, pin, sav, pend); }
+            let (unset, is_me) = (s.t("settingsAccountTitleUnset"), sid.is_some() && sid == s.current_user_id.get());
+            let mm = s.member_index_memo.with(|idx| idx.resolve(sid, &sn_m).map(|m| {
+                let t = m.title.trim();
+                (m.id, (!t.is_empty() && t != unset).then(|| t.to_string()), m.active_status())
+            }));
+            let m_uid = mm.as_ref().map(|(id, _, _)| *id);
+            let r_title = mm.as_ref().and_then(|(_, t, _)| t.clone())
+                .or_else(|| is_me.then(|| s.current_user_title.with(|mt| {
+                    let t = mt.trim();
+                    (!t.is_empty() && t != unset).then(|| t.to_string())
+                })).flatten())
+                .or_else(|| st_m.as_deref().map(str::trim).filter(|x| !x.is_empty() && *x != unset).map(str::to_string));
+            let r_stat = mm.and_then(|(_, _, st)| st)
+                .or_else(|| is_me.then(|| s.active_user_status().map(|(e, t, _)| (e, t))).flatten());
+            (cur_mid, m_uid, r_title, r_stat, ed, pin, sav, pend)
+        });
+        view().w_full().child(dynamic(move || {
+            let (mid, m_uid, r_title, r_stat, ed, pin, sav, pend) = mstate.get();
+            let cn = sname.clone();
+            let mut nbtn = ui_row(0.0).test_id(&format!("msg-sender-name-{mid}"))
+                .child(ui_txt(sname.clone(), ssz, FontWeight::SEMIBOLD, P::ink()));
+            if !webhook && m_uid.is_some() {
+                nbtn = nbtn.role(AccessibilityRole::Button).cursor_pointer().hover(|st| st.opacity(0.75))
+                    .on_press(move |_: &()| s.open_member_profile(sid, &cn));
+            }
+            let mut row = ui_row(6.0).flex_wrap().child(nbtn);
+            if webhook {
+                row = row.child(ui_row(3.0).test_id(&format!("msg-bot-badge-{mid}")).px(px(5.0)).py(px(1.5)).rounded(px(4.0))
+                    .bg(P::accent_soft()).border_1().border_color(P::accent_border())
+                    .child(tide_icon(I::Bot, 10.0, P::accent()))
+                    .child(ui_txt(s.t("nshBotBadge"), 9.5, FontWeight::BOLD, P::accent()).font_family(TideFontFamilies::MONO)));
+            }
+            if let Some(ref ts) = r_title { row = row.child(render_sender_title_badge(m_uid.or(sid), Some(ts.as_str()))); }
+            if let Some((ref em, ref tx)) = r_stat { row = row.child(render_sender_status_badge(m_uid.or(sid), em, tx)); }
+            row = row.child(text(time_str.clone()).text_size(px(T::CAPTION)).tabular_nums().text_color(P::ink3()));
+            if ed { row = row.child(text(s.t("nshEditedSuffix")).text_size(px(T::MICRO)).text_color(P::ink3())); }
+            if pin { row = row.child(tide_icon(I::Pin, 11.5, P::accent())); }
+            if sav { row = row.child(tide_icon(I::Saved, 11.5, P::accent())); }
+            if pend { row = row.child(text(s.t("nshPendingOutbox")).text_size(px(T::MICRO)).text_color(P::amber_text())); }
+            row
+        }))
+    };
+    fn message_row(store: ClientStore, msg: MessageRowSnap, cmid: Memo<Option<Uuid>>, pos: Position) -> View => {
+        let p = store.viewport.get_untracked();
+        let (stable_key, collapsed_sender, compact) = (
+            msg.stable_key,
+            msg.collapsed_sender,
+            store.density.get_untracked() == MessageDensity::Compact && !p.is_touch && p.width >= 720.0,
+        );
+        let initial_mid = cmid.get_untracked().unwrap_or(stable_key);
+        let cur_id = move || cmid.get_untracked().unwrap_or(stable_key);
+        let (bsz, blh, touch) = (p.chat_body_size(), p.chat_line_height_px(), p.is_touch || p.is_compact_shell());
+        let ssz = T::scaled([T::CHAT_SENDER_DESKTOP, T::CHAT_SENDER_MOBILE][p.is_touch as usize], p.text_scale);
+        let time_str = msg.time_str.clone();
+        let quote_v = msg.reply_to.as_ref().map_or_else(view, |q| render_quoted_message_preview(store, msg.channel_id, q, touch));
+
+        let mdk = ClientStore::markdown_content_key(&msg.body);
+        let p_urls_init = store
+            .parsed_markdown_cache
+            .get_untracked(&mdk)
+            .map(|e| (*e.preview_urls).clone());
+        let has_no_atts = msg.attachments.is_empty();
+        let can_toggle_tasks = match (store.current_user_id.get_untracked(), msg.sender_id) {
+            (Some(me), Some(sid)) => me == sid,
+            (None, None) => msg.sender_name == store.current_user_name.get_untracked(),
+            _ => false,
+        };
+        let allow_inline_select = !touch;
+        let body_inner = if msg.body.trim().is_empty() {
+            view()
+        } else if let Some(ref p_urls) = p_urls_init {
+            if has_no_atts && crate::link_preview::is_standalone_single_url_message(&msg.body, p_urls) {
+                crate::link_preview::render_compact_message_link_pill(store, p_urls[0].clone(), touch)
+            } else {
+                render_parsed_message_body_ext(store, stable_key, msg.body.clone(), bsz, blh, p.text_scale, can_toggle_tasks, allow_inline_select)
+            }
+        } else {
+            let body_c = msg.body.clone();
+            let body_u = msg.body.clone();
+            let standalone_url = computed(move || {
+                if !has_no_atts {
+                    return None;
+                }
+                let entry = store.parsed_markdown_cache.watch(mdk)?;
+                crate::link_preview::is_standalone_single_url_message(&body_u, &entry.preview_urls)
+                    .then(|| entry.preview_urls[0].clone())
+            });
+            schedule_markdown_parse(store, vec![(mdk, body_c.clone())]);
+            view().w_full().child(dynamic(move || {
+                if let Some(url) = standalone_url.get() {
+                    crate::link_preview::render_compact_message_link_pill(store, url, touch)
+                } else {
+                    render_parsed_message_body_ext(
+                        store,
+                        stable_key,
+                        body_c.clone(),
+                        bsz,
+                        blh,
+                        p.text_scale,
+                        can_toggle_tasks,
+                        allow_inline_select,
+                    )
+                }
+            }))
+        };
+        let body_v = if allow_inline_select {
+            let row_owner = nsh_core::prelude::Owner::current();
+            let sel_excerpt = signal(String::new());
+            let chip_pressed: Stored<bool> = stored(false);
+            let clear_gen: Stored<u64> = stored(0);
+            let excerpt_chip = when(move || sel_excerpt.with(|t| !t.trim().is_empty()), move || {
+                ui_row(0.0).pt(px(4.0)).child(
+                    ui_pressable("msg-selection-quote-chip", move || {
+                        chip_pressed.replace(false);
+                        let t = sel_excerpt.get_untracked();
+                        if !t.trim().is_empty() {
+                            sel_excerpt.set(String::new());
+                            store.quote_excerpt_into_composer(&t);
+                            store.show_toast(store.tr("toastQuotedExcerpt"), OpsToastTone::Success);
+                        }
+                    }).on_press_down(move |_: &PressEvent| { chip_pressed.replace(true); })
+                      .on_press_up(move |_: &PressEvent| { chip_pressed.replace(false); })
+                      .min_h(px(26.0)).px(px(9.0)).rounded(px(R::SM))
+                      .bg(P::surface()).border_1().border_color(P::accent_border()).shadow_sm()
+                      .hover(|st| st.bg(P::accent_soft())).flex_row().items_center().gap(px(5.0))
+                      .child(tide_icon(I::Reply, 12.5, P::accent()))
+                      .child(ui_txt(store.t("freeCopyQuoteSelection"), T::MICRO, FontWeight::SEMIBOLD, P::accent()))
+                )
+            });
+            view().w_full().flex_col()
+                .child(
+                    view().w_full().selectable(true)
+                        .selection_menu(move || {
+                            vec![MenuItem::new(store.tr("freeCopyQuoteSelection")).on_select(move || {
+                                let t = sel_excerpt.get_untracked();
+                                if !t.trim().is_empty() {
+                                    sel_excerpt.set(String::new());
+                                    store.quote_excerpt_into_composer(&t);
+                                    store.show_toast(store.tr("toastQuotedExcerpt"), OpsToastTone::Success);
+                                }
+                            })]
+                        })
+                        .on_text_selection_change(move |ev: &TextSelectionEvent| {
+                            let t = ev.text.trim().to_string();
+                            let g = clear_gen.with(|c| { *c = c.wrapping_add(1); *c });
+                            if !t.is_empty() {
+                                if sel_excerpt.with_untracked(|cur| cur != &t) { sel_excerpt.set(t); }
+                            } else if !chip_pressed.get() {
+                                // Defer clearing briefly so clicking the external quote chip completes
+                                // `on_press` even though `mouseDown` clears native text selection first.
+                                row_owner.run(|| {
+                                    drop(nsh_core::prelude::spawn(async move {
+                                        nsh_core::prelude::timer(std::time::Duration::from_millis(160)).await;
+                                        if clear_gen.try_with(|c| *c == g) == Some(true)
+                                            && chip_pressed.try_with(|p| !*p) == Some(true)
+                                        {
+                                            sel_excerpt.try_set(String::new());
+                                        }
+                                    }));
+                                });
+                            }
+                        })
+                        .child(body_inner),
+                )
+                .child(excerpt_chip)
+        } else {
+            // Mobile touch standard (WeChat / Lark / Slack / Telegram): disable competing inline
+            // text selection inside chat stream so long-press cleanly opens MessageActionSheet,
+            // and offer dedicated FreeCopyDialog for partial text selection & quoting.
+            view().w_full().select_none().child(body_inner)
+        };
+
+        let rx_v = render_reactions_bar(store, stable_key, cmid, pos, touch);
+        let lp_v = if let Some(p_urls) = p_urls_init {
+            let standalone = has_no_atts
+                && crate::link_preview::is_standalone_single_url_message(&msg.body, &p_urls);
+            crate::link_preview::render_message_link_previews_for_urls_ext(
+                store, stable_key, p_urls, touch, standalone,
+            )
+        } else {
+            let body_lp = msg.body.clone();
+            let lp_memo = computed(move || {
+                let entry = store.parsed_markdown_cache.watch(mdk)?;
+                if entry.preview_urls.is_empty() {
+                    return None;
+                }
+                let urls = (*entry.preview_urls).clone();
+                let standalone = has_no_atts
+                    && crate::link_preview::is_standalone_single_url_message(&body_lp, &urls);
+                Some((urls, standalone))
+            });
+            view().w_full().child(dynamic(move || {
+                let Some((urls, standalone)) = lp_memo.get() else {
+                    return view();
+                };
+                crate::link_preview::render_message_link_previews_for_urls_ext(
+                    store, stable_key, urls, touch, standalone,
+                )
+            }))
+        };
+        let rc_memo = computed(move || {
+            let idx = pos.index();
+            let cur_mid = cmid.get().unwrap_or(stable_key);
+            let cnt = store.active_channel_messages_memo.with(|items| {
+                items.get(idx).filter(|m| m.stable_key() == stable_key)
+                    .or_else(|| items.iter().find(|m| m.stable_key() == stable_key || m.id == cur_mid))
+                    .map_or(0, |m| m.reply_count)
+            });
+            (cur_mid, cnt)
+        });
+        let thread_pill = view().w_full().child(dynamic(move || {
+            let (mid, c) = rc_memo.get();
+            if c == 0 { return view(); }
+            let tid = format!("thread-open-{mid}");
+            let pill = if touch {
+                let inner = view().h(px(34.0)).px(px(10.0)).rounded(px(R::SM)).bg(P::subtle()).border_1().border_color(P::line())
+                    .flex_row().items_center().gap(px(6.0))
+                    .child(tide_icon(I::Threads, 13.0, P::accent()))
+                    .child(ui_txt(store.tr_plural("replyCount", c as i64, &[]), T::CAPTION, FontWeight::SEMIBOLD, P::accent()))
+                    .child(text(store.t("nshThreadExpandHint")).text_size(px(T::CAPTION)).text_color(P::ink3()));
+                ui_pressable(&tid, move || store.open_thread(cur_id())).min_h(px(44.0)).items_center().child(inner)
+            } else {
+                ui_pressable(&tid, move || store.open_thread(cur_id()))
+                    .h(px(28.0)).px(px(10.0)).rounded(px(R::SM)).bg(P::subtle()).border_1().border_color(P::line())
+                    .hover(|s| s.bg(P::surface()).border_color(P::line_strong())).flex_row().items_center().gap(px(6.0))
+                    .child(tide_icon(I::Threads, 13.0, P::accent()))
+                    .child(ui_txt(store.tr_plural("replyCount", c as i64, &[]), T::CAPTION, FontWeight::SEMIBOLD, P::accent()))
+                    .child(text(store.t("nshThreadExpandHint")).text_size(px(T::CAPTION)).text_color(P::ink3()))
+            };
+            ui_row(0.0).mt(px([6.0, 2.0][touch as usize])).child(pill)
+        }));
+        let att_v = crate::attachments::render_message_attachments_with_origin(
+            store,
+            &msg.attachments,
+            touch,
+            Some(crate::state::PreviewOrigin {
+                channel_id: msg.channel_id,
+                message_id: cur_id(),
+                parent_id: None,
+            }),
+        );
+        let meet_v = render_meeting_card(store, stable_key, &msg.body, touch);
+
+        let hov = signal(false);
+        let ctx_open = computed(move || {
+            let mid = cmid.get().unwrap_or(stable_key);
+            store.context_menu_message_id.get() == Some(mid)
+        });
+        let hi = computed(move || {
+            let mid = cmid.get().unwrap_or(stable_key);
+            store.highlighted_message_id.get() == Some(mid)
+        });
+        let sel = computed(move || {
+            let mid = cmid.get().unwrap_or(stable_key);
+            store.multi_select_ids.with(|s| s.contains(&mid))
+        });
+        let is_pending = computed(move || {
+            let idx = pos.index();
+            let mid = cmid.get().unwrap_or(stable_key);
+            store.active_channel_messages_memo.with(|items| {
+                items.get(idx).filter(|m| m.stable_key() == stable_key)
+                    .or_else(|| items.iter().find(|m| m.stable_key() == stable_key || m.id == mid))
+                    .is_some_and(|m| m.pending_outbox)
+            })
+        });
+        let act_hov = computed(move || !p.is_touch && (hov.get() || ctx_open.get()));
+
+        let row_px = [8.0_f32, 6.0][touch as usize];
+        let row_py = if compact { 2.0_f32 } else if collapsed_sender { 3.0 } else { 4.0 };
+        let row_min_h = if collapsed_sender || compact { 24.0_f32 } else { 40.0 };
+        let hover_right = row_px + 4.0;
+
+        let hover_bar = when(move || act_hov.get(), move || {
+            let can_quote_m = computed(move || {
+                let idx = pos.index();
+                let mid = cmid.get().unwrap_or(stable_key);
+                let ok = store.active_channel_messages_memo.with(|items| {
+                    items.get(idx).filter(|m| m.stable_key() == stable_key)
+                        .or_else(|| items.iter().find(|m| m.stable_key() == stable_key || m.id == mid))
+                        .is_some_and(|m| !m.pending_outbox && m.parent_id.is_none())
+                });
+                (mid, ok)
+            });
+            let mid_now = cur_id();
+            let server_actions_left = when(move || !is_pending.get(), move || {
+                ui_row(2.0)
+                    .child(hover_emoji_btn(store, stable_key, cmid, "👍"))
+                    .child(hover_emoji_btn(store, stable_key, cmid, "❤️"))
+                    .child(hover_emoji_btn(store, stable_key, cmid, "👀"))
+                    .child(hover_icon_btn("hover-emoji-picker", I::Smile, "addReactionTooltip", store, move || open_emoji_for_msg(store, cur_id())))
+                    .child(view().w(px(1.0)).h(px(15.0)).mx(px(3.0)).bg(P::line()))
+            });
+            let server_actions_right = when(move || !is_pending.get(), move || {
+                ui_row(2.0)
+                    .child(hover_text_btn(&format!("hover-thread-{mid_now}"), I::Threads, "railThreads", "replyInThread", store, move || store.open_thread(cur_id())))
+                    .child(hover_icon_btn("hover-later", I::Bookmark, "nshCtxLater", store, move || store.toggle_later(cur_id())))
+            });
+            let bar = ui_row(2.0).test_id(&format!("hover-bar-{mid_now}"))
+                .h(px(30.0)).px(px(5.0)).rounded(px(9.0)).bg(P::active_pill()).border_1().border_color(P::line_strong()).shadow_sm()
+                .child(server_actions_left)
+                .child(dynamic(move || {
+                    let (qmid, can_quote) = can_quote_m.get();
+                    if !can_quote { return view(); }
+                    hover_text_btn(
+                        &format!("quote-reply-{qmid}"),
+                        I::Reply,
+                        "quoteActionLabel",
+                        "quoteReplyInChannelTooltip",
+                        store,
+                        move || {
+                            let target_id = cur_id();
+                            if let Some(m) = store.messages.with_untracked(|all| all.iter().find(|m| m.id == target_id || m.stable_key() == stable_key).cloned()) {
+                                let _ = store.set_reply_target(&m);
+                            }
+                        },
+                    )
+                }))
+                .child(server_actions_right)
+                .child(hover_icon_btn("hover-more", I::MoreHoriz, "mediaMoreActions", store, move || {
+                    let mid = cur_id();
+                    let next = if store.context_menu_message_id.get() == Some(mid) {
+                        store.hover_menu_open.set(false);
+                        store.hovered_message_id.set(None);
+                        None
+                    } else {
+                        store.hover_menu_open.set(true);
+                        Some(mid)
+                    };
+                    store.context_menu_message_id.set(next);
+                }));
+            let bar = enter_hover_bar(bar, p.reduce_motion);
+            if collapsed_sender {
+                view().absolute().top(px(0.0)).bottom(px(0.0)).right(px(hover_right))
+                    .items_center().justify_center().child(bar)
+            } else {
+                bar.absolute().top(px(row_py)).right(px(hover_right))
+            }
+        });
+
+        let asz = [32.0, 20.0][compact as usize];
+        let meta_row = if collapsed_sender { view() } else { render_sender_meta_row(store, &msg, cmid, pos, ssz) };
+        let gutter = if collapsed_sender {
+            view().w(px(asz)).h(px(22.0)).flex_shrink_0().items_center().justify_center()
+                .child(when(move || act_hov.get(), move || {
+                    text(time_str.clone()).test_id(&format!("collapsed-time-{}", cur_id())).text_size(px(10.0)).tabular_nums().text_color(P::ink4())
+                }))
+        } else if msg.is_webhook {
+            view().flex_shrink_0().child(
+                view().w(px(asz)).h(px(asz)).rounded(px(R::MD)).bg(P::accent_soft()).border_1().border_color(P::accent_border())
+                    .items_center().justify_center().child(tide_icon(I::Bot, [17.0, 12.0][compact as usize], P::accent())),
+            )
+        } else {
+            let (asid, anm, anm2) = (msg.sender_id, msg.sender_name.clone(), msg.sender_name.clone());
+            let av_st = computed(move || {
+                let idx = pos.index();
+                let aurl = store.active_channel_messages_memo.with(|items| {
+                    items.get(idx).filter(|m| m.stable_key() == stable_key)
+                        .and_then(|m| m.sender_avatar_url.clone())
+                });
+                let (uid, mav) = store.member_index_memo.with(|idx| {
+                    idx.resolve(asid, &anm).map_or((None, None), |m| (Some(m.id), m.avatar_url.clone()))
+                });
+                let is_me = asid.is_some() && asid == store.current_user_id.get();
+                let me_av = is_me.then(|| store.current_user_avatar_url.get()).flatten();
+                let on = uid.or(asid).is_some_and(|u| store.watch_user_online(u));
+                (uid.is_some(), on, store.resolved_avatar_shared(aurl.as_deref().or(mav.as_deref()).or(me_av.as_deref())))
+            });
+            view().flex_shrink_0().child(dynamic(move || {
+                let (has_m, on, rav) = av_st.get();
+                let av = tide_avatar_shared(&anm2, rav.as_ref(), asz, false, Some(on));
+                if has_m {
+                    let cn = anm2.clone();
+                    ui_pressable(&format!("msg-avatar-{}", cur_id()), move || store.open_member_profile(asid, &cn)).hover(|s| s.opacity(0.86)).child(av)
+                } else {
+                    av
+                }
+            }))
+        };
+
+        let row_anchor = element_ref();
+        let row_ctx_ov = when(
+            move || !p.is_touch && store.context_menu_message_id.get() == Some(cur_id()),
+            move || {
+                let mid = cur_id();
+                let Some(m) = store
+                    .messages
+                    .with_untracked(|all| all.iter().find(|x| x.id == mid).cloned())
+                else {
+                    return view().into_element();
+                };
+                message_context_menu_overlay(store, &row_anchor, m).into_element()
+            },
+        );
+        let row_view = view().element_ref(&row_anchor).test_id(&format!("msg-row-{initial_mid}")).relative().w_full().min_h(px(row_min_h))
+            .px(px(row_px)).py(px(row_py)).rounded(px(R::SM))
+            .transition_colors()
+            .duration(move || M::duration(if hi.get() { M::HIGHLIGHT_MS } else { M::MICRO_MS }, store.viewport.get().reduce_motion))
+            .ease_out()
+            .bg(move || {
+                if hi.get() { P::amber_soft() } else if sel.get() { P::accent_soft() }
+                else if act_hov.get() { P::subtle() } else { P::transparent() }
+            })
+            .flex_row().items_start().gap(px([11.0, 9.0][touch as usize]))
+            .on_mouse_enter(move |_: &MouseEvent| { if !store.viewport.with_untracked(|v| v.is_touch) { hov.set(true); } })
+            .on_mouse_leave(move |_: &MouseEvent| hov.set(false))
+            .on_context_menu(move |_: &ContextMenuEvent| {
+                store.hover_menu_open.set(true);
+                store.context_menu_message_id.set(Some(cur_id()));
+            })
+            .on_aux_click(move |ev: &AuxClickEvent| {
+                if ev.button == nsh_core::AuxClickButton::Middle && !is_pending.get_untracked() {
+                    store.open_thread(cur_id());
+                }
+            })
+            .on_long_press(move |_: &()| {
+                if p.is_touch {
+                    store.trigger_haptic(nsh_core::Haptic::Impact(nsh_core::HapticImpact::Medium));
+                    store.overlay.set(Some(ActiveOverlay::MessageActionSheet(cur_id())));
+                }
+            })
+            .child(gutter)
+            .child(ui_col(2.0).flex_1().min_w(px(0.0)).child(meta_row).child(quote_v).child(body_v).child(meet_v).child(att_v).child(lp_v).child(rx_v).child(thread_pill))
+            .child(hover_bar)
+            .child(row_ctx_ov);
+        if p.is_touch {
+            let swipe_x = animated_value(0.0);
+            let swipe_pos: Stored<f32> = stored(0.0);
+            let ind_op = swipe_x.interpolate(&[-54.0, -4.0, 0.0], &[1.0, 0.0, 0.0]);
+            let ind_sc = swipe_x.interpolate(&[-54.0, -8.0, 0.0], &[1.0, 0.72, 0.65]);
+            let snap_back = move || {
+                swipe_pos.replace(0.0);
+                if motion_reduced(store.viewport.get_untracked().reduce_motion) {
+                    swipe_x.set(0.0);
+                } else {
+                    let _ = swipe_x.spring(0.0, spring_control());
+                }
+            };
+            let indicator = view()
+                .absolute()
+                .top(px(0.0))
+                .bottom(px(0.0))
+                .right(px(12.0))
+                .pointer_events(PointerEvents::None)
+                .items_center()
+                .justify_center()
+                .bind_opacity(&ind_op)
+                .bind_scale(&ind_sc)
+                .child(
+                    view()
+                        .w(px(30.0))
+                        .h(px(30.0))
+                        .rounded(px(R::FULL))
+                        .bg(P::accent_soft())
+                        .border_1()
+                        .border_color(P::accent_border())
+                        .items_center()
+                        .justify_center()
+                        .child(tide_icon(I::Reply, 15.0, P::accent())),
+                );
+            view()
+                .relative()
+                .w_full()
+                .claim_touches(nsh_core::element::TouchClaim::on_pan(
+                    nsh_core::PanActivation::horizontal(px(12.0), px(10.0))
+                        .direction(nsh_core::PanDirection::Left),
+                ))
+                .on_responder_move(move |ev: &nsh_core::element::ResponderEvent| {
+                    let target_id = cur_id();
+                    let can_swipe = store.messages.with_untracked(|all| {
+                        all.iter()
+                            .find(|m| m.id == target_id || m.stable_key() == stable_key)
+                            .is_some_and(|m| !m.pending_outbox && m.parent_id.is_none())
+                    });
+                    if !can_swipe { return; }
+                    let next = ev.gesture.delta.x.0.clamp(-68.0, 0.0);
+                    if (swipe_pos.get() - next).abs() > 0.5 {
+                        swipe_pos.replace(next);
+                        swipe_x.set(next);
+                    }
+                })
+                .on_responder_release(move |ev: &nsh_core::element::ResponderEvent| {
+                    let cur = swipe_pos.get();
+                    snap_back();
+                    let target_id = cur_id();
+                    if (cur <= -48.0 || ev.gesture.vx < -240.0)
+                        && let Some(m) = store
+                            .messages
+                            .with_untracked(|all| all.iter().find(|m| m.id == target_id || m.stable_key() == stable_key).cloned())
+                        && store.set_reply_target(&m)
+                    {
+                        store.trigger_haptic(nsh_core::Haptic::Impact(
+                            nsh_core::HapticImpact::Light,
+                        ));
+                    }
+                })
+                .on_responder_terminate(move |_: &nsh_core::element::ResponderEvent| {
+                    if swipe_pos.get() != 0.0 {
+                        snap_back();
+                    }
+                })
+                .child(indicator)
+                .child(row_view.bind_translate_x(&swipe_x))
+        } else {
+            row_view
+        }
+    };
+    pub(crate) fn can_modify_message(store: ClientStore, msg: &ChatMessageItem) -> bool => match (store.current_user_id.get(), msg.sender_id) {
+        (Some(me), Some(s)) => me == s,
+        (None, None) => msg.sender_name == store.current_user_name.get(),
+        _ => false,
+    };
+    fn message_context_menu_overlay(store: ClientStore, anchor: &ElementRef, msg: ChatMessageItem) -> Overlay => {
+        let (mid, bp, bmd, bfr, bed) = (msg.id, msg.body.clone(), msg.body.clone(), msg.body.clone(), msg.body.clone());
+        let (l_pin, l_sav, is_pending, can_quote, reactions_snap) = store.active_channel_messages_memo.with_untracked(|items| {
+            items
+                .iter()
+                .find(|m| m.id == mid)
+                .map_or(
+                    (msg.pinned, msg.saved, msg.pending_outbox, !msg.pending_outbox && msg.parent_id.is_none(), msg.reactions.clone()),
+                    |m| (m.pinned, m.saved, m.pending_outbox, !m.pending_outbox && m.parent_id.is_none(), m.reactions.clone()),
+                )
+        });
+        let (is_pin, is_sav, is_lat, can_mod) = (
+            l_pin,
+            l_sav || store.saved_ids.with_untracked(|s| s.contains(&mid)),
+            store.later_ids.with_untracked(|s| s.contains(&mid)),
+            !is_pending && can_modify_message(store, &msg),
+        );
+        let free_copy_into_thread = msg.parent_id.is_some();
+        let q_msg = msg;
+        let close = move || {
+            store.hover_menu_open.set(false);
+            store.context_menu_message_id.set(None);
+            store.hovered_message_id.set(None);
+        };
+
+        let mut spec = ContextMenuSpec::new("message-context-menu", 254.0);
+
+        if !is_pending {
+            const QUICK_EMOJIS: [&str; 5] = ["👍", "❤️", "😂", "👀", "🎉"];
+            let mut rx_row = ui_row(3.0)
+                .w_full()
+                .px(px(4.0))
+                .pt(px(2.0))
+                .pb(px(6.0))
+                .mb(px(3.0))
+                .border_b_1()
+                .border_color(P::sheet_divider())
+                .justify_between();
+            for (idx, em) in QUICK_EMOJIS.into_iter().enumerate() {
+                let mine = reactions_snap.iter().any(|r| r.emoji == em && r.mine);
+                rx_row = rx_row.child(
+                    ui_pressable(&format!("ctx-rx-{idx}"), move || {
+                        store.toggle_reaction(mid, em);
+                        close();
+                    })
+                    .flex_1()
+                    .h(px(30.0))
+                    .rounded(px(7.0))
+                    .bg(if mine { P::accent_soft() } else { P::transparent() })
+                    .border_1()
+                    .border_color(if mine { P::accent_border() } else { P::transparent() })
+                    .hover(|s| s.bg(P::subtle()))
+                    .active(|s| s.scale(0.92))
+                    .items_center()
+                    .justify_center()
+                    .child(text(em).text_size(px(15.5)).line_height(px(19.0))),
+                );
+            }
+            rx_row = rx_row.child(
+                ui_pressable("ctx-rx-more", move || {
+                    close();
+                    store.emoji_target_message_id.set(Some(mid));
+                    store.emoji_picker_for_thread.set(false);
+                    store.emoji_search_query.set(String::new());
+                    store.overlay.set(Some(ActiveOverlay::EmojiPicker));
+                })
+                .w(px(30.0))
+                .h(px(30.0))
+                .rounded(px(7.0))
+                .bg(P::sheet_icon_bg())
+                .hover(|s| s.bg(P::well()))
+                .items_center()
+                .justify_center()
+                .child(tide_icon(I::Plus, 14.0, P::ink2())),
+            );
+            spec = spec.top_slot(rx_row);
+        }
+
+        if !is_pending {
+            let mut reply_rows = Vec::with_capacity(2);
+            if can_quote {
+                reply_rows.push(
+                    ContextMenuRow::action("ctx-quote", I::Reply, store.tr("nshCtxQuote"), move || {
+                        let _ = store.set_reply_target(&q_msg);
+                        close();
+                    })
+                    .with_shortcut("R"),
+                );
+            }
+            reply_rows.push(
+                ContextMenuRow::action("ctx-thread", I::Threads, store.tr("nshCtxThread"), move || {
+                    close();
+                    store.open_thread(mid);
+                })
+                .with_shortcut("T"),
+            );
+            spec = spec.group(ContextMenuGroup::unnamed(reply_rows));
+        }
+
+        let mut copy_rows = vec![
+            ContextMenuRow::action("ctx-copy-text", I::Copy, store.tr("nshCtxCopyText"), move || {
+                let plain = oarchat_markdown::plain_text_from_markdown(&bp);
+                let copied = if plain.trim().is_empty() { bp.clone() } else { plain };
+                copy_with_toast(store, copied, store.t("nshToastCopiedText").to_string());
+                close();
+            })
+            .with_shortcut("\u{2318}C"),
+            ContextMenuRow::action("ctx-copy-md", I::Code, store.tr("nshCtxCopyMd"), move || {
+                copy_with_toast(store, bmd.clone(), store.t("nshToastCopiedMd").to_string());
+                close();
+            })
+            .with_shortcut("\u{21E7}\u{2318}C"),
+            ContextMenuRow::action("ctx-free-copy", I::TextSelect, store.tr("nshCtxFreeCopy"), move || {
+                close();
+                store.overlay.set(Some(ActiveOverlay::FreeCopyDialog {
+                    body: bfr.clone(),
+                    into_thread: free_copy_into_thread,
+                }));
+            }),
+        ];
+        if !is_pending {
+            copy_rows.push(ContextMenuRow::action(
+                "ctx-multiselect",
+                I::ListChecks,
+                store.tr("nshCtxMultiSelect"),
+                move || {
+                    store.multi_select_ids.update(|sel| { sel.insert(mid); });
+                    close();
+                },
+            ));
+        }
+        spec = spec.group(ContextMenuGroup::unnamed(copy_rows));
+
+        if !is_pending {
+            let mut triage_rows = vec![
+                ContextMenuRow::action(
+                    "ctx-later",
+                    I::Clock,
+                    store.tr(if is_lat { "nshCtxUnlater" } else { "nshCtxLater" }),
+                    move || {
+                        store.toggle_later(mid);
+                        close();
+                    },
+                )
+                .with_shortcut("L"),
+                ContextMenuRow::action(
+                    "ctx-pin",
+                    I::Pin,
+                    store.tr(if is_pin { "nshCtxUnpin" } else { "nshCtxPin" }),
+                    move || {
+                        store.toggle_pin(mid);
+                        close();
+                    },
+                )
+                .with_shortcut("P"),
+                ContextMenuRow::action(
+                    "ctx-save",
+                    I::Saved,
+                    store.tr(if is_sav { "nshCtxUnsave" } else { "nshCtxSave" }),
+                    move || {
+                        store.toggle_saved(mid);
+                        close();
+                    },
+                )
+                .with_shortcut("S"),
+            ];
+            if can_mod {
+                triage_rows.push(
+                    ContextMenuRow::action("ctx-edit", I::Edit, store.tr("nshCtxEdit"), move || {
+                        store.start_inline_edit(mid, bed.clone());
+                        close();
+                    })
+                    .with_shortcut("E"),
+                );
+            }
+            spec = spec.group(ContextMenuGroup::unnamed(triage_rows));
+        }
+
+        if can_mod {
+            spec = spec.group(ContextMenuGroup::unnamed(vec![
+                ContextMenuRow::danger("ctx-delete", I::Trash, store.tr("nshCtxDelete"), move || {
+                    close();
+                    store.overlay.set(Some(ActiveOverlay::ConfirmDeleteMessage(mid)));
+                })
+                .with_shortcut("\u{232B}"),
+            ]));
+        }
+
+        let card = oarchat_context_menu_card(spec, store.viewport.get_untracked().reduce_motion, false);
+        overlay()
+            .anchor(anchor)
+            .placement(Placement::Bottom)
+            .align(Align::End)
+            .offset(Points(4.0))
+            .margin(Points(8.0))
+            .on_press_outside(move |_: &Point<Points>| close())
+            .on_cancel(move |_: &()| close())
+            .child(card)
+    };
+    fn is_m_before(ch: char) -> bool => !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '.');
+    fn is_m_after(ch: char) -> bool => !(ch.is_ascii_alphanumeric() || ch == '_' || ('\u{4E00}'..='\u{9FFF}').contains(&ch));
+    fn match_mention_at(s: &str, at_pos: usize, ctx: &MentionContext) -> Option<(usize, MentionKind, Option<Uuid>, String)> => {
+        if at_pos > 0 && !is_m_before(s[..at_pos].chars().next_back()?) { return None; }
+        let after = &s[at_pos + 1..];
+        if after.is_empty() { return None; }
+        let ok_end = |n: usize| after[n..].chars().next().is_none_or(is_m_after);
+        if let Some((name, mid)) = ctx.index.match_prefix(after) && ok_end(name.len()) {
+            let k = if !ctx.index.current_user_name.is_empty() && name.eq_ignore_ascii_case(&ctx.index.current_user_name) {
+                MentionKind::Emphasized
+            } else {
+                MentionKind::Member
+            };
+            return Some((1 + name.len(), k, Some(mid), name.to_string()));
+        }
+        let me = ctx.index.current_user_name.as_str();
+        if !me.is_empty() && after.len() >= me.len() && after.is_char_boundary(me.len()) && after[..me.len()].eq_ignore_ascii_case(me) && ok_end(me.len()) {
+            return Some((1 + me.len(), MentionKind::Emphasized, None, me.to_string()));
+        }
+        let zh_all = oarchat_i18n::t(oarchat_i18n::Locale::ZhCn, "mentionAllLabel");
+        for a in [zh_all, "everyone", "channel", "all"] {
+            if after.len() >= a.len() && after.is_char_boundary(a.len()) && after[..a.len()].eq_ignore_ascii_case(a) && ok_end(a.len()) {
+                return Some((1 + a.len(), MentionKind::Emphasized, None, a.to_string()));
+            }
+        }
+        None
+    };
+    fn apply_inline_style(mut span: Text, st: InlineStyle, is_link: bool) -> Text => {
+        span = span.text_size(px(st.font_size)).line_height(px(st.line_height));
+        if st.bold { span = span.font_weight(FontWeight::BOLD); }
+        if st.italic { span = span.italic(); }
+        if is_link {
+            span = span.text_color(P::accent()).underline().text_decoration_color(P::accent_border());
+            if st.strike { span = span.line_through(); }
+        } else if st.strike {
+            span = span.text_color(P::ink3()).line_through().text_decoration_color(P::ink3());
+        } else {
+            span = span.text_color([P::ink(), P::ink2()][st.muted as usize]);
+        }
+        span
+    };
+    fn build_mention_pill(s: ClientStore, mention: String, kind: MentionKind, mid: Option<Uuid>, mname: String, st: InlineStyle) -> View => {
+        let emp = kind == MentionKind::Emphasized;
+        let (fg, bg, bc) = if emp { (P::amber_text(), P::amber_soft(), P::amber_border()) } else { (P::accent(), P::accent_soft(), P::accent_border()) };
+        let mut chip = view().test_id(["md-mention-member", "md-mention-emphasized"][emp as usize])
+            .px(px(5.5)).py(px(1.0)).rounded(px(5.0)).bg(bg).border_1().border_color(bc);
+        if mid.is_some() {
+            chip = chip.role(AccessibilityRole::Button).cursor_pointer().transition()
+                .hover(move |s| s.border_color(fg)).active(|s| s.opacity(0.82))
+                .on_press(move |_: &()| s.open_member_profile(mid, &mname));
+        }
+        let mut lbl = ui_txt(mention, (st.font_size - 0.5).max(11.5), FontWeight::SEMIBOLD, fg);
+        if st.italic { lbl = lbl.italic(); }
+        if st.strike { lbl = lbl.line_through(); }
+        chip.child(lbl)
+    };
+    fn push_mention_spans(mut p: Text, store: ClientStore, s: &str, st: InlineStyle, ctx: &MentionContext) -> Text => {
+        if !s.contains('@') {
+            return if s.is_empty() { p } else { p.child(apply_inline_style(text(s.to_string()), st, false)) };
+        }
+        let (b, mut cur, mut sc) = (s.as_bytes(), 0usize, 0usize);
+        while sc < b.len() {
+            if b[sc] == b'@' && let Some((ml, kind, mid, mn)) = match_mention_at(s, sc, ctx) {
+                if sc > cur { p = p.child(apply_inline_style(text(s[cur..sc].to_string()), st, false)); }
+                p = p.child(build_mention_pill(store, s[sc..sc + ml].to_string(), kind, mid, mn, st));
+                sc += ml;
+                cur = sc;
+            } else {
+                sc += s[sc..].chars().next().unwrap().len_utf8();
+            }
+        }
+        if cur < b.len() { p = p.child(apply_inline_style(text(s[cur..].to_string()), st, false)); }
+        p
+    };
+    #[allow(clippy::too_many_arguments)]
+    fn push_inline_nodes(
+        mut p: Text, store: ClientStore, msg_id: Uuid, nodes: &[InlineNode], st: InlineStyle,
+        ctx: &MentionContext, link_url: Option<&str>, spoiler_counter: &mut usize, depth: usize,
+    ) -> Text => {
+        if depth >= MAX_RENDER_DEPTH {
+            let mut plain = String::new();
+            flatten_inlines_plain_iter(nodes, &mut plain);
+            if !plain.is_empty() {
+                p = p.child(apply_inline_style(text(plain), st, link_url.is_some()));
+            }
+            return p;
+        }
+        for n in nodes {
+            match n {
+                InlineNode::Text(s) => {
+                    if let Some(href) = link_url {
+                        let (u1, u2) = (href.to_string(), href.to_string());
+                        let span = apply_inline_style(text(s.clone()), st, true).role(AccessibilityRole::Link).cursor_pointer()
+                            .hover(|st| st.text_decoration_color(P::accent()))
+                            .on_press(move |_: &()| open_safe_link(store, u1.clone()))
+                            .on_aux_click(move |ev: &AuxClickEvent| {
+                                if ev.button == nsh_core::AuxClickButton::Middle { open_safe_link(store, u2.clone()); }
+                            });
+                        p = p.child(span);
+                    } else {
+                        p = push_mention_spans(p, store, s, st, ctx);
+                    }
+                }
+                InlineNode::Strong(inlines) => p = push_inline_nodes(p, store, msg_id, inlines, InlineStyle { bold: true, ..st }, ctx, link_url, spoiler_counter, depth + 1),
+                InlineNode::Emphasis(inlines) => p = push_inline_nodes(p, store, msg_id, inlines, InlineStyle { italic: true, ..st }, ctx, link_url, spoiler_counter, depth + 1),
+                InlineNode::Strikethrough(inlines) => p = push_inline_nodes(p, store, msg_id, inlines, InlineStyle { strike: true, ..st }, ctx, link_url, spoiler_counter, depth + 1),
+                InlineNode::Code(code) => {
+                    let mut ct = text(code.clone()).font_family(TideFontFamilies::MONO).text_size(px((st.font_size * 0.90).max(11.5))).text_color(P::accent());
+                    if st.bold { ct = ct.font_weight(FontWeight::BOLD); }
+                    if st.italic { ct = ct.italic(); }
+                    if st.strike { ct = ct.line_through(); }
+                    let mut pill = view().px(px(5.5)).py(px(1.0)).rounded(px(5.0)).bg(P::paper2()).border_1().border_color(P::line()).child(ct);
+                    if let Some(href) = link_url {
+                        let (u1, u2) = (href.to_string(), href.to_string());
+                        pill = pill.role(AccessibilityRole::Link).cursor_pointer()
+                            .on_press(move |_: &()| { if oarchat_markdown::is_safe_link_url(&u1) { let u = u1.clone(); spawn(async move { let _ = open_url(u).await; }); } })
+                            .on_aux_click(move |ev: &AuxClickEvent| {
+                                if ev.button == nsh_core::AuxClickButton::Middle && oarchat_markdown::is_safe_link_url(&u2) {
+                                    let u = u2.clone();
+                                    spawn(async move { let _ = open_url(u).await; });
+                                }
+                            });
+                    }
+                    p = p.child(pill);
+                }
+                InlineNode::Math(tex) => {
+                    let formatted = oarchat_markdown::format_latex_display(tex);
+                    let raw_tip = tex.clone();
+                    let pill = view().test_id("md-inline-math").px(px(5.0)).py(px(0.5)).rounded(px(4.0))
+                        .bg(P::subtle()).border_1().border_color(P::line())
+                        .tooltip(oarchat_tooltip(move || SharedString::from(raw_tip.clone())))
+                        .child(text(formatted).italic().text_size(px((st.font_size * 0.96).max(12.0))).text_color(P::ink()));
+                    p = p.child(pill);
+                }
+                InlineNode::Spoiler(inlines) => {
+                    let sp_idx = *spoiler_counter;
+                    *spoiler_counter += 1;
+                    let sp_key = format!("{msg_id}:{sp_idx}");
+                    let (k1, k2) = (sp_key.clone(), sp_key);
+                    let revealed = computed(move || store.revealed_spoiler_ids.with(|set| set.contains(&k1)));
+                    let inner_txt = text("").text_size(px(st.font_size)).line_height(px(st.line_height))
+                        .text_color([P::ink(), P::ink2()][st.muted as usize]);
+                    let formatted_inner = push_inline_nodes(inner_txt, store, msg_id, inlines, st, ctx, link_url, spoiler_counter, depth + 1)
+                        .opacity(move || if revealed.get() { 1.0_f32 } else { 0.0_f32 });
+                    let pill = ui_pressable(&format!("md-spoiler-{msg_id}-{sp_idx}"), move || {
+                        store.trigger_haptic(nsh_core::Haptic::Selection);
+                        store.toggle_spoiler_revealed(k2.clone());
+                    }).px(px(5.0)).py(px(0.5)).rounded(px(4.0))
+                      .bg(move || [P::spoiler_bg(), P::subtle()][revealed.get() as usize])
+                      .border_1().border_color(move || [P::transparent(), P::line()][revealed.get() as usize])
+                      .hover(move |s| s.bg(move || [P::spoiler_hover(), P::subtle()][revealed.get() as usize]))
+                      .tooltip(oarchat_tooltip(move || SharedString::from(store.tr(if revealed.get() { "spoilerHideHint" } else { "spoilerRevealHint" }))))
+                      .child(formatted_inner);
+                    p = p.child(pill);
+                }
+                InlineNode::Link { url, label } => {
+                    if let Some(norm) = oarchat_markdown::normalize_markdown_link(url) {
+                        let is_bare_label = label.is_empty()
+                            || matches!(
+                                label.as_slice(),
+                                [InlineNode::Text(t)] if t.trim() == url.trim() || t.trim() == norm.as_str()
+                            );
+                        if is_bare_label && let Some(chip) = oarchat_markdown::detect_smart_link_chip(&norm) {
+                            p = p.child(render_smart_link_chip(store, norm, chip, st));
+                        } else {
+                            let fb;
+                            let inner = if label.is_empty() { fb = [InlineNode::Text(norm.clone())]; &fb[..] } else { label.as_slice() };
+                            p = push_inline_nodes(p, store, msg_id, inner, st, ctx, Some(&norm), spoiler_counter, depth + 1);
+                        }
+                    } else {
+                        p = push_inline_nodes(p, store, msg_id, label, st, ctx, None, spoiler_counter, depth + 1);
+                    }
+                }
+                InlineNode::SoftBreak | InlineNode::HardBreak => p = p.child(text("\n")),
+            }
+        }
+        p
+    };
+    fn render_smart_link_chip(
+        store: ClientStore, url: String, chip: oarchat_markdown::SmartLinkChip, st: InlineStyle,
+    ) -> View => {
+        let (ic, b_bg, b_fg) = match chip.kind {
+            SmartLinkKind::GitHubPr | SmartLinkKind::GitLabMr => (I::Code, P::accent_soft(), P::accent()),
+            SmartLinkKind::GitHubIssue | SmartLinkKind::GitLabIssue => (I::AlertCircle, P::green_soft(), P::green()),
+            SmartLinkKind::GitHubCommit => (I::FileCode, P::paper2(), P::ink2()),
+            SmartLinkKind::GitHubRepo => (I::Folder, P::paper2(), P::ink2()),
+            SmartLinkKind::LinearIssue => (I::ListChecks, P::purple_soft(), P::purple()),
+            SmartLinkKind::Figma => (I::Palette, P::amber_soft(), P::amber_text()),
+        };
+        let (u1, u2, u_tip) = (url.clone(), url.clone(), url);
+        let tip_fn = move || {
+            let unfurled = store.link_previews.watch(u_tip.clone())
+                .map(|p| p.title.trim().to_string())
+                .filter(|t| !t.is_empty());
+            SharedString::from(unfurled.unwrap_or_else(|| u_tip.clone()))
+        };
+        let badge = view().px(px(4.5)).py(px(0.5)).rounded(px(4.0)).bg(b_bg)
+            .child(ui_txt(chip.badge, (st.font_size * 0.72).max(10.0), FontWeight::SEMIBOLD, b_fg));
+        ui_row(4.5).test_id(&format!("md-smart-link-{}", chip.badge.to_lowercase()))
+            .role(AccessibilityRole::Link).cursor_pointer()
+            .px(px(6.0)).py(px(1.5)).rounded(px(6.0)).bg(P::subtle())
+            .border_1().border_color(P::line())
+            .hover(|s| s.bg(P::paper2()).border_color(P::accent_border()))
+            .tooltip(oarchat_tooltip(tip_fn))
+            .on_press(move |_: &()| open_safe_link(store, u1.clone()))
+            .on_aux_click(move |ev: &AuxClickEvent| {
+                if ev.button == nsh_core::AuxClickButton::Middle { open_safe_link(store, u2.clone()); }
+            })
+            .child(tide_icon(ic, 12.0, b_fg))
+            .child(badge)
+            .child(ui_txt(chip.label, (st.font_size * 0.88).max(12.0), FontWeight::MEDIUM, P::ink()).font_family(TideFontFamilies::MONO))
+    };
+    fn render_inline_para(
+        s: ClientStore, msg_id: Uuid, nodes: &[InlineNode], st: InlineStyle,
+        ctx: &MentionContext, spoiler_counter: &mut usize,
+    ) -> View => {
+        let mut r = text("").text_size(px(st.font_size)).line_height(px(st.line_height))
+            .text_color([P::ink(), P::ink2()][st.muted as usize]);
+        r = if st.selectable { r.select_text() } else { r.select_none() };
+        if st.bold { r = r.font_weight(FontWeight::BOLD); }
+        view().w_full().min_w(px(0.0)).child(push_inline_nodes(r, s, msg_id, nodes, st, ctx, None, spoiler_counter, 0))
+    };
+    pub fn render_markdown_table(store: ClientStore, table: &TableData, body_size: f32, body_lh: f32, allow_expand: bool) -> View => {
+        let mut sp = 0usize;
+        render_table_inner(store, Uuid::nil(), table, body_size, body_lh, allow_expand, &MentionContext::from_store(store), &mut sp, true)
+    };
+    #[allow(clippy::too_many_arguments)]
+    fn render_table_inner(
+        s: ClientStore, msg_id: Uuid, tbl: &TableData, bsz: f32, blh: f32,
+        allow_exp: bool, ctx: &MentionContext, spoiler_counter: &mut usize, allow_select: bool,
+    ) -> View => {
+        let p = s.viewport.get_untracked();
+        let compact = p.is_compact_shell() || p.is_touch;
+        let cols = tbl.headers.len().max(tbl.rows.iter().map(Vec::len).max().unwrap_or(0)).max(1);
+        let cst = InlineStyle { font_size: (bsz - 0.5).max(12.5), line_height: (blh - 2.0).max(18.0), bold: false, italic: false, strike: false, muted: false, selectable: allow_select };
+        let hst = InlineStyle { bold: true, ..cst };
+        let mut mk_row = |cells: &[Vec<InlineNode>], hdr: bool, last: bool| {
+            let mut rv = view().flex_row().items_stretch().bg([P::surface(), P::paper2()][hdr as usize]);
+            if !last || hdr { rv = rv.border_b_1().border_color(P::line()); }
+            for ci in 0..cols {
+                let mut cell = view().min_w(px([112.0, 130.0][(cols <= 2) as usize])).flex_1()
+                    .px(px(12.0)).py(px([7.0, 8.0][hdr as usize])).flex_col().justify_center();
+                cell = match tbl.alignments.get(ci).copied().unwrap_or(TableAlignment::None) {
+                    TableAlignment::Center => cell.items_center(),
+                    TableAlignment::Right => cell.items_end(),
+                    _ => cell.items_start(),
+                };
+                if ci > 0 { cell = cell.border_l_1().border_color(P::line()); }
+                rv = rv.child(cell.child(render_inline_para(s, msg_id, cells.get(ci).map_or(&[], Vec::as_slice), [cst, hst][hdr as usize], ctx, spoiler_counter)));
+            }
+            rv
+        };
+        let mut grid = view().flex_col().min_w(relative(1.0));
+        if !tbl.headers.is_empty() { grid = grid.child(mk_row(&tbl.headers, true, tbl.rows.is_empty())); }
+        let last_i = tbl.rows.len().saturating_sub(1);
+        for (ri, r) in tbl.rows.iter().enumerate() { grid = grid.child(mk_row(r, false, ri == last_i)); }
+        let mut card = view().test_id("md-table-card").w_full().rounded(px(R::MD)).bg(P::surface()).border_1().border_color(P::line())
+            .overflow_hidden().flex_col().child(scroll().horizontal().bounces(false).fading_edge_length(|| nsh_core::FadingEdge::both(px(14.0))).child(grid));
+        let (t_md, t_csv) = (tbl.clone(), tbl.clone());
+        let btn_h = [24.0, 44.0][compact as usize];
+        let copy_md_btn = ui_pressable("table-copy-md", move || {
+            copy_with_toast(s, oarchat_markdown::table_to_markdown(&t_md), s.tr("toastCopiedTableMarkdown"));
+        }).min_h(px(btn_h)).px(px(8.0)).rounded(px(R::SM)).hover(|st| st.bg(P::surface()))
+          .flex_row().items_center().gap(px(4.0))
+          .child(tide_icon(I::Copy, 12.0, P::ink3()))
+          .child(ui_txt(s.t("tableCopyMarkdown"), [11.5, 12.0][compact as usize], FontWeight::MEDIUM, P::ink2()));
+        let copy_csv_btn = ui_pressable("table-copy-csv", move || {
+            copy_with_toast(s, oarchat_markdown::table_to_csv(&t_csv), s.tr("toastCopiedTableCsv"));
+        }).min_h(px(btn_h)).px(px(8.0)).rounded(px(R::SM)).hover(|st| st.bg(P::surface()))
+          .flex_row().items_center().gap(px(4.0))
+          .child(tide_icon(I::FileSpreadsheet, 12.0, P::ink3()))
+          .child(ui_txt(s.t("tableCopyCsv"), [11.5, 12.0][compact as usize], FontWeight::MEDIUM, P::ink2()));
+        let mut actions = ui_row(4.0).flex_wrap().child(copy_md_btn).child(copy_csv_btn);
+        if allow_exp && (compact || cols >= 3) {
+            let tm = tbl.clone();
+            let exp = ui_pressable("markdown-table-expand", move || s.overlay.set(Some(ActiveOverlay::ExpandedTable(tm.clone()))))
+                .min_h(px(btn_h)).px(px(8.0)).rounded(px(R::SM)).hover(|st| st.bg(P::surface()))
+                .flex_row().items_center().gap(px(4.0))
+                .child(tide_icon(I::Maximize2, 12.5, P::accent()))
+                .child(ui_txt(s.t("tableExpandView"), [11.5, 12.5][compact as usize], FontWeight::SEMIBOLD, P::accent()));
+            actions = actions.child(exp);
+        }
+        let mut footer = ui_row(6.0).test_id("markdown-table-footer").w_full().min_h(px([30.0, 44.0][compact as usize]))
+            .px(px([10.0, 12.0][compact as usize])).py(px([2.0, 0.0][compact as usize]))
+            .bg(P::subtle()).border_t_1().border_color(P::line()).flex_wrap().justify_between().select_none();
+        if compact && cols >= 3 {
+            footer = footer.child(text(s.tr_args("tableSwipeHint", &[("cols", &cols.to_string())])).text_size(px(11.5)).text_color(P::ink3()));
+        }
+        card = card.child(footer.child(actions));
+        card
+    };
+    pub(crate) fn render_markdown_blocks(store: ClientStore, msg_id: Uuid, blocks: &[MarkdownBlock], body_size: f32, body_lh: f32, has_at: bool) -> View => {
+        render_markdown_blocks_ext(store, msg_id, blocks, body_size, body_lh, has_at, None, false, true)
+    };
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_markdown_blocks_ext(
+        store: ClientStore, msg_id: Uuid, blocks: &[MarkdownBlock], body_size: f32, body_lh: f32,
+        has_at: bool, raw_body: Option<&str>, can_toggle_tasks: bool, allow_select: bool,
+    ) -> View => {
+        let ctx = if has_at { MentionContext::from_store(store) } else { MentionContext::empty() };
+        let mut ctrs = BlockCounters::new(allow_select);
+        render_blocks_inner(store, msg_id, blocks, body_size, body_lh, false, 0, 0, &ctx, raw_body, can_toggle_tasks, &mut ctrs)
+    };
+    #[allow(clippy::too_many_arguments)]
+    fn render_blocks_inner(
+        s: ClientStore, mid: Uuid, blocks: &[MarkdownBlock], bsz: f32, blh: f32,
+        muted: bool, list_depth: usize, nest_depth: usize, ctx: &MentionContext, raw_body: Option<&str>,
+        can_toggle_tasks: bool, ctrs: &mut BlockCounters,
+    ) -> View => {
+        if nest_depth >= MAX_RENDER_DEPTH {
+            let plain = flatten_blocks_plain_iter(blocks);
+            if plain.is_empty() {
+                return view();
+            }
+            let mut t = text(plain)
+                .text_size(px(bsz))
+                .line_height(px(blh))
+                .text_color([P::ink(), P::ink2()][muted as usize]);
+            t = if ctrs.allow_select { t.select_text() } else { t.select_none() };
+            return view().w_full().min_w(px(0.0)).child(t);
+        }
+        blocks.iter().fold(ui_col(6.0), |col, blk| match blk {
+            MarkdownBlock::Paragraph(inl) => col.child(render_inline_para(
+                s, mid, inl, InlineStyle { font_size: bsz, line_height: blh, bold: false, italic: false, strike: false, muted, selectable: ctrs.allow_select }, ctx, &mut ctrs.spoilers,
+            )),
+            MarkdownBlock::Heading { level, inlines } => {
+                let (sz, mult, pt, pb, hm) = match level {
+                    1 => (bsz + 5.5, 1.34, 6.0, 4.0, false),
+                    2 => (bsz + 3.5, 1.38, 5.0, 3.0, false),
+                    3 => (bsz + 2.0, 1.40, 4.0, 2.0, false),
+                    4 => (bsz + 0.5, 1.42, 3.0, 2.0, false),
+                    5 => (bsz, 1.45, 2.0, 0.0, false),
+                    _ => (bsz, 1.45, 2.0, 0.0, true),
+                };
+                let st = InlineStyle { font_size: sz, line_height: (sz * mult).round(), bold: true, italic: false, strike: false, muted: muted || hm, selectable: ctrs.allow_select };
+                col.child(view().w_full().pt(px(pt)).pb(px(pb)).child(render_inline_para(s, mid, inlines, st, ctx, &mut ctrs.spoilers)))
+            }
+            MarkdownBlock::BlockQuote(inner) => col.child(
+                view().w_full().rounded(px(8.0)).bg(P::subtle()).overflow_hidden().flex_row().items_stretch()
+                    .child(view().w(px(2.5)).flex_shrink_0().bg(P::quote_accent_bar()))
+                    .child(view().flex_1().min_w(px(0.0)).pl(px(12.0)).pr(px(13.0)).py(px(7.0))
+                        .child(render_blocks_inner(s, mid, inner, bsz, blh, true, list_depth, nest_depth + 1, ctx, raw_body, can_toggle_tasks, ctrs))),
+            ),
+            MarkdownBlock::Callout { kind, title, blocks: inner } => {
+                let (slug, bg, bdr, bar, fg, ic) = match kind {
+                    CalloutKind::Note => ("note", P::accent_soft(), P::accent_border(), P::accent(), P::accent(), I::Info),
+                    CalloutKind::Tip => ("tip", P::green_soft(), P::green_border(), P::green(), P::green(), I::Lightbulb),
+                    CalloutKind::Important => ("important", P::purple_soft(), P::purple_border(), P::purple(), P::purple(), I::Sparkles),
+                    CalloutKind::Warning => ("warning", P::amber_soft(), P::amber_border(), P::amber_text(), P::amber_text(), I::AlertTriangle),
+                    CalloutKind::Caution => ("caution", P::red_soft(), P::danger_border(), P::red(), P::red(), I::AlertCircle),
+                };
+                let title_str = title.clone().unwrap_or_else(|| s.tr(kind.i18n_label_key()));
+                let hdr = ui_row(6.0).child(tide_icon(ic, 14.0, fg)).child(ui_txt(title_str, (bsz - 0.5).max(13.0), FontWeight::SEMIBOLD, fg));
+                let mut content = ui_col(4.0).flex_1().min_w(px(0.0)).pl(px(12.0)).pr(px(13.0)).py(px(9.0)).child(hdr);
+                if !inner.is_empty() {
+                    content = content.child(render_blocks_inner(s, mid, inner, bsz, blh, muted, list_depth, nest_depth + 1, ctx, raw_body, can_toggle_tasks, ctrs));
+                }
+                col.child(
+                    view().test_id(&format!("md-callout-{slug}")).w_full().rounded(px(R::MD)).bg(bg)
+                        .border_1().border_color(bdr).overflow_hidden().flex_row().items_stretch()
+                        .child(view().w(px(3.0)).flex_shrink_0().bg(bar))
+                        .child(content),
+                )
+            }
+            MarkdownBlock::Details { summary, blocks: inner } => {
+                let det_idx = ctrs.details;
+                ctrs.details += 1;
+                let det_key = format!("{mid}:{det_idx}");
+                let (k1, k2) = (det_key.clone(), det_key);
+                let expanded = computed(move || s.details_expanded_ids.with(|set| set.contains(&k1)));
+                let touch = s.viewport.get_untracked().is_touch || s.viewport.get_untracked().is_compact_shell();
+                let lbl = if summary.trim().is_empty() { s.tr("detailsDefaultSummary") } else { summary.clone() };
+                let inner_blocks = inner.clone();
+                let inner_ctx = ctx.clone();
+                let inner_raw = raw_body.map(str::to_string);
+                let inner_ctrs = ctrs.clone();
+                // Deterministically advance outer counters across collapsed/lazy inner blocks
+                // so following tasks, spoilers, nested details, math, and code cards never collide.
+                advance_block_counters(inner, ctrs, nest_depth + 1);
+                let hdr = ui_pressable(&format!("md-details-toggle-{mid}-{det_idx}"), move || {
+                    s.trigger_haptic(nsh_core::Haptic::Selection);
+                    s.toggle_details_expanded(k2.clone());
+                }).w_full().min_h(px([34.0, 44.0][touch as usize])).px(px(12.0)).py(px(6.0))
+                  .hover(|st| st.bg(P::paper2())).flex_row().items_center().gap(px(8.0))
+                  .child(
+                      view()
+                          .flex_shrink_0()
+                          .rotate(move || deg(if expanded.get() { 90.0 } else { 0.0 }))
+                          .transition_transform()
+                          .duration(move || M::duration(M::CONTROL_MS, s.viewport.get().reduce_motion))
+                          .ease_bezier(M::EASE_OUT_CUBIC[0], M::EASE_OUT_CUBIC[1], M::EASE_OUT_CUBIC[2], M::EASE_OUT_CUBIC[3])
+                          .child(tide_icon(I::ChevronRight, 14.0, P::ink3())),
+                  )
+                  .child(ui_txt(lbl, (bsz - 0.5).max(13.0), FontWeight::SEMIBOLD, P::ink()).flex_1().min_w(px(0.0)).truncate());
+                let body_panel = when(move || expanded.get(), move || {
+                    let mut c = inner_ctrs.clone();
+                    let panel = view().w_full().p(px(12.0)).bg(P::surface()).border_t_1().border_color(P::line())
+                        .child(render_blocks_inner(
+                            s, mid, &inner_blocks, bsz, blh, muted, list_depth, nest_depth + 1, &inner_ctx,
+                            inner_raw.as_deref(), can_toggle_tasks, &mut c,
+                        ));
+                    enter_surface_fade(panel, s.viewport.get_untracked().reduce_motion)
+                });
+                col.child(
+                    view().test_id(&format!("md-details-{mid}-{det_idx}")).w_full().rounded(px(R::MD))
+                        .bg(P::subtle()).border_1().border_color(P::line()).overflow_hidden().flex_col()
+                        .child(hdr).child(body_panel),
+                )
+            }
+            MarkdownBlock::MathBlock(tex) => {
+                let m_idx = ctrs.math;
+                ctrs.math += 1;
+                col.child(render_math_block_card(s, mid, m_idx, tex.clone(), bsz, ctrs.allow_select))
+            }
+            MarkdownBlock::List { ordered_start, items } => {
+                let touch = s.viewport.get_untracked().is_touch || s.viewport.get_untracked().is_compact_shell();
+                let mut lc = ui_col(4.0).w_full();
+                if list_depth > 0 { lc = lc.pl(px(20.0)); }
+                for (i, item) in items.iter().enumerate() {
+                    let item_muted = muted || item.checked == Some(true);
+                    let lead = if let Some(chk) = item.checked {
+                        let task_idx = ctrs.tasks;
+                        ctrs.tasks += 1;
+                        let b_sz = bsz.clamp(14.0, 16.0);
+                        let box_v = view().test_id(["md-task-unchecked", "md-task-checked"][chk as usize])
+                            .w(px(b_sz)).h(px(b_sz)).rounded(px(4.0)).items_center().justify_center();
+                        let box_v = if chk { box_v.bg(P::accent()).child(tide_icon(I::Check, 10.5, P::on_brand())) }
+                            else { box_v.bg(P::surface()).border_1().border_color(P::line_strong()) };
+                        if can_toggle_tasks && !mid.is_nil() && let Some(src) = raw_body {
+                            let src_owned = src.to_string();
+                            let hit_sz = [20.0, 44.0][touch as usize];
+                            ui_pressable(&format!("md-task-toggle-{mid}-{task_idx}"), move || {
+                                let target_msg = s.messages.with_untracked(|all| {
+                                    all.iter()
+                                        .find(|m| m.stable_key() == mid || m.id == mid)
+                                        .map(|m| (m.id, m.body.clone(), m.pending_outbox))
+                                });
+                                let (actual_mid, latest, pending) = match target_msg {
+                                    Some((id, body, p)) => (id, body, p),
+                                    None => (mid, src_owned.clone(), false),
+                                };
+                                if pending {
+                                    return;
+                                }
+                                if let Some(next_md) = oarchat_markdown::toggle_task_checkbox(&latest, task_idx) {
+                                    s.trigger_haptic(nsh_core::Haptic::Selection);
+                                    s.edit_message_body(actual_mid, next_md);
+                                }
+                            }).flex_shrink_0().w(px(hit_sz)).h(px(hit_sz)).rounded(px(R::XS))
+                              .hover(|st| st.bg(P::accent_soft()))
+                              .tooltip(oarchat_tooltip(move || SharedString::from(s.tr("taskChecklistToggleHint"))))
+                              .items_center().justify_center().child(box_v)
+                        } else {
+                            view().flex_shrink_0().pt(px(((blh - b_sz) * 0.5).max(2.0))).pr(px(2.0)).child(box_v)
+                        }
+                    } else {
+                        let b = ordered_start.map_or_else(|| ["•", "◦", "▪"][list_depth.min(2)].to_string(), |st| format!("{}.", st + i as u64));
+                        view().flex_shrink_0().min_w(px(14.0))
+                            .child(text(b).text_size(px(bsz)).line_height(px(blh)).tabular_nums().select_none().text_color(P::ink3()))
+                    };
+                    lc = lc.child(view().w_full().flex_row().items_start().gap(px(6.0)).child(lead)
+                        .child(view().flex_1().min_w(px(0.0)).child(render_blocks_inner(s, mid, &item.blocks, bsz, blh, item_muted, list_depth + 1, nest_depth + 1, ctx, raw_body, can_toggle_tasks, ctrs))));
+                }
+                col.child(lc)
+            }
+            MarkdownBlock::Table(td) => col.child(render_table_inner(s, mid, td, bsz, blh, true, ctx, &mut ctrs.spoilers, ctrs.allow_select)),
+            MarkdownBlock::ThematicBreak => col.child(ui_divider()),
+            MarkdownBlock::CodeCard { language, code, show_line_numbers, .. } => {
+                let card_idx = ctrs.code_cards;
+                ctrs.code_cards += 1;
+                col.child(render_code_card(s, mid, card_idx, language.clone(), code.clone(), *show_line_numbers, ctrs.allow_select))
+            }
+        })
+    };
+    fn render_math_block_card(s: ClientStore, mid: Uuid, m_idx: usize, tex: String, bsz: f32, allow_select: bool) -> View => {
+        let formatted = oarchat_markdown::format_latex_display(&tex);
+        let tc = s.viewport.get_untracked().is_touch || s.viewport.get_untracked().is_compact_shell();
+        let hov = signal(false);
+        let raw_cp = tex;
+        let copy_btn = ui_pressable(&format!("md-math-copy-{mid}-{m_idx}"), move || {
+            copy_with_toast(s, raw_cp.clone(), s.tr("toastCopiedLatex"));
+        }).absolute().top(px(6.0)).right(px(6.0)).select_none()
+          .min_w(px([26.0, 44.0][tc as usize])).min_h(px([26.0, 44.0][tc as usize]))
+          .px(px(6.0)).rounded(px(R::XS)).bg(P::surface()).border_1().border_color(P::line())
+          .hover(|st| st.bg(P::well()).border_color(P::line_strong()))
+          .opacity(move || if tc || hov.get() { 1.0_f32 } else { 0.0_f32 })
+          .tooltip(oarchat_tooltip(move || SharedString::from(s.tr("mathCopyLatex"))))
+          .items_center().justify_center().child(tide_icon(I::Copy, 12.0, P::ink2()));
+        let formula = text(formatted).italic().text_size(px(bsz + 2.0)).line_height(px((bsz + 2.0) * 1.45))
+            .text_color(P::ink());
+        let formula = if allow_select { formula.select_text() } else { formula.select_none() };
+        view().test_id(&format!("md-math-block-{mid}-{m_idx}")).relative().w_full().rounded(px(R::MD))
+            .bg(P::subtle()).border_1().border_color(P::line()).overflow_hidden()
+            .on_mouse_enter(move |_: &MouseEvent| { if !tc { hov.set(true); } })
+            .on_mouse_leave(move |_: &MouseEvent| hov.set(false))
+            .child(scroll().horizontal().bounces(false).w_full().child(
+                view().min_w(relative(1.0)).px(px(18.0)).py(px(12.0)).items_center().justify_center().child(formula)
+            ))
+            .child(copy_btn)
+    };
+    fn render_diff_body(code: &str, wrap: bool, show_ln: bool, allow_select: bool) -> View => {
+        let lines: Vec<&str> = if code.is_empty() { vec![""] } else { code.lines().collect() };
+        let lc = lines.len().max(1);
+        let num_w = [36.0, 44.0][(lc >= 100) as usize];
+        let rows_root = if wrap { view().w_full().flex_col() } else { view().min_w(relative(1.0)).flex_col() };
+        let rows = lines.into_iter().enumerate().fold(rows_root, |col, (idx, line)| {
+            let (bg, fg, fw) = if line.starts_with("+++ ") || line.starts_with("--- ") || line.starts_with("diff --git") {
+                (P::paper2(), P::ink2(), FontWeight::SEMIBOLD)
+            } else if line.starts_with("@@") {
+                (P::diff_hunk_bg(), P::diff_hunk_text(), FontWeight::SEMIBOLD)
+            } else if line.starts_with('+') {
+                (P::diff_add_bg(), P::diff_add_text(), FontWeight::NORMAL)
+            } else if line.starts_with('-') {
+                (P::diff_del_bg(), P::diff_del_text(), FontWeight::NORMAL)
+            } else {
+                (P::transparent(), P::ink(), FontWeight::NORMAL)
+            };
+            let mut row = if wrap {
+                view().w_full().bg(bg).flex_row().items_start()
+            } else {
+                view().min_w(relative(1.0)).bg(bg).flex_row().items_start()
+            };
+            if show_ln && !wrap {
+                row = row.child(
+                    view().w(px(num_w)).flex_shrink_0().pl(px(10.0)).pr(px(8.0)).py(px(1.0))
+                        .border_r_1().border_color(P::line()).items_end()
+                        .child(text((idx + 1).to_string()).font_family(TideFontFamilies::MONO).text_size(px(12.0)).line_height(px(19.5)).tabular_nums().select_none().text_color(P::ink4())),
+                );
+            }
+            let mut code_txt = text(if line.is_empty() { " ".to_string() } else { line.to_string() })
+                .font_family(TideFontFamilies::MONO).text_size(px(12.5)).line_height(px(19.5))
+                .font_weight(fw).text_color(fg);
+            code_txt = if allow_select { code_txt.select_text() } else { code_txt.select_none() };
+            let text_wrap = if wrap {
+                view().flex_1().min_w(px(0.0)).px(px(10.0)).py(px(1.0)).child(code_txt)
+            } else {
+                code_txt = code_txt.number_of_lines(1);
+                view().flex_shrink_0().px(px(10.0)).py(px(1.0)).child(code_txt)
+            };
+            row = row.child(text_wrap);
+            col.child(row)
+        });
+        if wrap {
+            view().w_full().py(px(6.0)).child(rows)
+        } else {
+            let padded = view().min_w(relative(1.0)).py(px(6.0)).child(rows);
+            view().w_full().child(scroll().horizontal().bounces(false).w_full().child(padded))
+        }
+    };
+    fn render_code_card(s: ClientStore, mid: Uuid, bi: usize, lang_opt: Option<String>, code: String, show_ln: bool, allow_select: bool) -> View => {
+        const COLLAPSE_THRESHOLD: usize = 18;
+        const COLLAPSE_VISIBLE: usize = 14;
+        let bk = format!("{mid}:{bi}");
+        let (bk_t, bk_c, bk_cm, bk_wm, bk_em, bk_ex) = (bk.clone(), bk.clone(), bk.clone(), bk.clone(), bk.clone(), bk);
+        let has_lang = lang_opt.as_deref().is_some_and(|l| !l.trim().is_empty());
+        let is_diff = lang_opt.as_deref().is_some_and(|l| l.eq_ignore_ascii_case("diff") || l.eq_ignore_ascii_case("patch"));
+        let total_lines = if code.is_empty() { 0 } else { code.lines().count() };
+        let collapsible = total_lines > COLLAPSE_THRESHOLD;
+        let lang_disp = {
+            let l = lang_opt.as_deref().unwrap_or("Code");
+            let mut ch = l.chars();
+            ch.next().map_or_else(|| "Code".into(), |f| format!("{}{}", f.to_uppercase(), ch.as_str()))
+        };
+        let hov = signal(false);
+        let wrapped = computed(move || s.code_block_wrap_ids.with(|set| set.contains(&bk_wm)));
+        let copied = computed(move || s.copied_code_block_ids.with(|set| set.contains(&bk_cm)));
+        let expanded = computed(move || !collapsible || s.code_block_expanded_ids.with(|set| set.contains(&bk_em)));
+        let (cb_code, cb_hl) = (code.clone(), lang_opt);
+        let body = dynamic(move || {
+            let (wrap, exp) = (wrapped.get(), expanded.get());
+            let visible_code: String = if exp || !collapsible {
+                cb_code.clone()
+            } else {
+                cb_code.lines().take(COLLAPSE_VISIBLE).collect::<Vec<_>>().join("\n")
+            };
+            if is_diff {
+                return view().key("code-diff").test_id(&format!("code-diff-body-{mid}-{bi}")).w_full().child(render_diff_body(&visible_code, wrap, show_ln, allow_select));
+            }
+            let lc = visible_code.lines().count().max(1);
+            let mut blk = CodeBlock::new(cb_hl.clone(), visible_code);
+            blk.wrap = wrap;
+            let tv = view().test_id(&format!("code-body-{mid}-{bi}")).flex_1().min_w(px(0.0)).child(
+                text_view().document(Some(Document::new(vec![Block::CodeBlock(blk)])))
+                    .styles(oarchat_code_text_view_styles()).selectable(allow_select)
+                    .code_block_language_label(false).code_block_scrollbar(false),
+            );
+            if show_ln && !wrap {
+                let mut lns = String::with_capacity(lc * 4);
+                for n in 1..=lc {
+                    if n > 1 { lns.push('\n'); }
+                    let _ = write!(lns, "{n}");
+                }
+                let gut = view().w(px([36.0, 44.0][(lc >= 100) as usize])).flex_shrink_0().py(px(9.0)).pl(px(10.0)).pr(px(8.0))
+                    .bg(P::paper2()).border_r_1().border_color(P::line()).items_end()
+                    .child(text(lns).font_family(TideFontFamilies::MONO).text_size(px(12.5)).line_height(px(19.5)).tabular_nums().select_none().text_color(P::ink4()));
+                view().key("code-gutter").w_full().flex_row().items_start().child(gut).child(tv)
+            } else {
+                view().key("code-plain").w_full().child(tv)
+            }
+        });
+        let vp = s.viewport.get_untracked();
+        let tc = vp.is_touch || vp.is_compact_shell();
+        let (hh, bh, bpx) = ([30.0, 40.0][tc as usize], [22.0, 32.0][tc as usize], [7.0, 10.0][tc as usize]);
+        let wrap_btn = ui_pressable(&format!("code-wrap-{mid}-{bi}"), move || {
+            s.trigger_haptic(nsh_core::Haptic::Selection);
+            s.toggle_code_block_wrap(bk_t.clone());
+        }).h(px(bh)).px(px(bpx)).rounded(px(R::XS))
+          .bg(move || [P::surface(), P::accent_soft()][wrapped.get() as usize])
+          .border_1().border_color(move || [P::line(), P::accent_border()][wrapped.get() as usize])
+          .hover(|st| st.bg(P::subtle()).border_color(P::line_strong()))
+          .flex_row().items_center().gap(px(4.0))
+          .child(tide_icon(I::WrapText, 11.0, move || [P::ink2(), P::accent()][wrapped.get() as usize]))
+          .child(text(s.t("nshCodeWrap")).text_size(px(T::MICRO)).text_color(move || [P::ink2(), P::accent()][wrapped.get() as usize]));
+        let copy_btn = ui_pressable(&format!("code-copy-{mid}-{bi}"), move || {
+            let (cp, km) = (code.clone(), bk_c.clone());
+            s.trigger_haptic(nsh_core::Haptic::Selection);
+            spawn(async move {
+                if matches!(set_clipboard_text(cp).await, nsh_core::element::ClipboardWrite::Failed) {
+                    s.show_toast(s.tr("toastCopyFailed"), OpsToastTone::Warning);
+                } else {
+                    s.mark_code_block_copied(km);
+                    s.show_toast(s.t("nshToastCopiedCode").to_string(), OpsToastTone::Success);
+                }
+            });
+        }).h(px(bh)).px(px(bpx)).rounded(px(R::XS))
+          .bg(move || [P::surface(), P::green_soft()][copied.get() as usize])
+          .border_1().border_color(move || [P::line(), P::green_border()][copied.get() as usize])
+          .hover(|st| st.bg(P::subtle()).border_color(P::line_strong()))
+          .flex_row().items_center().gap(px(4.0))
+          .child(dynamic(move || {
+              let c = copied.get();
+              tide_icon([I::Copy, I::Check][c as usize], 11.0, [P::ink2(), P::green()][c as usize])
+          }))
+          .child(ui_txt(move || s.tr(if copied.get() { "copiedShortLabel" } else { "nshCodeCopy" }), T::MICRO, FontWeight::MEDIUM, P::ink2())
+              .text_color(move || [P::ink2(), P::green()][copied.get() as usize]));
+        let hdr = ui_row(0.0).w_full().h(px(hh)).px(px(11.0)).bg(P::paper2()).border_b_1().border_color(P::line()).justify_between().select_none()
+            .child(ui_row(6.0)
+                .child(view().w(px(6.0)).h(px(6.0)).rounded(px(R::FULL)).bg([P::ink4(), P::accent()][has_lang as usize]))
+                .child(ui_txt(lang_disp, 11.0, FontWeight::SEMIBOLD, P::ink2()).font_family(TideFontFamilies::MONO)))
+            .child(ui_row(6.0).transition()
+                .opacity(move || if tc || hov.get() || wrapped.get() || copied.get() { 1.0_f32 } else { 0.0_f32 })
+                .transition_opacity()
+                .duration(move || M::duration(M::HOVER_BAR_MS, s.viewport.get().reduce_motion))
+                .ease_out()
+                .child(wrap_btn).child(copy_btn));
+        let mut card = view().test_id(&format!("code-card-{mid}-{bi}")).w_full().rounded(px(10.0)).bg(P::code_surface())
+            .border_1().border_color(P::line_strong()).overflow_hidden().flex_col()
+            .on_mouse_enter(move |_: &MouseEvent| { if !tc { hov.set(true); } })
+            .on_mouse_leave(move |_: &MouseEvent| hov.set(false))
+            .child(hdr).child(body);
+        if collapsible {
+            let expand_bar = ui_pressable(&format!("code-expand-{mid}-{bi}"), move || {
+                s.trigger_haptic(nsh_core::Haptic::Selection);
+                s.toggle_code_block_expanded(bk_ex.clone());
+            }).w_full().min_h(px([30.0, 44.0][tc as usize])).px(px(12.0)).select_none()
+              .bg(P::paper2()).border_t_1().border_color(P::line())
+              .hover(|st| st.bg(P::subtle())).flex_row().items_center().justify_center().gap(px(5.0))
+              .child(
+                  view()
+                      .flex_shrink_0()
+                      .rotate(move || deg(if expanded.get() { 180.0 } else { 0.0 }))
+                      .transition_transform()
+                      .duration(move || M::duration(M::CONTROL_MS, s.viewport.get().reduce_motion))
+                      .ease_bezier(M::EASE_OUT_CUBIC[0], M::EASE_OUT_CUBIC[1], M::EASE_OUT_CUBIC[2], M::EASE_OUT_CUBIC[3])
+                      .child(tide_icon(I::ChevronDown, 13.0, P::accent())),
+              )
+              .child(ui_txt(move || {
+                  if expanded.get() { s.tr("codeBlockCollapseLines") }
+                  else { s.tr_args("codeBlockExpandLines", &[("count", &total_lines.to_string())]) }
+              }, T::MICRO, FontWeight::SEMIBOLD, P::accent()));
+            card = card.child(expand_bar);
+        }
+        card
+    };
+    pub(crate) fn oarchat_code_text_view_styles() -> TextViewStyles => {
+        let ps = |r: StyleRefinement| Some(PartStyle::from(Style::from(r)));
+        TextViewStyles {
+            root: ps(StyleRefinement::default().w_full()),
+            code_block: ps(StyleRefinement::default().w_full().border(px(0.0)).border_none().rounded(px(0.0)).bg(P::transparent()).text_size(px(13.0)).line_height(px(19.5))),
+            code_block_code: ps(StyleRefinement::default().font_family(TideFontFamilies::MONO).text_size(px(13.0)).line_height(px(19.5)).text_color(P::ink()).px(px(12.0)).py(px(9.0))),
+            ..TextViewStyles::default()
+        }
+    };
+    fn pinned_code_text_view_styles() -> TextViewStyles => {
+        let ps = |r: StyleRefinement| Some(PartStyle::from(Style::from(r)));
+        TextViewStyles {
+            root: ps(StyleRefinement::default().w_full()),
+            code_block: ps(StyleRefinement::default().w_full().border(px(0.0)).border_none().rounded(px(0.0)).bg(P::transparent()).text_size(px(11.5)).line_height(px(17.0))),
+            code_block_code: ps(StyleRefinement::default().font_family(TideFontFamilies::MONO).text_size(px(11.5)).line_height(px(17.0)).text_color(P::ink()).px(px(10.0)).py(px(7.0))),
+            ..TextViewStyles::default()
+        }
+    };
+    fn push_pinned_mention_spans(mut p: Text, s: &str, st: InlineStyle, ctx: &MentionContext) -> Text => {
+        if !s.contains('@') {
+            return if s.is_empty() { p } else { p.child(apply_inline_style(text(s.to_string()), st, false)) };
+        }
+        let (b, mut cur, mut sc) = (s.as_bytes(), 0usize, 0usize);
+        while sc < b.len() {
+            if b[sc] == b'@' && let Some((ml, kind, _, _)) = match_mention_at(s, sc, ctx) {
+                if sc > cur { p = p.child(apply_inline_style(text(s[cur..sc].to_string()), st, false)); }
+                let emp = kind == MentionKind::Emphasized;
+                let (fg, bg, bc) = if emp {
+                    (P::amber_text(), P::amber_soft(), P::amber_border())
+                } else {
+                    (P::accent(), P::accent_soft(), P::accent_border())
+                };
+                let chip = view()
+                    .test_id(["pinned-mention-member", "pinned-mention-emphasized"][emp as usize])
+                    .px(px(5.0)).py(px(0.5)).rounded(px(5.0))
+                    .bg(bg).border_1().border_color(bc)
+                    .child(ui_txt(s[sc..sc + ml].to_string(), (st.font_size - 0.5).max(11.0), FontWeight::SEMIBOLD, fg));
+                p = p.child(chip);
+                sc += ml;
+                cur = sc;
+            } else {
+                sc += s[sc..].chars().next().unwrap().len_utf8();
+            }
+        }
+        if cur < b.len() { p = p.child(apply_inline_style(text(s[cur..].to_string()), st, false)); }
+        p
+    };
+    fn push_pinned_inline_nodes(mut p: Text, nodes: &[InlineNode], st: InlineStyle, ctx: &MentionContext, is_link: bool, depth: usize) -> Text => {
+        if depth >= MAX_RENDER_DEPTH {
+            let mut plain = String::new();
+            flatten_inlines_plain_iter(nodes, &mut plain);
+            if !plain.is_empty() {
+                p = p.child(apply_inline_style(text(plain), st, is_link));
+            }
+            return p;
+        }
+        for n in nodes {
+            match n {
+                InlineNode::Text(s) => {
+                    if is_link {
+                        p = p.child(apply_inline_style(text(s.clone()), st, true));
+                    } else {
+                        p = push_pinned_mention_spans(p, s, st, ctx);
+                    }
+                }
+                InlineNode::Strong(inlines) => p = push_pinned_inline_nodes(p, inlines, InlineStyle { bold: true, ..st }, ctx, is_link, depth + 1),
+                InlineNode::Emphasis(inlines) => p = push_pinned_inline_nodes(p, inlines, InlineStyle { italic: true, ..st }, ctx, is_link, depth + 1),
+                InlineNode::Strikethrough(inlines) => p = push_pinned_inline_nodes(p, inlines, InlineStyle { strike: true, ..st }, ctx, is_link, depth + 1),
+                InlineNode::Code(code) => {
+                    let mut ct = text(code.clone())
+                        .font_family(TideFontFamilies::MONO)
+                        .text_size(px((st.font_size * 0.87).max(11.0)))
+                        .text_color(P::ink());
+                    if st.bold { ct = ct.font_weight(FontWeight::BOLD); }
+                    if st.italic { ct = ct.italic(); }
+                    if st.strike { ct = ct.line_through(); }
+                    let pill = view()
+                        .test_id("pinned-inline-code")
+                        .px(px(5.0)).py(px(0.5)).rounded(px(4.0))
+                        .bg(P::subtle()).border_1().border_color(P::line())
+                        .child(ct);
+                    p = p.child(pill);
+                }
+                InlineNode::Math(tex) => {
+                    let formatted = oarchat_markdown::format_latex_display(tex);
+                    let pill = view()
+                        .px(px(4.5)).py(px(0.5)).rounded(px(4.0))
+                        .bg(P::subtle()).border_1().border_color(P::line())
+                        .child(text(formatted).italic().text_size(px((st.font_size * 0.94).max(11.5))).text_color(P::ink()));
+                    p = p.child(pill);
+                }
+                InlineNode::Spoiler(_) => {
+                    let pill = view()
+                        .px(px(5.0)).py(px(0.5)).rounded(px(4.0))
+                        .bg(P::spoiler_bg())
+                        .child(text("\u{2022}\u{2022}\u{2022}").text_size(px((st.font_size - 1.0).max(10.5))).text_color(P::ink3()));
+                    p = p.child(pill);
+                }
+                InlineNode::Link { url, label } => {
+                    if let Some(norm) = oarchat_markdown::normalize_markdown_link(url) {
+                        let fb;
+                        let inner = if label.is_empty() { fb = [InlineNode::Text(norm)]; &fb[..] } else { label.as_slice() };
+                        p = push_pinned_inline_nodes(p, inner, st, ctx, true, depth + 1);
+                    } else {
+                        p = push_pinned_inline_nodes(p, label, st, ctx, false, depth + 1);
+                    }
+                }
+                InlineNode::SoftBreak | InlineNode::HardBreak => p = p.child(text(" ")),
+            }
+        }
+        p
+    };
+    fn render_pinned_inline_para(nodes: &[InlineNode], st: InlineStyle, ctx: &MentionContext, max_lines: f32) -> View => {
+        let mut r = text("")
+            .text_size(px(st.font_size))
+            .line_height(px(st.line_height))
+            .text_color([P::ink(), P::ink2()][st.muted as usize]);
+        if st.bold { r = r.font_weight(FontWeight::BOLD); }
+        view()
+            .w_full()
+            .min_w(px(0.0))
+            .max_h(px((st.line_height * max_lines).ceil()))
+            .overflow_hidden()
+            .child(push_pinned_inline_nodes(r, nodes, st, ctx, false, 0))
+    };
+    fn render_pinned_code_snippet(s: ClientStore, mid: Uuid, idx: usize, lang_opt: Option<&str>, code: &str) -> View => {
+        const MAX_LINES: usize = 3;
+        let has_lang = lang_opt.is_some_and(|l| !l.trim().is_empty());
+        let lang_disp = {
+            let l = lang_opt.filter(|x| !x.trim().is_empty()).unwrap_or("Code");
+            let mut ch = l.chars();
+            ch.next().map_or_else(|| "Code".into(), |f| format!("{}{}", f.to_uppercase(), ch.as_str()))
+        };
+        let all_lines: Vec<&str> = code.lines().collect();
+        let mut preview_lines: Vec<String> = all_lines.iter().take(MAX_LINES).map(|l| (*l).to_string()).collect();
+        if all_lines.len() > MAX_LINES && let Some(last) = preview_lines.last_mut() {
+            last.push_str("  \u{2026}");
+        }
+        let visible_code = if preview_lines.is_empty() { " ".to_string() } else { preview_lines.join("\n") };
+        let mut blk = CodeBlock::new(lang_opt.map(ToOwned::to_owned), visible_code);
+        blk.wrap = true;
+        let hdr = ui_row(0.0)
+            .w_full()
+            .px(px(9.0))
+            .py(px(4.0))
+            .bg(P::subtle())
+            .border_b_1()
+            .border_color(P::line())
+            .justify_between()
+            .child(
+                ui_row(5.0)
+                    .child(view().w(px(6.0)).h(px(6.0)).rounded(px(R::FULL)).bg([P::ink4(), P::accent()][has_lang as usize]))
+                    .child(ui_txt(lang_disp, 11.0, FontWeight::SEMIBOLD, P::ink2()).font_family(TideFontFamilies::MONO).line_height(px(14.0))),
+            )
+            .child(text(s.tr("pinnedCodeSnippetBadge")).text_size(px(10.5)).line_height(px(14.0)).text_color(P::ink3()));
+        let code_view = view()
+            .w_full()
+            .pointer_events(nsh_core::PointerEvents::None)
+            .child(
+                text_view()
+                    .document(Some(Document::new(vec![Block::CodeBlock(blk)])))
+                    .styles(pinned_code_text_view_styles())
+                    .selectable(false)
+                    .code_block_language_label(false)
+                    .code_block_scrollbar(false),
+            );
+        view()
+            .test_id(&format!("pinned-code-preview-{mid}-{idx}"))
+            .w_full()
+            .rounded(px(R::SM))
+            .bg(P::code_surface())
+            .border_1()
+            .border_color(P::line())
+            .overflow_hidden()
+            .flex_col()
+            .child(hdr)
+            .child(code_view)
+    };
+    /// Renders a rich, card-tap-safe Quiet Precision v5.0 Markdown preview for a
+    /// Pinned Message card: inline code pills, `@self` / `@other` mention chips,
+    /// and compact 3-line syntax-highlighted code snippets, backed by the async
+    /// `parsed_markdown_cache` with zero raw-Markdown leakage before cache hits.
+    pub(crate) fn render_pinned_markdown_preview(
+        store: ClientStore,
+        msg_id: Uuid,
+        body: String,
+        body_size: f32,
+        body_lh: f32,
+    ) -> View => {
+        let content_key = ClientStore::markdown_content_key(&body);
+        let has_at = body.contains('@');
+        view().w_full().min_w(px(0.0)).child(dynamic(move || {
+            let parsed_opt = store.parsed_markdown_cache.watch(content_key);
+            let ctx = if has_at { MentionContext::from_store(store) } else { MentionContext::empty() };
+            let base_st = InlineStyle { font_size: body_size, line_height: body_lh, bold: false, italic: false, strike: false, muted: false, selectable: false };
+            let Some(entry) = parsed_opt else {
+                let stripped = crate::mentions_view::strip_markdown_fast(&body);
+                if stripped.is_empty() {
+                    return view().key("pinned-md-empty");
+                }
+                let t = text("")
+                    .text_size(px(body_size))
+                    .line_height(px(body_lh))
+                    .text_color(P::ink());
+                return view()
+                    .key("pinned-md-fallback")
+                    .w_full()
+                    .min_w(px(0.0))
+                    .max_h(px((body_lh * 3.0).ceil()))
+                    .overflow_hidden()
+                    .child(push_pinned_mention_spans(t, &stripped, base_st, &ctx));
+            };
+
+            let mut col = ui_col(6.0).key("pinned-md-rich").w_full().min_w(px(0.0));
+            let mut rendered_blocks = 0usize;
+            let mut rendered_code = 0usize;
+            for blk in &entry.content.blocks {
+                if rendered_blocks >= 3 {
+                    break;
+                }
+                match blk {
+                    MarkdownBlock::Paragraph(inlines) => {
+                        col = col.child(render_pinned_inline_para(inlines, base_st, &ctx, 3.0));
+                        rendered_blocks += 1;
+                    }
+                    MarkdownBlock::Heading { inlines, .. } => {
+                        let st = InlineStyle { bold: true, ..base_st };
+                        col = col.child(render_pinned_inline_para(inlines, st, &ctx, 2.0));
+                        rendered_blocks += 1;
+                    }
+                    MarkdownBlock::CodeCard { language, code, .. } => {
+                        if rendered_code >= 1 {
+                            continue;
+                        }
+                        col = col.child(render_pinned_code_snippet(store, msg_id, rendered_code, language.as_deref(), code));
+                        rendered_code += 1;
+                        rendered_blocks += 1;
+                    }
+                    MarkdownBlock::BlockQuote(inner) => {
+                        if let Some(MarkdownBlock::Paragraph(inlines)) = inner.first() {
+                            let qst = InlineStyle { muted: true, ..base_st };
+                            let quote_v = view()
+                                .w_full()
+                                .rounded(px(6.0))
+                                .bg(P::subtle())
+                                .overflow_hidden()
+                                .flex_row()
+                                .items_stretch()
+                                .child(view().w(px(2.5)).flex_shrink_0().bg(P::quote_accent_bar()))
+                                .child(view().flex_1().min_w(px(0.0)).px(px(9.0)).py(px(5.0)).child(render_pinned_inline_para(inlines, qst, &ctx, 2.0)));
+                            col = col.child(quote_v);
+                            rendered_blocks += 1;
+                        }
+                    }
+                    MarkdownBlock::List { ordered_start, items } => {
+                        let mut lc = ui_col(3.0).w_full();
+                        for (i, item) in items.iter().take(2).enumerate() {
+                            if let Some(MarkdownBlock::Paragraph(inlines)) = item.blocks.first() {
+                                let marker = if let Some(chk) = item.checked {
+                                    if chk { "\u{2611}" } else { "\u{2610}" }.to_string()
+                                } else {
+                                    ordered_start.map_or_else(|| "\u{2022}".to_string(), |st| format!("{}.", st + i as u64))
+                                };
+                                let lst = InlineStyle { muted: item.checked == Some(true), ..base_st };
+                                lc = lc.child(
+                                    view().w_full().flex_row().items_start().gap(px(5.0))
+                                        .child(text(marker).text_size(px(body_size)).line_height(px(body_lh)).text_color(P::ink3()))
+                                        .child(view().flex_1().min_w(px(0.0)).child(render_pinned_inline_para(inlines, lst, &ctx, 2.0))),
+                                );
+                            }
+                        }
+                        col = col.child(lc);
+                        rendered_blocks += 1;
+                    }
+                    MarkdownBlock::Callout { kind, title, blocks: inner } => {
+                        let lbl = title.clone().unwrap_or_else(|| store.tr(kind.i18n_label_key()));
+                        let mut c_col = ui_col(2.0).flex_1().min_w(px(0.0))
+                            .child(ui_txt(lbl, (body_size - 0.5).max(11.5), FontWeight::SEMIBOLD, P::accent()));
+                        if let Some(MarkdownBlock::Paragraph(inlines)) = inner.first() {
+                            c_col = c_col.child(render_pinned_inline_para(inlines, InlineStyle { muted: true, ..base_st }, &ctx, 2.0));
+                        }
+                        col = col.child(
+                            view().w_full().rounded(px(6.0)).bg(P::subtle()).border_1().border_color(P::line())
+                                .overflow_hidden().flex_row().items_stretch()
+                                .child(view().w(px(2.5)).flex_shrink_0().bg(P::accent()))
+                                .child(view().flex_1().min_w(px(0.0)).px(px(9.0)).py(px(6.0)).child(c_col)),
+                        );
+                        rendered_blocks += 1;
+                    }
+                    MarkdownBlock::MathBlock(tex) => {
+                        let formatted = oarchat_markdown::format_latex_display(tex);
+                        col = col.child(
+                            view().w_full().px(px(10.0)).py(px(6.0)).rounded(px(6.0))
+                                .bg(P::subtle()).border_1().border_color(P::line())
+                                .child(text(formatted).italic().text_size(px(body_size)).line_height(px(body_lh)).text_color(P::ink()).truncate()),
+                        );
+                        rendered_blocks += 1;
+                    }
+                    MarkdownBlock::Details { summary, .. } => {
+                        let lbl = if summary.trim().is_empty() { store.tr("detailsDefaultSummary") } else { summary.clone() };
+                        col = col.child(
+                            ui_row(5.0).w_full().px(px(8.0)).py(px(5.0)).rounded(px(6.0))
+                                .bg(P::subtle()).border_1().border_color(P::line())
+                                .child(tide_icon(I::ChevronRight, 12.0, P::ink3()))
+                                .child(ui_txt(lbl, (body_size - 0.5).max(11.5), FontWeight::MEDIUM, P::ink2()).truncate()),
+                        );
+                        rendered_blocks += 1;
+                    }
+                    MarkdownBlock::Table(td) => {
+                        let summary = td.headers.iter().take(3)
+                            .map(|h| h.iter().filter_map(|n| match n { InlineNode::Text(t) | InlineNode::Code(t) => Some(t.as_str()), _ => None }).collect::<String>())
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" \u{00B7} ");
+                        if !summary.is_empty() {
+                            col = col.child(
+                                ui_row(5.0).w_full().px(px(8.0)).py(px(5.0)).rounded(px(6.0))
+                                    .bg(P::subtle()).border_1().border_color(P::line())
+                                    .child(tide_icon(I::FileSpreadsheet, 12.0, P::ink3()))
+                                    .child(text(summary).text_size(px((body_size - 0.5).max(11.5))).text_color(P::ink2()).truncate()),
+                            );
+                            rendered_blocks += 1;
+                        }
+                    }
+                    MarkdownBlock::ThematicBreak => {}
+                }
+            }
+            col
+        }))
+    };
+}

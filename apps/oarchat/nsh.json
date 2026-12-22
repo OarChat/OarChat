@@ -1,0 +1,51 @@
+{
+  "name": "OarChat",
+  "id": "com.omachat.omachatApp",
+  "version": "1.0.0",
+  "icon": "assets/brand/oarchat-app-icon.svg",
+  "rust": ".",
+  "root": "OarChatRoot",
+  "updater": {
+    "github": "OarChat/OarChat"
+  },
+  "ios": {
+    "id": "com.oarchat.app",
+    "infoPlist": {
+      "NSLocalNetworkUsageDescription": "OarChat connects to self-hosted OarChat servers on your local network.",
+      "NSPhotoLibraryAddUsageDescription": "OarChat needs permission to save photos and videos to your Photo Library."
+    },
+    "infoPlistStrings": {
+      "zh-Hans": {
+        "NSLocalNetworkUsageDescription": "OarChat 需要访问局域网以连接您自建的 OarChat 服务器。",
+        "NSPhotoLibraryAddUsageDescription": "OarChat 需要相册写入权限，以便将图片和视频保存到您的系统相册。"
+      }
+    }
+  },
+  "android": {
+    "id": "com.omachat.omachat_app",
+    "minSdk": 26
+  },
+  "window": {
+    "title": "OarChat",
+    "defaultSize": { "width": 1280, "height": 800 },
+    "defaultPosition": "center",
+    "minSize": { "width": 320, "height": 560 },
+    "restoreBounds": true
+  },
+  "schemes": ["oarchat"],
+  "capabilities": {
+    "application": true,
+    "statusBar": true,
+    "windows": true,
+    "network": {
+      "hosts": ["*"]
+    },
+    "clipboard": true,
+    "picker": true,
+    "notifications": true,
+    "openUrl": true,
+    "process": {
+      "env": ["OARCHAT_API_BASE_URL", "OARCHAT_API_CN_BASE_URL"]
+    }
+  }
+}

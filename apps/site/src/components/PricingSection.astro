@@ -1,0 +1,475 @@
+---
+import { PRICING_DATA } from '../data/pricing';
+import { SUPPORT_EMAIL, SUPPORT_MAILTO, localizePath, type Locale } from '../lib/site';
+
+interface Props {
+  locale: Locale;
+  isStandalonePage?: boolean;
+}
+
+const { locale, isStandalonePage = false } = Astro.props;
+const data = PRICING_DATA[locale];
+const isZh = locale === 'zh';
+
+// Static SSR Full 4-Tier Specification Table for SEO & GEO Citation
+const tierSpecMatrix = isZh
+  ? [
+      {
+        dim: '计费口径（净价不含 VAT/GST）',
+        sh: '$0 永久免费（AGPLv3）',
+        cFree: '$0/月 永久免费（免绑卡不冻结）',
+        cTeam: '$24/月年付（$288/年 · 月付 $29 · 创始 $199/年）',
+        cBiz: '$79/月年付（$948/年 · 月付 $99）',
+      },
+      {
+        dim: '成员人数与历史消息',
+        sh: '不限人数 · 永久历史',
+        cFree: '不限人数 · 永久历史',
+        cTeam: '不限人数 · 永久历史',
+        cBiz: '不限人数 · 永久历史',
+      },
+      {
+        dim: '部署位置与文件存储',
+        sh: '自有服务器（2 容器 Rust + PG 16）',
+        cFree: '德国/欧盟 · 5 GB R2 欧盟（20 MB/文件）',
+        cTeam: '德国/欧盟 · 100 GB R2 欧盟（250 MB/文件）',
+        cBiz: '德国/欧盟 · 500 GB R2 欧盟（500 MB/文件）',
+      },
+      {
+        dim: '消息推送与移动端锁屏通知',
+        sh: 'VAPID / UnifiedPush 免费 + 1,500 条/月中继（可选 $9/月扩容）',
+        cFree: '桌面端 + 浏览器端实时通知（不含 iOS/Android 锁屏推送）',
+        cTeam: '开箱即用 iOS / Android 官方 App 锁屏推送（不限条数）',
+        cBiz: '开箱即用 iOS / Android 官方 App 锁屏推送（不限条数）',
+      },
+      {
+        dim: '外部访客与集成扩展',
+        sh: '无限 Magic Link 外部访客 · 官方集成 · Webhook · /meet · 全量导出',
+        cFree: '10 个 Webhook · 一键 Slack 导入与全量导出',
+        cTeam: '无限单频道 Magic Link 访客 · 50 Webhook · 官方集成',
+        cBiz: '无限多频道访客 · 访客页去品牌署名 · 200 Webhook',
+      },
+      {
+        dim: 'SSO / SCIM / 备份与安全合规',
+        sh: 'SAML 2.0 / OIDC SSO · SCIM 2.0 · SIEM 导出 · 零窥探独立管理台',
+        cFree: '随时一键导出 Slack 兼容 ZIP · 零锁定',
+        cTeam: '每日异地加密备份 · 德国/欧盟 GDPR DPA',
+        cBiz: 'SAML 2.0 / OIDC SSO · SCIM · 离职一键熔断 · SIEM 导出',
+      },
+    ]
+  : [
+      {
+        dim: 'Flat Price (Net excl. VAT/GST)',
+        sh: '$0 forever (AGPLv3)',
+        cFree: '$0/mo forever (no card, never freezes)',
+        cTeam: '$24/mo billed $288/yr ($29/mo · Founding $199/yr)',
+        cBiz: '$79/mo billed $948/yr ($99/mo)',
+      },
+      {
+        dim: 'Members & Searchable History',
+        sh: 'Unlimited · Unlimited',
+        cFree: 'Unlimited · Unlimited',
+        cTeam: 'Unlimited · Unlimited',
+        cBiz: 'Unlimited · Unlimited',
+      },
+      {
+        dim: 'Hosting & File Storage',
+        sh: 'Own server (2 containers: Rust + PG 16)',
+        cFree: 'Germany/EU · 5 GB R2 EU (20 MB/file)',
+        cTeam: 'Germany/EU · 100 GB R2 EU (250 MB/file)',
+        cBiz: 'Germany/EU · 500 GB R2 EU (500 MB/file)',
+      },
+      {
+        dim: 'Notifications & Mobile Push',
+        sh: 'Free VAPID / UnifiedPush + 1,500/mo relay (opt. $9/mo pack)',
+        cFree: 'Real-time Desktop & Web alerts (mobile push on Cloud Team)',
+        cTeam: 'Unlimited native iOS & Android lock-screen push',
+        cBiz: 'Unlimited native iOS & Android lock-screen push',
+      },
+      {
+        dim: 'External Guests & Integrations',
+        sh: 'Unlimited Magic Link guests · Official integrations · Webhooks · /meet · 1-click export',
+        cFree: '10 webhooks · 1-click Slack import & ZIP export',
+        cTeam: 'Unlimited single-channel Magic Link guests · 50 webhooks · Official integrations',
+        cBiz: 'Unlimited multi-channel guests · Unbranded portal · 200 webhooks',
+      },
+      {
+        dim: 'SSO, SCIM, Backups & Compliance',
+        sh: 'SAML 2.0 / OIDC SSO · SCIM 2.0 · SIEM export · Zero-peek Admin Console',
+        cFree: '1-click Slack-compatible ZIP export anytime',
+        cTeam: 'Daily encrypted off-site backups · EU GDPR DPA',
+        cBiz: 'SAML 2.0 / OIDC SSO · SCIM · Offboarding kill-switch · SIEM export',
+      },
+    ];
+---
+
+<section
+  id="pricing"
+  class="band-ruled"
+  style="scroll-margin-top: 68px;"
+  aria-labelledby={isStandalonePage ? undefined : 'pricing-heading'}
+>
+  <div class="shell">
+    {
+      isStandalonePage ? (
+        <h2
+          id="pricing-heading"
+          style="position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;"
+        >
+          {isZh ? 'OarChat 四档透明定价：开源自托管与官方托管云' : 'OarChat 4-Tier Flat Pricing: Self-Hosted & Official Cloud'}
+        </h2>
+      ) : (
+        <div data-reveal style="max-width: 860px; margin-bottom: 28px;">
+          <div class="section-kicker">{data.kicker}</div>
+          <h2 id="pricing-heading" class="section-heading" style="text-wrap: balance;">
+            {data.heading}
+          </h2>
+          <p style="margin: 0; font-size: 15px; color: var(--ink-2); line-height: 1.72; text-wrap: pretty;">
+            {data.subtitle}
+          </p>
+        </div>
+      )
+    }
+
+    <!-- 3-Layer Frictionless $0 Entry Funnel Strip -->
+    <div data-reveal style="margin-bottom: 24px;">
+      <div class="section-kicker" style="margin-bottom: 12px;">{data.funnelTitle}</div>
+      <div class="pricing-funnel-grid">
+        {
+          data.funnelSteps.map((step) => (
+            <div class="pricing-funnel-cell" data-spotlight>
+              <div>
+                <div class="pricing-funnel-kicker">{step.step}</div>
+                <h3>{step.title}</h3>
+                <p>{step.body}</p>
+              </div>
+              {step.actionType === 'external' ? (
+                <a
+                  href={step.href}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="pricing-funnel-link"
+                >
+                  {step.actionLabel}
+                </a>
+              ) : step.actionType === 'link' ? (
+                <a href={step.href} class="pricing-funnel-link">
+                  {step.actionLabel}
+                </a>
+              ) : (
+                <button
+                  type="button"
+                  class="pricing-funnel-link"
+                  data-open-cloud-dialog={step.dialogPlan}
+                >
+                  {step.actionLabel}
+                </button>
+              )}
+            </div>
+          ))
+        }
+      </div>
+    </div>
+
+    <!-- Unlimited Ribbon + Annual/Monthly Ceramic Control -->
+    <div class="pricing-controls" data-reveal>
+      <div class="unlimited-ribbon">
+        <span class="unlimited-inf" aria-hidden="true">∞</span>
+        <span>{data.unlimitedRibbon}</span>
+      </div>
+
+      <div
+        class="ceramic-pill"
+        role="group"
+        aria-label={isZh ? '切换年付或月付周期' : 'Billing cycle'}
+        id="pricing-billing-toggle"
+      >
+        <button type="button" data-billing="annual" aria-pressed="true">
+          {data.billingAnnual}
+        </button>
+        <button type="button" data-billing="monthly" aria-pressed="false">
+          {data.billingMonthly}
+        </button>
+      </div>
+    </div>
+
+    <!-- Founding 100 Teams Lifetime Lock Banner -->
+    <div class="founding-banner" data-reveal>
+      <div class="founding-left">
+        <span class="founding-tag">{data.foundingBadge}</span>
+        <span>{data.foundingCopy}</span>
+      </div>
+      <button
+        type="button"
+        class="btn btn-sm"
+        data-open-cloud-dialog={isZh ? 'Cloud Team · 创始前 100 名锁价 $199/年（或 $19/月）' : 'Cloud Team · Founding 100 Lock ($199/yr or $19/mo)'}
+      >
+        <span>{data.foundingCta}</span>
+        <span class="btn-arrow" aria-hidden="true">→</span>
+      </button>
+    </div>
+
+    <!-- Clean 4-Column Flat Pricing Grid -->
+    <div class="pricing-grid" data-pricing-grid>
+      {
+        data.tiers.map((tier, idx) => (
+          <article
+            class={`pricing-card ${tier.featured ? 'is-featured' : ''} ${tier.id === 'self-hosted' ? 'is-oss' : ''}`}
+            data-reveal
+            data-delay={String(idx + 1)}
+            data-spotlight
+          >
+            <div class="pricing-track-row">
+              <span class="pricing-track mono">{tier.trackLabel}</span>
+              <span class="pricing-badge">{tier.badge}</span>
+            </div>
+
+            <h3 class="pricing-tier-name">{tier.name}</h3>
+            <p class="pricing-tagline">{tier.tagline}</p>
+
+            <div class="pricing-amount-row" data-price-row>
+              <span
+                class="pricing-price tabular"
+                data-annual-price={tier.annualPrice}
+                data-monthly-price={tier.monthlyPrice}
+              >
+                {tier.annualPrice}
+              </span>
+              <span class="pricing-period">{tier.period}</span>
+              {tier.strikePrice && (
+                <del class="pricing-strike tabular" data-strike-price>
+                  {tier.strikePrice}
+                </del>
+              )}
+            </div>
+
+            <div
+              class="pricing-subnote"
+              data-annual-sub={tier.annualSubnote}
+              data-monthly-sub={tier.monthlySubnote}
+              set:html={tier.annualSubnote}
+            />
+
+            <div class={`pricing-spec-bar ${tier.featured ? 'is-featured' : ''}`}>
+              <span class="pricing-spec-dot" aria-hidden="true"></span>
+              <span>{tier.specHighlight}</span>
+            </div>
+
+            <ul class="pricing-list">
+              {tier.features.map((feat) => (
+                <li>
+                  <svg class="pricing-check-svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polyline points="20 6 9 17 4 12" />
+                  </svg>
+                  <span>{feat}</span>
+                </li>
+              ))}
+            </ul>
+
+            {tier.ctaType === 'link' ? (
+              <a href={tier.ctaHref} class="btn pricing-cta">
+                <span>{tier.ctaLabel}</span>
+                <span class="btn-arrow" aria-hidden="true">→</span>
+              </a>
+            ) : (
+              <button
+                type="button"
+                class={`btn pricing-cta ${tier.primaryCta ? 'btn-primary' : ''}`}
+                data-open-cloud-dialog={tier.dialogPlan}
+              >
+                <span>{tier.ctaLabel}</span>
+                <span class="btn-arrow" aria-hidden="true">→</span>
+              </button>
+            )}
+          </article>
+        ))
+      }
+    </div>
+
+    <!-- Optional Elastic Add-Ons (R2 EU Storage & Self-Hosted Mobile Push Relay) -->
+    <div style="margin-top: 26px;" data-reveal>
+      <div class="section-kicker" style="margin-bottom: 12px;">{data.addonsTitle}</div>
+      <div class="addon-grid" style="margin-top: 0;">
+        {
+          data.addons.map((addon) => (
+            <article class="addon-card" data-spotlight>
+              <div>
+                <div class="addon-top">
+                  <div>
+                    <div class="mono" style="font-size: 11px; font-weight: 600; color: var(--accent); margin-bottom: 6px;">
+                      {addon.badge}
+                    </div>
+                    <h4 style="margin: 0 0 8px; font-size: 16px; font-weight: 640; letter-spacing: -0.02em;">
+                      {addon.title}
+                    </h4>
+                  </div>
+                  <div class="addon-price tabular">
+                    {addon.price}
+                    <small>{addon.unit}</small>
+                  </div>
+                </div>
+                <p style="margin: 0 0 12px; font-size: 13px; color: var(--ink-2); line-height: 1.6;">
+                  {addon.description}
+                </p>
+                <ul class="pricing-list" style="margin-bottom: 14px;">
+                  {addon.bullets.map((b) => (
+                    <li>
+                      <svg class="pricing-check-svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <polyline points="20 6 9 17 4 12" />
+                      </svg>
+                      <span>{b}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+              <div>
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  data-open-cloud-dialog={addon.dialogPlan}
+                >
+                  <span>{addon.ctaLabel}</span>
+                  <span class="btn-arrow" aria-hidden="true">→</span>
+                </button>
+              </div>
+            </article>
+          ))
+        }
+      </div>
+    </div>
+
+    <!-- Restrained Enterprise AGPLv3 Commercial Exemption / OEM Strip -->
+    <div class="pricing-enterprise-strip" data-reveal>
+      <div style="max-width: 760px;">
+        <strong>{data.enterpriseExemptionTitle}</strong>
+        <span style="margin-left: 8px;">{data.enterpriseExemptionBody}</span>
+      </div>
+      <a href={SUPPORT_MAILTO} class="btn btn-sm" style="white-space: nowrap;">
+        <span>{data.enterpriseExemptionCta}</span>
+        <span class="btn-arrow" aria-hidden="true">→</span>
+      </a>
+    </div>
+
+    <!-- Net USD Tax & 30-Day Refund Disclosure -->
+    <div class="pricing-tax-note" data-reveal>
+      <span>{data.taxFootnote}</span>
+    </div>
+
+    <!-- Collapsible Full-Width Static SSR 4-Tier Spec Matrix (SEO Featured Snippets & GEO Citation) -->
+    <div class="pricing-matrix-box" data-reveal>
+      <details class="bench-table-disclosure pricing-disclosure">
+        <summary>
+          <span>
+            {isZh
+              ? '展开 4 档位完整权益与配额明细表（自托管 $0 · Cloud Free 5 GB · Cloud Team · Cloud Business）'
+              : 'Expand full 4-tier specification matrix (Self-Hosted $0 · Cloud Free 5 GB · Cloud Team · Cloud Business)'}
+          </span>
+          <span class="bench-disclosure-caret" aria-hidden="true">▾</span>
+        </summary>
+        <div class="bench-mini-table-wrap">
+          <table class="bench-mini-table pricing-spec-table">
+            <caption class="sr-only">
+              {isZh
+                ? 'OarChat 开源自托管与官方托管云四档位完整价格、存储配额、推送与安全能力对比表'
+                : 'Complete OarChat Self-Hosted and Official Cloud 4-tier specification matrix'}
+            </caption>
+            <thead>
+              <tr>
+                <th scope="col">{isZh ? '权益与配额维度' : 'Capability / Quota'}</th>
+                <th scope="col">{isZh ? '开源自托管 (AGPLv3)' : 'Self-Hosted (AGPLv3)'}</th>
+                <th scope="col">Cloud Free</th>
+                <th scope="col" class="col-oarchat">Cloud Team</th>
+                <th scope="col">Cloud Business</th>
+              </tr>
+            </thead>
+            <tbody>
+              {
+                tierSpecMatrix.map((r) => (
+                  <tr>
+                    <th scope="row">{r.dim}</th>
+                    <td class="tabular">{r.sh}</td>
+                    <td class="tabular">{r.cFree}</td>
+                    <td class="col-oarchat tabular">{r.cTeam}</td>
+                    <td class="tabular">{r.cBiz}</td>
+                  </tr>
+                ))
+              }
+            </tbody>
+          </table>
+        </div>
+      </details>
+    </div>
+
+    <!-- Zero Vendor Lock-In Guarantee + Direct Support Email + Pricing Markdown Link -->
+    <div class="lockin-strip" data-reveal>
+      <span>{data.lockinText}</span>
+      <div class="lockin-actions">
+        <a href={SUPPORT_MAILTO} class="lockin-support-link">
+          <span>{isZh ? '联系客服：' : 'Support: '}</span>
+          <span class="mono">{SUPPORT_EMAIL}</span>
+        </a>
+        <a
+          href={`${localizePath('/docs/', locale)}#quickstart`}
+          style="font-weight: 600; color: var(--accent); white-space: nowrap;"
+        >
+          {data.lockinAction}
+        </a>
+        <a
+          href="/pricing.md"
+          class="compare-hub-md mono"
+          title={isZh ? '纯 Markdown 定价单（供采购评估与 AI 引用）' : 'Raw Markdown pricing sheet for procurement & AI agents'}
+        >
+          pricing.md ↗
+        </a>
+      </div>
+    </div>
+  </div>
+</section>
+
+<script is:inline>
+  (function () {
+    var billingToggle = document.getElementById('pricing-billing-toggle');
+    var grids = document.querySelectorAll('[data-pricing-grid]');
+
+    if (billingToggle && grids.length) {
+      var billingBtns = billingToggle.querySelectorAll('[data-billing]');
+      billingBtns.forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var mode = btn.getAttribute('data-billing') || 'annual';
+          billingBtns.forEach(function (b) {
+            b.setAttribute('aria-pressed', b === btn ? 'true' : 'false');
+          });
+
+          grids.forEach(function (grid) {
+            grid.querySelectorAll('[data-price-row]').forEach(function (row) {
+              row.classList.add('is-swapping');
+              var priceEl = row.querySelector('[data-annual-price]');
+              var strikeEl = row.querySelector('[data-strike-price]');
+              var card = row.closest('.pricing-card');
+              var subEl = card && card.querySelector('[data-annual-sub]');
+
+              setTimeout(function () {
+                if (priceEl) {
+                  priceEl.textContent =
+                    mode === 'annual'
+                      ? priceEl.getAttribute('data-annual-price')
+                      : priceEl.getAttribute('data-monthly-price');
+                }
+                if (strikeEl) {
+                  strikeEl.hidden = mode !== 'annual';
+                }
+                if (subEl) {
+                  subEl.innerHTML =
+                    mode === 'annual'
+                      ? subEl.getAttribute('data-annual-sub') || ''
+                      : subEl.getAttribute('data-monthly-sub') || '';
+                }
+                row.classList.remove('is-swapping');
+              }, 110);
+            });
+          });
+        });
+      });
+    }
+  })();
+</script>

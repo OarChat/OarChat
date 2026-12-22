@@ -1,0 +1,21 @@
+[workspace]
+resolver = "3"
+members = [
+    "backend",
+    "crates/oarchat-protocol",
+    "crates/oarchat-license",
+    "crates/oarchat-push-relay",
+    "crates/oarchat-design-guard",
+    "crates/xtask",
+]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.97"
+license = "AGPL-3.0-only"
+repository = "https://github.com/OarChat/OarChat"
+homepage = "https://oarchat.com"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"

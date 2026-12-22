@@ -1,0 +1,1204 @@
+use crate::traits::{CoreError, CoreResult, LocalDraftRecord, LocalStore, OutboxEntry};
+use oarchat_protocol::{ChannelDto, MessageDto};
+use rusqlite::{CachedStatement, Connection, OptionalExtension, Params, Transaction, params};
+use serde::{Serialize, de::DeserializeOwned};
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
+use uuid::Uuid;
+
+fn se(e: rusqlite::Error) -> CoreError {
+    CoreError::Storage(e.to_string())
+}
+fn pe(e: serde_json::Error) -> CoreError {
+    CoreError::Protocol(e.to_string())
+}
+fn to_json<T: Serialize>(v: &T) -> CoreResult<String> {
+    serde_json::to_string(v).map_err(pe)
+}
+fn prep<'a>(c: &'a Connection, sql: &str) -> CoreResult<CachedStatement<'a>> {
+    c.prepare_cached(sql).map_err(se)
+}
+
+fn has_col(c: &Connection, tbl: &str, col: &str) -> CoreResult<bool> {
+    let mut s = c
+        .prepare(&format!("PRAGMA table_info({tbl})"))
+        .map_err(se)?;
+    let rows = s.query_map([], |r| r.get::<_, String>(1)).map_err(se)?;
+    Ok(rows.flatten().any(|n| n == col))
+}
+
+macro_rules! sql_consts { ($($k:ident : $v:literal);* $(;)?) => { $(const $k: &str = $v;)* }; }
+sql_consts!(
+    S_PRAGMAS: "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=134217728; PRAGMA foreign_keys=ON;";
+    S_SCHEMA: "CREATE TABLE IF NOT EXISTS channels(id TEXT PRIMARY KEY,workspace_id TEXT NOT NULL,name TEXT NOT NULL,sort_index INTEGER NOT NULL DEFAULT 0,payload_json TEXT NOT NULL); DROP INDEX IF EXISTS idx_channels_workspace; CREATE INDEX IF NOT EXISTS idx_channels_workspace_name ON channels(workspace_id,name); CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY,channel_id TEXT NOT NULL,parent_id TEXT,seq INTEGER NOT NULL,body_text TEXT NOT NULL,payload_json TEXT NOT NULL); DROP INDEX IF EXISTS idx_messages_ch_seq; CREATE INDEX IF NOT EXISTS idx_messages_ch_root_seq ON messages(channel_id,seq DESC) WHERE parent_id IS NULL; CREATE INDEX IF NOT EXISTS idx_messages_parent_id ON messages(parent_id) WHERE parent_id IS NOT NULL; CREATE INDEX IF NOT EXISTS idx_messages_channel_id ON messages(channel_id); CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(body_text); CREATE TABLE IF NOT EXISTS deleted_message_tombstones(message_id TEXT PRIMARY KEY,deleted_at INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS outbox(client_msg_id TEXT PRIMARY KEY,channel_id TEXT NOT NULL DEFAULT '',created_at TEXT NOT NULL,payload_json TEXT NOT NULL); CREATE INDEX IF NOT EXISTS idx_outbox_created ON outbox(created_at); CREATE TABLE IF NOT EXISTS drafts(channel_id TEXT PRIMARY KEY,payload_json TEXT NOT NULL); CREATE TABLE IF NOT EXISTS preferences(key TEXT PRIMARY KEY,value TEXT NOT NULL);";
+    S_IDX_MSG_EXTRA: "CREATE INDEX IF NOT EXISTS idx_messages_parent_id ON messages(parent_id) WHERE parent_id IS NOT NULL; CREATE INDEX IF NOT EXISTS idx_messages_channel_id ON messages(channel_id);";
+    S_UPG_TOMBSTONES: "CREATE TABLE IF NOT EXISTS deleted_message_tombstones(message_id TEXT PRIMARY KEY,deleted_at INTEGER NOT NULL DEFAULT 0);";
+    S_UPG_CH_SORT: "ALTER TABLE channels ADD COLUMN sort_index INTEGER NOT NULL DEFAULT 0;";
+    S_IDX_CH_SORT: "CREATE INDEX IF NOT EXISTS idx_channels_workspace_sort ON channels(workspace_id,sort_index,name)";
+    S_UPG_OB: "ALTER TABLE outbox ADD COLUMN channel_id TEXT NOT NULL DEFAULT ''; UPDATE outbox SET channel_id=COALESCE(json_extract(payload_json,'$.channel_id'),'') WHERE channel_id='';";
+    S_IDX_OB: "CREATE INDEX IF NOT EXISTS idx_outbox_channel_created ON outbox(channel_id,created_at)";
+    S_UPG_FTS: "DROP TABLE messages_fts; CREATE VIRTUAL TABLE messages_fts USING fts5(body_text); INSERT INTO messages_fts(rowid,body_text) SELECT rowid,body_text FROM messages WHERE body_text!='';";
+    S_UP_CH: "INSERT INTO channels(id,workspace_id,name,sort_index,payload_json) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(id) DO UPDATE SET workspace_id=excluded.workspace_id,name=excluded.name,sort_index=excluded.sort_index,payload_json=excluded.payload_json";
+    S_UP_CH_KEEP: "INSERT INTO channels(id,workspace_id,name,sort_index,payload_json) VALUES(?1,?2,?3,COALESCE((SELECT MAX(sort_index)+1 FROM channels WHERE workspace_id=?2),0),?4) ON CONFLICT(id) DO UPDATE SET workspace_id=excluded.workspace_id,name=excluded.name,payload_json=excluded.payload_json";
+    S_LS_CH: "SELECT payload_json FROM channels WHERE workspace_id=?1 ORDER BY sort_index ASC,name ASC";
+    S_EX_MSG: "SELECT rowid,body_text,payload_json FROM messages WHERE id=?1";
+    S_UP_MSG: "INSERT INTO messages(id,channel_id,parent_id,seq,body_text,payload_json) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(id) DO UPDATE SET seq=excluded.seq,body_text=excluded.body_text,payload_json=excluded.payload_json RETURNING rowid";
+    S_DEL_FTS: "DELETE FROM messages_fts WHERE rowid=?1";
+    S_INS_FTS: "INSERT INTO messages_fts(rowid,body_text) VALUES(?1,?2)";
+    S_DEL_MSG: "DELETE FROM messages WHERE rowid=?1";
+    S_LS_MSG: "SELECT payload_json FROM (SELECT seq,payload_json FROM messages WHERE channel_id=?1 AND parent_id IS NULL ORDER BY seq DESC LIMIT ?2) ORDER BY seq ASC";
+    S_SRCH: "SELECT m.payload_json FROM (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?1 ORDER BY rowid DESC LIMIT ?2) f JOIN messages m ON m.rowid=f.rowid ORDER BY m.seq DESC LIMIT ?3";
+    S_PRUNE: "SELECT rowid, id FROM messages WHERE channel_id=?1 AND parent_id IS NULL ORDER BY seq DESC LIMIT -1 OFFSET ?2";
+    S_PRUNE_REPLIES: "SELECT rowid FROM messages WHERE channel_id=?1 AND parent_id=?2";
+    S_PRUNE_ORPHAN_REPLIES: "SELECT rowid FROM messages WHERE channel_id=?1 AND parent_id IS NOT NULL AND parent_id NOT IN (SELECT id FROM messages WHERE channel_id=?1 AND parent_id IS NULL)";
+    S_UP_OB: "INSERT INTO outbox(client_msg_id,channel_id,created_at,payload_json) VALUES(?1,?2,?3,?4) ON CONFLICT(client_msg_id) DO UPDATE SET channel_id=excluded.channel_id,payload_json=excluded.payload_json";
+    S_LS_OB: "SELECT payload_json FROM outbox ORDER BY created_at ASC";
+    S_LS_OB_CH: "SELECT payload_json FROM outbox WHERE channel_id=?1 ORDER BY created_at ASC";
+    S_ADOPT_OB: "UPDATE outbox SET channel_id=?2,payload_json=?3 WHERE client_msg_id=?1";
+    S_UP_DR: "INSERT INTO drafts(channel_id,payload_json) VALUES(?1,?2) ON CONFLICT(channel_id) DO UPDATE SET payload_json=excluded.payload_json";
+    S_SEED_DR: "INSERT OR IGNORE INTO drafts(channel_id,payload_json) VALUES(?1,?2)";
+    S_UP_PREF: "INSERT INTO preferences(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value";
+    S_CLEAR_MSG_CACHE: "DELETE FROM messages; DELETE FROM messages_fts;";
+    S_CLEAR: "DELETE FROM channels; DELETE FROM messages; DELETE FROM messages_fts; DELETE FROM deleted_message_tombstones; DELETE FROM outbox; DELETE FROM drafts;";
+);
+
+pub struct SqliteLocalStore {
+    conn: Mutex<Connection>,
+}
+
+macro_rules! sql_methods {
+    ($($vis:vis fn $n:ident($($a:tt)*) -> $r:ty => $b:expr;)*) => { $($vis fn $n($($a)*) -> $r { $b })* };
+}
+
+impl SqliteLocalStore {
+    pub fn open(path: &Path) -> CoreResult<Self> {
+        #[cfg(unix)]
+        let ioe = |e: std::io::Error| CoreError::Storage(e.to_string());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            // Pre-create the database file with 0o600 BEFORE SQLite opens it (M44)
+            // so there is no creation-time window where cache data is world-readable.
+            std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(path)
+                .map_err(ioe)?;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(ioe)?;
+        }
+        let store = Self::init(Connection::open(path).map_err(se)?)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let restrict = |p: &Path| -> CoreResult<()> {
+                if p.exists() {
+                    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600))
+                        .map_err(ioe)?;
+                }
+                Ok(())
+            };
+            restrict(path)?;
+            let mut wal = path.as_os_str().to_os_string();
+            wal.push("-wal");
+            restrict(Path::new(&wal))?;
+            let mut shm = path.as_os_str().to_os_string();
+            shm.push("-shm");
+            restrict(Path::new(&shm))?;
+        }
+        Ok(store)
+    }
+
+    pub fn open_in_memory() -> CoreResult<Self> {
+        Self::init(Connection::open_in_memory().map_err(se)?)
+    }
+
+    fn init(c: Connection) -> CoreResult<Self> {
+        c.execute_batch(S_PRAGMAS).map_err(se)?;
+        let ver = c
+            .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0);
+        if ver >= 6 {
+            return Ok(Self {
+                conn: Mutex::new(c),
+            });
+        }
+        c.execute_batch(S_SCHEMA).map_err(se)?;
+        if !has_col(&c, "channels", "sort_index")? {
+            c.execute_batch(S_UPG_CH_SORT).map_err(se)?;
+        }
+        c.execute(S_IDX_CH_SORT, []).map_err(se)?;
+        if !has_col(&c, "outbox", "channel_id")? {
+            c.execute_batch(S_UPG_OB).map_err(se)?;
+        }
+        c.execute(S_IDX_OB, []).map_err(se)?;
+        if has_col(&c, "messages_fts", "message_id")? {
+            c.execute_batch(S_UPG_FTS).map_err(se)?;
+        }
+        c.execute_batch(S_UPG_TOMBSTONES).map_err(se)?;
+        c.execute_batch(S_IDX_MSG_EXTRA).map_err(se)?;
+        c.execute_batch("PRAGMA user_version = 6;").map_err(se)?;
+        Ok(Self {
+            conn: Mutex::new(c),
+        })
+    }
+
+    fn lock(&self) -> CoreResult<MutexGuard<'_, Connection>> {
+        self.conn
+            .lock()
+            .map_err(|_| CoreError::Storage("sqlite mutex poisoned".into()))
+    }
+    fn with_tx<T>(&self, f: impl FnOnce(&Transaction<'_>) -> CoreResult<T>) -> CoreResult<T> {
+        let mut c = self.lock()?;
+        let tx = c.transaction().map_err(se)?;
+        let out = f(&tx)?;
+        tx.commit().map_err(se)?;
+        Ok(out)
+    }
+    fn exec<P: Params>(&self, sql: &str, p: P) -> CoreResult<()> {
+        let c = self.lock()?;
+        prep(&c, sql)?.execute(p).map_err(se).map(|_| ())
+    }
+    fn q_opt<P: Params>(&self, sql: &str, p: P) -> CoreResult<Option<String>> {
+        let c = self.lock()?;
+        prep(&c, sql)?
+            .query_row(p, |r| r.get(0))
+            .optional()
+            .map_err(se)
+    }
+    fn q_json<T: DeserializeOwned, P: Params>(&self, sql: &str, p: P) -> CoreResult<Vec<T>> {
+        let raw: Vec<String> = {
+            let c = self.lock()?;
+            let mut s = prep(&c, sql)?;
+            let rows = s.query_map(p, |r| r.get(0)).map_err(se)?;
+            rows.collect::<Result<_, _>>().map_err(se)?
+        };
+        raw.into_iter()
+            .map(|j| serde_json::from_str(&j).map_err(pe))
+            .collect()
+    }
+    fn batch4<T>(
+        &self,
+        items: &[T],
+        sql: &str,
+        f: impl Fn(&T) -> CoreResult<(String, String, String, String)>,
+    ) -> CoreResult<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let rows: Vec<_> = items.iter().map(f).collect::<CoreResult<_>>()?;
+        self.with_tx(|tx| {
+            let mut s = prep(tx, sql)?;
+            for (a, b, c, d) in &rows {
+                s.execute(params![a, b, c, d]).map_err(se)?;
+            }
+            Ok(())
+        })
+    }
+    fn delete_channel_data_tx(tx: &Transaction<'_>, cid_str: &str) -> CoreResult<()> {
+        let rids: Vec<i64> = {
+            let mut s = prep(tx, "SELECT rowid FROM messages WHERE channel_id=?1")?;
+            let rows = s.query_map(params![cid_str], |r| r.get(0)).map_err(se)?;
+            rows.collect::<Result<_, _>>().map_err(se)?
+        };
+        if !rids.is_empty() {
+            let mut df = prep(tx, S_DEL_FTS)?;
+            for r in &rids {
+                df.execute(params![r]).map_err(se)?;
+            }
+            prep(tx, "DELETE FROM messages WHERE channel_id=?1")?
+                .execute(params![cid_str])
+                .map_err(se)?;
+        }
+        prep(tx, "DELETE FROM drafts WHERE channel_id=?1")?
+            .execute(params![cid_str])
+            .map_err(se)?;
+        prep(tx, "DELETE FROM outbox WHERE channel_id=?1")?
+            .execute(params![cid_str])
+            .map_err(se)?;
+        prep(tx, "DELETE FROM channels WHERE id=?1")?
+            .execute(params![cid_str])
+            .map_err(se)?;
+        Ok(())
+    }
+}
+
+impl LocalStore for SqliteLocalStore {
+    sql_methods! {
+        fn upsert_channels(&self, chs: &[ChannelDto]) -> CoreResult<()> => {
+            if chs.is_empty() {
+                return Ok(());
+            }
+            if chs.len() == 1 {
+                let c = &chs[0];
+                return self.exec(S_UP_CH_KEEP, params![c.id.to_string(), c.workspace_id.to_string(), c.name.as_str(), to_json(c)?]);
+            }
+            let rows: Vec<_> = chs
+                .iter()
+                .enumerate()
+                .map(|(idx, c)| Ok((c.id.to_string(), c.workspace_id.to_string(), c.name.clone(), idx as i64, to_json(c)?)))
+                .collect::<CoreResult<_>>()?;
+            self.with_tx(|tx| {
+                let mut s = prep(tx, S_UP_CH)?;
+                for (id, w, name, idx, json) in &rows {
+                    s.execute(params![id, w, name, idx, json]).map_err(se)?;
+                }
+                Ok(())
+            })
+        };
+        fn purge_channel(&self, ch: Uuid) -> CoreResult<()> => {
+            let cid = ch.to_string();
+            self.with_tx(|tx| Self::delete_channel_data_tx(tx, &cid))
+        };
+        fn remove_channel_listing(&self, ch: Uuid) -> CoreResult<()> => {
+            self.exec("DELETE FROM channels WHERE id=?1", params![ch.to_string()])
+        };
+        fn clear_channel_messages_up_to(&self, ch: Uuid, max_seq: i64) -> CoreResult<()> => {
+            let cid = ch.to_string();
+            self.with_tx(|tx| {
+                let rids: Vec<i64> = {
+                    let mut s = prep(tx, "SELECT rowid FROM messages WHERE channel_id=?1 AND seq<=?2")?;
+                    let rows = s.query_map(params![&cid, max_seq], |r| r.get(0)).map_err(se)?;
+                    rows.collect::<Result<_, _>>().map_err(se)?
+                };
+                if !rids.is_empty() {
+                    let mut df = prep(tx, S_DEL_FTS)?;
+                    for r in &rids {
+                        df.execute(params![r]).map_err(se)?;
+                    }
+                    prep(tx, "DELETE FROM messages WHERE channel_id=?1 AND seq<=?2")?
+                        .execute(params![&cid, max_seq])
+                        .map_err(se)?;
+                }
+                Ok(())
+            })
+        };
+        fn list_channels(&self, ws: Uuid) -> CoreResult<Vec<ChannelDto>> => self.q_json(S_LS_CH, params![ws.to_string()]);
+        fn list_channel_messages(&self, ch: Uuid, lim: usize) -> CoreResult<Vec<MessageDto>> => self.q_json(S_LS_MSG, params![ch.to_string(), lim as i64]);
+        fn enqueue_outbox(&self, e: &OutboxEntry) -> CoreResult<()> => self.enqueue_outbox_batch(std::slice::from_ref(e));
+        fn enqueue_outbox_batch(&self, es: &[OutboxEntry]) -> CoreResult<()> => self.batch4(es, S_UP_OB, |e| Ok((e.client_msg_id.to_string(), e.channel_id.to_string(), e.created_at.to_rfc3339(), to_json(e)?)));
+        fn list_outbox(&self) -> CoreResult<Vec<OutboxEntry>> => self.q_json(S_LS_OB, []);
+        fn list_outbox_for_channel(&self, ch: Uuid) -> CoreResult<Vec<OutboxEntry>> => self.q_json(S_LS_OB_CH, params![ch.to_string()]);
+        fn remove_outbox(&self, cid: Uuid) -> CoreResult<()> => self.exec("DELETE FROM outbox WHERE client_msg_id=?1", params![cid.to_string()]);
+        fn count_outbox(&self) -> CoreResult<usize> => { let c = self.lock()?; Ok(prep(&c, "SELECT COUNT(*) FROM outbox")?.query_row([], |r| r.get::<_, i64>(0)).map_err(se)?.max(0) as usize) };
+        fn save_draft(&self, d: &LocalDraftRecord) -> CoreResult<()> => self.exec(S_UP_DR, params![d.channel_id.to_string(), to_json(d)?]);
+        fn load_draft(&self, ch: Uuid) -> CoreResult<Option<LocalDraftRecord>> => self.q_opt("SELECT payload_json FROM drafts WHERE channel_id=?1", params![ch.to_string()])?.map(|j| serde_json::from_str(&j).map_err(pe)).transpose();
+        fn delete_draft(&self, ch: Uuid) -> CoreResult<()> => self.exec("DELETE FROM drafts WHERE channel_id=?1", params![ch.to_string()]);
+        fn set_preference(&self, k: &str, v: &str) -> CoreResult<()> => self.exec(S_UP_PREF, params![k, v]);
+        fn get_preference(&self, k: &str) -> CoreResult<Option<String>> => self.q_opt("SELECT value FROM preferences WHERE key=?1", params![k]);
+        fn search_local_messages(&self, q: &str, lim: usize) -> CoreResult<Vec<MessageDto>> => {
+            let t = q.trim();
+            if t.is_empty() || lim == 0 { Ok(Vec::new()) } else { self.q_json(S_SRCH, params![format!("\"{}\"", t.replace('"', "\"\"")), lim.saturating_mul(4).max(200) as i64, lim as i64]) }
+        };
+        fn clear_message_cache(&self) -> CoreResult<()> => self.with_tx(|tx| {
+            tx.execute_batch(S_CLEAR_MSG_CACHE).map_err(se)
+        });
+        fn clear_all(&self) -> CoreResult<()> => self.with_tx(|tx| {
+            tx.execute_batch(S_CLEAR).map_err(se)?;
+            tx.execute("DELETE FROM preferences WHERE key!=?1", params![crate::legacy_migration::MIGRATION_PREF_KEY]).map_err(se).map(|_| ())
+        });
+        fn reset_for_owner(&self, owner_pref_key: &str, owner_value: &str, adopted_pref_key: &str) -> CoreResult<()> => self.with_tx(|tx| {
+            tx.execute_batch(S_CLEAR).map_err(se)?;
+            tx.execute("DELETE FROM preferences WHERE key!=?1", params![crate::legacy_migration::MIGRATION_PREF_KEY]).map_err(se)?;
+            prep(tx, S_UP_PREF)?.execute(params![adopted_pref_key, "1"]).map_err(se)?;
+            prep(tx, S_UP_PREF)?.execute(params![owner_pref_key, owner_value]).map_err(se)?;
+            Ok(())
+        });
+    }
+
+    fn sync_workspace_channels(&self, ws: Uuid, chs: &[ChannelDto]) -> CoreResult<Vec<Uuid>> {
+        let ws_str = ws.to_string();
+        let keep_rows: Vec<(Uuid, String, String, String, String)> = chs
+            .iter()
+            .filter(|c| c.workspace_id == ws)
+            .map(|c| {
+                Ok((
+                    c.id,
+                    c.id.to_string(),
+                    c.workspace_id.to_string(),
+                    c.name.clone(),
+                    to_json(c)?,
+                ))
+            })
+            .collect::<CoreResult<_>>()?;
+        let keep_ids: std::collections::HashSet<Uuid> =
+            keep_rows.iter().map(|(id, ..)| *id).collect();
+        self.with_tx(|tx| {
+            let existing_ids: Vec<String> = {
+                let mut s = prep(tx, "SELECT id FROM channels WHERE workspace_id=?1")?;
+                let rows = s.query_map(params![&ws_str], |r| r.get(0)).map_err(se)?;
+                rows.collect::<Result<_, _>>().map_err(se)?
+            };
+            let mut removed = Vec::new();
+            for raw_id in existing_ids {
+                let parsed = Uuid::parse_str(&raw_id).ok();
+                if parsed.is_none_or(|id| !keep_ids.contains(&id)) {
+                    Self::delete_channel_data_tx(tx, &raw_id)?;
+                    if let Some(id) = parsed {
+                        removed.push(id);
+                    }
+                }
+            }
+            if !keep_rows.is_empty() {
+                let mut up = prep(tx, S_UP_CH)?;
+                for (idx, (_, id, w, name, json)) in keep_rows.iter().enumerate() {
+                    up.execute(params![id, w, name, idx as i64, json])
+                        .map_err(se)?;
+                }
+            }
+            Ok(removed)
+        })
+    }
+
+    fn upsert_messages(&self, msgs: &[MessageDto]) -> CoreResult<()> {
+        if msgs.is_empty() {
+            return Ok(());
+        }
+        let rows: Vec<_> = msgs
+            .iter()
+            .map(|m| {
+                let bt = m
+                    .body
+                    .get("search_text")
+                    .or_else(|| m.body.get("text"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                Ok((
+                    m.id.to_string(),
+                    m.channel_id.to_string(),
+                    m.parent_id.map(|i| i.to_string()),
+                    m.seq,
+                    bt,
+                    to_json(m)?,
+                ))
+            })
+            .collect::<CoreResult<_>>()?;
+        self.with_tx(|tx| {
+            let (mut ex, mut up) = (prep(tx, S_EX_MSG)?, prep(tx, S_UP_MSG)?);
+            let (mut df, mut inf) = (prep(tx, S_DEL_FTS)?, prep(tx, S_INS_FTS)?);
+            let mut is_del = prep(
+                tx,
+                "SELECT 1 FROM deleted_message_tombstones WHERE message_id=?1",
+            )?;
+            for (id, ch, pid, seq, bt, json) in &rows {
+                if is_del
+                    .query_row(params![id], |_| Ok(()))
+                    .optional()
+                    .map_err(se)?
+                    .is_some()
+                    || pid.as_deref().is_some_and(|p| {
+                        is_del
+                            .query_row(params![p], |_| Ok(()))
+                            .optional()
+                            .ok()
+                            .flatten()
+                            .is_some()
+                    })
+                {
+                    continue;
+                }
+                let prev: Option<(i64, String, String)> = ex
+                    .query_row(params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .optional()
+                    .map_err(se)?;
+                if prev
+                    .as_ref()
+                    .is_some_and(|(_, pb, pj)| pj == json && pb == bt)
+                {
+                    continue;
+                }
+                let rid: i64 = up
+                    .query_row(params![id, ch, pid, seq, bt, json], |r| r.get(0))
+                    .map_err(se)?;
+                if prev.as_ref().is_none_or(|(_, pb, _)| pb != bt) {
+                    if prev.is_some() {
+                        df.execute(params![rid]).map_err(se)?;
+                    }
+                    if !bt.is_empty() {
+                        inf.execute(params![rid, bt]).map_err(se)?;
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn delete_message(&self, message_id: Uuid) -> CoreResult<()> {
+        let mid_str = message_id.to_string();
+        let now_ts = chrono::Utc::now().timestamp();
+        self.with_tx(|tx| {
+            let rows: Vec<(i64, String)> = {
+                let mut s = prep(tx, "SELECT rowid, id FROM messages WHERE id=?1 OR parent_id=?1")?;
+                let iter = s
+                    .query_map(params![&mid_str], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .map_err(se)?;
+                iter.collect::<Result<_, _>>().map_err(se)?
+            };
+            let (mut df, mut dm) = (prep(tx, S_DEL_FTS)?, prep(tx, S_DEL_MSG)?);
+            let mut ins_tomb = prep(
+                tx,
+                "INSERT OR IGNORE INTO deleted_message_tombstones(message_id,deleted_at) VALUES(?1,?2)",
+            )?;
+            ins_tomb.execute(params![&mid_str, now_ts]).map_err(se)?;
+            for (rid, id_str) in &rows {
+                df.execute(params![rid]).map_err(se)?;
+                dm.execute(params![rid]).map_err(se)?;
+                ins_tomb.execute(params![id_str, now_ts]).map_err(se)?;
+            }
+            prep(
+                tx,
+                "DELETE FROM deleted_message_tombstones WHERE rowid NOT IN (SELECT rowid FROM deleted_message_tombstones ORDER BY rowid DESC LIMIT 2048)",
+            )?
+            .execute([])
+            .map_err(se)?;
+            Ok(())
+        })
+    }
+
+    fn list_deleted_message_ids(&self) -> CoreResult<Vec<Uuid>> {
+        let c = self.lock()?;
+        // Keep the newest 2048 tombstones but return them oldest → newest, so callers
+        // inserting into a bounded FIFO evict the oldest entries, not the newest.
+        let mut s = prep(
+            &c,
+            "SELECT message_id FROM (SELECT rowid AS r, message_id FROM deleted_message_tombstones \
+             ORDER BY rowid DESC LIMIT 2048) ORDER BY r ASC",
+        )?;
+        let rows = s.query_map([], |r| r.get::<_, String>(0)).map_err(se)?;
+        Ok(rows
+            .flatten()
+            .filter_map(|raw| Uuid::parse_str(&raw).ok())
+            .collect())
+    }
+
+    fn is_message_deleted(&self, message_id: Uuid) -> CoreResult<bool> {
+        let c = self.lock()?;
+        Ok(prep(
+            &c,
+            "SELECT 1 FROM deleted_message_tombstones WHERE message_id=?1",
+        )?
+        .query_row(params![message_id.to_string()], |_| Ok(()))
+        .optional()
+        .map_err(se)?
+        .is_some())
+    }
+
+    fn has_any_user_data(&self) -> CoreResult<bool> {
+        let c = self.lock()?;
+        let has: i64 = prep(
+            &c,
+            "SELECT (EXISTS(SELECT 1 FROM messages) OR EXISTS(SELECT 1 FROM drafts) OR EXISTS(SELECT 1 FROM outbox) OR EXISTS(SELECT 1 FROM channels))",
+        )?
+        .query_row([], |r| r.get(0))
+        .map_err(se)?;
+        Ok(has != 0)
+    }
+
+    fn prune_channel_messages(&self, ch: Uuid, keep: usize) -> CoreResult<usize> {
+        self.with_tx(|tx| {
+            let ch_s = ch.to_string();
+            let mut s = prep(tx, S_PRUNE)?;
+            let roots: Vec<(i64, String)> = s
+                .query_map(params![&ch_s, keep as i64], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(se)?
+                .flatten()
+                .collect();
+            let mut rids_to_del: Vec<i64> = Vec::with_capacity(roots.len());
+            if !roots.is_empty() {
+                let mut sr = prep(tx, S_PRUNE_REPLIES)?;
+                for (rowid, root_id) in &roots {
+                    rids_to_del.push(*rowid);
+                    let child_rids: Vec<i64> = sr
+                        .query_map(params![&ch_s, root_id], |r| r.get(0))
+                        .map_err(se)?
+                        .flatten()
+                        .collect();
+                    rids_to_del.extend(child_rids);
+                }
+            }
+            if !rids_to_del.is_empty() {
+                let (mut df, mut dm) = (prep(tx, S_DEL_FTS)?, prep(tx, S_DEL_MSG)?);
+                for r in &rids_to_del {
+                    df.execute(params![r]).map_err(se)?;
+                    dm.execute(params![r]).map_err(se)?;
+                }
+            }
+            // Also prune any orphaned replies whose parent root was previously evicted.
+            let orphan_rids: Vec<i64> = prep(tx, S_PRUNE_ORPHAN_REPLIES)?
+                .query_map(params![&ch_s], |r| r.get(0))
+                .map_err(se)?
+                .flatten()
+                .collect();
+            if !orphan_rids.is_empty() {
+                let (mut df, mut dm) = (prep(tx, S_DEL_FTS)?, prep(tx, S_DEL_MSG)?);
+                for r in &orphan_rids {
+                    df.execute(params![r]).map_err(se)?;
+                    dm.execute(params![r]).map_err(se)?;
+                }
+            }
+            Ok(rids_to_del.len() + orphan_rids.len())
+        })
+    }
+
+    fn adopt_outbox_owner(&self, owner: Uuid) -> CoreResult<usize> {
+        self.with_tx(|tx| {
+            let raw: Vec<String> = prep(tx, S_LS_OB)?
+                .query_map([], |r| r.get(0))
+                .map_err(se)?
+                .collect::<Result<_, _>>()
+                .map_err(se)?;
+            let (mut upd, mut n) = (prep(tx, S_ADOPT_OB)?, 0usize);
+            for j in raw {
+                let mut e: OutboxEntry = serde_json::from_str(&j).map_err(pe)?;
+                if e.user_id.is_none() {
+                    e.user_id = Some(owner);
+                    upd.execute(params![
+                        e.client_msg_id.to_string(),
+                        e.channel_id.to_string(),
+                        to_json(&e)?
+                    ])
+                    .map_err(se)?;
+                    n += 1;
+                }
+            }
+            Ok(n)
+        })
+    }
+
+    fn seed_drafts_if_absent(&self, drafts: &[LocalDraftRecord]) -> CoreResult<Vec<Uuid>> {
+        if drafts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows: Vec<_> = drafts
+            .iter()
+            .map(|d| Ok((d.channel_id, d.channel_id.to_string(), to_json(d)?)))
+            .collect::<CoreResult<_>>()?;
+        self.with_tx(|tx| {
+            let (mut s, mut out) = (prep(tx, S_SEED_DR)?, Vec::new());
+            for (cid, cs, json) in &rows {
+                if s.execute(params![cs, json]).map_err(se)? > 0 {
+                    out.push(*cid);
+                }
+            }
+            Ok(out)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+
+    #[test]
+    fn sqlite_wal_fts5_roundtrips_outbox_drafts_and_local_search() {
+        let store = SqliteLocalStore::open_in_memory().expect("in-memory sqlite");
+        let ch = Uuid::new_v4();
+        let msg_id = Uuid::new_v4();
+        let now = Utc::now();
+
+        let msg = MessageDto {
+            id: msg_id,
+            channel_id: ch,
+            parent_id: None,
+            sender_id: Uuid::new_v4(),
+            sender_name: "Alice".into(),
+            webhook: false,
+            seq: 42,
+            body: serde_json::json!({"text": "Quiet Precision local SQLite FTS5 test"}),
+            client_msg_id: Uuid::new_v4(),
+            created_at: now,
+            edited_at: None,
+            reactions: Vec::new(),
+            mentions: Vec::new(),
+            reply_count: 0,
+            rank: None,
+            pinned: false,
+            saved: false,
+        };
+        store.upsert_messages(&[msg]).unwrap();
+        let hits = store.search_local_messages("FTS5", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, msg_id);
+
+        let entry = OutboxEntry {
+            client_msg_id: Uuid::new_v4(),
+            user_id: Some(Uuid::new_v4()),
+            channel_id: ch,
+            parent_id: None,
+            text: "queued offline message".into(),
+            attachments: Vec::new(),
+            mention_user_ids: Vec::new(),
+            reply_to_message_id: None,
+            created_at: now,
+            attempts: 0,
+        };
+        store.enqueue_outbox(&entry).unwrap();
+        assert_eq!(store.list_outbox().unwrap().len(), 1);
+        store.remove_outbox(entry.client_msg_id).unwrap();
+        assert!(store.list_outbox().unwrap().is_empty());
+
+        // clear_all() must wipe user data & ordinary preferences while preserving MIGRATION_PREF_KEY
+        store
+            .set_preference(crate::LEGACY_MIGRATION_PREF_KEY, "1")
+            .unwrap();
+        store.set_preference("theme", "dark").unwrap();
+        store.clear_all().unwrap();
+        assert_eq!(
+            store
+                .get_preference(crate::LEGACY_MIGRATION_PREF_KEY)
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+        assert_eq!(store.get_preference("theme").unwrap(), None);
+        assert!(store.search_local_messages("FTS5", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn sqlite_sync_workspace_channels_and_purge_remove_revoked_channel_data_and_fts() {
+        let store = SqliteLocalStore::open_in_memory().expect("in-memory sqlite");
+        let (ws1, ws2) = (Uuid::new_v4(), Uuid::new_v4());
+        let (ch_keep, ch_revoked, ch_other_ws) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let now = Utc::now();
+        let mk_ch = |ws: Uuid, id: Uuid, name: &str| ChannelDto {
+            id,
+            workspace_id: ws,
+            name: name.into(),
+            topic: String::new(),
+            kind: "private".into(),
+            created_by: None,
+            can_manage: false,
+            is_default: false,
+            last_seq: 1,
+            last_read_seq: 1,
+            unread_count: 0,
+            unread_mention_count: 0,
+            pinned_count: 0,
+            last_message_at: None,
+            last_message_preview: None,
+            participants: Vec::new(),
+            cleared_before_seq: 0,
+            is_group_dm: false,
+        };
+        let mk_msg = |ch: Uuid, parent: Option<Uuid>, seq: i64, text: &str| MessageDto {
+            id: Uuid::new_v4(),
+            channel_id: ch,
+            parent_id: parent,
+            sender_id: Uuid::new_v4(),
+            sender_name: "Alice".into(),
+            webhook: false,
+            seq,
+            body: serde_json::json!({"text": text}),
+            client_msg_id: Uuid::new_v4(),
+            created_at: now,
+            edited_at: None,
+            reactions: Vec::new(),
+            mentions: Vec::new(),
+            reply_count: 0,
+            rank: None,
+            pinned: false,
+            saved: false,
+        };
+        let mk_draft = |ch: Uuid, text: &str| LocalDraftRecord {
+            channel_id: ch,
+            owner_user_id: None,
+            text: text.into(),
+            mentions: Vec::new(),
+            updated_at: now,
+        };
+        let mk_outbox = |ch: Uuid, text: &str| OutboxEntry {
+            client_msg_id: Uuid::new_v4(),
+            user_id: Some(Uuid::new_v4()),
+            channel_id: ch,
+            parent_id: None,
+            text: text.into(),
+            attachments: Vec::new(),
+            mention_user_ids: Vec::new(),
+            reply_to_message_id: None,
+            created_at: now,
+            attempts: 1,
+        };
+
+        let keep_dto = mk_ch(ws1, ch_keep, "general");
+        let revoked_dto = mk_ch(ws1, ch_revoked, "secret-room");
+        let other_ws_dto = mk_ch(ws2, ch_other_ws, "other-ws");
+        store
+            .upsert_channels(&[keep_dto.clone(), revoked_dto, other_ws_dto])
+            .unwrap();
+
+        let revoked_root = mk_msg(ch_revoked, None, 1, "topsecret_alpha_payload");
+        let revoked_reply = mk_msg(
+            ch_revoked,
+            Some(revoked_root.id),
+            2,
+            "topsecret_reply_payload",
+        );
+        let keep_msg = mk_msg(ch_keep, None, 1, "retained_general_payload");
+        let other_msg = mk_msg(ch_other_ws, None, 1, "retained_other_ws_payload");
+        store
+            .upsert_messages(&[revoked_root, revoked_reply, keep_msg, other_msg])
+            .unwrap();
+        store
+            .save_draft(&mk_draft(ch_revoked, "secret draft"))
+            .unwrap();
+        store.save_draft(&mk_draft(ch_keep, "keep draft")).unwrap();
+        store
+            .enqueue_outbox(&mk_outbox(ch_revoked, "secret outbox"))
+            .unwrap();
+        store
+            .enqueue_outbox(&mk_outbox(ch_keep, "keep outbox"))
+            .unwrap();
+
+        // Sync ws1 with only ch_keep: ch_revoked and ALL its data must be atomically purged.
+        let removed = store
+            .sync_workspace_channels(ws1, std::slice::from_ref(&keep_dto))
+            .unwrap();
+        assert_eq!(removed, vec![ch_revoked]);
+        assert_eq!(
+            store
+                .list_channels(ws1)
+                .unwrap()
+                .into_iter()
+                .map(|c| c.id)
+                .collect::<Vec<_>>(),
+            vec![ch_keep]
+        );
+        assert!(
+            store
+                .list_channel_messages(ch_revoked, 50)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .search_local_messages("topsecret_alpha_payload", 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .search_local_messages("topsecret_reply_payload", 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(store.load_draft(ch_revoked).unwrap(), None);
+        assert!(
+            store
+                .list_outbox_for_channel(ch_revoked)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Retained channel and other workspace stay intact.
+        assert_eq!(store.list_channel_messages(ch_keep, 50).unwrap().len(), 1);
+        assert_eq!(
+            store
+                .search_local_messages("retained_general_payload", 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(store.load_draft(ch_keep).unwrap().is_some());
+        assert_eq!(store.list_outbox_for_channel(ch_keep).unwrap().len(), 1);
+        assert_eq!(store.list_channels(ws2).unwrap().len(), 1);
+
+        // Explicit purge_channel removes ch_keep and all its cached artifacts.
+        store.purge_channel(ch_keep).unwrap();
+        assert!(store.list_channels(ws1).unwrap().is_empty());
+        assert!(store.list_channel_messages(ch_keep, 50).unwrap().is_empty());
+        assert!(
+            store
+                .search_local_messages("retained_general_payload", 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(store.load_draft(ch_keep).unwrap(), None);
+        assert!(store.list_outbox_for_channel(ch_keep).unwrap().is_empty());
+
+        // Syncing ws2 with an empty slice clears ws2 completely.
+        let removed_ws2 = store.sync_workspace_channels(ws2, &[]).unwrap();
+        assert_eq!(removed_ws2, vec![ch_other_ws]);
+        assert!(store.list_channels(ws2).unwrap().is_empty());
+        assert!(
+            store
+                .search_local_messages("retained_other_ws_payload", 10)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn sqlite_reset_for_owner_rolls_back_atomically_on_delete_failure() {
+        let store = SqliteLocalStore::open_in_memory().expect("in-memory sqlite");
+        let ch = Uuid::new_v4();
+        let owner_a = Uuid::new_v4().to_string();
+        let owner_b = Uuid::new_v4().to_string();
+
+        store.set_preference("owner_key", &owner_a).unwrap();
+        store
+            .save_draft(&LocalDraftRecord {
+                channel_id: ch,
+                owner_user_id: None,
+                text: "A-only".into(),
+                mentions: Vec::new(),
+                updated_at: Utc::now(),
+            })
+            .unwrap();
+
+        // Inject a real SQLite failure during DELETE FROM drafts inside reset_for_owner.
+        {
+            let conn = store.lock().unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_drafts_delete BEFORE DELETE ON drafts BEGIN SELECT RAISE(ABORT, 'injected_clear_failure'); END;",
+            )
+            .unwrap();
+        }
+
+        let err = store
+            .reset_for_owner("owner_key", &owner_b, "adopted_key")
+            .unwrap_err();
+        assert!(err.to_string().contains("injected_clear_failure"));
+
+        // Transaction rolled back: owner preference must NOT have switched to B.
+        assert_eq!(
+            store.get_preference("owner_key").unwrap().as_deref(),
+            Some(owner_a.as_str())
+        );
+        assert_eq!(store.get_preference("adopted_key").unwrap(), None);
+
+        // Once the fault clears, reset_for_owner wipes A's data and switches owner atomically.
+        {
+            let conn = store.lock().unwrap();
+            conn.execute_batch("DROP TRIGGER fail_drafts_delete;")
+                .unwrap();
+        }
+        store
+            .reset_for_owner("owner_key", &owner_b, "adopted_key")
+            .unwrap();
+        assert_eq!(
+            store.get_preference("owner_key").unwrap().as_deref(),
+            Some(owner_b.as_str())
+        );
+        assert_eq!(
+            store.get_preference("adopted_key").unwrap().as_deref(),
+            Some("1")
+        );
+        assert_eq!(store.load_draft(ch).unwrap(), None);
+    }
+
+    #[test]
+    fn sqlite_clear_message_cache_clears_messages_and_fts_while_preserving_drafts_outbox_channels_and_prefs()
+     {
+        let store = SqliteLocalStore::open_in_memory().expect("in-memory sqlite");
+        let ws = Uuid::new_v4();
+        let ch = Uuid::new_v4();
+        let now = Utc::now();
+        store
+            .upsert_channels(&[ChannelDto {
+                id: ch,
+                workspace_id: ws,
+                name: "general".into(),
+                topic: String::new(),
+                kind: "public".into(),
+                created_by: None,
+                can_manage: false,
+                is_default: false,
+                last_seq: 1,
+                last_read_seq: 0,
+                unread_count: 0,
+                unread_mention_count: 0,
+                pinned_count: 0,
+                last_message_at: None,
+                last_message_preview: None,
+                participants: Vec::new(),
+                cleared_before_seq: 0,
+                is_group_dm: false,
+            }])
+            .unwrap();
+        store
+            .upsert_messages(&[MessageDto {
+                id: Uuid::new_v4(),
+                channel_id: ch,
+                parent_id: None,
+                sender_id: Uuid::new_v4(),
+                sender_name: "Lin".into(),
+                webhook: false,
+                seq: 1,
+                body: serde_json::json!({ "text": "searchable cached payload" }),
+                client_msg_id: Uuid::new_v4(),
+                created_at: now,
+                edited_at: None,
+                reactions: Vec::new(),
+                mentions: Vec::new(),
+                reply_count: 0,
+                rank: None,
+                pinned: false,
+                saved: false,
+            }])
+            .unwrap();
+        store
+            .save_draft(&LocalDraftRecord {
+                channel_id: ch,
+                owner_user_id: None,
+                text: "unsent draft must survive".into(),
+                mentions: Vec::new(),
+                updated_at: now,
+            })
+            .unwrap();
+        let ob_id = Uuid::new_v4();
+        store
+            .enqueue_outbox(&OutboxEntry {
+                client_msg_id: ob_id,
+                user_id: Some(Uuid::new_v4()),
+                channel_id: ch,
+                parent_id: None,
+                text: "pending outbox message".into(),
+                attachments: Vec::new(),
+                mention_user_ids: Vec::new(),
+                reply_to_message_id: None,
+                created_at: now,
+                attempts: 0,
+            })
+            .unwrap();
+        store.set_preference("oarchat.pref.locale", "en").unwrap();
+
+        assert_eq!(store.list_channel_messages(ch, 10).unwrap().len(), 1);
+        assert_eq!(
+            store.search_local_messages("searchable", 10).unwrap().len(),
+            1
+        );
+
+        store.clear_message_cache().unwrap();
+
+        assert!(
+            store.list_channel_messages(ch, 10).unwrap().is_empty(),
+            "clear_message_cache must remove cached messages"
+        );
+        assert!(
+            store
+                .search_local_messages("searchable", 10)
+                .unwrap()
+                .is_empty(),
+            "clear_message_cache must clear FTS index"
+        );
+        assert_eq!(
+            store.list_channels(ws).unwrap().len(),
+            1,
+            "clear_message_cache must preserve channels"
+        );
+        assert_eq!(
+            store.load_draft(ch).unwrap().map(|d| d.text),
+            Some("unsent draft must survive".into()),
+            "clear_message_cache must preserve local drafts"
+        );
+        assert_eq!(
+            store.list_outbox().unwrap().len(),
+            1,
+            "clear_message_cache must preserve offline outbox"
+        );
+        assert_eq!(
+            store
+                .get_preference("oarchat.pref.locale")
+                .unwrap()
+                .as_deref(),
+            Some("en"),
+            "clear_message_cache must preserve preferences"
+        );
+    }
+
+    #[test]
+    fn sqlite_list_channels_preserves_server_sort_index_instead_of_alphabetical_and_keeps_order_on_single_upsert()
+     {
+        let store = SqliteLocalStore::open_in_memory().unwrap();
+        let ws = Uuid::new_v4();
+        let mk_ch = |name: &str| ChannelDto {
+            id: Uuid::new_v4(),
+            workspace_id: ws,
+            name: name.into(),
+            topic: String::new(),
+            kind: "public".into(),
+            created_by: None,
+            can_manage: true,
+            is_default: name == "前端开发",
+            last_seq: 1,
+            last_read_seq: 1,
+            unread_count: 0,
+            unread_mention_count: 0,
+            pinned_count: 0,
+            last_message_at: None,
+            last_message_preview: None,
+            participants: Vec::new(),
+            cleared_before_seq: 0,
+            is_group_dm: false,
+        };
+        let c1 = mk_ch("前端开发");
+        let c2 = mk_ch("增长与运营");
+        let mut c3 = mk_ch("asdasd");
+        store
+            .sync_workspace_channels(ws, &[c1.clone(), c2.clone(), c3.clone()])
+            .unwrap();
+        let listed: Vec<String> = store
+            .list_channels(ws)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(
+            listed,
+            vec!["前端开发", "增长与运营", "asdasd"],
+            "list_channels must preserve exact server sort_index instead of alphabetical name order"
+        );
+
+        // Single-channel live update (e.g., unread count bump) must keep its existing sort_index!
+        c3.unread_count = 4;
+        store.upsert_channels(std::slice::from_ref(&c3)).unwrap();
+        let listed_after: Vec<String> = store
+            .list_channels(ws)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(
+            listed_after,
+            vec!["前端开发", "增长与运营", "asdasd"],
+            "single-channel upsert must NOT jump updated channel to sort_index 0"
+        );
+    }
+
+    #[test]
+    fn sqlite_clear_channel_messages_up_to_prunes_messages_and_fts_while_preserving_newer_and_other_channels()
+     {
+        let store = SqliteLocalStore::open_in_memory().expect("in-memory sqlite");
+        let (ch_dm, ch_other) = (Uuid::new_v4(), Uuid::new_v4());
+        let now = Utc::now();
+        let mk_msg = |ch: Uuid, seq: i64, text: &str| MessageDto {
+            id: Uuid::new_v4(),
+            channel_id: ch,
+            parent_id: None,
+            sender_id: Uuid::new_v4(),
+            sender_name: "Alice".into(),
+            webhook: false,
+            seq,
+            body: serde_json::json!({ "text": text }),
+            client_msg_id: Uuid::new_v4(),
+            created_at: now,
+            edited_at: None,
+            reactions: Vec::new(),
+            mentions: Vec::new(),
+            reply_count: 0,
+            rank: None,
+            pinned: false,
+            saved: false,
+        };
+        store
+            .upsert_messages(&[
+                mk_msg(ch_dm, 1, "old_secret_one"),
+                mk_msg(ch_dm, 2, "old_secret_two"),
+                mk_msg(ch_dm, 3, "fresh_message_three"),
+                mk_msg(ch_other, 1, "other_channel_one"),
+            ])
+            .unwrap();
+        store
+            .save_draft(&LocalDraftRecord {
+                channel_id: ch_dm,
+                owner_user_id: None,
+                text: "keep my draft".into(),
+                mentions: Vec::new(),
+                updated_at: now,
+            })
+            .unwrap();
+
+        store.clear_channel_messages_up_to(ch_dm, 2).unwrap();
+
+        let dm_msgs = store.list_channel_messages(ch_dm, 10).unwrap();
+        assert_eq!(dm_msgs.len(), 1);
+        assert_eq!(dm_msgs[0].seq, 3);
+        assert!(
+            store
+                .search_local_messages("old_secret_one", 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .search_local_messages("old_secret_two", 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .search_local_messages("fresh_message_three", 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(store.list_channel_messages(ch_other, 10).unwrap().len(), 1);
+        assert_eq!(
+            store.load_draft(ch_dm).unwrap().map(|d| d.text),
+            Some("keep my draft".into())
+        );
+    }
+
+    #[test]
+    fn prune_channel_messages_also_prunes_child_thread_replies_and_fts() {
+        let store = SqliteLocalStore::open_in_memory().unwrap();
+        let ch = Uuid::new_v4();
+        let now = chrono::Utc::now();
+        let root_old = Uuid::new_v4();
+        let root_new = Uuid::new_v4();
+        let reply_old = Uuid::new_v4();
+        let reply_new = Uuid::new_v4();
+        let mk = |id: Uuid, parent_id: Option<Uuid>, seq: i64, text: &str| MessageDto {
+            id,
+            channel_id: ch,
+            parent_id,
+            sender_id: Uuid::new_v4(),
+            sender_name: "Alice".into(),
+            webhook: false,
+            seq,
+            body: serde_json::json!({ "text": text }),
+            client_msg_id: Uuid::new_v4(),
+            created_at: now,
+            edited_at: None,
+            reactions: Vec::new(),
+            mentions: Vec::new(),
+            reply_count: 0,
+            rank: None,
+            pinned: false,
+            saved: false,
+        };
+        store
+            .upsert_messages(&[
+                mk(root_old, None, 1, "old_root_alpha"),
+                mk(reply_old, Some(root_old), 2, "old_reply_beta"),
+                mk(root_new, None, 3, "new_root_gamma"),
+                mk(reply_new, Some(root_new), 4, "new_reply_delta"),
+            ])
+            .unwrap();
+
+        let pruned = store.prune_channel_messages(ch, 1).unwrap();
+        assert_eq!(pruned, 2, "must prune evicted root AND its child reply");
+        assert!(
+            store
+                .search_local_messages("old_root_alpha", 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .search_local_messages("old_reply_beta", 10)
+                .unwrap()
+                .is_empty(),
+            "pruned root's child reply must be removed from messages_fts"
+        );
+        assert_eq!(
+            store
+                .search_local_messages("new_reply_delta", 10)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+}

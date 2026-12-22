@@ -1,0 +1,220 @@
+import type { FaqItem } from '../lib/seo';
+import type { Locale } from '../lib/site';
+
+export interface ChangelogEntry {
+  id: string;
+  version: string;
+  date: string; // YYYY-MM-DD
+  rfc822Date: string;
+  category: string;
+  title: string;
+  summary: string;
+  highlights: string[];
+}
+
+export interface ChangelogPageData {
+  title: string;
+  description: string;
+  eyebrow: string;
+  h1: string;
+  verdict: string;
+  entries: ChangelogEntry[];
+  faqs: FaqItem[];
+}
+
+export const CHANGELOG_DATA: Record<Locale, ChangelogPageData> = {
+  en: {
+    title: 'Changelog & Releases — OarChat (Pure Rust Team Chat)',
+    description:
+      'Track OarChat product releases across 6-platform Pure Rust clients (~55 MB RAM), Rust/Axum server, Germany/EU GDPR compliance & AgentReady APIs.',
+    eyebrow: 'Releases · RSS & Product Updates',
+    h1: 'OarChat Changelog',
+    verdict:
+      'Follow every milestone across OarChat’s 100% Pure Rust clients (longbridge/nsh), single-binary Rust/Axum + PostgreSQL 16 backend, Slack importer, EU GDPR infrastructure, and AgentReady discovery endpoints. Subscribe via RSS 2.0 (/rss.xml) or read in plain Markdown (/changelog.md).',
+    entries: [
+      {
+        id: 'v1-0-2',
+        version: 'v1.0.2',
+        date: '2026-12-21',
+        rfc822Date: 'Mon, 21 Dec 2026 09:00:00 GMT',
+        category: 'Compliance & Licensing',
+        title: 'AGPLv3 $0 Self-Hosting, Permanent Cloud Free (5 GB), 30-Day Refund & EU GDPR Center',
+        summary:
+          'Simplified to 4 transparent flat tiers ($0 AGPLv3 Self-Hosted, permanent $0 Cloud Free with 5 GB EU R2, $288/yr Cloud Team, $948/yr Cloud Business), unified Official Cloud hosting to Germany/EU + Cloudflare R2 EU, upgraded to a 30-day first-purchase refund policy, and published full Privacy Policy, Terms of Service, Article 28 GDPR DPA, and RFC 9116 security.txt.',
+        highlights: [
+          'Launched 4-Tier Flat Pricing: Self-Hosted AGPLv3 ($0 forever with 1,500 free/mo push relay & optional $9/mo pack), Cloud Free ($0 forever, 5 GB EU R2, Desktop & Web alerts, never freezes), Cloud Team ($24/mo billed $288/yr; Founding 100 $199/yr, unlocking native iOS/Android push), and Cloud Business ($79/mo billed $948/yr).',
+          'Published /privacy/, /terms/, and /dpa/ with 30-day first-purchase refund terms, permanent Cloud Free 180-day inactivity notice policy, and 7-day past-due grace period.',
+          'Added /.well-known/security.txt (RFC 9116), HSTS/CSP headers, and English-default bilingual auth handoff pages without losing tokens.',
+        ],
+      },
+      {
+        id: 'v1-0-1',
+        version: 'v1.0.1',
+        date: '2026-12-19',
+        rfc822Date: 'Sat, 19 Dec 2026 09:00:00 GMT',
+        category: 'AgentReady & API',
+        title: 'Full AgentReady Discovery: OpenAPI 3.1, WebMCP, Agent Skills & Markdown Negotiation',
+        summary:
+          'Made oarchat.com natively machine-discoverable for AI coding assistants and procurement agents via RFC 9727 API Catalog, OpenAPI 3.1.0, Agent Skills Discovery v0.2.0 (SHA-256 verified), A2A v1.0 Agent Card, MCP Server Card, browser-native WebMCP tools, and Edge Accept: text/markdown negotiation.',
+        highlights: [
+          'Shipped 3 verifiable Agent Skills (oarchat-self-host, oarchat-migrate-slack, oarchat-tco-evaluator) with build-time SHA-256 digests.',
+          'Added Cloudflare Pages Edge Middleware serving clean text/markdown with x-markdown-tokens, Vary: Accept, and Content-Signal headers.',
+          'Registered 4 safe browser-native WebMCP tools (TCO savings calculator, 2026 RAM benchmarks, flat pricing lookup, and pre-fill signup dialog).',
+        ],
+      },
+      {
+        id: 'v1-0-0',
+        version: 'v1.0.0',
+        date: '2026-12-10',
+        rfc822Date: 'Thu, 10 Dec 2026 09:00:00 GMT',
+        category: 'Core Release',
+        title: '100% Pure Rust 6-Platform Native Clients (~55 MB RAM) & Single-Binary Rust Server',
+        summary:
+          'General architecture milestone: 6 native targets compiled via longbridge/nsh (macOS AppKit, Windows Win32/Direct2D, Linux GTK 4, iOS UIKit, Android Views, WebAssembly) paired with a single-binary Rust/Axum + PostgreSQL 16 backend and Zero-Peek isolated Ops Console.',
+        highlights: [
+          'Measured ~55 MB desktop idle RAM, ~180 ms cold start, and 0 ms offline channel switching via embedded SQLite WAL + FTS5.',
+          'Shipped 1-level docked threads, synced cross-device drafts, durable offline Outbox, Focus Mode, and Save for Later queue.',
+          'Shipped 2-container AGPLv3 self-hosting (Rust + PostgreSQL 16) with unlimited members, unlimited history, and free VAPID / UnifiedPush + 1,500 free monthly official ID-Only mobile push relay alerts.',
+        ],
+      },
+      {
+        id: 'v0-9-0',
+        version: 'v0.9.0',
+        date: '2026-11-24',
+        rfc822Date: 'Tue, 24 Nov 2026 09:00:00 GMT',
+        category: 'Migration & Cloud',
+        title: '1-Click Lossless Slack ZIP Importer, Germany/EU Cloud & ID-Only Mobile Push Relay',
+        summary:
+          'Eliminated the two biggest blockers to leaving Slack: lossless migration past the 90-day cutoff and effortless iOS/Android lock-screen notifications for self-hosted servers.',
+        highlights: [
+          'Slack ZIP importer preserves public/private channels, 1-level reply threads, timestamps, reactions, and file attachments in minutes.',
+          'Launched EU-sovereign Managed Cloud in Germany/EU with Cloudflare R2 EU-region storage and daily encrypted off-site backups.',
+          'Introduced ID-Only zero-payload mobile push relay (1,500 free/mo on AGPLv3 Self-Hosted; 500k/mo via optional $9/mo Push Relay Pack) so self-hosted teams use official App Store & Google Play apps without compiling custom binaries.',
+        ],
+      },
+    ],
+    faqs: [
+      {
+        question: 'How can I subscribe to OarChat release updates?',
+        answer:
+          'Add https://oarchat.com/rss.xml to any RSS reader, Slack/OarChat webhook feeder, or AI monitoring agent, or check our GitHub releases page.',
+      },
+      {
+        question: 'Do Managed Cloud workspaces upgrade automatically without downtime?',
+        answer:
+          'Yes. Cloud Team and Cloud Business workspaces receive zero-downtime rolling upgrades and automated SQLx migrations. Self-hosted AGPLv3 operators control their own upgrade cadence via Docker Compose.',
+      },
+    ],
+  },
+  zh: {
+    title: '更新日志与版本发布 — OarChat（Pure Rust 团队聊天）',
+    description:
+      '追踪 OarChat 六端 Pure Rust 原生客户端（~55 MB 内存）、单二进制服务端、欧盟 GDPR 合规与 AgentReady 能力迭代。',
+    eyebrow: '版本动态 · RSS 订阅与产品更新日志',
+    h1: 'OarChat 更新日志',
+    verdict:
+      '记录 OarChat 100% Pure Rust 六端客户端（longbridge/nsh）、单二进制 Rust/Axum + PostgreSQL 16 服务端、Slack 无损搬家工具、欧盟 GDPR 合规架构与 AgentReady 开放接口的每一次核心演进。支持 RSS 2.0（/rss.xml）与纯 Markdown（/changelog.md）订阅。',
+    entries: [
+      {
+        id: 'v1-0-2',
+        version: 'v1.0.2',
+        date: '2026-12-21',
+        rfc822Date: 'Mon, 21 Dec 2026 09:00:00 GMT',
+        category: '合规与开源授权',
+        title: 'AGPLv3 $0 永久免费自建、Cloud Free 5 GB 永久免费、30 天退款与 EU GDPR 合规中心',
+        summary:
+          '全面精简为四档一口价体系（开源自托管 AGPLv3 $0、永久免费 Cloud Free 5 GB、Cloud Team $288/年、Cloud Business $948/年），官方托管云统一为德国/欧盟机房 + R2 欧盟存储，付费首单升级 30 天无理由退款，并上线隐私政策、服务条款、GDPR 第 28 条 DPA 与 RFC 9116 security.txt。',
+        highlights: [
+          '发布极简四档一口价：开源自托管（AGPLv3 永久 $0 含 1,500 条/月推送中继，可选 $9/月扩容包）、Cloud Free（永久 $0 不冻结，5 GB 欧盟 R2，桌面/Web 实时通知）、Cloud Team（$24/月年付 $288，创始 $199/年，解锁官方 iOS/Android 锁屏推送）与 Cloud Business（$79/月年付 $948）。',
+          '上线 /privacy/、/terms/、/dpa/ 中英双语页面及 .md 镜像，写明 30 天首单无理由退款、Cloud Free 180 天不活跃提醒与 7 天续费宽限期。',
+          '新增 /.well-known/security.txt（RFC 9116）、HSTS/CSP 响应头与英文默认双语认证回跳页，切换语言零丢 Token。',
+        ],
+      },
+      {
+        id: 'v1-0-1',
+        version: 'v1.0.1',
+        date: '2026-12-19',
+        rfc822Date: 'Sat, 19 Dec 2026 09:00:00 GMT',
+        category: 'AgentReady 与接口',
+        title: '全面达标 AgentReady 标准：OpenAPI 3.1、WebMCP、Agent Skills 与 Markdown 内容协商',
+        summary:
+          '让 AI 编程助手与自动化采购评估工具无需抓取 HTML 即可直读结构化事实与技能文档：覆盖 RFC 9727 API Catalog、OpenAPI 3.1、带 SHA-256 校验的 Agent Skills v0.2.0、A2A Agent Card、MCP Server Card 与边缘 Markdown 协商。',
+        highlights: [
+          '发布 3 份可执行 Agent Skills（私有部署、Slack 无损迁移、TCO 与 SSO 税测算），构建期自动重算 SHA-256 摘要。',
+          '上线 Cloudflare Pages Edge 中间件，对 Accept: text/markdown 请求直接返回纯 Markdown、x-markdown-tokens 与 Content-Signal。',
+          '全站注册 4 个浏览器原生 WebMCP 工具，云端预约表单仅预填待人工确认、绝不自动提交。',
+        ],
+      },
+      {
+        id: 'v1-0-0',
+        version: 'v1.0.0',
+        date: '2026-12-10',
+        rfc822Date: 'Thu, 10 Dec 2026 09:00:00 GMT',
+        category: '核心架构发布',
+        title: '100% Pure Rust 六端原生客户端（~55 MB 内存）与单二进制 Rust 服务端',
+        summary:
+          '核心架构里程碑：基于 longbridge/nsh 编译 macOS AppKit / Windows Win32 / Linux GTK 4 / iOS UIKit / Android Views / WebAssembly 六端真原生客户端，搭配单二进制 Rust/Axum + PostgreSQL 16 后端与零窥探隔离运维后台。',
+        highlights: [
+          '实测桌面待机内存仅约 55 MB（比 Slack 轻 22 倍）、冷启动约 180 ms、本地 SQLite WAL + FTS5 实现 0 ms 离线秒切频道。',
+          '内置右侧一级话题串、跨设备未发草稿同步、断网离线 Outbox 自动补发、专注模式与「稍后处理」待办流。',
+          '提供 2 容器 AGPLv3 开源自建（Rust + PostgreSQL 16），永久不限成员与历史，免费含 VAPID / UnifiedPush 与每月 1,500 次官方 ID-Only 推送中继。',
+        ],
+      },
+      {
+        id: 'v0-9-0',
+        version: 'v0.9.0',
+        date: '2026-11-24',
+        rfc822Date: 'Tue, 24 Nov 2026 09:00:00 GMT',
+        category: '迁移与云托管',
+        title: '一键无损 Slack ZIP 导入、德国/欧盟托管云与 ID-Only 手机推送中继',
+        summary:
+          '彻底攻克团队离开 Slack 时的两大痛点：告别 90 天历史丢失，以及私有部署也能免编译直连官方商店 App 秒收锁屏推送。',
+        highlights: [
+          'Slack ZIP 无损导入器完整保留公开/私有频道、一级话题串回复、时间戳、Emoji 回应与附件文件。',
+          '官方托管云上线德国/欧盟机房与 Cloudflare R2 欧盟区对象存储，每日跨云异地加密备份。',
+          '推出 ID-Only 零正文移动推送中继（自建版每月赠 1,500 条免费额度，可选 $9/月扩容至 50 万条/月），自建团队直接安装官方应用商店 App 即可收到实时推送。',
+        ],
+      },
+    ],
+    faqs: [
+      {
+        question: '如何第一时间订阅 OarChat 的版本更新？',
+        answer:
+          '可在任意 RSS 阅读器、团队 Webhook 机器人或监控 Agent 中订阅 https://oarchat.com/rss.xml，或关注 GitHub Releases 页面。',
+      },
+      {
+        question: '托管云工作区升级会导致团队聊天中断吗？',
+        answer:
+          '不会。Cloud Team 与 Cloud Business 均采用不停机滚动升级与自动数据库迁移；AGPLv3 开源自建团队可随时通过 Docker Compose 按自己的节奏升级。',
+      },
+    ],
+  },
+};
+
+export function renderChangelogMarkdown(origin: string): string {
+  const data = CHANGELOG_DATA.en;
+  const lines: string[] = [
+    `# ${data.h1}`,
+    `Canonical URL: ${origin}/changelog/`,
+    `RSS 2.0 Feed: ${origin}/rss.xml`,
+    `Chinese Version: ${origin}/zh/changelog/`,
+    '',
+    '## Overview',
+    data.verdict,
+    '',
+  ];
+
+  for (const entry of data.entries) {
+    lines.push(`## ${entry.version} (${entry.date}) — ${entry.title}`);
+    lines.push(`Category: ${entry.category}`);
+    lines.push('');
+    lines.push(entry.summary);
+    lines.push('');
+    for (const h of entry.highlights) {
+      lines.push(`- ${h}`);
+    }
+    lines.push('');
+  }
+
+  return `${lines.join('\n').trim()}\n`;
+}

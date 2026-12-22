@@ -1,0 +1,91 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  NSH_VERSION: '0.10.1'
+  RUST_TOOLCHAIN: '1.99.1'
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-and-nsh:
+    name: Rust Lint, Ops Verify & Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
+
+      - name: Install Linux desktop dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libsecret-1-dev libmpv-dev pkg-config
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            apps -> apps/target
+
+      - name: Install NSH CLI
+        run: |
+          cargo install --locked --version "${NSH_VERSION}" nsh-cli
+          nsh --version
+
+      - name: Check formatting
+        run: make fmt-check
+
+      - name: Run lint, design guard, and ops-verify
+        run: make lint
+
+      - name: Run NSH, protocol, and wasm32 checks
+        run: make test-nsh
+
+      - name: Run license and push-relay tests
+        run: cargo test -p oarchat-license -p oarchat-push-relay
+
+      - name: Run contract snapshot tests
+        run: make test-contract
+
+      - name: Run backend unit tests (with require-ops-dist)
+        run: cargo test -p oarchat-server --features require-ops-dist --lib -- --skip integration_tests
+
+  site-seo:
+    name: Astro Site Build & SEO/GEO Gate
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: apps/site/package-lock.json
+
+      - name: Build static site and run SEO/GEO verification
+        run: make site-build

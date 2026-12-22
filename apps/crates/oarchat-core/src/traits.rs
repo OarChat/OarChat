@@ -1,0 +1,171 @@
+use chrono::{DateTime, Utc};
+use oarchat_protocol::{AttachmentRequest, ChannelDto, DraftMentionDto, MessageDto};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use uuid::Uuid;
+
+#[derive(Debug, Error)]
+pub enum CoreError {
+    #[error("storage error: {0}")]
+    Storage(String),
+    #[error("transport error: {0}")]
+    Transport(String),
+    #[error("credential store unavailable (fail-closed): {0}")]
+    CredentialsUnavailable(String),
+    #[error("protocol error: {0}")]
+    Protocol(String),
+}
+pub type CoreResult<T> = Result<T, CoreError>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpRequest {
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+pub trait Transport {
+    fn execute(&self, request: HttpRequest) -> CoreResult<HttpResponse>;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OutboxEntry {
+    pub client_msg_id: Uuid,
+    #[serde(default)]
+    pub user_id: Option<Uuid>,
+    pub channel_id: Uuid,
+    pub parent_id: Option<Uuid>,
+    pub text: String,
+    #[serde(default)]
+    pub attachments: Vec<AttachmentRequest>,
+    #[serde(default)]
+    pub mention_user_ids: Vec<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_message_id: Option<Uuid>,
+    pub created_at: DateTime<Utc>,
+    pub attempts: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalDraftRecord {
+    pub channel_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_user_id: Option<Uuid>,
+    pub text: String,
+    pub mentions: Vec<DraftMentionDto>,
+    pub updated_at: DateTime<Utc>,
+}
+
+pub trait LocalStore {
+    fn upsert_channels(&self, channels: &[ChannelDto]) -> CoreResult<()>;
+    fn sync_workspace_channels(
+        &self,
+        workspace_id: Uuid,
+        channels: &[ChannelDto],
+    ) -> CoreResult<Vec<Uuid>>;
+    fn purge_channel(&self, channel_id: Uuid) -> CoreResult<()>;
+    /// Removes only the sidebar channel listing row while preserving cached
+    /// messages, drafts, and pending outbox entries (used for reversible DM hide).
+    fn remove_channel_listing(&self, _channel_id: Uuid) -> CoreResult<()> {
+        Ok(())
+    }
+    fn clear_channel_messages_up_to(&self, _channel_id: Uuid, _max_seq: i64) -> CoreResult<()> {
+        Ok(())
+    }
+    fn list_channels(&self, workspace_id: Uuid) -> CoreResult<Vec<ChannelDto>>;
+    fn upsert_messages(&self, messages: &[MessageDto]) -> CoreResult<()>;
+    fn delete_message(&self, _message_id: Uuid) -> CoreResult<()> {
+        Ok(())
+    }
+    fn list_deleted_message_ids(&self) -> CoreResult<Vec<Uuid>> {
+        Ok(Vec::new())
+    }
+    fn is_message_deleted(&self, _message_id: Uuid) -> CoreResult<bool> {
+        Ok(false)
+    }
+    fn has_any_user_data(&self) -> CoreResult<bool> {
+        Ok(!self.list_outbox()?.is_empty())
+    }
+    fn list_channel_messages(&self, channel_id: Uuid, limit: usize) -> CoreResult<Vec<MessageDto>>;
+    fn search_local_messages(&self, query: &str, limit: usize) -> CoreResult<Vec<MessageDto>>;
+    fn prune_channel_messages(&self, _ch: Uuid, _keep: usize) -> CoreResult<usize> {
+        Ok(0)
+    }
+    fn enqueue_outbox(&self, entry: &OutboxEntry) -> CoreResult<()>;
+    fn enqueue_outbox_batch(&self, es: &[OutboxEntry]) -> CoreResult<()> {
+        es.iter().try_for_each(|e| self.enqueue_outbox(e))
+    }
+    fn list_outbox(&self) -> CoreResult<Vec<OutboxEntry>>;
+    fn remove_outbox(&self, client_msg_id: Uuid) -> CoreResult<()>;
+    fn count_outbox(&self) -> CoreResult<usize> {
+        Ok(self.list_outbox()?.len())
+    }
+    fn list_outbox_for_channel(&self, ch: Uuid) -> CoreResult<Vec<OutboxEntry>> {
+        Ok(self
+            .list_outbox()?
+            .into_iter()
+            .filter(|e| e.channel_id == ch)
+            .collect())
+    }
+    fn adopt_outbox_owner(&self, owner: Uuid) -> CoreResult<usize> {
+        let mut n = 0usize;
+        for mut e in self.list_outbox()? {
+            if e.user_id.is_none() {
+                e.user_id = Some(owner);
+                self.enqueue_outbox(&e)?;
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+    fn save_draft(&self, draft: &LocalDraftRecord) -> CoreResult<()>;
+    fn load_draft(&self, channel_id: Uuid) -> CoreResult<Option<LocalDraftRecord>>;
+    fn delete_draft(&self, channel_id: Uuid) -> CoreResult<()>;
+    fn seed_drafts_if_absent(&self, drafts: &[LocalDraftRecord]) -> CoreResult<Vec<Uuid>> {
+        let mut out = Vec::new();
+        for d in drafts {
+            if self.load_draft(d.channel_id)?.is_none() {
+                self.save_draft(d)?;
+                out.push(d.channel_id);
+            }
+        }
+        Ok(out)
+    }
+    fn set_preference(&self, key: &str, value: &str) -> CoreResult<()>;
+    fn get_preference(&self, key: &str) -> CoreResult<Option<String>>;
+    fn clear_message_cache(&self) -> CoreResult<()>;
+    fn clear_all(&self) -> CoreResult<()>;
+    fn reset_for_owner(
+        &self,
+        owner_pref_key: &str,
+        owner_value: &str,
+        adopted_pref_key: &str,
+    ) -> CoreResult<()>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredCredentials {
+    pub refresh_token: String,
+    pub api_base_url: String,
+    pub user_id: Option<Uuid>,
+}
+
+pub trait CredentialStore {
+    fn is_persistent(&self) -> bool;
+    fn load(&self) -> CoreResult<Option<StoredCredentials>>;
+    fn save(&self, creds: &StoredCredentials) -> CoreResult<()>;
+    fn clear(&self) -> CoreResult<()>;
+}
+
+pub trait TaskExecutor {
+    fn is_multithreaded(&self) -> bool;
+    fn run_offloaded(&self, task: Box<dyn FnOnce() + Send + 'static>);
+}

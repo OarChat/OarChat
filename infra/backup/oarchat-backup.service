@@ -1,0 +1,19 @@
+[Unit]
+Description=OarChat Daily Offsite Encrypted Backup
+Wants=network-online.target
+After=network-online.target postgresql.service
+
+[Service]
+Type=oneshot
+User=oarchat
+Group=oarchat
+Environment=BACKUP_ENV_FILE=/etc/oarchat/backup.env
+ExecStart=/usr/local/bin/oarchat-backup.sh
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+# Lock file lives inside /var/backups/oarchat/.oarchat-backup.flock so systemd and manual runs share the same flock.
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/backups/oarchat /tmp
+NoNewPrivileges=true

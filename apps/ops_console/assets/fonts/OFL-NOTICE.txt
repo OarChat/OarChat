@@ -1,0 +1,18 @@
+Bundled Open-Source Fonts (SIL Open Font License 1.1)
+=====================================================
+
+OarChat uses a global multi-language hybrid typography architecture:
+bundled lightweight `Inter` + `IBMPlexMono` guarantee pixel-consistent Latin,
+Cyrillic, Greek, Vietnamese, tabular numeral, and code rendering across macOS,
+Windows, Linux, iOS, Android, and Web, while non-Latin scripts (Simplified /
+Traditional Chinese, Japanese, Korean, Arabic, Thai, Devanagari, etc.) resolve
+to locale-ordered native OS fonts with zero regional glyph drift or CJK bundle
+bloat.
+
+1. Inter-Variable.ttf (Inter v4.x, opsz + wght 100..900)
+   Source: https://github.com/google/fonts/tree/main/ofl/inter
+   License: SIL Open Font License 1.1 (Rasmus Andersson)
+
+2. IBMPlexMono-{Regular,Medium,SemiBold}.ttf (weights 400, 500, 600)
+   Source: https://github.com/google/fonts/tree/main/ofl/ibmplexmono
+   License: SIL Open Font License 1.1 (IBM Corp.)

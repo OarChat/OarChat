@@ -1,0 +1,1834 @@
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STD};
+use nsh_core::element::ImageSrc;
+use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
+
+const MAX_DIM: u32 = 8192;
+const MAX_PX: usize = 33_554_432;
+
+macro_rules! media_fns {
+    ($($vis:vis fn $n:ident($($a:tt)*) -> $r:ty => $b:expr;)*) => { $($vis fn $n($($a)*) -> $r { $b })* };
+}
+
+media_fns! {
+    pub fn sha256_hex(bytes: &[u8]) -> String => {
+        let mut s = String::with_capacity(64);
+        for b in Sha256::digest(bytes) { let _ = write!(s, "{b:02x}"); }
+        s
+    };
+    pub fn probe_image_dimensions(bytes: &[u8]) -> Option<(i32, i32)> => {
+        let sz = imagesize::blob_size(bytes).ok()?;
+        let (mut w, mut h) = (i32::try_from(sz.width).ok()?, i32::try_from(sz.height).ok()?);
+        if matches!(read_jpeg_exif_orientation(bytes), Some(5..=8)) {
+            std::mem::swap(&mut w, &mut h);
+        }
+        (w > 0 && h > 0).then_some((w, h))
+    };
+    pub fn bytes_to_data_uri(mime: &str, bytes: &[u8]) -> String => {
+        let mut out = String::with_capacity(13 + mime.len() + bytes.len().div_ceil(3) * 4);
+        let _ = write!(out, "data:{mime};base64,");
+        BASE64_STD.encode_string(bytes, &mut out);
+        out
+    };
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn bytes_to_data_uri_budgeted_wasm(mime: &str, bytes: &[u8]) -> String {
+    // 36 KiB is an exact multiple of 3 bytes so chunked Base64 emits zero intermediate `=` padding
+    // and yields cooperatively within the <= 4ms single-threaded Web frame budget.
+    const CHUNK_BYTES: usize = 36 * 1024;
+    let mut out = String::with_capacity(13 + mime.len() + bytes.len().div_ceil(3) * 4);
+    let _ = write!(out, "data:{mime};base64,");
+    if bytes.len() <= CHUNK_BYTES {
+        BASE64_STD.encode_string(bytes, &mut out);
+        return out;
+    }
+    let perf = web_sys::window().and_then(|w| w.performance());
+    let mut t0 = perf.as_ref().map_or(0.0, |p| p.now());
+    for chunk in bytes.chunks(CHUNK_BYTES) {
+        BASE64_STD.encode_string(chunk, &mut out);
+        if let Some(ref p) = perf
+            && p.now() - t0 >= 3.5
+        {
+            nsh_core::prelude::next_frame().await;
+            t0 = p.now();
+        }
+    }
+    out
+}
+
+media_fns! {
+    fn check_bounds(w: u32, h: u32) -> Option<usize> => {
+        (w > 0 && h > 0 && w <= MAX_DIM && h <= MAX_DIM)
+            .then(|| (w as usize).checked_mul(h as usize)).flatten().filter(|&p| p <= MAX_PX)
+    };
+    fn encode_png(w: u32, h: u32, rgba: &[u8], cap: usize) -> Option<Vec<u8>> => {
+        let mut out = Vec::with_capacity(cap);
+        let mut enc = png::Encoder::new(&mut out, w, h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_compression(png::Compression::Fast);
+        enc.write_header().ok()?.write_image_data(rgba).ok()?;
+        Some(out)
+    };
+    pub fn rgba_to_png_data_uri(width: u32, height: u32, rgba: &[u8]) -> Option<String> => {
+        let len = check_bounds(width, height)?.checked_mul(4)?;
+        let out = (rgba.len() == len).then(|| encode_png(width, height, rgba, len / 2 + 128)).flatten()?;
+        Some(bytes_to_data_uri("image/png", &out))
+    };
+    fn cos_table(n: usize, max_c: usize) -> [[f32; 7]; 32] => {
+        let (mut tbl, inv) = ([[0.0f32; 7]; 32], std::f32::consts::PI / n as f32);
+        for (k, row) in tbl.iter_mut().enumerate().take(n) {
+            for (c, slot) in row.iter_mut().enumerate().take(max_c) {
+                *slot = (inv * (k as f32 + 0.5) * c as f32).cos();
+            }
+        }
+        tbl
+    };
+    pub fn decode_thumbhash_to_rgba(thumbhash_b64: &str) -> Option<(u32, u32, Vec<u8>)> => {
+        let hash = BASE64_STD.decode(thumbhash_b64.trim()).ok()?;
+        (hash.len() >= 5).then_some(())?;
+        let h24 = (hash[0] as u32) | ((hash[1] as u32) << 8) | ((hash[2] as u32) << 16);
+        let h16 = (hash[3] as u16) | ((hash[4] as u16) << 8);
+        let (l_dc, l_sc, has_a) = ((h24 & 63) as f32 / 63.0, ((h24 >> 18) & 31) as f32 / 31.0, (h24 >> 23) != 0);
+        let (p_dc, q_dc) = (((h24 >> 6) & 63) as f32 / 31.5 - 1.0, ((h24 >> 12) & 63) as f32 / 31.5 - 1.0);
+        let (p_sc, q_sc) = (((h16 >> 3) & 63) as f32 / 63.0, ((h16 >> 9) & 63) as f32 / 63.0);
+        let (maj, min) = ([7usize, 5][has_a as usize], ((h16 & 7) as usize).max(3));
+        let (lx, ly) = [(min, maj), (maj, min)][((h16 >> 15) != 0) as usize];
+        let b5 = if has_a { *hash.get(5)? } else { 0xFF };
+        let (a_dc, a_sc) = ((b5 & 15) as f32 / 15.0, (b5 >> 4) as f32 / 15.0);
+        let (ac_start, mut ac_idx) = ([5usize, 6][has_a as usize], 0usize);
+        let mut dec_ac = |nx: usize, ny: usize, sc: f32| -> Vec<f32> {
+            let mut ac = Vec::new();
+            for cy in 0..ny {
+                for _ in usize::from(cy == 0)..nx.saturating_mul(ny - cy).div_ceil(ny) {
+                    let nib = hash.get(ac_start + (ac_idx >> 1)).map_or(7.5, |&v| ((v >> ((ac_idx & 1) << 2)) & 15) as f32);
+                    ac.push((nib / 7.5 - 1.0) * sc);
+                    ac_idx += 1;
+                }
+            }
+            ac
+        };
+        let (l_ac, p_ac, q_ac) = (dec_ac(lx, ly, l_sc), dec_ac(3, 3, p_sc * 1.25), dec_ac(3, 3, q_sc * 1.25));
+        let a_ac = if has_a { dec_ac(5, 5, a_sc) } else { Vec::new() };
+        let r = lx as f32 / ly as f32;
+        let w = [(32.0 * r).round(), 32.0][(r > 1.0) as usize].max(1.0) as usize;
+        let h = [32.0, (32.0 / r).round()][(r > 1.0) as usize].max(1.0) as usize;
+        let (fx_t, fy_t) = (cos_table(w, lx.max(5)), cos_table(h, ly.max(5)));
+        let sum_ac = |mut v: f32, nx: usize, ny: usize, ac: &[f32], fx: &[f32; 7], fy: &[f32; 7]| {
+            let mut j = 0;
+            for (cy, &fy_v) in fy.iter().enumerate().take(ny) {
+                for &fx_v in fx.iter().take((nx * (ny - cy)).div_ceil(ny)).skip(usize::from(cy == 0)) {
+                    v += ac[j] * fx_v * (fy_v * 2.0);
+                    j += 1;
+                }
+            }
+            v
+        };
+        let mut rgba = vec![0u8; w * h * 4];
+        for (y, fy) in fy_t.iter().enumerate().take(h) {
+            for (x, fx) in fx_t.iter().enumerate().take(w) {
+                let (l, p, q) = (sum_ac(l_dc, lx, ly, &l_ac, fx, fy), sum_ac(p_dc, 3, 3, &p_ac, fx, fy), sum_ac(q_dc, 3, 3, &q_ac, fx, fy));
+                let a = if has_a { sum_ac(a_dc, 5, 5, &a_ac, fx, fy) } else { a_dc };
+                let b = l - (2.0 / 3.0) * p;
+                let rc = (3.0 * l - b + q) * 0.5;
+                for (k, v) in [rc, rc - q, b, a].into_iter().enumerate() {
+                    rgba[(y * w + x) * 4 + k] = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+                }
+            }
+        }
+        Some((w as u32, h as u32, rgba))
+    };
+    pub fn thumbhash_aspect_ratio(thumbhash_b64: &str) -> Option<f32> => {
+        let hash = BASE64_STD.decode(thumbhash_b64.trim()).ok()?;
+        (hash.len() >= 5).then_some(())?;
+        let h24 = (hash[0] as u32) | ((hash[1] as u32) << 8) | ((hash[2] as u32) << 16);
+        let h16 = (hash[3] as u16) | ((hash[4] as u16) << 8);
+        let has_a = (h24 >> 23) != 0;
+        let min = (h16 & 7) as usize;
+        if min == 0 {
+            return None;
+        }
+        let maj = [7usize, 5][has_a as usize];
+        let (lx, ly) = [(min, maj), (maj, min)][((h16 >> 15) != 0) as usize];
+        Some(lx as f32 / ly as f32)
+    };
+    pub fn thumbhash_to_image_src(thumbhash_b64: &str) -> Option<ImageSrc> => {
+        let (w, h, rgba) = decode_thumbhash_to_rgba(thumbhash_b64)?;
+        (w > 0 && h > 0 && rgba.len() == (w as usize) * (h as usize) * 4).then(|| ImageSrc::rgba(w, h, rgba))
+    };
+    pub fn thumbhash_to_png_data_uri(thumbhash_b64: &str) -> Option<String> => {
+        let (w, h, rgba) = decode_thumbhash_to_rgba(thumbhash_b64)?;
+        rgba_to_png_data_uri(w, h, &rgba)
+    };
+    pub fn crop_png_avatar(bytes: &[u8], zoom: f32, pan_x: f32, pan_y: f32, out_size: u32) -> Option<Vec<u8>> => {
+        crop_avatar_to_png(bytes, zoom, pan_x, pan_y, 0, out_size)
+    };
+    pub fn decode_avatar_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> => {
+        if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+            return decode_png_rgba(bytes);
+        }
+        if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+            return decode_jpeg_rgba(bytes);
+        }
+        if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+            return decode_webp_rgba(bytes);
+        }
+        decode_png_rgba(bytes).or_else(|| decode_jpeg_rgba(bytes)).or_else(|| decode_webp_rgba(bytes))
+    };
+    fn decode_png_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> => {
+        let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
+        dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+        let mut reader = dec.read_info().ok()?;
+        let hdr_px = check_bounds(reader.info().width, reader.info().height)?;
+        let buf_len = reader.output_buffer_size().filter(|&n| Some(n) <= hdr_px.checked_mul(4))?;
+        let mut buf = vec![0u8; buf_len];
+        let info = reader.next_frame(&mut buf).ok()?;
+        let px_n = check_bounds(info.width, info.height)?;
+        let (rgba_len, raw) = (px_n.checked_mul(4)?, &buf[..info.buffer_size()]);
+        let rgba: Vec<u8> = match info.color_type {
+            png::ColorType::Rgba if raw.len() >= rgba_len => raw[..rgba_len].to_vec(),
+            png::ColorType::Indexed => return None,
+            ct => {
+                let mut v = vec![255u8; rgba_len];
+                if ct == png::ColorType::Rgba {
+                    v[..raw.len()].copy_from_slice(raw);
+                } else {
+                    for i in 0..px_n {
+                        let d = &mut v[i * 4..i * 4 + 4];
+                        match ct {
+                            png::ColorType::Rgb if i * 3 + 2 < raw.len() => d[..3].copy_from_slice(&raw[i * 3..i * 3 + 3]),
+                            png::ColorType::GrayscaleAlpha if i * 2 + 1 < raw.len() => (d[0], d[1], d[2], d[3]) = (raw[i * 2], raw[i * 2], raw[i * 2], raw[i * 2 + 1]),
+                            png::ColorType::Grayscale if i < raw.len() => d[..3].fill(raw[i]),
+                            _ => {}
+                        }
+                    }
+                }
+                v
+            }
+        };
+        Some((info.width, info.height, rgba))
+    };
+    fn decode_jpeg_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> => {
+        let mut dec = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(bytes));
+        dec.decode_headers().ok()?;
+        let (w, h) = dec.dimensions()?;
+        let px_n = check_bounds(w as u32, h as u32)?;
+        let raw = dec.decode().ok()?;
+        let mut rgba = vec![255u8; px_n.checked_mul(4)?];
+        match raw.len() / px_n {
+            3 => {
+                for i in 0..px_n {
+                    rgba[i * 4..i * 4 + 3].copy_from_slice(&raw[i * 3..i * 3 + 3]);
+                }
+            }
+            1 => {
+                for i in 0..px_n {
+                    rgba[i * 4..i * 4 + 3].fill(raw[i]);
+                }
+            }
+            4 => rgba.copy_from_slice(&raw[..px_n * 4]),
+            _ => return None,
+        }
+        let (w, h) = (w as u32, h as u32);
+        if let Some(orient) = read_jpeg_exif_orientation(bytes)
+            && orient != 1
+        {
+            return Some(apply_exif_orientation(w, h, &rgba, orient));
+        }
+        Some((w, h, rgba))
+    };
+    fn decode_webp_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> => {
+        let mut dec = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes)).ok()?;
+        let (w, h) = dec.dimensions();
+        let px_n = check_bounds(w, h)?;
+        let has_alpha = dec.has_alpha();
+        let ch = if has_alpha { 4usize } else { 3usize };
+        let mut raw = vec![0u8; px_n.checked_mul(ch)?];
+        dec.read_image(&mut raw).ok()?;
+        if has_alpha {
+            Some((w, h, raw))
+        } else {
+            let mut rgba = vec![255u8; px_n.checked_mul(4)?];
+            for i in 0..px_n {
+                rgba[i * 4..i * 4 + 3].copy_from_slice(&raw[i * 3..i * 3 + 3]);
+            }
+            Some((w, h, rgba))
+        }
+    };
+    pub fn crop_avatar_to_png(bytes: &[u8], zoom: f32, pan_x: f32, pan_y: f32, quarter_turns: i32, out_size: u32) -> Option<Vec<u8>> => {
+        (zoom.is_finite() && pan_x.is_finite() && pan_y.is_finite()).then_some(())?;
+        let (w, h, raw) = decode_avatar_rgba(bytes)?;
+        let crop = compute_rotated_crop_box(w, h, zoom, pan_x, pan_y, quarter_turns)?;
+        let (iw, ih) = (w as usize, h as usize);
+        let encode_at = |od: usize| -> Option<Vec<u8>> {
+            let mut dst = vec![0u8; od * od * 4];
+            for dy in 0..od {
+                let row = &mut dst[dy * od * 4..(dy + 1) * od * 4];
+                resample_rotated_avatar_row(&raw, iw, ih, crop.turns, crop.x0, crop.y0, crop.side, od, dy, row);
+            }
+            encode_png(od as u32, od as u32, &dst, od * od * 2)
+        };
+        let target = out_size.clamp(64, 512) as usize;
+        let out = encode_at(target)?;
+        if out.len() <= 2 * 1024 * 1024 || target <= 256 {
+            Some(out)
+        } else {
+            encode_at(256)
+        }
+    };
+    pub fn rasterize_svg_to_png(svg_markup: &str, size: u32) -> Option<Vec<u8>> => {
+        let dim = size.clamp(64, 512);
+        let opt = resvg::usvg::Options::default();
+        let tree = resvg::usvg::Tree::from_str(svg_markup, &opt).ok()?;
+        let sz = tree.size();
+        if sz.width() <= 0.0 || sz.height() <= 0.0 {
+            return None;
+        }
+        let mut pixmap = tiny_skia::Pixmap::new(dim, dim)?;
+        let tf = tiny_skia::Transform::from_scale(dim as f32 / sz.width(), dim as f32 / sz.height());
+        resvg::render(&tree, tf, &mut pixmap.as_mut());
+        let mut rgba = pixmap.take();
+        unpremultiply_rgba_slice(&mut rgba);
+        encode_png(dim, dim, &rgba, (dim as usize) * (dim as usize) * 2)
+    };
+    pub fn try_encode_qr_svg(payload: &str) -> Option<String> => {
+        let mat = try_encode_qr_matrix(payload.as_bytes())?;
+        let (n, mut out) = (mat.len(), String::with_capacity(mat.len() * mat.len() * 4 + 160));
+        let _ = write!(out, r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {t} {t}" shape-rendering="crispEdges"><path fill="currentColor" d=""#, t = n + 4);
+        for (r, row) in mat.iter().enumerate() {
+            let mut c = 0usize;
+            while c < n {
+                let s = c;
+                while c < n && row[c] { c += 1; }
+                if c > s { let _ = write!(out, "M{} {}h{w}v1h-{w}z", s + 2, r + 2, w = c - s); } else { c += 1; }
+            }
+        }
+        out.push_str(r#""/></svg>"#);
+        Some(out)
+    };
+    pub fn encode_qr_svg(payload: &str) -> String => try_encode_qr_svg(payload).unwrap_or_default();
+    pub fn try_encode_qr_matrix(data: &[u8]) -> Option<Vec<Vec<bool>>> => {
+        const DCW: [usize; 9] = [19, 34, 55, 80, 108, 136, 156, 194, 232];
+        const ECW: [usize; 9] = [7, 10, 15, 20, 26, 18, 20, 24, 30];
+        const VBITS: [u32; 3] = [0x07C94, 0x085BC, 0x09A99];
+        let vi = DCW.iter().position(|&d| Some(d) >= data.len().checked_add(2))?;
+        let (size, data_cw, ec_cw, blocks) = (21 + vi * 4, DCW[vi], ECW[vi], 1 + usize::from(vi >= 5));
+        let align: Vec<usize> = match vi {
+            0 => vec![],
+            1..=5 => vec![6, 14 + vi * 4],
+            _ => vec![6, 22 + (vi - 6) * 2, 38 + (vi - 6) * 4],
+        };
+        let raw = [&[data.len() as u8], data, &[0u8]].concat();
+        let mut cws: Vec<u8> = (0..raw.len()).map(|i| [0x40, raw[i.saturating_sub(1)] << 4][(i > 0) as usize] | (raw[i] >> 4)).collect();
+        cws.extend((0..data_cw.saturating_sub(cws.len())).map(|i| [0xEC, 0x11][i & 1]));
+        let bl = data_cw / blocks;
+        let d_blks: Vec<&[u8]> = (0..blocks).map(|b| &cws[b * bl..(b + 1) * bl]).collect();
+        let ec_blks: Vec<Vec<u8>> = d_blks.iter().map(|s| qr_rs_rem(s, ec_cw)).collect();
+        let mut fcw = Vec::with_capacity(data_cw + ec_cw * blocks);
+        for i in 0..bl { fcw.extend(d_blks.iter().map(|b| b[i])); }
+        for i in 0..ec_cw { fcw.extend(ec_blks.iter().map(|b| b[i])); }
+        let (mut grid, mut res, s7) = (vec![vec![false; size]; size], vec![vec![false; size]; size], (size - 7) as isize);
+        let set_f = |g: &mut [Vec<bool>], rs: &mut [Vec<bool>], r: usize, c: usize, d: bool| (g[r][c], rs[r][c]) = (d, true);
+        for (fr, fc) in [(0, 0), (0, s7), (s7, 0)] {
+            for idx in 0..81isize {
+                let (dr, dc) = (idx / 9 - 1, idx % 9 - 1);
+                let (r, c) = (fr + dr, fc + dc);
+                if (0..size as isize).contains(&r) && (0..size as isize).contains(&c) {
+                    let d = (0..=6).contains(&dr) && (0..=6).contains(&dc) && (matches!(dr, 0 | 6) || matches!(dc, 0 | 6) || ((2..=4).contains(&dr) && (2..=4).contains(&dc)));
+                    set_f(&mut grid, &mut res, r as usize, c as usize, d);
+                }
+            }
+        }
+        for &ar in &align {
+            for &ac in &align {
+                if !((ar <= 8 && ac <= 8) || (ar <= 8 && ac >= size - 8) || (ar >= size - 8 && ac <= 8)) {
+                    for idx in 0..25isize {
+                        let (dr, dc) = (idx / 5 - 2, idx % 5 - 2);
+                        set_f(&mut grid, &mut res, (ar as isize + dr) as usize, (ac as isize + dc) as usize, dr.abs().max(dc.abs()) != 1);
+                    }
+                }
+            }
+        }
+        for i in 8..(size - 8) {
+            if !res[6][i] { set_f(&mut grid, &mut res, 6, i, i & 1 == 0); }
+            if !res[i][6] { set_f(&mut grid, &mut res, i, 6, i & 1 == 0); }
+        }
+        set_f(&mut grid, &mut res, size - 8, 8, true);
+        for i in (0..9).filter(|&i| i != 6) { (res[i][8], res[8][i]) = (true, true); }
+        for i in 0..8 { (res[8][size - 1 - i], res[size - 1 - i][8]) = (true, true); }
+        if vi >= 6 {
+            for i in 0..18 {
+                let (d, a, b) = (((VBITS[vi - 6] >> i) & 1) != 0, i / 3, size - 11 + i % 3);
+                set_f(&mut grid, &mut res, a, b, d);
+                set_f(&mut grid, &mut res, b, a, d);
+            }
+        }
+        let (mut bi, tot_b, mut col, mut up) = (0usize, fcw.len() * 8, size as isize - 1, true);
+        while col > 0 {
+            col -= isize::from(col == 6);
+            for step in 0..size {
+                let r = [step, size - 1 - step][up as usize];
+                for dx in 0..2 {
+                    let c = (col - dx) as usize;
+                    if !res[r][c] {
+                        let bit = bi < tot_b && ((fcw[bi / 8] >> (7 - (bi & 7))) & 1) != 0;
+                        bi += 1;
+                        grid[r][c] = bit ^ (r + c).is_multiple_of(2);
+                    }
+                }
+            }
+            (up, col) = (!up, col - 2);
+        }
+        const TLR: [usize; 15] = [8, 8, 8, 8, 8, 8, 8, 8, 7, 5, 4, 3, 2, 1, 0];
+        const TLC: [usize; 15] = [0, 1, 2, 3, 4, 5, 7, 8, 8, 8, 8, 8, 8, 8, 8];
+        let fb = |i: usize| ((0x77C4u16 >> i) & 1) != 0;
+        for i in 0..15 { grid[TLR[i]][TLC[i]] = fb(14 - i); }
+        for i in 0..7 { grid[size - 1 - i][8] = fb(14 - i); }
+        for i in 0..8 { grid[8][size - 8 + i] = fb(7 - i); }
+        Some(grid)
+    };
+    pub fn encode_qr_matrix(data: &[u8]) -> Vec<Vec<bool>> => try_encode_qr_matrix(data).unwrap_or_default();
+    fn qr_gf_mul(a: u8, b: u8) -> u8 => (0..8).fold((0u8, a, b), |(r, a, b), _| (r ^ (a * (b & 1)), (a << 1) ^ (0x1D * (a >> 7)), b >> 1)).0;
+    fn qr_rs_rem(data: &[u8], ec_len: usize) -> Vec<u8> => {
+        let (mut poly, mut root, mut rem) = (vec![1u8], 1u8, vec![0u8; ec_len]);
+        for _ in 0..ec_len {
+            let mut next = vec![0u8; poly.len() + 1];
+            for (i, &c) in poly.iter().enumerate() {
+                next[i] ^= c;
+                next[i + 1] ^= qr_gf_mul(c, root);
+            }
+            (poly, root) = (next, qr_gf_mul(root, 2));
+        }
+        for &byte in data {
+            let f = byte ^ rem[0];
+            rem.rotate_left(1);
+            rem[ec_len - 1] = 0;
+            for (s, &g) in rem.iter_mut().zip(poly.iter().skip(1)) { *s ^= qr_gf_mul(g, f); }
+        }
+        rem
+    };
+}
+
+pub fn detect_mime_from_magic_bytes(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8 && bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some("image/png");
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 6 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" {
+        return match &bytes[8..12] {
+            b"WEBP" => Some("image/webp"),
+            b"WAVE" => Some("audio/wav"),
+            b"AVI " => Some("video/x-msvideo"),
+            _ => None,
+        };
+    }
+    if bytes.len() >= 2 && bytes[0] == b'B' && bytes[1] == b'M' {
+        return Some("image/bmp");
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        let brand = &bytes[8..12];
+        return match brand {
+            b"heic" | b"heix" | b"hevc" | b"hevx" => Some("image/heic"),
+            b"mif1" | b"msf1" | b"heif" => Some("image/heif"),
+            b"avif" | b"avis" => Some("image/avif"),
+            b"qt  " => Some("video/quicktime"),
+            b"M4A " => Some("audio/mp4"),
+            b"isom" | b"iso2" | b"mp41" | b"mp42" | b"M4V " | b"avc1" | b"3gp4" | b"3gp5" => {
+                Some("video/mp4")
+            }
+            _ => None,
+        };
+    }
+    if bytes.len() >= 4 && bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        let head = &bytes[..bytes.len().min(64)];
+        if head.windows(4).any(|w| w == b"webm") {
+            return Some("video/webm");
+        }
+        return Some("video/x-matroska");
+    }
+    if bytes.len() >= 5 && bytes.starts_with(b"%PDF-") {
+        return Some("application/pdf");
+    }
+    if bytes.len() >= 4 && bytes.starts_with(b"OggS") {
+        return Some("audio/ogg");
+    }
+    if bytes.len() >= 4 && bytes.starts_with(b"fLaC") {
+        return Some("audio/flac");
+    }
+    if bytes.len() >= 3 && bytes.starts_with(b"ID3") {
+        return Some("audio/mpeg");
+    }
+    if bytes.len() >= 2 && bytes[0] == 0x1F && bytes[1] == 0x8B {
+        return Some("application/gzip");
+    }
+    if bytes.len() >= 4
+        && (bytes.starts_with(&[b'P', b'K', 0x03, 0x04])
+            || bytes.starts_with(&[b'P', b'K', 0x05, 0x06]))
+    {
+        return Some("application/zip");
+    }
+    None
+}
+
+pub fn mime_for_extension(ext_raw: &str) -> Option<&'static str> {
+    let ext = ext_raw.trim().trim_start_matches('.').to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "bmp" => Some("image/bmp"),
+        "tif" | "tiff" => Some("image/tiff"),
+        "heic" => Some("image/heic"),
+        "heif" => Some("image/heif"),
+        "avif" => Some("image/avif"),
+        "svg" => Some("image/svg+xml"),
+        "ico" => Some("image/x-icon"),
+        "psd" => Some("image/vnd.adobe.photoshop"),
+        "mp4" | "m4v" => Some("video/mp4"),
+        "mov" => Some("video/quicktime"),
+        "webm" => Some("video/webm"),
+        "mkv" => Some("video/x-matroska"),
+        "avi" => Some("video/x-msvideo"),
+        "wmv" => Some("video/x-ms-wmv"),
+        "mpg" | "mpeg" => Some("video/mpeg"),
+        "flv" => Some("video/x-flv"),
+        "3gp" => Some("video/3gpp"),
+        "mp3" => Some("audio/mpeg"),
+        "wav" => Some("audio/wav"),
+        "m4a" | "m4r" => Some("audio/mp4"),
+        "aac" => Some("audio/aac"),
+        "ogg" | "oga" | "opus" => Some("audio/ogg"),
+        "flac" => Some("audio/flac"),
+        "wma" => Some("audio/x-ms-wma"),
+        "aiff" | "aif" => Some("audio/aiff"),
+        "amr" => Some("audio/amr"),
+        "pdf" => Some("application/pdf"),
+        "rtf" => Some("application/rtf"),
+        "epub" => Some("application/epub+zip"),
+        "doc" => Some("application/msword"),
+        "docx" => Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+        "xls" => Some("application/vnd.ms-excel"),
+        "xlsx" => Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        "ppt" => Some("application/vnd.ms-powerpoint"),
+        "pptx" => Some("application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+        "md" | "markdown" | "mkd" | "mkdown" => Some("text/markdown"),
+        "csv" => Some("text/csv"),
+        "tsv" => Some("text/tab-separated-values"),
+        "html" | "htm" | "xhtml" => Some("text/html"),
+        "css" | "scss" | "sass" | "less" => Some("text/css"),
+        "xml" | "xsl" | "plist" | "rss" => Some("application/xml"),
+        "json" | "jsonc" | "json5" | "jsonl" | "ndjson" => Some("application/json"),
+        "yaml" | "yml" => Some("application/yaml"),
+        "toml" => Some("application/toml"),
+        "js" | "jsx" | "mjs" | "cjs" => Some("text/javascript"),
+        "ts" | "tsx" => Some("text/typescript"),
+        "sql" => Some("application/sql"),
+        "sh" | "bash" | "zsh" | "fish" | "ps1" => Some("application/x-sh"),
+        "zip" => Some("application/zip"),
+        "gz" | "tgz" => Some("application/gzip"),
+        "tar" => Some("application/x-tar"),
+        "7z" => Some("application/x-7z-compressed"),
+        "rar" => Some("application/vnd.rar"),
+        "bz2" => Some("application/x-bzip2"),
+        "xz" => Some("application/x-xz"),
+        "zst" => Some("application/zstd"),
+        "dmg" => Some("application/x-apple-diskimage"),
+        "apk" => Some("application/vnd.android.package-archive"),
+        "txt" | "log" | "diff" | "patch" | "ini" | "cfg" | "conf" | "env" | "rs" | "go" | "py"
+        | "dart" | "java" | "kt" | "kts" | "swift" | "c" | "cc" | "cpp" | "h" | "hpp" | "cs"
+        | "rb" | "php" | "lua" | "r" | "scala" | "zig" | "vue" | "svelte" | "astro" | "proto"
+        | "graphql" | "gql" | "prisma" => Some("text/plain"),
+        _ => None,
+    }
+}
+
+pub fn extension_for_mime(mime: &str) -> Option<&'static str> {
+    let m = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match m.as_str() {
+        "image/png" => Some("png"),
+        "image/jpeg" | "image/jpg" => Some("jpg"),
+        "image/gif" => Some("gif"),
+        "image/webp" => Some("webp"),
+        "image/bmp" => Some("bmp"),
+        "image/heic" => Some("heic"),
+        "image/heif" => Some("heif"),
+        "image/avif" => Some("avif"),
+        "video/mp4" => Some("mp4"),
+        "video/quicktime" => Some("mov"),
+        "video/webm" => Some("webm"),
+        "video/x-matroska" => Some("mkv"),
+        "video/x-msvideo" => Some("avi"),
+        "audio/mpeg" => Some("mp3"),
+        "audio/wav" => Some("wav"),
+        "audio/mp4" => Some("m4a"),
+        "audio/ogg" => Some("ogg"),
+        "audio/flac" => Some("flac"),
+        "application/pdf" => Some("pdf"),
+        "application/zip" => Some("zip"),
+        "application/gzip" => Some("gz"),
+        "application/json" => Some("json"),
+        "text/markdown" => Some("md"),
+        "text/plain" => Some("txt"),
+        _ => None,
+    }
+}
+
+pub fn normalize_upload_mime(declared: &str, filename: &str, bytes: &[u8]) -> String {
+    let decl = declared
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let decl = if decl == "image/jpg" {
+        "image/jpeg".to_string()
+    } else {
+        decl
+    };
+    let ext = filename
+        .rsplit_once('.')
+        .map(|(_, e)| e)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let by_ext = mime_for_extension(&ext);
+    let sniffed = detect_mime_from_magic_bytes(bytes);
+
+    // Keep Office OOXML/EPUB/APK ZIP-based containers typed by extension instead of generic zip.
+    if sniffed == Some("application/zip")
+        && let Some(ext_m) = by_ext
+    {
+        return ext_m.to_string();
+    }
+    if let Some(m) = sniffed {
+        return m.to_string();
+    }
+    if !decl.is_empty() && decl != "application/octet-stream" {
+        return decl;
+    }
+    if let Some(m) = by_ext {
+        return m.to_string();
+    }
+    "application/octet-stream".to_string()
+}
+
+/// Default Retina preview bounding dimension matching 3x mobile (`300x240pt` hero)
+/// and 2x desktop (`360x270pt` hero) chat cards (same target as backend thumbnails).
+pub const RETINA_PREVIEW_MAX_DIM: u32 = 960;
+
+/// Compute aspect-aware Retina thumbnail dimensions that never upscale.
+///
+/// For normal photos, fits inside `max_dim x max_dim`. For Retina previews (`max_dim >= 560`)
+/// of tall/wide screenshots (e.g. iPhone 9:19.5 or 1:4 long screenshots), preserves a short-side
+/// floor of `max_dim / 2` (capped at `max_dim * 2` on the long edge) so UI text stays sharp
+/// inside `Cover`-cropped chat preview frames.
+pub fn compute_retina_thumbnail_dims(w: u32, h: u32, max_dim: u32) -> (u32, u32) {
+    if w == 0 || h == 0 {
+        return (w.max(1), h.max(1));
+    }
+    let target_long = max_dim.clamp(64, 2160);
+    let longer = w.max(h);
+    if longer <= target_long {
+        return (w, h);
+    }
+    let mut scale = target_long as f64 / longer as f64;
+    if target_long >= 560 {
+        let shorter = w.min(h);
+        let short_floor = (target_long / 2).min(shorter);
+        if (shorter as f64 * scale) < short_floor as f64 {
+            let long_cap = target_long.saturating_mul(2).min(longer);
+            let boosted = short_floor as f64 / shorter as f64;
+            let max_scale = long_cap as f64 / longer as f64;
+            scale = boosted.min(max_scale).min(1.0);
+        }
+    }
+    let tw = ((w as f64 * scale).round() as u32).clamp(1, w);
+    let th = ((h as f64 * scale).round() as u32).clamp(1, h);
+    (tw, th)
+}
+
+/// Reads EXIF Orientation tag (`0x0112`) from a JPEG APP1 segment (returns `1..=8`).
+pub(crate) fn read_jpeg_exif_orientation(bytes: &[u8]) -> Option<u16> {
+    if bytes.len() < 12 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let mut pos = 2usize;
+    while pos + 4 <= bytes.len() {
+        if bytes[pos] != 0xFF {
+            return None;
+        }
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            return None;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+        if marker == 0xD9 || marker == 0xDA {
+            return None;
+        }
+        if matches!(marker, 0xD0..=0xD8 | 0x01) {
+            continue;
+        }
+        if pos + 2 > bytes.len() {
+            return None;
+        }
+        let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+        if seg_len < 2 || pos + seg_len > bytes.len() {
+            return None;
+        }
+        let seg = &bytes[pos + 2..pos + seg_len];
+        pos += seg_len;
+        if marker == 0xE1 && seg.len() >= 14 && &seg[..6] == b"Exif\0\0" {
+            let tiff = &seg[6..];
+            let le = match &tiff[..2] {
+                b"II" => true,
+                b"MM" => false,
+                _ => return None,
+            };
+            let r16 = |o: usize| -> Option<u16> {
+                let b = tiff.get(o..o + 2)?;
+                Some(if le {
+                    u16::from_le_bytes([b[0], b[1]])
+                } else {
+                    u16::from_be_bytes([b[0], b[1]])
+                })
+            };
+            let r32 = |o: usize| -> Option<u32> {
+                let b = tiff.get(o..o + 4)?;
+                Some(if le {
+                    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+                } else {
+                    u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+                })
+            };
+            if r16(2)? != 42 {
+                return None;
+            }
+            let ifd0 = r32(4)? as usize;
+            let count = r16(ifd0)? as usize;
+            for i in 0..count.min(128) {
+                let entry = ifd0.checked_add(2)?.checked_add(i * 12)?;
+                if r16(entry)? == 0x0112 {
+                    let val = r16(entry + 8)?;
+                    return (1..=8).contains(&val).then_some(val);
+                }
+            }
+            return None;
+        }
+    }
+    None
+}
+
+fn apply_exif_orientation(w: u32, h: u32, rgba: &[u8], orient: u16) -> (u32, u32, Vec<u8>) {
+    let (uw, uh) = (w as usize, h as usize);
+    let (dw, dh) = if matches!(orient, 5..=8) {
+        (uh, uw)
+    } else {
+        (uw, uh)
+    };
+    let mut out = vec![0u8; dw * dh * 4];
+    for sy in 0..uh {
+        for sx in 0..uw {
+            let (dx, dy) = match orient {
+                2 => (uw - 1 - sx, sy),
+                3 => (uw - 1 - sx, uh - 1 - sy),
+                4 => (sx, uh - 1 - sy),
+                5 => (sy, sx),
+                6 => (uh - 1 - sy, sx),
+                7 => (uh - 1 - sy, uw - 1 - sx),
+                8 => (sy, uw - 1 - sx),
+                _ => (sx, sy),
+            };
+            let si = (sy * uw + sx) * 4;
+            let di = (dy * dw + dx) * 4;
+            out[di..di + 4].copy_from_slice(&rgba[si..si + 4]);
+        }
+    }
+    (dw as u32, dh as u32, out)
+}
+
+/// Exact premultiplied-alpha box/area-average downscaler (O(W*H), zero aliasing/jaggies).
+pub(crate) fn downscale_rgba_area(src: &[u8], sw: u32, sh: u32, tw: u32, th: u32) -> Vec<u8> {
+    let (sw_u, sh_u, tw_u, th_u) = (sw as usize, sh as usize, tw as usize, th as usize);
+    let mut out = vec![0u8; tw_u * th_u * 4];
+    let scale_x = sw as f64 / tw as f64;
+    let scale_y = sh as f64 / th as f64;
+    for dy in 0..th_u {
+        let sy0 = dy as f64 * scale_y;
+        let sy1 = ((dy + 1) as f64 * scale_y).min(sh as f64);
+        let y_start = sy0.floor() as usize;
+        let y_end = (sy1.ceil() as usize).min(sh_u);
+        for dx in 0..tw_u {
+            let sx0 = dx as f64 * scale_x;
+            let sx1 = ((dx + 1) as f64 * scale_x).min(sw as f64);
+            let x_start = sx0.floor() as usize;
+            let x_end = (sx1.ceil() as usize).min(sw_u);
+            let (mut r_sum, mut g_sum, mut b_sum, mut a_sum, mut w_sum) =
+                (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+            for sy in y_start..y_end {
+                let wy = ((sy + 1) as f64).min(sy1) - (sy as f64).max(sy0);
+                if wy <= 0.0 {
+                    continue;
+                }
+                let row_off = sy * sw_u;
+                for sx in x_start..x_end {
+                    let wx = ((sx + 1) as f64).min(sx1) - (sx as f64).max(sx0);
+                    let wt = wx * wy;
+                    if wt <= 0.0 {
+                        continue;
+                    }
+                    let si = (row_off + sx) * 4;
+                    let a = src[si + 3] as f64 / 255.0;
+                    let aw = wt * a;
+                    r_sum += src[si] as f64 * aw;
+                    g_sum += src[si + 1] as f64 * aw;
+                    b_sum += src[si + 2] as f64 * aw;
+                    a_sum += aw;
+                    w_sum += wt;
+                }
+            }
+            let di = (dy * tw_u + dx) * 4;
+            if w_sum > 0.0 && a_sum > 1e-6 {
+                out[di] = (r_sum / a_sum).clamp(0.0, 255.0).round() as u8;
+                out[di + 1] = (g_sum / a_sum).clamp(0.0, 255.0).round() as u8;
+                out[di + 2] = (b_sum / a_sum).clamp(0.0, 255.0).round() as u8;
+                out[di + 3] = ((a_sum / w_sum) * 255.0).clamp(0.0, 255.0).round() as u8;
+            }
+        }
+    }
+    out
+}
+
+pub fn make_thumbnail_data_uri(mime: &str, bytes: &[u8], max_dim: u32) -> Option<String> {
+    let m = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(
+        m.as_str(),
+        "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp" | "image/bmp"
+    ) {
+        return None;
+    }
+    if bytes.is_empty() {
+        return None;
+    }
+    // Passthrough already-compact images directly without lossy/CPU re-encoding
+    // (OS native image decoders honor EXIF orientation and preserve 100% Retina sharpness).
+    if bytes.len() <= 1_536 * 1024 {
+        return Some(bytes_to_data_uri(&m, bytes));
+    }
+    let (w, h, rgba) = decode_avatar_rgba(bytes)?;
+    let (tw, th) = compute_retina_thumbnail_dims(w, h, max_dim);
+    if tw >= w && th >= h {
+        return Some(bytes_to_data_uri(&m, bytes));
+    }
+    let out = downscale_rgba_area(&rgba, w, h, tw, th);
+    rgba_to_png_data_uri(tw, th, &out)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RotatedCropBox {
+    pub turns: i32,
+    pub sw: f32,
+    pub sh: f32,
+    pub side: f32,
+    pub x0: f32,
+    pub y0: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AvatarCropPreviewLayout {
+    pub img_w: f32,
+    pub img_h: f32,
+    pub left: f32,
+    pub top: f32,
+    pub rotate_deg: f32,
+}
+
+/// Shared single-source-of-truth coordinate math used by native crop, Web canvas/cooperative crop,
+/// and the interactive crop preview stage.
+pub fn compute_rotated_crop_box(
+    iw: u32,
+    ih: u32,
+    zoom: f32,
+    pan_x: f32,
+    pan_y: f32,
+    quarter_turns: i32,
+) -> Option<RotatedCropBox> {
+    if iw == 0 || ih == 0 || !zoom.is_finite() || !pan_x.is_finite() || !pan_y.is_finite() {
+        return None;
+    }
+    let turns = quarter_turns.rem_euclid(4);
+    let (sw, sh) = if turns % 2 == 1 {
+        (ih as f32, iw as f32)
+    } else {
+        (iw as f32, ih as f32)
+    };
+    let side = (sw.min(sh) / zoom.clamp(1.0, 4.0)).max(1.0);
+    let c0 = |d: f32, p: f32| {
+        (d * 0.5 + p.clamp(-1.0, 1.0) * ((d - side) * 0.5).max(0.0) - side * 0.5)
+            .clamp(0.0, (d - side).max(0.0))
+    };
+    Some(RotatedCropBox {
+        turns,
+        sw,
+        sh,
+        side,
+        x0: c0(sw, pan_x),
+        y0: c0(sh, pan_y),
+    })
+}
+
+/// Computes the exact unrotated image size, `(left, top)` offset inside a `frame_sz × frame_sz`
+/// `overflow_hidden` viewport, and center-pivot rotation angle so the preview matches
+/// `crop_avatar_to_png` 1:1 for both square and non-square images across all rotations and zooms.
+pub fn compute_avatar_crop_preview_layout(
+    src_dims: Option<(u32, u32)>,
+    frame_sz: f32,
+    zoom: f32,
+    pan_x: f32,
+    pan_y: f32,
+    quarter_turns: i32,
+) -> AvatarCropPreviewLayout {
+    let (iw, ih) = src_dims
+        .filter(|&(w, h)| w > 0 && h > 0)
+        .unwrap_or((1024, 1024));
+    let crop = compute_rotated_crop_box(iw, ih, zoom, pan_x, pan_y, quarter_turns).unwrap_or(
+        RotatedCropBox {
+            turns: quarter_turns.rem_euclid(4),
+            sw: iw as f32,
+            sh: ih as f32,
+            side: iw.min(ih) as f32,
+            x0: 0.0,
+            y0: 0.0,
+        },
+    );
+    let scale = frame_sz / crop.side;
+    let img_w = (iw as f32) * scale;
+    let img_h = (ih as f32) * scale;
+    let cx = (crop.sw * 0.5 - crop.x0) * scale;
+    let cy = (crop.sh * 0.5 - crop.y0) * scale;
+    AvatarCropPreviewLayout {
+        img_w,
+        img_h,
+        left: cx - img_w * 0.5,
+        top: cy - img_h * 0.5,
+        rotate_deg: (crop.turns * -90) as f32,
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) fn compute_rotated_crop_source_rect(
+    iw: u32,
+    ih: u32,
+    zoom: f32,
+    pan_x: f32,
+    pan_y: f32,
+    quarter_turns: i32,
+) -> Option<(f64, f64, f64, i32)> {
+    let crop = compute_rotated_crop_box(iw, ih, zoom, pan_x, pan_y, quarter_turns)?;
+    let (turns, x0, y0, s) = (crop.turns, crop.x0 as f64, crop.y0 as f64, crop.side as f64);
+    let (w, h) = (iw as f64, ih as f64);
+    let (sx, sy) = match turns {
+        0 => (x0, y0),
+        1 => (
+            (w - y0 - s).clamp(0.0, (w - s).max(0.0)),
+            x0.clamp(0.0, (h - s).max(0.0)),
+        ),
+        2 => (
+            (w - x0 - s).clamp(0.0, (w - s).max(0.0)),
+            (h - y0 - s).clamp(0.0, (h - s).max(0.0)),
+        ),
+        _ => (
+            y0.clamp(0.0, (w - s).max(0.0)),
+            (h - x0 - s).clamp(0.0, (h - s).max(0.0)),
+        ),
+    };
+    Some((sx, sy, s, turns))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resample_rotated_avatar_row(
+    src: &[u8],
+    iw: usize,
+    ih: usize,
+    turns: i32,
+    x0: f32,
+    y0: f32,
+    side: f32,
+    od: usize,
+    dy: usize,
+    dst_row: &mut [u8],
+) {
+    let (rw, rh) = if turns % 2 == 1 { (ih, iw) } else { (iw, ih) };
+    let map_src = |ry: usize, rx: usize| -> usize {
+        let (sx, sy) = match turns {
+            0 => (rx, ry),
+            1 => (iw - 1 - ry, rx),
+            2 => (iw - 1 - rx, ih - 1 - ry),
+            _ => (ry, ih - 1 - rx),
+        };
+        (sy * iw + sx) * 4
+    };
+    let sample_bilinear = |px_x: f32, px_y: f32| -> [f32; 4] {
+        let cx = px_x.clamp(0.0, (rw - 1) as f32);
+        let cy = px_y.clamp(0.0, (rh - 1) as f32);
+        let rx0 = cx.floor() as usize;
+        let rx1 = (rx0 + 1).min(rw - 1);
+        let fx = cx - rx0 as f32;
+        let ry0 = cy.floor() as usize;
+        let ry1 = (ry0 + 1).min(rh - 1);
+        let fy = cy - ry0 as f32;
+        let (i00, i01, i10, i11) = (
+            map_src(ry0, rx0),
+            map_src(ry0, rx1),
+            map_src(ry1, rx0),
+            map_src(ry1, rx1),
+        );
+        let mut out = [0.0f32; 4];
+        for c in 0..4 {
+            let p00 = src[i00 + c] as f32;
+            let p01 = src[i01 + c] as f32;
+            let p10 = src[i10 + c] as f32;
+            let p11 = src[i11 + c] as f32;
+            let t = p00 + (p01 - p00) * fx;
+            let b = p10 + (p11 - p10) * fx;
+            out[c] = t + (b - t) * fy;
+        }
+        out
+    };
+    // Super-sample when downscaling high-res photos into avatars to prevent aliasing.
+    let step = side / od as f32;
+    let ss = (step.ceil() as usize).clamp(1, 4);
+    let inv_ss = 1.0 / ss as f32;
+    let inv_n = 1.0 / (ss * ss) as f32;
+    for dx in 0..od {
+        let mut acc = [0.0f32; 4];
+        for sy_sub in 0..ss {
+            let py = y0 + (dy as f32 + (sy_sub as f32 + 0.5) * inv_ss) * step;
+            for sx_sub in 0..ss {
+                let px = x0 + (dx as f32 + (sx_sub as f32 + 0.5) * inv_ss) * step;
+                let s = sample_bilinear(px, py);
+                for c in 0..4 {
+                    acc[c] += s[c];
+                }
+            }
+        }
+        for c in 0..4 {
+            dst_row[dx * 4 + c] = (acc[c] * inv_n).clamp(0.0, 255.0).round() as u8;
+        }
+    }
+}
+
+pub(crate) fn unpremultiply_rgba_slice(rgba: &mut [u8]) {
+    for px in rgba.as_chunks_mut::<4>().0 {
+        let a = px[3];
+        if a > 0 && a < 255 {
+            let af = a as f32 / 255.0;
+            px[0] = ((px[0] as f32 / af).min(255.0)).round() as u8;
+            px[1] = ((px[1] as f32 / af).min(255.0)).round() as u8;
+            px[2] = ((px[2] as f32 / af).min(255.0)).round() as u8;
+        }
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) fn render_svg_child_node(
+    node: &resvg::usvg::Node,
+    base_tf: tiny_skia::Transform,
+    pixmap: &mut tiny_skia::PixmapMut,
+) {
+    if let Some(bbox) = node.abs_layer_bounding_box() {
+        let _ = resvg::render_node(node, base_tf.pre_translate(bbox.x(), bbox.y()), pixmap);
+    }
+}
+
+pub async fn rasterize_svg_to_png_async(svg_markup: &'static str, size: u32) -> Option<Vec<u8>> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        nsh_core::prelude::blocking(move || rasterize_svg_to_png(svg_markup, size))
+            .await
+            .ok()
+            .flatten()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        if let Some(png) = web_avatar::rasterize_svg_to_png_web_canvas(svg_markup, size).await {
+            return Some(png);
+        }
+        web_avatar::rasterize_svg_to_png_cooperative(svg_markup, size).await
+    }
+}
+
+pub async fn crop_avatar_to_png_async(
+    bytes: Vec<u8>,
+    zoom: f32,
+    pan_x: f32,
+    pan_y: f32,
+    quarter_turns: i32,
+    out_size: u32,
+) -> Option<Vec<u8>> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        nsh_core::prelude::blocking(move || {
+            crop_avatar_to_png(&bytes, zoom, pan_x, pan_y, quarter_turns, out_size)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        if !zoom.is_finite() || !pan_x.is_finite() || !pan_y.is_finite() || bytes.is_empty() {
+            return None;
+        }
+        if let Some((w, h)) = probe_image_dimensions(&bytes) {
+            check_bounds(w as u32, h as u32)?;
+        }
+        if let Some(png) = web_avatar::crop_avatar_to_png_web_canvas(
+            &bytes,
+            zoom,
+            pan_x,
+            pan_y,
+            quarter_turns,
+            out_size,
+        )
+        .await
+        {
+            return Some(png);
+        }
+        web_avatar::crop_avatar_to_png_cooperative(
+            &bytes,
+            zoom,
+            pan_x,
+            pan_y,
+            quarter_turns,
+            out_size,
+        )
+        .await
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) use web_avatar::await_js_promise;
+
+#[cfg(target_arch = "wasm32")]
+mod web_avatar {
+    use super::*;
+    use std::cell::RefCell;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::rc::Rc;
+    use std::task::{Context, Poll, Waker};
+    use wasm_bindgen::{JsCast, JsValue, prelude::Closure};
+
+    const FRAME_BUDGET_MS: f64 = 3.5;
+
+    async fn yield_if_over_budget(perf: &Option<web_sys::Performance>, t0: &mut f64) {
+        if let Some(p) = perf
+            && p.now() - *t0 >= FRAME_BUDGET_MS
+        {
+            nsh_core::prelude::next_frame().await;
+            *t0 = p.now();
+        }
+    }
+
+    type JsPromiseCbs = (Closure<dyn FnMut(JsValue)>, Closure<dyn FnMut(JsValue)>);
+
+    pub(crate) async fn await_js_promise(promise: js_sys::Promise) -> Result<JsValue, JsValue> {
+        struct State {
+            result: Option<Result<JsValue, JsValue>>,
+            waker: Option<Waker>,
+            cbs: Option<JsPromiseCbs>,
+        }
+        struct PromiseFut(Rc<RefCell<State>>);
+        impl Future for PromiseFut {
+            type Output = Result<JsValue, JsValue>;
+            fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+                let mut st = self.0.borrow_mut();
+                if let Some(res) = st.result.take() {
+                    st.cbs = None;
+                    Poll::Ready(res)
+                } else {
+                    st.waker = Some(cx.waker().clone());
+                    Poll::Pending
+                }
+            }
+        }
+        impl Drop for PromiseFut {
+            fn drop(&mut self) {
+                let mut st = self.0.borrow_mut();
+                if st.result.is_none()
+                    && let Some((a, b)) = st.cbs.take()
+                {
+                    a.forget();
+                    b.forget();
+                }
+            }
+        }
+        let state = Rc::new(RefCell::new(State {
+            result: None,
+            waker: None,
+            cbs: None,
+        }));
+        let s_ok = Rc::clone(&state);
+        let on_ok = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
+            let w = {
+                let mut st = s_ok.borrow_mut();
+                st.result = Some(Ok(val));
+                st.waker.take()
+            };
+            if let Some(w) = w {
+                w.wake();
+            }
+        });
+        let s_err = Rc::clone(&state);
+        let on_err = Closure::<dyn FnMut(JsValue)>::new(move |err: JsValue| {
+            let w = {
+                let mut st = s_err.borrow_mut();
+                st.result = Some(Err(err));
+                st.waker.take()
+            };
+            if let Some(w) = w {
+                w.wake();
+            }
+        });
+        let _ = promise.then2(&on_ok, &on_err);
+        state.borrow_mut().cbs = Some((on_ok, on_err));
+        PromiseFut(state).await
+    }
+
+    struct BitmapGuard(web_sys::ImageBitmap);
+    impl Drop for BitmapGuard {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+
+    struct ObjectUrlGuard(String);
+    impl Drop for ObjectUrlGuard {
+        fn drop(&mut self) {
+            let _ = web_sys::Url::revoke_object_url(&self.0);
+        }
+    }
+
+    fn make_blob(bytes: &[u8], mime: &str) -> Option<web_sys::Blob> {
+        let arr = js_sys::Uint8Array::from(bytes);
+        let parts = js_sys::Array::new();
+        parts.push(&arr.buffer());
+        let bag = web_sys::BlobPropertyBag::new();
+        bag.set_type(mime);
+        web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &bag).ok()
+    }
+
+    async fn canvas_to_png_bytes(canvas: &web_sys::HtmlCanvasElement) -> Option<Vec<u8>> {
+        let blob_promise = js_sys::Promise::new(&mut |resolve, reject| {
+            let resolve_fn = resolve;
+            let reject_fn = reject.clone();
+            let cb = Closure::once_into_js(move |blob_val: JsValue| {
+                if blob_val.is_null() || blob_val.is_undefined() {
+                    let _ =
+                        reject_fn.call1(&JsValue::NULL, &JsValue::from_str("toBlob returned null"));
+                } else {
+                    let _ = resolve_fn.call1(&JsValue::NULL, &blob_val);
+                }
+            });
+            if canvas
+                .to_blob_with_type(cb.unchecked_ref::<js_sys::Function>(), "image/png")
+                .is_err()
+            {
+                let _ = reject.call1(&JsValue::NULL, &JsValue::from_str("toBlob failed"));
+            }
+        });
+        let blob = await_js_promise(blob_promise)
+            .await
+            .ok()?
+            .dyn_into::<web_sys::Blob>()
+            .ok()?;
+        let ab = await_js_promise(blob.array_buffer()).await.ok()?;
+        let out = js_sys::Uint8Array::new(&ab).to_vec();
+        (!out.is_empty()).then_some(out)
+    }
+
+    pub(super) async fn crop_avatar_to_png_web_canvas(
+        bytes: &[u8],
+        zoom: f32,
+        pan_x: f32,
+        pan_y: f32,
+        quarter_turns: i32,
+        out_size: u32,
+    ) -> Option<Vec<u8>> {
+        let win = web_sys::window()?;
+        let doc = win.document()?;
+        let mime = detect_mime_from_magic_bytes(bytes).unwrap_or("application/octet-stream");
+        let blob = make_blob(bytes, mime)?;
+        let bitmap_promise = win.create_image_bitmap_with_blob(&blob).ok()?;
+        let bitmap = BitmapGuard(
+            await_js_promise(bitmap_promise)
+                .await
+                .ok()?
+                .dyn_into::<web_sys::ImageBitmap>()
+                .ok()?,
+        );
+        let (iw, ih) = (bitmap.0.width(), bitmap.0.height());
+        check_bounds(iw, ih)?;
+        let (sx, sy, side, turns) =
+            compute_rotated_crop_source_rect(iw, ih, zoom, pan_x, pan_y, quarter_turns)?;
+        let render_at = |od: u32| -> Option<web_sys::HtmlCanvasElement> {
+            let canvas = doc
+                .create_element("canvas")
+                .ok()?
+                .dyn_into::<web_sys::HtmlCanvasElement>()
+                .ok()?;
+            canvas.set_width(od);
+            canvas.set_height(od);
+            let ctx = canvas
+                .get_context("2d")
+                .ok()??
+                .dyn_into::<web_sys::CanvasRenderingContext2d>()
+                .ok()?;
+            let dim = od as f64;
+            ctx.save();
+            if turns != 0 {
+                let half = dim * 0.5;
+                let _ = ctx.translate(half, half);
+                let _ = ctx.rotate(-(turns as f64) * std::f64::consts::FRAC_PI_2);
+                let _ = ctx.translate(-half, -half);
+            }
+            ctx.draw_image_with_image_bitmap_and_sw_and_sh_and_dx_and_dy_and_dw_and_dh(
+                &bitmap.0, sx, sy, side, side, 0.0, 0.0, dim, dim,
+            )
+            .ok()?;
+            ctx.restore();
+            Some(canvas)
+        };
+        let target = out_size.clamp(64, 512);
+        let canvas = render_at(target)?;
+        let out = canvas_to_png_bytes(&canvas).await?;
+        if out.len() <= 2 * 1024 * 1024 || target <= 256 {
+            Some(out)
+        } else {
+            let smaller = render_at(256)?;
+            canvas_to_png_bytes(&smaller).await
+        }
+    }
+
+    pub(super) async fn rasterize_svg_to_png_web_canvas(
+        svg_markup: &str,
+        size: u32,
+    ) -> Option<Vec<u8>> {
+        let win = web_sys::window()?;
+        let doc = win.document()?;
+        let dim = size.clamp(64, 512);
+        let blob = make_blob(svg_markup.as_bytes(), "image/svg+xml;charset=utf-8")?;
+        let url = ObjectUrlGuard(web_sys::Url::create_object_url_with_blob(&blob).ok()?);
+        let img = web_sys::HtmlImageElement::new().ok()?;
+        img.set_width(dim);
+        img.set_height(dim);
+        img.set_src(&url.0);
+        await_js_promise(img.decode()).await.ok()?;
+        let canvas = doc
+            .create_element("canvas")
+            .ok()?
+            .dyn_into::<web_sys::HtmlCanvasElement>()
+            .ok()?;
+        canvas.set_width(dim);
+        canvas.set_height(dim);
+        let ctx = canvas
+            .get_context("2d")
+            .ok()??
+            .dyn_into::<web_sys::CanvasRenderingContext2d>()
+            .ok()?;
+        ctx.draw_image_with_html_image_element_and_dw_and_dh(
+            &img, 0.0, 0.0, dim as f64, dim as f64,
+        )
+        .ok()?;
+        canvas_to_png_bytes(&canvas).await
+    }
+
+    async fn decode_png_rgba_cooperative(
+        bytes: &[u8],
+        perf: &Option<web_sys::Performance>,
+        t0: &mut f64,
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
+        dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+        let mut reader = dec.read_info().ok()?;
+        let (w, h) = (reader.info().width, reader.info().height);
+        let px_n = check_bounds(w, h)?;
+        let (ct, _) = reader.output_color_type();
+        if ct == png::ColorType::Indexed {
+            return None;
+        }
+        if reader.info().interlaced {
+            yield_if_over_budget(perf, t0).await;
+            return decode_png_rgba(bytes);
+        }
+        let mut rgba = vec![255u8; px_n.checked_mul(4)?];
+        let row_px = w as usize;
+        for y in 0..(h as usize) {
+            let row = reader.next_row().ok()??;
+            let raw = row.data();
+            let dst = &mut rgba[y * row_px * 4..(y + 1) * row_px * 4];
+            match ct {
+                png::ColorType::Rgba => {
+                    let n = raw.len().min(dst.len());
+                    dst[..n].copy_from_slice(&raw[..n]);
+                }
+                png::ColorType::Rgb => {
+                    for x in 0..row_px {
+                        if x * 3 + 2 < raw.len() {
+                            dst[x * 4..x * 4 + 3].copy_from_slice(&raw[x * 3..x * 3 + 3]);
+                        }
+                    }
+                }
+                png::ColorType::GrayscaleAlpha => {
+                    for x in 0..row_px {
+                        if x * 2 + 1 < raw.len() {
+                            let g = raw[x * 2];
+                            dst[x * 4..x * 4 + 4].copy_from_slice(&[g, g, g, raw[x * 2 + 1]]);
+                        }
+                    }
+                }
+                png::ColorType::Grayscale => {
+                    for x in 0..row_px {
+                        if x < raw.len() {
+                            dst[x * 4..x * 4 + 3].fill(raw[x]);
+                        }
+                    }
+                }
+                png::ColorType::Indexed => return None,
+            }
+            if y % 16 == 15 {
+                yield_if_over_budget(perf, t0).await;
+            }
+        }
+        Some((w, h, rgba))
+    }
+
+    pub(super) async fn crop_avatar_to_png_cooperative(
+        bytes: &[u8],
+        zoom: f32,
+        pan_x: f32,
+        pan_y: f32,
+        quarter_turns: i32,
+        out_size: u32,
+    ) -> Option<Vec<u8>> {
+        use std::io::Write as _;
+        let perf = web_sys::window().and_then(|w| w.performance());
+        nsh_core::prelude::next_frame().await;
+        let mut t0 = perf.as_ref().map_or(0.0, |p| p.now());
+        let (w, h, raw) = if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+            decode_png_rgba_cooperative(bytes, &perf, &mut t0).await?
+        } else {
+            decode_avatar_rgba(bytes)?
+        };
+        yield_if_over_budget(&perf, &mut t0).await;
+        let crop = compute_rotated_crop_box(w, h, zoom, pan_x, pan_y, quarter_turns)?;
+        let (iw, ih) = (w as usize, h as usize);
+        let (turns, x0, y0, side) = (crop.turns, crop.x0, crop.y0, crop.side);
+        let encode_at = async |od: usize, t0: &mut f64| -> Option<Vec<u8>> {
+            let mut out = Vec::with_capacity(od * od * 2);
+            {
+                let mut enc = png::Encoder::new(&mut out, od as u32, od as u32);
+                enc.set_color(png::ColorType::Rgba);
+                enc.set_depth(png::BitDepth::Eight);
+                enc.set_compression(png::Compression::Fast);
+                let mut writer = enc.write_header().ok()?;
+                let mut stream = writer.stream_writer().ok()?;
+                let mut row_buf = vec![0u8; od * 4];
+                for dy in 0..od {
+                    resample_rotated_avatar_row(
+                        &raw,
+                        iw,
+                        ih,
+                        turns,
+                        x0,
+                        y0,
+                        side,
+                        od,
+                        dy,
+                        &mut row_buf,
+                    );
+                    stream.write_all(&row_buf).ok()?;
+                    if dy % 8 == 7 {
+                        yield_if_over_budget(&perf, t0).await;
+                    }
+                }
+                stream.finish().ok()?;
+            }
+            Some(out)
+        };
+        let target = out_size.clamp(64, 512) as usize;
+        let out = encode_at(target, &mut t0).await?;
+        if out.len() <= 2 * 1024 * 1024 || target <= 256 {
+            Some(out)
+        } else {
+            encode_at(256, &mut t0).await
+        }
+    }
+
+    pub(super) async fn rasterize_svg_to_png_cooperative(
+        svg_markup: &str,
+        size: u32,
+    ) -> Option<Vec<u8>> {
+        use std::io::Write as _;
+        let perf = web_sys::window().and_then(|w| w.performance());
+        nsh_core::prelude::next_frame().await;
+        let mut t0 = perf.as_ref().map_or(0.0, |p| p.now());
+        let dim = size.clamp(64, 512);
+        let opt = resvg::usvg::Options::default();
+        let tree = resvg::usvg::Tree::from_str(svg_markup, &opt).ok()?;
+        let sz = tree.size();
+        if sz.width() <= 0.0 || sz.height() <= 0.0 {
+            return None;
+        }
+        yield_if_over_budget(&perf, &mut t0).await;
+        let mut pixmap = tiny_skia::Pixmap::new(dim, dim)?;
+        let tf =
+            tiny_skia::Transform::from_scale(dim as f32 / sz.width(), dim as f32 / sz.height());
+        let root = tree.root();
+        if root.clip_path().is_none()
+            && root.mask().is_none()
+            && root.filters().is_empty()
+            && (root.opacity().get() - 1.0).abs() < f32::EPSILON
+        {
+            for node in root.children() {
+                render_svg_child_node(node, tf, &mut pixmap.as_mut());
+                yield_if_over_budget(&perf, &mut t0).await;
+            }
+        } else {
+            resvg::render(&tree, tf, &mut pixmap.as_mut());
+            yield_if_over_budget(&perf, &mut t0).await;
+        }
+        let mut rgba = pixmap.take();
+        let mut out = Vec::with_capacity((dim as usize) * (dim as usize) * 2);
+        {
+            let mut enc = png::Encoder::new(&mut out, dim, dim);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.set_compression(png::Compression::Fast);
+            let mut writer = enc.write_header().ok()?;
+            let mut stream = writer.stream_writer().ok()?;
+            let row_bytes = (dim as usize) * 4;
+            for row_idx in 0..(dim as usize) {
+                let row = &mut rgba[row_idx * row_bytes..(row_idx + 1) * row_bytes];
+                unpremultiply_rgba_slice(row);
+                stream.write_all(row).ok()?;
+                if row_idx % 16 == 15 {
+                    yield_if_over_budget(&perf, &mut t0).await;
+                }
+            }
+            stream.finish().ok()?;
+        }
+        Some(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qr_encoder_emits_iso18004_finder_timing_and_svg() {
+        let mat = encode_qr_matrix(b"https://oarchat.com/invite/#code=F5D2PUGT");
+        assert!(mat.len() >= 29);
+        // Top-left 7x7 finder perimeter is dark
+        assert!(mat[0][0] && mat[0][6] && mat[6][0] && mat[6][6] && mat[3][3]);
+        // Separator around finder is light
+        assert!(!mat[7][0] && !mat[0][7]);
+        // Timing pattern alternates
+        assert!(mat[6][8] && !mat[6][9] && mat[6][10]);
+        let svg = encode_qr_svg("https://oarchat.com/invite/#code=F5D2PUGT");
+        assert!(
+            svg.starts_with("<svg") && svg.contains("<path") && svg.contains("h7v1h-7z"),
+            "QR SVG must emit a single merged crispEdges path including 7-module finder runs"
+        );
+
+        // Version 7–9 supports longer self-hosted invite URLs (> 134 bytes) without truncation,
+        // and oversized payloads (> 230 bytes) fail closed instead of silently truncating.
+        let long_url = format!(
+            "https://chat.enterprise-internal.example.com/invite/#code={}",
+            "A".repeat(120)
+        );
+        assert!(long_url.len() > 134 && long_url.len() <= 230);
+        let long_mat = try_encode_qr_matrix(long_url.as_bytes()).expect("version 7-9 matrix");
+        assert!(long_mat.len() >= 45);
+        assert!(try_encode_qr_svg(&"X".repeat(260)).is_none());
+    }
+
+    #[test]
+    fn sha256_matches_standard_vector() {
+        assert_eq!(
+            sha256_hex(b"hello"),
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        );
+    }
+
+    #[test]
+    fn thumbhash_decodes_into_valid_png_data_uri() {
+        // Known valid ThumbHash sample (12 bytes base64)
+        let uri = thumbhash_to_png_data_uri("1QcSHQRnh493V4dIh4eXh1h4kJUI")
+            .expect("valid thumbhash png uri");
+        assert!(uri.starts_with("data:image/png;base64,"));
+        let b64 = uri.strip_prefix("data:image/png;base64,").unwrap();
+        let raw = BASE64_STD.decode(b64).unwrap();
+        assert!(probe_image_dimensions(&raw).is_some());
+    }
+
+    #[test]
+    fn avatar_cropper_produces_square_png() {
+        let rgba = vec![120u8; 16 * 12 * 4];
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, 16, 12);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header().unwrap().write_image_data(&rgba).unwrap();
+        }
+        let cropped = crop_png_avatar(&png_bytes, 1.5, 0.25, -0.25, 128).expect("cropped png");
+        assert_eq!(probe_image_dimensions(&cropped), Some((128, 128)));
+        let rotated = crop_avatar_to_png(&png_bytes, 1.0, 0.0, 0.0, 1, 128).expect("rotated png");
+        assert_eq!(probe_image_dimensions(&rotated), Some((128, 128)));
+
+        // JPEG decode + crop + rotation support
+        let jpg = include_bytes!("../../oarchat-ui/assets/ui/avatar-su.jpg");
+        let jpg_cropped = crop_avatar_to_png(jpg, 1.25, 0.1, -0.1, 1, 256).expect("cropped jpeg");
+        assert_eq!(probe_image_dimensions(&jpg_cropped), Some((256, 256)));
+        assert!(jpg_cropped.len() <= 2 * 1024 * 1024);
+
+        // Built-in warm ceramic portrait SVG -> 512x512 PNG rasterization
+        let preset_png = rasterize_svg_to_png(oarchat_theme::PRESET_AVATARS[0].svg_markup(), 512)
+            .expect("rasterize preset svg");
+        assert_eq!(probe_image_dimensions(&preset_png), Some((512, 512)));
+        assert!(preset_png.len() <= 2 * 1024 * 1024);
+        let v7_payload =
+            "https://chat.selfhosted.example/invite/#code=".to_string() + &"A".repeat(100);
+        let v7 = try_encode_qr_matrix(v7_payload.as_bytes()).expect("V7 QR matrix");
+        assert_eq!(v7.len(), 45, "Version 7 QR must be 45x45");
+        // Verify edge alignment patterns centered on timing row 6 / col 6: (6, 22) and (22, 6)
+        for (ar, ac) in [(6usize, 22usize), (22usize, 6usize), (22usize, 22usize)] {
+            for dr in -2isize..=2 {
+                for dc in -2isize..=2 {
+                    let r = (ar as isize + dr) as usize;
+                    let c = (ac as isize + dc) as usize;
+                    let expected = dr.abs() == 2 || dc.abs() == 2 || (dr == 0 && dc == 0);
+                    assert_eq!(
+                        v7[r][c], expected,
+                        "V7 alignment pattern mismatch at ({r}, {c}) for center ({ar}, {ac})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn upload_mime_magic_bytes_extension_and_thumbnail_parity() {
+        assert_eq!(
+            detect_mime_from_magic_bytes(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0]),
+            Some("image/png")
+        );
+        assert_eq!(
+            detect_mime_from_magic_bytes(&[0xFF, 0xD8, 0xFF, 0xE0]),
+            Some("image/jpeg")
+        );
+        assert_eq!(
+            detect_mime_from_magic_bytes(b"GIF89a..."),
+            Some("image/gif")
+        );
+        assert_eq!(
+            detect_mime_from_magic_bytes(b"RIFF\x00\x00\x00\x00WEBP"),
+            Some("image/webp")
+        );
+        assert_eq!(
+            detect_mime_from_magic_bytes(b"\x00\x00\x00\x18ftypisom"),
+            Some("video/mp4")
+        );
+        assert_eq!(
+            detect_mime_from_magic_bytes(b"\x00\x00\x00\x14ftypqt  "),
+            Some("video/quicktime")
+        );
+        assert_eq!(
+            detect_mime_from_magic_bytes(b"%PDF-1.7\n"),
+            Some("application/pdf")
+        );
+        assert_eq!(
+            normalize_upload_mime("application/octet-stream", "clip.mp4", b""),
+            "video/mp4"
+        );
+        assert_eq!(
+            normalize_upload_mime("", "deck.mov", b""),
+            "video/quicktime"
+        );
+        assert_eq!(
+            normalize_upload_mime(
+                "application/octet-stream",
+                "proposal.docx",
+                &[b'P', b'K', 0x03, 0x04, 0x14, 0x00]
+            ),
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        );
+        assert_eq!(extension_for_mime("video/mp4"), Some("mp4"));
+        assert_eq!(extension_for_mime("image/jpeg"), Some("jpg"));
+
+        let jpg = include_bytes!("../../oarchat-ui/assets/ui/avatar-su.jpg");
+        let uri = make_thumbnail_data_uri("image/jpeg", jpg, 160).expect("thumbnail data uri");
+        assert!(uri.starts_with("data:image/"));
+    }
+
+    #[test]
+    fn rotated_crop_source_rect_and_svg_strip_match_full_render() {
+        // 1. Source-rect mapping for 90° CCW, 180°, 270° CCW on non-square image (100x60)
+        // Top-left crop in rotated space (pan_x = -1, pan_y = -1, zoom = 3 => side = 20)
+        assert_eq!(
+            compute_rotated_crop_source_rect(100, 60, 3.0, -1.0, -1.0, 0),
+            Some((0.0, 0.0, 20.0, 0))
+        );
+        // 90° CCW: rotated top-left corresponds to source top-right (sx=80, sy=0)
+        assert_eq!(
+            compute_rotated_crop_source_rect(100, 60, 3.0, -1.0, -1.0, 1),
+            Some((80.0, 0.0, 20.0, 1))
+        );
+        // 180°: rotated top-left corresponds to source bottom-right (sx=80, sy=40)
+        assert_eq!(
+            compute_rotated_crop_source_rect(100, 60, 3.0, -1.0, -1.0, 2),
+            Some((80.0, 40.0, 20.0, 2))
+        );
+        // 270° CCW: rotated top-left corresponds to source bottom-left (sx=0, sy=40)
+        assert_eq!(
+            compute_rotated_crop_source_rect(100, 60, 3.0, -1.0, -1.0, 3),
+            Some((0.0, 40.0, 20.0, 3))
+        );
+
+        // 2. Direct rotated resampling matches 90° CCW orientation (top-right red -> top-left red)
+        let (w, h) = (8u32, 4u32);
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let i = (y * w as usize + x) * 4;
+                rgba[i..i + 4].copy_from_slice(if x >= 4 {
+                    &[255, 0, 0, 255]
+                } else {
+                    &[0, 0, 255, 255]
+                });
+            }
+        }
+        let src_png = encode_png(w, h, &rgba, 512).expect("encode test png");
+        let rotated_png = crop_avatar_to_png(&src_png, 1.0, 0.0, -1.0, 1, 64).expect("crop 90ccw");
+        let (rw, rh, rrgba) = decode_png_rgba(&rotated_png).expect("decode rotated png");
+        assert_eq!((rw, rh), (64, 64));
+        // Top half of 90° CCW rotated output must come from the red right half of source.
+        assert!(
+            rrgba[0] > 200 && rrgba[2] < 50,
+            "top-left pixel should be red"
+        );
+
+        // 3. Cooperative node-by-node SVG rendering matches full-frame render byte-for-byte
+        let svg = oarchat_theme::PRESET_AVATARS[0].svg_markup();
+        let full_png = rasterize_svg_to_png(svg, 128).expect("full svg render");
+        let (_, _, full_rgba) = decode_png_rgba(&full_png).expect("decode full svg png");
+        let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default()).unwrap();
+        let sz = tree.size();
+        let tf = tiny_skia::Transform::from_scale(128.0 / sz.width(), 128.0 / sz.height());
+        let mut pm = tiny_skia::Pixmap::new(128, 128).unwrap();
+        for node in tree.root().children() {
+            render_svg_child_node(node, tf, &mut pm.as_mut());
+        }
+        let mut node_rgba = pm.take();
+        unpremultiply_rgba_slice(&mut node_rgba);
+        assert_eq!(
+            node_rgba, full_rgba,
+            "cooperative node-by-node SVG render must match full-frame RGBA byte-for-byte"
+        );
+    }
+
+    #[test]
+    fn retina_thumbnail_dims_area_downscale_and_exif_orientation() {
+        // 1. Retina bounding dims + short-side floor for tall/long screenshots
+        assert_eq!(
+            compute_retina_thumbnail_dims(4000, 3000, RETINA_PREVIEW_MAX_DIM),
+            (960, 720)
+        );
+        assert_eq!(
+            compute_retina_thumbnail_dims(1290, 2796, RETINA_PREVIEW_MAX_DIM),
+            (480, 1040)
+        );
+        assert_eq!(
+            compute_retina_thumbnail_dims(1200, 4800, RETINA_PREVIEW_MAX_DIM),
+            (480, 1920)
+        );
+        assert_eq!(
+            compute_retina_thumbnail_dims(512, 512, RETINA_PREVIEW_MAX_DIM),
+            (512, 512)
+        );
+        assert_eq!(compute_retina_thumbnail_dims(1200, 800, 200), (200, 133));
+
+        // 2. Area-average downscale averages alternating black/white columns cleanly (~128),
+        //    proving zero nearest-neighbor aliasing.
+        let (sw, sh) = (16u32, 16u32);
+        let mut src = vec![0u8; (sw * sh * 4) as usize];
+        for y in 0..sh as usize {
+            for x in 0..sw as usize {
+                let v = if x % 2 == 0 { 0u8 } else { 255u8 };
+                let i = (y * sw as usize + x) * 4;
+                src[i..i + 4].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let dst = downscale_rgba_area(&src, sw, sh, 4, 4);
+        for px in dst.as_chunks::<4>().0 {
+            assert!(
+                (120..=135).contains(&px[0]) && px[3] == 255,
+                "area downscale must average alternating stripes to mid-gray, got {:?}",
+                px
+            );
+        }
+
+        // 3. EXIF Orientation=6 (90 deg CW) parser swaps dimensions in `probe_image_dimensions`
+        //    and rotates pixels in `apply_exif_orientation`.
+        let exif_payload: &[u8] = &[
+            b'E', b'x', b'i', b'f', 0x00, 0x00, // Exif header
+            b'M', b'M', 0x00, 0x2A, // Big-endian TIFF
+            0x00, 0x00, 0x00, 0x08, // IFD0 offset
+            0x00, 0x01, // 1 entry
+            0x01, 0x12, // Orientation tag
+            0x00, 0x03, // SHORT
+            0x00, 0x00, 0x00, 0x01, // count = 1
+            0x00, 0x06, 0x00, 0x00, // value = 6 (90 CW)
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        let seg_len = (exif_payload.len() + 2) as u16;
+        let mut fake_jpg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        fake_jpg.extend_from_slice(&seg_len.to_be_bytes());
+        fake_jpg.extend_from_slice(exif_payload);
+        fake_jpg.extend_from_slice(&[0xFF, 0xD9]);
+        assert_eq!(read_jpeg_exif_orientation(&fake_jpg), Some(6));
+
+        let mut raw = vec![0u8; 4 * 2 * 4]; // 4x2: top row red, bottom row blue
+        for x in 0..4 {
+            raw[x * 4..x * 4 + 4].copy_from_slice(&[255, 0, 0, 255]);
+            raw[(4 + x) * 4..(4 + x) * 4 + 4].copy_from_slice(&[0, 0, 255, 255]);
+        }
+        let (ow, oh, rot) = apply_exif_orientation(4, 2, &raw, 6);
+        assert_eq!((ow, oh), (2, 4));
+        // 90 deg CW: top row (red) becomes right column (x=1), bottom row (blue) becomes left column (x=0).
+        assert_eq!(&rot[0..4], &[0, 0, 255, 255]);
+        assert_eq!(&rot[4..8], &[255, 0, 0, 255]);
+    }
+}

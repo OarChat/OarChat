@@ -1,0 +1,89 @@
+# documentation: https://oarchat.com/docs/
+# slogan: 55 MB Pure Rust open-source Slack alternative — unlimited members, $0/seat, PostgreSQL 16 + Zero-Peek Ops Console.
+# category: communication
+# tags: chat, slack, team-chat, rust, messaging, self-hosted, agplv3
+# port: 8091
+
+# Coolify One-Click Docker Compose Template for OarChat (AGPLv3 · $0 Forever)
+#
+# How to deploy in Coolify (zero manual secrets required):
+#   1. New Resource -> Public Repository -> https://github.com/OarChat/OarChat
+#   2. Build Pack: Docker Compose
+#   3. Docker Compose Location: /deploy/coolify/docker-compose.yml
+#   4. Assign an HTTPS domain (e.g. https://chat.example.com) in Coolify once ready.
+#      On initial boot before a custom domain is bound, OarChat with OARCHAT_SELF_HOSTED=true
+#      automatically tolerates Coolify's temporary http://*.sslip.io bootstrap URL so the
+#      container stays healthy instead of crash-looping.
+#   5. Click Deploy — Coolify automatically provisions HTTPS (SERVICE_URL_OARCHAT_8091),
+#      PostgreSQL password (SERVICE_PASSWORD_POSTGRES), 64-char JWT secret
+#      (SERVICE_PASSWORD_64_JWT), and persistent volumes.
+#   Note: With DB_MANAGED_CONFIG=true, Mail/Storage/OAuth settings are persisted into PostgreSQL
+#   on first boot; make subsequent changes in the Zero-Peek Ops Console (set
+#   ALLOWED_STORAGE_ENDPOINT_HOSTS if switching to Cloudflare R2 / S3).
+
+services:
+  oarchat:
+    build:
+      context: ../..
+      dockerfile: backend/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      # Coolify automatically injects SERVICE_URL_OARCHAT_8091 (e.g. https://chat.example.com)
+      # and routes Traefik/Caddy HTTPS traffic to internal port 8091.
+      SERVICE_URL_OARCHAT_8091: ${SERVICE_URL_OARCHAT_8091}
+      APP_ENV: ${APP_ENV:-production}
+      OARCHAT_SELF_HOSTED: ${OARCHAT_SELF_HOSTED:-true}
+      DB_MANAGED_CONFIG: ${DB_MANAGED_CONFIG:-true}
+      PORT: "8091"
+      DATABASE_URL: postgres://${POSTGRES_USER:-omachat}:${SERVICE_PASSWORD_POSTGRES}@postgres:5432/${POSTGRES_DB:-omachat}
+      JWT_SECRET: ${SERVICE_PASSWORD_64_JWT}
+      APP_BASE_URL: ${APP_BASE_URL:-${SERVICE_URL_OARCHAT_8091}}
+      PUBLIC_API_BASE_URL: ${PUBLIC_API_BASE_URL:-${SERVICE_URL_OARCHAT_8091}}
+      OARCHAT_ADMIN_BIND: ${OARCHAT_ADMIN_BIND:-127.0.0.1:9091}
+      TRUST_PROXY_HEADERS: ${TRUST_PROXY_HEADERS:-true}
+      TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-172.16.0.0/12,10.0.0.0/8,192.168.0.0/16,127.0.0.1/32}
+      STORAGE_BACKEND: ${STORAGE_BACKEND:-local}
+      FILES_DIR: /data/files
+      S3_ENDPOINT: ${S3_ENDPOINT:-}
+      ALLOWED_STORAGE_ENDPOINT_HOSTS: ${ALLOWED_STORAGE_ENDPOINT_HOSTS:-}
+      S3_BUCKET: ${S3_BUCKET:-}
+      S3_REGION: ${S3_REGION:-auto}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-}
+      REDIS_URL: ${REDIS_URL:-}
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      MAIL_FROM: ${MAIL_FROM:-}
+      MAIL_WEBHOOK_URL: ${MAIL_WEBHOOK_URL:-}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      OARCHAT_LICENSE_KEY: ${OARCHAT_LICENSE_KEY:-}
+    volumes:
+      - oarchat-files:/data/files
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8091/readyz || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  postgres:
+    image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-omachat}
+      POSTGRES_PASSWORD: ${SERVICE_PASSWORD_POSTGRES}
+      POSTGRES_DB: ${POSTGRES_DB:-omachat}
+    volumes:
+      - oarchat-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-omachat} -d $${POSTGRES_DB:-omachat}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+volumes:
+  oarchat-postgres:
+  oarchat-files:

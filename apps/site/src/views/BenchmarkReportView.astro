@@ -1,0 +1,240 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+import BenchmarkVisualBars from '../components/BenchmarkVisualBars.astro';
+import QuietIllustration from '../components/QuietIllustration.astro';
+import QuietSpotArt from '../components/QuietSpotArt.astro';
+import { BENCHMARK_PAGE } from '../data/growthPages';
+import { UI_COPY } from '../lib/i18n';
+import {
+  buildBenchmarkDatasetNode,
+  buildBreadcrumbNode,
+  buildCoreGraph,
+  buildFaqNode,
+  buildTechArticleNode,
+  wrapJsonLdGraph,
+} from '../lib/seo';
+import { SITE_URL, localizePath, type Locale } from '../lib/site';
+
+interface Props {
+  locale: Locale;
+}
+
+const { locale } = Astro.props;
+const isZh = locale === 'zh';
+const data = BENCHMARK_PAGE[locale];
+const copy = UI_COPY[locale];
+const origin = Astro.site?.origin ?? SITE_URL;
+const canonicalPath = localizePath('/benchmarks/team-chat-ram-2026/', locale);
+const canonicalUrl = new URL(canonicalPath, origin).toString();
+const markdownPath = '/benchmarks/team-chat-ram-2026.md';
+
+const jsonLd = wrapJsonLdGraph([
+  ...buildCoreGraph(locale, origin),
+  buildBenchmarkDatasetNode(locale, origin, canonicalPath),
+  buildTechArticleNode({
+    headline: data.title,
+    description: data.description,
+    url: canonicalUrl,
+    locale,
+    origin,
+  }),
+  buildBreadcrumbNode([
+    { name: copy.common.home, url: new URL(localizePath('/', locale), origin).toString() },
+    { name: isZh ? '2026 内存与速度实测' : '2026 RAM & Speed Benchmarks', url: canonicalUrl },
+  ]),
+  buildFaqNode(data.faqs, locale),
+]);
+---
+
+<BaseLayout
+  title={data.title}
+  description={data.description}
+  locale={locale}
+  canonicalPath={canonicalPath}
+  ogType="article"
+  markdownPath={markdownPath}
+  jsonLd={jsonLd}
+>
+  <article>
+    <section class="page-hero">
+      <div class="shell">
+        <nav aria-label="Breadcrumb" style="font-size: 12.5px; color: var(--ink-3); margin-bottom: 18px;">
+          <a href={localizePath('/', locale)}>{copy.common.home}</a> /
+          <span style="color: var(--ink);">{isZh ? '2026 内存与速度实测' : '2026 Benchmarks'}</span>
+        </nav>
+
+        <div class="section-kicker hero-enter hero-enter-1">{data.eyebrow}</div>
+        <h1 class="page-title hero-enter hero-enter-2" style="text-wrap: balance;">{data.h1}</h1>
+
+        <aside class="verdict-box hero-enter hero-enter-3" style="margin-top: 24px;" aria-label={copy.common.verdict}>
+          <div class="verdict-label">{copy.common.verdict}</div>
+          <p style="margin: 0; font-size: 15px; color: var(--ink-2); line-height: 1.72;">{data.verdict}</p>
+        </aside>
+
+        <div class="hairline-grid hero-enter hero-enter-4" style="grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); margin-top: 28px;">
+          {
+            data.kpis.map((k) => (
+              <div class="hairline-cell" data-spotlight>
+                <div class="tabular" style="font-size: 28px; font-weight: 700; letter-spacing: -0.03em; color: var(--accent);">
+                  {k.value}
+                </div>
+                <div style="font-size: 13.5px; font-weight: 600; color: var(--ink); margin-top: 4px;">
+                  {k.label}
+                </div>
+                <p style="margin: 6px 0 0; font-size: 12.5px; color: var(--ink-3); line-height: 1.55;">
+                  {k.note}
+                </p>
+              </div>
+            ))
+          }
+        </div>
+        <div style="margin-top: 24px;">
+          <BenchmarkVisualBars locale={locale} rows={data.rows} />
+        </div>
+      </div>
+    </section>
+
+    <section class="band-ruled" aria-labelledby="bench-table-heading">
+      <div class="shell" data-reveal>
+        <div class="section-kicker">{isZh ? '六大桌面客户端实测数据' : 'Measured Desktop Data'}</div>
+        <h2 id="bench-table-heading" class="section-heading" style="margin-bottom: 20px;">
+          {isZh ? '2026 主流团队聊天桌面端内存、冷启动与切频道实测总表' : '2026 Team Chat Desktop RAM, Cold Start & Switch Latency'}
+        </h2>
+
+        <div class="table-wrap">
+          <table class="spec-table">
+            <thead>
+              <tr>
+                <th>{isZh ? '桌面客户端' : 'Desktop App'}</th>
+                <th>{isZh ? '底层渲染架构' : 'Client Architecture'}</th>
+                <th>{isZh ? '待机内存' : 'Idle RAM'}</th>
+                <th>{isZh ? '冷启动耗时' : 'Cold Start'}</th>
+                <th>{isZh ? '切频道延迟' : 'Channel Switch'}</th>
+                <th>{isZh ? '离线与搜索能力' : 'Offline & Search'}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {
+                data.rows.map((r) => (
+                  <tr>
+                    <td class={r.isOarChat ? 'col-oarchat' : ''}><strong>{r.app}</strong></td>
+                    <td class={r.isOarChat ? 'col-oarchat' : ''}>{r.architecture}</td>
+                    <td class={`tabular ${r.isOarChat ? 'col-oarchat' : ''}`}><strong>{r.idleRamDisplay}</strong></td>
+                    <td class={`tabular ${r.isOarChat ? 'col-oarchat' : ''}`}>{r.coldStartDisplay}</td>
+                    <td class={`tabular ${r.isOarChat ? 'col-oarchat' : ''}`}>{r.channelSwitchDisplay}</td>
+                    <td class={r.isOarChat ? 'col-oarchat' : ''}>{r.offlineSearch}</td>
+                  </tr>
+                ))
+              }
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="band-ruled">
+      <div class="shell" data-reveal>
+        <div class="editorial-banner" style="margin-bottom: 28px;">
+          <div class="editorial-banner-copy">
+            <div class="section-kicker" style="margin-bottom: 0;">{isZh ? '底层原因拆解' : 'Root Cause Explained'}</div>
+            <h2 class="section-heading" style="margin: 0; font-size: clamp(1.35rem, 2.3vw, 1.85rem);">{data.whySlowTitle}</h2>
+            <p style="margin: 0; font-size: 14.5px; color: var(--ink-2); line-height: 1.68;">
+              {data.whySlowBody}
+            </p>
+          </div>
+          <div class="editorial-banner-art">
+            <QuietIllustration variant="native-vs-electron" locale={locale} />
+          </div>
+        </div>
+
+        <div class="hairline-grid" style="grid-template-columns: repeat(auto-fit, minmax(270px, 1fr));">
+          {
+            data.whySlowPoints.map((pt, idx) => (
+              <div class="hairline-cell" data-spotlight>
+                <QuietSpotArt kind={idx === 0 ? 'electron-stack' : idx === 1 ? 'network-lag' : 'rust-core'} />
+                <h3 style="margin: 0 0 10px; font-size: 16.5px; letter-spacing: -0.02em;">{pt.title}</h3>
+                <p style="margin: 0; font-size: 14px; color: var(--ink-2); line-height: 1.65;">{pt.body}</p>
+              </div>
+            ))
+          }
+        </div>
+
+        <div class="hairline-grid" style="grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); margin-top: 28px;">
+          <div class="hairline-cell">
+            <div class="mono" style="font-size: 11px; font-weight: 600; color: var(--accent); margin-bottom: 10px;">
+              METHODOLOGY
+            </div>
+            <h3 style="margin: 0 0 14px; font-size: 17px;">{data.methodTitle}</h3>
+            <ul style="margin: 0; padding-left: 18px; display: grid; gap: 10px; font-size: 13.8px; color: var(--ink-2); line-height: 1.62;">
+              {data.methodSteps.map((s) => <li>{s}</li>)}
+            </ul>
+          </div>
+
+          <div class="hairline-cell">
+            <div class="mono" style="font-size: 11px; font-weight: 600; color: var(--ink-3); margin-bottom: 10px;">
+              HONEST CAVEATS
+            </div>
+            <h3 style="margin: 0 0 14px; font-size: 17px;">{data.caveatsTitle}</h3>
+            <ul style="margin: 0; padding-left: 18px; display: grid; gap: 10px; font-size: 13.8px; color: var(--ink-2); line-height: 1.62;">
+              {data.caveats.map((c) => <li>{c}</li>)}
+            </ul>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="band-ruled">
+      <div class="shell">
+        <div class="faq-centered" data-reveal>
+          <div class="faq-centered-head">
+            <div class="section-kicker" style="justify-content: center;">FAQ</div>
+            <h2 class="section-heading" style="margin-bottom: 0;">
+              {isZh ? '关于内存占用与原生客户端的常见问题' : 'Team Chat Speed & Memory FAQ'}
+            </h2>
+          </div>
+          <div class="faq-list">
+            {
+              data.faqs.map((item, i) => (
+                <details class="faq-item" open={i === 0}>
+                  <summary>{item.question}</summary>
+                  <p class="faq-answer">{item.answer}</p>
+                </details>
+              ))
+            }
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="band-ruled cta-band">
+      <div class="shell" data-reveal>
+        <h2 class="section-heading" style="margin-bottom: 12px;">
+          {isZh ? '让全员笔记本恢复冷静与流畅' : 'Give every teammate back 1 GB of RAM'}
+        </h2>
+        <p style="margin: 0 auto 24px; max-width: 540px; color: var(--ink-2); font-size: 15px;">
+          {
+            isZh
+              ? '免绑卡创建永久免费 Cloud Free 工作区（5 GB），或 5 分钟免费部署 AGPLv3 开源自托管。'
+              : 'Create a permanent $0 Cloud Free workspace (5 GB EU storage), or self-host AGPLv3 in 5 minutes.'
+          }
+        </p>
+        <div style="display: flex; justify-content: center; gap: 10px; flex-wrap: wrap;">
+          <button
+            type="button"
+            class="btn btn-primary"
+            data-open-cloud-dialog={isZh ? 'Cloud Free · $0/月永久免费（5 GB 空间）' : 'Cloud Free · $0/mo Forever (5 GB EU Storage)'}
+          >
+            <span>{isZh ? '免费创建云端工作区' : 'Start Cloud Free ($0)'}</span>
+            <span class="btn-arrow" aria-hidden="true">→</span>
+          </button>
+          <a href={localizePath('/migrate/from-slack/', locale)} class="btn">
+            {isZh ? '查看从 Slack 搬家指南' : 'Migrate From Slack'}
+          </a>
+          <a href={markdownPath} class="btn btn-ghost mono">
+            {isZh ? '查看原始 Markdown 数据 (.md)' : 'Raw Benchmark Data (.md)'}
+          </a>
+        </div>
+      </div>
+    </section>
+  </article>
+</BaseLayout>

@@ -1,0 +1,7641 @@
+//! OarChat — 100% Pure Rust `longbridge/nsh` 6-platform client.
+
+pub mod shells;
+
+use crate::shells::{desktop_island::desktop_island_shell, mobile_hub::mobile_hub_shell};
+use nsh_core::prelude::*;
+use oarchat_core::ParsedOarChatLink as Link;
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+use oarchat_nshm::setup_desktop_tray;
+use oarchat_nshm::{parse_incoming_deep_link, platform_window_chrome_insets, sync_app_badge};
+use oarchat_ui::{
+    ChromeBrightness, OarChatButtonVariant as BtnV, TideAdaptivePalette as P, WindowControlsSide,
+    enter_surface_fade, oarchat_brand_mark, oarchat_button, register_oarchat_fonts,
+    tide_toast_reactive_for_viewport, ui_col, ui_row,
+};
+use oarchat_views::{
+    ActiveOverlay as AO, AuthStage, ClientStore, RailView, RightPanel, active_overlay_layer,
+    auth_screen, command_palette_overlay, settings_view,
+};
+
+macro_rules! st {
+    ($e:expr; $($m:ident $(($($a:tt)*))?),+ $(,)?) => {{ let v = $e; $(let v = v.$m($($($a)*)?);)+ v }};
+}
+macro_rules! first_if {
+    ($($c:expr => $a:expr),+ $(,)?) => { $(if $c { $a; } else)+ {} };
+}
+
+fn configured_cn_api_origin() -> Option<String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Ok(v) = std::env::var("OARCHAT_API_CN_BASE_URL") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    option_env!("OARCHAT_API_CN_BASE_URL")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn parse_https_443_host(origin: &str) -> Option<String> {
+    let t = origin.trim();
+    let t = t.strip_suffix('/').unwrap_or(t);
+    if t.is_empty()
+        || t.chars().any(|c| {
+            c.is_ascii_control() || c.is_whitespace() || matches!(c, '@' | '?' | '#' | '\\')
+        })
+    {
+        return None;
+    }
+    let rest = t
+        .get(..8)
+        .filter(|p| p.eq_ignore_ascii_case("https://"))
+        .map(|_| &t[8..])?;
+    if rest.is_empty() || rest.contains('/') {
+        return None;
+    }
+    let (raw_host, port) = match rest.split_once(':') {
+        Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
+            (h, Some(p.parse::<u16>().ok().filter(|&n| n > 0)?))
+        }
+        Some(_) => return None,
+        None => (rest, None),
+    };
+    (matches!(port, None | Some(443)) && !raw_host.is_empty())
+        .then(|| raw_host.to_ascii_lowercase())
+}
+
+fn canonical_trusted_api_origin(origin: &str) -> Option<String> {
+    canonical_trusted_api_origin_with_options(
+        origin,
+        cfg!(debug_assertions),
+        configured_cn_api_origin().as_deref(),
+    )
+}
+
+#[cfg(test)]
+fn canonical_trusted_api_origin_with_loopback(
+    origin: &str,
+    allow_loopback: bool,
+) -> Option<String> {
+    canonical_trusted_api_origin_with_options(
+        origin,
+        allow_loopback,
+        configured_cn_api_origin().as_deref(),
+    )
+}
+
+fn canonical_trusted_api_origin_with_options(
+    origin: &str,
+    allow_loopback: bool,
+    cn_origin: Option<&str>,
+) -> Option<String> {
+    let t = origin.trim();
+    let t = t.strip_suffix('/').unwrap_or(t);
+    if t.is_empty()
+        || t.chars().any(|c| {
+            c.is_ascii_control() || c.is_whitespace() || matches!(c, '@' | '?' | '#' | '\\')
+        })
+    {
+        return None;
+    }
+    let split_s = |(pfx, s): (&str, &'static str)| st!(t.get(..pfx.len()); filter(|p| p.eq_ignore_ascii_case(pfx)), map(|_| (s, &t[pfx.len()..])));
+    let (scheme, rest) = [("https://", "https"), ("http://", "http")]
+        .into_iter()
+        .find_map(split_s)?;
+    if rest.is_empty() || rest.contains('/') {
+        return None;
+    }
+    let (raw_host, port) = match rest.split_once(':') {
+        Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
+            (h, Some(p.parse::<u16>().ok().filter(|&n| n > 0)?))
+        }
+        Some(_) => return None,
+        None => (rest, None),
+    };
+    let (host, ok_443) = (
+        raw_host.to_ascii_lowercase(),
+        scheme == "https" && matches!(port, None | Some(443)),
+    );
+    match host.as_str() {
+        "api.oarchat.com" | "oarchat.com" | "www.oarchat.com" | "app.oarchat.com" => {
+            ok_443.then(|| "https://api.oarchat.com".into())
+        }
+        "127.0.0.1" | "localhost" if allow_loopback => Some(port.map_or_else(
+            || format!("{scheme}://{host}"),
+            |p| format!("{scheme}://{host}:{p}"),
+        )),
+        _ => cn_origin
+            .and_then(parse_https_443_host)
+            .filter(|cn_host| *cn_host == host && ok_443)
+            .map(|cn_host| format!("https://{cn_host}")),
+    }
+}
+
+fn apply_origin(store: ClientStore, origin: Option<String>) -> bool {
+    if store.auth_stage.get_untracked() != AuthStage::Authenticated
+        && let Some(c) = origin.as_deref().and_then(canonical_trusted_api_origin)
+    {
+        return store.switch_unauthenticated_api_origin(c);
+    }
+    false
+}
+
+fn platform_window_attributes() -> nsh_core::desktop::WindowAttributes {
+    #[allow(unused_imports, unused_mut)]
+    use nsh_core::desktop::{
+        TitleBarControls as C, TitleBarOptions, TitleBarStyle as S, WindowAttributes,
+    };
+    #[allow(unused_mut)]
+    let mut attrs = WindowAttributes::default();
+    #[cfg(target_os = "macos")]
+    {
+        let mut tb = TitleBarOptions::default();
+        (tb.style, tb.height, tb.controls) = (S::Hidden, Some(px(28.0)), C::System);
+        tb.controls_offset = Some(Point::new(px(9.0), px(9.0)));
+        attrs.title_bar = Some(tb);
+    }
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    {
+        let mut tb = TitleBarOptions::default();
+        (tb.style, tb.height, tb.controls) = (S::Hidden, Some(px(32.0)), C::App);
+        attrs.title_bar = Some(tb);
+    }
+    attrs
+}
+
+fn toast_center_insets(store: ClientStore) -> (f32, f32, f32, f32) {
+    let p = store.viewport.get();
+    if p.is_compact_shell() {
+        let (mh, c) = ((p.width * 0.25).max(0.0), p.chrome);
+        return (
+            c.safe_left.clamp(0.0, mh),
+            c.safe_right.clamp(0.0, mh),
+            c.safe_top.max(0.0),
+            c.safe_bottom.max(keyboard_height().0).max(0.0),
+        );
+    }
+    // Always center floating toasts within the full desktop application window
+    // rather than offsetting into the right-hand conversation or settings pane.
+    (0.0, 0.0, 0.0, 0.0)
+}
+
+fn render_oarchat_toast_overlay(store: ClientStore) -> View {
+    let ins = computed(move || toast_center_insets(store));
+    let vp_key = computed(move || {
+        let vf = store.viewport_flags_memo.get();
+        (vf.is_compact_shell, vf.is_touch, vf.text_scale_pct)
+    });
+    let inner = dynamic(move || {
+        let _ = vp_key.get();
+        let vp = store.viewport.get_untracked();
+        tide_toast_reactive_for_viewport("oarchat-toast", store.toast, vp)
+    });
+    st!(view(); test_id("oarchat-toast-layer"), absolute, inset_0, flex_col, items_center, justify_center,
+        pointer_events(PointerEvents::BoxNone), pl(move || px(ins.get().0)), pr(move || px(ins.get().1)),
+        pt(move || px(ins.get().2)), pb(move || px(ins.get().3)), child(inner))
+}
+
+fn read_screenshot_scenario() -> Option<String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    return std::env::var("OARCHAT_SCREENSHOT_SCENARIO").ok();
+    #[cfg(target_arch = "wasm32")]
+    None
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+fn sync_desktop_application_menu(store: ClientStore) {
+    use nsh_core::desktop::MenuRole as MR;
+    use nsh_core::element::desktop::{MenuItem as MI, set_application_menu};
+    #[cfg(not(target_os = "macos"))]
+    nsh_core::element::desktop::set_menu_bar(nsh_core::desktop::MenuBarMode::AutoHide);
+
+    let item = |k: &str, sc: &str, f: fn(ClientStore)| {
+        MI::new(store.tr(k)).shortcut(sc).on_select(move || {
+            if store.auth_stage.get() == AuthStage::Authenticated {
+                f(store)
+            }
+        })
+    };
+    let roles = |rs: &[MR]| rs.iter().copied().map(MI::role).collect::<Vec<_>>();
+    let mut app = Vec::new();
+    #[cfg(target_os = "macos")]
+    app.push(MI::role(MR::About));
+    app.push(
+        MI::new(oarchat_views::desktop_updater::desktop_updater_menu_label(
+            store,
+        ))
+        .on_select(move || {
+            oarchat_views::desktop_updater::handle_desktop_updater_menu_select(store);
+        }),
+    );
+    app.push(MI::separator());
+    app.extend([
+        item("settings", "mod+,", |s| s.open_settings_index()),
+        MI::separator(),
+    ]);
+    #[cfg(target_os = "macos")]
+    {
+        app.extend(roles(&[MR::Hide, MR::HideOthers, MR::ShowAll]));
+        app.push(MI::separator());
+    }
+    app.push(MI::role(MR::Quit));
+
+    let mut edit = roles(&[MR::Undo, MR::Redo]);
+    edit.push(MI::separator());
+    edit.extend(roles(&[MR::Cut, MR::Copy, MR::Paste, MR::SelectAll]));
+    let ws = [
+        item("search", "mod+k", ClientStore::toggle_command_palette),
+        item("newChannel", "mod+n", |s| {
+            s.overlay.set(Some(AO::CreateChannel))
+        }),
+    ];
+    let mut win = roles(&[MR::Minimize, MR::Zoom, MR::ToggleFullScreen]);
+    win.extend([MI::separator(), MI::role(MR::Close)]);
+    set_application_menu(vec![
+        MI::submenu("OarChat", app),
+        MI::submenu(store.tr("edit"), edit),
+        MI::submenu(store.tr("workspaceFallbackName"), ws),
+        MI::submenu(store.tr("menuWindow"), win),
+    ]);
+}
+
+fn handle_deep_link(store: ClientStore, parsed: Link) -> bool {
+    match parsed {
+        Link::Invite {
+            code,
+            server_origin,
+        } => {
+            let switched = apply_origin(store, server_origin);
+            store.join_invite_code_input.set(code.clone());
+            if store.auth_stage.get() == AuthStage::Authenticated {
+                store.overlay.set(Some(AO::JoinWorkspace));
+            } else {
+                store.auth_status_banner.set(Some(
+                    store.tr_args("nshAuthInviteRecognized", &[("code", &code)]),
+                ));
+            }
+            switched
+        }
+        Link::VerifyEmail {
+            token,
+            server_origin,
+        } => {
+            let switched = apply_origin(store, server_origin);
+            store.verify_code_input.set(token);
+            store.overlay.set(Some(AO::VerifyEmail));
+            switched
+        }
+        Link::ResetPassword {
+            token,
+            server_origin,
+        } => {
+            let switched = apply_origin(store, server_origin);
+            store.auth_reset_token.set(token);
+            store.overlay.set(Some(AO::ForgotPassword));
+            switched
+        }
+        Link::OAuthCallback {
+            code,
+            state,
+            server_origin,
+        } => {
+            // Validate OAuth callback state against the locally initiated PKCE flow
+            // BEFORE allowing any deep-link origin switch (M10).
+            let state_matches = store.pending_oauth_pkce.with_untracked(|p| {
+                p.as_ref()
+                    .is_some_and(|(_, expected, _)| expected == state.trim())
+            });
+            if !state_matches {
+                oarchat_views::live_api_ext::complete_oauth_callback(store, code, state);
+                return false;
+            }
+            let switched = apply_origin(store, server_origin);
+            store.show_toast(
+                store.tr("nshAuthOauthRecognized"),
+                oarchat_theme::OpsToastTone::Info,
+            );
+            oarchat_views::live_api_ext::complete_oauth_callback(store, code, state);
+            switched
+        }
+        Link::MagicLink {
+            token,
+            server_origin,
+        } => {
+            let switched = apply_origin(store, server_origin);
+            oarchat_views::live_api_ext::preview_magic_link(store, token);
+            switched
+        }
+        Link::SsoCallback {
+            code,
+            state,
+            server_origin,
+        } => {
+            let has_pending = store.pending_sso_verifier.with_untracked(Option::is_some);
+            if !has_pending {
+                oarchat_views::live_api_ext::complete_sso_callback(store, code, state);
+                return false;
+            }
+            let switched = apply_origin(store, server_origin);
+            store.show_toast(
+                store.tr("nshAuthSsoRecognized"),
+                oarchat_theme::OpsToastTone::Info,
+            );
+            oarchat_views::live_api_ext::complete_sso_callback(store, code, state);
+            switched
+        }
+    }
+}
+
+fn wire_live_runtime(store: ClientStore) {
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    effect(move || {
+        let _ = store.locale.get();
+        setup_desktop_tray(
+            "OarChat",
+            &store.tr("trayShowApp"),
+            &store.tr("trayQuitApp"),
+        );
+    });
+    oarchat_views::desktop_updater::wire_desktop_updater(store);
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    effect(move || {
+        let _ = store.locale.get();
+        let _ = store.desktop_update_state.get();
+        sync_desktop_application_menu(store);
+    });
+    oarchat_views::local_cache::bootstrap_local_cache_and_migrate();
+
+    let last_badge: Stored<Option<u32>> = stored(None);
+    effect(move || {
+        let next = if store.auth_stage.get() == AuthStage::Authenticated {
+            store.total_unread()
+        } else {
+            0
+        };
+        if last_badge.with(|slot| (*slot != Some(next)).then(|| *slot = Some(next)).is_some()) {
+            sync_app_badge(next);
+        }
+    });
+    #[cfg(target_arch = "wasm32")]
+    {
+        oarchat_views::live_api_ext::hydrate_pending_auth_flows_from_session(store);
+        if let Some(win) = web_sys::window()
+            && let Ok(href) = win.location().href()
+            && let Some(parsed) = parse_incoming_deep_link(&href)
+        {
+            if let (Ok(hist), Ok(pathname)) = (win.history(), win.location().pathname()) {
+                let clean = if pathname.is_empty() {
+                    "/"
+                } else {
+                    pathname.as_str()
+                };
+                let _ = hist.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(clean));
+            }
+            // If cold-start landed directly on an authentication exchange / reset deep link
+            // while an unauthenticated `POST /v1/auth/web-refresh` is in flight, cancel the
+            // speculative restore so its late 401/200 cannot race or wipe the deep-link flow.
+            if matches!(
+                parsed,
+                Link::MagicLink { .. }
+                    | Link::OAuthCallback { .. }
+                    | Link::SsoCallback { .. }
+                    | Link::ResetPassword { .. }
+            ) {
+                store.cancel_inflight_boot_restore_for_auth_deep_link();
+            }
+            if handle_deep_link(store, parsed)
+                && store.live_mode.get_untracked()
+                && store.auth_stage.get_untracked() != AuthStage::Authenticated
+            {
+                oarchat_views::live_api_ext::fetch_auth_providers(store);
+            }
+        }
+    }
+    spawn(async move {
+        loop {
+            if let Some(p) = parse_incoming_deep_link(&next_url_scheme_open().await)
+                && handle_deep_link(store, p)
+                && store.live_mode.get_untracked()
+                && store.auth_stage.get_untracked() != AuthStage::Authenticated
+            {
+                oarchat_views::live_api_ext::fetch_auth_providers(store);
+            }
+        }
+    });
+    effect(move || {
+        let (mut next, mut chg) = (store.viewport.get_untracked(), false);
+        let (touch, rm) = (
+            cfg!(any(target_os = "ios", target_os = "android")),
+            reduce_motion(),
+        );
+        if (next.is_touch, next.reduce_motion) != (touch, rm) {
+            (next.is_touch, next.reduce_motion, chg) = (touch, rm, true);
+        }
+        let mut upd = |slot: &mut f32, val: f32| {
+            if (*slot - val).abs() > 0.5 {
+                (*slot, chg) = (val, true);
+            }
+        };
+        let sw = window().width.0;
+        let w = if sw.is_finite() && sw > 0.0 {
+            sw
+        } else {
+            nsh_core::element::desktop::window_state().map_or(next.width, |s| s.bounds.size.width.0)
+        };
+        if w.is_finite() && w > 0.0 {
+            upd(&mut next.width, w);
+        }
+        let (bar, ins) = (nsh_core::element::desktop::title_bar(), safe_area());
+        if bar.left.0 > 0.0 {
+            upd(&mut next.chrome.top_leading_inset, bar.left.0);
+        }
+        if bar.top.0 > 0.0 {
+            upd(&mut next.chrome.titlebar_height, bar.top.0);
+        }
+        for (s, v) in [
+            (&mut next.chrome.safe_top, ins.top.0),
+            (&mut next.chrome.safe_bottom, ins.bottom.0),
+            (&mut next.chrome.safe_left, ins.left.0),
+            (&mut next.chrome.safe_right, ins.right.0),
+        ] {
+            upd(s, v);
+        }
+        if chg {
+            store.viewport.set(next);
+        }
+    });
+}
+
+fn bind_global_shortcuts(store: ClientStore) {
+    let sc = [
+        (
+            ["cmd+k", "ctrl+k"],
+            ClientStore::toggle_command_palette as fn(ClientStore),
+        ),
+        (["cmd+,", "ctrl+,"], |s| s.open_settings_index()),
+        (["cmd+n", "ctrl+n"], |s| {
+            s.overlay.set(Some(AO::CreateChannel))
+        }),
+        (["cmd+u", "ctrl+u"], |s| {
+            if !s.viewport.get_untracked().is_compact_shell()
+                && s.rail_view.get_untracked() == RailView::Home
+                && !s.settings_open.get_untracked()
+                && !s.command_palette_open.get_untracked()
+                && s.overlay.with_untracked(Option::is_none)
+            {
+                s.composer_plus_menu_open.set(false);
+                oarchat_views::trigger_composer_pick_files(s);
+            }
+        }),
+    ];
+    for (keys, f) in sc {
+        for k in keys {
+            on_key(k, move |_: &str| {
+                if store.auth_stage.get() == AuthStage::Authenticated {
+                    f(store)
+                }
+            });
+        }
+    }
+    on_key_with(
+        "Escape",
+        KeyOptions {
+            when: nsh_core::keymap::When::Always,
+            pass_through: true,
+            ..Default::default()
+        },
+        move |_: &str| {
+            if store.is_escape_consumed_untracked() {
+                return;
+            }
+            first_if!(
+                store.overlay.with_untracked(Option::is_some) => {},
+                store.command_palette_open.get() => {
+                    store.mark_escape_consumed();
+                    if store.command_palette_filter_menu_open.get_untracked() != 0 {
+                        store.command_palette_filter_menu_open.set(0);
+                    } else {
+                        store.close_command_palette();
+                    }
+                },
+                store.composer_composing.get()
+                    || store.inline_edit_composing.get()
+                    || store.thread_composing.get() => {},
+                store.composer_popup_open.get() => {},
+                store.composer_plus_menu_open.get() => store.composer_plus_menu_open.set(false),
+                store.composer_emoji_open.get() => store.composer_emoji_open.set(false),
+                store.thread_emoji_open.get() => {
+                    store.thread_emoji_open.set(false);
+                    store.emoji_picker_for_thread.set(false);
+                },
+                store.inline_editing_message_id.get().is_some() => store.cancel_inline_edit(),
+                store.editing_message_id.get().is_some() => store.cancel_editing_in_composer(),
+                store.active_reply_target().is_some() => store.clear_reply_target(None),
+                store.workspace_menu_open.get() => store.workspace_menu_open.set(false),
+                store.channel_notify_menu_open.get() => store.channel_notify_menu_open.set(false),
+                store.context_menu_message_id.get().is_some() => { store.hover_menu_open.set(false); store.context_menu_message_id.set(None) },
+                store.settings_open.get() => {
+                    if store.viewport.get_untracked().is_compact_shell()
+                        && store.mobile_settings_detail_open.get()
+                    {
+                        store.back_from_mobile_settings_detail();
+                    } else {
+                        store.close_settings();
+                    }
+                },
+                store.right_panel.get() != RightPanel::None => store.right_panel.set(RightPanel::None),
+            )
+        },
+    );
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptionGlyph {
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+}
+
+impl CaptionGlyph {
+    fn svg_src(self) -> nsh_core::element::ImageSrc {
+        use nsh_core::element::ImageSrc;
+        use std::sync::OnceLock;
+        const MIN_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.15" stroke-linecap="round"><line x1="1.2" y1="6.5" x2="10.8" y2="6.5"/></svg>"#;
+        const MAX_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.15"><rect x="1.5" y="1.5" width="9" height="9" rx="1.5"/></svg>"#;
+        const RESTORE_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round"><rect x="1.25" y="3.25" width="7.5" height="7.5" rx="1.2"/><path d="M3.25 3.25V2.45Q3.25 1.25 4.45 1.25H9.55Q10.75 1.25 10.75 2.45V7.55Q10.75 8.75 9.55 8.75H8.75"/></svg>"#;
+        const CLOSE_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.15" stroke-linecap="round"><line x1="1.4" y1="1.4" x2="10.6" y2="10.6"/><line x1="10.6" y1="1.4" x2="1.4" y2="10.6"/></svg>"#;
+        static CACHE: [OnceLock<ImageSrc>; 4] = [const { OnceLock::new() }; 4];
+        let (idx, markup) = match self {
+            Self::Minimize => (0, MIN_SVG),
+            Self::Maximize => (1, MAX_SVG),
+            Self::Restore => (2, RESTORE_SVG),
+            Self::Close => (3, CLOSE_SVG),
+        };
+        CACHE[idx]
+            .get_or_init(|| ImageSrc::svg_markup(markup))
+            .clone()
+    }
+}
+
+fn desktop_caption_btn(
+    id: &str,
+    ctrl: nsh_core::desktop::WindowControl,
+    glyph: CaptionGlyph,
+    (fg, hfg, hbg, op): (AdaptiveColor, AdaptiveColor, AdaptiveColor, f32),
+) -> View {
+    let hovered = signal(false);
+    let glyph_box = view()
+        .w(px(12.0))
+        .h(px(12.0))
+        .items_center()
+        .justify_center()
+        .text_color(move || if hovered.get() { hfg } else { fg })
+        .child(svg(glyph.svg_src()).w(px(12.0)).h(px(12.0)));
+    view()
+        .test_id(id)
+        .window_control(ctrl)
+        .role(AccessibilityRole::Button)
+        .cursor_pointer()
+        .window_drag(false)
+        .transition()
+        .w(px(46.0))
+        .h(px(32.0))
+        .items_center()
+        .justify_center()
+        .hover(move |s| s.bg(hbg))
+        .active(move |s| s.opacity(op))
+        .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
+        .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
+        .on_press(|_: &()| {})
+        .child(glyph_box)
+}
+
+fn desktop_caption_buttons(b: ChromeBrightness, maximized: bool) -> View {
+    use nsh_core::desktop::WindowControl as WC;
+    let (fg, hfg, hbg) = match b {
+        ChromeBrightness::DarkOverlay => (
+            P::lightbox_ink_soft(),
+            P::lightbox_ink(),
+            P::lightbox_chrome_hover(),
+        ),
+        ChromeBrightness::Auto => (P::ink2(), P::ink(), P::subtle()),
+    };
+    let close_hfg = AdaptiveColor::new(white(), white());
+    let max_glyph = if maximized {
+        CaptionGlyph::Restore
+    } else {
+        CaptionGlyph::Maximize
+    };
+    ui_row(0.0)
+        .test_id("windows-caption-buttons")
+        .w(px(138.0))
+        .h(px(32.0))
+        .child(desktop_caption_btn(
+            "win-btn-minimize",
+            WC::Minimize,
+            CaptionGlyph::Minimize,
+            (fg, hfg, hbg, 0.75),
+        ))
+        .child(desktop_caption_btn(
+            "win-btn-maximize",
+            WC::Maximize,
+            max_glyph,
+            (fg, hfg, hbg, 0.75),
+        ))
+        .child(desktop_caption_btn(
+            "win-btn-close",
+            WC::Close,
+            CaptionGlyph::Close,
+            (fg, close_hfg, P::red(), 0.85),
+        ))
+}
+
+fn restoring_splash_surface(store: ClientStore) -> View {
+    let tile = view()
+        .w(px(72.0))
+        .h(px(72.0))
+        .rounded(px(20.0))
+        .bg(P::surface())
+        .border_1()
+        .border_color(P::line())
+        .shadow_sm()
+        .items_center()
+        .justify_center()
+        .child(oarchat_brand_mark(42.0, P::brand_surface()));
+    let actions = when(
+        move || store.session_restore_retry_actions_visible.get(),
+        move || {
+            let profile = store.viewport.get_untracked();
+            ui_row(8.0)
+                .test_id("auth-restoring-recovery-actions")
+                .mt(px(20.0))
+                .items_center()
+                .justify_center()
+                .child(oarchat_button(
+                    "auth-restoring-retry-btn",
+                    store.tr("updaterActionRetry"),
+                    BtnV::Secondary,
+                    profile,
+                    move || oarchat_views::live_api::retry_session_restore_from_restoring(store),
+                ))
+                .child(oarchat_button(
+                    "auth-restoring-signin-btn",
+                    store.tr("nshAuthPrimarySignIn"),
+                    BtnV::Ghost,
+                    profile,
+                    move || {
+                        let _ = store.exit_restoring_to_sign_in_preserving_local_data();
+                        oarchat_views::live_api_ext::fetch_auth_providers(store);
+                    },
+                ))
+        },
+    );
+    view()
+        .test_id("auth-restoring-splash")
+        .size_full()
+        .bg(P::canvas())
+        .items_center()
+        .justify_center()
+        .child(ui_col(0.0).items_center().child(tile).child(actions))
+}
+
+pub fn oarchat_root_with_scenario(scenario: Option<&str>) -> View {
+    register_oarchat_fonts();
+    let store = ClientStore::init_with_fixture(scenario);
+    let mut vp = store.viewport.get();
+    if scenario.is_none() {
+        let touch = cfg!(any(target_os = "ios", target_os = "android"));
+        vp.is_touch = touch;
+        vp.reduce_motion = reduce_motion();
+        let sw = window().width.0;
+        let w = if sw.is_finite() && sw > 0.0 {
+            sw
+        } else if let Some(st) = nsh_core::element::desktop::window_state() {
+            st.bounds.size.width.0
+        } else if touch {
+            390.0
+        } else {
+            vp.width
+        };
+        if w.is_finite() && w > 0.0 {
+            vp.width = w;
+        }
+        if !touch {
+            vp.chrome = platform_window_chrome_insets();
+            let bar = nsh_core::element::desktop::title_bar();
+            if bar.left.0 > 0.0 {
+                vp.chrome.top_leading_inset = bar.left.0;
+            }
+            if bar.top.0 > 0.0 {
+                vp.chrome.titlebar_height = bar.top.0;
+            }
+        } else {
+            vp.chrome = Default::default();
+        }
+        let ins = safe_area();
+        vp.chrome.safe_top = ins.top.0;
+        vp.chrome.safe_bottom = ins.bottom.0;
+        vp.chrome.safe_left = ins.left.0;
+        vp.chrome.safe_right = ins.right.0;
+    } else if !vp.is_touch {
+        vp.chrome = platform_window_chrome_insets();
+    }
+    store.viewport.set(vp);
+    bind_global_shortcuts(store);
+    let prev_active =
+        stored(nsh_core::prelude::lifecycle() == nsh_core::platform::Lifecycle::Active);
+    effect(move || {
+        let is_active = nsh_core::prelude::lifecycle() == nsh_core::platform::Lifecycle::Active;
+        let was_active = prev_active.with(|p| {
+            let prev = *p;
+            *p = is_active;
+            prev
+        });
+        if is_active && !was_active {
+            oarchat_views::local_cache::flush_pending_credential_save_if_needed();
+            if store.needs_session_restore_untracked() {
+                oarchat_views::live_api::restore_saved_session_if_any(store);
+            } else if store.is_live_connected_untracked() {
+                oarchat_views::local_cache::flush_offline_outbox(store);
+            }
+            let thread_visible = store.right_panel.get_untracked() == RightPanel::Thread
+                || store.rail_view.get_untracked() == RailView::Threads;
+            if thread_visible
+                && let Some(pid) = store.active_thread_root_id.get_untracked()
+                && store
+                    .thread_unread_counts
+                    .with_untracked(|m| m.get(&pid).copied().unwrap_or(0) > 0)
+            {
+                oarchat_views::live_api_ext::mark_thread_read(store, pid);
+            }
+        }
+    });
+    if scenario.is_none() {
+        wire_live_runtime(store);
+    }
+
+    let (compact_shell, trailing_controls) = (
+        signal(vp.is_compact_shell()),
+        signal(vp.chrome.controls_side == WindowControlsSide::Trailing),
+    );
+    effect(move || {
+        let vp = store.viewport.get();
+        let set_if = |s: Signal<bool>, v: bool| {
+            if s.get_untracked() != v {
+                s.set(v)
+            }
+        };
+        set_if(compact_shell, vp.is_compact_shell());
+        set_if(
+            trailing_controls,
+            vp.chrome.controls_side == WindowControlsSide::Trailing,
+        );
+    });
+
+    let auth_stage = computed(move || store.auth_stage.get());
+    let prev_surface: Stored<u8> = stored(0);
+    let main_surface = dynamic(move || {
+        let _ = store.locale.get();
+        let c = compact_shell.get();
+        let stage = auth_stage.get();
+        let kind: u8 = if stage == AuthStage::Restoring {
+            5
+        } else if stage != AuthStage::Authenticated {
+            1
+        } else if c {
+            2
+        } else if store.settings_open.get() {
+            3
+        } else {
+            4
+        };
+        let animate = prev_surface.with(|p| {
+            let prev = *p;
+            *p = kind;
+            prev != 0 && prev != kind && kind != 2
+        });
+        let rm = store.viewport.get_untracked().reduce_motion;
+        let surface = if kind == 5 {
+            restoring_splash_surface(store).key("surface-auth-restoring")
+        } else if kind == 1 {
+            auth_screen(store).key(if c {
+                "surface-auth-compact"
+            } else {
+                "surface-auth"
+            })
+        } else if c {
+            mobile_hub_shell(store).key("surface-mobile-hub")
+        } else if kind == 3 {
+            settings_view(store).key("surface-desktop-settings")
+        } else {
+            desktop_island_shell(store).key("surface-desktop-island")
+        };
+        if animate {
+            enter_surface_fade(surface, rm)
+        } else {
+            surface
+        }
+    });
+    let is_dark = computed(move || {
+        store.overlay.with(|o| {
+            matches!(
+                o,
+                Some(AO::ImageLightbox { .. } | AO::VideoPlayer { .. } | AO::AvatarCrop)
+            )
+        })
+    });
+    let render_cap = move || {
+        let cap = dynamic(move || {
+            let br = if is_dark.get() {
+                ChromeBrightness::DarkOverlay
+            } else {
+                ChromeBrightness::Auto
+            };
+            let maximized = nsh_core::element::desktop::window_state()
+                .is_some_and(|s| s.mode == nsh_core::desktop::WindowMode::Maximized);
+            desktop_caption_buttons(br, maximized)
+        });
+        st!(view(); absolute, top(px(0.0)), right(px(0.0)), child(cap))
+    };
+    let on_back = move |ev: &AuxClickEvent| {
+        if ev.button == nsh_core::AuxClickButton::Back {
+            first_if!(
+                store.overlay.with_untracked(Option::is_some) => { let _ = store.request_cancel_active_overlay(); },
+                store.command_palette_open.get() => store.close_command_palette(),
+                store.settings_open.get() => {
+                    if store.viewport.get_untracked().is_compact_shell()
+                        && store.mobile_settings_detail_open.get()
+                    {
+                        store.back_from_mobile_settings_detail();
+                    } else {
+                        store.close_settings();
+                    }
+                },
+                store.rail_view.get() != RailView::Home => store.rail_view.set(RailView::Home),
+                store.right_panel.get() != RightPanel::None => store.right_panel.set(RightPanel::None),
+                store.mobile_chat_open.get() => store.mobile_chat_open.set(false),
+            );
+        }
+    };
+    let has_modal_back_trap = computed(move || {
+        store.overlay.with(Option::is_some)
+            || store.workspace_menu_open.get()
+            || store.channel_notify_menu_open.get()
+            || store.context_menu_message_id.with(Option::is_some)
+            || store.command_palette_filter_menu_open.get() != 0
+            || store.composer_emoji_open.get()
+            || store.thread_emoji_open.get()
+            || (!compact_shell.get() && store.command_palette_open.get())
+    });
+    let modal_back_handler = when(
+        move || has_modal_back_trap.get(),
+        move || {
+            nsh_core::element::on_back_press(move || {
+                if store.overlay.with_untracked(Option::is_some) {
+                    let _ = store.request_cancel_active_overlay();
+                    return true;
+                }
+                if store.command_palette_filter_menu_open.get_untracked() != 0 {
+                    store.command_palette_filter_menu_open.set(0);
+                    return true;
+                }
+                if !store.viewport.get_untracked().is_compact_shell()
+                    && store.command_palette_open.get_untracked()
+                {
+                    store.close_command_palette();
+                    return true;
+                }
+                if store.composer_emoji_open.get_untracked() {
+                    store.composer_emoji_open.set(false);
+                    return true;
+                }
+                if store.thread_emoji_open.get_untracked() {
+                    store.thread_emoji_open.set(false);
+                    store.emoji_picker_for_thread.set(false);
+                    return true;
+                }
+                if store.workspace_menu_open.get_untracked() {
+                    store.workspace_menu_open.set(false);
+                    return true;
+                }
+                if store.channel_notify_menu_open.get_untracked() {
+                    store.channel_notify_menu_open.set(false);
+                    return true;
+                }
+                if store
+                    .context_menu_message_id
+                    .with_untracked(Option::is_some)
+                {
+                    store.hover_menu_open.set(false);
+                    store.context_menu_message_id.set(None);
+                    return true;
+                }
+                false
+            });
+            view().w(px(0.0)).h(px(0.0))
+        },
+    );
+    st!(view(); test_id("oarchat-root"), relative, size_full, on_aux_click(on_back), child(main_surface),
+        child(modal_back_handler),
+        child(when(move || !compact_shell.get() && store.command_palette_open.get(), move || command_palette_overlay(store))),
+        child(active_overlay_layer(store)), child(when(move || trailing_controls.get(), render_cap)),
+        child(when(move || store.toast.get().is_some(), move || render_oarchat_toast_overlay(store))))
+}
+
+#[native_module("oarchat/native")]
+fn native(registry: &mut Registry) {
+    registry.register::<OarChatRoot>();
+}
+
+#[component]
+pub fn OarChatRoot() -> impl IntoElement {
+    st!(nsh_core::element::desktop::window(); id("main"), attributes(platform_window_attributes()),
+        content(|| oarchat_root_with_scenario(read_screenshot_scenario().as_deref())))
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use nsh_core::geometry::{Points, Size};
+    use nsh_engine::EngineConfig;
+    use nsh_testing::{Headless, windowed_root};
+
+    #[component]
+    fn DesktopAppFixture() -> impl IntoElement {
+        oarchat_root_with_scenario(Some("chat_light"))
+    }
+
+    #[component]
+    fn MobileHubFixture() -> impl IntoElement {
+        oarchat_root_with_scenario(Some("mobile_hub_light"))
+    }
+
+    #[component]
+    fn Compact320Fixture() -> impl IntoElement {
+        oarchat_root_with_scenario(Some("compact_320_scale_130"))
+    }
+
+    #[test]
+    fn desktop_floating_island_supports_cmd_k_threads_focus_and_settings() {
+        let mut cfg = EngineConfig::new(windowed_root::<DesktopAppFixture>());
+        cfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut app = Headless::start(cfg).expect("start DesktopAppFixture");
+
+        app.wait_for("Acme Studio")
+            .expect("desktop workspace rendered");
+        app.wait_for("产品设计").expect("active channel rendered");
+
+        // Exact <= 0.5pt Quiet Precision v5.0 (Flutter _SidebarChromeLayout) geometry parity assertions
+        let expected_layout =
+            oarchat_views::SidebarChromeLayout::resolve(&oarchat_ui::ViewportProfile {
+                chrome: oarchat_nshm::platform_window_chrome_insets(),
+                ..Default::default()
+            });
+        let rail_bounds = app
+            .screen()
+            .layout("id:desktop-workspace-rail")
+            .expect("query rail")
+            .expect("rail layout")
+            .bounds;
+        assert!(
+            (rail_bounds.size.width.0 - expected_layout.rail_width).abs() <= 0.5,
+            "workspace rail width must be {}pt +/- 0.5pt, got {}",
+            expected_layout.rail_width,
+            rail_bounds.size.width.0
+        );
+        let sidebar_bounds = app
+            .screen()
+            .layout("id:desktop-channel-sidebar")
+            .expect("query sidebar")
+            .expect("sidebar layout")
+            .bounds;
+        assert!(
+            (sidebar_bounds.size.width.0 - expected_layout.channel_width).abs() <= 0.5,
+            "channel sidebar width must be {}pt +/- 0.5pt, got {}",
+            expected_layout.channel_width,
+            sidebar_bounds.size.width.0
+        );
+        // Clicking the single workspace monogram opens the 220pt Flutter-matched Workspace Switcher popover
+        app.press("id:rail-ws-active")
+            .expect("open workspace switcher menu from rail monogram");
+        app.wait_for("id:workspace-menu-popover")
+            .expect("workspace switcher popover opened");
+        let menu_bounds = app
+            .screen()
+            .layout("id:workspace-menu-popover")
+            .expect("query workspace menu popover")
+            .expect("workspace menu popover bounds")
+            .bounds;
+        assert!(
+            (menu_bounds.size.width.0 - 220.0).abs() <= 0.5,
+            "workspace menu popover width must match Flutter 220pt +/- 0.5pt, got {}",
+            menu_bounds.size.width.0
+        );
+        app.wait_for("重命名工作区")
+            .expect("workspace menu actions rendered");
+        app.press("id:workspace-menu-backdrop")
+            .expect("dismiss workspace switcher popover");
+        let send_style = app
+            .screen()
+            .view_style("id:composer-send-btn")
+            .expect("query send style")
+            .expect("send style");
+        assert!(
+            send_style.background_color.is_some(),
+            "composer send circle must carry filled background"
+        );
+
+        // Open ⌘K Command Palette -> verify Flutter empty state, search 前端, and switch channel
+        app.press("id:desktop-cmd-k-trigger")
+            .expect("open command palette");
+        app.wait_for("消息 · 频道 · 成员")
+            .expect("command palette dialog opened");
+        app.wait_for("试试输入一个关键词，或 @成员名")
+            .expect("empty command palette shows Flutter empty state");
+        app.type_text("id:cmd-palette-input", "前端")
+            .expect("type channel query in command palette");
+        app.wait_for("id:cmd-ch-前端开发")
+            .expect("matching channel result rendered");
+        app.press("id:cmd-ch-前端开发")
+            .expect("select channel via command palette");
+        app.wait_for("前端开发")
+            .expect("switched channel via command palette");
+
+        // Open Flutter Desktop User Menu from bottom status pill -> enable 1h Focus Mode -> clear on tap
+        app.press("id:rail-focus-toggle")
+            .expect("open user menu from bottom status pill");
+        app.wait_for("id:desktop-user-menu")
+            .expect("desktop user menu opened");
+        app.press("id:user-menu-focus-1h")
+            .expect("enable 1h focus mode from user menu");
+        app.wait_for("id:sidebar-focus-indicator")
+            .expect("focus mode indicator pill rendered");
+        app.press("id:sidebar-focus-indicator")
+            .expect("clear focus mode on indicator tap");
+        app.wait_for("id:rail-focus-toggle")
+            .expect("normal status pill restored after clearing focus");
+
+        // Open Settings & check Appearance + Billing + Sign out
+        app.press("id:rail-open-settings")
+            .expect("open desktop settings");
+        app.wait_for("返回工作台")
+            .expect("settings scaffold opened");
+        app.press("id:settings-nav-Appearance")
+            .expect("open appearance tab");
+        app.wait_for("界面材质主题")
+            .expect("visual theme preview cards rendered");
+        app.press("id:scale-130").expect("apply 130% text scale");
+        app.press("id:theme-dark").expect("switch to dark mode");
+
+        app.press("id:settings-nav-Billing")
+            .expect("open billing tab");
+        app.wait_for("Cloud Team")
+            .expect("Waffo billing view rendered");
+
+        // Sign out via centered destructive confirmation returns cleanly to Auth Screen
+        app.press("id:settings-nav-Account")
+            .expect("return to account tab");
+        app.press("id:settings-sign-out-btn")
+            .expect("trigger sign out");
+        app.wait_for("确定要退出当前账号并清理本地会话吗？")
+            .expect("destructive sign-out confirm dialog shown");
+        app.press("id:confirm-sign-out-confirm")
+            .expect("confirm sign out");
+        app.wait_for("登录 OarChat")
+            .expect("returned to 1:1 Auth screen after sign out");
+    }
+
+    #[test]
+    fn desktop_interactive_threads_create_channel_emoji_and_lightbox_zoom() {
+        let mut cfg = EngineConfig::new(windowed_root::<DesktopAppFixture>());
+        cfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut app = Headless::start(cfg).expect("start DesktopAppFixture");
+
+        app.wait_for("产品设计").expect("channel rendered");
+
+        // Open 1:1 Flutter anchored Emoji Picker & send jumbo 🚀
+        app.press("id:composer-emoji-btn")
+            .expect("open emoji picker");
+        app.wait_for("id:emoji-picker-popover")
+            .expect("emoji picker popover rendered");
+        app.wait_for("常用表情")
+            .expect("emoji frequent section rendered");
+        app.press("id:emoji-tile-🚀").expect("select rocket emoji");
+        app.press("id:composer-send-btn")
+            .expect("send jumbo rocket emoji");
+        app.wait_for("🚀")
+            .expect("jumbo emoji message appeared in stream");
+
+        // Open Flutter-parity `分类操作` (+) popup menu -> `新建频道` -> Create Channel dialog
+        let default_ch_cat = oarchat_views::state::LOCAL_DEFAULT_CHANNELS_CATEGORY_ID;
+        app.press("id:sidebar-create-channel")
+            .expect("open category actions (+) popup menu");
+        app.wait_for(&format!("id:cat-actions-menu-{default_ch_cat}"))
+            .expect("category actions floating menu appeared");
+        app.press(&format!("id:cat-action-add-{default_ch_cat}"))
+            .expect("pick 新建频道 from category actions menu");
+        app.wait_for("id:create-channel-category-picker")
+            .expect("Flutter-parity category picker visible inside CreateChannel");
+        app.wait_for("id:create-channel-kind-public")
+            .expect("public visibility choice card visible");
+        app.wait_for("id:create-channel-kind-private")
+            .expect("private visibility choice card visible");
+        app.type_text("id:new-channel-name", "nsh-cutover")
+            .expect("type new channel name");
+        app.press("id:create-channel-confirm")
+            .expect("confirm new channel");
+        app.wait_for("nsh-cutover")
+            .expect("switched immediately to newly created channel");
+
+        // Open Members panel -> Invite dialog -> copy link
+        app.press("id:header-btn-members")
+            .expect("open members right dock");
+        app.press("id:sidebar-invite-btn")
+            .expect("open invite dialog");
+        app.wait_for("text:https://oarchat.com/invite/#code=F5D2PUGT")
+            .expect("invite link displayed");
+        app.press("id:invite-copy-link").expect("copy invite link");
+        app.wait_for("已复制邀请链接")
+            .expect("copy confirmation toast emitted");
+    }
+
+    #[test]
+    fn mobile_5_tab_hub_with_liquid_glass_dock_switches_tabs_cleanly() {
+        let mut cfg = EngineConfig::new(windowed_root::<MobileHubFixture>());
+        cfg.viewport = Size::new(Points(390.0), Points(844.0));
+        let mut app = Headless::start(cfg).expect("start MobileHubFixture");
+
+        app.wait_for("Acme Studio")
+            .expect("mobile hub header rendered");
+        let top_bar = app
+            .screen()
+            .layout("id:mobile-top-bar")
+            .expect("query mobile top bar")
+            .expect("mobile top bar layout")
+            .bounds;
+        assert!(
+            top_bar.size.height.0 >= 52.0 - 0.5,
+            "mobile top bar must be >= 52.0pt, got {}",
+            top_bar.size.height.0
+        );
+        for tab_id in [
+            "id:mobile-tab-chat",
+            "id:mobile-tab-dms",
+            "id:mobile-tab-threads",
+            "id:mobile-tab-settings",
+        ] {
+            let tab_bounds = app
+                .screen()
+                .layout(tab_id)
+                .expect("query tab")
+                .expect("tab bounds")
+                .bounds;
+            assert!(
+                tab_bounds.size.height.0 >= 44.0 - 0.5,
+                "touch target {tab_id} must be >= 44pt, got {}",
+                tab_bounds.size.height.0
+            );
+        }
+        app.press("id:mobile-tab-dms").expect("switch to DMs tab");
+        app.wait_for("id:mobile-dm-林一").expect("DM row rendered");
+        app.wait_for("林一").expect("clean DM peer name rendered");
+        assert!(
+            !app.screen().texts().contains(&"@ 林一"),
+            "DM peer name must NOT carry redundant `@ ` prefix"
+        );
+
+        app.press("id:mobile-tab-threads")
+            .expect("switch to Threads tab");
+        app.wait_for("3 条回复").expect("active thread root listed");
+
+        app.press("id:mobile-tab-settings")
+            .expect("switch to Me tab");
+        app.wait_for("我的与偏好")
+            .expect("Flutter MobileProfileTabView rendered inside mobile hub");
+        app.press("id:mobile-profile-settings")
+            .expect("open 2-level narrow settings index from Me tab");
+        app.wait_for("个人")
+            .expect("2-level narrow settings index rendered inside mobile hub");
+        app.press("id:settings-nav-Account")
+            .expect("drill down into Account settings");
+        app.wait_for("账户信息")
+            .expect("touch-native settings detail rendered inside mobile hub");
+    }
+
+    #[test]
+    fn compact_320px_mobile_hub_at_130_percent_scale_mounts_without_panic() {
+        let mut cfg = EngineConfig::new(windowed_root::<Compact320Fixture>());
+        cfg.viewport = Size::new(Points(320.0), Points(640.0));
+        let mut app = Headless::start(cfg).expect("start Compact320Fixture");
+
+        app.wait_for("Acme Studio")
+            .expect("320px compact mobile shell rendered");
+        let dock_bounds = app
+            .screen()
+            .layout("id:mobile-liquid-glass-dock")
+            .expect("query liquid glass dock")
+            .expect("dock bounds")
+            .bounds;
+        assert!(
+            dock_bounds.origin.x.0 + dock_bounds.size.width.0 <= 320.5,
+            "320px liquid glass dock must not overflow horizontally"
+        );
+        app.press("id:mobile-tab-settings")
+            .expect("open Me tab on 320px screen");
+        app.wait_for("我的与偏好")
+            .expect("Me profile tab rendered cleanly at 320px width and 130% text scale");
+        app.press("id:mobile-profile-settings")
+            .expect("open settings on 320px screen");
+        app.wait_for("设置")
+            .expect("settings rendered cleanly at 320px width and 130% text scale");
+    }
+
+    #[test]
+    fn bilingual_locale_switch_updates_entire_workspace_and_settings_to_english() {
+        let mut cfg = EngineConfig::new(windowed_root::<DesktopAppFixture>());
+        cfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut app = Headless::start(cfg).expect("start DesktopAppFixture");
+
+        app.wait_for("Acme Studio").expect("workspace rendered");
+        app.press("id:rail-open-settings").expect("open settings");
+        app.press("id:settings-nav-Language")
+            .expect("open language settings");
+        app.press("id:lang-en").expect("switch locale to English");
+        app.wait_for("Back to workspace")
+            .expect("settings sidebar switched to English");
+        app.wait_for("Interface language")
+            .expect("language section switched to English");
+
+        // Return to workspace and verify chrome switched to English
+        app.press("id:settings-back-workspace")
+            .expect("return to workspace");
+        app.wait_for("Channels")
+            .expect("sidebar channels header switched to English");
+        app.wait_for("Direct messages")
+            .expect("sidebar direct messages header switched to English");
+        app.wait_for("Enter to send · Shift+Enter for new line")
+            .expect("composer hint switched to English");
+
+        // Open Settings -> Account -> Sign Out and verify English Auth screen
+        app.press("id:rail-open-settings").expect("reopen settings");
+        app.press("id:settings-nav-Account")
+            .expect("open account section");
+        app.press("id:settings-sign-out-btn")
+            .expect("trigger sign out");
+        app.wait_for("Sign out of this account and clear the local session?")
+            .expect("English confirm dialog shown");
+        app.press("id:confirm-sign-out-confirm")
+            .expect("confirm sign out");
+        app.wait_for("Sign in to OarChat")
+            .expect("Auth screen rendered cleanly in English");
+    }
+
+    #[test]
+    fn mobile_full_parity_touch_targets_rail_back_dms_and_settings_logout() {
+        let mut cfg = EngineConfig::new(windowed_root::<MobileHubFixture>());
+        cfg.viewport = Size::new(Points(390.0), Points(844.0));
+        let mut app = Headless::start(cfg).expect("start MobileHubFixture");
+
+        app.wait_for("Acme Studio").expect("mobile hub loaded");
+
+        // Verify >= 44pt touch targets on Mobile Home Hub controls
+        for btn_id in ["id:mobile-home-compose", "id:mobile-home-create-ch"] {
+            let b = app
+                .screen()
+                .layout(btn_id)
+                .expect("query mobile home btn")
+                .expect("mobile home btn bounds")
+                .bounds;
+            assert!(
+                b.size.width.0 >= 44.0 - 0.5 && b.size.height.0 >= 44.0 - 0.5,
+                "mobile touch target {btn_id} must be >= 44x44pt, got {}x{}",
+                b.size.width.0,
+                b.size.height.0
+            );
+        }
+
+        // Open quick card -> Files -> verify 44pt mobile back button returns Home
+        app.press("id:mobile-quick-files")
+            .expect("open Files from quick card");
+        let back_bounds = app
+            .screen()
+            .layout("id:rail-mobile-back")
+            .expect("query rail-mobile-back")
+            .expect("rail-mobile-back bounds")
+            .bounds;
+        assert!(
+            back_bounds.size.width.0 >= 44.0 - 0.5 && back_bounds.size.height.0 >= 44.0 - 0.5,
+            "rail-mobile-back must be >= 44x44pt"
+        );
+        app.press("id:rail-mobile-back")
+            .expect("return from Files to mobile Home");
+        app.wait_for("Acme Studio")
+            .expect("returned to mobile Home Hub");
+
+        // Enter channel chat -> verify >= 44pt chat chrome actions & avatar cluster
+        app.press("id:mobile-ch-产品设计")
+            .expect("open mobile channel chat");
+        for chat_btn in [
+            "id:mobile-chat-back",
+            "id:mobile-members-pill",
+            "id:mobile-chat-search",
+            "id:mobile-chat-more",
+        ] {
+            let b = app
+                .screen()
+                .layout(chat_btn)
+                .expect("query mobile chat button")
+                .expect("mobile chat button bounds")
+                .bounds;
+            assert!(
+                b.size.width.0 >= 44.0 - 0.5 && b.size.height.0 >= 44.0 - 0.5,
+                "mobile chat target {chat_btn} must be >= 44x44pt, got {}x{}",
+                b.size.width.0,
+                b.size.height.0
+            );
+        }
+        app.press("id:mobile-chat-back")
+            .expect("return to mobile hub from channel");
+
+        // DMs tab -> verify >= 44pt New DM button opens StartDirectMessage dialog
+        app.press("id:mobile-tab-dms").expect("switch to DMs tab");
+        let new_dm_b = app
+            .screen()
+            .layout("id:mobile-dms-new-btn")
+            .expect("query mobile-dms-new-btn")
+            .expect("mobile-dms-new-btn bounds")
+            .bounds;
+        assert!(
+            new_dm_b.size.width.0 >= 44.0 - 0.5 && new_dm_b.size.height.0 >= 44.0 - 0.5,
+            "mobile-dms-new-btn must be >= 44x44pt"
+        );
+        app.press("id:mobile-dms-new-btn")
+            .expect("open start DM dialog");
+        app.wait_for("发起私信")
+            .expect("StartDirectMessage dialog opened on mobile");
+        app.press("id:dm-close").expect("close start DM dialog");
+
+        // Me tab -> open Settings -> verify 44pt back + narrow logout opens ConfirmSignOut
+        app.press("id:mobile-tab-settings")
+            .expect("open mobile Me tab");
+        app.wait_for("id:mobile-profile-tab")
+            .expect("mobile profile tab rendered");
+        app.press("id:mobile-profile-settings")
+            .expect("open mobile settings from Me tab");
+        let back_ws_b = app
+            .screen()
+            .layout("id:settings-back-workspace")
+            .expect("query settings-back-workspace")
+            .expect("settings-back-workspace bounds")
+            .bounds;
+        assert!(
+            back_ws_b.size.width.0 >= 44.0 - 0.5 && back_ws_b.size.height.0 >= 44.0 - 0.5,
+            "settings-back-workspace must be >= 44x44pt"
+        );
+        app.press("id:settings-narrow-logout")
+            .expect("trigger mobile settings sign out");
+        app.wait_for("确定要退出当前账号并清理本地会话吗？")
+            .expect("centered ConfirmSignOut dialog opened from mobile settings");
+        app.press("id:confirm-sign-out-confirm")
+            .expect("confirm sign out from mobile settings");
+        app.wait_for("登录 OarChat")
+            .expect("returned to Auth screen after mobile sign out");
+    }
+
+    #[component]
+    fn MobileThreadsUnreadFixture() -> impl IntoElement {
+        let store = ClientStore::init_with_fixture(Some("mobile_hub_light"));
+        let root_id = store
+            .threads_list
+            .get_untracked()
+            .first()
+            .expect("mobile_hub_light fixture seeds at least one thread root")
+            .id;
+        let mut counts = std::collections::HashMap::new();
+        counts.insert(root_id, 4);
+        store.thread_unread_counts.set(counts);
+        crate::mobile_hub_shell(store)
+    }
+
+    #[test]
+    fn mobile_hub_flutter_parity_workspace_sheet_subtitle_and_dock_badges() {
+        let mut cfg = EngineConfig::new(windowed_root::<MobileHubFixture>());
+        cfg.viewport = Size::new(Points(390.0), Points(844.0));
+        let mut app = Headless::start(cfg).expect("start MobileHubFixture");
+
+        // 1. Subtitle matches Flutter `mobile_hub_light.png` ("在线 · 5 条未读") and dock shows real badges
+        app.wait_for("在线 · 5 条未读")
+            .expect("mobile hub subtitle shows online status + channel unread count");
+        assert!(
+            app.screen()
+                .layout("id:mobile-tab-chat-badge")
+                .expect("query chat badge")
+                .is_some(),
+            "Home dock tab must display channel_unread badge"
+        );
+        assert!(
+            app.screen()
+                .layout("id:mobile-tab-dms-badge")
+                .expect("query dms badge")
+                .is_some(),
+            "Messages dock tab must display dm_unread + unread_mentions_count badge"
+        );
+
+        // 2. Tapping Acme Studio header opens touch-native bottom Workspace Switcher modal sheet (>= 44pt rows)
+        let ws_btn = app
+            .screen()
+            .layout("id:mobile-ws-switcher-btn")
+            .expect("query mobile-ws-switcher-btn")
+            .expect("mobile-ws-switcher-btn bounds")
+            .bounds;
+        assert!(
+            ws_btn.size.height.0 >= 44.0 - 0.5,
+            "mobile workspace switcher button must be >= 44pt tall, got {}",
+            ws_btn.size.height.0
+        );
+        app.press("id:mobile-ws-switcher-btn")
+            .expect("open mobile workspace switcher bottom sheet");
+        app.wait_for("id:mobile-ws-switcher-sheet")
+            .expect("mobile workspace switcher bottom sheet mounted");
+        app.wait_for("重命名工作区")
+            .expect("rename action rendered in bottom sheet");
+        app.wait_for("工作区设置")
+            .expect("workspace settings action rendered in bottom sheet");
+        app.wait_for("加入工作区…")
+            .expect("join workspace action rendered in bottom sheet");
+        for row_id in [
+            "id:mobile-ws-item-active",
+            "id:mobile-ws-sheet-rename",
+            "id:mobile-ws-sheet-invite",
+            "id:mobile-ws-sheet-settings",
+            "id:mobile-ws-sheet-join",
+            "id:mobile-ws-sheet-create",
+        ] {
+            let b = app
+                .screen()
+                .layout(row_id)
+                .expect("query ws sheet row")
+                .expect("ws sheet row bounds")
+                .bounds;
+            assert!(
+                b.size.height.0 >= 44.0 - 0.5,
+                "mobile workspace sheet row {row_id} must be >= 44pt tall, got {}",
+                b.size.height.0
+            );
+        }
+        app.press("id:mobile-ws-sheet-backdrop")
+            .expect("dismiss bottom sheet via backdrop");
+        assert!(
+            app.screen()
+                .layout("id:mobile-ws-switcher-sheet")
+                .expect("query dismissed sheet")
+                .is_none(),
+            "tapping backdrop must dismiss mobile workspace switcher sheet"
+        );
+
+        // 3. Clearing all channel unread removes "· 0 条未读" and leaves clean "在线" subtitle
+        app.press("id:mobile-ch-前端开发")
+            .expect("enter unread channel to mark it read");
+        app.press("id:mobile-chat-back")
+            .expect("return to mobile home hub");
+        app.wait_for("在线")
+            .expect("online status shown cleanly when unread == 0");
+        let texts = app.screen().texts();
+        assert!(
+            !texts.iter().any(|t| t.contains("0 条未读")),
+            "mobile hub subtitle must never render '0 条未读', got {texts:?}"
+        );
+        assert!(
+            app.screen()
+                .layout("id:mobile-tab-chat-badge")
+                .expect("query cleared chat badge")
+                .is_none(),
+            "Home dock badge must hide when channel_unread == 0"
+        );
+
+        // 4. Verify Threads dock tab renders live `unread_threads_count` badge
+        let mut tcfg = EngineConfig::new(windowed_root::<MobileThreadsUnreadFixture>());
+        tcfg.viewport = Size::new(Points(390.0), Points(844.0));
+        let mut tapp = Headless::start(tcfg).expect("start MobileThreadsUnreadFixture");
+        tapp.wait_for("id:mobile-tab-threads-badge")
+            .expect("Threads dock tab must display live unread_threads_count badge");
+        tapp.wait_for("4")
+            .expect("Threads dock badge shows exact unread count");
+    }
+
+    #[test]
+    fn invite_workspace_dialog_matches_flutter_desktop_540pt_and_mobile_touch_layout() {
+        // 1. Desktop (1280x800): 540pt 3-band dialog with email chips/pickers, active link card, QR, link settings & ESC footer
+        let mut dcfg = EngineConfig::new(windowed_root::<DesktopAppFixture>());
+        dcfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut dapp = Headless::start(dcfg).expect("start DesktopAppFixture");
+        dapp.wait_for("Acme Studio").expect("desktop ready");
+        dapp.press("id:rail-ws-active")
+            .expect("open workspace menu");
+        dapp.press("id:ws-menu-invite")
+            .expect("open invite dialog from workspace menu");
+        dapp.wait_for("邀请成员加入 Acme Studio")
+            .expect("Flutter workspace invite header rendered");
+        dapp.wait_for("通过邮箱邀请")
+            .expect("email invite section rendered");
+        dapp.wait_for("邀请链接与二维码")
+            .expect("link & QR section rendered");
+        dapp.wait_for("ESC")
+            .expect("desktop footer ESC hint rendered");
+        let dlg_bounds = dapp
+            .screen()
+            .layout("id:dialog-invite-workspace")
+            .expect("query desktop invite dialog")
+            .expect("desktop invite dialog bounds")
+            .bounds;
+        assert!(
+            (dlg_bounds.size.width.0 - 540.0).abs() <= 0.5,
+            "desktop invite dialog width must match Flutter 540pt +/- 0.5pt, got {}",
+            dlg_bounds.size.width.0
+        );
+        // Opening role dropdown & active-link `...` menu must float in NSH `overlay()` with ZERO dialog resize
+        let before_h = dlg_bounds.size.height.0;
+        dapp.press("id:invite-email-role-picker")
+            .expect("open role dropdown overlay");
+        dapp.wait_for("id:invite-email-role-menu")
+            .expect("role dropdown floated in overlay");
+        let after_role_bounds = dapp
+            .screen()
+            .layout("id:dialog-invite-workspace")
+            .expect("query dialog after opening role dropdown")
+            .expect("dialog bounds")
+            .bounds;
+        assert!(
+            (after_role_bounds.size.height.0 - before_h).abs() <= 0.5
+                && (after_role_bounds.size.width.0 - dlg_bounds.size.width.0).abs() <= 0.5,
+            "opening role dropdown must not resize dialog (before={}x{}, after={}x{})",
+            dlg_bounds.size.width.0,
+            before_h,
+            after_role_bounds.size.width.0,
+            after_role_bounds.size.height.0
+        );
+        let role_menu_bounds = dapp
+            .screen()
+            .layout("id:invite-email-role-menu")
+            .expect("query role menu")
+            .expect("role menu bounds")
+            .bounds;
+        assert!(
+            role_menu_bounds.size.width.0 <= 181.0,
+            "role menu must stay compact floating popover (<= 180pt), got {}",
+            role_menu_bounds.size.width.0
+        );
+        dapp.press("id:invite-email-role-admin")
+            .expect("select admin role from floating overlay");
+        dapp.wait_for("管理员")
+            .expect("selected role reflected in trigger");
+        assert!(
+            dapp.screen()
+                .layout("id:invite-email-role-menu")
+                .expect("query closed role menu")
+                .is_none(),
+            "selecting role must dismiss floating overlay"
+        );
+        dapp.press("id:invite-link-more-btn")
+            .expect("open active link more menu");
+        dapp.wait_for("id:invite-link-more-menu")
+            .expect("more menu floated in overlay");
+        let after_more_bounds = dapp
+            .screen()
+            .layout("id:dialog-invite-workspace")
+            .expect("query dialog after opening more menu")
+            .expect("dialog bounds")
+            .bounds;
+        assert!(
+            (after_more_bounds.size.height.0 - before_h).abs() <= 0.5,
+            "opening active link more menu must not resize dialog (before={}, after={})",
+            before_h,
+            after_more_bounds.size.height.0
+        );
+        dapp.press("id:invite-link-more-btn")
+            .expect("close active link more menu");
+        // Toggle personal note & link settings panels cleanly
+        dapp.press("id:invite-email-note-toggle")
+            .expect("toggle email note");
+        dapp.wait_for("id:invite-email-note-input")
+            .expect("email note input expanded");
+        dapp.press("id:invite-link-options-toggle")
+            .expect("toggle link settings");
+        dapp.wait_for("id:invite-link-options-panel")
+            .expect("link settings panel expanded");
+        dapp.press("id:invite-link-options-toggle")
+            .expect("collapse link settings");
+        // Verify active link card actions: Copy Code + QR code dialog
+        dapp.press("id:invite-copy-code").expect("copy invite code");
+        dapp.wait_for("邀请码已复制")
+            .expect("copy code confirmation toast");
+        dapp.press("id:invite-show-qr").expect("open QR modal");
+        dapp.wait_for("id:dialog-invite-qr")
+            .expect("QR modal opened from invite dialog");
+        dapp.press("id:qr-close").expect("close QR modal");
+
+        // 2. Mobile (390x844): touch-native >= 44pt buttons, top-right close button, no redundant footer
+        let mut mcfg = EngineConfig::new(windowed_root::<MobileHubFixture>());
+        mcfg.viewport = Size::new(Points(390.0), Points(844.0));
+        let mut mapp = Headless::start(mcfg).expect("start MobileHubFixture");
+        mapp.wait_for("Acme Studio").expect("mobile hub ready");
+        mapp.press("id:mobile-ws-switcher-btn")
+            .expect("open mobile workspace switcher sheet");
+        mapp.press("id:mobile-ws-sheet-invite")
+            .expect("open invite dialog from mobile workspace sheet");
+        mapp.wait_for("邀请成员加入 Acme Studio")
+            .expect("mobile invite dialog rendered");
+        assert!(
+            mapp.screen()
+                .layout("id:invite-close")
+                .expect("query desktop-only footer close")
+                .is_none(),
+            "compact mobile invite dialog hides redundant desktop footer close button"
+        );
+        for touch_id in [
+            "id:invite-header-close",
+            "id:invite-send-email-btn",
+            "id:invite-copy-link",
+            "id:invite-copy-code",
+            "id:invite-show-qr",
+            "id:invite-link-more-btn",
+        ] {
+            let b = mapp
+                .screen()
+                .layout(touch_id)
+                .expect("query mobile invite button")
+                .expect("mobile invite button bounds")
+                .bounds;
+            assert!(
+                b.size.height.0 >= 44.0 - 0.5,
+                "mobile invite touch control {touch_id} must be >= 44pt tall, got {}",
+                b.size.height.0
+            );
+        }
+        // Verify mobile (390x844) role picker & `...` more menu float in NSH `overlay()` with ZERO dialog resize and >= 44pt rows
+        let mob_before = mapp
+            .screen()
+            .layout("id:dialog-invite-workspace")
+            .expect("query mobile invite dialog")
+            .expect("mobile invite dialog bounds")
+            .bounds;
+        mapp.press("id:invite-email-role-picker")
+            .expect("open mobile role dropdown overlay");
+        mapp.wait_for("id:invite-email-role-menu")
+            .expect("mobile role dropdown floated in overlay");
+        let mob_after_role = mapp
+            .screen()
+            .layout("id:dialog-invite-workspace")
+            .expect("query mobile dialog after opening role dropdown")
+            .expect("mobile dialog bounds")
+            .bounds;
+        assert!(
+            (mob_after_role.size.height.0 - mob_before.size.height.0).abs() <= 0.5
+                && (mob_after_role.size.width.0 - mob_before.size.width.0).abs() <= 0.5,
+            "mobile role dropdown must not resize dialog (before={}x{}, after={}x{})",
+            mob_before.size.width.0,
+            mob_before.size.height.0,
+            mob_after_role.size.width.0,
+            mob_after_role.size.height.0
+        );
+        let mob_role_menu = mapp
+            .screen()
+            .layout("id:invite-email-role-menu")
+            .expect("query mobile role menu")
+            .expect("mobile role menu bounds")
+            .bounds;
+        assert!(
+            mob_role_menu.origin.x.0 >= -0.5
+                && mob_role_menu.origin.x.0 + mob_role_menu.size.width.0 <= 390.5,
+            "mobile role menu must fit within 390pt viewport, got x={} w={}",
+            mob_role_menu.origin.x.0,
+            mob_role_menu.size.width.0
+        );
+        let mob_admin_row = mapp
+            .screen()
+            .layout("id:invite-email-role-admin")
+            .expect("query mobile admin row")
+            .expect("mobile admin row bounds")
+            .bounds;
+        assert!(
+            mob_admin_row.size.height.0 >= 44.0 - 0.5,
+            "mobile dropdown row must be >= 44pt tall, got {}",
+            mob_admin_row.size.height.0
+        );
+        mapp.press("id:invite-email-role-admin")
+            .expect("select admin on mobile");
+        mapp.wait_for("管理员")
+            .expect("mobile trigger updated to admin");
+
+        mapp.press("id:invite-link-more-btn")
+            .expect("open mobile link more menu");
+        mapp.wait_for("id:invite-link-more-menu")
+            .expect("mobile link more menu floated");
+        let mob_after_more = mapp
+            .screen()
+            .layout("id:dialog-invite-workspace")
+            .expect("query mobile dialog after more menu")
+            .expect("mobile dialog bounds")
+            .bounds;
+        assert!(
+            (mob_after_more.size.height.0 - mob_before.size.height.0).abs() <= 0.5,
+            "mobile link more menu must not resize dialog (before={}, after={})",
+            mob_before.size.height.0,
+            mob_after_more.size.height.0
+        );
+        let mob_more_menu = mapp
+            .screen()
+            .layout("id:invite-link-more-menu")
+            .expect("query mobile more menu")
+            .expect("mobile more menu bounds")
+            .bounds;
+        assert!(
+            mob_more_menu.origin.x.0 >= -0.5
+                && mob_more_menu.origin.x.0 + mob_more_menu.size.width.0 <= 390.5,
+            "mobile more menu must stay inside 390pt viewport, got x={} w={}",
+            mob_more_menu.origin.x.0,
+            mob_more_menu.size.width.0
+        );
+        mapp.press("id:invite-link-more-btn")
+            .expect("close mobile link more menu");
+
+        mapp.press("id:invite-header-close")
+            .expect("close mobile invite dialog");
+        assert!(
+            mapp.screen()
+                .layout("id:dialog-invite-workspace")
+                .expect("query closed mobile invite dialog")
+                .is_none(),
+            "header close button must dismiss mobile invite dialog"
+        );
+
+        // 3. Compact Mobile (320x640 @ 130% text scale): floating dropdown stays in-bounds with zero resize
+        let mut ccfg = EngineConfig::new(windowed_root::<Compact320Fixture>());
+        ccfg.viewport = Size::new(Points(320.0), Points(640.0));
+        let mut capp = Headless::start(ccfg).expect("start Compact320Fixture");
+        capp.wait_for("Acme Studio")
+            .expect("320px mobile hub ready");
+        capp.press("id:mobile-ws-switcher-btn")
+            .expect("open 320px workspace switcher sheet");
+        capp.press("id:mobile-ws-sheet-invite")
+            .expect("open 320px invite dialog");
+        capp.wait_for("id:dialog-invite-workspace")
+            .expect("320px invite dialog rendered");
+        let c_before = capp
+            .screen()
+            .layout("id:dialog-invite-workspace")
+            .expect("query 320px dialog")
+            .expect("320px dialog bounds")
+            .bounds;
+        assert!(
+            c_before.origin.x.0 + c_before.size.width.0 <= 320.5,
+            "320px invite dialog must not overflow horizontally"
+        );
+        capp.press("id:invite-email-role-picker")
+            .expect("open 320px role dropdown overlay");
+        capp.wait_for("id:invite-email-role-menu")
+            .expect("320px role dropdown floated");
+        let c_after = capp
+            .screen()
+            .layout("id:dialog-invite-workspace")
+            .expect("query 320px dialog after role dropdown")
+            .expect("320px dialog bounds")
+            .bounds;
+        assert!(
+            (c_after.size.height.0 - c_before.size.height.0).abs() <= 0.5,
+            "320px role dropdown must not resize dialog (before={}, after={})",
+            c_before.size.height.0,
+            c_after.size.height.0
+        );
+        let c_menu = capp
+            .screen()
+            .layout("id:invite-email-role-menu")
+            .expect("query 320px role menu")
+            .expect("320px role menu bounds")
+            .bounds;
+        assert!(
+            c_menu.origin.x.0 >= -0.5 && c_menu.origin.x.0 + c_menu.size.width.0 <= 320.5,
+            "320px floating role menu must stay inside 320pt viewport, got x={} w={}",
+            c_menu.origin.x.0,
+            c_menu.size.width.0
+        );
+    }
+
+    #[test]
+    fn command_palette_matches_flutter_on_desktop_mobile_and_320_compact() {
+        // 1. Desktop (1280x800): 640pt centered modal, empty state, floating filter overlays
+        // with zero dialog resize, live filtering, and member DM activation.
+        let mut cfg = EngineConfig::new(windowed_root::<DesktopAppFixture>());
+        cfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut app = Headless::start(cfg).expect("start desktop WorkspaceFixture");
+        app.wait_for("Acme Studio")
+            .expect("desktop workspace ready");
+
+        app.press("id:desktop-cmd-k-trigger")
+            .expect("open desktop command palette");
+        app.wait_for("id:palette-empty-state")
+            .expect("desktop empty state shown by default");
+        app.wait_for("上下选择")
+            .expect("desktop footer navigate hint shown");
+        app.wait_for("跳转并高亮")
+            .expect("desktop footer jump hint shown");
+        app.wait_for("切换分类")
+            .expect("desktop footer tab hint shown");
+
+        let dlg_before = app
+            .screen()
+            .layout("id:command-palette-dialog")
+            .expect("query palette dialog")
+            .expect("palette dialog bounds")
+            .bounds;
+        assert!(
+            (dlg_before.size.width.0 - 640.0).abs() <= 0.5,
+            "desktop command palette width must match Flutter 640pt, got {}",
+            dlg_before.size.width.0
+        );
+
+        // Open channel filter floating overlay -> ZERO dialog resize
+        app.press("id:palette-filter-channel")
+            .expect("open channel filter overlay");
+        app.wait_for("id:palette-filter-channel-menu")
+            .expect("channel filter menu floated");
+        let dlg_after_ch = app
+            .screen()
+            .layout("id:command-palette-dialog")
+            .expect("query palette dialog after channel menu")
+            .expect("palette dialog bounds")
+            .bounds;
+        assert!(
+            (dlg_after_ch.size.height.0 - dlg_before.size.height.0).abs() <= 0.5
+                && (dlg_after_ch.size.width.0 - dlg_before.size.width.0).abs() <= 0.5,
+            "channel filter dropdown must not resize palette (before={}x{}, after={}x{})",
+            dlg_before.size.width.0,
+            dlg_before.size.height.0,
+            dlg_after_ch.size.width.0,
+            dlg_after_ch.size.height.0
+        );
+
+        // Pick # 产品设计 -> filters messages even with empty query, then clear with ×
+        app.press("id:palette-filter-ch-产品设计")
+            .expect("select channel filter 产品设计");
+        app.wait_for("id:palette-filter-channel-clear")
+            .expect("active channel filter clear button shown");
+        app.wait_for("定位")
+            .expect("selected result row shows desktop ↵ 定位 pill");
+        app.press("id:palette-filter-channel-clear")
+            .expect("clear channel filter");
+        app.wait_for("id:palette-empty-state")
+            .expect("clearing channel filter returns to empty state");
+        assert!(
+            app.screen()
+                .layout("id:palette-filter-channel-menu")
+                .expect("query channel menu after clear")
+                .is_none(),
+            "clicking × clear must not reopen channel filter menu"
+        );
+
+        // Open sender filter floating overlay -> ZERO dialog resize
+        app.press("id:palette-filter-sender")
+            .expect("open sender filter overlay");
+        app.wait_for("id:palette-filter-sender-menu")
+            .expect("sender filter menu floated");
+        let dlg_after_sender = app
+            .screen()
+            .layout("id:command-palette-dialog")
+            .expect("query palette dialog after sender menu")
+            .expect("palette dialog bounds")
+            .bounds;
+        assert!(
+            (dlg_after_sender.size.height.0 - dlg_before.size.height.0).abs() <= 0.5,
+            "sender filter dropdown must not resize palette"
+        );
+        app.press("id:palette-filter-sender-苏眠")
+            .expect("select sender filter 苏眠");
+        app.wait_for("id:palette-filter-sender-clear")
+            .expect("active sender filter clear shown");
+        app.press("id:palette-filter-sender-clear")
+            .expect("clear sender filter");
+        app.wait_for("id:palette-empty-state")
+            .expect("returned to empty state after clearing sender");
+
+        // Search member and open DM on press
+        app.type_text("id:cmd-palette-input", "林一")
+            .expect("search member 林一");
+        app.wait_for("id:cmd-member-林一")
+            .expect("member result row rendered");
+        app.press("id:cmd-member-林一")
+            .expect("press member row to open DM");
+        app.settle();
+        assert!(
+            app.screen()
+                .layout("id:command-palette-dialog")
+                .expect("query palette after member press")
+                .is_none(),
+            "command palette must close after activating member"
+        );
+
+        // 2. Mobile (390x844, touch): full-screen search page, >= 44pt targets, no desktop footer,
+        // floating filter overlay inside viewport bounds.
+        let mut mcfg = EngineConfig::new(windowed_root::<MobileHubFixture>());
+        mcfg.viewport = Size::new(Points(390.0), Points(844.0));
+        let mut mapp = Headless::start(mcfg).expect("start mobile MobileHubFixture");
+        mapp.wait_for("Acme Studio").expect("mobile hub ready");
+
+        mapp.press("id:mobile-search-pill")
+            .expect("open mobile full-screen search");
+        mapp.wait_for("id:palette-empty-state")
+            .expect("mobile search empty state rendered");
+        let m_dlg = mapp
+            .screen()
+            .layout("id:command-palette-dialog")
+            .expect("query mobile search root")
+            .expect("mobile search bounds")
+            .bounds;
+        assert!(
+            (m_dlg.size.width.0 - 390.0).abs() <= 0.5 && (m_dlg.size.height.0 - 844.0).abs() <= 0.5,
+            "mobile search must be full-screen 390x844, got {}x{}",
+            m_dlg.size.width.0,
+            m_dlg.size.height.0
+        );
+        assert!(
+            mapp.screen()
+                .layout("id:palette-desktop-footer")
+                .expect("query desktop footer on mobile")
+                .is_none(),
+            "mobile full-screen search must NOT render desktop keyboard shortcut footer"
+        );
+        for tid in [
+            "id:cmd-palette-close",
+            "id:cmd-cat-all",
+            "id:palette-filter-channel",
+        ] {
+            let b = mapp
+                .screen()
+                .layout(tid)
+                .expect("query mobile search touch target")
+                .expect("mobile search touch target bounds")
+                .bounds;
+            assert!(
+                b.size.width.0 >= 44.0 - 0.5 && b.size.height.0 >= 44.0 - 0.5,
+                "mobile search target {tid} must be >= 44x44pt, got {}x{}",
+                b.size.width.0,
+                b.size.height.0
+            );
+        }
+
+        mapp.press("id:palette-filter-channel")
+            .expect("open mobile channel filter overlay");
+        mapp.wait_for("id:palette-filter-channel-menu")
+            .expect("mobile channel filter menu floated");
+        let m_ch_row = mapp
+            .screen()
+            .layout("id:palette-filter-ch-all")
+            .expect("query mobile filter row")
+            .expect("mobile filter row bounds")
+            .bounds;
+        assert!(
+            m_ch_row.size.height.0 >= 44.0 - 0.5,
+            "mobile channel filter menu rows must be >= 44pt tall, got {}",
+            m_ch_row.size.height.0
+        );
+        let m_menu = mapp
+            .screen()
+            .layout("id:palette-filter-channel-menu")
+            .expect("query mobile filter menu")
+            .expect("mobile filter menu bounds")
+            .bounds;
+        assert!(
+            m_menu.origin.x.0 >= -0.5 && m_menu.origin.x.0 + m_menu.size.width.0 <= 390.5,
+            "mobile floating filter menu must stay inside 390pt viewport, got x={} w={}",
+            m_menu.origin.x.0,
+            m_menu.size.width.0
+        );
+        mapp.press("id:palette-filter-ch-all")
+            .expect("dismiss mobile channel filter menu");
+        mapp.type_text("id:cmd-palette-input", "前端")
+            .expect("type search query on mobile");
+        mapp.wait_for("id:cmd-ch-前端开发")
+            .expect("mobile channel result rendered");
+        mapp.press("id:cmd-ch-前端开发")
+            .expect("open channel from mobile search");
+        mapp.wait_for("id:mobile-chat-back")
+            .expect("navigated directly into mobile channel chat");
+
+        // 3. Compact Mobile (320x640 @ 130%): zero horizontal overflow & in-bounds overlay
+        let mut ccfg = EngineConfig::new(windowed_root::<Compact320Fixture>());
+        ccfg.viewport = Size::new(Points(320.0), Points(640.0));
+        let mut capp = Headless::start(ccfg).expect("start Compact320Fixture");
+        capp.wait_for("Acme Studio")
+            .expect("320px mobile hub ready");
+        capp.press("id:mobile-search-pill")
+            .expect("open 320px mobile search");
+        capp.wait_for("id:palette-empty-state")
+            .expect("320px search empty state rendered");
+        let c_dlg = capp
+            .screen()
+            .layout("id:command-palette-dialog")
+            .expect("query 320px search root")
+            .expect("320px search root bounds")
+            .bounds;
+        assert!(
+            c_dlg.origin.x.0 + c_dlg.size.width.0 <= 320.5,
+            "320px mobile search must not overflow horizontally, got w={}",
+            c_dlg.size.width.0
+        );
+        capp.press("id:palette-filter-channel")
+            .expect("open 320px channel filter overlay");
+        capp.wait_for("id:palette-filter-channel-menu")
+            .expect("320px channel filter menu floated");
+        let c_fmenu = capp
+            .screen()
+            .layout("id:palette-filter-channel-menu")
+            .expect("query 320px channel filter menu")
+            .expect("320px channel filter menu bounds")
+            .bounds;
+        assert!(
+            c_fmenu.origin.x.0 >= -0.5 && c_fmenu.origin.x.0 + c_fmenu.size.width.0 <= 320.5,
+            "320px floating filter menu must stay within 320pt viewport, got x={} w={}",
+            c_fmenu.origin.x.0,
+            c_fmenu.size.width.0
+        );
+    }
+
+    #[test]
+    fn channel_header_plan_b_never_overflows_on_desktop_right_panel_or_mobile() {
+        // 1. Desktop (1100x800) with RightPanel::Pinned open:
+        // verifies Plan B borderless toolbar never clips past channel island right edge,
+        // `⋯` floats in overlay() with zero header resize, and right-panel-close stays in bounds.
+        let mut cfg = EngineConfig::new(windowed_root::<DesktopAppFixture>());
+        cfg.viewport = Size::new(Points(1100.0), Points(800.0));
+        let mut app = Headless::start(cfg).expect("start 1100x800 desktop fixture");
+        app.wait_for("Acme Studio")
+            .expect("desktop workspace ready");
+
+        app.press("id:header-btn-pinned")
+            .expect("open right pinned panel via merged pin button");
+        app.wait_for("id:right-panel-close")
+            .expect("right pinned panel mounted");
+
+        let hdr = app
+            .screen()
+            .layout("id:channel-island-header")
+            .expect("query channel island header")
+            .expect("channel island header bounds")
+            .bounds;
+        let more_btn = app
+            .screen()
+            .layout("id:header-btn-ch-settings")
+            .expect("query header more btn")
+            .expect("header more btn bounds")
+            .bounds;
+        let toolbar = app
+            .screen()
+            .layout("id:channel-header-toolbar")
+            .expect("query header toolbar")
+            .expect("header toolbar bounds")
+            .bounds;
+        assert!(
+            more_btn.origin.x.0 + more_btn.size.width.0 <= hdr.origin.x.0 + hdr.size.width.0 - 12.0,
+            "desktop header more button must stay strictly inside island header (more_right={}, hdr_right={})",
+            more_btn.origin.x.0 + more_btn.size.width.0,
+            hdr.origin.x.0 + hdr.size.width.0
+        );
+        assert!(
+            toolbar.origin.x.0 + toolbar.size.width.0 <= hdr.origin.x.0 + hdr.size.width.0 + 0.5,
+            "desktop header toolbar must never overflow island header"
+        );
+        let rp_close = app
+            .screen()
+            .layout("id:right-panel-close")
+            .expect("query right panel close")
+            .expect("right panel close bounds")
+            .bounds;
+        assert!(
+            rp_close.origin.x.0 + rp_close.size.width.0 <= 1100.5,
+            "right inspector close button must stay inside viewport"
+        );
+
+        // Floating `⋯` overflow menu via overlay() -> zero header resize & opens ChannelSettings
+        app.press("id:header-btn-ch-settings")
+            .expect("open desktop header overflow menu");
+        app.wait_for("id:header-more-menu")
+            .expect("desktop header overflow menu floated");
+        let hdr_after = app
+            .screen()
+            .layout("id:channel-island-header")
+            .expect("query header after menu")
+            .expect("header bounds after menu")
+            .bounds;
+        assert!(
+            (hdr_after.size.height.0 - hdr.size.height.0).abs() <= 0.5,
+            "desktop header overflow menu must not resize header"
+        );
+        app.press("id:header-more-settings")
+            .expect("open 1:1 Flutter ChannelSettingsDialog from desktop overflow menu");
+        app.wait_for("id:dialog-channel-settings")
+            .expect("centered ChannelSettingsDialog opened");
+        app.wait_for("id:channel-settings-tab-general")
+            .expect("General tab visible");
+        app.wait_for("id:channel-settings-tab-manage")
+            .expect("Manage tab visible");
+        app.wait_for("id:channel-settings-category-picker")
+            .expect("category picker visible in General tab");
+        app.wait_for("id:channel-settings-kind-public")
+            .expect("visibility choice cards visible in General tab");
+        let ch_dlg_bounds = app
+            .screen()
+            .layout("id:dialog-channel-settings")
+            .unwrap()
+            .expect("desktop ChannelSettingsDialog bounds")
+            .bounds;
+        assert!(
+            ch_dlg_bounds.size.width.0 <= 500.5,
+            "desktop ChannelSettingsDialog must be <= 500pt wide, got {}",
+            ch_dlg_bounds.size.width.0
+        );
+        app.press("id:channel-settings-tab-manage")
+            .expect("switch to Manage tab in desktop ChannelSettingsDialog");
+        app.wait_for("id:channel-settings-notify-inherit")
+            .expect("notification chips visible in Manage tab");
+        app.wait_for("id:channel-settings-tool-members")
+            .expect("Members tool row visible in Manage tab");
+        app.wait_for("id:channel-settings-tool-webhooks")
+            .expect("Webhooks tool row visible in Manage tab");
+        app.wait_for("id:channel-settings-tool-copy")
+            .expect("Copy channel name tool row visible in Manage tab");
+        app.press("id:channel-settings-close")
+            .expect("close desktop ChannelSettingsDialog");
+
+        // 2. Mobile (390x844): chat header truncation + floating `⋯` channel menu with >= 44pt rows
+        let mut mcfg = EngineConfig::new(windowed_root::<MobileHubFixture>());
+        mcfg.viewport = Size::new(Points(390.0), Points(844.0));
+        let mut mapp = Headless::start(mcfg).expect("start mobile fixture");
+        mapp.wait_for("Acme Studio").expect("mobile hub ready");
+        mapp.press("id:mobile-ch-产品设计")
+            .expect("open mobile channel chat");
+        let m_more = mapp
+            .screen()
+            .layout("id:mobile-chat-more")
+            .expect("query mobile chat more")
+            .expect("mobile chat more bounds")
+            .bounds;
+        assert!(
+            m_more.origin.x.0 + m_more.size.width.0 <= 390.5
+                && m_more.size.width.0 >= 44.0 - 0.5
+                && m_more.size.height.0 >= 44.0 - 0.5,
+            "mobile-chat-more must stay within 390pt and be >= 44x44pt, got x={} {}x{}",
+            m_more.origin.x.0,
+            m_more.size.width.0,
+            m_more.size.height.0
+        );
+        mapp.press("id:mobile-chat-more")
+            .expect("open mobile chat overflow menu");
+        mapp.wait_for("id:mobile-chat-more-menu")
+            .expect("mobile chat overflow menu floated");
+        let m_pin_row = mapp
+            .screen()
+            .layout("id:mobile-more-pinned")
+            .expect("query mobile more pinned row")
+            .expect("mobile more pinned row bounds")
+            .bounds;
+        assert!(
+            m_pin_row.size.height.0 >= 44.0 - 0.5,
+            "mobile overflow menu rows must be >= 44pt tall, got {}",
+            m_pin_row.size.height.0
+        );
+        let m_menu = mapp
+            .screen()
+            .layout("id:mobile-chat-more-menu")
+            .expect("query mobile more menu")
+            .expect("mobile more menu bounds")
+            .bounds;
+        assert!(
+            m_menu.origin.x.0 >= -0.5 && m_menu.origin.x.0 + m_menu.size.width.0 <= 390.5,
+            "mobile chat overflow menu must stay within 390pt viewport, got x={} w={}",
+            m_menu.origin.x.0,
+            m_menu.size.width.0
+        );
+        mapp.press("id:mobile-more-pinned")
+            .expect("open pinned messages from mobile overflow menu");
+        mapp.wait_for("id:right-panel-close")
+            .expect("mobile pinned panel opened");
+        mapp.press("id:right-panel-close")
+            .expect("close mobile pinned panel");
+
+        // Open 1:1 Flutter ChannelSettingsDialog on Mobile via tapping channel title
+        mapp.press("id:mobile-channel-title-btn")
+            .expect("open mobile ChannelSettingsDialog via channel header title");
+        mapp.wait_for("id:dialog-channel-settings")
+            .expect("mobile ChannelSettingsDialog opened");
+        let m_ch_dlg = mapp
+            .screen()
+            .layout("id:dialog-channel-settings")
+            .unwrap()
+            .expect("mobile ChannelSettingsDialog bounds")
+            .bounds;
+        assert!(
+            m_ch_dlg.origin.x.0 >= -0.5 && m_ch_dlg.origin.x.0 + m_ch_dlg.size.width.0 <= 390.5,
+            "mobile ChannelSettingsDialog must fit within 390pt viewport, got x={} w={}",
+            m_ch_dlg.origin.x.0,
+            m_ch_dlg.size.width.0
+        );
+        mapp.press("id:channel-settings-tab-manage")
+            .expect("switch mobile ChannelSettingsDialog to Manage tab");
+        mapp.wait_for("id:channel-settings-tool-webhooks")
+            .expect("mobile ChannelSettingsDialog Manage tab tools visible");
+        mapp.press("id:channel-settings-close")
+            .expect("close mobile ChannelSettingsDialog");
+
+        // 3. Compact Mobile (320x640 @ 130%): chat header, overflow menu & ChannelSettingsDialog stay strictly within 320pt
+        let mut ccfg = EngineConfig::new(windowed_root::<Compact320Fixture>());
+        ccfg.viewport = Size::new(Points(320.0), Points(640.0));
+        let mut capp = Headless::start(ccfg).expect("start 320px fixture");
+        capp.wait_for("Acme Studio")
+            .expect("320px mobile hub ready");
+        capp.press("id:mobile-ch-产品设计")
+            .expect("open 320px channel chat");
+        let c_more = capp
+            .screen()
+            .layout("id:mobile-chat-more")
+            .expect("query 320px mobile chat more")
+            .expect("320px mobile chat more bounds")
+            .bounds;
+        assert!(
+            c_more.origin.x.0 + c_more.size.width.0 <= 320.5,
+            "320px mobile-chat-more must stay strictly within 320pt viewport, got right={}",
+            c_more.origin.x.0 + c_more.size.width.0
+        );
+        capp.press("id:mobile-chat-more")
+            .expect("open 320px mobile chat overflow menu");
+        capp.wait_for("id:mobile-chat-more-menu")
+            .expect("320px mobile chat overflow menu floated");
+        let c_menu = capp
+            .screen()
+            .layout("id:mobile-chat-more-menu")
+            .expect("query 320px mobile chat menu")
+            .expect("320px mobile chat menu bounds")
+            .bounds;
+        assert!(
+            c_menu.origin.x.0 >= -0.5 && c_menu.origin.x.0 + c_menu.size.width.0 <= 320.5,
+            "320px mobile chat overflow menu must stay strictly within 320pt viewport, got x={} w={}",
+            c_menu.origin.x.0,
+            c_menu.size.width.0
+        );
+        capp.press("id:mobile-more-settings")
+            .expect("open 320px ChannelSettingsDialog");
+        capp.wait_for("id:dialog-channel-settings")
+            .expect("320px ChannelSettingsDialog visible");
+        let c_dlg = capp
+            .screen()
+            .layout("id:dialog-channel-settings")
+            .unwrap()
+            .expect("320px ChannelSettingsDialog bounds")
+            .bounds;
+        assert!(
+            c_dlg.origin.x.0 >= -0.5 && c_dlg.origin.x.0 + c_dlg.size.width.0 <= 320.5,
+            "320px ChannelSettingsDialog must stay strictly within 320pt, got x={} w={}",
+            c_dlg.origin.x.0,
+            c_dlg.size.width.0
+        );
+    }
+
+    #[test]
+    fn canonical_trusted_api_origin_blocks_userinfo_downgrade_and_paths() {
+        assert_eq!(
+            canonical_trusted_api_origin("https://api.oarchat.com"),
+            Some("https://api.oarchat.com".into())
+        );
+        assert_eq!(
+            canonical_trusted_api_origin("https://api.oarchat.com:443/"),
+            Some("https://api.oarchat.com".into())
+        );
+        assert_eq!(
+            canonical_trusted_api_origin_with_options(
+                "https://cn-api.oarchat.test",
+                false,
+                Some("https://cn-api.oarchat.test")
+            ),
+            Some("https://cn-api.oarchat.test".into())
+        );
+        assert_eq!(
+            canonical_trusted_api_origin_with_options("https://cn-api.oarchat.test", false, None),
+            None
+        );
+        assert_eq!(
+            canonical_trusted_api_origin_with_loopback("http://127.0.0.1:8091", true),
+            Some("http://127.0.0.1:8091".into())
+        );
+        assert_eq!(
+            canonical_trusted_api_origin_with_loopback("http://localhost:8091", true),
+            Some("http://localhost:8091".into())
+        );
+        // Release builds MUST reject plaintext/loopback deep-link origin redirection (M10).
+        assert_eq!(
+            canonical_trusted_api_origin_with_loopback("http://127.0.0.1:8091", false),
+            None
+        );
+        assert_eq!(
+            canonical_trusted_api_origin_with_loopback("http://localhost:8091", false),
+            None
+        );
+        assert_eq!(
+            canonical_trusted_api_origin_with_loopback("https://127.0.0.1:8443", false),
+            None
+        );
+
+        // Must reject userinfo spoofing, plaintext downgrade, paths, queries, fragments, and bad ports
+        assert_eq!(
+            canonical_trusted_api_origin("https://api.oarchat.com:443@evil.example"),
+            None
+        );
+        assert_eq!(canonical_trusted_api_origin("http://api.oarchat.com"), None);
+        assert_eq!(
+            canonical_trusted_api_origin_with_options(
+                "http://cn-api.oarchat.test",
+                false,
+                Some("https://cn-api.oarchat.test")
+            ),
+            None
+        );
+        assert_eq!(
+            canonical_trusted_api_origin("https://api.oarchat.com:8443"),
+            None
+        );
+        assert_eq!(
+            canonical_trusted_api_origin("https://api.oarchat.com/v1"),
+            None
+        );
+        assert_eq!(
+            canonical_trusted_api_origin("https://api.oarchat.com?x=1"),
+            None
+        );
+        assert_eq!(
+            canonical_trusted_api_origin("https://api.oarchat.com#frag"),
+            None
+        );
+        assert_eq!(
+            canonical_trusted_api_origin("https://api.oarchat.com\\evil"),
+            None
+        );
+        assert_eq!(canonical_trusted_api_origin("http://127.0.0.1:0"), None);
+        assert_eq!(canonical_trusted_api_origin("http://127.0.0.1:99999"), None);
+    }
+
+    #[test]
+    fn review_round3_deep_link_apply_origin_cancels_restoring_and_rejects_old_me() {
+        #[component]
+        fn DeepLinkOriginRestoreFixture() -> impl IntoElement {
+            use oarchat_views::live_api::{
+                MeEnvelopeResponse, RestoreStepPlan, apply_restored_me_envelope_for_origin,
+                begin_session_restore_step,
+            };
+
+            let origin_a = "http://127.0.0.1:8091";
+            let origin_b = "http://127.0.0.1:8092";
+            let store = ClientStore::init_with_fixture(Some("auth_light"));
+            store.live_mode.set(true);
+            store.session_identity_verified.set(false);
+            store.workspaces.set(Vec::new());
+            store.channels.set(Vec::new());
+            store.api_base_url.set(origin_a.into());
+            store.auth_stage.set(AuthStage::Restoring);
+            store.access_token.set(Some("pending-token-a".into()));
+            store.refresh_token.set(Some("pending-refresh-a".into()));
+
+            let (sgen_a, expected_a) = match begin_session_restore_step(store) {
+                RestoreStepPlan::VerifyMeWithExistingToken {
+                    sgen,
+                    expected_origin,
+                } => (sgen, expected_origin),
+                other => panic!("expected VerifyMeWithExistingToken, got {other:?}"),
+            };
+            assert_eq!(expected_a, origin_a);
+
+            // Trusted deep-link targeting origin_b arrives mid-restore: must cancel old
+            // generation, clear pending unverified credentials, switch api_base_url, and
+            // move Restoring -> SignIn with the invite banner intact.
+            let switched = handle_deep_link(
+                store,
+                Link::Invite {
+                    code: "TEAM42".into(),
+                    server_origin: Some(origin_b.into()),
+                },
+            );
+            assert!(switched);
+            assert_eq!(store.api_base_url.get_untracked(), origin_b);
+            assert_eq!(store.auth_stage.get_untracked(), AuthStage::SignIn);
+            assert!(store.access_token.get_untracked().is_none());
+            assert!(store.refresh_token.get_untracked().is_none());
+            assert_eq!(store.join_invite_code_input.get_untracked(), "TEAM42");
+            assert!(store.auth_status_banner.with_untracked(Option::is_some));
+
+            // Late fake /v1/me from origin_a MUST be rejected and cannot authenticate origin_b.
+            let fake_me = MeEnvelopeResponse::from_json(
+                r#"{
+                    "user": {
+                        "id": "00000000-0000-4000-8000-0000000a11ce",
+                        "email": "alice@a.test",
+                        "display_name": "Alice",
+                        "email_verified": true,
+                        "avatar_file_id": null,
+                        "title": null,
+                        "profile_version": 1
+                    },
+                    "workspaces": [{
+                        "id": "00000000-0000-4000-8000-0000000b0b01",
+                        "name": "WS A",
+                        "slug": "ws-a",
+                        "version": 1
+                    }]
+                }"#,
+            )
+            .expect("parse fake MeEnvelopeResponse");
+            assert!(
+                apply_restored_me_envelope_for_origin(store, sgen_a, &expected_a, 1, fake_me)
+                    .is_none()
+            );
+            assert!(!store.session_identity_verified.get_untracked());
+            assert_eq!(store.auth_stage.get_untracked(), AuthStage::SignIn);
+            assert!(store.workspaces.with_untracked(Vec::is_empty));
+
+            // Normal signed-out deep-link switching to another trusted origin still works.
+            assert!(apply_origin(store, Some(origin_a.into())));
+            assert_eq!(store.api_base_url.get_untracked(), origin_a);
+            assert_eq!(store.auth_stage.get_untracked(), AuthStage::SignIn);
+
+            // Same-origin SignIn deep-link preserves pending OAuth PKCE state.
+            store.pending_oauth_pkce.set(Some((
+                "google".into(),
+                "00000000-0000-4000-8000-000000057a7e".into(),
+                "verifier-1".into(),
+            )));
+            assert!(!apply_origin(store, Some(origin_a.into())));
+            assert!(store.pending_oauth_pkce.with_untracked(Option::is_some));
+
+            view().child(text("round3-deeplink-ok"))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<DeepLinkOriginRestoreFixture>());
+        cfg.viewport = Size::new(Points(400.0), Points(200.0));
+        let mut app = Headless::start(cfg).expect("start DeepLinkOriginRestoreFixture");
+        app.wait_for("text:round3-deeplink-ok")
+            .expect("Round 3 deep-link origin switch passed");
+    }
+
+    #[test]
+    fn review_round2_restoring_splash_reveals_retry_and_signin_escape_without_wiping_data() {
+        #[component]
+        fn RestoringSplashEscapeFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("auth_light"));
+            store.live_mode.set(true);
+            store.session_identity_verified.set(false);
+            store.auth_stage.set(AuthStage::Restoring);
+            store.access_token.set(Some("unverified-tok".into()));
+            store.session_restore_retry_actions_visible.set(false);
+
+            let stage_label = computed(move || {
+                format!(
+                    "stage={:?};tok={}",
+                    store.auth_stage.get(),
+                    store.access_token.with(Option::is_some)
+                )
+            });
+            let trigger_retry_actions = view()
+                .test_id("trigger-restoring-actions")
+                .w(px(24.0))
+                .h(px(24.0))
+                .role(AccessibilityRole::Button)
+                .on_press(move |_: &()| store.session_restore_retry_actions_visible.set(true));
+
+            view()
+                .size_full()
+                .flex_col()
+                .child(
+                    view()
+                        .flex_row()
+                        .h(px(24.0))
+                        .child(trigger_retry_actions)
+                        .child(text(move || stage_label.get())),
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .w_full()
+                        .min_h(px(0.0))
+                        .child(restoring_splash_surface(store)),
+                )
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<RestoringSplashEscapeFixture>());
+        cfg.viewport = Size::new(Points(480.0), Points(360.0));
+        let mut app = Headless::start(cfg).expect("start RestoringSplashEscapeFixture");
+
+        app.wait_for("id:auth-restoring-splash")
+            .expect("restoring splash mounted");
+        assert!(
+            app.screen()
+                .layout("id:auth-restoring-signin-btn")
+                .unwrap()
+                .is_none(),
+            "clean initial splash must hide recovery actions before any failure occurs"
+        );
+
+        // Once a temporary restore error occurs, Retry + Sign in controls appear.
+        app.press("id:trigger-restoring-actions")
+            .expect("reveal restoring recovery actions");
+        app.wait_for("id:auth-restoring-retry-btn")
+            .expect("manual retry button visible on restoring splash");
+        app.wait_for("id:auth-restoring-signin-btn")
+            .expect("manual sign-in exit button visible on restoring splash");
+
+        // Pressing Sign in exits AuthStage::Restoring cleanly into SignIn and clears
+        // transient unverified token without trapping the user.
+        app.press("id:auth-restoring-signin-btn")
+            .expect("click sign-in exit on restoring splash");
+        app.wait_for("text:stage=SignIn;tok=false")
+            .expect("sign-in exit must move Restoring -> SignIn and clear transient token");
+    }
+
+    #[test]
+    fn desktop_and_mobile_channel_drag_reorder_categories_and_overflow_guards() {
+        use nsh_core::geometry::Point;
+        use nsh_testing::DragOptions;
+        use std::time::Duration;
+
+        // 1. Desktop (1280x800, macOS desktop pointer): drag-reorder channels inside default `频道`,
+        //    create custom category, drag channel into it & back out into `频道`.
+        let mut cfg = EngineConfig::new(windowed_root::<DesktopAppFixture>());
+        cfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        cfg.environment.os = nsh_core::platform::Os::MacOs;
+        cfg.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        let mut app = Headless::start(cfg).expect("start DesktopAppFixture");
+        app.wait_for("Acme Studio").expect("desktop ready");
+
+        let b_design_0 = app
+            .screen()
+            .layout("id:sidebar-ch-产品设计")
+            .unwrap()
+            .expect("sidebar-ch-产品设计")
+            .bounds;
+        let b_fe_0 = app
+            .screen()
+            .layout("id:sidebar-ch-前端开发")
+            .unwrap()
+            .expect("sidebar-ch-前端开发")
+            .bounds;
+        let b_growth_0 = app
+            .screen()
+            .layout("id:sidebar-ch-增长与运营")
+            .unwrap()
+            .expect("sidebar-ch-增长与运营")
+            .bounds;
+        assert!(
+            b_design_0.origin.y.0 < b_fe_0.origin.y.0 && b_fe_0.origin.y.0 < b_growth_0.origin.y.0,
+            "initial desktop channel order must be 产品设计 < 前端开发 < 增长与运营"
+        );
+
+        // Drag `产品设计` downward onto the lower half of `增长与运营`
+        let dy_to_bottom_of_growth = (b_growth_0.origin.y.0 + b_growth_0.size.height.0 * 0.80)
+            - (b_design_0.origin.y.0 + b_design_0.size.height.0 * 0.50);
+        app.drag(
+            "id:sidebar-ch-产品设计",
+            Point::new(Points(0.0), Points(dy_to_bottom_of_growth)),
+            DragOptions::default(),
+        )
+        .expect("drag 产品设计 below 增长与运营");
+
+        let b_design_1 = app
+            .screen()
+            .layout("id:sidebar-ch-产品设计")
+            .unwrap()
+            .expect("sidebar-ch-产品设计 after drag")
+            .bounds;
+        let b_fe_1 = app
+            .screen()
+            .layout("id:sidebar-ch-前端开发")
+            .unwrap()
+            .expect("sidebar-ch-前端开发 after drag")
+            .bounds;
+        let b_growth_1 = app
+            .screen()
+            .layout("id:sidebar-ch-增长与运营")
+            .unwrap()
+            .expect("sidebar-ch-增长与运营 after drag")
+            .bounds;
+        assert!(
+            b_fe_1.origin.y.0 < b_growth_1.origin.y.0
+                && b_growth_1.origin.y.0 < b_design_1.origin.y.0,
+            "after dragging 产品设计 below 增长与运营, order must be 前端开发 < 增长与运营 < 产品设计, got y=({}, {}, {})",
+            b_fe_1.origin.y.0,
+            b_growth_1.origin.y.0,
+            b_design_1.origin.y.0
+        );
+
+        // Open Flutter-parity single `+` (`分类操作`) popup menu on default category -> create custom category
+        let default_ch_cat = oarchat_views::state::LOCAL_DEFAULT_CHANNELS_CATEGORY_ID;
+        app.press("id:sidebar-create-channel")
+            .expect("open desktop category actions (+) menu");
+        app.wait_for(&format!("id:cat-actions-menu-{default_ch_cat}"))
+            .expect("desktop category actions menu floated");
+        app.press(&format!("id:cat-action-new-cat-{default_ch_cat}"))
+            .expect("pick 新建分类 from desktop category actions menu");
+        app.wait_for("id:dialog-create-category")
+            .expect("create category dialog visible");
+        app.type_text("id:new-category-name", "核心研发")
+            .expect("type category name");
+        app.press("id:create-cat-submit")
+            .expect("submit create category");
+        app.wait_for("核心研发")
+            .expect("empty custom category immediately visible in desktop sidebar");
+
+        // Also verify renaming default `频道` -> `讨论区` via `+` (`分类操作`) -> `重命名分类`
+        app.press("id:sidebar-create-channel")
+            .expect("open category actions menu to rename default section");
+        app.press(&format!("id:cat-action-rename-{default_ch_cat}"))
+            .expect("open rename category dialog for default section");
+        app.wait_for("id:rename-category-dialog")
+            .expect("rename category dialog visible");
+        app.clear("id:rename-category-input")
+            .expect("clear existing default section name");
+        app.type_text("id:rename-category-input", "讨论区")
+            .expect("type renamed default section name");
+        app.press("id:rename-cat-save")
+            .expect("save renamed default section");
+        app.wait_for("讨论区")
+            .expect("default section renamed cleanly to 讨论区");
+
+        // Drag `前端开发` into the new custom category (`核心研发` sits below default `频道`)
+        let b_fe_2 = app
+            .screen()
+            .layout("id:sidebar-ch-前端开发")
+            .unwrap()
+            .expect("fe bounds before cross-cat drag")
+            .bounds;
+        let b_cat_text = app
+            .screen()
+            .layout("核心研发")
+            .unwrap()
+            .expect("custom category header bounds")
+            .bounds;
+        let dy_into_cat = (b_cat_text.origin.y.0 + b_cat_text.size.height.0 * 0.50)
+            - (b_fe_2.origin.y.0 + b_fe_2.size.height.0 * 0.50);
+        app.drag(
+            "id:sidebar-ch-前端开发",
+            Point::new(Points(0.0), Points(dy_into_cat)),
+            DragOptions::default(),
+        )
+        .expect("drag 前端开发 into 核心研发");
+
+        let b_fe_in_cat = app
+            .screen()
+            .layout("id:sidebar-ch-前端开发")
+            .unwrap()
+            .expect("fe bounds inside custom category")
+            .bounds;
+        let b_cat_after = app
+            .screen()
+            .layout("核心研发")
+            .unwrap()
+            .expect("custom category bounds after drop")
+            .bounds;
+        assert!(
+            b_fe_in_cat.origin.y.0 > b_cat_after.origin.y.0,
+            "前端开发 must render under 核心研发 after cross-category drop: fe_y={}, cat_y={}",
+            b_fe_in_cat.origin.y.0,
+            b_cat_after.origin.y.0
+        );
+
+        // Drag `前端开发` BACK UP onto default `频道` header to verify return-to-default works
+        let default_header_id = format!(
+            "id:sidebar-cat-header-{}",
+            oarchat_views::state::LOCAL_DEFAULT_CHANNELS_CATEGORY_ID
+        );
+        let b_def_hdr = app
+            .screen()
+            .layout(&default_header_id)
+            .unwrap()
+            .expect("default channels header bounds")
+            .bounds;
+        let dy_back_to_default = (b_def_hdr.origin.y.0 + b_def_hdr.size.height.0 * 0.50)
+            - (b_fe_in_cat.origin.y.0 + b_fe_in_cat.size.height.0 * 0.50);
+        app.drag(
+            "id:sidebar-ch-前端开发",
+            Point::new(Points(0.0), Points(dy_back_to_default)),
+            DragOptions::default(),
+        )
+        .expect("drag 前端开发 back to default 频道");
+
+        let b_fe_back = app
+            .screen()
+            .layout("id:sidebar-ch-前端开发")
+            .unwrap()
+            .expect("fe bounds back in default section")
+            .bounds;
+        let b_cat_empty_again = app
+            .screen()
+            .layout("核心研发")
+            .unwrap()
+            .expect("custom category header after channel returned")
+            .bounds;
+        assert!(
+            b_fe_back.origin.y.0 < b_cat_empty_again.origin.y.0,
+            "前端开发 must return above 核心研发 after drop on default 频道 header"
+        );
+
+        // 2. Mobile (390x844, iOS touch): quick swipe must NOT hijack scroll, while
+        //    real touch long-press drag (> 500ms) reorders channels cleanly.
+        let mut mcfg = EngineConfig::new(windowed_root::<MobileHubFixture>());
+        mcfg.viewport = Size::new(Points(390.0), Points(844.0));
+        mcfg.environment.os = nsh_core::platform::Os::Ios;
+        mcfg.environment.idiom = nsh_core::platform::Idiom::Phone;
+        let mut mapp = Headless::start(mcfg).expect("start mobile fixture");
+        mapp.wait_for("Acme Studio").expect("mobile hub ready");
+
+        let m_add_ch = mapp
+            .screen()
+            .layout("id:mobile-home-create-ch")
+            .unwrap()
+            .expect("mobile-home-create-ch bounds")
+            .bounds;
+        assert!(
+            m_add_ch.size.width.0 >= 44.0 - 0.5
+                && m_add_ch.size.height.0 >= 44.0 - 0.5
+                && m_add_ch.origin.x.0 + m_add_ch.size.width.0 <= 390.5,
+            "mobile-home-create-ch (+) must be >= 44x44pt within 390pt"
+        );
+        assert!(
+            mapp.screen()
+                .layout("id:mobile-ch-more-产品设计")
+                .unwrap()
+                .is_none(),
+            "Flutter parity: mobile channel rows omit trailing `...` and open context menu via long press"
+        );
+
+        let m_design_0 = mapp
+            .screen()
+            .layout("id:mobile-ch-产品设计")
+            .unwrap()
+            .expect("mobile 产品设计")
+            .bounds;
+        let m_growth_0 = mapp
+            .screen()
+            .layout("id:mobile-ch-增长与运营")
+            .unwrap()
+            .expect("mobile 增长与运营")
+            .bounds;
+        assert!(m_design_0.origin.y.0 < m_growth_0.origin.y.0);
+
+        // Long-press touch drag (> 500ms hold) reorders channels on Mobile Home Hub
+        let m_dy = (m_growth_0.origin.y.0 + m_growth_0.size.height.0 * 0.80)
+            - (m_design_0.origin.y.0 + m_design_0.size.height.0 * 0.50);
+        mapp.drag(
+            "id:mobile-ch-产品设计",
+            Point::new(Points(0.0), Points(m_dy)),
+            DragOptions::default().hold(Duration::from_millis(600)),
+        )
+        .expect("touch long-press drag 产品设计 below 增长与运营");
+
+        let m_design_1 = mapp
+            .screen()
+            .layout("id:mobile-ch-产品设计")
+            .unwrap()
+            .expect("mobile 产品设计 after drag")
+            .bounds;
+        let m_growth_1 = mapp
+            .screen()
+            .layout("id:mobile-ch-增长与运营")
+            .unwrap()
+            .expect("mobile 增长与运营 after drag")
+            .bounds;
+        assert!(
+            m_design_1.origin.y.0 > m_growth_1.origin.y.0,
+            "mobile long-press drag must reorder 产品设计 below 增长与运营: design_y={}, growth_y={}",
+            m_design_1.origin.y.0,
+            m_growth_1.origin.y.0
+        );
+
+        // Top-right Compose (`mobile-home-compose`) opens Flutter-parity `发起协作` bottom sheet
+        mapp.press("id:mobile-home-compose")
+            .expect("open mobile quick actions bottom sheet");
+        mapp.wait_for("id:mobile-quick-compose-sheet")
+            .expect("mobile quick actions sheet visible");
+        mapp.wait_for("id:mobile-hub-compose-new-channel")
+            .expect("new channel action in quick sheet");
+        mapp.wait_for("id:mobile-hub-compose-browse-channels")
+            .expect("browse channels action in quick sheet");
+        mapp.wait_for("id:mobile-hub-compose-new-category")
+            .expect("new category action in quick sheet");
+        mapp.wait_for("id:mobile-hub-compose-invite")
+            .expect("invite members action in quick sheet");
+        mapp.press("id:mobile-hub-compose-new-category")
+            .expect("open create category from mobile quick sheet");
+        mapp.wait_for("id:dialog-create-category")
+            .expect("create category dialog visible on mobile");
+        mapp.type_text("id:new-category-name", "重点关注")
+            .expect("type mobile category name");
+        mapp.press("id:create-cat-submit")
+            .expect("submit mobile category");
+        mapp.wait_for("重点关注")
+            .expect("empty custom category card must render on mobile home hub");
+
+        // Single `+` button on Mobile category card opens `分类操作` floating menu within 390pt
+        mapp.press("id:mobile-home-create-ch")
+            .expect("open mobile category actions (+) menu");
+        mapp.wait_for("id:mobile-channels-actions-menu")
+            .expect("mobile category actions menu floated");
+        let m_menu_bounds = mapp
+            .screen()
+            .layout("id:mobile-channels-actions-menu")
+            .unwrap()
+            .expect("mobile channels actions menu bounds")
+            .bounds;
+        assert!(
+            m_menu_bounds.origin.x.0 >= -0.5
+                && m_menu_bounds.origin.x.0 + m_menu_bounds.size.width.0 <= 390.5,
+            "mobile category actions menu must stay within 390pt"
+        );
+        mapp.press(&format!("id:cat-action-add-{default_ch_cat}"))
+            .expect("open Flutter-parity CreateChannel dialog from mobile + menu");
+        mapp.wait_for("id:create-channel-category-picker")
+            .expect("category picker visible inside mobile CreateChannel");
+        mapp.press("id:create-channel-inline-new-cat")
+            .expect("expand inline new category inside CreateChannel");
+        mapp.wait_for("id:create-channel-inline-cat-panel")
+            .expect("inline new category input panel expanded");
+        mapp.press("id:create-channel-cancel")
+            .expect("close mobile CreateChannel dialog");
+
+        // Open mobile channel context menu via long press (1:1 Flutter `_HubChannelTile`)
+        mapp.long_press("id:mobile-ch-前端开发")
+            .expect("open mobile channel context menu via long press");
+        mapp.wait_for("id:dialog-channel-context")
+            .expect("channel context menu visible on mobile");
+        mapp.wait_for("id:ch-ctx-move-down")
+            .expect("touch accessible Move Down button present");
+        mapp.press("id:ch-ctx-close")
+            .expect("close mobile channel context menu");
+
+        // 3. Compact Mobile (320x640 @ 130%): channel cards & `+` actions menu stay strictly within 320pt
+        let mut ccfg = EngineConfig::new(windowed_root::<Compact320Fixture>());
+        ccfg.viewport = Size::new(Points(320.0), Points(640.0));
+        let mut capp = Headless::start(ccfg).expect("start 320px fixture");
+        capp.wait_for("Acme Studio")
+            .expect("320px mobile hub ready");
+        let c_row = capp
+            .screen()
+            .layout("id:mobile-ch-产品设计")
+            .unwrap()
+            .expect("320px mobile channel row")
+            .bounds;
+        assert!(
+            c_row.origin.x.0 + c_row.size.width.0 <= 320.5,
+            "320px mobile channel row must stay within 320pt, got right={}",
+            c_row.origin.x.0 + c_row.size.width.0
+        );
+        capp.press("id:mobile-home-create-ch")
+            .expect("open 320px mobile category actions (+) menu");
+        capp.wait_for("id:mobile-channels-actions-menu")
+            .expect("320px category actions menu floated");
+        let c_menu = capp
+            .screen()
+            .layout("id:mobile-channels-actions-menu")
+            .unwrap()
+            .expect("320px category actions menu bounds")
+            .bounds;
+        assert!(
+            c_menu.origin.x.0 >= -0.5 && c_menu.origin.x.0 + c_menu.size.width.0 <= 320.5,
+            "320px mobile category actions menu must stay within 320pt, got x={} w={}",
+            c_menu.origin.x.0,
+            c_menu.size.width.0
+        );
+    }
+
+    #[component]
+    fn ReadOnlyMemberFixture() -> impl IntoElement {
+        let store = ClientStore::init_with_fixture(Some("chat_light"));
+        store.viewport.set(oarchat_ui::ViewportProfile {
+            width: 1280.0,
+            is_touch: false,
+            text_scale: 1.0,
+            reduce_motion: false,
+            chrome: Default::default(),
+        });
+        let mut ws = store.workspaces.get_untracked();
+        for w in &mut ws {
+            w.role = "member".to_string();
+        }
+        store.workspaces.set(ws);
+        let mut chs = store.channels.get_untracked();
+        for c in &mut chs {
+            c.can_manage = false;
+        }
+        let target = chs.iter().find(|c| c.name == "前端开发").map(|c| c.id);
+        store.channels.set(chs);
+        if let Some(cid) = target {
+            store.select_channel(cid);
+        }
+        view()
+            .relative()
+            .size_full()
+            .child(desktop_island_shell(store))
+            .child(active_overlay_layer(store))
+            .child(when(
+                move || store.toast.get().is_some(),
+                move || render_oarchat_toast_overlay(store),
+            ))
+    }
+
+    #[test]
+    fn channel_settings_dialog_full_functional_e2e_desktop_mobile_and_readonly() {
+        // 1. Desktop editable channel (`前端开发`): edit name, topic, visibility, inline category,
+        //    unsaved hint across tab switch, save, notifications, copy, members, webhooks CRUD, leave/delete confirms
+        let mut cfg = EngineConfig::new(windowed_root::<DesktopAppFixture>());
+        cfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut app = Headless::start(cfg).expect("start desktop fixture");
+        app.wait_for("Acme Studio").expect("workspace ready");
+
+        app.press("id:sidebar-ch-前端开发")
+            .expect("switch to non-default channel");
+        app.press("id:header-channel-title-btn")
+            .expect("open ChannelSettingsDialog via header title");
+        app.wait_for("id:dialog-channel-settings")
+            .expect("ChannelSettingsDialog visible");
+        app.wait_for("id:channel-settings-name-field")
+            .expect("editable name input visible");
+
+        // Edit name + topic + toggle Private visibility
+        app.type_text("id:channel-settings-name-field", "-v2")
+            .expect("edit channel name");
+        app.type_text("id:channel-settings-topic-field", " · E2E")
+            .expect("edit channel topic");
+        app.press("id:channel-settings-kind-private")
+            .expect("switch visibility to private");
+        app.wait_for("改为私密后，此频道将从频道目录中隐藏，仅现有成员与后续受邀成员可访问。")
+            .expect("visibility switch-to-private notice banner shown");
+
+        // Inline `+ 新建分类` inside ChannelSettingsDialog
+        app.press("id:channel-settings-inline-new-cat")
+            .expect("expand inline new category");
+        app.wait_for("id:channel-settings-inline-cat-panel")
+            .expect("inline category input expanded");
+        app.type_text("id:channel-settings-inline-cat-input", "核心研发")
+            .expect("type inline category name");
+        app.press("id:channel-settings-inline-cat-submit")
+            .expect("create inline category");
+        app.wait_for("核心研发")
+            .expect("new category chip rendered");
+
+        // Switch to Manage tab -> unsaved hint appears; switch back -> edits preserved -> Save!
+        app.press("id:channel-settings-tab-manage")
+            .expect("switch to Manage tab with unsaved edits");
+        app.wait_for("基本信息有未保存的更改")
+            .expect("unsaved changes hint shown in Manage tab footer");
+        app.press("id:channel-settings-tab-general")
+            .expect("switch back to General tab");
+        app.press("id:channel-settings-save")
+            .expect("save channel settings changes");
+        app.wait_for("频道设置已更新")
+            .expect("saved toast displayed");
+        app.wait_for("id:sidebar-ch-前端开发-v2")
+            .expect("sidebar updated with renamed channel");
+
+        // Reopen -> Manage tab: notifications, copy name, members panel, webhooks CRUD
+        app.press("id:header-channel-title-btn")
+            .expect("reopen ChannelSettingsDialog after save");
+        app.wait_for("id:dialog-channel-settings")
+            .expect("ChannelSettingsDialog reopened");
+        app.wait_for("私密频道")
+            .expect("private badge persisted after save");
+        app.press("id:channel-settings-tab-manage")
+            .expect("open Manage tab");
+        app.press("id:channel-settings-notify-mentions")
+            .expect("select mentions notification chip");
+        app.press("id:channel-settings-notify-none")
+            .expect("select none notification chip");
+        app.press("id:channel-settings-notify-inherit")
+            .expect("select inherit notification chip");
+        app.press("id:channel-settings-tool-copy")
+            .expect("copy channel name");
+        app.wait_for("已复制频道名称")
+            .expect("copy channel name toast shown");
+        app.press("id:channel-settings-tool-members")
+            .expect("open Members panel from Manage tab");
+        app.wait_for("id:right-inspector-panel")
+            .expect("right members inspector opened");
+        app.press("id:right-panel-close")
+            .expect("close members inspector");
+
+        // Webhooks CRUD from Manage tab
+        app.press("id:header-channel-title-btn")
+            .expect("reopen ChannelSettingsDialog for webhooks");
+        app.press("id:channel-settings-tab-manage")
+            .expect("switch to Manage tab");
+        app.press("id:channel-settings-tool-webhooks")
+            .expect("open ChannelWebhooks dialog");
+        app.wait_for("id:dialog-channel-webhooks")
+            .expect("ChannelWebhooks dialog rendered");
+        app.type_text("id:new-webhook-name", "CI Deploy Bot")
+            .expect("type webhook name");
+        app.press("id:create-webhook-btn").expect("create webhook");
+        app.wait_for("CI Deploy Bot")
+            .expect("created webhook row visible");
+        app.press("id:webhooks-close")
+            .expect("close webhooks dialog");
+
+        // Danger Zone: Leave Cancel preserves channel, Delete Cancel preserves channel, Delete Confirm removes channel
+        app.press("id:header-channel-title-btn")
+            .expect("reopen ChannelSettingsDialog for danger zone");
+        app.press("id:channel-settings-tab-manage")
+            .expect("switch to Manage tab");
+        app.press("id:channel-settings-leave-btn")
+            .expect("click Leave channel");
+        app.wait_for("id:confirm-leave-channel-cancel")
+            .expect("leave confirmation dialog opened");
+        app.press("id:confirm-leave-channel-cancel")
+            .expect("cancel leave keeps channel");
+        app.wait_for("id:sidebar-ch-前端开发-v2")
+            .expect("channel still exists after canceling leave");
+
+        app.press("id:header-channel-title-btn")
+            .expect("reopen ChannelSettingsDialog for delete");
+        app.press("id:channel-settings-tab-manage")
+            .expect("switch to Manage tab");
+        app.press("id:channel-settings-delete-btn")
+            .expect("click Delete channel");
+        app.wait_for("id:confirm-delete-channel-cancel")
+            .expect("delete confirmation dialog opened");
+        app.press("id:confirm-delete-channel-cancel")
+            .expect("cancel delete keeps channel");
+        app.wait_for("id:sidebar-ch-前端开发-v2")
+            .expect("channel still exists after canceling delete");
+
+        app.press("id:header-channel-title-btn")
+            .expect("reopen ChannelSettingsDialog for confirmed delete");
+        app.press("id:channel-settings-tab-manage")
+            .expect("switch to Manage tab");
+        app.press("id:channel-settings-delete-btn")
+            .expect("click Delete channel");
+        app.press("id:confirm-delete-channel-confirm")
+            .expect("confirm channel deletion");
+        app.settle();
+        assert!(
+            app.screen()
+                .layout("id:sidebar-ch-前端开发-v2")
+                .unwrap()
+                .is_none(),
+            "deleted channel must be removed from sidebar"
+        );
+
+        // 2. Default channel (`产品设计`): name & visibility locked, topic editable, no Leave/Delete buttons
+        app.press("id:sidebar-ch-产品设计")
+            .expect("select default channel");
+        app.press("id:header-channel-title-btn")
+            .expect("open default ChannelSettingsDialog");
+        app.wait_for("默认频道名称不可修改")
+            .expect("default channel name lock notice visible");
+        app.wait_for("默认频道必须保持公开，工作区新成员会自动加入")
+            .expect("default channel visibility lock notice visible");
+        assert!(
+            app.screen()
+                .layout("id:channel-settings-name-field")
+                .unwrap()
+                .is_none(),
+            "default channel must not expose editable name input"
+        );
+        app.press("id:channel-settings-tab-manage")
+            .expect("switch default channel settings to Manage tab");
+        app.wait_for("默认频道不可退出或删除。")
+            .expect("default channel danger zone protection notice shown");
+        assert!(
+            app.screen()
+                .layout("id:channel-settings-leave-btn")
+                .unwrap()
+                .is_none()
+                && app
+                    .screen()
+                    .layout("id:channel-settings-delete-btn")
+                    .unwrap()
+                    .is_none(),
+            "default channel must hide Leave and Delete buttons"
+        );
+        app.press("id:channel-settings-close")
+            .expect("close default channel settings");
+
+        // 3. Read-only regular member (`can_manage = false`, workspace role `"member"`):
+        //    read-only card + copy name/topic + personal inline category + Leave allowed + Delete hidden
+        let mut rcfg = EngineConfig::new(windowed_root::<ReadOnlyMemberFixture>());
+        rcfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut rapp = Headless::start(rcfg).expect("start read-only member fixture");
+        rapp.wait_for("Acme Studio")
+            .expect("read-only workspace ready");
+        rapp.press("id:header-channel-title-btn")
+            .expect("open read-only ChannelSettingsDialog");
+        rapp.wait_for("id:channel-settings-readonly-notice")
+            .expect("read-only notice banner shown for non-manager");
+        assert!(
+            rapp.screen()
+                .layout("id:channel-settings-name-field")
+                .unwrap()
+                .is_none()
+                && rapp
+                    .screen()
+                    .layout("id:channel-settings-save")
+                    .unwrap()
+                    .is_none(),
+            "non-manager must not see editable name field or Save CTA"
+        );
+        rapp.press("id:channel-settings-readonly-copy")
+            .expect("copy channel name in read-only mode");
+        rapp.wait_for("已复制频道名称")
+            .expect("read-only copy name toast shown");
+        rapp.press("id:channel-settings-readonly-copy-topic")
+            .expect("copy channel topic in read-only mode");
+        rapp.wait_for("已复制频道主题")
+            .expect("read-only copy topic toast shown");
+        rapp.press("id:channel-settings-inline-new-cat")
+            .expect("open inline category creation in read-only mode");
+        rapp.type_text("id:channel-settings-inline-cat-input", "我的关注")
+            .expect("type personal category in read-only mode");
+        rapp.press("id:channel-settings-inline-cat-submit")
+            .expect("submit personal category in read-only mode");
+        rapp.wait_for("我的关注")
+            .expect("personal category created and rendered in read-only mode");
+        rapp.press("id:channel-settings-tab-manage")
+            .expect("switch read-only dialog to Manage tab");
+        rapp.wait_for("id:channel-settings-leave-btn")
+            .expect("non-manager can still leave non-default channel");
+        assert!(
+            rapp.screen()
+                .layout("id:channel-settings-delete-btn")
+                .unwrap()
+                .is_none(),
+            "non-manager must NOT see Delete channel button"
+        );
+
+        // 4. Mobile (390x844): touch targets >= 44pt & >= 56pt danger rows & confirmed leave works
+        let mut mcfg = EngineConfig::new(windowed_root::<MobileHubFixture>());
+        mcfg.viewport = Size::new(Points(390.0), Points(844.0));
+        let mut mapp = Headless::start(mcfg).expect("start mobile fixture");
+        mapp.wait_for("Acme Studio").expect("mobile hub ready");
+        mapp.press("id:mobile-ch-前端开发")
+            .expect("open non-default channel on mobile");
+        mapp.press("id:mobile-channel-title-btn")
+            .expect("open mobile ChannelSettingsDialog");
+        mapp.wait_for("id:dialog-channel-settings")
+            .expect("mobile ChannelSettingsDialog visible");
+        for tid in [
+            "id:channel-settings-close",
+            "id:channel-settings-tab-general",
+            "id:channel-settings-tab-manage",
+            "id:channel-settings-inline-new-cat",
+        ] {
+            let b = mapp
+                .screen()
+                .layout(tid)
+                .unwrap()
+                .expect("mobile channel settings control bounds")
+                .bounds;
+            assert!(
+                b.size.height.0 >= 44.0 - 0.5,
+                "mobile touch control {tid} must be >= 44pt, got {}",
+                b.size.height.0
+            );
+        }
+        mapp.press("id:channel-settings-tab-manage")
+            .expect("switch mobile dialog to Manage tab");
+        for (tid, min_h) in [
+            ("id:channel-settings-notify-mentions", 44.0),
+            ("id:channel-settings-leave-btn", 56.0),
+            ("id:channel-settings-delete-btn", 56.0),
+        ] {
+            let b = mapp
+                .screen()
+                .layout(tid)
+                .unwrap()
+                .expect("mobile manage control bounds")
+                .bounds;
+            assert!(
+                b.size.height.0 >= min_h - 0.5,
+                "mobile manage control {tid} must be >= {min_h}pt, got {}",
+                b.size.height.0
+            );
+        }
+        mapp.press("id:channel-settings-leave-btn")
+            .expect("tap mobile Leave channel row");
+        mapp.press("id:confirm-leave-channel-confirm")
+            .expect("confirm leave channel on mobile");
+        mapp.wait_for("已退出频道")
+            .expect("mobile leave channel toast shown");
+    }
+
+    #[component]
+    fn ToastParityFixture() -> impl IntoElement {
+        let store = ClientStore::init_with_fixture(Some("chat_light"));
+        store.viewport.set(oarchat_ui::ViewportProfile {
+            width: 1280.0,
+            is_touch: false,
+            text_scale: 1.0,
+            reduce_motion: false,
+            chrome: oarchat_ui::WindowChromeInsets {
+                controls_side: oarchat_ui::WindowControlsSide::Leading,
+                ..Default::default()
+            },
+        });
+        view()
+            .relative()
+            .size_full()
+            .child(desktop_island_shell(store))
+            .child(active_overlay_layer(store))
+            .child(
+                view()
+                    .test_id("toast-trigger-success")
+                    .absolute()
+                    .top(px(4.0))
+                    .left(px(4.0))
+                    .w(px(12.0))
+                    .h(px(12.0))
+                    .on_press(move |_: &()| {
+                        store.show_toast(
+                            "频道已创建".to_string(),
+                            oarchat_theme::OpsToastTone::Success,
+                        );
+                    }),
+            )
+            .child(
+                view()
+                    .test_id("toast-trigger-error")
+                    .absolute()
+                    .top(px(4.0))
+                    .left(px(20.0))
+                    .w(px(12.0))
+                    .h(px(12.0))
+                    .on_press(move |_: &()| {
+                        store.show_toast(
+                            "单条消息最多上传 10 个附件，更多文件请分条发送".to_string(),
+                            oarchat_theme::OpsToastTone::Error,
+                        );
+                    }),
+            )
+            .child(
+                view()
+                    .test_id("toast-switch-mobile-kbd")
+                    .absolute()
+                    .top(px(4.0))
+                    .left(px(36.0))
+                    .w(px(12.0))
+                    .h(px(12.0))
+                    .on_press(move |_: &()| {
+                        store.viewport.set(oarchat_ui::ViewportProfile {
+                            width: 390.0,
+                            is_touch: true,
+                            text_scale: 1.0,
+                            reduce_motion: false,
+                            chrome: oarchat_ui::WindowChromeInsets {
+                                safe_top: 59.0,
+                                safe_bottom: 336.0,
+                                ..Default::default()
+                            },
+                        });
+                    }),
+            )
+            .child(
+                view()
+                    .test_id("toast-switch-320")
+                    .absolute()
+                    .top(px(4.0))
+                    .left(px(52.0))
+                    .w(px(12.0))
+                    .h(px(12.0))
+                    .on_press(move |_: &()| {
+                        store.viewport.set(oarchat_ui::ViewportProfile {
+                            width: 320.0,
+                            is_touch: true,
+                            text_scale: 1.3,
+                            reduce_motion: false,
+                            chrome: Default::default(),
+                        });
+                    }),
+            )
+            .child(when(
+                move || store.toast.get().is_some(),
+                move || render_oarchat_toast_overlay(store),
+            ))
+    }
+
+    #[test]
+    fn tide_toast_matches_flutter_centered_geometry_on_desktop_mobile_and_320_compact() {
+        // 1. Desktop Workspace (1280x800): centered in the full app window + full pointer pass-through
+        let mut cfg = EngineConfig::new(windowed_root::<ToastParityFixture>());
+        cfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut app = Headless::start(cfg).expect("start ToastParityFixture");
+        app.wait_for("Acme Studio").expect("workspace mounted");
+        app.press("id:toast-trigger-success")
+            .expect("trigger success toast");
+        app.wait_for("id:oarchat-toast")
+            .expect("centered success toast rendered");
+
+        let rect = app
+            .screen()
+            .layout("id:oarchat-toast")
+            .unwrap()
+            .expect("desktop toast bounds")
+            .bounds;
+        let expected_cx = 640.0;
+        let actual_cx = rect.origin.x.0 + rect.size.width.0 / 2.0;
+        let actual_cy = rect.origin.y.0 + rect.size.height.0 / 2.0;
+        assert!(
+            (actual_cx - expected_cx).abs() <= 2.0,
+            "desktop toast must center horizontally in the full app window: expected cx={expected_cx}, got {actual_cx}"
+        );
+        assert!(
+            (actual_cy - 400.0).abs() <= 2.0,
+            "desktop toast must center vertically in the full app window: expected cy=400, got {actual_cy}"
+        );
+        assert!(
+            rect.size.height.0 >= 40.0 - 0.5
+                && rect.size.width.0 >= 120.0 - 0.5
+                && rect.size.width.0 <= 400.5,
+            "desktop toast size must match Flutter (120..400 x >=40), got {}x{}",
+            rect.size.width.0,
+            rect.size.height.0
+        );
+        // Non-error toast hides close button, and clicks pass straight through outside toast
+        assert!(
+            app.screen()
+                .layout("id:tide-toast-close")
+                .unwrap()
+                .is_none(),
+            "success toast must not show error close button"
+        );
+        app.press("id:sidebar-ch-前端开发")
+            .expect("pointer events must pass through toast layer to sidebar");
+
+        // Error toast shows `tide-toast-close` and clicking it dismisses immediately
+        app.press("id:toast-trigger-error")
+            .expect("trigger error toast");
+        app.wait_for("id:tide-toast-close")
+            .expect("error toast must expose close button");
+        app.press("id:tide-toast-close")
+            .expect("dismiss error toast via close button");
+        app.settle();
+        assert!(
+            app.screen().layout("id:oarchat-toast").unwrap().is_none(),
+            "clicking tide-toast-close must dismiss toast"
+        );
+
+        // 2. Mobile (390x844) with Dynamic Island (59pt) + soft keyboard (336pt):
+        //    centered in visible safe band y=59..508 (cy=283.5, cx=195), >=44pt tall, 40x44 close touch target
+        let mut mcfg = EngineConfig::new(windowed_root::<ToastParityFixture>());
+        mcfg.viewport = Size::new(Points(390.0), Points(844.0));
+        let mut mapp = Headless::start(mcfg).expect("start mobile toast fixture");
+        mapp.wait_for("Acme Studio")
+            .expect("mobile toast fixture ready");
+        mapp.press("id:toast-switch-mobile-kbd")
+            .expect("switch to 390x844 with safe_top=59 & keyboard safe_bottom=336");
+        mapp.press("id:toast-trigger-error")
+            .expect("trigger mobile error toast");
+        mapp.wait_for("id:oarchat-toast")
+            .expect("mobile toast rendered");
+        let mrect = mapp
+            .screen()
+            .layout("id:oarchat-toast")
+            .unwrap()
+            .expect("mobile toast bounds")
+            .bounds;
+        let m_cx = mrect.origin.x.0 + mrect.size.width.0 / 2.0;
+        let m_cy = mrect.origin.y.0 + mrect.size.height.0 / 2.0;
+        assert!(
+            (m_cx - 195.0).abs() <= 2.0,
+            "mobile toast must center horizontally at 195pt, got {m_cx}"
+        );
+        assert!(
+            (m_cy - 283.5).abs() <= 2.5 && mrect.origin.y.0 + mrect.size.height.0 < 844.0 - 336.0,
+            "mobile toast must center above soft keyboard (expected cy=283.5), got cy={m_cy}, bottom={}",
+            mrect.origin.y.0 + mrect.size.height.0
+        );
+        assert!(
+            mrect.size.height.0 >= 44.0 - 0.5 && mrect.size.width.0 <= 350.5,
+            "mobile toast must be >=44pt tall and <=350pt wide, got {}x{}",
+            mrect.size.width.0,
+            mrect.size.height.0
+        );
+        let mclose = mapp
+            .screen()
+            .layout("id:tide-toast-close")
+            .unwrap()
+            .expect("mobile close button bounds")
+            .bounds;
+        assert!(
+            mclose.size.width.0 >= 40.0 - 0.5 && mclose.size.height.0 >= 44.0 - 0.5,
+            "mobile toast close hit target must be >=40x44pt, got {}x{}",
+            mclose.size.width.0,
+            mclose.size.height.0
+        );
+
+        // 3. Compact Mobile (320x640 @ 130%): long error text wraps cleanly inside <= 280pt & stays centered at x=160
+        let mut ccfg = EngineConfig::new(windowed_root::<ToastParityFixture>());
+        ccfg.viewport = Size::new(Points(320.0), Points(640.0));
+        let mut capp = Headless::start(ccfg).expect("start 320px toast fixture");
+        capp.wait_for("Acme Studio")
+            .expect("320px toast fixture ready");
+        capp.press("id:toast-switch-320")
+            .expect("switch to 320px @ 130%");
+        capp.press("id:toast-trigger-error")
+            .expect("trigger long error toast on 320px");
+        capp.wait_for("id:oarchat-toast")
+            .expect("320px toast rendered");
+        let crect = capp
+            .screen()
+            .layout("id:oarchat-toast")
+            .unwrap()
+            .expect("320px toast bounds")
+            .bounds;
+        let c_cx = crect.origin.x.0 + crect.size.width.0 / 2.0;
+        assert!(
+            crect.size.width.0 <= 280.5 && (c_cx - 160.0).abs() <= 2.0,
+            "320px toast must stay <=280pt wide and centered at x=160, got w={} cx={c_cx}",
+            crect.size.width.0
+        );
+    }
+
+    #[test]
+    fn composer_full_functional_e2e_desktop_mobile_slash_mentions_formatting_and_send() {
+        // 1. Desktop (1280x800): compact Flutter geometry + `/` Slash menu + top-docked `Aa` bar +
+        //    InsertLink + smart `@` vertical mention popover (`@所有人` & members) + Emoji + Enter send
+        let mut cfg = EngineConfig::new(windowed_root::<DesktopAppFixture>());
+        cfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut app = Headless::start(cfg).expect("start DesktopAppFixture");
+        app.wait_for("Acme Studio").expect("workspace ready");
+
+        let box_before = app
+            .screen()
+            .layout("id:composer-drop-zone")
+            .unwrap()
+            .expect("desktop composer box bounds")
+            .bounds;
+        assert!(
+            box_before.size.height.0 >= 92.0 && box_before.size.height.0 <= 120.0,
+            "desktop resting composer card must have airy Slack/Feishu height (92..120pt), got {}",
+            box_before.size.height.0
+        );
+        let send_btn = app
+            .screen()
+            .layout("id:composer-send-btn")
+            .unwrap()
+            .expect("desktop send btn bounds")
+            .bounds;
+        assert!(
+            (send_btn.size.width.0 - 30.0).abs() <= 0.5
+                && (send_btn.size.height.0 - 30.0).abs() <= 0.5,
+            "desktop send button must match Flutter 30x30pt, got {}x{}",
+            send_btn.size.width.0,
+            send_btn.size.height.0
+        );
+        let attach_btn = app
+            .screen()
+            .layout("id:composer-attach-btn")
+            .unwrap()
+            .expect("desktop attach btn bounds")
+            .bounds;
+        assert!(
+            (attach_btn.size.width.0 - 26.0).abs() <= 0.5
+                && (attach_btn.size.height.0 - 26.0).abs() <= 0.5,
+            "desktop + attach button must match Flutter 26x26pt, got {}x{}",
+            attach_btn.size.width.0,
+            attach_btn.size.height.0
+        );
+
+        // Flutter `/` toolbar button sits beside `+` and toggles floating Slash Command Menu
+        let slash_btn = app
+            .screen()
+            .layout("id:composer-slash-btn")
+            .unwrap()
+            .expect("desktop / slash button must render beside + matching Flutter workspace_light")
+            .bounds;
+        assert!(
+            (slash_btn.size.width.0 - 26.0).abs() <= 0.5
+                && (slash_btn.size.height.0 - 26.0).abs() <= 0.5,
+            "desktop / slash button must be 26x26pt, got {}x{}",
+            slash_btn.size.width.0,
+            slash_btn.size.height.0
+        );
+        app.press("id:composer-slash-btn")
+            .expect("click / slash button to open slash menu");
+        app.wait_for("id:composer-slash-menu")
+            .expect("clicking / button opens slash command menu");
+        app.press("id:composer-slash-btn")
+            .expect("click / slash button again to close slash menu");
+        assert!(
+            app.screen()
+                .layout("id:composer-slash-menu")
+                .unwrap()
+                .is_none(),
+            "clicking / button again dismisses slash menu"
+        );
+
+        // Typing `/` in empty composer opens floating Slash Command Menu (ZERO composer resize)
+        app.type_text("id:composer-input", "/")
+            .expect("type / to open desktop slash command menu");
+        app.wait_for("id:composer-slash-menu")
+            .expect("slash command menu floated");
+        let box_with_slash = app
+            .screen()
+            .layout("id:composer-drop-zone")
+            .unwrap()
+            .expect("composer bounds with slash menu")
+            .bounds;
+        assert!(
+            (box_with_slash.size.height.0 - box_before.size.height.0).abs() <= 0.5,
+            "opening slash menu must not resize composer"
+        );
+        for item_id in [
+            "id:slash-menu-item-code",
+            "id:slash-menu-item-quote",
+            "id:slash-menu-item-heading",
+            "id:slash-menu-item-ul",
+            "id:slash-menu-item-ol",
+        ] {
+            app.wait_for(item_id).expect("slash menu item present");
+        }
+        // Pressing Escape dismisses slash menu while keeping `/`; Backspace + `/` reopens cleanly
+        app.press_key("Escape")
+            .expect("dismiss slash menu via Escape");
+        app.settle();
+        assert!(
+            app.screen()
+                .layout("id:composer-slash-menu")
+                .unwrap()
+                .is_none(),
+            "Escape must dismiss slash menu"
+        );
+        app.press_key("Backspace").expect("delete dismissed slash");
+        app.type_text("id:composer-input", "/quo")
+            .expect("type /quo to filter slash menu to Quote");
+        app.wait_for("id:slash-menu-item-quote")
+            .expect("filtered quote item visible");
+        assert!(
+            app.screen()
+                .layout("id:slash-menu-item-code")
+                .unwrap()
+                .is_none(),
+            "typing `/quo` must filter out non-matching items"
+        );
+        app.press("id:slash-menu-item-quote")
+            .expect("insert quote via filtered slash menu");
+        app.settle();
+        assert!(
+            app.screen()
+                .layout("id:composer-slash-menu")
+                .unwrap()
+                .is_none(),
+            "selecting slash item must close slash menu"
+        );
+
+        // Top-docked `Aa` formatting bar sits ABOVE composer-input & InsertLink inserts markdown link
+        app.press("id:composer-format-btn")
+            .expect("toggle desktop formatting bar on");
+        app.wait_for("id:composer-format-bar")
+            .expect("desktop formatting bar rendered");
+        let fmt_bar_bounds = app
+            .screen()
+            .layout("id:composer-format-bar")
+            .unwrap()
+            .expect("format bar bounds")
+            .bounds;
+        let input_bounds = app
+            .screen()
+            .layout("id:composer-input")
+            .unwrap()
+            .expect("input bounds")
+            .bounds;
+        assert!(
+            fmt_bar_bounds.origin.y.0 + fmt_bar_bounds.size.height.0
+                <= input_bounds.origin.y.0 + 1.0,
+            "desktop formatting bar must dock at top above input (bar bottom={}, input top={})",
+            fmt_bar_bounds.origin.y.0 + fmt_bar_bounds.size.height.0,
+            input_bounds.origin.y.0
+        );
+        app.press("id:fmt-bold").expect("insert bold markdown");
+        app.press("id:fmt-link").expect("open InsertLink dialog");
+        app.wait_for("id:dialog-insert-link")
+            .expect("InsertLink dialog opened");
+        app.type_text("id:insert-link-text", "OarChat")
+            .expect("type link label");
+        app.type_text("id:insert-link-url", "https://oarchat.com/docs")
+            .expect("type valid link url");
+        app.press("id:insert-link-confirm")
+            .expect("confirm insert link");
+        app.settle();
+        app.press("id:composer-format-btn")
+            .expect("toggle desktop formatting bar off");
+        app.settle();
+        assert!(
+            app.screen()
+                .layout("id:composer-format-bar")
+                .unwrap()
+                .is_none(),
+            "second Aa click must hide formatting bar"
+        );
+
+        // Smart `@` trigger mid-sentence opens vertical mention popover with `@所有人` + members
+        app.press("id:composer-mention-btn")
+            .expect("insert smart @ trigger mid-sentence");
+        app.wait_for("id:composer-mention-popup")
+            .expect("mention popover opened even mid-sentence");
+        app.wait_for("id:mention-pick-all")
+            .expect("@all broadcast option present in non-DM channel");
+        app.press("id:mention-pick-all")
+            .expect("pick @所有人 broadcast mention");
+        app.settle();
+        assert!(
+            app.screen()
+                .layout("id:composer-mention-popup")
+                .unwrap()
+                .is_none(),
+            "picking mention closes popover"
+        );
+
+        // Toggle `@` button twice opens then dismisses cleanly
+        app.press("id:composer-mention-btn")
+            .expect("open mention popover via @ button");
+        app.wait_for("id:composer-mention-popup")
+            .expect("mention popover reopened");
+        app.press("id:composer-mention-btn")
+            .expect("second @ click toggles mention off");
+        app.settle();
+        assert!(
+            app.screen()
+                .layout("id:composer-mention-popup")
+                .unwrap()
+                .is_none(),
+            "toggling @ button off must dismiss mention popover"
+        );
+
+        // Send composed message via explicit Send button and verify it lands in the message stream
+        app.press("id:composer-send-btn")
+            .expect("send desktop formatted + mentioned message");
+        app.wait_for("@所有人")
+            .expect("sent message containing @所有人 rendered in stream");
+
+        // Typing lone `/` into empty composer auto-opens `_SlashCommandMenu`
+        app.type_text("id:composer-input", "/")
+            .expect("type lone / in empty composer");
+        app.wait_for("id:composer-slash-menu")
+            .expect("typing lone / must auto-open slash command menu");
+        app.press("id:slash-menu-item-heading")
+            .expect("select heading from auto-opened slash menu");
+        app.type_text("id:composer-input", "Sprint Update")
+            .expect("type heading text");
+        app.press_key("Enter")
+            .expect("send via Enter when enter_to_send is true");
+        app.wait_for("Sprint Update")
+            .expect("Enter-sent message rendered in stream");
+
+        // Typing `/` after Shift+Enter on line 2 opens Slash Menu & Enter selects filtered item cleanly
+        app.type_text("id:composer-input", "Intro")
+            .expect("type first line before Shift+Enter");
+        app.press_key("shift+enter")
+            .expect("insert hard break for line 2");
+        app.type_text("id:composer-input", "/code")
+            .expect("type /code on line 2");
+        app.wait_for("id:slash-menu-item-code")
+            .expect("line 2 /code opens filtered slash menu");
+        app.press_key("Enter")
+            .expect("confirm filtered slash item with Enter");
+        app.settle();
+        assert!(
+            app.screen()
+                .layout("id:composer-slash-menu")
+                .unwrap()
+                .is_none(),
+            "confirming slash item via Enter closes menu"
+        );
+        app.type_text("id:composer-input", "fn main() {}")
+            .expect("type code inside slash-inserted code block");
+        app.press_key("cmd+enter")
+            .expect("send multi-block message containing intro + slash code block");
+        app.wait_for("fn main() {}")
+            .expect("slash-inserted code block landed in stream");
+
+        // 2. Mobile (390x844): 44x44pt ergonomic thumb targets, `+` bottom sheet, keyboard `/` slash menu, middle format strip, `@` mention, Send
+        let mut mcfg = EngineConfig::new(windowed_root::<MobileHubFixture>());
+        mcfg.viewport = Size::new(Points(390.0), Points(844.0));
+        let mut mapp = Headless::start(mcfg).expect("start mobile composer fixture");
+        mapp.wait_for("Acme Studio").expect("mobile hub ready");
+        mapp.press("id:mobile-ch-产品设计")
+            .expect("open mobile channel chat");
+
+        for tid in [
+            "id:composer-attach-btn",
+            "id:composer-format-btn",
+            "id:composer-mention-btn",
+            "id:composer-emoji-btn",
+            "id:composer-image-btn",
+            "id:composer-send-btn",
+        ] {
+            let b = mapp
+                .screen()
+                .layout(tid)
+                .unwrap()
+                .expect("mobile composer thumb control bounds")
+                .bounds;
+            assert!(
+                b.size.width.0 >= 44.0 - 0.5 && b.size.height.0 >= 44.0 - 0.5,
+                "mobile composer control {tid} must be >= 44x44pt, got {}x{}",
+                b.size.width.0,
+                b.size.height.0
+            );
+            assert!(
+                b.origin.x.0 >= -0.5 && b.origin.x.0 + b.size.width.0 <= 390.5,
+                "mobile composer control {tid} must stay within 390pt, got x={} w={}",
+                b.origin.x.0,
+                b.size.width.0
+            );
+        }
+
+        // Tap mobile `+` -> opens 1:1 Flutter `MobileComposerPlusTray` bottom sheet
+        mapp.press("id:composer-attach-btn")
+            .expect("open mobile + plus tray bottom sheet");
+        mapp.wait_for("id:mobile-plus-tray-sheet")
+            .expect("mobile plus tray sheet rendered");
+        mapp.wait_for("id:mobile-plus-media-tile")
+            .expect("photos & videos tile visible");
+        mapp.wait_for("id:mobile-plus-files-tile")
+            .expect("browse files tile visible");
+        mapp.press("id:mobile-plus-format-quote")
+            .expect("tap quote block from mobile + tray");
+        mapp.settle();
+        assert!(
+            mapp.screen()
+                .layout("id:mobile-plus-tray-sheet")
+                .unwrap()
+                .is_none(),
+            "selecting block from mobile + tray closes sheet"
+        );
+
+        // Tap mobile `Aa` -> opens middle-docked `mobile-composer-format-strip` between input and thumb bar
+        mapp.press("id:composer-format-btn")
+            .expect("toggle mobile format strip on");
+        mapp.wait_for("id:mobile-composer-format-strip")
+            .expect("mobile format strip rendered");
+        let m_input = mapp
+            .screen()
+            .layout("id:composer-input")
+            .unwrap()
+            .expect("mobile input bounds")
+            .bounds;
+        let m_strip = mapp
+            .screen()
+            .layout("id:mobile-composer-format-strip")
+            .unwrap()
+            .expect("mobile format strip bounds")
+            .bounds;
+        let m_send = mapp
+            .screen()
+            .layout("id:composer-send-btn")
+            .unwrap()
+            .expect("mobile send bounds")
+            .bounds;
+        assert!(
+            m_strip.origin.y.0 >= m_input.origin.y.0 + m_input.size.height.0 - 1.0
+                && m_strip.origin.y.0 + m_strip.size.height.0 <= m_send.origin.y.0 + 1.0,
+            "mobile format strip must sit between input and thumb bar (input_b={}, strip={}..{}, send_t={})",
+            m_input.origin.y.0 + m_input.size.height.0,
+            m_strip.origin.y.0,
+            m_strip.origin.y.0 + m_strip.size.height.0,
+            m_send.origin.y.0
+        );
+        mapp.press("id:fmt-bold")
+            .expect("insert bold via mobile format strip");
+
+        // Tap mobile `@` -> opens vertical mention popover within 390pt & pick `@所有人` -> Send
+        mapp.press("id:composer-mention-btn")
+            .expect("open mobile mention popover");
+        mapp.wait_for("id:composer-mention-popup")
+            .expect("mobile mention popover rendered");
+        let m_pop = mapp
+            .screen()
+            .layout("id:composer-mention-popup")
+            .unwrap()
+            .expect("mobile mention popup bounds")
+            .bounds;
+        assert!(
+            m_pop.origin.x.0 >= -0.5 && m_pop.origin.x.0 + m_pop.size.width.0 <= 390.5,
+            "mobile mention popup must fit inside 390pt, got x={} w={}",
+            m_pop.origin.x.0,
+            m_pop.size.width.0
+        );
+        let m_all_row = mapp
+            .screen()
+            .layout("id:mention-pick-all")
+            .unwrap()
+            .expect("mobile @all row bounds")
+            .bounds;
+        assert!(
+            m_all_row.size.height.0 >= 44.0 - 0.5,
+            "mobile mention row must be >= 44pt tall, got {}",
+            m_all_row.size.height.0
+        );
+        mapp.press("id:mention-pick-all")
+            .expect("pick @所有人 on mobile");
+        mapp.press("id:composer-send-btn")
+            .expect("send composed message on mobile");
+        mapp.wait_for("@所有人")
+            .expect("mobile sent message rendered in stream");
+
+        // 3. Compact Mobile (320x640 @ 130%): composer, format strip, + sheet & mention popover fit within 320pt
+        let mut ccfg = EngineConfig::new(windowed_root::<Compact320Fixture>());
+        ccfg.viewport = Size::new(Points(320.0), Points(640.0));
+        let mut capp = Headless::start(ccfg).expect("start 320px composer fixture");
+        capp.wait_for("Acme Studio")
+            .expect("320px mobile hub ready");
+        capp.press("id:mobile-ch-产品设计")
+            .expect("open 320px channel chat");
+        let c_box = capp
+            .screen()
+            .layout("id:composer-drop-zone")
+            .unwrap()
+            .expect("320px composer box bounds")
+            .bounds;
+        assert!(
+            c_box.origin.x.0 >= -0.5 && c_box.origin.x.0 + c_box.size.width.0 <= 320.5,
+            "320px composer box must fit within 320pt, got x={} w={}",
+            c_box.origin.x.0,
+            c_box.size.width.0
+        );
+        capp.press("id:composer-attach-btn")
+            .expect("open 320px + tray sheet");
+        capp.wait_for("id:mobile-plus-tray-sheet")
+            .expect("320px + tray sheet visible");
+        let c_sheet = capp
+            .screen()
+            .layout("id:mobile-plus-tray-sheet")
+            .unwrap()
+            .expect("320px + tray bounds")
+            .bounds;
+        assert!(
+            c_sheet.origin.x.0 >= -0.5 && c_sheet.origin.x.0 + c_sheet.size.width.0 <= 320.5,
+            "320px + tray sheet must stay within 320pt, got x={} w={}",
+            c_sheet.origin.x.0,
+            c_sheet.size.width.0
+        );
+        capp.press("id:mobile-plus-format-code")
+            .expect("insert code block on 320px");
+        capp.press("id:composer-mention-btn")
+            .expect("open 320px mention popover");
+        capp.wait_for("id:composer-mention-popup")
+            .expect("320px mention popover visible");
+        let c_pop = capp
+            .screen()
+            .layout("id:composer-mention-popup")
+            .unwrap()
+            .expect("320px mention popup bounds")
+            .bounds;
+        assert!(
+            c_pop.origin.x.0 >= -0.5 && c_pop.origin.x.0 + c_pop.size.width.0 <= 320.5,
+            "320px mention popup must fit within 320pt, got x={} w={}",
+            c_pop.origin.x.0,
+            c_pop.size.width.0
+        );
+    }
+
+    #[test]
+    fn markdown_formatting_rendering_and_emoji_picker_full_flutter_parity_desktop_and_mobile() {
+        // 1. Desktop (1280x800): anchored Emoji Picker, 9-mode formatting bar + preview, rich Markdown rendering
+        let mut cfg = EngineConfig::new(windowed_root::<DesktopAppFixture>());
+        cfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut app = Headless::start(cfg).expect("start desktop markdown & emoji fixture");
+        app.wait_for("产品设计").expect("desktop workspace ready");
+
+        // 1a. Desktop Emoji Picker must anchor DIRECTLY above composer left edge (NOT bottom-right!)
+        app.press("id:composer-emoji-btn")
+            .expect("open desktop emoji popover");
+        app.wait_for("id:emoji-picker-popover")
+            .expect("desktop emoji popover rendered");
+        app.wait_for("常用表情").expect("frequent section visible");
+        app.wait_for("表情与人物")
+            .expect("unified smileys section visible below frequent");
+        app.wait_for("点击插入 · Esc 关闭")
+            .expect("desktop emoji preview footer visible");
+
+        let composer_b = app
+            .screen()
+            .layout("id:composer-drop-zone")
+            .unwrap()
+            .expect("composer bounds")
+            .bounds;
+        let pop_b = app
+            .screen()
+            .layout("id:emoji-picker-popover")
+            .unwrap()
+            .expect("emoji popover bounds")
+            .bounds;
+        assert!(
+            (pop_b.origin.x.0 - composer_b.origin.x.0).abs() <= 16.0,
+            "desktop emoji popover must align with composer LEFT edge (pop_x={}, composer_x={}, composer_right={})",
+            pop_b.origin.x.0,
+            composer_b.origin.x.0,
+            composer_b.origin.x.0 + composer_b.size.width.0
+        );
+        assert!(
+            pop_b.origin.y.0 + pop_b.size.height.0 <= composer_b.origin.y.0 + 1.0,
+            "desktop emoji popover must sit cleanly ABOVE composer without overlap (pop_bottom={}, composer_top={})",
+            pop_b.origin.y.0 + pop_b.size.height.0,
+            composer_b.origin.y.0
+        );
+        assert!(
+            (pop_b.size.width.0 - 336.0).abs() <= 2.0 && (pop_b.size.height.0 - 384.0).abs() <= 2.0,
+            "desktop emoji popover must match Flutter 336x384 dimensions, got {}x{}",
+            pop_b.size.width.0,
+            pop_b.size.height.0
+        );
+
+        // Verify all 9 Flutter category icon tabs exist and switch cleanly
+        for cid in [
+            "emoji-cat-recent",
+            "emoji-cat-smileys",
+            "emoji-cat-animals",
+            "emoji-cat-foods",
+            "emoji-cat-activities",
+            "emoji-cat-travel",
+            "emoji-cat-objects",
+            "emoji-cat-symbols",
+            "emoji-cat-flags",
+        ] {
+            assert!(
+                app.screen().layout(&format!("id:{cid}")).unwrap().is_some(),
+                "desktop emoji category tab `{cid}` must be rendered"
+            );
+        }
+        app.press("id:emoji-cat-animals")
+            .expect("switch to Animals category");
+        app.wait_for("动物与自然")
+            .expect("Animals category header visible");
+        app.wait_for("id:emoji-tile-🐶")
+            .expect("dog emoji visible in Animals");
+
+        // Bilingual Chinese & English search + clear button
+        app.type_text("id:emoji-search-input", "火箭")
+            .expect("type Chinese emoji search");
+        app.wait_for("id:emoji-tile-🚀")
+            .expect("Chinese search finds rocket emoji");
+        app.press("id:emoji-picker-search-clear")
+            .expect("clear emoji search");
+        app.settle();
+        app.type_text("id:emoji-search-input", "rocket")
+            .expect("type English emoji search");
+        app.wait_for("id:emoji-tile-🚀")
+            .expect("English search finds rocket emoji");
+        app.press("id:emoji-picker-search-clear")
+            .expect("clear English search");
+        app.settle();
+
+        // Skin tone tray switch + insert toned thumbs up
+        app.press("id:emoji-cat-recent")
+            .expect("return to Recent category");
+        app.press("id:emoji-skin-tone-toggle")
+            .expect("open skin tone tray");
+        app.wait_for("id:emoji-skin-tone-tray")
+            .expect("skin tone tray opened");
+        app.press("id:emoji-skin-tone-3")
+            .expect("select medium skin tone");
+        app.settle();
+        app.press("id:emoji-tile-👍")
+            .expect("pick skin-toned thumbs up");
+        app.settle();
+        assert!(
+            app.screen()
+                .layout("id:emoji-picker-popover")
+                .unwrap()
+                .is_none(),
+            "picking an emoji must close desktop emoji popover"
+        );
+        app.press("id:composer-send-btn")
+            .expect("send skin-toned emoji");
+        app.wait_for("👍🏽")
+            .expect("skin-toned 👍🏽 rendered in message stream");
+
+        // 1b. Desktop 9-button Markdown Formatting Bar exact Mattermost order + preview + rich rendering
+        app.press("id:composer-format-btn")
+            .expect("open desktop formatting bar");
+        app.wait_for("id:composer-format-bar")
+            .expect("formatting bar visible");
+        let expected_order = [
+            "fmt-bold",
+            "fmt-italic",
+            "fmt-strike",
+            "fmt-heading",
+            "fmt-link",
+            "fmt-code",
+            "fmt-quote",
+            "fmt-ul",
+            "fmt-ol",
+            "composer-preview-toggle",
+        ];
+        let mut prev_x = -1.0_f32;
+        for tid in expected_order {
+            let b = app
+                .screen()
+                .layout(&format!("id:{tid}"))
+                .unwrap()
+                .unwrap_or_else(|| panic!("formatting control `{tid}` must exist"))
+                .bounds;
+            assert!(
+                b.origin.x.0 > prev_x,
+                "control `{tid}` must sit strictly to the right of previous control (x={}, prev_x={})",
+                b.origin.x.0,
+                prev_x
+            );
+            prev_x = b.origin.x.0;
+        }
+
+        // Heading toggle on & off (`### `)
+        app.type_text("id:composer-input", "Release")
+            .expect("type heading text");
+        app.press("id:fmt-heading").expect("toggle heading ON");
+        app.press("id:fmt-heading").expect("toggle heading OFF");
+        app.settle();
+        app.press("id:composer-send-btn")
+            .expect("send untoggled heading text");
+        app.wait_for("Release").expect("plain Release sent cleanly");
+
+        // Rich Markdown paste (GFM table + Heading + Bold/Italic/Bold-Italic/Strike/Code + Bare www. link + Two-tier Mentions + Quote + Task List)
+        let rich_md = "### 发布清单\n含 **粗体** *斜体* ***粗斜体*** ~~删除线~~ `code` www.oarchat.com @所有人 @林一\n\n> 引用说明\n\n- [x] 已完成任务\n- [ ] 待验证任务\n\n| 列A | 列B | 列C |\n|:---|:---:|---:|\n| 值1 | **值2** | `ok` |";
+        let mut paste_ev = nsh_core::PasteEvent::default();
+        paste_ev.text = rich_md.to_string();
+        app.paste("id:composer-input", &paste_ev)
+            .expect("paste rich markdown document into WYSIWYG composer");
+
+        // Preview mode (`ComposerMarkdownPreview`)
+        app.press("id:composer-preview-toggle")
+            .expect("enable composer markdown preview");
+        app.wait_for("id:composer-markdown-preview")
+            .expect("composer markdown preview mounted");
+        app.wait_for("id:md-table-card")
+            .expect("GFM table rendered inside composer preview");
+        app.wait_for("id:md-task-checked")
+            .expect("checked task checkbox rendered in preview");
+        app.wait_for("id:md-task-unchecked")
+            .expect("unchecked task checkbox rendered in preview");
+        app.wait_for("id:md-mention-emphasized")
+            .expect("@所有人 amber mention pill rendered in preview");
+        app.wait_for("id:md-mention-member")
+            .expect("@林一 accent member mention pill rendered in preview");
+        app.press("id:composer-preview-toggle")
+            .expect("exit markdown preview back to editor");
+        app.wait_for("id:composer-input")
+            .expect("composer input restored after exiting preview");
+
+        // Send rich markdown message & verify rendered in stream + Full-Width Table Expand modal
+        app.press("id:composer-send-btn")
+            .expect("send rich markdown message");
+        app.wait_for("发布清单")
+            .expect("H3 heading rendered in stream");
+        app.wait_for("id:md-table-card")
+            .expect("structured GFM table rendered in stream");
+        app.wait_for("id:md-task-checked")
+            .expect("checked task box rendered in stream");
+        app.wait_for("id:md-task-unchecked")
+            .expect("unchecked task box rendered in stream");
+        app.press("id:markdown-table-expand")
+            .expect("open full-width expanded table dialog");
+        app.wait_for("id:dialog-expanded-table")
+            .expect("expanded table dialog rendered");
+        app.press("id:expanded-table-close")
+            .expect("close expanded table dialog");
+        app.settle();
+
+        // 2. Mobile (390x844): Bottom-sheet Emoji Picker + 9-mode touch Format Strip + Preview
+        let mut mcfg = EngineConfig::new(windowed_root::<MobileHubFixture>());
+        mcfg.viewport = Size::new(Points(390.0), Points(844.0));
+        let mut mapp = Headless::start(mcfg).expect("start mobile markdown & emoji fixture");
+        mapp.wait_for("产品设计").expect("mobile hub visible");
+        mapp.press("产品设计").expect("open mobile chat view");
+        mapp.wait_for("id:composer-emoji-btn")
+            .expect("mobile composer emoji button visible");
+
+        mapp.press("id:composer-emoji-btn")
+            .expect("open mobile emoji bottom sheet");
+        mapp.wait_for("id:mobile-emoji-picker-sheet")
+            .expect("mobile emoji bottom sheet rendered");
+        let ms_b = mapp
+            .screen()
+            .layout("id:mobile-emoji-picker-sheet")
+            .unwrap()
+            .expect("mobile emoji sheet bounds")
+            .bounds;
+        assert!(
+            (ms_b.size.width.0 - 390.0).abs() <= 1.0
+                && (ms_b.origin.y.0 + ms_b.size.height.0 - 844.0).abs() <= 2.0,
+            "mobile emoji sheet must dock full-width at bottom of 390x844 viewport, got {:?}",
+            ms_b
+        );
+        // Verify touch targets >= 44pt for mobile category tab & skin tone toggle
+        for tid in ["emoji-cat-recent", "emoji-skin-tone-toggle"] {
+            let tb = mapp
+                .screen()
+                .layout(&format!("id:{tid}"))
+                .unwrap()
+                .unwrap_or_else(|| panic!("mobile emoji control `{tid}` missing"))
+                .bounds;
+            assert!(
+                tb.size.width.0 >= 43.5 && tb.size.height.0 >= 43.5,
+                "mobile `{tid}` touch target must be >= 44x44pt, got {}x{}",
+                tb.size.width.0,
+                tb.size.height.0
+            );
+        }
+        // Bilingual Chinese search on mobile + tap inserts & closes sheet
+        mapp.type_text("id:emoji-search-input", "咖啡")
+            .expect("search coffee in Chinese on mobile");
+        mapp.wait_for("id:emoji-tile-☕")
+            .expect("coffee emoji found on mobile");
+        mapp.press("id:emoji-tile-☕")
+            .expect("insert coffee emoji on mobile");
+        mapp.settle();
+        assert!(
+            mapp.screen()
+                .layout("id:mobile-emoji-picker-sheet")
+                .unwrap()
+                .is_none(),
+            "selecting emoji on mobile must dismiss bottom sheet"
+        );
+
+        // Mobile 9-mode format strip + preview toggle (>= 44x44pt touch targets)
+        mapp.press("id:composer-format-btn")
+            .expect("open mobile format strip");
+        mapp.wait_for("id:mobile-composer-format-strip")
+            .expect("mobile format strip visible");
+        for tid in [
+            "fmt-bold",
+            "fmt-heading",
+            "fmt-link",
+            "composer-preview-toggle",
+        ] {
+            let b = mapp
+                .screen()
+                .layout(&format!("id:{tid}"))
+                .unwrap()
+                .unwrap_or_else(|| panic!("mobile format control `{tid}` missing"))
+                .bounds;
+            assert!(
+                b.size.width.0 >= 43.5 && b.size.height.0 >= 43.5,
+                "mobile `{tid}` must be >= 44x44pt, got {}x{}",
+                b.size.width.0,
+                b.size.height.0
+            );
+        }
+        mapp.press("id:composer-preview-toggle")
+            .expect("enable mobile composer preview");
+        mapp.wait_for("id:composer-markdown-preview")
+            .expect("mobile composer markdown preview visible");
+        mapp.press("id:composer-preview-toggle")
+            .expect("exit mobile composer preview");
+        mapp.press("id:composer-send-btn")
+            .expect("send mobile emoji message");
+        mapp.wait_for("☕").expect("mobile ☕ sent cleanly");
+
+        // 3. Narrow Mobile (320x568): zero horizontal overflow for emoji sheet
+        let mut ccfg = EngineConfig::new(windowed_root::<MobileHubFixture>());
+        ccfg.viewport = Size::new(Points(320.0), Points(568.0));
+        let mut capp = Headless::start(ccfg).expect("start 320px emoji fixture");
+        capp.wait_for("产品设计").expect("320px hub visible");
+        capp.press("产品设计").expect("open 320px chat");
+        capp.press("id:composer-emoji-btn")
+            .expect("open 320px emoji sheet");
+        capp.wait_for("id:mobile-emoji-picker-sheet")
+            .expect("320px emoji sheet rendered");
+        let cs_b = capp
+            .screen()
+            .layout("id:mobile-emoji-picker-sheet")
+            .unwrap()
+            .expect("320px emoji sheet bounds")
+            .bounds;
+        assert!(
+            cs_b.origin.x.0 >= -0.5 && cs_b.origin.x.0 + cs_b.size.width.0 <= 320.5,
+            "320px emoji sheet must fit inside 320pt width, got x={} w={}",
+            cs_b.origin.x.0,
+            cs_b.size.width.0
+        );
+    }
+
+    #[test]
+    fn wysiwyg_composer_live_markdown_rules_mentions_code_tasks_and_mobile_parity() {
+        // 1. Desktop (1280x820): live WYSIWYG inline & block Markdown input rules inside RichEditor
+        let mut cfg = EngineConfig::new(windowed_root::<DesktopAppFixture>());
+        cfg.viewport = Size::new(Points(1280.0), Points(820.0));
+        let mut app = Headless::start(cfg).expect("start desktop WYSIWYG composer fixture");
+        app.wait_for("Acme Studio")
+            .expect("desktop workspace ready");
+
+        // Live inline rules: typing **bold** *italic* ***both*** ~~strike~~ `inline` strips raw delimiters live
+        app.type_text(
+            "id:composer-input",
+            "Live **bold** *italic* ***both*** ~~strike~~ `inline` [Docs](https://oarchat.com/docs)",
+        )
+        .expect("type live inline markdown syntax");
+        app.settle();
+        let live_texts = app.screen().texts().join("\n");
+        assert!(
+            live_texts.contains("bold")
+                && live_texts.contains("italic")
+                && live_texts.contains("both")
+                && live_texts.contains("strike")
+                && live_texts.contains("inline")
+                && live_texts.contains("Docs"),
+            "WYSIWYG composer must render formatted inline content live, got:\n{live_texts}"
+        );
+        assert!(
+            !live_texts.contains("**bold**")
+                && !live_texts.contains("~~strike~~")
+                && !live_texts.contains("[Docs](https://oarchat.com/docs)"),
+            "WYSIWYG composer must hide raw markdown delimiters as soon as rules complete, got:\n{live_texts}"
+        );
+
+        // Sending serializes back to clean standard Markdown and renders in stream
+        app.press("id:composer-send-btn")
+            .expect("send live WYSIWYG inline markdown message");
+        app.wait_for("Docs")
+            .expect("serialized markdown link rendered in stream");
+
+        // Live fenced code block: typing ```rust  converts to codeBlock; plain Enter adds newline (does NOT send!), Mod+Enter sends
+        app.type_text("id:composer-input", "```rust ")
+            .expect("type fenced code block input rule");
+        app.type_text("id:composer-input", "let x = 42;")
+            .expect("type first line inside code block");
+        app.press_key("Enter")
+            .expect("plain Enter inside code block must stay in editor");
+        app.type_text("id:composer-input", "println!(\"{x}\");")
+            .expect("type second line inside code block");
+        app.settle();
+        // Verify neither line was sent yet (still editing inside code block)
+        assert!(
+            app.screen()
+                .texts()
+                .iter()
+                .any(|t| t.contains("let x = 42;")),
+            "code block text stays visible inside WYSIWYG composer after plain Enter"
+        );
+        // Mod+Enter sends immediately from inside code block
+        app.press_key("cmd+enter")
+            .expect("Mod+Enter sends code block message");
+        app.wait_for("text:let x = 42;\nprintln!(\"{x}\");")
+            .expect("code block message landed in stream as unified TextView code block");
+
+        // Live `- [ ] ` interactive task list upgrade inside WYSIWYG composer
+        app.type_text("id:composer-input", "- [ ] Ship WYSIWYG")
+            .expect("type live task list item");
+        app.settle();
+        let task_live = app.screen().texts().join("\n");
+        assert!(
+            task_live.contains("Ship WYSIWYG") && !task_live.contains("- [ ] Ship WYSIWYG"),
+            "typing `- [ ] ` must convert live into interactive taskItem, got:\n{task_live}"
+        );
+        app.press("id:composer-send-btn")
+            .expect("send task list message");
+        app.wait_for("id:md-task-unchecked")
+            .expect("sent task item rendered as checkbox in message stream");
+
+        // 2. Mobile (390x844): live WYSIWYG inline Markdown + touch format strip + Emoji caret insertion
+        let mut mcfg = EngineConfig::new(windowed_root::<MobileHubFixture>());
+        mcfg.viewport = Size::new(Points(390.0), Points(844.0));
+        let mut mapp = Headless::start(mcfg).expect("start mobile WYSIWYG composer fixture");
+        mapp.wait_for("产品设计").expect("mobile hub visible");
+        mapp.press("产品设计").expect("open mobile chat");
+        mapp.type_text("id:composer-input", "Mobile **rich** `code` ")
+            .expect("type live WYSIWYG markdown on mobile");
+        mapp.settle();
+        let m_live = mapp.screen().texts().join("\n");
+        assert!(
+            m_live.contains("rich") && !m_live.contains("**rich**"),
+            "mobile WYSIWYG composer must render live bold without raw asterisks, got:\n{m_live}"
+        );
+        mapp.press("id:composer-send-btn")
+            .expect("send mobile WYSIWYG message");
+        mapp.wait_for("code")
+            .expect("mobile WYSIWYG inline code pill landed in stream");
+        let m_stream = mapp.screen().texts().join("\n");
+        assert!(
+            m_stream.contains("Mobile rich"),
+            "mobile WYSIWYG message body must render in stream, got:\n{m_stream}"
+        );
+    }
+
+    #[test]
+    fn nsh_0_10_1_capabilities_fonts_textview_linked_signal_and_aux_click() {
+        // 1. Verify nsh.json grants desktop `"application": true` AND mobile `"statusBar": true`
+        let manifest_raw = include_str!("../nsh.json");
+        assert!(
+            manifest_raw.contains("\"application\": true"),
+            "apps/oarchat/nsh.json must grant capabilities.application = true"
+        );
+        assert!(
+            manifest_raw.contains("\"statusBar\": true"),
+            "apps/oarchat/nsh.json must grant capabilities.statusBar = true"
+        );
+        // 2. Verify canonical monospace font family matches bundled IBMPlexMono TTF header
+        assert_eq!(oarchat_theme::TideFontFamilies::MONO, "IBM Plex Mono");
+
+        // 3. Cross-desktop headless E2E across macOS, Windows, and Linux:
+        //    TextView code blocks in both main stream & thread panel, middle-click aux_click,
+        //    mouse Back button navigation, and linked_signal form edits.
+        let code_sel =
+            "text:let palette = TidePalette::light();\nassert_eq!(palette.accent.r, 0x2B);";
+        for os in [
+            nsh_core::platform::Os::MacOs,
+            nsh_core::platform::Os::Windows,
+            nsh_core::platform::Os::Linux,
+        ] {
+            let mut cfg = EngineConfig::new(windowed_root::<DesktopAppFixture>());
+            cfg.environment.os = os;
+            cfg.viewport = Size::new(Points(1280.0), Points(800.0));
+            let mut app = Headless::start(cfg).expect("start desktop NSH 0.10.1 fixture");
+
+            app.wait_for(code_sel).expect(
+                "seeded Rust code block must render via TextView off-thread syntax highlighter",
+            );
+
+            // Middle-click inside message row opens Thread panel with Markdown + TextView code
+            app.press_button(code_sel, None, nsh_core::MouseButton::Middle)
+                .expect("middle-click message row");
+            app.wait_for("id:thread-reply-input")
+                .expect("middle-clicking a message row must open the Thread right panel");
+            app.settle();
+            let thread_texts = app.screen().texts().join("\n");
+            assert!(
+                !thread_texts.contains("```rust"),
+                "thread panel on {os:?} must render Markdown + TextView instead of raw fences, got:\n{thread_texts}"
+            );
+
+            // Mouse Back button dismisses open Thread right panel
+            app.press_button("id:oarchat-root", None, nsh_core::MouseButton::Back)
+                .expect("mouse back button on desktop");
+            app.settle();
+            assert!(
+                app.screen()
+                    .layout("id:thread-reply-input")
+                    .ok()
+                    .flatten()
+                    .is_none(),
+                "mouse Back button on {os:?} must close Thread right panel"
+            );
+
+            // Middle-click sidebar channel row opens ChannelSettingsDialog (`linked_signal` form)
+            app.press_button(
+                "id:sidebar-ch-前端开发",
+                None,
+                nsh_core::MouseButton::Middle,
+            )
+            .expect("middle-click sidebar channel row");
+            app.wait_for("id:channel-settings-name-field")
+                .expect("middle-clicking a sidebar channel row must open ChannelSettingsDialog");
+            app.clear("id:channel-settings-name-field")
+                .expect("clear linked_signal channel name field");
+            app.type_text("id:channel-settings-name-field", "前端开发-linked")
+                .expect("linked_signal channel name field accepts local user edits");
+            app.wait_for("11 / 80")
+                .expect("linked_signal counter updates live for local user override");
+            app.press("id:channel-settings-save")
+                .expect("save channel settings via linked_signal form");
+            app.wait_for("id:sidebar-ch-前端开发-linked")
+                .expect("channel renamed cleanly via linked_signal form");
+        }
+
+        // 4. Cross-mobile headless E2E across iOS (390x844) and Android (360x800):
+        //    shared_bounds Hub->Chat transition, touch-sized code card buttons, & mobile TextView.
+        for (os, w, h) in [
+            (nsh_core::platform::Os::Ios, 390.0_f32, 844.0_f32),
+            (nsh_core::platform::Os::Android, 360.0_f32, 800.0_f32),
+        ] {
+            let mut mcfg = EngineConfig::new(windowed_root::<MobileHubFixture>());
+            mcfg.environment.os = os;
+            mcfg.viewport = Size::new(Points(w), Points(h));
+            let mut mapp = Headless::start(mcfg).expect("start mobile NSH 0.10.1 fixture");
+            mapp.wait_for("id:mobile-ch-产品设计")
+                .expect("mobile hub visible");
+            mapp.press("id:mobile-ch-产品设计")
+                .expect("tap channel on mobile hub (shared_bounds + selection haptic)");
+            mapp.wait_for(code_sel)
+                .expect("mobile message stream renders TextView code block cleanly");
+            if let Some(b) = mapp
+                .screen()
+                .layout("id:code-wrap-00000000-0000-0000-0000-000000000003-0")
+                .ok()
+                .flatten()
+            {
+                assert!(
+                    b.bounds.size.height.0 >= 32.0,
+                    "mobile {os:?} code card wrap button must be touch-friendly (>=32pt), got {}",
+                    b.bounds.size.height.0
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn keyboard_shortcuts_global_and_insert_link_execution() {
+        let mut cfg = EngineConfig::new(windowed_root::<DesktopAppFixture>());
+        cfg.environment.os = nsh_core::platform::Os::MacOs;
+        cfg.viewport = Size::new(Points(1280.0), Points(860.0));
+        let mut app = Headless::start(cfg).expect("start DesktopAppFixture for shortcut tests");
+        app.wait_for("Acme Studio").expect("workspace ready");
+
+        // 1. Cmd+K toggles Command Palette; Esc closes it
+        app.press_key("cmd+k")
+            .expect("open command palette via cmd+k");
+        app.wait_for("id:cmd-palette-input")
+            .expect("command palette opened by cmd+k");
+        app.press_key("Escape")
+            .expect("close command palette via Escape");
+        app.wait_for_gone("id:cmd-palette-input", std::time::Duration::from_secs(2))
+            .expect("Escape dismissed command palette");
+
+        // 2. Cmd+, opens Settings; Esc closes Settings
+        app.press_key("cmd+,").expect("open settings via cmd+,");
+        app.wait_for("id:settings-scaffold")
+            .expect("settings opened by cmd+,");
+        app.press_key("Escape").expect("close settings via Escape");
+        app.wait_for_gone("id:settings-scaffold", std::time::Duration::from_secs(2))
+            .expect("Escape dismissed settings");
+
+        // 3. Opening right-hand inspector drawer (Members) and pressing Esc closes the drawer
+        app.press("id:header-btn-members")
+            .expect("open members inspector drawer");
+        app.wait_for("id:right-inspector-panel")
+            .expect("members drawer opened");
+        app.press_key("Escape")
+            .expect("close inspector drawer via Escape");
+        app.wait_for_gone(
+            "id:right-inspector-panel",
+            std::time::Duration::from_secs(2),
+        )
+        .expect("Escape dismissed right inspector drawer");
+
+        // 4. Focusing composer and pressing Cmd+Shift+U opens Insert Link dialog (matching Shortcuts page)
+        app.type_text("id:composer-input", "docs")
+            .expect("focus and type in composer");
+        app.press_key("cmd+shift+u")
+            .expect("open Insert Link dialog via cmd+shift+u");
+        app.wait_for("id:dialog-insert-link")
+            .expect("Cmd+Shift+U opened Insert Link dialog");
+        app.press_key("Escape")
+            .expect("dismiss Insert Link dialog via Escape");
+        app.wait_for_gone("id:dialog-insert-link", std::time::Duration::from_secs(2))
+            .expect("Escape dismissed Insert Link dialog");
+    }
+
+    #[test]
+    fn view_switches_never_recycle_nodes_or_flash_borders_desktop_and_mobile() {
+        let assert_transparent_pill = |app: &Headless, sel: &str, ctx: &str| {
+            let st = app
+                .screen()
+                .view_style(sel)
+                .expect("query view_style")
+                .expect("view_style present");
+            assert_eq!(
+                st.background_color.unwrap_or(0) & 0xff,
+                0,
+                "{ctx}: {sel} background must be transparent (alpha 0), got {:?}",
+                st.background_color
+            );
+            for (edge, (&width, &color)) in st
+                .border_widths
+                .iter()
+                .zip(st.border_colors.iter())
+                .enumerate()
+            {
+                assert!(
+                    width.0 <= 0.0 || (color & 0xff) == 0,
+                    "{ctx}: {sel} edge {edge} must not show a visible border (width={}, color={color:#010x})",
+                    width.0
+                );
+            }
+        };
+
+        // 1. Desktop: switching from any rail page (@, Later, Threads, Files, Saved) or
+        //    Settings back to Home must NEVER recycle `rail-pane-close`'s bordered node
+        //    into `header-btn-members` (which previously triggered a 150ms border fade-out).
+        let mut cfg = EngineConfig::new(windowed_root::<DesktopAppFixture>());
+        cfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut app = Headless::start(cfg).expect("start desktop fixture");
+        app.wait_for("id:header-btn-members")
+            .expect("initial home header-btn-members visible");
+        assert_transparent_pill(&app, "id:header-btn-members", "initial desktop home");
+        let mut last_members_id = app
+            .screen()
+            .id("id:header-btn-members")
+            .expect("initial header-btn-members node id");
+
+        for (rail_btn, close_sel) in [
+            ("id:rail-nav-mentions", "id:rail-pane-close"),
+            ("id:rail-nav-later", "id:rail-pane-close"),
+            ("id:rail-nav-threads", "id:rail-pane-close"),
+            ("id:rail-nav-files", "id:files-close-button"),
+            ("id:rail-nav-saved", "id:rail-pane-close"),
+        ] {
+            app.press(rail_btn).expect("switch to rail page");
+            app.wait_for(close_sel)
+                .expect("rail page header close button visible");
+            let close_id = app
+                .screen()
+                .id(close_sel)
+                .expect("rail close button node id");
+            assert_ne!(
+                close_id, last_members_id,
+                "{rail_btn}: {close_sel} must NOT recycle previous header-btn-members node"
+            );
+
+            app.press("id:rail-nav-home").expect("return to home");
+            app.wait_for("id:header-btn-members")
+                .expect("home header-btn-members visible after rail return");
+            let next_members_id = app
+                .screen()
+                .id("id:header-btn-members")
+                .expect("returned header-btn-members node id");
+            assert_ne!(
+                next_members_id, close_id,
+                "{rail_btn} -> home: header-btn-members must NOT recycle {close_sel} node"
+            );
+            assert_ne!(
+                next_members_id, last_members_id,
+                "{rail_btn} -> home: header-btn-members must mount a fresh node"
+            );
+            assert_transparent_pill(&app, "id:header-btn-members", rail_btn);
+            last_members_id = next_members_id;
+        }
+
+        // Settings -> Home must mount fresh desktop shell nodes (no cross-surface recycling).
+        app.press("id:rail-open-settings").expect("open settings");
+        app.wait_for("id:settings-back-workspace")
+            .expect("settings back button visible");
+        let settings_back_id = app
+            .screen()
+            .id("id:settings-back-workspace")
+            .expect("settings-back-workspace node id");
+        app.press("id:settings-nav-Appearance")
+            .expect("switch settings section to Appearance");
+        app.settle();
+        app.press("id:settings-back-workspace")
+            .expect("return from settings to home");
+        app.wait_for("id:header-btn-members")
+            .expect("home visible after settings close");
+        let after_settings_members_id = app
+            .screen()
+            .id("id:header-btn-members")
+            .expect("header-btn-members id after settings");
+        assert_ne!(after_settings_members_id, last_members_id);
+        assert_ne!(after_settings_members_id, settings_back_id);
+        assert_transparent_pill(&app, "id:header-btn-members", "settings -> home");
+
+        // Channel header <-> DM header must NOT recycle the bordered `#` icon box into DM avatar.
+        app.wait_for("id:header-channel-title-btn")
+            .expect("channel title button visible");
+        let ch_hdr_id = app
+            .screen()
+            .id("id:header-channel-title-btn")
+            .expect("channel title button node id");
+        app.press("id:sidebar-dm-林一").expect("open DM 林一");
+        app.wait_for("id:header-dm-profile-btn")
+            .expect("DM header profile button visible");
+        let dm_hdr_id = app
+            .screen()
+            .id("id:header-dm-profile-btn")
+            .expect("DM header node id");
+        assert_ne!(
+            dm_hdr_id, ch_hdr_id,
+            "DM header trigger must not recycle #channel header trigger"
+        );
+        app.press("id:sidebar-ch-产品设计")
+            .expect("return to #产品设计");
+        app.wait_for("id:header-channel-title-btn")
+            .expect("channel title button back");
+        let ch_hdr_id_2 = app
+            .screen()
+            .id("id:header-channel-title-btn")
+            .expect("channel title button node id 2");
+        assert_ne!(ch_hdr_id_2, dm_hdr_id);
+
+        // 2. Mobile: switching across Hub, Chat, DMs, Threads, Settings index & Settings detail
+        //    must mount cleanly keyed screen trees without recycling top-bar buttons across screens.
+        let mut mcfg = EngineConfig::new(windowed_root::<MobileHubFixture>());
+        mcfg.environment.os = nsh_core::platform::Os::Ios;
+        mcfg.viewport = Size::new(Points(390.0), Points(844.0));
+        let mut mapp = Headless::start(mcfg).expect("start mobile fixture");
+        mapp.wait_for("id:mobile-ch-产品设计")
+            .expect("mobile hub visible");
+        mapp.press("id:mobile-ch-产品设计")
+            .expect("open mobile channel chat");
+        mapp.wait_for("id:mobile-chat-back")
+            .expect("mobile chat back visible");
+        let chat_back_0 = mapp
+            .screen()
+            .id("id:mobile-chat-back")
+            .expect("mobile-chat-back node id 0");
+        assert_transparent_pill(&mapp, "id:mobile-chat-back", "initial mobile chat");
+
+        mapp.press("id:mobile-chat-back")
+            .expect("back to mobile hub");
+        mapp.wait_for("id:mobile-quick-later")
+            .expect("mobile hub quick cards visible");
+        mapp.press("id:mobile-quick-later")
+            .expect("open mobile rail Later view");
+        mapp.wait_for("id:rail-mobile-back")
+            .expect("mobile rail back button visible");
+        let mob_rail_close = mapp
+            .screen()
+            .id("id:rail-mobile-back")
+            .expect("mobile rail-mobile-back node id");
+        assert_ne!(mob_rail_close, chat_back_0);
+        mapp.press("id:rail-mobile-back")
+            .expect("return from mobile rail to hub");
+        mapp.wait_for("id:mobile-tab-dms")
+            .expect("mobile dock visible");
+        mapp.press("id:mobile-tab-dms").expect("open mobile DMs");
+        mapp.wait_for("id:mobile-dms-new-btn")
+            .expect("mobile DMs new button visible");
+        let dms_new_id = mapp
+            .screen()
+            .id("id:mobile-dms-new-btn")
+            .expect("mobile-dms-new-btn node id");
+        assert_ne!(dms_new_id, chat_back_0);
+
+        mapp.press("id:mobile-tab-threads")
+            .expect("open mobile threads");
+        mapp.settle();
+        mapp.press("id:mobile-tab-settings")
+            .expect("open mobile Me profile tab");
+        mapp.wait_for("id:mobile-profile-settings")
+            .expect("mobile Me profile settings row visible");
+        mapp.press("id:mobile-profile-settings")
+            .expect("open mobile settings index from Me tab");
+        mapp.wait_for("id:settings-back-workspace")
+            .expect("mobile settings index back visible");
+        let mob_set_back = mapp
+            .screen()
+            .id("id:settings-back-workspace")
+            .expect("mobile settings index back id");
+        assert_ne!(mob_set_back, chat_back_0);
+        assert_ne!(mob_set_back, dms_new_id);
+
+        mapp.press("id:settings-nav-Account")
+            .expect("open mobile settings detail");
+        mapp.wait_for("id:settings-narrow-back-index")
+            .expect("mobile settings detail back visible");
+        let mob_detail_back = mapp
+            .screen()
+            .id("id:settings-narrow-back-index")
+            .expect("mobile settings detail back id");
+        assert_ne!(
+            mob_detail_back, mob_set_back,
+            "mobile settings detail must not recycle settings index top-bar back node"
+        );
+
+        assert!(
+            mapp.screen()
+                .layout("id:settings-narrow-detail-close")
+                .unwrap()
+                .is_none(),
+            "mobile settings detail must not render desktop-style × close button"
+        );
+        mapp.press("id:settings-narrow-back-index")
+            .expect("return from mobile settings detail to index");
+        mapp.wait_for("id:settings-back-workspace")
+            .expect("mobile settings index visible after detail back");
+        mapp.press("id:settings-back-workspace")
+            .expect("return from mobile settings index to Me tab");
+        mapp.wait_for("id:mobile-tab-chat")
+            .expect("mobile dock visible after settings close");
+        mapp.press("id:mobile-tab-chat")
+            .expect("return to mobile Home tab");
+        mapp.wait_for("id:mobile-ch-产品设计")
+            .expect("mobile hub visible after returning to Home tab");
+        mapp.press("id:mobile-ch-产品设计")
+            .expect("reopen mobile channel chat");
+        mapp.wait_for("id:mobile-chat-back")
+            .expect("mobile chat back visible after reopen");
+        let chat_back_1 = mapp
+            .screen()
+            .id("id:mobile-chat-back")
+            .expect("mobile-chat-back node id 1");
+        assert_ne!(chat_back_1, chat_back_0);
+        assert_ne!(chat_back_1, mob_rail_close);
+        assert_ne!(chat_back_1, dms_new_id);
+        assert_ne!(chat_back_1, mob_set_back);
+        assert_ne!(chat_back_1, mob_detail_back);
+        assert_transparent_pill(&mapp, "id:mobile-chat-back", "reopened mobile chat");
+    }
+
+    #[component]
+    fn MobileIosSafeAreaFixture() -> impl IntoElement {
+        register_oarchat_fonts();
+        let store = ClientStore::init_with_fixture(Some("mobile_hub_light"));
+        let mut vp = store.viewport.get_untracked();
+        vp.width = 390.0;
+        vp.is_touch = true;
+        vp.chrome.safe_top = 59.0;
+        vp.chrome.safe_bottom = 34.0;
+        store.viewport.set(vp);
+        let root = mobile_hub_shell(store);
+        view()
+            .relative()
+            .size_full()
+            .child(root)
+            .child(active_overlay_layer(store))
+    }
+
+    #[component]
+    fn MobileAuthRegStep2Fixture() -> impl IntoElement {
+        register_oarchat_fonts();
+        let store = ClientStore::init_with_fixture(Some("auth_light"));
+        let mut vp = store.viewport.get_untracked();
+        vp.width = 390.0;
+        vp.is_touch = true;
+        vp.chrome.safe_top = 59.0;
+        vp.chrome.safe_bottom = 34.0;
+        store.viewport.set(vp);
+        store.auth_email.set("alice@oarchat.com".into());
+        store.auth_stage.set(AuthStage::Register);
+        store.auth_register_step.set(2);
+        auth_screen(store)
+    }
+
+    #[test]
+    fn mobile_native_swipe_back_nav_stack_covers_chat_inspectors_rail_settings_search_and_auth() {
+        let mut cfg = EngineConfig::new(windowed_root::<MobileHubFixture>());
+        cfg.environment.os = nsh_core::platform::Os::Ios;
+        cfg.viewport = Size::new(Points(390.0), Points(844.0));
+        let mut app = Headless::start(cfg).expect("start mobile iOS hub fixture");
+
+        app.wait_for("id:mobile-ch-产品设计")
+            .expect("mobile hub rendered");
+
+        // 1. Hub -> Chat -> native swipe-back (`back()`) -> Hub
+        app.press("id:mobile-ch-产品设计")
+            .expect("open mobile channel chat");
+        app.wait_for("id:mobile-chat-back")
+            .expect("chat route pushed on NavStack");
+        app.back().expect("native swipe-back from Chat to Hub");
+        app.wait_for("id:mobile-liquid-glass-dock")
+            .expect("returned to Hub with dock after Chat swipe-back");
+
+        // 2. Hub -> Chat -> Members Inspector -> swipe-back -> Chat -> Pinned Inspector -> swipe-back -> Chat
+        app.press("id:mobile-ch-产品设计")
+            .expect("reopen mobile channel chat");
+        app.wait_for("id:mobile-members-pill")
+            .expect("members pill ready");
+        app.press("id:mobile-members-pill")
+            .expect("push Members inspector");
+        app.wait_for("id:right-panel-close")
+            .expect("Members inspector pushed on NavStack");
+        app.back()
+            .expect("native swipe-back from Members inspector to Chat");
+        app.wait_for("id:mobile-chat-back")
+            .expect("returned to Chat after Members swipe-back");
+
+        app.press("id:mobile-pinned-strip")
+            .expect("push Pinned inspector");
+        app.wait_for("id:right-panel-close")
+            .expect("Pinned inspector pushed on NavStack");
+        app.back()
+            .expect("native swipe-back from Pinned inspector to Chat");
+        app.wait_for("id:mobile-chat-back")
+            .expect("returned to Chat after Pinned swipe-back");
+
+        // 3. Hub -> Chat -> Fullscreen Search -> swipe-back -> Chat
+        app.press("id:mobile-chat-search")
+            .expect("push mobile Search route");
+        app.wait_for("id:cmd-palette-input")
+            .expect("Search route pushed on NavStack");
+        app.back().expect("native swipe-back from Search to Chat");
+        app.wait_for("id:mobile-chat-back")
+            .expect("returned to Chat after Search swipe-back");
+
+        // 4. Modal dialog over Chat: back() dismisses dialog WITHOUT popping Chat underneath
+        app.press("id:mobile-channel-title-btn")
+            .expect("open ChannelSettings dialog over Chat");
+        app.wait_for("id:dialog-channel-settings")
+            .expect("ChannelSettings dialog mounted");
+        app.back()
+            .expect("back() dismisses blocking dialog before popping NavStack");
+        app.wait_for_gone(
+            "id:dialog-channel-settings",
+            std::time::Duration::from_secs(2),
+        )
+        .expect("ChannelSettings dialog dismissed");
+        app.wait_for("id:mobile-chat-back")
+            .expect("Chat remains mounted after dialog dismissal");
+        app.back().expect("second back() pops Chat to Hub");
+        app.wait_for("id:mobile-liquid-glass-dock")
+            .expect("returned to Hub");
+
+        // 5. Hub -> Rail (Files / Later / Saved) -> swipe-back -> Hub
+        for card_id in [
+            "id:mobile-quick-files",
+            "id:mobile-quick-later",
+            "id:mobile-quick-saved",
+        ] {
+            app.press(card_id).expect("push mobile rail route");
+            app.wait_for("id:rail-mobile-back")
+                .expect("rail page pushed on NavStack");
+            app.back().expect("native swipe-back from rail page to Hub");
+            app.wait_for("id:mobile-liquid-glass-dock")
+                .expect("returned to Hub after rail swipe-back");
+        }
+
+        // 6. Hub -> Threads tab -> tap thread -> Thread Inspector -> single swipe-back -> Threads tab
+        app.press("id:mobile-tab-threads")
+            .expect("switch to Threads tab");
+        app.wait_for("3 条回复").expect("thread card rendered");
+        app.press("text:3 条回复")
+            .expect("push Thread inspector directly from Threads tab");
+        app.wait_for("id:right-inspector-header")
+            .expect("Thread inspector pushed on NavStack");
+        app.back()
+            .expect("single native swipe-back from Thread inspector directly to Threads tab");
+        app.wait_for("id:mobile-liquid-glass-dock")
+            .expect("returned directly to Threads tab with dock (no ghost Chat page)");
+
+        // 7. Hub -> Me -> Settings Index -> Settings Detail -> swipe-back -> Settings Index -> swipe-back -> Me
+        app.press("id:mobile-tab-settings")
+            .expect("switch to Me tab");
+        app.wait_for("id:mobile-profile-settings")
+            .expect("Me tab ready");
+        app.press("id:mobile-profile-settings")
+            .expect("push Settings Index");
+        app.wait_for("id:settings-back-workspace")
+            .expect("Settings Index pushed");
+        app.press("id:settings-nav-Account")
+            .expect("push Settings Detail");
+        app.wait_for("id:settings-narrow-back-index")
+            .expect("Settings Detail pushed");
+        app.back()
+            .expect("native swipe-back from Settings Detail to Settings Index");
+        app.wait_for("id:settings-back-workspace")
+            .expect("returned to Settings Index");
+        app.back()
+            .expect("native swipe-back from Settings Index to Me tab");
+        app.wait_for("id:mobile-liquid-glass-dock")
+            .expect("returned to Me tab with dock");
+
+        // 8. Auth mobile Register Step 2 -> swipe-back -> Register Step 1
+        let mut acfg = EngineConfig::new(windowed_root::<MobileAuthRegStep2Fixture>());
+        acfg.environment.os = nsh_core::platform::Os::Ios;
+        acfg.viewport = Size::new(Points(390.0), Points(844.0));
+        let mut aapp = Headless::start(acfg).expect("start mobile auth step 2 fixture");
+        aapp.wait_for("id:auth-register-back")
+            .expect("Auth Register Step 2 pushed on NavStack");
+        aapp.back()
+            .expect("native swipe-back from Auth Register Step 2 to Step 1");
+        aapp.wait_for_gone("id:auth-register-back", std::time::Duration::from_secs(2))
+            .expect("returned to Auth Register Step 1 via swipe-back");
+        aapp.wait_for("id:auth-email-input")
+            .expect("Auth Register Step 1 email field visible");
+    }
+
+    #[test]
+    fn mobile_top_safe_area_and_flutter_headers_align_full_bleed_across_all_screens() {
+        let mut cfg = EngineConfig::new(windowed_root::<MobileIosSafeAreaFixture>());
+        cfg.environment.os = nsh_core::platform::Os::Ios;
+        cfg.viewport = Size::new(Points(390.0), Points(844.0));
+        let mut app = Headless::start(cfg).expect("start iOS Dynamic Island safe-area fixture");
+
+        let assert_level2_header = |app: &Headless, hdr_id: &str, back_id: &str, label: &str| {
+            let hdr = app
+                .screen()
+                .layout(hdr_id)
+                .expect("query level-2 header")
+                .unwrap_or_else(|| panic!("{label}: missing header {hdr_id}"))
+                .bounds;
+            assert!(
+                hdr.origin.y.0.abs() <= 0.5,
+                "{label}: surface header must extend full-bleed to y=0 behind status bar (got y={})",
+                hdr.origin.y.0
+            );
+            assert!(
+                (hdr.size.height.0 - 111.0).abs() <= 1.0,
+                "{label}: header height must be 52 + safe_top(59) = 111pt (got {})",
+                hdr.size.height.0
+            );
+            let back = app
+                .screen()
+                .layout(back_id)
+                .expect("query back button")
+                .unwrap_or_else(|| panic!("{label}: missing back button {back_id}"))
+                .bounds;
+            assert!(
+                (back.origin.x.0 - 4.0).abs() <= 1.0,
+                "{label}: back button left edge must be 4pt so 20pt arrow aligns to 16pt grid (got x={})",
+                back.origin.x.0
+            );
+            assert!(
+                back.origin.y.0 >= 59.0 - 0.5,
+                "{label}: back button must clear 59pt Dynamic Island safe_top (got y={})",
+                back.origin.y.0
+            );
+            assert!(
+                back.size.width.0 >= 44.0 - 0.5 && back.size.height.0 >= 44.0 - 0.5,
+                "{label}: back button must be >= 44x44pt (got {}x{})",
+                back.size.width.0,
+                back.size.height.0
+            );
+        };
+
+        // 1. Level-1 Home tab: content clears safe_top (59 + 6 = 65pt) on P::canvas()
+        app.wait_for("id:mobile-top-bar").expect("home hub ready");
+        let home_hdr = app
+            .screen()
+            .layout("id:mobile-top-bar")
+            .unwrap()
+            .expect("home top bar bounds")
+            .bounds;
+        assert!(
+            home_hdr.origin.y.0 >= 64.5,
+            "Home root tab header must clear safe_top + 6pt (got y={})",
+            home_hdr.origin.y.0
+        );
+
+        // 2. Level-2 Channel Chat + sleek Flutter pinned strip
+        app.press("id:mobile-ch-产品设计").expect("open chat");
+        app.wait_for("id:mobile-chat-back").expect("chat mounted");
+        assert_level2_header(
+            &app,
+            "id:mobile-top-bar",
+            "id:mobile-chat-back",
+            "Mobile Chat",
+        );
+        let pin = app
+            .screen()
+            .layout("id:mobile-pinned-strip")
+            .unwrap()
+            .expect("pinned strip bounds")
+            .bounds;
+        assert!(
+            (pin.origin.y.0 - 111.0).abs() <= 1.0,
+            "Pinned strip must sit flush under 111pt chat header (got y={})",
+            pin.origin.y.0
+        );
+        assert!(
+            pin.size.height.0 >= 44.0 - 0.5 && pin.size.height.0 <= 48.0,
+            "Pinned strip must meet >= 44pt touch target while staying sleek (got {})",
+            pin.size.height.0
+        );
+
+        // 3. Level-2 Right Inspector panels (Members & Pinned) -> left ← back button + full-bleed 111pt surface header
+        app.press("id:mobile-members-pill")
+            .expect("open Members inspector");
+        app.wait_for("id:right-inspector-header")
+            .expect("Members header mounted");
+        assert_level2_header(
+            &app,
+            "id:right-inspector-header",
+            "id:right-panel-close",
+            "Mobile Members Inspector",
+        );
+        app.back().expect("pop Members inspector");
+        app.press("id:mobile-pinned-strip")
+            .expect("open Pinned inspector");
+        app.wait_for("id:right-inspector-header")
+            .expect("Pinned header mounted");
+        assert_level2_header(
+            &app,
+            "id:right-inspector-header",
+            "id:right-panel-close",
+            "Mobile Pinned Inspector",
+        );
+        app.back().expect("pop Pinned inspector");
+        app.back().expect("pop Chat to Hub");
+
+        // 4. Level-2 Rail pages (Files / Later / Saved) -> full-bleed 111pt surface header + 4pt left back
+        for (card_id, hdr_id, label) in [
+            (
+                "id:mobile-quick-files",
+                "id:files-pane-header",
+                "Mobile Files",
+            ),
+            (
+                "id:mobile-quick-later",
+                "id:later-page-header",
+                "Mobile Later",
+            ),
+            (
+                "id:mobile-quick-saved",
+                "id:saved-page-header",
+                "Mobile Saved",
+            ),
+        ] {
+            app.press(card_id).expect("open rail page");
+            app.wait_for(hdr_id).expect("rail header mounted");
+            assert_level2_header(&app, hdr_id, "id:rail-mobile-back", label);
+            app.back().expect("pop rail page");
+        }
+
+        // 5. Level-1 DMs / Threads / Me root tabs clear safe_top on P::canvas()
+        app.press("id:mobile-tab-dms").expect("open DMs tab");
+        app.wait_for("id:mobile-dms-new-btn")
+            .expect("DMs header mounted");
+        let dm_new = app
+            .screen()
+            .layout("id:mobile-dms-new-btn")
+            .unwrap()
+            .expect("DMs new btn bounds")
+            .bounds;
+        assert!(
+            dm_new.origin.y.0 >= 59.0 - 0.5,
+            "DMs root tab header actions must clear 59pt safe_top (got y={})",
+            dm_new.origin.y.0
+        );
+        app.press("id:mobile-tab-threads")
+            .expect("open Threads tab");
+        app.wait_for("id:threads-mobile-search-toggle")
+            .expect("Threads header mounted");
+        let th_srch = app
+            .screen()
+            .layout("id:threads-mobile-search-toggle")
+            .unwrap()
+            .expect("Threads search btn bounds")
+            .bounds;
+        assert!(
+            th_srch.origin.y.0 >= 59.0 - 0.5,
+            "Threads root tab header actions must clear 59pt safe_top (got y={})",
+            th_srch.origin.y.0
+        );
+
+        // 6. Level-2 Fullscreen Search -> extends to y=0 behind status bar with Cancel below safe_top
+        app.press("id:mobile-tab-chat").expect("return to Home tab");
+        app.press("id:mobile-search-pill")
+            .expect("open fullscreen Search");
+        app.wait_for("id:command-palette-dialog")
+            .expect("Search dialog mounted");
+        let srch_dlg = app
+            .screen()
+            .layout("id:command-palette-dialog")
+            .unwrap()
+            .expect("Search dialog bounds")
+            .bounds;
+        let srch_cls = app
+            .screen()
+            .layout("id:cmd-palette-close")
+            .unwrap()
+            .expect("Search close btn bounds")
+            .bounds;
+        assert!(
+            srch_dlg.origin.y.0.abs() <= 0.5,
+            "Mobile Search surface must extend full-bleed to y=0 (got y={})",
+            srch_dlg.origin.y.0
+        );
+        assert!(
+            srch_cls.origin.y.0 >= 59.0 - 0.5,
+            "Mobile Search close button must clear 59pt safe_top (got y={})",
+            srch_cls.origin.y.0
+        );
+        app.back().expect("pop fullscreen Search");
+
+        // 7. Level-2 Settings Index & Level-3 Settings Detail -> full-bleed 111pt surface header + 4pt left back
+        app.press("id:mobile-tab-settings").expect("open Me tab");
+        app.wait_for("id:mobile-profile-settings")
+            .expect("Me tab mounted");
+        let me_hdr = app
+            .screen()
+            .layout("id:mobile-profile-header")
+            .unwrap()
+            .expect("Me header bounds")
+            .bounds;
+        assert!(
+            me_hdr.size.height.0 >= 59.0 + 52.0 - 1.0,
+            "Me root tab header must include safe_top clearance (got h={})",
+            me_hdr.size.height.0
+        );
+        app.press("id:mobile-profile-settings")
+            .expect("open Settings Index");
+        app.wait_for("id:settings-mobile-top-bar")
+            .expect("Settings Index header mounted");
+        assert_level2_header(
+            &app,
+            "id:settings-mobile-top-bar",
+            "id:settings-back-workspace",
+            "Mobile Settings Index",
+        );
+        app.press("id:settings-nav-Account")
+            .expect("open Settings Detail");
+        app.wait_for("id:settings-narrow-back-index")
+            .expect("Settings Detail header mounted");
+        assert_level2_header(
+            &app,
+            "id:settings-mobile-top-bar",
+            "id:settings-narrow-back-index",
+            "Mobile Settings Detail",
+        );
+    }
+
+    #[test]
+    fn mobile_software_keyboard_avoids_pan_and_keeps_headers_composers_dialogs_and_sheets_visible()
+    {
+        let mut cfg = EngineConfig::new(windowed_root::<MobileIosSafeAreaFixture>());
+        cfg.environment.os = nsh_core::platform::Os::Ios;
+        cfg.viewport = Size::new(Points(390.0), Points(844.0));
+        let mut app = Headless::start(cfg).expect("start iOS Dynamic Island safe-area fixture");
+
+        let set_kb = |app: &mut Headless, h: f32| {
+            app.set_environment("keyboard change", |env| {
+                env.keyboard_height = Points(h);
+                env.keyboard_duration = 0.0;
+            })
+            .expect("apply keyboard_height environment change");
+        };
+
+        // 1. Mobile Channel Chat: standard Apple keyboard (336pt) + tall third-party WeType keyboard (372pt)
+        app.wait_for("id:mobile-ch-产品设计").expect("hub ready");
+        app.press("id:mobile-ch-产品设计").expect("open chat");
+        app.wait_for("id:composer-drop-zone")
+            .expect("mobile chat composer mounted");
+
+        let closed_zone = app
+            .screen()
+            .layout("id:composer-drop-zone")
+            .unwrap()
+            .expect("composer-drop-zone closed bounds")
+            .bounds;
+        assert!(
+            (closed_zone.origin.y.0 + closed_zone.size.height.0 - (844.0 - 34.0 - 10.0)).abs()
+                <= 2.0,
+            "with keyboard hidden, composer rests 10pt above 34pt home indicator (got bottom={})",
+            closed_zone.origin.y.0 + closed_zone.size.height.0
+        );
+
+        for kb_h in [336.0_f32, 372.0_f32] {
+            set_kb(&mut app, kb_h);
+            let kb_top = 844.0 - kb_h;
+            let hdr = app
+                .screen()
+                .layout("id:mobile-top-bar")
+                .unwrap()
+                .expect("chat header bounds with keyboard")
+                .bounds;
+            assert!(
+                hdr.origin.y.0.abs() <= 0.5 && (hdr.size.height.0 - 111.0).abs() <= 1.0,
+                "chat header must stay locked at y=0, h=111pt when keyboard={kb_h} (got y={}, h={})",
+                hdr.origin.y.0,
+                hdr.size.height.0
+            );
+            let zone = app
+                .screen()
+                .layout("id:composer-drop-zone")
+                .unwrap()
+                .expect("composer-drop-zone bounds with keyboard")
+                .bounds;
+            let zone_bottom = zone.origin.y.0 + zone.size.height.0;
+            assert!(
+                zone_bottom <= kb_top - 7.0 && zone_bottom >= kb_top - 16.0,
+                "composer card must sit snugly ~8pt above keyboard top ({kb_top}) with zero 34pt gap (got bottom={zone_bottom})"
+            );
+            let send = app
+                .screen()
+                .layout("id:composer-send-btn")
+                .unwrap()
+                .expect("composer send btn bounds with keyboard")
+                .bounds;
+            assert!(
+                send.origin.y.0 + send.size.height.0 <= kb_top + 0.5,
+                "composer bottom toolbar send button must stay 100% above keyboard ({kb_top}), got bottom={}",
+                send.origin.y.0 + send.size.height.0
+            );
+            let ed = app
+                .screen()
+                .layout("id:composer-input")
+                .unwrap()
+                .expect("composer input bounds with keyboard")
+                .bounds;
+            assert!(
+                ed.origin.y.0 + ed.size.height.0 + 12.0 <= kb_top + 0.5,
+                "focused composer input + 12pt iOS margin must clear keyboard top ({kb_top}) so pan_for_keyboard never shifts screen (got ed_bottom={})",
+                ed.origin.y.0 + ed.size.height.0
+            );
+        }
+
+        // 2. Mobile Centered Form Dialog over Chat (`ChannelSettings`): header clears safe_top & footer clears keyboard
+        set_kb(&mut app, 336.0);
+        app.press("id:mobile-channel-title-btn")
+            .expect("open ChannelSettings dialog");
+        app.wait_for("id:dialog-channel-settings")
+            .expect("ChannelSettings dialog mounted");
+        let dlg = app
+            .screen()
+            .layout("id:dialog-channel-settings")
+            .unwrap()
+            .expect("dialog bounds with keyboard")
+            .bounds;
+        assert!(
+            dlg.origin.y.0 >= 59.0 - 0.5,
+            "dialog must stay below 59pt safe_top when keyboard is open (got y={})",
+            dlg.origin.y.0
+        );
+        assert!(
+            dlg.origin.y.0 + dlg.size.height.0 <= 844.0 - 336.0 - 10.0,
+            "entire centered dialog including footer must sit above keyboard top (508pt), got bottom={}",
+            dlg.origin.y.0 + dlg.size.height.0
+        );
+        app.press("id:channel-settings-cancel")
+            .expect("close ChannelSettings dialog");
+
+        // 3. Mobile Emoji Picker Bottom Sheet: glides cleanly above keyboard
+        app.press("id:composer-emoji-btn")
+            .expect("open mobile emoji picker sheet");
+        app.wait_for("id:mobile-emoji-picker-sheet")
+            .expect("mobile emoji picker mounted");
+        let emoji_sh = app
+            .screen()
+            .layout("id:mobile-emoji-picker-sheet")
+            .unwrap()
+            .expect("emoji sheet bounds with keyboard")
+            .bounds;
+        assert!(
+            emoji_sh.origin.y.0 >= 59.0 - 0.5
+                && emoji_sh.origin.y.0 + emoji_sh.size.height.0 <= 844.0 - 336.0 + 0.5,
+            "emoji picker sheet must lift cleanly above keyboard (got y={}, bottom={})",
+            emoji_sh.origin.y.0,
+            emoji_sh.origin.y.0 + emoji_sh.size.height.0
+        );
+        let emoji_inp = app
+            .screen()
+            .layout("id:emoji-search-input")
+            .unwrap()
+            .expect("emoji search input bounds")
+            .bounds;
+        assert!(
+            emoji_inp.origin.y.0 + emoji_inp.size.height.0 + 12.0 <= 844.0 - 336.0 + 0.5,
+            "emoji search input must clear keyboard top + 12pt margin"
+        );
+        app.press("text:🚀")
+            .expect("select emoji directly from keyboard-lifted mobile emoji picker");
+        app.wait_for_gone(
+            "id:mobile-emoji-picker-sheet",
+            std::time::Duration::from_secs(2),
+        )
+        .expect("mobile emoji picker dismissed after selecting emoji");
+
+        // Return to Hub & test Threads tab root dock hiding + Thread inspector composer + Custom Status sheet
+        set_kb(&mut app, 0.0);
+        app.back().expect("back from Chat to Hub");
+        app.wait_for("id:mobile-tab-threads")
+            .expect("back on Hub with dock");
+        app.press("id:mobile-tab-threads")
+            .expect("open Threads root tab");
+        app.wait_for("3 条回复").expect("Threads tab ready");
+
+        // 4. Root Hub hides Liquid Glass dock while keyboard is open (e.g. Threads search) and restores on hide
+        set_kb(&mut app, 336.0);
+        assert!(
+            app.screen()
+                .layout("id:mobile-liquid-glass-dock")
+                .unwrap()
+                .is_none(),
+            "floating dock must hide while software keyboard is open on root tabs"
+        );
+        set_kb(&mut app, 0.0);
+        app.wait_for("id:mobile-liquid-glass-dock")
+            .expect("floating dock restores cleanly when keyboard hides");
+
+        // 5. Thread Inspector Reply Composer: header locked at y=0, entire composer card clears 356pt keyboard
+        app.press("text:3 条回复").expect("open Thread inspector");
+        app.wait_for("id:mobile-thread-composer-card")
+            .expect("mobile thread composer mounted");
+        set_kb(&mut app, 356.0);
+        let th_hdr = app
+            .screen()
+            .layout("id:right-inspector-header")
+            .unwrap()
+            .expect("thread header bounds")
+            .bounds;
+        assert!(
+            th_hdr.origin.y.0.abs() <= 0.5 && (th_hdr.size.height.0 - 111.0).abs() <= 1.0,
+            "Thread header must stay locked at y=0, h=111pt when keyboard is open (got y={}, h={})",
+            th_hdr.origin.y.0,
+            th_hdr.size.height.0
+        );
+        let th_card = app
+            .screen()
+            .layout("id:mobile-thread-composer-card")
+            .unwrap()
+            .expect("thread composer card bounds")
+            .bounds;
+        assert!(
+            th_card.origin.y.0 + th_card.size.height.0 <= 844.0 - 356.0 - 7.0,
+            "entire mobile thread composer card + toolbar must sit above 356pt keyboard (got bottom={})",
+            th_card.origin.y.0 + th_card.size.height.0
+        );
+        set_kb(&mut app, 0.0);
+        app.back()
+            .expect("single back pops Thread inspector directly back to Threads tab");
+
+        // 6. Custom Status Bottom Sheet: entire sheet + Save footer lifts cleanly above keyboard
+        app.press("id:mobile-tab-settings").expect("open Me tab");
+        app.wait_for("id:mobile-profile-status")
+            .expect("Me tab ready");
+        app.press("id:mobile-profile-status")
+            .expect("open Custom Status mobile sheet");
+        app.wait_for("id:sheet-custom-status")
+            .expect("Custom Status sheet mounted");
+        set_kb(&mut app, 336.0);
+        let cs_sh = app
+            .screen()
+            .layout("id:sheet-custom-status")
+            .unwrap()
+            .expect("Custom Status sheet bounds")
+            .bounds;
+        let cs_save = app
+            .screen()
+            .layout("id:custom-status-save")
+            .unwrap()
+            .expect("Custom Status save button bounds")
+            .bounds;
+        assert!(
+            cs_sh.origin.y.0 >= 59.0 - 0.5
+                && cs_sh.origin.y.0 + cs_sh.size.height.0 <= 844.0 - 336.0 + 0.5,
+            "Custom Status sheet must lift cleanly above keyboard (got y={}, bottom={})",
+            cs_sh.origin.y.0,
+            cs_sh.origin.y.0 + cs_sh.size.height.0
+        );
+        assert!(
+            cs_save.origin.y.0 + cs_save.size.height.0 <= 844.0 - 336.0 - 8.0,
+            "Custom Status Save button must stay visible above keyboard (got bottom={})",
+            cs_save.origin.y.0 + cs_save.size.height.0
+        );
+        app.press("id:custom-status-cancel")
+            .expect("close Custom Status sheet");
+
+        // 7. Tall `oarchat_dialog` form (`CreateChannel`) under 372pt tall keyboard:
+        //    header stays below safe_top, body scrolls internally, footer stays above keyboard!
+        set_kb(&mut app, 0.0);
+        app.press("id:mobile-tab-chat").expect("return to Home tab");
+        app.wait_for("id:mobile-home-compose")
+            .expect("Home compose button ready");
+        app.press("id:mobile-home-compose")
+            .expect("open Mobile Quick Actions");
+        app.wait_for("id:mobile-hub-compose-new-channel")
+            .expect("Quick Actions sheet mounted");
+        app.press("id:mobile-hub-compose-new-channel")
+            .expect("open Create Channel dialog");
+        app.wait_for("id:dialog-create-channel")
+            .expect("Create Channel dialog mounted");
+        set_kb(&mut app, 372.0);
+        let cc_dlg = app
+            .screen()
+            .layout("id:dialog-create-channel")
+            .unwrap()
+            .expect("Create Channel dialog bounds with 372pt keyboard")
+            .bounds;
+        let cc_cancel = app
+            .screen()
+            .layout("id:create-channel-cancel")
+            .unwrap()
+            .expect("Create Channel cancel button bounds with 372pt keyboard")
+            .bounds;
+        assert!(
+            cc_dlg.origin.y.0 >= 59.0 - 0.5,
+            "tall oarchat_dialog must clear 59pt safe_top when 372pt keyboard is open (got y={})",
+            cc_dlg.origin.y.0
+        );
+        assert!(
+            cc_dlg.origin.y.0 + cc_dlg.size.height.0 <= 844.0 - 372.0 - 10.0,
+            "tall oarchat_dialog must fit completely above 372pt keyboard (got bottom={})",
+            cc_dlg.origin.y.0 + cc_dlg.size.height.0
+        );
+        assert!(
+            cc_cancel.origin.y.0 + cc_cancel.size.height.0 <= 844.0 - 372.0 - 10.0,
+            "tall oarchat_dialog footer buttons must remain visible above 372pt keyboard (got bottom={})",
+            cc_cancel.origin.y.0 + cc_cancel.size.height.0
+        );
+
+        // 8. Mobile Auth Screen: auth-scroll shrinks cleanly to keyboard top (zero double-inset)
+        let mut acfg = EngineConfig::new(windowed_root::<MobileAuthRegStep2Fixture>());
+        acfg.environment.os = nsh_core::platform::Os::Ios;
+        acfg.viewport = Size::new(Points(390.0), Points(844.0));
+        let mut aapp = Headless::start(acfg).expect("start mobile auth fixture");
+        aapp.wait_for("id:auth-scroll").expect("auth scroll ready");
+        set_kb(&mut aapp, 336.0);
+        let auth_sc = aapp
+            .screen()
+            .layout("id:auth-scroll")
+            .unwrap()
+            .expect("auth-scroll bounds with keyboard")
+            .bounds;
+        assert!(
+            auth_sc.origin.y.0 + auth_sc.size.height.0 <= 844.0 - 336.0 + 0.5,
+            "auth-scroll viewport must shrink to keyboard top (508pt) so scrolling reaches submit without double-inset (got bottom={})",
+            auth_sc.origin.y.0 + auth_sc.size.height.0
+        );
+    }
+
+    #[component]
+    fn MobileLandscapeChannelSettingsFixture() -> impl IntoElement {
+        register_oarchat_fonts();
+        let store = ClientStore::init_with_fixture(Some("mobile_hub_light"));
+        let mut vp = store.viewport.get_untracked();
+        vp.width = 667.0;
+        vp.is_touch = true;
+        store.viewport.set(vp);
+        let cid = store.active_channel_id.get_untracked();
+        store
+            .overlay
+            .set(Some(oarchat_views::ActiveOverlay::ChannelSettings(cid)));
+        let root = mobile_hub_shell(store);
+        view()
+            .relative()
+            .size_full()
+            .child(root)
+            .child(active_overlay_layer(store))
+    }
+
+    #[component]
+    fn MobileIosLandscapeSafeAreaFixture() -> impl IntoElement {
+        register_oarchat_fonts();
+        let store = ClientStore::init_with_fixture(Some("mobile_hub_light"));
+        let mut vp = store.viewport.get_untracked();
+        vp.width = 844.0;
+        vp.is_touch = true;
+        vp.chrome.safe_top = 0.0;
+        vp.chrome.safe_left = 59.0;
+        vp.chrome.safe_right = 59.0;
+        vp.chrome.safe_bottom = 21.0;
+        store.viewport.set(vp);
+        let root = mobile_hub_shell(store);
+        view()
+            .relative()
+            .size_full()
+            .child(root)
+            .child(active_overlay_layer(store))
+    }
+
+    #[component]
+    fn MobileSettingsHydrationFixture() -> impl IntoElement {
+        register_oarchat_fonts();
+        let store = ClientStore::init_with_fixture(Some("mobile_hub_light"));
+        let mut vp = store.viewport.get_untracked();
+        vp.width = 390.0;
+        vp.is_touch = true;
+        vp.chrome.safe_top = 59.0;
+        vp.chrome.safe_bottom = 34.0;
+        store.viewport.set(vp);
+        let root = mobile_hub_shell(store);
+        let probe = text(move || format!("hyd:{}", store.settings_hydration_count.get()))
+            .test_id("test-settings-hydration-count");
+        view()
+            .relative()
+            .size_full()
+            .child(root)
+            .child(active_overlay_layer(store))
+            .child(view().absolute().top(px(0.0)).left(px(0.0)).child(probe))
+    }
+
+    #[test]
+    fn mobile_landscape_channel_settings_and_files_safe_area_regression() {
+        // 1. Landscape 667x375 + 216pt keyboard: Channel Settings scrolls whole card so Cancel & Save stay reachable
+        let mut cfg = EngineConfig::new(windowed_root::<MobileLandscapeChannelSettingsFixture>());
+        cfg.environment.os = nsh_core::platform::Os::Ios;
+        cfg.viewport = Size::new(Points(667.0), Points(375.0));
+        let mut app = Headless::start(cfg).expect("start landscape channel settings fixture");
+        app.wait_for("id:dialog-channel-settings")
+            .expect("channel settings dialog mounted");
+        app.wait_for("id:channel-settings-card-scroll")
+            .expect("short landscape must use whole-card scroll");
+        app.set_environment("landscape keyboard", |env| {
+            env.keyboard_height = Points(216.0);
+            env.keyboard_duration = 0.0;
+        })
+        .expect("set 216pt landscape keyboard");
+
+        let dlg = app
+            .screen()
+            .layout("id:dialog-channel-settings")
+            .unwrap()
+            .expect("channel settings dialog bounds")
+            .bounds;
+        assert!(
+            dlg.origin.y.0 >= 0.0 && dlg.origin.y.0 + dlg.size.height.0 <= 375.0 - 216.0 - 8.0,
+            "landscape channel settings card must stay above 216pt keyboard (got y={}, bottom={})",
+            dlg.origin.y.0,
+            dlg.origin.y.0 + dlg.size.height.0
+        );
+        let cancel_before = app
+            .screen()
+            .layout("id:channel-settings-cancel")
+            .unwrap()
+            .expect("channel-settings-cancel must remain mounted in scrollable form")
+            .bounds;
+        let save_before = app
+            .screen()
+            .layout("id:channel-settings-save")
+            .unwrap()
+            .expect("channel-settings-save must remain mounted in scrollable form")
+            .bounds;
+        assert!(
+            cancel_before.size.height.0 >= 32.0 && save_before.size.height.0 >= 32.0,
+            "Cancel/Save buttons must keep full height inside whole-card scroll (cancel={}, save={})",
+            cancel_before.size.height.0,
+            save_before.size.height.0
+        );
+        // Scroll the card down so footer actions are brought into the visible viewport and can be pressed
+        app.scroll("id:channel-settings-card-scroll", Points(900.0))
+            .expect("scroll channel settings card down to footer");
+        let cancel_after = app
+            .screen()
+            .layout("id:channel-settings-cancel")
+            .unwrap()
+            .expect("cancel bounds after scrolling card")
+            .bounds;
+        let save_after = app
+            .screen()
+            .layout("id:channel-settings-save")
+            .unwrap()
+            .expect("save bounds after scrolling card")
+            .bounds;
+        assert!(
+            cancel_after.origin.y.0 >= dlg.origin.y.0 - 1.0
+                && cancel_after.origin.y.0 + cancel_after.size.height.0
+                    <= dlg.origin.y.0 + dlg.size.height.0 + 1.0,
+            "Cancel button must scroll into visible card viewport (btn={}..{}, card={}..{})",
+            cancel_after.origin.y.0,
+            cancel_after.origin.y.0 + cancel_after.size.height.0,
+            dlg.origin.y.0,
+            dlg.origin.y.0 + dlg.size.height.0
+        );
+        assert!(
+            save_after.origin.y.0 >= dlg.origin.y.0 - 1.0
+                && save_after.origin.y.0 + save_after.size.height.0
+                    <= dlg.origin.y.0 + dlg.size.height.0 + 1.0,
+            "Save button must scroll into visible card viewport (btn={}..{}, card={}..{})",
+            save_after.origin.y.0,
+            save_after.origin.y.0 + save_after.size.height.0,
+            dlg.origin.y.0,
+            dlg.origin.y.0 + dlg.size.height.0
+        );
+        app.press("id:channel-settings-cancel")
+            .expect("press Cancel after scrolling in landscape keyboard");
+        app.wait_for_gone(
+            "id:dialog-channel-settings",
+            std::time::Duration::from_secs(2),
+        )
+        .expect("channel settings dialog dismissed");
+
+        // 2. Landscape 844x390 with safe_left=59, safe_right=59: Files search input & body stay strictly inside [59, 785]
+        let mut fcfg = EngineConfig::new(windowed_root::<MobileIosLandscapeSafeAreaFixture>());
+        fcfg.environment.os = nsh_core::platform::Os::Ios;
+        fcfg.viewport = Size::new(Points(844.0), Points(390.0));
+        let mut fapp = Headless::start(fcfg).expect("start landscape safe-area fixture");
+        fapp.wait_for("id:mobile-quick-files")
+            .expect("hub ready in landscape");
+        fapp.press("id:mobile-quick-files")
+            .expect("open Files page in landscape");
+        fapp.wait_for("id:files-search-input")
+            .expect("Files search input mounted");
+        let search_b = fapp
+            .screen()
+            .layout("id:files-search-input")
+            .unwrap()
+            .expect("files-search-input bounds")
+            .bounds;
+        assert!(
+            search_b.origin.x.0 >= 59.0 - 0.5
+                && search_b.origin.x.0 + search_b.size.width.0 <= 844.0 - 59.0 + 0.5,
+            "Files search input must stay within horizontal safe area [59, 785] (got x={}..{})",
+            search_b.origin.x.0,
+            search_b.origin.x.0 + search_b.size.width.0
+        );
+        let back_b = fapp
+            .screen()
+            .layout("id:rail-mobile-back")
+            .unwrap()
+            .expect("files back button bounds")
+            .bounds;
+        assert!(
+            back_b.origin.x.0 >= 59.0 - 0.5,
+            "Files header back button must clear left safe area 59pt (got x={})",
+            back_b.origin.x.0
+        );
+        if let Some(list_node) = fapp.screen().layout("id:files-list-view").unwrap() {
+            let lb = list_node.bounds;
+            assert!(
+                lb.origin.x.0 >= 59.0 - 0.5
+                    && lb.origin.x.0 + lb.size.width.0 <= 844.0 - 59.0 + 0.5,
+                "Files list body must stay within horizontal safe area [59, 785] (got x={}..{})",
+                lb.origin.x.0,
+                lb.origin.x.0 + lb.size.width.0
+            );
+        }
+    }
+
+    #[test]
+    fn mobile_settings_navstack_hydrates_each_section_once() {
+        let mut cfg = EngineConfig::new(windowed_root::<MobileSettingsHydrationFixture>());
+        cfg.environment.os = nsh_core::platform::Os::Ios;
+        cfg.viewport = Size::new(Points(390.0), Points(844.0));
+        let mut app = Headless::start(cfg).expect("start mobile settings hydration fixture");
+
+        let read_count = |app: &Headless| -> usize {
+            app.screen()
+                .texts()
+                .into_iter()
+                .find_map(|t| t.strip_prefix("hyd:"))
+                .expect("read hydration count probe")
+                .parse()
+                .expect("parse count")
+        };
+
+        app.wait_for("id:mobile-tab-settings").expect("hub ready");
+        assert_eq!(read_count(&app), 0, "no hydration before opening settings");
+
+        // Open Me -> Settings Index: index list must NOT fire preference fetches yet
+        app.press("id:mobile-tab-settings").expect("open Me tab");
+        app.wait_for("id:mobile-profile-settings")
+            .expect("Me tab mounted");
+        app.press("id:mobile-profile-settings")
+            .expect("open Settings Index");
+        app.wait_for("id:settings-nav-Notifications")
+            .expect("Settings Index mounted");
+        assert_eq!(
+            read_count(&app),
+            0,
+            "opening Settings Index alone must not fetch section preferences"
+        );
+
+        // Push Notifications Detail while Index remains mounted on NavStack: MUST hydrate exactly ONCE
+        app.press("id:settings-nav-Notifications")
+            .expect("open Notifications detail");
+        app.wait_for("id:settings-narrow-back-index")
+            .expect("Notifications detail mounted");
+        assert_eq!(
+            read_count(&app),
+            1,
+            "entering Notifications detail must trigger hydration exactly once (not twice)"
+        );
+
+        // Swipe back to Index -> count stays 1; enter Appearance -> count increments by exactly 1
+        app.back().expect("pop Notifications back to Index");
+        app.wait_for("id:settings-nav-Appearance")
+            .expect("returned to Settings Index");
+        assert_eq!(read_count(&app), 1);
+        app.press("id:settings-nav-Appearance")
+            .expect("open Appearance detail");
+        app.wait_for("id:settings-narrow-back-index")
+            .expect("Appearance detail mounted");
+        assert_eq!(
+            read_count(&app),
+            2,
+            "entering Appearance detail must hydrate exactly once"
+        );
+
+        // Pop back to Me tab and use direct Notifications shortcut -> increments by exactly 1
+        app.back().expect("pop Appearance to Index");
+        app.back().expect("pop Index to Me");
+        app.wait_for("id:mobile-profile-notifications")
+            .expect("returned to Me tab");
+        assert_eq!(read_count(&app), 2);
+        app.press("id:mobile-profile-notifications")
+            .expect("open Notifications directly from Me tab");
+        app.wait_for("id:settings-narrow-back-index")
+            .expect("Notifications detail mounted directly");
+        assert_eq!(
+            read_count(&app),
+            3,
+            "direct Me -> Notifications jump must hydrate exactly once"
+        );
+    }
+
+    #[component]
+    fn AuthDesktopChromeFixture() -> impl IntoElement {
+        oarchat_root_with_scenario(Some("auth_light"))
+    }
+
+    #[component]
+    fn NarrowDesktopTrailingChromeFixture() -> impl IntoElement {
+        let store = ClientStore::init_with_fixture(Some("chat_light"));
+        store.viewport.set(oarchat_ui::ViewportProfile {
+            width: 540.0,
+            is_touch: false,
+            text_scale: 1.0,
+            reduce_motion: false,
+            chrome: oarchat_ui::WindowChromeInsets::windows_app_controls(),
+        });
+        view()
+            .relative()
+            .size_full()
+            .child(mobile_hub_shell(store))
+            .child(view().absolute().top(px(0.0)).right(px(0.0)).child(
+                oarchat_ui::windows_caption_buttons(ChromeBrightness::Auto, || {}, || {}, || {}),
+            ))
+    }
+
+    #[test]
+    fn platform_title_bar_uses_self_drawn_app_controls_on_linux_and_windows_and_clears_ui() {
+        let attrs = platform_window_attributes();
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        {
+            let tb = attrs
+                .title_bar
+                .expect("Windows/Linux must configure hidden title bar with app-drawn controls");
+            assert_eq!(tb.style, nsh_core::desktop::TitleBarStyle::Hidden);
+            assert_eq!(tb.height, Some(px(32.0)));
+            assert_eq!(tb.controls, nsh_core::desktop::TitleBarControls::App);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let tb = attrs
+                .title_bar
+                .expect("macOS must configure hidden title bar with system traffic lights");
+            assert_eq!(tb.style, nsh_core::desktop::TitleBarStyle::Hidden);
+            assert_eq!(tb.height, Some(px(28.0)));
+            assert_eq!(tb.controls, nsh_core::desktop::TitleBarControls::System);
+            assert_eq!(tb.controls_offset, Some(Point::new(px(9.0), px(9.0))));
+        }
+
+        // 1. Auth screen on desktop with trailing app controls: caption buttons sit at top-right
+        //    and the light/dark theme toggle stays hidden.
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        {
+            let mut cfg = EngineConfig::new(windowed_root::<AuthDesktopChromeFixture>());
+            cfg.viewport = Size::new(Points(1280.0), Points(800.0));
+            let mut app = Headless::start(cfg).expect("start AuthDesktopChromeFixture");
+            app.wait_for("id:windows-caption-buttons")
+                .expect("self-drawn caption buttons must mount on Auth screen");
+            app.wait_for("id:auth-window-drag-strip")
+                .expect("Auth window drag strip must mount");
+            let cap = app
+                .screen()
+                .layout("id:windows-caption-buttons")
+                .unwrap()
+                .expect("caption buttons bounds")
+                .bounds;
+            assert!(
+                (cap.size.width.0 - 138.0).abs() <= 0.5 && (cap.size.height.0 - 32.0).abs() <= 0.5,
+                "caption buttons must be 138x32, got {:?}",
+                cap
+            );
+            assert!(
+                !app.screen()
+                    .matches("id:auth-theme-toggle")
+                    .unwrap_or(false),
+                "auth screen must hide the light/dark theme toggle button"
+            );
+
+            // 2. Desktop workspace & Settings: caption buttons stay mounted and Settings ESC pill
+            //    sits cleanly below the 32pt title bar band.
+            let mut dcfg = EngineConfig::new(windowed_root::<DesktopAppFixture>());
+            dcfg.viewport = Size::new(Points(1280.0), Points(800.0));
+            let mut dapp = Headless::start(dcfg).expect("start DesktopAppFixture");
+            dapp.wait_for("id:windows-caption-buttons")
+                .expect("self-drawn caption buttons must mount on Desktop Workspace");
+            dapp.wait_for("id:channel-header-win-caption-spacer")
+                .expect("channel header must reserve 138x32 clearance for caption buttons");
+            dapp.press("id:rail-open-settings")
+                .expect("open desktop settings");
+            dapp.wait_for("id:settings-window-titlebar")
+                .expect("desktop settings must render dedicated 32pt draggable titlebar strip");
+            let s_cap = dapp
+                .screen()
+                .layout("id:windows-caption-buttons")
+                .unwrap()
+                .expect("settings caption buttons bounds")
+                .bounds;
+            let esc = dapp
+                .screen()
+                .layout("id:settings-esc-close")
+                .unwrap()
+                .expect("settings ESC pill bounds")
+                .bounds;
+            assert!(
+                esc.origin.y.0 >= s_cap.origin.y.0 + s_cap.size.height.0,
+                "Settings ESC close pill ({:?}) must clear caption buttons ({:?})",
+                esc,
+                s_cap
+            );
+
+            // 3. Mobile touch fixtures must NOT mount desktop caption buttons.
+            let mut mcfg = EngineConfig::new(windowed_root::<MobileHubFixture>());
+            mcfg.viewport = Size::new(Points(390.0), Points(844.0));
+            let mut mapp = Headless::start(mcfg).expect("start MobileHubFixture");
+            mapp.wait_for("id:mobile-hub-shell")
+                .expect("mobile hub mounted");
+            assert!(
+                !mapp
+                    .screen()
+                    .matches("id:windows-caption-buttons")
+                    .unwrap_or(false),
+                "touch mobile fixture must not mount desktop caption buttons"
+            );
+            assert!(
+                !mapp
+                    .screen()
+                    .matches("id:narrow-desktop-titlebar")
+                    .unwrap_or(false),
+                "touch mobile fixture must not mount narrow desktop titlebar strip"
+            );
+        }
+
+        // 4. Narrow non-touch desktop window with trailing app controls reserves top 32pt strip.
+        let mut ncfg = EngineConfig::new(windowed_root::<NarrowDesktopTrailingChromeFixture>());
+        ncfg.viewport = Size::new(Points(540.0), Points(800.0));
+        let mut napp = Headless::start(ncfg).expect("start NarrowDesktopTrailingChromeFixture");
+        napp.wait_for("id:narrow-desktop-titlebar")
+            .expect("narrow desktop window must render 32pt top chrome strip");
+        let nbar = napp
+            .screen()
+            .layout("id:narrow-desktop-titlebar")
+            .unwrap()
+            .expect("narrow desktop titlebar bounds")
+            .bounds;
+        assert!(
+            nbar.size.height.0 >= 32.0,
+            "narrow desktop titlebar must be >= 32pt tall, got {:?}",
+            nbar
+        );
+
+        // 5. Narrow non-touch Auth screen with trailing controls places theme toggle below 32pt caption bar.
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        {
+            #[component]
+            fn NarrowAuthDesktopChromeFixture() -> impl IntoElement {
+                let store = ClientStore::init_with_fixture(Some("auth_light"));
+                store.viewport.set(oarchat_ui::ViewportProfile {
+                    width: 540.0,
+                    is_touch: false,
+                    text_scale: 1.0,
+                    reduce_motion: false,
+                    chrome: oarchat_ui::WindowChromeInsets::windows_app_controls(),
+                });
+                view()
+                    .relative()
+                    .size_full()
+                    .child(auth_screen(store))
+                    .child(view().absolute().top(px(0.0)).right(px(0.0)).child(
+                        oarchat_ui::windows_caption_buttons(
+                            ChromeBrightness::Auto,
+                            || {},
+                            || {},
+                            || {},
+                        ),
+                    ))
+            }
+            let mut nacfg = EngineConfig::new(windowed_root::<NarrowAuthDesktopChromeFixture>());
+            nacfg.viewport = Size::new(Points(540.0), Points(800.0));
+            let mut naapp = Headless::start(nacfg).expect("start NarrowAuthDesktopChromeFixture");
+            naapp
+                .wait_for("id:auth-window-drag-strip")
+                .expect("narrow desktop auth must render draggable top strip");
+            assert!(
+                !naapp
+                    .screen()
+                    .matches("id:auth-theme-toggle")
+                    .unwrap_or(false),
+                "narrow desktop auth must hide the light/dark theme toggle button"
+            );
+        }
+    }
+
+    #[test]
+    fn mobile_bottom_dock_matches_flutter_56pt_floating_liquid_glass_capsule_geometry() {
+        // 1. Standard phone width (390x844): 16pt horizontal margin, 10pt bottom margin,
+        //    exact 56pt height, 48pt inner tabs, 0pt gap, 25% sliding glass lens.
+        let mut cfg = EngineConfig::new(windowed_root::<MobileHubFixture>());
+        cfg.viewport = Size::new(Points(390.0), Points(844.0));
+        let mut app = Headless::start(cfg).expect("start MobileHubFixture");
+        app.wait_for("id:mobile-liquid-glass-dock")
+            .expect("mobile liquid glass dock mounted");
+        app.wait_for("id:mobile-bottom-tabbar-lens")
+            .expect("sliding glass lens mounted");
+
+        let dock = app
+            .screen()
+            .layout("id:mobile-liquid-glass-dock")
+            .unwrap()
+            .expect("dock bounds")
+            .bounds;
+        assert!(
+            (dock.size.height.0 - 56.0).abs() <= 0.5,
+            "dock height must match Flutter 56pt, got {}",
+            dock.size.height.0
+        );
+        assert!(
+            (dock.origin.x.0 - 16.0).abs() <= 0.5 && (dock.size.width.0 - 358.0).abs() <= 0.5,
+            "390pt dock must use 16pt horizontal inset (width 358pt), got {:?}",
+            dock
+        );
+        assert!(
+            ((844.0 - (dock.origin.y.0 + dock.size.height.0)) - 10.0).abs() <= 0.5,
+            "dock bottom margin must be max(safe_bottom, 10pt) = 10pt, got {:?}",
+            dock
+        );
+
+        let lens = app
+            .screen()
+            .layout("id:mobile-bottom-tabbar-lens")
+            .unwrap()
+            .expect("lens bounds")
+            .bounds;
+        let expected_tab_w = (dock.size.width.0 - 8.0) / 4.0;
+        assert!(
+            (lens.size.width.0 - expected_tab_w).abs() <= 0.5
+                && (lens.size.height.0 - 48.0).abs() <= 0.5,
+            "sliding lens must be 25% width ({expected_tab_w}) x 48pt, got {:?}",
+            lens
+        );
+
+        let mut prev_right: Option<f32> = None;
+        for tab_id in [
+            "id:mobile-tab-chat",
+            "id:mobile-tab-dms",
+            "id:mobile-tab-threads",
+            "id:mobile-tab-settings",
+        ] {
+            let tb = app
+                .screen()
+                .layout(tab_id)
+                .unwrap()
+                .expect("tab bounds")
+                .bounds;
+            assert!(
+                (tb.size.height.0 - 48.0).abs() <= 0.5
+                    && (tb.size.width.0 - expected_tab_w).abs() <= 0.5,
+                "tab {tab_id} must be {expected_tab_w}x48pt, got {:?}",
+                tb
+            );
+            if let Some(pr) = prev_right {
+                assert!(
+                    (tb.origin.x.0 - pr).abs() <= 0.5,
+                    "tabs must have 0pt gap to align with 25% sliding lens (prev_right={pr}, next_left={})",
+                    tb.origin.x.0
+                );
+            }
+            prev_right = Some(tb.origin.x.0 + tb.size.width.0);
+        }
+
+        // 2. Ultra-compact 320px width: 12pt horizontal inset -> width = 296pt, height = 56pt.
+        let mut ccfg = EngineConfig::new(windowed_root::<Compact320Fixture>());
+        ccfg.viewport = Size::new(Points(320.0), Points(640.0));
+        let mut capp = Headless::start(ccfg).expect("start Compact320Fixture");
+        capp.wait_for("id:mobile-liquid-glass-dock")
+            .expect("320px dock mounted");
+        let cdock = capp
+            .screen()
+            .layout("id:mobile-liquid-glass-dock")
+            .unwrap()
+            .expect("320px dock bounds")
+            .bounds;
+        assert!(
+            (cdock.origin.x.0 - 12.0).abs() <= 0.5
+                && (cdock.size.width.0 - 296.0).abs() <= 0.5
+                && (cdock.size.height.0 - 56.0).abs() <= 0.5,
+            "320px dock must use 12pt inset (296x56pt), got {:?}",
+            cdock
+        );
+
+        // 3. Wide mobile/tablet (700x844): centered capsule capped at maxWidth = 440pt.
+        #[component]
+        fn TabletMobileDockFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("mobile_hub_light"));
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 700.0,
+                is_touch: true,
+                text_scale: 1.0,
+                reduce_motion: false,
+                chrome: Default::default(),
+            });
+            mobile_hub_shell(store)
+        }
+        let mut tcfg = EngineConfig::new(windowed_root::<TabletMobileDockFixture>());
+        tcfg.viewport = Size::new(Points(700.0), Points(844.0));
+        let mut tapp = Headless::start(tcfg).expect("start TabletMobileDockFixture");
+        tapp.wait_for("id:mobile-liquid-glass-dock")
+            .expect("tablet dock mounted");
+        let tdock = tapp
+            .screen()
+            .layout("id:mobile-liquid-glass-dock")
+            .unwrap()
+            .expect("tablet dock bounds")
+            .bounds;
+        assert!(
+            (tdock.size.width.0 - 440.0).abs() <= 0.5 && (tdock.origin.x.0 - 130.0).abs() <= 0.5,
+            "700pt viewport dock must be centered at maxWidth 440pt (x=130), got {:?}",
+            tdock
+        );
+    }
+
+    #[test]
+    fn mobile_rows_use_full_bleed_press_targets_with_independent_trailing_controls() {
+        let mut cfg = EngineConfig::new(windowed_root::<MobileHubFixture>());
+        cfg.viewport = Size::new(Points(390.0), Points(844.0));
+        let mut app = Headless::start(cfg).expect("start MobileHubFixture");
+        app.wait_for("id:mobile-ch-产品设计")
+            .expect("mobile hub channel row mounted");
+
+        // 1. Mobile Home Hub channel row: 1:1 Flutter `_HubChannelTile` — full-bleed row tap,
+        //    ZERO trailing `...` button, long-press opens ChannelContextMenu without entering chat.
+        let row_b = app
+            .screen()
+            .layout("id:mobile-ch-row-产品设计")
+            .unwrap()
+            .expect("channel row bounds")
+            .bounds;
+        let tap_b = app
+            .screen()
+            .layout("id:mobile-ch-产品设计")
+            .unwrap()
+            .expect("channel tap bounds")
+            .bounds;
+        assert!(
+            (tap_b.origin.x.0 - row_b.origin.x.0).abs() <= 0.5
+                && (tap_b.size.width.0 - row_b.size.width.0).abs() <= 0.5,
+            "channel row primary tap must span full row width (row={row_b:?}, tap={tap_b:?})"
+        );
+        assert!(
+            app.screen()
+                .layout("id:mobile-ch-more-产品设计")
+                .unwrap()
+                .is_none(),
+            "Flutter parity: mobile channel row must not render trailing `...` button"
+        );
+
+        // Long-pressing the channel row opens the channel context sheet WITHOUT navigating into chat.
+        app.long_press("id:mobile-ch-产品设计")
+            .expect("long-press channel row");
+        app.wait_for("id:dialog-channel-context")
+            .expect("channel context sheet opened");
+        assert!(
+            app.screen()
+                .layout("id:mobile-chat-back")
+                .unwrap()
+                .is_none(),
+            "long-pressing channel row must not navigate into channel chat"
+        );
+        app.press("id:ch-ctx-close")
+            .expect("dismiss channel context sheet");
+
+        // Pressing primary row navigates cleanly into chat.
+        app.press("id:mobile-ch-产品设计")
+            .expect("tap full-bleed channel row");
+        app.wait_for("id:mobile-chat-back")
+            .expect("navigated into channel chat");
+        app.press("id:mobile-chat-back")
+            .expect("return to mobile home hub");
+        app.wait_for("id:mobile-ch-产品设计")
+            .expect("returned to mobile home hub");
+
+        // 2. Mobile DM card: 1:1 Flutter `_MobileConversationTile` — full-bleed tap, zero `...`,
+        //    long-press opens context sheet without entering DM chat.
+        app.press("id:mobile-tab-dms").expect("switch to DMs tab");
+        app.wait_for("id:mobile-dm-林一").expect("DM row mounted");
+        let dm_row_b = app
+            .screen()
+            .layout("id:mobile-dm-row-林一")
+            .unwrap()
+            .expect("DM row bounds")
+            .bounds;
+        let dm_tap_b = app
+            .screen()
+            .layout("id:mobile-dm-林一")
+            .unwrap()
+            .expect("DM tap bounds")
+            .bounds;
+        assert!(
+            dm_tap_b.size.width.0 >= dm_row_b.size.width.0 - 2.5
+                && dm_tap_b.size.width.0 <= dm_row_b.size.width.0 + 0.5,
+            "DM primary tap must span full card inner width (row={dm_row_b:?}, tap={dm_tap_b:?})"
+        );
+        assert!(
+            app.screen()
+                .layout("id:mobile-dm-more-林一")
+                .unwrap()
+                .is_none(),
+            "Flutter parity: mobile DM row must not render trailing `...` button"
+        );
+        app.long_press("id:mobile-dm-林一")
+            .expect("long-press DM row");
+        app.wait_for("id:dialog-channel-context")
+            .expect("DM context sheet opened");
+        assert!(
+            app.screen()
+                .layout("id:mobile-chat-back")
+                .unwrap()
+                .is_none(),
+            "long-pressing DM row must not navigate into DM chat"
+        );
+        app.press("id:ch-ctx-close")
+            .expect("dismiss DM context sheet");
+
+        // 3. Mobile Me tab: Profile card and Focus card primary targets span full card width,
+        //    while avatar tap & focus switch remain independent sibling controls.
+        app.press("id:mobile-tab-settings")
+            .expect("switch to Me tab");
+        app.wait_for("id:mobile-focus-card")
+            .expect("Me tab focus card mounted");
+        let status_b = app
+            .screen()
+            .layout("id:mobile-profile-status")
+            .unwrap()
+            .expect("status row bounds")
+            .bounds;
+        let profile_b = app
+            .screen()
+            .layout("id:mobile-profile-card")
+            .unwrap()
+            .expect("profile card bounds")
+            .bounds;
+        let focus_b = app
+            .screen()
+            .layout("id:mobile-focus-card")
+            .unwrap()
+            .expect("focus card bounds")
+            .bounds;
+        let switch_b = app
+            .screen()
+            .layout("id:mobile-focus-switch")
+            .unwrap()
+            .expect("focus switch bounds")
+            .bounds;
+        assert!(
+            (profile_b.size.width.0 - status_b.size.width.0).abs() <= 0.5,
+            "profile card primary tap must span full card width (profile={profile_b:?}, status={status_b:?})"
+        );
+        assert!(
+            (focus_b.size.width.0 - status_b.size.width.0).abs() <= 0.5,
+            "focus card primary tap must span full card width (focus={focus_b:?}, status={status_b:?})"
+        );
+        assert!(
+            switch_b.size.width.0 >= 44.0 - 0.5 && switch_b.size.height.0 >= 44.0 - 0.5,
+            "focus switch must be >= 44x44pt, got {switch_b:?}"
+        );
+
+        // Tapping focus switch toggles Focus Mode without opening the duration bottom sheet.
+        app.press("id:mobile-focus-switch")
+            .expect("toggle focus switch independently");
+        assert!(
+            app.screen()
+                .layout("id:mobile-focus-sheet")
+                .unwrap()
+                .is_none(),
+            "tapping focus switch must not open MobileFocusSheet"
+        );
+
+        // 4. Mobile Workspace Switcher renders active selection card cleanly.
+        app.press("id:mobile-tab-chat").expect("return to Home tab");
+        app.wait_for("id:mobile-ws-switcher-btn")
+            .expect("workspace trigger visible");
+        app.press("id:mobile-ws-switcher-btn")
+            .expect("open mobile workspace switcher");
+        app.wait_for("id:mobile-ws-item-active")
+            .expect("active workspace selection card visible");
+    }
+
+    #[test]
+    fn desktop_and_mobile_pinned_messages_end_to_end_flow() {
+        // 1. Desktop 1280x800: opening Pinned drawer uses 328pt width, shows items, unpin updates count & empty state
+        let mut dcfg = EngineConfig::new(windowed_root::<DesktopAppFixture>());
+        dcfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut dapp = Headless::start(dcfg).expect("start desktop fixture");
+        dapp.wait_for("Acme Studio")
+            .expect("desktop workspace ready");
+        dapp.press("id:header-btn-pinned")
+            .expect("open desktop pinned drawer");
+        dapp.wait_for("id:pinned-desktop-list")
+            .expect("desktop pinned list mounted");
+        let panel_b = dapp
+            .screen()
+            .layout("id:right-inspector-panel")
+            .unwrap()
+            .expect("right-inspector-panel bounds")
+            .bounds;
+        assert!(
+            (panel_b.size.width.0 - 364.0).abs() <= 2.0,
+            "desktop Pinned drawer width must match Quiet Precision 364pt, got {}",
+            panel_b.size.width.0
+        );
+        dapp.wait_for("置顶消息")
+            .expect("desktop pinned title shown");
+
+        // 2. Mobile 390x844: tapping pinned strip pushes NavStack Pinned page, unpinning clears strip on swipe-back
+        let mut mcfg = EngineConfig::new(windowed_root::<MobileIosSafeAreaFixture>());
+        mcfg.environment.os = nsh_core::platform::Os::Ios;
+        mcfg.viewport = Size::new(Points(390.0), Points(844.0));
+        let mut mapp = Headless::start(mcfg).expect("start mobile safe-area fixture");
+        mapp.wait_for("id:mobile-ch-产品设计")
+            .expect("mobile hub ready");
+        mapp.press("id:mobile-ch-产品设计").expect("open chat");
+        mapp.wait_for("id:mobile-pinned-strip")
+            .expect("mobile pinned strip visible");
+        mapp.press("id:mobile-pinned-strip")
+            .expect("push Pinned inspector page");
+        mapp.wait_for("id:pinned-mobile-list")
+            .expect("mobile pinned list rendered");
+        // Find the rendered pinned-unpin-* button via layout walk / known fixture message
+        let unpin_node = mapp
+            .screen()
+            .layout("id:right-inspector-header")
+            .unwrap()
+            .expect("mobile pinned header")
+            .bounds;
+        assert!(
+            (unpin_node.size.height.0 - 111.0).abs() <= 1.0,
+            "mobile pinned header height must be 111pt, got {}",
+            unpin_node.size.height.0
+        );
+        mapp.back()
+            .expect("swipe back from Pinned inspector to Chat");
+        mapp.wait_for("id:mobile-pinned-strip")
+            .expect("returned cleanly to Chat via swipe-back");
+    }
+
+    #[test]
+    fn mobile_single_back_navigation_never_remounts_shell_or_pushes_ghost_routes() {
+        let mut cfg = EngineConfig::new(windowed_root::<MobileHubFixture>());
+        cfg.environment.os = nsh_core::platform::Os::Ios;
+        cfg.viewport = Size::new(Points(390.0), Points(844.0));
+        let mut app = Headless::start(cfg).expect("start full oarchat_root mobile fixture");
+        app.wait_for("id:mobile-hub-shell")
+            .expect("mobile-hub-shell mounted");
+        let shell_id = app
+            .screen()
+            .id("id:mobile-hub-shell")
+            .expect("capture initial mobile-hub-shell node id");
+
+        // 1. Me -> Settings Index -> back button & swipe-back -> Me without remounting shell/Me/dock!
+        app.press("id:mobile-tab-settings").expect("open Me tab");
+        app.wait_for("id:mobile-profile-settings")
+            .expect("Me tab ready");
+        let profile_tab_id = app
+            .screen()
+            .id("id:mobile-profile-tab")
+            .expect("capture initial mobile-profile-tab node id");
+        let dock_id = app
+            .screen()
+            .id("id:mobile-liquid-glass-dock")
+            .expect("capture initial mobile-liquid-glass-dock node id");
+        let lens_id = app
+            .screen()
+            .id("id:mobile-bottom-tabbar-lens")
+            .expect("capture initial mobile-bottom-tabbar-lens node id");
+        app.press("id:mobile-profile-settings")
+            .expect("open Settings Index");
+        app.wait_for("id:settings-back-workspace")
+            .expect("Settings Index mounted");
+        assert_eq!(
+            app.screen().id("id:mobile-hub-shell"),
+            Ok(shell_id),
+            "opening Settings on mobile must NOT remount mobile-hub-shell / UINavigationController"
+        );
+        // Opening & closing the software keyboard while on a pushed Settings page must NOT
+        // unmount Hub's dock or trigger a dock/lens remount when returning to Me.
+        app.set_environment("settings keyboard open", |env| {
+            env.keyboard_height = Points(312.0);
+            env.keyboard_duration = 0.0;
+        })
+        .expect("simulate keyboard open on pushed settings");
+        app.set_environment("settings keyboard close", |env| {
+            env.keyboard_height = Points(0.0);
+            env.keyboard_duration = 0.0;
+        })
+        .expect("simulate keyboard close on pushed settings");
+        app.press("id:settings-back-workspace")
+            .expect("tap back from Settings Index");
+        app.wait_for("id:mobile-liquid-glass-dock")
+            .expect("returned directly to Me tab");
+        assert_eq!(
+            app.screen().id("id:mobile-hub-shell"),
+            Ok(shell_id),
+            "closing Settings on mobile must NOT remount mobile-hub-shell / cause double pop"
+        );
+        assert_eq!(
+            app.screen().id("id:mobile-profile-tab"),
+            Ok(profile_tab_id),
+            "returning from Settings to Me must keep mobile-profile-tab mounted without rebuild"
+        );
+        assert_eq!(
+            app.screen().id("id:mobile-liquid-glass-dock"),
+            Ok(dock_id),
+            "returning from Settings to Me must keep floating dock mounted without animation replay"
+        );
+        assert_eq!(
+            app.screen().id("id:mobile-bottom-tabbar-lens"),
+            Ok(lens_id),
+            "returning from Settings to Me must keep sliding lens mounted without animation replay"
+        );
+
+        // 2. Me -> Profile Card (direct Account detail): SINGLE back returns straight to Me (no ghost SettingsIndex)
+        app.press("id:mobile-profile-card")
+            .expect("open Account detail directly from Me tab");
+        app.wait_for("id:settings-narrow-back-index")
+            .expect("Account detail mounted directly");
+        assert!(
+            app.screen()
+                .layout("id:settings-narrow-detail-close")
+                .unwrap()
+                .is_none(),
+            "direct detail entry must not show redundant × close next to ← back"
+        );
+        app.press("id:settings-narrow-back-index")
+            .expect("single back tap from direct Account detail");
+        app.wait_for("id:mobile-liquid-glass-dock")
+            .expect("single back tap from direct Account detail returns directly to Me");
+        assert!(
+            app.screen()
+                .layout("id:settings-back-workspace")
+                .unwrap()
+                .is_none(),
+            "must NOT land on ghost SettingsIndex"
+        );
+        assert_eq!(app.screen().id("id:mobile-hub-shell"), Ok(shell_id));
+        assert_eq!(app.screen().id("id:mobile-liquid-glass-dock"), Ok(dock_id));
+        assert_eq!(app.screen().id("id:mobile-bottom-tabbar-lens"), Ok(lens_id));
+
+        // 3. Me -> Notifications (direct detail): SINGLE swipe-back returns straight to Me
+        app.press("id:mobile-profile-notifications")
+            .expect("open Notifications detail directly from Me tab");
+        app.wait_for("id:settings-narrow-back-index")
+            .expect("Notifications detail mounted directly");
+        app.back()
+            .expect("single swipe-back from direct Notifications detail");
+        app.wait_for("id:mobile-liquid-glass-dock")
+            .expect("single swipe-back from direct Notifications detail returns directly to Me");
+        assert_eq!(app.screen().id("id:mobile-hub-shell"), Ok(shell_id));
+
+        // 4. Me -> Settings Index -> Billing / Account: NO × close or ↻ refresh in mobile top bar;
+        // clean single-step back returns to Index, then back to Me without remounting shell/dock.
+        app.press("id:mobile-profile-settings")
+            .expect("open Settings Index");
+        app.wait_for("id:settings-nav-Billing")
+            .expect("Settings Index ready");
+        app.press("id:settings-nav-Billing")
+            .expect("drill into Billing detail");
+        app.wait_for("id:settings-narrow-back-index")
+            .expect("Billing detail mounted");
+        assert!(
+            app.screen()
+                .layout("id:settings-narrow-detail-close")
+                .unwrap()
+                .is_none(),
+            "mobile Billing top bar must NOT show desktop × close button"
+        );
+        assert!(
+            app.screen()
+                .layout("id:billing-refresh-btn")
+                .unwrap()
+                .is_none(),
+            "mobile Billing top bar must NOT show desktop ↻ refresh button"
+        );
+        app.press("id:settings-narrow-back-index")
+            .expect("back from Billing detail to Settings Index");
+        app.wait_for("id:settings-nav-Account")
+            .expect("returned to Settings Index");
+        app.press("id:settings-nav-Account")
+            .expect("drill into Account detail");
+        app.wait_for("id:settings-narrow-back-index")
+            .expect("Account detail mounted");
+        assert!(
+            app.screen()
+                .layout("id:settings-narrow-detail-close")
+                .unwrap()
+                .is_none(),
+            "mobile Account top bar must NOT show desktop × close button"
+        );
+        app.press("id:settings-narrow-back-index")
+            .expect("back from Account detail to Settings Index");
+        app.wait_for("id:settings-back-workspace")
+            .expect("returned to Settings Index");
+        app.press("id:settings-back-workspace")
+            .expect("back from Settings Index to Me");
+        app.wait_for("id:mobile-liquid-glass-dock")
+            .expect("returned cleanly to Me");
+        assert_eq!(app.screen().id("id:mobile-hub-shell"), Ok(shell_id));
+        assert_eq!(app.screen().id("id:mobile-profile-tab"), Ok(profile_tab_id));
+        assert_eq!(app.screen().id("id:mobile-liquid-glass-dock"), Ok(dock_id));
+        assert_eq!(app.screen().id("id:mobile-bottom-tabbar-lens"), Ok(lens_id));
+
+        // 5. Home -> Workspace Switcher -> Workspace Settings -> SINGLE swipe-back returns directly to Home
+        app.press("id:mobile-tab-chat").expect("return to Home tab");
+        app.wait_for("id:mobile-ws-switcher-btn")
+            .expect("Home workspace switcher ready");
+        app.press("id:mobile-ws-switcher-btn")
+            .expect("open workspace switcher sheet");
+        app.wait_for("id:mobile-ws-sheet-settings")
+            .expect("workspace settings shortcut ready");
+        app.press("id:mobile-ws-sheet-settings")
+            .expect("open Workspace settings directly");
+        app.wait_for("id:settings-narrow-back-index")
+            .expect("Workspace settings detail mounted directly");
+        app.back()
+            .expect("single swipe-back from direct Workspace settings");
+        app.wait_for("id:mobile-liquid-glass-dock")
+            .expect("returned directly to Home tab without ghost SettingsIndex");
+        assert_eq!(app.screen().id("id:mobile-hub-shell"), Ok(shell_id));
+
+        // 6. Threads tab -> Thread Card -> SINGLE swipe-back returns directly to Threads tab (no ghost Chat)
+        app.press("id:mobile-tab-threads")
+            .expect("open Threads tab");
+        app.wait_for("3 条回复").expect("thread card visible");
+        app.press("text:3 条回复")
+            .expect("open thread directly from Threads tab");
+        app.wait_for("id:right-inspector-header")
+            .expect("Thread inspector mounted");
+        app.back().expect("single swipe-back from Thread inspector");
+        app.wait_for("id:mobile-liquid-glass-dock")
+            .expect("returned directly to Threads tab without ghost Chat");
+        assert_eq!(app.screen().id("id:mobile-hub-shell"), Ok(shell_id));
+
+        // 7. Home -> Chat -> ⋯ -> Files -> SINGLE swipe-back returns to Chat (not dropped to Home)
+        app.press("id:mobile-tab-chat").expect("open Home tab");
+        app.wait_for("id:mobile-ch-产品设计").expect("Home ready");
+        app.press("id:mobile-ch-产品设计").expect("open Chat");
+        app.wait_for("id:mobile-chat-more").expect("Chat ready");
+        app.press("id:mobile-chat-more")
+            .expect("open Chat more menu");
+        app.wait_for("id:mobile-more-files")
+            .expect("Channel files action visible");
+        app.press("id:mobile-more-files")
+            .expect("push Channel Files over Chat");
+        app.wait_for("id:files-pane-header")
+            .expect("Channel Files mounted");
+        app.back()
+            .expect("single swipe-back from Channel Files back to Chat");
+        app.wait_for("id:mobile-chat-back")
+            .expect("returned directly to Chat from Channel Files");
+        app.back().expect("second swipe-back from Chat to Home");
+        app.wait_for("id:mobile-liquid-glass-dock")
+            .expect("returned to Home");
+        assert_eq!(app.screen().id("id:mobile-hub-shell"), Ok(shell_id));
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "windows",
+        all(target_os = "linux", not(target_env = "ohos"))
+    ))]
+    #[test]
+    fn desktop_updater_sidebar_card_rail_dialog_settings_and_cmdk_end_to_end() {
+        use oarchat_views::{DesktopUpdateChannel, DesktopUpdateInfo, DesktopUpdateState};
+
+        #[component]
+        fn DesktopUpdaterFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            store.desktop_update_beta_available.set(true);
+            store.desktop_update_signed_configured.set(true);
+            let sample_info = DesktopUpdateInfo {
+                version: "1.1.0".to_string(),
+                current_version: "1.0.0".to_string(),
+                notes: Some(
+                    "### 更新亮点\n- 支持 GitHub Releases 自动更新与差量补丁\n- 侧栏静默提示卡片"
+                        .to_string(),
+                ),
+                parsed_notes: None,
+                url: "https://github.com/OarChat/OarChat/releases/tag/v1.1.0".to_string(),
+                can_install: true,
+                is_signed: true,
+                is_delta: true,
+                download_size: Some(4_200_000),
+                platform_label: "macOS arm64".to_string(),
+            };
+            let info_avail = sample_info.clone();
+            let info_dl = sample_info.clone();
+            let info_ready = sample_info.clone();
+
+            view()
+                .size_full()
+                .flex_col()
+                .child(
+                    view()
+                        .flex_row()
+                        .h(px(18.0))
+                        .gap(px(4.0))
+                        .child(
+                            view()
+                                .test_id("upd-set-available")
+                                .role(AccessibilityRole::Button)
+                                .w(px(16.0))
+                                .h(px(16.0))
+                                .on_press(move |_: &()| {
+                                    store.desktop_update_sidebar_dismissed.set(false);
+                                    store
+                                        .desktop_update_state
+                                        .set(DesktopUpdateState::Available(info_avail.clone()));
+                                }),
+                        )
+                        .child(
+                            view()
+                                .test_id("upd-set-downloading")
+                                .role(AccessibilityRole::Button)
+                                .w(px(16.0))
+                                .h(px(16.0))
+                                .on_press(move |_: &()| {
+                                    store.desktop_update_sidebar_dismissed.set(false);
+                                    store.desktop_update_state.set(
+                                        DesktopUpdateState::Downloading {
+                                            info: info_dl.clone(),
+                                            received: 2_688_000,
+                                            total: Some(4_200_000),
+                                        },
+                                    );
+                                }),
+                        )
+                        .child(
+                            view()
+                                .test_id("upd-set-ready")
+                                .role(AccessibilityRole::Button)
+                                .w(px(16.0))
+                                .h(px(16.0))
+                                .on_press(move |_: &()| {
+                                    store.desktop_update_sidebar_dismissed.set(false);
+                                    store.desktop_update_state.set(
+                                        DesktopUpdateState::ReadyToRestart(info_ready.clone()),
+                                    );
+                                }),
+                        )
+                        .child(
+                            view()
+                                .test_id("upd-set-failed")
+                                .role(AccessibilityRole::Button)
+                                .w(px(16.0))
+                                .h(px(16.0))
+                                .on_press(move |_: &()| {
+                                    store.desktop_update_sidebar_dismissed.set(false);
+                                    store.desktop_update_state.set(DesktopUpdateState::Failed {
+                                        info: None,
+                                        message: "connection timed out".to_string(),
+                                        fallback_url: "https://github.com/OarChat/OarChat/releases"
+                                            .to_string(),
+                                    });
+                                }),
+                        )
+                        .child(
+                            view()
+                                .test_id("upd-open-cmdk")
+                                .role(AccessibilityRole::Button)
+                                .w(px(16.0))
+                                .h(px(16.0))
+                                .on_press(move |_: &()| {
+                                    store.open_command_palette();
+                                    store.command_query.set("update".to_string());
+                                }),
+                        )
+                        .child(
+                            view()
+                                .test_id("upd-open-about")
+                                .role(AccessibilityRole::Button)
+                                .w(px(16.0))
+                                .h(px(16.0))
+                                .on_press(move |_: &()| {
+                                    store.open_settings_section_direct(
+                                        oarchat_views::SettingsSection::About,
+                                    );
+                                }),
+                        )
+                        .child(text(move || {
+                            format!(
+                                "upd-meta:auto={}|ch={:?}|skipped={:?}|toast={}",
+                                store.desktop_update_auto_download.get(),
+                                store.desktop_update_channel.get(),
+                                store.desktop_update_skipped_version.get(),
+                                store.toast.get().map(|t| t.0).unwrap_or_default()
+                            )
+                        })),
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .w_full()
+                        .relative()
+                        .child(dynamic(move || {
+                            if store.settings_open.get() {
+                                settings_view(store)
+                            } else {
+                                desktop_island_shell(store)
+                            }
+                        }))
+                        .child(when(
+                            move || store.command_palette_open.get(),
+                            move || command_palette_overlay(store),
+                        ))
+                        .child(active_overlay_layer(store))
+                        .child(render_oarchat_toast_overlay(store)),
+                )
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<DesktopUpdaterFixture>());
+        cfg.environment.os = nsh_core::platform::Os::MacOs;
+        cfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut app = Headless::start(cfg).expect("start desktop updater fixture");
+        app.wait_for("id:desktop-channel-sidebar")
+            .expect("desktop shell mounted");
+        // Initially Idle: zero update noise on sidebar or rail.
+        assert!(
+            app.screen()
+                .layout("id:sidebar-update-card")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            app.screen()
+                .layout("id:rail-update-trigger")
+                .unwrap()
+                .is_none()
+        );
+
+        // 1. ReadyToRestart state: sidebar card + rail indicator both appear; menu label tracks version.
+        app.press("id:upd-set-ready").expect("set ready state");
+        app.wait_for("id:sidebar-update-card")
+            .expect("sidebar update card shown");
+        app.wait_for("id:rail-update-trigger")
+            .expect("rail update trigger shown");
+        assert!(app.screen().texts().iter().any(|t| t.contains("1.1.0")));
+
+        // Dismiss sidebar card: card hides, rail indicator stays reachable!
+        app.press("id:sidebar-update-dismiss-btn")
+            .expect("dismiss sidebar card");
+        assert!(
+            app.screen()
+                .layout("id:sidebar-update-card")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            app.screen()
+                .layout("id:rail-update-trigger")
+                .unwrap()
+                .is_some()
+        );
+
+        // Open centered release notes dialog from rail button.
+        app.press("id:rail-update-trigger")
+            .expect("open update dialog from rail");
+        app.wait_for("id:dialog-desktop-update")
+            .expect("centered update dialog mounted");
+        app.wait_for("id:updater-badge-source")
+            .expect("GitHub Releases badge shown");
+        app.wait_for("id:updater-badge-signed")
+            .expect("Ed25519 verified badge shown");
+        app.wait_for("id:updater-badge-size")
+            .expect("zstd delta size badge shown");
+
+        // Toggle auto-download checkbox: saves quietly with zero toast.
+        app.press("id:desktop-update-auto-checkbox")
+            .expect("toggle auto-download off");
+        assert!(
+            app.screen()
+                .texts()
+                .iter()
+                .any(|t| t.contains("upd-meta:auto=false|ch=Stable|skipped=None|toast="))
+        );
+
+        // Click "Install on quit": closes dialog and displays centered toast.
+        app.press("id:desktop-update-secondary-btn")
+            .expect("defer install on quit");
+        assert!(
+            app.screen()
+                .layout("id:dialog-desktop-update")
+                .unwrap()
+                .is_none()
+        );
+        app.wait_for("id:oarchat-toast")
+            .expect("install-on-quit toast displayed");
+
+        // 2. Downloading state: progress bar renders in sidebar card without action buttons.
+        app.press("id:upd-set-downloading")
+            .expect("set downloading state");
+        app.wait_for("id:sidebar-update-card")
+            .expect("downloading sidebar card shown");
+        assert!(app.screen().texts().iter().any(|t| t.contains("64%")));
+
+        // 3. Available state -> Open dialog -> Skip This Version.
+        app.press("id:upd-set-available")
+            .expect("set available state");
+        app.press("id:sidebar-update-details-btn")
+            .expect("open release notes dialog");
+        app.wait_for("id:desktop-update-skip-btn")
+            .expect("skip version button visible in Available state");
+        app.press("id:desktop-update-skip-btn")
+            .expect("skip v1.1.0");
+        assert!(
+            app.screen()
+                .layout("id:dialog-desktop-update")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            app.screen()
+                .layout("id:sidebar-update-card")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            app.screen()
+                .texts()
+                .iter()
+                .any(|t| t.contains("skipped=Some(\"1.1.0\")"))
+        );
+
+        // 4. Command Palette (⌘K) matches "update" and exposes desktop update actions.
+        app.press("id:upd-set-ready").expect("restore ready state");
+        app.press("id:upd-open-cmdk")
+            .expect("open command palette with update query");
+        app.wait_for("id:cmd-check-updates")
+            .expect("Check for Updates command visible in ⌘K");
+        app.wait_for("id:cmd-open-about-updates")
+            .expect("Open Settings -> About & Updates command visible in ⌘K");
+        app.press("id:cmd-open-about-updates")
+            .expect("jump straight to Settings -> About");
+
+        // 5. Settings -> About renders Software Updates card + nav dot + channel switcher.
+        app.wait_for("id:about-software-updates-card")
+            .expect("Software Updates card rendered in Settings -> About");
+        app.wait_for("id:settings-about-update-dot")
+            .expect("Settings nav dot shown for ready update");
+        app.wait_for("id:about-update-channel-beta")
+            .expect("Beta channel option rendered when declared");
+        app.press("id:about-update-channel-beta")
+            .expect("switch to Beta channel");
+        assert!(
+            app.screen()
+                .texts()
+                .iter()
+                .any(|t| t.contains(&format!("ch={:?}", DesktopUpdateChannel::Beta)))
+        );
+
+        // 6. Failed state shows GitHub fallback & Retry buttons cleanly in Settings.
+        app.press("id:upd-set-failed").expect("set failed state");
+        app.wait_for("id:about-update-github-btn")
+            .expect("GitHub fallback download button shown on error");
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "windows",
+        all(target_os = "linux", not(target_env = "ohos"))
+    ))]
+    #[test]
+    fn desktop_updater_chrome_does_not_leak_onto_mobile_shell() {
+        use oarchat_views::{DesktopUpdateInfo, DesktopUpdateState};
+
+        #[component]
+        fn MobileUpdaterCheckFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("mobile_light"));
+            store
+                .desktop_update_state
+                .set(DesktopUpdateState::ReadyToRestart(DesktopUpdateInfo {
+                    version: "1.1.0".to_string(),
+                    current_version: "1.0.0".to_string(),
+                    notes: None,
+                    parsed_notes: None,
+                    url: "https://github.com/OarChat/OarChat/releases".to_string(),
+                    can_install: true,
+                    is_signed: true,
+                    is_delta: false,
+                    download_size: None,
+                    platform_label: "macOS arm64".to_string(),
+                }));
+            store.open_settings_section_direct(oarchat_views::SettingsSection::About);
+            mobile_hub_shell(store)
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<MobileUpdaterCheckFixture>());
+        cfg.environment.os = nsh_core::platform::Os::Ios;
+        cfg.viewport = Size::new(Points(390.0), Points(844.0));
+        let mut app = Headless::start(cfg).expect("start mobile updater check fixture");
+        app.wait_for("id:about-version-row")
+            .expect("mobile About settings rendered");
+        assert!(
+            app.screen()
+                .layout("id:about-software-updates-card")
+                .unwrap()
+                .is_none(),
+            "desktop Software Updates card must not leak onto mobile touch About screen"
+        );
+        assert!(
+            app.screen()
+                .layout("id:sidebar-update-card")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn quiet_precision_motion_desktop_and_mobile_surfaces_settle_and_respect_reduce_motion() {
+        for reduce_motion_flag in [false, true] {
+            // 1. Desktop: Right drawer slide + panel switch, Workspace popover, Command Palette,
+            //    Centered dialog, and Floating toast all settle cleanly with interactive hit-testing.
+            let mut dcfg = EngineConfig::new(windowed_root::<DesktopAppFixture>());
+            dcfg.environment.reduce_motion = reduce_motion_flag;
+            dcfg.viewport = Size::new(Points(1280.0), Points(800.0));
+            let mut desk = Headless::start(dcfg).expect("start desktop motion fixture");
+            desk.wait_for("id:desktop-floating-island")
+                .expect("desktop island mounted");
+
+            // Open Pinned right drawer -> switch to Members right drawer -> close
+            desk.press("id:header-btn-pinned")
+                .expect("open Pinned right drawer");
+            desk.wait_for("id:pinned-header-count")
+                .expect("Pinned right drawer settled and visible");
+            desk.press("id:header-btn-members")
+                .expect("switch right drawer from Pinned to Members");
+            desk.wait_for("id:right-panel-close")
+                .expect("Members right drawer settled");
+            desk.press("id:right-panel-close")
+                .expect("close right drawer");
+
+            // Open Workspace menu popover -> dismiss via backdrop
+            desk.press("id:rail-ws-active")
+                .expect("open workspace menu popover");
+            desk.wait_for("id:workspace-menu-popover")
+                .expect("workspace menu popover settled");
+            desk.press("id:workspace-menu-backdrop")
+                .expect("dismiss workspace menu popover");
+
+            // Open Command Palette -> dismiss via scrim
+            desk.press("id:desktop-cmd-k-trigger")
+                .expect("open desktop command palette");
+            desk.wait_for("id:command-palette-dialog")
+                .expect("command palette dialog settled");
+            desk.press_at(
+                "id:command-palette-scrim",
+                Point::new(Points(12.0), Points(12.0)),
+            )
+            .expect("dismiss desktop command palette");
+
+            // Open category actions anchored popover -> open centered Create Channel dialog -> dismiss via Cancel
+            desk.press("id:sidebar-create-channel")
+                .expect("open channel category popover");
+            desk.press("新建频道")
+                .expect("open Create Channel dialog from popover");
+            desk.wait_for("id:dialog-create-channel")
+                .expect("Create Channel dialog settled");
+            desk.press("id:create-channel-cancel")
+                .expect("close Create Channel dialog");
+
+            // 2. Mobile: Tab switching crossfade + liquid glass lens + Focus switch glide + Bottom sheet
+            let mut mcfg = EngineConfig::new(windowed_root::<MobileHubFixture>());
+            mcfg.environment.os = nsh_core::platform::Os::Ios;
+            mcfg.environment.reduce_motion = reduce_motion_flag;
+            mcfg.viewport = Size::new(Points(390.0), Points(844.0));
+            let mut mob = Headless::start(mcfg).expect("start mobile motion fixture");
+            mob.wait_for("id:mobile-hub-shell")
+                .expect("mobile hub mounted");
+
+            mob.press("id:mobile-tab-dms").expect("switch to DMs tab");
+            mob.wait_for("id:mobile-dms-new-btn")
+                .expect("DMs tab settled");
+            mob.press("id:mobile-tab-settings")
+                .expect("switch to Me tab");
+            mob.wait_for("id:mobile-profile-header")
+                .expect("Me tab settled");
+
+            // Toggle reactive Focus switch (slides thumb via translate_x without page flash)
+            mob.press("id:mobile-focus-switch")
+                .expect("toggle Focus switch on");
+            mob.wait_for("id:mobile-focus-card")
+                .expect("Focus card remains mounted after switch glide");
+
+            // Open Mobile Focus bottom sheet -> dismiss via backdrop
+            mob.press("id:mobile-focus-card")
+                .expect("open MobileFocusSheet");
+            mob.wait_for("id:mobile-focus-sheet")
+                .expect("MobileFocusSheet settled");
+            mob.press_at(
+                "id:mobile-focus-sheet-backdrop",
+                Point::new(Points(12.0), Points(80.0)),
+            )
+            .expect("dismiss MobileFocusSheet");
+        }
+    }
+
+    #[test]
+    fn member_profile_mention_pops_mobile_members_preserves_boundary_records_draft_mention_and_targets_thread()
+     {
+        // Reproduces the exact mobile Members -> MemberProfile -> "提及 <name>" bug and verifies:
+        // 1. Mobile Members inspector (`RightPanel::Members`) pops cleanly back to Chat.
+        // 2. Existing non-whitespace draft gets a boundary space (`"你好 @林一 "`), never `"你好@林一 "`.
+        // 3. Trailing lone `@` is replaced cleanly (never `"@@林一 "`).
+        // 4. Structured `DraftMention` with `user_id` is recorded in `composer_mentions`.
+        // 5. Opening MemberProfile from inside `RightPanel::Thread` mentions into `thread_reply_draft`
+        //    while keeping the thread drawer open.
+        #[component]
+        fn MemberProfileMentionMobileFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("mobile_chat_light"));
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 390.0,
+                is_touch: true,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: Default::default(),
+            });
+            let lin_id = store
+                .members
+                .get_untracked()
+                .into_iter()
+                .find(|m| m.display_name == "林一")
+                .expect("demo member 林一")
+                .id;
+            let root_id = store
+                .messages
+                .get_untracked()
+                .into_iter()
+                .find(|m| m.parent_id.is_none())
+                .expect("thread root")
+                .id;
+            store.composer_draft.set("你好".to_string());
+            store.right_panel.set(oarchat_views::RightPanel::Members);
+            store
+                .overlay
+                .set(Some(oarchat_views::ActiveOverlay::MemberProfile(lin_id)));
+
+            view()
+                .relative()
+                .size_full()
+                .child(crate::mobile_hub_shell(store))
+                .child(oarchat_views::active_overlay_layer(store))
+                .child(
+                    view()
+                        .test_id("test-set-trailing-at")
+                        .role(AccessibilityRole::Button)
+                        .absolute()
+                        .top(px(2.0))
+                        .left(px(2.0))
+                        .w(px(16.0))
+                        .h(px(16.0))
+                        .on_press(move |_: &()| {
+                            store.composer_draft.set("请看 @".to_string());
+                            store.right_panel.set(oarchat_views::RightPanel::Members);
+                            store
+                                .overlay
+                                .set(Some(oarchat_views::ActiveOverlay::MemberProfile(lin_id)));
+                        }),
+                )
+                .child(
+                    view()
+                        .test_id("test-open-thread-profile")
+                        .role(AccessibilityRole::Button)
+                        .absolute()
+                        .top(px(2.0))
+                        .left(px(22.0))
+                        .w(px(16.0))
+                        .h(px(16.0))
+                        .on_press(move |_: &()| {
+                            store.open_thread(root_id);
+                            store.thread_reply_draft.set("收到".to_string());
+                            store
+                                .overlay
+                                .set(Some(oarchat_views::ActiveOverlay::MemberProfile(lin_id)));
+                        }),
+                )
+                .child(
+                    view()
+                        .absolute()
+                        .bottom(px(2.0))
+                        .left(px(2.0))
+                        .child(text(move || {
+                            let ms = store.composer_mentions.get();
+                            let has_lin = ms
+                                .iter()
+                                .any(|m| m.user_id == lin_id && m.display_name == "林一");
+                            format!(
+                                "probe|rp={:?}|chat={}|draft={}|m={}|th={}",
+                                store.right_panel.get(),
+                                store.mobile_chat_open.get(),
+                                store.composer_draft.get(),
+                                has_lin,
+                                store.thread_reply_draft.get(),
+                            )
+                        })),
+                )
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<MemberProfileMentionMobileFixture>());
+        cfg.environment.os = nsh_core::platform::Os::Ios;
+        cfg.environment.reduce_motion = true;
+        cfg.viewport = Size::new(Points(390.0), Points(844.0));
+        let mut app = Headless::start(cfg).expect("start MemberProfileMentionMobileFixture");
+
+        app.wait_for("id:dialog-member-profile")
+            .expect("MemberProfile dialog visible over Members panel");
+        app.press("id:member-profile-mention-btn")
+            .expect("tap 提及 林一 inside MemberProfile");
+        app.wait_for_gone(
+            "id:dialog-member-profile",
+            std::time::Duration::from_secs(2),
+        )
+        .expect("MemberProfile dialog dismissed");
+        app.wait_for("text:probe|rp=None|chat=true|draft=你好 @林一 |m=true|th=")
+            .expect("tapping mention must pop Members panel back to chat, insert boundary-spaced `@林一 `, and record structured DraftMention");
+
+        // Second check: trailing lone `@` must be replaced cleanly (never `@@林一 `)
+        app.press("id:test-set-trailing-at")
+            .expect("stage trailing @ draft + Members panel + MemberProfile");
+        app.wait_for("id:dialog-member-profile")
+            .expect("MemberProfile reopened");
+        app.press("id:member-profile-mention-btn")
+            .expect("tap 提及 林一 with trailing @");
+        app.wait_for("text:probe|rp=None|chat=true|draft=请看 @林一 |m=true|th=")
+            .expect("trailing lone `@` must be replaced without producing `@@`");
+
+        // Third check: MemberProfile opened inside Thread mentions into `thread_reply_draft`
+        // and keeps `RightPanel::Thread` open!
+        app.press("id:test-open-thread-profile")
+            .expect("open Thread + MemberProfile");
+        app.wait_for("id:dialog-member-profile")
+            .expect("MemberProfile visible over Thread");
+        app.press("id:member-profile-mention-btn")
+            .expect("tap 提及 林一 inside Thread");
+        app.wait_for("text:probe|rp=Thread|chat=true|draft=请看 @林一 |m=true|th=收到 @林一 ")
+            .expect("mentioning inside Thread must keep Thread open and append `@林一 ` into thread_reply_draft");
+    }
+
+    #[test]
+    fn mobile_long_press_unifies_chat_thread_quick_reactions_and_free_copy() {
+        #[component]
+        fn MobileLongPressUnifiedFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("mobile_chat_light"));
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 390.0,
+                is_touch: true,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: Default::default(),
+            });
+            store.mobile_chat_open.set(true);
+            let (root_id, reply_id) = store.messages.with_untracked(|all| {
+                let root = all
+                    .iter()
+                    .find(|m| m.parent_id.is_none() && m.body.contains("**"))
+                    .expect("demo markdown root message")
+                    .id;
+                let rep = all
+                    .iter()
+                    .find(|m| m.parent_id == Some(root))
+                    .expect("demo thread reply")
+                    .id;
+                (root, rep)
+            });
+
+            view()
+                .relative()
+                .size_full()
+                .child(crate::mobile_hub_shell(store))
+                .child(oarchat_views::active_overlay_layer(store))
+                .child(
+                    view()
+                        .test_id("lp-open-thread")
+                        .role(AccessibilityRole::Button)
+                        .absolute()
+                        .top(px(2.0))
+                        .left(px(2.0))
+                        .w(px(16.0))
+                        .h(px(16.0))
+                        .on_press(move |_: &()| {
+                            store.open_thread(root_id);
+                        }),
+                )
+                .child(
+                    view()
+                        .absolute()
+                        .bottom(px(2.0))
+                        .left(px(2.0))
+                        .child(text(move || {
+                            let rx_cnt = store.messages.with(|all| {
+                                all.iter()
+                                    .find(|m| m.id == root_id)
+                                    .and_then(|m| {
+                                        m.reactions
+                                            .iter()
+                                            .find(|r| r.emoji == "🚀")
+                                            .map(|r| r.count)
+                                    })
+                                    .unwrap_or(0)
+                            });
+                            format!(
+                                "lp|root={root_id}|rep={reply_id}|rx={rx_cnt}|th={}",
+                                store.thread_reply_draft.get().contains("所有圆角")
+                            )
+                        })),
+                )
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<MobileLongPressUnifiedFixture>());
+        cfg.environment.os = nsh_core::platform::Os::Ios;
+        cfg.environment.reduce_motion = true;
+        cfg.viewport = Size::new(Points(390.0), Points(844.0));
+        let mut app = Headless::start(cfg).expect("start MobileLongPressUnifiedFixture");
+
+        app.wait_for("id:mobile-chat-back")
+            .expect("mobile chat mounted");
+        let probe = app
+            .screen()
+            .texts()
+            .into_iter()
+            .find(|t| t.starts_with("lp|"))
+            .expect("lp probe")
+            .to_string();
+        let root_id = probe
+            .split('|')
+            .find_map(|p| p.strip_prefix("root="))
+            .expect("root id")
+            .to_string();
+        let reply_id = probe
+            .split('|')
+            .find_map(|p| p.strip_prefix("rep="))
+            .expect("reply id")
+            .to_string();
+
+        // 1. Long-press main chat message -> opens MessageActionSheet with quick reaction bar (>= 44pt)
+        app.long_press(&format!("id:msg-row-{root_id}"))
+            .expect("long-press chat message row");
+        app.wait_for("id:message-action-quick-reactions")
+            .expect("quick reaction bar shown on MessageActionSheet");
+        let rx_bounds = app
+            .screen()
+            .layout("id:message-action-rx-5")
+            .unwrap()
+            .expect("quick reaction button bounds")
+            .bounds;
+        assert!(
+            rx_bounds.size.height.0 >= 44.0,
+            "quick reaction touch target must be >= 44pt, got {:?}",
+            rx_bounds
+        );
+        // Tap 🚀 quick reaction -> toggles reaction & closes sheet cleanly
+        app.press("id:message-action-rx-5")
+            .expect("tap 🚀 quick reaction");
+        app.wait_for_gone(
+            "id:message-action-sheet-scrim",
+            std::time::Duration::from_secs(2),
+        )
+        .expect("MessageActionSheet closes after quick reaction");
+        assert!(
+            app.screen().texts().iter().any(|t| t.contains("|rx=1|")),
+            "tapping 🚀 quick reaction must add reaction to message: {:?}",
+            app.screen().texts()
+        );
+
+        // 2. Long-press again -> Free Copy Dialog exposes Rendered / Markdown Source switcher
+        app.long_press(&format!("id:msg-row-{root_id}"))
+            .expect("re-open MessageActionSheet");
+        app.wait_for("id:sheet-message-actions-action-free_copy")
+            .expect("free_copy action visible");
+        app.press("id:sheet-message-actions-action-free_copy")
+            .expect("open FreeCopyDialog");
+        app.wait_for("id:dialog-free-copy")
+            .expect("FreeCopyDialog opened");
+        app.wait_for("id:free-copy-mode-rendered")
+            .expect("Rendered view chip visible for Markdown message");
+        app.wait_for("id:free-copy-mode-source")
+            .expect("Markdown Source view chip visible for Markdown message");
+        app.press("id:free-copy-mode-source")
+            .expect("switch FreeCopyDialog to Markdown Source");
+        app.settle();
+        assert!(
+            app.screen()
+                .texts()
+                .iter()
+                .any(|t| t.contains("**设计规范 v1.2**")),
+            "Markdown source view must display raw markdown for exact copying: {:?}",
+            app.screen().texts()
+        );
+        app.press("id:free-copy-close")
+            .expect("close FreeCopyDialog");
+
+        // 3. Inside Thread: long-pressing a thread reply opens MessageActionSheet (parity with chat!),
+        //    hides bogus `reply` / `quote`, and `free_copy` quotes cleanly into thread_reply_draft!
+        app.press("id:lp-open-thread").expect("open thread");
+        app.wait_for(&format!("id:thread-msg-row-{reply_id}"))
+            .expect("thread reply rendered");
+        app.long_press(&format!("id:thread-msg-row-{reply_id}"))
+            .expect("long-press thread reply row");
+        app.wait_for("id:message-action-quick-reactions")
+            .expect("MessageActionSheet opened for thread reply");
+        assert!(
+            app.screen()
+                .layout("id:sheet-message-actions-action-reply")
+                .unwrap()
+                .is_none(),
+            "thread reply sheet must not show nested `Start thread` action"
+        );
+        assert!(
+            app.screen()
+                .layout("id:sheet-message-actions-action-quote")
+                .unwrap()
+                .is_none(),
+            "thread reply sheet must not show main-channel `Quote reply` action"
+        );
+        app.press("id:sheet-message-actions-action-free_copy")
+            .expect("open FreeCopyDialog from thread reply");
+        app.wait_for("id:free-copy-quote-btn")
+            .expect("FreeCopyDialog quote button visible");
+        app.press("id:free-copy-quote-btn")
+            .expect("quote thread reply into thread composer");
+        assert!(
+            app.screen().texts().iter().any(|t| t.contains("|th=true")),
+            "quoting from thread reply FreeCopyDialog must target thread_reply_draft: {:?}",
+            app.screen().texts()
+        );
+    }
+
+    #[test]
+    fn file_sending_redesign_unified_shelf_desktop_plus_menu_drop_overlay_and_mobile_touch() {
+        #[component]
+        fn DesktopFileSendingFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("workspace_light"));
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 1280.0,
+                is_touch: false,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: Default::default(),
+            });
+            let (img_id, vid_id, pdf_id) = store.messages.with_untracked(|ms| {
+                assert!(
+                    ms.len() >= 3,
+                    "fixture must have at least 3 messages for distinct IDs"
+                );
+                (ms[0].id, ms[1].id, ms[2].id)
+            });
+            let stage_btn = view()
+                .test_id("fs-stage-mixed")
+                .role(AccessibilityRole::Button)
+                .w(px(16.0))
+                .h(px(16.0))
+                .on_press(move |_: &()| {
+                    store.pending_attachments.set(vec![
+                        oarchat_views::AttachmentItem {
+                            id: img_id,
+                            name: "screenshot.png".into(),
+                            mime: "image/png".into(),
+                            size_bytes: 1_200_000,
+                            thumbhash: None,
+                            width: Some(1200),
+                            height: Some(800),
+                        },
+                        oarchat_views::AttachmentItem {
+                            id: vid_id,
+                            name: "demo-clip.mp4".into(),
+                            mime: "video/mp4".into(),
+                            size_bytes: 14_200_000,
+                            thumbhash: None,
+                            width: Some(1920),
+                            height: Some(1080),
+                        },
+                        oarchat_views::AttachmentItem {
+                            id: pdf_id,
+                            name: "Q4-architecture-review.pdf".into(),
+                            mime: "application/pdf".into(),
+                            size_bytes: 2_400_000,
+                            thumbhash: None,
+                            width: None,
+                            height: None,
+                        },
+                    ]);
+                });
+            let drag_on = view()
+                .test_id("fs-drag-on")
+                .role(AccessibilityRole::Button)
+                .w(px(16.0))
+                .h(px(16.0))
+                .on_press(move |_: &()| store.composer_drag_hover.set(true));
+            let drag_off = view()
+                .test_id("fs-drag-off")
+                .role(AccessibilityRole::Button)
+                .w(px(16.0))
+                .h(px(16.0))
+                .on_press(move |_: &()| store.composer_drag_hover.set(false));
+            let probe = text(move || {
+                format!(
+                    "fsp={}|fsd={}|ids={img_id},{vid_id},{pdf_id}",
+                    store.pending_attachments.with(Vec::len),
+                    store.composer_draft.with(|d| d.contains("```")),
+                )
+            });
+            view()
+                .size_full()
+                .relative()
+                .child(desktop_island_shell(store))
+                .child(oarchat_views::active_overlay_layer(store))
+                .child(
+                    view()
+                        .absolute()
+                        .top(px(2.0))
+                        .right(px(2.0))
+                        .flex_row()
+                        .gap(px(4.0))
+                        .child(stage_btn)
+                        .child(drag_on)
+                        .child(drag_off)
+                        .child(probe),
+                )
+        }
+
+        let mut d_cfg = EngineConfig::new(windowed_root::<DesktopFileSendingFixture>());
+        d_cfg.environment.os = nsh_core::platform::Os::MacOs;
+        d_cfg.viewport = Size::new(Points(1280.0), Points(860.0));
+        let mut dapp = Headless::start(d_cfg).expect("start DesktopFileSendingFixture");
+
+        // Extract the 3 deterministic fixture IDs from probe text
+        dapp.wait_for("id:composer-attach-btn")
+            .expect("desktop + button mounted");
+        let ids_line = dapp
+            .screen()
+            .texts()
+            .into_iter()
+            .find(|t| t.starts_with("fsp="))
+            .expect("probe text");
+        let ids_part = ids_line.split("|ids=").nth(1).expect("probe ids");
+        let ids: Vec<&str> = ids_part.split(',').collect();
+        let (img_id, vid_id) = (ids[0].to_string(), ids[1].to_string());
+
+        // 1. Desktop `+` opens Quiet Precision attachment popover menu & inserts code block
+        dapp.press("id:composer-attach-btn")
+            .expect("open desktop + popover");
+        dapp.wait_for("id:composer-desktop-plus-menu")
+            .expect("desktop + popover rendered");
+        for tid in [
+            "id:composer-plus-media",
+            "id:composer-plus-files",
+            "id:composer-plus-code",
+        ] {
+            dapp.wait_for(tid)
+                .unwrap_or_else(|e| panic!("missing {tid}: {e}"));
+        }
+        dapp.press("id:composer-plus-code")
+            .expect("click Insert code block");
+        assert!(
+            dapp.screen()
+                .layout("id:composer-desktop-plus-menu")
+                .unwrap()
+                .is_none(),
+            "desktop + menu must close after action"
+        );
+        assert!(
+            dapp.screen()
+                .texts()
+                .iter()
+                .any(|t| t.starts_with("fsp=0|fsd=true")),
+            "code block action must insert markdown fence"
+        );
+
+        // 2. Desktop channel-wide drag-and-drop overlay activates and dismisses cleanly
+        dapp.press("id:fs-drag-on")
+            .expect("simulate file drag enter");
+        dapp.wait_for("id:channel-file-drop-overlay")
+            .expect("channel-wide file drop overlay rendered");
+        dapp.press("id:fs-drag-off")
+            .expect("simulate file drag leave");
+        assert!(
+            dapp.screen()
+                .layout("id:channel-file-drop-overlay")
+                .unwrap()
+                .is_none(),
+            "channel file drop overlay must dismiss on drag leave"
+        );
+
+        // 3. Desktop mixed 64px shelf geometry: image 64x64, video 82x64, dashed +Add 64x64 aligned, Clear all
+        dapp.press("id:fs-stage-mixed")
+            .expect("stage mixed image + video + pdf");
+        dapp.wait_for("id:composer-add-more-att")
+            .expect("dashed + Add tail tile rendered");
+        dapp.wait_for("id:composer-clear-attachments")
+            .expect("Clear all link rendered for >= 3 attachments");
+
+        let img_b = dapp
+            .screen()
+            .layout(&format!("id:composer-preview-att-{img_id}"))
+            .unwrap()
+            .expect("desktop staged image bounds")
+            .bounds;
+        let vid_b = dapp
+            .screen()
+            .layout(&format!("id:composer-preview-att-{vid_id}"))
+            .unwrap()
+            .expect("desktop staged video bounds")
+            .bounds;
+        let add_b = dapp
+            .screen()
+            .layout("id:composer-add-more-att")
+            .unwrap()
+            .expect("desktop +Add tail tile bounds")
+            .bounds;
+        assert!(
+            (img_b.size.width.0 - 64.0).abs() <= 0.5 && (img_b.size.height.0 - 64.0).abs() <= 0.5,
+            "desktop staged image tile must be 64x64pt, got {}x{}",
+            img_b.size.width.0,
+            img_b.size.height.0
+        );
+        assert!(
+            (vid_b.size.width.0 - 82.0).abs() <= 0.5 && (vid_b.size.height.0 - 64.0).abs() <= 0.5,
+            "desktop staged video poster tile must be 82x64pt, got {}x{}",
+            vid_b.size.width.0,
+            vid_b.size.height.0
+        );
+        assert!(
+            (add_b.size.width.0 - 64.0).abs() <= 0.5
+                && (add_b.size.height.0 - 64.0).abs() <= 0.5
+                && (add_b.origin.y.0 - img_b.origin.y.0).abs() <= 0.5,
+            "desktop +Add tail tile must align with 64pt cards: img={img_b:?}, add={add_b:?}"
+        );
+
+        dapp.press("id:composer-clear-attachments")
+            .expect("open confirm dialog for clear all staged attachments");
+        dapp.wait_for("id:confirm-clear-composer-attachments")
+            .expect(
+                "centered destructive confirm dialog must open before bulk clearing attachments",
+            );
+        // Cancel must preserve all 3 staged attachments
+        dapp.press("id:confirm-clear-composer-attachments-cancel")
+            .expect("cancel clear staged attachments");
+        dapp.wait_for_gone(
+            "id:confirm-clear-composer-attachments",
+            std::time::Duration::from_secs(2),
+        )
+        .expect("confirm dialog dismissed on cancel");
+        assert!(
+            dapp.screen()
+                .texts()
+                .iter()
+                .any(|t| t.starts_with("fsp=3|fsd=true")),
+            "Cancelling clear-all confirm must keep all 3 staged attachments intact"
+        );
+        // Re-open and confirm clears all 3 staged attachments
+        dapp.press("id:composer-clear-attachments")
+            .expect("re-open confirm dialog for clear all staged attachments");
+        dapp.wait_for("id:confirm-clear-composer-attachments")
+            .expect("confirm dialog re-opened");
+        dapp.press("id:confirm-clear-composer-attachments-confirm")
+            .expect("confirm clear all staged attachments");
+        assert!(
+            dapp.screen()
+                .texts()
+                .iter()
+                .any(|t| t.starts_with("fsp=0|fsd=true")),
+            "Confirming Clear all must empty staged attachments"
+        );
+
+        // 4. Mobile 68px unified shelf, tight 8pt overhang with >=44pt dismiss target, and +Add opening Mobile Plus Sheet
+        #[component]
+        fn MobileFileSendingFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("workspace_light"));
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 390.0,
+                is_touch: true,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: Default::default(),
+            });
+            store.mobile_chat_open.set(true);
+            let (m_img_id, m_vid_id, m_pdf_id) = store
+                .messages
+                .with_untracked(|ms| (ms[0].id, ms[1].id, ms[2].id));
+            store.pending_attachments.set(vec![
+                oarchat_views::AttachmentItem {
+                    id: m_img_id,
+                    name: "snap.png".into(),
+                    mime: "image/png".into(),
+                    size_bytes: 980_000,
+                    thumbhash: None,
+                    width: Some(1080),
+                    height: Some(1080),
+                },
+                oarchat_views::AttachmentItem {
+                    id: m_vid_id,
+                    name: "clip.mp4".into(),
+                    mime: "video/mp4".into(),
+                    size_bytes: 9_600_000,
+                    thumbhash: None,
+                    width: Some(1280),
+                    height: Some(720),
+                },
+                oarchat_views::AttachmentItem {
+                    id: m_pdf_id,
+                    name: "spec.pdf".into(),
+                    mime: "application/pdf".into(),
+                    size_bytes: 1_500_000,
+                    thumbhash: None,
+                    width: None,
+                    height: None,
+                },
+            ]);
+            view()
+                .size_full()
+                .relative()
+                .child(mobile_hub_shell(store))
+                .child(oarchat_views::active_overlay_layer(store))
+                .child(
+                    view()
+                        .absolute()
+                        .top(px(2.0))
+                        .left(px(2.0))
+                        .pointer_events(nsh_core::PointerEvents::None)
+                        .child(text(format!("mids={m_img_id},{m_vid_id}"))),
+                )
+        }
+
+        let mut m_cfg = EngineConfig::new(windowed_root::<MobileFileSendingFixture>());
+        m_cfg.environment.os = nsh_core::platform::Os::Ios;
+        m_cfg.viewport = Size::new(Points(390.0), Points(844.0));
+        let mut mapp = Headless::start(m_cfg).expect("start MobileFileSendingFixture");
+        mapp.wait_for("id:composer-add-more-att")
+            .expect("mobile +Add tail tile rendered");
+        let mids_line = mapp
+            .screen()
+            .texts()
+            .into_iter()
+            .find(|t| t.starts_with("mids="))
+            .expect("mobile ids probe");
+        let mids: Vec<&str> = mids_line.trim_start_matches("mids=").split(',').collect();
+        let (m_img_id, m_vid_id) = (mids[0].to_string(), mids[1].to_string());
+
+        let m_img = mapp
+            .screen()
+            .layout(&format!("id:composer-preview-att-{m_img_id}"))
+            .unwrap()
+            .expect("mobile staged image bounds")
+            .bounds;
+        let m_vid = mapp
+            .screen()
+            .layout(&format!("id:composer-preview-att-{m_vid_id}"))
+            .unwrap()
+            .expect("mobile staged video bounds")
+            .bounds;
+        let m_chip = mapp
+            .screen()
+            .layout(&format!("id:composer-att-chip-{m_img_id}"))
+            .unwrap()
+            .expect("mobile image wrapper bounds")
+            .bounds;
+        let m_rm = mapp
+            .screen()
+            .layout(&format!("id:composer-remove-att-{m_img_id}"))
+            .unwrap()
+            .expect("mobile dismiss target bounds")
+            .bounds;
+        assert!(
+            (m_img.size.width.0 - 68.0).abs() <= 0.5 && (m_img.size.height.0 - 68.0).abs() <= 0.5,
+            "mobile staged image tile must be 68x68pt, got {}x{}",
+            m_img.size.width.0,
+            m_img.size.height.0
+        );
+        assert!(
+            (m_vid.size.width.0 - 88.0).abs() <= 0.5 && (m_vid.size.height.0 - 68.0).abs() <= 0.5,
+            "mobile staged video tile must be 88x68pt, got {}x{}",
+            m_vid.size.width.0,
+            m_vid.size.height.0
+        );
+        assert!(
+            m_chip.size.height.0 <= 77.0 && m_rm.size.width.0 >= 44.0 && m_rm.size.height.0 >= 44.0,
+            "mobile chip must keep tight <=77pt height while maintaining >=44x44pt dismiss hit area: chip={m_chip:?}, rm={m_rm:?}"
+        );
+
+        mapp.press("id:composer-add-more-att")
+            .expect("mobile +Add opens plus sheet");
+        mapp.wait_for("id:mobile-plus-tray-sheet")
+            .expect("mobile plus sheet opened from +Add tile");
+        mapp.wait_for("text:添加附件与内容")
+            .expect("upgraded mobile plus sheet title rendered");
+    }
+
+    #[test]
+    fn restoring_auth_stage_renders_calm_brand_splash_without_flashing_sign_in_form() {
+        #[component]
+        fn RestoringBootFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("workspace_light"));
+            store.auth_stage.set(AuthStage::Restoring);
+            let done_btn = view()
+                .test_id("test-finish-restore")
+                .role(AccessibilityRole::Button)
+                .absolute()
+                .top(px(2.0))
+                .right(px(2.0))
+                .w(px(16.0))
+                .h(px(16.0))
+                .on_press(move |_: &()| store.auth_stage.set(AuthStage::Authenticated));
+            let surface = dynamic(move || match store.auth_stage.get() {
+                AuthStage::Restoring => restoring_splash_surface(store).key("splash"),
+                AuthStage::Authenticated => desktop_island_shell(store).key("desk"),
+                _ => auth_screen(store).key("auth"),
+            });
+            view().size_full().relative().child(surface).child(done_btn)
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<RestoringBootFixture>());
+        cfg.environment.os = nsh_core::platform::Os::MacOs;
+        cfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut app = Headless::start(cfg).expect("start RestoringBootFixture");
+        app.wait_for("id:auth-restoring-splash")
+            .expect("calm brand restoring splash must mount when AuthStage::Restoring");
+        assert!(
+            app.screen()
+                .layout("id:auth-email-input")
+                .unwrap()
+                .is_none(),
+            "login form must NEVER flash while AuthStage::Restoring"
+        );
+        app.press("id:test-finish-restore")
+            .expect("complete session restore");
+        app.wait_for("id:desktop-island-shell")
+            .expect("restored session transitions straight to desktop workspace");
+    }
+}

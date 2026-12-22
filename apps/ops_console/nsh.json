@@ -1,0 +1,16 @@
+{
+  "name": "OarChat Ops Console",
+  "id": "com.oarchat.ops-console",
+  "version": "1.0.0",
+  "rust": ".",
+  "root": "OpsConsoleRoot",
+  "web": {
+    "base": "/ops/assets/app/"
+  },
+  "capabilities": {
+    "network": {
+      "hosts": ["*"]
+    },
+    "clipboard": true
+  }
+}

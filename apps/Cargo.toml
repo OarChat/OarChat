@@ -1,0 +1,29 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/oarchat-theme",
+    "crates/oarchat-i18n",
+    "crates/oarchat-markdown",
+    "crates/oarchat-core",
+    "crates/oarchat-ui",
+    "crates/oarchat-views",
+    "oarchat",
+    "oarchat/ext/oarchat-nshm",
+    "ops_console",
+]
+exclude = [
+    "*/.nsh",
+    "*/*/.nsh",
+]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.97"
+license = "AGPL-3.0-only"
+repository = "https://github.com/OarChat/OarChat"
+homepage = "https://oarchat.com"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

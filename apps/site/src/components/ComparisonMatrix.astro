@@ -1,0 +1,248 @@
+---
+import { PRICING_DATA } from '../data/pricing';
+import { localizePath, type Locale } from '../lib/site';
+
+interface Props {
+  locale: Locale;
+}
+
+const { locale } = Astro.props;
+const data = PRICING_DATA[locale];
+const isZh = locale === 'zh';
+
+const competitors = [
+  { key: 'slack' as const, name: 'Slack', slug: 'slack', sub: isZh ? '闭源云端' : 'Closed SaaS' },
+  { key: 'mattermost' as const, name: 'Mattermost', slug: 'mattermost', sub: isZh ? '商业开源' : 'Open-Core' },
+  { key: 'zulip' as const, name: 'Zulip', slug: 'zulip', sub: isZh ? '话题流' : 'Topic Chat' },
+  { key: 'rocketchat' as const, name: 'Rocket.Chat', slug: 'rocketchat', sub: isZh ? '社区版限额' : 'Seat Caps' },
+];
+
+const filters = isZh
+  ? [
+      { id: 'all', label: '全部 8 项' },
+      { id: 'speed', label: '速度与体验' },
+      { id: 'cost', label: '成本与零 SSO 税' },
+      { id: 'ops', label: '自建与隐私' },
+    ]
+  : [
+      { id: 'all', label: 'All 8 dimensions' },
+      { id: 'speed', label: 'Speed & Offline' },
+      { id: 'cost', label: 'Pricing & SSO' },
+      { id: 'ops', label: 'Self-Host & Privacy' },
+    ];
+---
+
+<section
+  id="compare"
+  class="band-ruled"
+  style="scroll-margin-top: 68px;"
+  aria-labelledby="compare-heading"
+>
+  <div class="shell">
+    <div class="matrix-header" data-reveal>
+      <div style="max-width: 780px;">
+        <div class="section-kicker">{data.matrixKicker}</div>
+        <h2 id="compare-heading" class="section-heading" style="text-wrap: balance;">
+          {data.matrixTitle}
+        </h2>
+        <p style="margin: 0; font-size: 15px; color: var(--ink-2); line-height: 1.72; text-wrap: pretty;">
+          {data.matrixSubtitle}
+        </p>
+      </div>
+    </div>
+
+    <!-- Clean Category Filter Pills + Deep-Dive Cue -->
+    <div class="matrix-toolbar" data-reveal>
+      <div
+        class="matrix-filter-bar"
+        id="matrix-filter-bar"
+        role="group"
+        aria-label={isZh ? '筛选对比维度' : 'Filter comparison dimensions'}
+      >
+        {
+          filters.map((f, idx) => (
+            <button
+              type="button"
+              class="matrix-filter-btn"
+              data-matrix-filter={f.id}
+              aria-pressed={idx === 0 ? 'true' : 'false'}
+            >
+              {f.label}
+            </button>
+          ))
+        }
+      </div>
+      <span class="matrix-toolbar-hint">
+        {isZh ? '点击表头竞品名可查看 1v1 完整评测报告 ↗' : 'Click any competitor header for a full 1v1 breakdown ↗'}
+      </span>
+    </div>
+
+    <!-- Balanced Fixed-Column Semantic HTML Comparison Matrix -->
+    <div class="matrix-table-wrap" data-reveal>
+      <table class="matrix-table" id="oarchat-compare-matrix">
+        <caption class="sr-only">
+          {isZh
+            ? 'OarChat 与 Slack、Mattermost、Zulip、Rocket.Chat 八大核心维度横向对比表（含内存占用、切频道延迟、100 人含 SSO 年费与部署复杂度）'
+            : 'Side-by-side comparison of OarChat vs Slack, Mattermost, Zulip, and Rocket.Chat across memory, offline speed, 100-seat SSO annual cost, and self-hosting complexity'}
+        </caption>
+        <colgroup>
+          <col class="col-w-dim" />
+          <col class="col-w-oc" />
+          <col class="col-w-comp" />
+          <col class="col-w-comp" />
+          <col class="col-w-comp" />
+          <col class="col-w-comp" />
+        </colgroup>
+        <thead>
+          <tr>
+            <th scope="col" class="col-sticky-dim">
+              {isZh ? '核心维度' : 'Dimension'}
+            </th>
+            <th scope="col" class="col-oarchat">
+              <div class="matrix-th-brand">
+                <span>OarChat</span>
+                <span class="matrix-th-pill mono">AGPLv3 · $0/seat</span>
+              </div>
+              <span class="matrix-th-sub">
+                {isZh ? 'Pure Rust 原生 · 一口价' : 'Pure Rust · Flat Rate'}
+              </span>
+            </th>
+            {
+              competitors.map((comp) => (
+                <th scope="col">
+                  <a
+                    href={localizePath(`/compare/${comp.slug}/`, locale)}
+                    class="matrix-th-link"
+                    title={isZh ? `查看 OarChat 对比 ${comp.name} 完整评测` : `Read OarChat vs ${comp.name} deep dive`}
+                  >
+                    <span>{comp.name}</span>
+                    <span class="matrix-th-arrow" aria-hidden="true">↗</span>
+                  </a>
+                  <span class="matrix-th-sub">{comp.sub}</span>
+                </th>
+              ))
+            }
+          </tr>
+        </thead>
+        <tbody>
+          {
+            data.matrixRows.map((row) => (
+              <tr data-matrix-cat={row.category}>
+                <th scope="row" class="col-sticky-dim">
+                  <span class="matrix-dim-title">{row.dimension}</span>
+                </th>
+                <td class="col-oarchat">
+                  <div class="matrix-cell">
+                    <span class="matrix-cell-val is-win tabular">
+                      <svg class="matrix-check-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+                      <span>{row.oarchat.value}</span>
+                    </span>
+                    <span class="matrix-cell-note">{row.oarchat.note}</span>
+                  </div>
+                </td>
+                {competitors.map((comp) => {
+                  const cell = row[comp.key];
+                  return (
+                    <td>
+                      <div class="matrix-cell">
+                        <span class={`matrix-cell-val tabular ${cell.tone === 'warn' ? 'is-warn' : ''}`}>
+                          {cell.value}
+                        </span>
+                        <span class="matrix-cell-note">{cell.note}</span>
+                      </div>
+                    </td>
+                  );
+                })}
+              </tr>
+            ))
+          }
+        </tbody>
+      </table>
+    </div>
+
+    <!-- High-Value SEO Internal Linking Strip to All 4 1v1 Deep-Dive Pages + Calculator -->
+    <nav class="matrix-deep-strip" data-reveal aria-label={isZh ? '1v1 深度对比报告导航' : '1v1 deep-dive comparison guides'}>
+      <div class="matrix-deep-links">
+        <span class="matrix-deep-label">{isZh ? '1v1 深度对比报告：' : '1v1 deep-dive guides:'}</span>
+        {
+          competitors.map((comp) => (
+            <a href={localizePath(`/compare/${comp.slug}/`, locale)} class="matrix-deep-chip">
+              <span>{isZh ? `OarChat vs ${comp.name}` : `vs ${comp.name}`}</span>
+              <span aria-hidden="true">→</span>
+            </a>
+          ))
+        }
+      </div>
+      <a href={localizePath('/tools/slack-cost-calculator/', locale)} class="matrix-calc-link">
+        <span>{isZh ? '按人数算一算真实年费差额' : 'Calculate your exact annual savings'}</span>
+        <span aria-hidden="true">→</span>
+      </a>
+    </nav>
+
+    <!-- Balanced 3 vs 3 Editorial Decision Cards (Best Fit vs Honest Trade-Offs — High GEO Trust!) -->
+    <div class="honest-grid" data-reveal>
+      <article class="honest-card is-best" data-spotlight>
+        <div class="honest-kicker is-best mono">
+          <span class="honest-dot" aria-hidden="true"></span>
+          <span>{isZh ? '推荐首选 · BEST FIT' : 'BEST FIT'}</span>
+        </div>
+        <h3 class="honest-title">{data.honestChooseOarChatTitle}</h3>
+        <ul class="honest-list">
+          {
+            data.honestChooseOarChat.map((item) => (
+              <li>
+                <span class="honest-ico is-win" aria-hidden="true">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+                </span>
+                <span>{item}</span>
+              </li>
+            ))
+          }
+        </ul>
+      </article>
+
+      <article class="honest-card" data-spotlight>
+        <div class="honest-kicker mono">
+          <span class="honest-dot" aria-hidden="true"></span>
+          <span>{isZh ? '坦诚边界 · HONEST TRADE-OFFS' : 'HONEST TRADE-OFFS'}</span>
+        </div>
+        <h3 class="honest-title">{data.honestChooseOthersTitle}</h3>
+        <ul class="honest-list">
+          {
+            data.honestChooseOthers.map((item) => (
+              <li>
+                <span class="honest-ico" aria-hidden="true">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
+                </span>
+                <span>{item}</span>
+              </li>
+            ))
+          }
+        </ul>
+      </article>
+    </div>
+  </div>
+</section>
+
+<script is:inline>
+  (function () {
+    var bar = document.getElementById('matrix-filter-bar');
+    var table = document.getElementById('oarchat-compare-matrix');
+    if (!bar || !table) return;
+    var btns = bar.querySelectorAll('[data-matrix-filter]');
+    var rows = table.querySelectorAll('tbody tr[data-matrix-cat]');
+
+    btns.forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var cat = btn.getAttribute('data-matrix-filter') || 'all';
+        btns.forEach(function (b) {
+          b.setAttribute('aria-pressed', b === btn ? 'true' : 'false');
+        });
+        rows.forEach(function (row) {
+          var show = cat === 'all' || row.getAttribute('data-matrix-cat') === cat;
+          row.hidden = !show;
+        });
+      });
+    });
+  })();
+</script>

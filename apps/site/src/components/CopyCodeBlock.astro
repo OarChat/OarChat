@@ -1,0 +1,94 @@
+---
+interface Props {
+  code: string;
+  label?: string;
+  copyLabel?: string;
+  copiedLabel?: string;
+}
+
+const { code, label, copyLabel = 'Copy', copiedLabel = 'Copied' } = Astro.props;
+---
+
+<div class="copy-wrap">
+  {
+    label && (
+      <div class="copy-head">
+        <span>{label}</span>
+        <button
+          type="button"
+          class="copy-btn"
+          data-copy-text={code}
+          data-copy-label={copyLabel}
+          data-copied-label={copiedLabel}
+        >
+          {copyLabel}
+        </button>
+      </div>
+    )
+  }
+  <pre class="code-block"><code>{code}</code></pre>
+</div>
+
+<style>
+  .copy-wrap {
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    overflow: hidden;
+    background: var(--paper-3);
+  }
+
+  .copy-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 14px;
+    border-bottom: 1px solid var(--line);
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--ink-2);
+    background: var(--paper-2);
+  }
+
+  .copy-wrap .code-block {
+    border: none;
+    border-radius: 0;
+  }
+
+  .copy-btn {
+    border: 1px solid var(--line-strong);
+    background: var(--paper);
+    color: var(--ink);
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 3px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: all 140ms ease;
+  }
+
+  .copy-btn:hover {
+    border-color: var(--ink-3);
+  }
+</style>
+
+<script is:inline>
+  (function () {
+    if (window.__oarchatCopyBound) return;
+    window.__oarchatCopyBound = true;
+    document.addEventListener('click', function (e) {
+      var btn = e.target && e.target.closest && e.target.closest('[data-copy-text]');
+      if (!btn) return;
+      var text = btn.getAttribute('data-copy-text') || '';
+      var idle = btn.getAttribute('data-copy-label') || 'Copy';
+      var done = btn.getAttribute('data-copied-label') || 'Copied';
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(function () {
+          btn.textContent = done + ' ✓';
+          setTimeout(function () {
+            btn.textContent = idle;
+          }, 1600);
+        });
+      }
+    });
+  })();
+</script>

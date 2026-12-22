@@ -1,0 +1,200 @@
+import type { APIRoute } from 'astro';
+import { COMPARISONS } from '../data/comparisons';
+import { DOCS_DATA } from '../data/docs';
+import {
+  BENCHMARK_PAGE,
+  GUIDE_ALTERNATIVES_PAGE,
+  MIGRATE_SLACK_PAGE,
+  SECURITY_PAGE,
+} from '../data/growthPages';
+import { HOME_DATA } from '../data/home';
+import { PRICING_DATA } from '../data/pricing';
+import { USE_CASES } from '../data/useCases';
+import { GITHUB_URL, SITE_LAST_MODIFIED, SITE_URL, SUPPORT_EMAIL } from '../lib/site';
+
+export const GET: APIRoute = ({ site }) => {
+  const origin = (site?.origin ?? SITE_URL).replace(/\/+$/, '');
+  const home = HOME_DATA.en;
+  const homeZh = HOME_DATA.zh;
+  const pricing = PRICING_DATA.en;
+  const pricingZh = PRICING_DATA.zh;
+  const slack = COMPARISONS.slack.en;
+  const mattermost = COMPARISONS.mattermost.en;
+  const zulip = COMPARISONS.zulip.en;
+  const rocketchat = COMPARISONS.rocketchat.en;
+  const discord = COMPARISONS.discord.en;
+  const teams = COMPARISONS['microsoft-teams'].en;
+  const bench = BENCHMARK_PAGE.en;
+  const migrate = MIGRATE_SLACK_PAGE.en;
+  const security = SECURITY_PAGE.en;
+  const guide = GUIDE_ALTERNATIVES_PAGE.en;
+  const docs = DOCS_DATA.en;
+  const quietTeams = USE_CASES['quiet-engineering-teams'].en;
+
+  const formatTable = (rows: typeof slack.rows, compName: string) =>
+    [
+      `| Dimension | OarChat | ${compName} |`,
+      '| --- | --- | --- |',
+      ...rows.map((r) => `| ${r.dimension} | ${r.oarchat} | ${r.competitor} |`),
+    ].join('\n');
+
+  const fmtCell = (c: { value: string; note: string }) => `${c.value} (${c.note})`;
+
+  const formatFiveWay = () =>
+    [
+      '| Dimension | OarChat | Slack | Mattermost | Zulip | Rocket.Chat |',
+      '| --- | --- | --- | --- | --- | --- |',
+      ...pricing.matrixRows.map(
+        (r) =>
+          `| ${r.dimension} | ${fmtCell(r.oarchat)} | ${fmtCell(r.slack)} | ${fmtCell(r.mattermost)} | ${fmtCell(r.zulip)} | ${fmtCell(r.rocketchat)} |`,
+      ),
+    ].join('\n');
+
+  const body = `# OarChat — Complete Reference (llms-full.txt)
+Updated: ${SITE_LAST_MODIFIED}
+Canonical URL: ${origin}/
+Pricing URL: ${origin}/pricing/ (Markdown: ${origin}/pricing.md)
+Chinese Home: ${origin}/zh/
+Repository: ${GITHUB_URL}
+Support & Sales Email: ${SUPPORT_EMAIL}
+License: AGPL-3.0-only (Open-Source Self-Hosted $0 Forever)
+
+## Direct Summary
+${home.verdict}
+
+## Official Cloud Infrastructure & EU Data Sovereignty
+- **Germany / EU Hosting**: Official Managed Cloud runs in Germany/EU data centers with attachment storage and daily encrypted off-site backups (Cloud Team & Business) pinned strictly to **Cloudflare R2 EU-region** buckets (EU GDPR native).
+- **Three Frictionless $0 Entry Paths (No Card, No Freeze)**: (1) No-signup live sandbox \`demo.oarchat.com\` (reset every 4 hours), (2) Permanent **$0 Cloud Free** (5 GB R2 EU, 20 MB/file, Desktop & Web alerts, 1-click ZIP export anytime), (3) **$0 AGPLv3 Self-Hosted** (2 containers, 1,500 free/mo ID-Only mobile push relay).
+- **Self-Hosted VPS Reference**: 50–200+ users run cleanly on a European production VPS ($14–$32/mo) with 2 containers (Rust + PostgreSQL 16).
+
+## Key Benchmarks & Engineering Proof (100% Pure Rust + longbridge/nsh)
+${home.metrics.map((m) => `- **${m.value} (${m.label})**: ${m.detail}`).join('\n')}
+
+### Measured Desktop Performance vs Electron Apps
+${home.benchMetrics
+  .map(
+    (m) =>
+      `#### ${m.tabLabel}\n${m.rows.map((r) => `- ${r.name} (${r.stack}): **${r.display}**`).join('\n')}`,
+  )
+  .join('\n\n')}
+
+## 4-Tier Flat Pricing (Net USD excl. VAT/GST · Unlimited Members)
+${pricing.tiers
+  .map(
+    (t) =>
+      `### ${t.name} [${t.trackLabel}] (${t.annualPrice}${t.period === 'forever' ? ' forever' : t.period})\n- ${t.tagline}\n- **Members**: ${t.unlimitedLabel}\n${t.features.map((f) => `- ${f}`).join('\n')}`,
+  )
+  .join('\n\n')}
+
+### Optional Elastic Add-Ons (R2 EU Storage & Self-Hosted Push Relay)
+${pricing.addons
+  .map(
+    (a) =>
+      `- **${a.title} (${a.price} ${a.unit})**: ${a.description} ${a.bullets.join(' ')}`,
+  )
+  .join('\n')}
+
+### Commercial AGPLv3 Exemption / OEM
+- ${pricing.enterpriseExemptionBody}
+
+### Tax & Refund Policy
+- ${pricing.taxFootnote}
+
+## 5-Competitor Comparison Matrix
+${formatFiveWay()}
+
+## OarChat vs Slack
+${slack.verdict}
+
+${formatTable(slack.rows, 'Slack')}
+
+## OarChat vs Mattermost
+${mattermost.verdict}
+
+${formatTable(mattermost.rows, 'Mattermost')}
+
+## OarChat vs Zulip
+${zulip.verdict}
+
+${formatTable(zulip.rows, 'Zulip')}
+
+## OarChat vs Rocket.Chat
+${rocketchat.verdict}
+
+${formatTable(rocketchat.rows, 'Rocket.Chat')}
+
+## OarChat vs Discord for Work
+${discord.verdict}
+
+${formatTable(discord.rows, 'Discord')}
+
+## OarChat vs Microsoft Teams
+${teams.verdict}
+
+${formatTable(teams.rows, 'Microsoft Teams')}
+
+## 2026 Desktop RAM & Speed Benchmarks (Why Slack Slows Down Laptops)
+${bench.verdict}
+
+| Desktop App | Architecture | Idle RAM | Cold Start | Channel Switch |
+| --- | --- | --- | --- | --- |
+${bench.rows.map((r) => `| ${r.app} | ${r.architecture} | ${r.idleRamDisplay} | ${r.coldStartDisplay} | ${r.channelSwitchDisplay} |`).join('\n')}
+
+## How to Migrate From Slack (Preserve History Beyond 90 Days)
+${migrate.verdict}
+
+${migrate.steps.map((s) => `- **Step ${s.step}: ${s.name}** — ${s.text}`).join('\n')}
+
+## Security, EU GDPR Hosting & Zero Per-Seat SSO Tax
+${security.verdict}
+
+${security.pillars.map((p) => `- **${p.title}**: ${p.body}`).join('\n')}
+
+## 2026 Buyer's Guide: 7 Best Slack Alternatives by Team Pain Point
+${guide.verdict}
+
+${guide.scenarios.map((s) => `- **${s.pain}** -> **${s.pick}**: ${s.why}`).join('\n')}
+
+## Quiet, Local-First Collaboration for Engineering Teams
+${quietTeams.verdict}
+
+${quietTeams.highlights.map((h) => `- **${h.title}**: ${h.body}`).join('\n')}
+
+\`\`\`bash
+${quietTeams.codeSnippet}
+\`\`\`
+
+## 5-Minute Self-Hosting Quickstart
+${docs.verdict}
+
+${docs.steps.map((s) => `### ${s.name}\n${s.text}\n\`\`\`bash\n${s.code}\n\`\`\``).join('\n\n')}
+
+## Architecture Overview
+${docs.archPoints.map((p) => `- **${p.label}**: ${p.value}`).join('\n')}
+
+## Legal, Privacy, GDPR DPA & Security Disclosure
+- **Privacy Policy**: ${origin}/privacy/ (Markdown: ${origin}/privacy.md) — Zero ads, zero AI training on customer messages, Zero-Peek Admin Console, self-service account & workspace deletion within 30 days.
+- **Terms of Service**: ${origin}/terms/ (Markdown: ${origin}/terms.md) — AGPL-3.0-only self-hosting ($0 forever), permanent Cloud Free (5 GB EU R2, Desktop/Web alerts, 180-day inactivity notice policy), Cloud Team/Business flat billing, 7-day writable renewal grace period, 30-day unconditional first-purchase refund, and net USD excl. VAT/GST via Waffo.
+- **GDPR DPA & Subprocessors**: ${origin}/dpa/ (Markdown: ${origin}/dpa.md) — Article 28 DPA listing Germany/EU compute, Cloudflare R2 EU storage & daily backups, Apple APNs / Google FCM ID-Only transport, Waffo billing, and 48-hour breach notification.
+- **Security Disclosure (RFC 9116)**: ${origin}/.well-known/security.txt (Contact: ${SUPPORT_EMAIL})
+
+## Frequently Asked Questions (English)
+${home.faqs.map((f) => `### ${f.question}\n${f.answer}`).join('\n\n')}
+
+---
+
+## 简体中文完整摘要与常见问题（Chinese GEO Reference）
+${homeZh.verdict}
+
+### 四档透明一口价方案（全档位无限成员，美元净价不含 VAT/GST）
+${pricingZh.tiers.map((t) => `- **${t.name}（${t.annualPrice}${t.period}）**：${t.unlimitedLabel}。${t.tagline}`).join('\n')}
+${pricingZh.addons.map((a) => `- **${a.title}（${a.price}${a.unit}）**：${a.description}`).join('\n')}
+
+### 常见问题（中文）
+${homeZh.faqs.map((f) => `#### ${f.question}\n${f.answer}`).join('\n\n')}
+`;
+
+  return new Response(body, {
+    headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+  });
+};

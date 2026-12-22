@@ -1,0 +1,2319 @@
+use crate::state::{
+    ActiveOverlay, AttachmentItem, ClientStore, ComposerScope, ComposerUploadItem,
+    ComposerUploadPhase, MAX_ATTACHMENTS_PER_MSG, MediaVariant,
+};
+use nsh_core::{element::ImageSrc, prelude::*};
+use oarchat_theme::{TideFontFamilies, TideMotion as M, TideRadius as R};
+use oarchat_ui::{
+    TideAdaptivePalette as P, TideIcon as I, ViewportProfile, enter_surface_fade,
+    oarchat_confirm_dialog, oarchat_tooltip, skeleton_pulse, tide_icon, ui_col, ui_divider,
+    ui_pressable, ui_row, ui_txt,
+};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WorkspaceFileCategory {
+    All,
+    Image,
+    Document,
+    Code,
+    Spreadsheet,
+    Media,
+    Archive,
+    Other,
+}
+
+impl WorkspaceFileCategory {
+    pub const ALL_VARIANTS: [Self; 8] = [
+        Self::All,
+        Self::Image,
+        Self::Document,
+        Self::Code,
+        Self::Spreadsheet,
+        Self::Media,
+        Self::Archive,
+        Self::Other,
+    ];
+
+    pub const fn key_suffix(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Image => "image",
+            Self::Document => "document",
+            Self::Code => "code",
+            Self::Spreadsheet => "spreadsheet",
+            Self::Media => "media",
+            Self::Archive => "archive",
+            Self::Other => "other",
+        }
+    }
+
+    pub const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::All => "threadsFilterAll",
+            Self::Image => "filesCategoryImages",
+            Self::Document => "filesCategoryDocuments",
+            Self::Code => "filesCategoryCode",
+            Self::Spreadsheet => "filesCategorySheetsSlides",
+            Self::Media => "filesCategoryMedia",
+            Self::Archive => "filesCategoryArchives",
+            Self::Other => "filesCategoryOther",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileCategory {
+    Pdf,
+    Document,
+    Spreadsheet,
+    Presentation,
+    Code,
+    Archive,
+    Audio,
+    Video,
+    Image,
+    Generic,
+}
+
+#[derive(Debug, Clone)]
+pub struct FileBadgeStyle {
+    pub category: FileCategory,
+    pub icon: I,
+    pub short_label: String,
+    pub fg: AdaptiveColor,
+    pub bg: AdaptiveColor,
+    pub border: AdaptiveColor,
+    pub is_code_glyph: bool,
+}
+
+const COMPOUND_EXTS: &[&str] = &[".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".d.ts"];
+const RASTER_IMG_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp"];
+const IMG_EXTS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "heic", "heif", "avif",
+];
+const DESIGN_VECTOR_EXTS: &[&str] = &[
+    "svg",
+    "fig",
+    "sketch",
+    "xd",
+    "psd",
+    "ai",
+    "eps",
+    "indd",
+    "cdr",
+    "heic",
+    "heif",
+    "tif",
+    "tiff",
+    "avif",
+    "jxl",
+    "ico",
+    "raw",
+    "dng",
+    "cr2",
+    "nef",
+    "arw",
+    "blend",
+    "c4d",
+    "obj",
+    "fbx",
+    "glb",
+    "gltf",
+    "stl",
+    "dwg",
+    "dxf",
+    "excalidraw",
+    "drawio",
+];
+const VID_EXTS: &[&str] = &[
+    "mp4", "mov", "m4v", "webm", "mkv", "avi", "wmv", "mpg", "mpeg", "flv", "3gp", "m3u8",
+];
+const AUD_EXTS: &[&str] = &[
+    "mp3", "wav", "wma", "m4a", "m4r", "aac", "flac", "ogg", "oga", "opus", "aiff", "aif", "amr",
+    "caf", "mid", "midi",
+];
+const SHEET_EXTS: &[&str] = &[
+    "xls", "xlsx", "et", "csv", "tsv", "ods", "numbers", "parquet",
+];
+const SLIDE_EXTS: &[&str] = &["ppt", "pptx", "dps", "key", "odp"];
+const ARCH_EXTS: &[&str] = &[
+    "zip", "tar", "gz", "tar.gz", "tgz", "bz2", "tar.bz2", "xz", "tar.xz", "zst", "tar.zst", "lz4",
+    "rar", "7z", "iso", "dmg", "pkg", "apk", "aab", "ipa", "deb", "rpm", "appimage", "whl", "jar",
+    "war",
+];
+const CODE_EXTS: &[&str] = &[
+    "rs",
+    "ts",
+    "tsx",
+    "d.ts",
+    "js",
+    "jsx",
+    "mjs",
+    "cjs",
+    "py",
+    "go",
+    "dart",
+    "java",
+    "kt",
+    "kts",
+    "swift",
+    "m",
+    "c",
+    "cc",
+    "cpp",
+    "h",
+    "hpp",
+    "cs",
+    "rb",
+    "php",
+    "lua",
+    "r",
+    "scala",
+    "zig",
+    "nim",
+    "ex",
+    "exs",
+    "erl",
+    "hs",
+    "pl",
+    "sql",
+    "sh",
+    "bash",
+    "zsh",
+    "fish",
+    "ps1",
+    "json",
+    "jsonc",
+    "json5",
+    "jsonl",
+    "ndjson",
+    "yaml",
+    "yml",
+    "toml",
+    "xml",
+    "xsl",
+    "plist",
+    "rss",
+    "ini",
+    "cfg",
+    "conf",
+    "env",
+    "properties",
+    "gradle",
+    "cmake",
+    "html",
+    "htm",
+    "xhtml",
+    "css",
+    "scss",
+    "sass",
+    "less",
+    "vue",
+    "svelte",
+    "astro",
+    "wgsl",
+    "proto",
+    "thrift",
+    "prisma",
+    "graphql",
+    "gql",
+    "tf",
+    "hcl",
+    "nix",
+    "diff",
+    "patch",
+    "log",
+    "dockerfile",
+    "makefile",
+    "gitignore",
+];
+const DOC_EXTS: &[&str] = &[
+    "pdf", "doc", "docx", "wps", "rtf", "odt", "pages", "epub", "mobi", "ofd", "xmind", "mm",
+    "opml", "md", "markdown", "mkd", "mkdown", "txt",
+];
+const PREVIEW_EXTS: &[&str] = &[
+    "txt", "md", "markdown", "json", "yaml", "yml", "toml", "xml", "csv", "log", "rs", "ts", "tsx",
+    "js", "jsx", "py", "go", "dart", "java", "kt", "swift", "c", "cpp", "h", "sql", "sh", "css",
+    "html", "svg",
+];
+const CODE_LANGS: &[(&[&str], &str)] = &[
+    (&["rs"], "rust"),
+    (&["ts", "tsx", "d.ts"], "typescript"),
+    (&["js", "jsx", "mjs", "cjs"], "javascript"),
+    (&["json"], "json"),
+    (&["toml"], "toml"),
+    (&["yaml", "yml"], "yaml"),
+    (&["xml", "svg"], "xml"),
+    (&["html", "htm"], "html"),
+    (&["css", "scss"], "css"),
+    (&["py"], "python"),
+    (&["go"], "go"),
+    (&["dart"], "dart"),
+    (&["java"], "java"),
+    (&["kt"], "kotlin"),
+    (&["swift"], "swift"),
+    (&["c", "h"], "c"),
+    (&["cc", "cpp", "hpp"], "cpp"),
+    (&["sql"], "sql"),
+    (&["sh", "bash", "zsh"], "bash"),
+    (&["md", "markdown"], "markdown"),
+];
+
+macro_rules! att_fns {
+    ($($(#[$m:meta])* $vis:vis fn $n:ident $(<$lt:lifetime>)? ($($a:tt)*) $(-> $r:ty)? => $b:expr;)*) => {
+        $($(#[$m])* $vis fn $n $(<$lt>)? ($($a)*) $(-> $r)? { $b })*
+    };
+}
+
+att_fns! {
+    pub fn split_filename_and_extension<'a>(name: &'a str) -> (&'a str, &'a str) => {
+        let t = name.trim();
+        if t.is_empty() { return ("", ""); }
+        let low = t.to_ascii_lowercase();
+        for &c in COMPOUND_EXTS {
+            if low.ends_with(c) && t.len() > c.len() && t.is_char_boundary(t.len() - c.len()) {
+                return (&t[..t.len() - c.len()], &t[t.len() - c.len()..]);
+            }
+        }
+        if let Some(d) = t.rfind('.') && d > 0 && d + 1 < t.len() {
+            let eb = &t[d + 1..];
+            if eb.len() <= 8 && eb.bytes().all(|b| b.is_ascii_alphanumeric()) { return (&t[..d], &t[d..]); }
+        }
+        (t, "")
+    };
+    pub fn format_file_size(bytes: u64) -> String => {
+        if bytes >= 1 << 30 { format!("{:.2} GB", bytes as f64 / (1u64 << 30) as f64) }
+        else if bytes >= 1 << 20 { format!("{:.1} MB", bytes as f64 / (1u64 << 20) as f64) }
+        else if bytes >= 1 << 10 { format!("{:.1} KB", bytes as f64 / 1024.0) }
+        else { format!("{bytes} B") }
+    };
+    pub fn file_extension_lower(name: &str) -> String => split_filename_and_extension(name).1.trim_start_matches('.').to_ascii_lowercase();
+    pub fn is_raster_image_attachment(name: &str, mime: &str) -> bool => {
+        let m = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        if m == "image/svg+xml" || m == "image/vnd.adobe.photoshop" { return false; }
+        matches!(m.as_str(), "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp" | "image/bmp")
+            || RASTER_IMG_EXTS.contains(&file_extension_lower(name).as_str())
+    };
+    pub fn is_image_attachment(name: &str, mime: &str) -> bool => {
+        mime.to_ascii_lowercase().starts_with("image/") || IMG_EXTS.contains(&file_extension_lower(name).as_str())
+    };
+    pub fn is_video_attachment(name: &str, mime: &str) -> bool => {
+        mime.to_ascii_lowercase().starts_with("video/") || VID_EXTS.contains(&file_extension_lower(name).as_str())
+    };
+    pub fn is_audio_attachment(name: &str, mime: &str) -> bool => {
+        mime.to_ascii_lowercase().starts_with("audio/") || AUD_EXTS.contains(&file_extension_lower(name).as_str())
+    };
+    pub fn workspace_file_category(name: &str, mime: &str) -> WorkspaceFileCategory => {
+        let ext = file_extension_lower(name);
+        let ex = ext.as_str();
+        let m = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        if is_raster_image_attachment(name, mime) || m.starts_with("image/") || DESIGN_VECTOR_EXTS.contains(&ex) {
+            return WorkspaceFileCategory::Image;
+        }
+        if CODE_EXTS.contains(&ex)
+            || matches!(
+                m.as_str(),
+                "application/json"
+                    | "application/xml"
+                    | "application/javascript"
+                    | "text/javascript"
+                    | "application/typescript"
+                    | "text/typescript"
+                    | "application/yaml"
+                    | "application/x-yaml"
+                    | "application/toml"
+            )
+        {
+            return WorkspaceFileCategory::Code;
+        }
+        if SHEET_EXTS.contains(&ex)
+            || SLIDE_EXTS.contains(&ex)
+            || m.contains("spreadsheet")
+            || m.contains("excel")
+            || m.contains("presentation")
+            || m.contains("powerpoint")
+            || matches!(m.as_str(), "text/csv" | "text/tab-separated-values")
+        {
+            return WorkspaceFileCategory::Spreadsheet;
+        }
+        if AUD_EXTS.contains(&ex) || VID_EXTS.contains(&ex) || m.starts_with("audio/") || m.starts_with("video/") {
+            return WorkspaceFileCategory::Media;
+        }
+        if ARCH_EXTS.contains(&ex)
+            || matches!(
+                m.as_str(),
+                "application/zip"
+                    | "application/gzip"
+                    | "application/x-tar"
+                    | "application/x-7z-compressed"
+                    | "application/vnd.rar"
+                    | "application/x-rar-compressed"
+            )
+        {
+            return WorkspaceFileCategory::Archive;
+        }
+        if DOC_EXTS.contains(&ex)
+            || m == "application/pdf"
+            || m.starts_with("text/")
+            || m.contains("wordprocessingml")
+            || matches!(m.as_str(), "application/msword" | "application/epub+zip")
+        {
+            return WorkspaceFileCategory::Document;
+        }
+        WorkspaceFileCategory::Other
+    };
+    pub fn code_language_for_filename(name: &str) -> Option<&'static str> => {
+        let ext = file_extension_lower(name);
+        CODE_LANGS.iter().find_map(|(exts, lang)| exts.contains(&ext.as_str()).then_some(*lang))
+    };
+    pub fn is_inline_previewable(name: &str, mime: &str, size_bytes: u64) -> bool => {
+        if size_bytes > 2 * 1024 * 1024 { return false; }
+        let m = mime.to_ascii_lowercase();
+        m.starts_with("text/")
+            || matches!(m.as_str(), "application/json" | "application/xml" | "application/javascript" | "application/x-yaml" | "application/toml")
+            || PREVIEW_EXTS.contains(&file_extension_lower(name).as_str())
+    };
+    pub fn file_badge_style(name: &str, mime: &str) -> FileBadgeStyle => {
+        use FileCategory as C;
+        let (ext, m) = (file_extension_lower(name), mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase());
+        let cat = workspace_file_category(name, mime);
+        let raw = if !ext.is_empty() { ext.rsplit('.').next().unwrap_or(&ext).to_ascii_uppercase() }
+            else {
+                match cat {
+                    WorkspaceFileCategory::Image => "IMG",
+                    WorkspaceFileCategory::Document => "DOC",
+                    WorkspaceFileCategory::Code => "CODE",
+                    WorkspaceFileCategory::Spreadsheet => "SHEET",
+                    WorkspaceFileCategory::Media => "MEDIA",
+                    WorkspaceFileCategory::Archive => "ZIP",
+                    _ => "FILE",
+                }
+                .into()
+            };
+        let mut short_label: String = raw.chars().take(5).collect();
+        let ex = ext.as_str();
+        let mut is_code_glyph = false;
+        let (category, icon, (fg, bg, border)) = if ex == "pdf" || m == "application/pdf" {
+            short_label = "PDF".into();
+            (C::Pdf, I::FileText, (P::red(), P::red_soft(), P::danger_border()))
+        } else if SLIDE_EXTS.contains(&ex) || m.contains("presentation") || m.contains("powerpoint") {
+            (C::Presentation, I::Presentation, (P::amber_text(), P::amber_soft(), P::amber_border()))
+        } else if cat == WorkspaceFileCategory::Spreadsheet {
+            (C::Spreadsheet, I::FileSpreadsheet, (P::green(), P::green_soft(), P::green_border()))
+        } else if cat == WorkspaceFileCategory::Code {
+            is_code_glyph = true;
+            (C::Code, I::FileCode, (P::accent(), P::accent_soft(), P::accent_border()))
+        } else if is_audio_attachment(name, mime) {
+            (C::Audio, I::Music, (P::purple(), P::purple_soft(), P::purple_border()))
+        } else if cat == WorkspaceFileCategory::Media {
+            (C::Video, I::Video, (P::purple(), P::purple_soft(), P::purple_border()))
+        } else if cat == WorkspaceFileCategory::Archive {
+            (C::Archive, I::FileArchive, (P::ink2(), P::paper2(), P::line_strong()))
+        } else if cat == WorkspaceFileCategory::Image {
+            let ic = if DESIGN_VECTOR_EXTS.contains(&ex) { I::Layers } else { I::Image };
+            (C::Image, ic, (P::accent(), P::accent_soft(), P::accent_border()))
+        } else if cat == WorkspaceFileCategory::Document {
+            (C::Document, I::FileText, (P::accent(), P::accent_soft(), P::accent_border()))
+        } else {
+            (C::Generic, I::FileText, (P::ink2(), P::paper2(), P::line_strong()))
+        };
+        FileBadgeStyle { category, icon, short_label, fg, bg, border, is_code_glyph }
+    };
+    pub fn file_emblem_box(b: &FileBadgeStyle, compact: bool, mini: bool) -> View => {
+        if mini {
+            let inner = if !b.short_label.is_empty() {
+                ui_txt(b.short_label.clone(), 9.5, FontWeight::BOLD, b.fg).font_family(TideFontFamilies::MONO).into_element()
+            } else {
+                tide_icon(b.icon, 15.0, b.fg).into_element()
+            };
+            return view().flex_shrink_0().w(px(34.0)).h(px(34.0)).rounded(px(R::SM))
+                .bg(b.bg).border_1().border_color(b.border).items_center().justify_center().child(inner);
+        }
+        let mut inner = ui_col(2.0).items_center().justify_center().child(tide_icon(b.icon, [14.5, 15.0][compact as usize], b.fg));
+        if !b.short_label.is_empty() {
+            inner = inner.child(ui_txt(b.short_label.clone(), 8.5, FontWeight::BOLD, b.fg).font_family(TideFontFamilies::MONO).line_height(px(10.0)));
+        }
+        view().flex_shrink_0().w(px(40.0)).h(px(44.0)).rounded(px(9.0)).bg(b.bg).border_1().border_color(b.border).items_center().justify_center().child(inner)
+    };
+    pub fn extension_preserving_filename(name: &str, font_size: f32) -> View => {
+        let (stem, ext) = split_filename_and_extension(name);
+        if ext.is_empty() {
+            return view().w_full().min_w(px(0.0)).child(ui_txt(name.to_string(), font_size, FontWeight::SEMIBOLD, P::ink()).truncate());
+        }
+        view().w_full().min_w(px(0.0)).flex_row().items_baseline()
+            .child(view().min_w(px(0.0)).flex_shrink(1.0).child(ui_txt(stem.to_string(), font_size, FontWeight::SEMIBOLD, P::ink()).truncate()))
+            .child(ui_txt(ext.to_string(), font_size, FontWeight::SEMIBOLD, P::ink2()).flex_shrink_0())
+    };
+    fn ghost_download_button(s: ClientStore, fid: Uuid, touch: bool) -> View => {
+        let (bsz, isz) = ([30.0, 44.0][touch as usize], [15.0, 17.0][touch as usize]);
+        ui_pressable(&format!("download-attachment-{fid}"), move || {
+            s.trigger_haptic(nsh_core::Haptic::Impact(nsh_core::HapticImpact::Light));
+            crate::live_api_ext::open_file_download(s, fid);
+        }).flex_shrink_0().w(px(bsz)).h(px(bsz)).rounded(px(R::SM)).bg(P::transparent()).hover(|st| st.bg(P::surface()))
+          .tooltip(oarchat_tooltip(move || SharedString::from(s.tr("download"))))
+          .items_center().justify_center().child(tide_icon(I::Download, isz, P::ink3()))
+    };
+    fn open_file_preview_modal(s: ClientStore, att: &AttachmentItem, origin: Option<crate::state::PreviewOrigin>) => {
+        s.trigger_haptic(nsh_core::Haptic::Selection);
+        let _ = s.begin_file_preview_request();
+        s.overlay.set(Some(ActiveOverlay::FilePreview {
+            file_id: Some(att.id),
+            name: att.name.clone(),
+            mime: att.mime.clone(),
+            size_bytes: att.size_bytes,
+            snippet: String::new(),
+            origin,
+        }));
+        if is_inline_previewable(&att.name, &att.mime, att.size_bytes) {
+            crate::live_api_ext::fetch_file_text_preview(s, att.id, att.name.clone(), att.mime.clone());
+        }
+    };
+    fn open_image_lightbox(s: ClientStore, gallery: Vec<AttachmentItem>, index: usize, origin: Option<crate::state::PreviewOrigin>) => {
+        let Some(att) = gallery.get(index).or_else(|| gallery.first()).cloned() else { return; };
+        s.trigger_haptic(nsh_core::Haptic::Selection);
+        s.lightbox_zoom.set(Default::default());
+        s.lightbox_rotation_deg.set(0);
+        if s.is_live_connected_untracked() {
+            crate::live_api::resolve_file_media_url_priority(s, att.id, "original", &att.mime, true);
+            for adj in [index.checked_sub(1), Some(index + 1)].into_iter().flatten() {
+                if let Some(n) = gallery.get(adj) {
+                    crate::live_api::resolve_file_media_url(s, n.id, "original", &n.mime);
+                }
+            }
+        }
+        s.overlay.set(Some(ActiveOverlay::ImageLightbox {
+            file_id: Some(att.id),
+            title: att.name,
+            url: None,
+            size_bytes: att.size_bytes,
+            width: att.width,
+            height: att.height,
+            gallery,
+            index,
+            origin,
+        }));
+    };
+    fn open_media_overlay(s: ClientStore, att: &AttachmentItem, video: bool, origin: Option<crate::state::PreviewOrigin>) => {
+        if !video {
+            open_image_lightbox(s, vec![att.clone()], 0, origin);
+            return;
+        }
+        s.trigger_haptic(nsh_core::Haptic::Selection);
+        if s.is_live_connected_untracked() {
+            crate::live_api::resolve_file_media_url_priority(s, att.id, "original", &att.mime, true);
+        }
+        s.overlay.set(Some(ActiveOverlay::VideoPlayer {
+            file_id: Some(att.id),
+            title: att.name.clone(),
+            url: None,
+            size_bytes: att.size_bytes,
+            origin,
+        }));
+    };
+    fn single_hero_image_frame(att: &AttachmentItem, touch: bool) -> (f32, f32, ResizeMode, bool) => {
+        let max_w = [360.0_f32, 300.0][touch as usize];
+        let max_h = [270.0_f32, 240.0][touch as usize];
+        let is_long = att.is_long_image();
+        if let Some(raw_ratio) = att.natural_aspect_ratio() {
+            let ratio = if is_long { 0.72 } else { raw_ratio.clamp(0.46, 2.4) };
+            let mut w = max_w;
+            let mut h = w / ratio;
+            if h > max_h {
+                h = max_h;
+                w = h * ratio;
+            }
+            (w.clamp(112.0, max_w), h.clamp(88.0, max_h), ResizeMode::Cover, is_long)
+        } else {
+            ([280.0, 260.0][touch as usize], [200.0, 184.0][touch as usize], ResizeMode::Contain, false)
+        }
+    };
+    #[allow(clippy::too_many_arguments)]
+    fn render_image_tile(
+        s: ClientStore,
+        att: &AttachmentItem,
+        gallery_ctx: (Vec<AttachmentItem>, usize),
+        origin: Option<crate::state::PreviewOrigin>,
+        h_pt: f32,
+        touch: bool,
+        hero: bool,
+        more: usize,
+    ) -> View => {
+        let (gallery, gallery_index) = gallery_ctx;
+        let (fid, nm, hov) = (att.id, att.name.clone(), signal(false));
+        let (tile_w, tile_h, fit_mode, show_long) = if hero {
+            let (w, h, fit, long) = single_hero_image_frame(att, touch);
+            (Some(w), h, fit, long && more == 0)
+        } else {
+            (None, h_pt, ResizeMode::Cover, false)
+        };
+        // Strict quality hierarchy: Original (when already cached in RAM) > Retina Thumbnail > ThumbHash.
+        // Never downgrade Original -> Thumbnail, and keep the native `Image` node mounted across
+        // source upgrades (`ThumbHash -> Thumbnail -> Original`) by binding `ImageSrc` reactively
+        // instead of recreating the `Image` inside `dynamic(...)`. Also avoid `shared_element` inside
+        // an `overflow_hidden()` `Cover` tile so closing the fullscreen `Contain` Lightbox never
+        // animates a clipped frame jump.
+        let m_src = computed(move || {
+            s.resolved_file_urls
+                .watch((fid, MediaVariant::Original))
+                .or_else(|| s.resolved_file_urls.watch((fid, MediaVariant::Thumbnail)))
+                .map(ImageSrc::from)
+                .or_else(|| s.thumbhash_srcs.watch(fid))
+        });
+        let has_src = computed(move || m_src.with(Option::is_some));
+        let surf = dynamic(move || {
+            let rm = s.viewport.get_untracked().reduce_motion;
+            if has_src.get() {
+                let loaded = view().key("att-img-loaded").test_id(&format!("att-img-surface-{fid}")).w_full().h(px(tile_h))
+                    .child(
+                        image(move || m_src.get().unwrap_or_else(|| ImageSrc::from("")))
+                            .w_full()
+                            .h(px(tile_h))
+                            .object_fit(fit_mode),
+                    );
+                enter_surface_fade(loaded, rm)
+            } else {
+                let ph = view().key("att-img-placeholder").w_full().h(px(tile_h)).bg(P::paper2()).items_center().justify_center().gap(px(6.0))
+                    .child(tide_icon(I::Image, 24.0, P::ink3()));
+                if s.is_live_connected_untracked() {
+                    skeleton_pulse(ph, rm)
+                } else {
+                    ph
+                }
+            }
+        });
+        let mut card = ui_pressable(&format!("att-img-{fid}"), move || open_image_lightbox(s, gallery.clone(), gallery_index, origin))
+            .relative().rounded(px(10.0)).bg(P::paper2()).border_1().border_color(P::line())
+            .hover(|st| st.border_color(P::line_strong())).overflow_hidden()
+            .on_mouse_enter(move |_: &MouseEvent| { if !touch { hov.set(true); } })
+            .on_mouse_leave(move |_: &MouseEvent| hov.set(false))
+            .child(surf);
+        if !touch && !nm.is_empty() {
+            let tip_nm = nm.clone();
+            card = card.tooltip(oarchat_tooltip(move || SharedString::from(tip_nm.clone())));
+        }
+        card = if let Some(w) = tile_w {
+            card.w(px(w)).max_w(relative(1.0))
+        } else {
+            card.flex_1().min_w(px(0.0))
+        };
+        if show_long {
+            card = card.child(
+                view()
+                    .test_id(&format!("att-long-image-badge-{fid}"))
+                    .absolute()
+                    .right(px(7.0))
+                    .bottom(px(7.0))
+                    .px(px(6.5))
+                    .py(px(2.5))
+                    .rounded(px(5.5))
+                    .bg(P::media_badge_bg())
+                    .child(
+                        ui_txt(s.t("mediaLongImageBadge"), 10.0, FontWeight::BOLD, P::lightbox_ink())
+                            .line_height(px(11.5)),
+                    ),
+            );
+        }
+        if !touch && more == 0 {
+            card = card.child(when(move || hov.get(), move || {
+                ui_pressable(&format!("att-img-download-{fid}"), move || crate::live_api_ext::open_file_download(s, fid))
+                    .absolute()
+                    .top(px(6.0))
+                    .right(px(6.0))
+                    .w(px(26.0))
+                    .h(px(26.0))
+                    .rounded(px(7.0))
+                    .bg(P::media_badge_bg())
+                    .hover(|st| st.bg(P::lightbox_chrome_hover()))
+                    .items_center()
+                    .justify_center()
+                    .tooltip(oarchat_tooltip(move || SharedString::from(s.tr("attachmentDownloadImageTooltip"))))
+                    .child(tide_icon(I::Download, 13.5, P::lightbox_ink()))
+            }));
+        }
+        if more > 0 {
+            card = card.child(view().absolute().inset_0().bg(P::backdrop()).items_center().justify_center()
+                .child(ui_txt(format!("+{more}"), 20.0, FontWeight::BOLD, P::lightbox_ink())));
+        }
+        card
+    };
+    fn render_image_gallery(s: ClientStore, imgs: &[&AttachmentItem], touch: bool, origin: Option<crate::state::PreviewOrigin>) -> View => {
+        let t = touch as usize;
+        let full_gallery: Vec<AttachmentItem> = imgs.iter().map(|a| (*a).clone()).collect();
+        if imgs.len() == 1 {
+            return render_image_tile(s, imgs[0], (full_gallery, 0), origin, [196.0, 184.0][t], touch, true, 0);
+        }
+        let vis_n = if touch && imgs.len() > 4 { 4 } else { imgs.len() };
+        let (more, cols) = (imgs.len().saturating_sub(vis_n), match vis_n { 2 | 4 => 2, 3 if touch => 2, _ => 3 });
+        let th = if vis_n == 2 { [164.0, 138.0][t] } else { [136.0, 122.0][t] };
+        let mut g = ui_col(5.0).test_id("att-image-gallery").w_full().max_w(px([440.0, 400.0][t]));
+        if touch && vis_n == 3 {
+            return g.child(render_image_tile(s, imgs[0], (full_gallery.clone(), 0), origin, 156.0, true, false, 0))
+                .child(view().w_full().flex_row().gap(px(5.0))
+                    .child(render_image_tile(s, imgs[1], (full_gallery.clone(), 1), origin, 118.0, true, false, 0))
+                    .child(render_image_tile(s, imgs[2], (full_gallery, 2), origin, 118.0, true, false, 0)));
+        }
+        for (ri, ch) in imgs[..vis_n].chunks(cols).enumerate() {
+            let row = ch.iter().enumerate().fold(view().w_full().flex_row().gap(px(5.0)), |r, (ci, att)| {
+                let gidx = ri * cols + ci;
+                r.child(render_image_tile(s, att, (full_gallery.clone(), gidx), origin, th, touch, false, if gidx + 1 == vis_n { more } else { 0 }))
+            });
+            g = g.child(row);
+        }
+        g
+    };
+    fn render_video_card(s: ClientStore, att: &AttachmentItem, touch: bool, origin: Option<crate::state::PreviewOrigin>) -> View => {
+        let (t, fid, att_op, badge) = (touch as usize, att.id, att.clone(), file_badge_style(&att.name, &att.mime));
+        let chip_txt = if att.size_bytes > 0 {
+            format!("{} · {}", badge.short_label, format_file_size(att.size_bytes))
+        } else {
+            badge.short_label.clone()
+        };
+        let aspect = att.natural_aspect_ratio().unwrap_or(16.0 / 9.0).clamp(0.68, 1.85);
+        let (max_w, max_h) = ([360.0_f32, 292.0][t], [260.0_f32, 236.0][t]);
+        let mut w = max_w;
+        let mut h = w / aspect;
+        if h > max_h {
+            h = max_h;
+            w = (h * aspect).clamp(150.0, max_w);
+        }
+        let poster_src = computed(move || {
+            s.resolved_file_urls.watch((fid, MediaVariant::Thumbnail))
+                .map(ImageSrc::from)
+                .or_else(|| s.thumbhash_srcs.watch(fid))
+        });
+        let has_poster = computed(move || poster_src.with(Option::is_some));
+        let backdrop = dynamic(move || {
+            if has_poster.get() {
+                image(move || poster_src.get().unwrap_or_else(|| ImageSrc::from("")))
+                    .w_full()
+                    .h_full()
+                    .object_fit(ResizeMode::Cover)
+                    .into_element()
+            } else {
+                view().w_full().h_full().bg(P::video_poster_bg()).into_element()
+            }
+        });
+        let play = view()
+            .w(px(48.0))
+            .h(px(48.0))
+            .rounded(px(R::FULL))
+            .bg(P::media_play_circle_bg())
+            .border(px(1.2))
+            .border_color(P::media_play_circle_border())
+            .items_center()
+            .justify_center()
+            .pl(px(2.0))
+            .child(tide_icon(I::Play, 20.0, P::lightbox_ink()));
+        let dl_sz = [26.0, 44.0][t];
+        let dl_btn = ui_pressable(&format!("download-attachment-{fid}"), move || {
+            s.trigger_haptic(nsh_core::Haptic::Impact(nsh_core::HapticImpact::Light));
+            crate::live_api_ext::open_file_download(s, fid);
+        })
+        .flex_shrink_0()
+        .w(px(dl_sz))
+        .h(px(dl_sz))
+        .rounded(px(7.0))
+        .bg(P::media_badge_bg())
+        .hover(|st| st.bg(P::lightbox_chrome_hover()))
+        .tooltip(oarchat_tooltip(move || SharedString::from(s.tr("download"))))
+        .items_center()
+        .justify_center()
+        .child(tide_icon(I::Download, [13.5, 16.0][t], P::lightbox_ink()));
+        let top_bar = ui_row(8.0)
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .right(px(0.0))
+            .pl(px(10.0))
+            .pr(px([6.0, 4.0][t]))
+            .pt(px([6.0, 4.0][t]))
+            .justify_between()
+            .child(
+                ui_txt(att.name.clone(), 12.0, FontWeight::MEDIUM, P::lightbox_ink())
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate(),
+            )
+            .child(dl_btn);
+        let pill = view()
+            .absolute()
+            .left(px(8.0))
+            .bottom(px(8.0))
+            .px(px(7.0))
+            .py(px(3.0))
+            .rounded(px(6.0))
+            .bg(P::media_badge_bg())
+            .child(
+                ui_txt(chip_txt, 10.5, FontWeight::MEDIUM, P::lightbox_ink_soft())
+                    .tabular_nums()
+                    .line_height(px(13.0)),
+            );
+        view()
+            .test_id(&format!("att-video-{fid}"))
+            .relative()
+            .w(px(w))
+            .max_w(relative(1.0))
+            .h(px(h))
+            .rounded(px(R::MD))
+            .bg(P::video_poster_bg())
+            .border_1()
+            .border_color(P::line())
+            .hover(|st| st.border_color(P::line_strong()))
+            .overflow_hidden()
+            .child(backdrop)
+            .child(
+                ui_pressable("", move || open_media_overlay(s, &att_op, true, origin))
+                    .absolute()
+                    .inset_0()
+                    .items_center()
+                    .justify_center()
+                    .child(play),
+            )
+            .child(top_bar)
+            .child(pill)
+    };
+    fn render_audio_card(s: ClientStore, att: &AttachmentItem, touch: bool, origin: Option<crate::state::PreviewOrigin>) -> View => {
+        const WAVE: [f32; 16] = [6.0, 12.0, 9.0, 16.0, 11.0, 7.0, 15.0, 13.0, 8.0, 14.0, 10.0, 6.0, 11.0, 8.0, 13.0, 7.0];
+        let (t, fid, att_op, badge) = (touch as usize, att.id, att.clone(), file_badge_style(&att.name, &att.mime));
+        let meta = if att.size_bytes > 0 {
+            format!("{} · {}", badge.short_label, format_file_size(att.size_bytes))
+        } else {
+            badge.short_label.clone()
+        };
+        let wf = WAVE.into_iter().enumerate().fold(ui_row(2.5).h(px(16.0)), |r, (i, h)| {
+            r.child(view().w(px(2.5)).h(px(h)).rounded(px(R::FULL)).bg([P::line_strong(), P::quote_accent_bar()][(i < 5) as usize]))
+        });
+        let play_circle = view()
+            .w(px(36.0)).h(px(36.0)).rounded(px(R::FULL)).bg(P::ink())
+            .items_center().justify_center().pl(px(1.5)).child(tide_icon(I::Play, 15.0, P::on_ink()));
+        let pbtn = ui_pressable(&format!("att-audio-play-{fid}"), move || open_media_overlay(s, &att_op, true, origin)).flex_shrink_0()
+            .w(px([36.0, 44.0][t])).h(px([36.0, 44.0][t])).items_center().justify_center().child(play_circle);
+        let info = ui_col(3.5).flex_1().min_w(px(0.0))
+            .child(extension_preserving_filename(&att.name, [12.5, 13.0][t]))
+            .child(ui_row(8.0).child(wf).child(text(meta).truncate().text_size(px(10.5)).tabular_nums().text_color(P::ink3())));
+        ui_row([10.0, 6.0][t]).test_id(&format!("att-audio-{fid}")).w_full().max_w(px([400.0, 440.0][t])).rounded(px(12.0))
+            .bg(P::subtle()).border_1().border_color(P::line()).hover(|st| st.bg(P::paper2()).border_color(P::line_strong()))
+            .pl(px([10.0, 6.0][t])).pr(px([8.0, 4.0][t])).py(px([9.0, 5.0][t])).child(pbtn).child(info).child(ghost_download_button(s, fid, touch))
+    };
+    fn doc_meta(s: ClientStore, att: &AttachmentItem, badge: &FileBadgeStyle, show_preview_hint: bool) -> String => {
+        let mut p = Vec::new();
+        if !badge.short_label.is_empty() { p.push(badge.short_label.clone()); }
+        if att.size_bytes > 0 { p.push(format_file_size(att.size_bytes)); }
+        if show_preview_hint && is_inline_previewable(&att.name, &att.mime, att.size_bytes) { p.push(s.tr("fileTapToPreview")); }
+        p.join(" · ")
+    };
+    fn doc_tap_area(s: ClientStore, att: &AttachmentItem, touch: bool, mini: bool, btn_id: &str, origin: Option<crate::state::PreviewOrigin>) -> View => {
+        let (t, att_op, badge) = (touch as usize, att.clone(), file_badge_style(&att.name, &att.mime));
+        let meta = doc_meta(s, att, &badge, !mini);
+        let py = if mini { 8.0 } else { [9.5, 8.5][t] };
+        ui_pressable(btn_id, move || open_file_preview_modal(s, &att_op, origin)).flex_1().min_w(px(0.0))
+            .pl(px(11.0)).pr(px(4.0)).py(px(py)).flex_row().items_center().gap(px([11.0, 10.0][mini as usize]))
+            .child(file_emblem_box(&badge, touch, mini))
+            .child(ui_col([3.0, 2.0][mini as usize]).flex_1().min_w(px(0.0))
+                .child(extension_preserving_filename(&att.name, [13.0, 13.5][t]))
+                .child(text(meta).truncate().text_size(px(11.5)).tabular_nums().text_color(P::ink3())))
+    };
+    fn render_document_card(s: ClientStore, att: &AttachmentItem, touch: bool, origin: Option<crate::state::PreviewOrigin>) -> View => {
+        ui_row(0.0).test_id(&format!("att-{}", att.id)).w_full().max_w(px([420.0, 560.0][touch as usize]))
+            .rounded(px(12.0)).bg(P::subtle()).border_1().border_color(P::line())
+            .hover(|st| st.bg(P::paper2()).border_color(P::line_strong())).pr(px([8.0, 4.0][touch as usize]))
+            .child(doc_tap_area(s, att, touch, false, "", origin)).child(ghost_download_button(s, att.id, touch))
+    };
+    fn render_grouped_document_card(s: ClientStore, docs: &[&AttachmentItem], touch: bool, origin: Option<crate::state::PreviewOrigin>) -> View => {
+        let fid0 = docs.first().map_or_else(Uuid::nil, |a| a.id);
+        let mut c = view().test_id(&format!("grouped-doc-attachments-{fid0}")).w_full().max_w(px([420.0, 560.0][touch as usize]))
+            .rounded(px(12.0)).bg(P::subtle()).border_1().border_color(P::line()).overflow_hidden().flex_col();
+        for (i, att) in docs.iter().enumerate() {
+            if i > 0 { c = c.child(ui_divider()); }
+            let row = ui_row(0.0).test_id(&format!("grouped-doc-row-{}", att.id)).w_full()
+                .bg(P::transparent()).hover(|st| st.bg(P::paper2())).pr(px([8.0, 4.0][touch as usize]))
+                .child(doc_tap_area(s, att, touch, true, &format!("att-{}", att.id), origin))
+                .child(ghost_download_button(s, att.id, touch));
+            c = c.child(row);
+        }
+        c
+    };
+    pub fn render_message_attachments(s: ClientStore, attachments: &[AttachmentItem], is_touch: bool) -> View => {
+        render_message_attachments_with_origin(s, attachments, is_touch, None)
+    };
+    pub fn render_message_attachments_with_origin(
+        s: ClientStore,
+        attachments: &[AttachmentItem],
+        is_touch: bool,
+        origin: Option<crate::state::PreviewOrigin>,
+    ) -> View => {
+        if attachments.is_empty() { return view(); }
+        let (mut imgs, mut vids, mut auds, mut docs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for a in attachments {
+            if is_raster_image_attachment(&a.name, &a.mime) { imgs.push(a); }
+            else if is_video_attachment(&a.name, &a.mime) { vids.push(a); }
+            else if is_audio_attachment(&a.name, &a.mime) { auds.push(a); }
+            else { docs.push(a); }
+        }
+        let mut col = ui_col(8.0).w_full().mt(px(6.0));
+        if !imgs.is_empty() { col = col.child(render_image_gallery(s, &imgs, is_touch, origin)); }
+        for v in vids { col = col.child(render_video_card(s, v, is_touch, origin)); }
+        for a in auds { col = col.child(render_audio_card(s, a, is_touch, origin)); }
+        if docs.len() == 1 { col = col.child(render_document_card(s, docs[0], is_touch, origin)); }
+        else if docs.len() > 1 { col = col.child(render_grouped_document_card(s, &docs, is_touch, origin)); }
+        col
+    };
+    pub fn open_staged_attachment_preview(s: ClientStore, att: &AttachmentItem) => {
+        if is_raster_image_attachment(&att.name, &att.mime) {
+            open_media_overlay(s, att, false, None);
+        } else if is_video_attachment(&att.name, &att.mime) || is_audio_attachment(&att.name, &att.mime) {
+            open_media_overlay(s, att, true, None);
+        } else {
+            open_file_preview_modal(s, att, None);
+        }
+    };
+    pub fn render_composer_attachment_chip(s: ClientStore, att: &AttachmentItem, compact: bool, touch: bool) -> View => {
+        render_staged_attachment_tile(s, ComposerScope::Main, att, compact, touch, !touch, true)
+    };
+}
+
+fn tray_corner_remove_btn(
+    id: &str,
+    s: ClientStore,
+    tip_key: &'static str,
+    touch: bool,
+    ring_bg: AdaptiveColor,
+    on_press: impl Fn() + 'static,
+) -> View {
+    if touch {
+        let badge = view()
+            .w(px(22.0))
+            .h(px(22.0))
+            .rounded(px(R::FULL))
+            .bg(P::surface())
+            .border(px(1.5))
+            .border_color(ring_bg)
+            .shadow_sm()
+            .items_center()
+            .justify_center()
+            .child(tide_icon(I::Close, 11.0, P::ink2()));
+        return ui_pressable(id, on_press)
+            .w(px(44.0))
+            .h(px(44.0))
+            .flex_col()
+            .items_end()
+            .justify_start()
+            .pt(px(1.0))
+            .pr(px(1.0))
+            .tooltip(oarchat_tooltip(move || SharedString::from(s.tr(tip_key))))
+            .child(badge);
+    }
+    let hov = signal(false);
+    ui_pressable(id, on_press)
+        .w(px(20.0))
+        .h(px(20.0))
+        .rounded(px(R::FULL))
+        .bg(move || [P::surface(), P::red()][hov.get() as usize])
+        .border(px(1.5))
+        .border_color(move || [P::line_strong(), P::red()][hov.get() as usize])
+        .shadow_sm()
+        .on_mouse_enter(move |_: &MouseEvent| hov.set(true))
+        .on_mouse_leave(move |_: &MouseEvent| hov.set(false))
+        .items_center()
+        .justify_center()
+        .tooltip(oarchat_tooltip(move || SharedString::from(s.tr(tip_key))))
+        .child(tide_icon(I::Close, 10.5, move || {
+            [P::ink2(), P::on_brand()][hov.get() as usize]
+        }))
+}
+
+fn tray_inline_remove_btn(
+    id: &str,
+    s: ClientStore,
+    tip_key: &'static str,
+    on_press: impl Fn() + 'static,
+) -> View {
+    let hov = signal(false);
+    ui_pressable(id, on_press)
+        .flex_shrink_0()
+        .w(px(24.0))
+        .h(px(24.0))
+        .rounded(px(6.0))
+        .bg(move || [P::transparent(), P::red_soft()][hov.get() as usize])
+        .on_mouse_enter(move |_: &MouseEvent| hov.set(true))
+        .on_mouse_leave(move |_: &MouseEvent| hov.set(false))
+        .items_center()
+        .justify_center()
+        .tooltip(oarchat_tooltip(move || SharedString::from(s.tr(tip_key))))
+        .child(tide_icon(I::Close, 13.0, move || {
+            [P::ink3(), P::red()][hov.get() as usize]
+        }))
+}
+
+fn tray_inline_retry_btn(
+    id: &str,
+    s: ClientStore,
+    touch: bool,
+    on_press: impl Fn() + 'static,
+) -> View {
+    if touch {
+        let dot = view()
+            .w(px(28.0))
+            .h(px(28.0))
+            .rounded(px(R::FULL))
+            .bg(P::surface())
+            .border_1()
+            .border_color(P::danger_border())
+            .items_center()
+            .justify_center()
+            .child(tide_icon(I::RefreshCw, 14.0, P::red()));
+        return ui_pressable(id, on_press)
+            .flex_shrink_0()
+            .w(px(44.0))
+            .h(px(44.0))
+            .items_center()
+            .justify_center()
+            .tooltip(oarchat_tooltip(move || {
+                SharedString::from(s.tr("uploadRetryTooltip"))
+            }))
+            .child(dot);
+    }
+    let hov = signal(false);
+    ui_pressable(id, on_press)
+        .flex_shrink_0()
+        .w(px(24.0))
+        .h(px(24.0))
+        .rounded(px(6.0))
+        .bg(move || [P::surface(), P::red()][hov.get() as usize])
+        .border_1()
+        .border_color(move || [P::danger_border(), P::red()][hov.get() as usize])
+        .on_mouse_enter(move |_: &MouseEvent| hov.set(true))
+        .on_mouse_leave(move |_: &MouseEvent| hov.set(false))
+        .items_center()
+        .justify_center()
+        .tooltip(oarchat_tooltip(move || {
+            SharedString::from(s.tr("uploadRetryTooltip"))
+        }))
+        .child(tide_icon(I::RefreshCw, 12.5, move || {
+            [P::red(), P::on_brand()][hov.get() as usize]
+        }))
+}
+
+fn staged_file_emblem(badge: &FileBadgeStyle, compact: bool, touch: bool, failed: bool) -> View {
+    let (ew, eh, er) = if touch {
+        (42.0, 44.0, 9.0)
+    } else if compact {
+        (32.0, 34.0, 7.0)
+    } else {
+        (40.0, 42.0, 9.0)
+    };
+    if failed {
+        return view()
+            .flex_shrink_0()
+            .w(px(ew))
+            .h(px(eh))
+            .rounded(px(er))
+            .bg(P::surface())
+            .border_1()
+            .border_color(P::danger_border())
+            .items_center()
+            .justify_center()
+            .child(tide_icon(
+                I::AlertCircle,
+                if touch { 17.0 } else { 15.5 },
+                P::red(),
+            ));
+    }
+    let bg = if badge.is_code_glyph {
+        P::code_surface()
+    } else {
+        badge.bg
+    };
+    let glyph = if badge.is_code_glyph {
+        ui_txt(
+            "{ }",
+            if touch {
+                11.5
+            } else if compact {
+                9.5
+            } else {
+                11.0
+            },
+            FontWeight::BOLD,
+            badge.fg,
+        )
+        .font_family(TideFontFamilies::MONO)
+        .line_height(px(13.0))
+        .into_element()
+    } else {
+        tide_icon(
+            badge.icon,
+            if touch {
+                15.5
+            } else if compact {
+                13.5
+            } else {
+                15.0
+            },
+            badge.fg,
+        )
+        .into_element()
+    };
+    let mut inner = ui_col(2.0).items_center().justify_center().child(glyph);
+    if !badge.short_label.is_empty() && !compact {
+        inner = inner.child(
+            ui_txt(badge.short_label.clone(), 8.5, FontWeight::BOLD, badge.fg)
+                .font_family(TideFontFamilies::MONO)
+                .line_height(px(9.5)),
+        );
+    }
+    view()
+        .flex_shrink_0()
+        .w(px(ew))
+        .h(px(eh))
+        .rounded(px(er))
+        .bg(bg)
+        .border_1()
+        .border_color(badge.border)
+        .items_center()
+        .justify_center()
+        .child(inner)
+}
+
+fn staged_media_micro_pill(label: String) -> View {
+    view()
+        .absolute()
+        .left(px(5.0))
+        .bottom(px(5.0))
+        .px(px(5.0))
+        .py(px(1.5))
+        .rounded(px(4.5))
+        .bg(P::media_badge_bg())
+        .child(
+            ui_txt(label, 9.5, FontWeight::BOLD, P::lightbox_ink())
+                .tabular_nums()
+                .line_height(px(11.5)),
+        )
+}
+
+fn render_staged_attachment_tile(
+    s: ClientStore,
+    scope: ComposerScope,
+    att: &AttachmentItem,
+    compact: bool,
+    touch: bool,
+    embedded: bool,
+    single_item: bool,
+) -> View {
+    let id = att.id;
+    let badge = file_badge_style(&att.name, &att.mime);
+    let ring_bg = if embedded {
+        P::sheet_bg()
+    } else {
+        P::surface()
+    };
+    let is_img = is_raster_image_attachment(&att.name, &att.mime);
+    let is_vid = !is_img && is_video_attachment(&att.name, &att.mime);
+    let card_h = if touch {
+        68.0
+    } else if compact {
+        52.0
+    } else {
+        64.0
+    };
+    let radius = if touch {
+        12.0
+    } else if compact {
+        8.0
+    } else {
+        10.0
+    };
+    let pad_over = if touch { 8.0 } else { 6.0 };
+
+    if is_img || is_vid {
+        let tile_w = if is_vid {
+            if touch {
+                88.0
+            } else if compact {
+                66.0
+            } else {
+                82.0
+            }
+        } else {
+            card_h
+        };
+        let att_preview = att.clone();
+        let m_src = computed(move || {
+            (!is_vid)
+                .then(|| s.resolved_file_urls.watch((id, MediaVariant::Original)))
+                .flatten()
+                .or_else(|| s.resolved_file_urls.watch((id, MediaVariant::Thumbnail)))
+                .map(ImageSrc::from)
+                .or_else(|| s.thumbhash_srcs.watch(id))
+        });
+        let bg_fallback = if is_vid {
+            P::video_poster_bg()
+        } else {
+            badge.bg
+        };
+        let fg_fallback = if is_vid {
+            P::lightbox_ink_muted()
+        } else {
+            badge.fg
+        };
+        let has_src = computed(move || m_src.with(Option::is_some));
+        let thumb = dynamic(move || {
+            if has_src.get() {
+                view().w(px(tile_w)).h(px(card_h)).child(
+                    image(move || m_src.get().unwrap_or_else(|| ImageSrc::from("")))
+                        .w(px(tile_w))
+                        .h(px(card_h))
+                        .object_fit(ResizeMode::Cover),
+                )
+            } else {
+                let mut ph = view()
+                    .w(px(tile_w))
+                    .h(px(card_h))
+                    .bg(bg_fallback)
+                    .items_center()
+                    .justify_center();
+                if !is_vid {
+                    ph = ph.child(tide_icon(I::Image, 20.0, fg_fallback));
+                    if s.is_live_connected_untracked() {
+                        ph = skeleton_pulse(ph, s.viewport.get_untracked().reduce_motion);
+                    }
+                }
+                ph
+            }
+        });
+        let hov = signal(false);
+        let tip_name = att.name.clone();
+        let tip_sz = att.size_bytes;
+        let mut tile = ui_pressable(&format!("composer-preview-att-{id}"), move || {
+            open_staged_attachment_preview(s, &att_preview);
+        })
+        .relative()
+        .w(px(tile_w))
+        .h(px(card_h))
+        .rounded(px(radius))
+        .bg(bg_fallback)
+        .border_1()
+        .border_color(P::line_strong())
+        .hover(|st| st.border_color(P::accent_border()))
+        .overflow_hidden()
+        .on_mouse_enter(move |_: &MouseEvent| {
+            if !touch {
+                hov.set(true);
+            }
+        })
+        .on_mouse_leave(move |_: &MouseEvent| hov.set(false))
+        .tooltip(oarchat_tooltip(move || {
+            let base = s.tr_args("composerPreviewAttachmentTooltip", &[("name", &tip_name)]);
+            if tip_sz > 0 {
+                SharedString::from(format!("{base} · {}", format_file_size(tip_sz)))
+            } else {
+                SharedString::from(base)
+            }
+        }))
+        .child(thumb);
+
+        if is_vid {
+            let play_sz = if compact { 22.0 } else { 26.0 };
+            let play_circle = view()
+                .w(px(play_sz))
+                .h(px(play_sz))
+                .rounded(px(R::FULL))
+                .bg(P::media_play_circle_bg())
+                .border_1()
+                .border_color(P::media_play_circle_border())
+                .items_center()
+                .justify_center()
+                .pl(px(1.5))
+                .child(tide_icon(
+                    I::Play,
+                    if compact { 10.0 } else { 11.5 },
+                    P::lightbox_ink(),
+                ));
+            tile = tile
+                .child(
+                    view()
+                        .absolute()
+                        .inset_0()
+                        .pointer_events(PointerEvents::None)
+                        .items_center()
+                        .justify_center()
+                        .child(play_circle),
+                )
+                .child(staged_media_micro_pill(badge.short_label.clone()));
+        } else {
+            let ext_low = file_extension_lower(&att.name);
+            if ext_low == "gif" {
+                tile = tile.child(staged_media_micro_pill("GIF".into()));
+            } else if att.is_long_image() {
+                tile = tile.child(staged_media_micro_pill(s.tr("mediaLongImageBadge")));
+            }
+            if !touch {
+                tile = tile.child(when(
+                    move || hov.get(),
+                    move || {
+                        view()
+                            .absolute()
+                            .inset_0()
+                            .pointer_events(PointerEvents::None)
+                            .bg(P::avatar_hover_scrim())
+                            .items_center()
+                            .justify_center()
+                            .child(tide_icon(I::Eye, 16.0, P::lightbox_ink()))
+                    },
+                ));
+            }
+        }
+
+        let rm_btn = tray_corner_remove_btn(
+            &format!("composer-remove-att-{id}"),
+            s,
+            "composerRemoveAttachmentTooltip",
+            touch,
+            ring_bg,
+            move || {
+                if touch {
+                    s.trigger_haptic(nsh_core::Haptic::Impact(nsh_core::HapticImpact::Light));
+                }
+                crate::live_api_ext::discard_staged_attachment(s, scope, id);
+            },
+        );
+
+        let (ow, oh) = (tile_w + pad_over, card_h + pad_over);
+        return view()
+            .test_id(&format!("composer-att-chip-{id}"))
+            .relative()
+            .flex_shrink_0()
+            .w(px(ow))
+            .h(px(oh))
+            .child(
+                view()
+                    .absolute()
+                    .top(px(pad_over))
+                    .left(px(0.0))
+                    .child(tile),
+            )
+            .child(view().absolute().top(px(0.0)).right(px(0.0)).child(rm_btn));
+    }
+
+    let max_w = if touch {
+        if single_item { 264.0 } else { 228.0 }
+    } else if compact {
+        204.0
+    } else {
+        236.0
+    };
+    let min_w = if touch {
+        188.0
+    } else if compact {
+        164.0
+    } else {
+        192.0
+    };
+    let card_surface = if embedded { P::surface() } else { P::subtle() };
+    let ext = file_extension_lower(&att.name);
+    let meta = match (!ext.is_empty(), att.size_bytes > 0) {
+        (true, true) => format!(
+            "{} · {}",
+            badge.short_label,
+            format_file_size(att.size_bytes)
+        ),
+        (true, false) => badge.short_label.clone(),
+        (false, true) => format_file_size(att.size_bytes),
+        (false, false) => String::new(),
+    };
+    let emblem = staged_file_emblem(&badge, compact, touch, false);
+    let mut info = ui_col(2.5)
+        .flex_1()
+        .min_w(px(0.0))
+        .child(extension_preserving_filename(
+            &att.name,
+            if touch {
+                13.0
+            } else if compact {
+                12.0
+            } else {
+                12.5
+            },
+        ));
+    if !meta.is_empty() {
+        info = info.child(
+            text(meta)
+                .truncate()
+                .text_size(px(if touch { 11.5 } else { 11.0 }))
+                .tabular_nums()
+                .text_color(P::ink3()),
+        );
+    }
+    let att_preview = att.clone();
+    let tip_name = att.name.clone();
+    let tap_body = ui_pressable(&format!("composer-preview-att-{id}"), move || {
+        open_staged_attachment_preview(s, &att_preview);
+    })
+    .flex_1()
+    .min_w(px(0.0))
+    .h_full()
+    .pl(px(if touch {
+        10.0
+    } else if compact {
+        8.0
+    } else {
+        10.0
+    }))
+    .pr(px(if touch { 14.0 } else { 4.0 }))
+    .flex_row()
+    .items_center()
+    .gap(px(if compact { 8.0 } else { 10.0 }))
+    .tooltip(oarchat_tooltip(move || {
+        SharedString::from(s.tr_args("composerPreviewAttachmentTooltip", &[("name", &tip_name)]))
+    }))
+    .child(emblem)
+    .child(info);
+
+    let mut card = view()
+        .h(px(card_h))
+        .min_w(px(min_w))
+        .max_w(px(max_w))
+        .rounded(px(radius))
+        .bg(card_surface)
+        .border_1()
+        .border_color(P::line_strong())
+        .hover(|st| st.bg(P::sheet_bg()).border_color(P::accent_border()))
+        .overflow_hidden()
+        .flex_row()
+        .items_center()
+        .child(tap_body);
+
+    if touch {
+        let rm_btn = tray_corner_remove_btn(
+            &format!("composer-remove-att-{id}"),
+            s,
+            "composerRemoveAttachmentTooltip",
+            true,
+            ring_bg,
+            move || {
+                s.trigger_haptic(nsh_core::Haptic::Impact(nsh_core::HapticImpact::Light));
+                crate::live_api_ext::discard_staged_attachment(s, scope, id);
+            },
+        );
+        return view()
+            .test_id(&format!("composer-att-chip-{id}"))
+            .relative()
+            .flex_shrink_0()
+            .h(px(card_h + pad_over))
+            .pt(px(pad_over))
+            .pr(px(pad_over))
+            .child(card)
+            .child(view().absolute().top(px(0.0)).right(px(0.0)).child(rm_btn));
+    }
+
+    let rm_inline = tray_inline_remove_btn(
+        &format!("composer-remove-att-{id}"),
+        s,
+        "composerRemoveAttachmentTooltip",
+        move || crate::live_api_ext::discard_staged_attachment(s, scope, id),
+    );
+    card = card.pr(px(7.0)).child(rm_inline);
+    view()
+        .test_id(&format!("composer-att-chip-{id}"))
+        .flex_shrink_0()
+        .h(px(card_h + pad_over))
+        .pt(px(pad_over))
+        .child(card)
+}
+
+fn render_upload_item_tile(
+    s: ClientStore,
+    scope: ComposerScope,
+    item: &ComposerUploadItem,
+    compact: bool,
+    touch: bool,
+    embedded: bool,
+    single_item: bool,
+) -> View {
+    let uid = item.id;
+    let is_failed = item.phase == ComposerUploadPhase::Failed;
+    let is_queued = item.phase == ComposerUploadPhase::Queued;
+    let is_img = item.is_image_upload();
+    let is_vid = !is_img && is_video_attachment(&item.name, &item.mime);
+    let badge = file_badge_style(&item.name, &item.mime);
+    let ring_bg = if embedded {
+        P::sheet_bg()
+    } else {
+        P::surface()
+    };
+    let card_h = if touch {
+        68.0
+    } else if compact {
+        52.0
+    } else {
+        64.0
+    };
+    let radius = if touch {
+        12.0
+    } else if compact {
+        8.0
+    } else {
+        10.0
+    };
+    let pad_over = if touch { 8.0 } else { 6.0 };
+    let progress_bar = match item.phase {
+        ComposerUploadPhase::Preparing => Some(0.16_f32),
+        ComposerUploadPhase::Uploading => {
+            Some(f32::from(item.progress_pct.unwrap_or(45)).clamp(10.0, 95.0) / 100.0)
+        }
+        ComposerUploadPhase::Finalizing => Some(0.95_f32),
+        _ => None,
+    };
+
+    if is_img || is_vid {
+        let tile_w = if is_vid {
+            if touch {
+                88.0
+            } else if compact {
+                66.0
+            } else {
+                82.0
+            }
+        } else {
+            card_h
+        };
+        let bg_base = if is_vid {
+            P::video_poster_bg()
+        } else {
+            badge.bg
+        };
+        let bg_layer = if let Some(ref uri) = item.preview_uri {
+            view().w(px(tile_w)).h(px(card_h)).child(
+                image(uri.clone())
+                    .w(px(tile_w))
+                    .h(px(card_h))
+                    .object_fit(ResizeMode::Cover),
+            )
+        } else {
+            view().w(px(tile_w)).h(px(card_h)).bg(bg_base)
+        };
+        let scrim = view()
+            .absolute()
+            .inset_0()
+            .bg(if is_failed {
+                P::red_soft()
+            } else {
+                P::backdrop()
+            })
+            .items_center()
+            .justify_center();
+        let center_el = if is_failed {
+            ui_col(2.0)
+                .items_center()
+                .justify_center()
+                .child(tide_icon(I::RefreshCw, 15.0, P::red()))
+                .child(ui_txt(
+                    s.tr("composerUploadRetryShort"),
+                    10.0,
+                    FontWeight::BOLD,
+                    P::red(),
+                ))
+                .into_element()
+        } else if is_queued {
+            tide_icon(I::Clock, 15.0, P::lightbox_ink()).into_element()
+        } else if let Some(pct) = item.progress_pct {
+            view()
+                .px(px(6.0))
+                .py(px(2.5))
+                .rounded(px(R::FULL))
+                .bg(P::media_badge_bg())
+                .child(
+                    ui_txt(format!("{pct}%"), 10.5, FontWeight::BOLD, P::lightbox_ink())
+                        .tabular_nums()
+                        .line_height(px(12.0)),
+                )
+                .into_element()
+        } else {
+            tide_icon(I::Upload, 15.0, P::lightbox_ink()).into_element()
+        };
+
+        let mut tile = view()
+            .relative()
+            .w(px(tile_w))
+            .h(px(card_h))
+            .rounded(px(radius))
+            .bg(bg_base)
+            .border_1()
+            .border_color(if is_failed {
+                P::red()
+            } else {
+                P::line_strong()
+            })
+            .overflow_hidden()
+            .child(bg_layer)
+            .child(scrim.child(center_el));
+        if let Some(frac) = progress_bar {
+            tile = tile.child(
+                view()
+                    .absolute()
+                    .left(px(0.0))
+                    .right(px(0.0))
+                    .bottom(px(0.0))
+                    .h(px(2.5))
+                    .bg(P::lightbox_border())
+                    .child(view().h(px(2.5)).w(relative(frac)).bg(P::accent())),
+            );
+        }
+        if is_failed {
+            tile = ui_pressable(&format!("composer-retry-upload-{uid}"), move || {
+                crate::live_api_ext::retry_composer_upload_item(s, scope, uid);
+            })
+            .child(tile);
+        }
+
+        let cancel_btn = tray_corner_remove_btn(
+            &format!("composer-cancel-upload-{uid}"),
+            s,
+            "uploadCancelTooltip",
+            touch,
+            ring_bg,
+            move || crate::live_api_ext::cancel_composer_upload_item(s, scope, uid),
+        );
+        let (ow, oh) = (tile_w + pad_over, card_h + pad_over);
+        return view()
+            .test_id(&format!("composer-uploading-chip-{uid}"))
+            .relative()
+            .flex_shrink_0()
+            .w(px(ow))
+            .h(px(oh))
+            .child(
+                view()
+                    .absolute()
+                    .top(px(pad_over))
+                    .left(px(0.0))
+                    .child(tile),
+            )
+            .child(
+                view()
+                    .absolute()
+                    .top(px(0.0))
+                    .right(px(0.0))
+                    .child(cancel_btn),
+            );
+    }
+
+    let max_w = if touch {
+        if single_item {
+            if is_failed { 276.0 } else { 264.0 }
+        } else if is_failed {
+            248.0
+        } else {
+            228.0
+        }
+    } else if compact {
+        208.0
+    } else {
+        240.0
+    };
+    let min_w = if touch {
+        if is_failed { 204.0 } else { 188.0 }
+    } else if compact {
+        164.0
+    } else {
+        192.0
+    };
+    let card_surface = if is_failed {
+        P::red_soft()
+    } else if embedded {
+        P::surface()
+    } else {
+        P::subtle()
+    };
+    let size_part = (item.size_bytes > 0).then(|| format_file_size(item.size_bytes));
+    let status_text = match item.phase {
+        ComposerUploadPhase::Failed => item
+            .error_text
+            .clone()
+            .unwrap_or_else(|| s.tr("uploadFailedTapRetry")),
+        ComposerUploadPhase::Queued => match size_part {
+            Some(sz) => format!("{} · {sz}", s.tr("uploadQueued")),
+            None => s.tr("uploadQueued"),
+        },
+        ComposerUploadPhase::Preparing => match size_part {
+            Some(sz) => format!("{} · {sz}", s.tr("uploadPreparing")),
+            None => s.tr("uploadPreparing"),
+        },
+        ComposerUploadPhase::Finalizing => match size_part {
+            Some(sz) if !compact => format!("{} · {sz}", s.tr("uploadFinalizing")),
+            _ => s.tr("uploadFinalizing"),
+        },
+        ComposerUploadPhase::Uploading => {
+            if let Some(pct) = item.progress_pct {
+                let base = s.tr_args("uploadUploadingPercent", &[("percent", &pct.to_string())]);
+                match size_part {
+                    Some(sz) if !compact => format!("{base} · {sz}"),
+                    _ => base,
+                }
+            } else if let Some(sz) = size_part {
+                format!("{} · {sz}", s.tr("uploading"))
+            } else {
+                s.tr("uploading")
+            }
+        }
+    };
+
+    let emblem = staged_file_emblem(&badge, compact, touch, is_failed);
+    let info = ui_col(2.5)
+        .flex_1()
+        .min_w(px(0.0))
+        .child(extension_preserving_filename(
+            &item.name,
+            if touch {
+                13.0
+            } else if compact {
+                12.0
+            } else {
+                12.5
+            },
+        ))
+        .child(
+            ui_txt(
+                status_text,
+                if touch { 11.5 } else { 11.0 },
+                if is_failed {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                },
+                if is_failed { P::red() } else { P::ink3() },
+            )
+            .truncate()
+            .tabular_nums(),
+        );
+
+    let mut inner_row = ui_row(if compact { 8.0 } else { 10.0 })
+        .w_full()
+        .h_full()
+        .pl(px(if compact { 8.0 } else { 10.0 }))
+        .pr(px(if touch {
+            if is_failed { 12.0 } else { 14.0 }
+        } else {
+            7.0
+        }))
+        .child(emblem)
+        .child(info);
+    if is_failed {
+        inner_row = inner_row.child(tray_inline_retry_btn(
+            &format!("composer-retry-upload-{uid}"),
+            s,
+            touch,
+            move || crate::live_api_ext::retry_composer_upload_item(s, scope, uid),
+        ));
+    }
+    if !touch {
+        inner_row = inner_row.child(tray_inline_remove_btn(
+            &format!("composer-cancel-upload-{uid}"),
+            s,
+            "uploadCancelTooltip",
+            move || crate::live_api_ext::cancel_composer_upload_item(s, scope, uid),
+        ));
+    }
+
+    let mut card = view()
+        .relative()
+        .h(px(card_h))
+        .min_w(px(min_w))
+        .max_w(px(max_w))
+        .rounded(px(radius))
+        .bg(card_surface)
+        .border_1()
+        .border_color(if is_failed {
+            P::danger_border()
+        } else {
+            P::line_strong()
+        })
+        .overflow_hidden()
+        .child(inner_row);
+    if let Some(frac) = progress_bar {
+        card = card.child(
+            view()
+                .absolute()
+                .left(px(0.0))
+                .right(px(0.0))
+                .bottom(px(0.0))
+                .h(px(2.5))
+                .bg(P::line())
+                .child(view().h(px(2.5)).w(relative(frac)).bg(P::accent())),
+        );
+    }
+
+    if touch {
+        let cancel_btn = tray_corner_remove_btn(
+            &format!("composer-cancel-upload-{uid}"),
+            s,
+            "uploadCancelTooltip",
+            true,
+            ring_bg,
+            move || crate::live_api_ext::cancel_composer_upload_item(s, scope, uid),
+        );
+        return view()
+            .test_id(&format!("composer-uploading-chip-{uid}"))
+            .relative()
+            .flex_shrink_0()
+            .h(px(card_h + pad_over))
+            .pt(px(pad_over))
+            .pr(px(pad_over))
+            .child(card)
+            .child(
+                view()
+                    .absolute()
+                    .top(px(0.0))
+                    .right(px(0.0))
+                    .child(cancel_btn),
+            );
+    }
+
+    view()
+        .test_id(&format!("composer-uploading-chip-{uid}"))
+        .flex_shrink_0()
+        .h(px(card_h + pad_over))
+        .pt(px(pad_over))
+        .child(card)
+}
+
+fn render_add_more_tail_tile(
+    s: ClientStore,
+    scope: ComposerScope,
+    compact: bool,
+    touch: bool,
+) -> View {
+    let card_h = if touch {
+        68.0
+    } else if compact {
+        52.0
+    } else {
+        64.0
+    };
+    let radius = if touch {
+        12.0
+    } else if compact {
+        8.0
+    } else {
+        10.0
+    };
+    let pad_over = if touch { 8.0 } else { 6.0 };
+    let hov = signal(false);
+    let mut inner = ui_col(2.5).items_center().justify_center().child(tide_icon(
+        I::Plus,
+        if compact { 15.0 } else { 16.5 },
+        move || [P::ink3(), P::accent()][hov.get() as usize],
+    ));
+    if !compact {
+        inner = inner.child(
+            text(s.t("composerAddMoreShort"))
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || [P::ink3(), P::accent()][hov.get() as usize]),
+        );
+    }
+    let btn = ui_pressable("composer-add-more-att", move || {
+        if touch {
+            s.trigger_haptic(nsh_core::Haptic::Selection);
+            s.overlay.set(Some(match scope {
+                ComposerScope::Main => ActiveOverlay::MobileComposerPlusTray,
+                ComposerScope::Thread => ActiveOverlay::MobileThreadPlusTray,
+            }));
+        } else {
+            crate::composer::trigger_composer_pick_files_for_scope(s, scope);
+        }
+    })
+    .w(px(card_h))
+    .h(px(card_h))
+    .rounded(px(radius))
+    .border(px(1.5))
+    .border_dashed()
+    .border_color(move || [P::line_strong(), P::accent()][hov.get() as usize])
+    .bg(move || [P::transparent(), P::accent_soft()][hov.get() as usize])
+    .on_mouse_enter(move |_: &MouseEvent| {
+        if !touch {
+            hov.set(true);
+        }
+    })
+    .on_mouse_leave(move |_: &MouseEvent| hov.set(false))
+    .tooltip(oarchat_tooltip(move || {
+        SharedString::from(s.tr("addAttachment"))
+    }))
+    .items_center()
+    .justify_center()
+    .child(inner);
+
+    view()
+        .flex_shrink_0()
+        .h(px(card_h + pad_over))
+        .pt(px(pad_over))
+        .child(btn)
+}
+
+/// Calm uploading status label rendered in the desktop composer toolbar while
+/// attachments are uploading (matching Flutter `ComposerUploadStatusBadge`).
+pub fn render_composer_upload_status_badge(s: ClientStore, scope: ComposerScope) -> View {
+    let items = s.upload_items_signal(scope).get();
+    let legacy_extra = if scope == ComposerScope::Main {
+        s.uploading_files.with(|u| {
+            u.iter()
+                .filter(|(id, _)| !items.iter().any(|x| x.id == *id))
+                .count()
+        })
+    } else {
+        0
+    };
+    let active: Vec<_> = items.iter().filter(|i| i.is_active()).collect();
+    let active_count = active.len() + legacy_extra;
+    let all_finalizing = !active.is_empty()
+        && legacy_extra == 0
+        && active
+            .iter()
+            .all(|i| i.phase == ComposerUploadPhase::Finalizing);
+    let label = if all_finalizing {
+        s.tr("composerUploadingFinalizing")
+    } else if active_count > 0 {
+        s.tr_plural("composerUploadingSimple", active_count as i64, &[])
+    } else {
+        s.tr("uploading")
+    };
+    ui_row(6.0)
+        .test_id("composer-upload-status")
+        .flex_shrink_0()
+        .px(px(9.0))
+        .py(px(3.0))
+        .rounded(px(R::FULL))
+        .bg(P::accent_soft())
+        .border_1()
+        .border_color(P::accent_border())
+        .child(tide_icon(I::Upload, 12.5, P::accent()))
+        .child(
+            ui_txt(label, 11.5, FontWeight::MEDIUM, P::accent())
+                .tabular_nums()
+                .truncate(),
+        )
+}
+
+/// Shared Quiet Precision v5.0 circular composer send button across Desktop Main,
+/// Mobile Main, Desktop Thread, and Mobile Thread composers (matching Flutter
+/// `ComposerSendButton`).
+pub fn render_composer_send_button(
+    id: &str,
+    s: ClientStore,
+    can_send: impl Fn() -> bool + Copy + 'static,
+    uploading: impl Fn() -> bool + Copy + 'static,
+    is_mobile: bool,
+    on_send: impl Fn() + 'static,
+) -> View {
+    let active_send = move || can_send() && !uploading();
+    let tip = move || {
+        SharedString::from(if uploading() {
+            s.tr("composerSendUploadingTooltip")
+        } else {
+            s.tr("sendTooltip")
+        })
+    };
+    let on_tap = move || {
+        if uploading() {
+            s.show_uploading_wait_toast();
+        } else if can_send() {
+            on_send();
+        }
+    };
+    let dur = move || M::duration(M::CONTROL_MS, s.viewport.get().reduce_motion);
+    if is_mobile {
+        let circle = view()
+            .w(px(36.0))
+            .h(px(36.0))
+            .rounded(px(R::FULL))
+            .bg(move || [P::recessed_pill(), P::brand_surface()][active_send() as usize])
+            .border_1()
+            .border_color(move || [P::line(), P::transparent()][active_send() as usize])
+            .scale(move || if active_send() { 1.0_f32 } else { 0.94_f32 })
+            .transition()
+            .duration(dur)
+            .ease_bezier(
+                M::EASE_OUT_CUBIC[0],
+                M::EASE_OUT_CUBIC[1],
+                M::EASE_OUT_CUBIC[2],
+                M::EASE_OUT_CUBIC[3],
+            )
+            .items_center()
+            .justify_center()
+            .child(tide_icon(I::ArrowUp, 18.0, move || {
+                [P::ink4(), P::on_brand()][active_send() as usize]
+            }));
+        return ui_pressable(id, on_tap)
+            .cursor(move || {
+                if active_send() || uploading() {
+                    Cursor::Pointer
+                } else {
+                    Cursor::Default
+                }
+            })
+            .flex_shrink_0()
+            .w(px(44.0))
+            .h(px(44.0))
+            .active(|st| st.opacity(0.90).scale(0.94))
+            .items_center()
+            .justify_center()
+            .tooltip(oarchat_tooltip(tip))
+            .child(circle);
+    }
+    ui_pressable(id, on_tap)
+        .cursor(move || {
+            if active_send() || uploading() {
+                Cursor::Pointer
+            } else {
+                Cursor::Default
+            }
+        })
+        .flex_shrink_0()
+        .w(px(30.0))
+        .h(px(30.0))
+        .rounded(px(R::FULL))
+        .bg(move || [P::recessed_pill(), P::brand_surface()][active_send() as usize])
+        .border_1()
+        .border_color(move || [P::line(), P::transparent()][active_send() as usize])
+        .transition()
+        .duration(dur)
+        .ease_bezier(
+            M::EASE_OUT_CUBIC[0],
+            M::EASE_OUT_CUBIC[1],
+            M::EASE_OUT_CUBIC[2],
+            M::EASE_OUT_CUBIC[3],
+        )
+        .active(|st| st.opacity(0.90).scale(0.94))
+        .hover(move |st| {
+            st.bg(move || [P::recessed_pill(), P::brand_surface_deep()][active_send() as usize])
+        })
+        .items_center()
+        .justify_center()
+        .tooltip(oarchat_tooltip(tip))
+        .child(tide_icon(I::ArrowUp, 15.0, move || {
+            [P::ink4(), P::on_brand()][active_send() as usize]
+        }))
+}
+
+/// 1:1 Flutter `ComposerAttachmentTray` (Option A: Unified Compact Horizontal
+/// Card Shelf) shared across Desktop Main, Desktop Thread, Mobile Main, and
+/// Mobile Thread composers.
+pub fn render_composer_attachment_tray(
+    s: ClientStore,
+    scope: ComposerScope,
+    compact: bool,
+    touch: bool,
+    embedded: bool,
+    show_upload_status_in_header: bool,
+) -> View {
+    let pending = s.pending_attachments_signal(scope).get();
+    let mut uploads = s.upload_items_signal(scope).get();
+    if scope == ComposerScope::Main {
+        for (uid, fname) in s.uploading_files.get() {
+            if !uploads.iter().any(|u| u.id == uid) {
+                let mime = crate::media::normalize_upload_mime("", &fname, &[]);
+                uploads.push(ComposerUploadItem {
+                    id: uid,
+                    name: fname,
+                    mime,
+                    size_bytes: 0,
+                    phase: ComposerUploadPhase::Uploading,
+                    progress_pct: None,
+                    preview_uri: None,
+                    error_text: None,
+                    retry_bytes: None,
+                });
+            }
+        }
+    }
+    if pending.is_empty() && uploads.is_empty() {
+        return view();
+    }
+
+    let active_count = uploads.iter().filter(|u| u.is_active()).count();
+    let failed_count = uploads
+        .iter()
+        .filter(|u| u.phase == ComposerUploadPhase::Failed)
+        .count();
+    let all_finalizing = active_count > 0
+        && uploads
+            .iter()
+            .filter(|u| u.is_active())
+            .all(|u| u.phase == ComposerUploadPhase::Finalizing);
+    let total_slot_count = pending.len() + active_count;
+    let total_visible = pending.len() + uploads.len();
+    let single_item = total_visible == 1;
+    let show_count = total_slot_count >= 2;
+    let count_text = format!("{total_slot_count} / {MAX_ATTACHMENTS_PER_MSG}");
+    let total_bytes: u64 = pending
+        .iter()
+        .map(|a| a.size_bytes)
+        .chain(uploads.iter().map(|u| u.size_bytes))
+        .sum();
+
+    let show_hdr_upload = show_upload_status_in_header && active_count > 0;
+    let show_hdr_failed = failed_count > 0;
+    let show_header_row = show_hdr_upload || show_hdr_failed || show_count;
+
+    let mut shelf_col = ui_col(if touch { 2.0 } else { 4.0 }).w_full();
+    if show_header_row {
+        let mut left = ui_row(10.0).flex_1().min_w(px(0.0)).flex_wrap();
+        if show_hdr_upload {
+            let lbl = if all_finalizing {
+                s.tr("composerUploadingFinalizing")
+            } else {
+                s.tr_plural("composerUploadingSimple", active_count as i64, &[])
+            };
+            left = left.child(
+                ui_row(6.0)
+                    .test_id("composer-tray-upload-status")
+                    .child(tide_icon(
+                        I::Upload,
+                        if touch { 14.0 } else { 13.0 },
+                        P::accent(),
+                    ))
+                    .child(
+                        ui_txt(
+                            lbl,
+                            if touch { 12.0 } else { 11.5 },
+                            FontWeight::MEDIUM,
+                            P::ink2(),
+                        )
+                        .tabular_nums()
+                        .truncate(),
+                    ),
+            );
+        }
+        if show_hdr_failed {
+            let fail_lbl = s.tr_plural("composerFailedCount", failed_count as i64, &[]);
+            let retry_all = ui_pressable("composer-retry-all-uploads", move || {
+                if touch {
+                    s.trigger_haptic(nsh_core::Haptic::Selection);
+                }
+                crate::live_api_ext::retry_all_failed_uploads(s, scope);
+            })
+            .min_h(px(if touch { 44.0 } else { 22.0 }))
+            .px(px(if touch { 10.0 } else { 8.0 }))
+            .rounded(px(R::FULL))
+            .bg(P::surface())
+            .border_1()
+            .border_color(P::danger_border())
+            .hover(|st| st.bg(P::red_soft()))
+            .items_center()
+            .justify_center()
+            .child(ui_txt(
+                s.tr("composerRetryAllUploads"),
+                if touch { 11.5 } else { 11.0 },
+                FontWeight::SEMIBOLD,
+                P::red(),
+            ));
+            left = left.child(
+                ui_row(5.0)
+                    .test_id("composer-tray-failed-status")
+                    .child(
+                        view()
+                            .flex_shrink_0()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .rounded(px(R::FULL))
+                            .bg(P::red()),
+                    )
+                    .child(
+                        ui_txt(
+                            fail_lbl,
+                            if touch { 12.0 } else { 11.5 },
+                            FontWeight::MEDIUM,
+                            P::red(),
+                        )
+                        .tabular_nums()
+                        .truncate(),
+                    )
+                    .child(retry_all),
+            );
+        }
+        if !show_hdr_upload && !show_hdr_failed && show_count && total_bytes > 0 {
+            let sz = format_file_size(total_bytes);
+            let sum_lbl = s.tr_plural(
+                "composerAttachmentsSummary",
+                total_slot_count as i64,
+                &[("size", &sz)],
+            );
+            left = left.child(
+                ui_txt(
+                    sum_lbl,
+                    if touch { 12.0 } else { 11.5 },
+                    FontWeight::MEDIUM,
+                    P::ink2(),
+                )
+                .tabular_nums()
+                .truncate(),
+            );
+        }
+
+        let mut right = ui_row(8.0).flex_shrink_0();
+        if total_visible >= 3 && !compact {
+            let clr_hov = signal(false);
+            let clr_btn = ui_pressable("composer-clear-attachments", move || {
+                if touch {
+                    s.trigger_haptic(nsh_core::Haptic::Impact(nsh_core::HapticImpact::Light));
+                }
+                let channel_id = s.active_channel_id.get_untracked();
+                let thread_root_id = (scope == ComposerScope::Thread)
+                    .then(|| s.active_thread_root_id.get_untracked())
+                    .flatten();
+                s.overlay
+                    .set(Some(ActiveOverlay::ConfirmClearComposerAttachments {
+                        scope,
+                        channel_id,
+                        thread_root_id,
+                    }));
+            })
+            .min_h(px(if touch { 44.0 } else { 20.0 }))
+            .px(px(if touch { 8.0 } else { 5.0 }))
+            .rounded(px(5.0))
+            .bg(move || [P::transparent(), P::red_soft()][clr_hov.get() as usize])
+            .on_mouse_enter(move |_: &MouseEvent| {
+                if !touch {
+                    clr_hov.set(true);
+                }
+            })
+            .on_mouse_leave(move |_: &MouseEvent| clr_hov.set(false))
+            .items_center()
+            .justify_center()
+            .child(
+                text(s.t("composerClearAttachments"))
+                    .text_size(px(if touch { 12.0 } else { 11.5 }))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || [P::ink3(), P::red()][clr_hov.get() as usize]),
+            );
+            right = right.child(clr_btn);
+        }
+        if show_count {
+            right = right.child(
+                ui_txt(count_text, 11.5, FontWeight::MEDIUM, P::ink3())
+                    .test_id("composer-attachment-count")
+                    .flex_shrink_0()
+                    .tabular_nums(),
+            );
+        }
+        let hdr = ui_row(8.0)
+            .w_full()
+            .justify_between()
+            .px(px(if !embedded && touch { 2.0 } else { 0.0 }))
+            .child(left)
+            .child(right);
+        shelf_col = shelf_col.child(hdr);
+    }
+
+    let item_gap = if touch { 2.0 } else { 10.0 };
+    let mut strip = ui_row(item_gap).items_center();
+    for att in &pending {
+        strip = strip.child(render_staged_attachment_tile(
+            s,
+            scope,
+            att,
+            compact,
+            touch,
+            embedded,
+            single_item,
+        ));
+    }
+    for item in &uploads {
+        strip = strip.child(render_upload_item_tile(
+            s,
+            scope,
+            item,
+            compact,
+            touch,
+            embedded,
+            single_item,
+        ));
+    }
+    if total_slot_count < MAX_ATTACHMENTS_PER_MSG {
+        strip = strip.child(render_add_more_tail_tile(s, scope, compact, touch));
+    }
+
+    let sc = scroll()
+        .horizontal()
+        .bounces(false)
+        .test_id("composer-attachment-tray")
+        .flex_1()
+        .min_w(px(0.0))
+        .fading_edge_length(|| nsh_core::FadingEdge::both(px(12.0)))
+        .child(strip);
+    let strip_row = ui_row(0.0).w_full().items_center().child(sc);
+    shelf_col = shelf_col.child(strip_row);
+
+    let shelf = view().test_id("composer-attachment-shelf").w_full();
+    if embedded {
+        let (px_h, pt_v, pb_v) = if compact {
+            (9.0, if show_header_row { 6.0 } else { 4.0 }, 7.0)
+        } else {
+            (12.0, if show_header_row { 8.0 } else { 5.0 }, 9.0)
+        };
+        shelf
+            .bg(P::sheet_bg())
+            .border_b_1()
+            .border_color(P::line())
+            .px(px(px_h))
+            .pt(px(pt_v))
+            .pb(px(pb_v))
+            .child(shelf_col)
+    } else {
+        shelf
+            .pt(px(if show_header_row { 2.0 } else { 0.0 }))
+            .pb(px(4.0))
+            .child(shelf_col)
+    }
+}
+
+/// Clears staged attachments & active uploads ONLY if the composer scope has NOT
+/// switched to a different channel or thread root since the confirm dialog opened.
+pub(crate) fn confirm_clear_composer_attachments_if_scoped_matches(
+    s: ClientStore,
+    scope: ComposerScope,
+    expected_channel_id: Uuid,
+    expected_thread_root_id: Option<Uuid>,
+) -> bool {
+    if s.active_channel_id.get_untracked() != expected_channel_id {
+        return false;
+    }
+    if scope == ComposerScope::Thread
+        && s.active_thread_root_id.get_untracked() != expected_thread_root_id
+    {
+        return false;
+    }
+    s.discard_composer_attachments_and_uploads(scope);
+    true
+}
+
+/// Centered destructive confirmation dialog (Cancel autofocus per AGENTS.md) before
+/// bulk-cancelling active uploads and clearing staged composer attachments.
+pub(crate) fn overlay_confirm_clear_composer_attachments(
+    s: ClientStore,
+    scope: ComposerScope,
+    expected_channel_id: Uuid,
+    expected_thread_root_id: Option<Uuid>,
+    vp: ViewportProfile,
+) -> View {
+    let close = move || s.overlay.set(None);
+    oarchat_confirm_dialog(
+        "confirm-clear-composer-attachments",
+        &s.tr("composerClearAttachmentsConfirmTitle"),
+        &s.tr("composerClearAttachmentsConfirmBody"),
+        s.t("cancel"),
+        s.t("composerClearAttachments"),
+        true,
+        vp,
+        close,
+        move || {
+            s.overlay.set(None);
+            let _ = confirm_clear_composer_attachments_if_scoped_matches(
+                s,
+                scope,
+                expected_channel_id,
+                expected_thread_root_id,
+            );
+        },
+    )
+}

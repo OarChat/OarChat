@@ -1,0 +1,22 @@
+{
+  "name": "oarchat-site",
+  "type": "module",
+  "version": "1.0.0",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "repository": "https://github.com/OarChat/OarChat",
+  "description": "OarChat multilingual SEO/AEO marketing, comparison, documentation, and auth handoff site",
+  "scripts": {
+    "dev": "astro dev --port 4321",
+    "build": "astro build && node scripts/verify-seo.mjs",
+    "verify:seo": "node scripts/verify-seo.mjs",
+    "preview": "astro preview --port 4321"
+  },
+  "dependencies": {
+    "astro": "^7.5.2"
+  },
+  "overrides": {
+    "css-what": "^8.1.0",
+    "css-select": "^7.0.0"
+  }
+}

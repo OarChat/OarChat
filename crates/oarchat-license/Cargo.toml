@@ -1,0 +1,18 @@
+[package]
+name = "oarchat-license"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Ed25519 offline .oar-license signing, verification, and Open-Core capability gating for OarChat"
+
+[dependencies]
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+ring = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2"
+uuid = { version = "1", features = ["v4", "serde"] }

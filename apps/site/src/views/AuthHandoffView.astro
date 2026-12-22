@@ -1,0 +1,906 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+import { localizePath, type Locale } from '../lib/site';
+
+export type AuthKind = 'verify' | 'reset' | 'invite' | 'oauth' | 'magic-link' | 'sso';
+
+interface Props {
+  kind: AuthKind;
+  locale?: Locale;
+}
+
+const { kind, locale = 'en' } = Astro.props;
+const rawApi = import.meta.env.PUBLIC_API_BASE_URL?.trim() ?? '';
+const hasApi = Boolean(rawApi);
+const apiBase = rawApi.replace(/\/+$/, '');
+const canonicalPath = localizePath(`/${kind}/`, locale);
+
+const COPY = {
+  verify: {
+    en: {
+      pageTitle: 'Verify Email — OarChat',
+      pageDesc: 'Verify your OarChat account email address.',
+      eyebrow: 'Account Security',
+      heading: 'Verify your email',
+      loading: 'Reading verification token…',
+      submitBtn: 'Verify email now',
+      openApp: 'Open in OarChat',
+      copyBtn: 'Copy token to app',
+      copiedBtn: 'Copied ✓',
+      noToken: 'No verification token found in this link. Please check the complete link in your email.',
+      readyApi: 'Click "Verify email now", or copy the token into OarChat Settings to verify.',
+      readyNoApi: 'Copy the token below and paste it into OarChat Settings to complete verification.',
+      manualCopy: 'Please manually copy the selected verification token.',
+      verifying: 'Confirming verification with server…',
+      success: 'Email verified! You can now return to your OarChat app.',
+      failed: 'Verification link is invalid or has already been used.',
+      networkErr: 'Unable to reach the API directly. Copy the token and verify inside the OarChat app.',
+    },
+    zh: {
+      pageTitle: '验证邮箱 — OarChat',
+      pageDesc: '验证你的 OarChat 账户邮箱地址。',
+      eyebrow: '账户安全',
+      heading: '验证你的邮箱',
+      loading: '正在读取验证凭证…',
+      submitBtn: '立即完成验证',
+      openApp: '在 OarChat 中打开',
+      copyBtn: '复制 Token 到客户端',
+      copiedBtn: '已复制 ✓',
+      noToken: '当前链接未包含验证 token，请检查邮件中的完整链接。',
+      readyApi: '点击「立即完成验证」，或复制 token 在 OarChat 设置页完成验证。',
+      readyNoApi: '请复制下方 token，在 OarChat 设置页完成验证。',
+      manualCopy: '请手动复制已选中的验证凭证。',
+      verifying: '正在向服务器确认验证…',
+      success: '邮箱验证成功！现在可以返回 OarChat 客户端继续使用。',
+      failed: '验证链接已失效或已被使用。',
+      networkErr: '无法连接 API，请复制 Token 在 OarChat 客户端内验证。',
+    },
+  },
+  reset: {
+    en: {
+      pageTitle: 'Reset Password — OarChat',
+      pageDesc: 'Securely reset your OarChat account password.',
+      eyebrow: 'Account Security',
+      heading: 'Reset your password',
+      introApi: 'After setting a new password, existing sign-in sessions on other devices will be revoked immediately.',
+      introNoApi: 'Copy your reset token below, then choose "Use existing reset token" on the OarChat sign-in screen.',
+      tokenLabel: 'Reset token',
+      passwordLabel: 'New password (at least 8 characters)',
+      passwordPlaceholder: 'Enter new password',
+      submitBtn: 'Confirm password reset',
+      openApp: 'Open in OarChat',
+      copyBtn: 'Copy reset token',
+      copiedBtn: 'Copied ✓',
+      manualCopy: 'Please manually copy the selected reset token.',
+      success: 'Password updated! Open OarChat and sign in with your new password.',
+      failed: 'Reset failed. Please check that the link has not expired and your password meets requirements.',
+      networkErr: 'Unable to reach the API directly. Copy the token and choose "Use existing reset token" in OarChat.',
+    },
+    zh: {
+      pageTitle: '重置密码 — OarChat',
+      pageDesc: '安全重置你的 OarChat 登录密码。',
+      eyebrow: '账户安全',
+      heading: '重置登录密码',
+      introApi: '设置新密码后，旧设备上的登录会话将立即失效。',
+      introNoApi: '请复制重置凭证，在 OarChat 登录页选择「已有重置 token」完成修改。',
+      tokenLabel: '重置凭证（Token）',
+      passwordLabel: '新密码（至少 8 位）',
+      passwordPlaceholder: '输入新密码',
+      submitBtn: '确认重置密码',
+      openApp: '在 OarChat 中打开',
+      copyBtn: '复制重置凭证',
+      copiedBtn: '已复制 ✓',
+      manualCopy: '请手动复制已选中的重置凭证。',
+      success: '密码已重置！请打开 OarChat 客户端使用新密码登录。',
+      failed: '重置失败，请确认链接未过期且密码符合要求。',
+      networkErr: '无法直连 API，请复制 Token 打开 OarChat 登录页选择「已有重置 token」完成修改。',
+    },
+  },
+  invite: {
+    en: {
+      pageTitle: 'Workspace Invitation — OarChat',
+      pageDesc: 'Use an invite code to join your team workspace in OarChat.',
+      eyebrow: 'Workspace Invite',
+      heading: 'You’re invited to a workspace',
+      intro: 'Copy the invite code below, open your OarChat desktop or mobile app, and select "Join Workspace" from the bottom-left workspace menu.',
+      loading: 'Reading invite code…',
+      openApp: 'Open in OarChat',
+      copyBtn: 'Copy invite code',
+      copiedBtn: 'Invite code copied ✓',
+      docsBtn: 'Install / Self-Host Guide',
+      docsHref: '/docs/#quickstart',
+      noCode: 'No invite code parameter found in this link (#code=..., #invite=..., ?code=..., or ?invite=...).',
+      manualCopy: 'Please manually copy the selected invite code.',
+    },
+    zh: {
+      pageTitle: '加入工作区邀请 — OarChat',
+      pageDesc: '使用邀请码加入你的团队工作区。',
+      eyebrow: '工作区邀请',
+      heading: '受邀加入团队工作区',
+      intro: '复制下方邀请码，打开 OarChat 桌面或移动客户端点击左下角工作区菜单中的「加入工作区」即可立即进入。',
+      loading: '读取中…',
+      openApp: '在 OarChat 中打开',
+      copyBtn: '复制邀请码',
+      copiedBtn: '邀请码已复制 ✓',
+      docsBtn: '下载 / 部署指南',
+      docsHref: '/zh/docs/#quickstart',
+      noCode: '当前链接中未附带邀请码参数（#code=...、#invite=... 或 ?code=...、?invite=...）。',
+      manualCopy: '请手动复制已选中的邀请码。',
+    },
+  },
+  oauth: {
+    en: {
+      pageTitle: 'OAuth Sign-In Confirmation — OarChat',
+      pageDesc: 'Copy your one-time sign-in confirmation code and return to OarChat.',
+      eyebrow: 'Third-Party Sign-In',
+      providerSuffix: ' Sign-In',
+      heading: 'Complete OAuth sign-in',
+      loading: 'Reading confirmation code…',
+      copyBtn: 'Copy confirmation code',
+      copiedBtn: 'Confirmation code copied ✓',
+      openApp: 'Open in OarChat',
+      cancelled: 'Third-party sign-in was cancelled or denied. Please return to OarChat and try again.',
+      noCode: 'No valid OAuth confirmation code found in this link. Please restart sign-in from OarChat.',
+      readyState: 'Copy the one-time confirmation code below and paste it back into the OarChat window that started sign-in.',
+      readySimple: 'Copy the confirmation code below and paste it back into OarChat to finish signing in.',
+      manualCopy: 'Please manually copy the selected sign-in code.',
+    },
+    zh: {
+      pageTitle: 'OAuth 登录确认 — OarChat',
+      pageDesc: '复制登录确认码并返回发起登录的 OarChat 窗口完成登录。',
+      eyebrow: '第三方登录',
+      providerSuffix: ' 登录',
+      heading: '完成 OAuth 登录确认',
+      loading: '正在读取登录确认码…',
+      copyBtn: '复制确认码',
+      copiedBtn: '确认码已复制 ✓',
+      openApp: '在 OarChat 中打开',
+      cancelled: '第三方登录已取消或未授权，请返回 OarChat 重新发起登录。',
+      noCode: '当前链接未包含有效的 OAuth 登录确认码，请返回 OarChat 重新发起登录。',
+      readyState: '请复制下方一次性登录确认码，并粘贴回刚才发起登录的 OarChat 窗口以完成登录。',
+      readySimple: '请复制下方登录确认码，并粘贴回刚才发起登录的 OarChat 窗口以完成登录。',
+      manualCopy: '请手动复制已选中的登录确认码。',
+    },
+  },
+  'magic-link': {
+    en: {
+      pageTitle: 'External Guest Magic Link — OarChat',
+      pageDesc: 'Open your passwordless OarChat external guest workspace invitation.',
+      eyebrow: 'External Guest Access',
+      heading: 'Enter workspace via Magic Link',
+      loading: 'Reading one-time Magic Link token…',
+      openApp: 'Open in OarChat',
+      copyBtn: 'Copy Magic Link token',
+      copiedBtn: 'Copied ✓',
+      noToken: 'No Magic Link token found in this link. Ask your workspace admin to resend the email.',
+      ready: 'Click "Open in OarChat" to review your authorized channels and enter without a password, or paste this link into the OarChat sign-in handoff box.',
+      manualCopy: 'Please manually copy the selected Magic Link token.',
+    },
+    zh: {
+      pageTitle: '外部访客免密登录 — OarChat',
+      pageDesc: '使用一次性免密链接打开你的 OarChat 外部访客工作区。',
+      eyebrow: '外部访客免密入口',
+      heading: '通过免密链接进入工作区',
+      loading: '正在读取一次性免密凭证…',
+      openApp: '在 OarChat 中打开',
+      copyBtn: '复制免密凭证',
+      copiedBtn: '已复制 ✓',
+      noToken: '当前链接未包含有效的免密登录凭证，请联系工作区管理员重新发送邮件。',
+      ready: '点击「在 OarChat 中打开」确认授权频道并免密进入，或复制下方凭证粘贴到 OarChat 登录页的链接入口。',
+      manualCopy: '请手动复制已选中的免密凭证。',
+    },
+  },
+  sso: {
+    en: {
+      pageTitle: 'Enterprise SSO Confirmation — OarChat',
+      pageDesc: 'Return to OarChat to finish Enterprise SSO sign-in.',
+      eyebrow: 'Enterprise SSO',
+      heading: 'Complete Enterprise SSO sign-in',
+      loading: 'Reading SSO confirmation link…',
+      openApp: 'Open in OarChat',
+      copyBtn: 'Copy SSO handoff link',
+      copiedBtn: 'Copied ✓',
+      noCode: 'No valid Enterprise SSO handoff link found. Please restart SSO sign-in from OarChat.',
+      ready: 'Click "Open in OarChat" or copy the full one-time SSO link below and paste it back into the OarChat window that started sign-in.',
+      manualCopy: 'Please manually copy the selected SSO handoff link.',
+    },
+    zh: {
+      pageTitle: '企业 SSO 登录确认 — OarChat',
+      pageDesc: '返回 OarChat 完成企业单点登录。',
+      eyebrow: '企业单点登录（SSO）',
+      heading: '完成企业 SSO 登录确认',
+      loading: '正在读取企业 SSO 交接链接…',
+      openApp: '在 OarChat 中打开',
+      copyBtn: '复制 SSO 深链码',
+      copiedBtn: '已复制 ✓',
+      noCode: '当前链接未包含有效的企业 SSO 交接参数，请返回 OarChat 重新发起登录。',
+      ready: '点击「在 OarChat 中打开」，或复制下方完整一次性深链并粘贴回发起企业 SSO 登录的 OarChat 窗口。',
+      manualCopy: '请手动复制已选中的企业 SSO 交接深链。',
+    },
+  },
+} as const;
+
+const c = COPY[kind][locale];
+---
+
+<BaseLayout
+  title={c.pageTitle}
+  description={c.pageDesc}
+  locale={locale}
+  canonicalPath={canonicalPath}
+  noindex={true}
+>
+  <section class="shell" style="max-width: 540px; padding: 64px 24px;">
+    <div
+      class="island"
+      id="auth-handoff-card"
+      data-kind={kind}
+      data-initial-locale={locale}
+      data-api-base={apiBase}
+      data-has-api={hasApi ? 'true' : 'false'}
+    >
+      <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;">
+        <span class="eyebrow" id="auth-eyebrow">{c.eyebrow}</span>
+        <div class="ceramic-pill" role="group" aria-label="Card language">
+          <button type="button" data-auth-lang="en" aria-pressed={locale === 'en' ? 'true' : 'false'}>
+            EN
+          </button>
+          <button type="button" data-auth-lang="zh" aria-pressed={locale === 'zh' ? 'true' : 'false'}>
+            中文
+          </button>
+        </div>
+      </div>
+
+      <h1 id="auth-heading" style="font-size: 24px; margin: 16px 0 8px;">{c.heading}</h1>
+
+      {
+        kind === 'verify' && (
+          <>
+            <p id="verify-status" style="font-size: 14px; color: var(--ink-2); margin: 0 0 18px; line-height: 1.6;">
+              {COPY.verify[locale].loading}
+            </p>
+            <pre
+              id="verify-token-box"
+              style="background: var(--paper-3); border: 1px solid var(--line); padding: 10px 12px; border-radius: 8px; font-size: 12px; word-break: break-all; white-space: pre-wrap; margin: 0 0 16px;"
+            ></pre>
+            <div style="display: flex; gap: 10px; flex-wrap: wrap;">
+              {hasApi && (
+                <button id="verify-submit" type="button" class="btn btn-primary">
+                  {COPY.verify[locale].submitBtn}
+                </button>
+              )}
+              <a
+                id="verify-open-app"
+                class={hasApi ? 'btn' : 'btn btn-primary'}
+                hidden
+              >
+                {COPY.verify[locale].openApp}
+              </a>
+              <button id="verify-copy" type="button" class="btn">
+                {COPY.verify[locale].copyBtn}
+              </button>
+            </div>
+          </>
+        )
+      }
+
+      {
+        kind === 'reset' && (
+          <>
+            <p id="reset-status" style="font-size: 14px; color: var(--ink-2); margin: 0 0 16px; line-height: 1.6;">
+              {hasApi ? COPY.reset[locale].introApi : COPY.reset[locale].introNoApi}
+            </p>
+            <form id="reset-form" method="post" style="display: grid; gap: 12px;">
+              <div style="display: grid; gap: 4px; font-size: 12.5px; color: var(--ink-2);">
+                <label for="reset-token" id="reset-token-label">{COPY.reset[locale].tokenLabel}</label>
+                <input
+                  id="reset-token"
+                  name="token"
+                  type="text"
+                  required
+                  style="height: 38px; padding: 0 11px; border-radius: 8px; border: 1px solid var(--line-strong); background: var(--paper-3); color: var(--ink); font-family: monospace;"
+                />
+              </div>
+              {hasApi && (
+                <div style="display: grid; gap: 4px; font-size: 12.5px; color: var(--ink-2);">
+                  <label for="reset-password" id="reset-password-label">{COPY.reset[locale].passwordLabel}</label>
+                  <input
+                    id="reset-password"
+                    name="password"
+                    type="password"
+                    minlength="8"
+                    required
+                    autocomplete="new-password"
+                    placeholder={COPY.reset[locale].passwordPlaceholder}
+                    style="height: 38px; padding: 0 11px; border-radius: 8px; border: 1px solid var(--line-strong); background: var(--paper); color: var(--ink);"
+                  />
+                </div>
+              )}
+              <div style="display: flex; gap: 10px; flex-wrap: wrap; margin-top: 4px;">
+                {hasApi && (
+                  <button type="submit" id="reset-submit" class="btn btn-primary">
+                    {COPY.reset[locale].submitBtn}
+                  </button>
+                )}
+                <a
+                  id="reset-open-app"
+                  class={hasApi ? 'btn' : 'btn btn-primary'}
+                  hidden
+                >
+                  {COPY.reset[locale].openApp}
+                </a>
+                <button type="button" id="reset-copy" class="btn">
+                  {COPY.reset[locale].copyBtn}
+                </button>
+              </div>
+            </form>
+          </>
+        )
+      }
+
+      {
+        kind === 'invite' && (
+          <>
+            <p id="invite-status" style="font-size: 14px; color: var(--ink-2); margin: 0 0 16px; line-height: 1.6;">
+              {COPY.invite[locale].intro}
+            </p>
+            <pre
+              id="invite-code-box"
+              style="background: var(--paper-3); border: 1px solid var(--line); padding: 12px; border-radius: 8px; font-size: 14px; font-weight: 600; margin: 0 0 16px;"
+            >{COPY.invite[locale].loading}</pre>
+            <div style="display: flex; gap: 10px; flex-wrap: wrap;">
+              <a id="invite-open-app" class="btn btn-primary" hidden>
+                {COPY.invite[locale].openApp}
+              </a>
+              <button id="invite-copy" type="button" class="btn">
+                {COPY.invite[locale].copyBtn}
+              </button>
+              <a id="invite-docs-link" href={COPY.invite[locale].docsHref} class="btn">
+                {COPY.invite[locale].docsBtn}
+              </a>
+            </div>
+          </>
+        )
+      }
+
+      {
+        kind === 'oauth' && (
+          <>
+            <p id="oauth-status" style="font-size: 14px; color: var(--ink-2); margin: 0 0 18px; line-height: 1.6;">
+              {COPY.oauth[locale].loading}
+            </p>
+            <pre
+              id="oauth-code-box"
+              style="background: var(--paper-3); border: 1px solid var(--line); padding: 12px; border-radius: 8px; font-size: 13px; font-weight: 600; word-break: break-all; white-space: pre-wrap; margin: 0 0 16px;"
+            ></pre>
+            <div style="display: flex; gap: 10px; flex-wrap: wrap;">
+              <button id="oauth-copy" type="button" class="btn btn-primary">
+                {COPY.oauth[locale].copyBtn}
+              </button>
+              <a id="oauth-open-app" class="btn" hidden>
+                {COPY.oauth[locale].openApp}
+              </a>
+            </div>
+          </>
+        )
+      }
+
+      {
+        kind === 'magic-link' && (
+          <>
+            <p id="magic-status" style="font-size: 14px; color: var(--ink-2); margin: 0 0 18px; line-height: 1.6;">
+              {COPY['magic-link'][locale].loading}
+            </p>
+            <pre
+              id="magic-token-box"
+              style="background: var(--paper-3); border: 1px solid var(--line); padding: 12px; border-radius: 8px; font-size: 13px; font-weight: 600; word-break: break-all; white-space: pre-wrap; margin: 0 0 16px;"
+            ></pre>
+            <div style="display: flex; gap: 10px; flex-wrap: wrap;">
+              <a id="magic-open-app" class="btn btn-primary" hidden>
+                {COPY['magic-link'][locale].openApp}
+              </a>
+              <button id="magic-copy" type="button" class="btn">
+                {COPY['magic-link'][locale].copyBtn}
+              </button>
+            </div>
+          </>
+        )
+      }
+
+      {
+        kind === 'sso' && (
+          <>
+            <p id="sso-status" style="font-size: 14px; color: var(--ink-2); margin: 0 0 18px; line-height: 1.6;">
+              {COPY.sso[locale].loading}
+            </p>
+            <pre
+              id="sso-code-box"
+              style="background: var(--paper-3); border: 1px solid var(--line); padding: 12px; border-radius: 8px; font-size: 13px; font-weight: 600; word-break: break-all; white-space: pre-wrap; margin: 0 0 16px;"
+            ></pre>
+            <div style="display: flex; gap: 10px; flex-wrap: wrap;">
+              <a id="sso-open-app" class="btn btn-primary" hidden>
+                {COPY.sso[locale].openApp}
+              </a>
+              <button id="sso-copy" type="button" class="btn">
+                {COPY.sso[locale].copyBtn}
+              </button>
+            </div>
+          </>
+        )
+      }
+    </div>
+  </section>
+
+  <script is:inline define:vars={{ authCopy: COPY[kind] }}>
+    (function () {
+      var card = document.getElementById('auth-handoff-card');
+      if (!card) return;
+      var kind = card.getAttribute('data-kind');
+      var initialLocale = card.getAttribute('data-initial-locale') === 'zh' ? 'zh' : 'en';
+      var hasApi = card.getAttribute('data-has-api') === 'true';
+      var apiBase = card.getAttribute('data-api-base') || '';
+
+      // Parse URL parameters before scrubbing secrets from browser history
+      var rawHash = window.location.hash.slice(1);
+      var qIdx = rawHash.indexOf('?');
+      var hashQuery =
+        qIdx >= 0
+          ? rawHash.slice(qIdx + 1)
+          : rawHash.includes('=') && !rawHash.startsWith('/')
+            ? rawHash
+            : '';
+      var hashParams = new URLSearchParams(hashQuery);
+      var searchParams = new URLSearchParams(window.location.search);
+      var readParam = function (k) {
+        return (hashParams.get(k) || searchParams.get(k) || '').trim();
+      };
+      var isSafeParam = function (v) {
+        return Boolean(v) && v.length <= 2048 && !/[\s/\\?#]|\.\./.test(v);
+      };
+
+      // Resolve language: explicit ?lang= / #lang= wins; on /zh/* default zh; on /* auto-detect zh browser
+      var explicitLang = readParam('lang').toLowerCase();
+      var activeLang = initialLocale;
+      if (explicitLang === 'zh' || explicitLang.indexOf('zh-') === 0) {
+        activeLang = 'zh';
+      } else if (explicitLang === 'en' || explicitLang.indexOf('en-') === 0) {
+        activeLang = 'en';
+      } else if (initialLocale === 'en') {
+        var navLang = (
+          (navigator.languages && navigator.languages[0]) ||
+          navigator.language ||
+          ''
+        ).toLowerCase();
+        if (navLang === 'zh' || navLang.indexOf('zh-') === 0) {
+          activeLang = 'zh';
+        }
+      }
+
+      // Extract kind-specific tokens safely
+      var verifyToken = isSafeParam(readParam('token')) ? readParam('token') : '';
+      var rawInvite = (readParam('invite') || readParam('code')).toUpperCase();
+      var inviteCode = /^[A-Z0-9_-]{1,128}$/.test(rawInvite) ? rawInvite : '';
+      var rawOauthCode = readParam('handoff') || readParam('code');
+      var oauthCode = isSafeParam(rawOauthCode) ? rawOauthCode : '';
+      var oauthError = readParam('error');
+      var oauthProvider = readParam('provider');
+      var oauthState = isSafeParam(readParam('state')) ? readParam('state') : '';
+
+      // Immediately strip secrets & query/hash from address bar
+      if (window.location.search || window.location.hash) {
+        history.replaceState(null, '', window.location.pathname);
+      }
+
+      var statusKey = 'initial';
+      var customErrorMsg = '';
+      var copiedState = false;
+
+      var langBtns = card.querySelectorAll('[data-auth-lang]');
+      var eyebrowEl = document.getElementById('auth-eyebrow');
+      var headingEl = document.getElementById('auth-heading');
+
+      function t() {
+        return authCopy[activeLang] || authCopy.en;
+      }
+
+      function renderLocale() {
+        var d = t();
+        document.documentElement.lang = activeLang === 'zh' ? 'zh-Hans' : 'en';
+        document.title = d.pageTitle;
+        langBtns.forEach(function (b) {
+          b.setAttribute('aria-pressed', b.getAttribute('data-auth-lang') === activeLang ? 'true' : 'false');
+        });
+        if (eyebrowEl) {
+          eyebrowEl.textContent =
+            kind === 'oauth' && oauthProvider
+              ? oauthProvider.toUpperCase() + d.providerSuffix
+              : d.eyebrow;
+        }
+        if (headingEl) headingEl.textContent = d.heading;
+
+        if (kind === 'verify') {
+          var statusEl = document.getElementById('verify-status');
+          var submitBtn = document.getElementById('verify-submit');
+          var openAppBtn = document.getElementById('verify-open-app');
+          var copyBtn = document.getElementById('verify-copy');
+          if (submitBtn) submitBtn.textContent = d.submitBtn;
+          if (openAppBtn) openAppBtn.textContent = d.openApp;
+          if (copyBtn) copyBtn.textContent = copiedState ? d.copiedBtn : d.copyBtn;
+          if (statusEl) {
+            if (statusKey === 'noToken') statusEl.textContent = d.noToken;
+            else if (statusKey === 'ready') statusEl.textContent = hasApi ? d.readyApi : d.readyNoApi;
+            else if (statusKey === 'manualCopy') statusEl.textContent = d.manualCopy;
+            else if (statusKey === 'verifying') statusEl.textContent = d.verifying;
+            else if (statusKey === 'success') statusEl.textContent = d.success;
+            else if (statusKey === 'failed') statusEl.textContent = customErrorMsg || d.failed;
+            else if (statusKey === 'networkErr') statusEl.textContent = d.networkErr;
+          }
+        } else if (kind === 'reset') {
+          var rStatus = document.getElementById('reset-status');
+          var tokLbl = document.getElementById('reset-token-label');
+          var pwLbl = document.getElementById('reset-password-label');
+          var pwIn = document.getElementById('reset-password');
+          var rSub = document.getElementById('reset-submit');
+          var rOpen = document.getElementById('reset-open-app');
+          var rCopy = document.getElementById('reset-copy');
+          if (tokLbl) tokLbl.textContent = d.tokenLabel;
+          if (pwLbl) pwLbl.textContent = d.passwordLabel;
+          if (pwIn) pwIn.placeholder = d.passwordPlaceholder;
+          if (rSub) rSub.textContent = d.submitBtn;
+          if (rOpen) rOpen.textContent = d.openApp;
+          if (rCopy) rCopy.textContent = copiedState ? d.copiedBtn : d.copyBtn;
+          if (rStatus) {
+            if (statusKey === 'initial') rStatus.textContent = hasApi ? d.introApi : d.introNoApi;
+            else if (statusKey === 'manualCopy') rStatus.textContent = d.manualCopy;
+            else if (statusKey === 'success') rStatus.textContent = d.success;
+            else if (statusKey === 'failed') rStatus.textContent = customErrorMsg || d.failed;
+            else if (statusKey === 'networkErr') rStatus.textContent = d.networkErr;
+          }
+        } else if (kind === 'invite') {
+          var iStatus = document.getElementById('invite-status');
+          var iBox = document.getElementById('invite-code-box');
+          var iOpen = document.getElementById('invite-open-app');
+          var iCopy = document.getElementById('invite-copy');
+          var iDocs = document.getElementById('invite-docs-link');
+          if (iOpen) iOpen.textContent = d.openApp;
+          if (iCopy) iCopy.textContent = copiedState ? d.copiedBtn : d.copyBtn;
+          if (iDocs) {
+            iDocs.textContent = d.docsBtn;
+            iDocs.setAttribute('href', d.docsHref);
+          }
+          if (!inviteCode && iBox) iBox.textContent = d.noCode;
+          if (iStatus) {
+            iStatus.textContent = statusKey === 'manualCopy' ? d.manualCopy : d.intro;
+          }
+        } else if (kind === 'oauth') {
+          var oStatus = document.getElementById('oauth-status');
+          var oOpen = document.getElementById('oauth-open-app');
+          var oCopy = document.getElementById('oauth-copy');
+          if (oOpen) oOpen.textContent = d.openApp;
+          if (oCopy) oCopy.textContent = copiedState ? d.copiedBtn : d.copyBtn;
+          if (oStatus) {
+            if (statusKey === 'cancelled') oStatus.textContent = d.cancelled;
+            else if (statusKey === 'noCode') oStatus.textContent = d.noCode;
+            else if (statusKey === 'manualCopy') oStatus.textContent = d.manualCopy;
+            else if (statusKey === 'ready') oStatus.textContent = oauthState ? d.readyState : d.readySimple;
+          }
+        } else if (kind === 'magic-link') {
+          var mStatus = document.getElementById('magic-status');
+          var mOpen = document.getElementById('magic-open-app');
+          var mCopy = document.getElementById('magic-copy');
+          if (mOpen) mOpen.textContent = d.openApp;
+          if (mCopy) mCopy.textContent = copiedState ? d.copiedBtn : d.copyBtn;
+          if (mStatus) {
+            if (statusKey === 'noToken') mStatus.textContent = d.noToken;
+            else if (statusKey === 'manualCopy') mStatus.textContent = d.manualCopy;
+            else if (statusKey === 'ready') mStatus.textContent = d.ready;
+          }
+        } else if (kind === 'sso') {
+          var sStatus = document.getElementById('sso-status');
+          var sOpen = document.getElementById('sso-open-app');
+          var sCopy = document.getElementById('sso-copy');
+          if (sOpen) sOpen.textContent = d.openApp;
+          if (sCopy) sCopy.textContent = copiedState ? d.copiedBtn : d.copyBtn;
+          if (sStatus) {
+            if (statusKey === 'noCode') sStatus.textContent = d.noCode;
+            else if (statusKey === 'manualCopy') sStatus.textContent = d.manualCopy;
+            else if (statusKey === 'ready') sStatus.textContent = d.ready;
+          }
+        }
+      }
+
+      langBtns.forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          activeLang = btn.getAttribute('data-auth-lang') === 'zh' ? 'zh' : 'en';
+          renderLocale();
+        });
+      });
+
+      function copyValue(text, fallbackEl, onManual) {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          return navigator.clipboard.writeText(text).then(
+            function () {
+              copiedState = true;
+              renderLocale();
+            },
+            function () {
+              selectAndCopy(fallbackEl, onManual);
+            },
+          );
+        }
+        selectAndCopy(fallbackEl, onManual);
+      }
+
+      function selectAndCopy(el, onManual) {
+        var ok = false;
+        if (el && typeof el.select === 'function') {
+          el.select();
+        } else if (el) {
+          var range = document.createRange();
+          range.selectNodeContents(el);
+          var sel = window.getSelection();
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+        try {
+          ok = document.execCommand('copy');
+        } catch (_) {
+          ok = false;
+        }
+        if (ok) {
+          copiedState = true;
+        } else if (onManual) {
+          onManual();
+        }
+        renderLocale();
+      }
+
+      // Wire each auth handoff flow
+      if (kind === 'verify') {
+        var vStatus = document.getElementById('verify-status');
+        var vBox = document.getElementById('verify-token-box');
+        var vSubmit = document.getElementById('verify-submit');
+        var vOpen = document.getElementById('verify-open-app');
+        var vCopy = document.getElementById('verify-copy');
+
+        if (!verifyToken) {
+          statusKey = 'noToken';
+          if (vBox) vBox.style.display = 'none';
+          if (vSubmit) vSubmit.disabled = true;
+          if (vCopy) vCopy.disabled = true;
+        } else {
+          statusKey = 'ready';
+          if (vBox) vBox.textContent = verifyToken;
+          if (vOpen) {
+            var srv = hasApi ? '&server=' + encodeURIComponent(apiBase) : '';
+            vOpen.setAttribute('href', 'oarchat://verify#token=' + encodeURIComponent(verifyToken) + srv);
+            vOpen.hidden = false;
+          }
+        }
+
+        if (vCopy) {
+          vCopy.addEventListener('click', function () {
+            if (!verifyToken) return;
+            copyValue(verifyToken, vBox, function () {
+              statusKey = 'manualCopy';
+            });
+          });
+        }
+
+        if (vSubmit) {
+          vSubmit.addEventListener('click', async function () {
+            if (!hasApi || !verifyToken) return;
+            vSubmit.disabled = true;
+            statusKey = 'verifying';
+            renderLocale();
+            try {
+              var res = await fetch(apiBase + '/v1/auth/email/verify', {
+                method: 'POST',
+                redirect: 'error',
+                referrerPolicy: 'no-referrer',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ token: verifyToken }),
+              });
+              if (res.ok) {
+                if (vStatus) vStatus.style.color = 'var(--green)';
+                statusKey = 'success';
+              } else {
+                var err = await res.json().catch(function () { return {}; });
+                if (vStatus) vStatus.style.color = 'var(--red)';
+                customErrorMsg = err.message || '';
+                statusKey = 'failed';
+                vSubmit.disabled = false;
+              }
+            } catch (_) {
+              statusKey = 'networkErr';
+              vSubmit.disabled = false;
+            }
+            renderLocale();
+          });
+        }
+      } else if (kind === 'reset') {
+        var tokenInput = document.getElementById('reset-token');
+        var passInput = document.getElementById('reset-password');
+        var rStatusEl = document.getElementById('reset-status');
+        var rOpenBtn = document.getElementById('reset-open-app');
+        var rCopyBtn = document.getElementById('reset-copy');
+        var rSubmitBtn = document.getElementById('reset-submit');
+        var rForm = document.getElementById('reset-form');
+
+        if (tokenInput) tokenInput.value = verifyToken;
+        if (rOpenBtn && verifyToken) {
+          var rSrv = hasApi ? '&server=' + encodeURIComponent(apiBase) : '';
+          rOpenBtn.setAttribute('href', 'oarchat://reset#token=' + encodeURIComponent(verifyToken) + rSrv);
+          rOpenBtn.hidden = false;
+        }
+
+        if (rCopyBtn) {
+          rCopyBtn.addEventListener('click', function () {
+            if (!tokenInput || !tokenInput.value) return;
+            copyValue(tokenInput.value, tokenInput, function () {
+              statusKey = 'manualCopy';
+            });
+          });
+        }
+
+        if (rForm) {
+          rForm.addEventListener('submit', async function (e) {
+            e.preventDefault();
+            if (!hasApi || !rSubmitBtn || !tokenInput || !passInput) return;
+            rSubmitBtn.disabled = true;
+            try {
+              var res = await fetch(apiBase + '/v1/auth/password/reset', {
+                method: 'POST',
+                redirect: 'error',
+                referrerPolicy: 'no-referrer',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  token: tokenInput.value.trim(),
+                  password: passInput.value,
+                }),
+              });
+              if (res.ok) {
+                if (rStatusEl) rStatusEl.style.color = 'var(--green)';
+                statusKey = 'success';
+                passInput.value = '';
+              } else {
+                var err = await res.json().catch(function () { return {}; });
+                if (rStatusEl) rStatusEl.style.color = 'var(--red)';
+                customErrorMsg = err.message || '';
+                statusKey = 'failed';
+                rSubmitBtn.disabled = false;
+              }
+            } catch (_) {
+              statusKey = 'networkErr';
+              rSubmitBtn.disabled = false;
+            }
+            renderLocale();
+          });
+        }
+      } else if (kind === 'invite') {
+        var iBoxEl = document.getElementById('invite-code-box');
+        var iOpenBtn = document.getElementById('invite-open-app');
+        var iCopyBtn = document.getElementById('invite-copy');
+
+        if (!inviteCode) {
+          if (iCopyBtn) iCopyBtn.disabled = true;
+        } else {
+          if (iBoxEl) iBoxEl.textContent = inviteCode;
+          if (iOpenBtn) {
+            iOpenBtn.setAttribute('href', 'oarchat://invite/' + encodeURIComponent(inviteCode));
+            iOpenBtn.hidden = false;
+          }
+        }
+
+        if (iCopyBtn) {
+          iCopyBtn.addEventListener('click', function () {
+            if (!inviteCode) return;
+            copyValue(inviteCode, iBoxEl, function () {
+              statusKey = 'manualCopy';
+            });
+          });
+        }
+      } else if (kind === 'oauth') {
+        var oBoxEl = document.getElementById('oauth-code-box');
+        var oOpenBtn = document.getElementById('oauth-open-app');
+        var oCopyBtn = document.getElementById('oauth-copy');
+
+        if (oauthError || !oauthCode) {
+          statusKey = oauthError ? 'cancelled' : 'noCode';
+          if (oBoxEl) oBoxEl.style.display = 'none';
+          if (oCopyBtn) oCopyBtn.disabled = true;
+        } else {
+          statusKey = 'ready';
+          if (oBoxEl) oBoxEl.textContent = oauthCode;
+          if (oOpenBtn && oauthState) {
+            oOpenBtn.setAttribute(
+              'href',
+              'oarchat://oauth#handoff=' +
+                encodeURIComponent(oauthCode) +
+                '&state=' +
+                encodeURIComponent(oauthState),
+            );
+            oOpenBtn.hidden = false;
+          }
+        }
+
+        if (oCopyBtn) {
+          oCopyBtn.addEventListener('click', function () {
+            if (!oauthCode) return;
+            copyValue(oauthCode, oBoxEl, function () {
+              statusKey = 'manualCopy';
+            });
+          });
+        }
+      } else if (kind === 'magic-link') {
+        var mBoxEl = document.getElementById('magic-token-box');
+        var mOpenBtn = document.getElementById('magic-open-app');
+        var mCopyBtn = document.getElementById('magic-copy');
+
+        if (!verifyToken) {
+          statusKey = 'noToken';
+          if (mBoxEl) mBoxEl.style.display = 'none';
+          if (mCopyBtn) mCopyBtn.disabled = true;
+        } else {
+          statusKey = 'ready';
+          var mSrv = hasApi ? '&server=' + encodeURIComponent(apiBase) : '';
+          var mDeepLink = 'oarchat://magic-link#token=' + encodeURIComponent(verifyToken) + mSrv;
+          if (mBoxEl) mBoxEl.textContent = mDeepLink;
+          if (mOpenBtn) {
+            mOpenBtn.setAttribute('href', mDeepLink);
+            mOpenBtn.hidden = false;
+          }
+        }
+
+        if (mCopyBtn) {
+          mCopyBtn.addEventListener('click', function () {
+            if (!verifyToken) return;
+            var mSrv2 = hasApi ? '&server=' + encodeURIComponent(apiBase) : '';
+            var copyStr = 'oarchat://magic-link#token=' + encodeURIComponent(verifyToken) + mSrv2;
+            copyValue(copyStr, mBoxEl, function () {
+              statusKey = 'manualCopy';
+            });
+          });
+        }
+      } else if (kind === 'sso') {
+        var sBoxEl = document.getElementById('sso-code-box');
+        var sOpenBtn = document.getElementById('sso-open-app');
+        var sCopyBtn = document.getElementById('sso-copy');
+
+        if (!oauthCode || !oauthState) {
+          statusKey = 'noCode';
+          if (sBoxEl) sBoxEl.style.display = 'none';
+          if (sCopyBtn) sCopyBtn.disabled = true;
+        } else {
+          statusKey = 'ready';
+          var sDeepLink =
+            'oarchat://sso#handoff=' +
+            encodeURIComponent(oauthCode) +
+            '&state=' +
+            encodeURIComponent(oauthState);
+          if (sBoxEl) sBoxEl.textContent = sDeepLink;
+          if (sOpenBtn) {
+            sOpenBtn.setAttribute('href', sDeepLink);
+            sOpenBtn.hidden = false;
+          }
+        }
+
+        if (sCopyBtn) {
+          sCopyBtn.addEventListener('click', function () {
+            if (!oauthCode || !oauthState) return;
+            var sCopyStr =
+              'oarchat://sso#handoff=' +
+              encodeURIComponent(oauthCode) +
+              '&state=' +
+              encodeURIComponent(oauthState);
+            copyValue(sCopyStr, sBoxEl, function () {
+              statusKey = 'manualCopy';
+            });
+          });
+        }
+      }
+
+      renderLocale();
+    })();
+  </script>
+</BaseLayout>

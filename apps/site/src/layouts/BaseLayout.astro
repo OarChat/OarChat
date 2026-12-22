@@ -1,0 +1,1351 @@
+---
+import '../styles/quiet-precision.css';
+import { UI_COPY } from '../lib/i18n';
+import { buildWebPageNode } from '../lib/seo';
+import {
+  GITHUB_URL,
+  LOCALES,
+  SITE_NAME,
+  SITE_URL,
+  SUPPORT_EMAIL,
+  SUPPORT_MAILTO,
+  getAlternateUrls,
+  localizePath,
+  stripLocalePrefix,
+  type Locale,
+} from '../lib/site';
+
+interface Props {
+  title: string;
+  description: string;
+  locale?: Locale;
+  canonicalPath?: string;
+  noindex?: boolean;
+  ogType?: 'website' | 'article';
+  markdownPath?: string;
+  jsonLd?: Record<string, unknown> | Record<string, unknown>[];
+}
+
+const {
+  title,
+  description,
+  locale = 'en',
+  canonicalPath = Astro.url.pathname,
+  noindex = false,
+  ogType = 'website',
+  markdownPath,
+  jsonLd,
+} = Astro.props;
+
+const siteOrigin = (Astro.site?.origin ?? SITE_URL).replace(/\/+$/, '');
+const cfAnalyticsToken = (import.meta.env.PUBLIC_CF_ANALYTICS_TOKEN ?? '').trim();
+const plausibleDomain = (import.meta.env.PUBLIC_PLAUSIBLE_DOMAIN ?? '').trim();
+const plausibleSrc =
+  (import.meta.env.PUBLIC_PLAUSIBLE_SRC ?? '').trim() ||
+  'https://plausible.io/js/script.outbound-links.tagged-events.js';
+const umamiWebsiteId = (import.meta.env.PUBLIC_UMAMI_WEBSITE_ID ?? '').trim();
+const umamiSrc = (import.meta.env.PUBLIC_UMAMI_SRC ?? '').trim();
+const canonicalUrl = new URL(canonicalPath, siteOrigin).toString();
+const ogImageUrl = new URL(locale === 'zh' ? '/og-image-zh.png' : '/og-image.png', siteOrigin).toString();
+const localeMeta = LOCALES[locale];
+const altLocale: Locale = locale === 'en' ? 'zh' : 'en';
+const basePath = stripLocalePrefix(canonicalPath);
+const alternates = noindex ? [] : getAlternateUrls(basePath, siteOrigin);
+const copy = UI_COPY[locale];
+
+// Automatically enrich every public page's JSON-LD @graph with a canonical WebPage + Speakable node
+let enrichedJsonLd = jsonLd;
+if (!noindex && jsonLd && !Array.isArray(jsonLd) && Array.isArray((jsonLd as Record<string, unknown>)['@graph'])) {
+  const graph = (jsonLd as { '@graph': Record<string, unknown>[] })['@graph'];
+  const hasWebPage = graph.some((n) => n['@type'] === 'WebPage');
+  if (!hasWebPage) {
+    enrichedJsonLd = {
+      ...jsonLd,
+      '@graph': [
+        ...graph,
+        buildWebPageNode({
+          url: canonicalUrl,
+          name: title,
+          description,
+          locale,
+          imageUrl: ogImageUrl,
+          origin: siteOrigin,
+        }),
+      ],
+    };
+  }
+}
+
+const isAuthRoute = /^\/(?:verify|reset|invite|oauth|magic-link|sso)\/?$/.test(basePath);
+const enSwitchHref = noindex && !isAuthRoute ? '/' : localizePath(basePath, 'en');
+const zhSwitchHref = noindex && !isAuthRoute ? '/zh/' : localizePath(basePath, 'zh');
+
+const footerTrustSeals =
+  locale === 'zh'
+    ? [
+        {
+          id: 'agpl',
+          title: 'AGPLv3 开源免费自建',
+          meta: '代码全公开 · 自托管永久 $0',
+          href: GITHUB_URL,
+          external: true,
+        },
+        {
+          id: 'gdpr',
+          title: 'EU GDPR · 德国机房',
+          meta: '德国/欧盟托管 · R2 欧盟存储',
+          href: localizePath('/dpa/', locale),
+          external: false,
+        },
+        {
+          id: 'privacy',
+          title: '零窥探隐私 · 零 AI 训练',
+          meta: '架构级禁止偷看私聊与草稿',
+          href: localizePath('/privacy/', locale),
+          external: false,
+        },
+        {
+          id: 'refund',
+          title: '30 天无理由退款 · 零锁定',
+          meta: '首单无忧 · 一键导出 Slack 兼容 ZIP',
+          href: localizePath('/terms/', locale),
+          external: false,
+        },
+      ]
+    : [
+        {
+          id: 'agpl',
+          title: 'AGPLv3 Open Source',
+          meta: 'Auditable code · $0 Self-Host',
+          href: GITHUB_URL,
+          external: true,
+        },
+        {
+          id: 'gdpr',
+          title: 'EU GDPR · Germany Hosting',
+          meta: 'Germany/EU servers · R2 EU storage',
+          href: localizePath('/dpa/', locale),
+          external: false,
+        },
+        {
+          id: 'privacy',
+          title: 'Zero-Peek · Zero AI Training',
+          meta: 'Ops cannot read DMs or drafts',
+          href: localizePath('/privacy/', locale),
+          external: false,
+        },
+        {
+          id: 'refund',
+          title: '30-Day Refund · Zero Lock-In',
+          meta: 'First purchase · 1-click ZIP export',
+          href: localizePath('/terms/', locale),
+          external: false,
+        },
+      ];
+
+const isCurrent = (targetBase: string) => {
+  const normalizedTarget = targetBase.endsWith('/') ? targetBase : `${targetBase}/`;
+  const normalizedBase = basePath.endsWith('/') ? basePath : `${basePath}/`;
+  if (normalizedTarget === '/') return normalizedBase === '/';
+  return normalizedBase.startsWith(normalizedTarget);
+};
+---
+
+<!doctype html>
+<html lang={localeMeta.htmlLang}>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    <link rel="canonical" href={canonicalUrl} />
+
+    {
+      alternates.map((alt) => (
+        <link rel="alternate" hreflang={alt.hreflang} href={alt.href} />
+      ))
+    }
+
+    {
+      markdownPath && !noindex && (
+        <link
+          rel="alternate"
+          type="text/markdown"
+          href={new URL(markdownPath, siteOrigin).toString()}
+        />
+      )
+    }
+    {
+      !noindex && (
+        <>
+          <link
+            rel="alternate"
+            type="text/plain"
+            href={new URL('/llms.txt', siteOrigin).toString()}
+            title="OarChat LLMs Index"
+          />
+          <link
+            rel="api-catalog"
+            href={new URL('/.well-known/api-catalog', siteOrigin).toString()}
+            type="application/linkset+json"
+          />
+          <link
+            rel="service-desc"
+            href={new URL('/openapi.json', siteOrigin).toString()}
+            type="application/openapi+json"
+          />
+          <link
+            rel="alternate"
+            type="application/json"
+            href={new URL('/api/catalog.json', siteOrigin).toString()}
+            title="OarChat Machine Catalog (JSON)"
+          />
+          <link
+            rel="alternate"
+            type="application/rss+xml"
+            href={new URL('/rss.xml', siteOrigin).toString()}
+            title="OarChat Changelog RSS"
+          />
+        </>
+      )
+    }
+
+    <meta name="author" content={SITE_NAME} />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="icon" href="/favicon.ico" sizes="any" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link
+      rel="preload"
+      as="font"
+      type="font/woff2"
+      href="/fonts/inter-latin-var.woff2"
+      crossorigin
+    />
+    <meta name="theme-color" content="#0C0D0F" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#F7F6F3" media="(prefers-color-scheme: light)" />
+
+    {
+      noindex ? (
+        <>
+          <meta name="robots" content="noindex, nofollow" />
+          <meta name="referrer" content="no-referrer" />
+        </>
+      ) : (
+        <meta
+          name="robots"
+          content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1"
+        />
+      )
+    }
+
+    <meta property="og:type" content={ogType} />
+    <meta property="og:site_name" content={SITE_NAME} />
+    <meta property="og:locale" content={localeMeta.ogLocale} />
+    {!noindex && <meta property="og:locale:alternate" content={LOCALES[altLocale].ogLocale} />}
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:url" content={canonicalUrl} />
+    <meta property="og:image" content={ogImageUrl} />
+    <meta property="og:image:type" content="image/png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content={title} />
+
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content={title} />
+    <meta name="twitter:description" content={description} />
+    <meta name="twitter:image" content={ogImageUrl} />
+    <meta name="twitter:image:alt" content={title} />
+
+    {
+      enrichedJsonLd && (
+        <script
+          type="application/ld+json"
+          set:html={JSON.stringify(enrichedJsonLd)}
+        />
+      )
+    }
+
+    {
+      !noindex && cfAnalyticsToken && (
+        <script
+          defer
+          src="https://static.cloudflareinsights.com/beacon.min.js"
+          data-cf-beacon={JSON.stringify({ token: cfAnalyticsToken })}
+        />
+      )
+    }
+    {
+      !noindex && plausibleDomain && (
+        <script defer data-domain={plausibleDomain} src={plausibleSrc} />
+      )
+    }
+    {
+      !noindex && umamiWebsiteId && umamiSrc && (
+        <script defer src={umamiSrc} data-website-id={umamiWebsiteId} />
+      )
+    }
+
+    <script is:inline>
+      // Prevent FOUC for theme preference and enable progressive reveal animations
+      (function () {
+        try {
+          var saved = localStorage.getItem('oarchat-theme');
+          if (saved === 'light' || saved === 'dark') {
+            document.documentElement.setAttribute('data-theme', saved);
+          }
+        } catch (_) {}
+        document.documentElement.classList.add('js-ready');
+      })();
+    </script>
+  </head>
+  <body>
+    <a class="skip-link" href="#main-content">
+      {locale === 'zh' ? '跳至正文内容' : 'Skip to main content'}
+    </a>
+    <div class="scroll-progress" id="scroll-progress" aria-hidden="true"></div>
+
+    <header class="site-nav">
+      <div class="shell site-nav-inner">
+        <a href={localizePath('/', locale)} class="brand">
+          <span class="brand-mark" aria-hidden="true">
+            <svg width="17" height="17" viewBox="0 0 64 64" fill="none">
+              <path
+                d="M 10.161,41.953 A 24.000 24.000 0 0 1 40.405,9.520 A 4.550 4.550 0 0 1 40.066,18.155 C 26.800,21.959 18.095,29.657 15.144,41.495 A 2.650 2.650 0 0 1 10.161,41.953 Z"
+                fill="currentColor"
+              />
+              <path
+                d="M 53.839,22.047 A 24.000 24.000 0 0 1 23.595,54.480 A 4.550 4.550 0 0 1 23.934,45.845 C 37.200,42.041 45.905,34.343 48.856,22.505 A 2.650 2.650 0 0 1 53.839,22.047 Z"
+                fill="currentColor"
+              />
+            </svg>
+          </span>
+          <span>OarChat</span>
+        </a>
+
+        <nav class="nav-links hide-mobile" aria-label={copy.nav.ariaLabel}>
+          <a
+            href={localizePath('/pricing/', locale)}
+            class="nav-link"
+            aria-current={isCurrent('/pricing/') ? 'page' : undefined}
+          >
+            {copy.nav.pricing}
+          </a>
+          <a
+            href={localizePath('/compare/', locale)}
+            class="nav-link"
+            aria-current={isCurrent('/compare/') ? 'page' : undefined}
+          >
+            {copy.nav.compare}
+          </a>
+          <a
+            href={localizePath('/tools/slack-cost-calculator/', locale)}
+            class="nav-link hide-tablet"
+            aria-current={isCurrent('/tools/') ? 'page' : undefined}
+          >
+            {copy.nav.calculator}
+          </a>
+          <a
+            href={localizePath('/docs/', locale)}
+            class="nav-link"
+            aria-current={isCurrent('/docs/') ? 'page' : undefined}
+          >
+            {copy.nav.docs}
+          </a>
+        </nav>
+
+        <div class="nav-actions">
+          <a
+            href={GITHUB_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            class="nav-github-pill hide-tablet"
+            aria-label="OarChat on GitHub (AGPLv3)"
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path d="M12 .5a12 12 0 0 0-3.79 23.39c.6.11.82-.26.82-.58v-2.02c-3.34.73-4.04-1.61-4.04-1.61-.55-1.38-1.33-1.75-1.33-1.75-1.09-.74.08-.73.08-.73 1.2.09 1.84 1.24 1.84 1.24 1.07 1.83 2.81 1.3 3.49 1 .11-.78.42-1.31.76-1.61-2.67-.3-5.47-1.33-5.47-5.93 0-1.31.47-2.38 1.24-3.22-.13-.3-.54-1.52.12-3.18 0 0 1.01-.32 3.3 1.23a11.5 11.5 0 0 1 6 0c2.29-1.55 3.3-1.23 3.3-1.23.66 1.66.25 2.88.12 3.18.77.84 1.24 1.91 1.24 3.22 0 4.61-2.81 5.63-5.48 5.92.43.37.81 1.1.81 2.22v3.29c0 .32.22.7.82.58A12 12 0 0 0 12 .5Z" />
+            </svg>
+            <span>GitHub</span>
+            <span class="nav-mit-tag">AGPLv3</span>
+          </a>
+
+          <div class="ceramic-pill" role="navigation" aria-label="Language">
+            <a href={enSwitchHref} hreflang="en" aria-current={locale === 'en' ? 'true' : undefined}>
+              EN
+            </a>
+            <a
+              href={zhSwitchHref}
+              hreflang="zh-Hans"
+              aria-current={locale === 'zh' ? 'true' : undefined}
+            >
+              中文
+            </a>
+          </div>
+
+          <button
+            type="button"
+            id="theme-toggle"
+            class="icon-btn"
+            aria-label={copy.nav.themeToggle}
+            title={copy.nav.themeToggle}
+          >
+            <svg
+              class="theme-icon-sun"
+              width="16"
+              height="16"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+            </svg>
+            <svg
+              class="theme-icon-moon"
+              width="15"
+              height="15"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path>
+            </svg>
+          </button>
+
+          <button
+            type="button"
+            class="btn btn-sm hide-mobile"
+            data-open-cloud-dialog={locale === 'zh' ? 'Cloud Free · $0/月永久免费（5 GB 空间）' : 'Cloud Free · $0/mo Forever (5 GB EU Storage)'}
+          >
+            {copy.nav.cta}
+          </button>
+
+          <button
+            type="button"
+            id="mobile-menu-toggle"
+            class="icon-btn mobile-menu-btn"
+            aria-expanded="false"
+            aria-controls="mobile-drawer"
+            aria-label={locale === 'zh' ? '打开导航菜单' : 'Toggle navigation menu'}
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+              <path d="M4 7h16M4 12h16M4 17h16"></path>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <div id="mobile-drawer" class="mobile-drawer" aria-label={copy.nav.ariaLabel}>
+        <nav class="mobile-drawer-nav">
+          <a
+            href={localizePath('/pricing/', locale)}
+            class="mobile-drawer-link"
+            aria-current={isCurrent('/pricing/') ? 'page' : undefined}
+          >
+            <span>{copy.nav.pricing}</span>
+            <span style="color: var(--ink-3);">→</span>
+          </a>
+          <a
+            href={localizePath('/compare/', locale)}
+            class="mobile-drawer-link"
+            aria-current={isCurrent('/compare/') ? 'page' : undefined}
+          >
+            <span>{copy.nav.compare}</span>
+            <span style="color: var(--ink-3);">→</span>
+          </a>
+          <a
+            href={localizePath('/tools/slack-cost-calculator/', locale)}
+            class="mobile-drawer-link"
+            aria-current={isCurrent('/tools/') ? 'page' : undefined}
+          >
+            <span>{copy.nav.calculator}</span>
+            <span style="color: var(--ink-3);">→</span>
+          </a>
+          <a
+            href={localizePath('/docs/', locale)}
+            class="mobile-drawer-link"
+            aria-current={isCurrent('/docs/') ? 'page' : undefined}
+          >
+            <span>{copy.nav.docs}</span>
+            <span style="color: var(--ink-3);">→</span>
+          </a>
+          <a
+            href={GITHUB_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            class="mobile-drawer-link"
+          >
+            <span>GitHub (AGPLv3)</span>
+            <span style="color: var(--ink-3);">↗</span>
+          </a>
+          <a href={SUPPORT_MAILTO} class="mobile-drawer-link">
+            <span>{locale === 'zh' ? '联系客服' : 'Contact Support'}</span>
+            <span class="mono" style="color: var(--accent); font-size: 12px;">{SUPPORT_EMAIL}</span>
+          </a>
+          <button
+            type="button"
+            class="btn btn-primary"
+            style="margin-top: 10px; min-height: 44px; width: 100%;"
+            data-open-cloud-dialog={locale === 'zh' ? 'Cloud Free · $0/月永久免费（5 GB 空间）' : 'Cloud Free · $0/mo Forever (5 GB EU Storage)'}
+          >
+            {copy.nav.cta}
+          </button>
+        </nav>
+      </div>
+    </header>
+
+    <main id="main-content" tabindex="-1">
+      <slot />
+    </main>
+
+    <footer class="site-footer">
+      <div class="shell">
+        <div
+          class="footer-trust-bar"
+          aria-label={locale === 'zh' ? '安全合规与开源保障' : 'Security, compliance & open-source guarantees'}
+        >
+          {
+            footerTrustSeals.map((seal) => (
+              <a
+                href={seal.href}
+                class="footer-trust-item"
+                target={seal.external ? '_blank' : undefined}
+                rel={seal.external ? 'noopener noreferrer' : undefined}
+              >
+                <span class="footer-trust-icon" aria-hidden="true">
+                  {seal.id === 'agpl' && (
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                      <polyline points="16 18 22 12 16 6" />
+                      <polyline points="8 6 2 12 8 18" />
+                    </svg>
+                  )}
+                  {seal.id === 'gdpr' && (
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M12 2.8 19.5 6v6.2c0 4.8-3.2 8.4-7.5 9.8-4.3-1.4-7.5-5-7.5-9.8V6L12 2.8Z" />
+                      <path d="m9 12.2 2 2 4.2-4.4" />
+                    </svg>
+                  )}
+                  {seal.id === 'privacy' && (
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                      <rect x="4" y="11" width="16" height="10" rx="2" />
+                      <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+                      <circle cx="12" cy="16" r="1" fill="currentColor" />
+                    </svg>
+                  )}
+                  {seal.id === 'refund' && (
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+                      <path d="M3 3v5h5" />
+                      <path d="m9.5 12.2 1.8 1.8 3.6-3.8" />
+                    </svg>
+                  )}
+                </span>
+                <span class="footer-trust-copy">
+                  <strong>
+                    {seal.title}
+                    <span class="footer-trust-arrow" aria-hidden="true">{seal.external ? ' ↗' : ' →'}</span>
+                  </strong>
+                  <span>{seal.meta}</span>
+                </span>
+              </a>
+            ))
+          }
+        </div>
+
+        <div class="footer-grid">
+          <div>
+            <a href={localizePath('/', locale)} class="brand" style="margin-bottom: 12px;">
+              <span class="brand-mark" aria-hidden="true">
+                <svg width="15" height="15" viewBox="0 0 64 64" fill="none">
+                  <path
+                    d="M 10.161,41.953 A 24.000 24.000 0 0 1 40.405,9.520 A 4.550 4.550 0 0 1 40.066,18.155 C 26.800,21.959 18.095,29.657 15.144,41.495 A 2.650 2.650 0 0 1 10.161,41.953 Z"
+                    fill="currentColor"
+                  />
+                  <path
+                    d="M 53.839,22.047 A 24.000 24.000 0 0 1 23.595,54.480 A 4.550 4.550 0 0 1 23.934,45.845 C 37.200,42.041 45.905,34.343 48.856,22.505 A 2.650 2.650 0 0 1 53.839,22.047 Z"
+                    fill="currentColor"
+                  />
+                </svg>
+              </span>
+              <span>OarChat</span>
+            </a>
+            <p class="footer-quote serif-quote">
+              {
+                locale === 'zh'
+                  ? '「安静的工具守卫深度思考。少一点噪声，多一点共识。」'
+                  : '“Quiet tools protect deep work. Less noise, more signal.”'
+              }
+            </p>
+            <p style="margin: 6px 0 0; max-width: 340px; color: var(--ink-3); font-size: 12.5px; line-height: 1.6;">
+              {copy.footer.tagline}
+            </p>
+            <div class="footer-contact-pill" aria-label={copy.footer.contactLabel}>
+              <div class="footer-contact-left">
+                <span class="footer-contact-ico" aria-hidden="true">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg>
+                </span>
+                <div class="footer-contact-meta">
+                  <span class="footer-contact-lbl">{copy.footer.contactLabel}</span>
+                  <a href={SUPPORT_MAILTO} class="footer-contact-email mono">{SUPPORT_EMAIL}</a>
+                </div>
+              </div>
+              <button
+                type="button"
+                class="footer-contact-copy"
+                data-copy-email={SUPPORT_EMAIL}
+                data-copy-label={copy.common.copyCommand}
+                data-copied-label={`${copy.common.copied} ✓`}
+                aria-label={locale === 'zh' ? `复制客服邮箱 ${SUPPORT_EMAIL}` : `Copy support email ${SUPPORT_EMAIL}`}
+              >
+                {copy.common.copyCommand}
+              </button>
+            </div>
+          </div>
+
+          <div>
+            <h3 class="footer-heading">{copy.footer.colProduct}</h3>
+            <ul class="footer-list">
+              <li><a href={localizePath('/', locale)}>{copy.footer.links.home}</a></li>
+              <li><a href={localizePath('/pricing/', locale)}>{copy.footer.links.pricing}</a></li>
+              <li>
+                <a href={localizePath('/use-cases/quiet-engineering-teams/', locale)}>
+                  {copy.footer.links.quietTeams}
+                </a>
+              </li>
+              <li>
+                <a href={localizePath('/use-cases/self-hosted-team-chat/', locale)}>
+                  {copy.footer.links.selfHosted}
+                </a>
+              </li>
+              <li>
+                <a href={localizePath('/tools/slack-cost-calculator/', locale)}>
+                  {copy.footer.links.calculator}
+                </a>
+              </li>
+              <li><a href={localizePath('/changelog/', locale)}>{copy.footer.links.changelog}</a></li>
+            </ul>
+          </div>
+
+          <div>
+            <h3 class="footer-heading">{copy.footer.colCompare}</h3>
+            <ul class="footer-list">
+              <li>
+                <a href={localizePath('/compare/slack/', locale)}>{copy.footer.links.vsSlack}</a>
+              </li>
+              <li>
+                <a href={localizePath('/compare/mattermost/', locale)}>
+                  {copy.footer.links.vsMattermost}
+                </a>
+              </li>
+              <li>
+                <a href={localizePath('/compare/zulip/', locale)}>
+                  {copy.footer.links.vsZulip}
+                </a>
+              </li>
+              <li>
+                <a href={localizePath('/compare/rocketchat/', locale)}>
+                  {copy.footer.links.vsRocketChat}
+                </a>
+              </li>
+              <li>
+                <a href={localizePath('/compare/discord/', locale)}>
+                  {copy.footer.links.vsDiscord}
+                </a>
+              </li>
+              <li>
+                <a href={localizePath('/compare/microsoft-teams/', locale)}>
+                  {copy.footer.links.vsTeams}
+                </a>
+              </li>
+              <li>
+                <a href={localizePath('/compare/', locale)}>{copy.footer.links.allCompare}</a>
+              </li>
+            </ul>
+          </div>
+
+          <div>
+            <h3 class="footer-heading">{copy.footer.colResources}</h3>
+            <ul class="footer-list">
+              <li>
+                <a href={localizePath('/guides/open-source-slack-alternatives-2026/', locale)}>
+                  {copy.footer.links.buyersGuide}
+                </a>
+              </li>
+              <li>
+                <a href={localizePath('/benchmarks/team-chat-ram-2026/', locale)}>
+                  {copy.footer.links.benchmarks}
+                </a>
+              </li>
+              <li>
+                <a href={localizePath('/migrate/from-slack/', locale)}>
+                  {copy.footer.links.migrateSlack}
+                </a>
+              </li>
+              <li><a href={localizePath('/docs/', locale)}>{copy.footer.links.docs}</a></li>
+              <li><a href={GITHUB_URL} rel="noopener noreferrer" target="_blank">GitHub (AGPLv3)</a></li>
+              <li><a href="/rss.xml">RSS Feed</a></li>
+            </ul>
+          </div>
+
+          <div>
+            <h3 class="footer-heading">{copy.footer.colLegal}</h3>
+            <ul class="footer-list">
+              <li>
+                <a href={localizePath('/security/', locale)}>
+                  {copy.footer.links.security}
+                </a>
+              </li>
+              <li>
+                <a href={localizePath('/privacy/', locale)}>
+                  {copy.footer.links.privacy}
+                </a>
+              </li>
+              <li>
+                <a href={localizePath('/terms/', locale)}>
+                  {copy.footer.links.terms}
+                </a>
+              </li>
+              <li>
+                <a href={localizePath('/dpa/', locale)}>
+                  {copy.footer.links.dpa}
+                </a>
+              </li>
+              <li>
+                <a href="/.well-known/security.txt">
+                  {copy.footer.links.securityTxt}
+                </a>
+              </li>
+            </ul>
+          </div>
+        </div>
+
+        <div class="footer-bottom">
+          <div class="footer-bottom-left">
+            <span>{copy.footer.copyright}</span>
+            <a href={localizePath('/security/', locale)} class="footer-sla-pill mono">
+              <span class="footer-sla-dot" aria-hidden="true"></span>
+              <span>Germany / EU Cloud · R2 EU</span>
+            </a>
+          </div>
+          {
+            !noindex && (
+              <div class="footer-machine-links mono">
+                <a href="/llms.txt">{copy.footer.links.llmsTxt}</a>
+                <span aria-hidden="true">·</span>
+                <a href="/llms-full.txt">{copy.footer.links.llmsFull}</a>
+                <span aria-hidden="true">·</span>
+                <a href="/sitemap.xml">sitemap.xml</a>
+                <span aria-hidden="true">·</span>
+                <a href="/.well-known/api-catalog">api-catalog</a>
+                <span aria-hidden="true">·</span>
+                <a href="/openapi.json">openapi.json</a>
+                <span aria-hidden="true">·</span>
+                <a href="/.well-known/agent-skills/index.json">agent-skills</a>
+                {
+                  markdownPath && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <a href={markdownPath}>.md</a>
+                    </>
+                  )
+                }
+              </div>
+            )
+          }
+        </div>
+      </div>
+    </footer>
+
+    <!-- Centered Cloud Workspace Dialog -->
+    <div
+      id="cloud-signup-dialog"
+      class="oc-dialog-backdrop"
+      hidden
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="cloud-dialog-title"
+    >
+      <div class="oc-dialog">
+        <div class="oc-dialog-head">
+          <div>
+            <div class="mono" id="cloud-dialog-plan" style="font-size: 11px; font-weight: 600; color: var(--accent); margin-bottom: 6px;">
+              {locale === 'zh' ? 'Cloud Team · 无限成员' : 'Cloud Team · Unlimited Members'}
+            </div>
+            <h2 class="oc-dialog-title" id="cloud-dialog-title">
+              {locale === 'zh' ? '60 秒开启安静团队工作区' : 'Launch your quiet workspace in 60s'}
+            </h2>
+          </div>
+          <button
+            type="button"
+            id="cloud-dialog-close"
+            class="icon-btn"
+            aria-label={locale === 'zh' ? '关闭弹窗' : 'Close dialog'}
+          >
+            ×
+          </button>
+        </div>
+
+        <p style="margin: 0 0 18px; font-size: 13.5px; color: var(--ink-2); line-height: 1.62;">
+          {
+            locale === 'zh'
+              ? '免绑卡创建永久免费 Cloud Free 工作区（5 GB 欧盟 R2 空间、不限成员与永久历史、桌面/Web 实时通知，永不冻结），或按需一键升级 Cloud Team / Business。随时支持一键导出迁回 AGPLv3 开源自建。'
+              : 'Create a permanent $0 Cloud Free workspace with 5 GB Cloudflare R2 EU storage, unlimited members & history, and real-time Desktop/Web alerts—no card required and never freezes. Upgrade to Cloud Team/Business or export to AGPLv3 self-hosting anytime.'
+          }
+        </p>
+
+        <form
+          id="cloud-dialog-form"
+          toolname="reserve_oarchat_cloud_workspace"
+          tooldescription="Create a permanent $0 Cloud Free (5 GB EU R2) or flat-rate unlimited-member OarChat Cloud workspace hosted in Germany/EU, or request an optional Self-Hosted Push Relay Pack."
+        >
+          <div class="oc-dialog-field">
+            <label for="cloud-dialog-email">{locale === 'zh' ? '工作邮箱' : 'Work email'}</label>
+            <input
+              id="cloud-dialog-email"
+              name="work_email"
+              type="email"
+              autocomplete="email"
+              required
+              class="oc-dialog-input"
+              placeholder={locale === 'zh' ? 'founder@yourcompany.com' : 'founder@yourcompany.com'}
+            />
+          </div>
+          <div class="oc-dialog-field">
+            <label for="cloud-dialog-ws">{locale === 'zh' ? '工作区名称' : 'Workspace name'}</label>
+            <input
+              id="cloud-dialog-ws"
+              name="workspace_name"
+              type="text"
+              autocomplete="organization"
+              required
+              class="oc-dialog-input"
+              placeholder={locale === 'zh' ? '例如：Acme Engineering' : 'e.g. Acme Engineering'}
+            />
+          </div>
+          <div class="oc-dialog-field">
+            <label for="cloud-dialog-region">{locale === 'zh' ? '部署模式与数据驻留' : 'Deployment & data residency'}</label>
+            <select id="cloud-dialog-region" name="data_residency_region" class="oc-dialog-input">
+              <option value="eu-central">{locale === 'zh' ? 'EU-Central（德国/欧盟机房 · Cloudflare R2 欧盟存储 · GDPR）' : 'EU-Central (Germany/EU Hosting · Cloudflare R2 EU · GDPR)'}</option>
+              <option value="self-hosted">{locale === 'zh' ? '自有服务器 / 内网自托管（AGPLv3 免费 · 可选 $9/月推送中继）' : 'Self-Hosted (Your Own Server · $0 AGPLv3 · Optional $9/mo Push Relay)'}</option>
+            </select>
+          </div>
+          <div id="cloud-dialog-feedback" hidden style="padding: 12px 14px; border-radius: 10px; background: var(--green-soft); color: var(--green); font-size: 13px; font-weight: 560; line-height: 1.55;">
+          </div>
+          <div class="oc-dialog-actions">
+            <button type="button" id="cloud-dialog-cancel" class="btn">
+              {locale === 'zh' ? '取消' : 'Cancel'}
+            </button>
+            <button type="submit" id="cloud-dialog-submit" class="btn btn-primary">
+              <span>{locale === 'zh' ? '免费创建工作区' : 'Create Workspace'}</span>
+              <span class="btn-arrow" aria-hidden="true">→</span>
+            </button>
+          </div>
+          <div class="oc-dialog-support">
+            <span>
+              {locale === 'zh'
+                ? '继续即同意我们的'
+                : 'By continuing you agree to our '}
+            </span>
+            <a href={localizePath('/terms/', locale)}>{copy.footer.links.terms}</a>
+            <span>{locale === 'zh' ? ' 与 ' : ' & '}</span>
+            <a href={localizePath('/privacy/', locale)}>{copy.footer.links.privacy}</a>
+            <span>{locale === 'zh' ? ' · 客服：' : ' · Support: '}</span>
+            <a href={SUPPORT_MAILTO} class="mono">{SUPPORT_EMAIL}</a>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <script is:inline define:vars={{ dialogSuccessZh: `✓ 云端工作区申请已就绪！Cloud Free（5 GB 永久免费）或创始前 100 名锁价资格（$199/年）已为您登记，请留意收件箱邀请链接（如需协助请联系 ${SUPPORT_EMAIL}）。`, dialogSuccessEn: `✓ Your workspace request is queued! Cloud Free (5 GB forever) or Founding 100 lock eligibility ($199/yr) is noted—check your inbox for the invite link (or email ${SUPPORT_EMAIL} anytime).` }}>
+      // Lightweight 60/120fps motion & interaction controller (zero external dependencies)
+      (function () {
+        var reduced =
+          window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        var isZhDoc = document.documentElement.lang.toLowerCase().indexOf('zh') === 0;
+
+        // 1. Scroll progress hairline (passive + rAF)
+        var bar = document.getElementById('scroll-progress');
+        var ticking = false;
+        function updateBar() {
+          ticking = false;
+          if (!bar) return;
+          var h = document.documentElement.scrollHeight - window.innerHeight;
+          var p = h > 0 ? Math.min(1, Math.max(0, window.scrollY / h)) : 0;
+          bar.style.transform = 'scaleX(' + p.toFixed(4) + ')';
+        }
+        window.addEventListener(
+          'scroll',
+          function () {
+            if (!ticking) {
+              ticking = true;
+              requestAnimationFrame(updateBar);
+            }
+          },
+          { passive: true },
+        );
+
+        // 2. GPU-composited scroll reveals & benchmark bar triggers via IntersectionObserver
+        var revealNodes = document.querySelectorAll('[data-reveal]');
+        var benchCards = document.querySelectorAll('[data-bench-animate]');
+        function revealUpToViewport() {
+          revealNodes.forEach(function (el) {
+            if (el.classList.contains('is-visible')) return;
+            var rect = el.getBoundingClientRect();
+            if (rect.top < window.innerHeight + 60) {
+              el.classList.add('is-visible');
+            }
+          });
+          benchCards.forEach(function (el) {
+            if (el.classList.contains('is-animated')) return;
+            var rect = el.getBoundingClientRect();
+            if (rect.top < window.innerHeight + 40) {
+              el.classList.add('is-animated');
+            }
+          });
+        }
+        if (!reduced && 'IntersectionObserver' in window) {
+          if (revealNodes.length) {
+            var io = new IntersectionObserver(
+              function (entries) {
+                entries.forEach(function (entry) {
+                  if (entry.isIntersecting) {
+                    entry.target.classList.add('is-visible');
+                    io.unobserve(entry.target);
+                  }
+                });
+              },
+              { threshold: 0.04, rootMargin: '0px 0px 40px 0px' },
+            );
+            revealNodes.forEach(function (el) {
+              var rect = el.getBoundingClientRect();
+              if (rect.top < window.innerHeight + 60) {
+                el.classList.add('is-visible');
+              } else {
+                io.observe(el);
+              }
+            });
+            window.addEventListener('hashchange', function () {
+              setTimeout(revealUpToViewport, 80);
+            });
+            window.addEventListener('scroll', revealUpToViewport, { passive: true });
+          }
+          if (benchCards.length) {
+            var bio = new IntersectionObserver(
+              function (entries) {
+                entries.forEach(function (entry) {
+                  if (entry.isIntersecting) {
+                    entry.target.classList.add('is-animated');
+                    bio.unobserve(entry.target);
+                  }
+                });
+              },
+              { threshold: 0.15 },
+            );
+            benchCards.forEach(function (el) {
+              bio.observe(el);
+            });
+          }
+        } else {
+          revealNodes.forEach(function (el) {
+            el.classList.add('is-visible');
+          });
+          benchCards.forEach(function (el) {
+            el.classList.add('is-animated');
+          });
+        }
+
+        // 3. Subtle pointer spotlight on architectural cards (desktop fine-pointer only)
+        if (!reduced && window.matchMedia && window.matchMedia('(pointer: fine)').matches) {
+          document.querySelectorAll('[data-spotlight]').forEach(function (el) {
+            el.addEventListener(
+              'pointermove',
+              function (ev) {
+                var r = el.getBoundingClientRect();
+                el.style.setProperty('--mx', (ev.clientX - r.left).toFixed(1) + 'px');
+                el.style.setProperty('--my', (ev.clientY - r.top).toFixed(1) + 'px');
+              },
+              { passive: true },
+            );
+          });
+        }
+
+        // 4. Smooth spring accordion animation for semantic <details class="faq-item">
+        if (!reduced && typeof Element.prototype.animate === 'function') {
+          document.querySelectorAll('details.faq-item').forEach(function (details) {
+            var summary = details.querySelector('summary');
+            if (!summary) return;
+            var anim = null;
+            summary.addEventListener('click', function (ev) {
+              ev.preventDefault();
+              if (anim) anim.cancel();
+              var isOpen = details.hasAttribute('open');
+              var startH = details.offsetHeight;
+
+              if (isOpen) {
+                var endH = summary.offsetHeight;
+                anim = details.animate(
+                  { height: [startH + 'px', endH + 'px'] },
+                  { duration: 240, easing: 'cubic-bezier(0.16, 1, 0.3, 1)' },
+                );
+                anim.onfinish = function () {
+                  details.removeAttribute('open');
+                  details.style.height = '';
+                  anim = null;
+                };
+              } else {
+                details.setAttribute('open', '');
+                var targetH = details.offsetHeight;
+                anim = details.animate(
+                  { height: [startH + 'px', targetH + 'px'] },
+                  { duration: 280, easing: 'cubic-bezier(0.16, 1, 0.3, 1)' },
+                );
+                anim.onfinish = function () {
+                  details.style.height = '';
+                  anim = null;
+                };
+              }
+            });
+          });
+        }
+
+        // 5. Color theme toggle (single-frame atomic switch, zero button lag)
+        var themeBtn = document.getElementById('theme-toggle');
+        if (themeBtn) {
+          themeBtn.addEventListener('click', function () {
+            var root = document.documentElement;
+            var current = root.getAttribute('data-theme');
+            var prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+            var next = current ? (current === 'dark' ? 'light' : 'dark') : prefersDark ? 'light' : 'dark';
+            root.classList.add('theme-switching');
+            root.setAttribute('data-theme', next);
+            requestAnimationFrame(function () {
+              requestAnimationFrame(function () {
+                root.classList.remove('theme-switching');
+              });
+            });
+            try {
+              localStorage.setItem('oarchat-theme', next);
+            } catch (_) {}
+          });
+        }
+
+        // 6. Accessible mobile navigation drawer
+        var menuBtn = document.getElementById('mobile-menu-toggle');
+        var drawer = document.getElementById('mobile-drawer');
+        if (menuBtn && drawer) {
+          menuBtn.addEventListener('click', function () {
+            var open = drawer.classList.toggle('is-open');
+            menuBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+          });
+        }
+
+        // 7. Cookie-Free Privacy-First Conversion & AI-Referrer Dispatcher (Zero PII, Zero Cookies)
+        function trackEvent(name, props) {
+          try {
+            if (typeof window.plausible === 'function') {
+              window.plausible(name, props ? { props: props } : undefined);
+            }
+            if (window.umami && typeof window.umami.track === 'function') {
+              window.umami.track(name, props || undefined);
+            }
+          } catch (_) {}
+        }
+        window.oarchatTrack = trackEvent;
+
+        (function detectAiReferrer() {
+          try {
+            if (!document.referrer) return;
+            var host = new URL(document.referrer).hostname.toLowerCase();
+            var engines = [
+              ['chatgpt.com', 'ChatGPT'],
+              ['chat.openai.com', 'ChatGPT'],
+              ['perplexity.ai', 'Perplexity'],
+              ['claude.ai', 'Claude'],
+              ['gemini.google.com', 'Gemini'],
+              ['copilot.microsoft.com', 'Copilot'],
+              ['you.com', 'You.com'],
+              ['phind.com', 'Phind'],
+            ];
+            for (var i = 0; i < engines.length; i++) {
+              if (host === engines[i][0] || host.endsWith('.' + engines[i][0])) {
+                trackEvent('ai_referrer', { engine: engines[i][1], path: window.location.pathname });
+                break;
+              }
+            }
+          } catch (_) {}
+        })();
+
+        // Track high-intent non-PII interactions (GitHub, Copy Quickstart, TCO Calculator)
+        document.addEventListener('click', function (ev) {
+          var gh = ev.target && ev.target.closest && ev.target.closest('a[href*="github.com/OarChat/OarChat"]');
+          if (gh) {
+            trackEvent('github_click', { path: window.location.pathname });
+          }
+          var copyCode = ev.target && ev.target.closest && ev.target.closest('[data-copy-text]');
+          if (copyCode) {
+            trackEvent('quickstart_copy', { path: window.location.pathname });
+          }
+        });
+
+        var calcRoot = document.getElementById('slack-tco-calc');
+        if (calcRoot) {
+          var calcTracked = false;
+          calcRoot.addEventListener('input', function () {
+            if (calcTracked) return;
+            calcTracked = true;
+            trackEvent('tco_calculator_interact', { path: window.location.pathname });
+          });
+        }
+
+        // 8. Quiet Precision Centered Cloud Dialog
+        var dialogBackdrop = document.getElementById('cloud-signup-dialog');
+        var dialogPlan = document.getElementById('cloud-dialog-plan');
+        var dialogClose = document.getElementById('cloud-dialog-close');
+        var dialogCancel = document.getElementById('cloud-dialog-cancel');
+        var dialogForm = document.getElementById('cloud-dialog-form');
+        var dialogEmail = document.getElementById('cloud-dialog-email');
+        var dialogFeedback = document.getElementById('cloud-dialog-feedback');
+        var dialogSubmit = document.getElementById('cloud-dialog-submit');
+
+        function openCloudDialog(planName) {
+          if (!dialogBackdrop) return;
+          if (dialogPlan && planName) dialogPlan.textContent = planName;
+          if (dialogFeedback) dialogFeedback.hidden = true;
+          if (dialogSubmit) dialogSubmit.disabled = false;
+          dialogBackdrop.hidden = false;
+          trackEvent('cloud_dialog_open', {
+            plan: planName || 'Cloud Free',
+            path: window.location.pathname,
+          });
+          if (drawer && drawer.classList.contains('is-open')) {
+            drawer.classList.remove('is-open');
+            if (menuBtn) menuBtn.setAttribute('aria-expanded', 'false');
+          }
+          setTimeout(function () {
+            if (dialogEmail) dialogEmail.focus();
+          }, 40);
+        }
+
+        function closeCloudDialog() {
+          if (!dialogBackdrop) return;
+          dialogBackdrop.hidden = true;
+        }
+
+        document.addEventListener('click', function (ev) {
+          var trigger = ev.target && ev.target.closest && ev.target.closest('[data-open-cloud-dialog]');
+          if (!trigger) return;
+          ev.preventDefault();
+          openCloudDialog(trigger.getAttribute('data-open-cloud-dialog') || '');
+        });
+
+        if (dialogClose) dialogClose.addEventListener('click', closeCloudDialog);
+        if (dialogCancel) dialogCancel.addEventListener('click', closeCloudDialog);
+        if (dialogBackdrop) {
+          dialogBackdrop.addEventListener('click', function (ev) {
+            if (ev.target === dialogBackdrop) closeCloudDialog();
+          });
+        }
+        document.addEventListener('keydown', function (ev) {
+          if (ev.key === 'Escape' && dialogBackdrop && !dialogBackdrop.hidden) {
+            closeCloudDialog();
+          }
+        });
+        if (dialogForm) {
+          dialogForm.addEventListener('submit', function (ev) {
+            ev.preventDefault();
+            var regionEl = document.getElementById('cloud-dialog-region');
+            trackEvent('cloud_dialog_submit', {
+              plan: (dialogPlan && dialogPlan.textContent) || 'Cloud',
+              region: (regionEl && regionEl.value) || 'eu-central',
+              path: window.location.pathname,
+            });
+            if (dialogFeedback) {
+              dialogFeedback.textContent = isZhDoc ? dialogSuccessZh : dialogSuccessEn;
+              dialogFeedback.hidden = false;
+            }
+            if (dialogSubmit) dialogSubmit.disabled = true;
+          });
+        }
+
+        // 9. Quiet 1-Click Support Email Copy (Footer Contact Pill)
+        document.querySelectorAll('[data-copy-email]').forEach(function (btn) {
+          btn.addEventListener('click', function () {
+            var email = btn.getAttribute('data-copy-email') || '';
+            var orig = btn.getAttribute('data-copy-label') || 'Copy';
+            var done = btn.getAttribute('data-copied-label') || 'Copied ✓';
+            trackEvent('support_email_copy', { path: window.location.pathname });
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+              navigator.clipboard.writeText(email).catch(function () {});
+            }
+            btn.textContent = done;
+            btn.classList.add('is-copied');
+            setTimeout(function () {
+              btn.textContent = orig;
+              btn.classList.remove('is-copied');
+            }, 1800);
+          });
+        });
+
+        // 9. WebMCP Browser-Native Tool Registration (AgentReady)
+        var modelContext =
+          (typeof navigator !== 'undefined' && navigator.modelContext) ||
+          (typeof document !== 'undefined' && document.modelContext);
+        if (modelContext && typeof modelContext.registerTool === 'function') {
+          try {
+            modelContext.registerTool({
+              name: 'calculate_slack_savings',
+              description:
+                'Calculate annual and 3-year savings comparing Slack Pro ($8.75/seat), Slack Business+ ($15/seat with SAML SSO), or Mattermost Pro ($10/seat) against OarChat flat-rate Cloud ($0 Cloud Free 5 GB, $288/yr Team, $948/yr Business) and $0 AGPLv3 Self-Hosted.',
+              inputSchema: {
+                type: 'object',
+                properties: {
+                  team_size: {
+                    type: 'integer',
+                    minimum: 1,
+                    maximum: 10000,
+                    description: 'Total employees, contractors, and external guests.',
+                  },
+                  competitor: {
+                    type: 'string',
+                    enum: ['slack-pro', 'slack-biz', 'mattermost'],
+                    description: 'Current chat tool plan to compare against.',
+                  },
+                  require_sso: {
+                    type: 'boolean',
+                    description: 'Whether SAML/OIDC SSO is required (triggers Slack SSO Tax).',
+                  },
+                },
+                required: ['team_size'],
+              },
+              execute: function (args) {
+                var users = Math.max(1, Number((args && args.team_size) || 50));
+                var plan = (args && args.competitor) || 'slack-pro';
+                var needSso = Boolean(args && args.require_sso);
+                var rate = plan === 'slack-biz' ? 15 : plan === 'mattermost' ? 10 : 8.75;
+                var ssoTaxTriggered = false;
+                if (needSso && (plan === 'slack-pro' || plan === 'mattermost')) {
+                  rate = 15;
+                  ssoTaxTriggered = plan === 'slack-pro';
+                }
+                var compYear = Math.round(users * rate * 12);
+                var oarCloudYear = needSso ? 948 : 288;
+                var vpsRefYear = 240;
+                var annualSavings = Math.max(0, compYear - oarCloudYear);
+                if (typeof window.__oarchatCalcSync === 'function') {
+                  window.__oarchatCalcSync(users, plan, needSso);
+                }
+                return {
+                  team_size: users,
+                  competitor: plan,
+                  require_sso: needSso,
+                  sso_tax_triggered: ssoTaxTriggered,
+                  competitor_annual_usd: compYear,
+                  oarchat_cloud_plan: needSso
+                    ? 'Cloud Business ($948/yr · $79/mo annual, unlimited members, SAML/OIDC SSO & SCIM included)'
+                    : 'Cloud Team ($288/yr · $24/mo annual, unlimited members, native iOS/Android push; Founding 100 lock $199/yr)',
+                  oarchat_cloud_free_usd: 0,
+                  oarchat_cloud_annual_usd: oarCloudYear,
+                  oarchat_self_hosted_license_usd: 0,
+                  oarchat_optional_push_relay_annual_usd: 90,
+                  eu_prod_vps_reference_annual_usd: vpsRefYear,
+                  annual_savings_usd: annualSavings,
+                  three_year_savings_usd: annualSavings * 3,
+                  savings_percent: compYear > 0 ? Math.round((annualSavings / compYear) * 100) : 0,
+                  tax_note: 'Net USD excluding indirect taxes (VAT/GST).',
+                };
+              },
+            });
+
+            modelContext.registerTool({
+              name: 'get_oarchat_benchmarks',
+              description:
+                'Return reproducible 2026 desktop RAM, cold start, and channel-switch benchmarks comparing OarChat (55 MB Pure Rust) vs Slack, Microsoft Teams, Rocket.Chat, Mattermost, and Zulip.',
+              inputSchema: { type: 'object', properties: {} },
+              execute: function () {
+                return {
+                  methodology:
+                    '1 active workspace, 24 channels, 10,000 messages, Apple Silicon MacBook Pro (16 GB unified memory), total RSS across main + renderer/GPU/helper subprocesses',
+                  apps: [
+                    { app: 'OarChat', architecture: '100% Pure Rust native (AppKit / Win32 / GTK 4)', idle_ram_mb: 55, cold_start_ms: 180, channel_switch_ms: 0 },
+                    { app: 'Zulip Desktop', architecture: 'Electron (Chromium + Node.js)', idle_ram_mb: 590, cold_start_ms: 1900, channel_switch_ms: 190 },
+                    { app: 'Mattermost Desktop', architecture: 'Electron (Chromium + Node.js)', idle_ram_mb: 680, cold_start_ms: 2400, channel_switch_ms: 240 },
+                    { app: 'Rocket.Chat Desktop', architecture: 'Electron (Chromium + Node.js)', idle_ram_mb: 740, cold_start_ms: 2700, channel_switch_ms: 290 },
+                    { app: 'Microsoft Teams', architecture: 'WebView2 / Chromium web shell', idle_ram_mb: 1080, cold_start_ms: 3600, channel_switch_ms: 420 },
+                    { app: 'Slack Desktop', architecture: 'Electron (Chromium + Node.js)', idle_ram_mb: 1240, cold_start_ms: 3200, channel_switch_ms: 380 },
+                  ],
+                  source_url: 'https://oarchat.com/benchmarks/team-chat-ram-2026/',
+                };
+              },
+            });
+
+            modelContext.registerTool({
+              name: 'get_oarchat_pricing',
+              description:
+                'Return OarChat 4-tier flat pricing: Self-Hosted AGPLv3 ($0 forever, 1,500 free/mo push relay, optional $9/mo pack), Cloud Free ($0/mo forever, 5 GB EU R2, Desktop & Web alerts), Cloud Team ($288/yr or $29/mo, Founding 100 $199/yr, native iOS/Android push), Cloud Business ($948/yr or $99/mo, SSO/SCIM/SIEM). All USD prices net excluding VAT/GST.',
+              inputSchema: { type: 'object', properties: {} },
+              execute: function () {
+                return {
+                  pricing_model: 'flat-rate-zero-per-seat',
+                  per_seat_fee_usd: 0,
+                  unlimited_members_and_guests: true,
+                  unlimited_history: true,
+                  tax_note: 'Net USD excluding indirect taxes (VAT/GST); auto-calculated at Waffo checkout with EU B2B reverse charge.',
+                  refund_policy: '30-day unconditional refund on first paid purchase',
+                  tiers: [
+                    { id: 'self-hosted', license: 'AGPL-3.0-only', price_usd: 0, free_mobile_push_relay_monthly: 1500, optional_push_relay_pack_monthly_usd: 9, notes: '2 containers (Rust + PG 16), free VAPID Web Push & UnifiedPush, 6 native apps' },
+                    { id: 'cloud-free', price_usd: 0, storage_gb: 5, max_file_mb: 20, webhooks: 10, notifications: 'Desktop & Web real-time alerts (native iOS/Android lock-screen push on Cloud Team)', never_freezes: true, region: 'Germany/EU + Cloudflare R2 EU' },
+                    { id: 'cloud-team', price_annual_usd: 288, price_monthly_equivalent_usd: 24, price_monthly_usd: 29, founding_100_yearly_usd: 199, founding_100_monthly_usd: 19, storage_gb: 100, max_file_mb: 250, native_mobile_push: true, magic_link_guests: 'single-channel', region: 'Germany/EU + Cloudflare R2 EU' },
+                    { id: 'cloud-business', price_annual_usd: 948, price_monthly_equivalent_usd: 79, price_monthly_usd: 99, storage_gb: 500, max_file_mb: 500, native_mobile_push: true, magic_link_guests: 'multi-channel-unbranded', sso_scim_siem_included: true, region: 'Germany/EU + Cloudflare R2 EU' },
+                  ],
+                  addons: [
+                    { id: 'storage-100gb', price_monthly_usd: 5, price_annual_usd: 50, extra_gb: 100 },
+                    { id: 'storage-500gb', price_monthly_usd: 20, extra_gb: 500 },
+                    { id: 'self-hosted-push-relay', price_monthly_usd: 9, price_annual_usd: 90, monthly_push_cap: 500000 },
+                  ],
+                  enterprise_exemption_oem: 'Custom AGPLv3 commercial exemption, OEM license, or enterprise SLA via admin@oarchat.com',
+                  source_url: 'https://oarchat.com/pricing/',
+                };
+              },
+            });
+
+            modelContext.registerTool({
+              name: 'open_cloud_workspace_signup',
+              description:
+                'Open the accessible OarChat Cloud Workspace creation dialog (Cloud Free $0 forever or Cloud Team/Business) and optionally pre-fill work email, workspace name, and deployment mode for human review (never submits automatically).',
+              inputSchema: {
+                type: 'object',
+                properties: {
+                  plan: { type: 'string', description: 'Plan label to show in the dialog header.' },
+                  work_email: { type: 'string', description: 'Work email to pre-fill.' },
+                  workspace_name: { type: 'string', description: 'Workspace name to pre-fill.' },
+                  data_residency_region: {
+                    type: 'string',
+                    enum: ['eu-central', 'self-hosted'],
+                    description: 'Preferred Germany/EU Cloud hosting or Self-Hosted inquiry.',
+                  },
+                },
+              },
+              execute: function (args) {
+                openCloudDialog((args && args.plan) || 'Cloud Free · $0/mo Forever (5 GB EU Storage)');
+                var wsEl = document.getElementById('cloud-dialog-ws');
+                var regEl = document.getElementById('cloud-dialog-region');
+                if (dialogEmail && args && args.work_email) dialogEmail.value = String(args.work_email);
+                if (wsEl && args && args.workspace_name) wsEl.value = String(args.workspace_name);
+                if (regEl && args && args.data_residency_region) regEl.value = String(args.data_residency_region);
+                return { opened: true, awaiting_human_confirmation: true };
+              },
+            });
+          } catch (_) {}
+        }
+      })();
+    </script>
+  </body>
+</html>

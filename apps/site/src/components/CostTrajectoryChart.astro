@@ -1,0 +1,180 @@
+---
+import type { Locale } from '../lib/site';
+
+interface Props {
+  locale: Locale;
+}
+
+const { locale } = Astro.props;
+const isZh = locale === 'zh';
+---
+
+<div class="viz-card" data-reveal>
+  <div class="viz-card-head">
+    <div>
+      <div class="mono viz-kicker">
+        {isZh ? '可视化增长曲线 · 10 → 200 人年度账单（净价）' : 'ANNUAL COST TRAJECTORY · 10 → 200 SEATS (NET USD)'}
+      </div>
+      <h3 class="viz-title">
+        {
+          isZh
+            ? '团队每多招 1 个人，按人头收费的账单直线飙升；OarChat 一口价始终水平'
+            : 'Per-seat chat bills climb with every hire. OarChat stays flat.'
+        }
+      </h3>
+    </div>
+    <div class="viz-legend" aria-label={isZh ? '图例' : 'Chart legend'}>
+      <span class="viz-legend-item">
+        <span class="viz-dot viz-dot-muted"></span>
+        <span>Slack Business+ ($15/seat)</span>
+      </span>
+      <span class="viz-legend-item">
+        <span class="viz-dot viz-dot-soft"></span>
+        <span>Slack Pro ($8.75/seat)</span>
+      </span>
+      <span class="viz-legend-item">
+        <span class="viz-dot viz-dot-accent"></span>
+        <span>Cloud Team $288/yr · Biz $948/yr</span>
+      </span>
+      <span class="viz-legend-item">
+        <span class="viz-dot viz-dot-green"></span>
+        <span>Self-Host AGPLv3 $0 · Cloud Free $0</span>
+      </span>
+    </div>
+  </div>
+
+  <div class="viz-chart-wrap">
+    <svg
+      class="viz-svg-chart"
+      viewBox="0 0 790 282"
+      role="img"
+      aria-label={
+        isZh
+          ? '10 到 200 人团队年度费用对比折线图：Slack Business+ 涨至 $36,000/年，OarChat Cloud Business 保持 $948/年、Cloud Team 保持 $288/年、Cloud Free 与 AGPLv3 开源自建保持 $0'
+          : 'Annual cost line chart from 10 to 200 users comparing Slack Business+ rising to $36,000/yr against flat OarChat Cloud Business $948/yr, Cloud Team $288/yr, Cloud Free $0, and AGPLv3 Self-Hosted $0'
+      }
+      fill="none"
+    >
+      <defs>
+        <linearGradient id="slackAreaGrad" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="currentColor" stop-opacity="0.08" />
+          <stop offset="100%" stop-color="currentColor" stop-opacity="0" />
+        </linearGradient>
+      </defs>
+
+      <!-- Subtle horizontal architectural gridlines -->
+      <g stroke="var(--line)" stroke-width="1">
+        <line x1="66" y1="32" x2="616" y2="32" />
+        <line x1="66" y1="82" x2="616" y2="82" stroke-dasharray="3 4" />
+        <line x1="66" y1="132" x2="616" y2="132" stroke-dasharray="3 4" />
+        <line x1="66" y1="182" x2="616" y2="182" stroke-dasharray="3 4" />
+        <line x1="66" y1="232" x2="616" y2="232" stroke="var(--line-strong)" />
+      </g>
+
+      <!-- Y-axis monetary labels -->
+      <g fill="var(--ink-3)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" text-anchor="end">
+        <text x="56" y="36">$36k</text>
+        <text x="56" y="86">$27k</text>
+        <text x="56" y="136">$18k</text>
+        <text x="56" y="186">$9k</text>
+        <text x="56" y="235">$0</text>
+      </g>
+
+      <!-- X-axis team size ticks -->
+      <g fill="var(--ink-3)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" text-anchor="middle">
+        <text x="66" y="256">{isZh ? '10 人' : '10 seats'}</text>
+        <text x="203" y="256">{isZh ? '50 人' : '50 seats'}</text>
+        <text x="341" y="256">{isZh ? '100 人' : '100 seats'}</text>
+        <text x="478" y="256">{isZh ? '150 人' : '150 seats'}</text>
+        <text x="616" y="256">{isZh ? '200 人' : '200 seats'}</text>
+      </g>
+
+      <!-- Subtle area beneath Slack Business+ -->
+      <path d="M 66 222 L 616 32 L 616 232 L 66 232 Z" fill="url(#slackAreaGrad)" />
+
+      <!-- 100-seat callout vertical hairline -->
+      <line x1="341" y1="32" x2="341" y2="232" stroke="var(--line-strong)" stroke-dasharray="2 4" />
+      <rect x="281" y="94" width="120" height="22" rx="11" fill="var(--paper)" stroke="var(--line-strong)" />
+      <text x="341" y="108.5" text-anchor="middle" fill="var(--ink-2)" font-family="ui-monospace, monospace" font-size="9.5" font-weight="600">
+        {isZh ? '100人年省 $17k+' : '100 seats: -$17k/yr'}
+      </text>
+
+      <!-- Slack Business+ steep line ($1,800 -> $36,000) -->
+      <path
+        class="viz-draw-line viz-draw-delay-1"
+        d="M 66 222 L 616 32"
+        stroke="var(--ink-3)"
+        stroke-opacity="0.78"
+        stroke-width="2.2"
+        stroke-linecap="round"
+        pathLength="100"
+      />
+
+      <!-- Slack Pro climbing line ($1,050 -> $21,000) -->
+      <path
+        class="viz-draw-line viz-draw-delay-2"
+        d="M 66 226 L 616 115"
+        stroke="var(--ink-3)"
+        stroke-opacity="0.45"
+        stroke-width="1.8"
+        stroke-linecap="round"
+        pathLength="100"
+      />
+
+      <!-- OarChat Cloud Business ($948/yr) flat upper reference -->
+      <path
+        class="viz-draw-line viz-draw-delay-3"
+        d="M 66 224 L 616 224"
+        stroke="var(--accent)"
+        stroke-opacity="0.52"
+        stroke-width="1.8"
+        stroke-dasharray="4 3"
+        stroke-linecap="round"
+        pathLength="100"
+      />
+
+      <!-- OarChat Cloud Team ($288/yr) FLAT primary line -->
+      <path
+        class="viz-draw-line viz-draw-delay-3"
+        d="M 66 228 L 616 228"
+        stroke="var(--accent)"
+        stroke-width="2.8"
+        stroke-linecap="round"
+        pathLength="100"
+      />
+
+      <!-- OarChat AGPLv3 Self-Hosted & Cloud Free $0 baseline -->
+      <path
+        class="viz-draw-line viz-draw-delay-3"
+        d="M 66 232 L 616 232"
+        stroke="var(--green)"
+        stroke-width="2"
+        stroke-linecap="round"
+        pathLength="100"
+      />
+
+      <!-- Right-hand endpoint value tags (staggered cleanly with zero overlap) -->
+      <g font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.2" font-weight="600">
+        <circle cx="616" cy="32" r="3.5" fill="var(--ink-3)" />
+        <text x="626" y="36" fill="var(--ink-2)">$36,000/yr</text>
+
+        <circle cx="616" cy="115" r="3.2" fill="var(--ink-3)" opacity="0.65" />
+        <text x="626" y="119" fill="var(--ink-3)">$21,000/yr</text>
+
+        <!-- Leader tick for Business ($948/yr) -->
+        <path d="M 616 224 L 624 205 L 628 205" stroke="var(--accent)" stroke-opacity="0.5" stroke-width="1" />
+        <circle cx="616" cy="224" r="2.8" fill="var(--accent)" opacity="0.7" />
+        <text x="631" y="208.5" fill="var(--ink-2)">$948/yr Business</text>
+
+        <!-- Primary Team flat marker -->
+        <circle class="viz-pulse-dot" cx="616" cy="228" r="6.5" fill="var(--accent)" opacity="0.22" />
+        <circle cx="616" cy="228" r="3.5" fill="var(--accent)" />
+        <text x="631" y="227" fill="var(--accent)">$288/yr Team</text>
+
+        <!-- AGPLv3 / Cloud Free $0 baseline -->
+        <path d="M 616 232 L 624 244 L 628 244" stroke="var(--green)" stroke-opacity="0.6" stroke-width="1" />
+        <text x="631" y="247" fill="var(--green)">$0 AGPLv3 / Cloud Free</text>
+      </g>
+    </svg>
+  </div>
+</div>

@@ -1,0 +1,115 @@
+---
+import type { Locale } from '../lib/site';
+
+interface Props {
+  locale: Locale;
+}
+
+const { locale } = Astro.props;
+const isZh = locale === 'zh';
+---
+
+<div class="viz-card" data-reveal>
+  <div class="viz-card-head" style="margin-bottom: 14px;">
+    <div>
+      <div class="mono viz-kicker">
+        {isZh ? '无损迁移流水线 · 零锁定双向自由' : 'LOSSLESS MIGRATION PIPELINE · ZERO LOCK-IN'}
+      </div>
+      <h3 class="viz-title">
+        {
+          isZh
+            ? '从 Slack 90 天限制平滑迁出，永久沉淀在你自己的 PostgreSQL 中'
+            : 'Escape Slack’s 90-day cutoff into permanent, exportable history'
+        }
+      </h3>
+    </div>
+    <span class="viz-pill-green mono">
+      {isZh ? '15 万条消息 < 60 秒' : '150k msgs in < 60s'}
+    </span>
+  </div>
+
+  <div class="viz-chart-wrap">
+    <svg
+      class="viz-svg-chart"
+      viewBox="0 0 840 188"
+      role="img"
+      aria-label={
+        isZh
+          ? 'Slack 无损搬家流程图：导出 Slack ZIP 压缩包，经由 OarChat 导入器自动还原频道、话题串与文件，写入永久可搜的 PostgreSQL 与 S3/R2 存储'
+          : 'Migration flow diagram from Slack ZIP export through OarChat importer into permanent PostgreSQL and S3/R2 storage with 1-click export guarantee'
+      }
+      fill="none"
+    >
+      <!-- Node 1: Slack ZIP -->
+      <rect x="8" y="24" width="174" height="96" rx="12" fill="var(--paper-2)" stroke="var(--line-strong)" />
+      <text x="24" y="48" fill="var(--ink-3)" font-family="ui-monospace, monospace" font-size="9.5" font-weight="600">01 · EXPORT</text>
+      <text x="24" y="70" fill="var(--ink)" font-size="13.5" font-weight="650">
+        {isZh ? 'Slack 工作区 ZIP' : 'Slack Archive ZIP'}
+      </text>
+      <text x="24" y="90" fill="var(--ink-3)" font-size="10.5">
+        {isZh ? '频道 · 话题串 · 附件链接' : 'Channels · Threads · Files'}
+      </text>
+      <rect x="24" y="98" width="84" height="14" rx="7" fill="var(--paper)" stroke="var(--line-strong)" />
+      <text x="66" y="108" text-anchor="middle" fill="var(--ink-3)" font-family="ui-monospace, monospace" font-size="8.5">
+        {isZh ? '告别 90 天锁' : 'No Grid Needed'}
+      </text>
+
+      <!-- Animated Flow 1 -> 2 -->
+      <path class="svg-flow" d="M 186 72 H 236" stroke="var(--accent)" stroke-width="2" stroke-linecap="round" />
+      <polygon points="236,67 244,72 236,77" fill="var(--accent)" />
+
+      <!-- Node 2: OarChat Importer -->
+      <rect x="248" y="24" width="184" height="96" rx="12" fill="color-mix(in srgb, var(--accent-soft) 50%, var(--paper))" stroke="var(--accent)" stroke-opacity="0.48" />
+      <text x="264" y="48" fill="var(--accent)" font-family="ui-monospace, monospace" font-size="9.5" font-weight="700">02 · 1-CLICK IMPORT</text>
+      <text x="264" y="70" fill="var(--ink)" font-size="13.5" font-weight="650">
+        {isZh ? 'OarChat 无损解析器' : 'OarChat Importer'}
+      </text>
+      <text x="264" y="90" fill="var(--ink-2)" font-size="10.5">
+        {isZh ? '保留时间戳 · @提及 · 表情' : 'Timestamps · @Mentions · Emoji'}
+      </text>
+      <circle class="viz-pulse-dot" cx="412" cy="44" r="6" fill="var(--accent)" opacity="0.22" />
+      <circle cx="412" cy="44" r="3" fill="var(--accent)" />
+
+      <!-- Animated Flow 2 -> 3 -->
+      <path class="svg-flow" d="M 436 72 H 486" stroke="var(--accent)" stroke-width="2" stroke-linecap="round" />
+      <polygon points="486,67 494,72 486,77" fill="var(--accent)" />
+
+      <!-- Node 3: PostgreSQL 16 + S3/R2 -->
+      <rect x="498" y="24" width="158" height="96" rx="12" fill="var(--paper)" stroke="var(--line-strong)" />
+      <text x="514" y="48" fill="var(--green)" font-family="ui-monospace, monospace" font-size="9.5" font-weight="700">03 · PERMANENT</text>
+      <text x="514" y="70" fill="var(--ink)" font-size="13.5" font-weight="650">
+        PostgreSQL + R2
+      </text>
+      <text x="514" y="90" fill="var(--ink-3)" font-size="10.5">
+        {isZh ? '永久可搜 · 欧盟/自有存储' : 'Forever Search · S3/R2'}
+      </text>
+
+      <!-- Animated Flow 3 -> 4 -->
+      <path class="svg-flow" d="M 660 72 H 696" stroke="var(--green)" stroke-width="2" stroke-linecap="round" />
+      <polygon points="696,67 704,72 696,77" fill="var(--green)" />
+
+      <!-- Node 4: 6 Native Apps -->
+      <rect x="708" y="24" width="124" height="96" rx="12" fill="var(--paper)" stroke="var(--line-strong)" />
+      <text x="722" y="48" fill="var(--accent)" font-family="ui-monospace, monospace" font-size="9.5" font-weight="700">04 · READY</text>
+      <text x="722" y="70" fill="var(--ink)" font-size="13.5" font-weight="650">
+        {isZh ? '六端秒开协作' : '6 Native Apps'}
+      </text>
+      <text x="722" y="90" fill="var(--ink-3)" font-size="10.5">
+        {isZh ? '~55 MB · 无限成员' : '~55 MB · $0/seat'}
+      </text>
+
+      <!-- Bottom Zero Lock-In Return Loop -->
+      <path
+        class="svg-flow-rev"
+        d="M 577 124 V 156 C 577 162, 572 166, 566 166 H 260 C 254 166, 248 162, 248 156 V 134"
+        stroke="var(--ink-3)"
+        stroke-opacity="0.55"
+        stroke-width="1.4"
+      />
+      <rect x="308" y="153" width="212" height="24" rx="12" fill="var(--paper)" stroke="var(--line-strong)" />
+      <text x="414" y="168.5" text-anchor="middle" fill="var(--ink-2)" font-family="ui-monospace, monospace" font-size="9.5" font-weight="600">
+        {isZh ? '随时 1 键导出迁回 AGPLv3 自建 ↺' : '1-Click Export to AGPLv3 Anytime ↺'}
+      </text>
+    </svg>
+  </div>
+</div>

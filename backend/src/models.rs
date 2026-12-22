@@ -1,0 +1,489 @@
+use crate::error::{ApiError, ApiResult};
+pub use oarchat_protocol::Utf16Offset;
+pub use oarchat_protocol::models::*;
+use serde_json::{Map, Value, json};
+use uuid::Uuid;
+
+macro_rules! req {
+    ($ok:expr, $c:expr, $m:expr) => {
+        if !($ok) {
+            return Err(ApiError::bad_request($c, $m));
+        }
+    };
+}
+macro_rules! fwd {
+    ($($(#[$m:meta])* $v:vis fn $n:ident($($p:ident : $t:ty),*) $(-> $r:ty)? => $b:expr;)+) => {
+        $($(#[$m])* $v fn $n($($p: $t),*) $(-> $r)? { $b })+
+    };
+}
+
+fwd! {
+    pub fn normalize_body(text: &str) -> ApiResult<Value> => normalize_body_with_attachments(text, &[]);
+    pub fn normalize_body_with_attachments(text: &str, att: &[AttachmentRequest]) -> ApiResult<Value> => normalize_body_full(text, att, None);
+    pub fn normalize_body_full(t: &str, att: &[AttachmentRequest], blk: Option<&[Value]>) -> ApiResult<Value> => normalize_body_full_with_limits(t, att, blk, 4000, 10);
+    pub fn attach_mention_user_ids(body: &mut Value, ids: &[Uuid]) => if !ids.is_empty() && let Some(m) = body.as_object_mut() { m.insert("mention_user_ids".into(), Value::Array(ids.iter().take(50).map(|id| json!(id.to_string())).collect())); };
+    pub fn attach_mention_all(body: &mut Value, all: bool) => if all && let Some(m) = body.as_object_mut() { m.insert("mention_all".into(), Value::Bool(true)); };
+    pub fn attach_reply_to_message_id(body: &mut Value, rid: Option<Uuid>) => if let (Some(id), Some(m)) = (rid, body.as_object_mut()) { m.insert("reply_to_message_id".into(), Value::String(id.to_string())); };
+    fn push_fields(obj: &Map<String, Value>, keys: &[&str], out: &mut Vec<String>) => for &k in keys { if let Some(s) = obj.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) { out.push(s.to_string()); } };
+}
+
+pub fn normalize_body_full_with_limits(
+    t: &str,
+    att: &[AttachmentRequest],
+    blk: Option<&[Value]>,
+    mc: usize,
+    ma: usize,
+) -> ApiResult<Value> {
+    let (text, blocks) = (t.trim(), blk.unwrap_or(&[]));
+    req!(
+        !text.is_empty() || !att.is_empty() || !blocks.is_empty(),
+        "message_empty",
+        "消息不能为空"
+    );
+    let (mc, ma) = (mc.clamp(1, 100_000), ma.clamp(1, 50));
+    req!(
+        text.chars().count() <= mc,
+        "message_too_long",
+        format!("消息不能超过 {mc} 个字符")
+    );
+    req!(
+        att.len() <= ma,
+        "attachment_limit",
+        format!("一条消息最多 {ma} 个附件")
+    );
+    req!(
+        blocks.len() <= 20,
+        "block_limit",
+        "一条消息最多 20 个结构化区块"
+    );
+    let mut bytes = 0usize;
+    for b in blocks {
+        let obj = b
+            .as_object()
+            .ok_or_else(|| ApiError::bad_request("block_invalid", "结构化区块必须是 JSON 对象"))?;
+        let k = obj
+            .get("type")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .ok_or_else(|| {
+                ApiError::bad_request("block_invalid", "结构化区块缺少合法的 type 字段")
+            })?;
+        req!(
+            !k.is_empty()
+                && k.len() <= 48
+                && k.bytes().all(|c| c.is_ascii_lowercase()
+                    || c.is_ascii_digit()
+                    || matches!(c, b'_' | b'-' | b'.')),
+            "block_invalid",
+            "结构化区块 type 格式不合法"
+        );
+        bytes += serde_json::to_vec(b).map_or(0, |v| v.len());
+        req!(
+            bytes <= 32 * 1024,
+            "blocks_too_large",
+            "结构化区块总大小不能超过 32KB"
+        );
+    }
+    let mut body = json!({ "text": text });
+    if !att.is_empty() {
+        body["attachments"] = Value::Array(att.iter().map(|a| json!({ "file_id": a.file_id, "name": a.name, "mime": a.mime, "size": a.size })).collect());
+    }
+    if !blocks.is_empty() {
+        body["blocks"] = Value::Array(blocks.to_vec());
+        refresh_message_search_text(&mut body);
+    }
+    Ok(body)
+}
+
+fn detect_meeting_provider(host: &str) -> &'static str {
+    let h = host.to_ascii_lowercase();
+    if h == "meet.google.com" {
+        "google_meet"
+    } else if h == "zoom.us" || h.ends_with(".zoom.us") {
+        "zoom"
+    } else if h == "teams.microsoft.com" || h == "teams.live.com" {
+        "teams"
+    } else if h == "meet.jit.si" || h.ends_with(".jitsi.net") {
+        "jitsi"
+    } else {
+        "custom"
+    }
+}
+
+fn default_meeting_title(provider: &str) -> &'static str {
+    match provider {
+        "google_meet" => "Google Meet",
+        "zoom" => "Zoom Meeting",
+        "teams" => "Microsoft Teams",
+        "jitsi" => "Jitsi Meet",
+        _ => "External Meeting",
+    }
+}
+
+/// Validates and normalizes an external meeting URL (`https://` ONLY — rejects `javascript:`, `http://`, etc.).
+pub fn validate_https_meeting_url(raw: &str) -> ApiResult<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 1024
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(ApiError::bad_request(
+            "invalid_meeting_url",
+            "会议链接无效或长度超出限制",
+        ));
+    }
+    let parsed = reqwest::Url::parse(trimmed).map_err(|_| {
+        ApiError::bad_request(
+            "invalid_meeting_url",
+            "会议链接格式不正确，仅支持 https:// 链接",
+        )
+    })?;
+    if parsed.scheme() != "https" {
+        return Err(ApiError::bad_request(
+            "invalid_meeting_url",
+            "安全策略要求外部会议链接必须使用 https:// 协议",
+        ));
+    }
+    let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
+        return Err(ApiError::bad_request(
+            "invalid_meeting_url",
+            "会议链接缺少有效主机名",
+        ));
+    };
+    Ok((parsed.to_string(), host.to_ascii_lowercase()))
+}
+
+/// Resolves an explicit `meeting` DTO or `/meet [url] [title]` slash command into a normalized
+/// `(fallback_text, MeetingCardDto)` pair. Available on ALL plans including Community.
+pub fn resolve_meeting_card(
+    text: &str,
+    explicit: Option<&MeetingCardDto>,
+) -> ApiResult<Option<(String, MeetingCardDto)>> {
+    if let Some(m) = explicit {
+        let (url, host) = validate_https_meeting_url(&m.url)?;
+        let provider = if m.provider.trim().is_empty() {
+            detect_meeting_provider(&host).to_string()
+        } else {
+            m.provider.trim().chars().take(32).collect()
+        };
+        let title = {
+            let t = m.title.trim();
+            if t.is_empty() {
+                default_meeting_title(&provider).to_string()
+            } else {
+                t.chars().take(120).collect()
+            }
+        };
+        let host_name = m
+            .host_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(120).collect())
+            .or(Some(host));
+        let fallback_text = if text.trim().is_empty() {
+            format!("{title}\n{url}")
+        } else {
+            text.trim().to_string()
+        };
+        return Ok(Some((
+            fallback_text,
+            MeetingCardDto {
+                url,
+                title,
+                provider,
+                host_name,
+            },
+        )));
+    }
+
+    let trimmed = text.trim();
+    let rest = if trimmed.eq_ignore_ascii_case("/meet") {
+        ""
+    } else if let Some(after) = trimmed.strip_prefix("/meet") {
+        if after.chars().next().is_some_and(char::is_whitespace) {
+            after.trim()
+        } else {
+            return Ok(None);
+        }
+    } else {
+        return Ok(None);
+    };
+
+    let (url, host, title_raw) = if rest.is_empty() {
+        let slug = Uuid::new_v4().simple().to_string();
+        let url = format!("https://meet.jit.si/oarchat-{}", &slug[..12]);
+        (url, "meet.jit.si".to_string(), "")
+    } else {
+        let mut parts = rest.splitn(2, char::is_whitespace);
+        let first = parts.next().unwrap_or_default().trim();
+        let tail = parts.next().unwrap_or_default().trim();
+        let lower_first = first.to_ascii_lowercase();
+        if lower_first.starts_with("https://") {
+            let (u, h) = validate_https_meeting_url(first)?;
+            (u, h, tail)
+        } else if lower_first.starts_with("http://")
+            || lower_first.starts_with("javascript:")
+            || lower_first.starts_with("data:")
+            || lower_first.starts_with("file:")
+        {
+            return Err(ApiError::bad_request(
+                "invalid_meeting_url",
+                "安全策略要求外部会议链接必须使用 https:// 协议",
+            ));
+        } else {
+            let slug = Uuid::new_v4().simple().to_string();
+            let url = format!("https://meet.jit.si/oarchat-{}", &slug[..12]);
+            (url, "meet.jit.si".to_string(), rest)
+        }
+    };
+
+    let provider = detect_meeting_provider(&host).to_string();
+    let title = if title_raw.is_empty() {
+        default_meeting_title(&provider).to_string()
+    } else {
+        title_raw.chars().take(120).collect()
+    };
+    let card = MeetingCardDto {
+        url: url.clone(),
+        title: title.clone(),
+        provider,
+        host_name: Some(host),
+    };
+    let fallback_text = format!("{title}\n{url}");
+    Ok(Some((fallback_text, card)))
+}
+
+pub fn attach_meeting_card(body: &mut Value, card: &MeetingCardDto) {
+    if let Some(m) = body.as_object_mut()
+        && let Ok(v) = serde_json::to_value(card)
+    {
+        m.insert("meeting".into(), v);
+        refresh_message_search_text(body);
+    }
+}
+
+pub(crate) fn refresh_message_search_text(body: &mut Value) {
+    let mut terms = Vec::new();
+    if let Some(bs) = body.get("blocks").and_then(Value::as_array) {
+        for b in bs.iter().filter_map(Value::as_object) {
+            push_fields(
+                b,
+                &["title", "subtitle", "text", "summary", "status"],
+                &mut terms,
+            );
+            if let Some(fs) = b.get("fields").and_then(Value::as_array) {
+                for f in fs.iter().filter_map(Value::as_object) {
+                    push_fields(f, &["label", "value"], &mut terms);
+                }
+            }
+        }
+    }
+    if let Some(mt) = body.get("meeting").and_then(Value::as_object) {
+        push_fields(mt, &["title", "provider", "host_name"], &mut terms);
+    }
+    let Some(m) = body.as_object_mut() else {
+        return;
+    };
+    if terms.is_empty() {
+        m.remove("search_text");
+        return;
+    }
+    let (txt, joined) = (
+        m.get("text").and_then(Value::as_str).unwrap_or_default(),
+        terms.join(" "),
+    );
+    m.insert(
+        "search_text".into(),
+        Value::String(if txt.is_empty() {
+            joined
+        } else {
+            format!("{txt} {joined}")
+        }),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+
+    #[test]
+    fn empty_body_is_rejected() {
+        assert!(normalize_body("   ").is_err());
+    }
+
+    #[test]
+    fn body_is_trimmed_and_limited() {
+        let value = normalize_body("  hello  ").expect("valid body");
+        assert_eq!(value["text"], "hello");
+        let too_long = "x".repeat(4001);
+        assert!(normalize_body(&too_long).is_err());
+    }
+
+    #[test]
+    fn blocks_payload_validates_and_extracts_search_text() {
+        let blocks = vec![serde_json::json!({
+            "type": "agent_task",
+            "title": "PR #142 Ready for Review",
+            "fields": [{ "label": "Branch", "value": "feat/blocks-v1" }]
+        })];
+        let body = normalize_body_full("", &[], Some(&blocks)).expect("valid blocks body");
+        assert_eq!(body["blocks"].as_array().unwrap().len(), 1);
+        assert!(
+            body["search_text"]
+                .as_str()
+                .unwrap()
+                .contains("PR #142 Ready for Review")
+        );
+
+        let invalid = vec![serde_json::json!({ "title": "missing-type" })];
+        assert!(normalize_body_full("", &[], Some(&invalid)).is_err());
+    }
+
+    #[test]
+    fn patch_me_request_distinguishes_omitted_vs_null_vs_value_title() {
+        let omitted: PatchMeRequest = serde_json::from_str(r#"{"display_name":"Alice"}"#).unwrap();
+        assert_eq!(omitted.title, None);
+
+        let cleared_null: PatchMeRequest = serde_json::from_str(r#"{"title":null}"#).unwrap();
+        assert_eq!(cleared_null.title, Some(None));
+
+        let cleared_empty: PatchMeRequest = serde_json::from_str(r#"{"title":"   "}"#).unwrap();
+        assert_eq!(cleared_empty.title, Some(Some("   ".to_string())));
+
+        let set: PatchMeRequest = serde_json::from_str(r#"{"title":"Design System"}"#).unwrap();
+        assert_eq!(set.title, Some(Some("Design System".to_string())));
+    }
+
+    #[test]
+    fn patch_me_request_distinguishes_omitted_vs_null_vs_value_avatar() {
+        let omitted: PatchMeRequest = serde_json::from_str(r#"{"display_name":"Alice"}"#).unwrap();
+        assert_eq!(omitted.avatar_file_id, None);
+
+        let cleared: PatchMeRequest = serde_json::from_str(r#"{"avatar_file_id":null}"#).unwrap();
+        assert_eq!(cleared.avatar_file_id, Some(None));
+
+        let id = Uuid::new_v4();
+        let set: PatchMeRequest =
+            serde_json::from_str(&format!(r#"{{"avatar_file_id":"{id}"}}"#)).unwrap();
+        assert_eq!(set.avatar_file_id, Some(Some(id)));
+    }
+
+    #[test]
+    fn normalize_title_trims_limits_and_rejects_control_chars() {
+        assert_eq!(
+            crate::db::normalize_title("  Design   System \n ").unwrap(),
+            Some("Design System".to_string())
+        );
+        assert_eq!(crate::db::normalize_title("   ").unwrap(), None);
+        assert_eq!(
+            crate::db::normalize_title(&"a".repeat(32)).unwrap(),
+            Some("a".repeat(32))
+        );
+        assert_eq!(
+            crate::db::normalize_title(&"a".repeat(33))
+                .unwrap_err()
+                .code(),
+            "title_length"
+        );
+        assert_eq!(
+            crate::db::normalize_title("bad\u{0000}title")
+                .unwrap_err()
+                .code(),
+            "title_invalid"
+        );
+    }
+
+    #[test]
+    fn normalize_workspace_name_trims_collapses_limits_and_rejects_invalid() {
+        assert_eq!(
+            crate::db::normalize_workspace_name("  Acme   Studio \n\t ").unwrap(),
+            "Acme Studio"
+        );
+        assert_eq!(
+            crate::db::normalize_workspace_name("   \n\t  ")
+                .unwrap_err()
+                .code(),
+            "workspace_name_empty"
+        );
+        assert_eq!(
+            crate::db::normalize_workspace_name(&"a".repeat(60)).unwrap(),
+            "a".repeat(60)
+        );
+        assert_eq!(
+            crate::db::normalize_workspace_name(&"a".repeat(61))
+                .unwrap_err()
+                .code(),
+            "workspace_name_length"
+        );
+        assert_eq!(
+            crate::db::normalize_workspace_name("bad\u{0000}ws")
+                .unwrap_err()
+                .code(),
+            "workspace_name_invalid"
+        );
+    }
+
+    #[test]
+    fn ws_reply_events_serialize_parent_reply_count_only_when_present() {
+        let ch = Uuid::new_v4();
+        let msg_id = Uuid::new_v4();
+        let parent_id = Uuid::new_v4();
+        let client_id = Uuid::new_v4();
+        let now = Utc::now();
+
+        let ack_top = serde_json::to_value(WsServerEvent::MessageAck {
+            client_msg_id: client_id,
+            message_id: msg_id,
+            channel_id: ch,
+            seq: 1,
+            created_at: now,
+            parent_reply_count: None,
+        })
+        .unwrap();
+        assert!(ack_top.get("parent_reply_count").is_none());
+
+        let ack_reply = serde_json::to_value(WsServerEvent::MessageAck {
+            client_msg_id: client_id,
+            message_id: msg_id,
+            channel_id: ch,
+            seq: 2,
+            created_at: now,
+            parent_reply_count: Some(1),
+        })
+        .unwrap();
+        assert_eq!(ack_reply["parent_reply_count"], 1);
+
+        let deleted_reply = serde_json::to_value(WsServerEvent::MessageDeleted {
+            channel_id: ch,
+            message_id: msg_id,
+            parent_id: Some(parent_id),
+            parent_reply_count: Some(0),
+        })
+        .unwrap();
+        assert_eq!(deleted_reply["parent_reply_count"], 0);
+    }
+
+    #[test]
+    fn search_query_defaults_empty_q_for_filter_only_browse() {
+        let sender = Uuid::new_v4();
+        let channel = Uuid::new_v4();
+        let omitted: SearchQuery = serde_json::from_value(serde_json::json!({
+            "sender_id": sender,
+            "channel_id": channel,
+        }))
+        .expect("omitted q should default to empty string");
+        assert!(omitted.q.is_empty());
+        assert_eq!(omitted.sender_id, Some(sender));
+        assert_eq!(omitted.channel_id, Some(channel));
+
+        let empty: SearchQuery = serde_json::from_value(serde_json::json!({
+            "q": "",
+            "sender_id": sender,
+        }))
+        .expect("empty q with sender_id should deserialize");
+        assert!(empty.q.is_empty());
+        assert_eq!(empty.sender_id, Some(sender));
+    }
+}

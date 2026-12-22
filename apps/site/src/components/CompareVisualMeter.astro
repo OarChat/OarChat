@@ -1,0 +1,183 @@
+---
+import type { ComparisonSlug } from '../data/comparisons';
+import type { Locale } from '../lib/site';
+
+interface Props {
+  locale: Locale;
+  slug: ComparisonSlug;
+  competitorName: string;
+}
+
+const { locale, slug, competitorName } = Astro.props;
+const isZh = locale === 'zh';
+
+interface MeterSpec {
+  badge: string;
+  headline: string;
+  bars: {
+    label: string;
+    oarVal: string;
+    compVal: string;
+    oarPct: number;
+    compPct: number;
+  }[];
+}
+
+const SPECS: Record<ComparisonSlug, Record<Locale, MeterSpec>> = {
+  slack: {
+    en: {
+      badge: '22× LIGHTER · SAVE 90%',
+      headline: 'Visual Snapshot: OarChat vs Slack',
+      bars: [
+        { label: 'Desktop Idle RAM', oarVal: '55 MB', compVal: '1,240 MB', oarPct: 5, compPct: 100 },
+        { label: 'Channel Switch Latency', oarVal: '0 ms', compVal: '380 ms', oarPct: 4, compPct: 95 },
+        { label: '100-Seat Annual Cost (SSO)', oarVal: '$948', compVal: '$18,000', oarPct: 6, compPct: 100 },
+      ],
+    },
+    zh: {
+      badge: '轻 22 倍 · 省 94% 预算',
+      headline: '核心指标直观对比：OarChat vs Slack',
+      bars: [
+        { label: '桌面待机内存', oarVal: '55 MB', compVal: '1,240 MB', oarPct: 5, compPct: 100 },
+        { label: '切频道首帧延迟', oarVal: '0 ms', compVal: '380 ms', oarPct: 4, compPct: 95 },
+        { label: '100 人含 SSO 年费', oarVal: '$948', compVal: '$18,000', oarPct: 6, compPct: 100 },
+      ],
+    },
+  },
+  discord: {
+    en: {
+      badge: 'BUSINESS-READY · $0/SEAT',
+      headline: 'Visual Snapshot: OarChat vs Discord',
+      bars: [
+        { label: 'Desktop Idle RAM', oarVal: '55 MB', compVal: '620 MB', oarPct: 9, compPct: 100 },
+        { label: 'Max Free/Team File Upload', oarVal: '250–500 MB', compVal: '10 MB (Free)', oarPct: 100, compPct: 8 },
+        { label: 'EU GDPR & Self-Host Control', oarVal: '100% Owned', compVal: 'Consumer Cloud', oarPct: 100, compPct: 14 },
+      ],
+    },
+    zh: {
+      badge: '商务清爽 · 仍不按人头',
+      headline: '核心指标直观对比：OarChat vs Discord',
+      bars: [
+        { label: '桌面待机内存', oarVal: '55 MB', compVal: '620 MB', oarPct: 9, compPct: 100 },
+        { label: '单文件上传上限', oarVal: '250–500 MB', compVal: '10 MB（免费）', oarPct: 100, compPct: 8 },
+        { label: '私有部署与欧盟 GDPR', oarVal: '100% 自主', compVal: '仅消费级云', oarPct: 100, compPct: 14 },
+      ],
+    },
+  },
+  'microsoft-teams': {
+    en: {
+      badge: '19× LIGHTER · NATIVE LINUX',
+      headline: 'Visual Snapshot: OarChat vs Teams',
+      bars: [
+        { label: 'Desktop Idle RAM', oarVal: '55 MB', compVal: '1,080 MB', oarPct: 5, compPct: 100 },
+        { label: 'Cold Start to Readable', oarVal: '180 ms', compVal: '3,600 ms', oarPct: 5, compPct: 100 },
+        { label: '100-Seat Annual License', oarVal: '$0–$948', compVal: '$4,800–$15k', oarPct: 7, compPct: 100 },
+      ],
+    },
+    zh: {
+      badge: '轻 19 倍 · 全平台真原生',
+      headline: '核心指标直观对比：OarChat vs Teams',
+      bars: [
+        { label: '桌面待机内存', oarVal: '55 MB', compVal: '1,080 MB', oarPct: 5, compPct: 100 },
+        { label: '桌面冷启动耗时', oarVal: '180 ms', compVal: '3,600 ms', oarPct: 5, compPct: 100 },
+        { label: '100 人年度许可成本', oarVal: '$0–$948', compVal: '$4,800–$1.5万', oarPct: 7, compPct: 100 },
+      ],
+    },
+  },
+  mattermost: {
+    en: {
+      badge: '12× LIGHTER · ZERO SSO TAX',
+      headline: 'Visual Snapshot: OarChat vs Mattermost',
+      bars: [
+        { label: 'Desktop Idle RAM', oarVal: '55 MB', compVal: '680 MB', oarPct: 8, compPct: 100 },
+        { label: 'Channel Switch Latency', oarVal: '0 ms', compVal: '240 ms', oarPct: 4, compPct: 92 },
+        { label: '100-Seat SSO Cost / Yr', oarVal: '$0 / $948', compVal: '$12,000+', oarPct: 8, compPct: 100 },
+      ],
+    },
+    zh: {
+      badge: '轻 12 倍 · 一口价零 SSO 税',
+      headline: '核心指标直观对比：OarChat vs Mattermost',
+      bars: [
+        { label: '桌面待机内存', oarVal: '55 MB', compVal: '680 MB', oarPct: 8, compPct: 100 },
+        { label: '切频道首帧延迟', oarVal: '0 ms', compVal: '240 ms', oarPct: 4, compPct: 92 },
+        { label: '100 人企业 SSO 年费', oarVal: '$0 / $948', compVal: '$12,000+', oarPct: 8, compPct: 100 },
+      ],
+    },
+  },
+  zulip: {
+    en: {
+      badge: '1 BINARY VS 6 SERVICES',
+      headline: 'Visual Snapshot: OarChat vs Zulip',
+      bars: [
+        { label: 'Desktop Idle RAM', oarVal: '55 MB', compVal: '590 MB', oarPct: 9, compPct: 100 },
+        { label: 'Server Components to Operate', oarVal: '2 Containers', compVal: '6 Services', oarPct: 18, compPct: 100 },
+        { label: '100-Seat Cloud Cost / Yr', oarVal: '$288', compVal: '$8,000+', oarPct: 4, compPct: 100 },
+      ],
+    },
+    zh: {
+      badge: '2 容器 vs 6 套组件',
+      headline: '核心指标直观对比：OarChat vs Zulip',
+      bars: [
+        { label: '桌面待机内存', oarVal: '55 MB', compVal: '590 MB', oarPct: 9, compPct: 100 },
+        { label: '私有部署维护组件', oarVal: '2 个容器', compVal: '6 套组件', oarPct: 18, compPct: 100 },
+        { label: '100 人云托管年费', oarVal: '$288', compVal: '$8,000+', oarPct: 4, compPct: 100 },
+      ],
+    },
+  },
+  rocketchat: {
+    en: {
+      badge: 'AGPLv3 UNLIMITED · POSTGRESQL',
+      headline: 'Visual Snapshot: OarChat vs Rocket.Chat',
+      bars: [
+        { label: 'Desktop Idle RAM', oarVal: '55 MB', compVal: '740 MB', oarPct: 7, compPct: 100 },
+        { label: 'Channel Switch Latency', oarVal: '0 ms', compVal: '290 ms', oarPct: 4, compPct: 94 },
+        { label: '100-Seat Annual Cost', oarVal: '$0 / $288', compVal: '$8,400+', oarPct: 4, compPct: 100 },
+      ],
+    },
+    zh: {
+      badge: 'AGPLv3 无限人数 · PG16',
+      headline: '核心指标直观对比：OarChat vs Rocket.Chat',
+      bars: [
+        { label: '桌面待机内存', oarVal: '55 MB', compVal: '740 MB', oarPct: 7, compPct: 100 },
+        { label: '切频道首帧延迟', oarVal: '0 ms', compVal: '290 ms', oarPct: 4, compPct: 94 },
+        { label: '100 人年度许可成本', oarVal: '$0 / $288', compVal: '$8,400+', oarPct: 4, compPct: 100 },
+      ],
+    },
+  },
+};
+
+const spec = SPECS[slug][locale];
+---
+
+<aside class="viz-card compare-meter-card" data-reveal aria-label={spec.headline}>
+  <div style="display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 14px;">
+    <span class="mono viz-kicker">{spec.badge}</span>
+    <span class="mono" style="font-size: 10.5px; color: var(--ink-3);">OarChat vs {competitorName}</span>
+  </div>
+
+  <div class="compare-meters-list">
+    {
+      spec.bars.map((b, idx) => (
+        <div class="compare-meter-group">
+          <div class="compare-meter-label">{b.label}</div>
+          <div class="compare-meter-pair">
+            <div class="compare-meter-line is-oarchat">
+              <span class="compare-meter-who">OarChat</span>
+              <div class="viz-bar-track">
+                <div class="viz-bar-fill" style={`--pct: ${b.oarPct}%; --delay: ${idx * 80}ms;`} />
+              </div>
+              <span class="mono tabular compare-meter-num">{b.oarVal}</span>
+            </div>
+            <div class="compare-meter-line">
+              <span class="compare-meter-who">{competitorName}</span>
+              <div class="viz-bar-track">
+                <div class="viz-bar-fill" style={`--pct: ${b.compPct}%; --delay: ${idx * 80 + 70}ms;`} />
+              </div>
+              <span class="mono tabular compare-meter-num">{b.compVal}</span>
+            </div>
+          </div>
+        </div>
+      ))
+    }
+  </div>
+</aside>

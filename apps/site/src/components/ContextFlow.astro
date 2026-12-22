@@ -1,0 +1,189 @@
+---
+import type { Locale } from '../lib/site';
+
+interface Props {
+  locale: Locale;
+}
+
+const { locale } = Astro.props;
+const isZh = locale === 'zh';
+
+const pillars = isZh
+  ? [
+      {
+        title: '重要决策和文件，一秒就能搜到',
+        body: '消息、话题讨论、引用回复与共享文件统一全文检索，历史永久留存不限 90 天，不再为了找一条结论翻遍五个群。',
+      },
+      {
+        title: '没网照常办公，重连绝不丢消息',
+        body: '本机极速缓存保留最近聊天记录与跨设备草稿，高铁、航班断网照样翻记录和点发送，恢复信号自动送达。',
+      },
+      {
+        title: '云托管省心，自建免费不绑定',
+        body: '托管云一口价不限人数；想把数据留在公司内网，IT 同事 5 分钟即可免费部署开源版，随时一键导出搬家。',
+      },
+    ]
+  : [
+      {
+        title: 'Find any past decision in milliseconds',
+        body: 'Channels, threads, quotes, and shared files stay searchable forever—no 90-day history wall hiding your company’s knowledge.',
+      },
+      {
+        title: 'Zero lag, even on flights or weak Wi-Fi',
+        body: 'Instant local caching and synced drafts keep every conversation fast offline and deliver replies automatically when you reconnect.',
+      },
+      {
+        title: 'Effortless Cloud or $0 AGPLv3 self-hosting',
+        body: 'Start on permanent Cloud Free (5 GB EU storage, no card) or run the free AGPLv3 edition on your own server—with 1-click Slack-compatible ZIP export anytime.',
+      },
+    ];
+
+const sources = isZh
+  ? [
+      { name: '本地极速缓存', sub: '0ms 切频道 · 断网照常查阅与回复', color: '#1e7a52', icon: 'harddrive' },
+      { name: '永久历史全文检索', sub: '不限 90 天过期 · 毫秒定位任何消息', color: '#2b5b84', icon: 'database' },
+      { name: '团队文件与截图中心', sub: '⌘V 粘贴即传 · 高清预览集中管理', color: '#b45309', icon: 'cloud' },
+      { name: '自动化工作提醒', sub: '代码发布、客服工单与日程提醒进群', color: '#5b5bd6', icon: 'git' },
+    ]
+  : [
+      { name: 'Instant Local Cache', sub: '0ms channel switch · Works offline cleanly', color: '#1e7a52', icon: 'harddrive' },
+      { name: 'Unlimited Searchable History', sub: 'No 90-day cutoff · Find decisions fast', color: '#2b5b84', icon: 'database' },
+      { name: 'Files & Screenshot Hub', sub: 'Paste screenshots · Fast organized previews', color: '#b45309', icon: 'cloud' },
+      { name: 'Automated Work Alerts', sub: 'Releases, tickets & alerts straight to channels', color: '#5b5bd6', icon: 'git' },
+    ];
+
+const icons: Record<string, string> = {
+  harddrive: '<path d="M22 12H2"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" y1="16" x2="6.01" y2="16"/><line x1="10" y1="16" x2="10.01" y2="16"/>',
+  database: '<ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.66 3.58 3 8 3s8-1.34 8-3V5"/><path d="M4 12c0 1.66 3.58 3 8 3s8-1.34 8-3"/>',
+  cloud: '<path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/>',
+  git: '<circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M6 21V9a9 9 0 0 0 9 9"/>',
+};
+---
+
+<div>
+  <div data-reveal style="max-width: 820px; margin-bottom: 32px;">
+    <div class="section-kicker">{isZh ? '统一工作区' : 'Unified Workspace'}</div>
+    <h2 class="section-heading" style="margin-bottom: 0;">
+      {isZh ? '所有团队沟通，安静地汇聚一处。' : 'All your team context, in one calm place.'}
+    </h2>
+  </div>
+
+  <!-- Notion-Style Borderless 3-Column Sub-Pillars -->
+  <div class="editorial-pillars" data-reveal>
+    {
+      pillars.map((p) => (
+        <div class="editorial-pillar">
+          <h3>{p.title}</h3>
+          <p>{p.body}</p>
+        </div>
+      ))
+    }
+  </div>
+
+  <!-- Notion-Style Convergence Diagram -->
+  <div class="context-flow" data-reveal>
+    <!-- Left Source Stack -->
+    <div class="flow-sources">
+      {
+        sources.map((s) => (
+          <div class="flow-source-card">
+            <div class="flow-source-left">
+              <span class="flow-source-icon" style={`color:${s.color};`} aria-hidden="true">
+                <svg
+                  width="17"
+                  height="17"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.9"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  set:html={icons[s.icon]}
+                />
+              </span>
+              <div>
+                <strong>{s.name}</strong>
+                <small>{s.sub}</small>
+              </div>
+            </div>
+            <span class="flow-check" aria-hidden="true">
+              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="20 6 9 17 4 12"></polyline>
+              </svg>
+            </span>
+          </div>
+        ))
+      }
+    </div>
+
+    <!-- Center Animated Dotted Convergence Hub -->
+    <svg class="flow-hub-svg" viewBox="0 0 136 248" fill="none" aria-hidden="true">
+      <path class="svg-flow" d="M 0 32 C 40 32, 40 124, 68 124" stroke="var(--line-strong)" stroke-width="1.4" />
+      <path class="svg-flow" d="M 0 92 C 36 92, 40 124, 68 124" stroke="var(--line-strong)" stroke-width="1.4" />
+      <path class="svg-flow" d="M 0 156 C 36 156, 40 124, 68 124" stroke="var(--line-strong)" stroke-width="1.4" />
+      <path class="svg-flow" d="M 0 216 C 40 216, 40 124, 68 124" stroke="var(--line-strong)" stroke-width="1.4" />
+      <line class="svg-flow" x1="94" y1="124" x2="136" y2="124" stroke="var(--accent)" stroke-width="1.6" />
+
+      <!-- Center OarChat Emblem Medallion -->
+      <circle cx="68" cy="124" r="26" fill="var(--paper)" stroke="var(--line-strong)" stroke-width="1.5" />
+      <g transform="translate(55, 111) scale(0.406)">
+        <path
+          d="M 10.161,41.953 A 24.000 24.000 0 0 1 40.405,9.520 A 4.550 4.550 0 0 1 40.066,18.155 C 26.800,21.959 18.095,29.657 15.144,41.495 A 2.650 2.650 0 0 1 10.161,41.953 Z"
+          fill="var(--accent)"
+        />
+        <path
+          d="M 53.839,22.047 A 24.000 24.000 0 0 1 23.595,54.480 A 4.550 4.550 0 0 1 23.934,45.845 C 37.200,42.041 45.905,34.343 48.856,22.505 A 2.650 2.650 0 0 1 53.839,22.047 Z"
+          fill="var(--ink)"
+        />
+      </g>
+    </svg>
+
+    <!-- Right Unified OarChat Workspace Preview Card -->
+    <div class="flow-workspace-card">
+      <div class="flow-ws-title">
+        <strong>{isZh ? 'OarChat 团队工作区' : 'OarChat Workspace'}</strong>
+        <span class="app-chip-green tabular">~55 MB · 0ms</span>
+      </div>
+
+      <div class="flow-ws-grid">
+        <div class="flow-ws-tile">
+          <div class="flow-ws-tile-head">
+            <span>{isZh ? '频道与话题串' : 'Channels & Threads'}</span>
+            <span class="mono" style="font-size: 11px; color: var(--ink-3);">{isZh ? '实时同步' : 'Synced'}</span>
+          </div>
+          <div class="flow-ws-row">
+            <span># {isZh ? '项目协作' : 'team-launch'}</span>
+            <span class="flow-ws-pill">{isZh ? '活跃' : 'Live'}</span>
+          </div>
+          <div class="flow-ws-row">
+            <span># {isZh ? '客户与运营' : 'ops-growth'}</span>
+            <span class="flow-ws-pill">{isZh ? '无限访客' : 'Guests'}</span>
+          </div>
+          <div class="flow-ws-row">
+            <span># {isZh ? '产品设计' : 'design-review'}</span>
+            <span class="flow-ws-pill">{isZh ? '静音' : 'Quiet'}</span>
+          </div>
+        </div>
+
+        <div class="flow-ws-tile">
+          <div class="flow-ws-tile-head">
+            <span>{isZh ? '专注与文件中心' : 'Focus & Files'}</span>
+            <span class="mono" style="font-size: 11px; color: var(--green);">{isZh ? '无打扰' : 'Calm'}</span>
+          </div>
+          <div class="flow-ws-row">
+            <span>{isZh ? '稍后处理待办' : 'Later queue'}</span>
+            <span class="flow-ws-pill tabular">2</span>
+          </div>
+          <div class="flow-ws-row">
+            <span>{isZh ? '团队文件中心' : 'Files Center'}</span>
+            <span class="flow-ws-pill">{isZh ? '永久留存' : 'Forever'}</span>
+          </div>
+          <div class="flow-ws-row">
+            <span>{isZh ? '全文极速检索' : 'Full-Text Search'}</span>
+            <span class="flow-ws-pill">8ms</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>

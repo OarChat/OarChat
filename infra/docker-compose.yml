@@ -1,0 +1,35 @@
+services:
+  postgres:
+    image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
+    container_name: oarchat-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-omachat}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD to a random password before starting local dev DB (e.g. export POSTGRES_PASSWORD=$(openssl rand -hex 24))}
+      POSTGRES_DB: ${POSTGRES_DB:-omachat}
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - omachat-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-omachat} -d $${POSTGRES_DB:-omachat}"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    container_name: oarchat-redis
+    ports:
+      - "127.0.0.1:6380:6379"
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - omachat-redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  omachat-postgres:
+  omachat-redis:

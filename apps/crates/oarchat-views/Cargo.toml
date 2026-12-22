@@ -1,0 +1,50 @@
+[package]
+name = "oarchat-views"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+base64 = "0.23"
+chrono = { version = "0.4", features = ["serde"] }
+image-webp = "0.2"
+imagesize = "0.15"
+nsh-base = { version = "=0.10.1", default-features = false, features = ["editor", "highlight", "rich-editor"] }
+nsh-core = { version = "=0.10.1", features = ["shader", "svg"] }
+oarchat-core = { path = "../oarchat-core" }
+oarchat-i18n = { path = "../oarchat-i18n" }
+oarchat-markdown = { path = "../oarchat-markdown" }
+oarchat-nshm = { path = "../../oarchat/ext/oarchat-nshm" }
+oarchat-protocol = { path = "../../../crates/oarchat-protocol" }
+oarchat-theme = { path = "../oarchat-theme" }
+oarchat-ui = { path = "../oarchat-ui" }
+png = "0.18"
+resvg = { version = "0.48", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tiny-skia = "0.12"
+uuid = { version = "1", features = ["v4", "serde"] }
+zune-jpeg = "0.5"
+
+[target.'cfg(any(target_os = "macos", target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))))'.dependencies]
+nsh-core = { version = "=0.10.1", features = ["shader", "svg", "updater"] }
+nsh-updater = { version = "=0.10.1" }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+futures-util = "0.3"
+tokio = { version = "1", features = ["sync", "time"] }
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+ureq = { version = "~3.5.2", features = ["platform-verifier", "socks-proxy"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+web-sys = { version = "0.3", features = ["Blob", "BlobPropertyBag", "CanvasRenderingContext2d", "CloseEvent", "Document", "Element", "ErrorEvent", "Event", "File", "FilePropertyBag", "History", "HtmlAnchorElement", "HtmlCanvasElement", "HtmlElement", "HtmlImageElement", "ImageBitmap", "Location", "MessageEvent", "Navigator", "Performance", "Storage", "Url", "WebSocket", "Window"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+nsh-engine = { version = "=0.10.1", default-features = false }
+nsh-testing = { version = "=0.10.1", default-features = false }

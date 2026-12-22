@@ -1,0 +1,197 @@
+---
+import type { Locale } from '../lib/site';
+
+interface Props {
+  locale: Locale;
+}
+
+const { locale } = Astro.props;
+const isZh = locale === 'zh';
+
+const items = isZh
+  ? [
+      {
+        num: '01',
+        title: '轻 22 倍 · 告别电脑发烫卡顿',
+        desc: '告别动辄吃掉 1.2 GB 内存的网页套壳聊天软件。全平台真原生客户端仅占 ~55 MB 内存，电脑和手机全天顺滑省电。',
+      },
+      {
+        num: '02',
+        title: '切频道零等待 · 断网照常聊',
+        desc: '本地极速缓存让切换工作群瞬间显示历史记录，未发草稿跨设备同步；高铁、飞机没网也能照常写和发，恢复信号自动送达。',
+      },
+      {
+        num: '03',
+        title: '安静少打扰 · 守卫专注时间',
+        desc: '长讨论自动收进右侧一级话题串，重要待办一键存进「稍后处理」，默认仅 @提及 提醒，搭配一键专注模式告别红点焦虑。',
+      },
+      {
+        num: '04',
+        title: '数据完全属于你 · 绝不偷看私聊',
+        desc: '历史记录永久留存不过期，支持 AGPLv3 开源自建或随时一键导出；管理后台架构级隔离，运维人员绝不可读取团队私聊正文。',
+      },
+    ]
+  : [
+      {
+        num: '01',
+        title: '22× Lighter · Zero Laptop Lag',
+        desc: 'Ditch 1.2 GB browser-wrapped chat apps that spin up laptop fans. True native apps across all 6 platforms stay flat around ~55 MB RAM.',
+      },
+      {
+        num: '02',
+        title: '0ms Switching · Works Offline',
+        desc: 'Instant local caching loads channels immediately with zero spinners. Read past decisions and queue replies on flights—synced automatically.',
+      },
+      {
+        num: '03',
+        title: 'Quiet by Default · Real Focus',
+        desc: 'Keep channels calm with 1-level reply threads, quote replies, mention-only defaults, Focus Mode timers, and a built-in Later queue.',
+      },
+      {
+        num: '04',
+        title: 'You Own Your Data · Zero-Peek Privacy',
+        desc: 'Unlimited searchable history with zero 90-day lockouts. Self-host under AGPLv3 or export anytime—isolated admin controls never read private chats.',
+      },
+    ];
+---
+
+<div class="arch-cols-4">
+  <!-- 01: Pure Rust 6-Platform & 55 MB RAM SVG -->
+  <article class="arch-col" data-reveal data-delay="1" data-spotlight>
+    <div class="feature-num mono tabular">{items[0].num}</div>
+    <div class="feature-art" aria-hidden="true">
+      <svg viewBox="0 0 220 144" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <rect x="20" y="20" width="180" height="58" rx="12" fill="var(--paper-2)" stroke="var(--line-strong)" />
+        <rect x="34" y="34" width="128" height="8" rx="4" fill="var(--line-strong)" />
+        <text x="170" y="41" fill="var(--ink-3)" font-size="8.5" font-family="ui-monospace, monospace">1.2G</text>
+        <rect x="34" y="54" width="144" height="8" rx="4" fill="var(--paper-3)" />
+        <rect class="svg-bar-grow" x="34" y="54" width="28" height="8" rx="4" fill="var(--accent)" />
+        <circle cx="62" cy="58" r="2.5" fill="var(--accent)" />
+        <text x="72" y="61" fill="var(--accent)" font-size="8.5" font-weight="600" font-family="ui-monospace, monospace">55 MB</text>
+
+        <rect x="44" y="92" width="52" height="32" rx="5" stroke="var(--ink-3)" stroke-width="1.4" />
+        <line x1="36" y1="128" x2="104" y2="128" stroke="var(--ink-3)" stroke-width="1.4" stroke-linecap="round" />
+        <rect x="116" y="96" width="26" height="32" rx="5" stroke="var(--ink-3)" stroke-width="1.4" />
+        <circle cx="129" cy="123" r="1.4" fill="var(--ink-3)" />
+        <rect x="152" y="100" width="18" height="28" rx="4" stroke="var(--accent)" stroke-width="1.5" fill="var(--accent-soft)" />
+        <line x1="158" y1="123" x2="164" y2="123" stroke="var(--accent)" stroke-width="1.4" stroke-linecap="round" />
+      </svg>
+    </div>
+    <h3 class="feature-title">{items[0].title}</h3>
+    <p class="feature-desc">{items[0].desc}</p>
+  </article>
+
+  <!-- 02: Local-First SQLite <-> Rust Delta Sync SVG -->
+  <article class="arch-col" data-reveal data-delay="2" data-spotlight>
+    <div class="feature-num mono tabular">{items[1].num}</div>
+    <div class="feature-art" aria-hidden="true">
+      <svg viewBox="0 0 220 144" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <path
+          class="svg-flow"
+          d="M 68 54 C 95 28, 125 28, 152 54"
+          stroke="var(--accent)"
+          stroke-width="1.6"
+          stroke-linecap="round"
+        />
+        <path
+          class="svg-flow-rev"
+          d="M 152 88 C 125 114, 95 114, 68 88"
+          stroke="var(--ink-3)"
+          stroke-width="1.4"
+          stroke-linecap="round"
+        />
+
+        <rect x="18" y="44" width="54" height="54" rx="13" fill="var(--paper-2)" stroke="var(--line-strong)" />
+        <ellipse cx="45" cy="61" rx="12" ry="4.5" stroke="var(--accent)" stroke-width="1.5" fill="var(--accent-soft)" />
+        <path d="M 33 61 V 77 C 33 79.5 38.4 81.5 45 81.5 C 51.6 81.5 57 79.5 57 77 V 61" stroke="var(--accent)" stroke-width="1.5" />
+        <path d="M 33 69 C 33 71.5 38.4 73.5 45 73.5 C 51.6 73.5 57 71.5 57 69" stroke="var(--accent)" stroke-width="1.2" opacity="0.7" />
+        <text x="45" y="114" text-anchor="middle" fill="var(--ink-3)" font-size="9" font-family="ui-monospace, monospace">{isZh ? '本机' : 'Local'}</text>
+
+        <rect x="86" y="60" width="48" height="22" rx="11" fill="var(--paper)" stroke="var(--line-strong)" />
+        <text x="110" y="74" text-anchor="middle" fill="var(--accent)" font-size="9" font-weight="600" font-family="ui-monospace, monospace">0ms</text>
+
+        <rect x="148" y="44" width="54" height="54" rx="13" fill="var(--paper-2)" stroke="var(--line-strong)" />
+        <rect x="163" y="57" width="24" height="10" rx="3" stroke="var(--ink-2)" stroke-width="1.4" />
+        <rect x="163" y="73" width="24" height="10" rx="3" stroke="var(--ink-2)" stroke-width="1.4" />
+        <circle cx="169" cy="62" r="1.5" fill="var(--green)" />
+        <circle cx="169" cy="78" r="1.5" fill="var(--accent)" />
+        <text x="175" y="114" text-anchor="middle" fill="var(--ink-3)" font-size="9" font-family="ui-monospace, monospace">{isZh ? '云端' : 'Sync'}</text>
+      </svg>
+    </div>
+    <h3 class="feature-title">{items[1].title}</h3>
+    <p class="feature-desc">{items[1].desc}</p>
+  </article>
+
+  <!-- 03: Quiet by Default & Focus Shield SVG -->
+  <article class="arch-col" data-reveal data-delay="3" data-spotlight>
+    <div class="feature-num mono tabular">{items[2].num}</div>
+    <div class="feature-art" aria-hidden="true">
+      <svg viewBox="0 0 220 144" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <circle class="svg-wave-mute" cx="110" cy="72" r="56" stroke="var(--ink-3)" stroke-width="1.1" stroke-dasharray="3 5" />
+        <circle class="svg-wave-mute" cx="110" cy="72" r="40" stroke="var(--ink-3)" stroke-width="1.1" />
+        <circle class="svg-pulse-ring" cx="110" cy="72" r="26" stroke="var(--accent)" stroke-width="1.6" />
+
+        <circle cx="110" cy="72" r="24" fill="var(--accent)" />
+        <text
+          x="110"
+          y="78"
+          text-anchor="middle"
+          fill="#ffffff"
+          font-size="18"
+          font-weight="650"
+          font-family="-apple-system, BlinkMacSystemFont, Inter, sans-serif"
+        >
+          @
+        </text>
+
+        <circle cx="54" cy="48" r="5" fill="var(--paper-2)" stroke="var(--line-strong)" />
+        <circle cx="168" cy="52" r="5" fill="var(--paper-2)" stroke="var(--line-strong)" />
+        <circle cx="158" cy="106" r="5" fill="var(--paper-2)" stroke="var(--line-strong)" />
+        <circle cx="62" cy="102" r="5" fill="var(--paper-2)" stroke="var(--line-strong)" />
+      </svg>
+    </div>
+    <h3 class="feature-title">{items[2].title}</h3>
+    <p class="feature-desc">{items[2].desc}</p>
+  </article>
+
+  <!-- 04: Single-Binary Sovereign Self-Hosting Stack SVG -->
+  <article class="arch-col" data-reveal data-delay="4" data-spotlight>
+    <div class="feature-num mono tabular">{items[3].num}</div>
+    <div class="feature-art" aria-hidden="true">
+      <svg viewBox="0 0 220 144" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <path d="M 28 30 H 18 V 114 H 28" stroke="var(--ink-4)" stroke-width="1.5" stroke-linecap="round" />
+        <path d="M 192 30 H 202 V 114 H 192" stroke="var(--ink-4)" stroke-width="1.5" stroke-linecap="round" />
+
+        <rect x="34" y="54" width="38" height="36" rx="9" fill="var(--paper-2)" stroke="var(--line-strong)" />
+        <text x="53" y="75" text-anchor="middle" fill="var(--ink-2)" font-size="9.5" font-weight="600" font-family="ui-monospace, monospace">PG16</text>
+
+        <rect x="148" y="54" width="38" height="36" rx="9" fill="var(--paper-2)" stroke="var(--line-strong)" />
+        <text x="167" y="75" text-anchor="middle" fill="var(--ink-2)" font-size="9.5" font-weight="600" font-family="ui-monospace, monospace">S3/R2</text>
+
+        <line class="svg-flow" x1="72" y1="72" x2="86" y2="72" stroke="var(--accent)" stroke-width="1.5" />
+        <line class="svg-flow" x1="134" y1="72" x2="148" y2="72" stroke="var(--accent)" stroke-width="1.5" />
+
+        <g class="svg-float">
+          <rect x="86" y="42" width="48" height="60" rx="13" fill="var(--accent)" />
+          <path
+            d="M 110 54 L 122 59 V 69 C 122 77 116.8 83.2 110 86 C 103.2 83.2 98 77 98 69 V 59 L 110 54 Z"
+            stroke="#ffffff"
+            stroke-width="1.7"
+            fill="rgba(255,255,255,0.12)"
+          />
+          <path
+            class="svg-check-draw"
+            d="M 105 70 L 108.5 73.5 L 115.5 66.5"
+            stroke="#ffffff"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
+        </g>
+        <text x="110" y="118" text-anchor="middle" fill="var(--ink-3)" font-size="8.5" font-family="ui-monospace, monospace">{isZh ? '数据自主 · $0 席位费' : 'SOVEREIGN · $0/SEAT'}</text>
+      </svg>
+    </div>
+    <h3 class="feature-title">{items[3].title}</h3>
+    <p class="feature-desc">{items[3].desc}</p>
+  </article>
+</div>

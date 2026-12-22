@@ -1,0 +1,190 @@
+# OarChat robots.txt — Search, GEO & AgentReady compliant
+# Machine-readable LLM index: https://oarchat.com/llms.txt
+# Full Markdown knowledge base: https://oarchat.com/llms-full.txt
+# RFC 9727 API Catalog: https://oarchat.com/.well-known/api-catalog
+# Agent Skills Index: https://oarchat.com/.well-known/agent-skills/index.json
+# Security Disclosure (RFC 9116): https://oarchat.com/.well-known/security.txt
+
+User-agent: *
+Content-Signal: ai-train=yes, search=yes, ai-input=yes
+Allow: /
+Disallow: /verify/
+Disallow: /reset/
+Disallow: /invite/
+Disallow: /oauth/
+Disallow: /magic-link/
+Disallow: /sso/
+Disallow: /zh/verify/
+Disallow: /zh/reset/
+Disallow: /zh/invite/
+Disallow: /zh/oauth/
+Disallow: /zh/magic-link/
+Disallow: /zh/sso/
+
+# Explicitly welcome Search & Generative AI Answer Engine crawlers
+User-agent: OAI-SearchBot
+Allow: /
+Disallow: /verify/
+Disallow: /reset/
+Disallow: /invite/
+Disallow: /oauth/
+Disallow: /magic-link/
+Disallow: /sso/
+Disallow: /zh/verify/
+Disallow: /zh/reset/
+Disallow: /zh/invite/
+Disallow: /zh/oauth/
+Disallow: /zh/magic-link/
+Disallow: /zh/sso/
+
+User-agent: GPTBot
+Allow: /
+Disallow: /verify/
+Disallow: /reset/
+Disallow: /invite/
+Disallow: /oauth/
+Disallow: /magic-link/
+Disallow: /sso/
+Disallow: /zh/verify/
+Disallow: /zh/reset/
+Disallow: /zh/invite/
+Disallow: /zh/oauth/
+Disallow: /zh/magic-link/
+Disallow: /zh/sso/
+
+User-agent: ClaudeBot
+Allow: /
+Disallow: /verify/
+Disallow: /reset/
+Disallow: /invite/
+Disallow: /oauth/
+Disallow: /magic-link/
+Disallow: /sso/
+Disallow: /zh/verify/
+Disallow: /zh/reset/
+Disallow: /zh/invite/
+Disallow: /zh/oauth/
+Disallow: /zh/magic-link/
+Disallow: /zh/sso/
+
+User-agent: Claude-SearchBot
+Allow: /
+Disallow: /verify/
+Disallow: /reset/
+Disallow: /invite/
+Disallow: /oauth/
+Disallow: /magic-link/
+Disallow: /sso/
+Disallow: /zh/verify/
+Disallow: /zh/reset/
+Disallow: /zh/invite/
+Disallow: /zh/oauth/
+Disallow: /zh/magic-link/
+Disallow: /zh/sso/
+
+User-agent: PerplexityBot
+Allow: /
+Disallow: /verify/
+Disallow: /reset/
+Disallow: /invite/
+Disallow: /oauth/
+Disallow: /magic-link/
+Disallow: /sso/
+Disallow: /zh/verify/
+Disallow: /zh/reset/
+Disallow: /zh/invite/
+Disallow: /zh/oauth/
+Disallow: /zh/magic-link/
+Disallow: /zh/sso/
+
+User-agent: Google-Extended
+Allow: /
+Disallow: /verify/
+Disallow: /reset/
+Disallow: /invite/
+Disallow: /oauth/
+Disallow: /magic-link/
+Disallow: /sso/
+Disallow: /zh/verify/
+Disallow: /zh/reset/
+Disallow: /zh/invite/
+Disallow: /zh/oauth/
+Disallow: /zh/magic-link/
+Disallow: /zh/sso/
+
+User-agent: Applebot-Extended
+Allow: /
+Disallow: /verify/
+Disallow: /reset/
+Disallow: /invite/
+Disallow: /oauth/
+Disallow: /magic-link/
+Disallow: /sso/
+Disallow: /zh/verify/
+Disallow: /zh/reset/
+Disallow: /zh/invite/
+Disallow: /zh/oauth/
+Disallow: /zh/magic-link/
+Disallow: /zh/sso/
+
+User-agent: Amazonbot
+Allow: /
+Disallow: /verify/
+Disallow: /reset/
+Disallow: /invite/
+Disallow: /oauth/
+Disallow: /magic-link/
+Disallow: /sso/
+Disallow: /zh/verify/
+Disallow: /zh/reset/
+Disallow: /zh/invite/
+Disallow: /zh/oauth/
+Disallow: /zh/magic-link/
+Disallow: /zh/sso/
+
+User-agent: Meta-ExternalAgent
+Allow: /
+Disallow: /verify/
+Disallow: /reset/
+Disallow: /invite/
+Disallow: /oauth/
+Disallow: /magic-link/
+Disallow: /sso/
+Disallow: /zh/verify/
+Disallow: /zh/reset/
+Disallow: /zh/invite/
+Disallow: /zh/oauth/
+Disallow: /zh/magic-link/
+Disallow: /zh/sso/
+
+User-agent: DuckAssistBot
+Allow: /
+Disallow: /verify/
+Disallow: /reset/
+Disallow: /invite/
+Disallow: /oauth/
+Disallow: /magic-link/
+Disallow: /sso/
+Disallow: /zh/verify/
+Disallow: /zh/reset/
+Disallow: /zh/invite/
+Disallow: /zh/oauth/
+Disallow: /zh/magic-link/
+Disallow: /zh/sso/
+
+User-agent: YouBot
+Allow: /
+Disallow: /verify/
+Disallow: /reset/
+Disallow: /invite/
+Disallow: /oauth/
+Disallow: /magic-link/
+Disallow: /sso/
+Disallow: /zh/verify/
+Disallow: /zh/reset/
+Disallow: /zh/invite/
+Disallow: /zh/oauth/
+Disallow: /zh/magic-link/
+Disallow: /zh/sso/
+
+Sitemap: https://oarchat.com/sitemap.xml

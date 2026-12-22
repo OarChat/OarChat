@@ -1,0 +1,11 @@
+{
+  "id": "com.oarchat.ops-console",
+  "name": "OarChat Ops Console",
+  "short_name": "OarChat Ops Console",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#ffffff",
+  "icons": []
+}

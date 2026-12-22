@@ -1,0 +1,53 @@
+[package]
+name = "oarchat-nshm"
+version = "1.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[package.metadata.nsh]
+schemes = ["oarchat"]
+
+[package.metadata.nsh.macos]
+bundle_id = "com.omachat.omachatApp"
+min_version = "14.0"
+app_sandbox = true
+
+[package.metadata.nsh.macos.entitlements]
+"com.apple.security.app-sandbox" = true
+"com.apple.security.network.client" = true
+"com.apple.security.files.user-selected.read-write" = true
+
+[package.metadata.nsh.ios]
+bundle_id = "com.oarchat.app"
+min_version = "15.0"
+push_notifications = true
+
+[package.metadata.nsh.android]
+application_id = "com.omachat.omachat_app"
+min_sdk = 26
+legacy_keystore_alias = "oarchat_session_aes_gcm_key"
+
+[dependencies]
+nsh-core = { version = "=0.10.1" }
+oarchat-core = { path = "../../../crates/oarchat-core" }
+oarchat-ui = { path = "../../../crates/oarchat-ui" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["serde"] }
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2 = "0.6"
+objc2-core-foundation = "0.3"
+security-framework = "3.7"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Credentials"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+ndk-context = "0.1.1"

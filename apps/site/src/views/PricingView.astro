@@ -1,0 +1,101 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+import PricingSection from '../components/PricingSection.astro';
+import SlackCalculator from '../components/SlackCalculator.astro';
+import CostTrajectoryChart from '../components/CostTrajectoryChart.astro';
+import { PRICING_DATA } from '../data/pricing';
+import { HOME_DATA } from '../data/home';
+import { UI_COPY } from '../lib/i18n';
+import { buildBreadcrumbNode, buildCoreGraph, buildFaqNode, wrapJsonLdGraph } from '../lib/seo';
+import { SITE_URL, localizePath, type Locale } from '../lib/site';
+
+interface Props {
+  locale: Locale;
+}
+
+const { locale } = Astro.props;
+const data = PRICING_DATA[locale];
+const home = HOME_DATA[locale];
+const copy = UI_COPY[locale];
+const isZh = locale === 'zh';
+const origin = Astro.site?.origin ?? SITE_URL;
+const canonicalPath = localizePath('/pricing/', locale);
+
+const pricingFaqs = home.faqs.filter((_, i) => i === 0 || i === 3 || i === 4 || i === 5 || i === 6);
+
+const jsonLd = wrapJsonLdGraph([
+  ...buildCoreGraph(locale, origin),
+  buildBreadcrumbNode([
+    { name: copy.common.home, url: new URL(localizePath('/', locale), origin).toString() },
+    { name: copy.nav.pricing, url: new URL(canonicalPath, origin).toString() },
+  ]),
+  buildFaqNode(pricingFaqs, locale),
+]);
+---
+
+<BaseLayout
+  title={data.pageTitle}
+  description={data.pageDescription}
+  locale={locale}
+  canonicalPath={canonicalPath}
+  markdownPath="/pricing.md"
+  jsonLd={jsonLd}
+>
+  <section class="page-hero">
+    <div class="shell">
+      <div class="section-kicker hero-enter hero-enter-1">{data.kicker}</div>
+      <h1 class="page-title hero-enter hero-enter-2" style="text-wrap: balance;">{data.heading}</h1>
+      <p class="page-lead hero-enter hero-enter-3">{data.subtitle}</p>
+      <aside class="verdict-box compare-hub-verdict hero-enter hero-enter-4" aria-label={isZh ? '定价核心摘要' : 'Pricing TL;DR'}>
+        <div class="verdict-label">{isZh ? '定价摘要 · TL;DR' : 'Pricing Summary · TL;DR'}</div>
+        <p style="margin: 0; font-size: 14px; color: var(--ink-2); line-height: 1.68;">
+          {
+            isZh
+              ? 'OarChat 永不按人头收费、永不限制 90 天历史、也不设到期冻结。开源自托管（AGPLv3）$0 永久免费（2 容器极简部署，含每月 1,500 条免费官方手机推送中继，可选 $9/月扩容包）；官方托管云提供永久免费 Cloud Free（5 GB R2 欧盟空间、桌面/Web 实时通知、随时导出），Cloud Team $24/月（年付 $288，月付 $29，创始前 100 名锁价 $199/年，含 iOS/Android 锁屏推送与 100 GB 空间），Cloud Business $79/月（年付 $948，月付 $99，含全员 SSO/SCIM/SIEM 与 500 GB 空间）。所有美元价格均为不含 VAT/GST 的净价，付费方案新购首单享 30 天无理由退款。'
+              : 'OarChat never charges per seat, never caps history at 90 days, and never freezes active free workspaces. Self-Hosted (AGPLv3) is $0 forever (2 containers, 1,500 free/mo ID-Only mobile push relay, optional $9/mo pack). Official Germany/EU Managed Cloud starts with permanent $0 Cloud Free (5 GB Cloudflare R2 EU, Desktop & Web alerts, 1-click export), Cloud Team at $24/mo billed $288/yr ($29/mo; Founding 100 lock $199/yr, unlocking native iOS/Android lock-screen push & 100 GB storage), and Cloud Business at $79/mo billed $948/yr ($99/mo, with SAML/OIDC SSO, SCIM, SIEM & 500 GB storage). All USD prices are net excluding VAT/GST, with a 30-day first-purchase refund guarantee.'
+          }
+        </p>
+      </aside>
+    </div>
+  </section>
+
+  <PricingSection locale={locale} isStandalonePage={true} />
+
+  <section class="band-ruled">
+    <div class="shell">
+      <div data-reveal style="max-width: 780px; margin-bottom: 28px;">
+        <div class="section-kicker">{isZh ? '实时预算对比' : 'Live Budget Comparison'}</div>
+        <h2 class="section-heading">
+          {isZh ? '测算从 Slack / Mattermost 迁移后的真实节省' : 'Estimate your exact savings vs Slack & Mattermost'}
+        </h2>
+      </div>
+      <SlackCalculator locale={locale} />
+      <div style="margin-top: 24px;">
+        <CostTrajectoryChart locale={locale} />
+      </div>
+    </div>
+  </section>
+
+  <section class="band-ruled">
+    <div class="shell">
+      <div class="faq-centered" data-reveal>
+        <div class="faq-centered-head">
+          <div class="section-kicker" style="justify-content: center;">FAQ</div>
+          <h2 class="section-heading" style="margin-bottom: 0;">
+            {isZh ? '关于定价与授权的常见问题' : 'Pricing & Licensing FAQ'}
+          </h2>
+        </div>
+        <div class="faq-list">
+          {
+            pricingFaqs.map((item, i) => (
+              <details class="faq-item" open={i === 0}>
+                <summary>{item.question}</summary>
+                <p class="faq-answer">{item.answer}</p>
+              </details>
+            ))
+          }
+        </div>
+      </div>
+    </div>
+  </section>
+</BaseLayout>

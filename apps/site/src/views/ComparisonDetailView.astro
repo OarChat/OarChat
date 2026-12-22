@@ -1,0 +1,188 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+import CompareVisualMeter from '../components/CompareVisualMeter.astro';
+import { COMPARISONS, type ComparisonSlug } from '../data/comparisons';
+import { UI_COPY } from '../lib/i18n';
+import {
+  buildBreadcrumbNode,
+  buildCoreGraph,
+  buildFaqNode,
+  buildTechArticleNode,
+  wrapJsonLdGraph,
+} from '../lib/seo';
+import { SITE_URL, localizePath, type Locale } from '../lib/site';
+
+interface Props {
+  locale: Locale;
+  slug: ComparisonSlug;
+}
+
+const { locale, slug } = Astro.props;
+const data = COMPARISONS[slug][locale];
+const copy = UI_COPY[locale];
+const isZh = locale === 'zh';
+const origin = Astro.site?.origin ?? SITE_URL;
+const canonicalPath = localizePath(`/compare/${slug}/`, locale);
+const canonicalUrl = new URL(canonicalPath, origin).toString();
+const markdownPath = `/compare/${slug}.md`;
+
+const jsonLd = wrapJsonLdGraph([
+  ...buildCoreGraph(locale, origin),
+  buildBreadcrumbNode([
+    { name: copy.common.home, url: new URL(localizePath('/', locale), origin).toString() },
+    { name: copy.nav.compare, url: new URL(localizePath('/compare/', locale), origin).toString() },
+    { name: `OarChat vs ${data.competitorName}`, url: canonicalUrl },
+  ]),
+  buildTechArticleNode({
+    headline: data.title,
+    description: data.description,
+    url: canonicalUrl,
+    locale,
+    origin,
+  }),
+  buildFaqNode(data.faqs, locale),
+]);
+---
+
+<BaseLayout
+  title={data.title}
+  description={data.description}
+  locale={locale}
+  canonicalPath={canonicalPath}
+  ogType="article"
+  markdownPath={markdownPath}
+  jsonLd={jsonLd}
+>
+  <article>
+    <section class="page-hero">
+      <div class="shell">
+        <nav aria-label="Breadcrumb" style="font-size: 12.5px; color: var(--ink-3); margin-bottom: 18px;">
+          <a href={localizePath('/', locale)}>{copy.common.home}</a> /
+          <a href={localizePath('/compare/', locale)}>{copy.nav.compare}</a> /
+          <span style="color: var(--ink);">OarChat vs {data.competitorName}</span>
+        </nav>
+
+        <div class="section-kicker hero-enter hero-enter-1">{data.eyebrow}</div>
+        <h1 class="page-title hero-enter hero-enter-2">{data.h1}</h1>
+
+        <div class="compare-hero-split hero-enter hero-enter-3">
+          <div class="verdict-box">
+            <div class="verdict-label">{copy.common.verdict}</div>
+            <p style="margin: 0; font-size: 14.8px; color: var(--ink-2); line-height: 1.72;">{data.verdict}</p>
+          </div>
+          <CompareVisualMeter locale={locale} slug={slug} competitorName={data.competitorName} />
+        </div>
+      </div>
+    </section>
+
+    <section class="band-ruled">
+      <div class="shell" data-reveal>
+        <h2 class="section-heading" style="margin-bottom: 20px;">
+          {isZh ? '核心架构与成本逐项对比' : 'Side-by-side technical & pricing comparison'}
+        </h2>
+        <div class="table-wrap">
+          <table class="spec-table">
+            <thead>
+              <tr>
+                <th>{isZh ? '对比维度' : 'Dimension'}</th>
+                <th>OarChat</th>
+                <th>{data.competitorName}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {
+                data.rows.map((row) => (
+                  <tr>
+                    <td><strong>{row.dimension}</strong></td>
+                    <td class="col-oarchat">{row.oarchat}</td>
+                    <td>{row.competitor}</td>
+                  </tr>
+                ))
+              }
+            </tbody>
+          </table>
+        </div>
+
+        <div
+          class="hairline-grid"
+          style="grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); margin-top: 32px;"
+          data-reveal
+        >
+          <div class="hairline-cell" data-spotlight>
+            <div class="mono" style="font-size: 11px; font-weight: 600; color: var(--green); margin-bottom: 10px;">
+              CHOOSE OARCHAT
+            </div>
+            <h2 style="margin: 0 0 14px; font-size: 18px; letter-spacing: -0.02em;">
+              {isZh ? '什么时候首选 OarChat' : 'When to choose OarChat'}
+            </h2>
+            <ul style="margin: 0; padding-left: 18px; display: grid; gap: 10px; font-size: 14px; color: var(--ink-2); line-height: 1.62;">
+              {data.chooseOarChat.map((item) => <li>{item}</li>)}
+            </ul>
+          </div>
+
+          <div class="hairline-cell" data-spotlight>
+            <div class="mono" style="font-size: 11px; font-weight: 600; color: var(--ink-3); margin-bottom: 10px;">
+              CHOOSE {data.competitorName.toUpperCase()}
+            </div>
+            <h2 style="margin: 0 0 14px; font-size: 18px; letter-spacing: -0.02em;">
+              {isZh ? `什么时候继续用 ${data.competitorName}` : `When ${data.competitorName} fits better`}
+            </h2>
+            <ul style="margin: 0; padding-left: 18px; display: grid; gap: 10px; font-size: 14px; color: var(--ink-2); line-height: 1.62;">
+              {data.chooseCompetitor.map((item) => <li>{item}</li>)}
+            </ul>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="band-ruled">
+      <div class="shell">
+        <div class="faq-centered" data-reveal>
+          <div class="faq-centered-head">
+            <div class="section-kicker" style="justify-content: center;">FAQ</div>
+            <h2 class="section-heading" style="margin-bottom: 0;">
+              {isZh ? `关于替代 ${data.competitorName} 的常见问题` : `Switching from ${data.competitorName} — FAQ`}
+            </h2>
+          </div>
+          <div class="faq-list">
+            {
+              data.faqs.map((item, i) => (
+                <details class="faq-item" open={i === 0}>
+                  <summary>{item.question}</summary>
+                  <p class="faq-answer">{item.answer}</p>
+                </details>
+              ))
+            }
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="band-ruled cta-band">
+      <div class="shell" data-reveal>
+        <h2 class="section-heading" style="margin-bottom: 12px;">
+          {isZh ? '5 分钟试点你们的第一个安静频道' : 'Pilot your first quiet channel in 5 minutes'}
+        </h2>
+        <p style="margin: 0 auto 26px; max-width: 520px; color: var(--ink-2); font-size: 15px;">
+          {
+            isZh
+              ? '无需全员一刀切迁移，先挑 2 个核心研发频道体验原生 55 MB 内存与 0ms 切换。'
+              : 'Skip disruptive big-bang migrations—start with 2 engineering channels and feel 0ms local speed.'
+          }
+        </p>
+        <div style="display: flex; justify-content: center; flex-wrap: wrap; gap: 10px;">
+          <a href={localizePath('/pricing/', locale)} class="btn btn-primary">
+            <span>{isZh ? '查看一口价无限成员方案' : 'View Flat Unlimited Pricing'}</span>
+            <span class="btn-arrow" aria-hidden="true">→</span>
+          </a>
+          <a href={`${localizePath('/docs/', locale)}#quickstart`} class="btn">
+            {isZh ? '5 分钟 AGPLv3 开源部署' : 'Self-Host Free (AGPLv3)'}
+          </a>
+          <a href={localizePath('/tools/slack-cost-calculator/', locale)} class="btn btn-ghost">
+            {copy.nav.calculator}
+          </a>
+        </div>
+      </div>
+    </section>
+  </article>
+</BaseLayout>

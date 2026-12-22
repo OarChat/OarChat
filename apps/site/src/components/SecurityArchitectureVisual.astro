@@ -1,0 +1,118 @@
+---
+import QuietIllustration from './QuietIllustration.astro';
+import type { Locale } from '../lib/site';
+
+interface Props {
+  locale: Locale;
+}
+
+const { locale } = Astro.props;
+const isZh = locale === 'zh';
+---
+
+<div class="viz-split-2" data-reveal>
+  <!-- Left: Hairline Animated EU Sovereignty Illustration (Matching FeatureBento Style) -->
+  <div class="viz-card editorial-art-card">
+    <div class="mono viz-kicker">
+      {isZh ? '欧盟主权机房 · 加密备份拓扑' : 'EU DATA SOVEREIGNTY · ENCRYPTED BACKUPS'}
+    </div>
+    <h3 class="viz-title" style="margin: 4px 0 8px;">
+      {isZh ? '德国/欧盟机房托管 + R2 欧盟区异地加密快照' : 'Germany / EU Hosting + Off-Site R2 EU Backups'}
+    </h3>
+    <QuietIllustration variant="eu-sovereignty" locale={locale} />
+  </div>
+
+  <!-- Right: Animated Zero-Knowledge Mobile Push & Zero-Peek Firewall Schematic -->
+  <div class="viz-card">
+    <div class="mono viz-kicker">
+      {isZh ? 'ID-Only 零正文手机推送 + 零窥探边界示意图' : 'ID-ONLY ZERO-PAYLOAD PUSH & ZERO-PEEK ARCHITECTURE'}
+    </div>
+    <h3 class="viz-title" style="margin: 4px 0 12px;">
+      {isZh ? '消息正文绝不离开你的服务器，管理员也无法偷看私聊' : 'Zero message text touches our relay; admins cannot read DMs'}
+    </h3>
+
+    <svg
+      class="viz-svg-chart"
+      viewBox="0 0 430 270"
+      role="img"
+      aria-label={
+        isZh
+          ? 'ID-Only 零正文手机推送与零窥探边界架构图：私有服务器仅发送不含正文的唤醒 ID 至中继，手机端直接通过 TLS 1.3 从私有服务器拉取正文'
+          : 'ID-Only zero-payload mobile push schematic showing opaque wake ID via OarChat Relay and direct TLS 1.3 message fetch from customer server'
+      }
+      fill="none"
+    >
+      <!-- Your Private Server -->
+      <rect x="8" y="16" width="146" height="122" rx="12" fill="color-mix(in srgb, var(--accent-soft) 50%, var(--paper))" stroke="var(--accent)" stroke-opacity="0.45" />
+      <text x="22" y="37" fill="var(--accent)" font-family="ui-monospace, monospace" font-size="9.5" font-weight="700">
+        {isZh ? '你的私有/欧盟服务器' : 'YOUR SERVER / EU'}
+      </text>
+      <text x="22" y="57" fill="var(--ink)" font-size="12" font-weight="650">PostgreSQL 16</text>
+      <text x="22" y="74" fill="var(--ink-3)" font-size="10">{isZh ? '消息 · 私信 · 文件' : 'DMs · Threads · Files'}</text>
+      <rect x="22" y="90" width="118" height="34" rx="7" fill="var(--paper)" stroke="var(--line-strong)" />
+      <text x="81" y="105" text-anchor="middle" fill="var(--green)" font-family="ui-monospace, monospace" font-size="8.8" font-weight="700">
+        {isZh ? 'AES-256 静态加密' : 'AES-256 At Rest'}
+      </text>
+      <text x="81" y="117" text-anchor="middle" fill="var(--ink-3)" font-family="ui-monospace, monospace" font-size="8">
+        {isZh ? '100% 本地/欧盟驻留' : '100% Data Ownership'}
+      </text>
+
+      <!-- Path 1: Opaque wake-up ping to Relay -->
+      <path class="svg-flow" d="M 158 50 H 254" stroke="var(--accent)" stroke-width="1.8" stroke-linecap="round" />
+      <polygon points="254,45.5 262,50 254,54.5" fill="var(--accent)" />
+      <text x="206" y="42" text-anchor="middle" fill="var(--ink-3)" font-family="ui-monospace, monospace" font-size="8.5">
+        {isZh ? '仅加密唤醒(0B正文)' : 'Opaque Ping (0B text)'}
+      </text>
+
+      <!-- Relay Node -->
+      <rect x="266" y="18" width="156" height="64" rx="11" fill="var(--paper-2)" stroke="var(--line-strong)" />
+      <text x="280" y="38" fill="var(--ink-3)" font-family="ui-monospace, monospace" font-size="9" font-weight="600">
+        {isZh ? 'ID-Only 推送中继' : 'ID-ONLY PUSH RELAY'}
+      </text>
+      <text x="280" y="56" fill="var(--ink)" font-size="11.5" font-weight="650">APNs · FCM Wake</text>
+      <text x="280" y="71" fill="var(--ink-3)" font-size="9.5">{isZh ? '1,500/月免费 · $9/月 50万' : '1.5k/mo free · $9/mo 500k'}</text>
+
+      <!-- Path 2: Relay -> Native Phone -->
+      <path class="svg-flow" d="M 344 86 V 136" stroke="var(--accent)" stroke-width="1.8" stroke-linecap="round" />
+      <polygon points="339.5,136 344,144 348.5,136" fill="var(--accent)" />
+
+      <!-- Native Phone -->
+      <rect x="266" y="148" width="156" height="68" rx="12" fill="var(--paper)" stroke="var(--line-strong)" />
+      <text x="280" y="168" fill="var(--accent)" font-family="ui-monospace, monospace" font-size="9" font-weight="700">
+        {isZh ? '官方原生 iOS / Android' : 'OFFICIAL MOBILE APP'}
+      </text>
+      <text x="280" y="186" fill="var(--ink)" font-size="11.5" font-weight="650">
+        {isZh ? 'App Store · Google Play' : 'App Store · Play Store'}
+      </text>
+      <text x="280" y="202" fill="var(--ink-3)" font-size="9.5">
+        {isZh ? '免自编译 · 锁屏秒收' : 'No custom build needed'}
+      </text>
+      <circle class="viz-pulse-dot" cx="404" cy="164" r="6" fill="var(--green)" opacity="0.22" />
+      <circle cx="404" cy="164" r="3" fill="var(--green)" />
+
+      <!-- Path 3: Direct TLS 1.3 fetch back from Phone -> Your Server -->
+      <path
+        class="svg-flow-rev"
+        d="M 262 182 H 104 C 92 182, 82 174, 82 162 V 142"
+        stroke="var(--green)"
+        stroke-width="2"
+        stroke-linecap="round"
+      />
+      <polygon points="77.5,144 82,136 86.5,144" fill="var(--green)" />
+      <rect x="116" y="170" width="136" height="22" rx="11" fill="var(--paper)" stroke="var(--line-strong)" />
+      <text x="184" y="184" text-anchor="middle" fill="var(--green)" font-family="ui-monospace, monospace" font-size="8.8" font-weight="700">
+        {isZh ? 'TLS 1.3 直连拉取正文' : 'Direct TLS 1.3 Fetch'}
+      </text>
+
+      <!-- Bottom Zero-Peek Admin Isolation Strip -->
+      <rect x="8" y="228" width="414" height="34" rx="9" fill="var(--paper-2)" stroke="var(--line)" />
+      <text x="22" y="249" fill="var(--ink-2)" font-family="ui-monospace, monospace" font-size="9.5" font-weight="600">
+        {
+          isZh
+            ? 'ZERO-PEEK 隔离墙：管理员可管 SSO/配额/审计  |  ✗ 禁止读取私聊与草稿正文'
+            : 'ZERO-PEEK WALL: Admins manage SSO/Quotas/Audit  |  ✗ Zero access to DMs/Drafts'
+        }
+      </text>
+    </svg>
+  </div>
+</div>

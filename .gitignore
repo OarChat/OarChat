@@ -1,0 +1,50 @@
+# Environment secrets (Docker Compose, backup scripts & local overrides)
+.env
+.env.*
+*.env
+!.env.example
+!*.env.example
+!*.env.*.example
+backend/.data/
+
+# Keys, certificates, signing material & commercial license tokens
+*.p8
+*.p12
+*.pem
+*.key
+*.jks
+*.keystore
+*.mobileprovision
+*.oar-license
+
+# Local databases
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+
+# Rust
+target/
+apps/target/
+apps/*/target/
+backend/target/
+
+# Native Shell (NSH) & release build artifacts
+/dist/
+apps/*/.nsh/
+apps/*/dist/
+apps/oarchat/ext/*/.nsh/
+
+# OS & editors
+.DS_Store
+Thumbs.db
+*.log
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+
+# Python bytecode
+__pycache__/
+*.pyc

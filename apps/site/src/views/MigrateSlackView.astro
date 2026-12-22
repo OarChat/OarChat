@@ -1,0 +1,202 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+import CopyCodeBlock from '../components/CopyCodeBlock.astro';
+import MigrationFlowDiagram from '../components/MigrationFlowDiagram.astro';
+import { MIGRATE_SLACK_PAGE } from '../data/growthPages';
+import { UI_COPY } from '../lib/i18n';
+import {
+  buildBreadcrumbNode,
+  buildCoreGraph,
+  buildFaqNode,
+  buildHowToNode,
+  buildTechArticleNode,
+  wrapJsonLdGraph,
+} from '../lib/seo';
+import { SITE_URL, localizePath, type Locale } from '../lib/site';
+
+interface Props {
+  locale: Locale;
+}
+
+const { locale } = Astro.props;
+const isZh = locale === 'zh';
+const data = MIGRATE_SLACK_PAGE[locale];
+const copy = UI_COPY[locale];
+const origin = Astro.site?.origin ?? SITE_URL;
+const canonicalPath = localizePath('/migrate/from-slack/', locale);
+const canonicalUrl = new URL(canonicalPath, origin).toString();
+const markdownPath = '/migrate/from-slack.md';
+
+const jsonLd = wrapJsonLdGraph([
+  ...buildCoreGraph(locale, origin),
+  buildHowToNode({
+    name: data.h1,
+    description: data.verdict,
+    steps: data.steps.map((s) => ({ name: s.name, text: s.text })),
+    locale,
+  }),
+  buildTechArticleNode({
+    headline: data.title,
+    description: data.description,
+    url: canonicalUrl,
+    locale,
+    origin,
+  }),
+  buildBreadcrumbNode([
+    { name: copy.common.home, url: new URL(localizePath('/', locale), origin).toString() },
+    { name: isZh ? '从 Slack 搬家指南' : 'Migrate From Slack', url: canonicalUrl },
+  ]),
+  buildFaqNode(data.faqs, locale),
+]);
+---
+
+<BaseLayout
+  title={data.title}
+  description={data.description}
+  locale={locale}
+  canonicalPath={canonicalPath}
+  ogType="article"
+  markdownPath={markdownPath}
+  jsonLd={jsonLd}
+>
+  <article>
+    <section class="page-hero">
+      <div class="shell">
+        <nav aria-label="Breadcrumb" style="font-size: 12.5px; color: var(--ink-3); margin-bottom: 18px;">
+          <a href={localizePath('/', locale)}>{copy.common.home}</a> /
+          <span style="color: var(--ink);">{isZh ? '从 Slack 搬家指南' : 'Migrate From Slack'}</span>
+        </nav>
+
+        <div class="section-kicker hero-enter hero-enter-1">{data.eyebrow}</div>
+        <h1 class="page-title hero-enter hero-enter-2" style="text-wrap: balance;">{data.h1}</h1>
+
+        <aside class="verdict-box hero-enter hero-enter-3" style="margin-top: 24px;" aria-label={copy.common.verdict}>
+          <div class="verdict-label">{copy.common.verdict}</div>
+          <p style="margin: 0; font-size: 15px; color: var(--ink-2); line-height: 1.72;">{data.verdict}</p>
+        </aside>
+
+        <div style="margin-top: 24px;">
+          <MigrationFlowDiagram locale={locale} />
+        </div>
+      </div>
+    </section>
+
+    <section class="band-ruled" aria-labelledby="transfer-heading">
+      <div class="shell" data-reveal>
+        <div class="section-kicker">{isZh ? '无损迁移清单' : 'What Transfers Cleanly'}</div>
+        <h2 id="transfer-heading" class="section-heading" style="margin-bottom: 20px;">
+          {isZh ? '从 Slack 导出搬家后，哪些历史数据会完整保留？' : 'Everything preserved when moving from Slack to OarChat'}
+        </h2>
+
+        <div class="table-wrap">
+          <table class="spec-table">
+            <thead>
+              <tr>
+                <th>{isZh ? '工作区数据项' : 'Workspace Data'}</th>
+                <th>{isZh ? '迁移状态' : 'Status'}</th>
+                <th>{isZh ? '详细说明' : 'Details'}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {
+                data.transfers.map((t) => (
+                  <tr>
+                    <td><strong>{t.item}</strong></td>
+                    <td class="col-oarchat"><strong>{t.status}</strong></td>
+                    <td>{t.detail}</td>
+                  </tr>
+                ))
+              }
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="band-ruled" aria-labelledby="steps-heading">
+      <div class="shell" data-reveal>
+        <div class="section-kicker">{isZh ? '四步实操流程' : '4-Step Walkthrough'}</div>
+        <h2 id="steps-heading" class="section-heading" style="margin-bottom: 24px;">
+          {isZh ? '一个下午完成全员平滑切换' : 'Complete your Slack migration in one afternoon'}
+        </h2>
+
+        <div style="display: grid; gap: 18px;">
+          {
+            data.steps.map((s) => (
+              <div class="hairline-cell" style="border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--paper);">
+                <div class="mono" style="font-size: 11px; font-weight: 600; color: var(--accent); margin-bottom: 8px;">
+                  STEP {s.step}
+                </div>
+                <h3 style="margin: 0 0 10px; font-size: 18px; letter-spacing: -0.02em;">{s.name}</h3>
+                <p style="margin: 0; font-size: 14.5px; color: var(--ink-2); line-height: 1.68;">{s.text}</p>
+                {s.code && (
+                  <div style="margin-top: 16px;">
+                    <CopyCodeBlock
+                      code={s.code}
+                      label="bash"
+                      copyLabel={copy.common.copyCommand}
+                      copiedLabel={copy.common.copied}
+                    />
+                  </div>
+                )}
+              </div>
+            ))
+          }
+        </div>
+
+        <aside class="verdict-box" style="margin-top: 28px;">
+          <div class="verdict-label">{isZh ? '零平台锁定承诺' : 'ZERO LOCK-IN GUARANTEE'}</div>
+          <h3 style="margin: 4px 0 8px; font-size: 17px;">{data.lockinTitle}</h3>
+          <p style="margin: 0; font-size: 14.5px; color: var(--ink-2); line-height: 1.68;">{data.lockinBody}</p>
+        </aside>
+      </div>
+    </section>
+
+    <section class="band-ruled">
+      <div class="shell">
+        <div class="faq-centered" data-reveal>
+          <div class="faq-centered-head">
+            <div class="section-kicker" style="justify-content: center;">FAQ</div>
+            <h2 class="section-heading" style="margin-bottom: 0;">
+              {isZh ? '关于 Slack 导出与迁移的常见问题' : 'Slack Export & Migration FAQ'}
+            </h2>
+          </div>
+          <div class="faq-list">
+            {
+              data.faqs.map((item, i) => (
+                <details class="faq-item" open={i === 0}>
+                  <summary>{item.question}</summary>
+                  <p class="faq-answer">{item.answer}</p>
+                </details>
+              ))
+            }
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="band-ruled cta-band">
+      <div class="shell" data-reveal>
+        <h2 class="section-heading" style="margin-bottom: 12px;">
+          {isZh ? '现在把你们的 Slack 历史永久留在自己手里' : 'Keep your team history forever—starting today'}
+        </h2>
+        <div style="display: flex; justify-content: center; gap: 10px; flex-wrap: wrap; margin-top: 22px;">
+          <button
+            type="button"
+            class="btn btn-primary"
+            data-open-cloud-dialog={isZh ? 'Cloud Free · 免费创建并导入 Slack 历史' : 'Cloud Free · Create Workspace & Import Slack'}
+          >
+            <span>{isZh ? '免费创建并导入 Slack' : 'Create Cloud Free & Import'}</span>
+            <span class="btn-arrow" aria-hidden="true">→</span>
+          </button>
+          <a href={localizePath('/tools/slack-cost-calculator/', locale)} class="btn">
+            {isZh ? '先算算一年能省多少钱' : 'Calculate Slack Savings'}
+          </a>
+          <a href={localizePath('/docs/', locale)} class="btn btn-ghost">
+            {isZh ? 'AGPLv3 开源私有部署文档' : 'AGPLv3 Self-Host Docs'}
+          </a>
+        </div>
+      </div>
+    </section>
+  </article>
+</BaseLayout>
