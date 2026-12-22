@@ -237,7 +237,16 @@ const copy = isZh
     width: 100%;
     accent-color: var(--brand-surface);
     cursor: pointer;
-    height: 6px;
+    height: 28px;
+    margin: 0;
+    background: transparent;
+  }
+
+  .tco-field input[type='range']::-webkit-slider-thumb {
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    cursor: pointer;
   }
 
   .tco-presets {
@@ -247,8 +256,8 @@ const copy = isZh
   }
 
   .tco-preset-btn {
-    height: 28px;
-    padding: 0 10px;
+    height: 30px;
+    padding: 0 11px;
     border-radius: 999px;
     border: 1px solid var(--line-strong);
     background: var(--paper-2);
@@ -478,9 +487,64 @@ const copy = isZh
     }
   }
 
-  @media (max-width: 560px) {
+  @media (max-width: 680px) {
+    .tco-card {
+      padding: 20px 16px;
+    }
+    .tco-controls {
+      gap: 16px;
+    }
+    .tco-field input[type='range'] {
+      height: 36px;
+    }
+    .tco-field input[type='range']::-webkit-slider-thumb {
+      width: 26px;
+      height: 26px;
+    }
+    .tco-presets {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 6px;
+    }
+    .tco-preset-btn {
+      height: auto;
+      min-height: 44px;
+      padding: 0 6px;
+      border-radius: 10px;
+      font-size: 12.5px;
+      text-align: center;
+    }
     .tco-plan-group {
       grid-template-columns: 1fr;
+      gap: 8px;
+    }
+    .tco-plan-btn {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      min-height: 48px;
+      padding: 10px 14px;
+    }
+    .tco-sso-box {
+      padding: 14px;
+    }
+    .tco-sso-box input {
+      width: 20px;
+      height: 20px;
+    }
+    .tco-hero-box {
+      padding: 18px 16px;
+    }
+    .tco-bar-head {
+      flex-wrap: wrap;
+      gap: 3px 10px;
+    }
+  }
+
+  @media (max-width: 380px) {
+    .tco-presets {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
     }
   }
 </style>

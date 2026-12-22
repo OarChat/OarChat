@@ -152,7 +152,7 @@ const jsonLd = wrapJsonLdGraph([
           <h2 class="section-heading" style="margin-bottom: 0;">{data.stepsTitle}</h2>
         </div>
 
-        <div style="display: grid; gap: 20px;">
+        <div style="display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px;">
           {
             data.steps.map((step, idx) => (
               <div class="island" data-reveal data-delay={String(idx + 1)}>
@@ -183,7 +183,7 @@ const jsonLd = wrapJsonLdGraph([
               {
                 data.archPoints.map((pt) => (
                   <tr>
-                    <td style="width: 220px;"><strong>{pt.label}</strong></td>
+                    <td class="spec-key-col"><strong>{pt.label}</strong></td>
                     <td>{pt.value}</td>
                   </tr>
                 ))

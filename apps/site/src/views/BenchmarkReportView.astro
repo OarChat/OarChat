@@ -71,7 +71,7 @@ const jsonLd = wrapJsonLdGraph([
           <p style="margin: 0; font-size: 15px; color: var(--ink-2); line-height: 1.72;">{data.verdict}</p>
         </aside>
 
-        <div class="hairline-grid hero-enter hero-enter-4" style="grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); margin-top: 28px;">
+        <div class="hairline-grid hero-enter hero-enter-4" style="grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr)); margin-top: 28px;">
           {
             data.kpis.map((k) => (
               <div class="hairline-cell" data-spotlight>
@@ -147,7 +147,7 @@ const jsonLd = wrapJsonLdGraph([
           </div>
         </div>
 
-        <div class="hairline-grid" style="grid-template-columns: repeat(auto-fit, minmax(270px, 1fr));">
+        <div class="hairline-grid" style="grid-template-columns: repeat(auto-fit, minmax(min(270px, 100%), 1fr));">
           {
             data.whySlowPoints.map((pt, idx) => (
               <div class="hairline-cell" data-spotlight>
@@ -159,7 +159,7 @@ const jsonLd = wrapJsonLdGraph([
           }
         </div>
 
-        <div class="hairline-grid" style="grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); margin-top: 28px;">
+        <div class="hairline-grid" style="grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr)); margin-top: 28px;">
           <div class="hairline-cell">
             <div class="mono" style="font-size: 11px; font-weight: 600; color: var(--accent); margin-bottom: 10px;">
               METHODOLOGY

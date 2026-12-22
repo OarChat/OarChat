@@ -81,7 +81,7 @@ const jsonLd = wrapJsonLdGraph([
           {isZh ? '欧盟主权机房、跨云加密备份与零窥探架构' : 'EU-owned infrastructure, off-site backups & architectural privacy'}
         </h2>
 
-        <div class="hairline-grid" style="grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));">
+        <div class="hairline-grid" style="grid-template-columns: repeat(auto-fit, minmax(min(290px, 100%), 1fr));">
           {
             data.pillars.map((p, idx) => (
               <div class="hairline-cell" data-spotlight>
@@ -150,7 +150,7 @@ const jsonLd = wrapJsonLdGraph([
           {data.pushBody}
         </p>
 
-        <div class="hairline-grid" style="grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));">
+        <div class="hairline-grid" style="grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));">
           {
             data.pushSteps.map((st) => (
               <div class="hairline-cell" data-spotlight>

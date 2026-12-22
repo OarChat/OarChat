@@ -98,7 +98,7 @@ const jsonLd = wrapJsonLdGraph([
           {isZh ? '你们团队今天最想解决哪一个问题？' : 'Which problem are you actually trying to escape?'}
         </h2>
 
-        <div class="hairline-grid" style="grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));">
+        <div class="hairline-grid" style="grid-template-columns: repeat(auto-fit, minmax(min(290px, 100%), 1fr));">
           {
             data.scenarios.map((s) => (
               <div class="hairline-cell" data-spotlight>
@@ -192,7 +192,7 @@ const jsonLd = wrapJsonLdGraph([
                   <strong>{isZh ? '最适合：' : 'Best for: '}</strong>{o.bestFor}
                 </p>
 
-                <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px;">
+                <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr)); gap: 16px;">
                   <div>
                     <div class="mono" style="font-size: 10.5px; font-weight: 600; color: var(--green); margin-bottom: 8px;">
                       {isZh ? '核心优势' : 'STRENGTHS'}

@@ -155,7 +155,7 @@ const isCurrent = (targetBase: string) => {
 <html lang={localeMeta.htmlLang}>
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <title>{title}</title>
     <meta name="description" content={description} />
     <link rel="canonical" href={canonicalUrl} />
@@ -436,71 +436,74 @@ const isCurrent = (targetBase: string) => {
             aria-controls="mobile-drawer"
             aria-label={locale === 'zh' ? '打开导航菜单' : 'Toggle navigation menu'}
           >
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <svg class="menu-icon-open" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
               <path d="M4 7h16M4 12h16M4 17h16"></path>
+            </svg>
+            <svg class="menu-icon-close" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+              <path d="M6 6l12 12M18 6L6 18"></path>
             </svg>
           </button>
         </div>
       </div>
-
-      <div id="mobile-drawer" class="mobile-drawer" aria-label={copy.nav.ariaLabel}>
-        <nav class="mobile-drawer-nav">
-          <a
-            href={localizePath('/pricing/', locale)}
-            class="mobile-drawer-link"
-            aria-current={isCurrent('/pricing/') ? 'page' : undefined}
-          >
-            <span>{copy.nav.pricing}</span>
-            <span style="color: var(--ink-3);">→</span>
-          </a>
-          <a
-            href={localizePath('/compare/', locale)}
-            class="mobile-drawer-link"
-            aria-current={isCurrent('/compare/') ? 'page' : undefined}
-          >
-            <span>{copy.nav.compare}</span>
-            <span style="color: var(--ink-3);">→</span>
-          </a>
-          <a
-            href={localizePath('/tools/slack-cost-calculator/', locale)}
-            class="mobile-drawer-link"
-            aria-current={isCurrent('/tools/') ? 'page' : undefined}
-          >
-            <span>{copy.nav.calculator}</span>
-            <span style="color: var(--ink-3);">→</span>
-          </a>
-          <a
-            href={localizePath('/docs/', locale)}
-            class="mobile-drawer-link"
-            aria-current={isCurrent('/docs/') ? 'page' : undefined}
-          >
-            <span>{copy.nav.docs}</span>
-            <span style="color: var(--ink-3);">→</span>
-          </a>
-          <a
-            href={GITHUB_URL}
-            target="_blank"
-            rel="noopener noreferrer"
-            class="mobile-drawer-link"
-          >
-            <span>GitHub (AGPLv3)</span>
-            <span style="color: var(--ink-3);">↗</span>
-          </a>
-          <a href={SUPPORT_MAILTO} class="mobile-drawer-link">
-            <span>{locale === 'zh' ? '联系客服' : 'Contact Support'}</span>
-            <span class="mono" style="color: var(--accent); font-size: 12px;">{SUPPORT_EMAIL}</span>
-          </a>
-          <button
-            type="button"
-            class="btn btn-primary"
-            style="margin-top: 10px; min-height: 44px; width: 100%;"
-            data-open-cloud-dialog={locale === 'zh' ? 'Cloud Free · $0/月永久免费（5 GB 空间）' : 'Cloud Free · $0/mo Forever (5 GB EU Storage)'}
-          >
-            {copy.nav.cta}
-          </button>
-        </nav>
-      </div>
     </header>
+
+    <div id="mobile-drawer-backdrop" class="mobile-drawer-backdrop" aria-hidden="true"></div>
+    <div id="mobile-drawer" class="mobile-drawer" aria-label={copy.nav.ariaLabel} aria-hidden="true">
+      <nav class="mobile-drawer-nav">
+        <a
+          href={localizePath('/pricing/', locale)}
+          class="mobile-drawer-link"
+          aria-current={isCurrent('/pricing/') ? 'page' : undefined}
+        >
+          <span>{copy.nav.pricing}</span>
+          <span class="mobile-drawer-chevron" aria-hidden="true">→</span>
+        </a>
+        <a
+          href={localizePath('/compare/', locale)}
+          class="mobile-drawer-link"
+          aria-current={isCurrent('/compare/') ? 'page' : undefined}
+        >
+          <span>{copy.nav.compare}</span>
+          <span class="mobile-drawer-chevron" aria-hidden="true">→</span>
+        </a>
+        <a
+          href={localizePath('/tools/slack-cost-calculator/', locale)}
+          class="mobile-drawer-link"
+          aria-current={isCurrent('/tools/') ? 'page' : undefined}
+        >
+          <span>{copy.nav.calculator}</span>
+          <span class="mobile-drawer-chevron" aria-hidden="true">→</span>
+        </a>
+        <a
+          href={localizePath('/docs/', locale)}
+          class="mobile-drawer-link"
+          aria-current={isCurrent('/docs/') ? 'page' : undefined}
+        >
+          <span>{copy.nav.docs}</span>
+          <span class="mobile-drawer-chevron" aria-hidden="true">→</span>
+        </a>
+        <a
+          href={GITHUB_URL}
+          target="_blank"
+          rel="noopener noreferrer"
+          class="mobile-drawer-link"
+        >
+          <span>GitHub (AGPLv3)</span>
+          <span class="mobile-drawer-chevron" aria-hidden="true">↗</span>
+        </a>
+        <a href={SUPPORT_MAILTO} class="mobile-drawer-link">
+          <span>{locale === 'zh' ? '联系客服' : 'Contact Support'}</span>
+          <span class="mono" style="color: var(--accent); font-size: 12px;">{SUPPORT_EMAIL}</span>
+        </a>
+        <button
+          type="button"
+          class="btn btn-primary mobile-drawer-cta"
+          data-open-cloud-dialog={locale === 'zh' ? 'Cloud Free · $0/月永久免费（5 GB 空间）' : 'Cloud Free · $0/mo Forever (5 GB EU Storage)'}
+        >
+          {copy.nav.cta}
+        </button>
+      </nav>
+    </div>
 
     <main id="main-content" tabindex="-1">
       <slot />
@@ -1037,14 +1040,45 @@ const isCurrent = (targetBase: string) => {
           });
         }
 
-        // 6. Accessible mobile navigation drawer
+        // 6. Accessible overlay mobile navigation drawer with backdrop & scroll lock
         var menuBtn = document.getElementById('mobile-menu-toggle');
         var drawer = document.getElementById('mobile-drawer');
+        var drawerBackdrop = document.getElementById('mobile-drawer-backdrop');
+        function setDrawerOpen(open) {
+          if (!drawer) return;
+          drawer.classList.toggle('is-open', open);
+          drawer.setAttribute('aria-hidden', open ? 'false' : 'true');
+          if (drawerBackdrop) drawerBackdrop.classList.toggle('is-open', open);
+          if (menuBtn) menuBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+          document.documentElement.classList.toggle('drawer-open', open);
+        }
         if (menuBtn && drawer) {
           menuBtn.addEventListener('click', function () {
-            var open = drawer.classList.toggle('is-open');
-            menuBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+            setDrawerOpen(!drawer.classList.contains('is-open'));
           });
+          if (drawerBackdrop) {
+            drawerBackdrop.addEventListener('click', function () {
+              setDrawerOpen(false);
+            });
+          }
+          drawer.querySelectorAll('a').forEach(function (link) {
+            link.addEventListener('click', function () {
+              setDrawerOpen(false);
+            });
+          });
+          document.addEventListener('keydown', function (ev) {
+            if (ev.key === 'Escape' && drawer.classList.contains('is-open')) {
+              setDrawerOpen(false);
+              menuBtn.focus();
+            }
+          });
+          if (window.matchMedia) {
+            var desktopMq = window.matchMedia('(min-width: 761px)');
+            var onDesktopMq = function (ev) {
+              if (ev.matches && drawer.classList.contains('is-open')) setDrawerOpen(false);
+            };
+            if (desktopMq.addEventListener) desktopMq.addEventListener('change', onDesktopMq);
+          }
         }
 
         // 7. Cookie-Free Privacy-First Conversion & AI-Referrer Dispatcher (Zero PII, Zero Cookies)
@@ -1126,8 +1160,7 @@ const isCurrent = (targetBase: string) => {
             path: window.location.pathname,
           });
           if (drawer && drawer.classList.contains('is-open')) {
-            drawer.classList.remove('is-open');
-            if (menuBtn) menuBtn.setAttribute('aria-expanded', 'false');
+            setDrawerOpen(false);
           }
           setTimeout(function () {
             if (dialogEmail) dialogEmail.focus();

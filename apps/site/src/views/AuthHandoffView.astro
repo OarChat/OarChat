@@ -230,7 +230,7 @@ const c = COPY[kind][locale];
   canonicalPath={canonicalPath}
   noindex={true}
 >
-  <section class="shell" style="max-width: 540px; padding: 64px 24px;">
+  <section class="shell auth-handoff-shell">
     <div
       class="island"
       id="auth-handoff-card"
@@ -298,7 +298,8 @@ const c = COPY[kind][locale];
                   name="token"
                   type="text"
                   required
-                  style="height: 38px; padding: 0 11px; border-radius: 8px; border: 1px solid var(--line-strong); background: var(--paper-3); color: var(--ink); font-family: monospace;"
+                  class="oc-dialog-input mono"
+                  style="background: var(--paper-3);"
                 />
               </div>
               {hasApi && (
@@ -312,7 +313,8 @@ const c = COPY[kind][locale];
                     required
                     autocomplete="new-password"
                     placeholder={COPY.reset[locale].passwordPlaceholder}
-                    style="height: 38px; padding: 0 11px; border-radius: 8px; border: 1px solid var(--line-strong); background: var(--paper); color: var(--ink);"
+                    class="oc-dialog-input"
+                    style="background: var(--paper);"
                   />
                 </div>
               )}
