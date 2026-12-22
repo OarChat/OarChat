@@ -37,7 +37,7 @@ nsh-updater = { version = "=0.10.1" }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 futures-util = "0.3"
 tokio = { version = "1", features = ["sync", "time"] }
-tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 ureq = { version = "~3.5.2", features = ["platform-verifier", "socks-proxy"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
