@@ -1,12 +1,13 @@
 {
   "name": "OarChat",
   "id": "com.omachat.omachatApp",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "icon": "assets/brand/oarchat-app-icon.svg",
   "rust": ".",
   "root": "OarChatRoot",
   "updater": {
-    "github": "OarChat/OarChat"
+    "github": "OarChat/OarChat",
+    "publicKey": "Bg/waAazy9NHwqmRPPS+1FzWGhjzyh9vie9WnFJdA1Q="
   },
   "ios": {
     "id": "com.oarchat.app",

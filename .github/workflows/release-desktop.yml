@@ -220,6 +220,8 @@ jobs:
           MATRIX_ARCH: ${{ matrix.arch }}
           RELEASE_VERSION: ${{ needs.prepare-release.outputs.version }}
           MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          OARCHAT_API_BASE_URL: 'https://api.oarchat.com'
+          OARCHAT_API_CN_BASE_URL: ${{ secrets.OARCHAT_API_CN_BASE_URL }}
         run: |
           set -euo pipefail
           OUT_DIR="${RUNNER_TEMP}/oarchat-dist"

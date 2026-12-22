@@ -1,0 +1,143 @@
+name: Release Android (Signed APK)
+
+on:
+  release:
+    types:
+      - published
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing GitHub Release tag (e.g. v1.0.1)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-android-${{ github.event.inputs.tag || github.event.release.tag_name }}
+  cancel-in-progress: false
+
+env:
+  NSH_VERSION: '0.10.1'
+  RUST_TOOLCHAIN: '1.99.1'
+  CARGO_TERM_COLOR: always
+
+jobs:
+  package-android:
+    name: Build & Upload Signed Android APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Resolve release tag
+        id: resolve
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG}"
+          else
+            TAG="${RELEASE_TAG}"
+          fi
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$ ]]; then
+            echo "::error::Invalid release tag format: ${TAG}"
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version=${TAG#v}" >> "${GITHUB_OUTPUT}"
+
+      - name: Checkout release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.resolve.outputs.tag }}
+          fetch-depth: 1
+
+      - name: Install Rust toolchain (Android targets)
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - name: Setup Java 17
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Cache Cargo artifacts (release android)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            apps -> apps/target
+          shared-key: release-android
+          cache-on-failure: true
+
+      - name: Install prebuilt NSH CLI
+        uses: ./.github/actions/install-nsh
+        with:
+          version: ${{ env.NSH_VERSION }}
+
+      - name: Package OarChat Android APK
+        shell: bash
+        working-directory: apps/oarchat
+        env:
+          RELEASE_TAG: ${{ steps.resolve.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.resolve.outputs.version }}
+          OARCHAT_API_BASE_URL: 'https://api.oarchat.com'
+          OARCHAT_API_CN_BASE_URL: ${{ secrets.OARCHAT_API_CN_BASE_URL }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="${RUNNER_TEMP}/oarchat-android-dist"
+          mkdir -p "${OUT_DIR}"
+
+          if [ -z "${ANDROID_NDK_HOME:-}" ] && [ -n "${ANDROID_NDK_LATEST_HOME:-}" ]; then
+            export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME}"
+          fi
+
+          ARGS=(
+            --target android
+            --id com.omachat.omachat_app
+            --app-version "${RELEASE_VERSION}"
+            --format apk
+            -o "${OUT_DIR}"
+          )
+
+          KEYSTORE_FILE="${RUNNER_TEMP}/oarchat-release.jks"
+          trap 'rm -f "${KEYSTORE_FILE}"' EXIT
+          if [ -n "${ANDROID_KEYSTORE_BASE64}" ] && [ -n "${ANDROID_KEYSTORE_PASSWORD}" ] && [ -n "${ANDROID_KEY_ALIAS}" ]; then
+            umask 077
+            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 -d > "${KEYSTORE_FILE}"
+            export NSH_KEYSTORE_PASSWORD="${ANDROID_KEYSTORE_PASSWORD}"
+            ARGS+=(--keystore "${KEYSTORE_FILE}" --key-alias "${ANDROID_KEY_ALIAS}")
+          else
+            echo "::warning::ANDROID_KEYSTORE_* secrets not configured; falling back to debug keystore."
+          fi
+
+          nsh package "${ARGS[@]}" .
+          shopt -s nullglob
+          APKS=("${OUT_DIR}"/*.apk)
+          if [ "${#APKS[@]}" -ne 1 ]; then
+            echo "::error::Expected 1 APK in ${OUT_DIR}, found ${#APKS[@]}"
+            ls -la "${OUT_DIR}"
+            exit 1
+          fi
+          mv "${APKS[0]}" "${OUT_DIR}/OarChat-${RELEASE_TAG}-android.apk"
+          ls -lh "${OUT_DIR}/OarChat-${RELEASE_TAG}-android.apk"
+
+      - name: Upload signed APK to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release upload "${RELEASE_TAG}" \
+            "${RUNNER_TEMP}/oarchat-android-dist/OarChat-${RELEASE_TAG}-android.apk" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --clobber
