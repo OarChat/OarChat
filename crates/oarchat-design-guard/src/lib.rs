@@ -749,6 +749,7 @@ fn walk_repo_text_files(dir: &Path, out: &mut Vec<PathBuf>) {
                     | "node_modules"
                     | "dist"
                     | ".astro"
+                    | ".wrangler"
                     | ".data"
                     | ".zcode"
                     | "__pycache__"

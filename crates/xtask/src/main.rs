@@ -43,10 +43,21 @@ fn main() -> Result<()> {
         Some("verify-seo") => verify_seo(&dir_or("apps/site/dist")),
         Some("ops-manifest") => generate_ops_manifest(&dir_or("backend/assets/ops_console_dist")),
         Some("ops-verify") => verify_ops_manifest(&dir_or("backend/assets/ops_console_dist")),
-        Some("visual-check") => run_visual_check(args.get(1).map(Path::new)),
+        Some("visual-check") => {
+            let mut skip_tests = false;
+            let mut compare_dir: Option<&Path> = None;
+            for arg in args.iter().skip(1) {
+                if arg == "--skip-tests" {
+                    skip_tests = true;
+                } else if compare_dir.is_none() {
+                    compare_dir = Some(Path::new(arg));
+                }
+            }
+            run_visual_check(compare_dir, skip_tests)
+        }
         _ => {
             eprintln!(
-                "Usage: cargo run -p xtask -- <site-build [dist]|verify-seo [dist]|ops-manifest [dist]|ops-verify [dist]|visual-check [compare_dir]>"
+                "Usage: cargo run -p xtask -- <site-build [dist]|verify-seo [dist]|ops-manifest [dist]|ops-verify [dist]|visual-check [--skip-tests] [compare_dir]>"
             );
             std::process::exit(2);
         }
@@ -427,7 +438,7 @@ pub fn compute_ssim_and_delta(
     }
 }
 
-fn run_visual_check(compare_dir: Option<&Path>) -> Result<()> {
+fn run_visual_check(compare_dir: Option<&Path>, skip_tests: bool) -> Result<()> {
     let root = repo_root();
     let (b_dir, nsh_dir, inv) = (
         root.join("tests/visual_baselines/flutter_goldens"),
@@ -554,15 +565,22 @@ fn run_visual_check(compare_dir: Option<&Path>) -> Result<()> {
         }
     }
 
-    run_cmd(
-        "cargo",
-        "test --manifest-path apps/Cargo.toml -p oarchat -p oarchat-views -p oarchat-ui",
-        &root,
-        "headless parity suite",
-    )?;
+    if !skip_tests {
+        run_cmd(
+            "cargo",
+            "test --manifest-path apps/Cargo.toml -p oarchat -p oarchat-views -p oarchat-ui",
+            &root,
+            "headless parity suite",
+        )?;
+    }
     println!(
-        "visual-check PASSED ({png_count} archived goldens + {} NSH pixel baselines verified, {ratio:.2}% shared desktop+mobile code, <=0.5pt geometry + IME + EN zero-CJK parity suite green).",
-        REQUIRED_NSH_BASELINES.len()
+        "visual-check PASSED ({png_count} archived goldens + {} NSH pixel baselines verified, {ratio:.2}% shared desktop+mobile code{}).",
+        REQUIRED_NSH_BASELINES.len(),
+        if skip_tests {
+            ", headless parity suite deferred"
+        } else {
+            ", <=0.5pt geometry + IME + EN zero-CJK parity suite green"
+        }
     );
     Ok(())
 }

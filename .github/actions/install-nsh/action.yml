@@ -1,0 +1,155 @@
+name: Install Prebuilt NSH CLI
+description: >-
+  Installs the exact pinned prebuilt NSH CLI release binary with SHA-256
+  checksum verification and GitHub Actions caching (~1.5s cold, ~0.5s warm)
+  instead of compiling nsh-cli from source (~11m).
+
+inputs:
+  version:
+    description: NSH release version without leading 'v' (e.g. 0.10.1)
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve NSH platform asset
+      id: meta
+      shell: bash
+      env:
+        NSH_VERSION: ${{ inputs.version }}
+        RUNNER_OS: ${{ runner.os }}
+        RUNNER_ARCH: ${{ runner.arch }}
+        TOOL_CACHE: ${{ runner.tool_cache }}
+      run: |
+        set -euo pipefail
+        case "${RUNNER_OS}/${RUNNER_ARCH}" in
+          Linux/X64)     asset="nsh-linux-x86_64.tar.gz" ;;
+          Linux/ARM64)   asset="nsh-linux-arm64.tar.gz" ;;
+          macOS/ARM64)   asset="nsh-macos-arm64.tar.gz" ;;
+          macOS/X64)     asset="nsh-macos-x86_64.tar.gz" ;;
+          Windows/X64)   asset="nsh-windows-x86_64.zip" ;;
+          Windows/ARM64) asset="nsh-windows-arm64.zip" ;;
+          *)
+            echo "::error::Unsupported runner platform for prebuilt NSH: ${RUNNER_OS}/${RUNNER_ARCH}"
+            exit 1
+            ;;
+        esac
+        if [ "${RUNNER_OS}" = "Windows" ]; then
+          install_dir="${TOOL_CACHE}\\oarchat-nsh\\v${NSH_VERSION}"
+        else
+          install_dir="${TOOL_CACHE}/oarchat-nsh/v${NSH_VERSION}"
+        fi
+        {
+          echo "asset=${asset}"
+          echo "install_dir=${install_dir}"
+          echo "cache_key=nsh-prebuilt-v${NSH_VERSION}-${RUNNER_OS}-${RUNNER_ARCH}"
+        } >> "${GITHUB_OUTPUT}"
+
+    - name: Restore cached NSH CLI
+      id: cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.meta.outputs.install_dir }}
+        key: ${{ steps.meta.outputs.cache_key }}
+
+    - name: Download and verify prebuilt NSH CLI (Unix)
+      if: steps.cache.outputs.cache-hit != 'true' && runner.os != 'Windows'
+      shell: bash
+      env:
+        NSH_VERSION: ${{ inputs.version }}
+        ASSET: ${{ steps.meta.outputs.asset }}
+        INSTALL_DIR: ${{ steps.meta.outputs.install_dir }}
+      run: |
+        set -euo pipefail
+        BASE_URL="https://github.com/longbridge/nsh/releases/download/v${NSH_VERSION}"
+        WORK="$(mktemp -d)"
+        trap 'rm -rf "${WORK}"' EXIT
+
+        curl -fsSL --retry 3 --retry-delay 2 "${BASE_URL}/${ASSET}" -o "${WORK}/${ASSET}"
+        curl -fsSL --retry 3 --retry-delay 2 "${BASE_URL}/${ASSET}.sha256" -o "${WORK}/${ASSET}.sha256"
+
+        (
+          cd "${WORK}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum -c "${ASSET}.sha256"
+          else
+            shasum -a 256 -c "${ASSET}.sha256"
+          fi
+        )
+
+        tar -xzf "${WORK}/${ASSET}" -C "${WORK}"
+        test -x "${WORK}/nsh/bin/nsh"
+        mkdir -p "$(dirname "${INSTALL_DIR}")"
+        rm -rf "${INSTALL_DIR}"
+        mv "${WORK}/nsh" "${INSTALL_DIR}"
+
+    - name: Download and verify prebuilt NSH CLI (Windows)
+      if: steps.cache.outputs.cache-hit != 'true' && runner.os == 'Windows'
+      shell: pwsh
+      env:
+        NSH_VERSION: ${{ inputs.version }}
+        ASSET: ${{ steps.meta.outputs.asset }}
+        INSTALL_DIR: ${{ steps.meta.outputs.install_dir }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $baseUrl = "https://github.com/longbridge/nsh/releases/download/v$env:NSH_VERSION"
+        $work = Join-Path $env:RUNNER_TEMP ("nsh-" + [IO.Path]::GetRandomFileName())
+        New-Item -ItemType Directory -Path $work | Out-Null
+        try {
+          $zip = Join-Path $work $env:ASSET
+          Invoke-WebRequest -UseBasicParsing -Uri "$baseUrl/$env:ASSET" -OutFile $zip
+          $sumRaw = (Invoke-WebRequest -UseBasicParsing -Uri "$baseUrl/$env:ASSET.sha256").Content
+          if ($sumRaw -is [byte[]]) { $sumRaw = [Text.Encoding]::ASCII.GetString($sumRaw) }
+          $expected = ($sumRaw.Trim() -split '\s+')[0].ToLowerInvariant()
+          $actual = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) {
+            throw "SHA-256 mismatch for ${env:ASSET}: expected $expected, got $actual"
+          }
+          Expand-Archive -Path $zip -DestinationPath $work
+          $extracted = Join-Path $work 'nsh'
+          if (-not (Test-Path (Join-Path $extracted 'bin\nsh.exe'))) {
+            throw "Prebuilt archive $env:ASSET missing nsh\bin\nsh.exe"
+          }
+          $parent = Split-Path -Parent $env:INSTALL_DIR
+          New-Item -ItemType Directory -Force -Path $parent | Out-Null
+          if (Test-Path $env:INSTALL_DIR) { Remove-Item -Recurse -Force $env:INSTALL_DIR }
+          Move-Item -Path $extracted -Destination $env:INSTALL_DIR
+        } finally {
+          Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
+        }
+
+    - name: Expose NSH CLI on PATH and verify version (Unix)
+      if: runner.os != 'Windows'
+      shell: bash
+      env:
+        NSH_VERSION: ${{ inputs.version }}
+        INSTALL_DIR: ${{ steps.meta.outputs.install_dir }}
+      run: |
+        set -euo pipefail
+        echo "${INSTALL_DIR}/bin" >> "${GITHUB_PATH}"
+        export PATH="${INSTALL_DIR}/bin:${PATH}"
+        ver="$(nsh --version)"
+        echo "Installed NSH CLI: ${ver}"
+        case "${ver}" in
+          *"${NSH_VERSION}"*) ;;
+          *)
+            echo "::error::Expected NSH ${NSH_VERSION}, got '${ver}'"
+            exit 1
+            ;;
+        esac
+
+    - name: Expose NSH CLI on PATH and verify version (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        NSH_VERSION: ${{ inputs.version }}
+        INSTALL_DIR: ${{ steps.meta.outputs.install_dir }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $binDir = Join-Path $env:INSTALL_DIR 'bin'
+        $binDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+        $ver = & (Join-Path $binDir 'nsh.exe') --version
+        Write-Host "Installed NSH CLI: $ver"
+        if ($ver -notlike "*$env:NSH_VERSION*") {
+          throw "Expected NSH $env:NSH_VERSION, got '$ver'"
+        }

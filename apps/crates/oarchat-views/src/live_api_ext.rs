@@ -11169,7 +11169,7 @@ compact_items! {
         {
             let ss = web_session_storage()?;
             let raw = ss.get_item("oarchat.oauth.pkce").ok().flatten()?;
-            return serde_json::from_str(&raw).ok();
+            serde_json::from_str(&raw).ok()
         }
         #[cfg(not(target_arch = "wasm32"))]
         None
@@ -11193,11 +11193,10 @@ compact_items! {
         #[cfg(target_arch = "wasm32")]
         {
             let ss = web_session_storage()?;
-            return ss
-                .get_item("oarchat.sso.verifier")
+            ss.get_item("oarchat.sso.verifier")
                 .ok()
                 .flatten()
-                .filter(|v| !v.trim().is_empty());
+                .filter(|v| !v.trim().is_empty())
         }
         #[cfg(not(target_arch = "wasm32"))]
         None

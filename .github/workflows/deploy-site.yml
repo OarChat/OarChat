@@ -1,0 +1,84 @@
+name: Deploy Website (Cloudflare Pages)
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'apps/site/**'
+      - 'scripts/install.sh'
+      - 'crates/xtask/**'
+      - '.github/workflows/deploy-site.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  deployments: write
+
+concurrency:
+  group: deploy-site-main
+  cancel-in-progress: false
+
+env:
+  RUST_TOOLCHAIN: '1.99.1'
+  PUBLIC_SITE_URL: 'https://oarchat.com'
+  PUBLIC_API_BASE_URL: 'https://api.oarchat.com'
+  PUBLIC_GITHUB_URL: 'https://github.com/OarChat/OarChat'
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  deploy:
+    name: Build, Verify SEO/GEO & Deploy to Cloudflare Pages
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - name: Cache Cargo artifacts (site xtask)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: site-xtask
+          cache-on-failure: true
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: apps/site/package-lock.json
+
+      - name: Build production static site & run full SEO/GEO verification
+        run: |
+          npm --prefix apps/site ci
+          npm --prefix apps/site run build
+          cargo run --locked -p xtask -- verify-seo
+
+      - name: Check Cloudflare deploy credentials
+        id: cf-creds
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -n "${CF_TOKEN}" ] && [ -n "${CF_ACCOUNT}" ]; then
+            echo "ready=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "ready=false" >> "${GITHUB_OUTPUT}"
+            echo "::notice::CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID secret is not set; skipped automatic Cloudflare Pages deployment."
+          fi
+
+      - name: Deploy apps/site to Cloudflare Pages (oarchat)
+        if: steps.cf-creds.outputs.ready == 'true'
+        uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4.1.3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          workingDirectory: apps/site
+          command: pages deploy dist --project-name=oarchat --branch=main --commit-dirty=true

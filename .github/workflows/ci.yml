@@ -5,87 +5,561 @@ on:
   push:
     branches:
       - main
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # Cancel stale PR runs immediately, but let `main` runs finish so shared caches warm cleanly.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   NSH_VERSION: '0.10.1'
   RUST_TOOLCHAIN: '1.99.1'
+  GITLEAKS_VERSION: '8.30.1'
   CARGO_TERM_COLOR: always
+  # Disable incremental compilation in CI (cannot be shared across runners and bloats caches 2-3x).
+  CARGO_INCREMENTAL: '0'
+  # Line tables preserve panic stack traces while shrinking debug artifacts and caches by ~65%.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+  # Target-scoped mold linker flags: accelerates Linux linking 5-15x without leaking into wasm32.
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: '-C link-arg=-fuse-ld=mold'
+  CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: '-C link-arg=-fuse-ld=mold'
 
 jobs:
-  rust-and-nsh:
-    name: Rust Lint, Ops Verify & Tests
-    runs-on: ubuntu-24.04
+  changes:
+    name: Detect Changed Scopes
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    outputs:
+      ci_core: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.ci_core == 'true' }}
+      guards: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.guards == 'true' }}
+      backend: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.backend == 'true' }}
+      apps: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.apps == 'true' }}
+      cross_platform: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.cross_platform == 'true' }}
+      site: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.site == 'true' }}
+      docker: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.docker == 'true' }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        if: github.event_name != 'workflow_dispatch'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Classify modified paths
+        if: github.event_name != 'workflow_dispatch'
+        id: filter
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          filters: |
+            ci_core:
+              - '.github/workflows/ci.yml'
+              - '.github/actions/**'
+              - 'Makefile'
+              - 'deny.toml'
+            guards:
+              - 'crates/**'
+              - 'backend/**'
+              - 'apps/**'
+              - '!apps/site/**'
+              - 'tests/visual_baselines/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+            backend:
+              - 'backend/**'
+              - 'crates/oarchat-protocol/**'
+              - 'crates/oarchat-license/**'
+              - 'crates/oarchat-push-relay/**'
+              - 'crates/oarchat-design-guard/**'
+              - 'crates/xtask/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+            apps:
+              - 'apps/**'
+              - '!apps/site/**'
+              - 'crates/oarchat-protocol/**'
+              - 'tests/visual_baselines/**'
+            cross_platform:
+              - 'apps/oarchat/**'
+              - 'apps/Cargo.toml'
+              - 'apps/Cargo.lock'
+              - 'crates/oarchat-protocol/**'
+            site:
+              - 'apps/site/**'
+              - 'scripts/install.sh'
+              - 'crates/xtask/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+            docker:
+              - 'backend/Dockerfile'
+              - 'docker-compose.yml'
+              - 'infra/docker-compose.yml'
+              - 'deploy/**'
+              - '.dockerignore'
+              - 'backend/Cargo.toml'
+              - 'backend/assets/ops_console_dist/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+
+  security:
+    name: Security (Gitleaks & Cargo Deny)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Install cargo-deny (prebuilt)
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        with:
+          tool: cargo-deny
+
+      - name: Restore cached gitleaks binary
+        id: gitleaks-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/gitleaks-ci
+          key: gitleaks-v${{ env.GITLEAKS_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Download and verify gitleaks
+        if: steps.gitleaks-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          case "${{ runner.arch }}" in
+            ARM64) asset="gitleaks_${GITLEAKS_VERSION}_linux_arm64.tar.gz"; sha="e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080" ;;
+            X64)   asset="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz";   sha="551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb" ;;
+            *)     echo "::error::Unsupported arch ${{ runner.arch }}"; exit 1 ;;
+          esac
+          work="$(mktemp -d)"
+          trap 'rm -rf "${work}"' EXIT
+          curl -fsSL --retry 3 --retry-delay 2 \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${asset}" \
+            -o "${work}/${asset}"
+          printf '%s  %s\n' "${sha}" "${work}/${asset}" | sha256sum -c -
+          mkdir -p ~/.local/gitleaks-ci
+          tar -xzf "${work}/${asset}" -C ~/.local/gitleaks-ci gitleaks
+          chmod +x ~/.local/gitleaks-ci/gitleaks
+
+      - name: Scan git history for leaked secrets
+        run: ~/.local/gitleaks-ci/gitleaks git --no-banner --redact --config .gitleaks.toml
+
+      - name: Audit Cargo advisories, licenses, and sources (root & apps)
+        run: |
+          cargo-deny --config deny.toml check
+          cargo-deny --config deny.toml --manifest-path apps/Cargo.toml check
+
+  fmt-and-guards:
+    name: Format, Ops Verify, Visual Baselines & Design Guard
+    needs: changes
+    if: needs.changes.outputs.ci_core == 'true' || needs.changes.outputs.guards == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt
+
+      - name: Check formatting (root & apps)
+        run: make fmt-check
+
+      - name: Install mold and cargo-nextest (prebuilt)
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        with:
+          tool: mold,cargo-nextest
+
+      - name: Ensure ld.mold symlink for GCC driver
+        run: |
+          mold_bin="$(command -v mold)"
+          mold_dir="$(dirname "${mold_bin}")"
+          test -e "${mold_dir}/ld.mold" || ln -sf "${mold_bin}" "${mold_dir}/ld.mold"
+
+      - name: Cache Cargo artifacts (guards)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: guards
+          cache-on-failure: true
+
+      - name: Verify embedded Ops Console manifest & WASM host-path hygiene
+        run: cargo run --locked -p xtask -- ops-verify backend/assets/ops_console_dist
+
+      - name: Verify visual baselines, SSIM floors & >=92% shared code ratio
+        run: cargo run --locked -p xtask -- visual-check --skip-tests
+
+      - name: Run oarchat-design-guard and xtask unit tests
+        run: cargo nextest run --locked -p oarchat-design-guard -p xtask
+
+  backend-check:
+    name: Backend Clippy, Contracts & Unit Tests
+    needs: changes
+    if: needs.changes.outputs.ci_core == 'true' || needs.changes.outputs.backend == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: clippy
+
+      - name: Install mold and cargo-nextest (prebuilt)
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        with:
+          tool: mold,cargo-nextest
+
+      - name: Ensure ld.mold symlink for GCC driver
+        run: |
+          mold_bin="$(command -v mold)"
+          mold_dir="$(dirname "${mold_bin}")"
+          test -e "${mold_dir}/ld.mold" || ln -sf "${mold_bin}" "${mold_dir}/ld.mold"
+
+      - name: Cache Cargo artifacts (backend)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: backend
+          cache-on-failure: true
+
+      - name: Run Clippy across root workspace (unified require-ops-dist feature)
+        run: |
+          cargo clippy --locked -p oarchat-protocol -p oarchat-license -p oarchat-push-relay -p oarchat-design-guard -p xtask --all-targets -- -D warnings
+          cargo clippy --locked -p oarchat-server --features require-ops-dist --all-targets -- -D warnings
+
+      - name: Run protocol, license, push-relay, contract snapshot & backend unit tests
+        run: |
+          cargo nextest run --locked -p oarchat-protocol -p oarchat-license -p oarchat-push-relay
+          cargo nextest run --locked -p oarchat-server --features require-ops-dist --test contract_snapshots
+          cargo nextest run --locked -p oarchat-server --features require-ops-dist --lib -E 'not test(integration_tests)'
+
+  backend-integration:
+    name: Backend Integration (${{ matrix.shard }})
+    needs: changes
+    if: needs.changes.outputs.ci_core == 'true' || needs.changes.outputs.backend == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard:
+          - lib-db-redis
+          - e2e-suites
+    services:
+      postgres:
+        image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
+        env:
+          POSTGRES_USER: omachat
+          POSTGRES_PASSWORD: omachat-ci-test-password
+          POSTGRES_DB: omachat
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U omachat -d omachat"
+          --health-interval=3s
+          --health-timeout=3s
+          --health-retries=20
+      redis:
+        image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=3s
+          --health-timeout=3s
+          --health-retries=20
+    env:
+      TEST_DATABASE_URL: postgres://omachat:omachat-ci-test-password@127.0.0.1:5432/omachat
+      REDIS_URL: redis://127.0.0.1:6379
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - name: Install mold and cargo-nextest (prebuilt)
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        with:
+          tool: mold,cargo-nextest
+
+      - name: Ensure ld.mold symlink for GCC driver
+        run: |
+          mold_bin="$(command -v mold)"
+          mold_dir="$(dirname "${mold_bin}")"
+          test -e "${mold_dir}/ld.mold" || ln -sf "${mold_bin}" "${mold_dir}/ld.mold"
+
+      - name: Cache Cargo artifacts (backend-integration-${{ matrix.shard }})
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: backend-int-${{ matrix.shard }}
+          cache-on-failure: true
+
+      - name: Run lib PostgreSQL & Redis integration tests (166+ tests)
+        if: matrix.shard == 'lib-db-redis'
+        run: >-
+          cargo nextest run --locked --test-threads 4
+          -p oarchat-server --features require-ops-dist --lib
+          -E 'test(integration_tests) | test(pubsub_keepalive_preserves_single_delivery_on_live_redis)'
+
+      - name: Run E2E integration suites (billing, comm, ops_admin, wave3, wave4)
+        if: matrix.shard == 'e2e-suites'
+        run: >-
+          cargo nextest run --locked --test-threads 4
+          -p oarchat-server --features require-ops-dist
+          --test billing_integration
+          --test comm_integration
+          --test ops_admin_integration
+          --test wave3_integration
+          --test wave4_integration
+
+  apps-check:
+    name: NSH Apps Clippy & Headless Parity Tests
+    needs: changes
+    if: needs.changes.outputs.ci_core == 'true' || needs.changes.outputs.apps == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: clippy
+
+      - name: Install prebuilt NSH CLI
+        uses: ./.github/actions/install-nsh
+        with:
+          version: ${{ env.NSH_VERSION }}
+
+      - name: Install mold and cargo-nextest (prebuilt)
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        with:
+          tool: mold,cargo-nextest
+
+      - name: Ensure ld.mold symlink for GCC driver
+        run: |
+          mold_bin="$(command -v mold)"
+          mold_dir="$(dirname "${mold_bin}")"
+          test -e "${mold_dir}/ld.mold" || ln -sf "${mold_bin}" "${mold_dir}/ld.mold"
+
+      - name: Cache Cargo artifacts (apps)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            apps -> apps/target
+          shared-key: apps-native
+          cache-on-failure: true
+
+      - name: Verify NSH CLI version pin
+        run: make nsh-version-check
+
+      - name: Run Clippy across apps workspace
+        run: cargo clippy --locked --manifest-path apps/Cargo.toml --workspace --all-targets -- -D warnings
+
+      - name: Run all NSH workspace, contract roundtrip & headless visual parity tests
+        run: cargo nextest run --locked --manifest-path apps/Cargo.toml --workspace
+
+  wasm-check:
+    name: WASM32 Clippy (Protocol & Apps)
+    needs: changes
+    if: needs.changes.outputs.ci_core == 'true' || needs.changes.outputs.apps == 'true' || needs.changes.outputs.backend == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain (with wasm32)
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: wasm32-unknown-unknown
-          components: rustfmt, clippy
+          components: clippy
 
-      - name: Install Linux desktop dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libgtk-4-dev libsecret-1-dev libmpv-dev pkg-config
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+      - name: Cache Cargo artifacts (wasm32)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
             . -> target
             apps -> apps/target
+          shared-key: wasm32
+          cache-on-failure: true
 
-      - name: Install NSH CLI
+      - name: Check wasm32 cleanliness (oarchat-protocol & apps workspace)
         run: |
-          cargo install --locked --version "${NSH_VERSION}" nsh-cli
-          nsh --version
+          cargo clippy --locked -p oarchat-protocol --target wasm32-unknown-unknown -- -D warnings
+          cargo clippy --locked --manifest-path apps/Cargo.toml --workspace --target wasm32-unknown-unknown -- -D warnings
 
-      - name: Check formatting
-        run: make fmt-check
-
-      - name: Run lint, design guard, and ops-verify
-        run: make lint
-
-      - name: Run NSH, protocol, and wasm32 checks
-        run: make test-nsh
-
-      - name: Run license and push-relay tests
-        run: cargo test -p oarchat-license -p oarchat-push-relay
-
-      - name: Run contract snapshot tests
-        run: make test-contract
-
-      - name: Run backend unit tests (with require-ops-dist)
-        run: cargo test -p oarchat-server --features require-ops-dist --lib -- --skip integration_tests
-
-  site-seo:
-    name: Astro Site Build & SEO/GEO Gate
-    runs-on: ubuntu-24.04
+  cross-platform-check:
+    name: Cross-Platform Check (${{ matrix.label }})
+    needs: changes
+    if: needs.changes.outputs.ci_core == 'true' || needs.changes.outputs.cross_platform == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS arm64
+            os: macos-15
+          - label: Windows x86_64
+            os: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
+      - name: Cache Cargo artifacts (${{ matrix.os }})
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            apps -> apps/target
+          shared-key: cross-${{ matrix.os }}
+          cache-on-failure: true
+
+      - name: Compile-check platform-native client & oarchat-nshm bindings
+        shell: bash
+        run: >-
+          cargo check --locked --manifest-path apps/Cargo.toml
+          -p oarchat -p oarchat-nshm --all-targets
+
+  site-seo:
+    name: Astro Site Build & SEO/GEO Gate
+    needs: changes
+    if: needs.changes.outputs.ci_core == 'true' || needs.changes.outputs.site == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - name: Cache Cargo artifacts (site xtask)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: site-xtask
+          cache-on-failure: true
+
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           cache: 'npm'
           cache-dependency-path: apps/site/package-lock.json
 
       - name: Build static site and run SEO/GEO verification
-        run: make site-build
+        run: |
+          npm --prefix apps/site ci
+          npm --prefix apps/site run build
+          cargo run --locked -p xtask -- verify-seo
+
+  docker-smoke:
+    name: Docker Compose & Server Image Smoke Test
+    needs: changes
+    if: needs.changes.outputs.ci_core == 'true' || needs.changes.outputs.docker == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Validate Compose manifests
+        env:
+          POSTGRES_PASSWORD: ci-dummy-postgres-password
+          JWT_SECRET: ci-dummy-jwt-secret-must-be-at-least-32-chars
+          SERVICE_URL_OARCHAT_8091: https://chat.example.com
+          SERVICE_PASSWORD_POSTGRES: ci-dummy-postgres-password
+          SERVICE_PASSWORD_64_JWT: ci-dummy-jwt-secret-must-be-at-least-64-characters-long-for-compose
+        run: |
+          docker compose -f docker-compose.yml config --quiet
+          docker compose -f infra/docker-compose.yml config --quiet
+          docker compose -f deploy/coolify/docker-compose.yml config --quiet
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Smoke-build backend/Dockerfile (with GHA BuildKit cache)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: backend/Dockerfile
+          push: false
+          cache-from: type=gha,scope=backend-docker
+          cache-to: type=gha,scope=backend-docker,mode=max
+
+  ci-gate:
+    name: CI Gate
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    if: always()
+    needs:
+      - changes
+      - security
+      - fmt-and-guards
+      - backend-check
+      - backend-integration
+      - apps-check
+      - wasm-check
+      - cross-platform-check
+      - site-seo
+      - docker-smoke
+    steps:
+      - name: Verify all triggered jobs succeeded
+        env:
+          RES_CHANGES: ${{ needs.changes.result }}
+          RES_SECURITY: ${{ needs.security.result }}
+          RES_GUARDS: ${{ needs.fmt-and-guards.result }}
+          RES_BACKEND: ${{ needs.backend-check.result }}
+          RES_INTEGRATION: ${{ needs.backend-integration.result }}
+          RES_APPS: ${{ needs.apps-check.result }}
+          RES_WASM: ${{ needs.wasm-check.result }}
+          RES_CROSS: ${{ needs.cross-platform-check.result }}
+          RES_SITE: ${{ needs.site-seo.result }}
+          RES_DOCKER: ${{ needs.docker-smoke.result }}
+        run: |
+          set -euo pipefail
+          if [ "${RES_CHANGES}" != "success" ]; then
+            echo "::error::changes job failed (${RES_CHANGES})"
+            exit 1
+          fi
+          for pair in \
+            "security=${RES_SECURITY}" \
+            "fmt-and-guards=${RES_GUARDS}" \
+            "backend-check=${RES_BACKEND}" \
+            "backend-integration=${RES_INTEGRATION}" \
+            "apps-check=${RES_APPS}" \
+            "wasm-check=${RES_WASM}" \
+            "cross-platform-check=${RES_CROSS}" \
+            "site-seo=${RES_SITE}" \
+            "docker-smoke=${RES_DOCKER}"; do
+            name="${pair%%=*}"
+            res="${pair#*=}"
+            echo "  ${name}: ${res}"
+            if [ "${res}" != "success" ] && [ "${res}" != "skipped" ]; then
+              echo "::error::Required CI job '${name}' finished with status '${res}'"
+              exit 1
+            fi
+          done
+          echo "All triggered CI jobs passed."
