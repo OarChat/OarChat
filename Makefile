@@ -1,4 +1,4 @@
-.PHONY: db-up db-down backend app check-ios package-macos package-ios package-android test test-backend test-contract test-nsh update-contracts fmt fmt-check lint site-build ops-build ops-verify nsh-version-check visual-check ci-local ci-nsh seed-reset
+.PHONY: db-up db-down backend app check-ios package-macos package-macos-dmg package-macos-dmg-all package-ios package-android test test-backend test-contract test-nsh update-contracts fmt fmt-check lint site-build ops-build ops-verify web-build web-verify nsh-version-check visual-check ci-local ci-nsh seed-reset
 
 NSH_CLI_VERSION ?= 0.10.1
 
@@ -28,6 +28,36 @@ check-ios:
 
 package-macos: nsh-version-check
 	nsh package apps/oarchat --target macos --id com.omachat.omachatApp
+
+# Build a Retina macOS .dmg installer locally:
+#   make package-macos-dmg                         # defaults to host arch (arm64 / x86_64)
+#   make package-macos-dmg ARCH=arm64              # Apple Silicon .dmg
+#   make package-macos-dmg ARCH=x86_64             # Intel .dmg
+#   make package-macos-dmg ARCH=universal          # Apple Silicon + Intel universal .dmg
+#   make package-macos-dmg ARCH=universal SIGN="Developer ID Application: ..." NOTARIZE=1
+package-macos-dmg: nsh-version-check
+	@set -eu; \
+	arch="$${ARCH:-$$(uname -m | sed 's/aarch64/arm64/')}"; \
+	ver="$$(python3 -c 'import json; print(json.load(open("apps/oarchat/nsh.json"))["version"])')"; \
+	sign_id="$${SIGN:--}"; \
+	out_base="apps/oarchat/.nsh"; \
+	mkdir -p "$$out_base"; \
+	out_dir="$$(mktemp -d "$$out_base/out-dmg-$$arch-XXXXXX")"; \
+	trap 'rc=$$?; if [ "$$rc" -ne 0 ]; then rm -rf "$$out_dir"; fi; exit "$$rc"' EXIT; \
+	nsh package apps/oarchat --target macos --arch "$$arch" --app-version "$$ver" --sign "$$sign_id" -o "$$out_dir"; \
+	test -d "$$out_dir/OarChat.app" || { echo "ERROR: nsh package did not produce $$out_dir/OarChat.app" >&2; exit 1; }; \
+	set -- --app "$$out_dir/OarChat.app" --out "$$out_dir/OarChat-$$ver-macos-$$arch.dmg" --volume-name "OarChat $$ver"; \
+	if [ -n "$${SIGN:-}" ] && [ "$$sign_id" != "-" ]; then \
+		set -- "$$@" --sign "$$sign_id"; \
+		if [ "$${NOTARIZE:-0}" = "1" ]; then set -- "$$@" --notarize; fi; \
+	fi; \
+	bash scripts/package_macos_dmg.sh "$$@"; \
+	echo "Built macOS DMG: $$out_dir/OarChat-$$ver-macos-$$arch.dmg"
+
+package-macos-dmg-all: nsh-version-check
+	$(MAKE) package-macos-dmg ARCH=arm64
+	$(MAKE) package-macos-dmg ARCH=x86_64
+	$(MAKE) package-macos-dmg ARCH=universal
 
 package-ios: nsh-version-check
 	nsh package apps/oarchat --target ios --id com.oarchat.app
@@ -62,6 +92,7 @@ fmt-check:
 	cargo fmt --manifest-path apps/Cargo.toml --all --check
 
 lint: ops-verify
+	@test ! -d backend/assets/web_client_dist || cargo run -p xtask -- web-verify backend/assets/web_client_dist
 	cargo clippy --workspace --all-targets -- -D warnings
 	cargo clippy --manifest-path apps/Cargo.toml --workspace --all-targets -- -D warnings
 	cargo test -p oarchat-design-guard
@@ -80,6 +111,21 @@ ops-build: nsh-version-check
 
 ops-verify:
 	cargo run -p xtask -- ops-verify backend/assets/ops_console_dist
+
+web-build: nsh-version-check
+	env -u OARCHAT_API_BASE_URL -u OARCHAT_API_CN_BASE_URL \
+	PATH="/opt/homebrew/opt/llvm/bin:/usr/local/opt/llvm/bin:$$PATH" \
+	CARGO_BUILD_RUSTFLAGS="--remap-path-prefix=$$HOME=/build --remap-path-prefix=$$(pwd)=/workspace" \
+	RUSTFLAGS="--remap-path-prefix=$$HOME=/build --remap-path-prefix=$$(pwd)=/workspace" \
+	nsh package apps/oarchat --target web --out apps/oarchat/.nsh/out-web
+	rm -rf backend/assets/web_client_dist && mkdir -p backend/assets/web_client_dist
+	cp -R "apps/oarchat/.nsh/out-web/OarChat/." backend/assets/web_client_dist/
+	find backend/assets/web_client_dist -name "*.gz" -delete
+	cargo run -p xtask -- web-manifest backend/assets/web_client_dist
+	cargo run -p xtask -- web-verify backend/assets/web_client_dist
+
+web-verify:
+	cargo run -p xtask -- web-verify backend/assets/web_client_dist
 
 site-build:
 	cargo run -p xtask -- site-build

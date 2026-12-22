@@ -131,18 +131,44 @@ jobs:
             os: macos-15-intel
             target: macos
             arch: arm64
+            cache_arch: arm64
+            publish_updater: true
           - label: macOS x86_64
             os: macos-15-intel
             target: macos
             arch: x86_64
+            cache_arch: x86_64
+            publish_updater: true
+          - label: macOS universal
+            os: macos-15-intel
+            target: macos
+            arch: universal
+            cache_arch: universal
+            publish_updater: false
           - label: Windows x86_64
             os: windows-latest
             target: windows
             arch: ''
+            cache_arch: x86_64
+            publish_updater: true
+          - label: Windows arm64
+            os: windows-11-arm
+            target: windows
+            arch: ''
+            cache_arch: arm64
+            publish_updater: true
           - label: Linux x86_64
             os: ubuntu-24.04
             target: linux
             arch: ''
+            cache_arch: x86_64
+            publish_updater: true
+          - label: Linux arm64
+            os: ubuntu-24.04-arm
+            target: linux
+            arch: ''
+            cache_arch: arm64
+            publish_updater: true
 
     steps:
       - name: Checkout resolved release commit
@@ -172,7 +198,7 @@ jobs:
         with:
           workspaces: |
             apps -> apps/target
-          shared-key: release-${{ matrix.target }}-${{ matrix.arch || 'default' }}
+          shared-key: release-${{ matrix.target }}-${{ matrix.cache_arch }}
           cache-on-failure: true
 
       - name: Install prebuilt NSH CLI
@@ -247,6 +273,7 @@ jobs:
         if: matrix.target == 'macos'
         shell: bash
         env:
+          PUBLISH_UPDATER: ${{ matrix.publish_updater }}
           MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
@@ -295,16 +322,48 @@ jobs:
           xcrun stapler validate "${APP_BUNDLE}"
           spctl --assess --type execute --verbose=4 "${APP_BUNDLE}"
 
-          # Repackage update archive from the notarized & stapled .app bundle so
+          # Repackage per-arch update archives from the notarized & stapled .app bundle so
           # in-app auto-updates carry the stapled Gatekeeper ticket.
-          shopt -s nullglob
-          TARBALLS=("${OUT_DIR}"/OarChat-*.tar.gz)
-          if [ "${#TARBALLS[@]}" -ne 1 ]; then
-            echo "::error::Expected exactly one macOS update tarball in ${OUT_DIR}, found ${#TARBALLS[@]}"
-            exit 1
+          if [ "${PUBLISH_UPDATER}" = "true" ]; then
+            shopt -s nullglob
+            TARBALLS=("${OUT_DIR}"/OarChat-*.tar.gz)
+            if [ "${#TARBALLS[@]}" -ne 1 ]; then
+              echo "::error::Expected exactly one macOS update tarball in ${OUT_DIR}, found ${#TARBALLS[@]}"
+              exit 1
+            fi
+            COPYFILE_DISABLE=1 tar -C "${OUT_DIR}" -czf "${TARBALLS[0]}" "OarChat.app"
           fi
-          COPYFILE_DISABLE=1 tar -C "${OUT_DIR}" -czf "${TARBALLS[0]}" "OarChat.app"
           ls -la "${OUT_DIR}"
+
+      - name: Package, sign, and notarize macOS DMG installer
+        if: matrix.target == 'macos'
+        shell: bash
+        env:
+          MATRIX_ARCH: ${{ matrix.arch }}
+          RELEASE_VERSION: ${{ needs.prepare-release.outputs.version }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="${RUNNER_TEMP}/oarchat-dist"
+          DMG_DIR="${RUNNER_TEMP}/oarchat-dmg"
+          mkdir -p "${DMG_DIR}"
+          DMG_OUT="${DMG_DIR}/OarChat-${RELEASE_VERSION}-macos-${MATRIX_ARCH}.dmg"
+          ARGS=(
+            --app "${OUT_DIR}/OarChat.app"
+            --out "${DMG_OUT}"
+            --volume-name "OarChat ${RELEASE_VERSION}"
+          )
+          if [ -n "${MACOS_SIGN_IDENTITY}" ]; then
+            ARGS+=(--sign "${MACOS_SIGN_IDENTITY}" --notarize)
+          fi
+          bash scripts/package_macos_dmg.sh "${ARGS[@]}"
+          ls -lh "${DMG_OUT}"
 
       - name: Clean up temporary macOS Keychain
         if: always() && matrix.target == 'macos'
@@ -316,12 +375,21 @@ jobs:
           fi
 
       - name: Upload packaged desktop artifacts
+        if: matrix.publish_updater != false
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: desktop-archive-${{ matrix.target }}-${{ strategy.job-index }}
+          name: desktop-archive-${{ matrix.target }}-${{ matrix.cache_arch }}
           path: |
             ${{ runner.temp }}/oarchat-dist/OarChat-*.tar.gz
             ${{ runner.temp }}/oarchat-dist/OarChat-*.zip
+          if-no-files-found: error
+
+      - name: Upload macOS DMG installer
+        if: matrix.target == 'macos'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-installer-macos-${{ matrix.arch }}
+          path: ${{ runner.temp }}/oarchat-dmg/OarChat-*.dmg
           if-no-files-found: error
 
   publish-release:
@@ -350,6 +418,13 @@ jobs:
         with:
           pattern: desktop-archive-*
           path: dist/archives
+          merge-multiple: true
+
+      - name: Download macOS DMG installers
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: desktop-installer-macos-*
+          path: dist/installers
           merge-multiple: true
 
       - name: Download previous release archives for zstd delta patches (best-effort)
@@ -462,6 +537,17 @@ jobs:
             -sigfile "${RUNNER_TEMP}/sig.bin"
 
           cp "${ARCHIVES[@]}" dist/out/
+
+          # Verify and include all three macOS Retina DMG installers (arm64, x86_64, universal)
+          # alongside the auto-update archives without polluting nsh update-manifest.
+          for dmg_arch in arm64 x86_64 universal; do
+            dmg_file="dist/installers/OarChat-${RELEASE_VERSION}-macos-${dmg_arch}.dmg"
+            if [ ! -f "${dmg_file}" ]; then
+              echo "::error::Expected macOS DMG installer missing: ${dmg_file}"
+              exit 1
+            fi
+            cp "${dmg_file}" dist/out/
+          done
           ls -la dist/out
 
       - name: Publish GitHub Release

@@ -59,7 +59,7 @@ macro_rules! define_config_struct {
 define_config_struct! {
     database_url: String => redact, redis_url: Option<String> => redact_opt, jwt_secret: String => redact,
     port: u16 => show, seed_demo: bool => show, demo_sandbox_mode: bool => show,
-    demo_reset_interval_hours: u64 => show, files_dir: PathBuf => show, s3: Option<S3Config> => show,
+    demo_reset_interval_hours: u64 => show, files_dir: PathBuf => show, web_client_dir: Option<PathBuf> => show, s3: Option<S3Config> => show,
     cn_route_secret: Option<String> => redact_opt, cn_s3: Option<S3Config> => show, oauth: OAuthConfig => show,
     db_max_connections: u32 => show, app_base_url: String => show, app_base_url_explicit: bool => show,
     public_api_base_url: Option<String> => show, trust_proxy_headers: bool => show,
@@ -251,6 +251,7 @@ impl Config {
             jwt_secret, port: parse_num_env("PORT", "8091")?, seed_demo: seed_demo_setting(&app_env, rv("SEED_DEMO").as_deref())? || demo_sandbox_mode,
             demo_sandbox_mode, demo_reset_interval_hours,
             files_dir: env::var("FILES_DIR").map_or_else(|_| PathBuf::from(".data/files"), PathBuf::from),
+            web_client_dir: non_empty_env("WEB_CLIENT_DIR").map(PathBuf::from),
             s3, cn_route_secret, cn_s3, oauth: OAuthConfig::from_env(),
             db_max_connections: parse_num_env("DATABASE_MAX_CONNECTIONS", "30")?, app_base_url, app_base_url_explicit,
             public_api_base_url: non_empty_env("PUBLIC_API_BASE_URL").map(|v| validate_base_url(&v, "PUBLIC_API_BASE_URL", &app_env)).transpose()?,
@@ -730,6 +731,7 @@ mod tests {
             demo_sandbox_mode: false,
             demo_reset_interval_hours: 4,
             files_dir: PathBuf::from(".data/files"),
+            web_client_dir: None,
             s3: Some(S3Config {
                 endpoint: "https://s3.example.com".to_string(),
                 bucket: "oarchat".to_string(),

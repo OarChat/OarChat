@@ -123,7 +123,22 @@ fn_defs! {
     fn decode_pem_or_raw_base64(raw: &str) -> anyhow::Result<Vec<u8>> => {
         let norm = raw.trim().replace("\\r\\n", "\n").replace("\\n", "\n").replace("\r\n", "\n");
         ensure!(!norm.is_empty(), "key material is empty");
-        let b64: String = norm.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("-----")).collect();
+        // Strip `-----BEGIN ...-----` / `-----END ...-----` headers even if a single-line HTML
+        // `<input>` paste collapsed newlines into a single line.
+        let mut stripped = String::with_capacity(norm.len());
+        let mut rest = norm.as_str();
+        while let Some(start) = rest.find("-----") {
+            stripped.push_str(&rest[..start]);
+            let after = &rest[start + 5..];
+            if let Some(end) = after.find("-----") {
+                rest = &after[end + 5..];
+            } else {
+                rest = "";
+                break;
+            }
+        }
+        stripped.push_str(rest);
+        let b64: String = stripped.chars().filter(|c| !c.is_ascii_whitespace()).collect();
         ensure!(!b64.is_empty(), "key material contains no base64 payload");
         BASE64.decode(b64.as_bytes()).map_err(|e| anyhow!("invalid base64 key payload: {e}"))
     }
@@ -2310,6 +2325,14 @@ mod tests {
         );
         let pkcs1_from_pem = parse_rsa_public_key_pkcs1(&pem).expect("must parse PEM public key");
         assert_eq!(pkcs1, pkcs1_from_pem);
+        // Verify single-line HTML `<input>` paste (newlines collapsed by browser) parses identically.
+        let single_line_pem = format!(
+            "-----BEGIN PUBLIC KEY-----{}-----END PUBLIC KEY-----",
+            WAFFO_DEFAULT_TEST_WEBHOOK_PUBLIC_KEY
+        );
+        let pkcs1_from_single = parse_rsa_public_key_pkcs1(&single_line_pem)
+            .expect("must parse single-line pasted PEM public key");
+        assert_eq!(pkcs1, pkcs1_from_single);
         assert!(pkcs1.len() > 256);
     }
 
@@ -2352,9 +2375,11 @@ mod tests {
             .lines()
             .filter(|l| !l.starts_with("-----"))
             .collect();
+        let priv_single_line_pem = priv_pem.replace('\n', "");
 
         let kp_pem = parse_rsa_private_key(&priv_pem).unwrap();
         let kp_raw = parse_rsa_private_key(&priv_raw_b64).unwrap();
+        let _kp_single = parse_rsa_private_key(&priv_single_line_pem).unwrap();
         let pub_pkcs1 = parse_rsa_public_key_pkcs1(&pub_pem).unwrap();
 
         // 1. Outgoing API request signature verifies with the matching public key.

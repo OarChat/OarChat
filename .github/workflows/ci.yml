@@ -97,6 +97,7 @@ jobs:
               - '.dockerignore'
               - 'backend/Cargo.toml'
               - 'backend/assets/ops_console_dist/**'
+              - 'backend/assets/web_client_dist/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
 
@@ -177,8 +178,10 @@ jobs:
           shared-key: guards
           cache-on-failure: true
 
-      - name: Verify embedded Ops Console manifest & WASM host-path hygiene
-        run: cargo run --locked -p xtask -- ops-verify backend/assets/ops_console_dist
+      - name: Verify embedded Ops Console & Web Client manifests & WASM host-path hygiene
+        run: |
+          cargo run --locked -p xtask -- ops-verify backend/assets/ops_console_dist
+          [ ! -d backend/assets/web_client_dist ] || cargo run --locked -p xtask -- web-verify backend/assets/web_client_dist
 
       - name: Verify visual baselines, SSIM floors & >=92% shared code ratio
         run: cargo run --locked -p xtask -- visual-check --skip-tests

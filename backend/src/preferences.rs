@@ -160,6 +160,28 @@ pub fn merge_preferences(current: &Value, patch: &Value) -> Value {
             }
         }
     }
+    // Keep legacy `locale` ("en" / "zh-CN") and modern `locale_mode` ("system" / "manual")
+    // synchronized across alternating legacy and modern clients.
+    let has_locale = pat.contains_key("locale");
+    let has_locale_mode = pat.contains_key("locale_mode");
+    if has_locale && !has_locale_mode {
+        let next_locale = pat["locale"].as_str().map(str::trim).unwrap_or("");
+        let prev_locale = current
+            .get("locale")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if !next_locale.is_empty()
+            && !next_locale.eq_ignore_ascii_case("system")
+            && !next_locale.eq_ignore_ascii_case("auto")
+            && next_locale != prev_locale
+        {
+            out.insert(
+                "locale_mode".to_string(),
+                Value::String("manual".to_string()),
+            );
+        }
+    }
     merged
 }
 
@@ -391,5 +413,38 @@ mod tests {
         let flutter_cleared = merge_preferences(&emoji_only, &json!({ "status": null }));
         assert_eq!(flutter_cleared["status"], Value::Null);
         assert_eq!(flutter_cleared["custom_status"], json!(""));
+    }
+
+    #[test]
+    fn merge_preferences_keeps_locale_and_locale_mode_compatible_with_legacy_clients() {
+        // 1. Modern client sets Follow System on an English OS -> writes `locale: "en"` + `locale_mode: "system"`
+        let follow_sys = merge_preferences(
+            &json!({}),
+            &json!({ "locale": "en", "locale_mode": "system", "theme": "dark" }),
+        );
+        assert_eq!(follow_sys["locale"], json!("en"));
+        assert_eq!(follow_sys["locale_mode"], json!("system"));
+
+        // 2. Legacy client updates unrelated preference while echoing unchanged `locale: "en"` -> keeps `locale_mode: "system"`
+        let legacy_echo =
+            merge_preferences(&follow_sys, &json!({ "locale": "en", "theme": "light" }));
+        assert_eq!(legacy_echo["locale"], json!("en"));
+        assert_eq!(legacy_echo["locale_mode"], json!("system"));
+
+        // 3. Legacy client explicitly changes `locale` from `"en"` to `"zh-CN"` -> switches `locale_mode` to `"manual"`
+        let legacy_switch = merge_preferences(
+            &legacy_echo,
+            &json!({ "locale": "zh-CN", "theme": "light" }),
+        );
+        assert_eq!(legacy_switch["locale"], json!("zh-CN"));
+        assert_eq!(legacy_switch["locale_mode"], json!("manual"));
+
+        // 4. Modern client re-enables Follow System
+        let re_enabled = merge_preferences(
+            &legacy_switch,
+            &json!({ "locale": "zh-CN", "locale_mode": "system" }),
+        );
+        assert_eq!(re_enabled["locale"], json!("zh-CN"));
+        assert_eq!(re_enabled["locale_mode"], json!("system"));
     }
 }

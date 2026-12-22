@@ -142,7 +142,13 @@ pub fn router(state: AppState) -> Router {
     let allow_local_waffo_webhook = !state.is_deployed_env();
     let mut app = Router::new();
     routes! { app;
-        "/" => get(landing), "/healthz" => get(health), "/readyz" => get(ready), "/metrics" => get(metrics_endpoint),
+        "/" => get(landing), "/assets/app/{*path}" => get(serve_web_client_asset),
+        "/invite" => get(landing), "/invite/" => get(landing),
+        "/verify" => get(landing), "/verify/" => get(landing),
+        "/reset" => get(landing), "/reset/" => get(landing),
+        "/oauth" => get(landing), "/oauth/" => get(landing),
+        "/robots.txt" => get(serve_robots_txt),
+        "/healthz" => get(health), "/readyz" => get(ready), "/metrics" => get(metrics_endpoint),
         "/v1/client-config" => get(client_config), "/v1/auth/providers" => get(auth_providers),
         "/v1/auth/oauth/{provider}/authorize" => get(oauth_authorize), "/v1/auth/oauth/{provider}/exchange" => post(oauth_exchange),
         "/v1/auth/oauth/{provider}/callback" => get(oauth_callback), "/v1/auth/register/code" => post(send_register_code),
@@ -610,7 +616,35 @@ fn inline_script_csp(script: &str) -> String {
     format!("default-src 'none'; script-src 'sha256-{digest}'; style-src 'unsafe-inline'; frame-ancestors 'none'")
 }
 
-async fn landing() -> impl IntoResponse {
+async fn serve_robots_txt() -> impl IntoResponse {
+    (
+        [
+            (CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (CACHE_CONTROL, "public, max-age=3600"),
+        ],
+        "User-agent: *\nDisallow: /\n",
+    )
+}
+
+async fn serve_web_client_asset(
+    State(state): St,
+    Path(path): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(ref bundle) = state.web_client else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    bundle.serve_asset(&path, &headers).await
+}
+
+async fn landing(State(state): St) -> Response {
+    if let Some(ref bundle) = state.web_client {
+        return bundle.serve_index(state.is_deployed_env());
+    }
+    legacy_token_landing().into_response()
+}
+
+fn legacy_token_landing() -> impl IntoResponse {
     let script = r#"
 (function(){
   var hash = location.hash.replace(/^#/, '');

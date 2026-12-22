@@ -33,6 +33,7 @@ pub mod sso;
 pub mod state;
 pub mod storage;
 pub mod thumbhash;
+pub mod web_client;
 pub mod webhooks;
 
 #[doc(hidden)]

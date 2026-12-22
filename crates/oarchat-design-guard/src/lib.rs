@@ -812,31 +812,36 @@ pub fn check_opensource_privacy_hygiene(repo_root: &Path) -> Vec<String> {
             violations.extend(find_non_synthetic_host_paths(&rel, &text));
         }
     }
-    let ops_dist = repo_root.join("backend/assets/ops_console_dist");
-    if ops_dist.is_dir() {
-        let mut stack = vec![ops_dist];
-        while let Some(dir) = stack.pop() {
-            let Ok(entries) = fs::read_dir(dir) else {
-                continue;
-            };
-            for e in entries.flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    stack.push(p);
-                } else if p.extension().and_then(|s| s.to_str()) == Some("wasm")
-                    && let Ok(bytes) = fs::read(&p)
-                {
-                    let rel = rel_slash(&p, repo_root);
-                    for needle in [
-                        b"/Users/".as_slice(),
-                        b"/home/".as_slice(),
-                        b"C:\\Users\\".as_slice(),
-                    ] {
-                        if bytes.windows(needle.len()).any(|w| w == needle) {
-                            violations.push(format!(
-                                "{rel}: embedded host path `{}` found in WASM artifact (rebuild via `make ops-build`)",
-                                String::from_utf8_lossy(needle)
-                            ));
+    for (dist_rel, rebuild_cmd) in [
+        ("backend/assets/ops_console_dist", "make ops-build"),
+        ("backend/assets/web_client_dist", "make web-build"),
+    ] {
+        let dist_dir = repo_root.join(dist_rel);
+        if dist_dir.is_dir() {
+            let mut stack = vec![dist_dir];
+            while let Some(dir) = stack.pop() {
+                let Ok(entries) = fs::read_dir(dir) else {
+                    continue;
+                };
+                for e in entries.flatten() {
+                    let p = e.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else if p.extension().and_then(|s| s.to_str()) == Some("wasm")
+                        && let Ok(bytes) = fs::read(&p)
+                    {
+                        let rel = rel_slash(&p, repo_root);
+                        for needle in [
+                            b"/Users/".as_slice(),
+                            b"/home/".as_slice(),
+                            b"C:\\Users\\".as_slice(),
+                        ] {
+                            if bytes.windows(needle.len()).any(|w| w == needle) {
+                                violations.push(format!(
+                                    "{rel}: embedded host path `{}` found in WASM artifact (rebuild via `{rebuild_cmd}`)",
+                                    String::from_utf8_lossy(needle)
+                                ));
+                            }
                         }
                     }
                 }

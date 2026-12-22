@@ -15,8 +15,8 @@ use crate::realtime;
 use crate::state::AppState;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
 use axum::http::header::{
-    ACCEPT_ENCODING, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_SECURITY_POLICY, CONTENT_TYPE,
-    COOKIE, SET_COOKIE, USER_AGENT,
+    CACHE_CONTROL, CONTENT_ENCODING, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, SET_COOKIE,
+    USER_AGENT,
 };
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -425,7 +425,7 @@ async fn serve_ops_console_asset(Path(path): Path<String>, headers: HeaderMap) -
     let Some((mime, raw, brotli)) = ops_console_embedded::lookup_ops_console_asset(trimmed) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let accepts_br = headers.get(ACCEPT_ENCODING).and_then(|v| v.to_str().ok()).is_some_and(|e| e.split(',').any(|p| p.trim().starts_with("br")));
+    let accepts_br = crate::web_client::accepts_brotli(&headers);
     let (body, is_br) = match (accepts_br, brotli) { (true, Some(br_bytes)) => (br_bytes, true), _ => (raw, false) };
     let cc = if trimmed == "manifest.webmanifest" || trimmed.ends_with(".webmanifest") || trimmed == "manifest.json" {
         "public, max-age=300"
@@ -3223,7 +3223,7 @@ mod tests {
 
         let mut req_headers = super::HeaderMap::new();
         req_headers.insert(
-            super::ACCEPT_ENCODING,
+            axum::http::header::ACCEPT_ENCODING,
             super::HeaderValue::from_static("gzip, br"),
         );
         let resp =
@@ -3240,6 +3240,20 @@ mod tests {
                 .get(super::CONTENT_ENCODING)
                 .and_then(|v| v.to_str().ok()),
             Some("br")
+        );
+
+        let mut reject_br_headers = super::HeaderMap::new();
+        reject_br_headers.insert(
+            axum::http::header::ACCEPT_ENCODING,
+            super::HeaderValue::from_static("gzip, br;q=0"),
+        );
+        let raw_resp =
+            super::serve_ops_console_asset(super::Path(css_rel.to_string()), reject_br_headers)
+                .await;
+        assert_eq!(raw_resp.status(), super::StatusCode::OK);
+        assert!(
+            raw_resp.headers().get(super::CONTENT_ENCODING).is_none(),
+            "ops_console asset must honor Accept-Encoding: br;q=0"
         );
 
         let traversal = super::serve_ops_console_asset(

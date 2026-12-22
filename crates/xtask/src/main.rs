@@ -43,6 +43,8 @@ fn main() -> Result<()> {
         Some("verify-seo") => verify_seo(&dir_or("apps/site/dist")),
         Some("ops-manifest") => generate_ops_manifest(&dir_or("backend/assets/ops_console_dist")),
         Some("ops-verify") => verify_ops_manifest(&dir_or("backend/assets/ops_console_dist")),
+        Some("web-manifest") => generate_web_manifest(&dir_or("backend/assets/web_client_dist")),
+        Some("web-verify") => verify_web_manifest(&dir_or("backend/assets/web_client_dist")),
         Some("visual-check") => {
             let mut skip_tests = false;
             let mut compare_dir: Option<&Path> = None;
@@ -57,7 +59,7 @@ fn main() -> Result<()> {
         }
         _ => {
             eprintln!(
-                "Usage: cargo run -p xtask -- <site-build [dist]|verify-seo [dist]|ops-manifest [dist]|ops-verify [dist]|visual-check [--skip-tests] [compare_dir]>"
+                "Usage: cargo run -p xtask -- <site-build [dist]|verify-seo [dist]|ops-manifest [dist]|ops-verify [dist]|web-manifest [dist]|web-verify [dist]|visual-check [--skip-tests] [compare_dir]>"
             );
             std::process::exit(2);
         }
@@ -599,39 +601,27 @@ fn hex_bytes(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn compute_ops_source_fingerprint(root: &Path) -> Result<String> {
+fn compute_source_fingerprint(
+    root: &Path,
+    label: &str,
+    tracked_files: &[&str],
+    src_dirs: &[(&str, Option<&str>)],
+) -> Result<String> {
     let mut tracked = BTreeMap::new();
-    let tracked_files = [
-        "apps/Cargo.lock",
-        "apps/ops_console/Cargo.toml",
-        "apps/ops_console/nsh.json",
-        "apps/crates/oarchat-theme/Cargo.toml",
-        "apps/crates/oarchat-ui/Cargo.toml",
-        "crates/oarchat-protocol/Cargo.toml",
-        "crates/oarchat-protocol/src/lib.rs",
-        "crates/oarchat-protocol/src/ops.rs",
-    ];
     for rel in tracked_files {
         let p = root.join(rel);
         ensure!(
             p.is_file(),
-            "Cannot compute ops_console source fingerprint: missing {}",
+            "Cannot compute {label} source fingerprint: missing {}",
             p.display()
         );
-        tracked.insert(rel.to_string(), fs::read(&p)?);
+        tracked.insert((*rel).to_string(), fs::read(&p)?);
     }
-    let src_dirs: [(&str, Option<&str>); 5] = [
-        ("apps/ops_console/src", Some("rs")),
-        ("apps/ops_console/assets", None),
-        ("apps/crates/oarchat-theme/src", Some("rs")),
-        ("apps/crates/oarchat-ui/src", Some("rs")),
-        ("apps/crates/oarchat-ui/assets", None),
-    ];
-    for (rel_dir, ext_filter) in src_dirs {
+    for &(rel_dir, ext_filter) in src_dirs {
         let src_dir = root.join(rel_dir);
         ensure!(
             src_dir.is_dir(),
-            "Missing tracked ops_console source directory: {}",
+            "Missing tracked {label} source directory: {}",
             src_dir.display()
         );
         let mut files = Vec::new();
@@ -656,6 +646,67 @@ fn compute_ops_source_fingerprint(root: &Path) -> Result<String> {
         hasher.update([0u8]);
     }
     Ok(hex_bytes(&hasher.finalize()))
+}
+
+fn compute_ops_source_fingerprint(root: &Path) -> Result<String> {
+    compute_source_fingerprint(
+        root,
+        "ops_console",
+        &[
+            "apps/Cargo.lock",
+            "apps/ops_console/Cargo.toml",
+            "apps/ops_console/nsh.json",
+            "apps/crates/oarchat-theme/Cargo.toml",
+            "apps/crates/oarchat-ui/Cargo.toml",
+            "crates/oarchat-protocol/Cargo.toml",
+            "crates/oarchat-protocol/src/lib.rs",
+            "crates/oarchat-protocol/src/ops.rs",
+        ],
+        &[
+            ("apps/ops_console/src", Some("rs")),
+            ("apps/ops_console/assets", None),
+            ("apps/crates/oarchat-theme/src", Some("rs")),
+            ("apps/crates/oarchat-ui/src", Some("rs")),
+            ("apps/crates/oarchat-ui/assets", None),
+        ],
+    )
+}
+
+fn compute_web_source_fingerprint(root: &Path) -> Result<String> {
+    compute_source_fingerprint(
+        root,
+        "web_client",
+        &[
+            "apps/Cargo.toml",
+            "apps/Cargo.lock",
+            "apps/oarchat/Cargo.toml",
+            "apps/oarchat/nsh.json",
+            "apps/oarchat/ext/oarchat-nshm/Cargo.toml",
+            "apps/crates/oarchat-theme/Cargo.toml",
+            "apps/crates/oarchat-i18n/Cargo.toml",
+            "apps/crates/oarchat-markdown/Cargo.toml",
+            "apps/crates/oarchat-core/Cargo.toml",
+            "apps/crates/oarchat-ui/Cargo.toml",
+            "apps/crates/oarchat-views/Cargo.toml",
+            "crates/oarchat-protocol/Cargo.toml",
+        ],
+        &[
+            ("apps/oarchat/src", Some("rs")),
+            ("apps/oarchat/assets/brand", None),
+            ("apps/oarchat/assets/fonts", None),
+            ("apps/oarchat/assets/ui", None),
+            ("apps/oarchat/ext/oarchat-nshm/src", Some("rs")),
+            ("apps/crates/oarchat-theme/src", Some("rs")),
+            ("apps/crates/oarchat-i18n/src", Some("rs")),
+            ("apps/crates/oarchat-i18n/locales", Some("json")),
+            ("apps/crates/oarchat-markdown/src", Some("rs")),
+            ("apps/crates/oarchat-core/src", Some("rs")),
+            ("apps/crates/oarchat-ui/src", Some("rs")),
+            ("apps/crates/oarchat-ui/assets", None),
+            ("apps/crates/oarchat-views/src", Some("rs")),
+            ("crates/oarchat-protocol/src", Some("rs")),
+        ],
+    )
 }
 
 fn generate_ops_manifest(dist_dir: &Path) -> Result<()> {
@@ -706,7 +757,7 @@ fn verify_ops_manifest(dist_dir: &Path) -> Result<()> {
         expected == actual,
         "ops_console_dist does not match manifest.json (stale or modified assets — re-run `make ops-build`)"
     );
-    verify_ops_wasm_no_host_paths(dist_dir)?;
+    verify_wasm_no_host_paths(dist_dir, "ops_console", "make ops-build")?;
     println!(
         "ops-verify PASSED ({} embedded ops_console assets + source fingerprint verified).",
         actual.len()
@@ -714,7 +765,68 @@ fn verify_ops_manifest(dist_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn verify_ops_wasm_no_host_paths(dist_dir: &Path) -> Result<()> {
+fn generate_web_manifest(dist_dir: &Path) -> Result<()> {
+    ensure!(
+        dist_dir.exists(),
+        "web_client dist directory not found: {}",
+        dist_dir.display()
+    );
+    let mut files = hash_dist_files(dist_dir)?;
+    ensure!(
+        files.contains_key("index.html"),
+        "web_client dist missing index.html: {}",
+        dist_dir.display()
+    );
+    files.insert(
+        OPS_SOURCE_FINGERPRINT_KEY.into(),
+        compute_web_source_fingerprint(&repo_root())?,
+    );
+    let mf = dist_dir.join("manifest.json");
+    fs::write(&mf, format!("{}\n", serde_json::to_string_pretty(&files)?))?;
+    println!(
+        "Wrote web_client manifest ({} assets + source fingerprint) to {}",
+        files.len() - 1,
+        mf.display()
+    );
+    Ok(())
+}
+
+fn verify_web_manifest(dist_dir: &Path) -> Result<()> {
+    let mf = dist_dir.join("manifest.json");
+    ensure!(
+        mf.is_file(),
+        "web_client manifest missing: {} (run `make web-build`)",
+        mf.display()
+    );
+    let mut expected: BTreeMap<String, String> = serde_json::from_str(&fs::read_to_string(&mf)?)?;
+    ensure!(
+        !expected.is_empty() && expected.contains_key("index.html"),
+        "web_client manifest is empty or missing index.html"
+    );
+    let Some(expected_fp) = expected.remove(OPS_SOURCE_FINGERPRINT_KEY) else {
+        bail!(
+            "web_client manifest missing `{OPS_SOURCE_FINGERPRINT_KEY}` (re-run `make web-build`)"
+        );
+    };
+    let actual_fp = compute_web_source_fingerprint(&repo_root())?;
+    ensure!(
+        expected_fp == actual_fp,
+        "web_client_dist is STALE relative to apps/oarchat, apps/crates/*, or crates/oarchat-protocol (manifest={expected_fp}, current={actual_fp}) — re-run `make web-build`"
+    );
+    let actual = hash_dist_files(dist_dir)?;
+    ensure!(
+        expected == actual,
+        "web_client_dist does not match manifest.json (stale or modified assets — re-run `make web-build`)"
+    );
+    verify_wasm_no_host_paths(dist_dir, "web_client", "make web-build")?;
+    println!(
+        "web-verify PASSED ({} web_client assets + source fingerprint verified).",
+        actual.len()
+    );
+    Ok(())
+}
+
+fn verify_wasm_no_host_paths(dist_dir: &Path, label: &str, rebuild_cmd: &str) -> Result<()> {
     let mut paths = Vec::new();
     walk_files(dist_dir, &[], &mut paths);
     for p in paths
@@ -729,7 +841,7 @@ fn verify_ops_wasm_no_host_paths(dist_dir: &Path) -> Result<()> {
         ] {
             ensure!(
                 !bytes.windows(needle.len()).any(|w| w == needle),
-                "ops_console WASM artifact `{}` embeds host user path `{}` — rebuild via `make ops-build` with --remap-path-prefix",
+                "{label} WASM artifact `{}` embeds host user path `{}` — rebuild via `{rebuild_cmd}` with --remap-path-prefix",
                 rel_slash(&p, dist_dir),
                 String::from_utf8_lossy(needle)
             );
@@ -917,6 +1029,48 @@ mod tests {
         assert!(
             verify_ops_manifest(&tmp).is_err(),
             "ops-verify must reject .wasm binaries embedding host /Users/ paths"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn web_manifest_rejects_missing_or_stale_source_fingerprint() {
+        let tmp =
+            std::env::temp_dir().join(format!("oarchat_xtask_web_fp_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("mkdir");
+        fs::write(tmp.join("index.html"), "<html></html>").expect("write index");
+        generate_web_manifest(&tmp).expect("generate web manifest");
+        verify_web_manifest(&tmp).expect("fresh web manifest verifies cleanly");
+
+        let mf_path = tmp.join("manifest.json");
+        let mut map: BTreeMap<String, String> =
+            serde_json::from_str(&fs::read_to_string(&mf_path).unwrap()).unwrap();
+        // Missing source fingerprint must fail (old un-fingerprinted manifests cannot pass).
+        map.remove(OPS_SOURCE_FINGERPRINT_KEY);
+        fs::write(&mf_path, serde_json::to_string_pretty(&map).unwrap()).unwrap();
+        assert!(
+            verify_web_manifest(&tmp).is_err(),
+            "web-verify must fail when source fingerprint key is missing"
+        );
+
+        // Stale source fingerprint must fail (simulating edited apps/oarchat without `make web-build`).
+        map.insert(
+            OPS_SOURCE_FINGERPRINT_KEY.to_string(),
+            "0000000000000000000000000000000000000000000000000000000000000000".to_string(),
+        );
+        fs::write(&mf_path, serde_json::to_string_pretty(&map).unwrap()).unwrap();
+        assert!(
+            verify_web_manifest(&tmp).is_err(),
+            "web-verify must fail when source fingerprint does not match current web client sources"
+        );
+
+        // Embedded host paths in .wasm artifacts must be rejected even if manifest matches.
+        fs::write(tmp.join("sample.wasm"), b"\0asm/Users/alice/.cargo/src").expect("write wasm");
+        generate_web_manifest(&tmp).expect("regenerate web manifest");
+        assert!(
+            verify_web_manifest(&tmp).is_err(),
+            "web-verify must reject .wasm binaries embedding host /Users/ paths"
         );
         let _ = fs::remove_dir_all(&tmp);
     }

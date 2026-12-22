@@ -301,7 +301,8 @@ pub_structs! {
         pub db: PgPool, pub redis: Option<ConnectionManager>, pub memory: Arc<InMemoryRuntime>,
         pub jwt_secret: Arc<String>, pub hub: broadcast::Sender<Value>, pub storage: Arc<dyn Storage>,
         pub cn_route_secret: Option<Arc<String>>, pub cn_storage: Option<Arc<dyn Storage>>,
-        pub files_dir: PathBuf, pub spool_budget: Arc<SpoolBudget>,
+        pub files_dir: PathBuf, pub web_client: Option<Arc<crate::web_client::WebClientBundle>>,
+        pub spool_budget: Arc<SpoolBudget>,
         pub import_memory_budget: Arc<SpoolBudget>, pub import_parse_semaphore: Arc<tokio::sync::Semaphore>,
         pub export_memory_budget: Arc<SpoolBudget>, pub export_semaphore: Arc<tokio::sync::Semaphore>,
         pub metrics: Arc<Metrics>,
@@ -374,6 +375,7 @@ impl AppState {
             build_struct! { Self {
                 db, redis, memory: Arc::new(InMemoryRuntime::default()), jwt_secret: Arc::new(jwt_secret),
                 hub, storage, cn_route_secret: None, cn_storage: None, files_dir: PathBuf::from(".data/files"),
+                web_client: None,
                 spool_budget: Arc::new(SpoolBudget::new(spool_bytes)),
                 import_memory_budget: Arc::new(SpoolBudget::new(import_mem_bytes)),
                 import_parse_semaphore: Arc::new(tokio::sync::Semaphore::new(import_parse_slots)),
@@ -435,6 +437,7 @@ impl AppState {
         with_upload_lease_heartbeat_interval(upload_lease_heartbeat_interval: Duration),
         #[allow(dead_code)] with_gc_claim_heartbeat_interval(gc_claim_heartbeat_interval: Duration),
         with_files_dir(files_dir: PathBuf),
+        with_web_client(web_client: Option<Arc<crate::web_client::WebClientBundle>>),
     }
 
     pub async fn reload_runtime_from_db(&self) -> anyhow::Result<bool> {
