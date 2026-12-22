@@ -805,7 +805,7 @@ fn oauth_user_from_row(row: &PgRow) -> UserDto {
 }
 
 #[cfg(test)]
-mod tests {
+mod integration_tests {
     use super::*;
     use serde_json::json;
 
