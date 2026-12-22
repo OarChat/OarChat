@@ -128,11 +128,11 @@ jobs:
       matrix:
         include:
           - label: macOS arm64
-            os: macos-latest
+            os: macos-15-intel
             target: macos
             arch: arm64
           - label: macOS x86_64
-            os: macos-latest
+            os: macos-15-intel
             target: macos
             arch: x86_64
           - label: Windows x86_64
@@ -156,10 +156,10 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
-      - name: Install macOS x86_64 cross-compilation target
-        if: matrix.target == 'macos' && matrix.arch == 'x86_64'
+      - name: Install macOS cross-compilation targets
+        if: matrix.target == 'macos'
         shell: bash
-        run: rustup target add --toolchain "${RUST_TOOLCHAIN}" x86_64-apple-darwin
+        run: rustup target add --toolchain "${RUST_TOOLCHAIN}" aarch64-apple-darwin x86_64-apple-darwin
 
       - name: Install Linux GTK4 build dependencies
         if: matrix.target == 'linux'
