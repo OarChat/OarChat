@@ -74,8 +74,9 @@ ${home.metrics.map((m) => `- **${m.value} (${m.label})**: ${m.detail}`).join('\n
 
 ## Native Client Downloads (${LATEST_TAG})
 - **Download Hub**: ${origin}/download/ (Chinese: ${origin}/zh/download/ · Markdown: ${origin}/download.md · GitHub Releases: ${LATEST_RELEASE_PAGE})
-- **macOS (Apple Silicon M1–M4)**: ${RELEASE_ASSETS['macos-arm64'].url} (${RELEASE_ASSETS['macos-arm64'].size}, Apple Notarized AppKit native)
-- **macOS (Intel x86_64)**: ${RELEASE_ASSETS['macos-x64'].url} (${RELEASE_ASSETS['macos-x64'].size}, Apple Notarized AppKit native)
+- **macOS (Apple Silicon M1–M4)**: ${RELEASE_ASSETS['macos-arm64'].url} (${RELEASE_ASSETS['macos-arm64'].size}, Apple Notarized \`.dmg\`)
+- **macOS (Intel x86_64)**: ${RELEASE_ASSETS['macos-x64'].url} (${RELEASE_ASSETS['macos-x64'].size}, Apple Notarized \`.dmg\`)
+- **macOS (Universal)**: ${RELEASE_ASSETS['macos-universal'].url} (${RELEASE_ASSETS['macos-universal'].size}, Apple Silicon + Intel \`.dmg\`)
 - **Windows (x64 Win32/Direct2D)**: ${RELEASE_ASSETS['windows-x64'].url} (${RELEASE_ASSETS['windows-x64'].size}); **Windows ARM64**: ${RELEASE_ASSETS['windows-arm64'].url}
 - **Linux (x64 GTK 4)**: ${RELEASE_ASSETS['linux-x64'].url} (${RELEASE_ASSETS['linux-x64'].size}); **Linux ARM64**: ${RELEASE_ASSETS['linux-arm64'].url}
 - **Android (Signed APK, API 26+)**: ${RELEASE_ASSETS['android-apk'].url} (${RELEASE_ASSETS['android-apk'].size}; Google Play in review)

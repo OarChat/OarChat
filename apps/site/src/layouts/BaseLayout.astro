@@ -1,5 +1,6 @@
 ---
 import '../styles/quiet-precision.css';
+import ConsentBanner from '../components/ConsentBanner.astro';
 import { UI_COPY } from '../lib/i18n';
 import { buildWebPageNode } from '../lib/seo';
 import {
@@ -42,6 +43,7 @@ const {
 } = Astro.props;
 
 const siteOrigin = (Astro.site?.origin ?? SITE_URL).replace(/\/+$/, '');
+const gaMeasurementId = (import.meta.env.PUBLIC_GA_MEASUREMENT_ID ?? '').trim();
 const cfAnalyticsToken = (import.meta.env.PUBLIC_CF_ANALYTICS_TOKEN ?? '').trim();
 const plausibleDomain = (import.meta.env.PUBLIC_PLAUSIBLE_DOMAIN ?? '').trim();
 const plausibleSrc =
@@ -267,6 +269,29 @@ const isCurrent = (targetBase: string) => {
           type="application/ld+json"
           set:html={JSON.stringify(enrichedJsonLd)}
         />
+      )
+    }
+
+    {
+      !noindex && gaMeasurementId && (
+        <script is:inline>
+          // Google Consent Mode v2 default-denied bootstrap (zero network requests before opt-in)
+          window.dataLayer = window.dataLayer || [];
+          window.gtag =
+            window.gtag ||
+            function () {
+              window.dataLayer.push(arguments);
+            };
+          window.gtag('consent', 'default', {
+            analytics_storage: 'denied',
+            ad_storage: 'denied',
+            ad_user_data: 'denied',
+            ad_personalization: 'denied',
+            functionality_storage: 'granted',
+            security_storage: 'granted',
+            wait_for_update: 500,
+          });
+        </script>
       )
     }
 
@@ -798,6 +823,19 @@ const isCurrent = (targetBase: string) => {
                   {copy.footer.links.securityTxt}
                 </a>
               </li>
+              {
+                !noindex && gaMeasurementId && (
+                  <li>
+                    <button
+                      type="button"
+                      class="footer-link-btn"
+                      data-open-consent-prefs
+                    >
+                      {copy.footer.links.cookieSettings}
+                    </button>
+                  </li>
+                )
+              }
             </ul>
           </div>
         </div>
@@ -838,6 +876,12 @@ const isCurrent = (targetBase: string) => {
         </div>
       </div>
     </footer>
+
+    {
+      !noindex && gaMeasurementId && (
+        <ConsentBanner locale={locale} gaMeasurementId={gaMeasurementId} />
+      )
+    }
 
     <script is:inline define:vars={{ isZhDoc: locale === 'zh', webAppUrl: APP_URL, webRegisterUrl: APP_REGISTER_URL, webBillingUrl: APP_BILLING_URL }}>
       // Lightweight 60/120fps motion & interaction controller (zero external dependencies)
@@ -1096,7 +1140,7 @@ const isCurrent = (targetBase: string) => {
           }
         }
 
-        // 7. Cookie-Free Privacy-First Conversion & AI-Referrer Dispatcher (Zero PII, Zero Cookies)
+        // 7. Privacy-First Conversion & AI-Referrer Dispatcher (Consent-Gated GA4 + Cookieless Plausible/Umami)
         function trackEvent(name, props) {
           try {
             if (typeof window.plausible === 'function') {
@@ -1104,6 +1148,14 @@ const isCurrent = (targetBase: string) => {
             }
             if (window.umami && typeof window.umami.track === 'function') {
               window.umami.track(name, props || undefined);
+            }
+            if (
+              window.oarchatConsent &&
+              typeof window.oarchatConsent.hasAnalytics === 'function' &&
+              window.oarchatConsent.hasAnalytics() &&
+              typeof window.gtag === 'function'
+            ) {
+              window.gtag('event', name, props || {});
             }
           } catch (_) {}
         }
@@ -1132,13 +1184,22 @@ const isCurrent = (targetBase: string) => {
           } catch (_) {}
         })();
 
-        // Track high-intent non-PII interactions (GitHub, Copy Quickstart, TCO Calculator)
+        // Track high-intent non-PII interactions (Downloads, GitHub, Copy Quickstart, TCO Calculator)
         document.addEventListener('click', function (ev) {
+          var tracked = ev.target && ev.target.closest && ev.target.closest('[data-track-event]');
+          if (tracked) {
+            trackEvent(tracked.getAttribute('data-track-event') || 'interaction', {
+              label: tracked.getAttribute('data-track-label') || '',
+              asset: tracked.getAttribute('data-dl-asset') || '',
+              href: tracked.getAttribute('href') || '',
+              path: window.location.pathname,
+            });
+          }
           var gh = ev.target && ev.target.closest && ev.target.closest('a[href*="github.com/OarChat/OarChat"]');
           if (gh) {
             trackEvent('github_click', { path: window.location.pathname });
           }
-          var copyCode = ev.target && ev.target.closest && ev.target.closest('[data-copy-text]');
+          var copyCode = ev.target && ev.target.closest && ev.target.closest('[data-copy-text], [data-copy-cmd]');
           if (copyCode) {
             trackEvent('quickstart_copy', { path: window.location.pathname });
           }

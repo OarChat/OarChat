@@ -142,7 +142,7 @@ export const LEGAL_DOCS: Record<LegalSlug, Record<Locale, LegalDocData>> = {
           id: 'cookies-children-contact',
           heading: '7. Cookies, Children’s Privacy & Contact',
           paragraphs: [
-            'Our public website (oarchat.com) uses zero advertising cookies, zero cross-site tracking, and stores only your optional light/dark theme preference in browser localStorage. We may enable cookie-free, aggregated privacy analytics (Cloudflare Web Analytics, Plausible, or self-hosted Umami) that measure page views and anonymized conversion events without storing cookies or personal identifiers. Authenticated OarChat web sessions use strictly necessary HttpOnly, Secure, SameSite session cookies.',
+            'Our public website (oarchat.com) uses zero advertising cookies, zero cross-site ad tracking, and stores only your optional light/dark theme and consent choice in browser localStorage. We run cookieless Cloudflare Web Analytics for aggregate performance telemetry, and—strictly after your explicit opt-in via Google Consent Mode v2—load Google Analytics 4 (GA4) with IP anonymization and ad personalization disabled to understand visits and client downloads. You may decline, change, or withdraw analytics consent anytime via "Cookie Settings" in the footer (and Global Privacy Control signals are honored automatically). Authenticated OarChat web sessions use strictly necessary HttpOnly, Secure, SameSite session cookies.',
             'OarChat is a business and team communication service not directed to children under 16 years of age. We do not knowingly collect personal data from children under 16.',
             `For privacy inquiries, GDPR requests, or to contact our Data Protection contact, email ${SUPPORT_EMAIL}. We respond to all privacy inquiries within 3 business days.`,
           ],
@@ -271,7 +271,7 @@ export const LEGAL_DOCS: Record<LegalSlug, Record<Locale, LegalDocData>> = {
           id: 'cookies-children-contact',
           heading: '7. Cookie、未成年人保护与联系方式',
           paragraphs: [
-            '官网（oarchat.com）零广告 Cookie、零跨站追踪，仅在浏览器 localStorage 中保存您主动选择的深浅色主题偏好。我们可能启用无 Cookie 的聚合隐私统计（Cloudflare Web Analytics、Plausible 或自建 Umami），仅统计页面访问量与去标识化按钮转化，不设置 Cookie 亦不采集个人身份信息。已登录的 OarChat Web 应用仅使用严格必需的 HttpOnly、Secure、SameSite 会话 Cookie。',
+            '官网（oarchat.com）零广告 Cookie、零跨站广告追踪，仅在浏览器 localStorage 中保存您主动选择的深浅色主题与隐私偏好。我们启用无 Cookie 的 Cloudflare Web Analytics 聚合性能统计，并仅在您明确点击同意后通过 Google Consent Mode v2 按需加载 Google Analytics 4（GA4，开启 IP 匿名化并关闭广告及个性化信号），用于统计访问量与客户端下载转化；您随时可通过页脚「Cookie 偏好设置」修改或撤回授权（同时自动尊重浏览器的 Global Privacy Control 信号）。已登录的 OarChat Web 应用仅使用严格必需的 HttpOnly、Secure、SameSite 会话 Cookie。',
             'OarChat 面向企业与团队办公协作，不面向 16 周岁以下未成年人提供服务，也不会故意收集 16 岁以下未成年人的个人数据。',
             `如有隐私咨询、GDPR 权利请求或联系数据保护事务，请致信 ${SUPPORT_EMAIL}，我们将在 3 个工作日内回复。`,
           ],

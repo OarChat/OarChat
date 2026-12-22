@@ -792,6 +792,42 @@ for (const [label, html] of [['EN', homeEnHtml], ['ZH', homeZhHtml]]) {
   }
 }
 
+// 8. IndexNow verification key file & GA4 Consent Mode v2 privacy gate
+{
+  const indexNowKey = 'f66add886a22d33030605495ce3e8f79';
+  const keyFile = path.join(distDir, `${indexNowKey}.txt`);
+  if (!fs.existsSync(keyFile) || fs.readFileSync(keyFile, 'utf8').trim() !== indexNowKey) {
+    errors.push(`Missing or mismatched IndexNow verification key file: ${indexNowKey}.txt`);
+  }
+
+  // Static HTML must NEVER directly embed a third-party gtag/js script tag before opt-in consent
+  if (homeEnHtml.includes('src="https://www.googletagmanager.com/gtag/js')) {
+    errors.push('Static HTML must not load googletagmanager.com/gtag/js prior to explicit user consent');
+  }
+
+  const gaEnv = (process.env.PUBLIC_GA_MEASUREMENT_ID || '').trim();
+  if (gaEnv) {
+    for (const [label, html] of [['EN', homeEnHtml], ['ZH', homeZhHtml]]) {
+      if (!html.includes("analytics_storage: 'denied'") || !html.includes("ad_storage: 'denied'")) {
+        errors.push(`Home (${label}) missing Google Consent Mode v2 default-denied bootstrap`);
+      }
+      if (!html.includes('id="oarchat-consent-banner"') || !html.includes('id="oarchat-consent-modal"')) {
+        errors.push(`Home (${label}) missing Quiet Precision ConsentBanner or Preferences modal`);
+      }
+      if (!html.includes('data-open-consent-prefs')) {
+        errors.push(`Home (${label}) missing footer Cookie Settings trigger (GDPR Art. 7(3))`);
+      }
+      if (!html.includes(gaEnv)) {
+        errors.push(`Home (${label}) missing configured PUBLIC_GA_MEASUREMENT_ID (${gaEnv})`);
+      }
+    }
+    const verifyHtml = fs.readFileSync(path.join(distDir, 'verify/index.html'), 'utf8');
+    if (verifyHtml.includes('id="oarchat-consent-banner"') || verifyHtml.includes(gaEnv)) {
+      errors.push('noindex auth page (/verify/) must not render GA4 or cookie consent banner');
+    }
+  }
+}
+
 if (errors.length > 0) {
   console.error('SEO/GEO/AgentReady build gate FAILED:');
   for (const err of errors) console.error('  -', err);

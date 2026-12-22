@@ -25,6 +25,7 @@ env:
   PUBLIC_APP_URL: 'https://app.oarchat.com'
   PUBLIC_API_BASE_URL: 'https://api.oarchat.com'
   PUBLIC_GITHUB_URL: 'https://github.com/OarChat/OarChat'
+  PUBLIC_GA_MEASUREMENT_ID: 'G-ZM0MVN4M8J'
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: '0'
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -83,3 +84,7 @@ jobs:
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           workingDirectory: apps/site
           command: pages deploy dist --project-name=oarchat --branch=main --commit-dirty=true
+
+      - name: Notify IndexNow (Bing, ChatGPT Search & Copilot)
+        if: steps.cf-creds.outputs.ready == 'true'
+        run: node apps/site/scripts/submit-indexnow.mjs

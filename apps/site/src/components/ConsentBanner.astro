@@ -1,0 +1,403 @@
+---
+import { localizePath, type Locale } from '../lib/site';
+
+interface Props {
+  locale: Locale;
+  gaMeasurementId: string;
+}
+
+const { locale, gaMeasurementId } = Astro.props;
+const isZh = locale === 'zh';
+const privacyHref = localizePath('/privacy/', locale);
+
+const copy = isZh
+  ? {
+      regionLabel: '隐私与 Cookie 偏好提示',
+      title: '隐私与访问统计',
+      body: 'OarChat 零广告追踪。经您同意后，我们仅使用 Google Analytics（GA4）统计访问与客户端下载情况，您可随时在页脚更改。',
+      privacyLink: '隐私政策',
+      accept: '接受分析',
+      essentialOnly: '仅必要',
+      customize: '偏好设置',
+      modalTitle: 'Cookie 与分析偏好设置',
+      modalLead:
+        '默认关闭所有非必要 Cookie，零跨站广告追踪与个性化画像。您可随时调整下方开关。',
+      essentialTitle: '必要与安全功能',
+      essentialBadge: '始终开启',
+      essentialDesc:
+        '用于保存您的深浅色主题、隐私偏好选择，以及 Cloudflare 无 Cookie 边缘安全与核心网页性能指标。',
+      analyticsTitle: '产品分析（Google Analytics 4）',
+      analyticsDesc:
+        '仅在您同意后加载 GA4（启用 Google Consent Mode v2，关闭广告与个性化信号），用于统计页面访问、AI 搜索引荐与客户端下载转化。',
+      save: '保存偏好',
+      closeLabel: '关闭偏好设置窗口',
+    }
+  : {
+      regionLabel: 'Privacy and cookie preferences',
+      title: 'Privacy & analytics',
+      body: 'OarChat uses zero ad trackers. With your permission, we use Google Analytics (GA4) to understand visits and client downloads. Change this anytime in the footer.',
+      privacyLink: 'Privacy Policy',
+      accept: 'Accept',
+      essentialOnly: 'Essential only',
+      customize: 'Preferences',
+      modalTitle: 'Cookie & analytics preferences',
+      modalLead:
+        'Non-essential cookies stay off by default with zero ad personalization or cross-site tracking. Update your choice anytime.',
+      essentialTitle: 'Essential & security',
+      essentialBadge: 'Always active',
+      essentialDesc:
+        'Stores your light/dark theme, your consent choice, and cookieless Cloudflare edge security and Core Web Vitals.',
+      analyticsTitle: 'Product analytics (Google Analytics 4)',
+      analyticsDesc:
+        'Loaded only after opt-in via Google Consent Mode v2 (ad storage and ad personalization remain denied) to measure page views, AI search referrals, and download conversions.',
+      save: 'Save preferences',
+      closeLabel: 'Close cookie preferences',
+    };
+---
+
+<!-- Quiet Precision v5.0 Non-Blocking Cookie Consent Banner (Zero CLS, Hidden Until Needed) -->
+<aside
+  id="oarchat-consent-banner"
+  class="oc-consent-banner"
+  role="region"
+  aria-label={copy.regionLabel}
+  aria-live="polite"
+  hidden
+>
+  <div class="oc-consent-head">
+    <span class="oc-consent-dot" aria-hidden="true"></span>
+    <strong class="oc-consent-title">{copy.title}</strong>
+  </div>
+  <p class="oc-consent-body">
+    {copy.body}{' '}
+    <a href={privacyHref} class="oc-consent-link">{copy.privacyLink}</a>
+  </p>
+  <div class="oc-consent-actions">
+    <button type="button" class="btn btn-primary oc-consent-btn" id="consent-accept-btn">
+      {copy.accept}
+    </button>
+    <button type="button" class="btn oc-consent-btn" id="consent-reject-btn">
+      {copy.essentialOnly}
+    </button>
+    <button type="button" class="btn btn-ghost oc-consent-prefs-link" id="consent-prefs-btn">
+      {copy.customize}
+    </button>
+  </div>
+</aside>
+
+<!-- Centered Quiet Precision Preferences Modal (Direct Fade-In, Escape / Backdrop Close) -->
+<div
+  id="oarchat-consent-modal"
+  class="oc-consent-backdrop"
+  role="dialog"
+  aria-modal="true"
+  aria-labelledby="oarchat-consent-modal-title"
+  hidden
+>
+  <div class="oc-consent-dialog" role="document">
+    <div class="oc-consent-dialog-head">
+      <h2 id="oarchat-consent-modal-title" class="oc-consent-dialog-title">
+        {copy.modalTitle}
+      </h2>
+      <button
+        type="button"
+        class="oc-consent-close"
+        id="consent-modal-close-btn"
+        aria-label={copy.closeLabel}
+      >
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M18 6 6 18" />
+          <path d="m6 6 12 12" />
+        </svg>
+      </button>
+    </div>
+
+    <p class="oc-consent-dialog-lead">
+      {copy.modalLead}{' '}
+      <a href={privacyHref} class="oc-consent-link">{copy.privacyLink}</a>
+    </p>
+
+    <div class="oc-consent-groups">
+      <div class="oc-consent-row">
+        <div class="oc-consent-row-copy">
+          <div class="oc-consent-row-top">
+            <span class="oc-consent-row-title">{copy.essentialTitle}</span>
+            <span class="oc-consent-locked-pill mono">{copy.essentialBadge}</span>
+          </div>
+          <p class="oc-consent-row-desc">{copy.essentialDesc}</p>
+        </div>
+      </div>
+
+      <label class="oc-consent-row oc-consent-row-interactive" for="consent-analytics-toggle">
+        <div class="oc-consent-row-copy">
+          <div class="oc-consent-row-top">
+            <span class="oc-consent-row-title">{copy.analyticsTitle}</span>
+            <span class="oc-switch">
+              <input
+                type="checkbox"
+                id="consent-analytics-toggle"
+                name="analytics_consent"
+                role="switch"
+                aria-checked="false"
+              />
+              <span class="oc-switch-track" aria-hidden="true">
+                <span class="oc-switch-thumb"></span>
+              </span>
+            </span>
+          </div>
+          <p class="oc-consent-row-desc">{copy.analyticsDesc}</p>
+        </div>
+      </label>
+    </div>
+
+    <div class="oc-consent-dialog-foot">
+      <button type="button" class="btn oc-consent-btn" id="consent-modal-reject-btn">
+        {copy.essentialOnly}
+      </button>
+      <button type="button" class="btn btn-primary oc-consent-btn" id="consent-save-btn">
+        {copy.save}
+      </button>
+    </div>
+  </div>
+</div>
+
+<script is:inline define:vars={{ gaId: gaMeasurementId }}>
+  (function () {
+    var STORAGE_KEY = 'oarchat-consent-v1';
+    var CONSENT_TTL_MS = 180 * 24 * 60 * 60 * 1000; // 180 days per GDPR renewal practice
+    var gaLoaded = false;
+
+    function readSavedConsent() {
+      try {
+        var raw = localStorage.getItem(STORAGE_KEY);
+        if (!raw) return null;
+        var parsed = JSON.parse(raw);
+        if (!parsed || parsed.v !== 1 || typeof parsed.analytics !== 'boolean') return null;
+        if (typeof parsed.ts === 'number' && Date.now() - parsed.ts > CONSENT_TTL_MS) {
+          return null;
+        }
+        return parsed;
+      } catch (_) {
+        return null;
+      }
+    }
+
+    function writeSavedConsent(analytics) {
+      var record = { v: 1, analytics: Boolean(analytics), ts: Date.now() };
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(record));
+      } catch (_) {}
+      return record;
+    }
+
+    function clearGaCookies() {
+      try {
+        var cookies = (document.cookie || '').split(';');
+        var host = window.location.hostname;
+        var domainParts = host.split('.');
+        var domains = [host];
+        if (domainParts.length >= 2) {
+          domains.push('.' + domainParts.slice(-2).join('.'));
+        }
+        for (var i = 0; i < cookies.length; i++) {
+          var eq = cookies[i].indexOf('=');
+          var name = (eq > -1 ? cookies[i].slice(0, eq) : cookies[i]).trim();
+          if (name === '_ga' || name.indexOf('_ga_') === 0 || name === '_gid' || name === '_gat') {
+            document.cookie = name + '=; Max-Age=0; path=/; SameSite=Lax; Secure';
+            for (var d = 0; d < domains.length; d++) {
+              document.cookie =
+                name + '=; Max-Age=0; path=/; domain=' + domains[d] + '; SameSite=Lax; Secure';
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
+    function loadGa4() {
+      if (gaLoaded || !gaId) return;
+      gaLoaded = true;
+      window.dataLayer = window.dataLayer || [];
+      window.gtag =
+        window.gtag ||
+        function () {
+          window.dataLayer.push(arguments);
+        };
+      window.gtag('consent', 'update', {
+        analytics_storage: 'granted',
+        ad_storage: 'denied',
+        ad_user_data: 'denied',
+        ad_personalization: 'denied',
+      });
+      window.gtag('js', new Date());
+      window.gtag('config', gaId, {
+        anonymize_ip: true,
+        allow_google_signals: false,
+        allow_ad_personalization_signals: false,
+        cookie_flags: 'SameSite=Lax;Secure',
+      });
+      var script = document.createElement('script');
+      script.async = true;
+      script.src = 'https://www.googletagmanager.com/gtag/js?id=' + encodeURIComponent(gaId);
+      script.setAttribute('data-oarchat-ga4', gaId);
+      document.head.appendChild(script);
+    }
+
+    function applyConsent(analytics, isRevocation) {
+      if (analytics) {
+        loadGa4();
+      } else {
+        if (typeof window.gtag === 'function') {
+          window.gtag('consent', 'update', {
+            analytics_storage: 'denied',
+            ad_storage: 'denied',
+            ad_user_data: 'denied',
+            ad_personalization: 'denied',
+          });
+        }
+        if (isRevocation) clearGaCookies();
+      }
+    }
+
+    var banner = document.getElementById('oarchat-consent-banner');
+    var modal = document.getElementById('oarchat-consent-modal');
+    var toggle = document.getElementById('consent-analytics-toggle');
+    var acceptBtn = document.getElementById('consent-accept-btn');
+    var rejectBtn = document.getElementById('consent-reject-btn');
+    var prefsBtn = document.getElementById('consent-prefs-btn');
+    var saveBtn = document.getElementById('consent-save-btn');
+    var modalRejectBtn = document.getElementById('consent-modal-reject-btn');
+    var closeBtn = document.getElementById('consent-modal-close-btn');
+    var lastTrigger = null;
+
+    function syncToggle(val) {
+      if (!toggle) return;
+      toggle.checked = Boolean(val);
+      toggle.setAttribute('aria-checked', val ? 'true' : 'false');
+    }
+
+    function showBanner() {
+      if (banner) {
+        banner.hidden = false;
+        banner.classList.add('is-visible');
+      }
+    }
+
+    function hideBanner() {
+      if (banner) {
+        banner.classList.remove('is-visible');
+        banner.hidden = true;
+      }
+    }
+
+    function openModal(trigger) {
+      lastTrigger = trigger || document.activeElement;
+      var saved = readSavedConsent();
+      syncToggle(saved ? saved.analytics : false);
+      hideBanner();
+      if (modal) {
+        modal.hidden = false;
+        modal.classList.add('is-open');
+        if (closeBtn) closeBtn.focus();
+      }
+    }
+
+    function closeModal() {
+      if (modal) {
+        modal.classList.remove('is-open');
+        modal.hidden = true;
+      }
+      if (!readSavedConsent() && !navigator.globalPrivacyControl) {
+        showBanner();
+      }
+      if (lastTrigger && typeof lastTrigger.focus === 'function') {
+        lastTrigger.focus();
+      }
+    }
+
+    function commitChoice(analytics) {
+      var prev = readSavedConsent();
+      var wasGranted = Boolean(prev && prev.analytics);
+      writeSavedConsent(analytics);
+      applyConsent(analytics, wasGranted && !analytics);
+      hideBanner();
+      if (modal) {
+        modal.classList.remove('is-open');
+        modal.hidden = true;
+      }
+    }
+
+    window.oarchatConsent = {
+      get: readSavedConsent,
+      hasAnalytics: function () {
+        var c = readSavedConsent();
+        return Boolean(c && c.analytics);
+      },
+      set: commitChoice,
+      openPreferences: openModal,
+    };
+    window.oarchatOpenConsentPreferences = openModal;
+
+    if (toggle) {
+      toggle.addEventListener('change', function () {
+        toggle.setAttribute('aria-checked', toggle.checked ? 'true' : 'false');
+      });
+    }
+    if (acceptBtn) {
+      acceptBtn.addEventListener('click', function () {
+        commitChoice(true);
+      });
+    }
+    if (rejectBtn) {
+      rejectBtn.addEventListener('click', function () {
+        commitChoice(false);
+      });
+    }
+    if (prefsBtn) {
+      prefsBtn.addEventListener('click', function () {
+        openModal(prefsBtn);
+      });
+    }
+    if (saveBtn) {
+      saveBtn.addEventListener('click', function () {
+        commitChoice(Boolean(toggle && toggle.checked));
+      });
+    }
+    if (modalRejectBtn) {
+      modalRejectBtn.addEventListener('click', function () {
+        commitChoice(false);
+      });
+    }
+    if (closeBtn) {
+      closeBtn.addEventListener('click', closeModal);
+    }
+    if (modal) {
+      modal.addEventListener('click', function (ev) {
+        if (ev.target === modal) closeModal();
+      });
+    }
+    document.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Escape' && modal && !modal.hidden) {
+        closeModal();
+      }
+    });
+    document.querySelectorAll('[data-open-consent-prefs]').forEach(function (el) {
+      el.addEventListener('click', function () {
+        openModal(el);
+      });
+    });
+
+    // Initial decision on boot:
+    // 1) Returning visitor -> silently enforce saved preference
+    // 2) Global Privacy Control (GPC) enabled -> silently respect Essential-only
+    // 3) First visit -> show calm floating banner without blocking content
+    var initial = readSavedConsent();
+    if (initial) {
+      syncToggle(initial.analytics);
+      if (initial.analytics) applyConsent(true, false);
+    } else if (navigator.globalPrivacyControl === true) {
+      syncToggle(false);
+    } else {
+      showBanner();
+    }
+  })();
+</script>
