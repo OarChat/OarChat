@@ -26,6 +26,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/OarChat/OarChat/actions/workflows/ci.yml"><img src="https://github.com/OarChat/OarChat/actions/workflows/ci.yml/badge.svg" alt="CI Status" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPLv3-2B5B84?style=flat-square" alt="AGPL-3.0-only License" /></a>
   <img src="https://img.shields.io/badge/Desktop%20RAM-~55%20MB-2B5B84?style=flat-square" alt="~55 MB Desktop RAM" />
   <img src="https://img.shields.io/badge/Channel%20Switch-0ms%20SQLite-1C1C1B?style=flat-square" alt="0ms Local-First Channel Switching" />
@@ -181,12 +182,7 @@ Unlimited members, unlimited channels, and permanent searchable history on every
 
 ---
 
-## Comparisons, Architecture & Developer Reference
-
-<details>
-<summary><strong>Head-to-Head Comparison: OarChat vs Slack, Teams, Discord, Mattermost, Zulip &amp; Rocket.Chat</strong></summary>
-
-<br />
+## Head-to-Head Comparison
 
 | Dimension | **OarChat** | [Slack](https://oarchat.com/compare/slack/) | [Teams](https://oarchat.com/compare/microsoft-teams/) | [Discord (Work)](https://oarchat.com/compare/discord/) | [Mattermost](https://oarchat.com/compare/mattermost/) | [Zulip](https://oarchat.com/compare/zulip/) | [Rocket.Chat](https://oarchat.com/compare/rocketchat/) |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -199,7 +195,9 @@ Unlimited members, unlimited channels, and permanent searchable history on every
 - **Honest Trade-Offs**: Choose **OarChat** for a calm, instant (`~55 MB`) workspace with `$0` AGPLv3 self-hosting or flat EU Cloud pricing and 1-click portability. Stick with **Slack / Mattermost** if you depend daily on cross-company Slack Connect, closed-source Slack Marketplace apps, or built-in 1,000-person video webinars.
 - **1v1 Guides & Machine-Readable Markdown (`.md`)**: [vs Slack](https://oarchat.com/compare/slack/) ([`.md`](https://oarchat.com/compare/slack.md)) · [vs Teams](https://oarchat.com/compare/microsoft-teams/) ([`.md`](https://oarchat.com/compare/microsoft-teams.md)) · [vs Discord](https://oarchat.com/compare/discord/) ([`.md`](https://oarchat.com/compare/discord.md)) · [vs Mattermost](https://oarchat.com/compare/mattermost/) ([`.md`](https://oarchat.com/compare/mattermost.md)) · [vs Zulip](https://oarchat.com/compare/zulip/) ([`.md`](https://oarchat.com/compare/zulip.md)) · [vs Rocket.Chat](https://oarchat.com/compare/rocketchat/) ([`.md`](https://oarchat.com/compare/rocketchat.md)) · [2026 Buyer's Guide](https://oarchat.com/guides/open-source-slack-alternatives-2026/) · [Security & EU GDPR](https://oarchat.com/security/) · [`llms.txt`](https://oarchat.com/llms.txt) · [`llms-full.txt`](https://oarchat.com/llms-full.txt)
 
-</details>
+---
+
+## Architecture & Developer Reference
 
 <details>
 <summary><strong>Architecture (6 Native OS Targets, Mermaid Diagram &amp; Repository Map)</strong></summary>
@@ -327,5 +325,5 @@ No. OarChat isolates its Pure Rust Ops Console (`apps/ops_console`) at both the 
   <a href="https://oarchat.com/docs/">Docs</a> ·
   <a href="https://oarchat.com/security/">EU GDPR</a> ·
   <a href="https://oarchat.com/llms.txt"><code>llms.txt</code></a><br />
-  <sub>Licensed under <a href="LICENSE">GNU AGPL-3.0-only</a> · <a href="CONTRIBUTING.md">Contributing</a> · <a href="SECURITY.md">Security</a> · Optional Push Relay &amp; Commercial AGPLv3 Exemptions: <a href="LICENSE-EE"><code>LICENSE-EE</code></a></sub>
+  <sub>Licensed under <a href="LICENSE">GNU AGPL-3.0-only</a> · <a href="CONTRIBUTING.md">Contributing</a> · <a href="SECURITY.md">Security</a> · <a href="CODE_OF_CONDUCT.md">Code of Conduct</a> · Optional Push Relay &amp; Commercial AGPLv3 Exemptions: <a href="LICENSE-EE"><code>LICENSE-EE</code></a></sub>
 </p>

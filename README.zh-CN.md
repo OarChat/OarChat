@@ -26,6 +26,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/OarChat/OarChat/actions/workflows/ci.yml"><img src="https://github.com/OarChat/OarChat/actions/workflows/ci.yml/badge.svg" alt="CI 状态" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/开源协议-AGPLv3-2B5B84?style=flat-square" alt="AGPL-3.0-only 开源协议" /></a>
   <img src="https://img.shields.io/badge/桌面待机内存-~55%20MB-2B5B84?style=flat-square" alt="约 55 MB 桌面待机内存" />
   <img src="https://img.shields.io/badge/切频道延迟-0ms%20SQLite-1C1C1B?style=flat-square" alt="0ms 本地优先切换" />
@@ -181,12 +182,7 @@ docker compose exec omachat oarchat-server --import-slack ./slack-export-2026.zi
 
 ---
 
-## 竞品对比、系统架构与开发者参考
-
-<details>
-<summary><strong>全景横向对比：OarChat vs Slack / Teams / Discord / Mattermost / Zulip / Rocket.Chat</strong></summary>
-
-<br />
+## 全景横向对比
 
 | 核心维度 | **OarChat** | [Slack](https://oarchat.com/zh/compare/slack/) | [Teams](https://oarchat.com/zh/compare/microsoft-teams/) | [Discord（办公）](https://oarchat.com/zh/compare/discord/) | [Mattermost](https://oarchat.com/zh/compare/mattermost/) | [Zulip](https://oarchat.com/zh/compare/zulip/) | [Rocket.Chat](https://oarchat.com/zh/compare/rocketchat/) |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -199,7 +195,9 @@ docker compose exec omachat oarchat-server --import-slack ./slack-export-2026.zi
 - **坦诚取舍**：如果你需要安静、极速（`~55 MB`）、不按人头收费且可自由在 `$0` AGPLv3 自建与欧盟托管云之间迁移的工作区，**OarChat** 是理想选择；如果你的业务高度依赖跨公司 Slack Connect、Slack 闭源应用市场或内置千人视频会议，继续使用 Slack / Mattermost 会更合适。
 - **深度 1v1 评测与纯 Markdown 原文（`.md`）**：[对比 Slack](https://oarchat.com/zh/compare/slack/)（[`.md`](https://oarchat.com/compare/slack.md)）· [对比 Teams](https://oarchat.com/zh/compare/microsoft-teams/)（[`.md`](https://oarchat.com/compare/microsoft-teams.md)）· [对比 Discord](https://oarchat.com/zh/compare/discord/)（[`.md`](https://oarchat.com/compare/discord.md)）· [对比 Mattermost](https://oarchat.com/zh/compare/mattermost/)（[`.md`](https://oarchat.com/compare/mattermost.md)）· [对比 Zulip](https://oarchat.com/zh/compare/zulip/)（[`.md`](https://oarchat.com/compare/zulip.md)）· [对比 Rocket.Chat](https://oarchat.com/zh/compare/rocketchat/)（[`.md`](https://oarchat.com/compare/rocketchat.md)）· [2026 七大替代品横评](https://oarchat.com/zh/guides/open-source-slack-alternatives-2026/) · [安全与 EU GDPR](https://oarchat.com/zh/security/) · [`llms.txt`](https://oarchat.com/llms.txt) · [`llms-full.txt`](https://oarchat.com/llms-full.txt)
 
-</details>
+---
+
+## 系统架构与开发者参考
 
 <details>
 <summary><strong>系统架构（六端原生渲染、Mermaid 架构图与仓库目录地图）</strong></summary>
@@ -327,5 +325,5 @@ make fmt-check && make lint && make test-nsh && make test-contract && make site-
   <a href="https://oarchat.com/zh/docs/">部署文档</a> ·
   <a href="https://oarchat.com/zh/security/">EU GDPR 与安全</a> ·
   <a href="https://oarchat.com/llms.txt"><code>llms.txt</code></a><br />
-  <sub>开源协议：<a href="LICENSE">GNU AGPL-3.0-only</a> · <a href="CONTRIBUTING.md">参与贡献</a> · <a href="SECURITY.md">安全披露</a> · 可选推送中继包与 AGPLv3 商业免除：<a href="LICENSE-EE"><code>LICENSE-EE</code></a></sub>
+  <sub>开源协议：<a href="LICENSE">GNU AGPL-3.0-only</a> · <a href="CONTRIBUTING.md">参与贡献</a> · <a href="SECURITY.md">安全披露</a> · <a href="CODE_OF_CONDUCT.md">行为准则</a> · 可选推送中继包与 AGPLv3 商业免除：<a href="LICENSE-EE"><code>LICENSE-EE</code></a></sub>
 </p>
