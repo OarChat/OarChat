@@ -1,3 +1,7 @@
+# Local private operations & agent instructions (never commit)
+/oarchat-private-deploy/
+/AGENTS.md
+
 # Environment secrets (Docker Compose, backup scripts & local overrides)
 .env
 .env.*

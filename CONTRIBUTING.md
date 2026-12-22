@@ -41,7 +41,7 @@ nsh run apps/oarchat --target macos   # or windows / linux / ios / android / web
 
 ## Engineering Guidelines
 
-- Review [`AGENTS.md`](AGENTS.md) for UI/UX, threading, localization (`oarchat-i18n`), protocol compatibility, and Zero-Peek Ops Console architectural rules.
+- Follow Quiet Precision v5.0 UI/UX standards, single-thread NSH Signal discipline, symmetrical `oarchat-i18n` localization (`zh-CN`/`en`), wire-protocol backward compatibility, and Zero-Peek Ops Console isolation.
 - Keep `apps/oarchat` and `apps/ops_console` 100% Pure Rust (`oarchat-design-guard` enforces zero JS/TS/TSX, zero GPUI, symmetrical i18n keys, theme token discipline, and strict crate isolation).
 - If you modify `apps/ops_console` or its shared UI crates, rebuild the embedded dist via `make ops-build` (which remaps host paths and updates `manifest.json`).
 - If you modify HTTP DTOs or `WsServerEvent`, update snapshots via `make update-contracts` and preserve backward compatibility with existing clients.
