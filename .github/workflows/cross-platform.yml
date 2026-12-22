@@ -42,7 +42,7 @@ jobs:
       matrix:
         include:
           - label: macOS arm64
-            os: macos-15
+            os: macos-latest
           - label: Windows x86_64
             os: windows-latest
     steps:

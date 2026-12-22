@@ -99,6 +99,12 @@ jobs:
               sys.exit(1)
           PY
 
+          # Every GitHub Release MUST ship bilingual release notes: English (default) + Simplified Chinese.
+          if [ ! -s "docs/releases/${TAG}.md" ] || [ ! -s "docs/releases/${TAG}.zh-CN.md" ]; then
+            echo "::error::Missing required bilingual release notes for ${TAG}. Both docs/releases/${TAG}.md (English, default) and docs/releases/${TAG}.zh-CN.md (Simplified Chinese) must exist and be non-empty."
+            exit 1
+          fi
+
           VERSION="${TAG#v}"
           IS_PRE="false"
           if [ "${INPUT_PRERELEASE}" = "true" ] || [[ "${TAG}" == *-* ]]; then
@@ -122,11 +128,11 @@ jobs:
       matrix:
         include:
           - label: macOS arm64
-            os: macos-15
+            os: macos-latest
             target: macos
             arch: arm64
           - label: macOS x86_64
-            os: macos-15
+            os: macos-latest
             target: macos
             arch: x86_64
           - label: Windows x86_64
@@ -401,13 +407,13 @@ jobs:
             -o dist/out
           )
 
-          # Optional release notes files (default English + localized zh-CN if present)
-          if [ -f "docs/releases/${RELEASE_TAG}.md" ]; then
-            ARGS+=(--notes "docs/releases/${RELEASE_TAG}.md")
+          # Bilingual release notes (English default + Simplified Chinese)
+          if [ ! -s "docs/releases/${RELEASE_TAG}.md" ] || [ ! -s "docs/releases/${RELEASE_TAG}.zh-CN.md" ]; then
+            echo "::error::Missing required bilingual release notes: docs/releases/${RELEASE_TAG}.md and docs/releases/${RELEASE_TAG}.zh-CN.md"
+            exit 1
           fi
-          if [ -f "docs/releases/${RELEASE_TAG}.zh-CN.md" ] && [ -f "docs/releases/${RELEASE_TAG}.md" ]; then
-            ARGS+=(--notes "zh-CN=docs/releases/${RELEASE_TAG}.zh-CN.md")
-          fi
+          ARGS+=(--notes "docs/releases/${RELEASE_TAG}.md")
+          ARGS+=(--notes "zh-CN=docs/releases/${RELEASE_TAG}.zh-CN.md")
 
           shopt -s nullglob
           for prev in dist/previous/OarChat-*.tar.gz dist/previous/OarChat-*.zip; do
@@ -470,7 +476,17 @@ jobs:
             echo "::error::Release ${RELEASE_TAG} already exists; refusing to overwrite published signed release assets."
             exit 1
           fi
-          FLAGS=(--repo "${GITHUB_REPOSITORY}" --verify-tag --title "OarChat ${RELEASE_TAG}" --generate-notes)
+
+          # Compose bilingual GitHub Release body: English first (default), followed by Simplified Chinese.
+          NOTES_FILE="${RUNNER_TEMP}/release-notes-${RELEASE_TAG}.md"
+          {
+            cat "docs/releases/${RELEASE_TAG}.md"
+            printf '\n\n---\n\n'
+            cat "docs/releases/${RELEASE_TAG}.zh-CN.md"
+            printf '\n'
+          } > "${NOTES_FILE}"
+
+          FLAGS=(--repo "${GITHUB_REPOSITORY}" --verify-tag --title "OarChat ${RELEASE_TAG}" --notes-file "${NOTES_FILE}")
           if [ "${RELEASE_PRERELEASE}" = "true" ]; then
             FLAGS+=(--prerelease)
           else

@@ -45,6 +45,7 @@ nsh run apps/oarchat --target macos   # or windows / linux / ios / android / web
 - Keep `apps/oarchat` and `apps/ops_console` 100% Pure Rust (`oarchat-design-guard` enforces zero JS/TS/TSX, zero GPUI, symmetrical i18n keys, theme token discipline, and strict crate isolation).
 - If you modify `apps/ops_console` or its shared UI crates, rebuild the embedded dist via `make ops-build` (which remaps host paths and updates `manifest.json`).
 - If you modify HTTP DTOs or `WsServerEvent`, update snapshots via `make update-contracts` and preserve backward compatibility with existing clients.
+- Every GitHub Release (`vX.Y.Z`) requires bilingual release notes with **English first (default)** and **Simplified Chinese**: add both `docs/releases/vX.Y.Z.md` and `docs/releases/vX.Y.Z.zh-CN.md` before tagging.
 - Never commit secrets, `.env` files, personal host paths, or production credentials.
 
 ## Verification Before Opening a Pull Request
