@@ -2,6 +2,10 @@
 /oarchat-private-deploy/
 /AGENTS.md
 
+# Generated store listing PNGs (60MB+) & internal design proposal HTML drafts
+/docs/store/
+/docs/design/
+
 # Environment secrets (Docker Compose, backup scripts & local overrides)
 .env
 .env.*
