@@ -1,10 +1,13 @@
 {
   "name": "OarChat",
   "id": "com.omachat.omachatApp",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "icon": "assets/brand/oarchat-app-icon.svg",
   "rust": ".",
   "root": "OarChatRoot",
+  "web": {
+    "base": "/assets/app/"
+  },
   "updater": {
     "github": "OarChat/OarChat",
     "publicKey": "Bg/waAazy9NHwqmRPPS+1FzWGhjzyh9vie9WnFJdA1Q="
@@ -13,7 +16,14 @@
     "id": "com.oarchat.app",
     "infoPlist": {
       "NSLocalNetworkUsageDescription": "OarChat connects to self-hosted OarChat servers on your local network.",
-      "NSPhotoLibraryAddUsageDescription": "OarChat needs permission to save photos and videos to your Photo Library."
+      "NSPhotoLibraryAddUsageDescription": "OarChat needs permission to save photos and videos to your Photo Library.",
+      "UIRequiresFullScreen": false,
+      "UISupportedInterfaceOrientations~ipad": [
+        "UIInterfaceOrientationPortrait",
+        "UIInterfaceOrientationPortraitUpsideDown",
+        "UIInterfaceOrientationLandscapeLeft",
+        "UIInterfaceOrientationLandscapeRight"
+      ]
     },
     "infoPlistStrings": {
       "zh-Hans": {

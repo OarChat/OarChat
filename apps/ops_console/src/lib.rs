@@ -170,7 +170,8 @@ def_ops_state! {
         billing_biz_yearly_pid, billing_storage_100gb_pid, billing_storage_100gb_yearly_pid,
         billing_storage_500gb_pid, billing_push_relay_monthly_pid, billing_push_relay_yearly_pid,
         billing_sh_pro_monthly_pid, billing_sh_pro_yearly_pid,
-        billing_sh_biz_yearly_pid, target_workspace_id, sponsor_reason_input,
+        billing_sh_biz_yearly_pid, billing_webhook_public_key, billing_checkout_success_url,
+        target_workspace_id, sponsor_reason_input,
         target_max_upload_mb, user_search_query, target_user_id, recovery_new_email,
         action_ticket_id, block_ip_input, revoke_webhook_input, new_operator_email,
         new_operator_name, new_operator_password,
@@ -318,6 +319,8 @@ impl OpsConsoleState {
             self.billing_sh_pro_monthly_pid,
             self.billing_sh_pro_yearly_pid,
             self.billing_sh_biz_yearly_pid,
+            self.billing_webhook_public_key,
+            self.billing_checkout_success_url,
         ] {
             s.set(String::new());
         }
@@ -1291,9 +1294,41 @@ mod tests {
                             "version": 4,
                             "config_public": { "soft_deleted_purge_days": 0, "audit_retention_days": 365 },
                             "secrets_masked": {}
+                        },
+                        "billing": {
+                            "version": 1,
+                            "config_public": {
+                                "enabled": false,
+                                "environment": "test",
+                                "merchant_id": "MER_TEST_1",
+                                "store_id": "STO_TEST_1",
+                                "currency": "USD",
+                                "founding_lock_cap": 100,
+                                "webhook_public_key": "",
+                                "checkout_success_url": ""
+                            },
+                            "secrets_masked": {}
                         }
                     },
                     "revisions": []
+                })),
+            ),
+            (
+                "PUT http://ops.local/ops/v1/config/billing".to_string(),
+                json_ok(json!({
+                    "domain": "billing",
+                    "version": 2,
+                    "config_public": {
+                        "enabled": false,
+                        "environment": "prod",
+                        "merchant_id": "MER_TEST_1",
+                        "store_id": "STO_TEST_1",
+                        "currency": "USD",
+                        "founding_lock_cap": 100,
+                        "webhook_public_key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A",
+                        "checkout_success_url": "https://oarchat.com/billing/success"
+                    },
+                    "secrets_masked": { "waffo_private_key": "****" }
                 })),
             ),
             (
@@ -1591,6 +1626,50 @@ mod tests {
         })
         .expect("ops_self json body");
         assert_eq!(ops_self_body["config_public"]["soft_deleted_purge_days"], 0);
+
+        // Verify billing domain exposes webhook_public_key, checkout_success_url, and waffo_private_key
+        app.press("id:ops-cfg-tab-billing")
+            .expect("switch to billing tab");
+        app.type_text(
+            "id:cfg-billing-webhook-pk",
+            "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A",
+        )
+        .expect("fill webhook_public_key");
+        app.type_text(
+            "id:cfg-billing-success-url",
+            "https://oarchat.com/billing/success",
+        )
+        .expect("fill checkout_success_url");
+        app.type_text(
+            "id:cfg-secret-waffo",
+            "-----BEGIN PRIVATE KEY-----MIIEvA-----END PRIVATE KEY-----",
+        )
+        .expect("fill waffo_private_key");
+        app.press("id:btnSaveConfig").expect("save billing");
+        app.wait_for("配置域 billing 已通过乐观锁校验并热生效")
+            .expect("billing saved");
+        let billing_req = stub
+            .requests()
+            .into_iter()
+            .find(|r| r.url.ends_with("/ops/v1/config/billing"))
+            .expect("PUT billing sent");
+        let billing_body: Value = serde_json::from_slice(match &billing_req.body {
+            nsh_core::platform::HttpBody::Bytes(b) => b.as_slice(),
+            _ => &[],
+        })
+        .expect("billing json body");
+        assert_eq!(
+            billing_body["config_public"]["webhook_public_key"],
+            "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A"
+        );
+        assert_eq!(
+            billing_body["config_public"]["checkout_success_url"],
+            "https://oarchat.com/billing/success"
+        );
+        assert_eq!(
+            billing_body["secrets"]["waffo_private_key"],
+            "-----BEGIN PRIVATE KEY-----MIIEvA-----END PRIVATE KEY-----"
+        );
 
         let mail_probe_req = stub
             .requests()

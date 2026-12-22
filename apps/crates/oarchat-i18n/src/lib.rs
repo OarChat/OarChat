@@ -20,8 +20,47 @@ impl Locale {
     pub const fn code(self) -> &'static str {
         ["zh-CN", "en"][(self as usize) & 1]
     }
+    pub const fn name_key(self) -> &'static str {
+        ["chinese", "english"][(self as usize) & 1]
+    }
+    /// Parses a BCP 47 or POSIX locale tag into a supported OarChat locale.
+    /// Returns `None` for languages other than Chinese (`zh*`) and English (`en*`).
+    pub fn from_supported_tag(tag: &str) -> Option<Self> {
+        let primary = tag
+            .trim()
+            .split(['.', '@'])
+            .next()
+            .unwrap_or("")
+            .split(['-', '_'])
+            .next()
+            .unwrap_or("");
+        if primary.eq_ignore_ascii_case("zh") {
+            Some(Self::ZhCn)
+        } else if primary.eq_ignore_ascii_case("en") {
+            Some(Self::En)
+        } else {
+            None
+        }
+    }
+    /// Maps a single locale tag to an OarChat [`Locale`]: Chinese tags (`zh*`)
+    /// resolve to [`Locale::ZhCn`], and all other tags (`en*`, `ja`, `de`, `fr`,
+    /// `ko`, `C`, `POSIX`, empty, etc.) fall back to [`Locale::En`].
     pub fn from_tag(tag: &str) -> Self {
-        [Self::ZhCn, Self::En][tag.trim().to_ascii_lowercase().starts_with("en") as usize]
+        match Self::from_supported_tag(tag) {
+            Some(Self::ZhCn) => Self::ZhCn,
+            _ => Self::En,
+        }
+    }
+    /// Resolves an ordered list of preferred OS language tags (most preferred
+    /// first) to the first supported OarChat locale, falling back to
+    /// [`Locale::En`] when none match.
+    pub fn resolve_preferred<'a>(tags: impl IntoIterator<Item = &'a str>) -> Self {
+        for tag in tags {
+            if let Some(loc) = Self::from_supported_tag(tag) {
+                return loc;
+            }
+        }
+        Self::En
     }
 }
 
@@ -190,7 +229,7 @@ mod tests {
         let en = catalog(Locale::En);
         assert_eq!(zh_unique.len(), zh.len());
         assert_eq!(en_unique.len(), en.len());
-        assert_eq!(zh.len(), 2592, "expected 2,592 symmetrical zh-CN keys");
+        assert_eq!(zh.len(), 2598, "expected 2,598 symmetrical zh-CN keys");
         assert_eq!(
             zh.len(),
             en.len(),
@@ -252,6 +291,45 @@ mod tests {
                 &[("channel", "design"), ("count", "4")]
             ),
             "#design · 4 条回复"
+        );
+    }
+
+    #[test]
+    fn resolves_chinese_tags_to_zh_and_all_other_languages_to_en() {
+        for zh_tag in [
+            "zh",
+            "zh-CN",
+            "zh-Hans",
+            "zh-Hans-CN",
+            "zh_TW.UTF-8",
+            "ZH-HK",
+        ] {
+            assert_eq!(Locale::from_tag(zh_tag), Locale::ZhCn, "tag={zh_tag}");
+            assert_eq!(Locale::from_supported_tag(zh_tag), Some(Locale::ZhCn));
+        }
+        for en_tag in ["en", "en-US", "en_GB.UTF-8", "EN"] {
+            assert_eq!(Locale::from_tag(en_tag), Locale::En, "tag={en_tag}");
+            assert_eq!(Locale::from_supported_tag(en_tag), Some(Locale::En));
+        }
+        for other in [
+            "ja-JP", "de-DE", "fr-FR", "ko-KR", "es-ES", "C", "C.UTF-8", "POSIX", "",
+        ] {
+            assert_eq!(Locale::from_tag(other), Locale::En, "tag={other}");
+            assert_eq!(Locale::from_supported_tag(other), None, "tag={other}");
+        }
+        assert_eq!(
+            Locale::resolve_preferred(["ja-JP", "zh-Hans-CN", "en-US"]),
+            Locale::ZhCn
+        );
+        assert_eq!(
+            Locale::resolve_preferred(["ja-JP", "en-US", "zh-Hans-CN"]),
+            Locale::En
+        );
+        assert_eq!(Locale::resolve_preferred(["de-DE", "fr-FR"]), Locale::En);
+        assert_eq!(Locale::resolve_preferred(["zh-Hant-TW"]), Locale::ZhCn);
+        assert_eq!(
+            Locale::resolve_preferred(std::iter::empty::<&str>()),
+            Locale::En
         );
     }
 }

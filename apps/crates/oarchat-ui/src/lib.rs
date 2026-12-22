@@ -36,9 +36,9 @@ pub use icons::{TideIcon, google_brand_mark, oarchat_brand_mark, tide_icon};
 pub use liquid_glass::oarchat_liquid_glass;
 pub use motion::{
     PopoverAnimGuard, ease_out_cubic, ease_out_quint, enter_bar_up, enter_command_palette,
-    enter_dialog, enter_floating_pill, enter_hover_bar, enter_lightbox_content, enter_modal_sheet,
-    enter_popover, enter_right_drawer, enter_surface_fade, enter_toast, fade_backdrop,
-    motion_reduced, skeleton_pulse, spring_control, spring_sheet,
+    enter_dialog, enter_floating_pill, enter_hover_bar, enter_left_drawer, enter_lightbox_content,
+    enter_modal_sheet, enter_popover, enter_right_drawer, enter_surface_fade, enter_toast,
+    fade_backdrop, motion_reduced, skeleton_pulse, spring_control, spring_sheet,
 };
 pub use settings_row::{settings_row, settings_section};
 pub use sheet_menu::{
@@ -50,7 +50,10 @@ pub use sheet_menu::{
 };
 pub use toast::{tide_toast_reactive, tide_toast_reactive_for_viewport, tide_toast_view};
 pub use viewport_profile::{
-    K_COMPACT_OVERLAY_BREAKPOINT, K_DESKTOP_TOP_BAR_HEIGHT, K_MOBILE_SHELL_BREAKPOINT,
-    K_MOBILE_TOP_BAR_HEIGHT, ViewportProfile, WindowChromeInsets, WindowControlsSide,
+    FoldGeometry, FoldPosture, FoldPostureKind, K_COMPACT_OVERLAY_BREAKPOINT,
+    K_COMPACT_SHELL_BREAKPOINT, K_DESKTOP_TOP_BAR_HEIGHT, K_EXPANDED_SHELL_BREAKPOINT,
+    K_FOLDABLE_DUAL_PANE_BREAKPOINT, K_MOBILE_SHELL_BREAKPOINT, K_MOBILE_TOP_BAR_HEIGHT,
+    K_PHONE_LANDSCAPE_MAX_HEIGHT, K_THREE_PANE_BREAKPOINT, ShellSizeClass, VerticalBarSide,
+    ViewportProfile, WindowChromeInsets, WindowControlsSide,
 };
 pub use zoomable_viewport::ZoomViewportState;

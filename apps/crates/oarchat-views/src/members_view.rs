@@ -147,8 +147,8 @@ fn build_share_text(store: ClientStore, ws_name: &str, code: &str, url: &str) ->
     )
 }
 
-fn members_content_width(vp: ViewportProfile) -> f32 {
-    if vp.is_compact_shell() {
+fn members_content_width(vp: ViewportProfile, is_compact_shell: bool) -> f32 {
+    if is_compact_shell {
         (vp.width - 32.0).max(200.0)
     } else {
         (vp.width - 228.0 - 96.0).clamp(240.0, 820.0)
@@ -2226,15 +2226,16 @@ pub(crate) fn members_invites_section(store: ClientStore) -> View {
 
     let layout_key = computed(move || {
         let vp = store.viewport.get();
+        let vf = store.viewport_flags_memo.get();
         let loc = store.locale.get();
         let role = my_ws_role(store);
         (
-            vp.is_compact_shell(),
-            vp.is_touch,
+            vf.is_compact_shell,
+            vf.is_touch,
             vp.width < 840.0,
             vp.width < 520.0,
             vp.width < 360.0,
-            (vp.text_scale * 100.0).round() as i32,
+            vf.text_scale_pct,
             loc,
             role,
         )
@@ -2244,10 +2245,10 @@ pub(crate) fn members_invites_section(store: ClientStore) -> View {
         .test_id("members-section-root")
         .w_full()
         .child(dynamic(move || {
-            let (_, _, _, _, _, _, _, my_role) = layout_key.get();
+            let (compact_shell, _, _, _, _, _, _, my_role) = layout_key.get();
             let vp = store.viewport.get_untracked();
-            let content_w = members_content_width(vp);
-            let narrow = vp.width < 840.0 || vp.is_compact_shell();
+            let content_w = members_content_width(vp, compact_shell);
+            let narrow = vp.width < 840.0 || compact_shell;
             let narrow_card = vp.width < 520.0;
             let touch_sized = vp.is_touch || narrow_card;
             let can_manage = matches!(my_role.as_str(), "owner" | "admin");
@@ -2507,7 +2508,11 @@ pub(crate) fn overlay_member_action_sheet(
     let close = move || store.overlay.set(None);
 
     // Mobile / compact docked Warm Ceramic bottom sheet
-    if vp.is_touch || vp.is_compact_shell() {
+    if store
+        .viewport_flags_memo
+        .get_untracked()
+        .is_touch_or_compact
+    {
         let av = reactive_avatar(
             store,
             &name,

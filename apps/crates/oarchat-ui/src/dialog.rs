@@ -7,7 +7,7 @@ use crate::controls::{
 use crate::icons::{TideIcon, tide_icon};
 use crate::motion::{enter_dialog, fade_backdrop};
 use crate::sheet_menu::{BottomSheetSpec, SheetHeader, SheetRow, oarchat_bottom_sheet_panel};
-use crate::viewport_profile::ViewportProfile;
+use crate::viewport_profile::{FoldGeometry, ViewportProfile};
 use nsh_core::geometry::relative;
 use nsh_core::prelude::*;
 use oarchat_theme::{TideRadius as R, TideTypography as T};
@@ -312,10 +312,27 @@ pub fn oarchat_rich_dialog_reactive(
         frow
     };
 
+    let fold_insets = computed(move || {
+        let win = window();
+        let w = if win.width.0.is_finite() && win.width.0 > 0.0 {
+            win.width.0
+        } else {
+            p.width
+        };
+        let h = win.height.0;
+        let fg = FoldGeometry::resolve(reserved_regions(), w, h);
+        fg.modal_horizontal_insets(&p, if compact { 16.0 } else { 20.0 })
+    });
+
     let card = view()
         .test_id(id)
         .w_full()
-        .max_w(px(max_w_desktop))
+        .max_w(move || {
+            px(fold_insets
+                .get()
+                .2
+                .map_or(max_w_desktop, |cap| max_w_desktop.min(cap)))
+        })
         .max_h(relative(if short_landscape { 1.0 } else { 0.88 }))
         .rounded(px(R::LG))
         .bg(P::menu_surface())
@@ -371,12 +388,8 @@ pub fn oarchat_rich_dialog_reactive(
         .inset_0()
         .items_center()
         .justify_center()
-        .pl(px(
-            if compact { 16.0 } else { 20.0 } + p.chrome.safe_left.max(0.0)
-        ))
-        .pr(px(
-            if compact { 16.0 } else { 20.0 } + p.chrome.safe_right.max(0.0)
-        ))
+        .pl(move || px(fold_insets.get().0))
+        .pr(move || px(fold_insets.get().1))
         .pt(px(p.chrome.dialog_top_inset(if compact {
             16.0
         } else {
@@ -449,11 +462,22 @@ pub fn oarchat_dialog(
     let win_h = untracked(window).height.0;
     let short_landscape = (p.is_touch || p.is_compact_shell()) && win_h > 0.0 && win_h <= 500.0;
     let mw = [480.0, 360.0][compact as usize];
+    let fold_insets = computed(move || {
+        let win = window();
+        let w = if win.width.0.is_finite() && win.width.0 > 0.0 {
+            win.width.0
+        } else {
+            p.width
+        };
+        let h = win.height.0;
+        let fg = FoldGeometry::resolve(reserved_regions(), w, h);
+        fg.modal_horizontal_insets(&p, 16.0)
+    });
     let foot = ui_row(8.0).flex_shrink_0().justify_end().child(footer);
     let c = view()
         .test_id(id)
         .w_full()
-        .max_w(px(mw))
+        .max_w(move || px(fold_insets.get().2.map_or(mw, |cap| mw.min(cap))))
         .max_h(relative(1.0))
         .rounded(px(R::LG))
         .bg(P::surface())
@@ -507,8 +531,8 @@ pub fn oarchat_dialog(
         .inset_0();
     bd.items_center()
         .justify_center()
-        .pl(px(16.0 + p.chrome.safe_left.max(0.0)))
-        .pr(px(16.0 + p.chrome.safe_right.max(0.0)))
+        .pl(move || px(fold_insets.get().0))
+        .pr(move || px(fold_insets.get().1))
         .pt(px(p.chrome.dialog_top_inset(16.0)))
         .pb(move || {
             let kb = keyboard_height().0.max(0.0);

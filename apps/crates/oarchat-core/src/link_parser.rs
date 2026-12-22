@@ -28,6 +28,15 @@ pub enum ParsedOarChatLink {
         state: String,
         server_origin: Option<String>,
     },
+    Register {
+        plan: Option<String>,
+        server_origin: Option<String>,
+    },
+    OpenBilling {
+        plan: Option<String>,
+        checkout: Option<String>,
+        server_origin: Option<String>,
+    },
 }
 
 macro_rules! lp_fns {
@@ -172,6 +181,26 @@ fn parse_route(rest: &str, origin: Option<String>, unwrap: bool) -> Option<Parse
                 server_origin,
             })
         }
+        "register" | "signup" | "create-workspace" => Some(ParsedOarChatLink::Register {
+            plan: get("plan").filter(|p| safe_par(p)),
+            server_origin,
+        }),
+        "settings"
+            if segs
+                .get(1)
+                .is_some_and(|s| s.eq_ignore_ascii_case("billing")) =>
+        {
+            Some(ParsedOarChatLink::OpenBilling {
+                plan: get("plan").or_else(|| get("addon")).filter(|p| safe_par(p)),
+                checkout: get("checkout").filter(|c| safe_par(c)),
+                server_origin,
+            })
+        }
+        "billing" => Some(ParsedOarChatLink::OpenBilling {
+            plan: get("plan").or_else(|| get("addon")).filter(|p| safe_par(p)),
+            checkout: get("checkout").filter(|c| safe_par(c)),
+            server_origin,
+        }),
         _ => None,
     }
 }
@@ -393,6 +422,58 @@ mod tests {
         assert_eq!(
             parse_oarchat_link("https://chat.acme.io/magic-link/#token=../../bad"),
             None
+        );
+        assert_eq!(
+            parse_oarchat_link("https://app.oarchat.com/#/register"),
+            Some(ParsedOarChatLink::Register {
+                plan: None,
+                server_origin: Some("https://app.oarchat.com".into()),
+            })
+        );
+        assert_eq!(
+            parse_oarchat_link("https://app.oarchat.com/#/register?plan=team"),
+            Some(ParsedOarChatLink::Register {
+                plan: Some("team".into()),
+                server_origin: Some("https://app.oarchat.com".into()),
+            })
+        );
+        assert_eq!(
+            parse_oarchat_link("oarchat://register?plan=business"),
+            Some(ParsedOarChatLink::Register {
+                plan: Some("business".into()),
+                server_origin: None,
+            })
+        );
+        assert_eq!(
+            parse_oarchat_link("https://app.oarchat.com/#/register?plan=../../evil"),
+            Some(ParsedOarChatLink::Register {
+                plan: None,
+                server_origin: Some("https://app.oarchat.com".into()),
+            })
+        );
+        assert_eq!(
+            parse_oarchat_link("https://app.oarchat.com/#/settings/billing"),
+            Some(ParsedOarChatLink::OpenBilling {
+                plan: None,
+                checkout: None,
+                server_origin: Some("https://app.oarchat.com".into()),
+            })
+        );
+        assert_eq!(
+            parse_oarchat_link("https://app.oarchat.com/#/settings/billing?checkout=success"),
+            Some(ParsedOarChatLink::OpenBilling {
+                plan: None,
+                checkout: Some("success".into()),
+                server_origin: Some("https://app.oarchat.com".into()),
+            })
+        );
+        assert_eq!(
+            parse_oarchat_link("https://app.oarchat.com/#/settings/billing?addon=storage-100gb"),
+            Some(ParsedOarChatLink::OpenBilling {
+                plan: Some("storage-100gb".into()),
+                checkout: None,
+                server_origin: Some("https://app.oarchat.com".into()),
+            })
         );
     }
 }

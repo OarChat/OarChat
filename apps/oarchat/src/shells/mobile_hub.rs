@@ -16,8 +16,8 @@ use oarchat_theme::{
     BoxShadowSpec, LiquidGlassSpec, TideElevation, TideMotion as M, TidePalette, TideRadius as R,
 };
 use oarchat_ui::{
-    TideAdaptivePalette as P, TideIcon, WindowControlsSide, adaptive, enter_surface_fade,
-    tide_icon, to_nsh_color, ui_pressable, ui_row, ui_txt,
+    TideAdaptivePalette as P, TideIcon, VerticalBarSide, WindowControlsSide, adaptive,
+    enter_surface_fade, tide_icon, to_nsh_color, ui_pressable, ui_row, ui_txt,
 };
 use oarchat_views::{
     ActiveOverlay as AO, ClientStore, MobileTab, RailView, RightPanel, ThemePreference,
@@ -411,7 +411,13 @@ fn render_hub_page(
     // Only hide the root floating dock / adjust hub bottom padding when Hub itself
     // is the top route; opening a keyboard on pushed pages (Settings, Chat, Search)
     // must never unmount Hub's dock or trigger a layout/lens replay on pop.
-    let show_dock = computed(move || !is_hub_top.get() || keyboard_height().0 <= 0.5);
+    // On iPhone Duo 5.4" outer display (`duo_vertical_bar != None`), the horizontal
+    // bottom dock yields to the native-aligned side vertical 4-Tab pill so vertical
+    // height is maximized for content.
+    let show_dock = computed(move || {
+        store.viewport_flags_memo.get().duo_vertical_bar == VerticalBarSide::None
+            && (!is_hub_top.get() || keyboard_height().0 <= 0.5)
+    });
     let dock = when(
         move || show_dock.get(),
         move || render_floating_dock(store, reduce_motion_memo),
@@ -420,6 +426,260 @@ fn render_hub_page(
     st!(view(); relative, size_full, bg(P::canvas()),
         pb(move || px(if is_hub_top.get() { keyboard_height().0.max(0.0) } else { 0.0 })),
         child(content), child(dock))
+}
+
+/// Authentic Apple iOS 27 iPhone Duo outer-display vertical control column (`466×678`
+/// D-shape outer display with asymmetric `safe_right >= 48pt` or `safe_left >= 48pt`):
+/// places navigation at top (Back `<` on pushed routes / Quick Compose `✎` on Hub),
+/// symbol-only Search tool in upper-middle, and symbol-only Vertical Liquid Glass 4-Tab
+/// Bar anchored at bottom — matching Apple's iPhone Duo HIG while keeping content full-height.
+fn render_duo_outer_vertical_bar(
+    store: ClientStore,
+    is_hub_top: Memo<bool>,
+    reduce_motion_memo: Memo<bool>,
+) -> View {
+    const VBAR_ITEM_H: f32 = 40.0;
+    const VBAR_PAD: f32 = 4.0;
+    const VBAR_PILL_W: f32 = 48.0;
+
+    let active_idx = computed(move || tab_index(store.mobile_tab.get()));
+    let is_dark = computed(move || match store.theme.get() {
+        ThemePreference::Dark => true,
+        ThemePreference::Light => false,
+        ThemePreference::System => dark(),
+    });
+    let (lg_l, lg_d) = (
+        LiquidGlassSpec::palette(false),
+        LiquidGlassSpec::palette(true),
+    );
+    let glass_top = adaptive(lg_l.top_tint, lg_d.top_tint);
+    let glass_bot = adaptive(lg_l.bottom_tint, lg_d.bottom_tint);
+    let glass_hairline = adaptive(lg_l.outer_hairline, lg_d.outer_hairline);
+    let lens_top = AdaptiveColor::new(white().opacity(0.96), white().opacity(0.18));
+    let lens_bot = AdaptiveColor::new(
+        to_nsh_color(TidePalette::light().surface()).opacity(0.88),
+        white().opacity(0.10),
+    );
+    let lens_border = AdaptiveColor::new(white(), white().opacity(0.165));
+
+    let pop_top_route = move || {
+        if store.command_palette_open.get_untracked() {
+            store.close_command_palette();
+        } else if store.settings_open.get_untracked() {
+            if store.mobile_settings_detail_open.get_untracked() {
+                store.back_from_mobile_settings_detail();
+            } else {
+                store.close_settings();
+            }
+        } else if store.rail_view.get_untracked() != RailView::Home {
+            store.rail_view.set(RailView::Home);
+        } else if store.right_panel.get_untracked() != RightPanel::None {
+            store.right_panel.set(RightPanel::None);
+        } else if store.mobile_chat_open.get_untracked() {
+            store.channel_notify_menu_open.set(false);
+            store.mobile_chat_open.set(false);
+        }
+    };
+
+    let inner = dynamic(move || {
+        let side = store.viewport_flags_memo.get().duo_vertical_bar;
+        if side == VerticalBarSide::None {
+            return view();
+        }
+        let nav_circle = dynamic(move || {
+            let on_hub = is_hub_top.get();
+            let ic = if on_hub {
+                TideIcon::Edit
+            } else {
+                TideIcon::ArrowLeft
+            };
+            ui_pressable("duo-vbar-nav-btn", move || {
+                if on_hub {
+                    store.overlay.set(Some(AO::MobileQuickActions));
+                } else {
+                    pop_top_route();
+                }
+            })
+            .w(px(44.0))
+            .h(px(44.0))
+            .rounded(px(R::FULL))
+            .backdrop_blur(px(LiquidGlassSpec::BLUR_SIGMA))
+            .backdrop_material(BackdropMaterial::Thin)
+            .bg_linear_to_b()
+            .gradient_from(glass_top)
+            .gradient_to(glass_bot)
+            .border_1()
+            .border_color(glass_hairline)
+            .shadow(dock_outer_shadows(is_dark.get()))
+            .items_center()
+            .justify_center()
+            .child(tide_icon(ic, 18.0, P::ink()))
+        });
+
+        let search_pill = ui_pressable("duo-vbar-search-btn", move || {
+            if store.command_palette_open.get_untracked() {
+                store.close_command_palette();
+            } else {
+                store.open_command_palette();
+            }
+        })
+        .w(px(44.0))
+        .h(px(44.0))
+        .rounded(px(R::FULL))
+        .backdrop_blur(px(LiquidGlassSpec::BLUR_SIGMA))
+        .backdrop_material(BackdropMaterial::Thin)
+        .bg_linear_to_b()
+        .gradient_from(glass_top)
+        .gradient_to(glass_bot)
+        .border_1()
+        .border_color(glass_hairline)
+        .items_center()
+        .justify_center()
+        .child(tide_icon(TideIcon::Search, 18.0, P::ink2()));
+
+        let vtabs = dynamic(move || {
+            let dark_now = is_dark.get();
+            let lens_shadows: Vec<BoxShadow> = TideElevation::card_shadows(dark_now)
+                .iter()
+                .copied()
+                .map(shadow_from_spec)
+                .collect();
+            let prev_idx: Stored<usize> = stored(active_idx.get_untracked());
+            let animate_lens = computed(move || {
+                let cur = active_idx.get();
+                let changed = prev_idx.with(|p| {
+                    let c = *p != cur;
+                    *p = cur;
+                    c
+                });
+                changed && !reduce_motion_memo.get()
+            });
+            let lens = view()
+                .test_id("duo-vertical-tabbar-lens")
+                .absolute()
+                .left(px(0.0))
+                .right(px(0.0))
+                .top(px(0.0))
+                .h(px(VBAR_ITEM_H))
+                .pointer_events(PointerEvents::None)
+                .rounded(px(20.0))
+                .bg_linear_to_b()
+                .gradient_from(lens_top)
+                .gradient_to(lens_bot)
+                .border_1()
+                .border_color(lens_border)
+                .shadow(lens_shadows)
+                .translate_y(move || px(active_idx.get() as f32 * VBAR_ITEM_H))
+                .transition_transform()
+                .duration(move || {
+                    if animate_lens.get() {
+                        M::DOCK_MS
+                    } else {
+                        0.0_f32
+                    }
+                })
+                .ease_bezier(
+                    M::EASE_OUT_CUBIC[0],
+                    M::EASE_OUT_CUBIC[1],
+                    M::EASE_OUT_CUBIC[2],
+                    M::EASE_OUT_CUBIC[3],
+                );
+
+            let mut col = view().relative().w_full().flex_col();
+            for (id, tab, icon, _key, badge_fn) in TABS {
+                let is_act = computed(move || store.mobile_tab.get() == tab);
+                let badge_m = computed(move || badge_fn(store));
+                let badge = when(
+                    move || badge_m.get() > 0,
+                    move || {
+                        let lbl = move || {
+                            let n = badge_m.get();
+                            SharedString::from(if n > 99 { "99+".into() } else { n.to_string() })
+                        };
+                        st!(view(); absolute, top(px(3.0)), right(px(3.0)), min_w(px(14.0)), h(px(14.0)),
+                            px(px(3.0)), rounded(px(R::FULL)), bg(P::brand_surface()), items_center, justify_center,
+                            child(ui_txt(lbl, 9.0, FontWeight::BOLD, P::on_brand()).line_height(px(9.0)).tabular_nums()))
+                    },
+                );
+                let item = ui_pressable(id, move || {
+                    if store.mobile_tab.get_untracked() != tab {
+                        store.trigger_haptic(nsh_core::Haptic::Selection);
+                    }
+                    batch(|| {
+                        store.workspace_menu_open.set(false);
+                        store.mobile_chat_open.set(false);
+                        store.right_panel.set(RightPanel::None);
+                        store.rail_view.set(RailView::Home);
+                        store.close_settings();
+                        store.mobile_tab.set(tab);
+                    });
+                    if tab == MobileTab::Threads {
+                        oarchat_views::live_api::fetch_threads(store);
+                    }
+                })
+                .relative()
+                .w_full()
+                .h(px(VBAR_ITEM_H))
+                .rounded(px(20.0))
+                .items_center()
+                .justify_center()
+                .child(tide_icon(icon, 19.0, move || {
+                    [P::ink3(), P::ink()][is_act.get() as usize]
+                }))
+                .child(badge);
+                col = col.child(item);
+            }
+
+            let track = view().relative().w_full().child(lens).child(col);
+            view()
+                .test_id("duo-vertical-tabbar")
+                .relative()
+                .w(px(VBAR_PILL_W))
+                .p(px(VBAR_PAD))
+                .rounded(px(24.0))
+                .overflow_hidden()
+                .backdrop_blur(px(LiquidGlassSpec::BLUR_SIGMA))
+                .backdrop_material(BackdropMaterial::Thin)
+                .bg_linear_to_b()
+                .gradient_from(glass_top)
+                .gradient_to(glass_bot)
+                .border_1()
+                .border_color(glass_hairline)
+                .shadow(dock_outer_shadows(dark_now))
+                .child(track)
+        });
+
+        let rail = view()
+            .test_id("duo-outer-vertical-bar")
+            .absolute()
+            .top(px(0.0))
+            .bottom(px(0.0))
+            .w(px(64.0))
+            .pointer_events(PointerEvents::BoxNone)
+            .flex_col()
+            .items_center()
+            .gap(px(10.0))
+            .pt(move || px(store.viewport.get().chrome.safe_top.max(46.0)))
+            .pb(move || {
+                let kb = keyboard_height().0.max(0.0);
+                let sb = store.viewport.get().chrome.safe_bottom.max(16.0);
+                px(kb.max(sb))
+            })
+            .child(nav_circle)
+            .child(search_pill)
+            .child(view().flex_1())
+            .child(vtabs);
+        match side {
+            VerticalBarSide::Right => rail.right(px(4.0)),
+            VerticalBarSide::Left => rail.left(px(4.0)),
+            VerticalBarSide::None => view(),
+        }
+    });
+    view()
+        .absolute()
+        .inset_0()
+        .pointer_events(PointerEvents::BoxNone)
+        .child(inner)
 }
 
 pub fn mobile_hub_shell(store: ClientStore) -> View {
@@ -589,11 +849,16 @@ pub fn mobile_hub_shell(store: ClientStore) -> View {
                 bg(P::canvas()), window_drag(true))
         },
     );
+    let duo_vbar = when(
+        move || store.viewport_flags_memo.get().duo_vertical_bar != VerticalBarSide::None,
+        move || render_duo_outer_vertical_bar(store, is_hub_top, reduce_motion_memo),
+    );
     let nav_wrap = st!(view(); flex_1, min_h(px(0.0)), w_full, child(nav));
 
     st!(view(); test_id("mobile-hub-shell"), relative, size_full, bg(P::canvas()), flex_col,
         child(desktop_bar),
         child(nav_wrap),
+        child(duo_vbar),
         child(mobile_workspace_switcher_sheet(store)),
         child(channel_notify_menu_overlay(store)))
 }

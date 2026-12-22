@@ -135,7 +135,7 @@ pub fn enter_command_palette(v: View, reduce_motion: bool) -> View {
     v.bind_opacity(&p).bind_scale(&sc).bind_translate_y(&ty)
 }
 
-/// Desktop right inspector drawer entrance (`180ms` `easeOutQuint`,
+/// Desktop/Pad right inspector drawer entrance (`180ms` `easeOutQuint`,
 /// translateX `24 -> 0` + opacity `0.40 -> 1.0` — matches legacy Flutter `_AnimatedSideDrawer`).
 pub fn enter_right_drawer(v: View, reduce_motion: bool) -> View {
     if motion_reduced(reduce_motion) {
@@ -144,6 +144,18 @@ pub fn enter_right_drawer(v: View, reduce_motion: bool) -> View {
     let p = timing_progress(M::DRAWER_MS, ease_out_quint());
     let op = p.interpolate(&[0.0, 1.0], &[M::DRAWER_OPACITY_FROM, 1.0]);
     let tx = p.interpolate(&[0.0, 1.0], &[M::DRAWER_OFFSET_X, 0.0]);
+    v.bind_opacity(&op).bind_translate_x(&tx)
+}
+
+/// Medium Pad left slide-over channel drawer entrance (`180ms` `easeOutQuint`,
+/// translateX `-24 -> 0` + opacity `0.40 -> 1.0`).
+pub fn enter_left_drawer(v: View, reduce_motion: bool) -> View {
+    if motion_reduced(reduce_motion) {
+        return v;
+    }
+    let p = timing_progress(M::DRAWER_MS, ease_out_quint());
+    let op = p.interpolate(&[0.0, 1.0], &[M::DRAWER_OPACITY_FROM, 1.0]);
+    let tx = p.interpolate(&[0.0, 1.0], &[-M::DRAWER_OFFSET_X, 0.0]);
     v.bind_opacity(&op).bind_translate_x(&tx)
 }
 

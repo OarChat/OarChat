@@ -2167,11 +2167,9 @@ fn render_load_more_footer(store: ClientStore, touch: bool) -> View {
 pub fn files_pane_view(store: ClientStore) -> View {
     let view_data = computed(move || Arc::new(compute_files_view_data(store)));
     let shell_mode = computed(move || {
-        let vp = store.viewport.get();
+        let vf = store.viewport_flags_memo.get();
         let loc = store.locale.get();
-        let compact = vp.is_compact_shell() || vp.width < 680.0;
-        let touch = vp.is_touch || compact;
-        (compact, touch, loc)
+        (vf.is_compact_shell, vf.is_touch_or_compact, loc)
     });
 
     let shell = dynamic(move || {

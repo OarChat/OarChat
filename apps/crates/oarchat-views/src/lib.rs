@@ -47,17 +47,18 @@ pub use state::{
     ActiveOverlay, AttachmentItem, AuditLogItem, AuthStage, BillingSummary, ChannelItem,
     ChatMessageItem, ClientStore, ComposerScope, DesktopUpdateChannel, DesktopUpdateInfo,
     DesktopUpdateState, DeviceSessionItem, DraftMention, EndpointRegion, FilesSortOrder,
-    FilesViewMode, LaterMeta, MemberItem, MembersFilter, MentionMeta, MessageDensity,
-    MobileMessagesSegment, MobileTab, PinnedMeta, RailView, ReactionItem, RightPanel, SavedMeta,
-    SearchCategory, SettingsSection, ThemePreference, ThreadSummaryMeta, ThreadsFilter,
-    WorkspaceFileItem, WorkspaceInviteItem, WorkspaceItem,
+    FilesViewMode, LaterMeta, LocalePreference, MemberItem, MembersFilter, MentionMeta,
+    MessageDensity, MobileMessagesSegment, MobileTab, PendingPostAuthAction, PinnedMeta, RailView,
+    ReactionItem, RightPanel, SavedMeta, SearchCategory, SettingsSection, ThemePreference,
+    ThreadSummaryMeta, ThreadsFilter, WorkspaceFileItem, WorkspaceInviteItem, WorkspaceItem,
+    wire_system_locale_sync,
 };
 pub use workspace_chrome::{
     SidebarChromeLayout, channel_island_header, channel_notify_menu_overlay,
     mobile_channel_chat_page_view, mobile_channel_chat_view, mobile_dms_list_view,
     mobile_home_hub_view, mobile_profile_tab_view, mobile_threads_list_view,
-    mobile_workspace_switcher_sheet, workspace_channel_sidebar, workspace_icon_rail,
-    workspace_menu_overlay,
+    mobile_workspace_switcher_sheet, workspace_channel_sidebar, workspace_channel_sidebar_book,
+    workspace_channel_sidebar_drawer, workspace_icon_rail, workspace_menu_overlay,
 };
 
 /// Whisper-light pointer hover tint for list rows, cards, and menu items.
@@ -9425,6 +9426,8 @@ mod tests {
             .expect("Language shows Flutter section description");
         app.wait_for("界面语言")
             .expect("Language group header matches Flutter");
+        app.wait_for("跟随系统")
+            .expect("Follow system choice card title shown");
         app.wait_for("中文")
             .expect("Chinese choice card title shown");
         app.wait_for("中文界面")
@@ -9438,6 +9441,8 @@ mod tests {
         app.press("id:lang-en").expect("select English choice card");
         app.wait_for("ls=en|enter=true|toast=false")
             .expect("English locale applied immediately without toast");
+        app.wait_for("Follow system")
+            .expect("Follow system choice card switched to English");
         app.wait_for("Back to workspace")
             .expect("desktop back button updates reactively on locale switch");
         app.wait_for("ESC Close")
@@ -9447,6 +9452,13 @@ mod tests {
         app.wait_for("Choose the interface language. Changes apply immediately.")
             .expect("Language description switched to English");
         assert_zero_cjk_on_screen(&app, "Settings::LanguageDesktop(Locale::En)");
+
+        // Selecting Follow system resolves the headless en-US OS environment without toast or CJK
+        app.press("id:lang-system")
+            .expect("select Follow system choice card");
+        app.wait_for("ls=en|enter=true|toast=false")
+            .expect("Follow system resolved en-US environment without toast");
+        assert_zero_cjk_on_screen(&app, "Settings::LanguageDesktop(LocalePreference::System)");
 
         // Switching back to Chinese restores zh-CN chrome immediately
         app.press("id:lang-zh").expect("switch back to Chinese");
@@ -9492,7 +9504,7 @@ mod tests {
             prev_y = b.origin.y.0;
         }
         for keycap in [
-            "⌘", "K", ",", "Esc", "Enter", "Shift", "/", "B", "I", "E", "U",
+            "⌘", "K", "\\", ",", "Esc", "Enter", "Shift", "/", "B", "I", "E", "U",
         ] {
             app.wait_for(keycap)
                 .unwrap_or_else(|e| panic!("macOS keycap `{keycap}` missing: {e}"));
@@ -9504,8 +9516,8 @@ mod tests {
 
         let cmd_count_before = app.screen().texts().iter().filter(|t| **t == "⌘").count();
         assert_eq!(
-            cmd_count_before, 6,
-            "with Enter send key, macOS Shortcuts must show 6 ⌘ keycaps (K, comma, B, I, E, Shift+U)"
+            cmd_count_before, 7,
+            "with Enter send key, macOS Shortcuts must show 7 ⌘ keycaps (K, backslash, comma, B, I, E, Shift+U)"
         );
 
         // Changing Send key to modEnter dynamically updates the Send message shortcut row
@@ -9521,8 +9533,8 @@ mod tests {
             .expect("Send message shortcut row visible after modEnter switch");
         let cmd_count_after = app.screen().texts().iter().filter(|t| **t == "⌘").count();
         assert_eq!(
-            cmd_count_after, 7,
-            "with modEnter send key, macOS Shortcuts must show 7 ⌘ keycaps (adding ⌘ Enter)"
+            cmd_count_after, 8,
+            "with modEnter send key, macOS Shortcuts must show 8 ⌘ keycaps (adding ⌘ Enter)"
         );
 
         // 3. Desktop Windows 1280x860: keycaps show `Ctrl` instead of `⌘`
@@ -9663,7 +9675,7 @@ mod tests {
             .expect("open Language on mobile");
         mob.wait_for("选择界面语言。更改立即生效。")
             .expect("mobile Language shows Flutter description");
-        for tid in ["lang-zh", "lang-en"] {
+        for tid in ["lang-system", "lang-zh", "lang-en"] {
             let b = mob
                 .screen()
                 .layout(&format!("id:{tid}"))
@@ -9721,9 +9733,9 @@ mod tests {
         c_lang_cfg.viewport = Size::new(Points(320.0), Points(640.0));
         let mut c_lang = Headless::start(c_lang_cfg).expect("start LanguageCompact320Fixture");
         c_lang
-            .wait_for("id:lang-zh")
+            .wait_for("id:lang-system")
             .expect("320px Language rendered");
-        for tid in ["lang-zh", "lang-en"] {
+        for tid in ["lang-system", "lang-zh", "lang-en"] {
             let b = c_lang
                 .screen()
                 .layout(&format!("id:{tid}"))
@@ -9758,6 +9770,287 @@ mod tests {
                 "320px narrow desktop shortcut row {tid} overflowed horizontally: {b:?}"
             );
         }
+    }
+
+    #[component]
+    fn SystemLocaleFollowFixture() -> impl IntoElement {
+        use oarchat_ui::ViewportProfile;
+
+        let store = ClientStore::init_with_fixture(Some("chat_light"));
+        store.viewport.set(ViewportProfile {
+            width: 1280.0,
+            is_touch: false,
+            text_scale: 1.0,
+            reduce_motion: false,
+            chrome: Default::default(),
+        });
+        store.settings_section.set(SettingsSection::Language);
+        store.settings_open.set(true);
+        store.apply_locale_preference_local(LocalePreference::System);
+        wire_system_locale_sync(store);
+
+        let payload_tag = move || {
+            let payload = crate::live_api_ext::build_preferences_payload(store);
+            format!(
+                "locale={}|mode={}|eff={}",
+                payload["locale"].as_str().unwrap_or(""),
+                payload["locale_mode"].as_str().unwrap_or(""),
+                store.locale.get().code()
+            )
+        };
+        view()
+            .relative()
+            .size_full()
+            .child(settings_view(store))
+            .child(
+                view()
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(0.0))
+                    .child(text(payload_tag)),
+            )
+    }
+
+    #[test]
+    fn system_locale_detection_follows_os_languages_and_defaults_non_zh_to_english() {
+        use crate::state::resolve_system_locale_from_parts;
+        use nsh_core::platform::{Locale as NshLocale, LocaleSettings as NshLocaleSettings};
+
+        // 1. OS preferred languages take precedence over shell POSIX env vars (including LANG=C)
+        assert_eq!(
+            resolve_system_locale_from_parts(
+                ["zh-Hans-CN", "en-US"],
+                "zh-CN",
+                &[Some("C"), Some("en_US.UTF-8"), None],
+            ),
+            Locale::ZhCn
+        );
+        assert_eq!(
+            resolve_system_locale_from_parts(
+                ["en-US"],
+                "en-US",
+                &[Some("zh_CN.UTF-8"), None, None],
+            ),
+            Locale::En
+        );
+        // 2. Non-Chinese / non-English OS languages fall back cleanly to English (never Chinese)
+        assert_eq!(
+            resolve_system_locale_from_parts(["ja-JP"], "ja-JP", &[Some("zh_CN.UTF-8")]),
+            Locale::En
+        );
+        assert_eq!(
+            resolve_system_locale_from_parts(["de-DE", "fr-FR"], "de-DE", &[None]),
+            Locale::En
+        );
+        // 3. Multi-language OS preference lists pick the first supported language
+        assert_eq!(
+            resolve_system_locale_from_parts(["ja-JP", "zh-Hans-CN", "en-US"], "ja-JP", &[None]),
+            Locale::ZhCn
+        );
+        assert_eq!(
+            resolve_system_locale_from_parts(["ja-JP", "en-US", "zh-Hans-CN"], "ja-JP", &[None]),
+            Locale::En
+        );
+        // 4. POSIX env fallback only applies when OS reports no informative tag, skipping C/POSIX
+        assert_eq!(
+            resolve_system_locale_from_parts(
+                std::iter::empty::<&str>(),
+                "C",
+                &[Some("C.UTF-8"), Some("POSIX"), Some("zh_CN.UTF-8")],
+            ),
+            Locale::ZhCn
+        );
+        assert_eq!(
+            resolve_system_locale_from_parts(
+                std::iter::empty::<&str>(),
+                "",
+                &[Some("C.UTF-8"), Some("POSIX"), Some("ja_JP.UTF-8")],
+            ),
+            Locale::En
+        );
+        assert_eq!(
+            resolve_system_locale_from_parts(std::iter::empty::<&str>(), "", &[Some("C")]),
+            Locale::En
+        );
+
+        // 5. Headless Follow System resolves zh-CN OS environment to Chinese,
+        //    keeps backward-compatible `locale: "zh-CN"`, and stores `locale_mode: "system"`.
+        let mut zh_cfg = EngineConfig::new(windowed_root::<SystemLocaleFollowFixture>());
+        zh_cfg.environment.os = nsh_core::platform::Os::MacOs;
+        zh_cfg.environment.locale = NshLocale::parse("zh-CN").expect("valid zh-CN");
+        zh_cfg.environment.locale_settings = NshLocaleSettings::parse("zh-CN");
+        zh_cfg.viewport = Size::new(Points(1280.0), Points(860.0));
+        let mut zh_app = Headless::start(zh_cfg).expect("start zh SystemLocaleFollowFixture");
+        zh_app
+            .wait_for("locale=zh-CN|mode=system|eff=zh-CN")
+            .expect("Follow system resolves zh-CN OS locale while keeping legacy-safe locale tag");
+        zh_app
+            .wait_for("界面语言")
+            .expect("Chinese UI rendered for zh-CN OS");
+
+        // 6. Headless Follow System resolves non-zh OS environment (ja-JP) to English with zero CJK,
+        //    and syncs `locale: "en"` + `locale_mode: "system"` so older clients stay English (never zh-CN).
+        let mut ja_cfg = EngineConfig::new(windowed_root::<SystemLocaleFollowFixture>());
+        ja_cfg.environment.os = nsh_core::platform::Os::Ios;
+        ja_cfg.environment.locale = NshLocale::parse("ja-JP").expect("valid ja-JP");
+        ja_cfg.environment.locale_settings = NshLocaleSettings::parse("ja-JP");
+        ja_cfg.viewport = Size::new(Points(1280.0), Points(860.0));
+        let mut ja_app = Headless::start(ja_cfg).expect("start ja SystemLocaleFollowFixture");
+        ja_app.wait_for("locale=en|mode=system|eff=en").expect(
+            "Follow system resolves ja-JP OS locale to English and writes legacy-safe locale=en",
+        );
+        ja_app
+            .wait_for("Interface language")
+            .expect("English UI rendered for ja-JP OS");
+        assert_zero_cjk_on_screen(&ja_app, "SystemLocaleFollowFixture(ja-JP -> En)");
+
+        // 7. Sync round-trip for modern (`locale` + `locale_mode`) and legacy (`locale` only) payloads
+        #[component]
+        fn LocaleSyncRoundTripFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            let mut checks = Vec::new();
+
+            // Modern Follow System payload from an English device: locale="en", locale_mode="system"
+            crate::live_api_ext::apply_fetched_prefs(
+                store,
+                &serde_json::json!({ "locale": "en", "locale_mode": "system" }),
+            );
+            let p1 = crate::live_api_ext::build_preferences_payload(store);
+            checks.push((
+                "sys",
+                store.locale_preference.get_untracked() == LocalePreference::System
+                    && p1["locale"] == serde_json::json!(store.locale.get_untracked().code())
+                    && p1["locale_mode"] == serde_json::json!("system"),
+            ));
+
+            // Explicit manual English payload
+            crate::live_api_ext::apply_fetched_prefs(
+                store,
+                &serde_json::json!({ "locale": "en", "locale_mode": "manual" }),
+            );
+            let p2 = crate::live_api_ext::build_preferences_payload(store);
+            checks.push((
+                "manual_en",
+                store.locale_preference.get_untracked() == LocalePreference::En
+                    && store.locale.get_untracked() == Locale::En
+                    && p2["locale"] == serde_json::json!("en")
+                    && p2["locale_mode"] == serde_json::json!("manual"),
+            ));
+
+            // Legacy payload with `locale` only (no `locale_mode`)
+            crate::live_api_ext::apply_fetched_prefs(
+                store,
+                &serde_json::json!({ "locale": "zh-CN" }),
+            );
+            let p3 = crate::live_api_ext::build_preferences_payload(store);
+            checks.push((
+                "legacy_zh",
+                store.locale_preference.get_untracked() == LocalePreference::ZhCn
+                    && p3["locale"] == serde_json::json!("zh-CN")
+                    && p3["locale_mode"] == serde_json::json!("manual"),
+            ));
+
+            // Transitional payload with `locale: "system"` still hydrates to Follow System and heals on write
+            crate::live_api_ext::apply_fetched_prefs(
+                store,
+                &serde_json::json!({ "locale": "system" }),
+            );
+            let p4 = crate::live_api_ext::build_preferences_payload(store);
+            checks.push((
+                "heal_legacy_system",
+                store.locale_preference.get_untracked() == LocalePreference::System
+                    && matches!(p4["locale"].as_str(), Some("en" | "zh-CN"))
+                    && p4["locale_mode"] == serde_json::json!("system"),
+            ));
+
+            let summary = checks
+                .into_iter()
+                .map(|(k, ok)| format!("{k}={ok}"))
+                .collect::<Vec<_>>()
+                .join("|");
+            view().size_full().child(text(summary))
+        }
+
+        let mut rt_cfg = EngineConfig::new(windowed_root::<LocaleSyncRoundTripFixture>());
+        rt_cfg.viewport = Size::new(Points(800.0), Points(400.0));
+        let mut rt_app = Headless::start(rt_cfg).expect("start LocaleSyncRoundTripFixture");
+        rt_app
+            .wait_for("sys=true|manual_en=true|legacy_zh=true|heal_legacy_system=true")
+            .expect("locale + locale_mode sync must preserve backward compatibility across old/new clients");
+    }
+
+    #[test]
+    fn narrow_desktop_pointer_preserves_hover_bar_and_context_menu() {
+        #[component]
+        fn NarrowDesktopPointerFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 420.0,
+                is_touch: false,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: Default::default(),
+            });
+            store.viewport_height.set(760.0);
+            let first_mid = store
+                .messages
+                .with_untracked(|all| all.first().map(|m| m.id))
+                .expect("fixture message");
+            view()
+                .relative()
+                .size_full()
+                .flex_col()
+                .child(message_stream(store))
+                .child(
+                    view()
+                        .absolute()
+                        .top(px(0.0))
+                        .left(px(0.0))
+                        .child(text(format!("nd-mid={first_mid}"))),
+                )
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<NarrowDesktopPointerFixture>());
+        cfg.environment.os = nsh_core::platform::Os::MacOs;
+        cfg.viewport = Size::new(Points(420.0), Points(760.0));
+        let mut app = Headless::start(cfg).expect("start NarrowDesktopPointerFixture");
+
+        app.wait_for("id:message-stream-list")
+            .expect("narrow desktop message stream mounts");
+        let mid = app
+            .screen()
+            .texts()
+            .into_iter()
+            .find_map(|t| t.strip_prefix("nd-mid=").map(str::to_string))
+            .expect("extract message uuid");
+
+        // 1. Hovering a message on a <600pt desktop pointer window mounts the compact hover bar
+        app.hover(&format!("id:msg-row-{mid}"))
+            .expect("hover message row on 420pt desktop window");
+        app.wait_for(&format!("id:hover-bar-{mid}"))
+            .expect("narrow desktop window must preserve mouse hover action toolbar");
+        let bar_rect = app
+            .screen()
+            .layout(&format!("id:hover-bar-{mid}"))
+            .unwrap()
+            .expect("narrow hover bar bounds")
+            .bounds;
+        assert!(
+            bar_rect.origin.x.0 >= 0.0 && bar_rect.origin.x.0 + bar_rect.size.width.0 <= 421.0,
+            "narrow desktop hover bar must fit cleanly inside 420pt viewport (got {bar_rect:?})"
+        );
+
+        // 2. Opening the context menu from hover-more renders message-context-menu with full actions
+        app.press("id:hover-more")
+            .expect("open context menu via hover-more on narrow desktop");
+        app.wait_for("id:message-context-menu")
+            .expect("narrow desktop window must render message context menu overlay");
+        app.wait_for("id:ctx-quote")
+            .expect("context menu exposes quote action on narrow desktop");
+        app.wait_for("id:ctx-thread")
+            .expect("context menu exposes thread action on narrow desktop");
+        app.wait_for("id:ctx-copy-text")
+            .expect("context menu exposes copy action on narrow desktop");
     }
 
     #[component]

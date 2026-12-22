@@ -1427,8 +1427,7 @@ pub fn desktop_threads_view(store: ClientStore) -> View {
         {
             store.threads_channel_filter.set(None);
         }
-        let vp = store.viewport.get();
-        let master_detail = !vp.is_compact_shell();
+        let master_detail = !store.viewport_flags_memo.get().is_compact_shell;
         let loading = store.threads_loading.get();
         if master_detail
             && !auto_selected.get_untracked()
@@ -1639,7 +1638,13 @@ pub fn desktop_threads_view(store: ClientStore) -> View {
     let is_compact = computed(move || store.viewport_flags_memo.get().is_compact_shell);
     let master_w = computed(move || {
         let w = store.viewport.get().width;
-        if w >= 1040.0 { 380.0 } else { 330.0 }
+        if w >= 1140.0 {
+            380.0
+        } else if w >= 900.0 {
+            330.0
+        } else {
+            272.0
+        }
     });
 
     let root = view()

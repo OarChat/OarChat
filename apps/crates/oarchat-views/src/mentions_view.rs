@@ -480,7 +480,7 @@ fn open_mention_thread(store: ClientStore, channel_id: Uuid, root_or_msg_id: Uui
     store.overlay.set(None);
     store.rail_view.set(RV::Home);
     store.select_channel(channel_id);
-    if store.viewport.get_untracked().is_compact_shell() {
+    if store.viewport_flags_memo.get_untracked().is_compact_shell {
         store.mobile_chat_open.set(true);
     }
     store.open_thread(root_or_msg_id);

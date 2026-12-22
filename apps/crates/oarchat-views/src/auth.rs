@@ -288,6 +288,20 @@ fn handoff_drawer(ctx: AuthCtx) -> impl IntoElement {
                     set_b(st.t("nshAuthSsoRecognized").to_string());
                     crate::live_api_ext::complete_sso_callback(st, code, state);
                 }
+                Some(ParsedOarChatLink::Register { .. }) => {
+                    st.auth_handoff_input.set(String::new());
+                    st.auth_register_step.set(1);
+                    st.auth_stage.set(AuthStage::Register);
+                }
+                Some(ParsedOarChatLink::OpenBilling { checkout, .. }) => {
+                    st.auth_handoff_input.set(String::new());
+                    st.set_pending_post_auth_action(Some(
+                        crate::state::PendingPostAuthAction::OpenBilling { checkout },
+                    ));
+                    if st.auth_stage.get() == AuthStage::Authenticated {
+                        st.consume_pending_post_auth_action();
+                    }
+                }
                 None => toast(st, "nshAuthLinkUnrecognized", OpsToastTone::Warning),
             };
             let ph = st.t("nshAuthHandoffShortPlaceholder");
@@ -949,8 +963,9 @@ fn render_reg_step2(ctx: AuthCtx) -> View {
 
 pub fn auth_screen(store: ClientStore) -> View {
     let vp = store.viewport.get_untracked();
-    let desk = !vp.is_compact_shell();
-    let touch = vp.is_touch || !desk;
+    let vf = store.viewport_flags_memo.get_untracked();
+    let desk = !vf.is_compact_shell;
+    let touch = vf.is_touch || !desk;
     let handoff = signal(false);
     let (t, d) = (touch as usize, desk as usize);
     let ctx = AuthCtx {
@@ -1025,20 +1040,59 @@ pub fn auth_screen(store: ClientStore) -> View {
         let card = card.border_color(P::line()).shadow_md().flex_col();
         let stg = view().w_full().max_w(px(416.0)).flex_col().items_center();
         let stg = stg.child(card.child(auth_body)).child(mk_floor());
-        let drag = view()
-            .test_id("auth-window-drag-strip")
-            .absolute()
-            .top(px(0.0))
-            .left_0()
-            .right_0()
-            .h(move || px(store.viewport.get().chrome.titlebar_height.max(32.0)))
-            .window_drag(true);
-        let inn = view().w_full().min_h(relative(1.0)).px(px(24.0));
-        let inn = inn.pt(px(44.0)).pb(px(32.0)).items_center();
+        let drag = when(
+            move || !store.viewport.get().is_touch,
+            move || {
+                view()
+                    .test_id("auth-window-drag-strip")
+                    .absolute()
+                    .top(px(0.0))
+                    .left_0()
+                    .right_0()
+                    .h(move || px(store.viewport.get().chrome.titlebar_height.max(32.0)))
+                    .window_drag(true)
+            },
+        );
+        let inn = view()
+            .w_full()
+            .min_h(relative(1.0))
+            .pl(move || {
+                let vp = store.viewport.get();
+                px(24.0
+                    + if vp.is_touch {
+                        vp.chrome.safe_left
+                    } else {
+                        0.0
+                    })
+            })
+            .pr(move || {
+                let vp = store.viewport.get();
+                px(24.0
+                    + if vp.is_touch {
+                        vp.chrome.safe_right
+                    } else {
+                        0.0
+                    })
+            })
+            .pt(move || {
+                let vp = store.viewport.get();
+                px(44.0 + if vp.is_touch { vp.chrome.safe_top } else { 0.0 })
+            })
+            .pb(move || {
+                let vp = store.viewport.get();
+                px(32.0
+                    + if vp.is_touch {
+                        keyboard_height().0.max(0.0).max(vp.chrome.safe_bottom)
+                    } else {
+                        0.0
+                    })
+            })
+            .items_center();
         let sc = scroll()
             .test_id("auth-scroll")
             .size_full()
             .bounces(false)
+            .keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)
             .child(inn.justify_center().child(stg));
         root.child(mk_wash()).child(sc).child(drag)
     } else {

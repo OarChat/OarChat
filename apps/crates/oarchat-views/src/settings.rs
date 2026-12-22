@@ -2,7 +2,8 @@
 
 use crate::state::{
     ActiveOverlay as Ov, AuditLogItem, ClientStore, ExportJobItem, ImportJobItem,
-    MessageDensity as MD, MobileTab, SettingsSection as S, ThemePreference as TP, reactive_avatar,
+    LocalePreference as LP, MessageDensity as MD, MobileTab, SettingsSection as S,
+    ThemePreference as TP, reactive_avatar,
 };
 use crate::{
     danger_row_press_wash, live_api, live_api_ext, row_hover_wash, row_press_wash,
@@ -12,7 +13,6 @@ use crate::{
 use nsh_core::element::{ClipboardWrite, Composition, ElementRef, ImageSrc, input};
 use nsh_core::prelude::*;
 use oarchat_core::{FocusModeState, QuietHours};
-use oarchat_i18n::Locale;
 use oarchat_i18n::formatters::format_local_short_datetime;
 use oarchat_theme::{
     OpsToastTone, TideFontFamilies as F, TidePalette, TideRadius as R, TideTypography as T,
@@ -296,8 +296,8 @@ fn section_heading(sec: S, mobile: bool) -> (&'static str, &'static str) {
     }
 }
 
-fn effective_settings_section(sec: S, is_touch: bool, billing_hidden: bool) -> S {
-    if (is_touch && sec == S::Shortcuts) || (billing_hidden && sec == S::Billing) {
+fn effective_settings_section(sec: S, hide_shortcuts: bool, billing_hidden: bool) -> S {
+    if (hide_shortcuts && sec == S::Shortcuts) || (billing_hidden && sec == S::Billing) {
         S::Account
     } else {
         sec
@@ -322,11 +322,18 @@ fn render_section_body(store: ClientStore, sec: S) -> View {
     }
 }
 
+fn settings_uses_single_column(store: ClientStore) -> bool {
+    let vf = store.viewport_flags_memo.get();
+    vf.is_compact_shell
+        || (vf.fold_kind != oarchat_ui::FoldPostureKind::BookVertical
+            && store.viewport.get().width < oarchat_ui::K_COMPACT_SHELL_BREAKPOINT)
+}
+
 pub fn wire_settings_hydration(store: ClientStore) {
     effect(move || {
         let _wid = store.active_workspace_id.get();
         if store.settings_open.get() {
-            let compact = store.viewport_flags_memo.get().is_compact_shell;
+            let compact = settings_uses_single_column(store);
             if compact && !store.mobile_settings_detail_open.get() {
                 return;
             }
@@ -346,7 +353,7 @@ pub fn wire_settings_hydration(store: ClientStore) {
 pub fn settings_view(store: ClientStore) -> View {
     wire_settings_hydration(store);
     view().size_full().child(dynamic(move || {
-        let compact = store.viewport_flags_memo.get().is_compact_shell;
+        let compact = settings_uses_single_column(store);
         if !compact {
             render_desktop_settings(store).key("settings-desktop-shell")
         } else {
@@ -383,6 +390,10 @@ pub fn mobile_settings_detail_view(store: ClientStore) -> View {
 }
 
 fn render_desktop_settings(store: ClientStore) -> View {
+    let vp_init = store.viewport.get_untracked();
+    let touch_init = vp_init.is_touch;
+    let nav_row_h = if touch_init { 44.0 } else { 36.0 };
+    let nav_act_h = if touch_init { 44.0 } else { 34.0 };
     let nav_item = move |sec: S, ic: I, lbl: &'static str| {
         let act = move || (store.settings_section.get() == sec) as usize;
         let b = ui_pressable(&format!("settings-nav-{sec:?}"), move || {
@@ -392,7 +403,7 @@ fn render_desktop_settings(store: ClientStore) -> View {
                 store.mobile_settings_detail_open.set(true);
             });
         });
-        let b = b.w_full().h(px(36.0)).px(px(10.0)).rounded(px(R::MD));
+        let b = b.w_full().h(px(nav_row_h)).px(px(10.0)).rounded(px(R::MD));
         let b = b.bg(move || [P::transparent(), P::active_pill()][act()]);
         let b = b.border_1();
         let b = b.border_color(move || [P::transparent(), P::line()][act()]);
@@ -423,7 +434,7 @@ fn render_desktop_settings(store: ClientStore) -> View {
     let back = ui_pressable("settings-back-workspace", move || {
         store.close_settings();
     });
-    let back = back.h(px(34.0)).px(px(10.0)).mb(px(10.0));
+    let back = back.h(px(nav_act_h)).px(px(10.0)).mb(px(10.0));
     let back = back.rounded(px(R::SM)).hover(|s| s.bg(P::subtle()));
     let back = back.active(|s| s.opacity(0.82)).flex_row();
     let back = back.items_center().gap(px(8.0));
@@ -437,7 +448,11 @@ fn render_desktop_settings(store: ClientStore) -> View {
     let out = ui_pressable("settings-sign-out-btn", move || {
         store.overlay.set(Some(Ov::ConfirmSignOut));
     });
-    let out = out.w_full().h(px(34.0)).px(px(10.0)).rounded(px(R::MD));
+    let out = out
+        .w_full()
+        .h(px(nav_act_h))
+        .px(px(10.0))
+        .rounded(px(R::MD));
     let out = out
         .hover(|s| s.bg(P::red_soft()))
         .active(|s| s.opacity(0.82));
@@ -448,11 +463,12 @@ fn render_desktop_settings(store: ClientStore) -> View {
     let foot = foot.border_color(P::line()).child(out);
 
     let g1 = dynamic(move || {
-        let is_touch = store.viewport.get().is_touch;
+        let vf = store.viewport_flags_memo.get();
+        let hide_shortcuts = vf.is_touch && vf.is_compact_shell;
         let visible: Vec<(S, I, &'static str)> = PERSONAL_SECTIONS
             .iter()
             .copied()
-            .filter(|&(s, _, _)| !is_touch || s != S::Shortcuts)
+            .filter(|&(s, _, _)| !hide_shortcuts || s != S::Shortcuts)
             .collect();
         nav_group("settingsGroupPersonal", &visible)
     });
@@ -476,7 +492,14 @@ fn render_desktop_settings(store: ClientStore) -> View {
         .child(view().flex_col().child(g1).child(g2));
     let nav_drag = view()
         .w_full()
-        .h(px(34.0))
+        .h(move || {
+            let vp = store.viewport.get();
+            px(if vp.is_touch {
+                vp.chrome.safe_top.max(12.0)
+            } else {
+                34.0
+            })
+        })
         .flex_shrink_0()
         .window_drag(true);
     let nav_inner = view()
@@ -484,14 +507,44 @@ fn render_desktop_settings(store: ClientStore) -> View {
         .min_h(px(0.0))
         .w_full()
         .px(px(12.0))
-        .pb(px(16.0))
+        .pb(move || {
+            let vp = store.viewport.get();
+            px(if vp.is_touch {
+                16.0 + vp.chrome.safe_bottom
+            } else {
+                16.0
+            })
+        })
         .flex_col()
         .child(back)
         .child(nav_sc)
         .child(foot);
     let left_nav = view()
-        .w(px(228.0))
+        .w(move || {
+            let vp = store.viewport.get();
+            if let oarchat_ui::FoldPosture::BookVertical { hinge_left, .. } =
+                store.fold_geometry.get().posture
+            {
+                return px((hinge_left - vp.chrome.safe_left - 6.0).max(204.0));
+            }
+            let w = vp.width;
+            px(if w < 760.0 {
+                204.0
+            } else if w < 960.0 {
+                216.0
+            } else {
+                228.0
+            })
+        })
         .h_full()
+        .pl(move || {
+            let vp = store.viewport.get();
+            px(if vp.is_touch {
+                vp.chrome.safe_left
+            } else {
+                0.0
+            })
+        })
         .bg(P::canvas())
         .border_r_1()
         .border_color(P::line())
@@ -502,9 +555,10 @@ fn render_desktop_settings(store: ClientStore) -> View {
     let prev_sec: Stored<Option<S>> = stored(None);
     let content = dynamic(move || {
         let vp = store.viewport.get();
+        let vf = store.viewport_flags_memo.get();
         let sec = effective_settings_section(
             store.settings_section.get(),
-            vp.is_touch,
+            vf.is_touch && vf.is_compact_shell,
             store.is_mobile_store_billing_hidden(),
         );
         let switched = prev_sec.with(|p| {
@@ -512,7 +566,7 @@ fn render_desktop_settings(store: ClientStore) -> View {
             *p = Some(sec);
             changed
         });
-        let (tk, sk) = section_heading(sec, vp.is_touch || vp.is_compact_shell());
+        let (tk, sk) = section_heading(sec, vf.is_compact_shell);
         let action = match sec {
             S::Billing => {
                 let vp_c = ViewportProfile {
@@ -625,12 +679,18 @@ fn render_desktop_settings(store: ClientStore) -> View {
         }
     });
 
-    let esc = surf_btn("settings-esc-close", 28.0, 10.0, R::SM, move || {
-        batch(|| {
-            store.close_settings();
-            store.mobile_tab.set(MobileTab::Home);
-        });
-    });
+    let esc = surf_btn(
+        "settings-esc-close",
+        if touch_init { 40.0 } else { 28.0 },
+        if touch_init { 14.0 } else { 10.0 },
+        R::SM,
+        move || {
+            batch(|| {
+                store.close_settings();
+                store.mobile_tab.set(MobileTab::Home);
+            });
+        },
+    );
     let esc = esc.active(|s| s.opacity(0.82));
     let esc = esc.child(tm(
         move || store.tr("nshSettingsEscClose"),
@@ -668,29 +728,63 @@ fn render_desktop_settings(store: ClientStore) -> View {
     let esc_wrap = view()
         .absolute()
         .top(move || {
+            let vp = store.viewport.get();
             px(if store.viewport_flags_memo.get().win_trailing_controls {
                 8.0
+            } else if vp.is_touch {
+                vp.chrome.safe_top + 14.0
             } else {
                 18.0
             })
         })
-        .right(px(24.0))
+        .right(move || {
+            let vp = store.viewport.get();
+            let occ = store.fold_geometry.get().top_right_occlusion_inset;
+            px(24.0
+                + occ
+                + if vp.is_touch {
+                    vp.chrome.safe_right
+                } else {
+                    0.0
+                })
+        })
         .child(esc);
 
     let pad = view()
         .w_full()
-        .px(px(48.0))
+        .px(move || {
+            let w = store.viewport.get().width;
+            px(if w < 840.0 {
+                24.0
+            } else if w < 1024.0 {
+                32.0
+            } else {
+                48.0
+            })
+        })
         .pt(move || {
+            let vp = store.viewport.get();
             px(if store.viewport_flags_memo.get().win_trailing_controls {
                 12.0
+            } else if vp.is_touch {
+                vp.chrome.safe_top + 24.0
             } else {
                 36.0
             })
         })
-        .pb(px(48.0));
+        .pb(move || {
+            let vp = store.viewport.get();
+            px(48.0
+                + if vp.is_touch {
+                    keyboard_height().0.max(0.0).max(vp.chrome.safe_bottom)
+                } else {
+                    0.0
+                })
+        });
     let sc = scroll()
         .flex_1()
         .bounces(false)
+        .keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)
         .child(pad.items_center().child(content));
     let body_wrap = view()
         .relative()
@@ -704,12 +798,48 @@ fn render_desktop_settings(store: ClientStore) -> View {
     let main = view()
         .relative()
         .flex_1()
+        .min_w(px(0.0))
         .h_full()
+        .pr(move || {
+            let vp = store.viewport.get();
+            px(if vp.is_touch {
+                vp.chrome.safe_right
+            } else {
+                0.0
+            })
+        })
         .flex_col()
         .child(trailing_bar)
         .child(body_wrap);
+    let book_hinge_gutter = when(
+        move || {
+            store.viewport_flags_memo.get().fold_kind == oarchat_ui::FoldPostureKind::BookVertical
+        },
+        move || {
+            view()
+                .test_id("settings-vertical-hinge-gutter")
+                .flex_shrink_0()
+                .h_full()
+                .bg(P::canvas())
+                .w(move || {
+                    if let oarchat_ui::FoldPosture::BookVertical {
+                        hinge_left,
+                        hinge_right,
+                    } = store.fold_geometry.get().posture
+                    {
+                        px((hinge_right - hinge_left + 12.0).max(12.0))
+                    } else {
+                        px(12.0)
+                    }
+                })
+        },
+    );
     let root = view().test_id("settings-scaffold").size_full();
-    root.bg(P::surface()).flex_row().child(left_nav).child(main)
+    root.bg(P::surface())
+        .flex_row()
+        .child(left_nav)
+        .child(book_hinge_gutter)
+        .child(main)
 }
 
 fn mobile_top_bar(
@@ -911,8 +1041,9 @@ fn render_mobile_settings(store: ClientStore, _vp: ViewportProfile) -> View {
 
 fn account_section(store: ClientStore) -> View {
     let vp = store.viewport.get();
-    let touch = vp.is_touch || vp.is_compact_overlay();
-    let narrow_row = vp.is_touch || vp.width < 840.0;
+    let vf = store.viewport_flags_memo.get();
+    let touch = vf.is_touch || vf.is_compact_overlay;
+    let narrow_row = vf.is_compact_shell || vp.width < 840.0;
     let card_rad = if narrow_row { R::LG } else { R::MD };
     let ws = store.active_workspace();
     let ws_name = ws.as_ref().map(|w| w.name.clone()).unwrap_or_default();
@@ -1649,8 +1780,9 @@ fn appearance_section(store: ClientStore) -> View {
     let cur_density = store.density.get();
     let scale_pct = ((vp.text_scale * 100.0).round() as i32).clamp(90, 130);
 
-    let touch = vp.is_touch || vp.is_compact_overlay();
-    let narrow_row = vp.is_touch || vp.width < 840.0;
+    let vf = store.viewport_flags_memo.get();
+    let touch = vf.is_touch || vf.is_compact_overlay;
+    let narrow_row = vf.is_compact_shell || vp.width < 840.0;
     let stack_themes = vp.width < 600.0;
     let wrap_scale_pills = vp.width < 380.0;
     let allow_compact_density = !vp.is_touch && vp.width >= 720.0;
@@ -2552,11 +2684,12 @@ fn settings_choice_card(
 
 fn notifications_section(store: ClientStore) -> View {
     let vp = store.viewport.get();
+    let vf = store.viewport_flags_memo.get();
     let _loc = store.locale.get();
-    let compact = vp.is_compact_overlay();
-    let touch = vp.is_touch || compact;
-    let mobile_os = vp.is_touch || vp.is_compact_shell();
-    let narrow_row = vp.is_touch || vp.width < 840.0;
+    let compact = vf.is_compact_overlay;
+    let touch = vf.is_touch || compact;
+    let mobile_os = vf.is_touch_or_compact;
+    let narrow_row = vf.is_compact_shell || vp.width < 840.0;
 
     let enabled = store.desktop_notifications_enabled.get();
     let perm_denied = store.notification_permission_denied.get();
@@ -3210,10 +3343,11 @@ pub(crate) fn overlay_channel_notify_level_sheet(
 
 fn messages_section(store: ClientStore) -> View {
     let vp = store.viewport.get();
+    let vf = store.viewport_flags_memo.get();
     let _loc = store.locale.get();
     let enter = store.enter_to_send.get();
-    let show_send_key = !vp.is_touch && !vp.is_compact_shell();
-    let narrow_row = vp.is_touch || vp.width < 840.0;
+    let show_send_key = !vf.is_compact_shell;
+    let narrow_row = vf.is_compact_shell || vp.width < 840.0;
     let is_mac = nsh_core::prelude::try_apple_keys().unwrap_or(cfg!(target_os = "macos"));
 
     let mut root = ui_col(if narrow_row { 18.0 } else { 20.0 }).w_full();
@@ -3305,8 +3439,9 @@ fn messages_section(store: ClientStore) -> View {
 
 fn privacy_section(store: ClientStore) -> View {
     let vp = store.viewport.get();
+    let vf = store.viewport_flags_memo.get();
     let _loc = store.locale.get();
-    let narrow_row = vp.is_touch || vp.width < 840.0;
+    let narrow_row = vf.is_compact_shell || vp.width < 840.0;
     let active_status = store.active_user_status();
 
     let r_online = notif_settings_row(
@@ -3433,7 +3568,7 @@ fn privacy_section(store: ClientStore) -> View {
     .child(consent_l)
     .child(view().flex_shrink_0().child(consent_sw));
 
-    let personal_row = if vp.is_compact_shell() {
+    let personal_row = if vf.is_compact_shell {
         settings_row(
             (
                 "privacy-personal-export-btn",
@@ -3482,7 +3617,7 @@ fn privacy_section(store: ClientStore) -> View {
         let rows: Vec<View> = jobs
             .into_iter()
             .take(3)
-            .map(|j| render_export_job_row(store, j, vp.is_compact_shell(), signal(None)))
+            .map(|j| render_export_job_row(store, j, vf.is_compact_shell, signal(None)))
             .collect();
         settings_section(store.t("exportHistorySection"), rows)
     });
@@ -4728,7 +4863,7 @@ fn data_import_tab_mobile(store: ClientStore, is_owner: bool) -> View {
 
 fn data_export_section(store: ClientStore) -> View {
     let vp = store.viewport.get_untracked();
-    let narrow = vp.is_compact_shell();
+    let narrow = store.viewport_flags_memo.get_untracked().is_compact_shell;
     let role = my_ws_role(store);
     let can_manage = matches!(role.as_str(), "owner" | "admin");
     let is_owner = role == "owner";
@@ -5062,41 +5197,60 @@ fn data_export_section(store: ClientStore) -> View {
 
 fn language_section(store: ClientStore) -> View {
     let vp = store.viewport.get();
-    let cur = store.locale.get();
-    let compact = vp.is_compact_overlay();
-    let narrow_row = vp.is_touch || vp.width < 840.0;
+    let vf = store.viewport_flags_memo.get();
+    let _cur_loc = store.locale.get();
+    let cur_pref = store.locale_preference.get();
+    let compact = vf.is_compact_overlay;
+    let narrow_row = vf.is_compact_shell || vp.width < 840.0;
+    let sys_lang = store.t(crate::state::detect_system_locale().name_key());
+    let sys_hint = store.tr_args("settingsLanguageSystemHint", &[("lang", sys_lang)]);
 
+    let system_card = settings_choice_card(
+        "lang-system",
+        store.tr("settingsLanguageSystem"),
+        sys_hint,
+        cur_pref == LP::System,
+        compact,
+        Some(Box::new(move || {
+            if store.locale_preference.get_untracked() == LP::System {
+                return;
+            }
+            store.trigger_haptic(nsh_core::Haptic::Selection);
+            store.set_locale_preference(LP::System);
+        })),
+    );
     let zh_card = settings_choice_card(
         "lang-zh",
         store.tr("chinese"),
         store.tr("settingsLanguageChineseHint"),
-        cur == Locale::ZhCn,
+        cur_pref == LP::ZhCn,
         compact,
         Some(Box::new(move || {
-            if store.locale.get_untracked() == Locale::ZhCn {
+            if store.locale_preference.get_untracked() == LP::ZhCn {
                 return;
             }
             store.trigger_haptic(nsh_core::Haptic::Selection);
-            store.set_locale(Locale::ZhCn);
+            store.set_locale_preference(LP::ZhCn);
         })),
     );
     let en_card = settings_choice_card(
         "lang-en",
         store.tr("english"),
         store.tr("settingsLanguageEnglishHint"),
-        cur == Locale::En,
+        cur_pref == LP::En,
         compact,
         Some(Box::new(move || {
-            if store.locale.get_untracked() == Locale::En {
+            if store.locale_preference.get_untracked() == LP::En {
                 return;
             }
             store.trigger_haptic(nsh_core::Haptic::Selection);
-            store.set_locale(Locale::En);
+            store.set_locale_preference(LP::En);
         })),
     );
     let body = ui_col(8.0)
         .w_full()
         .p(px(16.0))
+        .child(system_card)
         .child(zh_card)
         .child(en_card);
     notif_group_card(
@@ -5126,9 +5280,10 @@ fn shortcut_keycaps(keys: &[&'static str]) -> View {
 
 fn shortcuts_section(store: ClientStore) -> View {
     let vp = store.viewport.get();
+    let vf = store.viewport_flags_memo.get();
     let _loc = store.locale.get();
     let enter = store.enter_to_send.get();
-    let narrow_row = vp.is_touch || vp.width < 840.0;
+    let narrow_row = vf.is_compact_shell || vp.width < 840.0;
     let is_mac = nsh_core::prelude::try_apple_keys().unwrap_or(cfg!(target_os = "macos"));
     let mod_key = if is_mac { "⌘" } else { "Ctrl" };
 
@@ -5150,6 +5305,11 @@ fn shortcuts_section(store: ClientStore) -> View {
                 "shortcut-quick-switcher",
                 "settingsKeyboardQuickSwitcher",
                 &[mod_key, "K"],
+            ),
+            mk_row(
+                "shortcut-toggle-sidebar",
+                "shortcutToggleSidebar",
+                &[mod_key, "\\"],
             ),
             mk_row(
                 "shortcut-open-settings",
@@ -5217,10 +5377,11 @@ fn shortcuts_section(store: ClientStore) -> View {
 
 fn about_section(store: ClientStore) -> View {
     let vp = store.viewport.get();
+    let vf = store.viewport_flags_memo.get();
     let _loc = store.locale.get();
-    let compact = vp.is_compact_overlay();
-    let touch = vp.is_touch || compact;
-    let narrow_row = vp.is_touch || vp.width < 840.0;
+    let compact = vf.is_compact_overlay;
+    let touch = vf.is_touch || compact;
+    let narrow_row = vf.is_compact_shell || vp.width < 840.0;
     let app_version = store.desktop_app_version.get();
 
     let server_url = store.api_base_url.get();
@@ -5455,10 +5616,11 @@ fn workspace_monogram_badge(name: &str, size: f32, elevated: bool) -> View {
 
 fn workspace_section(store: ClientStore) -> View {
     let vp = store.viewport.get();
+    let vf = store.viewport_flags_memo.get();
     let _loc = store.locale.get();
     let narrow = vp.width < 600.0;
-    let touch = vp.is_touch || narrow;
-    let narrow_row = vp.is_touch || vp.width < 840.0;
+    let touch = vf.is_touch || narrow;
+    let narrow_row = vf.is_compact_shell || vp.width < 840.0;
     let max_value_w = if vp.width < 360.0 {
         116.0
     } else if vp.width < 420.0 {

@@ -12,8 +12,8 @@ use crate::state::{
     ActiveOverlay, AttachmentItem, AuthStage, ChannelCategoryItem, ChannelItem, ClientStore,
     DraftMention, ExportConsentSummary, ExportJobItem, ImportChannelPreviewItem, ImportJobItem,
     ImportMemberPreviewItem, ImportPreviewState, ImportReportState, ImportSkippedItem,
-    ImportTeamPreviewItem, LinkPreviewItem, MediaVariant, MessageDensity, MobileTab,
-    OAuthProviderItem, SiemTokenItem, ThemePreference, WebhookItem, WorkspaceInviteItem,
+    ImportTeamPreviewItem, LinkPreviewItem, LocalePreference, MediaVariant, MessageDensity,
+    MobileTab, OAuthProviderItem, SiemTokenItem, ThemePreference, WebhookItem, WorkspaceInviteItem,
     WorkspaceItem, retain_vec_if, update_vec_item,
 };
 use base64::Engine as _;
@@ -1705,8 +1705,28 @@ compact_items! {
         } else {
             MessageDensity::Cozy
         });
-        if let Some(tag) = d.get("locale").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-            store.apply_locale_local(Locale::from_tag(tag));
+        let locale_mode = d
+            .get("locale_mode")
+            .and_then(Value::as_str)
+            .map(str::trim);
+        if locale_mode
+            .is_some_and(|m| m.eq_ignore_ascii_case("system") || m.eq_ignore_ascii_case("auto"))
+        {
+            store.apply_locale_preference_local(LocalePreference::System);
+        } else if let Some(tag) = d
+            .get("locale")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let pref = if locale_mode.is_some_and(|m| m.eq_ignore_ascii_case("manual")) {
+                LocalePreference::from(Locale::from_tag(tag))
+            } else {
+                // Backward compatibility for legacy payloads without `locale_mode`
+                // (including older explicit `"en"` / `"zh-CN"` or transitional `"system"`).
+                LocalePreference::from_storage_tag(tag)
+            };
+            store.apply_locale_preference_local(pref);
         }
         store.persist_boot_snapshot();
     }
@@ -1855,6 +1875,7 @@ compact_items! {
         };
         let enter_to_send = store.enter_to_send.get_untracked();
         let send_key_tag = if enter_to_send { "enter" } else { "modEnter" };
+        let locale_mode_tag = store.locale_preference.get_untracked().sync_mode_tag();
         json!({
             "notifications_enabled": notif_on,
             "desktop_notifications": notif_on,
@@ -1872,7 +1893,10 @@ compact_items! {
             "markdown_source_mode": store.markdown_source_mode.get_untracked(),
             "custom_status": raw_status, "status": status,
             "avatar_preset": store.current_avatar_preset.get_untracked(),
+            // Keep `locale` strictly `"en"` or `"zh-CN"` so older clients on the same
+            // account never misparse `"system"` as Chinese, and persist follow mode separately.
             "locale": store.locale.get_untracked().code(),
+            "locale_mode": locale_mode_tag,
             "privacy": {
                 "show_online_status": store.privacy_show_online.get_untracked(),
                 "show_typing_indicator": store.privacy_typing_indicators.get_untracked(),
@@ -11209,6 +11233,54 @@ compact_items! {
         }
     }
 
+    pub fn persist_session_post_auth_action(
+        _action: Option<&crate::state::PendingPostAuthAction>,
+    ) {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(ss) = web_session_storage() {
+            match _action {
+                Some(crate::state::PendingPostAuthAction::CreateWorkspace) => {
+                    let _ = ss.set_item("oarchat.post_auth.action", "create_workspace");
+                }
+                Some(crate::state::PendingPostAuthAction::OpenBilling { checkout }) => {
+                    let val = match checkout.as_deref() {
+                        Some(c) if !c.is_empty() => format!("billing:{c}"),
+                        _ => "billing".to_string(),
+                    };
+                    let _ = ss.set_item("oarchat.post_auth.action", &val);
+                }
+                None => {
+                    let _ = ss.remove_item("oarchat.post_auth.action");
+                }
+            }
+        }
+    }
+
+    fn load_session_post_auth_action() -> Option<crate::state::PendingPostAuthAction> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let ss = web_session_storage()?;
+            let raw = ss.get_item("oarchat.post_auth.action").ok().flatten()?;
+            let t = raw.trim();
+            if t == "create_workspace" {
+                return Some(crate::state::PendingPostAuthAction::CreateWorkspace);
+            }
+            if t == "billing" {
+                return Some(crate::state::PendingPostAuthAction::OpenBilling { checkout: None });
+            }
+            if let Some(c) = t.strip_prefix("billing:")
+                && !c.is_empty()
+            {
+                return Some(crate::state::PendingPostAuthAction::OpenBilling {
+                    checkout: Some(c.to_string()),
+                });
+            }
+            None
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        None
+    }
+
     pub fn hydrate_pending_auth_flows_from_session(store: ClientStore) {
         if store.pending_oauth_pkce.with_untracked(Option::is_none)
             && let Some(pkce) = load_session_oauth_pkce()
@@ -11219,6 +11291,11 @@ compact_items! {
             && let Some(ver) = load_session_sso_verifier()
         {
             store.pending_sso_verifier.set(Some(ver));
+        }
+        if store.pending_post_auth_action.with_untracked(Option::is_none)
+            && let Some(act) = load_session_post_auth_action()
+        {
+            store.pending_post_auth_action.set(Some(act));
         }
     }
 

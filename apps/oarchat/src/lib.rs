@@ -14,8 +14,8 @@ use oarchat_ui::{
     tide_toast_reactive_for_viewport, ui_col, ui_row,
 };
 use oarchat_views::{
-    ActiveOverlay as AO, AuthStage, ClientStore, RailView, RightPanel, active_overlay_layer,
-    auth_screen, command_palette_overlay, settings_view,
+    ActiveOverlay as AO, AuthStage, ClientStore, PendingPostAuthAction, RailView, RightPanel,
+    SettingsSection, active_overlay_layer, auth_screen, command_palette_overlay, settings_view,
 };
 
 macro_rules! st {
@@ -135,6 +135,20 @@ fn canonical_trusted_api_origin_with_options(
 }
 
 fn apply_origin(store: ClientStore, origin: Option<String>) -> bool {
+    // On wasm32, same-origin hosting is required for `SameSite=Strict` refresh cookies
+    // and `Sec-Fetch-Site: same-origin` CSRF verification. Keep the current browser origin
+    // whenever a deep link originated from the same host (e.g. `https://app.oarchat.com/#/register`).
+    #[cfg(target_arch = "wasm32")]
+    if let Some(win) = web_sys::window()
+        && let Ok(cur_origin) = win.location().origin()
+        && let Some(raw) = origin.as_deref()
+        && raw
+            .trim()
+            .trim_end_matches('/')
+            .eq_ignore_ascii_case(cur_origin.trim().trim_end_matches('/'))
+    {
+        return false;
+    }
     if store.auth_stage.get_untracked() != AuthStage::Authenticated
         && let Some(c) = origin.as_deref().and_then(canonical_trusted_api_origin)
     {
@@ -168,7 +182,19 @@ fn platform_window_attributes() -> nsh_core::desktop::WindowAttributes {
 
 fn toast_center_insets(store: ClientStore) -> (f32, f32, f32, f32) {
     let p = store.viewport.get();
-    if p.is_compact_shell() {
+    let fg = store.fold_geometry.get();
+    let vf = store.viewport_flags_memo.get();
+    if fg.is_book() {
+        let (l, r, _) = fg.modal_horizontal_insets(&p, 0.0);
+        let c = p.chrome;
+        return (
+            l,
+            r,
+            c.safe_top.max(0.0),
+            c.safe_bottom.max(keyboard_height().0).max(0.0),
+        );
+    }
+    if vf.is_compact_shell || vf.is_pad_shell {
         let (mh, c) = ((p.width * 0.25).max(0.0), p.chrome);
         return (
             c.safe_left.clamp(0.0, mh),
@@ -248,6 +274,11 @@ fn sync_desktop_application_menu(store: ClientStore) {
     edit.extend(roles(&[MR::Cut, MR::Copy, MR::Paste, MR::SelectAll]));
     let ws = [
         item("search", "mod+k", ClientStore::toggle_command_palette),
+        item(
+            "sidebarToggleTooltip",
+            "mod+\\",
+            ClientStore::toggle_channel_sidebar,
+        ),
         item("newChannel", "mod+n", |s| {
             s.overlay.set(Some(AO::CreateChannel))
         }),
@@ -346,10 +377,69 @@ fn handle_deep_link(store: ClientStore, parsed: Link) -> bool {
             oarchat_views::live_api_ext::complete_sso_callback(store, code, state);
             switched
         }
+        Link::Register {
+            plan,
+            server_origin,
+        } => {
+            let switched = apply_origin(store, server_origin);
+            let wants_billing = plan.as_deref().is_some_and(|p| {
+                matches!(
+                    p.to_ascii_lowercase().as_str(),
+                    "team" | "business" | "cloud-team" | "cloud-business" | "pro" | "enterprise"
+                )
+            });
+            let stage = store.auth_stage.get_untracked();
+            if stage == AuthStage::Authenticated {
+                if wants_billing {
+                    store.open_settings_section_direct(SettingsSection::Billing);
+                    if store.live_mode.get_untracked() {
+                        oarchat_views::live_api::fetch_workspace_billing(store);
+                    }
+                } else {
+                    store.overlay.set(Some(AO::CreateWorkspace));
+                }
+            } else {
+                store
+                    .pending_unauth_auth_stage
+                    .set(Some(AuthStage::Register));
+                if wants_billing {
+                    store.set_pending_post_auth_action(Some(PendingPostAuthAction::OpenBilling {
+                        checkout: None,
+                    }));
+                } else if stage == AuthStage::Restoring {
+                    store
+                        .set_pending_post_auth_action(Some(PendingPostAuthAction::CreateWorkspace));
+                }
+                if stage != AuthStage::Restoring {
+                    store.auth_register_step.set(1);
+                    store.auth_stage.set(AuthStage::Register);
+                }
+            }
+            switched
+        }
+        Link::OpenBilling {
+            plan: _,
+            checkout,
+            server_origin,
+        } => {
+            let switched = apply_origin(store, server_origin);
+            if store.auth_stage.get_untracked() == AuthStage::Authenticated {
+                store.open_settings_section_direct(SettingsSection::Billing);
+                if store.live_mode.get_untracked() {
+                    oarchat_views::live_api::fetch_workspace_billing(store);
+                }
+            } else {
+                store.set_pending_post_auth_action(Some(PendingPostAuthAction::OpenBilling {
+                    checkout,
+                }));
+            }
+            switched
+        }
     }
 }
 
 fn wire_live_runtime(store: ClientStore) {
+    oarchat_views::wire_system_locale_sync(store);
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     effect(move || {
         let _ = store.locale.get();
@@ -439,7 +529,9 @@ fn wire_live_runtime(store: ClientStore) {
                 (*slot, chg) = (val, true);
             }
         };
-        let sw = window().width.0;
+        let win_sz = window();
+        let sw = win_sz.width.0;
+        let sh = win_sz.height.0;
         let w = if sw.is_finite() && sw > 0.0 {
             sw
         } else {
@@ -448,7 +540,19 @@ fn wire_live_runtime(store: ClientStore) {
         if w.is_finite() && w > 0.0 {
             upd(&mut next.width, w);
         }
-        let (bar, ins) = (nsh_core::element::desktop::title_bar(), safe_area());
+        let h = if sh.is_finite() && sh > 0.0 {
+            sh
+        } else {
+            nsh_core::element::desktop::window_state()
+                .map_or(store.viewport_height.get_untracked(), |s| {
+                    s.bounds.size.height.0
+                })
+        };
+        let (bar, ins, regs) = (
+            nsh_core::element::desktop::title_bar(),
+            safe_area(),
+            reserved_regions(),
+        );
         if bar.left.0 > 0.0 {
             upd(&mut next.chrome.top_leading_inset, bar.left.0);
         }
@@ -463,8 +567,22 @@ fn wire_live_runtime(store: ClientStore) {
         ] {
             upd(s, v);
         }
-        if chg {
-            store.viewport.set(next);
+        let next_fold = oarchat_ui::FoldGeometry::resolve(regs, next.width, h);
+        let h_changed =
+            h.is_finite() && h > 0.0 && (store.viewport_height.get_untracked() - h).abs() > 0.5;
+        let fold_changed = store.fold_geometry.get_untracked() != next_fold;
+        if chg || h_changed || fold_changed {
+            batch(|| {
+                if chg {
+                    store.viewport.set(next);
+                }
+                if h_changed {
+                    store.viewport_height.set(h);
+                }
+                if fold_changed {
+                    store.fold_geometry.set(next_fold);
+                }
+            });
         }
     });
 }
@@ -475,12 +593,13 @@ fn bind_global_shortcuts(store: ClientStore) {
             ["cmd+k", "ctrl+k"],
             ClientStore::toggle_command_palette as fn(ClientStore),
         ),
+        (["cmd+\\", "ctrl+\\"], ClientStore::toggle_channel_sidebar),
         (["cmd+,", "ctrl+,"], |s| s.open_settings_index()),
         (["cmd+n", "ctrl+n"], |s| {
             s.overlay.set(Some(AO::CreateChannel))
         }),
         (["cmd+u", "ctrl+u"], |s| {
-            if !s.viewport.get_untracked().is_compact_shell()
+            if !s.viewport_flags_memo.get_untracked().is_compact_shell
                 && s.rail_view.get_untracked() == RailView::Home
                 && !s.settings_open.get_untracked()
                 && !s.command_palette_open.get_untracked()
@@ -538,14 +657,18 @@ fn bind_global_shortcuts(store: ClientStore) {
                 store.channel_notify_menu_open.get() => store.channel_notify_menu_open.set(false),
                 store.context_menu_message_id.get().is_some() => { store.hover_menu_open.set(false); store.context_menu_message_id.set(None) },
                 store.settings_open.get() => {
-                    if store.viewport.get_untracked().is_compact_shell()
-                        && store.mobile_settings_detail_open.get()
-                    {
+                    let single_col = store.viewport_flags_memo.get_untracked().is_compact_shell
+                        || (store.fold_geometry.get_untracked().kind()
+                            != oarchat_ui::FoldPostureKind::BookVertical
+                            && store.viewport.get_untracked().width
+                                < oarchat_ui::K_COMPACT_SHELL_BREAKPOINT);
+                    if single_col && store.mobile_settings_detail_open.get() {
                         store.back_from_mobile_settings_detail();
                     } else {
                         store.close_settings();
                     }
                 },
+                store.pad_sidebar_drawer_open.get() => store.close_pad_sidebar_drawer(),
                 store.right_panel.get() != RightPanel::None => store.right_panel.set(RightPanel::None),
             )
         },
@@ -706,12 +829,25 @@ fn restoring_splash_surface(store: ClientStore) -> View {
 pub fn oarchat_root_with_scenario(scenario: Option<&str>) -> View {
     register_oarchat_fonts();
     let store = ClientStore::init_with_fixture(scenario);
+    if scenario.is_some() {
+        match store.theme.get_untracked() {
+            oarchat_views::ThemePreference::Dark => {
+                nsh_core::prelude::set_color_scheme(nsh_core::platform::Appearance::Dark)
+            }
+            oarchat_views::ThemePreference::Light => {
+                nsh_core::prelude::set_color_scheme(nsh_core::platform::Appearance::Light)
+            }
+            oarchat_views::ThemePreference::System => {}
+        }
+    }
     let mut vp = store.viewport.get();
     if scenario.is_none() {
         let touch = cfg!(any(target_os = "ios", target_os = "android"));
         vp.is_touch = touch;
         vp.reduce_motion = reduce_motion();
-        let sw = window().width.0;
+        let win_sz = window();
+        let sw = win_sz.width.0;
+        let sh = win_sz.height.0;
         let w = if sw.is_finite() && sw > 0.0 {
             sw
         } else if let Some(st) = nsh_core::element::desktop::window_state() {
@@ -723,6 +859,16 @@ pub fn oarchat_root_with_scenario(scenario: Option<&str>) -> View {
         };
         if w.is_finite() && w > 0.0 {
             vp.width = w;
+        }
+        let h = if sh.is_finite() && sh > 0.0 {
+            sh
+        } else if let Some(st) = nsh_core::element::desktop::window_state() {
+            st.bounds.size.height.0
+        } else {
+            store.viewport_height.get_untracked()
+        };
+        if h.is_finite() && h > 0.0 {
+            store.viewport_height.set(h);
         }
         if !touch {
             vp.chrome = platform_window_chrome_insets();
@@ -743,8 +889,65 @@ pub fn oarchat_root_with_scenario(scenario: Option<&str>) -> View {
         vp.chrome.safe_right = ins.right.0;
     } else if !vp.is_touch {
         vp.chrome = platform_window_chrome_insets();
+    } else {
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        {
+            let win_sz = window();
+            if win_sz.width.0.is_finite() && win_sz.width.0 > 0.0 {
+                vp.width = win_sz.width.0;
+            }
+            if win_sz.height.0.is_finite() && win_sz.height.0 > 0.0 {
+                store.viewport_height.set(win_sz.height.0);
+            }
+            let ins = safe_area();
+            vp.chrome.safe_top = ins.top.0;
+            vp.chrome.safe_bottom = ins.bottom.0;
+            vp.chrome.safe_left = ins.left.0;
+            vp.chrome.safe_right = ins.right.0;
+        }
     }
     store.viewport.set(vp);
+    if scenario.is_some() {
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        {
+            effect(move || {
+                let win_sz = window();
+                let ins = safe_area();
+                let mut next = store.viewport.get_untracked();
+                let mut chg = false;
+                let mut upd = |slot: &mut f32, val: f32| {
+                    if (*slot - val).abs() > 0.5 {
+                        (*slot, chg) = (val, true);
+                    }
+                };
+                if win_sz.width.0.is_finite() && win_sz.width.0 > 0.0 {
+                    upd(&mut next.width, win_sz.width.0);
+                }
+                let h = win_sz.height.0;
+                let h_changed = h.is_finite()
+                    && h > 0.0
+                    && (store.viewport_height.get_untracked() - h).abs() > 0.5;
+                for (s, v) in [
+                    (&mut next.chrome.safe_top, ins.top.0),
+                    (&mut next.chrome.safe_bottom, ins.bottom.0),
+                    (&mut next.chrome.safe_left, ins.left.0),
+                    (&mut next.chrome.safe_right, ins.right.0),
+                ] {
+                    upd(s, v);
+                }
+                if chg || h_changed {
+                    batch(|| {
+                        if chg {
+                            store.viewport.set(next);
+                        }
+                        if h_changed {
+                            store.viewport_height.set(h);
+                        }
+                    });
+                }
+            });
+        }
+    }
     bind_global_shortcuts(store);
     let prev_active =
         stored(nsh_core::prelude::lifecycle() == nsh_core::platform::Lifecycle::Active);
@@ -776,20 +979,66 @@ pub fn oarchat_root_with_scenario(scenario: Option<&str>) -> View {
     });
     if scenario.is_none() {
         wire_live_runtime(store);
+    } else {
+        // Keep `fold_geometry` reactive to NSH `reserved_regions()` in scenario/Headless runs
+        // whenever `set_environment(|env| env.reserved_regions = ...)` updates fold regions.
+        let prev_regs: Stored<nsh_core::platform::ReservedRegions> =
+            stored(nsh_core::platform::ReservedRegions::NONE);
+        effect(move || {
+            let regs = reserved_regions();
+            let changed = prev_regs.with(|slot| {
+                if *slot == regs {
+                    false
+                } else {
+                    *slot = regs;
+                    true
+                }
+            });
+            if changed {
+                let win = window();
+                let w = if win.width.0.is_finite() && win.width.0 > 0.0 {
+                    win.width.0
+                } else {
+                    store.viewport.get_untracked().width
+                };
+                let h = if win.height.0.is_finite() && win.height.0 > 0.0 {
+                    win.height.0
+                } else {
+                    store.viewport_height.get_untracked()
+                };
+                let fg = oarchat_ui::FoldGeometry::resolve(regs, w, h);
+                if store.fold_geometry.get_untracked() != fg {
+                    store.fold_geometry.set(fg);
+                }
+            }
+        });
     }
 
     let (compact_shell, trailing_controls) = (
-        signal(vp.is_compact_shell()),
+        signal(store.viewport_flags_memo.get_untracked().is_compact_shell),
         signal(vp.chrome.controls_side == WindowControlsSide::Trailing),
     );
     effect(move || {
         let vp = store.viewport.get();
+        let vf = store.viewport_flags_memo.get();
+        let next_compact = vf.is_compact_shell;
+        let was_compact = compact_shell.get_untracked();
         let set_if = |s: Signal<bool>, v: bool| {
             if s.get_untracked() != v {
                 s.set(v)
             }
         };
-        set_if(compact_shell, vp.is_compact_shell());
+        if !vf.sidebar_as_drawer && store.pad_sidebar_drawer_open.get_untracked() {
+            store.close_pad_sidebar_drawer();
+        }
+        if !was_compact
+            && next_compact
+            && store.rail_view.get_untracked() == RailView::Home
+            && !store.active_channel_id.get_untracked().is_nil()
+        {
+            store.mobile_chat_open.set(true);
+        }
+        set_if(compact_shell, next_compact);
         set_if(
             trailing_controls,
             vp.chrome.controls_side == WindowControlsSide::Trailing,
@@ -867,14 +1116,18 @@ pub fn oarchat_root_with_scenario(scenario: Option<&str>) -> View {
                 store.overlay.with_untracked(Option::is_some) => { let _ = store.request_cancel_active_overlay(); },
                 store.command_palette_open.get() => store.close_command_palette(),
                 store.settings_open.get() => {
-                    if store.viewport.get_untracked().is_compact_shell()
-                        && store.mobile_settings_detail_open.get()
-                    {
+                    let single_col = store.viewport_flags_memo.get_untracked().is_compact_shell
+                        || (store.fold_geometry.get_untracked().kind()
+                            != oarchat_ui::FoldPostureKind::BookVertical
+                            && store.viewport.get_untracked().width
+                                < oarchat_ui::K_COMPACT_SHELL_BREAKPOINT);
+                    if single_col && store.mobile_settings_detail_open.get() {
                         store.back_from_mobile_settings_detail();
                     } else {
                         store.close_settings();
                     }
                 },
+                store.pad_sidebar_drawer_open.get() => store.close_pad_sidebar_drawer(),
                 store.rail_view.get() != RailView::Home => store.rail_view.set(RailView::Home),
                 store.right_panel.get() != RightPanel::None => store.right_panel.set(RightPanel::None),
                 store.mobile_chat_open.get() => store.mobile_chat_open.set(false),
@@ -884,6 +1137,7 @@ pub fn oarchat_root_with_scenario(scenario: Option<&str>) -> View {
     let has_modal_back_trap = computed(move || {
         store.overlay.with(Option::is_some)
             || store.workspace_menu_open.get()
+            || store.pad_sidebar_drawer_open.get()
             || store.channel_notify_menu_open.get()
             || store.context_menu_message_id.with(Option::is_some)
             || store.command_palette_filter_menu_open.get() != 0
@@ -903,10 +1157,12 @@ pub fn oarchat_root_with_scenario(scenario: Option<&str>) -> View {
                     store.command_palette_filter_menu_open.set(0);
                     return true;
                 }
-                if !store.viewport.get_untracked().is_compact_shell()
-                    && store.command_palette_open.get_untracked()
-                {
+                if !compact_shell.get_untracked() && store.command_palette_open.get_untracked() {
                     store.close_command_palette();
+                    return true;
+                }
+                if store.pad_sidebar_drawer_open.get_untracked() {
+                    store.close_pad_sidebar_drawer();
                     return true;
                 }
                 if store.composer_emoji_open.get_untracked() {
@@ -2484,6 +2740,93 @@ mod tests {
         let mut app = Headless::start(cfg).expect("start DeepLinkOriginRestoreFixture");
         app.wait_for("text:round3-deeplink-ok")
             .expect("Round 3 deep-link origin switch passed");
+    }
+
+    #[test]
+    fn register_and_billing_deep_links_route_unauthenticated_restoring_and_authenticated_flows() {
+        #[component]
+        fn RegisterAndBillingDeepLinkFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("auth_light"));
+            store.live_mode.set(false);
+            store.auth_stage.set(AuthStage::SignIn);
+
+            // 1. Restoring #/register?plan=team + 401 boot restore -> preserves OpenBilling & lands on Register
+            store.auth_stage.set(AuthStage::Restoring);
+            handle_deep_link(
+                store,
+                Link::Register {
+                    plan: Some("team".into()),
+                    server_origin: None,
+                },
+            );
+            assert!(store.has_active_unauthenticated_auth_flow());
+            oarchat_views::live_api::handle_boot_restore_unauthenticated_401(store, true);
+            assert_eq!(store.auth_stage.get_untracked(), AuthStage::Register);
+            assert_eq!(store.auth_register_step.get_untracked(), 1);
+            assert_eq!(
+                store.pending_post_auth_action.get_untracked(),
+                Some(PendingPostAuthAction::OpenBilling { checkout: None })
+            );
+
+            // 2. Restoring #/register?plan=free -> queues Register fallback + CreateWorkspace on restore
+            store.auth_stage.set(AuthStage::Restoring);
+            store.pending_post_auth_action.set(None);
+            handle_deep_link(
+                store,
+                Link::Register {
+                    plan: Some("free".into()),
+                    server_origin: None,
+                },
+            );
+            assert_eq!(store.auth_stage.get_untracked(), AuthStage::Restoring);
+            assert_eq!(
+                store.pending_post_auth_action.get_untracked(),
+                Some(PendingPostAuthAction::CreateWorkspace)
+            );
+            // If restore fails with 401 -> lands on Register and clears redundant CreateWorkspace modal
+            assert_eq!(
+                store.resolve_unauthenticated_auth_stage(),
+                AuthStage::Register
+            );
+            assert_eq!(store.pending_post_auth_action.get_untracked(), None);
+
+            // 3. Authenticated #/register?plan=free -> opens CreateWorkspace overlay directly
+            store.auth_stage.set(AuthStage::Authenticated);
+            store.overlay.set(None);
+            handle_deep_link(
+                store,
+                Link::Register {
+                    plan: Some("free".into()),
+                    server_origin: None,
+                },
+            );
+            assert_eq!(store.overlay.get_untracked(), Some(AO::CreateWorkspace));
+
+            // 4. Authenticated #/settings/billing -> opens Billing settings directly
+            store.overlay.set(None);
+            store.settings_open.set(false);
+            handle_deep_link(
+                store,
+                Link::OpenBilling {
+                    plan: None,
+                    checkout: Some("success".into()),
+                    server_origin: None,
+                },
+            );
+            assert!(store.settings_open.get_untracked());
+            assert_eq!(
+                store.settings_section.get_untracked(),
+                SettingsSection::Billing
+            );
+
+            view().child(text("register-billing-deeplink-ok"))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<RegisterAndBillingDeepLinkFixture>());
+        cfg.viewport = Size::new(Points(400.0), Points(200.0));
+        let mut app = Headless::start(cfg).expect("start RegisterAndBillingDeepLinkFixture");
+        app.wait_for("text:register-billing-deeplink-ok")
+            .expect("register & billing deep-link routing passed");
     }
 
     #[test]
@@ -7637,5 +7980,1353 @@ mod tests {
             .expect("complete session restore");
         app.wait_for("id:desktop-island-shell")
             .expect("restored session transitions straight to desktop workspace");
+    }
+
+    #[test]
+    fn pad_landscape_uses_expanded_floating_island_with_44pt_touch_targets_and_collapsible_sidebar()
+    {
+        #[component]
+        fn PadLandscapeFixture() -> impl IntoElement {
+            oarchat_root_with_scenario(Some("pad_landscape_light"))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<PadLandscapeFixture>());
+        cfg.viewport = Size::new(Points(1194.0), Points(834.0));
+        let mut app = Headless::start(cfg).expect("start PadLandscapeFixture");
+
+        app.wait_for("id:desktop-island-shell").expect(
+            "1194x834 Pad landscape must mount floating island shell, not mobile_hub_shell",
+        );
+        app.wait_for("id:desktop-channel-sidebar")
+            .expect("Pad landscape must dock channel sidebar by default");
+        app.wait_for("id:header-btn-sidebar-toggle")
+            .expect("Pad landscape must render touch sidebar toggle button");
+
+        let rail = app
+            .screen()
+            .layout("id:desktop-workspace-rail")
+            .unwrap()
+            .expect("rail bounds")
+            .bounds;
+        let sidebar = app
+            .screen()
+            .layout("id:desktop-channel-sidebar")
+            .unwrap()
+            .expect("sidebar bounds")
+            .bounds;
+        let home_btn = app
+            .screen()
+            .layout("id:rail-nav-home")
+            .unwrap()
+            .expect("rail home bounds")
+            .bounds;
+        let ch_row = app
+            .screen()
+            .layout("id:sidebar-ch-产品设计")
+            .unwrap()
+            .expect("channel row bounds")
+            .bounds;
+        let toggle_btn = app
+            .screen()
+            .layout("id:header-btn-sidebar-toggle")
+            .unwrap()
+            .expect("sidebar toggle bounds")
+            .bounds;
+
+        assert!(
+            (rail.size.width.0 - 60.0).abs() <= 0.5,
+            "Pad touch rail must be 60pt wide, got {:?}",
+            rail
+        );
+        assert!(
+            (sidebar.size.width.0 - 244.0).abs() <= 0.5,
+            "Pad channel sidebar must be 244pt wide, got {:?}",
+            sidebar
+        );
+        assert!(
+            home_btn.size.width.0 >= 44.0 && home_btn.size.height.0 >= 44.0,
+            "Pad rail buttons must be >=44x44pt, got {:?}",
+            home_btn
+        );
+        assert!(
+            ch_row.size.height.0 >= 44.0,
+            "Pad channel rows must be >=44pt tall, got {:?}",
+            ch_row
+        );
+        assert!(
+            toggle_btn.size.width.0 >= 44.0 && toggle_btn.size.height.0 >= 44.0,
+            "Pad header sidebar toggle must be >=44x44pt, got {:?}",
+            toggle_btn
+        );
+
+        // Collapse sidebar -> sidebar unmounts & unread dot bubbles onto toggle button
+        app.press("id:header-btn-sidebar-toggle")
+            .expect("collapse Pad channel sidebar");
+        assert!(
+            app.screen()
+                .layout("id:desktop-channel-sidebar")
+                .unwrap()
+                .is_none(),
+            "collapsing Pad sidebar must unmount desktop-channel-sidebar"
+        );
+        app.wait_for("id:sidebar-toggle-unread-dot")
+            .expect("hidden unread channels must bubble Tide Slate indicator onto sidebar toggle");
+
+        // Re-expand sidebar -> docked channel sidebar returns
+        app.press("id:header-btn-sidebar-toggle")
+            .expect("re-expand Pad channel sidebar");
+        app.wait_for("id:desktop-channel-sidebar")
+            .expect("tapping toggle again restores Pad channel sidebar");
+    }
+
+    #[test]
+    fn pad_medium_portrait_and_split50_use_slide_over_channel_drawer_and_floating_right_sheet() {
+        #[component]
+        fn PadPortraitFixture() -> impl IntoElement {
+            oarchat_root_with_scenario(Some("pad_portrait_light"))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<PadPortraitFixture>());
+        cfg.viewport = Size::new(Points(834.0), Points(1194.0));
+        let mut app = Headless::start(cfg).expect("start PadPortraitFixture");
+
+        app.wait_for("id:desktop-island-shell")
+            .expect("834x1194 Pad portrait must mount adaptive floating island shell");
+        assert!(
+            app.screen()
+                .layout("id:desktop-channel-sidebar")
+                .unwrap()
+                .is_none(),
+            "Medium Pad portrait must not inline-dock channel sidebar by default"
+        );
+        let main_before = app
+            .screen()
+            .layout("id:desktop-floating-island")
+            .unwrap()
+            .expect("main island bounds")
+            .bounds;
+        assert!(
+            main_before.size.width.0 >= 750.0,
+            "Pad portrait main island must preserve >=750pt width, got {:?}",
+            main_before
+        );
+        app.wait_for("id:sidebar-toggle-unread-dot")
+            .expect("Pad portrait sidebar toggle must bubble unread indicator when drawer closed");
+
+        // Open ceramic slide-over channel drawer
+        app.press("id:header-btn-sidebar-toggle")
+            .expect("open Medium Pad channel drawer");
+        app.wait_for("id:pad-sidebar-drawer")
+            .expect("ceramic slide-over channel drawer must mount");
+        let drawer = app
+            .screen()
+            .layout("id:pad-sidebar-drawer")
+            .unwrap()
+            .expect("drawer bounds")
+            .bounds;
+        assert!(
+            (drawer.size.width.0 - 276.0).abs() <= 0.5,
+            "Pad channel drawer must be 276pt wide, got {:?}",
+            drawer
+        );
+
+        // Selecting a channel inside drawer switches conversation & auto-dismisses drawer
+        app.press("id:sidebar-ch-前端开发")
+            .expect("select channel inside Pad drawer");
+        assert!(
+            app.screen()
+                .layout("id:pad-sidebar-drawer")
+                .unwrap()
+                .is_none(),
+            "selecting a channel must auto-dismiss Pad channel drawer"
+        );
+
+        // Opening Members inspector renders as a floating ceramic sheet over main island
+        app.press("id:header-btn-members")
+            .expect("open Members right inspector on Pad portrait");
+        app.wait_for("id:pad-right-inspector-sheet")
+            .expect("Medium Pad right inspector must mount as floating ceramic sheet");
+        let main_with_sheet = app
+            .screen()
+            .layout("id:desktop-floating-island")
+            .unwrap()
+            .expect("main island bounds under sheet")
+            .bounds;
+        assert!(
+            (main_with_sheet.size.width.0 - main_before.size.width.0).abs() <= 0.5,
+            "floating right sheet must NOT crush main island width (before={:?}, after={:?})",
+            main_before,
+            main_with_sheet
+        );
+
+        // Tapping scrim dismisses floating right sheet
+        app.press("id:pad-right-inspector-scrim")
+            .expect("dismiss floating right sheet via scrim");
+        assert!(
+            app.screen()
+                .layout("id:pad-right-inspector-sheet")
+                .unwrap()
+                .is_none(),
+            "scrim tap must close floating right inspector sheet"
+        );
+
+        // Opening Settings on Pad Portrait mounts 2-column Pad Settings split with 44pt nav rows
+        app.press("id:rail-open-settings")
+            .expect("open Settings from Pad rail");
+        app.wait_for("id:settings-nav-Account")
+            .expect("Pad Portrait Settings must render 2-column split index");
+        app.wait_for("id:settings-nav-Shortcuts")
+            .expect("Pad Settings must retain Keyboard Shortcuts section for Magic Keyboard users");
+        let nav_acc = app
+            .screen()
+            .layout("id:settings-nav-Account")
+            .unwrap()
+            .expect("settings nav row bounds")
+            .bounds;
+        assert!(
+            nav_acc.size.height.0 >= 44.0,
+            "Pad Settings nav rows must be >=44pt tall, got {:?}",
+            nav_acc
+        );
+    }
+
+    #[test]
+    fn pad_smart_space_guard_auto_tucks_sidebar_on_1133pt_landscape() {
+        #[component]
+        fn PadMiniLandscapeFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("pad_landscape_light"));
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 1133.0,
+                is_touch: true,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: Default::default(),
+            });
+            desktop_island_shell(store)
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<PadMiniLandscapeFixture>());
+        cfg.viewport = Size::new(Points(1133.0), Points(744.0));
+        let mut app = Headless::start(cfg).expect("start PadMiniLandscapeFixture");
+
+        app.wait_for("id:desktop-channel-sidebar")
+            .expect("1133pt Pad landscape starts with channel sidebar docked");
+        app.press("id:header-btn-members")
+            .expect("open Members right inspector on 1133pt Pad landscape");
+
+        assert!(
+            app.screen()
+                .layout("id:desktop-channel-sidebar")
+                .unwrap()
+                .is_none(),
+            "Smart Space Guard must auto-tuck channel sidebar on 1024..1180pt when right inspector opens"
+        );
+        let main_island = app
+            .screen()
+            .layout("id:desktop-floating-island")
+            .unwrap()
+            .expect("main island bounds")
+            .bounds;
+        assert!(
+            main_island.size.width.0 >= 540.0,
+            "auto-tucking sidebar must keep main island >=540pt wide, got {:?}",
+            main_island
+        );
+    }
+
+    #[test]
+    fn pad_split33_and_phone_landscape_route_cleanly_to_mobile_hub_shell() {
+        // 1. iPad 1/3 Split / Slide Over (390x834) -> mobile_hub_shell + Liquid Glass Dock
+        #[component]
+        fn PadSplit33Fixture() -> impl IntoElement {
+            oarchat_root_with_scenario(Some("mobile_hub_light"))
+        }
+        let mut cfg = EngineConfig::new(windowed_root::<PadSplit33Fixture>());
+        cfg.viewport = Size::new(Points(390.0), Points(834.0));
+        let mut app = Headless::start(cfg).expect("start PadSplit33Fixture");
+        app.wait_for("id:mobile-hub-shell")
+            .expect("390pt 1/3 Split / Slide Over must degrade to mobile_hub_shell");
+        app.wait_for("id:mobile-liquid-glass-dock")
+            .expect("1/3 Split View must show Liquid Glass 4-Tab Dock");
+
+        // 2. iPhone Pro Max Landscape (932x430, short height <= 500pt) -> stays mobile_hub_shell
+        #[component]
+        fn PhoneLandscapeFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("pad_portrait_light"));
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 932.0,
+                is_touch: true,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: Default::default(),
+            });
+            let compact = store
+                .viewport
+                .get_untracked()
+                .size_class_with_height(window().height.0)
+                == oarchat_ui::ShellSizeClass::Compact;
+            if compact {
+                mobile_hub_shell(store)
+            } else {
+                desktop_island_shell(store)
+            }
+        }
+        let mut pcfg = EngineConfig::new(windowed_root::<PhoneLandscapeFixture>());
+        pcfg.viewport = Size::new(Points(932.0), Points(430.0));
+        let mut papp = Headless::start(pcfg).expect("start PhoneLandscapeFixture");
+        papp.wait_for("id:mobile-hub-shell")
+            .expect("932x430 short phone landscape must remain on mobile_hub_shell, not Pad mode");
+    }
+
+    #[test]
+    fn pad_software_keyboard_lifts_main_composer_and_thread_inspector_without_double_padding() {
+        #[component]
+        fn PadKeyboardFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("pad_landscape_light"));
+            let root_id = store
+                .messages
+                .with_untracked(|ms| ms.iter().find(|m| m.parent_id.is_none()).map(|m| m.id))
+                .expect("fixture has root message");
+            let open_thread_btn = view()
+                .test_id("test-pad-open-thread")
+                .role(AccessibilityRole::Button)
+                .absolute()
+                .top(px(2.0))
+                .right(px(2.0))
+                .w(px(12.0))
+                .h(px(12.0))
+                .on_press(move |_: &()| store.open_thread(root_id));
+            view()
+                .size_full()
+                .relative()
+                .child(desktop_island_shell(store))
+                .child(open_thread_btn)
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<PadKeyboardFixture>());
+        cfg.viewport = Size::new(Points(1194.0), Points(834.0));
+        let mut app = Headless::start(cfg).expect("start PadKeyboardFixture");
+
+        app.wait_for("id:composer-drop-zone")
+            .expect("Pad main composer mounted");
+        let comp_before = app
+            .screen()
+            .layout("id:composer-drop-zone")
+            .unwrap()
+            .expect("composer bounds before keyboard")
+            .bounds;
+
+        // Open 312pt iPadOS software keyboard
+        app.set_environment("ipad keyboard open", |env| {
+            env.keyboard_height = Points(312.0);
+            env.keyboard_duration = 0.0;
+        })
+        .expect("set 312pt iPad keyboard");
+
+        let comp_after = app
+            .screen()
+            .layout("id:composer-drop-zone")
+            .unwrap()
+            .expect("composer bounds with keyboard")
+            .bounds;
+        let comp_bottom = comp_after.origin.y.0 + comp_after.size.height.0;
+        assert!(
+            comp_bottom <= 834.0 - 312.0 + 1.0 && comp_after.origin.y.0 < comp_before.origin.y.0,
+            "Pad main composer must lift strictly above 312pt software keyboard (before={comp_before:?}, after={comp_after:?})"
+        );
+        assert!(
+            comp_bottom >= 834.0 - 312.0 - 40.0,
+            "Pad main composer must not be double-lifted away from keyboard (bottom={comp_bottom})"
+        );
+
+        // Open Thread right inspector while keyboard is up -> footer sits above keyboard with zero double padding
+        app.press("id:test-pad-open-thread")
+            .expect("open Pad thread inspector");
+        app.wait_for("id:right-inspector-footer")
+            .expect("thread inspector footer mounted");
+        let th_ft = app
+            .screen()
+            .layout("id:right-inspector-footer")
+            .unwrap()
+            .expect("thread footer bounds")
+            .bounds;
+        let th_ft_bottom = th_ft.origin.y.0 + th_ft.size.height.0;
+        assert!(
+            (834.0 - 312.0 - 40.0..=834.0 - 312.0 + 1.0).contains(&th_ft_bottom),
+            "Pad thread inspector footer must lift exactly once above 312pt keyboard (bounds={th_ft:?})"
+        );
+    }
+
+    #[test]
+    fn pad_rotation_auto_tuck_restore_and_split_view_channel_continuity() {
+        // 1. Auto-tucked sidebar on 1133pt restores automatically when right inspector closes
+        #[component]
+        fn PadAutoRestoreFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("pad_landscape_light"));
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 1133.0,
+                is_touch: true,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: Default::default(),
+            });
+            let close_right = view()
+                .test_id("test-pad-close-right")
+                .role(AccessibilityRole::Button)
+                .absolute()
+                .top(px(2.0))
+                .right(px(2.0))
+                .w(px(12.0))
+                .h(px(12.0))
+                .on_press(move |_: &()| store.right_panel.set(RightPanel::None));
+            view()
+                .size_full()
+                .relative()
+                .child(desktop_island_shell(store))
+                .child(close_right)
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<PadAutoRestoreFixture>());
+        cfg.viewport = Size::new(Points(1133.0), Points(744.0));
+        let mut app = Headless::start(cfg).expect("start PadAutoRestoreFixture");
+        app.wait_for("id:desktop-channel-sidebar")
+            .expect("sidebar initially docked");
+        app.press("id:header-btn-members")
+            .expect("open members right panel to trigger auto-tuck");
+        assert!(
+            app.screen()
+                .layout("id:desktop-channel-sidebar")
+                .unwrap()
+                .is_none(),
+            "sidebar must auto-tuck on 1133pt when right inspector opens"
+        );
+        app.press("id:test-pad-close-right")
+            .expect("close right panel");
+        app.wait_for("id:desktop-channel-sidebar")
+            .expect("closing right panel must automatically restore auto-tucked channel sidebar");
+
+        // 2. Portrait drawer -> rotate to Landscape (auto-clears drawer) -> shrink to 1/3 Split (preserves active chat!)
+        #[component]
+        fn PadResizeContinuityFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("pad_portrait_light"));
+            let is_compact = computed(move || store.viewport_flags_memo.get().is_compact_shell);
+            effect(move || {
+                let vf = store.viewport_flags_memo.get();
+                if !vf.is_medium_shell && store.pad_sidebar_drawer_open.get_untracked() {
+                    store.close_pad_sidebar_drawer();
+                }
+            });
+            let to_land = view()
+                .test_id("test-rotate-landscape")
+                .role(AccessibilityRole::Button)
+                .absolute()
+                .top(px(2.0))
+                .left(px(2.0))
+                .w(px(12.0))
+                .h(px(12.0))
+                .on_press(move |_: &()| {
+                    let mut vp = store.viewport.get_untracked();
+                    vp.width = 1194.0;
+                    store.viewport.set(vp);
+                });
+            let to_split33 = view()
+                .test_id("test-shrink-split33")
+                .role(AccessibilityRole::Button)
+                .absolute()
+                .top(px(2.0))
+                .left(px(18.0))
+                .w(px(12.0))
+                .h(px(12.0))
+                .on_press(move |_: &()| {
+                    let mut vp = store.viewport.get_untracked();
+                    vp.width = 390.0;
+                    store.mobile_chat_open.set(true);
+                    store.viewport.set(vp);
+                });
+            let surface = dynamic(move || {
+                if is_compact.get() {
+                    mobile_hub_shell(store).key("mob")
+                } else {
+                    desktop_island_shell(store).key("pad")
+                }
+            });
+            view()
+                .size_full()
+                .relative()
+                .child(surface)
+                .child(to_land)
+                .child(to_split33)
+        }
+
+        let mut rcfg = EngineConfig::new(windowed_root::<PadResizeContinuityFixture>());
+        rcfg.viewport = Size::new(Points(834.0), Points(1194.0));
+        let mut rapp = Headless::start(rcfg).expect("start PadResizeContinuityFixture");
+        rapp.wait_for("id:header-btn-sidebar-toggle")
+            .expect("Portrait sidebar toggle mounted");
+        rapp.press("id:header-btn-sidebar-toggle")
+            .expect("open Portrait drawer");
+        rapp.wait_for("id:pad-sidebar-drawer")
+            .expect("Portrait drawer mounted");
+        rapp.press("id:test-rotate-landscape")
+            .expect("rotate Portrait -> Landscape");
+        rapp.wait_for("id:desktop-channel-sidebar")
+            .expect("Landscape docks sidebar");
+        assert!(
+            rapp.screen()
+                .layout("id:pad-sidebar-drawer")
+                .unwrap()
+                .is_none(),
+            "rotating Portrait -> Landscape must clear slide-over drawer"
+        );
+        rapp.press("id:test-shrink-split33")
+            .expect("shrink into 1/3 Split View");
+        rapp.wait_for("id:mobile-hub-shell")
+            .expect("1/3 Split mounts mobile_hub_shell");
+        rapp.wait_for("id:mobile-composer-container")
+            .expect("shrinking Pad active channel to 1/3 Split preserves open chat composer");
+    }
+
+    #[test]
+    fn pad_message_padding_sidebar_long_press_and_settings_send_key() {
+        #[component]
+        fn PadErgonomicsFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("pad_landscape_light"));
+            let first_mid = store
+                .active_channel_messages_memo
+                .with_untracked(|ms| ms.first().map(|m| m.id.to_string()).unwrap_or_default());
+            let surface = dynamic(move || {
+                if store.settings_open.get() {
+                    settings_view(store).key("pad-settings")
+                } else {
+                    desktop_island_shell(store).key("pad-island")
+                }
+            });
+            view()
+                .relative()
+                .size_full()
+                .child(surface)
+                .child(active_overlay_layer(store))
+                .child(
+                    text(format!("pad_first_mid:{first_mid}"))
+                        .test_id("test-pad-first-mid")
+                        .absolute()
+                        .top(px(0.0))
+                        .left(px(0.0)),
+                )
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<PadErgonomicsFixture>());
+        cfg.viewport = Size::new(Points(1194.0), Points(834.0));
+        let mut app = Headless::start(cfg).expect("start PadErgonomicsFixture");
+
+        app.wait_for("id:desktop-floating-island")
+            .expect("Pad island mounted");
+        let island = app
+            .screen()
+            .layout("id:desktop-floating-island")
+            .unwrap()
+            .expect("island bounds")
+            .bounds;
+        let first_mid = app
+            .screen()
+            .texts()
+            .into_iter()
+            .find_map(|t| t.strip_prefix("pad_first_mid:").map(str::to_string))
+            .expect("captured first message id");
+        let msg_sel = format!("id:msg-row-{first_mid}");
+        let first_msg = app
+            .screen()
+            .layout(&msg_sel)
+            .unwrap()
+            .expect("first msg-row bounds")
+            .bounds;
+        let left_inset = first_msg.origin.x.0 - island.origin.x.0;
+        assert!(
+            left_inset >= 18.0,
+            "Pad message rows must keep 20pt ceramic island inset, got {left_inset}pt"
+        );
+
+        // Long-pressing a channel in Pad sidebar opens ChannelContextMenu (no hover/right-click dead end)
+        app.long_press("id:sidebar-ch-产品设计")
+            .expect("long-press channel row on Pad touch");
+        app.wait_for("id:ch-ctx-mark-read")
+            .expect("Pad sidebar long-press must open ChannelContextMenu sheet");
+
+        // Dismiss overlay, open Settings -> Messages, verify Enter / ⌘+Enter send key setting is available on Pad
+        app.press("id:ch-ctx-mark-read")
+            .expect("dismiss channel context menu via Mark Read");
+        app.press("id:rail-open-settings")
+            .expect("open Pad Settings");
+        app.wait_for("id:settings-nav-Messages")
+            .expect("Pad Settings Messages nav visible");
+        app.press("id:settings-nav-Messages")
+            .expect("open Pad Messages settings");
+        app.wait_for("id:msg-key-cmd-enter")
+            .expect("Pad Messages settings must expose Enter vs Cmd+Enter send key toggle for Magic Keyboard");
+    }
+
+    #[test]
+    fn foldable_iphone_duo_outer_d_shape_vertical_bar_and_asymmetric_search_clearance() {
+        #[component]
+        fn DuoOuterFixture() -> impl IntoElement {
+            oarchat_root_with_scenario(Some("duo_outer_light"))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<DuoOuterFixture>());
+        cfg.viewport = Size::new(Points(466.0), Points(678.0));
+        let mut app = Headless::start(cfg).expect("start DuoOuterFixture");
+
+        app.wait_for("id:mobile-hub-shell")
+            .expect("466x678 iPhone Duo outer display runs mobile_hub_shell");
+        app.wait_for("id:duo-outer-vertical-bar")
+            .expect("iPhone Duo asymmetric safe_right=72pt mounts right-edge vertical bar");
+        app.wait_for("id:duo-vertical-tabbar")
+            .expect("iPhone Duo outer display renders symbol-only vertical 4-Tab pill");
+        assert!(
+            app.screen()
+                .layout("id:mobile-liquid-glass-dock")
+                .unwrap()
+                .is_none(),
+            "iPhone Duo outer display must NOT render horizontal bottom dock when vertical bar is active"
+        );
+        assert!(
+            app.screen()
+                .layout("id:mobile-home-compose")
+                .unwrap()
+                .is_none(),
+            "iPhone Duo outer Hub must not render duplicate top-right compose button alongside duo-vbar-nav-btn"
+        );
+
+        let vbar = app
+            .screen()
+            .layout("id:duo-outer-vertical-bar")
+            .unwrap()
+            .expect("vertical bar bounds")
+            .bounds;
+        assert!(
+            vbar.origin.x.0 >= 390.0,
+            "iPhone Duo vertical bar must dock along right edge (got {vbar:?})"
+        );
+
+        // Quick Actions bottom sheet triggered from vertical bar clears the 72pt right vertical bar
+        app.press("id:duo-vbar-nav-btn")
+            .expect("open quick actions sheet from Duo vertical bar");
+        app.wait_for("id:mobile-quick-compose-sheet")
+            .expect("quick actions bottom sheet opens on Duo outer display");
+        let qa_sheet = app
+            .screen()
+            .layout("id:mobile-quick-compose-sheet")
+            .unwrap()
+            .expect("quick actions sheet bounds")
+            .bounds;
+        assert!(
+            qa_sheet.origin.x.0 + qa_sheet.size.width.0 <= 466.0 - 72.0 + 1.0,
+            "iPhone Duo bottom sheet must clear 72pt right vertical bar (got {qa_sheet:?})"
+        );
+        app.press("id:mobile-quick-actions-backdrop")
+            .expect("dismiss quick actions sheet");
+
+        // Entering a channel chat hides duplicate back/search buttons in top bar (handled by vertical bar)
+        app.press("text:产品设计")
+            .expect("open channel chat on Duo outer display");
+        app.wait_for("id:mobile-composer-container")
+            .expect("channel chat composer mounted on Duo outer display");
+        assert!(
+            app.screen()
+                .layout("id:mobile-chat-back")
+                .unwrap()
+                .is_none(),
+            "Duo outer chat must not duplicate Back button in top bar"
+        );
+        assert!(
+            app.screen()
+                .layout("id:mobile-chat-search")
+                .unwrap()
+                .is_none(),
+            "Duo outer chat must not duplicate Search button in top bar"
+        );
+        app.press("id:duo-vbar-nav-btn")
+            .expect("pop chat via Duo vertical bar Back button");
+        app.wait_for("text:产品设计")
+            .expect("vertical bar Back returns to Duo outer Hub");
+
+        // Open search via vertical bar tool button -> search stays strictly left of 72pt right bar
+        app.press("id:duo-vbar-search-btn")
+            .expect("tap search in iPhone Duo vertical bar");
+        app.wait_for("id:cmd-palette-input")
+            .expect("search input mounted on iPhone Duo outer screen");
+        let srch_inp = app
+            .screen()
+            .layout("id:cmd-palette-input")
+            .unwrap()
+            .expect("search input bounds")
+            .bounds;
+        assert!(
+            srch_inp.origin.x.0 + srch_inp.size.width.0 <= 466.0 - 72.0 + 1.0,
+            "iPhone Duo outer search input must clear 72pt right vertical bar (got {srch_inp:?})"
+        );
+
+        // Back button inside vertical bar pops search cleanly back to Hub
+        app.press("id:duo-vbar-nav-btn")
+            .expect("tap back in iPhone Duo vertical bar");
+        app.wait_for("id:mobile-tab-dms")
+            .expect("vertical bar tabs stay accessible after closing search");
+        app.press("id:mobile-tab-dms")
+            .expect("switch to Messages tab via vertical bar");
+        app.wait_for("id:duo-vertical-tabbar-lens")
+            .expect("vertical Liquid Glass lens stays mounted after tab switch");
+
+        // Also verify iPhone Duo Closed Landscape (678x466, safe_right=72pt) keeps vertical bar active
+        #[component]
+        fn DuoOuterLandscapeFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("duo_outer_light"));
+            batch(|| {
+                store.viewport.set(oarchat_ui::ViewportProfile {
+                    width: 678.0,
+                    is_touch: true,
+                    text_scale: 1.0,
+                    reduce_motion: true,
+                    chrome: oarchat_ui::WindowChromeInsets {
+                        safe_right: 72.0,
+                        ..Default::default()
+                    },
+                });
+                store.viewport_height.set(466.0);
+            });
+            mobile_hub_shell(store)
+        }
+        let mut lcfg = EngineConfig::new(windowed_root::<DuoOuterLandscapeFixture>());
+        lcfg.viewport = Size::new(Points(678.0), Points(466.0));
+        let mut lapp = Headless::start(lcfg).expect("start DuoOuterLandscapeFixture");
+        lapp.wait_for("id:duo-outer-vertical-bar")
+            .expect("678x466 iPhone Duo Closed Landscape must retain side vertical bar");
+    }
+
+    #[test]
+    fn foldable_iphone_duo_portrait_landscape_and_android_flat_dual_pane() {
+        // 1. iPhone Duo 7.6" Portrait unfolded (669x951) -> Medium shell (unlocked by 600pt breakpoint)
+        #[component]
+        fn DuoPortraitFixture() -> impl IntoElement {
+            oarchat_root_with_scenario(Some("duo_port_light"))
+        }
+        let mut pcfg = EngineConfig::new(windowed_root::<DuoPortraitFixture>());
+        pcfg.viewport = Size::new(Points(669.0), Points(951.0));
+        let mut papp = Headless::start(pcfg).expect("start DuoPortraitFixture");
+        papp.wait_for("id:desktop-island-shell")
+            .expect("669x951 iPhone Duo portrait unfolded mounts floating island shell");
+        assert!(
+            papp.screen()
+                .layout("id:desktop-channel-sidebar")
+                .unwrap()
+                .is_none(),
+            "669pt iPhone Duo portrait uses slide-over channel drawer, not docked sidebar"
+        );
+        papp.press("id:header-btn-sidebar-toggle")
+            .expect("open channel drawer on iPhone Duo portrait");
+        papp.wait_for("id:pad-sidebar-drawer")
+            .expect("channel slide-over drawer opens on 669pt iPhone Duo portrait");
+
+        // 2. iPhone Duo 7.6" Landscape unfolded (951x669) -> FoldableDualPane (docked collapsible sidebar)
+        #[component]
+        fn DuoLandFixture() -> impl IntoElement {
+            oarchat_root_with_scenario(Some("duo_land_light"))
+        }
+        let mut lcfg = EngineConfig::new(windowed_root::<DuoLandFixture>());
+        lcfg.viewport = Size::new(Points(951.0), Points(669.0));
+        let mut lapp = Headless::start(lcfg).expect("start DuoLandFixture");
+        lapp.wait_for("id:desktop-channel-sidebar")
+            .expect("951x669 iPhone Duo landscape defaults to FoldableDualPane docked sidebar");
+        lapp.wait_for("id:desktop-floating-island")
+            .expect("951x669 iPhone Duo landscape shows main floating island");
+        lapp.press("id:header-btn-sidebar-toggle")
+            .expect("collapse sidebar on iPhone Duo landscape");
+        assert!(
+            lapp.screen()
+                .layout("id:desktop-channel-sidebar")
+                .unwrap()
+                .is_none(),
+            "collapsing sidebar enters full-width focus reading on iPhone Duo landscape"
+        );
+
+        // 3. Android large foldable flat unfolded (736x820, Z Fold / Mate X) -> FoldableDualPane
+        #[component]
+        fn AndroidFlatFixture() -> impl IntoElement {
+            oarchat_root_with_scenario(Some("fold_flat_light"))
+        }
+        let mut acfg = EngineConfig::new(windowed_root::<AndroidFlatFixture>());
+        acfg.viewport = Size::new(Points(736.0), Points(820.0));
+        let mut aapp = Headless::start(acfg).expect("start AndroidFlatFixture");
+        aapp.wait_for("id:desktop-channel-sidebar")
+            .expect("736x820 Android foldable flat opens directly with docked compact sidebar");
+        let main_b = aapp
+            .screen()
+            .layout("id:desktop-floating-island")
+            .unwrap()
+            .expect("Android foldable main island bounds")
+            .bounds;
+        assert!(
+            main_b.size.width.0 >= 430.0,
+            "736pt Android foldable dual-pane must preserve >=430pt main island (got {:?})",
+            main_b
+        );
+    }
+
+    #[test]
+    fn foldable_book_mode_vertical_hinge_alignment_and_zero_straddle_modals_and_settings() {
+        use nsh_core::platform::{ReservedRegion, ReservedRegionKind, ReservedRegions};
+
+        #[component]
+        fn BookModeFixture() -> impl IntoElement {
+            oarchat_root_with_scenario(Some("fold_book_light"))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<BookModeFixture>());
+        cfg.viewport = Size::new(Points(820.0), Points(680.0));
+        let mut app = Headless::start(cfg).expect("start BookModeFixture");
+
+        // Also exercise live NSH reserved_regions() notification with vertical Division + camera Occlusion
+        app.set_environment("book vertical hinge + camera", |env| {
+            env.reserved_regions = ReservedRegions::new([
+                ReservedRegion::new(
+                    ReservedRegionKind::Division,
+                    Bounds::new(
+                        Point::new(Points(396.0), Points(0.0)),
+                        Size::new(Points(28.0), Points(680.0)),
+                    ),
+                ),
+                ReservedRegion::new(
+                    ReservedRegionKind::Occlusion,
+                    Bounds::new(
+                        Point::new(Points(786.0), Points(8.0)),
+                        Size::new(Points(18.0), Points(18.0)),
+                    ),
+                ),
+            ]);
+        })
+        .expect("set book mode reserved_regions");
+
+        app.wait_for("id:fold-book-left-pane")
+            .expect("Book Mode mounts hinge-aligned left pane");
+        app.wait_for("id:fold-vertical-hinge-gutter")
+            .expect("Book Mode mounts central vertical hinge gutter");
+        app.wait_for("id:fold-book-right-pane")
+            .expect("Book Mode mounts hinge-aligned right pane");
+
+        let left = app
+            .screen()
+            .layout("id:fold-book-left-pane")
+            .unwrap()
+            .expect("left pane bounds")
+            .bounds;
+        let right = app
+            .screen()
+            .layout("id:fold-book-right-pane")
+            .unwrap()
+            .expect("right pane bounds")
+            .bounds;
+        assert!(
+            left.origin.x.0 + left.size.width.0 <= 396.0,
+            "Book Mode left pane must end strictly before vertical hinge x=396 (got {left:?})"
+        );
+        assert!(
+            right.origin.x.0 >= 424.0,
+            "Book Mode right pane must start strictly after vertical hinge x=424 (got {right:?})"
+        );
+        assert!(
+            app.screen()
+                .layout("id:header-btn-sidebar-toggle")
+                .unwrap()
+                .is_none(),
+            "Book Mode must hide redundant sidebar toggle button since left pane already hosts sidebar"
+        );
+
+        // Long-pressing channel in Book Mode opens bottom sheet strictly inside right pane (zero hinge straddle)
+        app.long_press("id:sidebar-ch-产品设计")
+            .expect("long-press channel row in Book Mode");
+        app.wait_for("id:dialog-channel-context")
+            .expect("ChannelContextMenu sheet opens in Book Mode");
+        let ch_sheet = app
+            .screen()
+            .layout("id:dialog-channel-context")
+            .unwrap()
+            .expect("channel sheet bounds")
+            .bounds;
+        assert!(
+            ch_sheet.origin.x.0 >= 424.0,
+            "Book Mode bottom sheet must snap into right pane without straddling crease (got {ch_sheet:?})"
+        );
+        app.press("id:ch-ctx-mark-read")
+            .expect("dismiss channel context menu sheet");
+
+        // Top-right camera Occlusion keeps header toolbar buttons clear of x=786
+        let toolbar = app
+            .screen()
+            .layout("id:channel-header-toolbar")
+            .unwrap()
+            .expect("channel header toolbar bounds")
+            .bounds;
+        assert!(
+            toolbar.origin.x.0 + toolbar.size.width.0 <= 786.0 + 1.0,
+            "Book Mode header toolbar must clear top-right camera Occlusion at x=786 (got {toolbar:?})"
+        );
+
+        // ⌘K Command Palette snaps strictly into the right half-screen (zero straddle!)
+        app.press("id:header-btn-search")
+            .expect("open command palette in Book Mode");
+        app.wait_for("id:command-palette-dialog")
+            .expect("command palette dialog mounted in Book Mode");
+        let cmd_b = app
+            .screen()
+            .layout("id:command-palette-dialog")
+            .unwrap()
+            .expect("command palette bounds")
+            .bounds;
+        assert!(
+            cmd_b.origin.x.0 >= 424.0,
+            "Book Mode Command Palette must snap into right pane (x >= 424, got {cmd_b:?})"
+        );
+        app.press("id:cmd-palette-close")
+            .expect("close command palette");
+
+        // Centered OarChatDialog (CreateChannel) also snaps strictly into the right half-screen
+        app.press("id:sidebar-create-channel")
+            .expect("open channel category menu in Book Mode");
+        app.press("text:新建频道")
+            .expect("choose New Channel in Book Mode");
+        app.wait_for("id:dialog-create-channel")
+            .expect("CreateChannel dialog mounted in Book Mode");
+        let dlg_b = app
+            .screen()
+            .layout("id:dialog-create-channel")
+            .unwrap()
+            .expect("CreateChannel dialog bounds")
+            .bounds;
+        assert!(
+            dlg_b.origin.x.0 >= 424.0,
+            "Book Mode OarChatDialog must snap into right pane without straddling crease (got {dlg_b:?})"
+        );
+        app.press("text:取消").expect("close CreateChannel dialog");
+
+        // Split Settings in Book Mode also clears vertical hinge via dedicated gutter
+        app.press("id:rail-open-settings")
+            .expect("open Settings in Book Mode");
+        app.wait_for("id:settings-vertical-hinge-gutter")
+            .expect("Book Mode Settings must separate nav and detail across vertical hinge");
+    }
+
+    #[test]
+    fn foldable_tabletop_horizontal_hinge_splits_stream_above_and_composer_below() {
+        use nsh_core::platform::{ReservedRegion, ReservedRegionKind, ReservedRegions};
+
+        #[component]
+        fn TabletopFixture() -> impl IntoElement {
+            oarchat_root_with_scenario(Some("fold_flat_light"))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<TabletopFixture>());
+        cfg.viewport = Size::new(Points(820.0), Points(680.0));
+        let mut app = Headless::start(cfg).expect("start TabletopFixture");
+
+        app.wait_for("id:desktop-channel-sidebar")
+            .expect("flat unfolded starts in dual-pane layout");
+
+        // Fold horizontally to 100° Tabletop posture (horizontal Division y=326..354)
+        app.set_environment("tabletop horizontal hinge", |env| {
+            env.reserved_regions = ReservedRegions::new([ReservedRegion::new(
+                ReservedRegionKind::Division,
+                Bounds::new(
+                    Point::new(Points(0.0), Points(326.0)),
+                    Size::new(Points(820.0), Points(28.0)),
+                ),
+            )]);
+        })
+        .expect("enter Tabletop horizontal fold");
+
+        app.wait_for("id:fold-tabletop-top-pane")
+            .expect("Tabletop mounts upper viewing pane");
+        app.wait_for("id:fold-horizontal-hinge-gutter")
+            .expect("Tabletop mounts horizontal hinge gutter");
+        app.wait_for("id:fold-tabletop-bottom-pane")
+            .expect("Tabletop mounts lower composer desk");
+
+        let top = app
+            .screen()
+            .layout("id:fold-tabletop-top-pane")
+            .unwrap()
+            .expect("top pane bounds")
+            .bounds;
+        let bot = app
+            .screen()
+            .layout("id:fold-tabletop-bottom-pane")
+            .unwrap()
+            .expect("bottom pane bounds")
+            .bounds;
+        let comp = app
+            .screen()
+            .layout("id:composer-drop-zone")
+            .unwrap()
+            .expect("lower composer bounds")
+            .bounds;
+
+        assert!(
+            top.origin.y.0 + top.size.height.0 <= 326.0,
+            "Tabletop upper pane must end strictly above horizontal hinge y=326 (got {top:?})"
+        );
+        assert!(
+            bot.origin.y.0 >= 354.0,
+            "Tabletop lower pane must start strictly below horizontal hinge y=354 (got {bot:?})"
+        );
+        assert!(
+            comp.origin.y.0 >= 354.0,
+            "Tabletop composer must reside cleanly inside lower half-screen (got {comp:?})"
+        );
+
+        // Tabletop lower desk bar allows switching channels via slide-over drawer & opening Settings (never trapped!)
+        app.wait_for("id:fold-tabletop-desk-bar")
+            .expect("Tabletop lower desk mounts quick control strip");
+        let desk_bar = app
+            .screen()
+            .layout("id:fold-tabletop-desk-bar")
+            .unwrap()
+            .expect("tabletop desk bar bounds")
+            .bounds;
+        assert!(
+            desk_bar.origin.y.0 >= 354.0,
+            "Tabletop desk control bar must stay cleanly below horizontal hinge (got {desk_bar:?})"
+        );
+        app.press("id:tabletop-desk-channels")
+            .expect("open channel drawer from Tabletop lower desk");
+        app.wait_for("id:pad-sidebar-drawer")
+            .expect("Tabletop channel drawer slides open so user can switch channels");
+        app.press("id:pad-drawer-close-btn")
+            .expect("close Tabletop channel drawer");
+        app.press("id:tabletop-desk-settings")
+            .expect("open Settings from Tabletop lower desk");
+        app.wait_for("id:settings-scaffold")
+            .expect("Tabletop desk Settings shortcut opens Settings cleanly");
+    }
+
+    #[test]
+    fn narrow_foldable_horizontal_hinge_enters_tabletop_layout_instead_of_mobile_hub() {
+        use nsh_core::platform::{ReservedRegion, ReservedRegionKind, ReservedRegions};
+
+        #[component]
+        fn NarrowFlipFixture() -> impl IntoElement {
+            oarchat_root_with_scenario(Some("mobile_hub_light"))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<NarrowFlipFixture>());
+        cfg.viewport = Size::new(Points(390.0), Points(840.0));
+        let mut app = Headless::start(cfg).expect("start NarrowFlipFixture");
+
+        app.wait_for("id:mobile-hub-shell")
+            .expect("flat 390x840 starts in mobile hub shell");
+
+        // Fold horizontally (390x840 clamshell hinge at y=406..434): must prioritize Tabletop layout!
+        app.set_environment("narrow clamshell horizontal hinge", |env| {
+            env.reserved_regions = ReservedRegions::new([ReservedRegion::new(
+                ReservedRegionKind::Division,
+                Bounds::new(
+                    Point::new(Points(0.0), Points(406.0)),
+                    Size::new(Points(390.0), Points(28.0)),
+                ),
+            )]);
+        })
+        .expect("enter narrow Tabletop horizontal fold");
+
+        app.wait_for("id:fold-tabletop-top-pane")
+            .expect("narrow 390x840 horizontal hinge must mount Tabletop upper pane");
+        app.wait_for("id:fold-horizontal-hinge-gutter")
+            .expect("narrow 390x840 horizontal hinge must mount hinge gutter");
+        app.wait_for("id:fold-tabletop-bottom-pane")
+            .expect("narrow 390x840 horizontal hinge must mount Tabletop lower desk");
+
+        let top = app
+            .screen()
+            .layout("id:fold-tabletop-top-pane")
+            .unwrap()
+            .expect("narrow top pane bounds")
+            .bounds;
+        let bot = app
+            .screen()
+            .layout("id:fold-tabletop-bottom-pane")
+            .unwrap()
+            .expect("narrow bottom pane bounds")
+            .bounds;
+        assert!(
+            top.origin.y.0 + top.size.height.0 <= 406.0,
+            "narrow Tabletop upper pane must end strictly above hinge y=406 (got {top:?})"
+        );
+        assert!(
+            bot.origin.y.0 >= 434.0,
+            "narrow Tabletop lower pane must start strictly below hinge y=434 (got {bot:?})"
+        );
+
+        // Channel drawer and single-column Settings must both work cleanly at 390pt width
+        app.press("id:tabletop-desk-channels")
+            .expect("open Tabletop channel drawer at 390pt");
+        app.wait_for("id:pad-sidebar-drawer")
+            .expect("Tabletop channel drawer mounts on 390pt fold");
+        app.press("id:pad-drawer-close-btn")
+            .expect("close Tabletop channel drawer at 390pt");
+
+        app.press("id:tabletop-desk-settings")
+            .expect("open Settings from narrow Tabletop desk");
+        app.wait_for("id:settings-mobile-top-bar")
+            .expect("390pt Tabletop Settings must use single-column mobile layout");
+        app.press("id:settings-back-workspace")
+            .expect("close narrow Tabletop Settings");
+        app.wait_for("id:fold-tabletop-top-pane")
+            .expect("closing Settings returns to narrow Tabletop split");
+
+        // Unfold back to flat -> cleanly returns to mobile hub shell
+        app.set_environment("flatten narrow clamshell", |env| {
+            env.reserved_regions = ReservedRegions::NONE;
+        })
+        .expect("flatten narrow clamshell");
+        app.wait_for("id:mobile-hub-shell")
+            .expect("flattening 390x840 returns to mobile hub shell");
+    }
+
+    #[test]
+    fn foldable_cover_to_inner_and_back_preserves_active_channel_and_unsent_draft() {
+        #[component]
+        fn FoldContinuityFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("duo_outer_light"));
+            store.mobile_chat_open.set(true);
+            store
+                .composer_draft
+                .set("外屏输入一半展开不丢失".to_string());
+
+            let is_compact = computed(move || store.viewport_flags_memo.get().is_compact_shell);
+            let unfold_btn = view()
+                .test_id("test-duo-unfold")
+                .role(AccessibilityRole::Button)
+                .absolute()
+                .top(px(2.0))
+                .left(px(2.0))
+                .w(px(12.0))
+                .h(px(12.0))
+                .on_press(move |_: &()| {
+                    batch(|| {
+                        store.viewport.set(oarchat_ui::ViewportProfile {
+                            width: 951.0,
+                            is_touch: true,
+                            text_scale: 1.0,
+                            reduce_motion: true,
+                            chrome: Default::default(),
+                        });
+                        store.viewport_height.set(669.0);
+                    });
+                });
+            let fold_btn = view()
+                .test_id("test-duo-fold")
+                .role(AccessibilityRole::Button)
+                .absolute()
+                .top(px(2.0))
+                .left(px(18.0))
+                .w(px(12.0))
+                .h(px(12.0))
+                .on_press(move |_: &()| {
+                    batch(|| {
+                        store.mobile_chat_open.set(true);
+                        store.viewport.set(oarchat_ui::ViewportProfile {
+                            width: 466.0,
+                            is_touch: true,
+                            text_scale: 1.0,
+                            reduce_motion: true,
+                            chrome: oarchat_ui::WindowChromeInsets {
+                                safe_right: 72.0,
+                                ..Default::default()
+                            },
+                        });
+                        store.viewport_height.set(678.0);
+                    });
+                });
+            let draft_probe = text(move || format!("draft_probe:{}", store.composer_draft.get()))
+                .test_id("test-draft-probe")
+                .absolute()
+                .top(px(0.0))
+                .left(px(40.0));
+            let surface = dynamic(move || {
+                if is_compact.get() {
+                    mobile_hub_shell(store).key("duo-cover")
+                } else {
+                    desktop_island_shell(store).key("duo-inner")
+                }
+            });
+            view()
+                .size_full()
+                .relative()
+                .child(surface)
+                .child(unfold_btn)
+                .child(fold_btn)
+                .child(draft_probe)
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<FoldContinuityFixture>());
+        cfg.viewport = Size::new(Points(466.0), Points(678.0));
+        let mut app = Headless::start(cfg).expect("start FoldContinuityFixture");
+
+        app.wait_for("id:duo-outer-vertical-bar")
+            .expect("starts on iPhone Duo D-shape outer display");
+        app.wait_for("id:mobile-composer-container")
+            .expect("outer display chat composer open");
+
+        // Unfold 466x678 -> 951x669 landscape inner display
+        app.press("id:test-duo-unfold")
+            .expect("unfold to 7.6-inch inner display");
+        app.wait_for("id:desktop-island-shell")
+            .expect("unfolding transitions to floating island shell");
+        app.wait_for("id:desktop-channel-sidebar")
+            .expect("unfolding docks channel sidebar on 951x669 Duo landscape");
+        assert!(
+            app.screen()
+                .texts()
+                .contains(&"draft_probe:外屏输入一半展开不丢失"),
+            "unfolding must preserve unsent draft text 100% verbatim"
+        );
+
+        // Fold back 951x669 -> 466x678 outer display
+        app.press("id:test-duo-fold")
+            .expect("fold back to 5.4-inch outer display");
+        app.wait_for("id:duo-outer-vertical-bar")
+            .expect("folding back restores iPhone Duo right-edge vertical bar");
+        app.wait_for("id:mobile-composer-container")
+            .expect("folding back keeps active chat open");
+        assert!(
+            app.screen()
+                .texts()
+                .contains(&"draft_probe:外屏输入一半展开不丢失"),
+            "folding back to cover screen must preserve unsent draft text 100% verbatim"
+        );
+    }
+
+    #[test]
+    fn landscape_phone_zero_safe_area_unifies_shell_and_mention_or_jump_panel_dismissal() {
+        #[component]
+        fn LandscapePhoneFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("mobile_hub_light"));
+            batch(|| {
+                store.viewport.set(oarchat_ui::ViewportProfile {
+                    width: 800.0,
+                    is_touch: true,
+                    text_scale: 1.0,
+                    reduce_motion: true,
+                    chrome: oarchat_ui::WindowChromeInsets::default(),
+                });
+                store.viewport_height.set(390.0);
+                store.mobile_chat_open.set(false);
+                store.right_panel.set(RightPanel::Members);
+            });
+
+            assert!(
+                !store.viewport.get_untracked().is_compact_shell(),
+                "width-only helper treats 800pt zero-inset touch viewport as Medium"
+            );
+            assert!(
+                store.viewport_flags_memo.get_untracked().is_compact_shell,
+                "viewport_flags_memo must classify 800x390 touch landscape as Compact"
+            );
+
+            let active_cid = store.active_channel_id.get_untracked();
+            let root_msgs: Vec<_> = store.messages.with_untracked(|ms| {
+                ms.iter()
+                    .filter(|m| m.channel_id == active_cid && m.parent_id.is_none())
+                    .map(|m| m.id)
+                    .collect()
+            });
+            let first_root = root_msgs[0];
+            let second_root = root_msgs.get(1).copied().unwrap_or(first_root);
+            let member = store
+                .members
+                .with_untracked(|ms| ms.first().map(|m| (m.id, m.display_name.clone())))
+                .expect("fixture has at least one member");
+
+            let (member_id, member_name) = member;
+            let mention_btn = view()
+                .test_id("test-landscape-mention")
+                .role(AccessibilityRole::Button)
+                .absolute()
+                .top(px(2.0))
+                .left(px(2.0))
+                .w(px(12.0))
+                .h(px(12.0))
+                .on_press(move |_: &()| {
+                    store.right_panel.set(RightPanel::Members);
+                    store.mobile_chat_open.set(false);
+                    store.mention_member_in_composer(member_id, member_name.clone());
+                });
+
+            let jump_btn = view()
+                .test_id("test-landscape-jump")
+                .role(AccessibilityRole::Button)
+                .absolute()
+                .top(px(2.0))
+                .left(px(18.0))
+                .w(px(12.0))
+                .h(px(12.0))
+                .on_press(move |_: &()| {
+                    batch(|| {
+                        store.mobile_chat_open.set(true);
+                        store.right_panel.set(RightPanel::Thread);
+                        store.active_thread_root_id.set(Some(first_root));
+                    });
+                    store.jump_to_message(active_cid, second_root);
+                });
+
+            let probe = text(move || {
+                format!(
+                    "compact={} rp={:?} chat={} thread={}",
+                    store.viewport_flags_memo.get().is_compact_shell,
+                    store.right_panel.get(),
+                    store.mobile_chat_open.get(),
+                    store.active_thread_root_id.get().is_some(),
+                )
+            })
+            .test_id("test-landscape-probe")
+            .absolute()
+            .top(px(0.0))
+            .left(px(40.0));
+
+            let surface = dynamic(move || {
+                if store.viewport_flags_memo.get().is_compact_shell {
+                    mobile_hub_shell(store).key("land-mobile")
+                } else {
+                    desktop_island_shell(store).key("land-desktop")
+                }
+            });
+
+            view()
+                .size_full()
+                .relative()
+                .child(surface)
+                .child(mention_btn)
+                .child(jump_btn)
+                .child(probe)
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<LandscapePhoneFixture>());
+        cfg.viewport = Size::new(Points(800.0), Points(390.0));
+        let mut app = Headless::start(cfg).expect("start LandscapePhoneFixture");
+
+        app.wait_for("id:mobile-hub-shell")
+            .expect("800x390 zero-inset touch landscape must enter mobile_hub_shell");
+
+        app.press("id:test-landscape-mention")
+            .expect("invoke mention_member_in_composer on 800x390 landscape phone");
+        let texts = app.screen().texts();
+        assert!(
+            texts.contains(&"compact=true rp=None chat=true thread=false"),
+            "mention_member_in_composer must dismiss right panel and open mobile chat on 800x390 landscape phone (got {texts:?})"
+        );
+
+        app.press("id:test-landscape-jump")
+            .expect("invoke jump_to_message on 800x390 landscape phone");
+        let texts = app.screen().texts();
+        assert!(
+            texts.contains(&"compact=true rp=None chat=true thread=false"),
+            "jump_to_message must close Thread panel when jumping to another root message on 800x390 landscape phone (got {texts:?})"
+        );
     }
 }

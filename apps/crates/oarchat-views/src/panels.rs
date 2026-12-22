@@ -274,9 +274,13 @@ fn inspector_ft(s: S, body: View) -> View {
             px(12.0 + sr)
         });
     let u0 = u0.pb(move || {
-        let kb = keyboard_height().0.max(0.0);
-        let sb = s.viewport.get().chrome.safe_bottom.max(0.0);
-        px(if kb > 0.0 { kb + 8.0 } else { 12.0 + sb })
+        if compact {
+            let kb = keyboard_height().0.max(0.0);
+            let sb = s.viewport.get().chrome.safe_bottom.max(0.0);
+            px(if kb > 0.0 { kb + 8.0 } else { 12.0 + sb })
+        } else {
+            px(12.0)
+        }
     });
     u0.border_t_1().border_color(P::line()).child(body)
 }
@@ -822,7 +826,7 @@ fn render_thread_msg_card(
     let q0 = [T::BODY_DESKTOP, T::BODY_MOBILE][vp.is_touch as usize];
     let b_sz = T::scaled(q0, vp.text_scale);
     let b_lh = T::scaled_line_height([21.0, 23.0][vp.is_touch as usize], vp.text_scale);
-    let touch = vp.is_touch || vp.is_compact_shell();
+    let touch = s.viewport_flags_memo.get_untracked().is_touch_or_compact;
     let stable_key = m.stable_key;
     let initial_mid = cmid.get_untracked().unwrap_or(stable_key);
     let (sid, sname, webhook) = (m.sender_id, m.sender_name.clone(), m.is_webhook);
@@ -1201,7 +1205,7 @@ fn thread_fmt_icon(m: oarchat_markdown::MarkdownMode) -> Ic {
 
 fn thread_reply_composer(s: S) -> View {
     let profile = s.viewport.get_untracked();
-    let touch = profile.is_touch || profile.is_compact_shell();
+    let touch = s.viewport_flags_memo.get_untracked().is_touch_or_compact;
     let (dr, box_ref) = (s.thread_reply_draft, element_ref());
     ms::bind_debounced_draft_prewarm(s, dr);
     let comp = s.thread_composing;
@@ -4076,7 +4080,7 @@ fn ch_manage_tab(c: ChCtx, orig_nm: &str, orig_kind: &str) -> View {
     let q2 = move || {
         s.overlay.set(None);
         s.select_channel(cid);
-        if cx.p.is_compact_shell() {
+        if s.viewport_flags_memo.get_untracked().is_compact_shell {
             s.mobile_chat_open.set(true);
         }
         s.right_panel.set(RP::Members);
@@ -4317,9 +4321,10 @@ fn channel_settings_dialog_view(s: S, cid: Uuid, p: VP) -> View {
         }
     });
     let z6 = view().w_full().px(px(20.0)).pb(px(16.0)).child(z7);
-    let compact = p.is_compact_overlay();
+    let vf_now = s.viewport_flags_memo.get_untracked();
+    let compact = vf_now.is_compact_overlay;
     let win_h = untracked(window).height.0;
-    let short_landscape = (p.is_touch || p.is_compact_shell()) && win_h > 0.0 && win_h <= 500.0;
+    let short_landscape = vf_now.is_touch_or_compact && win_h > 0.0 && win_h <= 500.0;
     let save_ch = move || {
         let (cn, ct) = (live_nm.get_untracked(), live_tp.get_untracked());
         let (cp, cc) = (live_prv.get_untracked(), live_cat.get_untracked());
@@ -4667,7 +4672,7 @@ fn build_palette_data_unfiltered(s: S) -> PaletteData {
     }
     if !ql.is_empty()
         && crate::desktop_updater::is_desktop_updater_active()
-        && !s.viewport.get_untracked().is_compact_shell()
+        && !s.viewport_flags_memo.get_untracked().is_compact_shell
     {
         let upd_t1 = s.t("updaterCmdCheckTitle").to_lowercase();
         let upd_t2 = s.t("updaterSettingsSectionTitle").to_lowercase();
@@ -5334,7 +5339,7 @@ fn palette_desktop_footer(s: S) -> View {
 pub fn command_palette_overlay(s: ClientStore) -> View {
     let mob_m = computed(move || {
         let vf = s.viewport_flags_memo.get();
-        vf.is_touch || vf.is_compact_overlay
+        vf.is_compact_shell || vf.is_compact_overlay
     });
     let data_m = computed(move || Arc::new(build_palette_data_unfiltered(s)));
     let vis_m = computed(move || {
@@ -5673,15 +5678,32 @@ fn render_command_palette_inner(s: S, mob: bool, data_m: Pm, vis_m: Vm) -> View 
         let uc = uc.pr(move || px(s.viewport.get().chrome.safe_right));
         uc.flex_col().child(pcol.flex_1().min_h(px(0.0)))
     } else {
-        let rm = s.viewport.get_untracked().reduce_motion;
-        let top_pad = 48.0f32.max(s.viewport.get_untracked().chrome.titlebar_height + 16.0);
+        let vp_now = s.viewport.get_untracked();
+        let rm = vp_now.reduce_motion;
+        let top_pad = 48.0f32.max(vp_now.chrome.full_bleed_top_inset() + 16.0);
+        let fold_insets = computed(move || {
+            let vp = s.viewport.get();
+            s.fold_geometry.get().modal_horizontal_insets(&vp, 32.0)
+        });
         let scrim = abs0().test_id("command-palette-scrim").bg(P::backdrop());
         let scrim = fade_backdrop(scrim.on_press(move |_: &()| s.close_command_palette()), rm);
         let dlg = boxed(R::LG, P::surface(), P::line_strong()).test_id("command-palette-dialog");
-        let dlg = dlg.relative().w_full().max_w(px(640.0)).max_h(px(560.0));
+        let dlg = dlg
+            .relative()
+            .w_full()
+            .max_w(move || px(fold_insets.get().2.map_or(640.0, |cap| 640.0_f32.min(cap))))
+            .max_h(px(560.0));
         let dlg =
             enter_command_palette(dlg.shadow_lg().overflow_hidden().flex_col().child(pcol), rm);
-        let ud = abs0().center().px(px(32.0)).pt(px(top_pad)).pb(px(48.0));
+        let ud = abs0()
+            .center()
+            .pl(move || px(fold_insets.get().0))
+            .pr(move || px(fold_insets.get().1))
+            .pt(px(top_pad))
+            .pb(move || {
+                let kb = keyboard_height().0.max(0.0);
+                px(if kb > 0.0 { kb + 16.0 } else { 48.0 })
+            });
         ud.c2(scrim, dlg)
     }
 }
@@ -5816,13 +5838,21 @@ fn overlay_create_channel(cx: Cx) -> View {
 }
 fn mobile_sheet_backdrop(s: S, bd_tid: K, wrap: View) -> View {
     let rm = s.viewport.get_untracked().reduce_motion;
+    let fold_insets = computed(move || {
+        let vp = s.viewport.get();
+        s.fold_geometry.get().modal_horizontal_insets(&vp, 0.0)
+    });
     let scrim = fade_backdrop(
         abs0().bg(P::backdrop()).pointer_events(PointerEvents::None),
         rm,
     );
     let bd = view().test_id(bd_tid).relative().flex_1().w_full();
     let bd = bd.on_press(move |_: &()| s.overlay.set(None));
-    let u0 = abs0().flex_col().items_center();
+    let u0 = abs0()
+        .flex_col()
+        .items_center()
+        .pl(move || px(fold_insets.get().0))
+        .pr(move || px(fold_insets.get().1));
     let u0 = u0
         .on_press(move |_: &()| s.overlay.set(None))
         .child(scrim)
@@ -8326,7 +8356,7 @@ fn file_preview_ov(
 ) -> View {
     let (badge, s, p) = (att::file_badge_style(&name, &mime), cx.s, cx.p);
     let compact = p.is_compact_overlay();
-    let full_bleed_mobile = p.is_touch || compact;
+    let full_bleed_mobile = compact;
     let is_md = matches!(
         att::file_extension_lower(&name).as_str(),
         "md" | "markdown" | "mkd"
@@ -10719,7 +10749,7 @@ fn overlay_channel_context_menu(cx: Cx, cid: Uuid) -> View {
     let hdr_icon = if is_dm { Ic::Chat } else { Ic::Hash };
     let ttl = format!("{} {cnm}", ["#", "@"][is_dm as usize]);
 
-    if p.is_touch || p.is_compact_shell() {
+    if s.viewport_flags_memo.get_untracked().is_touch_or_compact {
         let ex_nm = cnm.clone();
         let quick_tiles = vec![
             SheetQuickTile::new(
@@ -10741,7 +10771,7 @@ fn overlay_channel_context_menu(cx: Cx, cid: Uuid) -> View {
                 move || {
                     s.trigger_haptic(nsh_core::Haptic::Selection);
                     s.select_channel(cid);
-                    if p.is_compact_shell() {
+                    if s.viewport_flags_memo.get_untracked().is_compact_shell {
                         s.mobile_chat_open.set(true);
                     }
                     s.overlay.set(None);
@@ -11197,7 +11227,7 @@ fn overlay_member_profile(cx: Cx, uid: Uuid) -> View {
     let body = ui_col(14.0).test_id(&format!("member-profile-card-{uid}"));
     let body = body.w_full().c2(ident, details);
     let ft = if !is_self {
-        if p.is_touch || p.is_compact_shell() {
+        if p.is_compact_overlay() {
             let q1 = "member-profile-dm-btn";
             let z9 = cx.btn(q1, "sendDirectMessage", V::Primary, dm_cb);
             let z8 = view().w_full().child(z9);
@@ -11252,15 +11282,16 @@ pub fn active_overlay_layer(s: ClientStore) -> AnyElement {
             // updates so video playback never restarts from 0:00 and zoom stays intact.
             return (false, false, p.is_touch, q3, q6, 0, 0, 0, false);
         }
-        let q5 = p.is_compact_overlay();
+        let vf = s.viewport_flags_memo.get();
+        let q5 = vf.is_compact_overlay;
         let q2 = p.chrome.titlebar_height.round() as i32;
         let q1 = p.chrome.top_leading_inset.round() as i32;
         let q4 = p.chrome.safe_top.round() as i32;
         let short_h = window().height.0 > 0.0 && window().height.0 <= 500.0;
         (
-            p.is_compact_shell(),
+            vf.is_compact_shell,
             q5,
-            p.is_touch,
+            vf.is_touch,
             q3,
             q6,
             q2,
@@ -11367,10 +11398,13 @@ fn render_active_overlay(cx: Cx, ov: AO) -> View {
             collapsed,
         } => overlay_link_action_sheet(cx, url, collapse_key, collapsed),
         AO::EmojiPicker
-            if if s.emoji_picker_for_status.get_untracked() {
-                p.is_compact_overlay()
-            } else {
-                p.is_compact_shell()
+            if {
+                let vf = s.viewport_flags_memo.get_untracked();
+                if s.emoji_picker_for_status.get_untracked() {
+                    vf.is_compact_overlay
+                } else {
+                    vf.is_compact_shell
+                }
             } =>
         {
             epk::mobile_emoji_picker_sheet(s, p)
@@ -11395,8 +11429,8 @@ fn render_active_overlay(cx: Cx, ov: AO) -> View {
             abs0().center().c2(sc, pop)
         }
         AO::ExpandedTable(tbl) => {
-            let lh = ([22.0, 24.0][p.is_compact_shell() as usize] * p.text_scale.clamp(1.0, 1.3))
-                .round();
+            let compact = s.viewport_flags_memo.get_untracked().is_compact_shell;
+            let lh = ([22.0, 24.0][compact as usize] * p.text_scale.clamp(1.0, 1.3)).round();
             let body = view().w_full().max_h(px(520.0));
             let tbl_v =
                 untracked(|| ms::render_markdown_table(s, &tbl, p.chat_body_size(), lh, false));
@@ -12763,14 +12797,14 @@ fn invite_email_chips_view(s: S) -> View {
     w
 }
 fn invite_workspace_dialog(s: S, p: VP) -> View {
-    let (compact, q7) = (p.is_touch || p.is_compact_overlay(), "invite-header-close");
+    let (compact, q7) = (p.is_compact_overlay(), "invite-header-close");
     let (ap, cx, qg) = (signal(None), Cx { s, p }, "invite-email-note-toggle");
     let (qr, c) = ("invite-link-options-toggle", compact as usize);
     let lay = InvLay {
         s,
         ap,
         compact,
-        narrow: p.is_touch || p.width < 460.0,
+        narrow: compact || p.width < 460.0,
         ultra: p.width < 360.0,
     };
     let (erole, ettl, show_note) = (signal("member".to_string()), signal(7_i64), signal(false));
@@ -12970,7 +13004,8 @@ fn invite_workspace_dialog(s: S, p: VP) -> View {
     });
     let bmh = if lay.ultra { 440.0 } else { [540.0, 520.0][c] };
     let win_h = untracked(window).height.0;
-    let short_landscape = (p.is_touch || p.is_compact_shell()) && win_h > 0.0 && win_h <= 500.0;
+    let short_landscape =
+        s.viewport_flags_memo.get_untracked().is_touch_or_compact && win_h > 0.0 && win_h <= 500.0;
     let card = boxed(R::LG, P::menu_surface(), P::line()).test_id("dialog-invite-workspace");
     let card = card
         .relative()

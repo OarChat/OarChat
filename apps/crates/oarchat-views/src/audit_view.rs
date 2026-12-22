@@ -2050,11 +2050,12 @@ pub(crate) fn audit_section(store: ClientStore) -> View {
 
     let layout_key = computed(move || {
         let vp = store.viewport.get();
+        let vf = store.viewport_flags_memo.get();
         let loc = store.locale.get();
         (
-            vp.width < 840.0 || vp.is_compact_shell(),
-            vp.is_touch || vp.width < 840.0 || vp.is_compact_shell(),
-            (vp.text_scale * 100.0).round() as i32,
+            vp.width < 840.0 || vf.is_compact_shell,
+            vf.is_touch || vp.width < 840.0 || vf.is_compact_shell,
+            vf.text_scale_pct,
             loc,
         )
     });

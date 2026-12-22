@@ -388,8 +388,8 @@ cfg_domains! {
     "billing" => [
         bool(billing_enabled, "cfg-billing-en", "启用 Waffo 账单订阅 (enabled)", "enabled"),
         str(billing_env, "cfg-billing-env", "账单环境 (test | prod)", "test", "environment", false),
-        str(billing_merchant_id, "cfg-billing-merchant", "Waffo Merchant ID (merchant_id)", "MERCHANT_xxx", "merchant_id", false),
-        str(billing_store_id, "cfg-billing-store", "Waffo Store ID (store_id)", "store_xxx", "store_id", false),
+        str(billing_merchant_id, "cfg-billing-merchant", "Waffo Merchant ID (merchant_id)", "MER_...", "merchant_id", false),
+        str(billing_store_id, "cfg-billing-store", "Waffo Store ID (store_id)", "STO_...", "store_id", false),
         str(billing_currency, "cfg-billing-curr", "结算币种 (currency)", "USD", "currency", false),
         int(i64, billing_founding_cap, "cfg-billing-founding-cap", "创始锁价席位上限 (founding_lock_cap)", "100", "founding_lock_cap", 0, "创始锁价席位上限"),
         str(billing_team_monthly_pid, "cfg-billing-team-m", "Cloud Team 月付 Product ID ($29/月)", "PROD_TEAM_M", "team_monthly_product_id", false),
@@ -407,6 +407,8 @@ cfg_domains! {
         str(billing_sh_pro_monthly_pid, "cfg-billing-sh-pro-m", "旧版自托管 Pro 月付 Product ID（兼容）", "PROD_SH_PRO_M", "self_hosted_pro_monthly_product_id", false),
         str(billing_sh_pro_yearly_pid, "cfg-billing-sh-pro-y", "旧版自托管 Pro 年付 Product ID（兼容）", "PROD_SH_PRO_Y", "self_hosted_pro_yearly_product_id", false),
         str(billing_sh_biz_yearly_pid, "cfg-billing-sh-biz-y", "企业定制授权年付 Product ID（兼容）", "PROD_SH_BIZ_Y", "self_hosted_business_yearly_product_id", false),
+        str(billing_checkout_success_url, "cfg-billing-success-url", "支付成功跳转地址 (checkout_success_url，可选 https://)", "https://oarchat.com/billing/success", "checkout_success_url", true),
+        str(billing_webhook_public_key, "cfg-billing-webhook-pk", "Waffo Webhook 验签公钥 (webhook_public_key，生产模式必填 LIVE 公钥)", "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A... 或 -----BEGIN PUBLIC KEY-----", "webhook_public_key", true),
         secret(secret_waffo_private_key, "cfg-secret-waffo", "Waffo 私钥（密文写入 waffo_private_key，留空保持不变）", "-----BEGIN PRIVATE KEY-----", "waffo_private_key"),
     ];
     "ratelimit" => [

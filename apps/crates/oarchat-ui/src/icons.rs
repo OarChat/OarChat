@@ -103,12 +103,13 @@ def_icons!(
     Crop => r#"<path d="M6 2v14a2 2 0 0 0 2 2h14"/><path d="M18 22V8a2 2 0 0 0-2-2H2"/>"#,
     Table => r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 9h18"/><path d="M3 15h18"/><path d="M9 3v18"/>"#,
     Sigma => r#"<path d="M18 7V5a1 1 0 0 0-1-1H6.5a.5.5 0 0 0-.4.8l4.5 6a2 2 0 0 1 0 2.4l-4.5 6a.5.5 0 0 0 .4.8H17a1 1 0 0 0 1-1v-2"/>"#,
+    PanelLeft => r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/>"#,
 );
 
 const SVG_HDR: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round">"#;
 
 impl TideIcon {
-    pub const COUNT: usize = Self::Sigma as usize + 1;
+    pub const COUNT: usize = Self::PanelLeft as usize + 1;
     pub fn svg_src(self) -> ImageSrc {
         static C: [OnceLock<ImageSrc>; TideIcon::COUNT] =
             [const { OnceLock::new() }; TideIcon::COUNT];

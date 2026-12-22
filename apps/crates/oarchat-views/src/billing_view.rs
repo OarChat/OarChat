@@ -193,8 +193,8 @@ fn active_founding_offer(
     }
 }
 
-fn billing_content_width(vp: ViewportProfile) -> f32 {
-    if vp.is_compact_shell() {
+fn billing_content_width(vp: ViewportProfile, is_compact_shell: bool) -> f32 {
+    if is_compact_shell {
         (vp.width - 32.0).max(200.0)
     } else {
         (vp.width - 228.0 - 96.0).clamp(240.0, 820.0)
@@ -1784,8 +1784,9 @@ pub fn workspace_lifecycle_banner(store: ClientStore) -> AnyElement {
     dynamic(move || {
         let _loc = store.locale.get();
         let vp = store.viewport.get();
+        let vf = store.viewport_flags_memo.get();
         let billing_hidden = store.is_mobile_store_billing_hidden();
-        let compact = vp.is_compact_shell() || vp.width < 680.0;
+        let compact = vf.is_compact_shell || vp.width < 680.0;
         let is_sandbox = store.demo_sandbox_mode.get();
 
         let sandbox_strip = is_sandbox.then(|| {
@@ -1997,15 +1998,16 @@ pub(crate) fn billing_section(store: ClientStore) -> View {
         return view().test_id("billing-hidden-mobile-store");
     }
     let vp = store.viewport.get();
+    let vf = store.viewport_flags_memo.get();
     let _loc = store.locale.get();
     let billing_opt = store.workspace_billing.get();
     let loading = store.billing_loading.get();
     let error = store.billing_error.get();
     let busy_action = store.billing_busy_action.get();
 
-    let content_w = billing_content_width(vp);
-    let narrow_viewport = vp.width < 840.0 || vp.is_compact_shell();
-    let touch = vp.is_touch || vp.is_compact_overlay();
+    let content_w = billing_content_width(vp, vf.is_compact_shell);
+    let narrow_viewport = vp.width < 840.0 || vf.is_compact_shell;
+    let touch = vf.is_touch || vf.is_compact_overlay;
     let section_gap = if narrow_viewport { 16.0 } else { 20.0 };
 
     let Some(billing) = billing_opt else {

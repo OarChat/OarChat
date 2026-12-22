@@ -773,12 +773,14 @@ comp_fns! {
         store.overlay.set(Some(ActiveOverlay::InsertLink));
     };
     fn desktop_icon_btn(id: &str, icon: I, tip_key: &'static str, s: ClientStore, act: impl Fn() -> bool + Copy + 'static, cb: impl Fn() + 'static) -> View => {
-        ui_pressable(id, cb).w(px(28.0)).h(px(28.0)).rounded(px(7.0))
+        let touch = s.viewport.get_untracked().is_touch;
+        let (sz, rad, isz) = if touch { (44.0, 10.0, 17.5) } else { (28.0, 7.0, 15.5) };
+        ui_pressable(id, cb).w(px(sz)).h(px(sz)).rounded(px(rad))
             .bg(move || [P::transparent(), P::accent_soft()][act() as usize])
             .hover(move |st| st.bg(move || [P::subtle(), P::accent_soft()][act() as usize]))
             .tooltip(oarchat_tooltip(move || SharedString::from(s.tr(tip_key))))
             .items_center().justify_center()
-            .child(tide_icon(icon, 15.5, move || [P::ink3(), P::accent()][act() as usize]))
+            .child(tide_icon(icon, isz, move || [P::ink3(), P::accent()][act() as usize]))
     };
     fn mobile_thumb_icon_btn(id: &str, icon: I, isz: f32, tip_key: &'static str, s: ClientStore, cb: impl Fn() + 'static) -> View => {
         let tile = view().w(px(38.0)).h(px(36.0)).rounded(px(10.0)).bg(P::surface()).border_1().border_color(P::line())
@@ -1931,7 +1933,8 @@ comp_fns! {
     pub fn message_composer(store: ClientStore) -> View => {
         if store.composer_composing.get_untracked() { store.composer_composing.set(false); }
         let profile = store.viewport.get_untracked();
-        let (compact, touch, box_ref) = (profile.is_compact_shell(), profile.is_touch || profile.is_compact_shell(), element_ref());
+        let vf = store.viewport_flags_memo.get_untracked();
+        let (compact, touch, box_ref) = (vf.is_compact_shell, vf.is_touch_or_compact, element_ref());
         let (slash_open, slash_manual, slash_q, slash_dis) = (signal(false), signal(false), signal(String::new()), signal(None));
         let slash_sel = linked_signal(move || { let _ = slash_q.get(); 0usize });
         let (ment_q, ment_dis) = (signal(String::new()), signal(None));
@@ -2006,10 +2009,11 @@ comp_fns! {
         });
 
         let composer_surface_active = computed(move || {
-            let is_compact_now = store.viewport.get().is_compact_shell();
+            let is_compact_now = store.viewport_flags_memo.get().is_compact_shell;
             store.overlay.get().is_none()
                 && !store.settings_open.get()
                 && !store.command_palette_open.get()
+                && !store.pad_sidebar_drawer_open.get()
                 && store.rail_view.get() == crate::state::RailView::Home
                 && (!is_compact_now
                     || (store.mobile_chat_open.get()
@@ -2179,20 +2183,52 @@ comp_fns! {
                 .child(scroll().horizontal().bounces(false).flex_1().min_w(px(0.0)).fading_edge_length(|| nsh_core::FadingEdge::both(px(14.0))).child(strip))
                 .child(send_btn)
         } else {
-            let attach = ui_pressable("composer-attach-btn", move || {
-                store.composer_emoji_open.set(false);
-                slash_manual.set(false);
-                slash_open.set(false);
-                store.composer_plus_menu_open.set(!store.composer_plus_menu_open.get_untracked());
-            })
-                .w(px(26.0)).h(px(26.0)).rounded(px(R::FULL))
+            let attach = if touch {
+                let circle = view()
+                    .w(px(32.0))
+                    .h(px(32.0))
+                    .rounded(px(R::FULL))
+                    .bg(move || [P::subtle(), P::accent_soft()][store.composer_plus_menu_open.get() as usize])
+                    .border_1()
+                    .border_color(move || [P::line(), P::accent_border()][store.composer_plus_menu_open.get() as usize])
+                    .items_center()
+                    .justify_center()
+                    .child(tide_icon(I::Plus, 17.0, move || [P::ink2(), P::accent()][store.composer_plus_menu_open.get() as usize]));
+                ui_pressable("composer-attach-btn", move || {
+                    store.composer_emoji_open.set(false);
+                    slash_manual.set(false);
+                    slash_open.set(false);
+                    store.composer_plus_menu_open.set(!store.composer_plus_menu_open.get_untracked());
+                })
+                .w(px(44.0))
+                .h(px(44.0))
+                .rounded(px(10.0))
+                .hover(|s| s.bg(P::subtle()))
+                .tooltip(oarchat_tooltip(move || SharedString::from(store.tr("addAttachment"))))
+                .items_center()
+                .justify_center()
+                .child(circle)
+            } else {
+                ui_pressable("composer-attach-btn", move || {
+                    store.composer_emoji_open.set(false);
+                    slash_manual.set(false);
+                    slash_open.set(false);
+                    store.composer_plus_menu_open.set(!store.composer_plus_menu_open.get_untracked());
+                })
+                .w(px(26.0))
+                .h(px(26.0))
+                .rounded(px(R::FULL))
                 .bg(move || [P::subtle(), P::accent_soft()][store.composer_plus_menu_open.get() as usize])
                 .border_1()
                 .border_color(move || [P::line(), P::accent_border()][store.composer_plus_menu_open.get() as usize])
                 .hover(|s| s.bg(move || [P::well(), P::accent_soft_hover()][store.composer_plus_menu_open.get() as usize]).border_color(P::line_strong()))
                 .tooltip(oarchat_tooltip(move || SharedString::from(store.tr("addAttachment"))))
-                .items_center().justify_center()
-                .child(tide_icon(I::Plus, 15.5, move || [P::ink2(), P::accent()][store.composer_plus_menu_open.get() as usize]));
+                .items_center()
+                .justify_center()
+                .child(tide_icon(I::Plus, 15.5, move || [P::ink2(), P::accent()][store.composer_plus_menu_open.get() as usize]))
+            };
+            let tool_sz = if touch { 44.0 } else { 26.0 };
+            let tool_rad = if touch { 10.0 } else { 6.0 };
             let slash_btn = ui_pressable("composer-slash-btn", move || {
                 store.composer_emoji_open.set(false);
                 store.composer_plus_menu_open.set(false);
@@ -2205,7 +2241,7 @@ comp_fns! {
                     slash_manual.set(true);
                 }
             })
-            .w(px(26.0)).h(px(26.0)).rounded(px(6.0))
+            .w(px(tool_sz)).h(px(tool_sz)).rounded(px(tool_rad))
             .bg(move || [P::transparent(), P::subtle()][slash_open.get() as usize])
             .hover(move |s| s.bg(P::subtle()))
             .tooltip(oarchat_tooltip(move || SharedString::from(store.tr("slashCommandsTitle"))))
@@ -2213,17 +2249,17 @@ comp_fns! {
             .child(
                 text("/")
                     .font_family(TideFontFamilies::MONO)
-                    .text_size(px(13.0))
+                    .text_size(px(if touch { 15.0 } else { 13.0 }))
                     .font_weight(FontWeight::BOLD)
                     .text_color(move || [P::ink3(), P::ink2()][slash_open.get() as usize]),
             );
             let aa = ui_pressable("composer-format-btn", move || store.formatting_bar_open.set(!store.formatting_bar_open.get()))
-                .w(px(26.0)).h(px(26.0)).rounded(px(6.0))
+                .w(px(tool_sz)).h(px(tool_sz)).rounded(px(tool_rad))
                 .bg(move || [P::transparent(), P::accent_soft()][store.formatting_bar_open.get() as usize])
                 .hover(move |s| s.bg(move || [P::subtle(), P::accent_soft()][store.formatting_bar_open.get() as usize]))
                 .tooltip(oarchat_tooltip(move || SharedString::from(store.tr(if store.formatting_bar_open.get() { "hideFormatting" } else { "showFormatting" }))))
                 .items_center().justify_center()
-                .child(text("Aa").text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD)
+                .child(text("Aa").text_size(px(if touch { 14.5 } else { 12.5 })).font_weight(FontWeight::SEMIBOLD)
                     .text_color(move || [P::ink3(), P::accent()][store.formatting_bar_open.get() as usize]));
             let left = ui_row(3.0).child(attach)
                 .child(slash_btn)
@@ -2266,8 +2302,8 @@ comp_fns! {
                 };
                 text(txt).text_size(px(11.0)).text_color(P::ink3()).into_element()
             });
-            let send = crate::attachments::render_composer_send_button("composer-send-btn", store, has_c, is_up, false, trigger_send);
-            ui_row(0.0).w_full().pl(px(10.0)).pr(px(8.0)).pt(px(2.0)).pb(px(8.0)).justify_between()
+            let send = crate::attachments::render_composer_send_button("composer-send-btn", store, has_c, is_up, touch, trigger_send);
+            ui_row(0.0).w_full().pl(px(if touch { 6.0 } else { 10.0 })).pr(px(8.0)).pt(px(2.0)).pb(px(if touch { 6.0 } else { 8.0 })).justify_between()
                 .child(left).child(ui_row(10.0).child(right_status).child(send))
         };
 

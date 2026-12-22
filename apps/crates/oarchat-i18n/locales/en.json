@@ -1426,6 +1426,8 @@
   "settingsLanguageChineseHint": "Chinese interface",
   "settingsLanguageEnglishHint": "English interface",
   "settingsLanguageHint": "Choose the interface language. Changes apply immediately.",
+  "settingsLanguageSystem": "Follow system",
+  "settingsLanguageSystemHint": "Match device system language (currently {lang})",
   "settingsMembersActiveShort": "Active {date}",
   "settingsMembersAdminReadOnly": "Admins can manage members but cannot change owners or other admins.",
   "settingsMembersChangeRole": "Change role",
@@ -2267,6 +2269,7 @@
   "updaterToastCheckFailed": "Update check failed: {error}",
   "updaterToastOpeningGithub": "Opening GitHub Releases in your browser",
   "updaterToastInstallFailed": "Could not install update: {error}",
+  "updaterErrorTimeout": "Connection to GitHub Releases timed out. Please check your network or try again.",
   "pinnedAtMeta": "Pinned {time}",
   "pinnedCodeSnippetBadge": "Snippet",
   "pinnedViewOriginal": "View original",
@@ -2590,5 +2593,8 @@
   "filesSortName": "Name",
   "nshMemberLabel": "Member",
   "channels": "Channels",
-  "meShortLabel": "Me"
+  "meShortLabel": "Me",
+  "sidebarToggleTooltip": "Toggle channel sidebar",
+  "sidebarCloseTooltip": "Close channel sidebar",
+  "shortcutToggleSidebar": "Toggle channel sidebar"
 }

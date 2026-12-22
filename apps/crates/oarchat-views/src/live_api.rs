@@ -1295,7 +1295,7 @@ compact_items! {
         } else {
             crate::state::mark_boot_signed_out();
         }
-        store.auth_stage.set(AuthStage::SignIn);
+        store.auth_stage.set(store.resolve_unauthenticated_auth_stage());
         crate::live_api_ext::fetch_auth_providers(store);
     }
     pub fn restore_saved_session_if_any(store: ClientStore) {
@@ -1303,7 +1303,7 @@ compact_items! {
         // Respect explicit logout marker even if a previous OS keychain clear failed (L33).
         if crate::state::is_boot_signed_out() {
             crate::local_cache::clear_credentials_async();
-            store.auth_stage.set(AuthStage::SignIn);
+            store.auth_stage.set(store.resolve_unauthenticated_auth_stage());
             crate::live_api_ext::fetch_auth_providers(store);
             return;
         }
@@ -1330,7 +1330,7 @@ compact_items! {
                 // `restore_saved_session_if_any` treats that marker as an explicit logout and
                 // wipes saved credentials on the next launch.
                 let sign_in_keep_session = move || {
-                    store.auth_stage.set(AuthStage::SignIn);
+                    store.auth_stage.set(store.resolve_unauthenticated_auth_stage());
                     crate::live_api_ext::fetch_auth_providers(store);
                 };
                 #[cfg(not(target_arch = "wasm32"))]
@@ -1545,6 +1545,7 @@ compact_items! {
         if apply_ws {
             hydrate_active_workspace(store);
         }
+        store.consume_pending_post_auth_action();
     }
 
     pub fn audit_category_for_action(event_code: &str) -> &'static str {

@@ -42,6 +42,24 @@ const STARTUP_QUIET_CHECK_DELAY_SECS: u64 = 15;
     all(target_os = "linux", not(target_env = "ohos"))
 ))]
 const PERIODIC_QUIET_CHECK_SECS: u64 = 4 * 60 * 60;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "windows",
+    all(target_os = "linux", not(target_env = "ohos"))
+))]
+const UPDATE_MANIFEST_FETCH_TIMEOUT_SECS: u64 = 15;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "windows",
+    all(target_os = "linux", not(target_env = "ohos"))
+))]
+const UPDATE_NOTES_FETCH_TIMEOUT_SECS: u64 = 8;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "windows",
+    all(target_os = "linux", not(target_env = "ohos"))
+))]
+const UPDATE_PROMPT_TIMEOUT_SECS: u64 = 20;
 
 /// Returns `true` on native desktop targets that support self-updating (`macos`, `windows`, `linux`).
 #[inline]
@@ -129,7 +147,53 @@ mod engine {
     async fn run_off_engine<T: Send + 'static>(
         f: impl FnOnce() -> T + Send + 'static,
     ) -> Option<T> {
-        background(async move { f() }).await.ok()
+        blocking(f).await.ok()
+    }
+
+    /// Spawns an updater async task detached from any transient view/button `Owner`
+    /// (via `crate::live_api::spawn_app`), so reactive re-renders triggered by setting
+    /// `DesktopUpdateState::{Checking, Downloading, Installing}` or closing Settings /
+    /// Command Palette / Dialog never prematurely cancel an in-flight check, download,
+    /// install, or preference write.
+    pub(super) fn spawn_updater_task(future: impl std::future::Future<Output = ()> + 'static) {
+        crate::live_api::spawn_app(future);
+    }
+
+    struct WithTimeout<F, D> {
+        fut: std::pin::Pin<Box<F>>,
+        deadline: std::pin::Pin<Box<D>>,
+    }
+
+    impl<F, D> std::future::Future for WithTimeout<F, D>
+    where
+        F: std::future::Future,
+        D: std::future::Future<Output = ()>,
+    {
+        type Output = Result<F::Output, ()>;
+
+        fn poll(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Self::Output> {
+            if let std::task::Poll::Ready(val) = self.fut.as_mut().poll(cx) {
+                return std::task::Poll::Ready(Ok(val));
+            }
+            if self.deadline.as_mut().poll(cx).is_ready() {
+                return std::task::Poll::Ready(Err(()));
+            }
+            std::task::Poll::Pending
+        }
+    }
+
+    pub(super) async fn with_timeout<F: std::future::Future>(
+        dur: Duration,
+        fut: F,
+    ) -> Result<F::Output, ()> {
+        WithTimeout {
+            fut: Box::pin(fut),
+            deadline: Box::pin(timer(dur)),
+        }
+        .await
     }
 
     const PREFS_FILENAME: &str = "oarchat-updater.json";
@@ -384,6 +448,7 @@ mod engine {
             Some((active.seq, active.manual, active.channel))
         }
 
+        #[cfg(test)]
         pub(super) fn should_run_manual_fallback(
             &self,
             seq: u64,
@@ -454,12 +519,22 @@ mod engine {
         }
     }
 
+    #[derive(Debug, Clone)]
+    struct PrefetchedReleaseMeta {
+        version: String,
+        is_delta: bool,
+        download_size: Option<u64>,
+        parsed_notes: Option<Arc<ParsedMessageContent>>,
+        url: Option<String>,
+    }
+
     #[derive(Default, Clone)]
     pub(super) struct UpdaterRuntime {
         pub(super) prompt: Option<UpdatePrompt>,
         pub(super) packaged: Option<PackagedConfigMeta>,
         pub(super) packaged_loaded: bool,
         pub(super) coordinator: CheckCoordinator,
+        prefetched_meta: Option<PrefetchedReleaseMeta>,
         wired: bool,
     }
 
@@ -539,7 +614,10 @@ mod engine {
     }
 
     fn packaged_config_path() -> Option<PathBuf> {
-        let exe = std::env::current_exe().ok()?;
+        let exe = std::env::current_exe()
+            .and_then(|p| p.canonicalize())
+            .or_else(|_| std::env::current_exe())
+            .ok()?;
         let parent = exe.parent()?;
         let root = if cfg!(target_os = "macos") {
             let bundle = parent.parent()?.parent()?;
@@ -560,6 +638,11 @@ mod engine {
         let path = packaged_config_path()?;
         let bytes = std::fs::read(path).ok()?;
         let config = nsh_updater::Config::parse(&bytes).ok()?;
+        // Clean up any post-update leftovers (notably on Windows) off the Engine thread
+        // even when subsequent checks find the app already up-to-date.
+        if let Some(inst) = nsh_updater::install::Installation::current(&config.id, &bytes) {
+            inst.remove_leftovers();
+        }
         Some(PackagedConfigMeta { config })
     }
 
@@ -607,7 +690,7 @@ mod engine {
         let Some(dir) = data_dir() else { return };
         let prefs = current_prefs(store);
         if PREFS_WRITE_QUEUE.enqueue(dir, prefs) {
-            spawn(async move {
+            spawn_updater_task(async move {
                 let _ = run_off_engine(|| PREFS_WRITE_QUEUE.drain_blocking()).await;
             });
         }
@@ -679,17 +762,24 @@ mod engine {
         });
     }
 
-    async fn fetch_url_bytes(url: &str) -> Result<(u16, Vec<u8>), String> {
-        let resp = fetch(HttpRequest {
+    async fn fetch_url_bytes(
+        url: &str,
+        timeout: Duration,
+        timeout_msg: &str,
+    ) -> Result<(u16, Vec<u8>), String> {
+        let req = fetch(HttpRequest {
             method: "GET".to_string(),
             url: url.to_string(),
             headers: vec![("User-Agent".to_string(), "OarChat-Desktop".to_string())],
             body: HttpBody::Empty,
             follow_redirects: true,
             cache: HttpCache::NoStore,
-        })
-        .await
-        .map_err(|e| e.to_string())?;
+        });
+        let resp = match with_timeout(timeout, req).await {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(e)) => return Err(e),
+            Err(()) => return Err(timeout_msg.to_string()),
+        };
         Ok((resp.status(), resp.body))
     }
 
@@ -702,15 +792,18 @@ mod engine {
     async fn inspect_manifest_via_fetch(
         config: nsh_updater::Config,
         locale_tag: String,
+        timeout_msg: String,
     ) -> ManifestOutcome {
         let manifest_url = config.manifest_url();
         if manifest_url.is_empty() {
             return ManifestOutcome::UpToDate;
         }
-        let (status, manifest_bytes) = match fetch_url_bytes(&manifest_url).await {
-            Ok(v) => v,
-            Err(e) => return ManifestOutcome::Error(e),
-        };
+        let manifest_timeout = Duration::from_secs(UPDATE_MANIFEST_FETCH_TIMEOUT_SECS);
+        let (status, manifest_bytes) =
+            match fetch_url_bytes(&manifest_url, manifest_timeout, &timeout_msg).await {
+                Ok(v) => v,
+                Err(e) => return ManifestOutcome::Error(e),
+            };
         if status == 404 {
             // No published GitHub Release carrying `latest.json` yet.
             return ManifestOutcome::UpToDate;
@@ -719,7 +812,7 @@ mod engine {
             return ManifestOutcome::Error(format!("HTTP {status}"));
         }
         let sig_bytes = if let Some(sig_url) = config.signature_url() {
-            match fetch_url_bytes(&sig_url).await {
+            match fetch_url_bytes(&sig_url, manifest_timeout, &timeout_msg).await {
                 Ok((st, bytes)) if (200..300).contains(&st) => Some(bytes),
                 Ok((st, _)) => return ManifestOutcome::Error(format!("signature HTTP {st}")),
                 Err(e) => return ManifestOutcome::Error(e),
@@ -741,10 +834,12 @@ mod engine {
             Ok(None) => return ManifestOutcome::UpToDate,
             Err(e) => return ManifestOutcome::Error(e),
         };
+        let notes_timeout = Duration::from_secs(UPDATE_NOTES_FETCH_TIMEOUT_SECS);
         if let Some(notes_file) =
             nsh_updater::notes_for(&avail.localized_notes, &locale_tag).cloned()
             && (signed_cfg || is_trusted_github_release_url(&notes_file.url))
-            && let Ok((st, bytes)) = fetch_url_bytes(&notes_file.url).await
+            && let Ok((st, bytes)) =
+                fetch_url_bytes(&notes_file.url, notes_timeout, &timeout_msg).await
             && (200..300).contains(&st)
             && let Some(Ok(localized)) = run_off_engine(move || {
                 nsh_updater::open_notes(&notes_file, bytes).map_err(|e| e.to_string())
@@ -764,8 +859,10 @@ mod engine {
     ) {
         let cfg = effective_config_for_channel(store, channel);
         let loc = store.locale.get_untracked().code().to_string();
-        spawn(async move {
-            if let ManifestOutcome::Available(avail) = inspect_manifest_via_fetch(cfg, loc).await
+        let timeout_msg = store.tr("updaterErrorTimeout");
+        spawn_updater_task(async move {
+            if let ManifestOutcome::Available(avail) =
+                inspect_manifest_via_fetch(cfg, loc, timeout_msg).await
                 && avail.version == version
             {
                 let is_delta = avail.delta.is_some();
@@ -816,7 +913,7 @@ mod engine {
             });
         });
         let ver_done = info.version.clone();
-        spawn(async move {
+        spawn_updater_task(async move {
             match dl_fut.await {
                 Ok(()) => match prompt.install_on_quit().await {
                     Ok(()) => {
@@ -893,38 +990,61 @@ mod engine {
         };
         let signed = runtime_signing_configured();
         let verified_installable = can_self_install_verified(payload.can_install, signed);
+        let mut prefetched = None;
         global::<UpdaterRuntime>().update(|rt| {
             rt.prompt = if verified_installable {
                 raw_prompt.cloned()
             } else {
                 None
             };
+            if rt
+                .prefetched_meta
+                .as_ref()
+                .is_some_and(|m| m.version == payload.version)
+            {
+                prefetched = rt.prefetched_meta.take();
+            }
         });
         let cur_ver = if payload.current_version.trim().is_empty() {
             store.desktop_app_version.get_untracked()
         } else {
             payload.current_version.to_string()
         };
+        let (prefetched_notes, prefetched_delta, prefetched_size, prefetched_url) = match prefetched
+        {
+            Some(meta) => (
+                meta.parsed_notes,
+                meta.is_delta,
+                meta.download_size,
+                meta.url,
+            ),
+            None => (None, false, None, None),
+        };
+        let has_prefetched = prefetched_url.is_some() || prefetched_size.is_some();
         let info = DesktopUpdateInfo {
             version: payload.version.to_string(),
             current_version: cur_ver,
             notes: payload.notes.map(ToOwned::to_owned),
-            parsed_notes: None,
-            url: GITHUB_RELEASES_URL.to_string(),
+            parsed_notes: prefetched_notes,
+            url: prefetched_url.unwrap_or_else(|| GITHUB_RELEASES_URL.to_string()),
             can_install: verified_installable,
             is_signed: signed,
-            is_delta: false,
-            download_size: None,
+            is_delta: prefetched_delta,
+            download_size: prefetched_size,
             platform_label: desktop_platform_label(),
         };
-        let ver = info.version.clone();
-        let raw_notes = info.notes.clone();
-        spawn(async move {
-            if let Some(parsed) = parse_notes_off_engine(raw_notes).await {
-                update_info_parsed_notes(store, ver, parsed);
-            }
-        });
-        spawn_manifest_metadata_enrichment(store, info.version.clone(), check_channel, signed);
+        if info.parsed_notes.is_none() && info.notes.is_some() {
+            let ver = info.version.clone();
+            let raw_notes = info.notes.clone();
+            spawn_updater_task(async move {
+                if let Some(parsed) = parse_notes_off_engine(raw_notes).await {
+                    update_info_parsed_notes(store, ver, parsed);
+                }
+            });
+        }
+        if !has_prefetched {
+            spawn_manifest_metadata_enrichment(store, info.version.clone(), check_channel, signed);
+        }
 
         let skipped = store.desktop_update_skipped_version.get_untracked();
         if !is_manual && skipped.as_deref() == Some(info.version.as_str()) {
@@ -981,7 +1101,7 @@ mod engine {
 
         // 2. Hydrate persisted preferences & packaged `nsh-updater.json` off the UI thread.
         let dir = data_dir();
-        spawn(async move {
+        spawn_updater_task(async move {
             let loaded = run_off_engine(move || {
                 let prefs = UpdaterPrefs::load_from(dir.as_deref());
                 let packaged = read_packaged_config();
@@ -1004,7 +1124,7 @@ mod engine {
 
         // 3. Schedule silent startup check (+15s) and periodic 4h checks (never during screenshot runs).
         if std::env::var_os("OARCHAT_SCREENSHOT_SCENARIO").is_none() {
-            spawn(async move {
+            spawn_updater_task(async move {
                 timer(Duration::from_secs(STARTUP_QUIET_CHECK_DELAY_SECS)).await;
                 check(store, false);
                 loop {
@@ -1052,148 +1172,170 @@ mod engine {
         }
     }
 
-    fn spawn_serialized_check(store: ClientStore, seq: u64, channel: DesktopUpdateChannel) {
-        let locale_tag = store.locale.get_untracked().code().to_string();
-        spawn(async move {
-            // Ensure packaged `nsh-updater.json` (and its pinned `publicKey`) is loaded
-            // before NSH invokes the update presenter or we make any installability decision.
-            ensure_packaged_config_loaded(store).await;
+    async fn run_check_body(store: ClientStore, seq: u64, locale_tag: String) {
+        // Ensure packaged `nsh-updater.json` (and its pinned `publicKey`) is loaded
+        // before verifying the manifest or invoking NSH's native update prompt.
+        ensure_packaged_config_loaded(store).await;
 
-            let cur_state = store.desktop_update_state.get_untracked();
-            let still_active = !is_download_or_install_active(&cur_state)
-                && global::<UpdaterRuntime>().with_untracked(|rt| {
-                    rt.coordinator
-                        .in_flight
-                        .as_ref()
-                        .is_some_and(|a| a.seq == seq && !a.superseded)
-                });
-            let signed_configured = runtime_signing_configured();
-            if should_invoke_nsh_prompt(signed_configured, still_active) {
-                let beta_avail = store.desktop_update_beta_available.get_untracked();
-                let mut opts = UpdatePromptOptions::default()
-                    .quiet(true)
-                    .locale(locale_tag.clone());
-                if channel == DesktopUpdateChannel::Beta && beta_avail {
-                    opts = opts.channel("beta");
-                }
-                prompt_for_update(opts).await;
-            }
+        let cur_state = store.desktop_update_state.get_untracked();
+        let Some(active_channel) = global::<UpdaterRuntime>().with_untracked(|rt| {
+            rt.coordinator
+                .should_run_readonly_manifest_check(seq, &cur_state)
+        }) else {
+            return;
+        };
 
-            let cur_state = store.desktop_update_state.get_untracked();
-            let manifest_channel = global::<UpdaterRuntime>().with_untracked(|rt| {
-                if signed_configured {
-                    rt.coordinator.should_run_manual_fallback(seq, &cur_state)
-                } else {
-                    rt.coordinator
-                        .should_run_readonly_manifest_check(seq, &cur_state)
-                }
-            });
-            if let Some(fallback_channel) = manifest_channel {
-                // Either unsigned/read-only client (never enters NSH prompt/download flow)
-                // OR signed manual check that did not hit presenter: inspect GitHub Releases
-                // manifest directly to surface release page / UpToDate / error cleanly.
-                let cfg = effective_config_for_channel(store, fallback_channel);
-                let current_version = cfg.version.clone();
-                let signed = cfg.public_key.is_some();
-                let outcome = inspect_manifest_via_fetch(cfg, locale_tag).await;
-                let cur_state = store.desktop_update_state.get_untracked();
-                let commit_manual = global::<UpdaterRuntime>().with_untracked(|rt| {
-                    rt.coordinator.can_commit_manifest_result(seq, &cur_state)
-                });
-                if let Some(is_manual) = commit_manual {
-                    match outcome {
-                        ManifestOutcome::UpToDate => {
-                            if is_manual {
-                                store
-                                    .desktop_update_state
-                                    .set(DesktopUpdateState::UpToDate {
-                                        current_version: current_version.clone(),
-                                    });
-                                if !is_on_settings_about(store) {
-                                    store.show_toast(
-                                        store.tr_args(
-                                            "updaterToastUpToDate",
-                                            &[("version", &current_version)],
-                                        ),
-                                        OpsToastTone::Info,
-                                    );
-                                }
-                            }
-                        }
-                        ManifestOutcome::Available(avail) => {
-                            let parsed_notes = parse_notes_off_engine(avail.notes.clone()).await;
-                            let cur_state_now = store.desktop_update_state.get_untracked();
-                            let still_manual = global::<UpdaterRuntime>().with_untracked(|rt| {
-                                rt.coordinator
-                                    .can_commit_manifest_result(seq, &cur_state_now)
-                            });
-                            if let Some(is_manual_now) = still_manual {
-                                let is_delta = avail.delta.is_some();
-                                let download_size =
-                                    avail.delta.as_ref().map(|d| d.size).or(avail.size);
-                                let info = DesktopUpdateInfo {
-                                    version: avail.version,
-                                    current_version,
-                                    notes: avail.notes,
-                                    parsed_notes,
-                                    url: safe_fallback_url(Some(&avail.url), signed),
-                                    can_install: false,
-                                    is_signed: signed,
-                                    is_delta,
-                                    download_size,
-                                    platform_label: desktop_platform_label(),
-                                };
-                                let skipped = store.desktop_update_skipped_version.get_untracked();
-                                if !is_manual_now
-                                    && skipped.as_deref() == Some(info.version.as_str())
-                                {
-                                    store
-                                        .desktop_update_state
-                                        .set(DesktopUpdateState::Skipped(info));
-                                } else {
-                                    batch(|| {
-                                        store.desktop_update_sidebar_dismissed.set(false);
-                                        store
-                                            .desktop_update_state
-                                            .set(DesktopUpdateState::Available(info));
-                                        if is_manual_now {
-                                            store.overlay.set(Some(Ov::DesktopUpdateDialog));
-                                        }
-                                    });
-                                }
-                            }
-                        }
-                        ManifestOutcome::Error(err) => {
-                            if is_manual {
-                                store.desktop_update_state.set(DesktopUpdateState::Failed {
-                                    info: None,
-                                    message: err.clone(),
-                                    fallback_url: GITHUB_RELEASES_URL.to_string(),
-                                });
-                                if !is_on_settings_about(store) {
-                                    store.show_toast(
-                                        store
-                                            .tr_args("updaterToastCheckFailed", &[("error", &err)]),
-                                        OpsToastTone::Error,
-                                    );
-                                }
-                            }
-                        }
+        // 1. Fetch & cryptographically verify `latest.json` (+ `latest.json.sig` when
+        //    `publicKey` is pinned) ONCE with a bounded timeout.
+        //    - UpToDate: finishes in a single network pass (no redundant second fetch).
+        //    - Error / Timeout: surfaces cleanly within `UPDATE_MANIFEST_FETCH_TIMEOUT_SECS`.
+        //    - Available: invokes NSH `prompt_for_update` only on signed builds when a
+        //      newer release actually exists to stage/install.
+        let cfg = effective_config_for_channel(store, active_channel);
+        let current_version = cfg.version.clone();
+        let signed_configured = runtime_signing_configured();
+        let signed = cfg.public_key.is_some();
+        let timeout_msg = store.tr("updaterErrorTimeout");
+        let outcome = inspect_manifest_via_fetch(cfg, locale_tag.clone(), timeout_msg).await;
+
+        let cur_state = store.desktop_update_state.get_untracked();
+        let Some(is_manual) = global::<UpdaterRuntime>()
+            .with_untracked(|rt| rt.coordinator.can_commit_manifest_result(seq, &cur_state))
+        else {
+            return;
+        };
+
+        match outcome {
+            ManifestOutcome::UpToDate => {
+                if is_manual {
+                    store
+                        .desktop_update_state
+                        .set(DesktopUpdateState::UpToDate {
+                            current_version: current_version.clone(),
+                        });
+                    if !is_on_settings_about(store) {
+                        store.show_toast(
+                            store.tr_args("updaterToastUpToDate", &[("version", &current_version)]),
+                            OpsToastTone::Info,
+                        );
                     }
                 }
             }
+            ManifestOutcome::Error(err) => {
+                if is_manual {
+                    store.desktop_update_state.set(DesktopUpdateState::Failed {
+                        info: None,
+                        message: err.clone(),
+                        fallback_url: GITHUB_RELEASES_URL.to_string(),
+                    });
+                    if !is_on_settings_about(store) {
+                        store.show_toast(
+                            store.tr_args("updaterToastCheckFailed", &[("error", &err)]),
+                            OpsToastTone::Error,
+                        );
+                    }
+                }
+            }
+            ManifestOutcome::Available(avail) => {
+                let parsed_notes = parse_notes_off_engine(avail.notes.clone()).await;
+                let is_delta = avail.delta.is_some();
+                let download_size = avail.delta.as_ref().map(|d| d.size).or(avail.size);
+                let safe_url = safe_fallback_url(Some(&avail.url), signed);
+
+                let cur_state_now = store.desktop_update_state.get_untracked();
+                let still_active = !is_download_or_install_active(&cur_state_now)
+                    && global::<UpdaterRuntime>().with_untracked(|rt| {
+                        rt.coordinator
+                            .in_flight
+                            .as_ref()
+                            .is_some_and(|a| a.seq == seq && !a.superseded && !a.presented)
+                    });
+
+                if should_invoke_nsh_prompt(signed_configured, still_active) {
+                    global::<UpdaterRuntime>().update(|rt| {
+                        rt.prefetched_meta = Some(PrefetchedReleaseMeta {
+                            version: avail.version.clone(),
+                            is_delta,
+                            download_size,
+                            parsed_notes: parsed_notes.clone(),
+                            url: Some(safe_url.clone()),
+                        });
+                    });
+                    let beta_avail = store.desktop_update_beta_available.get_untracked();
+                    let mut opts = UpdatePromptOptions::default()
+                        .quiet(true)
+                        .locale(locale_tag);
+                    if active_channel == DesktopUpdateChannel::Beta && beta_avail {
+                        opts = opts.channel("beta");
+                    }
+                    let _ = with_timeout(
+                        Duration::from_secs(UPDATE_PROMPT_TIMEOUT_SECS),
+                        prompt_for_update(opts),
+                    )
+                    .await;
+                    global::<UpdaterRuntime>().update(|rt| {
+                        rt.prefetched_meta = None;
+                    });
+                }
+
+                // Commit the verified read-only `Available` result when unsigned or if
+                // `prompt_for_update` timed out / did not invoke the presenter.
+                let cur_state_after = store.desktop_update_state.get_untracked();
+                let still_manual = global::<UpdaterRuntime>().with_untracked(|rt| {
+                    rt.coordinator
+                        .can_commit_manifest_result(seq, &cur_state_after)
+                });
+                if let Some(is_manual_now) = still_manual {
+                    let info = DesktopUpdateInfo {
+                        version: avail.version,
+                        current_version,
+                        notes: avail.notes,
+                        parsed_notes,
+                        url: safe_url,
+                        can_install: false,
+                        is_signed: signed,
+                        is_delta,
+                        download_size,
+                        platform_label: desktop_platform_label(),
+                    };
+                    let skipped = store.desktop_update_skipped_version.get_untracked();
+                    if !is_manual_now && skipped.as_deref() == Some(info.version.as_str()) {
+                        store
+                            .desktop_update_state
+                            .set(DesktopUpdateState::Skipped(info));
+                    } else {
+                        batch(|| {
+                            store.desktop_update_sidebar_dismissed.set(false);
+                            store
+                                .desktop_update_state
+                                .set(DesktopUpdateState::Available(info));
+                            if is_manual_now {
+                                store.overlay.set(Some(Ov::DesktopUpdateDialog));
+                            }
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    fn spawn_serialized_check(store: ClientStore, seq: u64, _channel: DesktopUpdateChannel) {
+        let locale_tag = store.locale.get_untracked().code().to_string();
+        spawn_updater_task(async move {
+            run_check_body(store, seq, locale_tag).await;
 
             let mut finished = (false, None);
             global::<UpdaterRuntime>().update(|rt| {
                 finished = rt.coordinator.finish_check(seq);
             });
-            let (was_superseded, next_pending) = finished;
+            let (_was_superseded, next_pending) = finished;
             let cur_state = store.desktop_update_state.get_untracked();
             if let Some(pending) = next_pending
                 && !is_download_or_install_active(&cur_state)
             {
                 check_on_channel(store, pending.manual, pending.channel);
-            } else if was_superseded && matches!(cur_state, DesktopUpdateState::Checking) {
+            } else if matches!(cur_state, DesktopUpdateState::Checking) {
+                // Guarantee a completed check can never strand the UI in `Checking`.
                 store.desktop_update_state.set(DesktopUpdateState::Idle);
             }
         });
@@ -1248,7 +1390,7 @@ mod engine {
         store
             .desktop_update_state
             .set(DesktopUpdateState::Installing(info.clone()));
-        spawn(async move {
+        spawn_updater_task(async move {
             if let Err(err) = prompt.install_and_restart().await {
                 store.desktop_update_state.set(DesktopUpdateState::Failed {
                     info: Some(info),
@@ -1267,7 +1409,7 @@ mod engine {
         let signed = runtime_signing_configured();
         let url = safe_fallback_url(explicit, signed);
         store.show_toast(store.tr("updaterToastOpeningGithub"), OpsToastTone::Info);
-        spawn(async move {
+        spawn_updater_task(async move {
             let _ = open_url(url).await;
         });
     }
@@ -2425,368 +2567,265 @@ pub fn desktop_updater_settings_card(store: ClientStore, narrow_row: bool, compa
     if !is_desktop_updater_active() {
         return view();
     }
-    let vp = store.viewport.get();
-    let _loc = store.locale.get();
-    let st = store.desktop_update_state.get();
-    let cur_ver = store.desktop_app_version.get();
-    let beta_avail = store.desktop_update_beta_available.get();
-    let channel = store.desktop_update_channel.get();
+    view().w_full().child(dynamic(move || {
+        let vp = store.viewport.get();
+        let _loc = store.locale.get();
+        let st = store.desktop_update_state.get();
+        let cur_ver = store.desktop_app_version.get();
+        let beta_avail = store.desktop_update_beta_available.get();
+        let channel = store.desktop_update_channel.get();
 
-    let title_sz = if narrow_row { 15.0 } else { 13.5 };
-    let desc_sz = if narrow_row { 13.0 } else { 11.5 };
-    let desc_lh = if narrow_row { 19.0 } else { 18.0 };
+        let title_sz = if narrow_row { 15.0 } else { 13.5 };
+        let desc_sz = if narrow_row { 13.0 } else { 11.5 };
+        let desc_lh = if narrow_row { 19.0 } else { 18.0 };
 
-    let (pill_label, pill_tone, desc_text, show_notes_btn, pri_spec, progress_meta) = match &st {
-        DesktopUpdateState::Idle => (
-            None,
-            StatusPillTone::Neutral,
-            store.tr("updaterSettingsDescIdle"),
-            false,
-            Some((
-                store.tr("updaterSettingsCheckBtn"),
-                BVar::Secondary,
-                true,
-                0u8,
-            )),
-            None,
-        ),
-        DesktopUpdateState::Checking => (
-            Some(store.tr("updaterSettingsStatusChecking")),
-            StatusPillTone::Neutral,
-            store.tr("updaterSettingsDescChecking"),
-            false,
-            Some((
-                store.tr("updaterSettingsCheckingBtn"),
-                BVar::Secondary,
+        let (pill_label, pill_tone, desc_text, show_notes_btn, pri_spec, progress_meta) = match &st
+        {
+            DesktopUpdateState::Idle => (
+                None,
+                StatusPillTone::Neutral,
+                store.tr("updaterSettingsDescIdle"),
                 false,
-                0u8,
-            )),
-            None,
-        ),
-        DesktopUpdateState::UpToDate { .. } => (
-            Some(store.tr("updaterSettingsStatusUpToDate")),
-            StatusPillTone::Green,
-            store.tr("updaterSettingsDescUpToDate"),
-            false,
-            Some((
-                store.tr("updaterSettingsCheckBtn"),
-                BVar::Secondary,
-                true,
-                0u8,
-            )),
-            None,
-        ),
-        DesktopUpdateState::Available(info) => (
-            Some(store.tr_args(
-                "updaterSettingsStatusAvailable",
-                &[("version", &info.version)],
-            )),
-            StatusPillTone::Accent,
-            store.tr_args(
-                "updaterSettingsDescAvailable",
-                &[("version", &info.version)],
+                Some((
+                    store.tr("updaterSettingsCheckBtn"),
+                    BVar::Secondary,
+                    true,
+                    0u8,
+                )),
+                None,
             ),
-            true,
-            Some((
-                store.tr(if info.can_install {
-                    "updaterActionDownloadInstall"
-                } else {
-                    "updaterActionOpenGithub"
-                }),
-                BVar::Primary,
-                true,
-                1u8,
-            )),
-            None,
-        ),
-        DesktopUpdateState::Downloading {
-            info,
-            received,
-            total,
-        } => {
-            let pct = download_percent(*received, *total);
-            let pill = match pct {
-                Some(p) => store.tr_args(
-                    "updaterSettingsStatusDownloading",
-                    &[("pct", &p.to_string())],
-                ),
-                None => store.tr("updaterSettingsStatusDownloadingPlain"),
-            };
-            let bytes_lbl = match (total, pct) {
-                (Some(tot), Some(p)) => format!(
-                    "{} / {} · {}%",
-                    format_update_bytes(*received),
-                    format_update_bytes(*tot),
-                    p
-                ),
-                _ => format_update_bytes(*received),
-            };
-            let prog_lbl = store.tr_args(
-                "updaterSettingsProgressLabel",
-                &[("current", &info.current_version), ("next", &info.version)],
-            );
-            (
-                Some(pill),
+            DesktopUpdateState::Checking => (
+                Some(store.tr("updaterSettingsStatusChecking")),
+                StatusPillTone::Neutral,
+                store.tr("updaterSettingsDescChecking"),
+                false,
+                Some((
+                    store.tr("updaterSettingsCheckingBtn"),
+                    BVar::Secondary,
+                    false,
+                    0u8,
+                )),
+                None,
+            ),
+            DesktopUpdateState::UpToDate { .. } => (
+                Some(store.tr("updaterSettingsStatusUpToDate")),
+                StatusPillTone::Green,
+                store.tr("updaterSettingsDescUpToDate"),
+                false,
+                Some((
+                    store.tr("updaterSettingsCheckBtn"),
+                    BVar::Secondary,
+                    true,
+                    0u8,
+                )),
+                None,
+            ),
+            DesktopUpdateState::Available(info) => (
+                Some(store.tr_args(
+                    "updaterSettingsStatusAvailable",
+                    &[("version", &info.version)],
+                )),
                 StatusPillTone::Accent,
-                store.tr("updaterSettingsDescDownloading"),
-                false,
-                None,
-                Some((prog_lbl, bytes_lbl, pct.unwrap_or(20))),
-            )
-        }
-        DesktopUpdateState::ReadyToRestart(info) => (
-            Some(store.tr_args("updaterSettingsStatusReady", &[("version", &info.version)])),
-            StatusPillTone::Green,
-            store.tr_args("updaterSettingsDescReady", &[("version", &info.version)]),
-            true,
-            Some((store.tr("updaterActionRestart"), BVar::Primary, true, 2u8)),
-            None,
-        ),
-        DesktopUpdateState::Installing(info) => (
-            Some(store.tr_args("updaterSettingsStatusReady", &[("version", &info.version)])),
-            StatusPillTone::Green,
-            store.tr("updaterActionInstalling"),
-            false,
-            Some((
-                store.tr("updaterActionInstalling"),
-                BVar::Primary,
-                false,
-                2u8,
-            )),
-            None,
-        ),
-        DesktopUpdateState::Skipped(info) => (
-            Some(store.tr_args(
-                "updaterSettingsStatusSkipped",
-                &[("version", &info.version)],
-            )),
-            StatusPillTone::Neutral,
-            store.tr_args("updaterSettingsDescSkipped", &[("version", &info.version)]),
-            true,
-            Some((
-                if info.can_install {
-                    store.tr_args(
-                        "updaterSettingsInstallSkippedBtn",
-                        &[("version", &info.version)],
-                    )
-                } else {
-                    store.tr("updaterActionOpenGithub")
-                },
-                BVar::Secondary,
-                true,
-                1u8,
-            )),
-            None,
-        ),
-        DesktopUpdateState::Failed { message, .. } => (
-            Some(store.tr("updaterSettingsStatusError")),
-            StatusPillTone::Error,
-            store.tr_args("updaterSettingsDescError", &[("error", message)]),
-            false,
-            Some((store.tr("updaterActionRetry"), BVar::Secondary, true, 0u8)),
-            None,
-        ),
-    };
-
-    let mut title_row = ui_row(8.0)
-        .items_center()
-        .flex_wrap()
-        .child(tm(store.tr("updaterSettingsAppName"), title_sz, P::ink()).line_height(px(22.0)))
-        .child(status_pill(
-            "about-update-current-version-pill",
-            format!("v{cur_ver}"),
-            StatusPillTone::Neutral,
-        ));
-    if let Some(pl) = pill_label {
-        title_row = title_row.child(status_pill("about-update-status-pill", pl, pill_tone));
-    }
-
-    let info_col = ui_col(3.0)
-        .flex_1()
-        .min_w(px(0.0))
-        .child(title_row)
-        .child(tc(desc_text, desc_sz, P::ink3()).line_height(px(desc_lh)));
-
-    let mut actions = ui_row(8.0).flex_shrink_0().items_center();
-    if matches!(st, DesktopUpdateState::Failed { .. }) {
-        actions = actions.child(oarchat_action_button(
-            "about-update-github-btn",
-            None,
-            store.t("updaterActionOpenGithub"),
-            BVar::Secondary,
-            vp,
-            true,
-            false,
-            false,
-            move || open_github_releases_fallback(store),
-        ));
-    } else if show_notes_btn {
-        actions = actions.child(oarchat_action_button(
-            "about-update-notes-btn",
-            None,
-            store.t("updaterSettingsViewNotesBtn"),
-            BVar::Secondary,
-            vp,
-            true,
-            false,
-            false,
-            move || store.overlay.set(Some(Ov::DesktopUpdateDialog)),
-        ));
-    }
-    if let Some((lbl, var, enabled, action_kind)) = pri_spec {
-        actions = actions.child(dynamic(move || {
-            let eff_var = if var == BVar::Primary && store.overlay.get().is_some() {
-                BVar::Secondary
-            } else {
-                var
-            };
-            oarchat_action_button(
-                "about-update-primary-btn",
-                None,
-                lbl.clone(),
-                eff_var,
-                vp,
-                enabled,
-                compact,
-                false,
-                move || match action_kind {
-                    1 => start_update_download(store),
-                    2 => install_and_restart_update(store),
-                    _ => check_for_updates(store, true),
-                },
-            )
-        }));
-    }
-
-    let top_row = if compact {
-        ui_col(12.0)
-            .test_id("about-update-status-row")
-            .w_full()
-            .px(px(16.0))
-            .py(px(14.0))
-            .child(info_col)
-            .child(actions)
-    } else {
-        ui_row(12.0)
-            .test_id("about-update-status-row")
-            .w_full()
-            .min_h(px(64.0))
-            .px(px(16.0))
-            .py(px(12.0))
-            .items_center()
-            .justify_between()
-            .child(info_col)
-            .child(actions)
-    };
-
-    // Row 2: Auto-download & install on quit switch
-    let auto_row = ui_row(12.0)
-        .test_id("about-update-auto-row")
-        .w_full()
-        .min_h(px(58.0))
-        .px(px(16.0))
-        .py(px(12.0))
-        .items_center()
-        .justify_between()
-        .child(
-            ui_col(2.0)
-                .flex_1()
-                .min_w(px(0.0))
-                .child(
-                    tm(store.tr("updaterSettingsAutoTitle"), title_sz, P::ink())
-                        .line_height(px(22.0)),
-                )
-                .child(
-                    tc(store.tr("updaterSettingsAutoDesc"), desc_sz, P::ink3())
-                        .line_height(px(desc_lh)),
+                store.tr_args(
+                    "updaterSettingsDescAvailable",
+                    &[("version", &info.version)],
                 ),
-        )
-        .child(oarchat_switch(
-            "about-update-auto-switch",
-            store.desktop_update_auto_download,
-            move |next| set_auto_download_pref(store, next),
-        ));
+                true,
+                Some((
+                    store.tr(if info.can_install {
+                        "updaterActionDownloadInstall"
+                    } else {
+                        "updaterActionOpenGithub"
+                    }),
+                    BVar::Primary,
+                    true,
+                    1u8,
+                )),
+                None,
+            ),
+            DesktopUpdateState::Downloading {
+                info,
+                received,
+                total,
+            } => {
+                let pct = download_percent(*received, *total);
+                let pill = match pct {
+                    Some(p) => store.tr_args(
+                        "updaterSettingsStatusDownloading",
+                        &[("pct", &p.to_string())],
+                    ),
+                    None => store.tr("updaterSettingsStatusDownloadingPlain"),
+                };
+                let bytes_lbl = match (total, pct) {
+                    (Some(tot), Some(p)) => format!(
+                        "{} / {} · {}%",
+                        format_update_bytes(*received),
+                        format_update_bytes(*tot),
+                        p
+                    ),
+                    _ => format_update_bytes(*received),
+                };
+                let prog_lbl = store.tr_args(
+                    "updaterSettingsProgressLabel",
+                    &[("current", &info.current_version), ("next", &info.version)],
+                );
+                (
+                    Some(pill),
+                    StatusPillTone::Accent,
+                    store.tr("updaterSettingsDescDownloading"),
+                    false,
+                    None,
+                    Some((prog_lbl, bytes_lbl, pct.unwrap_or(20))),
+                )
+            }
+            DesktopUpdateState::ReadyToRestart(info) => (
+                Some(store.tr_args("updaterSettingsStatusReady", &[("version", &info.version)])),
+                StatusPillTone::Green,
+                store.tr_args("updaterSettingsDescReady", &[("version", &info.version)]),
+                true,
+                Some((store.tr("updaterActionRestart"), BVar::Primary, true, 2u8)),
+                None,
+            ),
+            DesktopUpdateState::Installing(info) => (
+                Some(store.tr_args("updaterSettingsStatusReady", &[("version", &info.version)])),
+                StatusPillTone::Green,
+                store.tr("updaterActionInstalling"),
+                false,
+                Some((
+                    store.tr("updaterActionInstalling"),
+                    BVar::Primary,
+                    false,
+                    2u8,
+                )),
+                None,
+            ),
+            DesktopUpdateState::Skipped(info) => (
+                Some(store.tr_args(
+                    "updaterSettingsStatusSkipped",
+                    &[("version", &info.version)],
+                )),
+                StatusPillTone::Neutral,
+                store.tr_args("updaterSettingsDescSkipped", &[("version", &info.version)]),
+                true,
+                Some((
+                    if info.can_install {
+                        store.tr_args(
+                            "updaterSettingsInstallSkippedBtn",
+                            &[("version", &info.version)],
+                        )
+                    } else {
+                        store.tr("updaterActionOpenGithub")
+                    },
+                    BVar::Secondary,
+                    true,
+                    1u8,
+                )),
+                None,
+            ),
+            DesktopUpdateState::Failed { message, .. } => (
+                Some(store.tr("updaterSettingsStatusError")),
+                StatusPillTone::Error,
+                store.tr_args("updaterSettingsDescError", &[("error", message)]),
+                false,
+                Some((store.tr("updaterActionRetry"), BVar::Secondary, true, 0u8)),
+                None,
+            ),
+        };
 
-    let mut card = view()
-        .test_id("about-software-updates-card")
-        .w_full()
-        .rounded(px(R::MD))
-        .bg(P::surface())
-        .border_1()
-        .border_color(P::line())
-        .overflow_hidden()
-        .flex_col()
-        .child(top_row);
+        let mut title_row = ui_row(8.0)
+            .items_center()
+            .flex_wrap()
+            .child(tm(store.tr("updaterSettingsAppName"), title_sz, P::ink()).line_height(px(22.0)))
+            .child(status_pill(
+                "about-update-current-version-pill",
+                format!("v{cur_ver}"),
+                StatusPillTone::Neutral,
+            ));
+        if let Some(pl) = pill_label {
+            title_row = title_row.child(status_pill("about-update-status-pill", pl, pill_tone));
+        }
 
-    if let Some((prog_lbl, bytes_lbl, pct)) = progress_meta {
-        card = card.child(
-            ui_col(6.0)
-                .test_id("about-update-progress-strip")
+        let info_col = ui_col(3.0)
+            .flex_1()
+            .min_w(px(0.0))
+            .child(title_row)
+            .child(tc(desc_text, desc_sz, P::ink3()).line_height(px(desc_lh)));
+
+        let mut actions = ui_row(8.0).flex_shrink_0().items_center();
+        if matches!(st, DesktopUpdateState::Failed { .. }) {
+            actions = actions.child(oarchat_action_button(
+                "about-update-github-btn",
+                None,
+                store.t("updaterActionOpenGithub"),
+                BVar::Secondary,
+                vp,
+                true,
+                false,
+                false,
+                move || open_github_releases_fallback(store),
+            ));
+        } else if show_notes_btn {
+            actions = actions.child(oarchat_action_button(
+                "about-update-notes-btn",
+                None,
+                store.t("updaterSettingsViewNotesBtn"),
+                BVar::Secondary,
+                vp,
+                true,
+                false,
+                false,
+                move || store.overlay.set(Some(Ov::DesktopUpdateDialog)),
+            ));
+        }
+        if let Some((lbl, var, enabled, action_kind)) = pri_spec {
+            actions = actions.child(dynamic(move || {
+                let eff_var = if var == BVar::Primary && store.overlay.get().is_some() {
+                    BVar::Secondary
+                } else {
+                    var
+                };
+                oarchat_action_button(
+                    "about-update-primary-btn",
+                    None,
+                    lbl.clone(),
+                    eff_var,
+                    vp,
+                    enabled,
+                    compact,
+                    false,
+                    move || match action_kind {
+                        1 => start_update_download(store),
+                        2 => install_and_restart_update(store),
+                        _ => check_for_updates(store, true),
+                    },
+                )
+            }));
+        }
+
+        let top_row = if compact {
+            ui_col(12.0)
+                .test_id("about-update-status-row")
                 .w_full()
                 .px(px(16.0))
+                .py(px(14.0))
+                .child(info_col)
+                .child(actions)
+        } else {
+            ui_row(12.0)
+                .test_id("about-update-status-row")
+                .w_full()
+                .min_h(px(64.0))
+                .px(px(16.0))
                 .py(px(12.0))
-                .bg(P::subtle())
-                .border_t_1()
-                .border_color(P::line())
-                .child(
-                    ui_row(8.0)
-                        .w_full()
-                        .justify_between()
-                        .child(tc(prog_lbl, 12.0, P::ink2()))
-                        .child(tm(bytes_lbl, 11.5, P::ink3()).tabular_nums()),
-                )
-                .child(progress_bar_track(pct)),
-        );
-    }
-
-    card = card
-        .child(view().w_full().pl(px(16.0)).child(ui_divider()))
-        .child(auto_row);
-
-    // Optional Row 3: Stable / Beta channel segmented control (shown whenever beta channel is declared)
-    if beta_avail {
-        let seg_btn = |tid: &'static str, ch: DesktopUpdateChannel, lbl_key: &'static str| {
-            let active = channel == ch;
-            let b = ui_pressable(tid, move || set_update_channel_pref(store, ch))
-                .h(px(28.0))
-                .px(px(10.0))
-                .rounded(px(R::XS))
-                .bg(if active {
-                    P::surface()
-                } else {
-                    P::transparent()
-                })
                 .items_center()
-                .justify_center()
-                .child(tm(
-                    store.tr(lbl_key),
-                    12.0,
-                    if active { P::ink() } else { P::ink3() },
-                ));
-            if active {
-                b.border_1().border_color(P::line()).shadow_2xs()
-            } else {
-                with_row_press_feedback_touch(b, vp.is_touch)
-            }
+                .justify_between()
+                .child(info_col)
+                .child(actions)
         };
-        let seg = ui_row(2.0)
-            .p(px(2.0))
-            .rounded(px(R::SM))
-            .bg(P::subtle())
-            .border_1()
-            .border_color(P::line())
-            .child(seg_btn(
-                "about-update-channel-stable",
-                DesktopUpdateChannel::Stable,
-                "updaterSettingsChannelStable",
-            ))
-            .child(seg_btn(
-                "about-update-channel-beta",
-                DesktopUpdateChannel::Beta,
-                "updaterSettingsChannelBeta",
-            ));
-        let ch_row = ui_row(12.0)
-            .test_id("about-update-channel-row")
+
+        // Row 2: Auto-download & install on quit switch
+        let auto_row = ui_row(12.0)
+            .test_id("about-update-auto-row")
             .w_full()
             .min_h(px(58.0))
             .px(px(16.0))
@@ -2798,28 +2837,134 @@ pub fn desktop_updater_settings_card(store: ClientStore, narrow_row: bool, compa
                     .flex_1()
                     .min_w(px(0.0))
                     .child(
-                        tm(store.tr("updaterSettingsChannelTitle"), title_sz, P::ink())
+                        tm(store.tr("updaterSettingsAutoTitle"), title_sz, P::ink())
                             .line_height(px(22.0)),
                     )
                     .child(
-                        tc(store.tr("updaterSettingsChannelDesc"), desc_sz, P::ink3())
+                        tc(store.tr("updaterSettingsAutoDesc"), desc_sz, P::ink3())
                             .line_height(px(desc_lh)),
                     ),
             )
-            .child(seg);
+            .child(oarchat_switch(
+                "about-update-auto-switch",
+                store.desktop_update_auto_download,
+                move |next| set_auto_download_pref(store, next),
+            ));
+
+        let mut card = view()
+            .test_id("about-software-updates-card")
+            .w_full()
+            .rounded(px(R::MD))
+            .bg(P::surface())
+            .border_1()
+            .border_color(P::line())
+            .overflow_hidden()
+            .flex_col()
+            .child(top_row);
+
+        if let Some((prog_lbl, bytes_lbl, pct)) = progress_meta {
+            card = card.child(
+                ui_col(6.0)
+                    .test_id("about-update-progress-strip")
+                    .w_full()
+                    .px(px(16.0))
+                    .py(px(12.0))
+                    .bg(P::subtle())
+                    .border_t_1()
+                    .border_color(P::line())
+                    .child(
+                        ui_row(8.0)
+                            .w_full()
+                            .justify_between()
+                            .child(tc(prog_lbl, 12.0, P::ink2()))
+                            .child(tm(bytes_lbl, 11.5, P::ink3()).tabular_nums()),
+                    )
+                    .child(progress_bar_track(pct)),
+            );
+        }
+
         card = card
             .child(view().w_full().pl(px(16.0)).child(ui_divider()))
-            .child(ch_row);
-    }
+            .child(auto_row);
 
-    ui_col(8.0)
-        .w_full()
-        .child(tsb(
-            store.tr("updaterSettingsSectionTitle"),
-            T::CAPTION,
-            P::ink3(),
-        ))
-        .child(card)
+        // Optional Row 3: Stable / Beta channel segmented control (shown whenever beta channel is declared)
+        if beta_avail {
+            let seg_btn = |tid: &'static str, ch: DesktopUpdateChannel, lbl_key: &'static str| {
+                let active = channel == ch;
+                let b = ui_pressable(tid, move || set_update_channel_pref(store, ch))
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .rounded(px(R::XS))
+                    .bg(if active {
+                        P::surface()
+                    } else {
+                        P::transparent()
+                    })
+                    .items_center()
+                    .justify_center()
+                    .child(tm(
+                        store.tr(lbl_key),
+                        12.0,
+                        if active { P::ink() } else { P::ink3() },
+                    ));
+                if active {
+                    b.border_1().border_color(P::line()).shadow_2xs()
+                } else {
+                    with_row_press_feedback_touch(b, vp.is_touch)
+                }
+            };
+            let seg = ui_row(2.0)
+                .p(px(2.0))
+                .rounded(px(R::SM))
+                .bg(P::subtle())
+                .border_1()
+                .border_color(P::line())
+                .child(seg_btn(
+                    "about-update-channel-stable",
+                    DesktopUpdateChannel::Stable,
+                    "updaterSettingsChannelStable",
+                ))
+                .child(seg_btn(
+                    "about-update-channel-beta",
+                    DesktopUpdateChannel::Beta,
+                    "updaterSettingsChannelBeta",
+                ));
+            let ch_row = ui_row(12.0)
+                .test_id("about-update-channel-row")
+                .w_full()
+                .min_h(px(58.0))
+                .px(px(16.0))
+                .py(px(12.0))
+                .items_center()
+                .justify_between()
+                .child(
+                    ui_col(2.0)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(
+                            tm(store.tr("updaterSettingsChannelTitle"), title_sz, P::ink())
+                                .line_height(px(22.0)),
+                        )
+                        .child(
+                            tc(store.tr("updaterSettingsChannelDesc"), desc_sz, P::ink3())
+                                .line_height(px(desc_lh)),
+                        ),
+                )
+                .child(seg);
+            card = card
+                .child(view().w_full().pl(px(16.0)).child(ui_divider()))
+                .child(ch_row);
+        }
+
+        ui_col(8.0)
+            .w_full()
+            .child(tsb(
+                store.tr("updaterSettingsSectionTitle"),
+                T::CAPTION,
+                P::ink3(),
+            ))
+            .child(card)
+    }))
 }
 
 #[cfg(all(
@@ -3322,5 +3467,213 @@ mod tests {
             "latest skipped_version preference must win"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_card_manual_check_survives_owner_disposal_and_never_sticks_in_checking() {
+        use nsh_engine::{EngineConfig, FetchEvent, FetchEvents, FetchTask, HttpHead, Network};
+        use nsh_testing::{Headless, windowed_root};
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use std::time::Duration;
+
+        struct NoopFetchTask;
+        impl FetchTask for NoopFetchTask {
+            fn send(&mut self, _: Vec<u8>) {}
+            fn finish(&mut self) {}
+            fn pause(&mut self, _: bool) {}
+            fn cancel(self: Box<Self>) {}
+        }
+
+        enum MockResponse {
+            OkJson(Vec<u8>),
+            Fail(&'static str),
+        }
+
+        struct MockUpdaterNetwork {
+            response: Arc<Mutex<MockResponse>>,
+            hits: Arc<AtomicUsize>,
+        }
+
+        impl Network for MockUpdaterNetwork {
+            fn fetch(
+                &self,
+                request: nsh_core::platform::HttpRequest,
+                mut events: FetchEvents,
+            ) -> Box<dyn FetchTask> {
+                self.hits.fetch_add(1, Ordering::SeqCst);
+                let reply = match &*self.response.lock().unwrap() {
+                    MockResponse::OkJson(bytes) => Ok(bytes.clone()),
+                    MockResponse::Fail(msg) => Err((*msg).to_string()),
+                };
+                let url = request.url;
+                // Deliver asynchronously after the reactive flush so the settings card's
+                // `dynamic` re-render disposes the clicked button's `Owner` while the
+                // HTTP request is in flight (the exact trigger that previously cancelled
+                // the updater task and permanently stranded the UI in `Checking`).
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(20));
+                    match reply {
+                        Ok(body) => {
+                            events(FetchEvent::Head(HttpHead {
+                                status: 200,
+                                status_text: "OK".into(),
+                                redirected: false,
+                                url,
+                                headers: vec![("content-type".into(), "application/json".into())],
+                            }));
+                            events(FetchEvent::Data(body));
+                            events(FetchEvent::End);
+                        }
+                        Err(err) => {
+                            events(FetchEvent::Failed(err));
+                        }
+                    }
+                });
+                Box::new(NoopFetchTask)
+            }
+        }
+
+        let platform = nsh_updater::platform();
+        let make_manifest = |ver: &str| {
+            serde_json::to_vec(&serde_json::json!({
+                "id": "com.omachat.omachatApp",
+                "version": ver,
+                "notes": format!("### Release {ver}\n- Fix stuck update check"),
+                "platforms": {
+                    platform.clone(): {
+                        "url": format!("https://github.com/{GITHUB_REPO}/releases/download/v{ver}/OarChat-{ver}-{platform}.tar.gz"),
+                        "sha256": "deadbeef",
+                        "size": 12_345_678
+                    }
+                }
+            }))
+            .unwrap()
+        };
+
+        let response = Arc::new(Mutex::new(MockResponse::OkJson(make_manifest("1.0.1"))));
+        let hits = Arc::new(AtomicUsize::new(0));
+
+        #[component]
+        fn SettingsCardManualCheckFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            store.desktop_app_version.set("1.0.1".into());
+            store.desktop_update_state.set(DesktopUpdateState::Idle);
+            store.overlay.set(None);
+            global::<engine::UpdaterRuntime>().update(|rt| {
+                rt.coordinator = engine::CheckCoordinator::default();
+                rt.packaged = None;
+                rt.packaged_loaded = true;
+                rt.prompt = None;
+            });
+
+            // Mount inside a `dynamic` that reads `desktop_update_state` (mirroring
+            // `settings_about`), so clicking `about-update-primary-btn` immediately
+            // disposes the button's `Owner` on the transition `Idle -> Checking`.
+            let card = dynamic(move || {
+                let _ = store.desktop_update_state.get();
+                desktop_updater_settings_card(store, false, false)
+            });
+            let state_probe = dynamic(move || {
+                let tag = match store.desktop_update_state.get() {
+                    DesktopUpdateState::Idle => "state:idle".to_string(),
+                    DesktopUpdateState::Checking => "state:checking".to_string(),
+                    DesktopUpdateState::UpToDate { current_version } => {
+                        format!("state:up_to_date:{current_version}")
+                    }
+                    DesktopUpdateState::Available(info) => {
+                        format!(
+                            "state:available:{}:overlay={}",
+                            info.version,
+                            matches!(store.overlay.get(), Some(Ov::DesktopUpdateDialog))
+                        )
+                    }
+                    DesktopUpdateState::Failed { message, .. } => {
+                        format!("state:failed:{message}")
+                    }
+                    other => format!("state:other:{other:?}"),
+                };
+                text(tag)
+            });
+
+            view()
+                .w(px(760.0))
+                .flex_col()
+                .gap(px(8.0))
+                .child(card)
+                .child(state_probe)
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<SettingsCardManualCheckFixture>());
+        cfg.environment.os = nsh_core::platform::Os::MacOs;
+        cfg.viewport = Size::new(Points(800.0), Points(480.0));
+        cfg.network = Some(Arc::new(MockUpdaterNetwork {
+            response: response.clone(),
+            hits: hits.clone(),
+        }));
+        let mut app = Headless::start(cfg).expect("start SettingsCardManualCheckFixture");
+        app.wait_for("text:state:idle").expect("initial idle state");
+
+        // 1. Click "Check for updates" when server returns v1.0.1 (already up to date).
+        //    Must survive Owner disposal and resolve to UpToDate in a single HTTP request.
+        app.press("id:about-update-primary-btn")
+            .expect("click Check for updates");
+        app.wait_for("text:state:up_to_date:1.0.1")
+            .expect("manual check must complete as UpToDate instead of hanging in Checking");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "up-to-date check must complete in a single manifest fetch"
+        );
+
+        // 2. Simulate network failure on retry: must transition cleanly to Failed and
+        //    keep Retry unlocked (not stuck in Checking).
+        *response.lock().unwrap() = MockResponse::Fail("simulated offline");
+        app.press("id:about-update-primary-btn")
+            .expect("click Check for updates again");
+        app.wait_for("text:state:failed:simulated offline")
+            .expect("failed check must surface error and unlock retry");
+        app.wait_for("id:about-update-github-btn")
+            .expect("GitHub fallback button shown on error");
+
+        // 3. Click Retry when server advertises v1.2.0: must resolve cleanly to Available
+        //    and open the DesktopUpdateDialog.
+        *response.lock().unwrap() = MockResponse::OkJson(make_manifest("1.2.0"));
+        app.press("id:about-update-primary-btn")
+            .expect("click Retry");
+        app.wait_for("text:state:available:1.2.0:overlay=true")
+            .expect("retry must complete as Available and open release dialog");
+    }
+
+    #[test]
+    fn with_timeout_aborts_stalled_future_and_resolves_ready_future() {
+        use nsh_engine::EngineConfig;
+        use nsh_testing::{Headless, windowed_root};
+        use std::time::Duration;
+
+        #[component]
+        fn TimeoutFixture() -> impl IntoElement {
+            let status = signal("running".to_string());
+            engine::spawn_updater_task(async move {
+                let immediate = engine::with_timeout(Duration::from_secs(5), async { 42u32 }).await;
+                assert_eq!(immediate, Ok(42));
+
+                let stalled =
+                    engine::with_timeout(Duration::from_millis(30), std::future::pending::<u32>())
+                        .await;
+                assert_eq!(stalled, Err(()));
+
+                status.set("timeout-ok".to_string());
+            });
+            view().child(text(move || status.get()))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<TimeoutFixture>());
+        cfg.viewport = Size::new(Points(320.0), Points(120.0));
+        let mut app = Headless::start(cfg).expect("start TimeoutFixture");
+        app.wait_for("text:timeout-ok")
+            .expect("with_timeout must resolve ready futures and time out stalled ones");
     }
 }

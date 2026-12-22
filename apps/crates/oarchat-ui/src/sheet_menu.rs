@@ -4,7 +4,7 @@ use crate::color::TideAdaptivePalette as P;
 use crate::controls::{ui_col, ui_pressable, ui_row, ui_txt};
 use crate::icons::{TideIcon, tide_icon};
 use crate::motion::{enter_modal_sheet, enter_popover, fade_backdrop};
-use crate::viewport_profile::ViewportProfile;
+use crate::viewport_profile::{FoldGeometry, ViewportProfile};
 use nsh_core::ScrollbarSetting;
 use nsh_core::geometry::relative;
 use nsh_core::keymap::When;
@@ -858,13 +858,42 @@ pub fn oarchat_bottom_sheet_overlay(
     if let Some(tid) = scrim_id.or(backdrop_id) {
         dismiss_zone = dismiss_zone.test_id(tid);
     }
-    let panel = oarchat_bottom_sheet_panel(spec, p, safe_insets, close_arc);
+    let fold_insets = computed(move || {
+        let win = window();
+        let w = if win.width.0.is_finite() && win.width.0 > 0.0 {
+            win.width.0
+        } else {
+            p.width
+        };
+        let h = win.height.0;
+        let fg = FoldGeometry::resolve(reserved_regions(), w, h);
+        let (sl, sr, _) = safe_insets();
+        let mut eff_p = p;
+        eff_p.width = w;
+        eff_p.chrome.safe_left = eff_p.chrome.safe_left.max(sl.max(0.0));
+        eff_p.chrome.safe_right = eff_p.chrome.safe_right.max(sr.max(0.0));
+        fg.modal_horizontal_insets(&eff_p, 0.0)
+    });
+    let panel = oarchat_bottom_sheet_panel(
+        spec,
+        p,
+        move || {
+            let (sl, sr, sb) = safe_insets();
+            // Outer wrapper already clears asymmetric side safe areas & Book Mode vertical hinge,
+            // so avoid double-padding horizontally inside the sheet panel when wrapper insets apply.
+            let (wl, wr, _) = fold_insets.get();
+            ((sl - wl).max(0.0), (sr - wr).max(0.0), sb)
+        },
+        close_arc,
+    );
 
     let mut wrap = view()
         .absolute()
         .inset_0()
         .flex_col()
         .items_center()
+        .pl(move || px(fold_insets.get().0))
+        .pr(move || px(fold_insets.get().1))
         .on_press(move |_: &()| close_wrap())
         .child(scrim_bg)
         .child(dismiss_zone)

@@ -1426,6 +1426,8 @@
   "settingsLanguageChineseHint": "中文界面",
   "settingsLanguageEnglishHint": "English interface",
   "settingsLanguageHint": "选择界面语言。更改立即生效。",
+  "settingsLanguageSystem": "跟随系统",
+  "settingsLanguageSystemHint": "自动匹配设备系统语言（当前：{lang}）",
   "settingsMembersActiveShort": "{date} 活跃",
   "settingsMembersAdminReadOnly": "管理员可以管理成员，但不能修改所有者或其他管理员。",
   "settingsMembersChangeRole": "修改角色",
@@ -2267,6 +2269,7 @@
   "updaterToastCheckFailed": "检查更新失败：{error}",
   "updaterToastOpeningGithub": "正在浏览器打开 GitHub Releases 下载页",
   "updaterToastInstallFailed": "安装更新失败：{error}",
+  "updaterErrorTimeout": "连接 GitHub Releases 超时，请检查网络或稍后重试。",
   "pinnedAtMeta": "置顶于 {time}",
   "pinnedCodeSnippetBadge": "代码片段",
   "pinnedViewOriginal": "查看原文",
@@ -2590,5 +2593,8 @@
   "filesSortName": "名称",
   "nshMemberLabel": "成员",
   "channels": "频道",
-  "meShortLabel": "我"
+  "meShortLabel": "我",
+  "sidebarToggleTooltip": "展开或收起频道栏",
+  "sidebarCloseTooltip": "收起频道栏",
+  "shortcutToggleSidebar": "展开 / 收起频道栏"
 }

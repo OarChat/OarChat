@@ -51,6 +51,7 @@ struct CatStub {
 #[derive(Clone, PartialEq, Eq)]
 struct SidebarStruct {
     compact: bool,
+    is_touch: bool,
     sections: Vec<CatStub>,
     direct_cat_id: uuid::Uuid,
     direct_title: String,
@@ -731,8 +732,11 @@ pub struct SidebarChromeLayout {
 
 impl SidebarChromeLayout {
     pub const BASE_ICON_RAIL_WIDTH: f32 = 54.0;
+    pub const PAD_TOUCH_RAIL_WIDTH: f32 = 60.0;
     pub const MACOS_CENTERED_RAIL_WIDTH: f32 = 78.0;
     pub const CHANNEL_INNER_WIDTH: f32 = 212.0;
+    pub const PAD_CHANNEL_INNER_WIDTH: f32 = 228.0;
+    pub const PAD_DRAWER_WIDTH: f32 = 276.0;
     pub const CHANNEL_RIGHT_PAD: f32 = 10.0;
     pub const SIDEBAR_HEADER_HEIGHT: f32 = 36.0;
     pub const RAIL_LOGO_SIZE: f32 = 34.0;
@@ -754,6 +758,19 @@ impl SidebarChromeLayout {
                 rail_top_inset: r_top,
                 header_top_inset: (r_top - off).max(0.0),
             }
+        } else if profile.is_touch {
+            let inner_w = if profile.width < 960.0 {
+                204.0
+            } else {
+                Self::PAD_CHANNEL_INNER_WIDTH
+            };
+            Self {
+                rail_width: Self::PAD_TOUCH_RAIL_WIDTH,
+                channel_width: inner_w + 6.0 + Self::CHANNEL_RIGHT_PAD,
+                channel_left_pad: 6.0,
+                rail_top_inset: 8.0,
+                header_top_inset: 8.0,
+            }
         } else {
             Self {
                 rail_width: Self::BASE_ICON_RAIL_WIDTH,
@@ -770,10 +787,12 @@ fn rail_nav_button(
     spec: (&str, I, RV, &'static str),
     store: ClientStore,
     badge: fn(ClientStore) -> u32,
+    touch: bool,
 ) -> View {
     let (id, ic, dst, tip_k) = spec;
     let act = move || store.rail_view.get() == dst;
     let b = ui_pressable(id, move || {
+        store.close_pad_sidebar_drawer();
         if dst == RV::Files {
             store.open_workspace_files(None);
             return;
@@ -792,20 +811,24 @@ fn rail_nav_button(
             crate::live_api::fetch_saved_items(store);
         }
     });
-    let b = b.relative().w(px(36.0)).h(px(36.0)).rounded(px(10.0));
+    let btn_sz = if touch { 44.0 } else { 36.0 };
+    let pill_inset = if touch { 3.0 } else { 0.0 };
+    let b = b.relative().w(px(btn_sz)).h(px(btn_sz)).rounded(px(10.0));
     let b = with_tip(center_v(b.bg(P::transparent())), store, tip_k);
     let b = b.hover(move |s| s.bg(move || [P::subtle(), P::transparent()][act() as usize]));
     let pill = when(act, move || {
-        let p = view().absolute().inset_0().rounded(px(10.0));
+        let p = view().absolute().inset(px(pill_inset)).rounded(px(10.0));
         let p = p.bg(P::active_pill()).border_1();
         p.border_color(P::line()).shadow_2xs()
     });
-    let icon = tide_icon(ic, 18.0, move || [P::ink3(), P::ink()][act() as usize]);
+    let ic_sz = if touch { 19.0 } else { 18.0 };
+    let icon = tide_icon(ic, ic_sz, move || [P::ink3(), P::ink()][act() as usize]);
     let bdg = when(
         move || badge(store) > 0 && !act(),
         move || {
             let lbl = move || SharedString::from(fmt_cap99(badge(store) as usize));
-            let p = view().absolute().top(px(-2.0)).right(px(-3.0));
+            let (bt, br) = if touch { (3.0, 2.0) } else { (-2.0, -3.0) };
+            let p = view().absolute().top(px(bt)).right(px(br));
             let p = p.min_w(px(16.0)).h(px(16.0)).px(px(4.0));
             let p = center_v(p.rounded(px(R::FULL)).bg(P::brand_surface()));
             p.child(tb(lbl, 10.0, P::on_brand()).tabular_nums())
@@ -821,17 +844,28 @@ fn header_tool_btn(
     cb: impl Fn() + 'static,
 ) -> View {
     let (id, ic, tip_k) = spec;
-    let b = ui_pressable(id, cb).min_w(px(30.0)).h(px(30.0)).px(px(7.0));
-    let b = b.rounded(px(8.0)).border_1().active(|s| s.opacity(0.80));
+    let touch = store.viewport.get_untracked().is_touch;
+    let (sz, pad_x, ic_sz) = if touch {
+        (44.0, 10.0, 17.5)
+    } else {
+        (30.0, 7.0, 15.5)
+    };
+    let b = ui_pressable(id, cb).min_w(px(sz)).h(px(sz)).px(px(pad_x));
+    let b = b
+        .rounded(px(if touch { 10.0 } else { 8.0 }))
+        .border_1()
+        .active(|s| s.opacity(0.80));
     let b = b.bg(move || [P::transparent(), P::accent_soft()][act() as usize]);
     let b = b.border_color(move || [P::transparent(), P::accent_border()][act() as usize]);
     let b = b.hover(move |s| s.bg(move || [P::subtle(), P::accent_soft()][act() as usize]));
-    let icon = tide_icon(ic, 15.5, move || [P::ink2(), P::accent()][act() as usize]);
+    let icon = tide_icon(ic, ic_sz, move || [P::ink2(), P::accent()][act() as usize]);
     with_tip(center_v(b), store, tip_k).child(icon)
 }
 
 pub fn workspace_icon_rail(store: ClientStore, _top_inset: f32) -> View {
-    let layout = SidebarChromeLayout::resolve(&store.viewport.get_untracked());
+    let vp_init = store.viewport.get_untracked();
+    let touch = vp_init.is_touch;
+    let layout = SidebarChromeLayout::resolve(&vp_init);
 
     let ws_logo = dynamic(move || {
         let ws_name = active_ws_name(store);
@@ -844,14 +878,28 @@ pub fn workspace_icon_rail(store: ClientStore, _top_inset: f32) -> View {
             store.workspace_menu_open.set(!(open && !sb));
         });
         let sz = SidebarChromeLayout::RAIL_LOGO_SIZE;
-        let b = b.relative().w(px(sz)).h(px(sz)).rounded(px(10.0));
-        let b = b.bg(P::ink()).shadow_xs().hover(|s| s.opacity(0.90));
-        let b = b.active(|s| s.opacity(0.82));
-        center_v(b.tooltip(oarchat_tooltip(ws_name))).child(tb(init, 15.0, P::on_ink()))
+        let badge = center_v(
+            view()
+                .w(px(sz))
+                .h(px(sz))
+                .rounded(px(10.0))
+                .bg(P::ink())
+                .shadow_xs(),
+        )
+        .child(tb(init, 15.0, P::on_ink()));
+        let hit_sz = if touch { 44.0 } else { sz };
+        let b = b
+            .relative()
+            .w(px(hit_sz))
+            .h(px(hit_sz))
+            .rounded(px(10.0))
+            .hover(|s| s.opacity(0.90))
+            .active(|s| s.opacity(0.82));
+        center_v(b.tooltip(oarchat_tooltip(ws_name))).child(badge)
     });
 
     let zero_u = |_: ClientStore| 0u32;
-    let nav = |id, ic, rv, k, f| rail_nav_button((id, ic, rv, k), store, f);
+    let nav = |id, ic, rv, k, f| rail_nav_button((id, ic, rv, k), store, f, touch);
     let f_tot = ClientStore::total_unread;
     let f_men = ClientStore::unread_mentions_count;
     let f_lat = |s: ClientStore| s.later_ids.with(HashSet::len) as u32;
@@ -880,12 +928,18 @@ pub fn workspace_icon_rail(store: ClientStore, _top_inset: f32) -> View {
         "railSaved",
         zero_u,
     );
-    let navs = ui_col(6.0).items_center().child([n1, n2, n3, n4, n5, n6]);
+    let nav_gap = if touch { 2.0 } else { 6.0 };
+    let navs = ui_col(nav_gap)
+        .items_center()
+        .child([n1, n2, n3, n4, n5, n6]);
     let top_col = view().flex_col().items_center().child(ws_logo);
-    let top_col = top_col.child(view().h(px(12.0))).child(navs);
+    let top_col = top_col
+        .child(view().h(px(if touch { 6.0 } else { 12.0 })))
+        .child(navs);
 
+    let util_sz = if touch { 44.0 } else { 34.0 };
     let rail_ic = |id: &str, tip_k: &'static str, body: View, cb: Box<dyn Fn()>| {
-        let b = ui_pressable(id, cb).w(px(34.0)).h(px(34.0));
+        let b = ui_pressable(id, cb).w(px(util_sz)).h(px(util_sz));
         let b = b.rounded(px(9.0)).hover(|s| s.bg(P::subtle()));
         let b = with_tip(b.active(|s| s.opacity(0.80)), store, tip_k);
         center_v(b).child(body)
@@ -962,16 +1016,23 @@ pub fn workspace_icon_rail(store: ClientStore, _top_inset: f32) -> View {
 }
 
 fn render_ws_menu_overlay(store: ClientStore) -> View {
-    let layout = SidebarChromeLayout::resolve(&store.viewport.get_untracked());
+    let vp = store.viewport.get_untracked();
+    let touch = vp.is_touch;
+    let layout = SidebarChromeLayout::resolve(&vp);
+    let (safe_l, safe_t) = if touch {
+        (vp.chrome.safe_left, vp.chrome.safe_top)
+    } else {
+        (0.0, 0.0)
+    };
     let (m_left, m_top) = if store.workspace_menu_anchor_sidebar.get() {
         (
-            layout.rail_width + layout.channel_left_pad,
-            layout.header_top_inset + SidebarChromeLayout::SIDEBAR_HEADER_HEIGHT + 4.0,
+            safe_l + layout.rail_width + layout.channel_left_pad,
+            safe_t + layout.header_top_inset + SidebarChromeLayout::SIDEBAR_HEADER_HEIGHT + 4.0,
         )
     } else {
         (
-            (layout.rail_width - SidebarChromeLayout::RAIL_LOGO_SIZE) / 2.0,
-            layout.rail_top_inset + SidebarChromeLayout::RAIL_LOGO_SIZE + 4.0,
+            safe_l + (layout.rail_width - SidebarChromeLayout::RAIL_LOGO_SIZE) / 2.0,
+            safe_t + layout.rail_top_inset + SidebarChromeLayout::RAIL_LOGO_SIZE + 4.0,
         )
     };
 
@@ -980,7 +1041,11 @@ fn render_ws_menu_overlay(store: ClientStore) -> View {
             store.workspace_menu_open.set(false);
             cb();
         });
-        let b = b.w_full().min_h(px(34.0)).px(px(9.0)).py(px(5.0));
+        let b = b
+            .w_full()
+            .min_h(px(if touch { 44.0 } else { 34.0 }))
+            .px(px(9.0))
+            .py(px(5.0));
         let b = b.rounded(px(R::XS)).bg(P::transparent());
         let b = b.hover(|s| s.bg(P::subtle())).flex_row().items_center();
         let is_sel = sel == Some(true);
@@ -1083,6 +1148,12 @@ fn sidebar_row_shell(
     let r = r.justify_between().gap(px(6.0));
     r.on_context_menu(move |_: &ContextMenuEvent| {
         store.overlay.set(Some(Ov::ChannelContextMenu(cid)));
+    })
+    .on_long_press(move |_: &()| {
+        if store.viewport.get_untracked().is_touch {
+            store.trigger_haptic(Haptic::Impact(nsh_core::HapticImpact::Medium));
+            store.overlay.set(Some(Ov::ChannelContextMenu(cid)));
+        }
     })
 }
 
@@ -1294,7 +1365,12 @@ fn render_sidebar_dm_row(
 }
 
 fn render_sidebar_cat_list(store: ClientStore, st: &SidebarStruct) -> View {
-    let row_h = [32.0, 24.0][st.compact as usize];
+    let row_h = if st.is_touch {
+        44.0
+    } else {
+        [32.0, 24.0][st.compact as usize]
+    };
+    let cat_hdr_h = if st.is_touch { 34.0 } else { 26.0 };
     let mut col = ui_col(1.0).mt(px(4.0));
 
     for (sec_i, cat) in st.sections.iter().enumerate() {
@@ -1309,7 +1385,7 @@ fn render_sidebar_cat_list(store: ClientStore, st: &SidebarStruct) -> View {
         let acts = category_actions_menu_button(store, cat_p, (false, cat.is_custom, false), tids);
         let drag_c = DragP::Category(cat_id);
         let hdr = ui_row(4.0).test_id(&format!("sidebar-cat-header-{cat_id}"));
-        let hdr = hdr.relative().w_full().h(px(26.0)).px(px(6.0));
+        let hdr = hdr.relative().w_full().h(px(cat_hdr_h)).px(px(6.0));
         let hdr = bucket_bg(hdr.rounded(px(6.0)).border_1(), store, cat_id);
         let hdr = bucket_bd(hdr, store, cat_id, P::transparent());
         let hdr = hdr.hover(|s| s.bg(P::subtle())).justify_between();
@@ -1368,11 +1444,36 @@ fn render_sidebar_cat_list(store: ClientStore, st: &SidebarStruct) -> View {
     col
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SidebarMode {
+    Docked,
+    Drawer,
+    BookFill,
+}
+
 pub fn workspace_channel_sidebar(store: ClientStore, _top_inset: f32) -> View {
-    let layout = SidebarChromeLayout::resolve(&store.viewport.get_untracked());
+    workspace_channel_sidebar_inner(store, SidebarMode::Docked)
+}
+
+pub fn workspace_channel_sidebar_drawer(store: ClientStore) -> View {
+    workspace_channel_sidebar_inner(store, SidebarMode::Drawer)
+}
+
+/// Flexible-width channel sidebar hosted inside the left pane of a `BookVertical`
+/// half-folded split, filling `[rail_width..hinge_left - 6pt]` without straddling the crease.
+pub fn workspace_channel_sidebar_book(store: ClientStore) -> View {
+    workspace_channel_sidebar_inner(store, SidebarMode::BookFill)
+}
+
+fn workspace_channel_sidebar_inner(store: ClientStore, mode: SidebarMode) -> View {
+    let as_drawer = mode == SidebarMode::Drawer;
+    let vp_init = store.viewport.get_untracked();
+    let touch = vp_init.is_touch;
+    let layout = SidebarChromeLayout::resolve(&vp_init);
 
     let struct_memo = computed(move || {
         let _loc = store.locale.get();
+        let is_touch = store.viewport_flags_memo.get().is_touch;
         let compact = store.density.get() == MD::Compact;
         let sections = collect_regular_sections(store);
         let (direct_cat_id, dms_full) = store.resolved_dm_section();
@@ -1391,6 +1492,7 @@ pub fn workspace_channel_sidebar(store: ClientStore, _top_inset: f32) -> View {
         let dms_open = store.dms_expanded.get();
         let s = SidebarStruct {
             compact,
+            is_touch,
             sections,
             direct_cat_id,
             direct_title,
@@ -1579,10 +1681,14 @@ pub fn workspace_channel_sidebar(store: ClientStore, _top_inset: f32) -> View {
             .into_element()
     });
 
-    let (lpad, rpad) = (
-        layout.channel_left_pad,
-        SidebarChromeLayout::CHANNEL_RIGHT_PAD,
-    );
+    let (lpad, rpad) = if as_drawer {
+        (10.0, 10.0)
+    } else {
+        (
+            layout.channel_left_pad,
+            SidebarChromeLayout::CHANNEL_RIGHT_PAD,
+        )
+    };
     let footer = ui_row(6.0).h(px(50.0)).ml(px(lpad)).mr(px(rpad));
     let footer = footer.border_t_1().border_color(P::line());
     let footer = footer
@@ -1598,27 +1704,89 @@ pub fn workspace_channel_sidebar(store: ClientStore, _top_inset: f32) -> View {
         store.workspace_menu_anchor_sidebar.set(true);
         store.workspace_menu_open.set(!(open && sb));
     });
-    let ws_trig = flex_min0(ws_trig).px(px(4.0)).py(px(4.0));
+    let ws_trig = flex_min0(ws_trig)
+        .min_h(px(if touch { 44.0 } else { 28.0 }))
+        .px(px(4.0))
+        .py(px(4.0))
+        .flex_row()
+        .items_center();
     let ws_trig = ws_trig.rounded(px(R::SM)).hover(|s| s.bg(P::subtle()));
     let ws_trig = ws_trig.active(|s| s.opacity(0.82));
     let ws_trig = ws_trig.child(tb(move || active_ws_name(store), 15.0, P::ink()).truncate());
 
     let cmd_k = ui_pressable("desktop-cmd-k-trigger", move || {
-        store.open_command_palette()
+        store.close_pad_sidebar_drawer();
+        store.open_command_palette();
     });
-    let cmd_k = cmd_k.flex_shrink_0().w(px(30.0)).h(px(30.0));
-    let cmd_k = cmd_k.rounded(px(9.0)).bg(P::active_pill()).border_1();
-    let cmd_k = cmd_k.border_color(P::line()).shadow_2xs();
-    let cmd_k = cmd_k.hover(|s| s.bg(P::subtle()).border_color(P::line_strong()));
-    let cmd_k = with_tip(center_v(cmd_k.active(|s| s.opacity(0.82))), store, "search");
-    let cmd_k = cmd_k.child(tide_icon(I::Search, 15.0, P::ink2()));
+    let cmd_k = if touch {
+        let inner = center_v(
+            view()
+                .w(px(32.0))
+                .h(px(32.0))
+                .rounded(px(9.0))
+                .bg(P::active_pill())
+                .border_1()
+                .border_color(P::line())
+                .shadow_2xs(),
+        )
+        .child(tide_icon(I::Search, 15.5, P::ink2()));
+        let b = cmd_k
+            .flex_shrink_0()
+            .w(px(44.0))
+            .h(px(44.0))
+            .rounded(px(10.0))
+            .hover(|s| s.bg(P::subtle()))
+            .active(|s| s.opacity(0.82));
+        with_tip(center_v(b), store, "search").child(inner)
+    } else {
+        let b = cmd_k
+            .flex_shrink_0()
+            .w(px(30.0))
+            .h(px(30.0))
+            .rounded(px(9.0))
+            .bg(P::active_pill())
+            .border_1()
+            .border_color(P::line())
+            .shadow_2xs()
+            .hover(|s| s.bg(P::subtle()).border_color(P::line_strong()))
+            .active(|s| s.opacity(0.82));
+        with_tip(center_v(b), store, "search").child(tide_icon(I::Search, 15.0, P::ink2()))
+    };
 
-    let top_hdr = ui_row(6.0)
-        .w_full()
-        .h(px(SidebarChromeLayout::SIDEBAR_HEADER_HEIGHT));
-    let top_hdr = top_hdr.pl(px(lpad)).pr(px(rpad)).overflow_hidden();
-    let top_hdr = top_hdr.justify_between().window_drag(true);
-    let top_hdr = top_hdr.child(ws_trig).child(cmd_k);
+    let drawer_close = as_drawer.then(|| {
+        let btn_sz = if touch { 44.0 } else { 30.0 };
+        let b = ui_pressable("pad-drawer-close-btn", move || {
+            store.close_pad_sidebar_drawer();
+        })
+        .flex_shrink_0()
+        .w(px(btn_sz))
+        .h(px(btn_sz))
+        .rounded(px(10.0))
+        .hover(|s| s.bg(P::subtle()))
+        .active(|s| s.opacity(0.82));
+        with_tip(center_v(b), store, "sidebarCloseTooltip").child(tide_icon(
+            I::PanelLeft,
+            if touch { 17.5 } else { 15.5 },
+            P::ink2(),
+        ))
+    });
+
+    let hdr_h = if touch {
+        44.0
+    } else {
+        SidebarChromeLayout::SIDEBAR_HEADER_HEIGHT
+    };
+    let mut top_hdr = ui_row(4.0).w_full().h(px(hdr_h));
+    top_hdr = top_hdr.pl(px(lpad)).pr(px(rpad)).overflow_hidden();
+    top_hdr = top_hdr.justify_between();
+    if !as_drawer {
+        top_hdr = top_hdr.window_drag(true);
+    }
+    let mut top_right = ui_row(2.0).flex_shrink_0().child(cmd_k);
+    if let Some(close_btn) = drawer_close {
+        top_right = top_right.child(close_btn);
+    }
+    let top_hdr = top_hdr.child(ws_trig).child(top_right);
 
     let body = view().w_full().pl(px(lpad)).pr(px(rpad)).pt(px(2.0));
     let body = body.pb(px(12.0)).flex_col();
@@ -1626,10 +1794,27 @@ pub fn workspace_channel_sidebar(store: ClientStore, _top_inset: f32) -> View {
     let sc = scroll().flex_1().bounces(false);
     let sc = sc.fading_edge_length(|| nsh_core::FadingEdge::both(px(12.0)));
 
-    let root = view()
-        .test_id("desktop-channel-sidebar")
-        .w(px(layout.channel_width));
-    let root = root.h_full().pt(px(layout.header_top_inset)).flex_col();
+    let root = match mode {
+        SidebarMode::Drawer => view()
+            .test_id("pad-channel-sidebar-drawer-body")
+            .size_full()
+            .bg(P::sheet_bg())
+            .pt(px(8.0))
+            .flex_col(),
+        SidebarMode::BookFill => view()
+            .test_id("desktop-channel-sidebar")
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
+            .pt(px(layout.header_top_inset))
+            .flex_col(),
+        SidebarMode::Docked => view()
+            .test_id("desktop-channel-sidebar")
+            .w(move || px(SidebarChromeLayout::resolve(&store.viewport.get()).channel_width))
+            .h_full()
+            .pt(px(layout.header_top_inset))
+            .flex_col(),
+    };
     root.child(top_hdr)
         .child(sc.child(body))
         .child(crate::desktop_updater::desktop_updater_sidebar_card(
@@ -1659,7 +1844,19 @@ fn render_island_left_inner(store: ClientStore) -> View {
         meta.name
     };
     let topic = meta.topic;
-    let has_topic = !topic.trim().is_empty() && !is_dm;
+    let vp_now = store.viewport.get();
+    let vf_now = store.viewport_flags_memo.get();
+    let right_docked_open = store.right_panel.get() != RP::None && !vf_now.right_panel_as_overlay;
+    let sidebar_docked_open = !vf_now.sidebar_as_drawer && !store.sidebar_collapsed_desktop.get();
+    let approx_main_w = vp_now.width
+        - SidebarChromeLayout::resolve(&vp_now).rail_width
+        - if sidebar_docked_open {
+            SidebarChromeLayout::resolve(&vp_now).channel_width
+        } else {
+            0.0
+        }
+        - if right_docked_open { 356.0 } else { 0.0 };
+    let has_topic = !topic.trim().is_empty() && !is_dm && approx_main_w >= 620.0;
     let dm_peer = if is_group_dm {
         None
     } else {
@@ -1791,8 +1988,88 @@ fn render_island_left_inner(store: ClientStore) -> View {
     })
 }
 
+fn render_sidebar_toggle_btn(store: ClientStore) -> impl IntoElement {
+    let show = computed(move || {
+        let vf = store.viewport_flags_memo.get();
+        if vf.fold_kind == oarchat_ui::FoldPostureKind::BookVertical {
+            return false;
+        }
+        vf.is_pad_shell || vf.sidebar_as_drawer || store.sidebar_collapsed_desktop.get()
+    });
+    let has_hidden_unread = computed(move || {
+        let vf = store.viewport_flags_memo.get();
+        let sidebar_hidden = if vf.sidebar_as_drawer {
+            !store.pad_sidebar_drawer_open.get()
+        } else {
+            store.sidebar_collapsed_desktop.get()
+        };
+        if !sidebar_hidden || store.focus_mode.get().active {
+            return false;
+        }
+        let active_cid = store.active_channel_id.get();
+        store.channel_unread_map_memo.with(|m| {
+            m.iter()
+                .any(|(&cid, &(u, mn))| cid != active_cid && (u > 0 || mn > 0))
+        })
+    });
+    let is_active = move || {
+        let vf = store.viewport_flags_memo.get();
+        if vf.sidebar_as_drawer {
+            store.pad_sidebar_drawer_open.get()
+        } else {
+            store.sidebar_collapsed_desktop.get()
+        }
+    };
+    when(
+        move || show.get(),
+        move || {
+            let touch = store.viewport.get_untracked().is_touch;
+            let sz = if touch { 44.0 } else { 30.0 };
+            let ic_sz = if touch { 17.5 } else { 15.5 };
+            let b = ui_pressable("header-btn-sidebar-toggle", move || {
+                store.toggle_channel_sidebar();
+            })
+            .relative()
+            .flex_shrink_0()
+            .w(px(sz))
+            .h(px(sz))
+            .rounded(px(if touch { 10.0 } else { 8.0 }))
+            .border_1()
+            .bg(move || [P::transparent(), P::accent_soft()][is_active() as usize])
+            .border_color(move || [P::transparent(), P::accent_border()][is_active() as usize])
+            .hover(move |s| s.bg(move || [P::subtle(), P::accent_soft()][is_active() as usize]))
+            .active(|s| s.opacity(0.80));
+            let ic = tide_icon(I::PanelLeft, ic_sz, move || {
+                [P::ink2(), P::accent()][is_active() as usize]
+            });
+            let dot = when(
+                move || has_hidden_unread.get(),
+                move || {
+                    let (dt, dr) = if touch { (8.0, 8.0) } else { (4.0, 4.0) };
+                    view()
+                        .test_id("sidebar-toggle-unread-dot")
+                        .absolute()
+                        .top(px(dt))
+                        .right(px(dr))
+                        .w(px(7.0))
+                        .h(px(7.0))
+                        .rounded(px(R::FULL))
+                        .bg(P::brand_surface())
+                        .border_1()
+                        .border_color(P::surface())
+                },
+            );
+            with_tip(center_v(b), store, "sidebarToggleTooltip")
+                .child(ic)
+                .child(dot)
+        },
+    )
+}
+
 fn render_island_left_cluster(store: ClientStore) -> View {
-    flex_min0(view()).child(dynamic(move || render_island_left_inner(store)))
+    flex_min0(ui_row(4.0))
+        .child(render_sidebar_toggle_btn(store))
+        .child(flex_min0(view()).child(dynamic(move || render_island_left_inner(store))))
 }
 
 fn render_island_more_pop(
@@ -1892,13 +2169,15 @@ pub fn channel_island_header(store: ClientStore) -> View {
     let more_anch = more_ref;
 
     let m_act = move || store.right_panel.get() == RP::Members;
+    let touch_hdr = store.viewport.get_untracked().is_touch;
     let members_btn = ui_pressable("header-btn-members", move || {
         more_open.set(false);
-        store
-            .right_panel
-            .set([RP::Members, RP::None][m_act() as usize]);
+        store.set_right_panel_adaptive([RP::Members, RP::None][m_act() as usize]);
     });
-    let members_btn = members_btn.h(px(30.0)).pl(px(5.0)).pr(px(8.0));
+    let members_btn = members_btn
+        .h(px(if touch_hdr { 44.0 } else { 30.0 }))
+        .pl(px(if touch_hdr { 8.0 } else { 5.0 }))
+        .pr(px(if touch_hdr { 10.0 } else { 8.0 }));
     let members_btn = members_btn.rounded(px(R::FULL)).border_1();
     let members_btn =
         members_btn.bg(move || [P::transparent(), P::accent_soft()][m_act() as usize]);
@@ -2052,7 +2331,13 @@ pub fn channel_island_header(store: ClientStore) -> View {
         .child(win_sp);
 
     let hdr = ui_row(12.0).test_id("channel-island-header").w_full();
-    let hdr = hdr.h(px(52.0)).px(px(20.0)).overflow_hidden().border_b_1();
+    let hdr_px = if touch_hdr { 12.0 } else { 20.0 };
+    let hdr = hdr
+        .h(px(52.0))
+        .pl(move || px(hdr_px + store.fold_geometry.get().top_left_occlusion_inset))
+        .pr(move || px(hdr_px + store.fold_geometry.get().top_right_occlusion_inset))
+        .overflow_hidden()
+        .border_b_1();
     let hdr = hdr
         .border_color(P::line())
         .justify_between()
@@ -2240,6 +2525,11 @@ fn render_mobile_cat_card(store: ClientStore, cat: &CatStub) -> View {
 fn mobile_floating_dock_clearance(store: ClientStore) -> f32 {
     if keyboard_height().0 > 0.5 {
         16.0
+    } else if store.viewport_flags_memo.get().duo_vertical_bar != oarchat_ui::VerticalBarSide::None
+    {
+        // iPhone Duo outer display places the 4-Tab Bar vertically along the side edge,
+        // freeing the full vertical height at the bottom.
+        store.viewport.get().chrome.safe_bottom.max(12.0) + 12.0
     } else {
         56.0 + store.viewport.get().chrome.safe_bottom.max(10.0) + 18.0
     }
@@ -2307,10 +2597,17 @@ pub fn mobile_home_hub_view(store: ClientStore) -> View {
     };
     let ws_sub = tc(ws_sub_s, T::CAPTION, P::ink3()).truncate();
 
-    let comp = mobile_circle_btn("mobile-home-compose", I::Edit, 17.0, move || {
-        store.overlay.set(Some(Ov::MobileQuickActions));
-    })
-    .shadow_2xs();
+    let comp = when(
+        move || {
+            store.viewport_flags_memo.get().duo_vertical_bar == oarchat_ui::VerticalBarSide::None
+        },
+        move || {
+            mobile_circle_btn("mobile-home-compose", I::Edit, 17.0, move || {
+                store.overlay.set(Some(Ov::MobileQuickActions));
+            })
+            .shadow_2xs()
+        },
+    );
 
     let top_bar = ui_row(8.0).test_id("mobile-top-bar").w_full();
     let top_bar = top_bar.min_h(px(K_MOBILE_TOP_BAR_HEIGHT)).overflow_hidden();
@@ -2737,7 +3034,7 @@ fn mobile_channel_chat_inner(store: ClientStore, embed_inspector: bool) -> View 
         .key("mobile-av-stack")
     });
 
-    let nav_ic = |id: &str, ic: I, sz: f32, fg: AdaptiveColor, cb: Box<dyn Fn()>| {
+    let nav_ic = move |id: &str, ic: I, sz: f32, fg: AdaptiveColor, cb: Box<dyn Fn()>| {
         let b = ui_pressable(id, cb)
             .w(px(44.0))
             .h(px(44.0))
@@ -2753,19 +3050,33 @@ fn mobile_channel_chat_inner(store: ClientStore, embed_inspector: bool) -> View 
         move || render_mobile_chat_more_pop(store, &more_anch, more_open),
     );
 
-    let back_cb = Box::new(move || {
-        more_open.set(false);
-        store.pop_mobile_screen(move || {
-            store.channel_notify_menu_open.set(false);
-            store.mobile_chat_open.set(false);
-        });
-    });
-    let back_b = nav_ic("mobile-chat-back", I::ArrowLeft, 20.0, P::ink2(), back_cb).flex_shrink_0();
-    let srch_cb = Box::new(move || {
-        more_open.set(false);
-        store.open_command_palette();
-    });
-    let srch_b = nav_ic("mobile-chat-search", I::Search, 19.0, P::ink2(), srch_cb);
+    let back_b = when(
+        move || {
+            store.viewport_flags_memo.get().duo_vertical_bar == oarchat_ui::VerticalBarSide::None
+        },
+        move || {
+            let back_cb = Box::new(move || {
+                more_open.set(false);
+                store.pop_mobile_screen(move || {
+                    store.channel_notify_menu_open.set(false);
+                    store.mobile_chat_open.set(false);
+                });
+            });
+            nav_ic("mobile-chat-back", I::ArrowLeft, 20.0, P::ink2(), back_cb).flex_shrink_0()
+        },
+    );
+    let srch_b = when(
+        move || {
+            store.viewport_flags_memo.get().duo_vertical_bar == oarchat_ui::VerticalBarSide::None
+        },
+        move || {
+            let srch_cb = Box::new(move || {
+                more_open.set(false);
+                store.open_command_palette();
+            });
+            nav_ic("mobile-chat-search", I::Search, 19.0, P::ink2(), srch_cb)
+        },
+    );
 
     let t_left = flex_min0(ui_row(6.0)).child(back_b);
     let t_left = t_left.child(render_mobile_chat_title(store));
@@ -2779,7 +3090,17 @@ fn mobile_channel_chat_inner(store: ClientStore, embed_inspector: bool) -> View 
     let top_bar = top_bar
         .h(move || px(K_MOBILE_TOP_BAR_HEIGHT + store.viewport.get().chrome.safe_top))
         .pt(move || px(store.viewport.get().chrome.safe_top))
-        .pl(move || px(4.0 + store.viewport.get().chrome.safe_left))
+        .pl(move || {
+            let vp = store.viewport.get();
+            let base = if store.viewport_flags_memo.get().duo_vertical_bar
+                != oarchat_ui::VerticalBarSide::None
+            {
+                14.0
+            } else {
+                4.0
+            };
+            px(base + vp.chrome.safe_left)
+        })
         .pr(move || px(6.0 + store.viewport.get().chrome.safe_right));
     let top_bar = top_bar.overflow_hidden().bg(P::surface()).border_b_1();
     let top_bar = top_bar.border_color(P::line()).justify_between();
@@ -3734,8 +4055,10 @@ pub fn mobile_threads_list_view(store: ClientStore) -> View {
 }
 
 fn render_notify_menu_overlay(store: ClientStore) -> View {
-    let vp = store.viewport.get_untracked();
-    let mob = vp.is_touch || vp.is_compact_shell();
+    let mob = store
+        .viewport_flags_memo
+        .get_untracked()
+        .is_touch_or_compact;
     let m = mob as usize;
     let items_body = dynamic(move || {
         let cid = store.active_channel_id.get();

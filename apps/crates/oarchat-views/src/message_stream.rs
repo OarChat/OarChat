@@ -918,7 +918,8 @@ ms_fns! {
     fn render_message_stream_skeleton(s: ClientStore) -> impl IntoElement => {
         when(move || s.active_channel_messages_memo.with(|v| v.is_empty()) && s.history_loading.get(), move || {
             let vp = s.viewport.get_untracked();
-            let touch = vp.is_touch || vp.is_compact_shell();
+            let vf = s.viewport_flags_memo.get_untracked();
+            let touch = vf.is_touch_or_compact;
             let compact = s.density.get_untracked() == MessageDensity::Compact && !vp.is_touch && vp.width >= 720.0;
             let av_sz = [32.0, 20.0][compact as usize];
             let specs: [(f32, f32, Option<f32>, bool); 5] = [
@@ -1001,7 +1002,7 @@ ms_fns! {
               .child(ui_txt(move || s.tr(if s.history_loading.get() { "nshLoadingHistory" } else { "nshLoadOlderMessages" }), T::CAPTION, FontWeight::MEDIUM, P::ink2()));
             let hist_skel = when(move || s.history_loading.get(), move || {
                 let vp = s.viewport.get_untracked();
-                let touch = vp.is_touch || vp.is_compact_shell();
+                let touch = s.viewport_flags_memo.get_untracked().is_touch_or_compact;
                 let mk_row = |nw: f32, lw: f32| {
                     view().w_full().flex_row().items_start().gap(px(10.0))
                         .child(view().flex_shrink_0().w(px(26.0)).h(px(26.0)).rounded(px(R::SM)).bg(P::well()))
@@ -1316,7 +1317,7 @@ ms_fns! {
         )
         .test_id("message-stream-list").element_ref(&list_ref).flex_1().size_full().bounces(false)
         .keyboard_dismiss_mode(KeyboardDismissMode::Interactive)
-        .content_padding_x(move || px([20.0, 6.0][store.viewport_flags_memo.get().is_touch_or_compact as usize]))
+        .content_padding_x(move || px([20.0, 6.0][store.viewport_flags_memo.get().is_compact_shell as usize]))
         .content_padding_top(px(6.0))
         .content_padding_bottom(px(8.0))
         .key_at(move |i| store.active_channel_messages_memo.with(|v| v.get(i).map(|m| m.stable_key()).unwrap_or_default()))
@@ -1510,7 +1511,8 @@ ms_fns! {
             msg.id,
             store.density.get_untracked() == MessageDensity::Compact && !p.is_touch && p.width >= 720.0,
         );
-        let (ssz, touch) = (T::scaled([T::CHAT_SENDER_DESKTOP, T::CHAT_SENDER_MOBILE][p.is_touch as usize], p.text_scale), p.is_touch || p.is_compact_shell());
+        let vf = store.viewport_flags_memo.get_untracked();
+        let (ssz, touch) = (T::scaled([T::CHAT_SENDER_DESKTOP, T::CHAT_SENDER_MOBILE][p.is_touch as usize], p.text_scale), vf.is_touch_or_compact);
         let (t_str, asz, av) = (oarchat_i18n::formatters::format_chat_time(msg.created_at), [32.0, 20.0][compact as usize], store.resolved_avatar_shared(msg.sender_avatar_url.as_deref()));
         let ed_handle = crate::composer_editor::CompactEditorHandle::new();
         let ed = view().w_full().px(px(10.0)).py(px(6.0)).rounded(px(R::SM)).bg(P::surface())
@@ -1704,7 +1706,8 @@ ms_fns! {
         );
         let initial_mid = cmid.get_untracked().unwrap_or(stable_key);
         let cur_id = move || cmid.get_untracked().unwrap_or(stable_key);
-        let (bsz, blh, touch) = (p.chat_body_size(), p.chat_line_height_px(), p.is_touch || p.is_compact_shell());
+        let vf = store.viewport_flags_memo.get_untracked();
+        let (bsz, blh, touch) = (p.chat_body_size(), p.chat_line_height_px(), vf.is_touch_or_compact);
         let ssz = T::scaled([T::CHAT_SENDER_DESKTOP, T::CHAT_SENDER_MOBILE][p.is_touch as usize], p.text_scale);
         let time_str = msg.time_str.clone();
         let quote_v = msg.reply_to.as_ref().map_or_else(view, |q| render_quoted_message_preview(store, msg.channel_id, q, touch));
@@ -1720,7 +1723,7 @@ ms_fns! {
             (None, None) => msg.sender_name == store.current_user_name.get_untracked(),
             _ => false,
         };
-        let allow_inline_select = !touch;
+        let allow_inline_select = !p.is_touch;
         let body_inner = if msg.body.trim().is_empty() {
             view()
         } else if let Some(ref p_urls) = p_urls_init {
@@ -1920,7 +1923,8 @@ ms_fns! {
         });
         let act_hov = computed(move || !p.is_touch && (hov.get() || ctx_open.get()));
 
-        let row_px = [8.0_f32, 6.0][touch as usize];
+        let compact_hover_bar = vf.is_compact_shell;
+        let row_px = [8.0_f32, 6.0][compact_hover_bar as usize];
         let row_py = if compact { 2.0_f32 } else if collapsed_sender { 3.0 } else { 4.0 };
         let row_min_h = if collapsed_sender || compact { 24.0_f32 } else { 40.0 };
         let hover_right = row_px + 4.0;
@@ -1938,16 +1942,28 @@ ms_fns! {
             });
             let mid_now = cur_id();
             let server_actions_left = when(move || !is_pending.get(), move || {
-                ui_row(2.0)
-                    .child(hover_emoji_btn(store, stable_key, cmid, "👍"))
-                    .child(hover_emoji_btn(store, stable_key, cmid, "❤️"))
-                    .child(hover_emoji_btn(store, stable_key, cmid, "👀"))
-                    .child(hover_icon_btn("hover-emoji-picker", I::Smile, "addReactionTooltip", store, move || open_emoji_for_msg(store, cur_id())))
-                    .child(view().w(px(1.0)).h(px(15.0)).mx(px(3.0)).bg(P::line()))
+                if compact_hover_bar {
+                    ui_row(2.0)
+                        .child(hover_emoji_btn(store, stable_key, cmid, "👍"))
+                        .child(hover_icon_btn("hover-emoji-picker", I::Smile, "addReactionTooltip", store, move || open_emoji_for_msg(store, cur_id())))
+                        .child(view().w(px(1.0)).h(px(15.0)).mx(px(3.0)).bg(P::line()))
+                } else {
+                    ui_row(2.0)
+                        .child(hover_emoji_btn(store, stable_key, cmid, "👍"))
+                        .child(hover_emoji_btn(store, stable_key, cmid, "❤️"))
+                        .child(hover_emoji_btn(store, stable_key, cmid, "👀"))
+                        .child(hover_icon_btn("hover-emoji-picker", I::Smile, "addReactionTooltip", store, move || open_emoji_for_msg(store, cur_id())))
+                        .child(view().w(px(1.0)).h(px(15.0)).mx(px(3.0)).bg(P::line()))
+                }
             });
             let server_actions_right = when(move || !is_pending.get(), move || {
+                let thread_btn = if compact_hover_bar {
+                    hover_icon_btn(&format!("hover-thread-{mid_now}"), I::Threads, "replyInThread", store, move || store.open_thread(cur_id()))
+                } else {
+                    hover_text_btn(&format!("hover-thread-{mid_now}"), I::Threads, "railThreads", "replyInThread", store, move || store.open_thread(cur_id()))
+                };
                 ui_row(2.0)
-                    .child(hover_text_btn(&format!("hover-thread-{mid_now}"), I::Threads, "railThreads", "replyInThread", store, move || store.open_thread(cur_id())))
+                    .child(thread_btn)
                     .child(hover_icon_btn("hover-later", I::Bookmark, "nshCtxLater", store, move || store.toggle_later(cur_id())))
             });
             let bar = ui_row(2.0).test_id(&format!("hover-bar-{mid_now}"))
@@ -1956,19 +1972,30 @@ ms_fns! {
                 .child(dynamic(move || {
                     let (qmid, can_quote) = can_quote_m.get();
                     if !can_quote { return view(); }
-                    hover_text_btn(
-                        &format!("quote-reply-{qmid}"),
-                        I::Reply,
-                        "quoteActionLabel",
-                        "quoteReplyInChannelTooltip",
-                        store,
-                        move || {
-                            let target_id = cur_id();
-                            if let Some(m) = store.messages.with_untracked(|all| all.iter().find(|m| m.id == target_id || m.stable_key() == stable_key).cloned()) {
-                                let _ = store.set_reply_target(&m);
-                            }
-                        },
-                    )
+                    let on_quote = move || {
+                        let target_id = cur_id();
+                        if let Some(m) = store.messages.with_untracked(|all| all.iter().find(|m| m.id == target_id || m.stable_key() == stable_key).cloned()) {
+                            let _ = store.set_reply_target(&m);
+                        }
+                    };
+                    if compact_hover_bar {
+                        hover_icon_btn(
+                            &format!("quote-reply-{qmid}"),
+                            I::Reply,
+                            "quoteReplyInChannelTooltip",
+                            store,
+                            on_quote,
+                        )
+                    } else {
+                        hover_text_btn(
+                            &format!("quote-reply-{qmid}"),
+                            I::Reply,
+                            "quoteActionLabel",
+                            "quoteReplyInChannelTooltip",
+                            store,
+                            on_quote,
+                        )
+                    }
                 }))
                 .child(server_actions_right)
                 .child(hover_icon_btn("hover-more", I::MoreHoriz, "mediaMoreActions", store, move || {
@@ -2034,7 +2061,7 @@ ms_fns! {
 
         let row_anchor = element_ref();
         let row_ctx_ov = when(
-            move || !p.is_touch && store.context_menu_message_id.get() == Some(cur_id()),
+            move || store.context_menu_message_id.get() == Some(cur_id()),
             move || {
                 let mid = cur_id();
                 let Some(m) = store
@@ -2594,8 +2621,7 @@ ms_fns! {
         s: ClientStore, msg_id: Uuid, tbl: &TableData, bsz: f32, blh: f32,
         allow_exp: bool, ctx: &MentionContext, spoiler_counter: &mut usize, allow_select: bool,
     ) -> View => {
-        let p = s.viewport.get_untracked();
-        let compact = p.is_compact_shell() || p.is_touch;
+        let compact = s.viewport_flags_memo.get_untracked().is_touch_or_compact;
         let cols = tbl.headers.len().max(tbl.rows.iter().map(Vec::len).max().unwrap_or(0)).max(1);
         let cst = InlineStyle { font_size: (bsz - 0.5).max(12.5), line_height: (blh - 2.0).max(18.0), bold: false, italic: false, strike: false, muted: false, selectable: allow_select };
         let hst = InlineStyle { bold: true, ..cst };
@@ -2733,7 +2759,7 @@ ms_fns! {
                 let det_key = format!("{mid}:{det_idx}");
                 let (k1, k2) = (det_key.clone(), det_key);
                 let expanded = computed(move || s.details_expanded_ids.with(|set| set.contains(&k1)));
-                let touch = s.viewport.get_untracked().is_touch || s.viewport.get_untracked().is_compact_shell();
+                let touch = s.viewport_flags_memo.get_untracked().is_touch_or_compact;
                 let lbl = if summary.trim().is_empty() { s.tr("detailsDefaultSummary") } else { summary.clone() };
                 let inner_blocks = inner.clone();
                 let inner_ctx = ctx.clone();
@@ -2778,7 +2804,7 @@ ms_fns! {
                 col.child(render_math_block_card(s, mid, m_idx, tex.clone(), bsz, ctrs.allow_select))
             }
             MarkdownBlock::List { ordered_start, items } => {
-                let touch = s.viewport.get_untracked().is_touch || s.viewport.get_untracked().is_compact_shell();
+                let touch = s.viewport_flags_memo.get_untracked().is_touch_or_compact;
                 let mut lc = ui_col(4.0).w_full();
                 if list_depth > 0 { lc = lc.pl(px(20.0)); }
                 for (i, item) in items.iter().enumerate() {
@@ -2839,7 +2865,7 @@ ms_fns! {
     };
     fn render_math_block_card(s: ClientStore, mid: Uuid, m_idx: usize, tex: String, bsz: f32, allow_select: bool) -> View => {
         let formatted = oarchat_markdown::format_latex_display(&tex);
-        let tc = s.viewport.get_untracked().is_touch || s.viewport.get_untracked().is_compact_shell();
+        let tc = s.viewport_flags_memo.get_untracked().is_touch_or_compact;
         let hov = signal(false);
         let raw_cp = tex;
         let copy_btn = ui_pressable(&format!("md-math-copy-{mid}-{m_idx}"), move || {
@@ -2963,8 +2989,7 @@ ms_fns! {
                 view().key("code-plain").w_full().child(tv)
             }
         });
-        let vp = s.viewport.get_untracked();
-        let tc = vp.is_touch || vp.is_compact_shell();
+        let tc = s.viewport_flags_memo.get_untracked().is_touch_or_compact;
         let (hh, bh, bpx) = ([30.0, 40.0][tc as usize], [22.0, 32.0][tc as usize], [7.0, 10.0][tc as usize]);
         let wrap_btn = ui_pressable(&format!("code-wrap-{mid}-{bi}"), move || {
             s.trigger_haptic(nsh_core::Haptic::Selection);

@@ -150,6 +150,7 @@ macro_rules! define_types {
 define_types! {
     @copy_enums {
         EndpointRegion { LocalDev, Global, ChinaMainland }
+        LocalePreference { System, ZhCn, En }
         ThemePreference { System, Light, Dark }
         MessageDensity { Cozy, Compact }
         AuthStage { Restoring, SignIn, Register, VerifyEmail, ForgotPassword, ResetPassword, Authenticated }
@@ -173,6 +174,10 @@ define_types! {
         }
     }
     @eq_enums {
+        PendingPostAuthAction {
+            CreateWorkspace,
+            OpenBilling { checkout: Option<String> },
+        }
         OrphanFileDeleteStatus { Pending, Retrying, Failed }
         ComposerEditorAction {
             Focus,
@@ -488,7 +493,27 @@ define_types! {
     }
     @copy_def_eq_structs {
         UnreadSummary { total_unread: u32, channel_unread: u32, dm_unread: u32, unread_mentions: u32, unread_threads: u32, mobile_messages_unread: u32 }
-        ViewportFlags { is_compact_shell: bool, is_compact_overlay: bool, is_touch: bool, is_touch_or_compact: bool, allow_compact_density: bool, is_narrow_header: bool, is_mobile_compact_avatars: bool, win_trailing_controls: bool, text_scale_pct: i32 }
+        ViewportFlags {
+            size_class: oarchat_ui::ShellSizeClass,
+            is_compact_shell: bool,
+            is_medium_shell: bool,
+            is_expanded_shell: bool,
+            is_pad_shell: bool,
+            is_foldable_dual_pane: bool,
+            fold_kind: oarchat_ui::FoldPostureKind,
+            duo_vertical_bar: oarchat_ui::VerticalBarSide,
+            is_compact_overlay: bool,
+            is_touch: bool,
+            is_touch_or_compact: bool,
+            sidebar_as_drawer: bool,
+            right_panel_as_overlay: bool,
+            tuck_sidebar_for_right: bool,
+            allow_compact_density: bool,
+            is_narrow_header: bool,
+            is_mobile_compact_avatars: bool,
+            win_trailing_controls: bool,
+            text_scale_pct: i32,
+        }
     }
 }
 
@@ -898,10 +923,45 @@ compact_items! {
     }
     impl ViewportFlags {
         pub fn from_profile(p: &ViewportProfile) -> Self {
-            let is_compact_shell = p.is_compact_shell();
+            Self::from_profile_and_fold(p, 0.0, oarchat_ui::FoldGeometry::default())
+        }
+        pub fn from_profile_and_fold(
+            p: &ViewportProfile,
+            height: f32,
+            fold: oarchat_ui::FoldGeometry,
+        ) -> Self {
+            let size_class = p.size_class_with_fold(height, fold);
+            let is_compact_shell = size_class == oarchat_ui::ShellSizeClass::Compact;
+            let is_medium_shell = size_class == oarchat_ui::ShellSizeClass::Medium;
+            let is_expanded_shell = size_class == oarchat_ui::ShellSizeClass::Expanded;
+            let is_pad_shell = p.is_touch && !is_compact_shell;
+            let fold_kind = fold.kind();
+            let is_foldable_dual_pane = p.is_foldable_dual_pane(height, fold);
+            let duo_vertical_bar = if is_compact_shell {
+                p.duo_vertical_bar_side_with_height(height)
+            } else {
+                oarchat_ui::VerticalBarSide::None
+            };
+            let sidebar_as_drawer = is_medium_shell
+                && !is_foldable_dual_pane
+                && fold_kind != oarchat_ui::FoldPostureKind::BookVertical;
             Self {
-                is_compact_shell, is_compact_overlay: p.is_compact_overlay(), is_touch: p.is_touch,
+                size_class,
+                is_compact_shell,
+                is_medium_shell,
+                is_expanded_shell,
+                is_pad_shell,
+                is_foldable_dual_pane,
+                fold_kind,
+                duo_vertical_bar,
+                is_compact_overlay: p.width < oarchat_ui::K_COMPACT_OVERLAY_BREAKPOINT
+                    || (p.is_touch && is_compact_shell),
+                is_touch: p.is_touch,
                 is_touch_or_compact: p.is_touch || is_compact_shell,
+                sidebar_as_drawer,
+                right_panel_as_overlay: is_medium_shell,
+                tuck_sidebar_for_right: is_expanded_shell
+                    && p.width < oarchat_ui::K_THREE_PANE_BREAKPOINT,
                 allow_compact_density: !p.is_touch && p.width >= 720.0,
                 is_narrow_header: p.width < 980.0,
                 is_mobile_compact_avatars: p.width < 360.0,
@@ -1131,10 +1191,11 @@ compact_items! {
         later_ids: HashSet<Uuid>, saved_ids: HashSet<Uuid>,
     }
     struct StoreInit {
-        live_mode: bool, base_url: String, initial_locale: Locale, initial_theme: ThemePreference,
+        live_mode: bool, base_url: String, initial_locale_pref: LocalePreference, initial_locale: Locale, initial_theme: ThemePreference,
         initial_density: MessageDensity,
         initial_auth: AuthStage, initial_settings_open: bool, initial_mobile_chat: bool, seed: FixtureSeed,
-        viewport_sig: Signal<ViewportProfile>, focus_mode_sig: Signal<FocusModeState>,
+        viewport_sig: Signal<ViewportProfile>, viewport_height_sig: Signal<f32>,
+        fold_geometry_sig: Signal<oarchat_ui::FoldGeometry>, focus_mode_sig: Signal<FocusModeState>,
         thread_unread_counts_sig: Signal<HashMap<Uuid, u32>>, overlay_sig: Signal<Option<ActiveOverlay>>,
         channels_sig: Signal<Vec<ChannelItem>>, active_channel_id_sig: Signal<Uuid>,
         messages_sig: Signal<Vec<ChatMessageItem>>, online_user_ids_sig: Signal<HashSet<Uuid>>,
@@ -1481,6 +1542,8 @@ define_client_store! {
         auth_show_password_confirm: bool, auth_display_name: String, auth_register_code: String,
         auth_register_sending_code: bool, auth_register_cooldown_secs: u32, auth_register_cooldown_gen: u64,
         auth_reset_token: String, auth_handoff_input: String, auth_status_banner: Option<String>,
+        pending_unauth_auth_stage: Option<AuthStage>,
+        pending_post_auth_action: Option<PendingPostAuthAction>,
         channel_categories: Vec<ChannelCategoryItem>, channel_directory: Vec<ChannelItem>,
         channel_webhooks: Vec<WebhookItem>, oauth_providers: Vec<OAuthProviderItem>,
         active_thread_root_id: Option<Uuid>, hovered_message_id: Option<Uuid>, hover_menu_open: bool,
@@ -1590,6 +1653,9 @@ define_client_store! {
         pub api_base_url: Signal<String> = signal(c.base_url),
         pub session_generation: Signal<u64> = signal(crate::local_cache::current_session_generation()),
         pub viewport: Signal<ViewportProfile> = c.viewport_sig,
+        pub viewport_height: Signal<f32> = c.viewport_height_sig,
+        pub fold_geometry: Signal<oarchat_ui::FoldGeometry> = c.fold_geometry_sig,
+        pub locale_preference: Signal<LocalePreference> = signal(c.initial_locale_pref),
         pub locale: Signal<Locale> = signal(c.initial_locale),
         pub theme: Signal<ThemePreference> = signal(c.initial_theme),
         pub density: Signal<MessageDensity> = signal(c.initial_density),
@@ -1638,6 +1704,9 @@ define_client_store! {
         pub files_view_mode: Signal<FilesViewMode> = signal(FilesViewMode::List),
         pub mobile_chat_open: Signal<bool> = signal(c.initial_mobile_chat),
         pub right_panel: Signal<RightPanel> = signal(RightPanel::None),
+        pub sidebar_collapsed_desktop: Signal<bool> = signal(false),
+        pub sidebar_auto_tucked: Signal<bool> = signal(false),
+        pub pad_sidebar_drawer_open: Signal<bool> = signal(false),
         pub members_filter: Signal<MembersFilter> = signal(MembersFilter::All),
         pub settings_open: Signal<bool> = signal(c.initial_settings_open),
         pub settings_section: Signal<SettingsSection> = signal(SettingsSection::Account),
@@ -2164,7 +2233,15 @@ impl_store_inlines! {
     pub fn resolved_avatar_shared(self, raw: Option<&str>) -> Option<SharedString> { let src = raw?; parse_avatar_file_id(Some(src)).map_or_else(|| Some(SharedString::from(src.to_string())), |fid| self.resolved_file_urls.watch((fid, MediaVariant::Original)).or_else(|| self.resolved_file_urls.watch((fid, MediaVariant::Thumbnail)))) }
     pub fn resolved_avatar_shared_untracked(self, raw: Option<&str>) -> Option<SharedString> { let src = raw?; parse_avatar_file_id(Some(src)).map_or_else(|| Some(SharedString::from(src.to_string())), |fid| self.resolved_file_urls.get_untracked(&(fid, MediaVariant::Original)).or_else(|| self.resolved_file_urls.get_untracked(&(fid, MediaVariant::Thumbnail)))) }
     pub fn resolved_avatar_url(self, raw: Option<&str>) -> Option<String> { self.resolved_avatar_shared(raw).map(|s| s.to_string()) }
-    pub fn set_locale(self, locale: Locale) { self.apply_locale_local(locale); if self.is_live_connected_untracked() { crate::live_api_ext::sync_preferences(self); } }
+    pub fn set_locale_preference(self, pref: LocalePreference) {
+        self.apply_locale_preference_local(pref);
+        if self.is_live_connected_untracked() {
+            crate::live_api_ext::sync_preferences(self);
+        }
+    }
+    pub fn set_locale(self, locale: Locale) {
+        self.set_locale_preference(LocalePreference::from(locale));
+    }
     pub fn record_recent_emoji(self, emoji: &str) { self.recent_emojis.update(|r| { r.retain(|e| e != emoji); r.insert(0, emoji.to_string()); r.truncate(16); }); }
     pub fn total_unread(self) -> u32 { self.unread_summary_memo.get().total_unread }
     pub fn channel_unread(self) -> u32 { self.unread_summary_memo.get().channel_unread }
@@ -2231,7 +2308,7 @@ impl_store_inlines! {
             }
             self.active_thread_root_id.set(Some(root_id));
             self.thread_following.set(self.is_thread_followed_untracked(root_id));
-            self.right_panel.set(RightPanel::Thread);
+            self.set_right_panel_adaptive(RightPanel::Thread);
             set_defaults!(self.context_menu_message_id, self.hover_menu_open);
         });
         crate::live_api_ext::mark_thread_read(self, root_id);
@@ -2261,6 +2338,7 @@ impl_store_inlines! {
             self.thread_following.set(self.is_thread_followed_untracked(root_id));
             if self.right_panel.get_untracked() == RightPanel::Thread {
                 self.right_panel.set(RightPanel::None);
+                self.pad_sidebar_drawer_open.set(false);
             }
             set_defaults!(self.context_menu_message_id, self.hover_menu_open);
         });
@@ -2356,9 +2434,57 @@ impl_store_inlines! {
     pub fn pinned_meta_for(self, msg_id: Uuid) -> Option<PinnedMeta> {
         self.pinned_meta.with(|m| m.get(&msg_id).cloned())
     }
+    pub fn close_pad_sidebar_drawer(self) {
+        if self.pad_sidebar_drawer_open.get_untracked() {
+            self.pad_sidebar_drawer_open.set(false);
+        }
+    }
+    pub fn toggle_channel_sidebar(self) {
+        let vf = self.viewport_flags_memo.get_untracked();
+        if vf.is_compact_shell {
+            return;
+        }
+        batch(|| {
+            self.workspace_menu_open.set(false);
+            self.channel_notify_menu_open.set(false);
+            if vf.sidebar_as_drawer {
+                let next = !self.pad_sidebar_drawer_open.get_untracked();
+                if next {
+                    self.right_panel.set(RightPanel::None);
+                }
+                self.pad_sidebar_drawer_open.set(next);
+            } else {
+                let next_collapsed = !self.sidebar_collapsed_desktop.get_untracked();
+                self.sidebar_auto_tucked.set(false);
+                if !next_collapsed
+                    && vf.tuck_sidebar_for_right
+                    && self.right_panel.get_untracked() != RightPanel::None
+                {
+                    self.right_panel.set(RightPanel::None);
+                }
+                self.sidebar_collapsed_desktop.set(next_collapsed);
+            }
+        });
+    }
+    pub fn set_right_panel_adaptive(self, panel: RightPanel) {
+        let vf = self.viewport_flags_memo.get_untracked();
+        batch(|| {
+            if panel != RightPanel::None {
+                self.pad_sidebar_drawer_open.set(false);
+                if vf.tuck_sidebar_for_right && !self.sidebar_collapsed_desktop.get_untracked() {
+                    self.sidebar_collapsed_desktop.set(true);
+                    self.sidebar_auto_tucked.set(true);
+                }
+            } else if self.sidebar_auto_tucked.get_untracked() {
+                self.sidebar_auto_tucked.set(false);
+                self.sidebar_collapsed_desktop.set(false);
+            }
+            self.right_panel.set(panel);
+        });
+    }
     pub fn open_pinned_panel(self) {
         let cid = self.active_channel_id.get_untracked();
-        self.right_panel.set(RightPanel::Pinned);
+        self.set_right_panel_adaptive(RightPanel::Pinned);
         if !cid.is_nil() && self.is_live_connected_untracked() {
             crate::live_api_ext::fetch_channel_pinned(self, cid);
         }
@@ -2366,6 +2492,7 @@ impl_store_inlines! {
     // Opens Settings at the index level on mobile (and current section on desktop).
     pub fn open_settings_index(self) {
         batch(|| {
+            self.pad_sidebar_drawer_open.set(false);
             self.mobile_settings_direct_detail.set(false);
             self.mobile_settings_detail_open.set(false);
             self.settings_open.set(true);
@@ -2426,9 +2553,8 @@ impl_store_inlines! {
     pub fn pop_mobile_screen(self, fallback: impl FnOnce() + 'static) {
         #[cfg(target_os = "ios")]
         {
-            let vp = self.viewport.get_untracked();
-            if vp.is_compact_shell() {
-                let animated = !vp.reduce_motion;
+            if self.viewport_flags_memo.get_untracked().is_compact_shell {
+                let animated = !self.viewport.get_untracked().reduce_motion;
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 oarchat_nshm::pop_native_navigation_screen(animated, move |outcome| {
                     let _ = tx.send(outcome);
@@ -2773,7 +2899,7 @@ impl_store_inlines! {
         });
     }
     pub fn open_create_channel(self, category_id: Option<Uuid>) { batch(|| { set_defaults!(self.new_channel_name, self.new_channel_topic, self.new_channel_private); self.new_channel_category_id.set(category_id); self.overlay.set(Some(ActiveOverlay::CreateChannel)); }); }
-    pub fn open_channel_settings(self, channel_id: Uuid) { if !channel_id.is_nil() { if self.channels.with_untracked(|chs| chs.iter().find(|c| c.id == channel_id).is_some_and(|c| c.kind == "dm")) { self.right_panel.set(RightPanel::ChannelSettings); } else { self.overlay.set(Some(ActiveOverlay::ChannelSettings(channel_id))); } } }
+    pub fn open_channel_settings(self, channel_id: Uuid) { if !channel_id.is_nil() { if self.channels.with_untracked(|chs| chs.iter().find(|c| c.id == channel_id).is_some_and(|c| c.kind == "dm")) { self.set_right_panel_adaptive(RightPanel::ChannelSettings); } else { self.overlay.set(Some(ActiveOverlay::ChannelSettings(channel_id))); } } }
     pub(crate) fn clear_active_workspace_view_state(self) { let own = self.current_user_avatar_url.with_untracked(|u| parse_avatar_file_id(u.as_deref())); batch(|| self.reset_workspace_data_and_caches(own)); }
     pub fn open_command_palette(self) { batch(|| { set_defaults!(self.workspace_menu_open, self.channel_notify_menu_open); self.reset_command_palette(true); }); }
     pub fn open_command_palette_in_channel(self, channel_id: Uuid) {
@@ -3117,16 +3243,100 @@ compact_items! {
 
     impl ClientStore {
         pub(crate) fn build_base(scenario: Option<&str>, live_mode: bool) -> Self {
-            let initial_locale = if matches!(scenario, Some("chat_en" | "auth_en")) { Locale::En }
-                else if scenario.is_some() { Locale::ZhCn } else { detect_initial_locale() };
-            let mut initial_viewport = match scenario {
-                Some("mobile_hub_light" | "mobile_chat_dark") => ViewportProfile { width: 390.0, is_touch: true, text_scale: 1.0, reduce_motion: false, chrome: Default::default() },
-                Some("compact_320_scale_130") => ViewportProfile { width: 320.0, is_touch: true, text_scale: 1.3, reduce_motion: true, chrome: Default::default() },
-                _ => ViewportProfile::default(),
+            let (initial_locale_pref, initial_locale) = if matches!(scenario, Some("chat_en" | "auth_en")) {
+                (LocalePreference::En, Locale::En)
+            } else if scenario.is_some() {
+                (LocalePreference::ZhCn, Locale::ZhCn)
+            } else {
+                let pref = detect_initial_locale_preference();
+                (pref, resolve_locale_preference(pref))
+            };
+            let (mut initial_viewport, initial_height, initial_fold) = match scenario {
+                Some("mobile_hub_light" | "mobile_chat_dark") => (
+                    ViewportProfile { width: 390.0, is_touch: true, text_scale: 1.0, reduce_motion: false, chrome: Default::default() },
+                    844.0_f32,
+                    oarchat_ui::FoldGeometry::default(),
+                ),
+                Some("compact_320_scale_130") => (
+                    ViewportProfile { width: 320.0, is_touch: true, text_scale: 1.3, reduce_motion: true, chrome: Default::default() },
+                    568.0_f32,
+                    oarchat_ui::FoldGeometry::default(),
+                ),
+                Some("pad_landscape_light" | "pad_landscape_dark") => (
+                    ViewportProfile { width: 1194.0, is_touch: true, text_scale: 1.0, reduce_motion: false, chrome: Default::default() },
+                    834.0_f32,
+                    oarchat_ui::FoldGeometry::default(),
+                ),
+                Some("pad_portrait_light") => (
+                    ViewportProfile { width: 834.0, is_touch: true, text_scale: 1.0, reduce_motion: false, chrome: Default::default() },
+                    1194.0_f32,
+                    oarchat_ui::FoldGeometry::default(),
+                ),
+                Some("pad_split50_light") => (
+                    ViewportProfile { width: 700.0, is_touch: true, text_scale: 1.0, reduce_motion: false, chrome: Default::default() },
+                    834.0_f32,
+                    oarchat_ui::FoldGeometry::default(),
+                ),
+                Some("duo_outer_light") => (
+                    ViewportProfile {
+                        width: 466.0,
+                        is_touch: true,
+                        text_scale: 1.0,
+                        reduce_motion: false,
+                        chrome: oarchat_ui::WindowChromeInsets { safe_right: 72.0, ..Default::default() },
+                    },
+                    678.0_f32,
+                    oarchat_ui::FoldGeometry::default(),
+                ),
+                Some("duo_land_light") => (
+                    ViewportProfile { width: 951.0, is_touch: true, text_scale: 1.0, reduce_motion: false, chrome: Default::default() },
+                    669.0_f32,
+                    oarchat_ui::FoldGeometry::default(),
+                ),
+                Some("duo_port_light") => (
+                    ViewportProfile { width: 669.0, is_touch: true, text_scale: 1.0, reduce_motion: false, chrome: Default::default() },
+                    951.0_f32,
+                    oarchat_ui::FoldGeometry::default(),
+                ),
+                Some("fold_flat_light") => (
+                    ViewportProfile { width: 736.0, is_touch: true, text_scale: 1.0, reduce_motion: false, chrome: Default::default() },
+                    820.0_f32,
+                    oarchat_ui::FoldGeometry::default(),
+                ),
+                Some("fold_book_light") => (
+                    ViewportProfile { width: 820.0, is_touch: true, text_scale: 1.0, reduce_motion: false, chrome: Default::default() },
+                    680.0_f32,
+                    oarchat_ui::FoldGeometry {
+                        posture: oarchat_ui::FoldPosture::BookVertical { hinge_left: 396.0, hinge_right: 424.0 },
+                        top_right_occlusion_inset: 0.0,
+                        top_left_occlusion_inset: 0.0,
+                    },
+                ),
+                Some("fold_tabletop_light") => (
+                    ViewportProfile { width: 820.0, is_touch: true, text_scale: 1.0, reduce_motion: false, chrome: Default::default() },
+                    680.0_f32,
+                    oarchat_ui::FoldGeometry {
+                        posture: oarchat_ui::FoldPosture::TabletopHorizontal { hinge_top: 326.0, hinge_bottom: 354.0 },
+                        top_right_occlusion_inset: 0.0,
+                        top_left_occlusion_inset: 0.0,
+                    },
+                ),
+                Some("fold_cover_light") => (
+                    ViewportProfile { width: 344.0, is_touch: true, text_scale: 1.0, reduce_motion: false, chrome: Default::default() },
+                    832.0_f32,
+                    oarchat_ui::FoldGeometry::default(),
+                ),
+                _ => (ViewportProfile::default(), 0.0_f32, oarchat_ui::FoldGeometry::default()),
             };
             let initial_theme = match scenario {
-                Some("chat_dark" | "mobile_chat_dark") => ThemePreference::Dark,
-                Some("chat_light" | "auth_light" | "settings_light" | "mobile_hub_light") => ThemePreference::Light,
+                Some("chat_dark" | "mobile_chat_dark" | "pad_landscape_dark") => ThemePreference::Dark,
+                Some(
+                    "chat_light" | "auth_light" | "settings_light" | "mobile_hub_light"
+                    | "pad_landscape_light" | "pad_portrait_light" | "pad_split50_light"
+                    | "duo_outer_light" | "duo_land_light" | "duo_port_light"
+                    | "fold_flat_light" | "fold_book_light" | "fold_tabletop_light"
+                    | "fold_cover_light",
+                ) => ThemePreference::Light,
                 _ if live_mode => {
                     let pref = detect_initial_theme();
                     if pref != ThemePreference::System {
@@ -3178,7 +3388,12 @@ compact_items! {
                     );
                 }
             }
-            let (viewport_sig, focus_mode_sig) = (signal(initial_viewport), signal(FocusModeState::default()));
+            let (viewport_sig, viewport_height_sig, fold_geometry_sig, focus_mode_sig) = (
+                signal(initial_viewport),
+                signal(initial_height),
+                signal(initial_fold),
+                signal(FocusModeState::default()),
+            );
             let (thread_unread_counts_sig, overlay_sig) = (signal(HashMap::new()), signal(None));
             let active_channel_id_sig = signal(seed.ch_design);
             let online_user_ids_sig = signal(seed.members.iter().filter(|m| m.online).map(|m| m.id).collect());
@@ -3215,13 +3430,17 @@ compact_items! {
                 let unread_threads = thread_unread_counts_sig.with(|m| m.values().copied().sum());
                 UnreadSummary { total_unread, channel_unread, dm_unread, unread_mentions, unread_threads, mobile_messages_unread: dm_unread.saturating_add(unread_mentions) }
             });
-            let viewport_flags_memo = computed(move || viewport_sig.with(ViewportFlags::from_profile));
+            let viewport_flags_memo = computed(move || {
+                let h = viewport_height_sig.get();
+                let fg = fold_geometry_sig.get();
+                viewport_sig.with(|p| ViewportFlags::from_profile_and_fold(p, h, fg))
+            });
 
             Self::from_init(StoreInit {
-                live_mode, base_url, initial_locale, initial_theme, initial_density, initial_auth,
+                live_mode, base_url, initial_locale_pref, initial_locale, initial_theme, initial_density, initial_auth,
                 initial_settings_open: matches!(scenario, Some("settings_light")),
                 initial_mobile_chat: matches!(scenario, Some("mobile_chat_dark")),
-                seed, viewport_sig, focus_mode_sig, thread_unread_counts_sig, overlay_sig, channels_sig,
+                seed, viewport_sig, viewport_height_sig, fold_geometry_sig, focus_mode_sig, thread_unread_counts_sig, overlay_sig, channels_sig,
                 active_channel_id_sig, messages_sig, online_user_ids_sig, members_sig, current_user_name_sig,
                 initial_md_cache, active_channel_messages_memo, member_index_memo, mention_names_memo,
                 active_channel_meta_memo, channel_unread_map_memo, unread_summary_memo, viewport_flags_memo,
@@ -3778,13 +3997,12 @@ compact_items! {
                 }
             });
         }
-        pub fn apply_locale_local(self, locale: Locale) {
+        fn apply_effective_locale_local(self, locale: Locale) {
             let prev = self.locale.get_untracked();
             if prev == locale { return; }
             let local_now = chrono::Local::now();
             batch(|| {
                 self.locale.set(locale);
-                let _ = nsh_core::storage::Storage::set_item("oarchat.pref.locale", locale.code());
                 for sig in [self.messages, self.saved_items, self.later_items, self.pinned_items, self.mentions_list, self.threads_list, self.search_results] {
                     if !sig.with_untracked(Vec::is_empty) {
                         sig.update(|list| { for m in list { m.date_group = format_date_divider_local(locale, m.created_at, local_now); } });
@@ -3844,6 +4062,22 @@ compact_items! {
                     });
                 }
             });
+        }
+        pub fn apply_locale_preference_local(self, pref: LocalePreference) {
+            if self.locale_preference.get_untracked() != pref {
+                self.locale_preference.set(pref);
+            }
+            let _ = nsh_core::storage::Storage::set_item("oarchat.pref.locale", pref.storage_tag());
+            let resolved = resolve_locale_preference(pref);
+            self.apply_effective_locale_local(resolved);
+        }
+        pub fn apply_resolved_system_locale(self, resolved: Locale) {
+            if self.locale_preference.get_untracked() == LocalePreference::System {
+                self.apply_effective_locale_local(resolved);
+            }
+        }
+        pub fn apply_locale_local(self, locale: Locale) {
+            self.apply_locale_preference_local(LocalePreference::from(locale));
         }
         fn reset_composer_ephemeral(self) {
             self.discard_composer_attachments_and_uploads(ComposerScope::Main);
@@ -4010,6 +4244,8 @@ compact_items! {
                 || !self.join_invite_code_input.with_untracked(|s| s.trim().is_empty())
                 || self.pending_sso_verifier.with_untracked(Option::is_some)
                 || self.pending_oauth_pkce.with_untracked(Option::is_some)
+                || self.pending_unauth_auth_stage.with_untracked(Option::is_some)
+                || self.pending_post_auth_action.with_untracked(Option::is_some)
                 || self.auth_loading.get_untracked()
                 || matches!(
                     self.overlay.get_untracked(),
@@ -4243,9 +4479,59 @@ compact_items! {
                 }
                 nsh_core::storage::Storage::remove_item("oarchat.session.v1");
                 clear_boot_signed_out();
+                self.pending_unauth_auth_stage.set(None);
                 self.auth_stage.set(AuthStage::Authenticated);
             });
             self.persist_boot_snapshot();
+            self.consume_pending_post_auth_action();
+        }
+        pub fn set_pending_post_auth_action(self, action: Option<PendingPostAuthAction>) {
+            crate::live_api_ext::persist_session_post_auth_action(action.as_ref());
+            self.pending_post_auth_action.set(action);
+        }
+        /// Resolves the unauthenticated auth stage when boot restore falls back
+        /// (e.g. cold-start landed on `#/register` -> `AuthStage::Register` instead of `SignIn`).
+        /// Also clears a queued `CreateWorkspace` restore-only action so brand-new registration
+        /// does not pop a redundant workspace creation modal.
+        pub fn resolve_unauthenticated_auth_stage(self) -> AuthStage {
+            let stage = self
+                .pending_unauth_auth_stage
+                .get_untracked()
+                .filter(|s| matches!(s, AuthStage::SignIn | AuthStage::Register))
+                .unwrap_or(AuthStage::SignIn);
+            self.pending_unauth_auth_stage.set(None);
+            if stage == AuthStage::Register {
+                self.auth_register_step.set(1);
+                if matches!(
+                    self.pending_post_auth_action.get_untracked(),
+                    Some(PendingPostAuthAction::CreateWorkspace)
+                ) {
+                    self.set_pending_post_auth_action(None);
+                }
+            }
+            stage
+        }
+        /// Executes any deferred deep-link intent (e.g. `#/register` on an already-authenticated
+        /// session -> open Create Workspace; `#/settings/billing` or paid plan -> open Billing).
+        pub fn consume_pending_post_auth_action(self) {
+            if self.auth_stage.get_untracked() != AuthStage::Authenticated {
+                return;
+            }
+            let Some(action) = self.pending_post_auth_action.get_untracked() else {
+                return;
+            };
+            self.set_pending_post_auth_action(None);
+            match action {
+                PendingPostAuthAction::CreateWorkspace => {
+                    self.overlay.set(Some(ActiveOverlay::CreateWorkspace));
+                }
+                PendingPostAuthAction::OpenBilling { .. } => {
+                    self.open_settings_section_direct(SettingsSection::Billing);
+                    if self.live_mode.get_untracked() {
+                        live_api::fetch_workspace_billing(self);
+                    }
+                }
+            }
         }
         fn clear_persisted_session_inner(self, preserve_deep_link_auth: bool) {
             let next_gen = crate::local_cache::bump_session_generation();
@@ -4268,6 +4554,9 @@ compact_items! {
                 clear_all_boot_snapshots();
                 mark_boot_signed_out();
                 crate::local_cache::clear_all_local_data();
+                if !preserve_deep_link_auth {
+                    self.set_pending_post_auth_action(None);
+                }
                 self.wipe_user_scoped_memory_inner(preserve_deep_link_auth);
             });
         }
@@ -5493,6 +5782,7 @@ compact_items! {
                     self.persist_boot_snapshot();
                 }
                 self.right_panel.set(RightPanel::None);
+                self.pad_sidebar_drawer_open.set(false);
                 self.discard_composer_attachments_and_uploads(ComposerScope::Thread);
                 set_defaults!(
                     self.active_thread_root_id, self.thread_reply_draft, self.thread_emoji_open,
@@ -5624,7 +5914,7 @@ compact_items! {
             }
 
             let vp = self.viewport.get_untracked();
-            let compact = vp.is_compact_shell();
+            let compact = self.viewport_flags_memo.get_untracked().is_compact_shell;
             let was_right_open = self.right_panel.get_untracked() != RightPanel::None;
             let was_settings = self.settings_open.get_untracked();
             let was_rail = self.rail_view.get_untracked() != RailView::Home;
@@ -5651,6 +5941,7 @@ compact_items! {
                 }
                 if compact && was_right_open {
                     self.right_panel.set(RightPanel::None);
+                self.pad_sidebar_drawer_open.set(false);
                 }
                 if let Some(cid) = fallback_cid {
                     self.select_channel_auto(cid);
@@ -6464,6 +6755,7 @@ compact_items! {
             self.discard_composer_attachments_and_uploads(ComposerScope::Thread);
             batch(|| {
                 self.right_panel.set(RightPanel::None);
+                self.pad_sidebar_drawer_open.set(false);
                 set_defaults!(
                     self.active_thread_root_id, self.thread_reply_draft,
                     self.thread_formatting_bar_open, self.thread_emoji_open,
@@ -6829,6 +7121,7 @@ compact_items! {
                     }
                     batch(|| {
                         self.right_panel.set(RightPanel::None);
+                self.pad_sidebar_drawer_open.set(false);
                         self.mobile_chat_open.set(false);
                     });
                     self.persist_boot_snapshot();
@@ -6847,6 +7140,7 @@ compact_items! {
             if was_active && is_compact {
                 batch(|| {
                     self.right_panel.set(RightPanel::None);
+                self.pad_sidebar_drawer_open.set(false);
                     self.mobile_chat_open.set(false);
                 });
             }
@@ -6935,6 +7229,7 @@ compact_items! {
                         self.active_thread_root_id.set(None);
                         if self.right_panel.get_untracked() == RightPanel::Thread {
                             self.right_panel.set(RightPanel::None);
+                self.pad_sidebar_drawer_open.set(false);
                         }
                     }
                     if self.reply_targets.with_untracked(|m| m.get(&channel_id).is_some_and(|q| removed_ids.contains(&q.message_id))) {
@@ -7327,7 +7622,7 @@ compact_items! {
             (newly_marked, remaining_unread)
         }
         pub fn jump_to_message(self, channel_id: Uuid, message_id: Uuid) {
-            let is_compact = self.viewport.with_untracked(|v| v.is_compact_shell());
+            let is_compact = self.viewport_flags_memo.get_untracked().is_compact_shell;
             let on_active_chat = self.active_channel_id.get_untracked() == channel_id
                 && self.rail_view.get_untracked() == RailView::Home
                 && (!is_compact || self.mobile_chat_open.get_untracked());
@@ -7368,6 +7663,7 @@ compact_items! {
                         && is_compact
                     {
                         self.right_panel.set(RightPanel::None);
+                self.pad_sidebar_drawer_open.set(false);
                         self.active_thread_root_id.set(None);
                     }
                 }
@@ -7429,6 +7725,7 @@ compact_items! {
             batch(|| {
                 self.workspace_menu_open.set(false);
                 self.right_panel.set(RightPanel::None);
+                self.pad_sidebar_drawer_open.set(false);
                 if channel_id.is_none() {
                     self.mobile_chat_open.set(false);
                 }
@@ -7766,6 +8063,7 @@ compact_items! {
             batch(|| {
                 self.overlay.set(None);
                 self.right_panel.set(RightPanel::None);
+                self.pad_sidebar_drawer_open.set(false);
                 self.rail_view.set(RailView::Home);
                 if let (Some(cid), Some(mid)) = (file.channel_id, file.message_id) {
                     if let Some(pid) = file.parent_id {
@@ -7863,14 +8161,128 @@ compact_items! {
             .map(str::to_string)
             .collect()
     }
-    fn detect_initial_locale() -> Locale {
-        if let Some(saved) = nsh_core::storage::Storage::get_item("oarchat.pref.locale") && !saved.trim().is_empty() { return Locale::from_tag(&saved); }
-        #[cfg(not(target_arch = "wasm32"))]
-        for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
-            if let Ok(val) = std::env::var(var) && !val.trim().is_empty() { return Locale::from_tag(&val); }
+    impl LocalePreference {
+        pub const fn storage_tag(self) -> &'static str {
+            match self {
+                Self::System => "system",
+                Self::ZhCn => "zh-CN",
+                Self::En => "en",
+            }
         }
-        let os_tag = nsh_core::prelude::locale().as_str().to_string();
-        if !os_tag.trim().is_empty() { Locale::from_tag(&os_tag) } else { Locale::ZhCn }
+        pub const fn sync_mode_tag(self) -> &'static str {
+            match self {
+                Self::System => "system",
+                Self::ZhCn | Self::En => "manual",
+            }
+        }
+        pub fn from_storage_tag(tag: &str) -> Self {
+            let trimmed = tag.trim();
+            if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("system")
+                || trimmed.eq_ignore_ascii_case("auto")
+            {
+                Self::System
+            } else {
+                Self::from(Locale::from_tag(trimmed))
+            }
+        }
+    }
+
+    impl From<Locale> for LocalePreference {
+        fn from(loc: Locale) -> Self {
+            [Self::ZhCn, Self::En][(loc as usize) & 1]
+        }
+    }
+
+    fn is_uninformative_posix_locale(tag: &str) -> bool {
+        let base = tag
+            .trim()
+            .split(['.', '@'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        base.is_empty()
+            || base.eq_ignore_ascii_case("c")
+            || base.eq_ignore_ascii_case("posix")
+    }
+
+    pub(crate) fn resolve_system_locale_from_parts<'a>(
+        os_languages: impl IntoIterator<Item = &'a str>,
+        os_locale: &str,
+        env_vars: &[Option<&str>],
+    ) -> Locale {
+        let mut informative_os_tags: Vec<&str> = Vec::with_capacity(9);
+        for tag in os_languages {
+            if !is_uninformative_posix_locale(tag) {
+                informative_os_tags.push(tag);
+            }
+        }
+        if !is_uninformative_posix_locale(os_locale) {
+            informative_os_tags.push(os_locale);
+        }
+        if !informative_os_tags.is_empty() {
+            return Locale::resolve_preferred(informative_os_tags);
+        }
+        for val in env_vars.iter().flatten() {
+            if !is_uninformative_posix_locale(val) {
+                return Locale::from_tag(val);
+            }
+        }
+        Locale::En
+    }
+
+    /// Reads the reactive OS preferred language list (macOS/iOS/Android/Windows/Linux/Web),
+    /// prioritizing native UI language over POSIX env vars and skipping `C`/`POSIX`.
+    /// Non-Chinese languages fall back cleanly to [`Locale::En`].
+    pub fn detect_system_locale() -> Locale {
+        let settings = nsh_core::prelude::locale_settings();
+        let os_loc = nsh_core::prelude::locale();
+        #[cfg(not(target_arch = "wasm32"))]
+        let env_owned: [Option<String>; 3] = [
+            std::env::var("LC_ALL").ok(),
+            std::env::var("LC_MESSAGES").ok(),
+            std::env::var("LANG").ok(),
+        ];
+        #[cfg(not(target_arch = "wasm32"))]
+        let env_refs: [Option<&str>; 3] = [
+            env_owned[0].as_deref(),
+            env_owned[1].as_deref(),
+            env_owned[2].as_deref(),
+        ];
+        #[cfg(target_arch = "wasm32")]
+        let env_refs: [Option<&str>; 0] = [];
+        resolve_system_locale_from_parts(
+            settings.languages.as_slice().iter().map(|l| l.as_str()),
+            os_loc.as_str(),
+            &env_refs,
+        )
+    }
+
+    pub fn detect_initial_locale_preference() -> LocalePreference {
+        nsh_core::storage::Storage::get_item("oarchat.pref.locale")
+            .as_deref()
+            .map(LocalePreference::from_storage_tag)
+            .unwrap_or(LocalePreference::System)
+    }
+
+    pub fn resolve_locale_preference(pref: LocalePreference) -> Locale {
+        match pref {
+            LocalePreference::System => detect_system_locale(),
+            LocalePreference::ZhCn => Locale::ZhCn,
+            LocalePreference::En => Locale::En,
+        }
+    }
+
+    /// Reactively tracks OS language changes while the user's preference is
+    /// [`LocalePreference::System`], updating UI strings and cached date/audit
+    /// labels immediately without overwriting the `"system"` preference.
+    pub fn wire_system_locale_sync(store: ClientStore) {
+        effect(move || {
+            let resolved = detect_system_locale();
+            if store.locale_preference.get() == LocalePreference::System {
+                store.apply_resolved_system_locale(resolved);
+            }
+        });
     }
 
     pub(crate) const BOOT_SNAPSHOT_KEY: &str = "oarchat.boot.v1";
