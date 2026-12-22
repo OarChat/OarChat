@@ -5,6 +5,7 @@ export const UI_COPY: Record<
   {
     nav: {
       ariaLabel: string;
+      download: string;
       pricing: string;
       compare: string;
       useCases: string;
@@ -23,6 +24,7 @@ export const UI_COPY: Record<
       contactLabel: string;
       links: {
         home: string;
+        download: string;
         pricing: string;
         quietTeams: string;
         selfHosted: string;
@@ -65,6 +67,7 @@ export const UI_COPY: Record<
   en: {
     nav: {
       ariaLabel: 'Primary navigation',
+      download: 'Download',
       pricing: 'Pricing',
       compare: 'Compare',
       useCases: 'Use Cases',
@@ -84,6 +87,7 @@ export const UI_COPY: Record<
       contactLabel: 'Support & Sales',
       links: {
         home: 'Overview',
+        download: 'Download Apps',
         pricing: 'Pricing (Zero Per-Seat)',
         quietTeams: 'Quiet Engineering Teams',
         selfHosted: 'Self-Hosted Team Chat',
@@ -125,6 +129,7 @@ export const UI_COPY: Record<
   zh: {
     nav: {
       ariaLabel: '主导航',
+      download: '下载',
       pricing: '定价方案',
       compare: '竞品对比',
       useCases: '应用场景',
@@ -144,6 +149,7 @@ export const UI_COPY: Record<
       contactLabel: '客服与商务联系',
       links: {
         home: '产品总览',
+        download: '客户端下载',
         pricing: '定价方案（永不按人头）',
         quietTeams: '安静专注的研发协作',
         selfHosted: '私有化团队沟通',

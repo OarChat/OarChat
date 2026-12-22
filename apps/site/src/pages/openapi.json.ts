@@ -114,7 +114,7 @@ export const GET: APIRoute = ({ site }) => {
         post: {
           tags: ['Auth & Push'],
           operationId: 'demoLogin',
-          summary: 'Sign into the no-signup live sandbox workspace (when enabled on demo.oarchat.com)',
+          summary: 'Sign into an ephemeral demo sandbox workspace when DEMO_SANDBOX_MODE is enabled on the server',
           responses: { '200': { description: 'Sandbox session issued' } },
         },
       },

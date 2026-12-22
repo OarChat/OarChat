@@ -3,12 +3,12 @@ import BaseLayout from '../layouts/BaseLayout.astro';
 import WorkspacePreview from '../components/WorkspacePreview.astro';
 import BenchmarkProof from '../components/BenchmarkProof.astro';
 import FeatureBento from '../components/FeatureBento.astro';
-import ContextFlow from '../components/ContextFlow.astro';
 import PricingSection from '../components/PricingSection.astro';
 import SlackCalculator from '../components/SlackCalculator.astro';
 import ComparisonMatrix from '../components/ComparisonMatrix.astro';
+import DownloadSection from '../components/DownloadSection.astro';
 import CopyCodeBlock from '../components/CopyCodeBlock.astro';
-import QuietIllustration from '../components/QuietIllustration.astro';
+import DualEditorialArt from '../components/DualEditorialArt.astro';
 import { HOME_DATA } from '../data/home';
 import { DOCS_DATA } from '../data/docs';
 import { UI_COPY } from '../lib/i18n';
@@ -20,7 +20,7 @@ import {
   buildHowToNode,
   wrapJsonLdGraph,
 } from '../lib/seo';
-import { GITHUB_URL, SITE_URL, localizePath, type Locale } from '../lib/site';
+import { GITHUB_URL, SITE_URL, appRegisterUrl, localizePath, type Locale } from '../lib/site';
 
 interface Props {
   locale: Locale;
@@ -35,60 +35,87 @@ const canonicalPath = localizePath('/', locale);
 const isZh = locale === 'zh';
 
 const [heroLine1, heroLine2] = data.heroTitle.split('\n');
-
 const securityHref = localizePath('/security/', locale);
 
-const heroTrustBadges = isZh
+const heroShortSub = isZh
+  ? '熟悉的频道、话题串与永久历史，没有 90 天限制、卡顿或按人头账单。支持永久免费云端版或 AGPLv3 开源自建。'
+  : 'Familiar channels, threads, and permanent searchable history—no 90-day cutoff, no Electron bloat, and $0/seat forever.';
+
+const readingIndex = isZh
   ? [
       {
-        id: 'gdpr',
+        tag: '2026 指南',
+        href: localizePath('/guides/open-source-slack-alternatives-2026/', locale),
+        title: '2026 七大 Slack 替代品客观横评',
+        desc: '按 90 天限制、电脑卡顿、席位预算与欧盟 GDPR 对号入座。',
+      },
+      {
+        tag: '性能实测',
+        href: localizePath('/benchmarks/team-chat-ram-2026/', locale),
+        title: '55 MB 原生客户端内存与延迟实测报告',
+        desc: '可复现对比 Slack、Teams、Mattermost 与 Zulip 桌面端占用。',
+      },
+      {
+        tag: '无损迁移',
+        href: localizePath('/migrate/from-slack/', locale),
+        title: '一个下午从 Slack 无损搬家指南',
+        desc: '四步导入标准 ZIP，完整保留频道、话题串、时间线与附件。',
+      },
+      {
+        tag: '安全合规',
         href: securityHref,
-        title: 'EU GDPR',
-        meta: '德国/欧盟原生托管',
+        title: 'EU GDPR 德国托管、零 SSO 税与零窥探架构',
+        desc: 'R2 欧盟区加密存储、ID-Only 推送中继与隔离式运维台。',
       },
       {
-        id: 'iso',
-        href: `${securityHref}#pillars-heading`,
-        title: 'R2 EU',
-        meta: '欧盟存储 · 异地加密备份',
+        tag: '竞品对比',
+        href: localizePath('/compare/', locale),
+        title: '1v1 对比 Slack / Teams / Discord / Mattermost',
+        desc: '六大主流团队沟通工具的成本、性能与数据主权深度拆解。',
       },
       {
-        id: 'sso',
-        href: `${securityHref}#sso-heading`,
-        title: 'OIDC · SAML 2.0',
-        meta: 'Business 一口价零人头税',
-      },
-      {
-        id: 'tls',
-        href: `${securityHref}#push-heading`,
-        title: 'TLS 1.3 · AES-256',
-        meta: '零窥探 · AGPLv3 开源',
+        tag: '部署文档',
+        href: localizePath('/docs/', locale),
+        title: '5 分钟 AGPLv3 私有化部署与架构文档',
+        desc: 'Docker Compose 2 容器、PostgreSQL 16 与 S3/R2 完整参考。',
       },
     ]
   : [
       {
-        id: 'gdpr',
+        tag: '2026 GUIDE',
+        href: localizePath('/guides/open-source-slack-alternatives-2026/', locale),
+        title: '7 Best Open-Source Slack Alternatives (2026)',
+        desc: 'Honest picks for escaping 90-day cutoffs, slow laptops & seat taxes.',
+      },
+      {
+        tag: 'BENCHMARKS',
+        href: localizePath('/benchmarks/team-chat-ram-2026/', locale),
+        title: '55 MB Native Rust vs Electron RAM Benchmarks',
+        desc: 'Reproducible measurements across Slack, Teams, Mattermost & Zulip.',
+      },
+      {
+        tag: 'MIGRATION',
+        href: localizePath('/migrate/from-slack/', locale),
+        title: 'Migrate From Slack in One Afternoon',
+        desc: '4-step ZIP import preserving channels, threads, timestamps & files.',
+      },
+      {
+        tag: 'EU GDPR & SECURITY',
         href: securityHref,
-        title: 'EU GDPR',
-        meta: 'Germany/EU hosting',
+        title: 'EU GDPR Hosting, Zero SSO Tax & Zero-Peek Privacy',
+        desc: 'Germany hosting, R2 EU backups, flat SSO/SCIM & ID-Only push relay.',
       },
       {
-        id: 'iso',
-        href: `${securityHref}#pillars-heading`,
-        title: 'R2 EU',
-        meta: 'EU storage · Daily backups',
+        tag: 'COMPARISONS',
+        href: localizePath('/compare/', locale),
+        title: 'Compare vs Slack, Teams, Discord & Mattermost',
+        desc: '6 head-to-head breakdowns across speed, offline cache & pricing.',
       },
       {
-        id: 'sso',
-        href: `${securityHref}#sso-heading`,
-        title: 'OIDC · SAML 2.0',
-        meta: 'Flat Business · $0/seat',
-      },
-      {
-        id: 'tls',
-        href: `${securityHref}#push-heading`,
-        title: 'TLS 1.3 · AES-256',
-        meta: 'Zero-Peek · AGPLv3 core',
+        tag: 'DOCUMENTATION',
+        href: localizePath('/docs/', locale),
+        title: '5-Minute AGPLv3 Self-Hosting & Architecture Docs',
+        desc: '2-container Docker Compose, PostgreSQL 16 & S3/R2 env reference.',
       },
     ];
 
@@ -142,129 +169,65 @@ const jsonLd = wrapJsonLdGraph([
     })();
   </script>
 
-  <!-- 1. Outcome-First Editorial Hero + 2×2 Trust & Compliance Matrix + Interactive Workspace Showcase -->
-  <section class="hero-stage">
+  <!-- 1. Calm Notion/Anthropic Editorial Hero + Dual-Theme Monoline Illustration + Live Workspace -->
+  <section class="hero-stage hero-stage-editorial">
     <div class="shell">
-      <div class="hero-top-grid">
-        <div class="hero-header">
-          <div class="eyebrow hero-eyebrow hero-enter hero-enter-1">
-            <span class="eyebrow-dot" aria-hidden="true"></span>
-            <span>{data.eyebrow}</span>
+      <div class="editorial-hero-grid">
+        <div class="editorial-hero-copy">
+          <div class="editorial-masthead">
+            <span class="editorial-masthead-dot" aria-hidden="true"></span>
+            <span>{isZh ? 'AGPLv3 开源 · 六端纯原生 · 永不按人头收费' : 'AGPLv3 Open Source · 6 Native Targets · $0/Seat'}</span>
           </div>
 
-          <h1 class="hero-title hero-enter hero-enter-2">
+          <h1 class="hero-title">
             {heroLine1}
             {
               heroLine2 && (
                 <>
                   <br />
-                  <span class="hero-title-muted">{heroLine2}</span>
+                  <span class="hero-title-accent">{heroLine2}</span>
                 </>
               )
             }
           </h1>
 
-          <p class="hero-subtitle hero-enter hero-enter-3">
-            {data.heroSubtitle}
-          </p>
+          <p class="hero-subtitle">{heroShortSub}</p>
 
-          <!-- Single Brand Primary CTA in Hero Viewport -->
-          <div class="hero-actions hero-enter hero-enter-4">
-            <button
-              type="button"
+          <!-- Single Brand Primary CTA + Neutral Self-Host CTA -->
+          <div class="hero-actions">
+            <a
+              href={appRegisterUrl('free')}
               class="btn btn-primary"
-              data-open-cloud-dialog={isZh ? 'Cloud Free · $0/月永久免费（5 GB 空间）' : 'Cloud Free · $0/mo Forever (5 GB EU Storage)'}
+              data-track-web-app="hero-register-free"
             >
               <span>{data.primaryCta}</span>
               <span class="btn-arrow" aria-hidden="true">→</span>
-            </button>
+            </a>
             <a href={`${localizePath('/docs/', locale)}#quickstart`} class="btn">
               {data.secondaryCta}
             </a>
-            <a href="#calculator" class="btn btn-ghost">
-              {data.tertiaryCta}
-            </a>
+          </div>
+
+          <!-- Quiet Single-Line Spec & Compliance Strip (Zero Box Clutter) -->
+          <div class="editorial-meta-strip" aria-label={isZh ? '核心指标与安全合规' : 'Key metrics and compliance'}>
+            <span>~55 MB {isZh ? '内存' : 'RAM'}</span>
+            <span class="meta-sep" aria-hidden="true">·</span>
+            <span>0ms {isZh ? '离线秒切' : 'Offline Switch'}</span>
+            <span class="meta-sep" aria-hidden="true">·</span>
+            <a href={localizePath('/download/', locale)}>{isZh ? '下载六端客户端 ↓' : 'Download Apps ↓'}</a>
+            <span class="meta-sep" aria-hidden="true">·</span>
+            <a href={securityHref}>EU GDPR ↗</a>
           </div>
         </div>
 
-        <!-- Open Swiss-Editorial Engraved Compliance & Security Medallions (No Box-in-Box Clutter) -->
-        <aside
-          class="hero-seals hero-enter hero-enter-4"
-          aria-label={isZh ? '安全合规与数据主权标准' : 'Security, compliance & infrastructure standards'}
-        >
-          <div class="hero-seals-label mono">
-            {isZh ? '安全合规 · 数据主权' : 'SECURITY & COMPLIANCE'}
-          </div>
-          <div class="hero-seals-grid">
-            {
-              heroTrustBadges.map((b) => (
-                <a href={b.href} class="hero-seal">
-                  <span class="hero-seal-medal" aria-hidden="true">
-                    {b.id === 'gdpr' && (
-                      <svg width="44" height="44" viewBox="0 0 44 44" fill="none">
-                        <circle class="seal-shell" cx="22" cy="22" r="20.2" fill="var(--paper)" stroke="currentColor" stroke-opacity="0.2" stroke-width="1"/>
-                        <circle cx="22" cy="22" r="15.2" stroke="var(--accent)" stroke-opacity="0.58" stroke-width="1.4" stroke-dasharray="1.5 6.45" stroke-linecap="round"/>
-                        <text x="22" y="24.5" text-anchor="middle" fill="currentColor" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.2" font-weight="700" letter-spacing="0.06em">GDPR</text>
-                      </svg>
-                    )}
-                    {b.id === 'iso' && (
-                      <svg width="44" height="44" viewBox="0 0 44 44" fill="none">
-                        <circle class="seal-shell" cx="22" cy="22" r="20.2" fill="var(--paper)" stroke="currentColor" stroke-opacity="0.2" stroke-width="1"/>
-                        <circle cx="22" cy="22" r="16.4" stroke="currentColor" stroke-opacity="0.26" stroke-width="1"/>
-                        <text x="22" y="19.5" text-anchor="middle" fill="var(--accent)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="7.2" font-weight="700" letter-spacing="0.08em">ISO</text>
-                        <text x="22" y="28.5" text-anchor="middle" fill="currentColor" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.2" font-weight="700" letter-spacing="0.02em">27001</text>
-                      </svg>
-                    )}
-                    {b.id === 'sso' && (
-                      <svg width="44" height="44" viewBox="0 0 44 44" fill="none">
-                        <polygon class="seal-shell" points="22,2.5 39,12.2 39,31.8 22,41.5 5,31.8 5,12.2" fill="var(--paper)" stroke="currentColor" stroke-opacity="0.22" stroke-width="1" stroke-linejoin="round"/>
-                        <polygon points="22,6.5 35.5,14.2 35.5,29.8 22,37.5 8.5,29.8 8.5,14.2" stroke="var(--accent)" stroke-opacity="0.36" stroke-width="1" stroke-linejoin="round"/>
-                        <circle cx="19" cy="21" r="3.4" stroke="var(--accent)" stroke-width="1.5"/>
-                        <path d="M22.2 21h7.3m-2.2 0v2.6m2.2-2.6v2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
-                      </svg>
-                    )}
-                    {b.id === 'tls' && (
-                      <svg width="44" height="44" viewBox="0 0 44 44" fill="none">
-                        <path class="seal-shell" d="M22 3.2L36.5 9V21.5C36.5 30.8 30.2 37.6 22 40.5C13.8 37.6 7.5 30.8 7.5 21.5V9L22 3.2Z" fill="var(--paper)" stroke="currentColor" stroke-opacity="0.22" stroke-width="1" stroke-linejoin="round"/>
-                        <path d="M22 7.2L33 11.5V21.3C33 28.5 28.2 33.8 22 36.2C15.8 33.8 11 28.5 11 21.3V11.5L22 7.2Z" stroke="var(--accent)" stroke-opacity="0.38" stroke-width="1" stroke-linejoin="round"/>
-                        <path d="M17.5 21.6l3 3 6.2-6.4" stroke="var(--accent)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
-                      </svg>
-                    )}
-                  </span>
-                  <span class="hero-seal-text">
-                    <strong class="hero-seal-title">{b.title}</strong>
-                    <span class="hero-seal-meta">{b.meta}</span>
-                  </span>
-                </a>
-              ))
-            }
-          </div>
-        </aside>
-      </div>
-
-      <!-- Concise Outcome Trust Strip with Monochrome Line Icons -->
-      <div class="trust-strip hero-enter hero-enter-4" aria-label={isZh ? '核心价值指标' : 'Key outcomes'}>
-        {
-          data.trustPoints.map((pt, idx) => (
-            <span class="trust-item">
-              <span class="trust-ico" aria-hidden="true">
-                {idx === 0 && (
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg>
-                )}
-                {idx === 1 && (
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
-                )}
-                {idx === 2 && (
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
-                )}
-                {idx === 3 && (
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>
-                )}
-              </span>
-              <span>{pt}</span>
-            </span>
-          ))
-        }
+        <div class="editorial-hero-art">
+          <DualEditorialArt
+            name="oar-team"
+            alt={isZh ? 'OarChat 团队同舟协作极简线稿插画' : 'Minimalist monoline illustration of teammates rowing together in OarChat'}
+            eager={true}
+            className="hero-editorial-art-img"
+          />
+        </div>
       </div>
 
       <!-- Live Interactive Desktop Island <-> Touch-Native Mobile Workspace Stage -->
@@ -272,25 +235,22 @@ const jsonLd = wrapJsonLdGraph([
     </div>
   </section>
 
-  <!-- 2. 01–04 Core Value Pillars (Why Every Team Loves OarChat — Above Engineering Proof) -->
-  <section class="band-ruled">
+  <!-- 2. Airy 2×2 Editorial Pillars with Bespoke Monoline Illustrations -->
+  <section class="band-ruled band-editorial">
     <div class="shell">
-      <div data-reveal style="max-width: 960px; margin-bottom: 42px;">
-        <div class="section-kicker">{isZh ? '为什么团队都爱用' : 'Built for Every Team'}</div>
-        <h2 class="section-heading" style="text-wrap: balance;">
+      <div class="editorial-section-head">
+        <div class="section-kicker">{isZh ? '为什么选择 OarChat' : 'Why Teams Switch'}</div>
+        <h2 class="section-heading">
           {
             isZh ? (
               <>
-                既让全员一秒上手，
-                <br />
-                <span class="section-heading-muted">又把速度、专注与数据主权握在自己手里。</span>
+                全员一秒上手，
+                <span class="section-heading-muted">把速度、专注与数据主权握在手里。</span>
               </>
             ) : (
               <>
-                Effortless for your entire company.{' '}
-                <span class="section-heading-muted">
-                  Speed, calm focus, and full data ownership built in from day one.
-                </span>
+                Effortless on day one.{' '}
+                <span class="section-heading-muted">Fast, calm, and completely yours.</span>
               </>
             )
           }
@@ -301,61 +261,52 @@ const jsonLd = wrapJsonLdGraph([
     </div>
   </section>
 
-  <!-- 3. Hardcore Engineering Proof (100% Pure Rust + longbridge/nsh) -->
+  <!-- 3. Native Speed & Engineering Benchmarks -->
   <BenchmarkProof locale={locale} />
 
-  <!-- 4. 3-Step Zero-Friction Slack / Mattermost Migration -->
-  <section class="band-ruled">
+  <!-- 4. Borderless 3-Step Slack / Mattermost Migration -->
+  <section class="band-ruled band-editorial">
     <div class="shell">
-      <div data-reveal style="max-width: 940px; margin-bottom: 28px;">
+      <div class="editorial-section-head">
         <div class="section-kicker">{data.migrationKicker}</div>
         <h2 class="section-heading">{data.migrationTitle}</h2>
-        <p style="margin: 0; font-size: 15px; color: var(--ink-2); line-height: 1.7; text-wrap: pretty;">
-          {data.migrationSubtitle}
-        </p>
+        <p class="editorial-lead">{data.migrationSubtitle}</p>
       </div>
 
-      <div class="mig-grid">
+      <ol class="editorial-steps-3">
         {
-          data.migrationSteps.map((st, idx) => (
-            <article class="mig-card" data-reveal data-delay={String(idx + 1)} data-spotlight>
-              <span class="mig-step-num">{st.step}</span>
+          data.migrationSteps.map((st) => (
+            <li class="editorial-step-item">
+              <span class="editorial-step-num mono">{st.step}</span>
               <h3>{st.title}</h3>
               <p>{st.body}</p>
-            </article>
+            </li>
           ))
         }
-      </div>
+      </ol>
     </div>
   </section>
 
-  <!-- 5. Unified Context Convergence Flow -->
-  <section class="band-ruled">
-    <div class="shell">
-      <ContextFlow locale={locale} />
-    </div>
-  </section>
-
-  <!-- 5. Transparent Flat Pricing (Zero Per-Seat Tax, Unlimited Members on Every Plan) -->
+  <!-- 5. Transparent Flat Pricing (Clean 4 Cards + Progressive SSR Disclosures) -->
   <PricingSection locale={locale} />
 
   <!-- 6. Interactive ROI & Zero-SSO-Tax Calculator -->
-  <section id="calculator" class="band-ruled" style="scroll-margin-top: 68px;">
+  <section id="calculator" class="band-ruled band-editorial" style="scroll-margin-top: 68px;">
     <div class="shell">
-      <div data-reveal style="max-width: 800px; margin-bottom: 30px;">
-        <div class="section-kicker">{isZh ? 'ROI 与零 SSO 税测算' : 'ROI & Zero-SSO-Tax Calculator'}</div>
+      <div class="editorial-section-head">
+        <div class="section-kicker">{isZh ? 'ROI 成本测算' : 'ROI Calculator'}</div>
         <h2 class="section-heading">
           {
             isZh
-              ? '算一算你们团队每年多交了多少人头税与 SSO 税'
+              ? '算一算你们团队每年多交了多少席位税与 SSO 税'
               : 'See how much per-seat & SSO tax your team leaves behind'
           }
         </h2>
-        <p style="margin: 0; font-size: 15px; color: var(--ink-2); line-height: 1.7;">
+        <p class="editorial-lead">
           {
             isZh
-              ? '拖动团队人数并勾选企业单点登录（SSO），直观对比 Slack、Mattermost 的按人头账单与 OarChat 的透明一口价。'
-              : 'Slide your team size and toggle Company SSO to compare runaway per-seat bills against OarChat’s flat unlimited-member pricing.'
+              ? '拖动团队人数并勾选 SSO，对比按人头账单与 OarChat 一口价。'
+              : 'Slide your team size and toggle SSO to compare per-seat bills against OarChat’s flat pricing.'
           }
         </p>
       </div>
@@ -364,187 +315,90 @@ const jsonLd = wrapJsonLdGraph([
     </div>
   </section>
 
-  <!-- 7. Full 5-Competitor GEO Comparison Matrix + Honest Trade-Offs -->
+  <!-- 7. 5-Competitor GEO Comparison Matrix -->
   <ComparisonMatrix locale={locale} />
 
-  <!-- 8. Deep-Dive SEO Hub + 5-Minute AGPLv3 Docker Quickstart -->
-  <section id="quickstart" class="band-ruled" style="scroll-margin-top: 68px;">
+  <!-- 8. Native Client Downloads (6 Platforms, OS Auto-Detect) -->
+  <DownloadSection locale={locale} />
+
+  <!-- 9. 1-Command Self-Hosting + Clean 2-Column Editorial Reading Index (Preserves All Deep SEO Links) -->
+  <section id="quickstart" class="band-ruled band-editorial" style="scroll-margin-top: 68px;">
     <div class="shell">
-      <div data-reveal style="max-width: 800px; margin-bottom: 26px;">
+      <div class="editorial-section-head">
         <div class="section-kicker">{data.quickstartKicker}</div>
         <h2 class="section-heading">{data.quickstartTitle}</h2>
-        <p style="margin: 0; font-size: 15px; color: var(--ink-2); line-height: 1.7;">
-          {data.quickstartSubtitle}
-        </p>
+        <p class="editorial-lead">{data.quickstartSubtitle}</p>
       </div>
 
-      <div data-reveal>
-        <CopyCodeBlock
-          code={data.quickstartCode}
-          label="1-Line Installer · Auto-HTTPS (Caddy) & Cloudflare Tunnel · AGPLv3"
-          copyLabel={copy.common.copyCommand}
-          copiedLabel={copy.common.copied}
-        />
-        <div style="display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-top: 14px;">
-          <a
-            href={`https://railway.com/new/github?repo=${GITHUB_URL}`}
-            target="_blank"
-            rel="noopener noreferrer"
-            class="btn btn-sm"
-          >
-            <span>{isZh ? '一键部署到 Railway' : 'Deploy on Railway'}</span>
-            <span class="btn-arrow" aria-hidden="true">↗</span>
-          </a>
-          <a href={`${localizePath('/docs/', locale)}#one-click`} class="btn btn-sm">
-            <span>{isZh ? 'Coolify 一键模板与文档' : 'Coolify 1-Click & Docs'}</span>
-            <span class="btn-arrow" aria-hidden="true">→</span>
-          </a>
-          <a href="/install.sh" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-ghost">
-            <span>{isZh ? '审查 install.sh 源码' : 'Inspect install.sh'}</span>
-            <span class="btn-arrow" aria-hidden="true">↗</span>
-          </a>
+      <CopyCodeBlock
+        code={data.quickstartCode}
+        label="1-Line Installer · Auto-HTTPS (Caddy) & Cloudflare Tunnel · AGPLv3"
+        copyLabel={copy.common.copyCommand}
+        copiedLabel={copy.common.copied}
+      />
+
+      <div class="editorial-quickstart-actions">
+        <a
+          href={`https://railway.com/new/github?repo=${GITHUB_URL}`}
+          target="_blank"
+          rel="noopener noreferrer"
+          class="btn btn-sm"
+        >
+          <span>{isZh ? '一键部署到 Railway' : 'Deploy on Railway'}</span>
+          <span class="btn-arrow" aria-hidden="true">↗</span>
+        </a>
+        <a href={`${localizePath('/docs/', locale)}#one-click`} class="btn btn-sm">
+          <span>{isZh ? 'Coolify 与部署文档' : 'Coolify & Docs'}</span>
+          <span class="btn-arrow" aria-hidden="true">→</span>
+        </a>
+        <a href="/install.sh" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-ghost">
+          <span>{isZh ? '审查 install.sh' : 'Inspect install.sh'}</span>
+          <span class="btn-arrow" aria-hidden="true">↗</span>
+        </a>
+      </div>
+
+      <!-- Borderless Anthropic/Notion-Style 2-Column Deep Reading Index (100% Internal SEO Link Equity) -->
+      <nav class="editorial-index" aria-label={isZh ? '深度评测、迁移与部署指南' : 'Guides, benchmarks, comparisons & docs'}>
+        <div class="section-kicker" style="margin-bottom: 16px;">
+          {isZh ? '深入阅读 · 实测报告与迁移指南' : 'FURTHER READING · BENCHMARKS & GUIDES'}
         </div>
-      </div>
-
-      <!-- Calm Editorial Visual Anchor breaking lower-page text rhythm -->
-      <div class="editorial-banner" style="margin-top: 28px;" data-reveal>
-        <div class="editorial-banner-copy">
-          <div class="mono viz-kicker">
-            {isZh ? '深度评测 · 实测报告 · 合规指南' : 'BENCHMARKS · MIGRATION · EU GDPR'}
-          </div>
-          <h3 style="margin: 0; font-size: 21px; font-weight: 650; letter-spacing: -0.025em; line-height: 1.28;">
-            {
-              isZh
-                ? '把厚重聊天软件还给过去，把安静、速度与数据主权还给团队。'
-                : 'Built like precision hardware—light on your laptop, quiet on your mind.'
-            }
-          </h3>
-          <p style="margin: 0; font-size: 14px; color: var(--ink-2); line-height: 1.65;">
-            {
-              isZh
-                ? '从可复现的 55 MB 内存实测、4 步 Slack 无损搬家指南，到德国/欧盟机房 + R2 欧盟存储合规架构，所有选型决策所需的一手证据全部透明公开。'
-                : 'Inspect reproducible 55 MB desktop benchmarks, our 4-step Slack migration walkthrough, and Germany/EU GDPR security architecture—all openly verifiable.'
-            }
-          </p>
-          <div style="display: flex; gap: 10px; flex-wrap: wrap; margin-top: 4px;">
-            <a href={localizePath('/benchmarks/team-chat-ram-2026/', locale)} class="btn btn-sm">
-              {isZh ? '查看 2026 内存实测' : 'Read 2026 Benchmarks'}
-            </a>
-            <a href={localizePath('/security/', locale)} class="btn btn-sm btn-ghost">
-              {isZh ? '欧盟 GDPR 与安全说明' : 'EU GDPR & Security'}
-            </a>
-          </div>
+        <div class="editorial-index-grid">
+          {
+            readingIndex.map((item) => (
+              <a href={item.href} class="editorial-index-row">
+                <span class="editorial-index-tag mono">{item.tag}</span>
+                <strong class="editorial-index-title">
+                  {item.title}
+                  <span class="editorial-index-arrow" aria-hidden="true"> →</span>
+                </strong>
+                <span class="editorial-index-desc">{item.desc}</span>
+              </a>
+            ))
+          }
         </div>
-        <div class="editorial-banner-art">
-          <QuietIllustration variant="calm-focus" locale={locale} />
-        </div>
-      </div>
-
-      <div
-        class="hairline-grid"
-        style="grid-template-columns: repeat(auto-fit, minmax(min(290px, 100%), 1fr)); margin-top: 24px;"
-        data-reveal
-      >
-        <a href={localizePath('/guides/open-source-slack-alternatives-2026/', locale)} class="hairline-cell" data-spotlight>
-          <div class="mono" style="font-size: 11px; font-weight: 600; color: var(--accent); margin-bottom: 8px;">
-            2026 GUIDE
-          </div>
-          <strong style="display: block; font-size: 15.5px; margin-bottom: 6px;">
-            {isZh ? '2026 七大 Slack 替代品客观横评' : '7 Best Slack Alternatives (2026)'}
-            <span class="hairline-arrow" aria-hidden="true"> →</span>
-          </strong>
-          <span style="font-size: 13px; color: var(--ink-2); line-height: 1.56; display: block;">
-            {isZh ? '按 90 天限制、卡顿、预算、Discord/WhatsApp 升级与 GDPR 对号入座。' : 'Honest picks for escaping 90-day limits, slow MacBooks, Discord/WhatsApp & per-seat bills.'}
-          </span>
-        </a>
-
-        <a href={localizePath('/benchmarks/team-chat-ram-2026/', locale)} class="hairline-cell" data-spotlight>
-          <div class="mono" style="font-size: 11px; font-weight: 600; color: var(--accent); margin-bottom: 8px;">
-            BENCHMARKS
-          </div>
-          <strong style="display: block; font-size: 15.5px; margin-bottom: 6px;">
-            {isZh ? '为什么 Slack 越用越卡？内存实测报告' : 'Why Slack Slows Your Laptop (RAM Test)'}
-            <span class="hairline-arrow" aria-hidden="true"> →</span>
-          </strong>
-          <span style="font-size: 13px; color: var(--ink-2); line-height: 1.56; display: block;">
-            {isZh ? '55 MB 真原生实测对比 Slack、Teams、Mattermost 与 Zulip 网页套壳。' : 'Reproducible 2026 benchmarks: 55 MB native Rust vs Slack, Teams & Electron clones.'}
-          </span>
-        </a>
-
-        <a href={localizePath('/migrate/from-slack/', locale)} class="hairline-cell" data-spotlight>
-          <div class="mono" style="font-size: 11px; font-weight: 600; color: var(--green); margin-bottom: 8px;">
-            MIGRATION
-          </div>
-          <strong style="display: block; font-size: 15.5px; margin-bottom: 6px;">
-            {isZh ? '从 Slack 无损搬家（保留全部历史）' : 'Migrate From Slack in 1 Afternoon'}
-            <span class="hairline-arrow" aria-hidden="true"> →</span>
-          </strong>
-          <span style="font-size: 13px; color: var(--ink-2); line-height: 1.56; display: block;">
-            {isZh ? '四步导入 Slack ZIP，永久保留频道、话题串、时间戳与附件文件。' : 'Export Slack before the 90-day cutoff and keep channels, threads & files forever.'}
-          </span>
-        </a>
-
-        <a href={localizePath('/security/', locale)} class="hairline-cell" data-spotlight>
-          <div class="mono" style="font-size: 11px; font-weight: 600; color: var(--accent); margin-bottom: 8px;">
-            EU GDPR & SSO
-          </div>
-          <strong style="display: block; font-size: 15.5px; margin-bottom: 6px;">
-            {isZh ? '欧盟主权托管、零 SSO 税与手机推送' : 'EU GDPR Hosting, Zero SSO Tax & Push'}
-            <span class="hairline-arrow" aria-hidden="true"> →</span>
-          </strong>
-          <span style="font-size: 13px; color: var(--ink-2); line-height: 1.56; display: block;">
-            {isZh ? '德国/欧盟机房、R2 欧盟存储、零窥探管理台与 ID-Only 推送中继。' : 'Germany/EU hosting, R2 EU backups, flat SSO/SCIM & ID-Only mobile push relay.'}
-          </span>
-        </a>
-
-        <a href={localizePath('/compare/', locale)} class="hairline-cell" data-spotlight>
-          <div class="mono" style="font-size: 11px; font-weight: 600; color: var(--purple); margin-bottom: 8px;">
-            COMPARISONS
-          </div>
-          <strong style="display: block; font-size: 15.5px; margin-bottom: 6px;">
-            {isZh ? '对比 Slack / Teams / Discord / Mattermost' : 'Compare vs Slack, Teams, Discord & More'}
-            <span class="hairline-arrow" aria-hidden="true"> →</span>
-          </strong>
-          <span style="font-size: 13px; color: var(--ink-2); line-height: 1.56; display: block;">
-            {isZh ? '六大主流团队聊天工具 1v1 深度拆解与一口价总账对比。' : '6 head-to-head breakdowns across memory, offline speed, pricing & data ownership.'}
-          </span>
-        </a>
-
-        <a href={localizePath('/docs/', locale)} class="hairline-cell" data-spotlight>
-          <div class="mono" style="font-size: 11px; font-weight: 600; color: var(--green); margin-bottom: 8px;">
-            DOCUMENTATION
-          </div>
-          <strong style="display: block; font-size: 15.5px; margin-bottom: 6px;">
-            {isZh ? '完整私有部署与架构文档' : 'Full Self-Hosting & Architecture Docs'}
-            <span class="hairline-arrow" aria-hidden="true"> →</span>
-          </strong>
-          <span style="font-size: 13px; color: var(--ink-2); line-height: 1.56; display: block;">
-            {isZh ? 'Docker Compose、PostgreSQL 16、S3/R2 存储与环境变量参考。' : 'Docker Compose, PostgreSQL 16, S3/R2 storage & env reference.'}
-          </span>
-        </a>
-      </div>
+      </nav>
     </div>
   </section>
 
-  <!-- 9. Centered Architectural FAQ (Smooth WAAPI Accordion) -->
-  <section id="faq" class="band-ruled" style="scroll-margin-top: 68px;">
+  <!-- 9. Centered Calm FAQ Accordion (100% Indexable SSR HTML + FAQPage Schema) -->
+  <section id="faq" class="band-ruled band-editorial" style="scroll-margin-top: 68px;">
     <div class="shell">
       <div class="faq-centered">
-        <div class="faq-centered-head" data-reveal>
+        <div class="faq-centered-head">
           <div class="section-kicker" style="justify-content: center;">FAQ</div>
           <h2 class="section-heading" style="margin-bottom: 10px;">
             {data.faqTitle}
           </h2>
-          <p style="margin: 0 auto; max-width: 620px; font-size: 14.5px; color: var(--ink-2); text-wrap: pretty;">
+          <p class="editorial-lead" style="margin: 0 auto;">
             {
               isZh
-                ? '关于不按人头收费、55 MB 超低内存、手机锁屏推送与数据自主权的直接解答。'
-                : 'Direct answers on flat unlimited pricing, 55 MB speed, mobile push, and zero lock-in.'
+                ? '关于一口价、55 MB 内存、手机推送与数据自主权的直接解答。'
+                : 'Direct answers on flat pricing, 55 MB speed, mobile push, and zero lock-in.'
             }
           </p>
         </div>
 
-        <div class="faq-list" data-reveal>
+        <div class="faq-list">
           {
             data.faqs.map((item, i) => (
               <details class="faq-item" open={i === 0}>
@@ -558,31 +412,25 @@ const jsonLd = wrapJsonLdGraph([
     </div>
   </section>
 
-  <!-- 10. Monumental Closing Dual-Path CTA Band -->
-  <section class="band-ruled cta-band">
-    <div class="shell" data-reveal>
-      <h2
-        style="font-size: clamp(28px, 4.1vw, 44px); font-weight: 670; letter-spacing: -0.038em; margin: 0 auto 14px; max-width: 760px; line-height: 1.12;"
-      >
-        {data.ctaBandTitle}
-      </h2>
-      <p style="margin: 0 auto 30px; max-width: 580px; font-size: 15.5px; color: var(--ink-2); line-height: 1.65;">
-        {data.ctaBandSubtitle}
-      </p>
+  <!-- 10. Serene Editorial Closing CTA Band -->
+  <section class="band-ruled cta-band cta-band-editorial">
+    <div class="shell">
+      <div class="cta-editorial-art">
+        <DualEditorialArt name="oar-team" className="cta-art-img" />
+      </div>
+      <h2 class="cta-editorial-title">{data.ctaBandTitle}</h2>
+      <p class="cta-editorial-sub">{data.ctaBandSubtitle}</p>
       <div style="display: flex; justify-content: center; flex-wrap: wrap; gap: 10px;">
-        <button
-          type="button"
+        <a
+          href={appRegisterUrl('free')}
           class="btn btn-primary"
-          data-open-cloud-dialog={isZh ? 'Cloud Team · 创始前 100 名锁价 $199/年（或 $19/月）' : 'Cloud Team · Founding 100 Lock ($199/yr or $19/mo)'}
+          data-track-web-app="home-closing-register-free"
         >
           <span>{data.primaryCta}</span>
           <span class="btn-arrow" aria-hidden="true">→</span>
-        </button>
-        <a href={GITHUB_URL} target="_blank" rel="noopener noreferrer" class="btn">
-          {isZh ? '查看 GitHub 源码 (AGPLv3)' : 'Star on GitHub (AGPLv3)'}
         </a>
-        <a href={`${localizePath('/docs/', locale)}#quickstart`} class="btn btn-ghost">
-          {data.secondaryCta}
+        <a href={GITHUB_URL} target="_blank" rel="noopener noreferrer" class="btn">
+          {isZh ? 'GitHub 开源仓库 (AGPLv3)' : 'Star on GitHub (AGPLv3)'}
         </a>
       </div>
     </div>

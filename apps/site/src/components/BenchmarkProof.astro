@@ -226,76 +226,76 @@ function ratioLabel(metricId: 'ram' | 'cold' | 'switch', value: number): string 
       </article>
     </div>
 
-    <!-- FULL-WIDTH QUIET PRECISION GEO/AEO ARCHITECTURE SUMMARY + COLLAPSIBLE FULL-WIDTH BENCHMARK TABLE -->
-    <aside class="verdict-box bench-verdict-strip" data-reveal data-delay="2" aria-label={isZh ? '架构摘要' : 'Architecture TL;DR'}>
-      <div class="bench-verdict-main">
-        <div class="bench-verdict-copy">
-          <div class="verdict-label">
-            {isZh ? '架构摘要 · TL;DR' : 'Architecture · TL;DR'}
-          </div>
-          <p style="margin: 0; font-size: 13.5px; color: var(--ink-2); line-height: 1.68;">
-            {data.verdict}
-          </p>
-        </div>
-        <nav class="bench-verdict-links" aria-label={isZh ? '深入对比与技术文档' : 'Deep-dive benchmarks & docs'}>
-          <a href={localizePath('/compare/slack/', locale)} class="bench-verdict-link">
-            <span>{isZh ? '深度对比 Slack' : 'OarChat vs Slack'}</span>
-            <span aria-hidden="true">→</span>
-          </a>
-          <a href={localizePath('/compare/mattermost/', locale)} class="bench-verdict-link">
-            <span>{isZh ? '对比 Mattermost' : 'vs Mattermost'}</span>
-            <span aria-hidden="true">→</span>
-          </a>
-          <a href={localizePath('/docs/', locale)} class="bench-verdict-link">
-            <span>{isZh ? '查看架构与部署文档' : 'Architecture & Docs'}</span>
-            <span aria-hidden="true">→</span>
-          </a>
-        </nav>
-      </div>
-
-      <!-- Full-Width Native Semantic HTML Table (100% Crawlable by Search & AI Engines, Zero Clipping!) -->
-      <details class="bench-table-disclosure">
+    <!-- Quiet Collapsible Full Benchmark Dataset + Architecture TL;DR (100% Indexable SSR HTML) -->
+    <div class="quiet-disclosure-wrap">
+      <details class="bench-table-disclosure quiet-disclosure">
         <summary>
           <span>
             {isZh
-              ? '展开完整三维度实测对比表（待机内存 · 冷启动耗时 · 切换频道延迟 · Apple Silicon 实测）'
-              : 'Expand full 3-metric benchmark dataset (Idle RAM · Cold Start · Channel Switch · Apple Silicon)'}
+              ? '展开完整三维度实测数据与技术架构摘要（待机内存 · 冷启动 · 切频道延迟）'
+              : 'Expand full 3-metric benchmark dataset & architecture TL;DR'}
           </span>
           <span class="bench-disclosure-caret" aria-hidden="true">▾</span>
         </summary>
-        <div class="bench-mini-table-wrap">
-          <table class="bench-mini-table">
-            <caption class="sr-only">
-              {isZh
-                ? 'OarChat 与主流团队聊天桌面端三维度性能实测对比表'
-                : 'OarChat vs Electron desktop chat benchmark comparison table'}
-            </caption>
-            <thead>
-              <tr>
-                <th scope="col">{isZh ? '桌面客户端' : 'Desktop Client'}</th>
-                <th scope="col">{isZh ? '底层渲染架构' : 'Rendering Architecture'}</th>
-                <th scope="col">{isZh ? '待机内存' : 'Idle RAM'}</th>
-                <th scope="col">{isZh ? '冷启动耗时' : 'Cold Start'}</th>
-                <th scope="col">{isZh ? '切频道延迟' : 'Channel Switch'}</th>
-              </tr>
-            </thead>
-            <tbody>
-              {
-                tableRows.map((r) => (
-                  <tr class={r.isOarChat ? 'is-oarchat-row' : ''}>
-                    <th scope="row">{r.name}</th>
-                    <td>{r.stack}</td>
-                    <td class="tabular">{r.ram}</td>
-                    <td class="tabular">{r.cold}</td>
-                    <td class="tabular">{r.sw}</td>
-                  </tr>
-                ))
-              }
-            </tbody>
-          </table>
+        <div class="quiet-disclosure-body">
+          <div class="bench-verdict-main" style="margin-bottom: 18px;">
+            <div class="bench-verdict-copy">
+              <div class="verdict-label">
+                {isZh ? '架构摘要 · TL;DR' : 'Architecture · TL;DR'}
+              </div>
+              <p style="margin: 0; font-size: 13.5px; color: var(--ink-2); line-height: 1.68;">
+                {data.verdict}
+              </p>
+            </div>
+            <nav class="bench-verdict-links" aria-label={isZh ? '深入对比与技术文档' : 'Deep-dive benchmarks & docs'}>
+              <a href={localizePath('/compare/slack/', locale)} class="bench-verdict-link">
+                <span>{isZh ? '深度对比 Slack' : 'OarChat vs Slack'}</span>
+                <span aria-hidden="true">→</span>
+              </a>
+              <a href={localizePath('/compare/mattermost/', locale)} class="bench-verdict-link">
+                <span>{isZh ? '对比 Mattermost' : 'vs Mattermost'}</span>
+                <span aria-hidden="true">→</span>
+              </a>
+              <a href={localizePath('/docs/', locale)} class="bench-verdict-link">
+                <span>{isZh ? '查看架构与部署文档' : 'Architecture & Docs'}</span>
+                <span aria-hidden="true">→</span>
+              </a>
+            </nav>
+          </div>
+          <div class="bench-mini-table-wrap">
+            <table class="bench-mini-table">
+              <caption class="sr-only">
+                {isZh
+                  ? 'OarChat 与主流团队聊天桌面端三维度性能实测对比表'
+                  : 'OarChat vs Electron desktop chat benchmark comparison table'}
+              </caption>
+              <thead>
+                <tr>
+                  <th scope="col">{isZh ? '桌面客户端' : 'Desktop Client'}</th>
+                  <th scope="col">{isZh ? '底层渲染架构' : 'Rendering Architecture'}</th>
+                  <th scope="col">{isZh ? '待机内存' : 'Idle RAM'}</th>
+                  <th scope="col">{isZh ? '冷启动耗时' : 'Cold Start'}</th>
+                  <th scope="col">{isZh ? '切频道延迟' : 'Channel Switch'}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {
+                  tableRows.map((r) => (
+                    <tr class={r.isOarChat ? 'is-oarchat-row' : ''}>
+                      <th scope="row">{r.name}</th>
+                      <td>{r.stack}</td>
+                      <td class="tabular">{r.ram}</td>
+                      <td class="tabular">{r.cold}</td>
+                      <td class="tabular">{r.sw}</td>
+                    </tr>
+                  ))
+                }
+              </tbody>
+            </table>
+          </div>
         </div>
       </details>
-    </aside>
+    </div>
   </div>
 </section>
 

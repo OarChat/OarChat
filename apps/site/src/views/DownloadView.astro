@@ -1,0 +1,1039 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+import DualEditorialArt from '../components/DualEditorialArt.astro';
+import {
+  DOWNLOAD_DATA,
+  LATEST_RELEASE_DATE,
+  LATEST_RELEASE_PAGE,
+  LATEST_TAG,
+  RELEASE_ASSETS,
+  UPDATER_PUBLIC_KEY,
+} from '../data/downloads';
+import { UI_COPY } from '../lib/i18n';
+import {
+  buildBreadcrumbNode,
+  buildCoreGraph,
+  buildFaqNode,
+  wrapJsonLdGraph,
+} from '../lib/seo';
+import { APP_URL, GITHUB_URL, SITE_URL, appRegisterUrl, localizePath, type Locale } from '../lib/site';
+
+interface Props {
+  locale: Locale;
+}
+
+const { locale } = Astro.props;
+const data = DOWNLOAD_DATA[locale];
+const copy = UI_COPY[locale];
+const isZh = locale === 'zh';
+const origin = Astro.site?.origin ?? SITE_URL;
+const canonicalPath = localizePath('/download/', locale);
+const installCommand = `curl -fsSL ${origin}/install.sh | sh`;
+
+const jsonLd = wrapJsonLdGraph([
+  ...buildCoreGraph(locale, origin),
+  buildBreadcrumbNode(
+    [
+      { name: copy.common.home, url: new URL(localizePath('/', locale), origin).toString() },
+      { name: copy.nav.download, url: new URL(canonicalPath, origin).toString() },
+    ],
+    origin,
+  ),
+  buildFaqNode(data.faqs, locale),
+]);
+
+const macosUniversalPublished = RELEASE_ASSETS['macos-universal'].published;
+const defaultHeroUrl = macosUniversalPublished ? RELEASE_ASSETS['macos-universal'].url : '#macos';
+const defaultHeroLabel = macosUniversalPublished
+  ? isZh
+    ? '下载 macOS 通用版 (Apple Silicon + Intel)'
+    : 'Download for macOS (Universal)'
+  : isZh
+    ? '下载 macOS 版（选择芯片）'
+    : 'Download for macOS (Choose Chip)';
+const mastheadRest = data.masthead.startsWith(LATEST_TAG)
+  ? data.masthead.slice(LATEST_TAG.length)
+  : ` · ${data.masthead}`;
+---
+
+<BaseLayout
+  title={data.title}
+  description={data.description}
+  locale={locale}
+  canonicalPath={canonicalPath}
+  markdownPath="/download.md"
+  jsonLd={jsonLd}
+>
+  <!-- 1. Calm Editorial Download Hero with Auto-Detected Single Primary CTA -->
+  <section class="hero-stage hero-stage-editorial">
+    <div class="shell">
+      <div class="editorial-hero-grid">
+        <div class="editorial-hero-copy">
+          <div class="editorial-masthead">
+            <span class="editorial-masthead-dot" aria-hidden="true"></span>
+            <span data-dl-masthead><span data-dl-masthead-ver>{LATEST_TAG}</span>{mastheadRest}</span>
+          </div>
+
+          <h1 class="hero-title">
+            {data.heroLine1}
+            <br />
+            <span class="hero-title-accent">{data.heroLine2}</span>
+          </h1>
+
+          <p class="hero-subtitle">{data.heroSub}</p>
+
+          <!-- Single Brand Primary CTA (auto-detects OS/arch without CLS) + Neutral Releases Link -->
+          <div class="hero-actions">
+            <a
+              href={defaultHeroUrl}
+              class="btn btn-primary"
+              id="dl-hero-primary-btn"
+              data-track-event="download_click"
+              data-track-label="download-hero-primary"
+            >
+              <span id="dl-hero-primary-label">{defaultHeroLabel}</span>
+              <span class="btn-arrow" id="dl-hero-primary-arrow" aria-hidden="true">
+                {macosUniversalPublished ? '↓' : '→'}
+              </span>
+            </a>
+            <a
+              href={LATEST_RELEASE_PAGE}
+              target="_blank"
+              rel="noopener noreferrer"
+              class="btn"
+            >
+              <span>{data.allReleasesCta}</span>
+              <span class="btn-arrow" aria-hidden="true">↗</span>
+            </a>
+          </div>
+          <p class="dl-hero-status-note" id="dl-hero-status-note" role="status" hidden></p>
+
+          <!-- Quiet Single-Line Verification & Release Strip -->
+          <div class="editorial-meta-strip" aria-label={isZh ? '版本与安全验签信息' : 'Release and verification metadata'}>
+            <span class="mono" id="dl-hero-meta">{LATEST_TAG}</span>
+            <span class="meta-sep" aria-hidden="true">·</span>
+            <span>{isZh ? 'Apple 官方公证' : 'Apple Notarized'}</span>
+            <span class="meta-sep" aria-hidden="true">·</span>
+            <span>{isZh ? '安全自动更新' : 'Signed Auto-Updates'}</span>
+            <span class="meta-sep" aria-hidden="true">·</span>
+            <a href={APP_URL} data-track-web-app="download-hero-web-client">
+              {isZh ? '免安装直达 Web 版 →' : 'Open Web Client →'}
+            </a>
+            <span class="meta-sep" aria-hidden="true">·</span>
+            <a href={localizePath('/changelog/', locale)}>
+              {isZh ? '更新日志 →' : 'Changelog →'}
+            </a>
+          </div>
+        </div>
+
+        <div class="editorial-hero-art">
+          <DualEditorialArt
+            name="chat-code"
+            alt={isZh ? 'OarChat 原生桌面端与团队协作线稿插画' : 'Minimalist monoline illustration of teammates using OarChat native desktop client'}
+            eager={true}
+            className="hero-editorial-art-img"
+          />
+        </div>
+      </div>
+
+      <!-- Direct-Answer GEO / Speakable Verdict Box -->
+      <div class="verdict-box dl-verdict-box">
+        <div class="verdict-kicker mono">{copy.common.verdict}</div>
+        <p>{data.verdict}</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- 2. Desktop Native Clients (macOS · Windows · Linux — Calm Single-Line Architecture Rows) -->
+  <section id="desktop" class="band-ruled band-editorial" style="scroll-margin-top: 68px;">
+    <div class="shell">
+      <div class="editorial-section-head">
+        <div class="section-kicker">{isZh ? '桌面端 · 100% PURE RUST' : 'DESKTOP · 100% PURE RUST'}</div>
+        <h2 class="section-heading">{data.desktopHeading}</h2>
+        <p class="editorial-lead">{data.desktopSub}</p>
+      </div>
+
+      <div class="dl-desktop-grid" data-dl-page-grid>
+        <!-- macOS Card -->
+        <article id="macos" class="dl-platform-card" data-dl-platform="macos">
+          <div class="dl-card-bar">
+            <span class="dl-os-icon dl-os-icon-lg" aria-hidden="true">
+              <svg width="21" height="21" viewBox="0 0 24 24" fill="currentColor">
+                <path d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.81-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M15.96 6.33c.67-.81 1.12-1.94 1-3.08-.96.04-2.13.64-2.82 1.45-.61.7-.15 1.85-1 2.96 1.07.08 2.16-.52 2.82-1.33Z" />
+              </svg>
+            </span>
+            <div class="dl-card-bar-badges">
+              <span class="dl-platform-ver mono" data-dl-platform-ver="macos">{RELEASE_ASSETS['macos-arm64'].tag}</span>
+              <span class="dl-rec-tag" data-dl-rec-badge hidden>{data.recommendedBadge}</span>
+            </div>
+          </div>
+
+          <div class="dl-platform-copy">
+            <h3>{data.macosTitle}</h3>
+            <p class="dl-platform-note">{data.macosNote}</p>
+          </div>
+
+          <div class="dl-arch-list">
+            <a
+              href={RELEASE_ASSETS['macos-arm64'].url}
+              class="dl-arch-row"
+              data-dl-asset="macos-arm64"
+              data-track-event="download_click"
+              data-track-label="page-macos-arm64"
+            >
+              <span class="dl-arch-name">{data.macosArmLabel}</span>
+              <span class="dl-arch-trailing">
+                <span class="dl-arch-ver mono" data-dl-asset-ver="macos-arm64" hidden></span>
+                <span class="dl-arch-arrow" data-dl-arrow="macos-arm64" aria-hidden="true">↓</span>
+              </span>
+            </a>
+
+            <a
+              href={RELEASE_ASSETS['macos-x64'].url}
+              class="dl-arch-row"
+              data-dl-asset="macos-x64"
+              data-track-event="download_click"
+              data-track-label="page-macos-x64"
+            >
+              <span class="dl-arch-name">{data.macosIntelLabel}</span>
+              <span class="dl-arch-trailing">
+                <span class="dl-arch-ver mono" data-dl-asset-ver="macos-x64" hidden></span>
+                <span class="dl-arch-arrow" data-dl-arrow="macos-x64" aria-hidden="true">↓</span>
+              </span>
+            </a>
+
+            <a
+              href={RELEASE_ASSETS['macos-universal'].url}
+              target={RELEASE_ASSETS['macos-universal'].published ? undefined : '_blank'}
+              rel={RELEASE_ASSETS['macos-universal'].published ? undefined : 'noopener noreferrer'}
+              class="dl-foot-link"
+              data-dl-asset="macos-universal"
+              data-track-event="download_click"
+              data-track-label="page-macos-universal"
+            >
+              <span data-dl-universal-label>{data.macosUniversalLink}</span>
+              <span aria-hidden="true">{RELEASE_ASSETS['macos-universal'].published ? '↓' : '↗'}</span>
+            </a>
+          </div>
+
+          <div class="dl-card-foot">
+            <details class="dl-tip-details">
+              <summary>{data.macosTipSummary}</summary>
+              <p>{data.macosTipBody}</p>
+            </details>
+          </div>
+        </article>
+
+        <!-- Windows Card (x64 + ARM64) -->
+        <article id="windows" class="dl-platform-card" data-dl-platform="windows">
+          <div class="dl-card-bar">
+            <span class="dl-os-icon dl-os-icon-lg" aria-hidden="true">
+              <svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor">
+                <path d="M3 5.55 10.35 4.5v7.1H3V5.55Zm8.35-1.18L21 3v8.6h-9.65V4.37ZM3 12.6h7.35v7.1L3 18.65V12.6Zm8.35 0H21v8.6l-9.65-1.37V12.6Z" />
+              </svg>
+            </span>
+            <div class="dl-card-bar-badges">
+              <span class="dl-platform-ver mono" data-dl-platform-ver="windows">{RELEASE_ASSETS['windows-x64'].tag}</span>
+              <span class="dl-rec-tag" data-dl-rec-badge hidden>{data.recommendedBadge}</span>
+            </div>
+          </div>
+
+          <div class="dl-platform-copy">
+            <h3>{data.windowsTitle}</h3>
+            <p class="dl-platform-note">{data.windowsNote}</p>
+          </div>
+
+          <div class="dl-arch-list">
+            <a
+              href={RELEASE_ASSETS['windows-x64'].url}
+              class="dl-arch-row"
+              data-dl-asset="windows-x64"
+              data-track-event="download_click"
+              data-track-label="page-windows-x64"
+            >
+              <span class="dl-arch-name">{data.windowsX64Label}</span>
+              <span class="dl-arch-trailing">
+                <span class="dl-arch-ver mono" data-dl-asset-ver="windows-x64" hidden></span>
+                <span class="dl-arch-arrow" data-dl-arrow="windows-x64" aria-hidden="true">↓</span>
+              </span>
+            </a>
+
+            <a
+              href={RELEASE_ASSETS['windows-arm64'].url}
+              target={RELEASE_ASSETS['windows-arm64'].published ? undefined : '_blank'}
+              rel={RELEASE_ASSETS['windows-arm64'].published ? undefined : 'noopener noreferrer'}
+              class={RELEASE_ASSETS['windows-arm64'].published ? 'dl-arch-row' : 'dl-arch-row is-upcoming'}
+              data-dl-asset="windows-arm64"
+              data-track-event="download_click"
+              data-track-label="page-windows-arm64"
+            >
+              <span class="dl-arch-name">{data.windowsArmLabel}</span>
+              <span class="dl-arch-trailing">
+                <span class="dl-arch-ver mono" data-dl-asset-ver="windows-arm64" hidden></span>
+                <span class="dl-arch-status" data-dl-status="windows-arm64" hidden={RELEASE_ASSETS['windows-arm64'].published}>{data.nextReleaseLabel}</span>
+                <span class="dl-arch-arrow" data-dl-arrow="windows-arm64" hidden={!RELEASE_ASSETS['windows-arm64'].published} aria-hidden="true">↓</span>
+              </span>
+            </a>
+          </div>
+
+          <div class="dl-card-foot">
+            <details class="dl-tip-details">
+              <summary>{data.windowsTipSummary}</summary>
+              <p>{data.windowsTipBody}</p>
+            </details>
+          </div>
+        </article>
+
+        <!-- Linux Card (x64 + ARM64) -->
+        <article id="linux" class="dl-platform-card" data-dl-platform="linux">
+          <div class="dl-card-bar">
+            <span class="dl-os-icon dl-os-icon-lg" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="4" width="18" height="14" rx="2.5" />
+                <path d="m7 9 3 2.5L7 14" />
+                <path d="M12.5 14h4" />
+                <path d="M8 21h8" />
+              </svg>
+            </span>
+            <div class="dl-card-bar-badges">
+              <span class="dl-platform-ver mono" data-dl-platform-ver="linux">{RELEASE_ASSETS['linux-x64'].tag}</span>
+              <span class="dl-rec-tag" data-dl-rec-badge hidden>{data.recommendedBadge}</span>
+            </div>
+          </div>
+
+          <div class="dl-platform-copy">
+            <h3>{data.linuxTitle}</h3>
+            <p class="dl-platform-note">{data.linuxNote}</p>
+          </div>
+
+          <div class="dl-arch-list">
+            <a
+              href={RELEASE_ASSETS['linux-x64'].url}
+              class="dl-arch-row"
+              data-dl-asset="linux-x64"
+              data-track-event="download_click"
+              data-track-label="page-linux-x64"
+            >
+              <span class="dl-arch-name">{data.linuxX64Label}</span>
+              <span class="dl-arch-trailing">
+                <span class="dl-arch-ver mono" data-dl-asset-ver="linux-x64" hidden></span>
+                <span class="dl-arch-arrow" data-dl-arrow="linux-x64" aria-hidden="true">↓</span>
+              </span>
+            </a>
+
+            <a
+              href={RELEASE_ASSETS['linux-arm64'].url}
+              target={RELEASE_ASSETS['linux-arm64'].published ? undefined : '_blank'}
+              rel={RELEASE_ASSETS['linux-arm64'].published ? undefined : 'noopener noreferrer'}
+              class={RELEASE_ASSETS['linux-arm64'].published ? 'dl-arch-row' : 'dl-arch-row is-upcoming'}
+              data-dl-asset="linux-arm64"
+              data-track-event="download_click"
+              data-track-label="page-linux-arm64"
+            >
+              <span class="dl-arch-name">{data.linuxArmLabel}</span>
+              <span class="dl-arch-trailing">
+                <span class="dl-arch-ver mono" data-dl-asset-ver="linux-arm64" hidden></span>
+                <span class="dl-arch-status" data-dl-status="linux-arm64" hidden={RELEASE_ASSETS['linux-arm64'].published}>{data.nextReleaseLabel}</span>
+                <span class="dl-arch-arrow" data-dl-arrow="linux-arm64" hidden={!RELEASE_ASSETS['linux-arm64'].published} aria-hidden="true">↓</span>
+              </span>
+            </a>
+          </div>
+
+          <div class="dl-card-foot">
+            <details class="dl-tip-details">
+              <summary>{data.linuxTipSummary}</summary>
+              <p>{data.linuxTipBody}</p>
+            </details>
+          </div>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <!-- 3. Mobile Apps (Symmetrical 2-Column) + Full-Width Self-Hosted Server Strip -->
+  <section id="mobile" class="band-ruled band-editorial" style="scroll-margin-top: 68px;">
+    <div class="shell">
+      <div class="editorial-section-head">
+        <div class="section-kicker">{isZh ? '移动端与自托管' : 'MOBILE & SELF-HOSTING'}</div>
+        <h2 class="section-heading">{data.mobileHeading}</h2>
+        <p class="editorial-lead">{data.mobileSub}</p>
+      </div>
+
+      <div class="dl-mobile-grid">
+        <!-- Android -->
+        <article id="android" class="dl-platform-card" data-dl-platform="android">
+          <div class="dl-card-bar">
+            <span class="dl-os-icon dl-os-icon-lg" aria-hidden="true">
+              <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M5 16v-2a7 7 0 0 1 14 0v2a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2Z" />
+                <path d="m7.5 8.5-1.7-2.6" />
+                <path d="m16.5 8.5 1.7-2.6" />
+                <circle cx="9.5" cy="13.5" r="0.9" fill="currentColor" stroke="none" />
+                <circle cx="14.5" cy="13.5" r="0.9" fill="currentColor" stroke="none" />
+              </svg>
+            </span>
+            <div class="dl-card-bar-badges">
+              <span class="dl-platform-ver mono" data-dl-platform-ver="android">{RELEASE_ASSETS['android-apk'].tag}</span>
+              <span class="dl-rec-tag" data-dl-rec-badge hidden>{data.recommendedBadge}</span>
+            </div>
+          </div>
+
+          <div class="dl-platform-copy">
+            <h3>{data.androidTitle}</h3>
+            <p class="dl-platform-note">{data.androidNote}</p>
+          </div>
+
+          <div class="dl-arch-list">
+            <a
+              href={RELEASE_ASSETS['android-apk'].url}
+              class="dl-arch-row"
+              data-dl-asset="android-apk"
+              data-track-event="download_click"
+              data-track-label="page-android-apk"
+            >
+              <span class="dl-arch-name">{data.androidBtnLabel}</span>
+              <span class="dl-arch-trailing">
+                <span class="dl-arch-ver mono" data-dl-asset-ver="android-apk" hidden></span>
+                <span class="dl-arch-arrow" data-dl-arrow="android-apk" aria-hidden="true">↓</span>
+              </span>
+            </a>
+
+            <div class="dl-arch-row is-upcoming is-static" role="status">
+              <span class="dl-arch-name">Google Play</span>
+              <span class="dl-arch-status">{isZh ? '审核上架中' : 'In review'}</span>
+            </div>
+          </div>
+
+          <div class="dl-card-foot">
+            <p class="dl-status-footnote">
+              {isZh ? '支持 Android 8.0 及以上 · 官方正式签名' : 'Requires Android 8.0+ · Officially signed'}
+            </p>
+          </div>
+        </article>
+
+        <!-- iOS & iPadOS -->
+        <article id="ios" class="dl-platform-card" data-dl-platform="ios">
+          <div class="dl-card-bar">
+            <span class="dl-os-icon dl-os-icon-lg" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="6" y="2.5" width="12" height="19" rx="3" />
+                <path d="M10 5.5h4" />
+                <path d="M10.5 18.5h3" />
+              </svg>
+            </span>
+            <span class="dl-rec-tag" data-dl-rec-badge hidden>{data.recommendedBadge}</span>
+          </div>
+
+          <div class="dl-platform-copy">
+            <h3>{data.iosTitle}</h3>
+            <p class="dl-platform-note">{data.iosNote}</p>
+          </div>
+
+          <div class="dl-arch-list">
+            <div class="dl-arch-row is-upcoming is-static" role="status">
+              <span class="dl-arch-name">App Store</span>
+              <span class="dl-arch-status">{isZh ? '审核上架中' : 'In review'}</span>
+            </div>
+
+            <a
+              href={appRegisterUrl('free')}
+              class="dl-arch-row"
+              data-track-web-app="download-ios-register-free"
+            >
+              <span class="dl-arch-name">{data.iosSecondaryCta}</span>
+              <span class="dl-arch-arrow" aria-hidden="true">→</span>
+            </a>
+          </div>
+
+          <div class="dl-card-foot">
+            <p class="dl-status-footnote">
+              {isZh ? '支持 iOS 16 / iPadOS 16 及以上 · 适配 iPhone 与 iPad' : 'Requires iOS 16 / iPadOS 16+ · iPhone & iPad'}
+            </p>
+          </div>
+        </article>
+      </div>
+
+      <!-- Full-Width Self-Hosted Server Strip (Zero Horizontal Scrollbar) -->
+      <article id="server" class="dl-server-banner">
+        <div class="dl-server-banner-info">
+          <span class="dl-os-icon dl-os-icon-lg" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="4" width="18" height="6.5" rx="1.8" />
+              <rect x="3" y="13.5" width="18" height="6.5" rx="1.8" />
+              <circle cx="7" cy="7.25" r="0.8" fill="currentColor" stroke="none" />
+              <circle cx="7" cy="16.75" r="0.8" fill="currentColor" stroke="none" />
+            </svg>
+          </span>
+          <div class="dl-server-banner-copy">
+            <div class="dl-server-title-row">
+              <h3>{data.serverTitle}</h3>
+              <span class="dl-ver-pill mono">AGPLv3 · $0</span>
+            </div>
+            <p>{data.serverNote}</p>
+          </div>
+        </div>
+
+        <div class="dl-server-banner-action">
+          <div class="dl-cmd-pill">
+            <code class="mono">{installCommand}</code>
+            <button
+              type="button"
+              class="dl-cmd-copy"
+              data-copy-cmd={installCommand}
+              data-copy-label={copy.common.copyCommand}
+              data-copied-label={`${copy.common.copied} ✓`}
+            >
+              {copy.common.copyCommand}
+            </button>
+          </div>
+          <div class="dl-server-links">
+            <a href={`${localizePath('/docs/', locale)}#quickstart`} class="dl-sub-link">
+              {data.serverDocsCta} →
+            </a>
+            <a href={GITHUB_URL} target="_blank" rel="noopener noreferrer" class="dl-sub-link">
+              GitHub ↗
+            </a>
+          </div>
+        </div>
+      </article>
+
+      <!-- Official Quiet Precision Collapsible Specs & Verification (100% Indexable SSR) -->
+      <div class="pricing-matrix-box dl-specs-box">
+        <details class="bench-table-disclosure pricing-disclosure">
+          <summary>
+            <span>{data.specsSummary}</span>
+            <span class="dl-specs-summary-right">
+              <span class="mono" data-dl-specs-ver style="font-size: 11.5px; color: var(--ink-3);">
+                {LATEST_TAG} · {LATEST_RELEASE_DATE}
+              </span>
+              <span class="bench-disclosure-caret" aria-hidden="true">▾</span>
+            </span>
+          </summary>
+          <div class="quiet-disclosure-body">
+            <p style="margin: 0 0 16px; color: var(--ink-2); font-size: 14px; line-height: 1.65;">
+              {data.specsLead}
+            </p>
+
+            <div class="table-wrap" style="margin-bottom: 18px;">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>{isZh ? '平台' : 'Platform'}</th>
+                    <th>{isZh ? '系统版本与架构' : 'OS & Architectures'}</th>
+                    <th>{isZh ? '原生渲染后端' : 'Native Backend'}</th>
+                    <th>{isZh ? '待机内存' : 'Idle RAM'}</th>
+                    <th>{isZh ? '分发格式' : 'Package'}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {
+                    data.requirements.map((row) => (
+                      <tr>
+                        <td><strong>{row.platform}</strong></td>
+                        <td>{row.osVersion}</td>
+                        <td class="mono">{row.nativeBackend}</td>
+                        <td class="mono">{row.idleRam}</td>
+                        <td class="mono">{row.packageFormat}</td>
+                      </tr>
+                    ))
+                  }
+                </tbody>
+              </table>
+            </div>
+
+            <div class="dl-verify-box">
+              <strong>{data.verifyTitle}</strong>
+              <p>{data.verifyBody}</p>
+              <div class="dl-verify-key mono">
+                <span>Ed25519 Public Key:</span>
+                <code>{UPDATER_PUBLIC_KEY}</code>
+              </div>
+            </div>
+          </div>
+        </details>
+      </div>
+    </div>
+  </section>
+
+  <!-- 4. Centered Calm FAQ Accordion (FAQPage Schema) -->
+  <section id="faq" class="band-ruled band-editorial" style="scroll-margin-top: 68px;">
+    <div class="shell">
+      <div class="faq-centered">
+        <div class="faq-centered-head">
+          <div class="section-kicker" style="justify-content: center;">FAQ</div>
+          <h2 class="section-heading" style="margin-bottom: 10px;">{data.faqTitle}</h2>
+        </div>
+
+        <div class="faq-list">
+          {
+            data.faqs.map((item, i) => (
+              <details class="faq-item" open={i === 0}>
+                <summary>{item.question}</summary>
+                <p class="faq-answer">{item.answer}</p>
+              </details>
+            ))
+          }
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 5. Serene Editorial Closing Band -->
+  <section class="band-ruled cta-band cta-band-editorial">
+    <div class="shell">
+      <div class="cta-editorial-art">
+        <DualEditorialArt name="oar-team" className="cta-art-img" />
+      </div>
+      <h2 class="cta-editorial-title">{data.closingTitle}</h2>
+      <p class="cta-editorial-sub">{data.closingSub}</p>
+      <div style="display: flex; justify-content: center; flex-wrap: wrap; gap: 10px;">
+        <a
+          href={appRegisterUrl('free')}
+          class="btn"
+          data-track-web-app="download-closing-register-free"
+        >
+          <span>{isZh ? '免费创建云端工作区' : 'Start Cloud Free ($0)'}</span>
+          <span class="btn-arrow" aria-hidden="true">→</span>
+        </a>
+        <a href={localizePath('/pricing/', locale)} class="btn btn-ghost">
+          {isZh ? '查看透明一口价方案 →' : 'View Flat Pricing →'}
+        </a>
+      </div>
+    </div>
+  </section>
+</BaseLayout>
+
+<script
+  is:inline
+  define:vars={{
+    isZhClient: isZh,
+    initialTag: LATEST_TAG,
+    initialReleaseDate: LATEST_RELEASE_DATE,
+    initialAssets: {
+      'macos-arm64': { url: RELEASE_ASSETS['macos-arm64'].url, published: RELEASE_ASSETS['macos-arm64'].published, tag: RELEASE_ASSETS['macos-arm64'].tag },
+      'macos-x64': { url: RELEASE_ASSETS['macos-x64'].url, published: RELEASE_ASSETS['macos-x64'].published, tag: RELEASE_ASSETS['macos-x64'].tag },
+      'macos-universal': { url: RELEASE_ASSETS['macos-universal'].url, published: RELEASE_ASSETS['macos-universal'].published, tag: RELEASE_ASSETS['macos-universal'].tag },
+      'windows-x64': { url: RELEASE_ASSETS['windows-x64'].url, published: RELEASE_ASSETS['windows-x64'].published, tag: RELEASE_ASSETS['windows-x64'].tag },
+      'windows-arm64': { url: RELEASE_ASSETS['windows-arm64'].url, published: RELEASE_ASSETS['windows-arm64'].published, tag: RELEASE_ASSETS['windows-arm64'].tag },
+      'linux-x64': { url: RELEASE_ASSETS['linux-x64'].url, published: RELEASE_ASSETS['linux-x64'].published, tag: RELEASE_ASSETS['linux-x64'].tag },
+      'linux-arm64': { url: RELEASE_ASSETS['linux-arm64'].url, published: RELEASE_ASSETS['linux-arm64'].published, tag: RELEASE_ASSETS['linux-arm64'].tag },
+      'android-apk': { url: RELEASE_ASSETS['android-apk'].url, published: RELEASE_ASSETS['android-apk'].published, tag: RELEASE_ASSETS['android-apk'].tag },
+    },
+  }}
+>
+  (function () {
+    var PLATFORM_ASSETS = {
+      macos: ['macos-arm64', 'macos-x64', 'macos-universal'],
+      windows: ['windows-x64', 'windows-arm64'],
+      linux: ['linux-x64', 'linux-arm64'],
+      android: ['android-apk'],
+    };
+
+    var clonedAssets = {};
+    Object.keys(initialAssets).forEach(function (k) {
+      clonedAssets[k] = Object.assign({}, initialAssets[k]);
+    });
+
+    var state = {
+      latestTag: initialTag,
+      latestDate: initialReleaseDate,
+      assets: clonedAssets,
+      platform: 'macos',
+      arch: 'unknown',
+    };
+
+    function parseSemver(tag) {
+      var m = String(tag || '').trim().match(/^v?(\d+)\.(\d+)\.(\d+)$/);
+      return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+    }
+
+    function compareTags(a, b) {
+      var pa = parseSemver(a);
+      var pb = parseSemver(b);
+      if (!pa && !pb) return 0;
+      if (!pa) return -1;
+      if (!pb) return 1;
+      for (var i = 0; i < 3; i++) {
+        if (pa[i] !== pb[i]) return pa[i] - pb[i];
+      }
+      return 0;
+    }
+
+    function getPlatformTag(platform) {
+      var keys = PLATFORM_ASSETS[platform] || [];
+      var best = '';
+      for (var i = 0; i < keys.length; i++) {
+        var info = state.assets[keys[i]];
+        if (info && info.published && info.tag) {
+          if (!best || compareTags(info.tag, best) > 0) best = info.tag;
+        }
+      }
+      return best;
+    }
+
+    function formatCombinedVersionSummary() {
+      var deskTags = [];
+      ['macos', 'windows', 'linux'].forEach(function (p) {
+        var t = getPlatformTag(p);
+        if (t && deskTags.indexOf(t) === -1) deskTags.push(t);
+      });
+      deskTags.sort(compareTags);
+      var deskTag = deskTags.length ? deskTags[deskTags.length - 1] : initialTag;
+      var deskSummary =
+        deskTags.length > 1 ? deskTags[0] + '–' + deskTags[deskTags.length - 1] : deskTag;
+      var androidTag = getPlatformTag('android');
+      if (deskTags.length > 1 || (androidTag && androidTag !== deskTag)) {
+        if (androidTag) {
+          return isZhClient
+            ? '桌面端 ' + deskSummary + ' · Android ' + androidTag
+            : 'Desktop ' + deskSummary + ' · Android ' + androidTag;
+        }
+        return deskSummary;
+      }
+      return deskTag;
+    }
+
+    var ua = (navigator.userAgent || '').toLowerCase();
+    var plat = (navigator.platform || '').toLowerCase();
+    if (/iphone|ipad|ipod/.test(ua) || (plat === 'macintel' && navigator.maxTouchPoints > 1)) {
+      state.platform = 'ios';
+      state.arch = 'arm64';
+    } else if (/android/.test(ua)) {
+      state.platform = 'android';
+      state.arch = 'arm64';
+    } else if (/win/.test(ua) || /win/.test(plat)) {
+      state.platform = 'windows';
+      state.arch = /arm64|aarch64/.test(ua) || /arm64|aarch64/.test(plat) ? 'arm64' : 'x64';
+    } else if (/linux|x11/.test(ua)) {
+      state.platform = 'linux';
+      if (/aarch64|arm64/.test(ua) || /aarch64|arm/.test(plat)) {
+        state.arch = 'arm64';
+      } else if (/x86_64|x64|amd64|i[3-6]86/.test(ua) || /x86_64|x64|amd64/.test(plat)) {
+        state.arch = 'x64';
+      } else {
+        state.arch = 'unknown';
+      }
+    } else {
+      state.platform = 'macos';
+      // Safari / Firefox do not expose navigator.userAgentData and freeze macOS UA strings to
+      // "MacIntel" on both Intel and Apple Silicon; keep arch unknown until high-entropy hints resolve.
+      state.arch = 'unknown';
+    }
+
+    function pickActiveAssetKey() {
+      if (state.platform === 'ios') return null;
+      if (state.platform === 'android') {
+        return state.assets['android-apk'] && state.assets['android-apk'].published
+          ? 'android-apk'
+          : null;
+      }
+      if (state.platform === 'macos') {
+        if (state.arch === 'arm64' && state.assets['macos-arm64'] && state.assets['macos-arm64'].published) {
+          return 'macos-arm64';
+        }
+        if (state.arch === 'x64' && state.assets['macos-x64'] && state.assets['macos-x64'].published) {
+          return 'macos-x64';
+        }
+        if (state.assets['macos-universal'] && state.assets['macos-universal'].published) {
+          return 'macos-universal';
+        }
+        return null;
+      }
+      if (state.arch === 'unknown') return null;
+      var key = state.platform + '-' + state.arch;
+      if (state.assets[key] && state.assets[key].published) return key;
+      return null;
+    }
+
+    function syncPlatformVersions() {
+      var summary = formatCombinedVersionSummary();
+      var mastheadVer = document.querySelector('[data-dl-masthead-ver]');
+      if (mastheadVer) {
+        mastheadVer.textContent = summary;
+      }
+      var specsVer = document.querySelector('[data-dl-specs-ver]');
+      if (specsVer) {
+        specsVer.textContent = summary + ' · ' + state.latestDate;
+      }
+      Object.keys(PLATFORM_ASSETS).forEach(function (platform) {
+        var platTag = getPlatformTag(platform);
+        document.querySelectorAll('[data-dl-platform-ver="' + platform + '"]').forEach(function (el) {
+          if (platTag) {
+            el.textContent = platTag;
+            el.hidden = false;
+          }
+        });
+        PLATFORM_ASSETS[platform].forEach(function (key) {
+          var info = state.assets[key];
+          document.querySelectorAll('[data-dl-asset-ver="' + key + '"]').forEach(function (el) {
+            if (info && info.published && info.tag && platTag && info.tag !== platTag) {
+              el.textContent = info.tag;
+              el.hidden = false;
+            } else {
+              el.textContent = '';
+              el.hidden = true;
+            }
+          });
+        });
+      });
+    }
+
+    function updateHero() {
+      var btn = document.getElementById('dl-hero-primary-btn');
+      var lbl = document.getElementById('dl-hero-primary-label');
+      var arrow = document.getElementById('dl-hero-primary-arrow');
+      var meta = document.getElementById('dl-hero-meta');
+      var statusNote = document.getElementById('dl-hero-status-note');
+      if (!btn || !lbl || !meta) return;
+
+      var labels = isZhClient
+        ? {
+            'macos-arm64': '下载 macOS 版 (Apple Silicon)',
+            'macos-x64': '下载 macOS 版 (Intel)',
+            'macos-universal': '下载 macOS 通用版 (Apple Silicon + Intel)',
+            'macos-choose': '下载 macOS 版（选择芯片）',
+            'windows-x64': '下载 Windows 版 (x64)',
+            'windows-arm64': '下载 Windows 版 (ARM64)',
+            'windows-arm64-upcoming': '选择 Windows 安装包（ARM64 尚未发布）',
+            'windows-choose': '下载 Windows 版（选择架构）',
+            'linux-x64': '下载 Linux 版 (x64)',
+            'linux-arm64': '下载 Linux 版 (ARM64)',
+            'linux-arm64-upcoming': '查看 Linux ARM64 状态（手动选择）',
+            'linux-choose': '下载 Linux 版（选择架构）',
+            'android-apk': '下载 Android 客户端',
+            'android-choose': '查看 Android 下载状态',
+            ios: '查看 iOS & iPadOS 上架状态',
+          }
+        : {
+            'macos-arm64': 'Download for macOS (Apple Silicon)',
+            'macos-x64': 'Download for macOS (Intel)',
+            'macos-universal': 'Download for macOS (Universal)',
+            'macos-choose': 'Download for macOS (Choose Chip)',
+            'windows-x64': 'Download for Windows (x64)',
+            'windows-arm64': 'Download for Windows (ARM64)',
+            'windows-arm64-upcoming': 'Choose Windows Build (ARM64 Not Yet Published)',
+            'windows-choose': 'Download for Windows (Choose Architecture)',
+            'linux-x64': 'Download for Linux (x64)',
+            'linux-arm64': 'Download for Linux (ARM64)',
+            'linux-arm64-upcoming': 'Choose Linux Build (ARM64 Not Yet Published)',
+            'linux-choose': 'Download for Linux (Choose Architecture)',
+            'android-apk': 'Download for Android',
+            'android-choose': 'View Android Download Status',
+            ios: 'View iOS & iPadOS Status',
+          };
+
+      document.querySelectorAll('.dl-arch-row.is-primary-arch').forEach(function (el) {
+        el.classList.remove('is-primary-arch');
+      });
+      if (statusNote) {
+        statusNote.hidden = true;
+        statusNote.textContent = '';
+      }
+
+      if (state.platform === 'ios') {
+        btn.setAttribute('href', '#ios');
+        lbl.textContent = labels.ios;
+        if (arrow) arrow.textContent = '→';
+        meta.textContent = formatCombinedVersionSummary();
+        return;
+      }
+
+      var activeKey = pickActiveAssetKey();
+      if (!activeKey) {
+        var platformAnchor = '#' + state.platform;
+        var platformTag = getPlatformTag(state.platform) || state.latestTag;
+        btn.setAttribute('href', platformAnchor);
+        if (arrow) arrow.textContent = '→';
+        meta.textContent = platformTag;
+
+        var requestedKey = state.arch !== 'unknown' ? state.platform + '-' + state.arch : '';
+        if (requestedKey && state.assets[requestedKey] && !state.assets[requestedKey].published) {
+          lbl.textContent = labels[requestedKey + '-upcoming'] || labels[state.platform + '-choose'] || labels['macos-choose'];
+          var upcomingRow = document.querySelector('[data-dl-asset="' + requestedKey + '"]');
+          if (upcomingRow && upcomingRow.classList.contains('dl-arch-row')) {
+            upcomingRow.classList.add('is-primary-arch');
+          }
+          if (statusNote) {
+            if (requestedKey === 'linux-arm64') {
+              statusNote.textContent = isZhClient
+                ? '检测到 Linux ARM64：当前版本（' + platformTag + '）暂未发布 Linux ARM64 安装包（未回退到不兼容的 x64 包）。请在下方手动选择架构或前往 GitHub Releases 查看发布状态。'
+                : 'Detected Linux ARM64: no ARM64 package is published for ' + platformTag + ' yet (x64 fallback is disabled to avoid incompatible binaries). Choose a build manually below or track status on GitHub Releases.';
+            } else if (requestedKey === 'windows-arm64') {
+              statusNote.textContent = isZhClient
+                ? '检测到 Windows ARM64：当前版本（' + platformTag + '）暂未发布原生 ARM64 安装包。请在下方手动选择或前往 GitHub Releases 查看发布状态。'
+                : 'Detected Windows ARM64: no native ARM64 package is published for ' + platformTag + ' yet. Choose a build manually below or track status on GitHub Releases.';
+            }
+            if (statusNote.textContent) statusNote.hidden = false;
+          }
+        } else {
+          lbl.textContent = labels[state.platform + '-choose'] || labels['macos-choose'];
+        }
+        return;
+      }
+
+      var info = state.assets[activeKey];
+      if (!info) return;
+      btn.setAttribute('href', info.url);
+      lbl.textContent = labels[activeKey] || labels['macos-choose'];
+      if (arrow) arrow.textContent = '↓';
+      meta.textContent = info.tag || getPlatformTag(state.platform) || state.latestTag;
+
+      var row = document.querySelector('[data-dl-asset="' + activeKey + '"]');
+      if (row && row.classList.contains('dl-arch-row')) {
+        row.classList.add('is-primary-arch');
+      }
+    }
+
+    var detectedCard = document.querySelector('[data-dl-platform="' + state.platform + '"]');
+    if (detectedCard) {
+      detectedCard.classList.add('is-recommended');
+      var badge = detectedCard.querySelector('[data-dl-rec-badge]');
+      if (badge) badge.hidden = false;
+    }
+
+    if (
+      (state.platform === 'macos' || state.platform === 'windows' || state.platform === 'linux') &&
+      navigator.userAgentData &&
+      navigator.userAgentData.getHighEntropyValues
+    ) {
+      navigator.userAgentData
+        .getHighEntropyValues(['architecture'])
+        .then(function (vals) {
+          var a = vals && vals.architecture ? vals.architecture.toLowerCase() : '';
+          if (a === 'arm' || a === 'arm64' || a === 'aarch64') {
+            state.arch = 'arm64';
+            updateHero();
+          } else if (a === 'x86' || a === 'x86_64') {
+            state.arch = 'x64';
+            updateHero();
+          }
+        })
+        .catch(function () {});
+    }
+
+    syncPlatformVersions();
+    updateHero();
+
+    // One-click copy for full-width self-hosted install command
+    document.querySelectorAll('[data-copy-cmd]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var cmd = btn.getAttribute('data-copy-cmd') || '';
+        var defLbl = btn.getAttribute('data-copy-label') || 'Copy';
+        var okLbl = btn.getAttribute('data-copied-label') || 'Copied ✓';
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(cmd).then(function () {
+            btn.textContent = okLbl;
+            setTimeout(function () {
+              btn.textContent = defLbl;
+            }, 1800);
+          }).catch(function () {});
+        }
+      });
+    });
+
+    var CACHE_KEY = 'oarchat-gh-releases-v3';
+    var ASSET_MATCHERS = {
+      'macos-arm64': [/macos-arm64\.dmg$/i, /macos-aarch64\.dmg$/i, /macos-aarch64\.tar\.gz$/i],
+      'macos-x64': [/macos-x86_64\.dmg$/i, /macos-x86_64\.tar\.gz$/i],
+      'macos-universal': [/macos-universal\.dmg$/i, /macos-universal\.tar\.gz$/i],
+      'windows-x64': [/windows-x86_64\.msi$/i, /windows-x86_64\.exe$/i, /windows-x86_64\.zip$/i],
+      'windows-arm64': [/windows-(aarch64|arm64)\.msi$/i, /windows-(aarch64|arm64)\.exe$/i, /windows-(aarch64|arm64)\.zip$/i],
+      'linux-x64': [/linux-x86_64\.AppImage$/i, /linux-x86_64\.tar\.gz$/i],
+      'linux-arm64': [/linux-(aarch64|arm64)\.AppImage$/i, /linux-(aarch64|arm64)\.tar\.gz$/i],
+      'android-apk': [/android.*\.apk$/i],
+    };
+
+    function applyReleases(input) {
+      var list = Array.isArray(input) ? input : (input ? [input] : []);
+      var stable = list
+        .filter(function (rel) {
+          return rel && rel.tag_name && !rel.draft && !rel.prerelease && Array.isArray(rel.assets);
+        })
+        .sort(function (a, b) {
+          return compareTags(b.tag_name, a.tag_name);
+        });
+      if (!stable.length) return;
+      state.latestTag = stable[0].tag_name;
+      if (stable[0].published_at && compareTags(stable[0].tag_name, initialTag) > 0) {
+        state.latestDate = String(stable[0].published_at).slice(0, 10);
+      }
+
+      Object.keys(ASSET_MATCHERS).forEach(function (key) {
+        var preds = ASSET_MATCHERS[key];
+        var current = state.assets[key];
+        var matched = null;
+        var matchedTag = '';
+        for (var r = 0; r < stable.length && !matched; r++) {
+          var rel = stable[r];
+          if (current && current.published && current.tag && compareTags(rel.tag_name, current.tag) < 0) {
+            break;
+          }
+          for (var i = 0; i < preds.length && !matched; i++) {
+            var found = rel.assets.find(function (a) {
+              return a && a.name && a.browser_download_url && preds[i].test(a.name);
+            });
+            if (found) {
+              matched = found;
+              matchedTag = rel.tag_name;
+            }
+          }
+        }
+        if (!matched) return;
+        state.assets[key] = {
+          url: matched.browser_download_url,
+          published: true,
+          tag: matchedTag,
+        };
+        document.querySelectorAll('[data-dl-asset="' + key + '"]').forEach(function (a) {
+          a.setAttribute('href', matched.browser_download_url);
+          a.removeAttribute('target');
+          a.removeAttribute('rel');
+          a.classList.remove('is-upcoming');
+        });
+        document.querySelectorAll('[data-dl-status="' + key + '"]').forEach(function (el) {
+          el.hidden = true;
+        });
+        document.querySelectorAll('[data-dl-arrow="' + key + '"]').forEach(function (el) {
+          el.hidden = false;
+        });
+        if (key === 'macos-universal') {
+          var ulbl = document.querySelector('[data-dl-universal-label]');
+          if (ulbl) {
+            ulbl.textContent = isZhClient ? '下载通用版（Apple Silicon + Intel）' : 'Download Universal (Apple Silicon + Intel)';
+          }
+        }
+      });
+
+      syncPlatformVersions();
+      updateHero();
+    }
+
+    try {
+      var cached = sessionStorage.getItem(CACHE_KEY);
+      if (cached) {
+        var parsed = JSON.parse(cached);
+        if (parsed && Date.now() - parsed.ts < 600000) {
+          applyReleases(parsed.data);
+          return;
+        }
+      }
+    } catch (_) {}
+
+    if (typeof fetch === 'function') {
+      fetch('https://api.github.com/repos/OarChat/OarChat/releases?per_page=10', {
+        headers: { Accept: 'application/vnd.github+json' },
+      })
+        .then(function (r) {
+          return r.ok ? r.json() : null;
+        })
+        .then(function (data) {
+          if (!Array.isArray(data) || !data.length) return;
+          try {
+            sessionStorage.setItem(CACHE_KEY, JSON.stringify({ ts: Date.now(), data: data }));
+          } catch (_) {}
+          applyReleases(data);
+        })
+        .catch(function () {});
+    }
+  })();
+</script>

@@ -30,6 +30,7 @@ const NOINDEX_PREFIXES = [
 
 const ROUTE_TO_MARKDOWN = new Map([
   ['/', '/index.md'],
+  ['/download/', '/download.md'],
   ['/pricing/', '/pricing.md'],
   ['/compare/', '/compare/index.md'],
   ['/compare/slack/', '/compare/slack.md'],

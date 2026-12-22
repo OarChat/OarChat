@@ -16,7 +16,7 @@ export const GET: APIRoute = ({ site }) => {
     name: 'com.oarchat/site-tools',
     title: 'OarChat WebMCP & Machine Knowledge Card',
     description:
-      'Browser-native WebMCP tools (calculate_slack_savings, get_oarchat_benchmarks, get_oarchat_pricing, open_cloud_workspace_signup) plus structured Markdown and JSON knowledge resources for OarChat.',
+      'Browser-native WebMCP tools (calculate_slack_savings, get_oarchat_benchmarks, get_oarchat_pricing, open_oarchat_web_client) plus structured Markdown and JSON knowledge resources for OarChat.',
     websiteUrl: `${origin}/`,
     updated: SITE_LAST_MODIFIED,
     serverInfo: {
@@ -55,9 +55,9 @@ export const GET: APIRoute = ({ site }) => {
           'Return OarChat 4-tier flat pricing: Self-Hosted AGPLv3 ($0 forever, 1,500 free/mo push relay, optional $9/mo pack), Cloud Free ($0/mo forever, 5 GB EU R2, Desktop & Web alerts), Cloud Team ($288/yr or $29/mo, Founding 100 $199/yr, native iOS/Android push), Cloud Business ($948/yr or $99/mo, SSO/SCIM/SIEM). Net USD excl. VAT/GST.',
       },
       {
-        name: 'open_cloud_workspace_signup',
+        name: 'open_oarchat_web_client',
         description:
-          'Open the accessible OarChat Cloud Workspace creation dialog (Cloud Free $0 forever or Cloud Team/Business) and optionally pre-fill email, workspace name, and deployment mode for human confirmation.',
+          'Return the direct OarChat Pure Rust Web Client URL (https://app.oarchat.com) for workspace creation/registration (#/register), billing & add-ons (#/settings/billing), or sign-in.',
       },
     ],
     resources: [

@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import vm from 'node:vm';
 
 const siteRoot = process.cwd();
 const distDir = path.resolve(siteRoot, 'dist');
@@ -32,8 +33,9 @@ const requiredFiles = [
   'og-image-zh.png',
   'llms.txt',
   'llms-full.txt',
-  // 17 1:1 Markdown twin files (all public routes)
+  // 1:1 Markdown twin files (all public routes)
   'index.md',
+  'download.md',
   'pricing.md',
   'compare/index.md',
   'compare/slack.md',
@@ -316,8 +318,8 @@ for (const file of htmlFiles) {
   if (!html.includes('window.oarchatTrack')) {
     errors.push(`${rel}: missing privacy-first conversion tracker hook`);
   }
-  if (!html.includes('modelContext.registerTool') || !html.includes('toolname="reserve_oarchat_cloud_workspace"')) {
-    errors.push(`${rel}: missing WebMCP imperative or declarative tool registration`);
+  if (!html.includes('modelContext.registerTool') || !html.includes("name: 'open_oarchat_web_client'")) {
+    errors.push(`${rel}: missing WebMCP tool registration`);
   }
   if (!html.includes('class="skip-link"')) {
     errors.push(`${rel}: missing accessible skip-link`);
@@ -365,8 +367,8 @@ for (const file of htmlFiles) {
   }
 }
 
-if (publicCount < 42) {
-  errors.push(`Expected at least 42 bilingual public HTML pages, found ${publicCount}`);
+if (publicCount < 44) {
+  errors.push(`Expected at least 44 bilingual public HTML pages, found ${publicCount}`);
 }
 if (authCount < 12) {
   errors.push(`Expected 12 bilingual auth handoff HTML pages (EN + ZH), found ${authCount}`);
@@ -392,6 +394,9 @@ if (!fs.existsSync(middlewarePath)) {
   }
   if (mw.resolveMarkdownAssetPath('/') !== '/index.md') {
     errors.push('middleware resolveMarkdownAssetPath("/") expected /index.md');
+  }
+  if (mw.resolveMarkdownAssetPath('/zh/download/') !== '/download.md') {
+    errors.push('middleware resolveMarkdownAssetPath("/zh/download/") expected /download.md');
   }
   if (mw.resolveMarkdownAssetPath('/zh/pricing/') !== '/pricing.md') {
     errors.push('middleware resolveMarkdownAssetPath("/zh/pricing/") expected /pricing.md');
@@ -462,6 +467,328 @@ if (!fs.existsSync(middlewarePath)) {
     !htmlRes.headers.get('Link')?.includes('rel="alternate"; type="text/markdown"')
   ) {
     errors.push('middleware onRequest(Accept: text/html) failed passthrough/Link assertions');
+  }
+}
+
+// Runtime behavioral gate for DownloadView.astro & DownloadSection.astro:
+// verifies Linux ARM64 never falls back to x64 and per-platform versions never drift.
+function extractDownloadInlineScript(html, marker) {
+  for (const m of html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)) {
+    if (m[1].includes(marker)) return m[1];
+  }
+  return null;
+}
+
+function makeMockDomFromHtml(html) {
+  const attrRe = /([a-zA-Z0-9_-]+)(?:="([^"]*)")?/g;
+  const stack = [];
+  const allEls = [];
+
+  function makeEl(tag, rawAttrs) {
+    const attrs = new Map();
+    for (const am of rawAttrs.matchAll(attrRe)) {
+      if (am[1]) attrs.set(am[1], am[2] ?? '');
+    }
+    const clsSet = new Set((attrs.get('class') || '').split(/\s+/).filter(Boolean));
+    const el = {
+      tag: tag.toLowerCase(),
+      id: attrs.get('id') || '',
+      attrs,
+      hidden: attrs.has('hidden'),
+      textContent: '',
+      children: [],
+      classList: {
+        add(c) { clsSet.add(c); },
+        remove(c) { clsSet.delete(c); },
+        contains(c) { return clsSet.has(c); },
+      },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      setAttribute(k, v) { attrs.set(k, String(v)); if (k === 'id') this.id = String(v); },
+      removeAttribute(k) { attrs.delete(k); },
+      addEventListener() {},
+      matches(sel) {
+        if (sel.startsWith('#')) return this.id === sel.slice(1);
+        if (sel === '.dl-arch-row.is-primary-arch') {
+          return this.classList.contains('dl-arch-row') && this.classList.contains('is-primary-arch');
+        }
+        const eq = sel.match(/^\[([a-z0-9_-]+)="([^"]*)"\]$/i);
+        if (eq) return this.attrs.get(eq[1]) === eq[2];
+        const bare = sel.match(/^\[([a-z0-9_-]+)\]$/i);
+        if (bare) return this.attrs.has(bare[1]);
+        return false;
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        const visit = (n) => {
+          for (const ch of n.children) {
+            if (ch.matches(sel)) out.push(ch);
+            visit(ch);
+          }
+        };
+        visit(this);
+        return out;
+      },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+    };
+    return el;
+  }
+
+  const voidTags = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr', 'path', 'circle', 'rect', 'line', 'polyline', 'polygon']);
+  const root = makeEl('document', '');
+  stack.push(root);
+
+  const tokenRe = /<\/([a-z0-9-]+)>|<([a-z0-9-]+)\b([^>]*?)>|([^<]+)/gi;
+  for (const tm of html.matchAll(tokenRe)) {
+    if (tm[1]) {
+      const closing = tm[1].toLowerCase();
+      for (let i = stack.length - 1; i > 0; i--) {
+        if (stack[i].tag === closing) {
+          stack.length = i;
+          break;
+        }
+      }
+    } else if (tm[2]) {
+      const tag = tm[2].toLowerCase();
+      const rawAttrs = tm[3] || '';
+      const selfClosing = rawAttrs.trimEnd().endsWith('/') || voidTags.has(tag);
+      const el = makeEl(tag, rawAttrs);
+      stack[stack.length - 1].children.push(el);
+      allEls.push(el);
+      if (!selfClosing) stack.push(el);
+    } else if (tm[4]) {
+      const cur = stack[stack.length - 1];
+      if (cur) cur.textContent += tm[4];
+    }
+  }
+
+  return {
+    getElementById(id) { return allEls.find((e) => e.id === id) || null; },
+    querySelectorAll(sel) { return allEls.filter((e) => e.matches(sel)); },
+    querySelector(sel) { return allEls.find((e) => e.matches(sel)) || null; },
+  };
+}
+
+async function runDownloadScript(html, marker, { ua, platform, maxTouchPoints = 0, highEntropyArch = null, fetchPayload = null, fetchError = false }) {
+  const script = extractDownloadInlineScript(html, marker);
+  if (!script) throw new Error(`Missing inline download script matching ${marker}`);
+  const document = makeMockDomFromHtml(html);
+  const storage = new Map();
+  const pending = [];
+  const navigator = {
+    userAgent: ua,
+    platform,
+    maxTouchPoints,
+    userAgentData: highEntropyArch
+      ? {
+          getHighEntropyValues() {
+            const p = Promise.resolve({ architecture: highEntropyArch });
+            pending.push(p);
+            return p;
+          },
+        }
+      : undefined,
+  };
+  const fetchFn = () => {
+    const p = fetchError
+      ? Promise.reject(new Error('network down'))
+      : Promise.resolve({ ok: Boolean(fetchPayload), json: async () => fetchPayload });
+    pending.push(p);
+    return p;
+  };
+  const sandbox = {
+    document,
+    navigator,
+    sessionStorage: {
+      getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+      setItem: (k, v) => storage.set(k, String(v)),
+    },
+    fetch: fetchFn,
+    Date,
+    Object,
+    Array,
+    String,
+    Number,
+    JSON,
+    RegExp,
+    setTimeout,
+  };
+  vm.runInNewContext(script, sandbox);
+  await Promise.allSettled(pending);
+  // Drain microtasks for chained `.then(...)` handlers
+  for (let i = 0; i < 6; i++) await Promise.resolve();
+  return document;
+}
+
+const dlEnHtml = fs.readFileSync(path.join(distDir, 'download/index.html'), 'utf8');
+const dlZhHtml = fs.readFileSync(path.join(distDir, 'zh/download/index.html'), 'utf8');
+const homeEnHtml = fs.readFileSync(path.join(distDir, 'index.html'), 'utf8');
+const homeZhHtml = fs.readFileSync(path.join(distDir, 'zh/index.html'), 'utf8');
+
+const desktopOnlyV103 = [
+  {
+    tag_name: 'v1.0.3',
+    draft: false,
+    prerelease: false,
+    published_at: '2026-12-28T00:00:00Z',
+    assets: [
+      { name: 'OarChat-1.0.3-macos-arm64.dmg', browser_download_url: 'https://github.com/OarChat/OarChat/releases/download/v1.0.3/OarChat-1.0.3-macos-arm64.dmg', size: 26600000 },
+      { name: 'OarChat-1.0.3-macos-x86_64.dmg', browser_download_url: 'https://github.com/OarChat/OarChat/releases/download/v1.0.3/OarChat-1.0.3-macos-x86_64.dmg', size: 29000000 },
+      { name: 'OarChat-1.0.3-windows-x86_64.zip', browser_download_url: 'https://github.com/OarChat/OarChat/releases/download/v1.0.3/OarChat-1.0.3-windows-x86_64.zip', size: 40300000 },
+      { name: 'OarChat-1.0.3-linux-x86_64.tar.gz', browser_download_url: 'https://github.com/OarChat/OarChat/releases/download/v1.0.3/OarChat-1.0.3-linux-x86_64.tar.gz', size: 27100000 },
+    ],
+  },
+];
+
+const fullV103WithLinuxArm64AndApk = [
+  {
+    tag_name: 'v1.0.3',
+    draft: false,
+    prerelease: false,
+    published_at: '2026-12-28T00:00:00Z',
+    assets: [
+      ...desktopOnlyV103[0].assets,
+      { name: 'OarChat-1.0.3-linux-aarch64.tar.gz', browser_download_url: 'https://github.com/OarChat/OarChat/releases/download/v1.0.3/OarChat-1.0.3-linux-aarch64.tar.gz', size: 25500000 },
+      { name: 'OarChat-v1.0.3-android.apk', browser_download_url: 'https://github.com/OarChat/OarChat/releases/download/v1.0.3/OarChat-v1.0.3-android.apk', size: 45900000 },
+    ],
+  },
+];
+
+const multiReleaseSplit = [
+  {
+    tag_name: 'v1.0.4',
+    draft: false,
+    prerelease: false,
+    published_at: '2026-12-30T00:00:00Z',
+    assets: [
+      { name: 'OarChat-1.0.4-macos-arm64.dmg', browser_download_url: 'https://github.com/OarChat/OarChat/releases/download/v1.0.4/OarChat-1.0.4-macos-arm64.dmg', size: 26600000 },
+      { name: 'OarChat-1.0.4-macos-x86_64.dmg', browser_download_url: 'https://github.com/OarChat/OarChat/releases/download/v1.0.4/OarChat-1.0.4-macos-x86_64.dmg', size: 29000000 },
+      { name: 'OarChat-1.0.4-windows-x86_64.zip', browser_download_url: 'https://github.com/OarChat/OarChat/releases/download/v1.0.4/OarChat-1.0.4-windows-x86_64.zip', size: 40300000 },
+      { name: 'OarChat-1.0.4-linux-x86_64.tar.gz', browser_download_url: 'https://github.com/OarChat/OarChat/releases/download/v1.0.4/OarChat-1.0.4-linux-x86_64.tar.gz', size: 27100000 },
+    ],
+  },
+  fullV103WithLinuxArm64AndApk[0],
+];
+
+// 1. Linux ARM64 when API fails: must use SSR v1.0.2 aarch64 direct build (never x64)
+for (const [label, html] of [['EN', dlEnHtml], ['ZH', dlZhHtml]]) {
+  const doc = await runDownloadScript(html, 'oarchat-gh-releases-v3', {
+    ua: 'Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+    platform: 'Linux aarch64',
+    fetchError: true,
+  });
+  const btn = doc.getElementById('dl-hero-primary-btn');
+  const note = doc.getElementById('dl-hero-status-note');
+  const armStatus = doc.querySelector('[data-dl-status="linux-arm64"]');
+  if (!btn?.getAttribute('href')?.includes('OarChat-1.0.2-linux-aarch64.tar.gz')) {
+    errors.push(`DownloadView (${label}) Linux ARM64 offline must link directly to v1.0.2 aarch64, got ${btn?.getAttribute('href')}`);
+  }
+  if (!note?.hidden || !armStatus?.hidden) {
+    errors.push(`DownloadView (${label}) Linux ARM64 published build must keep upcoming note/status hidden`);
+  }
+}
+
+// 2. Linux ARM64 via Chromium frozen x86_64 UA + userAgentData.architecture === 'arm' with x64-only v1.0.3: must stay on v1.0.2 aarch64, never fall back to v1.0.3 x64
+{
+  const doc = await runDownloadScript(dlEnHtml, 'oarchat-gh-releases-v3', {
+    ua: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+    platform: 'Linux x86_64',
+    highEntropyArch: 'arm',
+    fetchPayload: desktopOnlyV103,
+  });
+  const btn = doc.getElementById('dl-hero-primary-btn');
+  const meta = doc.getElementById('dl-hero-meta');
+  if (!btn?.getAttribute('href')?.includes('OarChat-1.0.2-linux-aarch64.tar.gz') || meta?.textContent !== 'v1.0.2') {
+    errors.push(`DownloadView Linux ARM64 (via userAgentData) must stay on v1.0.2 aarch64 and not fall back to x64, got ${btn?.getAttribute('href')} (${meta?.textContent})`);
+  }
+}
+
+// 3. Linux ARM64 once GitHub Release v1.0.3 publishes linux-aarch64 artifact
+{
+  const doc = await runDownloadScript(dlEnHtml, 'oarchat-gh-releases-v3', {
+    ua: 'Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36',
+    platform: 'Linux aarch64',
+    fetchPayload: fullV103WithLinuxArm64AndApk,
+  });
+  const btn = doc.getElementById('dl-hero-primary-btn');
+  const meta = doc.getElementById('dl-hero-meta');
+  const note = doc.getElementById('dl-hero-status-note');
+  const armStatus = doc.querySelector('[data-dl-status="linux-arm64"]');
+  if (!btn?.getAttribute('href')?.includes('OarChat-1.0.3-linux-aarch64.tar.gz')) {
+    errors.push(`DownloadView Linux ARM64 published v1.0.3 should link directly to aarch64 asset, got ${btn?.getAttribute('href')}`);
+  }
+  if (meta?.textContent !== 'v1.0.3' || !note?.hidden || !armStatus?.hidden) {
+    errors.push('DownloadView Linux ARM64 published state did not update meta/note/status cleanly');
+  }
+}
+
+// 4. Split desktop v1.0.3 (no APK) + Android v1.0.2 on DownloadView (EN & ZH)
+for (const [label, html] of [['EN', dlEnHtml], ['ZH', dlZhHtml]]) {
+  const doc = await runDownloadScript(html, 'oarchat-gh-releases-v3', {
+    ua: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Mobile Safari/537.36',
+    platform: 'Linux armv8l',
+    fetchPayload: desktopOnlyV103,
+  });
+  const heroMeta = doc.getElementById('dl-hero-meta')?.textContent;
+  const androidVer = doc.querySelector('[data-dl-platform-ver="android"]')?.textContent;
+  const macVer = doc.querySelector('[data-dl-platform-ver="macos"]')?.textContent;
+  const mastheadVer = doc.querySelector('[data-dl-masthead-ver]')?.textContent || '';
+  const apkHref = doc.querySelector('[data-dl-asset="android-apk"]')?.getAttribute('href') || '';
+  if (heroMeta !== 'v1.0.2' || androidVer !== 'v1.0.2' || !apkHref.includes('v1.0.2')) {
+    errors.push(`DownloadView (${label}) Android must stay at v1.0.2 when v1.0.3 has no APK (hero=${heroMeta}, card=${androidVer}, href=${apkHref})`);
+  }
+  if (macVer !== 'v1.0.3') {
+    errors.push(`DownloadView (${label}) macOS card expected v1.0.3, got ${macVer}`);
+  }
+  if (!mastheadVer.includes('v1.0.3') || !mastheadVer.includes('v1.0.2')) {
+    errors.push(`DownloadView (${label}) masthead must reflect both desktop v1.0.3 and Android v1.0.2, got "${mastheadVer}"`);
+  }
+}
+
+// 5. Multi-release split (v1.0.4 desktop-only + v1.0.3 with APK) resolves newest available per platform
+{
+  const doc = await runDownloadScript(dlEnHtml, 'oarchat-gh-releases-v3', {
+    ua: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Mobile Safari/537.36',
+    platform: 'Linux armv8l',
+    fetchPayload: multiReleaseSplit,
+  });
+  const macVer = doc.querySelector('[data-dl-platform-ver="macos"]')?.textContent;
+  const androidVer = doc.querySelector('[data-dl-platform-ver="android"]')?.textContent;
+  const apkHref = doc.querySelector('[data-dl-asset="android-apk"]')?.getAttribute('href') || '';
+  if (macVer !== 'v1.0.4' || androidVer !== 'v1.0.3' || !apkHref.includes('v1.0.3')) {
+    errors.push(`DownloadView multi-release split failed (mac=${macVer}, android=${androidVer}, apk=${apkHref})`);
+  }
+}
+
+// 6. Split release on homepage DownloadSection (EN & ZH)
+for (const [label, html] of [['EN', homeEnHtml], ['ZH', homeZhHtml]]) {
+  const doc = await runDownloadScript(html, 'oarchat-gh-releases-v3', {
+    ua: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
+    platform: 'MacIntel',
+    fetchPayload: desktopOnlyV103,
+  });
+  const badge = doc.querySelector('[data-dl-version-badge]')?.textContent || '';
+  const macVer = doc.querySelector('[data-dl-platform-ver="macos"]')?.textContent;
+  const androidVer = doc.querySelector('[data-dl-platform-ver="android"]')?.textContent;
+  const apkHref = doc.querySelector('[data-dl-asset="android-apk"]')?.getAttribute('href') || '';
+  if (macVer !== 'v1.0.3' || androidVer !== 'v1.0.2' || !apkHref.includes('v1.0.2')) {
+    errors.push(`DownloadSection (${label}) split release version mismatch (mac=${macVer}, android=${androidVer}, apk=${apkHref})`);
+  }
+  if (!badge.includes('v1.0.3') || !badge.includes('v1.0.2')) {
+    errors.push(`DownloadSection (${label}) header badge must show both desktop v1.0.3 and Android v1.0.2, got "${badge}"`);
+  }
+}
+
+// 7. Unified release (v1.0.3 desktop + APK) shows single clean v1.0.3 everywhere
+{
+  const doc = await runDownloadScript(homeEnHtml, 'oarchat-gh-releases-v3', {
+    ua: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
+    platform: 'MacIntel',
+    fetchPayload: fullV103WithLinuxArm64AndApk,
+  });
+  const badge = doc.querySelector('[data-dl-version-badge]')?.textContent;
+  const androidVer = doc.querySelector('[data-dl-platform-ver="android"]')?.textContent;
+  if (badge !== 'v1.0.3' || androidVer !== 'v1.0.3') {
+    errors.push(`DownloadSection unified v1.0.3 expected single v1.0.3 badge & android card (badge=${badge}, android=${androidVer})`);
   }
 }
 

@@ -55,7 +55,7 @@ export const LEGAL_DOCS: Record<LegalSlug, Record<Locale, LegalDocData>> = {
           id: 'scope',
           heading: '1. Scope & Deployment Modes',
           paragraphs: [
-            'This Privacy Policy explains how OarChat ("OarChat", "we", "us") collects, uses, stores, and protects personal data across (a) our public website (oarchat.com) and live sandbox (demo.oarchat.com, reset every 4 hours), (b) Official Managed Cloud workspaces (Cloud Free, Cloud Team, and Cloud Business), (c) our official native client applications for macOS, Windows, Linux, iOS, Android, and Web, and (d) our official ID-Only zero-payload Mobile Push Relay for self-hosted instances.',
+            'This Privacy Policy explains how OarChat ("OarChat", "we", "us") collects, uses, stores, and protects personal data across (a) our public website (oarchat.com) and Pure Rust Web Client (app.oarchat.com), (b) Official Managed Cloud workspaces (Cloud Free, Cloud Team, and Cloud Business), (c) our official native client applications for macOS, Windows, Linux, iOS, Android, and Web, and (d) our official ID-Only zero-payload Mobile Push Relay for self-hosted instances.',
             'If your organization self-hosts OarChat using our AGPLv3 open-source server without our Push Relay, your organization acts as the sole Data Controller and host: OarChat receives zero messages, zero account credentials, and zero workspace telemetry from your private server.',
           ],
         },
@@ -186,7 +186,7 @@ export const LEGAL_DOCS: Record<LegalSlug, Record<Locale, LegalDocData>> = {
           id: 'scope',
           heading: '1. 适用范围与部署模式',
           paragraphs: [
-            '本隐私政策说明 OarChat（以下简称「我们」）在以下场景中如何收集、使用、存储与保护个人数据：(a) 官方网站（oarchat.com）与免注册在线沙盒（demo.oarchat.com，每 4 小时自动重置）；(b) 官方托管云工作区（Cloud Free 永久免费版、Cloud Team 与 Cloud Business）；(c) macOS、Windows、Linux、iOS、Android 与 Web 官方原生客户端；(d) 面向自托管实例的官方 ID-Only 零正文移动端推送中继。',
+            '本隐私政策说明 OarChat（以下简称「我们」）在以下场景中如何收集、使用、存储与保护个人数据：(a) 官方网站（oarchat.com）与官方 Pure Rust Web 客户端（app.oarchat.com）；(b) 官方托管云工作区（Cloud Free 永久免费版、Cloud Team 与 Cloud Business）；(c) macOS、Windows、Linux、iOS、Android 与 Web 官方原生客户端；(d) 面向自托管实例的官方 ID-Only 零正文移动端推送中继。',
             '如果您的组织使用 AGPLv3 开源服务端在自有服务器上部署且未启用官方推送中继，您的组织是唯一的数据控制者与托管方：OarChat 不会从您的私有服务器接收任何消息、账号凭证或遥测数据。',
           ],
         },
@@ -378,7 +378,7 @@ export const LEGAL_DOCS: Record<LegalSlug, Record<Locale, LegalDocData>> = {
           id: 'acceptable-use',
           heading: '6. Acceptable Use & Fair Relay Policy',
           paragraphs: [
-            'You agree not to use Official Managed Cloud, demo.oarchat.com, or our ID-Only Push Relay to:',
+            'You agree not to use Official Managed Cloud, app.oarchat.com, or our ID-Only Push Relay to:',
           ],
           bullets: [
             'Distribute malware, phishing campaigns, unsolicited spam, or illegal content under applicable EU or local law;',
@@ -494,7 +494,7 @@ export const LEGAL_DOCS: Record<LegalSlug, Record<Locale, LegalDocData>> = {
         {
           id: 'acceptable-use',
           heading: '6. 合理使用与推送中继公平使用规范',
-          paragraphs: ['使用官方托管云、demo.oarchat.com 在线沙盒或 ID-Only 推送中继时，您同意不从事以下行为：'],
+          paragraphs: ['使用官方托管云、app.oarchat.com Web 客户端或 ID-Only 推送中继时，您同意不从事以下行为：'],
           bullets: [
             '传播恶意软件、钓鱼欺诈、垃圾群发或违反适用欧盟/当地法律法规的内容；',
             '未经授权尝试访问其他租户资源、将 Cloud Free 滥用为公开网盘分发站或对基础设施发起拒绝服务攻击；',

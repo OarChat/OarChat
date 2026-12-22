@@ -1,0 +1,426 @@
+---
+import {
+  DOWNLOAD_DATA,
+  LATEST_RELEASE_PAGE,
+  LATEST_TAG,
+  LATEST_VERSION,
+  RELEASE_ASSETS,
+} from '../data/downloads';
+import { localizePath, type Locale } from '../lib/site';
+
+interface Props {
+  locale: Locale;
+}
+
+const { locale } = Astro.props;
+const data = DOWNLOAD_DATA[locale];
+const hs = data.homeSection;
+const isZh = locale === 'zh';
+const downloadPageHref = localizePath('/download/', locale);
+---
+
+<section id="download" class="band-ruled band-editorial" style="scroll-margin-top: 68px;">
+  <div class="shell">
+    <div class="dl-home-head">
+      <div class="editorial-section-head" style="margin-bottom: 0;">
+        <div class="section-kicker">{hs.kicker}</div>
+        <h2 class="section-heading">
+          {hs.heading}{' '}
+          <span class="section-heading-muted">{hs.headingMuted}</span>
+        </h2>
+        <p class="editorial-lead">{hs.lead}</p>
+      </div>
+
+      <div class="dl-home-head-meta">
+        <span class="dl-ver-pill mono" data-dl-version-badge>v{LATEST_VERSION}</span>
+        <a href={downloadPageHref} class="dl-all-link">
+          <span>{hs.allDownloadsLink}</span>
+          <span aria-hidden="true">→</span>
+        </a>
+      </div>
+    </div>
+
+    <div class="dl-home-grid" data-dl-home-grid>
+      <!-- macOS -->
+      <article class="dl-card" data-dl-platform="macos">
+        <div class="dl-card-top">
+          <span class="dl-os-icon" aria-hidden="true">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor">
+              <path d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.81-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M15.96 6.33c.67-.81 1.12-1.94 1-3.08-.96.04-2.13.64-2.82 1.45-.61.7-.15 1.85-1 2.96 1.07.08 2.16-.52 2.82-1.33Z" />
+            </svg>
+          </span>
+          <span class="dl-rec-tag" data-dl-rec-badge hidden>{hs.detectedPrefix}</span>
+        </div>
+        <div class="dl-card-title-row">
+          <h3 class="dl-card-title">macOS</h3>
+          <span class="dl-card-ver mono" data-dl-platform-ver="macos">{RELEASE_ASSETS['macos-arm64'].tag}</span>
+        </div>
+        <p class="dl-card-meta">Apple Silicon &amp; Intel</p>
+        <div class="dl-card-actions">
+          <a
+            href={RELEASE_ASSETS['macos-arm64'].url}
+            class="dl-home-btn"
+            data-dl-asset="macos-arm64"
+            data-track-event="download_click"
+            data-track-label="home-macos-arm64"
+          >
+            <span>Apple Silicon</span>
+            <span aria-hidden="true">↓</span>
+          </a>
+          <a
+            href={RELEASE_ASSETS['macos-x64'].url}
+            class="dl-sub-link"
+            data-dl-asset="macos-x64"
+            data-track-event="download_click"
+            data-track-label="home-macos-x64"
+          >
+            {isZh ? 'Intel / 通用版 →' : 'Intel / Universal →'}
+          </a>
+        </div>
+      </article>
+
+      <!-- Windows -->
+      <article class="dl-card" data-dl-platform="windows">
+        <div class="dl-card-top">
+          <span class="dl-os-icon" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
+              <path d="M3 5.55 10.35 4.5v7.1H3V5.55Zm8.35-1.18L21 3v8.6h-9.65V4.37ZM3 12.6h7.35v7.1L3 18.65V12.6Zm8.35 0H21v8.6l-9.65-1.37V12.6Z" />
+            </svg>
+          </span>
+          <span class="dl-rec-tag" data-dl-rec-badge hidden>{hs.detectedPrefix}</span>
+        </div>
+        <div class="dl-card-title-row">
+          <h3 class="dl-card-title">Windows</h3>
+          <span class="dl-card-ver mono" data-dl-platform-ver="windows">{RELEASE_ASSETS['windows-x64'].tag}</span>
+        </div>
+        <p class="dl-card-meta">x64 &amp; ARM64</p>
+        <div class="dl-card-actions">
+          <a
+            href={RELEASE_ASSETS['windows-x64'].url}
+            class="dl-home-btn"
+            data-dl-asset="windows-x64"
+            data-track-event="download_click"
+            data-track-label="home-windows-x64"
+          >
+            <span>Windows (x64)</span>
+            <span aria-hidden="true">↓</span>
+          </a>
+          <a href={`${downloadPageHref}#windows`} class="dl-sub-link" data-dl-asset-opt="windows-arm64">
+            {isZh ? 'ARM64 与安装说明 →' : 'ARM64 & install guide →'}
+          </a>
+        </div>
+      </article>
+
+      <!-- Linux -->
+      <article class="dl-card" data-dl-platform="linux">
+        <div class="dl-card-top">
+          <span class="dl-os-icon" aria-hidden="true">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="4" width="18" height="14" rx="2.5" />
+              <path d="m7 9 3 2.5L7 14" />
+              <path d="M12.5 14h4" />
+              <path d="M8 21h8" />
+            </svg>
+          </span>
+          <span class="dl-rec-tag" data-dl-rec-badge hidden>{hs.detectedPrefix}</span>
+        </div>
+        <div class="dl-card-title-row">
+          <h3 class="dl-card-title">Linux</h3>
+          <span class="dl-card-ver mono" data-dl-platform-ver="linux">{RELEASE_ASSETS['linux-x64'].tag}</span>
+        </div>
+        <p class="dl-card-meta">x64 &amp; ARM64</p>
+        <div class="dl-card-actions">
+          <a
+            href={RELEASE_ASSETS['linux-x64'].url}
+            class="dl-home-btn"
+            data-dl-asset="linux-x64"
+            data-track-event="download_click"
+            data-track-label="home-linux-x64"
+          >
+            <span>Linux (x64)</span>
+            <span aria-hidden="true">↓</span>
+          </a>
+          <a href={`${downloadPageHref}#linux`} class="dl-sub-link" data-dl-asset-opt="linux-arm64">
+            {isZh ? 'ARM64 与依赖说明 →' : 'ARM64 & runtime guide →'}
+          </a>
+        </div>
+      </article>
+
+      <!-- Android -->
+      <article class="dl-card" data-dl-platform="android">
+        <div class="dl-card-top">
+          <span class="dl-os-icon" aria-hidden="true">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="6.5" y="2.5" width="11" height="19" rx="2.5" />
+              <path d="M10.5 18.5h3" />
+              <circle cx="12" cy="5.5" r="0.6" fill="currentColor" stroke="none" />
+            </svg>
+          </span>
+          <span class="dl-rec-tag" data-dl-rec-badge hidden>{hs.detectedPrefix}</span>
+        </div>
+        <div class="dl-card-title-row">
+          <h3 class="dl-card-title">Android</h3>
+          <span class="dl-card-ver mono" data-dl-platform-ver="android">{RELEASE_ASSETS['android-apk'].tag}</span>
+        </div>
+        <p class="dl-card-meta">Android 8.0+</p>
+        <div class="dl-card-actions">
+          <a
+            href={RELEASE_ASSETS['android-apk'].url}
+            class="dl-home-btn"
+            data-dl-asset="android-apk"
+            data-track-event="download_click"
+            data-track-label="home-android-apk"
+          >
+            <span>{hs.androidDirectShort}</span>
+            <span aria-hidden="true">↓</span>
+          </a>
+          <a href={`${downloadPageHref}#android`} class="dl-sub-link">
+            {isZh ? 'Google Play 审核中 →' : 'Google Play in review →'}
+          </a>
+        </div>
+      </article>
+
+      <!-- iOS & iPadOS -->
+      <article class="dl-card" data-dl-platform="ios">
+        <div class="dl-card-top">
+          <span class="dl-os-icon" aria-hidden="true">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="6" y="2.5" width="12" height="19" rx="3" />
+              <path d="M10 5.5h4" />
+              <path d="M10.5 18.5h3" />
+            </svg>
+          </span>
+          <span class="dl-rec-tag" data-dl-rec-badge hidden>{hs.detectedPrefix}</span>
+        </div>
+        <h3 class="dl-card-title">iOS &amp; iPadOS</h3>
+        <p class="dl-card-meta">iOS 16+</p>
+        <div class="dl-card-actions">
+          <a href={`${downloadPageHref}#ios`} class="dl-home-btn">
+            <span>{hs.iosStatusShort}</span>
+            <span aria-hidden="true">→</span>
+          </a>
+          <a
+            href={LATEST_RELEASE_PAGE}
+            target="_blank"
+            rel="noopener noreferrer"
+            class="dl-sub-link"
+          >
+            {isZh ? 'GitHub 版本动态 ↗' : 'GitHub Releases ↗'}
+          </a>
+        </div>
+      </article>
+    </div>
+  </div>
+</section>
+
+<script
+  is:inline
+  define:vars={{
+    isZhClient: isZh,
+    initialTag: LATEST_TAG,
+    initialAssets: {
+      'macos-arm64': { url: RELEASE_ASSETS['macos-arm64'].url, published: RELEASE_ASSETS['macos-arm64'].published, tag: RELEASE_ASSETS['macos-arm64'].tag },
+      'macos-x64': { url: RELEASE_ASSETS['macos-x64'].url, published: RELEASE_ASSETS['macos-x64'].published, tag: RELEASE_ASSETS['macos-x64'].tag },
+      'windows-x64': { url: RELEASE_ASSETS['windows-x64'].url, published: RELEASE_ASSETS['windows-x64'].published, tag: RELEASE_ASSETS['windows-x64'].tag },
+      'windows-arm64': { url: RELEASE_ASSETS['windows-arm64'].url, published: RELEASE_ASSETS['windows-arm64'].published, tag: RELEASE_ASSETS['windows-arm64'].tag },
+      'linux-x64': { url: RELEASE_ASSETS['linux-x64'].url, published: RELEASE_ASSETS['linux-x64'].published, tag: RELEASE_ASSETS['linux-x64'].tag },
+      'linux-arm64': { url: RELEASE_ASSETS['linux-arm64'].url, published: RELEASE_ASSETS['linux-arm64'].published, tag: RELEASE_ASSETS['linux-arm64'].tag },
+      'android-apk': { url: RELEASE_ASSETS['android-apk'].url, published: RELEASE_ASSETS['android-apk'].published, tag: RELEASE_ASSETS['android-apk'].tag },
+    },
+  }}
+>
+  (function () {
+    var grid = document.querySelector('[data-dl-home-grid]');
+    if (!grid) return;
+
+    var PLATFORM_ASSETS = {
+      macos: ['macos-arm64', 'macos-x64'],
+      windows: ['windows-x64', 'windows-arm64'],
+      linux: ['linux-x64', 'linux-arm64'],
+      android: ['android-apk'],
+    };
+
+    var assetState = {};
+    Object.keys(initialAssets).forEach(function (k) {
+      assetState[k] = Object.assign({}, initialAssets[k]);
+    });
+
+    function parseSemver(tag) {
+      var m = String(tag || '').trim().match(/^v?(\d+)\.(\d+)\.(\d+)$/);
+      return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+    }
+
+    function compareTags(a, b) {
+      var pa = parseSemver(a);
+      var pb = parseSemver(b);
+      if (!pa && !pb) return 0;
+      if (!pa) return -1;
+      if (!pb) return 1;
+      for (var i = 0; i < 3; i++) {
+        if (pa[i] !== pb[i]) return pa[i] - pb[i];
+      }
+      return 0;
+    }
+
+    function getPlatformTag(platform) {
+      var keys = PLATFORM_ASSETS[platform] || [];
+      var best = '';
+      for (var i = 0; i < keys.length; i++) {
+        var info = assetState[keys[i]];
+        if (info && info.published && info.tag) {
+          if (!best || compareTags(info.tag, best) > 0) best = info.tag;
+        }
+      }
+      return best;
+    }
+
+    function syncVersions() {
+      var deskTags = [];
+      Object.keys(PLATFORM_ASSETS).forEach(function (platform) {
+        var platTag = getPlatformTag(platform);
+        if (platform !== 'android' && platTag && deskTags.indexOf(platTag) === -1) {
+          deskTags.push(platTag);
+        }
+        grid.querySelectorAll('[data-dl-platform-ver="' + platform + '"]').forEach(function (el) {
+          if (platTag) el.textContent = platTag;
+        });
+      });
+      deskTags.sort(compareTags);
+      var deskTag = deskTags.length ? deskTags[deskTags.length - 1] : initialTag;
+      var deskSummary =
+        deskTags.length > 1 ? deskTags[0] + '–' + deskTags[deskTags.length - 1] : deskTag;
+      var androidTag = getPlatformTag('android');
+      var badgeText =
+        deskTags.length > 1 || (androidTag && androidTag !== deskTag)
+          ? androidTag
+            ? isZhClient
+              ? '桌面端 ' + deskSummary + ' · Android ' + androidTag
+              : 'Desktop ' + deskSummary + ' · Android ' + androidTag
+            : deskSummary
+          : deskTag;
+      document.querySelectorAll('[data-dl-version-badge]').forEach(function (el) {
+        el.textContent = badgeText;
+      });
+    }
+
+    var ua = (navigator.userAgent || '').toLowerCase();
+    var plat = (navigator.platform || '').toLowerCase();
+    var target = 'macos';
+    if (/iphone|ipad|ipod/.test(ua) || (plat === 'macintel' && navigator.maxTouchPoints > 1)) {
+      target = 'ios';
+    } else if (/android/.test(ua)) {
+      target = 'android';
+    } else if (/win/.test(ua) || /win/.test(plat)) {
+      target = 'windows';
+    } else if (/linux|x11/.test(ua) && !/android/.test(ua)) {
+      target = 'linux';
+    } else if (/mac/.test(ua) || /mac/.test(plat)) {
+      target = 'macos';
+    }
+    var card = grid.querySelector('[data-dl-platform="' + target + '"]');
+    if (card) {
+      card.classList.add('is-recommended');
+      var badge = card.querySelector('[data-dl-rec-badge]');
+      if (badge) badge.hidden = false;
+    }
+
+    var CACHE_KEY = 'oarchat-gh-releases-v3';
+    var ASSET_MATCHERS = {
+      'macos-arm64': [/macos-arm64\.dmg$/i, /macos-aarch64\.dmg$/i, /macos-aarch64\.tar\.gz$/i],
+      'macos-x64': [/macos-x86_64\.dmg$/i, /macos-x86_64\.tar\.gz$/i],
+      'windows-x64': [/windows-x86_64\.msi$/i, /windows-x86_64\.exe$/i, /windows-x86_64\.zip$/i],
+      'windows-arm64': [/windows-(aarch64|arm64)\.msi$/i, /windows-(aarch64|arm64)\.exe$/i, /windows-(aarch64|arm64)\.zip$/i],
+      'linux-x64': [/linux-x86_64\.AppImage$/i, /linux-x86_64\.tar\.gz$/i],
+      'linux-arm64': [/linux-(aarch64|arm64)\.AppImage$/i, /linux-(aarch64|arm64)\.tar\.gz$/i],
+      'android-apk': [/android.*\.apk$/i],
+    };
+
+    function fmtSize(bytes) {
+      if (!bytes || typeof bytes !== 'number') return null;
+      return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+    }
+
+    function applyReleases(input) {
+      var list = Array.isArray(input) ? input : (input ? [input] : []);
+      var stable = list
+        .filter(function (rel) {
+          return rel && rel.tag_name && !rel.draft && !rel.prerelease && Array.isArray(rel.assets);
+        })
+        .sort(function (a, b) {
+          return compareTags(b.tag_name, a.tag_name);
+        });
+      if (!stable.length) return;
+
+      Object.keys(ASSET_MATCHERS).forEach(function (key) {
+        var preds = ASSET_MATCHERS[key];
+        var current = assetState[key];
+        var matched = null;
+        var matchedTag = '';
+        for (var r = 0; r < stable.length && !matched; r++) {
+          var rel = stable[r];
+          if (current && current.published && current.tag && compareTags(rel.tag_name, current.tag) < 0) {
+            break;
+          }
+          for (var i = 0; i < preds.length && !matched; i++) {
+            var found = rel.assets.find(function (a) {
+              return a && a.name && a.browser_download_url && preds[i].test(a.name);
+            });
+            if (found) {
+              matched = found;
+              matchedTag = rel.tag_name;
+            }
+          }
+        }
+        if (!matched) return;
+        assetState[key] = {
+          url: matched.browser_download_url,
+          published: true,
+          tag: matchedTag,
+        };
+        grid.querySelectorAll('[data-dl-asset="' + key + '"]').forEach(function (a) {
+          a.setAttribute('href', matched.browser_download_url);
+        });
+        grid.querySelectorAll('[data-dl-asset-opt="' + key + '"]').forEach(function (a) {
+          a.setAttribute('href', matched.browser_download_url);
+        });
+        var sz = fmtSize(matched.size);
+        if (sz) {
+          grid.querySelectorAll('[data-dl-size="' + key + '"]').forEach(function (s) {
+            s.textContent = sz;
+          });
+        }
+      });
+
+      syncVersions();
+    }
+
+    syncVersions();
+
+    try {
+      var cached = sessionStorage.getItem(CACHE_KEY);
+      if (cached) {
+        var parsed = JSON.parse(cached);
+        if (parsed && Date.now() - parsed.ts < 600000) {
+          applyReleases(parsed.data);
+          return;
+        }
+      }
+    } catch (_) {}
+    if (typeof fetch === 'function') {
+      fetch('https://api.github.com/repos/OarChat/OarChat/releases?per_page=10', {
+        headers: { Accept: 'application/vnd.github+json' },
+      })
+        .then(function (r) {
+          return r.ok ? r.json() : null;
+        })
+        .then(function (data) {
+          if (!Array.isArray(data) || !data.length) return;
+          try {
+            sessionStorage.setItem(CACHE_KEY, JSON.stringify({ ts: Date.now(), data: data }));
+          } catch (_) {}
+          applyReleases(data);
+        })
+        .catch(function () {});
+    }
+  })();
+</script>

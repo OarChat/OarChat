@@ -1,0 +1,48 @@
+---
+export type EditorialArtName = 'oar-team' | 'chat-code' | 'threads-later' | 'offline-search' | 'focus-sovereign';
+
+interface Props {
+  name: EditorialArtName;
+  alt?: string;
+  eager?: boolean;
+  className?: string;
+}
+
+const { name, alt = '', eager = false, className = '' } = Astro.props;
+
+const DIMS: Record<EditorialArtName, { w: number; h: number }> = {
+  'oar-team': { w: 816, h: 388 },
+  'chat-code': { w: 758, h: 507 },
+  'threads-later': { w: 734, h: 510 },
+  'offline-search': { w: 652, h: 580 },
+  'focus-sovereign': { w: 762, h: 539 },
+};
+
+const { w, h } = DIMS[name];
+const loading = eager ? 'eager' : 'lazy';
+const fetchpriority = eager ? 'high' : 'auto';
+---
+
+<span class={`dual-art-wrap ${className}`.trim()} aria-hidden={alt === '' ? 'true' : undefined}>
+  <img
+    class="dual-art-img dual-art-light"
+    src={`/illustrations/${name}-light.webp`}
+    alt={alt}
+    width={w}
+    height={h}
+    loading={loading}
+    decoding="async"
+    fetchpriority={fetchpriority}
+  />
+  <img
+    class="dual-art-img dual-art-dark"
+    src={`/illustrations/${name}-dark.webp`}
+    alt=""
+    aria-hidden="true"
+    width={w}
+    height={h}
+    loading={loading}
+    decoding="async"
+    fetchpriority={fetchpriority}
+  />
+</span>

@@ -41,21 +41,19 @@ const jsonLd = wrapJsonLdGraph([
   markdownPath="/pricing.md"
   jsonLd={jsonLd}
 >
-  <section class="page-hero">
+  <section class="page-hero pricing-hero">
     <div class="shell">
       <div class="section-kicker hero-enter hero-enter-1">{data.kicker}</div>
-      <h1 class="page-title hero-enter hero-enter-2" style="text-wrap: balance;">{data.heading}</h1>
-      <p class="page-lead hero-enter hero-enter-3">{data.subtitle}</p>
-      <aside class="verdict-box compare-hub-verdict hero-enter hero-enter-4" aria-label={isZh ? '定价核心摘要' : 'Pricing TL;DR'}>
-        <div class="verdict-label">{isZh ? '定价摘要 · TL;DR' : 'Pricing Summary · TL;DR'}</div>
-        <p style="margin: 0; font-size: 14px; color: var(--ink-2); line-height: 1.68;">
-          {
-            isZh
-              ? 'OarChat 永不按人头收费、永不限制 90 天历史、也不设到期冻结。开源自托管（AGPLv3）$0 永久免费（2 容器极简部署，含每月 1,500 条免费官方手机推送中继，可选 $9/月扩容包）；官方托管云提供永久免费 Cloud Free（5 GB R2 欧盟空间、桌面/Web 实时通知、随时导出），Cloud Team $24/月（年付 $288，月付 $29，创始前 100 名锁价 $199/年，含 iOS/Android 锁屏推送与 100 GB 空间），Cloud Business $79/月（年付 $948，月付 $99，含全员 SSO/SCIM/SIEM 与 500 GB 空间）。所有美元价格均为不含 VAT/GST 的净价，付费方案新购首单享 30 天无理由退款。'
-              : 'OarChat never charges per seat, never caps history at 90 days, and never freezes active free workspaces. Self-Hosted (AGPLv3) is $0 forever (2 containers, 1,500 free/mo ID-Only mobile push relay, optional $9/mo pack). Official Germany/EU Managed Cloud starts with permanent $0 Cloud Free (5 GB Cloudflare R2 EU, Desktop & Web alerts, 1-click export), Cloud Team at $24/mo billed $288/yr ($29/mo; Founding 100 lock $199/yr, unlocking native iOS/Android lock-screen push & 100 GB storage), and Cloud Business at $79/mo billed $948/yr ($99/mo, with SAML/OIDC SSO, SCIM, SIEM & 500 GB storage). All USD prices are net excluding VAT/GST, with a 30-day first-purchase refund guarantee.'
-          }
-        </p>
-      </aside>
+      <h1 class="page-title hero-enter hero-enter-2" style="text-wrap: balance;">
+        {isZh ? '按工作区一口价，永不按人头收费。' : 'Flat pricing per workspace. $0 per seat, forever.'}
+      </h1>
+      <p class="page-lead hero-enter hero-enter-3" style="margin-bottom: 0;">
+        {
+          isZh
+            ? '全档位无限成员与永久历史——选择 $0 开源自建、永久免费云，或德国/欧盟一口价托管。'
+            : 'Unlimited members and permanent searchable history on every tier—self-host for $0 or pick flat Germany/EU Cloud.'
+        }
+      </p>
     </div>
   </section>
 

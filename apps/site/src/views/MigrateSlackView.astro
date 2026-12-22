@@ -12,7 +12,7 @@ import {
   buildTechArticleNode,
   wrapJsonLdGraph,
 } from '../lib/seo';
-import { SITE_URL, localizePath, type Locale } from '../lib/site';
+import { SITE_URL, appRegisterUrl, localizePath, type Locale } from '../lib/site';
 
 interface Props {
   locale: Locale;
@@ -181,14 +181,14 @@ const jsonLd = wrapJsonLdGraph([
           {isZh ? '现在把你们的 Slack 历史永久留在自己手里' : 'Keep your team history forever—starting today'}
         </h2>
         <div style="display: flex; justify-content: center; gap: 10px; flex-wrap: wrap; margin-top: 22px;">
-          <button
-            type="button"
+          <a
+            href={appRegisterUrl('free')}
             class="btn btn-primary"
-            data-open-cloud-dialog={isZh ? 'Cloud Free · 免费创建并导入 Slack 历史' : 'Cloud Free · Create Workspace & Import Slack'}
+            data-track-web-app="migrate-register-free"
           >
             <span>{isZh ? '免费创建并导入 Slack' : 'Create Cloud Free & Import'}</span>
             <span class="btn-arrow" aria-hidden="true">→</span>
-          </button>
+          </a>
           <a href={localizePath('/tools/slack-cost-calculator/', locale)} class="btn">
             {isZh ? '先算算一年能省多少钱' : 'Calculate Slack Savings'}
           </a>

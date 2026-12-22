@@ -243,7 +243,7 @@ curl -fsSL https://oarchat.com/install.sh | sh
     ],
     ctaBandTitle: 'Faster for every teammate. 90% cheaper for your company.',
     ctaBandSubtitle:
-      'Create a permanent Cloud Free workspace (5 GB EU storage, no card), try demo.oarchat.com, or deploy AGPLv3 self-hosted in 5 minutes for $0.',
+      'Create a permanent Cloud Free workspace on app.oarchat.com (5 GB EU storage, no card), or deploy AGPLv3 self-hosted in 5 minutes for $0.',
   },
   zh: {
     title: 'OarChat — 55 MB 开源 Slack 替代 · 不按人头收费',
@@ -433,6 +433,6 @@ curl -fsSL https://oarchat.com/install.sh | sh
     ],
     ctaBandTitle: '让每位同事告别卡顿，为公司省下 90% 聊天预算',
     ctaBandSubtitle:
-      '免绑卡开启永久 5 GB 云端免费版，直达 demo.oarchat.com 在线沙盒，或 5 分钟免费部署 AGPLv3 开源自建版。',
+      '免绑卡直达 app.oarchat.com 开启永久 5 GB 云端免费版，或 5 分钟免费部署 AGPLv3 开源自建版。',
   },
 };

@@ -3,12 +3,16 @@ import '../styles/quiet-precision.css';
 import { UI_COPY } from '../lib/i18n';
 import { buildWebPageNode } from '../lib/seo';
 import {
+  APP_BILLING_URL,
+  APP_REGISTER_URL,
+  APP_URL,
   GITHUB_URL,
   LOCALES,
   SITE_NAME,
   SITE_URL,
   SUPPORT_EMAIL,
   SUPPORT_MAILTO,
+  appRegisterUrl,
   getAlternateUrls,
   localizePath,
   stripLocalePrefix,
@@ -325,6 +329,13 @@ const isCurrent = (targetBase: string) => {
 
         <nav class="nav-links hide-mobile" aria-label={copy.nav.ariaLabel}>
           <a
+            href={localizePath('/download/', locale)}
+            class="nav-link"
+            aria-current={isCurrent('/download/') ? 'page' : undefined}
+          >
+            {copy.nav.download}
+          </a>
+          <a
             href={localizePath('/pricing/', locale)}
             class="nav-link"
             aria-current={isCurrent('/pricing/') ? 'page' : undefined}
@@ -370,12 +381,18 @@ const isCurrent = (targetBase: string) => {
           </a>
 
           <div class="ceramic-pill" role="navigation" aria-label="Language">
-            <a href={enSwitchHref} hreflang="en" aria-current={locale === 'en' ? 'true' : undefined}>
+            <a
+              href={enSwitchHref}
+              hreflang="en"
+              data-set-locale="en"
+              aria-current={locale === 'en' ? 'true' : undefined}
+            >
               EN
             </a>
             <a
               href={zhSwitchHref}
               hreflang="zh-Hans"
+              data-set-locale="zh"
               aria-current={locale === 'zh' ? 'true' : undefined}
             >
               中文
@@ -420,13 +437,13 @@ const isCurrent = (targetBase: string) => {
             </svg>
           </button>
 
-          <button
-            type="button"
+          <a
+            href={appRegisterUrl('free')}
             class="btn btn-sm hide-mobile"
-            data-open-cloud-dialog={locale === 'zh' ? 'Cloud Free · $0/月永久免费（5 GB 空间）' : 'Cloud Free · $0/mo Forever (5 GB EU Storage)'}
+            data-track-web-app="nav-register-free"
           >
             {copy.nav.cta}
-          </button>
+          </a>
 
           <button
             type="button"
@@ -450,6 +467,14 @@ const isCurrent = (targetBase: string) => {
     <div id="mobile-drawer-backdrop" class="mobile-drawer-backdrop" aria-hidden="true"></div>
     <div id="mobile-drawer" class="mobile-drawer" aria-label={copy.nav.ariaLabel} aria-hidden="true">
       <nav class="mobile-drawer-nav">
+        <a
+          href={localizePath('/download/', locale)}
+          class="mobile-drawer-link"
+          aria-current={isCurrent('/download/') ? 'page' : undefined}
+        >
+          <span>{copy.nav.download}</span>
+          <span class="mobile-drawer-chevron" aria-hidden="true">→</span>
+        </a>
         <a
           href={localizePath('/pricing/', locale)}
           class="mobile-drawer-link"
@@ -495,19 +520,60 @@ const isCurrent = (targetBase: string) => {
           <span>{locale === 'zh' ? '联系客服' : 'Contact Support'}</span>
           <span class="mono" style="color: var(--accent); font-size: 12px;">{SUPPORT_EMAIL}</span>
         </a>
-        <button
-          type="button"
+        <a
+          href={appRegisterUrl('free')}
           class="btn btn-primary mobile-drawer-cta"
-          data-open-cloud-dialog={locale === 'zh' ? 'Cloud Free · $0/月永久免费（5 GB 空间）' : 'Cloud Free · $0/mo Forever (5 GB EU Storage)'}
+          data-track-web-app="drawer-register-free"
         >
           {copy.nav.cta}
-        </button>
+        </a>
       </nav>
     </div>
 
     <main id="main-content" tabindex="-1">
       <slot />
     </main>
+
+    {
+      !noindex && (
+        <aside
+          id="locale-suggest-bar"
+          class="locale-suggest-bar"
+          role="region"
+          aria-label={locale === 'en' ? '语言切换建议' : 'Language suggestion'}
+          data-nosnippet
+          hidden
+        >
+          <span class="locale-suggest-ico" aria-hidden="true">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="9.5" />
+              <path d="M2.5 12h19" />
+              <path d="M12 2.5a14.5 14.5 0 0 1 0 19 14.5 14.5 0 0 1 0-19Z" />
+            </svg>
+          </span>
+          <span class="locale-suggest-text">
+            {locale === 'en' ? '检测到浏览器语言为中文' : 'Viewing Chinese version'}
+          </span>
+          <a
+            href={locale === 'en' ? zhSwitchHref : enSwitchHref}
+            hreflang={locale === 'en' ? 'zh-Hans' : 'en'}
+            class="locale-suggest-cta"
+            data-set-locale={locale === 'en' ? 'zh' : 'en'}
+          >
+            {locale === 'en' ? '切换至简体中文 →' : 'Switch to English →'}
+          </a>
+          <button
+            type="button"
+            id="locale-suggest-dismiss"
+            class="locale-suggest-close"
+            aria-label={locale === 'en' ? '继续浏览英文版' : 'Keep Chinese version'}
+            title={locale === 'en' ? '继续浏览英文版' : 'Keep Chinese version'}
+          >
+            ×
+          </button>
+        </aside>
+      )
+    }
 
     <footer class="site-footer">
       <div class="shell">
@@ -617,6 +683,12 @@ const isCurrent = (targetBase: string) => {
             <h3 class="footer-heading">{copy.footer.colProduct}</h3>
             <ul class="footer-list">
               <li><a href={localizePath('/', locale)}>{copy.footer.links.home}</a></li>
+              <li>
+                <a href={APP_URL} data-track-web-app="footer-web-client">
+                  {locale === 'zh' ? 'Web 网页客户端' : 'Web Client (app.oarchat.com)'}
+                </a>
+              </li>
+              <li><a href={localizePath('/download/', locale)}>{copy.footer.links.download}</a></li>
               <li><a href={localizePath('/pricing/', locale)}>{copy.footer.links.pricing}</a></li>
               <li>
                 <a href={localizePath('/use-cases/quiet-engineering-teams/', locale)}>
@@ -767,112 +839,11 @@ const isCurrent = (targetBase: string) => {
       </div>
     </footer>
 
-    <!-- Centered Cloud Workspace Dialog -->
-    <div
-      id="cloud-signup-dialog"
-      class="oc-dialog-backdrop"
-      hidden
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="cloud-dialog-title"
-    >
-      <div class="oc-dialog">
-        <div class="oc-dialog-head">
-          <div>
-            <div class="mono" id="cloud-dialog-plan" style="font-size: 11px; font-weight: 600; color: var(--accent); margin-bottom: 6px;">
-              {locale === 'zh' ? 'Cloud Team · 无限成员' : 'Cloud Team · Unlimited Members'}
-            </div>
-            <h2 class="oc-dialog-title" id="cloud-dialog-title">
-              {locale === 'zh' ? '60 秒开启安静团队工作区' : 'Launch your quiet workspace in 60s'}
-            </h2>
-          </div>
-          <button
-            type="button"
-            id="cloud-dialog-close"
-            class="icon-btn"
-            aria-label={locale === 'zh' ? '关闭弹窗' : 'Close dialog'}
-          >
-            ×
-          </button>
-        </div>
-
-        <p style="margin: 0 0 18px; font-size: 13.5px; color: var(--ink-2); line-height: 1.62;">
-          {
-            locale === 'zh'
-              ? '免绑卡创建永久免费 Cloud Free 工作区（5 GB 欧盟 R2 空间、不限成员与永久历史、桌面/Web 实时通知，永不冻结），或按需一键升级 Cloud Team / Business。随时支持一键导出迁回 AGPLv3 开源自建。'
-              : 'Create a permanent $0 Cloud Free workspace with 5 GB Cloudflare R2 EU storage, unlimited members & history, and real-time Desktop/Web alerts—no card required and never freezes. Upgrade to Cloud Team/Business or export to AGPLv3 self-hosting anytime.'
-          }
-        </p>
-
-        <form
-          id="cloud-dialog-form"
-          toolname="reserve_oarchat_cloud_workspace"
-          tooldescription="Create a permanent $0 Cloud Free (5 GB EU R2) or flat-rate unlimited-member OarChat Cloud workspace hosted in Germany/EU, or request an optional Self-Hosted Push Relay Pack."
-        >
-          <div class="oc-dialog-field">
-            <label for="cloud-dialog-email">{locale === 'zh' ? '工作邮箱' : 'Work email'}</label>
-            <input
-              id="cloud-dialog-email"
-              name="work_email"
-              type="email"
-              autocomplete="email"
-              required
-              class="oc-dialog-input"
-              placeholder={locale === 'zh' ? 'founder@yourcompany.com' : 'founder@yourcompany.com'}
-            />
-          </div>
-          <div class="oc-dialog-field">
-            <label for="cloud-dialog-ws">{locale === 'zh' ? '工作区名称' : 'Workspace name'}</label>
-            <input
-              id="cloud-dialog-ws"
-              name="workspace_name"
-              type="text"
-              autocomplete="organization"
-              required
-              class="oc-dialog-input"
-              placeholder={locale === 'zh' ? '例如：Acme Engineering' : 'e.g. Acme Engineering'}
-            />
-          </div>
-          <div class="oc-dialog-field">
-            <label for="cloud-dialog-region">{locale === 'zh' ? '部署模式与数据驻留' : 'Deployment & data residency'}</label>
-            <select id="cloud-dialog-region" name="data_residency_region" class="oc-dialog-input">
-              <option value="eu-central">{locale === 'zh' ? 'EU-Central（德国/欧盟机房 · Cloudflare R2 欧盟存储 · GDPR）' : 'EU-Central (Germany/EU Hosting · Cloudflare R2 EU · GDPR)'}</option>
-              <option value="self-hosted">{locale === 'zh' ? '自有服务器 / 内网自托管（AGPLv3 免费 · 可选 $9/月推送中继）' : 'Self-Hosted (Your Own Server · $0 AGPLv3 · Optional $9/mo Push Relay)'}</option>
-            </select>
-          </div>
-          <div id="cloud-dialog-feedback" hidden style="padding: 12px 14px; border-radius: 10px; background: var(--green-soft); color: var(--green); font-size: 13px; font-weight: 560; line-height: 1.55;">
-          </div>
-          <div class="oc-dialog-actions">
-            <button type="button" id="cloud-dialog-cancel" class="btn">
-              {locale === 'zh' ? '取消' : 'Cancel'}
-            </button>
-            <button type="submit" id="cloud-dialog-submit" class="btn btn-primary">
-              <span>{locale === 'zh' ? '免费创建工作区' : 'Create Workspace'}</span>
-              <span class="btn-arrow" aria-hidden="true">→</span>
-            </button>
-          </div>
-          <div class="oc-dialog-support">
-            <span>
-              {locale === 'zh'
-                ? '继续即同意我们的'
-                : 'By continuing you agree to our '}
-            </span>
-            <a href={localizePath('/terms/', locale)}>{copy.footer.links.terms}</a>
-            <span>{locale === 'zh' ? ' 与 ' : ' & '}</span>
-            <a href={localizePath('/privacy/', locale)}>{copy.footer.links.privacy}</a>
-            <span>{locale === 'zh' ? ' · 客服：' : ' · Support: '}</span>
-            <a href={SUPPORT_MAILTO} class="mono">{SUPPORT_EMAIL}</a>
-          </div>
-        </form>
-      </div>
-    </div>
-
-    <script is:inline define:vars={{ dialogSuccessZh: `✓ 云端工作区申请已就绪！Cloud Free（5 GB 永久免费）或创始前 100 名锁价资格（$199/年）已为您登记，请留意收件箱邀请链接（如需协助请联系 ${SUPPORT_EMAIL}）。`, dialogSuccessEn: `✓ Your workspace request is queued! Cloud Free (5 GB forever) or Founding 100 lock eligibility ($199/yr) is noted—check your inbox for the invite link (or email ${SUPPORT_EMAIL} anytime).` }}>
+    <script is:inline define:vars={{ isZhDoc: locale === 'zh', webAppUrl: APP_URL, webRegisterUrl: APP_REGISTER_URL, webBillingUrl: APP_BILLING_URL }}>
       // Lightweight 60/120fps motion & interaction controller (zero external dependencies)
       (function () {
         var reduced =
           window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-        var isZhDoc = document.documentElement.lang.toLowerCase().indexOf('zh') === 0;
 
         // 1. Scroll progress hairline (passive + rAF)
         var bar = document.getElementById('scroll-progress');
@@ -1040,6 +1011,50 @@ const isCurrent = (targetBase: string) => {
           });
         }
 
+        // 5b. SEO-Safe Browser Language Suggestion Bar (Zero Auto-Redirect, Zero CLS, Remembers Preference)
+        document.querySelectorAll('[data-set-locale]').forEach(function (el) {
+          el.addEventListener('click', function () {
+            var targetLocale = el.getAttribute('data-set-locale');
+            if (targetLocale === 'en' || targetLocale === 'zh') {
+              try {
+                localStorage.setItem('oarchat-locale-pref', targetLocale);
+              } catch (_) {}
+            }
+          });
+        });
+
+        var localeBar = document.getElementById('locale-suggest-bar');
+        var localeDismiss = document.getElementById('locale-suggest-dismiss');
+        if (localeBar) {
+          try {
+            var savedLocalePref = localStorage.getItem('oarchat-locale-pref');
+            var ua = (navigator.userAgent || '').toLowerCase();
+            var isAutomated = /bot|crawl|spider|slurp|lighthouse|pagespeed|googleother|bingpreview|duckduck|yandex|baiduspider/.test(ua);
+            var primaryLang = (
+              (navigator.languages && navigator.languages[0]) ||
+              navigator.language ||
+              ''
+            ).toLowerCase();
+            var browserIsZh = primaryLang.indexOf('zh') === 0;
+            var shouldSuggest = !savedLocalePref && !isAutomated && (
+              (!isZhDoc && browserIsZh) ||
+              (isZhDoc && primaryLang.length > 0 && !browserIsZh)
+            );
+            if (shouldSuggest) {
+              localeBar.hidden = false;
+            }
+          } catch (_) {}
+
+          if (localeDismiss) {
+            localeDismiss.addEventListener('click', function () {
+              localeBar.hidden = true;
+              try {
+                localStorage.setItem('oarchat-locale-pref', isZhDoc ? 'zh' : 'en');
+              } catch (_) {}
+            });
+          }
+        }
+
         // 6. Accessible overlay mobile navigation drawer with backdrop & scroll lock
         var menuBtn = document.getElementById('mobile-menu-toggle');
         var drawer = document.getElementById('mobile-drawer');
@@ -1139,74 +1154,16 @@ const isCurrent = (targetBase: string) => {
           });
         }
 
-        // 8. Quiet Precision Centered Cloud Dialog
-        var dialogBackdrop = document.getElementById('cloud-signup-dialog');
-        var dialogPlan = document.getElementById('cloud-dialog-plan');
-        var dialogClose = document.getElementById('cloud-dialog-close');
-        var dialogCancel = document.getElementById('cloud-dialog-cancel');
-        var dialogForm = document.getElementById('cloud-dialog-form');
-        var dialogEmail = document.getElementById('cloud-dialog-email');
-        var dialogFeedback = document.getElementById('cloud-dialog-feedback');
-        var dialogSubmit = document.getElementById('cloud-dialog-submit');
-
-        function openCloudDialog(planName) {
-          if (!dialogBackdrop) return;
-          if (dialogPlan && planName) dialogPlan.textContent = planName;
-          if (dialogFeedback) dialogFeedback.hidden = true;
-          if (dialogSubmit) dialogSubmit.disabled = false;
-          dialogBackdrop.hidden = false;
-          trackEvent('cloud_dialog_open', {
-            plan: planName || 'Cloud Free',
+        // 8. Track direct launches into the OarChat Pure Rust Web Client
+        document.addEventListener('click', function (ev) {
+          var appLink = ev.target && ev.target.closest && ev.target.closest('[data-track-web-app]');
+          if (!appLink) return;
+          trackEvent('web_client_launch', {
+            intent: appLink.getAttribute('data-track-web-app') || 'web',
+            href: appLink.getAttribute('href') || webAppUrl,
             path: window.location.pathname,
           });
-          if (drawer && drawer.classList.contains('is-open')) {
-            setDrawerOpen(false);
-          }
-          setTimeout(function () {
-            if (dialogEmail) dialogEmail.focus();
-          }, 40);
-        }
-
-        function closeCloudDialog() {
-          if (!dialogBackdrop) return;
-          dialogBackdrop.hidden = true;
-        }
-
-        document.addEventListener('click', function (ev) {
-          var trigger = ev.target && ev.target.closest && ev.target.closest('[data-open-cloud-dialog]');
-          if (!trigger) return;
-          ev.preventDefault();
-          openCloudDialog(trigger.getAttribute('data-open-cloud-dialog') || '');
         });
-
-        if (dialogClose) dialogClose.addEventListener('click', closeCloudDialog);
-        if (dialogCancel) dialogCancel.addEventListener('click', closeCloudDialog);
-        if (dialogBackdrop) {
-          dialogBackdrop.addEventListener('click', function (ev) {
-            if (ev.target === dialogBackdrop) closeCloudDialog();
-          });
-        }
-        document.addEventListener('keydown', function (ev) {
-          if (ev.key === 'Escape' && dialogBackdrop && !dialogBackdrop.hidden) {
-            closeCloudDialog();
-          }
-        });
-        if (dialogForm) {
-          dialogForm.addEventListener('submit', function (ev) {
-            ev.preventDefault();
-            var regionEl = document.getElementById('cloud-dialog-region');
-            trackEvent('cloud_dialog_submit', {
-              plan: (dialogPlan && dialogPlan.textContent) || 'Cloud',
-              region: (regionEl && regionEl.value) || 'eu-central',
-              path: window.location.pathname,
-            });
-            if (dialogFeedback) {
-              dialogFeedback.textContent = isZhDoc ? dialogSuccessZh : dialogSuccessEn;
-              dialogFeedback.hidden = false;
-            }
-            if (dialogSubmit) dialogSubmit.disabled = true;
-          });
-        }
 
         // 9. Quiet 1-Click Support Email Copy (Footer Contact Pill)
         document.querySelectorAll('[data-copy-email]').forEach(function (btn) {
@@ -1350,30 +1307,39 @@ const isCurrent = (targetBase: string) => {
             });
 
             modelContext.registerTool({
-              name: 'open_cloud_workspace_signup',
+              name: 'open_oarchat_web_client',
               description:
-                'Open the accessible OarChat Cloud Workspace creation dialog (Cloud Free $0 forever or Cloud Team/Business) and optionally pre-fill work email, workspace name, and deployment mode for human review (never submits automatically).',
+                'Return the direct OarChat Pure Rust Web Client URL (https://app.oarchat.com) for workspace creation/registration (#/register), billing & add-ons (#/settings/billing), or sign-in.',
               inputSchema: {
                 type: 'object',
                 properties: {
-                  plan: { type: 'string', description: 'Plan label to show in the dialog header.' },
-                  work_email: { type: 'string', description: 'Work email to pre-fill.' },
-                  workspace_name: { type: 'string', description: 'Workspace name to pre-fill.' },
-                  data_residency_region: {
+                  intent: {
                     type: 'string',
-                    enum: ['eu-central', 'self-hosted'],
-                    description: 'Preferred Germany/EU Cloud hosting or Self-Hosted inquiry.',
+                    enum: ['register', 'billing', 'sign_in'],
+                    description: 'Target destination in the OarChat Web Client.',
+                  },
+                  plan: {
+                    type: 'string',
+                    enum: ['free', 'team', 'business'],
+                    description: 'Optional cloud tier intent when registering.',
                   },
                 },
               },
               execute: function (args) {
-                openCloudDialog((args && args.plan) || 'Cloud Free · $0/mo Forever (5 GB EU Storage)');
-                var wsEl = document.getElementById('cloud-dialog-ws');
-                var regEl = document.getElementById('cloud-dialog-region');
-                if (dialogEmail && args && args.work_email) dialogEmail.value = String(args.work_email);
-                if (wsEl && args && args.workspace_name) wsEl.value = String(args.workspace_name);
-                if (regEl && args && args.data_residency_region) regEl.value = String(args.data_residency_region);
-                return { opened: true, awaiting_human_confirmation: true };
+                var intent = (args && args.intent) || 'register';
+                var plan = args && args.plan;
+                var url = webAppUrl;
+                if (intent === 'billing') {
+                  url = webBillingUrl;
+                } else if (intent === 'register') {
+                  url = plan ? webRegisterUrl + '?plan=' + encodeURIComponent(String(plan)) : webRegisterUrl;
+                }
+                return {
+                  web_client_url: url,
+                  intent: intent,
+                  plan: plan || null,
+                  requires_user_navigation: true,
+                };
               },
             });
           } catch (_) {}

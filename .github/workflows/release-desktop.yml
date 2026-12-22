@@ -122,7 +122,7 @@ jobs:
     name: Package (${{ matrix.label }})
     needs: prepare-release
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:

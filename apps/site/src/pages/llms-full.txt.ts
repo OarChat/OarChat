@@ -1,6 +1,7 @@
 import type { APIRoute } from 'astro';
 import { COMPARISONS } from '../data/comparisons';
 import { DOCS_DATA } from '../data/docs';
+import { LATEST_RELEASE_PAGE, LATEST_TAG, RELEASE_ASSETS, UPDATER_PUBLIC_KEY } from '../data/downloads';
 import {
   BENCHMARK_PAGE,
   GUIDE_ALTERNATIVES_PAGE,
@@ -53,6 +54,7 @@ export const GET: APIRoute = ({ site }) => {
   const body = `# OarChat — Complete Reference (llms-full.txt)
 Updated: ${SITE_LAST_MODIFIED}
 Canonical URL: ${origin}/
+Download URL: ${origin}/download/ (Markdown: ${origin}/download.md)
 Pricing URL: ${origin}/pricing/ (Markdown: ${origin}/pricing.md)
 Chinese Home: ${origin}/zh/
 Repository: ${GITHUB_URL}
@@ -64,11 +66,21 @@ ${home.verdict}
 
 ## Official Cloud Infrastructure & EU Data Sovereignty
 - **Germany / EU Hosting**: Official Managed Cloud runs in Germany/EU data centers with attachment storage and daily encrypted off-site backups (Cloud Team & Business) pinned strictly to **Cloudflare R2 EU-region** buckets (EU GDPR native).
-- **Three Frictionless $0 Entry Paths (No Card, No Freeze)**: (1) No-signup live sandbox \`demo.oarchat.com\` (reset every 4 hours), (2) Permanent **$0 Cloud Free** (5 GB R2 EU, 20 MB/file, Desktop & Web alerts, 1-click ZIP export anytime), (3) **$0 AGPLv3 Self-Hosted** (2 containers, 1,500 free/mo ID-Only mobile push relay).
+- **Three Frictionless $0 Entry Paths (No Card, No Freeze)**: (1) Instant Pure Rust Web Client at \`https://app.oarchat.com\` (register directly at \`https://app.oarchat.com/#/register?plan=free\`, manage billing & add-ons at \`https://app.oarchat.com/#/settings/billing\`), (2) Permanent **$0 Cloud Free** (5 GB R2 EU, 20 MB/file, Desktop & Web alerts, 1-click ZIP export anytime), (3) **$0 AGPLv3 Self-Hosted** (2 containers, 1,500 free/mo ID-Only mobile push relay).
 - **Self-Hosted VPS Reference**: 50–200+ users run cleanly on a European production VPS ($14–$32/mo) with 2 containers (Rust + PostgreSQL 16).
 
 ## Key Benchmarks & Engineering Proof (100% Pure Rust + longbridge/nsh)
 ${home.metrics.map((m) => `- **${m.value} (${m.label})**: ${m.detail}`).join('\n')}
+
+## Native Client Downloads (${LATEST_TAG})
+- **Download Hub**: ${origin}/download/ (Chinese: ${origin}/zh/download/ · Markdown: ${origin}/download.md · GitHub Releases: ${LATEST_RELEASE_PAGE})
+- **macOS (Apple Silicon M1–M4)**: ${RELEASE_ASSETS['macos-arm64'].url} (${RELEASE_ASSETS['macos-arm64'].size}, Apple Notarized AppKit native)
+- **macOS (Intel x86_64)**: ${RELEASE_ASSETS['macos-x64'].url} (${RELEASE_ASSETS['macos-x64'].size}, Apple Notarized AppKit native)
+- **Windows (x64 Win32/Direct2D)**: ${RELEASE_ASSETS['windows-x64'].url} (${RELEASE_ASSETS['windows-x64'].size}); **Windows ARM64**: ${RELEASE_ASSETS['windows-arm64'].url}
+- **Linux (x64 GTK 4)**: ${RELEASE_ASSETS['linux-x64'].url} (${RELEASE_ASSETS['linux-x64'].size}); **Linux ARM64**: ${RELEASE_ASSETS['linux-arm64'].url}
+- **Android (Signed APK, API 26+)**: ${RELEASE_ASSETS['android-apk'].url} (${RELEASE_ASSETS['android-apk'].size}; Google Play in review)
+- **iOS & iPadOS (UIKit Native)**: App Store review in progress
+- **Ed25519 Auto-Updater Public Key**: \`${UPDATER_PUBLIC_KEY}\`
 
 ### Measured Desktop Performance vs Electron Apps
 ${home.benchMetrics

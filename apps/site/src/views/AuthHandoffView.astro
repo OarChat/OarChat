@@ -232,38 +232,37 @@ const c = COPY[kind][locale];
 >
   <section class="shell auth-handoff-shell">
     <div
-      class="island"
+      class="auth-card"
       id="auth-handoff-card"
       data-kind={kind}
       data-initial-locale={locale}
       data-api-base={apiBase}
       data-has-api={hasApi ? 'true' : 'false'}
     >
-      <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;">
-        <span class="eyebrow" id="auth-eyebrow">{c.eyebrow}</span>
-        <div class="ceramic-pill" role="group" aria-label="Card language">
-          <button type="button" data-auth-lang="en" aria-pressed={locale === 'en' ? 'true' : 'false'}>
-            EN
-          </button>
-          <button type="button" data-auth-lang="zh" aria-pressed={locale === 'zh' ? 'true' : 'false'}>
-            中文
-          </button>
+      <div class="auth-card-head">
+        <div class="auth-card-top">
+          <span class="oc-dialog-plan-pill" id="auth-eyebrow">{c.eyebrow}</span>
+          <div class="ceramic-pill" role="group" aria-label="Card language">
+            <button type="button" data-auth-lang="en" aria-pressed={locale === 'en' ? 'true' : 'false'}>
+              EN
+            </button>
+            <button type="button" data-auth-lang="zh" aria-pressed={locale === 'zh' ? 'true' : 'false'}>
+              中文
+            </button>
+          </div>
         </div>
+        <h1 id="auth-heading" class="auth-card-title">{c.heading}</h1>
       </div>
 
-      <h1 id="auth-heading" style="font-size: 24px; margin: 16px 0 8px;">{c.heading}</h1>
-
+      <div class="auth-card-body">
       {
         kind === 'verify' && (
           <>
-            <p id="verify-status" style="font-size: 14px; color: var(--ink-2); margin: 0 0 18px; line-height: 1.6;">
+            <p id="verify-status" class="auth-card-lead">
               {COPY.verify[locale].loading}
             </p>
-            <pre
-              id="verify-token-box"
-              style="background: var(--paper-3); border: 1px solid var(--line); padding: 10px 12px; border-radius: 8px; font-size: 12px; word-break: break-all; white-space: pre-wrap; margin: 0 0 16px;"
-            ></pre>
-            <div style="display: flex; gap: 10px; flex-wrap: wrap;">
+            <pre id="verify-token-box" class="auth-code-box mono"></pre>
+            <div class="auth-card-actions">
               {hasApi && (
                 <button id="verify-submit" type="button" class="btn btn-primary">
                   {COPY.verify[locale].submitBtn}
@@ -287,11 +286,11 @@ const c = COPY[kind][locale];
       {
         kind === 'reset' && (
           <>
-            <p id="reset-status" style="font-size: 14px; color: var(--ink-2); margin: 0 0 16px; line-height: 1.6;">
+            <p id="reset-status" class="auth-card-lead">
               {hasApi ? COPY.reset[locale].introApi : COPY.reset[locale].introNoApi}
             </p>
-            <form id="reset-form" method="post" style="display: grid; gap: 12px;">
-              <div style="display: grid; gap: 4px; font-size: 12.5px; color: var(--ink-2);">
+            <form id="reset-form" method="post" class="auth-form">
+              <div class="oc-dialog-field">
                 <label for="reset-token" id="reset-token-label">{COPY.reset[locale].tokenLabel}</label>
                 <input
                   id="reset-token"
@@ -299,11 +298,10 @@ const c = COPY[kind][locale];
                   type="text"
                   required
                   class="oc-dialog-input mono"
-                  style="background: var(--paper-3);"
                 />
               </div>
               {hasApi && (
-                <div style="display: grid; gap: 4px; font-size: 12.5px; color: var(--ink-2);">
+                <div class="oc-dialog-field">
                   <label for="reset-password" id="reset-password-label">{COPY.reset[locale].passwordLabel}</label>
                   <input
                     id="reset-password"
@@ -314,11 +312,10 @@ const c = COPY[kind][locale];
                     autocomplete="new-password"
                     placeholder={COPY.reset[locale].passwordPlaceholder}
                     class="oc-dialog-input"
-                    style="background: var(--paper);"
                   />
                 </div>
               )}
-              <div style="display: flex; gap: 10px; flex-wrap: wrap; margin-top: 4px;">
+              <div class="auth-card-actions">
                 {hasApi && (
                   <button type="submit" id="reset-submit" class="btn btn-primary">
                     {COPY.reset[locale].submitBtn}
@@ -343,21 +340,18 @@ const c = COPY[kind][locale];
       {
         kind === 'invite' && (
           <>
-            <p id="invite-status" style="font-size: 14px; color: var(--ink-2); margin: 0 0 16px; line-height: 1.6;">
+            <p id="invite-status" class="auth-card-lead">
               {COPY.invite[locale].intro}
             </p>
-            <pre
-              id="invite-code-box"
-              style="background: var(--paper-3); border: 1px solid var(--line); padding: 12px; border-radius: 8px; font-size: 14px; font-weight: 600; margin: 0 0 16px;"
-            >{COPY.invite[locale].loading}</pre>
-            <div style="display: flex; gap: 10px; flex-wrap: wrap;">
+            <pre id="invite-code-box" class="auth-code-box auth-code-box-lg mono">{COPY.invite[locale].loading}</pre>
+            <div class="auth-card-actions">
               <a id="invite-open-app" class="btn btn-primary" hidden>
                 {COPY.invite[locale].openApp}
               </a>
               <button id="invite-copy" type="button" class="btn">
                 {COPY.invite[locale].copyBtn}
               </button>
-              <a id="invite-docs-link" href={COPY.invite[locale].docsHref} class="btn">
+              <a id="invite-docs-link" href={COPY.invite[locale].docsHref} class="btn btn-ghost">
                 {COPY.invite[locale].docsBtn}
               </a>
             </div>
@@ -368,14 +362,11 @@ const c = COPY[kind][locale];
       {
         kind === 'oauth' && (
           <>
-            <p id="oauth-status" style="font-size: 14px; color: var(--ink-2); margin: 0 0 18px; line-height: 1.6;">
+            <p id="oauth-status" class="auth-card-lead">
               {COPY.oauth[locale].loading}
             </p>
-            <pre
-              id="oauth-code-box"
-              style="background: var(--paper-3); border: 1px solid var(--line); padding: 12px; border-radius: 8px; font-size: 13px; font-weight: 600; word-break: break-all; white-space: pre-wrap; margin: 0 0 16px;"
-            ></pre>
-            <div style="display: flex; gap: 10px; flex-wrap: wrap;">
+            <pre id="oauth-code-box" class="auth-code-box mono"></pre>
+            <div class="auth-card-actions">
               <button id="oauth-copy" type="button" class="btn btn-primary">
                 {COPY.oauth[locale].copyBtn}
               </button>
@@ -390,14 +381,11 @@ const c = COPY[kind][locale];
       {
         kind === 'magic-link' && (
           <>
-            <p id="magic-status" style="font-size: 14px; color: var(--ink-2); margin: 0 0 18px; line-height: 1.6;">
+            <p id="magic-status" class="auth-card-lead">
               {COPY['magic-link'][locale].loading}
             </p>
-            <pre
-              id="magic-token-box"
-              style="background: var(--paper-3); border: 1px solid var(--line); padding: 12px; border-radius: 8px; font-size: 13px; font-weight: 600; word-break: break-all; white-space: pre-wrap; margin: 0 0 16px;"
-            ></pre>
-            <div style="display: flex; gap: 10px; flex-wrap: wrap;">
+            <pre id="magic-token-box" class="auth-code-box mono"></pre>
+            <div class="auth-card-actions">
               <a id="magic-open-app" class="btn btn-primary" hidden>
                 {COPY['magic-link'][locale].openApp}
               </a>
@@ -412,14 +400,11 @@ const c = COPY[kind][locale];
       {
         kind === 'sso' && (
           <>
-            <p id="sso-status" style="font-size: 14px; color: var(--ink-2); margin: 0 0 18px; line-height: 1.6;">
+            <p id="sso-status" class="auth-card-lead">
               {COPY.sso[locale].loading}
             </p>
-            <pre
-              id="sso-code-box"
-              style="background: var(--paper-3); border: 1px solid var(--line); padding: 12px; border-radius: 8px; font-size: 13px; font-weight: 600; word-break: break-all; white-space: pre-wrap; margin: 0 0 16px;"
-            ></pre>
-            <div style="display: flex; gap: 10px; flex-wrap: wrap;">
+            <pre id="sso-code-box" class="auth-code-box mono"></pre>
+            <div class="auth-card-actions">
               <a id="sso-open-app" class="btn btn-primary" hidden>
                 {COPY.sso[locale].openApp}
               </a>
@@ -430,6 +415,7 @@ const c = COPY[kind][locale];
           </>
         )
       }
+      </div>
     </div>
   </section>
 

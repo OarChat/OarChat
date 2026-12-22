@@ -1,5 +1,12 @@
 import type { APIRoute } from 'astro';
-import { GITHUB_URL, SITE_URL, SUPPORT_EMAIL } from '../lib/site';
+import {
+  APP_BILLING_URL,
+  APP_URL,
+  GITHUB_URL,
+  SITE_URL,
+  SUPPORT_EMAIL,
+  appRegisterUrl,
+} from '../lib/site';
 
 export const GET: APIRoute = ({ site }) => {
   const origin = (site?.origin ?? SITE_URL).replace(/\/+$/, '');
@@ -17,7 +24,7 @@ export const GET: APIRoute = ({ site }) => {
 - **Official Managed Cloud Hosting**: Hosted in **Germany / European Union** with **Cloudflare R2 EU-region** object storage and daily encrypted off-site backups on Cloud Team & Business (EU GDPR native).
 - **Recommended Self-Hosted VPS**: 50–200+ users run smoothly on a European production VPS (**$14–$32/mo**) + local disk or R2/S3.
 - **Three Frictionless $0 Entry Paths (No Card, No Expiry Freeze)**:
-  1. Live no-signup sandbox at \`https://demo.oarchat.com\` (reset every 4 hours).
+  1. Instant Pure Rust Web Client at \`${APP_URL}\` (create a Cloud Free workspace directly at \`${appRegisterUrl('free')}\`; manage upgrades & add-ons at \`${APP_BILLING_URL}\`).
   2. Permanent **$0 Cloud Free** (5 GB Cloudflare R2 EU storage, 20 MB/file, unlimited members & history, real-time Desktop & Web notifications, 10 webhooks, 1-click Slack-compatible ZIP export anytime—never expires to read-only).
   3. **$0 AGPLv3 Self-Hosted** (1-line installer \`curl -fsSL ${origin}/install.sh | sh\` with Caddy Auto-HTTPS or zero-port Cloudflare Tunnel, plus 1-click Railway \`railway.toml\` & Coolify \`/deploy/coolify/docker-compose.yml\` templates; 2 containers: Rust + PG 16, free VAPID Web Push & Android UnifiedPush, plus 1,500 free monthly official ID-Only mobile push relay alerts).
 - **4-Tier Flat Pricing (Net USD excl. VAT/GST; Waffo checkout auto-calculates tax + EU B2B reverse charge; 30-day first-purchase refund on paid plans)**:
@@ -43,6 +50,7 @@ export const GET: APIRoute = ({ site }) => {
 
 ## Primary Pages (English)
 - [Home & Architecture Overview](${origin}/) ([Markdown](${origin}/index.md))
+- [Download Native Apps — macOS, Windows, Linux, Android & iOS](${origin}/download/) ([Markdown](${origin}/download.md))
 - [Pricing — $0 Self-Hosted, $0 Cloud Free (5 GB) & Flat Cloud](${origin}/pricing/) ([Markdown](${origin}/pricing.md))
 - [2026 Slack Pricing Breakdown & Cost Calculator](${origin}/tools/slack-cost-calculator/) ([Markdown](${origin}/tools/slack-cost-calculator.md))
 - [All Comparisons Hub](${origin}/compare/) ([Markdown](${origin}/compare/index.md))
@@ -79,6 +87,7 @@ export const GET: APIRoute = ({ site }) => {
 
 ## Chinese Pages (简体中文)
 - [首页与架构总览](${origin}/zh/)
+- [客户端下载（macOS Apple Silicon/Intel · Windows · Linux · Android APK · iOS）](${origin}/zh/download/)
 - [定价方案（自托管 $0 · Cloud Free 5 GB · 一口价托管云）](${origin}/zh/pricing/)
 - [2026 Slack 收费拆解与成本计算器](${origin}/zh/tools/slack-cost-calculator/)
 - [2026 年 7 款最好用的 Slack 替代品与团队聊天推荐](${origin}/zh/guides/open-source-slack-alternatives-2026/)

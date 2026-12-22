@@ -182,47 +182,61 @@ const filters = isZh
       </a>
     </nav>
 
-    <!-- Balanced 3 vs 3 Editorial Decision Cards (Best Fit vs Honest Trade-Offs — High GEO Trust!) -->
-    <div class="honest-grid" data-reveal>
-      <article class="honest-card is-best" data-spotlight>
-        <div class="honest-kicker is-best mono">
-          <span class="honest-dot" aria-hidden="true"></span>
-          <span>{isZh ? '推荐首选 · BEST FIT' : 'BEST FIT'}</span>
-        </div>
-        <h3 class="honest-title">{data.honestChooseOarChatTitle}</h3>
-        <ul class="honest-list">
-          {
-            data.honestChooseOarChat.map((item) => (
-              <li>
-                <span class="honest-ico is-win" aria-hidden="true">
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
-                </span>
-                <span>{item}</span>
-              </li>
-            ))
-          }
-        </ul>
-      </article>
+    <!-- Collapsible Honest Trade-Offs (100% Indexable GEO Trust Content, Visually Calm) -->
+    <div class="quiet-disclosure-wrap" style="margin-top: 18px;">
+      <details class="bench-table-disclosure quiet-disclosure">
+        <summary>
+          <span>
+            {isZh
+              ? '展开客观选型建议与坦诚边界（什么时候选 OarChat，什么时候更适合其他工具）'
+              : 'Expand honest fit & trade-offs (when to pick OarChat vs other tools)'}
+          </span>
+          <span class="bench-disclosure-caret" aria-hidden="true">▾</span>
+        </summary>
+        <div class="quiet-disclosure-body">
+          <div class="honest-grid" style="margin-top: 0;">
+            <article class="honest-card is-best">
+              <div class="honest-kicker is-best mono">
+                <span class="honest-dot" aria-hidden="true"></span>
+                <span>{isZh ? '推荐首选 · BEST FIT' : 'BEST FIT'}</span>
+              </div>
+              <h3 class="honest-title">{data.honestChooseOarChatTitle}</h3>
+              <ul class="honest-list">
+                {
+                  data.honestChooseOarChat.map((item) => (
+                    <li>
+                      <span class="honest-ico is-win" aria-hidden="true">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+                      </span>
+                      <span>{item}</span>
+                    </li>
+                  ))
+                }
+              </ul>
+            </article>
 
-      <article class="honest-card" data-spotlight>
-        <div class="honest-kicker mono">
-          <span class="honest-dot" aria-hidden="true"></span>
-          <span>{isZh ? '坦诚边界 · HONEST TRADE-OFFS' : 'HONEST TRADE-OFFS'}</span>
+            <article class="honest-card">
+              <div class="honest-kicker mono">
+                <span class="honest-dot" aria-hidden="true"></span>
+                <span>{isZh ? '坦诚边界 · HONEST TRADE-OFFS' : 'HONEST TRADE-OFFS'}</span>
+              </div>
+              <h3 class="honest-title">{data.honestChooseOthersTitle}</h3>
+              <ul class="honest-list">
+                {
+                  data.honestChooseOthers.map((item) => (
+                    <li>
+                      <span class="honest-ico" aria-hidden="true">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
+                      </span>
+                      <span>{item}</span>
+                    </li>
+                  ))
+                }
+              </ul>
+            </article>
+          </div>
         </div>
-        <h3 class="honest-title">{data.honestChooseOthersTitle}</h3>
-        <ul class="honest-list">
-          {
-            data.honestChooseOthers.map((item) => (
-              <li>
-                <span class="honest-ico" aria-hidden="true">
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
-                </span>
-                <span>{item}</span>
-              </li>
-            ))
-          }
-        </ul>
-      </article>
+      </details>
     </div>
   </div>
 </section>

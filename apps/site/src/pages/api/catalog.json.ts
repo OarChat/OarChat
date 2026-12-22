@@ -1,9 +1,19 @@
 import type { APIRoute } from 'astro';
 import { COMPARISONS } from '../../data/comparisons';
+import { LATEST_RELEASE_DATE, LATEST_RELEASE_PAGE, LATEST_TAG, LATEST_VERSION, RELEASE_ASSETS, UPDATER_PUBLIC_KEY } from '../../data/downloads';
 import { BENCHMARK_PAGE, GUIDE_ALTERNATIVES_PAGE, SECURITY_PAGE } from '../../data/growthPages';
 import { HOME_DATA } from '../../data/home';
 import { PRICING_DATA } from '../../data/pricing';
-import { GITHUB_URL, PUBLIC_BASE_ROUTES, SITE_LAST_MODIFIED, SITE_URL, SUPPORT_EMAIL } from '../../lib/site';
+import {
+  APP_BILLING_URL,
+  APP_REGISTER_URL,
+  APP_URL,
+  GITHUB_URL,
+  PUBLIC_BASE_ROUTES,
+  SITE_LAST_MODIFIED,
+  SITE_URL,
+  SUPPORT_EMAIL,
+} from '../../lib/site';
 
 /**
  * Structured Machine-Readable Product Catalog (`/api/catalog.json`)
@@ -27,12 +37,35 @@ export const GET: APIRoute = ({ site }) => {
       license: 'AGPL-3.0-only',
       licenseUrl: 'https://www.gnu.org/licenses/agpl-3.0.html',
       website: `${origin}/`,
-      sandboxUrl: 'https://demo.oarchat.com',
+      downloadUrl: `${origin}/download/`,
+      webClientUrl: APP_URL,
+      webRegisterUrl: APP_REGISTER_URL,
+      webBillingUrl: APP_BILLING_URL,
       repository: GITHUB_URL,
       supportEmail: SUPPORT_EMAIL,
       platforms: ['macOS', 'Windows', 'Linux', 'iOS', 'Android', 'Web'],
       clientStack: '100% Pure Rust native via longbridge/nsh (zero Electron, zero Chromium, zero QuickJS)',
       serverStack: '2 containers: Rust/Axum binary + PostgreSQL 16 (+ optional Redis 7) + Local Disk / S3 / Cloudflare R2 / MinIO',
+    },
+    downloads: {
+      latestVersion: LATEST_VERSION,
+      latestTag: LATEST_TAG,
+      releaseDate: LATEST_RELEASE_DATE,
+      downloadPageUrl: `${origin}/download/`,
+      downloadPageZhUrl: `${origin}/zh/download/`,
+      markdownUrl: `${origin}/download.md`,
+      githubReleasesUrl: LATEST_RELEASE_PAGE,
+      updaterPublicKeyEd25519: UPDATER_PUBLIC_KEY,
+      assets: {
+        macosAppleSilicon: RELEASE_ASSETS['macos-arm64'].url,
+        macosIntel: RELEASE_ASSETS['macos-x64'].url,
+        windowsX64: RELEASE_ASSETS['windows-x64'].url,
+        windowsArm64: RELEASE_ASSETS['windows-arm64'].url,
+        linuxX64: RELEASE_ASSETS['linux-x64'].url,
+        linuxArm64: RELEASE_ASSETS['linux-arm64'].url,
+        androidApk: RELEASE_ASSETS['android-apk'].url,
+        iosStatus: 'app-store-review-in-progress',
+      },
     },
     pricing: {
       model: 'flat-rate-zero-per-seat',

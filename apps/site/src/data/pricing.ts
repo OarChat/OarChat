@@ -1,13 +1,12 @@
-import type { Locale } from '../lib/site';
+import { APP_BILLING_URL, APP_URL, appRegisterUrl, type Locale } from '../lib/site';
 
 export interface FunnelStep {
   step: string;
   title: string;
   body: string;
   actionLabel: string;
-  actionType: 'external' | 'dialog' | 'link';
-  href?: string;
-  dialogPlan?: string;
+  actionType: 'web' | 'link';
+  href: string;
 }
 
 export interface PricingTier {
@@ -25,11 +24,14 @@ export interface PricingTier {
   monthlySubnote: string;
   specHighlight: string;
   unlimitedLabel: string;
+  cardTagline: string;
+  cardAnnualSub: string;
+  cardMonthlySub: string;
+  cardFeatures: string[];
   features: string[];
   ctaLabel: string;
-  ctaType: 'link' | 'dialog';
-  ctaHref?: string;
-  dialogPlan?: string;
+  ctaType: 'link' | 'web';
+  ctaHref: string;
   featured?: boolean;
   primaryCta?: boolean;
 }
@@ -43,7 +45,7 @@ export interface PricingAddon {
   description: string;
   bullets: string[];
   ctaLabel: string;
-  dialogPlan: string;
+  ctaHref: string;
 }
 
 export interface MatrixCell {
@@ -107,20 +109,20 @@ export const PRICING_DATA: Record<Locale, PricingData> = {
     funnelTitle: 'Three Frictionless Ways to Start for $0 — No Credit Card, No Expiry Freeze',
     funnelSteps: [
       {
-        step: '01 · LIVE SANDBOX',
-        title: 'No-Signup Online Sandbox',
-        body: 'Explore a populated Pure Rust workspace immediately at demo.oarchat.com—zero registration, cleanly reset every 4 hours.',
-        actionLabel: 'Open demo.oarchat.com ↗',
-        actionType: 'external',
-        href: 'https://demo.oarchat.com',
+        step: '01 · WEB CLIENT',
+        title: 'Instant Pure Rust Web App',
+        body: 'Launch OarChat straight in your browser at app.oarchat.com—zero downloads required, synced seamlessly with our desktop and mobile apps.',
+        actionLabel: 'Open app.oarchat.com →',
+        actionType: 'web',
+        href: APP_URL,
       },
       {
         step: '02 · CLOUD FREE ($0 FOREVER)',
         title: '5 GB EU Cloud Workspace, No Card',
         body: 'Unlimited members, permanent searchable history, 5 GB Cloudflare R2 EU storage (20 MB/file), desktop & browser alerts, and 1-click export anytime—never freezes.',
         actionLabel: 'Create Cloud Free ($0) →',
-        actionType: 'dialog',
-        dialogPlan: 'Cloud Free · $0/mo Forever (5 GB EU Storage, No Card)',
+        actionType: 'web',
+        href: appRegisterUrl('free'),
       },
       {
         step: '03 · AGPLv3 SELF-HOSTED ($0)',
@@ -153,6 +155,16 @@ export const PRICING_DATA: Record<Locale, PricingData> = {
         monthlySubnote: 'AGPL-3.0-only · Unlimited seats & history · Own server',
         specHighlight: '2 containers · 1,500 push/mo',
         unlimitedLabel: 'Unlimited members & channels',
+        cardTagline: 'Run on your own server, AGPLv3.',
+        cardAnnualSub: 'AGPLv3 · Unlimited seats',
+        cardMonthlySub: 'AGPLv3 · Unlimited seats',
+        cardFeatures: [
+          'Unlimited seats & history',
+          '2-container install (Rust + PG)',
+          '6 native apps (~55 MB RAM)',
+          'Free Web Push & UnifiedPush',
+          '1,500 free/mo mobile push relay',
+        ],
         features: [
           '1-line install.sh (Caddy Auto-HTTPS / Cloudflare Tunnel) + Railway & Coolify templates',
           'All 6 native clients (~55 MB desktop RAM) + zero-peek isolated Admin Console',
@@ -178,6 +190,16 @@ export const PRICING_DATA: Record<Locale, PricingData> = {
         monthlySubnote: 'Free forever · No credit card · Never expires to read-only',
         specHighlight: '5 GB R2 EU · Desktop & Web',
         unlimitedLabel: 'Unlimited members & history',
+        cardTagline: 'Permanent free EU cloud workspace.',
+        cardAnnualSub: 'No card · Never freezes',
+        cardMonthlySub: 'No card · Never freezes',
+        cardFeatures: [
+          'Unlimited seats & history',
+          '5 GB EU storage (20 MB/file)',
+          'Desktop & web real-time alerts',
+          '10 webhooks & Slack import',
+          '1-click full export anytime',
+        ],
         features: [
           'Unlimited members, channels & permanent searchable history (no 90-day cutoff)',
           '5 GB Cloudflare R2 EU storage · 20 MB max per file upload',
@@ -186,8 +208,8 @@ export const PRICING_DATA: Record<Locale, PricingData> = {
           '1-click full Slack-compatible ZIP export anytime—zero lock-in',
         ],
         ctaLabel: 'Create Cloud Free',
-        ctaType: 'dialog',
-        dialogPlan: 'Cloud Free ($0/mo Forever · 5 GB EU Storage)',
+        ctaType: 'web',
+        ctaHref: appRegisterUrl('free'),
       },
       {
         id: 'cloud-team',
@@ -204,6 +226,16 @@ export const PRICING_DATA: Record<Locale, PricingData> = {
         monthlySubnote: 'Billed $29/mo · Save 17% annually (<strong>Founding $199/yr</strong>)',
         specHighlight: '100 GB R2 EU · Mobile Push',
         unlimitedLabel: 'Unlimited members & single-channel guests',
+        cardTagline: 'Native mobile push & guest links.',
+        cardAnnualSub: '$288/yr · <strong>Founding $199/yr</strong>',
+        cardMonthlySub: '$29/mo · <strong>Founding $19/mo</strong>',
+        cardFeatures: [
+          'Everything in Cloud Free',
+          'Native iOS & Android push',
+          '100 GB EU storage (250 MB/file)',
+          'Unlimited single-channel guests',
+          '50 webhooks & daily backups',
+        ],
         features: [
           'Turnkey native iOS & Android lock-screen push (official App Store / Play apps)',
           'Germany/EU hosting + 100 GB Cloudflare R2 EU storage (250 MB/file, zero egress)',
@@ -212,8 +244,8 @@ export const PRICING_DATA: Record<Locale, PricingData> = {
           'Daily encrypted off-site backups & 1-click full export anytime',
         ],
         ctaLabel: 'Upgrade to Cloud Team',
-        ctaType: 'dialog',
-        dialogPlan: 'Cloud Team ($288/yr · Founding 100 Lock $199/yr)',
+        ctaType: 'web',
+        ctaHref: appRegisterUrl('team'),
         featured: true,
         primaryCta: true,
       },
@@ -232,6 +264,16 @@ export const PRICING_DATA: Record<Locale, PricingData> = {
         monthlySubnote: 'Billed $99/mo · Save 20% annually ($948/yr)',
         specHighlight: '500 GB R2 EU · SSO + SCIM',
         unlimitedLabel: 'Unlimited members & multi-channel guests',
+        cardTagline: 'Flat SSO, SCIM & compliance logs.',
+        cardAnnualSub: '$948/yr · Zero SSO tax',
+        cardMonthlySub: '$99/mo · Save 20% annually',
+        cardFeatures: [
+          'Everything in Cloud Team',
+          '500 GB EU storage (500 MB/file)',
+          'SAML / OIDC SSO & SCIM',
+          'Multi-channel unbranded guests',
+          'Kill-switch, SIEM & priority support',
+        ],
         features: [
           'Everything in Cloud Team + 500 GB R2 EU storage (500 MB/file)',
           'SAML 2.0 / OIDC SSO & SCIM automated user provisioning ($0 per-seat tax)',
@@ -240,8 +282,8 @@ export const PRICING_DATA: Record<Locale, PricingData> = {
           'Compliance audit logs, SIEM export & priority email support',
         ],
         ctaLabel: 'Start Cloud Business',
-        ctaType: 'dialog',
-        dialogPlan: 'Cloud Business ($948/yr · Zero SSO Tax)',
+        ctaType: 'web',
+        ctaHref: appRegisterUrl('business'),
       },
     ],
     addonsTitle: 'Optional Elastic Add-Ons (Zero Egress Cloud Storage & Self-Hosted Mobile Push Relay)',
@@ -260,7 +302,7 @@ export const PRICING_DATA: Record<Locale, PricingData> = {
           'Zero bandwidth or download egress fees for media previews & exports',
         ],
         ctaLabel: 'Add +100 GB Pack',
-        dialogPlan: 'Cloud Storage Add-On (+100 GB · $5/mo or $50/yr)',
+        ctaHref: APP_BILLING_URL,
       },
       {
         id: 'storage-500gb',
@@ -276,7 +318,7 @@ export const PRICING_DATA: Record<Locale, PricingData> = {
           'Included in full 1-click workspace export with zero egress surcharges',
         ],
         ctaLabel: 'Add +500 GB Pack',
-        dialogPlan: 'Cloud Storage Add-On (+500 GB · $20/mo)',
+        ctaHref: APP_BILLING_URL,
       },
       {
         id: 'push-relay',
@@ -292,7 +334,7 @@ export const PRICING_DATA: Record<Locale, PricingData> = {
           '14-day grace period & smooth fallback to 1,500/mo free quota—never locks data',
         ],
         ctaLabel: 'Add Push Relay ($9/mo)',
-        dialogPlan: 'Self-Hosted Official Push Relay Pack ($9/mo or $90/yr)',
+        ctaHref: APP_BILLING_URL,
       },
     ],
     enterpriseExemptionTitle: 'Need an AGPLv3 Commercial Exemption, OEM License, or Custom Enterprise SLA?',
@@ -406,20 +448,20 @@ export const PRICING_DATA: Record<Locale, PricingData> = {
     funnelTitle: '三种零门槛 $0 起步方式 — 免绑卡、不到期冻结',
     funnelSteps: [
       {
-        step: '01 · 在线沙盒',
-        title: '免注册在线体验沙盒',
-        body: '无需填写邮箱，直达 demo.oarchat.com 体验完整 Pure Rust 工作区，每 4 小时自动重置。',
-        actionLabel: '打开 demo.oarchat.com ↗',
-        actionType: 'external',
-        href: 'https://demo.oarchat.com',
+        step: '01 · 浏览器直达',
+        title: '打开 Pure Rust Web 客户端',
+        body: '无需安装软件，直达 app.oarchat.com 即可在浏览器中使用完整 Pure Rust 工作区，与六端原生客户端实时同步。',
+        actionLabel: '打开 app.oarchat.com →',
+        actionType: 'web',
+        href: APP_URL,
       },
       {
         step: '02 · CLOUD FREE（永久免费）',
         title: '5 GB 欧盟云空间 · 永不冻结',
         body: '免绑卡即开永久免费云端工作区：无限成员、永久历史检索、5 GB R2 欧盟存储（单文件 20 MB）、桌面与 Web 实时通知、随时一键导出。',
         actionLabel: '免费创建云端工作区 →',
-        actionType: 'dialog',
-        dialogPlan: 'Cloud Free · $0/月永久免费（5 GB 欧盟空间，免绑卡）',
+        actionType: 'web',
+        href: appRegisterUrl('free'),
       },
       {
         step: '03 · 开源自托管（AGPLv3 · $0）',
@@ -452,6 +494,16 @@ export const PRICING_DATA: Record<Locale, PricingData> = {
         monthlySubnote: 'AGPL-3.0-only · 不限人数与历史 · 自有服务器',
         specHighlight: '2 容器自建 · 1,500 条/月推送',
         unlimitedLabel: '无限成员与永久历史',
+        cardTagline: '部署到自有服务器，完全开源。',
+        cardAnnualSub: 'AGPLv3 · 无限成员',
+        cardMonthlySub: 'AGPLv3 · 无限成员',
+        cardFeatures: [
+          '无限成员与永久历史',
+          '2 容器一键部署（Rust + PG）',
+          '六端纯原生客户端（~55 MB）',
+          'Web Push 与 UnifiedPush',
+          '1,500 条/月免费推送中继',
+        ],
         features: [
           '一行命令 install.sh（Caddy 自动 HTTPS / Cloudflare Tunnel）+ Railway / Coolify 一键模板',
           '六端原生客户端（~55 MB 桌面内存）+ 架构级零窥探独立管理台',
@@ -477,6 +529,16 @@ export const PRICING_DATA: Record<Locale, PricingData> = {
         monthlySubnote: '永久免费 · 无需绑卡 · 永不到期变只读',
         specHighlight: '5 GB 欧盟 R2 · 桌面/Web 通知',
         unlimitedLabel: '无限成员与永久历史',
+        cardTagline: '免运维永久免费云工作区。',
+        cardAnnualSub: '免绑卡 · 永不冻结',
+        cardMonthlySub: '免绑卡 · 永不冻结',
+        cardFeatures: [
+          '无限成员与永久历史',
+          '5 GB 欧盟存储（单文件 20 MB）',
+          '桌面与浏览器实时通知',
+          '10 个 Webhook 与 Slack 导入',
+          '随时一键全量导出',
+        ],
         features: [
           '无限成员、频道与永久历史全文检索（彻底告别 90 天过期）',
           '5 GB Cloudflare R2 欧盟区文件存储 · 单文件上限 20 MB',
@@ -485,8 +547,8 @@ export const PRICING_DATA: Record<Locale, PricingData> = {
           '随时一键导出完整 Slack 兼容 ZIP 归档迁回自建，零厂商锁定',
         ],
         ctaLabel: '免费创建云端工作区',
-        ctaType: 'dialog',
-        dialogPlan: 'Cloud Free（$0/月永久免费 · 5 GB 欧盟空间）',
+        ctaType: 'web',
+        ctaHref: appRegisterUrl('free'),
       },
       {
         id: 'cloud-team',
@@ -503,6 +565,16 @@ export const PRICING_DATA: Record<Locale, PricingData> = {
         monthlySubnote: '按月付 $29/月 · 年付立省 17%（<strong>创始锁价 $199/年</strong>）',
         specHighlight: '100 GB 欧盟 R2 · 手机锁屏推送',
         unlimitedLabel: '无限成员与单频道外部访客',
+        cardTagline: '解锁原生手机推送与外部访客。',
+        cardAnnualSub: '年付 $288 · <strong>创始 $199/年</strong>',
+        cardMonthlySub: '月付 $29 · <strong>创始 $19/月</strong>',
+        cardFeatures: [
+          '含 Cloud Free 全部能力',
+          'iOS / Android 官方锁屏推送',
+          '100 GB 欧盟存储 (250 MB)',
+          '无限单频道 Magic Link 访客',
+          '50 个 Webhook 与每日加密备份',
+        ],
         features: [
           '开箱即用 iOS / Android 官方 App 原生锁屏推送（不限条数）',
           '德国/欧盟机房托管 + 100 GB R2 欧盟存储（单文件 250 MB，零出站流量费）',
@@ -511,8 +583,8 @@ export const PRICING_DATA: Record<Locale, PricingData> = {
           '每日异地加密备份与随时一键全量导出迁回免费自建',
         ],
         ctaLabel: '升级 Cloud Team',
-        ctaType: 'dialog',
-        dialogPlan: 'Cloud Team（$288/年 · 创始锁价 $199/年）',
+        ctaType: 'web',
+        ctaHref: appRegisterUrl('team'),
         featured: true,
         primaryCta: true,
       },
@@ -531,6 +603,16 @@ export const PRICING_DATA: Record<Locale, PricingData> = {
         monthlySubnote: '按月付 $99/月 · 年付立省 20%（$948/年）',
         specHighlight: '500 GB 欧盟 R2 · SSO + SCIM',
         unlimitedLabel: '无限成员与多频道外部访客',
+        cardTagline: '中大型团队 SSO、审计与合规。',
+        cardAnnualSub: '年付 $948 · 全员零 SSO 税',
+        cardMonthlySub: '月付 $99 · 年付立省 20%',
+        cardFeatures: [
+          '含 Cloud Team 全部能力',
+          '500 GB 欧盟存储 (500 MB)',
+          'SAML / OIDC SSO 与 SCIM',
+          '多频道访客与去品牌页',
+          '离职熔断、SIEM 审计与支持',
+        ],
         features: [
           '含 Cloud Team 全部能力 + 500 GB R2 欧盟区存储（单文件 500 MB）',
           '全员 SAML 2.0 / OIDC 单点登录与 SCIM 自动同步（零人头税）',
@@ -539,8 +621,8 @@ export const PRICING_DATA: Record<Locale, PricingData> = {
           '安全合规审计日志、SIEM 导出与优先邮件技术支持',
         ],
         ctaLabel: '开通 Cloud Business',
-        ctaType: 'dialog',
-        dialogPlan: 'Cloud Business（$948/年 · 零 SSO 税）',
+        ctaType: 'web',
+        ctaHref: appRegisterUrl('business'),
       },
     ],
     addonsTitle: '按需可选增值包（欧盟 R2 零流量存储扩容 · 自托管官方推送中继）',
@@ -559,7 +641,7 @@ export const PRICING_DATA: Record<Locale, PricingData> = {
           '图片预览、附件下载与全量数据导出均免出站流量费',
         ],
         ctaLabel: '增购 +100 GB 存储包',
-        dialogPlan: '托管云存储扩容（+100 GB · $5/月 或 $50/年）',
+        ctaHref: APP_BILLING_URL,
       },
       {
         id: 'storage-500gb',
@@ -575,7 +657,7 @@ export const PRICING_DATA: Record<Locale, PricingData> = {
           '支持随时一键全量导出且无任何出站流量附加费',
         ],
         ctaLabel: '增购 +500 GB 存储包',
-        dialogPlan: '托管云大容量存储扩容（+500 GB · $20/月）',
+        ctaHref: APP_BILLING_URL,
       },
       {
         id: 'push-relay',
@@ -591,7 +673,7 @@ export const PRICING_DATA: Record<Locale, PricingData> = {
           '14 天宽限期，到期平滑回退至 1,500 条/月免费额度，绝不锁数据',
         ],
         ctaLabel: '选购推送中继（$9/月）',
-        dialogPlan: '自托管官方手机推送中继扩容包（$9/月 或 $90/年）',
+        ctaHref: APP_BILLING_URL,
       },
     ],
     enterpriseExemptionTitle: '企业法务禁用 AGPLv3，或需要 OEM 嵌入式授权与专属 SLA？',

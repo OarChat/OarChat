@@ -11,7 +11,7 @@ import {
   buildTechArticleNode,
   wrapJsonLdGraph,
 } from '../lib/seo';
-import { SITE_URL, SUPPORT_EMAIL, SUPPORT_MAILTO, localizePath, type Locale } from '../lib/site';
+import { SITE_URL, SUPPORT_EMAIL, SUPPORT_MAILTO, appRegisterUrl, localizePath, type Locale } from '../lib/site';
 
 interface Props {
   locale: Locale;
@@ -199,14 +199,14 @@ const jsonLd = wrapJsonLdGraph([
           }
         </p>
         <div style="display: flex; justify-content: center; gap: 10px; flex-wrap: wrap;">
-          <button
-            type="button"
+          <a
+            href={appRegisterUrl('business')}
             class="btn btn-primary"
-            data-open-cloud-dialog={isZh ? 'Cloud Business · 欧盟原生托管' : 'Cloud Business · EU-Sovereign Hosting'}
+            data-track-web-app="security-register-business"
           >
             <span>{isZh ? '开启欧盟原生工作区' : 'Launch EU-Sovereign Cloud'}</span>
             <span class="btn-arrow" aria-hidden="true">→</span>
-          </button>
+          </a>
           <a href={localizePath('/dpa/', locale)} class="btn">
             {isZh ? '查看 GDPR DPA 与子处理商清单' : 'Read GDPR DPA & Subprocessors'}
           </a>

@@ -1,6 +1,12 @@
 ---
 import { PRICING_DATA } from '../data/pricing';
-import { SUPPORT_EMAIL, SUPPORT_MAILTO, localizePath, type Locale } from '../lib/site';
+import {
+  SUPPORT_EMAIL,
+  SUPPORT_MAILTO,
+  appRegisterUrl,
+  localizePath,
+  type Locale,
+} from '../lib/site';
 
 interface Props {
   locale: Locale;
@@ -131,51 +137,20 @@ const tierSpecMatrix = isZh
       )
     }
 
-    <!-- 3-Layer Frictionless $0 Entry Funnel Strip -->
-    <div data-reveal style="margin-bottom: 24px;">
-      <div class="section-kicker" style="margin-bottom: 12px;">{data.funnelTitle}</div>
-      <div class="pricing-funnel-grid">
-        {
-          data.funnelSteps.map((step) => (
-            <div class="pricing-funnel-cell" data-spotlight>
-              <div>
-                <div class="pricing-funnel-kicker">{step.step}</div>
-                <h3>{step.title}</h3>
-                <p>{step.body}</p>
-              </div>
-              {step.actionType === 'external' ? (
-                <a
-                  href={step.href}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  class="pricing-funnel-link"
-                >
-                  {step.actionLabel}
-                </a>
-              ) : step.actionType === 'link' ? (
-                <a href={step.href} class="pricing-funnel-link">
-                  {step.actionLabel}
-                </a>
-              ) : (
-                <button
-                  type="button"
-                  class="pricing-funnel-link"
-                  data-open-cloud-dialog={step.dialogPlan}
-                >
-                  {step.actionLabel}
-                </button>
-              )}
-            </div>
-          ))
-        }
-      </div>
-    </div>
-
-    <!-- Unlimited Ribbon + Annual/Monthly Ceramic Control -->
-    <div class="pricing-controls" data-reveal>
-      <div class="unlimited-ribbon">
-        <span class="unlimited-inf" aria-hidden="true">∞</span>
-        <span>{data.unlimitedRibbon}</span>
+    <!-- Single Calm Control Row: Billing Cycle + Subtle Inline Founding 100 Note -->
+    <div class="pricing-controls">
+      <div class="pricing-founding-inline">
+        <span class="pricing-founding-dot" aria-hidden="true"></span>
+        <span>
+          {isZh ? '前 100 家团队永久锁定 Cloud Team $199/年' : 'First 100 teams lock Cloud Team at $199/yr forever'}
+        </span>
+        <a
+          href={appRegisterUrl('team')}
+          class="pricing-founding-link"
+          data-track-web-app="pricing-founding-team"
+        >
+          {isZh ? '锁定名额 →' : 'Claim lock →'}
+        </a>
       </div>
 
       <div
@@ -193,39 +168,25 @@ const tierSpecMatrix = isZh
       </div>
     </div>
 
-    <!-- Founding 100 Teams Lifetime Lock Banner -->
-    <div class="founding-banner" data-reveal>
-      <div class="founding-left">
-        <span class="founding-tag">{data.foundingBadge}</span>
-        <span>{data.foundingCopy}</span>
-      </div>
-      <button
-        type="button"
-        class="btn btn-sm"
-        data-open-cloud-dialog={isZh ? 'Cloud Team · 创始前 100 名锁价 $199/年（或 $19/月）' : 'Cloud Team · Founding 100 Lock ($199/yr or $19/mo)'}
-      >
-        <span>{data.foundingCta}</span>
-        <span class="btn-arrow" aria-hidden="true">→</span>
-      </button>
-    </div>
-
-    <!-- Clean 4-Column Flat Pricing Grid -->
+    <!-- Calm Quiet Precision v5.0 4-Column Flat Pricing Grid -->
     <div class="pricing-grid" data-pricing-grid>
       {
         data.tiers.map((tier, idx) => (
           <article
-            class={`pricing-card ${tier.featured ? 'is-featured' : ''} ${tier.id === 'self-hosted' ? 'is-oss' : ''}`}
+            class={`pricing-card ${tier.featured ? 'is-featured' : ''}`}
             data-reveal
             data-delay={String(idx + 1)}
-            data-spotlight
           >
-            <div class="pricing-track-row">
-              <span class="pricing-track mono">{tier.trackLabel}</span>
-              <span class="pricing-badge">{tier.badge}</span>
+            <div class="pricing-head-row">
+              <h3 class="pricing-tier-name">
+                {tier.id === 'self-hosted' ? (isZh ? '开源自托管' : 'Self-Hosted') : tier.name}
+              </h3>
+              {tier.featured && (
+                <span class="pricing-badge">{isZh ? '推荐' : 'Popular'}</span>
+              )}
             </div>
 
-            <h3 class="pricing-tier-name">{tier.name}</h3>
-            <p class="pricing-tagline">{tier.tagline}</p>
+            <p class="pricing-tagline">{tier.cardTagline}</p>
 
             <div class="pricing-amount-row" data-price-row>
               <span
@@ -245,114 +206,146 @@ const tierSpecMatrix = isZh
 
             <div
               class="pricing-subnote"
-              data-annual-sub={tier.annualSubnote}
-              data-monthly-sub={tier.monthlySubnote}
-              set:html={tier.annualSubnote}
+              data-annual-sub={tier.cardAnnualSub}
+              data-monthly-sub={tier.cardMonthlySub}
+              set:html={tier.cardAnnualSub}
             />
 
-            <div class={`pricing-spec-bar ${tier.featured ? 'is-featured' : ''}`}>
-              <span class="pricing-spec-dot" aria-hidden="true"></span>
-              <span>{tier.specHighlight}</span>
-            </div>
+            <a
+              href={tier.ctaHref}
+              class={`btn pricing-cta ${tier.primaryCta ? 'btn-primary' : ''}`}
+              data-track-web-app={tier.ctaType === 'web' ? `pricing-tier-${tier.id}` : undefined}
+            >
+              <span>{tier.ctaLabel}</span>
+              <span class="btn-arrow" aria-hidden="true">→</span>
+            </a>
 
             <ul class="pricing-list">
-              {tier.features.map((feat) => (
+              {tier.cardFeatures.map((feat) => (
                 <li>
-                  <svg class="pricing-check-svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <svg class="pricing-check-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <polyline points="20 6 9 17 4 12" />
                   </svg>
                   <span>{feat}</span>
                 </li>
               ))}
             </ul>
-
-            {tier.ctaType === 'link' ? (
-              <a href={tier.ctaHref} class="btn pricing-cta">
-                <span>{tier.ctaLabel}</span>
-                <span class="btn-arrow" aria-hidden="true">→</span>
-              </a>
-            ) : (
-              <button
-                type="button"
-                class={`btn pricing-cta ${tier.primaryCta ? 'btn-primary' : ''}`}
-                data-open-cloud-dialog={tier.dialogPlan}
-              >
-                <span>{tier.ctaLabel}</span>
-                <span class="btn-arrow" aria-hidden="true">→</span>
-              </button>
-            )}
           </article>
         ))
       }
     </div>
 
-    <!-- Optional Elastic Add-Ons (R2 EU Storage & Self-Hosted Mobile Push Relay) -->
-    <div style="margin-top: 26px;" data-reveal>
-      <div class="section-kicker" style="margin-bottom: 12px;">{data.addonsTitle}</div>
-      <div class="addon-grid" style="margin-top: 0;">
-        {
-          data.addons.map((addon) => (
-            <article class="addon-card" data-spotlight>
-              <div>
-                <div class="addon-top">
+    <!-- Single Quiet Footnote (Tax, 30-Day Refund, Zero Lock-In & Support) -->
+    <div class="pricing-footnote" data-reveal>
+      <span>
+        {isZh
+          ? '美元净价（不含 VAT/GST）· 付费首单 30 天无理由退款 · 随时一键导出零锁定'
+          : 'Net USD (excl. VAT/GST) · 30-day first-purchase refund · 1-click export, zero lock-in'}
+      </span>
+      <span class="pricing-footnote-links">
+        <a href={SUPPORT_MAILTO} class="mono">{SUPPORT_EMAIL}</a>
+        <span aria-hidden="true">·</span>
+        <a href={`${localizePath('/docs/', locale)}#quickstart`}>{isZh ? '自建文档' : 'Self-host docs'}</a>
+        <span aria-hidden="true">·</span>
+        <a href="/pricing.md" class="mono">pricing.md ↗</a>
+      </span>
+    </div>
+
+    <!-- Collapsible Add-Ons, 3-Layer $0 Onboarding Funnel & Enterprise Commercial Exemption (100% Indexable SSR HTML) -->
+    <div class="pricing-matrix-box" style="margin-top: 22px;">
+      <details class="bench-table-disclosure pricing-disclosure">
+        <summary>
+          <span>
+            {isZh
+              ? '展开可选扩容包（存储 / 推送中继）、零门槛免费体验路径与企业开源豁免说明'
+              : 'Expand optional add-ons (storage / push relay), $0 trial paths & enterprise licensing'}
+          </span>
+          <span class="bench-disclosure-caret" aria-hidden="true">▾</span>
+        </summary>
+        <div class="quiet-disclosure-body">
+          <div class="section-kicker" style="margin-bottom: 12px;">{data.addonsTitle}</div>
+          <div class="addon-grid" style="margin-top: 0;">
+            {
+              data.addons.map((addon) => (
+                <article class="addon-card">
                   <div>
-                    <div class="mono" style="font-size: 11px; font-weight: 600; color: var(--accent); margin-bottom: 6px;">
-                      {addon.badge}
+                    <div class="addon-top">
+                      <div>
+                        <div class="mono" style="font-size: 11px; font-weight: 600; color: var(--accent); margin-bottom: 6px;">
+                          {addon.badge}
+                        </div>
+                        <h4 style="margin: 0 0 8px; font-size: 16px; font-weight: 640; letter-spacing: -0.02em;">
+                          {addon.title}
+                        </h4>
+                      </div>
+                      <div class="addon-price tabular">
+                        {addon.price}
+                        <small>{addon.unit}</small>
+                      </div>
                     </div>
-                    <h4 style="margin: 0 0 8px; font-size: 16px; font-weight: 640; letter-spacing: -0.02em;">
-                      {addon.title}
-                    </h4>
+                    <p style="margin: 0 0 12px; font-size: 13px; color: var(--ink-2); line-height: 1.6;">
+                      {addon.description}
+                    </p>
+                    <ul class="pricing-list" style="margin-bottom: 14px;">
+                      {addon.bullets.map((b) => (
+                        <li>
+                          <svg class="pricing-check-svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <polyline points="20 6 9 17 4 12" />
+                          </svg>
+                          <span>{b}</span>
+                        </li>
+                      ))}
+                    </ul>
                   </div>
-                  <div class="addon-price tabular">
-                    {addon.price}
-                    <small>{addon.unit}</small>
+                  <div>
+                    <a
+                      href={addon.ctaHref}
+                      class="btn btn-sm"
+                      data-track-web-app={`pricing-addon-${addon.id}`}
+                    >
+                      <span>{addon.ctaLabel}</span>
+                      <span class="btn-arrow" aria-hidden="true">→</span>
+                    </a>
                   </div>
+                </article>
+              ))
+            }
+          </div>
+
+          <div class="section-kicker" style="margin: 22px 0 12px;">{data.funnelTitle}</div>
+          <div class="pricing-funnel-grid">
+            {
+              data.funnelSteps.map((step) => (
+                <div class="pricing-funnel-cell">
+                  <div>
+                    <div class="pricing-funnel-kicker">{step.step}</div>
+                    <h3>{step.title}</h3>
+                    <p>{step.body}</p>
+                  </div>
+                  <a
+                    href={step.href}
+                    class="pricing-funnel-link"
+                    data-track-web-app={step.actionType === 'web' ? `pricing-funnel-${step.step}` : undefined}
+                  >
+                    {step.actionLabel}
+                  </a>
                 </div>
-                <p style="margin: 0 0 12px; font-size: 13px; color: var(--ink-2); line-height: 1.6;">
-                  {addon.description}
-                </p>
-                <ul class="pricing-list" style="margin-bottom: 14px;">
-                  {addon.bullets.map((b) => (
-                    <li>
-                      <svg class="pricing-check-svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                        <polyline points="20 6 9 17 4 12" />
-                      </svg>
-                      <span>{b}</span>
-                    </li>
-                  ))}
-                </ul>
-              </div>
-              <div>
-                <button
-                  type="button"
-                  class="btn btn-sm"
-                  data-open-cloud-dialog={addon.dialogPlan}
-                >
-                  <span>{addon.ctaLabel}</span>
-                  <span class="btn-arrow" aria-hidden="true">→</span>
-                </button>
-              </div>
-            </article>
-          ))
-        }
-      </div>
-    </div>
+              ))
+            }
+          </div>
 
-    <!-- Restrained Enterprise AGPLv3 Commercial Exemption / OEM Strip -->
-    <div class="pricing-enterprise-strip" data-reveal>
-      <div style="max-width: 760px;">
-        <strong>{data.enterpriseExemptionTitle}</strong>
-        <span style="margin-left: 8px;">{data.enterpriseExemptionBody}</span>
-      </div>
-      <a href={SUPPORT_MAILTO} class="btn btn-sm" style="white-space: nowrap;">
-        <span>{data.enterpriseExemptionCta}</span>
-        <span class="btn-arrow" aria-hidden="true">→</span>
-      </a>
-    </div>
-
-    <!-- Net USD Tax & 30-Day Refund Disclosure -->
-    <div class="pricing-tax-note" data-reveal>
-      <span>{data.taxFootnote}</span>
+          <div class="pricing-enterprise-strip" style="margin-top: 18px;">
+            <div style="max-width: 760px;">
+              <strong>{data.enterpriseExemptionTitle}</strong>
+              <span style="margin-left: 8px;">{data.enterpriseExemptionBody}</span>
+            </div>
+            <a href={SUPPORT_MAILTO} class="btn btn-sm" style="white-space: nowrap;">
+              <span>{data.enterpriseExemptionCta}</span>
+              <span class="btn-arrow" aria-hidden="true">→</span>
+            </a>
+          </div>
+        </div>
+      </details>
     </div>
 
     <!-- Collapsible Full-Width Static SSR 4-Tier Spec Matrix (SEO Featured Snippets & GEO Citation) -->
@@ -397,31 +390,10 @@ const tierSpecMatrix = isZh
             </tbody>
           </table>
         </div>
+        <p style="margin: 14px 0 0; font-size: 12.5px; color: var(--ink-3); line-height: 1.65;">
+          {data.taxFootnote} {data.lockinText}
+        </p>
       </details>
-    </div>
-
-    <!-- Zero Vendor Lock-In Guarantee + Direct Support Email + Pricing Markdown Link -->
-    <div class="lockin-strip" data-reveal>
-      <span>{data.lockinText}</span>
-      <div class="lockin-actions">
-        <a href={SUPPORT_MAILTO} class="lockin-support-link">
-          <span>{isZh ? '联系客服：' : 'Support: '}</span>
-          <span class="mono">{SUPPORT_EMAIL}</span>
-        </a>
-        <a
-          href={`${localizePath('/docs/', locale)}#quickstart`}
-          style="font-weight: 600; color: var(--accent); white-space: nowrap;"
-        >
-          {data.lockinAction}
-        </a>
-        <a
-          href="/pricing.md"
-          class="compare-hub-md mono"
-          title={isZh ? '纯 Markdown 定价单（供采购评估与 AI 引用）' : 'Raw Markdown pricing sheet for procurement & AI agents'}
-        >
-          pricing.md ↗
-        </a>
-      </div>
     </div>
   </div>
 </section>

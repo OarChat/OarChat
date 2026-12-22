@@ -1,6 +1,14 @@
 import type { APIRoute } from 'astro';
 import { PRICING_DATA } from '../data/pricing';
-import { GITHUB_URL, SITE_LAST_MODIFIED, SITE_URL, SUPPORT_EMAIL } from '../lib/site';
+import {
+  APP_BILLING_URL,
+  APP_URL,
+  GITHUB_URL,
+  SITE_LAST_MODIFIED,
+  SITE_URL,
+  SUPPORT_EMAIL,
+  appRegisterUrl,
+} from '../lib/site';
 
 export const GET: APIRoute = ({ site }) => {
   const origin = (site?.origin ?? SITE_URL).replace(/\/+$/, '');
@@ -16,7 +24,7 @@ Updated: ${SITE_LAST_MODIFIED}
 
 ## TL;DR Pricing Policy
 - **Zero Per-Seat Fees & Unlimited History**: Every tier includes **unlimited members and unlimited searchable history (no 90-day cutoff)**.
-- **Three Frictionless $0 Entry Paths (No Card, No Expiry Freeze)**: (1) No-signup live sandbox \`https://demo.oarchat.com\` (reset every 4h); (2) Permanent **$0 Cloud Free** (5 GB Cloudflare R2 EU storage, 20 MB/file, real-time Desktop & Web alerts, 1-click export anytime); (3) **$0 AGPLv3 Self-Hosted** (2 containers: Rust + PG 16, free VAPID & UnifiedPush, plus 1,500 free/mo ID-Only mobile push relay alerts).
+- **Three Frictionless $0 Entry Paths (No Card, No Expiry Freeze)**: (1) Instant Pure Rust Web Client at \`${APP_URL}\` (zero downloads required); (2) Permanent **$0 Cloud Free** at \`${appRegisterUrl('free')}\` (5 GB Cloudflare R2 EU storage, 20 MB/file, real-time Desktop & Web alerts, 1-click export anytime); (3) **$0 AGPLv3 Self-Hosted** (2 containers: Rust + PG 16, free VAPID & UnifiedPush, plus 1,500 free/mo ID-Only mobile push relay alerts). Add-on packs & workspace billing live at \`${APP_BILLING_URL}\`.
 - **Natural Mobile Push Upgrade Boundary**: Cloud Free delivers real-time Desktop & Web notifications for $0 forever; turnkey native **iOS & Android lock-screen push** via official App Store / Google Play apps unlocks on **Cloud Team** ($24/mo billed $288/yr; monthly $29/mo; Founding 100 lock **$199/yr** or **$19/mo**).
 - **Net USD & Indirect Taxes**: All listed USD prices are **net excluding indirect taxes (VAT / GST)**. Waffo checkout auto-calculates tax by billing jurisdiction; EU businesses with a valid VAT ID receive B2B reverse charge (0% VAT).
 - **30-Day Refund & Zero Lock-In**: New first-time paid purchases include a 30-day unconditional refund guarantee. Export a full Slack-compatible ZIP archive anytime—including from Cloud Free.
@@ -46,7 +54,7 @@ ${en.addons.map((a) => `- **${a.title} (${a.price} ${a.unit})**: ${a.description
 ---
 
 ## 简体中文四档定价摘要（全档位无限成员，美元净价不含 VAT/GST）
-- **三种零门槛 $0 起步**：免注册沙盒 \`demo.oarchat.com\`（每 4 小时重置）、永久免费 **Cloud Free**（5 GB 欧盟 R2 空间、桌面/Web 通知、永不冻结）、**AGPLv3 开源自托管**（$0 永久免费，2 容器部署，含每月 1,500 条免费官方手机推送中继）。
+- **三种零门槛 $0 起步**：直达 Pure Rust Web 客户端 \`${APP_URL}\`（浏览器免安装）、永久免费 **Cloud Free**（\`${appRegisterUrl('free')}\`，5 GB 欧盟 R2 空间、桌面/Web 通知、永不冻结）、**AGPLv3 开源自托管**（$0 永久免费，2 容器部署，含每月 1,500 条免费官方手机推送中继）；扩容包与订阅管理直达 \`${APP_BILLING_URL}\`。
 - **四档透明结构**：
   - **开源自托管（AGPLv3）**：**$0 永久免费** — 无限成员与历史、2 容器（Rust + PG 16）、全平台原生客户端、Web Push & UnifiedPush 免费、每月含 1,500 条官方手机推送中继（可选 **$9/月** 或 **$90/年** 扩容至 50 万条/月）。
   - **Cloud Free**：**$0/月 永久免费** — 免绑卡不冻结；无限成员与永久历史、**5 GB R2 欧盟空间**（单文件 20 MB）、桌面/Web 实时通知、10 个 Webhook、随时一键导出。
