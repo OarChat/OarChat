@@ -1303,13 +1303,16 @@ async fn is_import_canceled(pool: &PgPool, job_id: Uuid) -> Result<bool> {
     Ok(st.as_deref() == Some("canceled"))
 }
 
-async fn update_import_stage(
-    pool: &PgPool,
+async fn update_import_stage<'e, E>(
+    executor: E,
     job_id: Uuid,
     pct: i32,
     stage: &str,
     detail: &str,
-) -> Result<()> {
+) -> Result<()>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
     sqlx::query(
         "UPDATE data_import_jobs SET status = 'running', started_at = COALESCE(started_at, now()), progress_pct = $2, stage = $3, progress_detail = $4 WHERE id = $1 AND status IN ('queued', 'running')",
     )
@@ -1317,7 +1320,7 @@ async fn update_import_stage(
     .bind(pct.clamp(0, 99))
     .bind(stage)
     .bind(detail)
-    .execute(pool)
+    .execute(executor)
     .await?;
     Ok(())
 }
@@ -2064,7 +2067,16 @@ pub async fn execute_normalized_import(
         }
 
         // 3. Create Categories (e.g., Discord guild categories)
-        let _ = update_import_stage(pool, job_id, 35, "creating_channels", "creating_channels").await;
+        // Must execute on `&mut *tx` (never a separate `pool` connection) because `tx`
+        // holds `FOR SHARE` on `data_import_jobs(id = job_id)` until Phase A commits.
+        update_import_stage(
+            &mut *tx,
+            job_id,
+            35,
+            "creating_channels",
+            "creating_channels",
+        )
+        .await?;
         let mut category_id_by_name: HashMap<String, Uuid> = HashMap::new();
         for (idx, cat) in archive.categories.iter().enumerate() {
             let existing_cat: Option<Uuid> = sqlx::query_scalar(
@@ -2453,7 +2465,7 @@ pub async fn execute_normalized_import(
         }
 
         // 5. Commit metadata for pre-uploaded attachments with in-tx quota enforcement (#7, #10, #15)
-        let _ = update_import_stage(pool, job_id, 55, "syncing_files", "syncing_files").await;
+        update_import_stage(&mut *tx, job_id, 55, "syncing_files", "syncing_files").await?;
         let mut file_id_map: HashMap<String, (Uuid, String, String, i64)> = HashMap::new();
         let mut seen_tx_file_ids: HashSet<&str> = HashSet::new();
         for f in &archive.files {

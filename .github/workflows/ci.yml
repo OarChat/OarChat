@@ -58,6 +58,7 @@ jobs:
             ci_core:
               - '.github/workflows/ci.yml'
               - '.github/actions/**'
+              - '.config/nextest.toml'
               - 'Makefile'
               - 'deny.toml'
             guards:
@@ -183,7 +184,7 @@ jobs:
         run: cargo run --locked -p xtask -- visual-check --skip-tests
 
       - name: Run oarchat-design-guard and xtask unit tests
-        run: cargo nextest run --locked -p oarchat-design-guard -p xtask
+        run: cargo nextest run --profile ci --locked -p oarchat-design-guard -p xtask
 
   backend-check:
     name: Backend Clippy, Contracts & Unit Tests
@@ -217,9 +218,9 @@ jobs:
 
       - name: Run protocol, license, push-relay, contract snapshot & backend unit tests
         run: |
-          cargo nextest run --locked -p oarchat-protocol -p oarchat-license -p oarchat-push-relay
-          cargo nextest run --locked -p oarchat-server --features require-ops-dist --test contract_snapshots
-          cargo nextest run --locked -p oarchat-server --features require-ops-dist --lib -E 'not test(integration_tests)'
+          cargo nextest run --profile ci --locked -p oarchat-protocol -p oarchat-license -p oarchat-push-relay
+          cargo nextest run --profile ci --locked -p oarchat-server --features require-ops-dist --test contract_snapshots
+          cargo nextest run --profile ci --locked -p oarchat-server --features require-ops-dist --lib -E 'not test(integration_tests)'
 
   backend-integration:
     name: Backend Integration (${{ matrix.shard }})
@@ -280,14 +281,14 @@ jobs:
       - name: Run lib PostgreSQL & Redis integration tests (166+ tests)
         if: matrix.shard == 'lib-db-redis'
         run: >-
-          cargo nextest run --locked --test-threads 4
+          cargo nextest run --profile ci --locked --test-threads 4
           -p oarchat-server --features require-ops-dist --lib
           -E 'test(integration_tests) | test(pubsub_keepalive_preserves_single_delivery_on_live_redis)'
 
       - name: Run E2E integration suites (billing, comm, ops_admin, wave3, wave4)
         if: matrix.shard == 'e2e-suites'
         run: >-
-          cargo nextest run --locked --test-threads 4
+          cargo nextest run --profile ci --locked --test-threads 4
           -p oarchat-server --features require-ops-dist
           --test billing_integration
           --test comm_integration
@@ -334,7 +335,7 @@ jobs:
         run: cargo clippy --locked --manifest-path apps/Cargo.toml --workspace --all-targets -- -D warnings
 
       - name: Run all NSH workspace, contract roundtrip & headless visual parity tests
-        run: cargo nextest run --locked --manifest-path apps/Cargo.toml --workspace
+        run: cargo nextest run --config-file .config/nextest.toml --profile ci --locked --manifest-path apps/Cargo.toml --workspace
 
   wasm-check:
     name: WASM32 Clippy (Protocol & Apps)
