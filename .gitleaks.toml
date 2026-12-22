@@ -4,9 +4,10 @@ title = "OarChat Gitleaks Config"
 useDefault = true
 
 [[allowlists]]
-description = "Compiled Ops Console WASM/JS bundle verified by xtask ops-verify"
+description = "Compiled Ops Console & Web Client WASM/JS bundles verified by xtask ops-verify / web-verify"
 paths = [
     '''^backend/assets/ops_console_dist/''',
+    '''^backend/assets/web_client_dist/''',
 ]
 
 [[allowlists]]
@@ -35,6 +36,16 @@ paths = [
 ]
 regexes = [
     '''-----BEGIN PRIVATE KEY-----\\nMIIB\\n-----END PRIVATE KEY-----''',
+]
+
+[[allowlists]]
+description = "Synthetic 4-byte PEM placeholder stub in ops_console unit test"
+rules = ["private-key"]
+paths = [
+    '''^apps/ops_console/src/lib\.rs$''',
+]
+regexes = [
+    '''-----BEGIN PRIVATE KEY-----MIIEvA-----END PRIVATE KEY-----''',
 ]
 
 [[allowlists]]
