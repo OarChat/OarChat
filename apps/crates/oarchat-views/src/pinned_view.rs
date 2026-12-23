@@ -529,7 +529,10 @@ fn desktop_pinned_context_menu(
         .offset(Points(4.0))
         .margin(Points(8.0))
         .on_press_outside(move |_: &Point<Points>| close())
-        .on_cancel(move |_: &()| close())
+        .on_cancel(move |_: &()| {
+            store.mark_escape_consumed();
+            close();
+        })
         .child(menu)
 }
 

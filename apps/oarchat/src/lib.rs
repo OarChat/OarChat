@@ -5,17 +5,22 @@ pub mod shells;
 use crate::shells::{desktop_island::desktop_island_shell, mobile_hub::mobile_hub_shell};
 use nsh_core::prelude::*;
 use oarchat_core::ParsedOarChatLink as Link;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+use oarchat_nshm::format_desktop_window_title;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-use oarchat_nshm::setup_desktop_tray;
+use oarchat_nshm::{apply_desktop_tray, format_desktop_badge_label};
 use oarchat_nshm::{parse_incoming_deep_link, platform_window_chrome_insets, sync_app_badge};
 use oarchat_ui::{
     ChromeBrightness, OarChatButtonVariant as BtnV, TideAdaptivePalette as P, WindowControlsSide,
     enter_surface_fade, oarchat_brand_mark, oarchat_button, register_oarchat_fonts,
     tide_toast_reactive_for_viewport, ui_col, ui_row,
 };
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+use oarchat_views::DesktopUnreadConversation;
 use oarchat_views::{
-    ActiveOverlay as AO, AuthStage, ClientStore, PendingPostAuthAction, RailView, RightPanel,
-    SettingsSection, active_overlay_layer, auth_screen, command_palette_overlay, settings_view,
+    ActiveOverlay as AO, AuthStage, ClientStore, PendingPostAuthAction, RailView,
+    ReactionPickerAnchor, RightPanel, SettingsSection, active_overlay_layer, auth_screen,
+    command_palette_overlay, settings_view,
 };
 
 macro_rules! st {
@@ -177,7 +182,38 @@ fn platform_window_attributes() -> nsh_core::desktop::WindowAttributes {
         (tb.style, tb.height, tb.controls) = (S::Hidden, Some(px(32.0)), C::App);
         attrs.title_bar = Some(tb);
     }
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    {
+        attrs.title = Some("OarChat".to_string());
+        attrs.min_size = Some(Some(Size::new(
+            px(oarchat_ui::K_DESKTOP_MIN_WINDOW_WIDTH),
+            px(oarchat_ui::K_DESKTOP_MIN_WINDOW_HEIGHT),
+        )));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // macOS HIG: closing the main window hides it into the Dock & menu bar
+        // while keeping WebSocket, notifications, and live unread badges active.
+        attrs.close_on_press = Some(false);
+    }
     attrs
+}
+
+fn detect_runtime_touch() -> bool {
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        true
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        web_sys::window()
+            .and_then(|w| w.match_media("(pointer: coarse)").ok().flatten())
+            .is_some_and(|m| m.matches())
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android", target_arch = "wasm32")))]
+    {
+        false
+    }
 }
 
 fn toast_center_insets(store: ClientStore) -> (f32, f32, f32, f32) {
@@ -233,68 +269,462 @@ fn read_screenshot_scenario() -> Option<String> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-fn sync_desktop_application_menu(store: ClientStore) {
+const OARCHAT_HELP_DOCS_URL: &str = "https://oarchat.com/docs";
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+const OARCHAT_ISSUES_URL: &str = "https://github.com/OarChat/OarChat/issues";
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+fn show_and_focus_window(win: &nsh_core::element::desktop::WindowRef) {
+    win.show();
+    win.focus();
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[derive(Clone, PartialEq, Eq)]
+struct DesktopMenuSnapshot {
+    locale: oarchat_i18n::Locale,
+    authenticated: bool,
+    updater_label: String,
+    rail_view: RailView,
+    settings_open: bool,
+    focus_active: bool,
+    has_unread: bool,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[derive(Clone, PartialEq, Eq)]
+struct DesktopTraySnapshot {
+    locale: oarchat_i18n::Locale,
+    dark_appearance: bool,
+    authenticated: bool,
+    unread_total: u32,
+    unread_mentions: u32,
+    focus_active: bool,
+    focus_until_hm: Option<String>,
+    updater_label: String,
+    top_unreads: Vec<DesktopUnreadConversation>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+fn format_desktop_unread_menu_label(conv: &DesktopUnreadConversation) -> String {
+    let badge = format_desktop_badge_label(conv.unread_count);
+    let prefix = if conv.is_dm { "" } else { "#" };
+    if conv.mention_count > 0 {
+        let m = format_desktop_badge_label(conv.mention_count);
+        format!("{prefix}{} ({badge} · @{m})", conv.name)
+    } else {
+        format!("{prefix}{} ({badge})", conv.name)
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+fn sync_desktop_application_menu(
+    store: ClientStore,
+    win: &nsh_core::element::desktop::WindowRef,
+    snap: &DesktopMenuSnapshot,
+) {
     use nsh_core::desktop::MenuRole as MR;
     use nsh_core::element::desktop::{MenuItem as MI, set_application_menu};
     #[cfg(not(target_os = "macos"))]
     nsh_core::element::desktop::set_menu_bar(nsh_core::desktop::MenuBarMode::AutoHide);
 
-    let item = |k: &str, sc: &str, f: fn(ClientStore)| {
-        MI::new(store.tr(k)).shortcut(sc).on_select(move || {
-            if store.auth_stage.get() == AuthStage::Authenticated {
-                f(store)
-            }
-        })
+    let authed = snap.authenticated;
+    let focus_active = snap.focus_active;
+    let has_unread = snap.has_unread;
+    let show_win = win.clone();
+    let authed_item = |k: &str, sc: &str, f: fn(ClientStore)| {
+        let w = show_win.clone();
+        MI::new(store.tr(k))
+            .shortcut(sc)
+            .disabled(!authed)
+            .on_select(move || {
+                if store.auth_stage.get_untracked() == AuthStage::Authenticated {
+                    show_and_focus_window(&w);
+                    f(store);
+                }
+            })
+    };
+    let rail_item = |k: &str, sc: &str, target: RailView| {
+        let w = show_win.clone();
+        let active = authed && !snap.settings_open && snap.rail_view == target;
+        MI::new(store.tr(k))
+            .shortcut(sc)
+            .disabled(!authed)
+            .checked(active)
+            .on_select(move || {
+                if store.auth_stage.get_untracked() == AuthStage::Authenticated {
+                    show_and_focus_window(&w);
+                    if store.settings_open.get_untracked() {
+                        store.close_settings();
+                    }
+                    store.rail_view.set(target);
+                }
+            })
     };
     let roles = |rs: &[MR]| rs.iter().copied().map(MI::role).collect::<Vec<_>>();
-    let mut app = Vec::new();
-    #[cfg(target_os = "macos")]
-    app.push(MI::role(MR::About));
-    app.push(
-        MI::new(oarchat_views::desktop_updater::desktop_updater_menu_label(
-            store,
-        ))
-        .on_select(move || {
-            oarchat_views::desktop_updater::handle_desktop_updater_menu_select(store);
+
+    #[allow(unused_mut)]
+    let mut file = vec![
+        authed_item("newChannel", "mod+n", handle_shortcut_cmd_n),
+        authed_item("newDirectMessage", "mod+shift+n", |s| {
+            if s.overlay.with_untracked(Option::is_none) {
+                s.overlay.set(Some(AO::StartDirectMessage));
+            }
         }),
-    );
-    app.push(MI::separator());
-    app.extend([
-        item("settings", "mod+,", |s| s.open_settings_index()),
         MI::separator(),
-    ]);
-    #[cfg(target_os = "macos")]
+        authed_item("menuSearchPalette", "mod+k", handle_shortcut_cmd_k),
+        MI::new(store.tr("menuMarkAllRead"))
+            .disabled(!authed || !has_unread)
+            .on_select(move || {
+                if store.mark_all_conversations_read() {
+                    store.show_toast(
+                        store.tr("toastMarkedAllRead"),
+                        oarchat_theme::OpsToastTone::Success,
+                    );
+                }
+            }),
+    ];
+    #[cfg(not(target_os = "macos"))]
     {
-        app.extend(roles(&[MR::Hide, MR::HideOthers, MR::ShowAll]));
-        app.push(MI::separator());
+        let upd_win = win.clone();
+        file.extend([
+            MI::separator(),
+            authed_item("settings", "mod+,", handle_shortcut_cmd_comma),
+            MI::new(snap.updater_label.clone()).on_select(move || {
+                show_and_focus_window(&upd_win);
+                oarchat_views::desktop_updater::handle_desktop_updater_menu_select(store);
+            }),
+            MI::separator(),
+            MI::role(MR::Quit),
+        ]);
     }
-    app.push(MI::role(MR::Quit));
 
     let mut edit = roles(&[MR::Undo, MR::Redo]);
     edit.push(MI::separator());
     edit.extend(roles(&[MR::Cut, MR::Copy, MR::Paste, MR::SelectAll]));
-    let ws = [
-        item("search", "mod+k", ClientStore::toggle_command_palette),
-        item(
+
+    let toggle_focus_win = win.clone();
+    let view_menu = vec![
+        authed_item(
             "sidebarToggleTooltip",
             "mod+\\",
             ClientStore::toggle_channel_sidebar,
         ),
-        item("newChannel", "mod+n", |s| {
-            s.overlay.set(Some(AO::CreateChannel))
+        MI::new(store.tr("menuToggleTheme"))
+            .shortcut("mod+shift+l")
+            .on_select(move || store.toggle_quick_theme()),
+        MI::separator(),
+        MI::new(store.tr("menuToggleFocus"))
+            .shortcut("mod+shift+d")
+            .disabled(!authed)
+            .checked(authed && focus_active)
+            .on_select(move || {
+                if store.auth_stage.get_untracked() == AuthStage::Authenticated {
+                    show_and_focus_window(&toggle_focus_win);
+                    if store.focus_mode.with_untracked(|f| f.active) {
+                        store.clear_focus();
+                    } else {
+                        store.set_focus_duration_mins(60);
+                    }
+                }
+            }),
+        MI::separator(),
+        MI::role(MR::ToggleFullScreen),
+    ];
+
+    let go_menu = vec![
+        rail_item("railHome", "mod+1", RailView::Home),
+        rail_item("railMentions", "mod+2", RailView::Mentions),
+        rail_item("railLater", "mod+3", RailView::Later),
+        rail_item("railThreads", "mod+4", RailView::Threads),
+        rail_item("railFiles", "mod+5", RailView::Files),
+        rail_item("railSaved", "mod+6", RailView::Saved),
+    ];
+
+    let show_from_win_menu = win.clone();
+    let mut win_menu = roles(&[MR::Minimize, MR::Zoom]);
+    win_menu.extend([
+        MI::separator(),
+        MI::new(store.tr("trayShowApp")).on_select(move || {
+            show_and_focus_window(&show_from_win_menu);
+        }),
+        MI::role(MR::Close),
+    ]);
+
+    #[allow(unused_mut)]
+    let mut help_menu = vec![
+        MI::new(store.tr("menuHelpDocs")).on_select(|| {
+            drop(open_url(OARCHAT_HELP_DOCS_URL));
+        }),
+        MI::new(store.tr("menuReleaseNotes")).on_select(|| {
+            drop(open_url(
+                oarchat_views::desktop_updater::GITHUB_RELEASES_URL,
+            ));
+        }),
+        MI::separator(),
+        MI::new(store.tr("menuReportIssue")).on_select(|| {
+            drop(open_url(OARCHAT_ISSUES_URL));
         }),
     ];
-    let mut win = roles(&[MR::Minimize, MR::Zoom, MR::ToggleFullScreen]);
-    win.extend([MI::separator(), MI::role(MR::Close)]);
-    set_application_menu(vec![
-        MI::submenu("OarChat", app),
+    #[cfg(not(target_os = "macos"))]
+    {
+        let about_win = win.clone();
+        help_menu.extend([
+            MI::separator(),
+            MI::new(store.tr("menuAboutApp"))
+                .disabled(!authed)
+                .on_select(move || {
+                    if store.auth_stage.get_untracked() == AuthStage::Authenticated {
+                        show_and_focus_window(&about_win);
+                        store.open_settings_section_direct(SettingsSection::Advanced);
+                    }
+                }),
+        ]);
+    }
+
+    let mut menus = Vec::with_capacity(7);
+    #[cfg(target_os = "macos")]
+    {
+        let upd_win = win.clone();
+        let mut app = vec![
+            MI::role(MR::About),
+            MI::new(snap.updater_label.clone()).on_select(move || {
+                show_and_focus_window(&upd_win);
+                oarchat_views::desktop_updater::handle_desktop_updater_menu_select(store);
+            }),
+            MI::separator(),
+            authed_item("settings", "mod+,", handle_shortcut_cmd_comma),
+            MI::separator(),
+        ];
+        app.extend(roles(&[MR::Hide, MR::HideOthers, MR::ShowAll]));
+        app.push(MI::separator());
+        app.push(MI::role(MR::Quit));
+        menus.push(MI::submenu("OarChat", app));
+    }
+    menus.extend([
+        MI::submenu(store.tr("menuFile"), file),
         MI::submenu(store.tr("edit"), edit),
-        MI::submenu(store.tr("workspaceFallbackName"), ws),
-        MI::submenu(store.tr("menuWindow"), win),
+        MI::submenu(store.tr("menuView"), view_menu),
+        MI::submenu(store.tr("menuGo"), go_menu),
+        MI::submenu(store.tr("menuWindow"), win_menu),
+        MI::submenu(store.tr("menuHelp"), help_menu),
     ]);
+    set_application_menu(menus);
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+fn build_desktop_status_menu(
+    store: ClientStore,
+    win: &nsh_core::element::desktop::WindowRef,
+    snap: &DesktopTraySnapshot,
+    include_quit: bool,
+) -> Vec<nsh_core::element::desktop::MenuItem> {
+    use nsh_core::element::desktop::{MenuItem as MI, quit};
+
+    let authed = snap.authenticated;
+    let status_header = if !authed {
+        store.tr("traySignedOut")
+    } else if snap.focus_active {
+        if let Some(hm) = snap.focus_until_hm.as_deref() {
+            store.tr_args("trayStatusFocusUntil", &[("time", hm)])
+        } else {
+            store.tr("trayStatusFocusActive")
+        }
+    } else if snap.unread_total > 0 {
+        let count_s = format_desktop_badge_label(snap.unread_total);
+        if snap.unread_mentions > 0 {
+            let mentions_s = format_desktop_badge_label(snap.unread_mentions);
+            oarchat_i18n::t_plural(
+                store.locale.get(),
+                "trayStatusUnreadWithMentions",
+                snap.unread_mentions as i64,
+                &[("unread", &count_s), ("mentions", &mentions_s)],
+            )
+        } else {
+            store.tr_args("trayStatusUnread", &[("count", &count_s)])
+        }
+    } else {
+        store.tr("trayStatusAllRead")
+    };
+
+    let show_w = win.clone();
+    let search_w = win.clone();
+    let mut items = vec![
+        MI::new(status_header).disabled(true),
+        MI::separator(),
+        MI::new(store.tr("trayShowApp")).on_select(move || {
+            show_and_focus_window(&show_w);
+        }),
+        MI::new(store.tr("menuSearchPalette"))
+            .disabled(!authed)
+            .on_select(move || {
+                if store.auth_stage.get_untracked() == AuthStage::Authenticated {
+                    show_and_focus_window(&search_w);
+                    if !store.command_palette_open.get_untracked() {
+                        store.toggle_command_palette();
+                    }
+                }
+            }),
+    ];
+
+    if authed && !snap.top_unreads.is_empty() {
+        items.push(MI::separator());
+        items.push(MI::new(store.tr("trayUnreadHeader")).disabled(true));
+        for conv in &snap.top_unreads {
+            let cid = conv.channel_id;
+            let jump_w = win.clone();
+            items.push(
+                MI::new(format_desktop_unread_menu_label(conv)).on_select(move || {
+                    show_and_focus_window(&jump_w);
+                    store.open_conversation_from_desktop_chrome(cid);
+                }),
+            );
+        }
+    }
+
+    if authed {
+        items.push(MI::separator());
+        if snap.focus_active {
+            items.push(MI::new(store.tr("trayFocusDisable")).on_select(move || {
+                store.clear_focus();
+            }));
+        } else {
+            items.push(MI::new(store.tr("trayFocusEnable1h")).on_select(move || {
+                store.set_focus_duration_mins(60);
+            }));
+        }
+        if snap.unread_total > 0 {
+            items.push(MI::new(store.tr("menuMarkAllRead")).on_select(move || {
+                if store.mark_all_conversations_read() {
+                    store.show_toast(
+                        store.tr("toastMarkedAllRead"),
+                        oarchat_theme::OpsToastTone::Success,
+                    );
+                }
+            }));
+        }
+    }
+
+    let upd_w = win.clone();
+    let settings_w = win.clone();
+    items.push(MI::separator());
+    items.push(MI::new(snap.updater_label.clone()).on_select(move || {
+        show_and_focus_window(&upd_w);
+        oarchat_views::desktop_updater::handle_desktop_updater_menu_select(store);
+    }));
+    items.push(
+        MI::new(store.tr("settings"))
+            .disabled(!authed)
+            .on_select(move || {
+                if store.auth_stage.get_untracked() == AuthStage::Authenticated {
+                    show_and_focus_window(&settings_w);
+                    store.open_settings_index();
+                }
+            }),
+    );
+    if include_quit {
+        items.push(MI::separator());
+        items.push(MI::new(store.tr("trayQuitApp")).on_select(quit));
+    }
+    items
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+fn format_desktop_tray_tooltip(store: ClientStore, snap: &DesktopTraySnapshot) -> String {
+    if !snap.authenticated {
+        return "OarChat".to_string();
+    }
+    if snap.focus_active {
+        return store.tr("trayTooltipFocus");
+    }
+    if snap.unread_total > 0 {
+        let count_s = format_desktop_badge_label(snap.unread_total);
+        if snap.unread_mentions > 0 {
+            let mentions_s = format_desktop_badge_label(snap.unread_mentions);
+            return oarchat_i18n::t_plural(
+                store.locale.get(),
+                "trayTooltipUnreadWithMentions",
+                snap.unread_mentions as i64,
+                &[("unread", &count_s), ("mentions", &mentions_s)],
+            );
+        }
+        return store.tr_args("trayTooltipUnread", &[("count", &count_s)]);
+    }
+    "OarChat".to_string()
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+fn sync_desktop_tray_and_dock(
+    store: ClientStore,
+    win: &nsh_core::element::desktop::WindowRef,
+    snap: &DesktopTraySnapshot,
+) {
+    let tooltip = format_desktop_tray_tooltip(store, snap);
+    let tray_menu = build_desktop_status_menu(store, win, snap, true);
+    let click_win = win.clone();
+    apply_desktop_tray(
+        &tooltip,
+        if snap.authenticated {
+            snap.unread_total
+        } else {
+            0
+        },
+        if snap.authenticated {
+            snap.unread_mentions
+        } else {
+            0
+        },
+        snap.authenticated && snap.focus_active,
+        tray_menu,
+        move || {
+            show_and_focus_window(&click_win);
+        },
+    );
+    #[cfg(target_os = "macos")]
+    {
+        // macOS appends system Options / Show All Windows / Hide / Quit below Dock items.
+        let dock_menu = build_desktop_status_menu(store, win, snap, false);
+        nsh_core::element::desktop::set_dock_menu(dock_menu);
+    }
+}
+
+fn is_auth_boot_cancelling_deep_link(parsed: &Link) -> bool {
+    matches!(
+        parsed,
+        Link::MagicLink { .. }
+            | Link::OAuthCallback { .. }
+            | Link::OAuthError { .. }
+            | Link::SsoCallback { .. }
+            | Link::SsoError { .. }
+            | Link::ResetPassword { .. }
+    )
+}
+
+fn resolve_leading_chrome_inset(
+    chrome: &oarchat_ui::WindowChromeInsets,
+    bar_left: f32,
+    window_mode: Option<nsh_core::desktop::WindowMode>,
+    default_leading_inset: f32,
+) -> Option<f32> {
+    if chrome.controls_side != WindowControlsSide::Leading {
+        return (bar_left > 0.0).then_some(bar_left);
+    }
+    if window_mode == Some(nsh_core::desktop::WindowMode::FullScreen) {
+        Some(0.0)
+    } else if bar_left > 0.0 {
+        Some(bar_left)
+    } else {
+        Some(default_leading_inset)
+    }
 }
 
 fn handle_deep_link(store: ClientStore, parsed: Link) -> bool {
+    // If cold-start landed directly on an authentication exchange / error / reset deep
+    // link while an unauthenticated boot restore is in flight, cancel the speculative
+    // restore so its late 401/200 cannot race or wipe the flow on Web or Native.
+    if is_auth_boot_cancelling_deep_link(&parsed) {
+        store.cancel_inflight_boot_restore_for_auth_deep_link();
+    }
     match parsed {
         Link::Invite {
             code,
@@ -386,6 +816,15 @@ fn handle_deep_link(store: ClientStore, parsed: Link) -> bool {
             oarchat_views::live_api_ext::complete_sso_callback(store, code, state);
             false
         }
+        Link::SsoError {
+            error,
+            state,
+            server_origin: _,
+        } => {
+            oarchat_views::live_api_ext::hydrate_pending_auth_flows_from_session(store);
+            oarchat_views::live_api_ext::handle_sso_error(store, error, state);
+            false
+        }
         Link::Register {
             plan,
             server_origin,
@@ -447,39 +886,189 @@ fn handle_deep_link(store: ClientStore, parsed: Link) -> bool {
     }
 }
 
-fn wire_live_runtime(store: ClientStore) {
+fn wire_live_runtime(
+    store: ClientStore,
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    main_win: nsh_core::element::desktop::WindowRef,
+) {
     #[cfg(target_os = "android")]
     spawn(async move {
         let _ = run_on_main_thread(oarchat_nshm::enable_high_refresh_rate_display).await;
     });
     oarchat_views::wire_system_locale_sync(store);
-    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-    effect(move || {
-        let _ = store.locale.get();
-        setup_desktop_tray(
-            "OarChat",
-            &store.tr("trayShowApp"),
-            &store.tr("trayQuitApp"),
-        );
-    });
     oarchat_views::desktop_updater::wire_desktop_updater(store);
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-    effect(move || {
-        let _ = store.locale.get();
-        let _ = store.desktop_update_state.get();
-        sync_desktop_application_menu(store);
-    });
+    {
+        let focus_sync_win = main_win.clone();
+        effect(move || {
+            let is_focused = focus_sync_win
+                .state()
+                .is_none_or(|st| st.focused && st.visible && !st.minimized);
+            if store.desktop_window_focused.get_untracked() != is_focused {
+                store.desktop_window_focused.set(is_focused);
+            }
+        });
+        let reopen_win = main_win.clone();
+        nsh_core::element::desktop::on_reopen(move || {
+            show_and_focus_window(&reopen_win);
+        });
+        #[cfg(target_os = "macos")]
+        {
+            let close_win = main_win.clone();
+            main_win.on_close_press(move |reason| {
+                if reason == nsh_core::desktop::CloseReason::System {
+                    close_win.close();
+                } else {
+                    if store.auth_stage.get_untracked() == AuthStage::Authenticated {
+                        store.persist_boot_snapshot();
+                    }
+                    store.desktop_window_focused.set(false);
+                    close_win.hide();
+                }
+            });
+        }
+        let focus_cb_win = main_win.clone();
+        main_win.on_focus_change(move |focused| {
+            let visible_and_focused = focused
+                && focus_cb_win
+                    .state()
+                    .is_none_or(|st| st.visible && !st.minimized);
+            store.desktop_window_focused.set(visible_and_focused);
+            if visible_and_focused {
+                store.mark_active_channel_read_if_visible();
+            }
+        });
+        let attn_win = main_win.clone();
+        let last_attn: Stored<u64> = stored(0);
+        effect(move || {
+            let seq = store.desktop_attention_seq.get();
+            let prev = last_attn.replace(seq);
+            if seq > 0 && seq != prev {
+                attn_win.request_attention(false);
+            }
+        });
+
+        let menu_snap = computed(move || {
+            let authenticated = store.auth_stage.get() == AuthStage::Authenticated;
+            let locale = store.locale.get();
+            let _ = store.desktop_update_state.get();
+            let updater_label = oarchat_views::desktop_updater::desktop_updater_menu_label(store);
+            let rail_view = store.rail_view.get();
+            let settings_open = store.settings_open.get();
+            let focus_active = store.focus_mode.with(|f| f.active);
+            let has_unread = authenticated && store.desktop_badge_count() > 0;
+            DesktopMenuSnapshot {
+                locale,
+                authenticated,
+                updater_label,
+                rail_view,
+                settings_open,
+                focus_active,
+                has_unread,
+            }
+        });
+        let menu_win = main_win.clone();
+        effect(move || {
+            let snap = menu_snap.get();
+            sync_desktop_application_menu(store, &menu_win, &snap);
+        });
+
+        let tray_snap = computed(move || {
+            let authenticated = store.auth_stage.get() == AuthStage::Authenticated;
+            let locale = store.locale.get();
+            let dark_appearance = nsh_core::prelude::dark();
+            let _ = store.desktop_update_state.get();
+            let updater_label = oarchat_views::desktop_updater::desktop_updater_menu_label(store);
+            let focus = store.focus_mode.get();
+            let focus_until_hm = focus
+                .until
+                .map(oarchat_core::FocusModeState::format_until_hm);
+            let summary = if authenticated {
+                store.unread_summary_memo.get()
+            } else {
+                Default::default()
+            };
+            let top_unreads = if authenticated {
+                store.desktop_unread_conversations(5)
+            } else {
+                Vec::new()
+            };
+            DesktopTraySnapshot {
+                locale,
+                dark_appearance,
+                authenticated,
+                unread_total: summary.desktop_badge_count,
+                unread_mentions: summary.unread_mentions,
+                focus_active: focus.active,
+                focus_until_hm,
+                updater_label,
+                top_unreads,
+            }
+        });
+        let tray_win = main_win.clone();
+        effect(move || {
+            let snap = tray_snap.get();
+            sync_desktop_tray_and_dock(store, &tray_win, &snap);
+        });
+    }
     oarchat_views::local_cache::bootstrap_local_cache_and_migrate();
 
+    // Auto-clear active channel unread badge when returning from Settings or another rail view.
+    effect(move || {
+        let rail = store.rail_view.get();
+        let settings = store.settings_open.get();
+        if rail == RailView::Home && !settings {
+            store.mark_active_channel_read_if_visible();
+        }
+    });
+
     let last_badge: Stored<Option<u32>> = stored(None);
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    let title_win = main_win.clone();
     effect(move || {
         let next = if store.auth_stage.get() == AuthStage::Authenticated {
-            store.total_unread()
+            store.desktop_badge_count()
         } else {
             0
         };
         if last_badge.with(|slot| (*slot != Some(next)).then(|| *slot = Some(next)).is_some()) {
             sync_app_badge(next);
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            {
+                let mut attrs = nsh_core::desktop::WindowAttributes::default();
+                attrs.title = Some(format_desktop_window_title(next, true));
+                title_win.set(attrs);
+            }
+        }
+    });
+    let notif_perm_requested: Stored<bool> = stored(false);
+    effect(move || {
+        let authed = store.auth_stage.get() == AuthStage::Authenticated;
+        let enabled = store.desktop_notifications_enabled.get();
+        if !authed {
+            notif_perm_requested.replace(false);
+            return;
+        }
+        if enabled
+            && !notif_perm_requested.with(|flag| {
+                let prev = *flag;
+                *flag = true;
+                prev
+            })
+        {
+            oarchat_views::live_api_ext::ensure_os_notification_permission(store);
+        }
+    });
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    let deep_link_win = main_win.clone();
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    let notif_win = main_win;
+    spawn(async move {
+        loop {
+            let notif_id = nsh_core::prelude::next_notification_press().await;
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+            show_and_focus_window(&notif_win);
+            let _ = store.handle_notification_press(&notif_id);
         }
     });
     oarchat_views::live_api_ext::hydrate_pending_auth_flows_from_session(store);
@@ -498,19 +1087,6 @@ fn wire_live_runtime(store: ClientStore) {
                     };
                     let _ =
                         hist.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(clean));
-                }
-                // If cold-start landed directly on an authentication exchange / error / reset
-                // deep link while an unauthenticated `POST /v1/auth/web-refresh` is in flight,
-                // cancel the speculative restore so its late 401/200 cannot race or wipe the flow.
-                if matches!(
-                    parsed,
-                    Link::MagicLink { .. }
-                        | Link::OAuthCallback { .. }
-                        | Link::OAuthError { .. }
-                        | Link::SsoCallback { .. }
-                        | Link::ResetPassword { .. }
-                ) {
-                    store.cancel_inflight_boot_restore_for_auth_deep_link();
                 }
                 if handle_deep_link(store, parsed)
                     && store.live_mode.get_untracked()
@@ -532,21 +1108,21 @@ fn wire_live_runtime(store: ClientStore) {
     }
     spawn(async move {
         loop {
-            if let Some(p) = parse_incoming_deep_link(&next_url_scheme_open().await)
-                && handle_deep_link(store, p)
-                && store.live_mode.get_untracked()
-                && store.auth_stage.get_untracked() != AuthStage::Authenticated
-            {
-                oarchat_views::live_api_ext::fetch_auth_providers(store);
+            if let Some(p) = parse_incoming_deep_link(&next_url_scheme_open().await) {
+                #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+                show_and_focus_window(&deep_link_win);
+                if handle_deep_link(store, p)
+                    && store.live_mode.get_untracked()
+                    && store.auth_stage.get_untracked() != AuthStage::Authenticated
+                {
+                    oarchat_views::live_api_ext::fetch_auth_providers(store);
+                }
             }
         }
     });
     effect(move || {
         let (mut next, mut chg) = (store.viewport.get_untracked(), false);
-        let (touch, rm) = (
-            cfg!(any(target_os = "ios", target_os = "android")),
-            reduce_motion(),
-        );
+        let (touch, rm) = (detect_runtime_touch(), reduce_motion());
         if (next.is_touch, next.reduce_motion) != (touch, rm) {
             (next.is_touch, next.reduce_motion, chg) = (touch, rm, true);
         }
@@ -556,12 +1132,15 @@ fn wire_live_runtime(store: ClientStore) {
             }
         };
         let win_sz = window();
+        let win_state = nsh_core::element::desktop::window_state();
         let sw = win_sz.width.0;
         let sh = win_sz.height.0;
         let w = if sw.is_finite() && sw > 0.0 {
             sw
         } else {
-            nsh_core::element::desktop::window_state().map_or(next.width, |s| s.bounds.size.width.0)
+            win_state
+                .as_ref()
+                .map_or(next.width, |s| s.bounds.size.width.0)
         };
         if w.is_finite() && w > 0.0 {
             upd(&mut next.width, w);
@@ -569,7 +1148,8 @@ fn wire_live_runtime(store: ClientStore) {
         let h = if sh.is_finite() && sh > 0.0 {
             sh
         } else {
-            nsh_core::element::desktop::window_state()
+            win_state
+                .as_ref()
                 .map_or(store.viewport_height.get_untracked(), |s| {
                     s.bounds.size.height.0
                 })
@@ -579,8 +1159,13 @@ fn wire_live_runtime(store: ClientStore) {
             safe_area(),
             reserved_regions(),
         );
-        if bar.left.0 > 0.0 {
-            upd(&mut next.chrome.top_leading_inset, bar.left.0);
+        if let Some(leading) = resolve_leading_chrome_inset(
+            &next.chrome,
+            bar.left.0,
+            win_state.as_ref().map(|s| s.mode),
+            platform_window_chrome_insets().top_leading_inset,
+        ) {
+            upd(&mut next.chrome.top_leading_inset, leading);
         }
         if bar.top.0 > 0.0 {
             upd(&mut next.chrome.titlebar_height, bar.top.0);
@@ -613,24 +1198,176 @@ fn wire_live_runtime(store: ClientStore) {
     });
 }
 
+fn handle_shortcut_cmd_k(s: ClientStore) {
+    if s.command_palette_open.get_untracked() || s.overlay.with_untracked(Option::is_none) {
+        s.toggle_command_palette();
+    }
+}
+
+fn handle_shortcut_cmd_comma(s: ClientStore) {
+    if s.overlay.with_untracked(Option::is_none) {
+        s.open_settings_index();
+    }
+}
+
+fn handle_shortcut_cmd_n(s: ClientStore) {
+    if s.overlay.with_untracked(Option::is_none) {
+        s.open_create_channel(None);
+    }
+}
+
+fn can_trigger_composer_upload_shortcut(s: ClientStore) -> bool {
+    !s.viewport_flags_memo.get_untracked().is_compact_shell
+        && s.rail_view.get_untracked() == RailView::Home
+        && !s.settings_open.get_untracked()
+        && !s.command_palette_open.get_untracked()
+        && s.editing_message_id.get_untracked().is_none()
+        && s.inline_editing_message_id.get_untracked().is_none()
+        && s.thread_editing_message_id.get_untracked().is_none()
+        && !s.composer_composing.get_untracked()
+        && !s.inline_edit_composing.get_untracked()
+        && !s.thread_composing.get_untracked()
+        && s.overlay.with_untracked(Option::is_none)
+}
+
+fn handle_global_escape(store: ClientStore) {
+    if store.is_escape_consumed_untracked() {
+        return;
+    }
+    first_if!(
+        store.overlay.with_untracked(Option::is_some) => {},
+        store.command_palette_open.get() => {
+            store.mark_escape_consumed();
+            if store.command_palette_filter_menu_open.get_untracked() != 0 {
+                store.command_palette_filter_menu_open.set(0);
+            } else {
+                store.close_command_palette();
+            }
+        },
+        store.composer_composing.get()
+            || store.inline_edit_composing.get()
+            || store.thread_composing.get() => {},
+        store.composer_popup_open.get() => {},
+        store.composer_plus_menu_open.get() => store.composer_plus_menu_open.set(false),
+        store.composer_emoji_open.get() => store.composer_emoji_open.set(false),
+        store.thread_emoji_open.get() => {
+            store.thread_emoji_open.set(false);
+            store.emoji_picker_for_thread.set(false);
+        },
+        store.reaction_picker_anchor.get() != ReactionPickerAnchor::None => {
+            store.dismiss_anchored_reaction_picker();
+        },
+        store.image_context_menu_key.get().is_some() => {
+            store.mark_escape_consumed();
+            store.image_context_menu_key.set(None);
+        },
+        store.link_context_menu_key.get().is_some() => {
+            store.mark_escape_consumed();
+            store.link_context_menu_key.set(None);
+        },
+        store.context_menu_message_id.get().is_some() => {
+            store.mark_escape_consumed();
+            store.hover_menu_open.set(false);
+            store.context_menu_message_id.set(None);
+            store.context_menu_in_thread.set(false);
+        },
+        store.workspace_menu_open.get() => store.workspace_menu_open.set(false),
+        store.channel_notify_menu_open.get() => store.channel_notify_menu_open.set(false),
+        store.settings_open.get() => {
+            let vf = store.viewport_flags_memo.get_untracked();
+            let single_col = vf.is_compact_shell
+                || (vf.is_touch
+                    && vf.fold_kind != oarchat_ui::FoldPostureKind::BookVertical
+                    && store.viewport.get_untracked().width
+                        < oarchat_ui::K_COMPACT_SHELL_BREAKPOINT);
+            if single_col && store.mobile_settings_detail_open.get() {
+                store.back_from_mobile_settings_detail();
+            } else {
+                store.close_settings();
+            }
+        },
+        store.inline_editing_message_id.get().is_some() => store.cancel_inline_edit(),
+        store.thread_editing_message_id.get().is_some() => store.cancel_thread_editing(),
+        store.editing_message_id.get().is_some() => store.cancel_editing_in_composer(),
+        store.active_reply_target().is_some() => store.clear_reply_target(None),
+        store.pad_sidebar_drawer_open.get() => store.close_pad_sidebar_drawer(),
+        store.right_panel.get() != RightPanel::None => store.right_panel.set(RightPanel::None),
+    )
+}
+
+fn handle_modal_back_press(store: ClientStore, compact_shell: bool) -> bool {
+    if store.overlay.with_untracked(Option::is_some) {
+        let _ = store.request_cancel_active_overlay();
+        return true;
+    }
+    if store.command_palette_filter_menu_open.get_untracked() != 0 {
+        store.command_palette_filter_menu_open.set(0);
+        return true;
+    }
+    if !compact_shell && store.command_palette_open.get_untracked() {
+        store.close_command_palette();
+        return true;
+    }
+    if store.pad_sidebar_drawer_open.get_untracked() {
+        store.close_pad_sidebar_drawer();
+        return true;
+    }
+    if store.composer_plus_menu_open.get_untracked() {
+        store.composer_plus_menu_open.set(false);
+        return true;
+    }
+    if store.composer_emoji_open.get_untracked() {
+        store.composer_emoji_open.set(false);
+        return true;
+    }
+    if store.thread_emoji_open.get_untracked() {
+        store.thread_emoji_open.set(false);
+        store.emoji_picker_for_thread.set(false);
+        return true;
+    }
+    if store.reaction_picker_anchor.get_untracked() != ReactionPickerAnchor::None {
+        store.dismiss_anchored_reaction_picker();
+        return true;
+    }
+    if store.workspace_menu_open.get_untracked() {
+        store.workspace_menu_open.set(false);
+        return true;
+    }
+    if store.channel_notify_menu_open.get_untracked() {
+        store.channel_notify_menu_open.set(false);
+        return true;
+    }
+    if store.image_context_menu_key.with_untracked(Option::is_some) {
+        store.image_context_menu_key.set(None);
+        return true;
+    }
+    if store.link_context_menu_key.with_untracked(Option::is_some) {
+        store.link_context_menu_key.set(None);
+        return true;
+    }
+    if store
+        .context_menu_message_id
+        .with_untracked(Option::is_some)
+    {
+        store.hover_menu_open.set(false);
+        store.context_menu_message_id.set(None);
+        store.context_menu_in_thread.set(false);
+        return true;
+    }
+    false
+}
+
 fn bind_global_shortcuts(store: ClientStore) {
     let sc = [
         (
             ["cmd+k", "ctrl+k"],
-            ClientStore::toggle_command_palette as fn(ClientStore),
+            handle_shortcut_cmd_k as fn(ClientStore),
         ),
         (["cmd+\\", "ctrl+\\"], ClientStore::toggle_channel_sidebar),
-        (["cmd+,", "ctrl+,"], |s| s.open_settings_index()),
-        (["cmd+n", "ctrl+n"], |s| {
-            s.overlay.set(Some(AO::CreateChannel))
-        }),
+        (["cmd+,", "ctrl+,"], handle_shortcut_cmd_comma),
+        (["cmd+n", "ctrl+n"], handle_shortcut_cmd_n),
         (["cmd+u", "ctrl+u"], |s| {
-            if !s.viewport_flags_memo.get_untracked().is_compact_shell
-                && s.rail_view.get_untracked() == RailView::Home
-                && !s.settings_open.get_untracked()
-                && !s.command_palette_open.get_untracked()
-                && s.overlay.with_untracked(Option::is_none)
-            {
+            if can_trigger_composer_upload_shortcut(s) {
                 s.composer_plus_menu_open.set(false);
                 oarchat_views::trigger_composer_pick_files(s);
             }
@@ -652,52 +1389,7 @@ fn bind_global_shortcuts(store: ClientStore) {
             pass_through: true,
             ..Default::default()
         },
-        move |_: &str| {
-            if store.is_escape_consumed_untracked() {
-                return;
-            }
-            first_if!(
-                store.overlay.with_untracked(Option::is_some) => {},
-                store.command_palette_open.get() => {
-                    store.mark_escape_consumed();
-                    if store.command_palette_filter_menu_open.get_untracked() != 0 {
-                        store.command_palette_filter_menu_open.set(0);
-                    } else {
-                        store.close_command_palette();
-                    }
-                },
-                store.composer_composing.get()
-                    || store.inline_edit_composing.get()
-                    || store.thread_composing.get() => {},
-                store.composer_popup_open.get() => {},
-                store.composer_plus_menu_open.get() => store.composer_plus_menu_open.set(false),
-                store.composer_emoji_open.get() => store.composer_emoji_open.set(false),
-                store.thread_emoji_open.get() => {
-                    store.thread_emoji_open.set(false);
-                    store.emoji_picker_for_thread.set(false);
-                },
-                store.inline_editing_message_id.get().is_some() => store.cancel_inline_edit(),
-                store.editing_message_id.get().is_some() => store.cancel_editing_in_composer(),
-                store.active_reply_target().is_some() => store.clear_reply_target(None),
-                store.workspace_menu_open.get() => store.workspace_menu_open.set(false),
-                store.channel_notify_menu_open.get() => store.channel_notify_menu_open.set(false),
-                store.context_menu_message_id.get().is_some() => { store.hover_menu_open.set(false); store.context_menu_message_id.set(None) },
-                store.settings_open.get() => {
-                    let single_col = store.viewport_flags_memo.get_untracked().is_compact_shell
-                        || (store.fold_geometry.get_untracked().kind()
-                            != oarchat_ui::FoldPostureKind::BookVertical
-                            && store.viewport.get_untracked().width
-                                < oarchat_ui::K_COMPACT_SHELL_BREAKPOINT);
-                    if single_col && store.mobile_settings_detail_open.get() {
-                        store.back_from_mobile_settings_detail();
-                    } else {
-                        store.close_settings();
-                    }
-                },
-                store.pad_sidebar_drawer_open.get() => store.close_pad_sidebar_drawer(),
-                store.right_panel.get() != RightPanel::None => store.right_panel.set(RightPanel::None),
-            )
-        },
+        move |_: &str| handle_global_escape(store),
     );
 }
 
@@ -868,7 +1560,7 @@ pub fn oarchat_root_with_scenario(scenario: Option<&str>) -> View {
     }
     let mut vp = store.viewport.get();
     if scenario.is_none() {
-        let touch = cfg!(any(target_os = "ios", target_os = "android"));
+        let touch = detect_runtime_touch();
         vp.is_touch = touch;
         vp.reduce_motion = reduce_motion();
         let win_sz = window();
@@ -899,8 +1591,14 @@ pub fn oarchat_root_with_scenario(scenario: Option<&str>) -> View {
         if !touch {
             vp.chrome = platform_window_chrome_insets();
             let bar = nsh_core::element::desktop::title_bar();
-            if bar.left.0 > 0.0 {
-                vp.chrome.top_leading_inset = bar.left.0;
+            let win_mode = nsh_core::element::desktop::window_state().map(|s| s.mode);
+            if let Some(leading) = resolve_leading_chrome_inset(
+                &vp.chrome,
+                bar.left.0,
+                win_mode,
+                platform_window_chrome_insets().top_leading_inset,
+            ) {
+                vp.chrome.top_leading_inset = leading;
             }
             if bar.top.0 > 0.0 {
                 vp.chrome.titlebar_height = bar.top.0;
@@ -986,21 +1684,18 @@ pub fn oarchat_root_with_scenario(scenario: Option<&str>) -> View {
         });
         if is_active && !was_active {
             oarchat_views::local_cache::flush_pending_credential_save_if_needed();
+            if store.notification_permission_denied.get_untracked()
+                && store.desktop_notifications_enabled.get_untracked()
+            {
+                store.refresh_notification_permission();
+            }
             if store.needs_session_restore_untracked() {
                 oarchat_views::live_api::restore_saved_session_if_any(store);
             } else if store.is_live_connected_untracked() {
                 oarchat_views::local_cache::flush_offline_outbox(store);
+                oarchat_views::live_api::on_app_foreground_resume(store);
             }
-            let thread_visible = store.right_panel.get_untracked() == RightPanel::Thread
-                || store.rail_view.get_untracked() == RailView::Threads;
-            if thread_visible
-                && let Some(pid) = store.active_thread_root_id.get_untracked()
-                && store
-                    .thread_unread_counts
-                    .with_untracked(|m| m.get(&pid).copied().unwrap_or(0) > 0)
-            {
-                oarchat_views::live_api_ext::mark_thread_read(store, pid);
-            }
+            store.mark_active_channel_read_if_visible();
         } else if !is_active && was_active {
             if store.auth_stage.get_untracked() == AuthStage::Authenticated {
                 store.persist_boot_snapshot();
@@ -1010,7 +1705,13 @@ pub fn oarchat_root_with_scenario(scenario: Option<&str>) -> View {
         }
     });
     if scenario.is_none() {
-        wire_live_runtime(store);
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        let main_win = nsh_core::element::desktop::current_window();
+        wire_live_runtime(
+            store,
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+            main_win,
+        );
     } else {
         // Keep `fold_geometry` reactive to NSH `reserved_regions()` in scenario/Headless runs
         // whenever `set_environment(|env| env.reserved_regions = ...)` updates fold regions.
@@ -1148,9 +1849,10 @@ pub fn oarchat_root_with_scenario(scenario: Option<&str>) -> View {
                 store.overlay.with_untracked(Option::is_some) => { let _ = store.request_cancel_active_overlay(); },
                 store.command_palette_open.get() => store.close_command_palette(),
                 store.settings_open.get() => {
-                    let single_col = store.viewport_flags_memo.get_untracked().is_compact_shell
-                        || (store.fold_geometry.get_untracked().kind()
-                            != oarchat_ui::FoldPostureKind::BookVertical
+                    let vf = store.viewport_flags_memo.get_untracked();
+                    let single_col = vf.is_compact_shell
+                        || (vf.is_touch
+                            && vf.fold_kind != oarchat_ui::FoldPostureKind::BookVertical
                             && store.viewport.get_untracked().width
                                 < oarchat_ui::K_COMPACT_SHELL_BREAKPOINT);
                     if single_col && store.mobile_settings_detail_open.get() {
@@ -1171,58 +1873,21 @@ pub fn oarchat_root_with_scenario(scenario: Option<&str>) -> View {
             || store.workspace_menu_open.get()
             || store.pad_sidebar_drawer_open.get()
             || store.channel_notify_menu_open.get()
+            || store.image_context_menu_key.with(Option::is_some)
+            || store.link_context_menu_key.with(Option::is_some)
             || store.context_menu_message_id.with(Option::is_some)
             || store.command_palette_filter_menu_open.get() != 0
+            || store.composer_plus_menu_open.get()
             || store.composer_emoji_open.get()
             || store.thread_emoji_open.get()
+            || store.reaction_picker_anchor.get() != ReactionPickerAnchor::None
             || (!compact_shell.get() && store.command_palette_open.get())
     });
     let modal_back_handler = when(
         move || has_modal_back_trap.get(),
         move || {
             nsh_core::element::on_back_press(move || {
-                if store.overlay.with_untracked(Option::is_some) {
-                    let _ = store.request_cancel_active_overlay();
-                    return true;
-                }
-                if store.command_palette_filter_menu_open.get_untracked() != 0 {
-                    store.command_palette_filter_menu_open.set(0);
-                    return true;
-                }
-                if !compact_shell.get_untracked() && store.command_palette_open.get_untracked() {
-                    store.close_command_palette();
-                    return true;
-                }
-                if store.pad_sidebar_drawer_open.get_untracked() {
-                    store.close_pad_sidebar_drawer();
-                    return true;
-                }
-                if store.composer_emoji_open.get_untracked() {
-                    store.composer_emoji_open.set(false);
-                    return true;
-                }
-                if store.thread_emoji_open.get_untracked() {
-                    store.thread_emoji_open.set(false);
-                    store.emoji_picker_for_thread.set(false);
-                    return true;
-                }
-                if store.workspace_menu_open.get_untracked() {
-                    store.workspace_menu_open.set(false);
-                    return true;
-                }
-                if store.channel_notify_menu_open.get_untracked() {
-                    store.channel_notify_menu_open.set(false);
-                    return true;
-                }
-                if store
-                    .context_menu_message_id
-                    .with_untracked(Option::is_some)
-                {
-                    store.hover_menu_open.set(false);
-                    store.context_menu_message_id.set(None);
-                    return true;
-                }
-                false
+                handle_modal_back_press(store, compact_shell.get_untracked())
             });
             view().w(px(0.0)).h(px(0.0))
         },
@@ -1307,7 +1972,7 @@ mod tests {
             expected_layout.channel_width,
             sidebar_bounds.size.width.0
         );
-        // Clicking the single workspace monogram opens the 220pt Flutter-matched Workspace Switcher popover
+        // Clicking the single workspace monogram opens the 288pt Quiet Precision Workspace Switcher popover
         app.press("id:rail-ws-active")
             .expect("open workspace switcher menu from rail monogram");
         app.wait_for("id:workspace-menu-popover")
@@ -1319,8 +1984,8 @@ mod tests {
             .expect("workspace menu popover bounds")
             .bounds;
         assert!(
-            (menu_bounds.size.width.0 - 220.0).abs() <= 0.5,
-            "workspace menu popover width must match Flutter 220pt +/- 0.5pt, got {}",
+            (menu_bounds.size.width.0 - 288.0).abs() <= 0.5,
+            "workspace menu popover width must be 288pt +/- 0.5pt, got {}",
             menu_bounds.size.width.0
         );
         app.wait_for("重命名工作区")
@@ -2787,11 +3452,22 @@ mod tests {
                 "OAuthCallback must exchange against the initiating API origin"
             );
             assert!(
-                store.pending_oauth_pkce.with_untracked(Option::is_some),
-                "OAuthCallback must not wipe pending_oauth_pkce before exchange"
+                store.auth_loading.get_untracked()
+                    && !store.auth_status_banner_is_error.get_untracked(),
+                "OAuthCallback must match pending PKCE against initiating origin and start exchange without error"
+            );
+            assert!(
+                store.pending_oauth_pkce.with_untracked(Option::is_none),
+                "V6: OAuthCallback must atomically consume pending_oauth_pkce before spawning exchange so duplicate callbacks cannot double-exchange"
             );
 
             // OAuthError deep link clears matching PKCE and returns cleanly to SignIn.
+            store.auth_loading.set(false);
+            store.pending_oauth_pkce.set(Some((
+                "google".into(),
+                "00000000-0000-4000-8000-000000057a7f".into(),
+                "verifier-keep".into(),
+            )));
             store.auth_stage.set(AuthStage::Register);
             assert!(!handle_deep_link(
                 store,
@@ -9403,6 +10079,721 @@ mod tests {
         assert!(
             texts.contains(&"compact=true rp=None chat=true thread=false"),
             "jump_to_message must close Thread panel when jumping to another root message on 800x390 landscape phone (got {texts:?})"
+        );
+    }
+
+    #[test]
+    fn desktop_narrow_window_keeps_continuous_island_seamless_sidebar_and_folded_header() {
+        // 1. Desktop window attributes enforce native 520x520 minimum window size.
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        {
+            let attrs = platform_window_attributes();
+            assert_eq!(
+                attrs.min_size,
+                Some(Some(Size::new(px(520.0), px(520.0)))),
+                "desktop window must enforce 520x520 min_size"
+            );
+        }
+
+        // 2. macOS 560x680 narrow companion desktop stays on desktop_island_shell (never mobile_hub_shell),
+        //    folds Members/Pinned/Notify into the `...` popover, opens a flush seamless canvas sidebar
+        //    beside the 78pt Rail (y=0, full height, width=232pt) with an island-clipped warm veil,
+        //    and opens centered Desktop Command Palette on Cmd+K/Search.
+        #[component]
+        fn MacNarrowDesktopFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 560.0,
+                is_touch: false,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: oarchat_ui::WindowChromeInsets::macos_windowed(69.0),
+            });
+            let surface = dynamic(move || {
+                if store.viewport_flags_memo.get().is_compact_shell {
+                    mobile_hub_shell(store).key("mob")
+                } else {
+                    desktop_island_shell(store).key("desk")
+                }
+            });
+            view().relative().size_full().child(surface).child(when(
+                move || store.command_palette_open.get(),
+                move || command_palette_overlay(store),
+            ))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<MacNarrowDesktopFixture>());
+        cfg.viewport = Size::new(Points(560.0), Points(680.0));
+        let mut app = Headless::start(cfg).expect("start MacNarrowDesktopFixture");
+
+        app.wait_for("id:desktop-island-shell")
+            .expect("560pt macOS desktop must stay on desktop_island_shell");
+        assert!(
+            app.screen()
+                .layout("id:mobile-hub-shell")
+                .unwrap()
+                .is_none(),
+            "560pt macOS desktop must never drop into mobile_hub_shell"
+        );
+        assert!(
+            app.screen()
+                .layout("id:desktop-channel-sidebar")
+                .unwrap()
+                .is_none(),
+            "560pt desktop auto-collapses channel sidebar into drawer"
+        );
+        app.wait_for("id:header-btn-sidebar-toggle")
+            .expect("560pt desktop header exposes sidebar toggle button");
+
+        // Compact desktop header folds Members/Pinned/Notify into `...` while preserving Search & More.
+        assert!(
+            app.screen()
+                .layout("id:header-btn-members")
+                .unwrap()
+                .is_none(),
+            "560pt desktop header must fold inline members button into More menu"
+        );
+        app.wait_for("id:header-btn-search")
+            .expect("560pt desktop header keeps Search button");
+        app.wait_for("id:header-btn-ch-settings")
+            .expect("560pt desktop header keeps More menu button");
+
+        // Open seamless unified canvas sidebar drawer beside the 78pt macOS Rail.
+        app.press("id:header-btn-sidebar-toggle")
+            .expect("open seamless desktop canvas sidebar");
+        app.wait_for("id:pad-sidebar-drawer")
+            .expect("seamless sidebar drawer must mount");
+        let drawer = app
+            .screen()
+            .layout("id:pad-sidebar-drawer")
+            .unwrap()
+            .expect("drawer bounds")
+            .bounds;
+        assert!(
+            (drawer.origin.x.0 - 78.0).abs() <= 0.5
+                && drawer.origin.y.0.abs() <= 0.5
+                && (drawer.size.width.0 - 232.0).abs() <= 0.5
+                && (drawer.size.height.0 - 680.0).abs() <= 0.5,
+            "desktop seamless canvas sidebar must sit flush beside 78pt macOS Rail (y=0, h=680, w=232), got {drawer:?}"
+        );
+        let island = app
+            .screen()
+            .layout("id:desktop-floating-island")
+            .unwrap()
+            .expect("island bounds")
+            .bounds;
+        let scrim = app
+            .screen()
+            .layout("id:pad-sidebar-drawer-scrim")
+            .unwrap()
+            .expect("island-clipped sidebar veil bounds")
+            .bounds;
+        assert!(
+            scrim.origin.y.0 >= island.origin.y.0 - 0.5
+                && scrim.origin.x.0 >= drawer.origin.x.0 + drawer.size.width.0 - 1.0,
+            "warm sidebar veil must clip inside floating island and cover exposed click-away area (island={island:?}, scrim={scrim:?})"
+        );
+        app.press("id:pad-sidebar-drawer-scrim")
+            .expect("clicking exposed warm veil dismisses sidebar drawer");
+        assert!(
+            app.screen()
+                .layout("id:pad-sidebar-drawer")
+                .unwrap()
+                .is_none(),
+            "sidebar drawer must close after clicking exposed island veil"
+        );
+
+        // Open folded More popover -> verify Members/Pinned/Notify live inside & open floating Right Sheet.
+        app.press("id:header-btn-ch-settings")
+            .expect("open folded More popover");
+        app.wait_for("id:header-more-members")
+            .expect("folded More popover exposes Members entry");
+        app.wait_for("id:header-more-pinned")
+            .expect("folded More popover exposes Pinned entry");
+        app.wait_for("id:header-more-notify")
+            .expect("folded More popover exposes Notifications entry");
+        app.press("id:header-more-members")
+            .expect("open Members right inspector from folded More menu");
+        app.wait_for("id:pad-right-inspector-sheet")
+            .expect("Members panel opens as floating right sheet on 560pt desktop");
+        app.press("id:pad-right-inspector-scrim")
+            .expect("dismiss floating right sheet via warm island veil");
+        assert!(
+            app.screen()
+                .layout("id:pad-right-inspector-sheet")
+                .unwrap()
+                .is_none(),
+            "floating right sheet must close after clicking warm island veil"
+        );
+
+        // Search at 560pt opens centered Desktop Command Palette (NOT fullscreen mobile search).
+        app.press("id:header-btn-search")
+            .expect("open Command Palette at 560pt desktop");
+        app.wait_for("id:palette-desktop-footer").expect(
+            "560pt desktop must render centered Desktop Command Palette with keyboard hints",
+        );
+
+        // 3. Windows/Linux 520x680 minimum width keeps 138px trailing caption clearance with zero overlap.
+        #[component]
+        fn WinMinDesktopFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 520.0,
+                is_touch: false,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: oarchat_ui::WindowChromeInsets::windows_app_controls(),
+            });
+            desktop_island_shell(store)
+        }
+
+        let mut wcfg = EngineConfig::new(windowed_root::<WinMinDesktopFixture>());
+        wcfg.viewport = Size::new(Points(520.0), Points(680.0));
+        let mut wapp = Headless::start(wcfg).expect("start WinMinDesktopFixture");
+        wapp.wait_for("id:channel-header-win-caption-spacer")
+            .expect("520pt Windows header reserves 138px caption spacer");
+        let more_bounds = wapp
+            .screen()
+            .layout("id:header-btn-ch-settings")
+            .unwrap()
+            .expect("More button bounds on 520pt Windows")
+            .bounds;
+        assert!(
+            more_bounds.origin.x.0 + more_bounds.size.width.0 <= 520.0 - 138.0 + 1.0,
+            "More button on 520pt Windows must stay completely clear of 138px caption buttons (more={more_bounds:?})"
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    #[test]
+    fn desktop_menu_tray_dock_helpers_and_window_attributes_preserve_platform_hig() {
+        let attrs = platform_window_attributes();
+        assert_eq!(attrs.title.as_deref(), Some("OarChat"));
+        assert_eq!(
+            attrs.min_size,
+            Some(Some(Size::new(
+                px(oarchat_ui::K_DESKTOP_MIN_WINDOW_WIDTH),
+                px(oarchat_ui::K_DESKTOP_MIN_WINDOW_HEIGHT),
+            )))
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(attrs.close_on_press, Some(false));
+
+        #[component]
+        fn DesktopMenuTrayFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            let (ch_id, dm_id) = store.channels.with_untracked(|chs| (chs[0].id, chs[1].id));
+            let ch_conv = DesktopUnreadConversation {
+                channel_id: ch_id,
+                name: "产品设计".into(),
+                is_dm: false,
+                is_group_dm: false,
+                unread_count: 3,
+                mention_count: 1,
+            };
+            assert_eq!(
+                format_desktop_unread_menu_label(&ch_conv),
+                "#产品设计 (3 · @1)"
+            );
+            let dm_conv = DesktopUnreadConversation {
+                channel_id: dm_id,
+                name: "林一".into(),
+                is_dm: true,
+                is_group_dm: false,
+                unread_count: 120,
+                mention_count: 0,
+            };
+            assert_eq!(format_desktop_unread_menu_label(&dm_conv), "林一 (99+)");
+
+            let win = nsh_core::element::desktop::current_window();
+
+            // Verify menu bar & tray sync across signed-out, unread+mentions, and DND states.
+            let unauth_menu = DesktopMenuSnapshot {
+                locale: oarchat_i18n::Locale::ZhCn,
+                authenticated: false,
+                updater_label: oarchat_views::desktop_updater::desktop_updater_menu_label(store),
+                rail_view: RailView::Home,
+                settings_open: false,
+                focus_active: false,
+                has_unread: false,
+            };
+            sync_desktop_application_menu(store, &win, &unauth_menu);
+
+            let authed_menu = DesktopMenuSnapshot {
+                authenticated: true,
+                has_unread: true,
+                ..unauth_menu.clone()
+            };
+            sync_desktop_application_menu(store, &win, &authed_menu);
+
+            let tray_unread = DesktopTraySnapshot {
+                locale: oarchat_i18n::Locale::ZhCn,
+                dark_appearance: true,
+                authenticated: true,
+                unread_total: 5,
+                unread_mentions: 2,
+                focus_active: false,
+                focus_until_hm: None,
+                updater_label: authed_menu.updater_label.clone(),
+                top_unreads: store.desktop_unread_conversations(5),
+            };
+            let tip_unread = format_desktop_tray_tooltip(store, &tray_unread);
+            assert!(tip_unread.contains("5") && tip_unread.contains("2"));
+            sync_desktop_tray_and_dock(store, &win, &tray_unread);
+
+            let tray_dnd = DesktopTraySnapshot {
+                focus_active: true,
+                focus_until_hm: Some("18:00".into()),
+                top_unreads: Vec::new(),
+                ..tray_unread
+            };
+            let tip_dnd = format_desktop_tray_tooltip(store, &tray_dnd);
+            assert!(tip_dnd.contains("OarChat") && tip_dnd != "OarChat");
+            sync_desktop_tray_and_dock(store, &win, &tray_dnd);
+
+            view().child(text("desktop-menu-tray-ok"))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<DesktopMenuTrayFixture>());
+        cfg.environment.os = nsh_core::platform::Os::MacOs;
+        cfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut app = Headless::start(cfg).expect("start DesktopMenuTrayFixture");
+        app.wait_for("desktop-menu-tray-ok")
+            .expect("desktop menu bar, tray, and dock sync assertions must pass");
+    }
+
+    #[test]
+    fn auth_deep_links_cancel_inflight_boot_restore_across_all_five_auth_variants() {
+        let auth_links = [
+            Link::MagicLink {
+                token: "ml_tok_1".into(),
+                server_origin: None,
+            },
+            Link::OAuthCallback {
+                code: "oa_code_1".into(),
+                state: "oa_state_1".into(),
+                server_origin: None,
+            },
+            Link::OAuthError {
+                error: "access_denied".into(),
+                state: Some("oa_state_1".into()),
+                server_origin: None,
+            },
+            Link::SsoCallback {
+                code: "sso_code_1".into(),
+                state: "sso_state_1".into(),
+                server_origin: None,
+            },
+            Link::SsoError {
+                error: "sso_exchange_failed".into(),
+                state: Some("sso_state_1".into()),
+                server_origin: None,
+            },
+            Link::ResetPassword {
+                token: "rst_tok_1".into(),
+                server_origin: None,
+            },
+        ];
+        for link in &auth_links {
+            assert!(
+                is_auth_boot_cancelling_deep_link(link),
+                "expected auth boot-cancelling deep link: {link:?}"
+            );
+        }
+        assert!(!is_auth_boot_cancelling_deep_link(&Link::Invite {
+            code: "INV123".into(),
+            server_origin: None,
+        }));
+        assert!(!is_auth_boot_cancelling_deep_link(&Link::Register {
+            plan: None,
+            server_origin: None,
+        }));
+
+        #[component]
+        fn AuthDeepLinkBootCancelFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            store.live_mode.set(false);
+            for link in [
+                Link::MagicLink {
+                    token: "ml_tok_1".into(),
+                    server_origin: None,
+                },
+                Link::OAuthCallback {
+                    code: "oa_code_1".into(),
+                    state: "oa_state_1".into(),
+                    server_origin: None,
+                },
+                Link::OAuthError {
+                    error: "access_denied".into(),
+                    state: Some("oa_state_1".into()),
+                    server_origin: None,
+                },
+                Link::SsoCallback {
+                    code: "sso_code_1".into(),
+                    state: "sso_state_1".into(),
+                    server_origin: None,
+                },
+                Link::ResetPassword {
+                    token: "rst_tok_1".into(),
+                    server_origin: None,
+                },
+            ] {
+                let prev_gen = store.session_generation.get_untracked();
+                store.auth_stage.set(AuthStage::Restoring);
+                let _ = handle_deep_link(store, link);
+                assert_ne!(
+                    store.auth_stage.get_untracked(),
+                    AuthStage::Restoring,
+                    "handle_deep_link must cancel inflight AuthStage::Restoring"
+                );
+                assert!(
+                    store.session_generation.get_untracked() > prev_gen,
+                    "handle_deep_link must bump session_generation when cancelling boot restore"
+                );
+            }
+            // R2-6: SsoError clears pending_sso_verifier, surfaces error banner, and returns to SignIn.
+            store.auth_stage.set(AuthStage::Register);
+            store.pending_sso_verifier.set(Some("ver_1".into()));
+            store.auth_loading.set(true);
+            let _ = handle_deep_link(
+                store,
+                Link::SsoError {
+                    error: "sso_exchange_failed".into(),
+                    state: Some("sso_state_err".into()),
+                    server_origin: None,
+                },
+            );
+            assert_eq!(store.auth_stage.get_untracked(), AuthStage::SignIn);
+            assert!(!store.auth_loading.get_untracked());
+            assert!(store.pending_sso_verifier.with_untracked(Option::is_none));
+            assert!(store.auth_status_banner_is_error.get_untracked());
+            view().child(text("auth-deep-link-boot-cancel-ok"))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<AuthDeepLinkBootCancelFixture>());
+        cfg.viewport = Size::new(Points(800.0), Points(600.0));
+        let mut app = Headless::start(cfg).expect("start AuthDeepLinkBootCancelFixture");
+        app.wait_for("auth-deep-link-boot-cancel-ok")
+            .expect("all 5 auth deep links cancel inflight boot restore");
+    }
+
+    #[test]
+    fn narrow_macos_titlebar_and_duo_vertical_tabbar_touch_targets_preserve_hig() {
+        use crate::shells::mobile_hub::narrow_desktop_titlebar_height;
+        use oarchat_ui::WindowChromeInsets;
+
+        assert_eq!(
+            narrow_desktop_titlebar_height(false, WindowChromeInsets::macos_windowed(69.0)),
+            Some(28.0)
+        );
+        let mut tall_mac = WindowChromeInsets::macos_windowed(69.0);
+        tall_mac.titlebar_height = 38.0;
+        assert_eq!(narrow_desktop_titlebar_height(false, tall_mac), Some(38.0));
+        assert_eq!(
+            narrow_desktop_titlebar_height(false, WindowChromeInsets::windows_app_controls()),
+            Some(32.0)
+        );
+        assert_eq!(
+            narrow_desktop_titlebar_height(false, WindowChromeInsets::linux_ssd()),
+            None
+        );
+        assert_eq!(
+            narrow_desktop_titlebar_height(true, WindowChromeInsets::macos_windowed(69.0)),
+            None
+        );
+
+        // 1. macOS narrow window rendering mobile_hub_shell reserves >= 28pt top drag bar so traffic lights never overlap header.
+        #[component]
+        fn NarrowMacMobileHubFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("mobile_hub_light"));
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 560.0,
+                is_touch: false,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: WindowChromeInsets::macos_windowed(69.0),
+            });
+            mobile_hub_shell(store)
+        }
+
+        let mut mac_cfg = EngineConfig::new(windowed_root::<NarrowMacMobileHubFixture>());
+        mac_cfg.viewport = Size::new(Points(560.0), Points(720.0));
+        let mut mac_app = Headless::start(mac_cfg).expect("start NarrowMacMobileHubFixture");
+        mac_app
+            .wait_for("id:narrow-desktop-titlebar")
+            .expect("narrow macOS desktop must mount narrow-desktop-titlebar");
+        let bar_b = mac_app
+            .screen()
+            .layout("id:narrow-desktop-titlebar")
+            .unwrap()
+            .expect("titlebar bounds")
+            .bounds;
+        assert!(
+            bar_b.size.height.0 >= 28.0 - 0.5,
+            "narrow macOS titlebar must be >= 28pt tall, got {}",
+            bar_b.size.height.0
+        );
+        let top_bar_b = mac_app
+            .screen()
+            .layout("id:mobile-top-bar")
+            .unwrap()
+            .expect("mobile top bar bounds")
+            .bounds;
+        assert!(
+            top_bar_b.origin.y.0 >= 28.0 - 0.5,
+            "mobile top bar must sit below macOS traffic light bar (y >= 28pt), got {}",
+            top_bar_b.origin.y.0
+        );
+
+        // 2. iPhone Duo outer display vertical tabbar buttons meet >= 44x44pt touch target & back pops pushed chat cleanly.
+        #[component]
+        fn DuoOuterDisplayFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("mobile_hub_light"));
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 466.0,
+                is_touch: true,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: WindowChromeInsets {
+                    safe_top: 46.0,
+                    safe_bottom: 16.0,
+                    safe_left: 0.0,
+                    safe_right: 72.0,
+                    ..Default::default()
+                },
+            });
+            store.viewport_height.set(678.0);
+            mobile_hub_shell(store)
+        }
+
+        let mut duo_cfg = EngineConfig::new(windowed_root::<DuoOuterDisplayFixture>());
+        duo_cfg.viewport = Size::new(Points(466.0), Points(678.0));
+        let mut duo_app = Headless::start(duo_cfg).expect("start DuoOuterDisplayFixture");
+        duo_app
+            .wait_for("id:duo-vertical-tabbar")
+            .expect("Duo outer vertical tabbar mounted");
+        for tab_id in [
+            "id:mobile-tab-chat",
+            "id:mobile-tab-dms",
+            "id:mobile-tab-threads",
+            "id:mobile-tab-settings",
+        ] {
+            let b = duo_app
+                .screen()
+                .layout(tab_id)
+                .unwrap()
+                .expect("duo tab bounds")
+                .bounds;
+            assert!(
+                b.size.width.0 >= 44.0 - 0.5 && b.size.height.0 >= 44.0 - 0.5,
+                "Duo vertical tab {tab_id} must be >= 44x44pt, got {}x{}",
+                b.size.width.0,
+                b.size.height.0
+            );
+        }
+        duo_app
+            .press("id:mobile-ch-产品设计")
+            .expect("open channel chat on Duo");
+        duo_app
+            .wait_for("id:composer-send-btn")
+            .expect("channel chat screen pushed");
+        duo_app
+            .press("id:duo-vbar-nav-btn")
+            .expect("press Duo vertical back button");
+        duo_app
+            .wait_for("id:mobile-ws-switcher-btn")
+            .expect("Duo back button popped chat cleanly back to Hub");
+    }
+
+    #[test]
+    fn global_shortcuts_escape_priority_and_composer_plus_back_trap() {
+        #[component]
+        fn GlobalShortcutsRegressionFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            let msg_id = store
+                .messages
+                .with_untracked(|ms| ms.first().map(|m| m.id))
+                .expect("seed message exists");
+
+            // 1. cmd+n / cmd+, / cmd+k must NOT clobber an active confirmation overlay.
+            store.new_channel_name.set("stale-name".into());
+            store.overlay.set(Some(AO::ConfirmSignOut));
+            handle_shortcut_cmd_n(store);
+            assert_eq!(store.overlay.get_untracked(), Some(AO::ConfirmSignOut));
+            handle_shortcut_cmd_comma(store);
+            assert!(!store.settings_open.get_untracked());
+            handle_shortcut_cmd_k(store);
+            assert!(!store.command_palette_open.get_untracked());
+
+            // Clearing overlay lets cmd+n call open_create_channel(None) (resetting stale fields).
+            store.overlay.set(None);
+            handle_shortcut_cmd_n(store);
+            assert_eq!(store.overlay.get_untracked(), Some(AO::CreateChannel));
+            assert!(store.new_channel_name.get_untracked().is_empty());
+            store.overlay.set(None);
+
+            // cmd+k opens when overlay is None AND still toggles closed when already open.
+            handle_shortcut_cmd_k(store);
+            assert!(store.command_palette_open.get_untracked());
+            handle_shortcut_cmd_k(store);
+            assert!(!store.command_palette_open.get_untracked());
+
+            // 2. cmd+u guard blocks inline editing, thread editing, composer editing, and IME composing.
+            assert!(can_trigger_composer_upload_shortcut(store));
+            store.inline_editing_message_id.set(Some(msg_id));
+            assert!(!can_trigger_composer_upload_shortcut(store));
+            store.inline_editing_message_id.set(None);
+            store.thread_editing_message_id.set(Some(msg_id));
+            assert!(!can_trigger_composer_upload_shortcut(store));
+            store.thread_editing_message_id.set(None);
+            store.composer_composing.set(true);
+            assert!(!can_trigger_composer_upload_shortcut(store));
+            store.composer_composing.set(false);
+            store.inline_edit_composing.set(true);
+            assert!(!can_trigger_composer_upload_shortcut(store));
+            store.inline_edit_composing.set(false);
+            store.thread_composing.set(true);
+            assert!(!can_trigger_composer_upload_shortcut(store));
+            store.thread_composing.set(false);
+
+            // 3. Escape closes workspace_menu_open, channel_notify_menu_open, and settings_open
+            //    BEFORE cancelling background draft editing or reply targets.
+            store.editing_message_id.set(Some(msg_id));
+            store.workspace_menu_open.set(true);
+            store.channel_notify_menu_open.set(true);
+            store.settings_open.set(true);
+
+            handle_global_escape(store);
+            assert!(!store.workspace_menu_open.get_untracked());
+            assert!(store.channel_notify_menu_open.get_untracked());
+            assert!(store.settings_open.get_untracked());
+            assert_eq!(store.editing_message_id.get_untracked(), Some(msg_id));
+
+            handle_global_escape(store);
+            assert!(!store.channel_notify_menu_open.get_untracked());
+            assert!(store.settings_open.get_untracked());
+            assert_eq!(store.editing_message_id.get_untracked(), Some(msg_id));
+
+            handle_global_escape(store);
+            assert!(!store.settings_open.get_untracked());
+            assert_eq!(
+                store.editing_message_id.get_untracked(),
+                Some(msg_id),
+                "closing Settings with Escape must NOT wipe background composer edit"
+            );
+
+            handle_global_escape(store);
+            assert_eq!(store.editing_message_id.get_untracked(), None);
+
+            // 4. Android back trap handles composer_plus_menu_open cleanly.
+            store.composer_plus_menu_open.set(true);
+            assert!(handle_modal_back_press(store, true));
+            assert!(!store.composer_plus_menu_open.get_untracked());
+
+            view().child(text("shortcuts-escape-back-ok"))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<GlobalShortcutsRegressionFixture>());
+        cfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut app = Headless::start(cfg).expect("start GlobalShortcutsRegressionFixture");
+        app.wait_for("shortcuts-escape-back-ok")
+            .expect("global shortcuts, Escape priority, and back trap assertions must pass");
+    }
+
+    #[test]
+    fn sidebar_chrome_layout_is_reactive_and_macos_fullscreen_clears_leading_inset() {
+        use nsh_core::desktop::WindowMode;
+        use oarchat_ui::WindowChromeInsets;
+
+        let mac_chrome = WindowChromeInsets::macos_windowed(69.0);
+        // Entering macOS FullScreen clears top_leading_inset to 0.0.
+        assert_eq!(
+            resolve_leading_chrome_inset(&mac_chrome, 78.0, Some(WindowMode::FullScreen), 85.0),
+            Some(0.0)
+        );
+        assert_eq!(
+            resolve_leading_chrome_inset(&mac_chrome, 0.0, Some(WindowMode::FullScreen), 85.0),
+            Some(0.0)
+        );
+        // Exiting macOS FullScreen restores live title_bar().left or default macOS leading inset.
+        assert_eq!(
+            resolve_leading_chrome_inset(&mac_chrome, 78.0, Some(WindowMode::Normal), 85.0),
+            Some(78.0)
+        );
+        assert_eq!(
+            resolve_leading_chrome_inset(&mac_chrome, 0.0, Some(WindowMode::Normal), 85.0),
+            Some(85.0)
+        );
+        // Non-leading platforms do not synthesize a macOS leading inset.
+        let win_chrome = WindowChromeInsets::windows_app_controls();
+        assert_eq!(
+            resolve_leading_chrome_inset(&win_chrome, 0.0, Some(WindowMode::Normal), 0.0),
+            None
+        );
+
+        #[component]
+        fn ReactiveSidebarLayoutFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 1280.0,
+                is_touch: false,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: WindowChromeInsets::windows_app_controls(),
+            });
+            let switch_to_mac = oarchat_ui::ui_pressable("switch-chrome-macos", move || {
+                let mut next = store.viewport.get_untracked();
+                next.chrome = WindowChromeInsets::macos_windowed(69.0);
+                store.viewport.set(next);
+            })
+            .w(px(20.0))
+            .h(px(20.0));
+            view()
+                .relative()
+                .size_full()
+                .child(desktop_island_shell(store))
+                .child(
+                    view()
+                        .absolute()
+                        .bottom(px(0.0))
+                        .right(px(0.0))
+                        .child(switch_to_mac),
+                )
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<ReactiveSidebarLayoutFixture>());
+        cfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut app = Headless::start(cfg).expect("start ReactiveSidebarLayoutFixture");
+        app.wait_for("id:desktop-workspace-rail")
+            .expect("initial rail mounted");
+        let win_rail = app
+            .screen()
+            .layout("id:desktop-workspace-rail")
+            .unwrap()
+            .expect("win rail bounds")
+            .bounds;
+        assert!(
+            (win_rail.size.width.0 - oarchat_views::SidebarChromeLayout::BASE_ICON_RAIL_WIDTH)
+                .abs()
+                <= 0.5,
+            "initial non-macOS rail width must be 54pt, got {}",
+            win_rail.size.width.0
+        );
+
+        app.press("id:switch-chrome-macos")
+            .expect("switch viewport chrome to macOS leading");
+        let mac_rail = app
+            .screen()
+            .layout("id:desktop-workspace-rail")
+            .unwrap()
+            .expect("mac rail bounds")
+            .bounds;
+        assert!(
+            (mac_rail.size.width.0 - oarchat_views::SidebarChromeLayout::MACOS_CENTERED_RAIL_WIDTH)
+                .abs()
+                <= 0.5,
+            "reactive SidebarChromeLayout must update rail width to 78pt after viewport chrome changes, got {}",
+            mac_rail.size.width.0
         );
     }
 }

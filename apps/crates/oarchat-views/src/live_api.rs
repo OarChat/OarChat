@@ -2,8 +2,8 @@
 use crate::live_api_ext::{
     authed_request, authed_request_typed, created_invite_to_item,
     fetch_authed_bytes_bounded_with_refresh, fetch_authed_bytes_bounded_with_status,
-    is_allowed_external_url, make_offline_invite, resolve_backend_url, spawn_authed_ok,
-    spawn_authed_quiet, spawn_authed_typed_ok, to_val, toast_err,
+    is_allowed_external_url, make_offline_invite, resolve_backend_url, spawn_authed_typed_ok,
+    to_val, toast_err,
 };
 use crate::local_cache::current_session_generation;
 use crate::state::{
@@ -28,7 +28,7 @@ use oarchat_protocol::models::{
     CreateChannelRequest, CreateWorkspaceInviteRequest, CreatedWorkspaceInviteDto, DraftDto,
     EditMessageRequest, FileDownloadUrlResponse, FileDto, LaterItemDto, LoginRequest,
     LogoutRequest, MentionDto, MessageDto, MessagePageDto, PatchMeRequest, PatchWorkspaceRequest,
-    PresenceDto, ReactionRequest, ReactionResponse, ReadRequest, RegisterCodeSendRequest,
+    PresenceDto, ReactionRequest, ReactionResponse, RegisterCodeSendRequest,
     RegisterCodeSendResponse, RegisterRequest, SavedItemDto, SearchResponse, SendMessageRequest,
     SetChannelNotificationLevelRequest, ThreadSummaryDto, UserDto, UserSessionDto, WorkspaceDto,
     WorkspaceInviteDto, WorkspaceMemberDto, WsClientMessage, WsServerEvent,
@@ -295,6 +295,7 @@ compact_items! {
         preserve_older_tail: bool,
         recently_deleted: &crate::state::FifoSet<Uuid>,
     ) -> bool {
+        let fetched_max_seq = fetched_sorted.iter().map(|m| m.seq).max().unwrap_or(0);
         let mut matched = 0usize;
         for m in existing {
             if recently_deleted.contains(&m.id)
@@ -322,6 +323,12 @@ compact_items! {
                 continue;
             }
             if preserve_older_tail && m.seq > cleared_floor && m.seq < fetched_min_seq {
+                if fetched_ids.contains(&m.id) {
+                    return false;
+                }
+                continue;
+            }
+            if fetched_max_seq > 0 && m.seq > fetched_max_seq {
                 if fetched_ids.contains(&m.id) {
                     return false;
                 }
@@ -594,12 +601,23 @@ compact_items! {
                 && store.current_user_id.get_untracked().is_some()
                 && store.auth_stage.get_untracked() == AuthStage::Authenticated);
         if !can_try_local_or_live {
+            if store.live_mode.get_untracked() {
+                let key = (file_id, variant_enum);
+                store.pending_live_media_resolutions.with(|m| {
+                    if m.len() < crate::state::MAX_MEDIA_FETCH_QUEUE {
+                        m.insert(key, (mime.to_string(), is_avatar));
+                    }
+                });
+            }
             return;
         }
         let key = (file_id, variant_enum);
         let now = Utc::now();
-        // Evict expired presigned `http(s)://` URLs and stale disk `file://` URLs whose
-        // backing file was pruned from the bounded AV cache.
+        // Evict expired presigned `http(s)://` URLs without synchronous disk I/O on the Engine
+        // thread; deleted local `file://` entries are evicted on cache prune, load error, or
+        // explicit high-priority background verification.
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut verify_file_url_bg: Option<(MediaVariant, String)> = None;
         for check_key in [key, (file_id, MediaVariant::Original)] {
             let expired_direct = store
                 .direct_url_expiries
@@ -608,12 +626,30 @@ compact_items! {
                 store.evict_resolved_file_url(check_key.0, Some(check_key.1));
                 continue;
             }
-            if let Some(existing) = store.resolved_file_urls.get_untracked(&check_key)
+            #[cfg(not(target_arch = "wasm32"))]
+            if high_priority
+                && verify_file_url_bg.is_none()
+                && let Some(existing) = store.resolved_file_urls.get_untracked(&check_key)
                 && existing.starts_with("file://")
-                && !crate::live_api_ext::file_url_exists_on_disk(existing.as_str())
             {
-                store.evict_resolved_file_url(check_key.0, Some(check_key.1));
+                verify_file_url_bg = Some((check_key.1, existing.to_string()));
             }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((check_var, url_to_check)) = verify_file_url_bg {
+            let sgen = current_session_generation();
+            let mime_bg = mime.to_string();
+            spawn_app(async move {
+                let exists = nsh_core::prelude::blocking(move || {
+                    crate::live_api_ext::file_url_exists_on_disk(&url_to_check)
+                })
+                .await
+                .unwrap_or(true);
+                if !exists && current_session_generation() == sgen {
+                    store.evict_resolved_file_url(file_id, Some(check_var));
+                    resolve_media_url_inner(store, file_id, variant_enum, &mime_bg, true, is_avatar);
+                }
+            });
         }
         if high_priority {
             // Explicit user-driven fetches (lightbox open, retry tap, profile avatar swap)
@@ -621,6 +657,11 @@ compact_items! {
             store.file_url_negative_cache.with(|c| {
                 c.remove(&key);
             });
+            if is_avatar {
+                store.avatar_auto_retry_counts.with(|m| {
+                    m.remove(&file_id);
+                });
+            }
         }
         let already_cached = if is_avatar {
             store.resolved_avatar_urls.contains_key_untracked(&file_id)
@@ -753,7 +794,10 @@ compact_items! {
                 if !valid() {
                     return MediaFetchOutcome::Cancelled;
                 }
-                if !bytes.is_empty() {
+                let valid_web_entry = !bytes.is_empty()
+                    && (!job.is_avatar
+                        || oarchat_ui::detect_safe_raster_image_mime(&bytes).is_some());
+                if valid_web_entry {
                     let byte_len = bytes.len();
                     let eff_mime = crate::media::detect_mime_from_magic_bytes(&bytes)
                         .map(str::to_string)
@@ -872,6 +916,23 @@ compact_items! {
         } else {
             16 * 1024 * 1024
         };
+        let accept_fetched_bytes = |b: &[u8]| -> Result<(), u16> {
+            if b.is_empty() || b.len() > fetch_cap {
+                return Err(if b.len() > fetch_cap { 413 } else { 0 });
+            }
+            if job.is_avatar {
+                let Some(mime) = oarchat_ui::detect_safe_raster_image_mime(b) else {
+                    return Err(415);
+                };
+                let est_uri_len = 13 + mime.len() + b.len().div_ceil(3) * 4;
+                if est_uri_len > oarchat_ui::MAX_AVATAR_DATA_URI_LEN {
+                    // Signal 413 so oversized avatars (3-16 MiB) immediately fall back to
+                    // `direct_url` instead of wasting 3 transient retry rounds.
+                    return Err(413);
+                }
+            }
+            Ok(())
+        };
         let mut fetched_bytes: Option<Vec<u8>> = None;
         let mut last_err_status: u16 = 0;
         if let Some(ref direct) = direct_opt {
@@ -885,12 +946,14 @@ compact_items! {
             )
             .await
             {
-                Ok(b) if !b.is_empty() && b.len() <= fetch_cap => fetched_bytes = Some(b),
-                Ok(_) => {}
+                Ok(b) => match accept_fetched_bytes(&b) {
+                    Ok(()) => fetched_bytes = Some(b),
+                    Err(st) => last_err_status = st,
+                },
                 Err(st) => last_err_status = st,
             }
         }
-        if fetched_bytes.is_none() && valid() {
+        if fetched_bytes.is_none() && valid() && !(job.is_avatar && last_err_status == 413) {
             match fetch_authed_bytes_bounded_with_refresh(
                 store,
                 &base,
@@ -900,8 +963,10 @@ compact_items! {
             )
             .await
             {
-                Ok(b) if !b.is_empty() && b.len() <= fetch_cap => fetched_bytes = Some(b),
-                Ok(_) => {}
+                Ok(b) => match accept_fetched_bytes(&b) {
+                    Ok(()) => fetched_bytes = Some(b),
+                    Err(st) => last_err_status = st,
+                },
                 Err(st) => last_err_status = st,
             }
         }
@@ -922,8 +987,10 @@ compact_items! {
             )
             .await
             {
-                Ok(b) if !b.is_empty() && b.len() <= fetch_cap => fetched_bytes = Some(b),
-                Ok(_) => {}
+                Ok(b) => match accept_fetched_bytes(&b) {
+                    Ok(()) => fetched_bytes = Some(b),
+                    Err(st) => last_err_status = st,
+                },
                 Err(st) => last_err_status = st,
             }
         }
@@ -1052,6 +1119,7 @@ compact_items! {
                 }
         } else if let Some(direct) = direct_opt
             && valid()
+            && (!job.is_avatar || last_err_status == 413)
         {
             // Oversized original (>16 MiB image or >64 MiB Web video) falls back to direct URL.
             let len = direct.len();
@@ -1063,7 +1131,7 @@ compact_items! {
         }
         if !valid() {
             MediaFetchOutcome::Cancelled
-        } else if matches!(last_err_status, 403 | 404 | 410) {
+        } else if matches!(last_err_status, 403 | 404 | 410 | 413 | 415) {
             MediaFetchOutcome::PermanentFailure
         } else {
             MediaFetchOutcome::TransientFailure
@@ -1075,19 +1143,63 @@ compact_items! {
             let mut current = Some(initial_job);
             while let Some(job) = current {
                 let key = (job.file_id, job.variant);
+                let is_avatar = job.is_avatar;
+                let file_id = job.file_id;
                 let res = process_media_fetch_job(store, job).await;
                 match res {
                     MediaFetchOutcome::TransientFailure => {
                         store
                             .file_url_negative_cache
                             .with(|c| c.insert_ttl(key, 8, Utc::now()));
+                        if is_avatar {
+                            let should_schedule = store.avatar_auto_retry_counts.with(|counts| {
+                                let entry = counts.entry(file_id).or_insert(0);
+                                if *entry < 3 {
+                                    *entry += 1;
+                                    true
+                                } else {
+                                    false
+                                }
+                            });
+                            if should_schedule
+                                && store.avatar_retry_timer_armed.with(|armed| {
+                                    if *armed {
+                                        false
+                                    } else {
+                                        *armed = true;
+                                        true
+                                    }
+                                })
+                            {
+                                spawn_app(async move {
+                                    timer(Duration::from_secs(9)).await;
+                                    if current_session_generation() != worker_sgen
+                                        || store.workspace_generation.with(|g| *g != worker_wgen)
+                                        || store.current_cache_generation() != worker_cgen
+                                    {
+                                        return;
+                                    }
+                                    store.avatar_retry_timer_armed.replace(false);
+                                    if store.is_live_connected_untracked() {
+                                        store.bump_media_retry_epoch();
+                                    }
+                                });
+                            }
+                        }
                     }
                     MediaFetchOutcome::PermanentFailure => {
                         store
                             .file_url_negative_cache
                             .with(|c| c.insert_ttl(key, 120, Utc::now()));
                     }
-                    MediaFetchOutcome::Loaded | MediaFetchOutcome::Cancelled => {}
+                    MediaFetchOutcome::Loaded => {
+                        if is_avatar {
+                            store.avatar_auto_retry_counts.with(|m| {
+                                m.remove(&file_id);
+                            });
+                        }
+                    }
+                    MediaFetchOutcome::Cancelled => {}
                 }
                 // Always release the key (also on `Cancelled`), so a cancelled or stale job
                 // can never leave it stuck in the inflight set.
@@ -1172,7 +1284,12 @@ compact_items! {
             start_register_code_countdown(store, 60);
             return store.toast_info("nshAuthRegCodeOfflineHint");
         }
-        let (base_url, inv) = (store.api_base_url.get(), store.join_invite_code_input.get());
+        let (sgen, base_url, inv) = (
+            current_session_generation(),
+            store.api_base_url.get(),
+            store.join_invite_code_input.get(),
+        );
+        let expected_origin = crate::state::normalize_api_origin(&base_url);
         let invite_code = (!inv.trim().is_empty()).then(|| inv.trim().to_string());
         batch(|| {
             store.auth_register_sending_code.set(true);
@@ -1182,7 +1299,15 @@ compact_items! {
         });
         let dto = RegisterCodeSendRequest { email: trimmed, invite_code };
         spawn_app(async move {
-            match api_request_typed::<RegisterCodeSendResponse>(&base_url, "POST", "/v1/auth/register/code", None, to_val(&dto)).await {
+            let res = api_request_typed::<RegisterCodeSendResponse>(&base_url, "POST", "/v1/auth/register/code", None, to_val(&dto)).await;
+            if current_session_generation() != sgen
+                || crate::state::normalize_api_origin(&store.api_base_url.get_untracked())
+                    != expected_origin
+                || store.auth_stage.get_untracked() == AuthStage::Authenticated
+            {
+                return;
+            }
+            match res {
                 Ok(resp) => {
                     batch(|| {
                         store.auth_register_sending_code.set(false);
@@ -1214,8 +1339,17 @@ compact_items! {
         store: ClientStore, is_register: bool, email: String, password: String,
         display_name: String, verification_code: Option<String>,
     ) {
-        if store.auth_loading.get() { return; }
-        let (base_url, inv) = (store.api_base_url.get(), store.join_invite_code_input.get());
+        if store.auth_loading.get()
+            || store.auth_stage.get_untracked() == AuthStage::Authenticated
+        {
+            return;
+        }
+        let (sgen, base_url, inv) = (
+            current_session_generation(),
+            store.api_base_url.get(),
+            store.join_invite_code_input.get(),
+        );
+        let expected_origin = crate::state::normalize_api_origin(&base_url);
         let invite_code = (!inv.trim().is_empty()).then(|| inv.trim().to_string());
         let platform = current_platform_tag().to_string();
         let device_name = Some(format!("OarChat Pure Rust ({platform})"));
@@ -1239,7 +1373,15 @@ compact_items! {
                 let dto = LoginRequest { email: email.trim().to_string(), password, invite_code, device_name, platform: Some(platform) };
                 ("/v1/auth/login", to_val(&dto))
             };
-            match api_request_typed::<AuthResponse>(&base_url, "POST", path, None, payload).await {
+            let res = api_request_typed::<AuthResponse>(&base_url, "POST", path, None, payload).await;
+            if current_session_generation() != sgen
+                || crate::state::normalize_api_origin(&store.api_base_url.get_untracked())
+                    != expected_origin
+                || store.auth_stage.get_untracked() == AuthStage::Authenticated
+            {
+                return;
+            }
+            match res {
                 Ok(auth) => {
                     batch(|| {
                         store.auth_register_step.set(1);
@@ -1271,15 +1413,24 @@ compact_items! {
         });
     }
     pub fn submit_demo_sandbox_login(store: ClientStore) {
-        if store.auth_loading.get_untracked() {
+        if store.auth_loading.get_untracked()
+            || store.auth_stage.get_untracked() == AuthStage::Authenticated
+        {
             return;
         }
         if !store.live_mode.get_untracked() {
-            store.auth_stage.set(AuthStage::Authenticated);
+            batch(|| {
+                store.auth_loading.set(false);
+                store.auth_register_sending_code.set(false);
+                store.magic_link_busy.set(false);
+                store.auth_stage.set(AuthStage::Authenticated);
+            });
             store.show_toast(store.tr("nshAuthEnteredDemo"), OpsToastTone::Success);
             return;
         }
+        let sgen = current_session_generation();
         let base_url = store.api_base_url.get_untracked();
+        let expected_origin = crate::state::normalize_api_origin(&base_url);
         let platform = current_platform_tag().to_string();
         let device_name = Some(format!("OarChat Pure Rust ({platform})"));
         batch(|| {
@@ -1293,15 +1444,22 @@ compact_items! {
                 device_name,
                 platform: Some(platform),
             };
-            match api_request_typed::<AuthResponse>(
+            let res = api_request_typed::<AuthResponse>(
                 &base_url,
                 "POST",
                 "/v1/auth/demo",
                 None,
                 to_val(&dto),
             )
-            .await
+            .await;
+            if current_session_generation() != sgen
+                || crate::state::normalize_api_origin(&store.api_base_url.get_untracked())
+                    != expected_origin
+                || store.auth_stage.get_untracked() == AuthStage::Authenticated
             {
+                return;
+            }
+            match res {
                 Ok(auth) => {
                     store.apply_auth_response(auth);
                     store.auth_loading.set(false);
@@ -1767,11 +1925,16 @@ compact_items! {
                 }
             }
             crate::state::clear_boot_signed_out();
+            store.auth_loading.set(false);
+            store.auth_register_sending_code.set(false);
+            store.magic_link_busy.set(false);
             if store.auth_stage.get_untracked() != AuthStage::Authenticated {
                 store.auth_stage.set(AuthStage::Authenticated);
             }
         });
+        store.clear_media_negative_cache();
         replay_pending_live_media_resolutions(store);
+        store.bump_media_retry_epoch();
         store.persist_boot_snapshot();
         Some((next_sgen, apply_ws, switched))
     }
@@ -2525,12 +2688,29 @@ compact_items! {
             let mut item = channel_from_dto(c, me_id);
             let existing = existing_channels.get(&item.id);
             if let Some(ex) = existing {
-                item.notify_level = ex.notify_level.clone();
+                if ex.notify_level != "inherit" {
+                    item.notify_level = ex.notify_level.clone();
+                } else if let Some((recorded, _)) = store
+                    .channel_notify_levels
+                    .with(|m| m.get(&item.id).cloned())
+                    && recorded != "inherit"
+                {
+                    item.notify_level = recorded;
+                }
                 if item.cleared_before_seq > ex.cleared_before_seq {
                     channels_newly_cleared.push((item.id, item.cleared_before_seq));
                 }
-            } else if item.cleared_before_seq > 0 {
-                channels_newly_cleared.push((item.id, item.cleared_before_seq));
+            } else {
+                if let Some((recorded, _)) = store
+                    .channel_notify_levels
+                    .with(|m| m.get(&item.id).cloned())
+                    && recorded != "inherit"
+                {
+                    item.notify_level = recorded;
+                }
+                if item.cleared_before_seq > 0 {
+                    channels_newly_cleared.push((item.id, item.cleared_before_seq));
+                }
             }
             store.channel_read_sync.with(|m| {
                 let e = m.entry(item.id).or_insert(crate::state::ChannelReadSyncState {
@@ -2721,6 +2901,7 @@ compact_items! {
                 store.pinned_meta.set(HashMap::new());
             }
         }
+        let _ = store.consume_pending_notification_jump_if_ready();
     }
 
     pub(crate) fn refresh_workspace_members_and_presence(store: ClientStore, ws_id: Uuid) {
@@ -2834,6 +3015,31 @@ compact_items! {
                 });
             }
         });
+    }
+
+    pub fn on_app_foreground_resume(store: ClientStore) {
+        if !store.is_live_connected_untracked() {
+            return;
+        }
+        store.clear_media_negative_cache();
+        replay_pending_live_media_resolutions(store);
+        store.bump_media_retry_epoch();
+        let ws_id = store.active_workspace_id.get_untracked();
+        if ws_id.is_nil() {
+            return;
+        }
+        let now_ms = Utc::now().timestamp_millis();
+        let should_refresh_members = store.last_foreground_members_refresh_ms.with(|last| {
+            if now_ms.saturating_sub(*last) >= 15_000 {
+                *last = now_ms;
+                true
+            } else {
+                false
+            }
+        });
+        if should_refresh_members {
+            refresh_workspace_members_and_presence(store, ws_id);
+        }
     }
 
     pub fn hydrate_active_workspace(store: ClientStore) {
@@ -3175,8 +3381,11 @@ compact_items! {
             store.locale.get_untracked(),
         );
         let seq = store.audit_fetch_seq.get_untracked().wrapping_add(1);
-        store.audit_fetch_seq.set(seq);
-        store.audit_loading.set(true);
+        batch(|| {
+            store.audit_fetch_seq.set(seq);
+            store.audit_loading.set(true);
+            store.audit_load_error.set(None);
+        });
         let path = build_audit_logs_query_path(store, ws_id, 50, None);
         spawn_app(async move {
             let res = authed_request_typed::<Vec<AuditLogDto>>(store, "GET", &path, None).await;
@@ -3192,13 +3401,18 @@ compact_items! {
                     let logs = map_audit_dtos(store, &dtos, locale);
                     batch(|| {
                         store.audit_loading.set(false);
+                        store.audit_load_error.set(None);
                         store.audit_has_more.set(dtos.len() >= 50);
                         store.audit_last_id.set(dtos.last().map(|d| d.id));
                         store.audit_logs.set(logs);
                     });
                 }
-                Err(_) => {
-                    store.audit_loading.set(false);
+                Err(e) => {
+                    let msg = e.localized(store.locale.get_untracked());
+                    batch(|| {
+                        store.audit_loading.set(false);
+                        store.audit_load_error.set(Some(msg));
+                    });
                 }
             }
         });
@@ -3315,8 +3529,11 @@ compact_items! {
         if ws_id.is_nil() { return; }
         let (sgen, me_id) = (current_session_generation(), store.current_user_id.get_untracked());
         let seq = store.audit_fetch_seq.get_untracked().wrapping_add(1);
-        store.audit_fetch_seq.set(seq);
-        store.audit_loading.set(true);
+        batch(|| {
+            store.audit_fetch_seq.set(seq);
+            store.audit_loading.set(true);
+            store.audit_load_error.set(None);
+        });
         let path = build_audit_logs_query_path(store, ws_id, 50, Some(before_id));
         spawn_app(async move {
             let res = authed_request_typed::<Vec<AuditLogDto>>(store, "GET", &path, None).await;
@@ -3332,6 +3549,7 @@ compact_items! {
                     let mapped = map_audit_dtos(store, &dtos, store.locale.get_untracked());
                     batch(|| {
                         store.audit_loading.set(false);
+                        store.audit_load_error.set(None);
                         store.audit_has_more.set(dtos.len() >= 50);
                         if let Some(lid) = dtos.last().map(|d| d.id) { store.audit_last_id.set(Some(lid)); }
                         store.audit_logs.update(|logs| {
@@ -3343,7 +3561,13 @@ compact_items! {
                         });
                     });
                 }
-                Err(_) => store.audit_loading.set(false),
+                Err(e) => {
+                    let msg = e.localized(store.locale.get_untracked());
+                    batch(|| {
+                        store.audit_loading.set(false);
+                        store.audit_load_error.set(Some(msg));
+                    });
+                }
             }
         });
     }
@@ -3473,10 +3697,24 @@ compact_items! {
                             && store.active_channel_id.get_untracked() == channel_id
                             && store.channel_purge_seq.with(|m| m.get(&channel_id).copied().unwrap_or(0) <= req_seq)
                     };
-                    if !valid() { store.history_loading.set(false); return; }
+                    if !valid() {
+                        if current_session_generation() == sgen
+                            && store.active_channel_id.get_untracked() == channel_id
+                        {
+                            store.history_loading.set(false);
+                        }
+                        return;
+                    }
                     let has_more = page.has_more;
                     let (mut raw_dtos, mut fetched) = map_messages_off_engine(page.messages, locale, true).await;
-                    if !valid() { store.history_loading.set(false); return; }
+                    if !valid() {
+                        if current_session_generation() == sgen
+                            && store.active_channel_id.get_untracked() == channel_id
+                        {
+                            store.history_loading.set(false);
+                        }
+                        return;
+                    }
                     let cleared_floor = store.channels.with_untracked(|chs| {
                         chs.iter()
                             .find(|c| c.id == channel_id)
@@ -3491,7 +3729,15 @@ compact_items! {
                     let fetched_ids: HashSet<Uuid> = fetched.iter().map(|m| m.id).collect();
                     let fetched_min_seq = fetched.iter().map(|m| m.seq).min().unwrap_or(0);
                     let max_seq = fetched.iter().map(|m| m.seq).max().unwrap_or(0);
-                    let preserve_older_tail = fetch_limit < 80 && !fetched.is_empty() && fetched_min_seq > 0;
+                    let jump_active = store.scroll_to_message_request.get_untracked().is_some()
+                        || store.jump_context_loading.get_untracked().is_some();
+                    if store.channel_has_newer_gap.get_untracked() == Some(channel_id) {
+                        // Do not clobber a deep-archive jump window with a stale latest-page response.
+                        store.history_loading.set(false);
+                        return;
+                    }
+                    let preserve_older_tail =
+                        (fetch_limit < 80 || jump_active) && !fetched.is_empty() && fetched_min_seq > 0;
                     hydrate_meeting_cards_from_dtos(store, &raw_dtos);
                     prefetch_messages_media(store, &fetched);
                     let prev_read = store.channels.with_untracked(|chs| chs.iter().find(|c| c.id == channel_id).map_or(0, |c| c.last_read_seq));
@@ -3528,8 +3774,12 @@ compact_items! {
                         if !preserve_older_tail || !has_more {
                             store.has_more_history.set(has_more);
                         }
+                        store.history_more_confirmed.set(true);
+                        store.history_load_error.set(false);
                         if let Some(prev_seq) = prev_read_seq_for_divider
                             && store.channel_send_seq.get_untracked() == initial_send_seq
+                            && !jump_active
+                            && store.highlighted_message_id.get_untracked().is_none()
                         {
                             let new_unread = fetched.iter().find(|m| m.seq > prev_seq).map(|m| m.id);
                             let changed = store.first_unread_message_id.get_untracked() != new_unread;
@@ -3553,17 +3803,43 @@ compact_items! {
                                         && (m.channel_id != channel_id
                                             || m.parent_id.is_some()
                                             || (m.pending_outbox && !client_ids.contains(&m.id))
-                                            || (preserve_older_tail && m.seq > cleared_floor && m.seq < fetched_min_seq))
+                                            || (preserve_older_tail && m.seq > cleared_floor && m.seq < fetched_min_seq)
+                                            || (max_seq > 0 && m.seq > max_seq))
                                 });
                                 existing.extend(fetched);
                                 sort_channel_messages(existing);
                             });
                         }
+                        if max_seq > 0
+                            && store.channels.with_untracked(|chs| {
+                                chs.iter().any(|c| c.id == channel_id && c.last_seq < max_seq)
+                            })
+                        {
+                            update_vec_item(store.channels, |c| c.id == channel_id, |c| {
+                                c.last_seq = c.last_seq.max(max_seq);
+                            });
+                        }
                         store.retain_recent_channels_in_memory(channel_id);
                         store.history_loading.set(false);
                     });
-                    if max_seq > prev_read {
-                        spawn_authed_quiet(store, "PUT", format!("/v1/channels/{channel_id}/read"), to_val(&ReadRequest { seq: max_seq }));
+                    let app_active =
+                        nsh_core::prelude::lifecycle() == nsh_core::platform::Lifecycle::Active;
+                    let desktop_focused = store.desktop_window_focused.get_untracked();
+                    let is_compact = store.viewport_flags_memo.get_untracked().is_compact_shell;
+                    let viewing_tail_now = app_active
+                        && desktop_focused
+                        && !store.settings_open.get_untracked()
+                        && store.rail_view.get_untracked() == RailView::Home
+                        && (!is_compact || store.mobile_chat_open.get_untracked())
+                        && !store.show_scroll_to_bottom.get_untracked()
+                        && !jump_active
+                        && store.channel_has_newer_gap.get_untracked() != Some(channel_id);
+                    if max_seq > prev_read && viewing_tail_now {
+                        crate::live_api_ext::mark_channel_read_up_to_live(
+                            store,
+                            channel_id,
+                            Some(max_seq),
+                        );
                     }
                     return;
                 }
@@ -3592,16 +3868,21 @@ compact_items! {
         let mut cursor = if channel_id.is_nil() { 0 } else {
             store.messages.with_untracked(|ms| ms.iter().filter(|m| m.channel_id == channel_id && m.parent_id.is_none() && !m.pending_outbox).map(|m| m.seq).max().unwrap_or(0))
         };
-        if !channel_id.is_nil() && cursor <= 0 { fetch_channel_messages(store, channel_id, None); }
+        let in_archive_gap_start =
+            !channel_id.is_nil() && store.channel_has_newer_gap.get_untracked() == Some(channel_id);
+        if !channel_id.is_nil() && cursor <= 0 && !in_archive_gap_start {
+            fetch_channel_messages(store, channel_id, None);
+        }
         spawn_app(async move {
             let locale = store.locale.get_untracked();
             let after_fut = async move {
-                if channel_id.is_nil() || cursor <= 0 { return; }
+                if channel_id.is_nil() || cursor <= 0 || in_archive_gap_start { return; }
                 let (mut caught, mut dtos, mut client_ids) = (Vec::new(), Vec::new(), HashSet::new());
                 let valid = || {
                     current_session_generation() == sgen
                         && store.current_user_id.get_untracked() == me_id
                         && store.active_channel_id.get_untracked() == channel_id
+                        && store.channel_has_newer_gap.get_untracked() != Some(channel_id)
                         && store.channel_purge_seq.with(|m| m.get(&channel_id).copied().unwrap_or(0) <= req_seq)
                 };
                 for _ in 0..20 {
@@ -3724,6 +4005,11 @@ compact_items! {
                             });
                             if store.active_channel_id.get_untracked() == channel_id {
                                 store.has_more_history.set(tail_has_more);
+                                store.history_more_confirmed.set(true);
+                                store.history_load_error.set(false);
+                                if store.channel_has_newer_gap.get_untracked() == Some(channel_id) {
+                                    store.channel_has_newer_gap.set(None);
+                                }
                             }
                         });
                         store.enforce_channel_ram_cap(channel_id);
@@ -3742,15 +4028,366 @@ compact_items! {
             }
         });
     }
+    /// Loads the message context window directly around `target_id` (using `GET /v1/messages/{id}`
+    /// when `known_seq` is unavailable and a single `before_seq = seq + 36, limit = 80` page) so
+    /// jumping to messages arbitrarily far back in history (Mentions, Later, Saved, Pinned, Search,
+    /// Files, Quote Replies) resolves in 1–2 requests without 50-by-50 pagination or RAM-cap loops.
+    pub fn fetch_message_jump_context(
+        store: ClientStore,
+        channel_id: Uuid,
+        target_id: Uuid,
+        known_seq: Option<i64>,
+    ) {
+        if !store.is_live_connected_untracked() || channel_id.is_nil() {
+            return;
+        }
+        if store.jump_context_loading.get_untracked() == Some(target_id) {
+            return;
+        }
+        let mut jump_req_seq = store.next_jump_context_req_seq();
+        let (sgen, me_id, req_seq, locale) = (
+            current_session_generation(),
+            store.current_user_id.get_untracked(),
+            crate::local_cache::next_cache_op_seq(),
+            store.locale.get_untracked(),
+        );
+        store.jump_context_loading.set(Some(target_id));
+        spawn_app(async move {
+            let mut active_loading_id = target_id;
+            let clear_loading = |id: Uuid| {
+                if store.jump_context_loading.get_untracked() == Some(id) {
+                    store.jump_context_loading.set(None);
+                }
+            };
+            let request_valid = |seq: u64| {
+                current_session_generation() == sgen
+                    && store.current_user_id.get_untracked() == me_id
+                    && store.is_latest_jump_context_req(seq)
+            };
+
+            let mut eff_cid = channel_id;
+            let mut eff_target = target_id;
+            let mut eff_seq = known_seq.filter(|&s| s > 0);
+
+            // Step 1: When `seq` is unknown (e.g. quoted reply or file origin not in RAM),
+            // resolve the exact message metadata via `GET /v1/messages/{target_id}`.
+            if eff_seq.is_none() {
+                match authed_request_typed::<MessageDto>(
+                    store,
+                    "GET",
+                    &format!("/v1/messages/{target_id}"),
+                    None,
+                )
+                .await
+                {
+                    Ok(dto) => {
+                        if !request_valid(jump_req_seq) {
+                            return;
+                        }
+                        if dto.channel_id != eff_cid && !dto.channel_id.is_nil() {
+                            let belongs_to_active_ws = store
+                                .channels
+                                .with_untracked(|chs| chs.iter().any(|c| c.id == dto.channel_id));
+                            if !belongs_to_active_ws {
+                                clear_loading(active_loading_id);
+                                if store.scroll_to_message_request.get_untracked()
+                                    == Some(target_id)
+                                {
+                                    store.scroll_to_message_request.set(None);
+                                }
+                                store.toast_warn("jumpMessageUnavailableToast");
+                                return;
+                            }
+                            eff_cid = dto.channel_id;
+                            if store.active_channel_id.get_untracked() != eff_cid {
+                                store.select_channel_for_jump(eff_cid);
+                                // Allocate a fresh monotonic jump seq (never rewind) and restore
+                                // root scroll/highlight cleared by `select_channel_for_jump`.
+                                jump_req_seq = store.next_jump_context_req_seq();
+                                batch(|| {
+                                    store.jump_context_loading.set(Some(active_loading_id));
+                                    if dto.parent_id.is_none() {
+                                        store.scroll_to_message_request.set(Some(target_id));
+                                        store.trigger_message_highlight(target_id);
+                                    }
+                                });
+                            }
+                        }
+                        if let Some(root_id) = dto.parent_id {
+                            // Target turned out to be a thread reply: open its thread and target the root in main stream.
+                            eff_target = root_id;
+                            active_loading_id = root_id;
+                            batch(|| {
+                                store.jump_context_loading.set(Some(root_id));
+                                store.open_thread(root_id);
+                                store.thread_scroll_to_message_request.set(Some(target_id));
+                                store.scroll_to_message_request.set(Some(root_id));
+                                store.trigger_message_highlight(target_id);
+                            });
+                            let root_seq_local = store.messages.with_untracked(|all| {
+                                all.iter()
+                                    .find(|m| m.channel_id == eff_cid && m.parent_id.is_none() && m.id == root_id && m.seq > 0)
+                                    .map(|m| m.seq)
+                            });
+                            if root_seq_local.is_some() {
+                                clear_loading(active_loading_id);
+                                return;
+                            }
+                            match authed_request_typed::<MessageDto>(
+                                store,
+                                "GET",
+                                &format!("/v1/messages/{root_id}"),
+                                None,
+                            )
+                            .await
+                            {
+                                Ok(root_dto) => {
+                                    if !request_valid(jump_req_seq) {
+                                        return;
+                                    }
+                                    eff_seq = (root_dto.seq > 0).then_some(root_dto.seq);
+                                }
+                                Err(err) => {
+                                    if request_valid(jump_req_seq) {
+                                        clear_loading(active_loading_id);
+                                        if store.scroll_to_message_request.get_untracked()
+                                            == Some(root_id)
+                                        {
+                                            store.scroll_to_message_request.set(None);
+                                        }
+                                        if matches!(err.status, 403 | 404 | 410) {
+                                            store.toast_warn("jumpMessageUnavailableToast");
+                                        }
+                                    }
+                                    return;
+                                }
+                            }
+                        } else if dto.seq > 0 {
+                            eff_seq = Some(dto.seq);
+                        }
+                    }
+                    Err(err) => {
+                        if request_valid(jump_req_seq) {
+                            clear_loading(active_loading_id);
+                            if store.scroll_to_message_request.get_untracked() == Some(target_id) {
+                                store.scroll_to_message_request.set(None);
+                            }
+                            if matches!(err.status, 403 | 404 | 410) {
+                                store.toast_warn("jumpMessageUnavailableToast");
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+
+            if !request_valid(jump_req_seq)
+                || store.active_channel_id.get_untracked() != eff_cid
+                || store.channel_purge_seq.with(|m| m.get(&eff_cid).copied().unwrap_or(0) > req_seq)
+            {
+                if request_valid(jump_req_seq) {
+                    clear_loading(active_loading_id);
+                }
+                return;
+            }
+
+            // Already materialized in RAM (e.g. from SQLite cache hydration or concurrent fetch).
+            let already_in_ram = store.messages.with_untracked(|all| {
+                all.iter()
+                    .any(|m| m.channel_id == eff_cid && m.parent_id.is_none() && m.id == eff_target)
+            });
+            if already_in_ram {
+                clear_loading(active_loading_id);
+                return;
+            }
+
+            let Some(target_seq) = eff_seq else {
+                clear_loading(active_loading_id);
+                if store.scroll_to_message_request.get_untracked() == Some(eff_target) {
+                    store.scroll_to_message_request.set(None);
+                }
+                store.toast_warn("jumpMessageUnavailableToast");
+                return;
+            };
+
+            // Step 2: Fetch a single 80-message window centered around `target_seq`
+            // (~35 newer + target + ~44 older) so deep-archive jumps finish in 1 round-trip.
+            let before_seq = target_seq.saturating_add(36);
+            let Ok(page) = authed_request_typed::<MessagePageDto>(
+                store,
+                "GET",
+                &format!("/v1/channels/{eff_cid}/messages?limit=80&before_seq={before_seq}"),
+                None,
+            )
+            .await
+            else {
+                if request_valid(jump_req_seq) {
+                    clear_loading(active_loading_id);
+                    if store.scroll_to_message_request.get_untracked() == Some(eff_target) {
+                        store.scroll_to_message_request.set(None);
+                    }
+                }
+                return;
+            };
+
+            let has_more = page.has_more;
+            let (raw_dtos, mut fetched) = map_messages_off_engine(page.messages, locale, false).await;
+            if !request_valid(jump_req_seq)
+                || store.active_channel_id.get_untracked() != eff_cid
+                || store.channel_purge_seq.with(|m| m.get(&eff_cid).copied().unwrap_or(0) > req_seq)
+            {
+                if request_valid(jump_req_seq) {
+                    clear_loading(active_loading_id);
+                }
+                return;
+            }
+            let cleared_floor = store.channels.with_untracked(|chs| {
+                chs.iter()
+                    .find(|c| c.id == eff_cid)
+                    .map_or(0, |c| c.cleared_before_seq)
+            });
+            if cleared_floor > 0 {
+                fetched.retain(|m| m.seq > cleared_floor);
+            }
+            fetched.retain(|m| {
+                !store.recently_deleted_message_ids.with(|d| {
+                    d.contains(&m.id)
+                        || m.parent_id.is_some_and(|p| d.contains(&p))
+                        || m.client_key.is_some_and(|ck| d.contains(&ck))
+                })
+            });
+            hydrate_meeting_cards_from_dtos(store, &raw_dtos);
+            prefetch_messages_media(store, &fetched);
+
+            let contains_target = fetched.iter().any(|m| m.id == eff_target);
+            if !contains_target {
+                batch(|| {
+                    clear_loading(active_loading_id);
+                    if store.scroll_to_message_request.get_untracked() == Some(eff_target) {
+                        store.scroll_to_message_request.set(None);
+                    }
+                });
+                store.toast_warn("jumpMessageUnavailableToast");
+                return;
+            }
+
+            let window_min_seq = fetched.iter().map(|m| m.seq).min().unwrap_or(0);
+            let window_max_seq = fetched.iter().map(|m| m.seq).max().unwrap_or(0);
+            let (existing_min_seq, existing_max_seq) = store.messages.with_untracked(|all| {
+                let mut mn = i64::MAX;
+                let mut mx = 0i64;
+                for m in all {
+                    if m.channel_id == eff_cid && m.parent_id.is_none() && !m.pending_outbox && m.seq > 0 {
+                        mn = mn.min(m.seq);
+                        mx = mx.max(m.seq);
+                    }
+                }
+                (if mn == i64::MAX { 0 } else { mn }, mx)
+            });
+            let ch_last_seq = store.channels.with_untracked(|chs| {
+                chs.iter().find(|c| c.id == eff_cid).map_or(0, |c| c.last_seq)
+            });
+            let had_gap_before = store.channel_has_newer_gap.get_untracked() == Some(eff_cid);
+            let (replace_existing_window, has_newer_gap_after) = resolve_jump_window_gap(
+                (existing_min_seq, existing_max_seq),
+                (window_min_seq, window_max_seq),
+                ch_last_seq,
+                had_gap_before,
+            );
+
+            batch(|| {
+                if replace_existing_window {
+                    store.messages.update(|existing| {
+                        existing.retain(|m| {
+                            m.channel_id != eff_cid || m.parent_id.is_some() || m.pending_outbox
+                        });
+                        existing.extend(fetched);
+                        sort_channel_messages(existing);
+                    });
+                    store.has_more_history.set(has_more);
+                    store.history_more_confirmed.set(true);
+                    store.history_load_error.set(false);
+                } else {
+                    store.messages.update(|existing| {
+                        let mut seen: HashSet<Uuid> = existing.iter().map(|e| e.id).collect();
+                        let mut added = false;
+                        for m in fetched {
+                            if seen.insert(m.id) {
+                                existing.push(m);
+                                added = true;
+                            }
+                        }
+                        if added {
+                            sort_channel_messages(existing);
+                        }
+                    });
+                    if existing_min_seq == 0 || window_min_seq < existing_min_seq {
+                        store.has_more_history.set(has_more);
+                        store.history_more_confirmed.set(true);
+                        store.history_load_error.set(false);
+                    }
+                }
+                if has_newer_gap_after {
+                    store.channel_has_newer_gap.set(Some(eff_cid));
+                    store.show_scroll_to_bottom.set(true);
+                } else if store.channel_has_newer_gap.get_untracked() == Some(eff_cid) {
+                    store.channel_has_newer_gap.set(None);
+                }
+                clear_loading(active_loading_id);
+            });
+        });
+    }
+
+    /// Computes `(replace_existing_window, has_newer_gap_after)` when landing a fetched jump
+    /// window `(window_min, window_max)` onto existing channel messages `(existing_min, existing_max)`.
+    /// Any non-empty existing range that does not touch the incoming jump window MUST be replaced
+    /// (both backward archive jumps and forward jumps to newer history) to prevent permanent
+    /// interior holes, while `has_newer_gap_after` tracks independently whether `merged_max` has
+    /// reached `ch_last_seq`.
+    pub(crate) fn resolve_jump_window_gap(
+        existing_range: (i64, i64),
+        window_range: (i64, i64),
+        ch_last_seq: i64,
+        had_gap_before: bool,
+    ) -> (bool, bool) {
+        let (existing_min, existing_max) = existing_range;
+        let (window_min, window_max) = window_range;
+        let touches_existing = existing_min > 0
+            && window_max.saturating_add(1) >= existing_min
+            && window_min <= existing_max.saturating_add(1);
+        let replace_existing = existing_min > 0 && !touches_existing;
+        let merged_max = if replace_existing {
+            window_max
+        } else {
+            existing_max.max(window_max)
+        };
+        let has_newer_gap_after = if ch_last_seq > 0 {
+            merged_max < ch_last_seq
+        } else if replace_existing {
+            existing_max > 0 && window_max < existing_max
+        } else {
+            had_gap_before && existing_max > 0 && window_max < existing_max
+        };
+        (replace_existing, has_newer_gap_after)
+    }
+
     pub fn load_older_messages(store: ClientStore, channel_id: Uuid, before_seq: i64) {
         if store.history_loading.get_untracked() { return; }
-        if before_seq <= 1 || !store.is_live_connected_untracked() { store.has_more_history.set(false); return; }
+        if before_seq <= 1 || !store.is_live_connected_untracked() {
+            store.has_more_history.set(false);
+            store.history_more_confirmed.set(true);
+            store.history_load_error.set(false);
+            return;
+        }
         let (sgen, me_id, req_seq) = (
             current_session_generation(),
             store.current_user_id.get_untracked(),
             crate::local_cache::next_cache_op_seq(),
         );
-        store.history_loading.set(true);
+        batch(|| {
+            store.history_load_error.set(false);
+            store.history_loading.set(true);
+        });
         spawn_app(async move {
             let locale = store.locale.get_untracked();
             if let Ok(page) = authed_request_typed::<MessagePageDto>(store, "GET", &format!("/v1/channels/{channel_id}/messages?limit=50&before_seq={before_seq}"), None).await {
@@ -3761,7 +4398,11 @@ compact_items! {
                     || store.active_channel_id.get_untracked() != channel_id
                     || store.channel_purge_seq.with(|m| m.get(&channel_id).copied().unwrap_or(0) > req_seq)
                 {
-                    store.history_loading.set(false);
+                    if current_session_generation() == sgen
+                        && store.active_channel_id.get_untracked() == channel_id
+                    {
+                        store.history_loading.set(false);
+                    }
                     return;
                 }
                 hydrate_meeting_cards_from_dtos(store, &older_dtos);
@@ -3776,6 +4417,8 @@ compact_items! {
                 prefetch_messages_media(store, &older);
                 batch(|| {
                     store.has_more_history.set(has_more);
+                    store.history_more_confirmed.set(true);
+                    store.history_load_error.set(false);
                     if !older.is_empty() {
                         store.messages.update(|existing| {
                             let mut seen: HashSet<Uuid> = existing.iter().map(|e| e.id).collect();
@@ -3790,8 +4433,13 @@ compact_items! {
                 return;
             }
             if current_session_generation() == sgen && store.active_channel_id.get_untracked() == channel_id {
-                store.has_more_history.set(false);
-                store.history_loading.set(false);
+                // Keep `has_more_history` intact on transient network failure and surface a
+                // retryable pill inside the list header instead of permanently hiding older history.
+                batch(|| {
+                    store.history_more_confirmed.set(true);
+                    store.history_load_error.set(true);
+                    store.history_loading.set(false);
+                });
             }
         });
     }
@@ -3800,6 +4448,7 @@ compact_items! {
         let has_cached_replies = store.messages.with_untracked(|ms| {
             ms.iter().any(|m| m.parent_id == Some(root_id) && !m.pending_outbox)
         });
+        store.thread_replies_fetching_root.set(Some(root_id));
         if !has_cached_replies {
             store.thread_replies_loading_root.set(Some(root_id));
         }
@@ -3816,6 +4465,9 @@ compact_items! {
             let clear_loading = || {
                 if store.thread_replies_loading_root.get_untracked() == Some(root_id) {
                     store.thread_replies_loading_root.set(None);
+                }
+                if store.thread_replies_fetching_root.get_untracked() == Some(root_id) {
+                    store.thread_replies_fetching_root.set(None);
                 }
             };
             let Ok(dtos) = authed_request_typed::<Vec<MessageDto>>(store, "GET", &format!("/v1/messages/{root_id}/replies"), None).await else {
@@ -3847,6 +4499,7 @@ compact_items! {
             let dto_clients: HashMap<Uuid, Uuid> = raw_dtos.iter().map(|m| (m.id, m.client_msg_id)).collect();
             let client_ids: HashSet<Uuid> = raw_dtos.iter().map(|m| m.client_msg_id).collect();
             let reply_ids: HashSet<Uuid> = raw_dtos.iter().map(|m| m.id).collect();
+            let max_reply_seq = replies.iter().map(|m| m.seq).max().unwrap_or(0);
             hydrate_meeting_cards_from_dtos(store, &raw_dtos);
             prefetch_messages_media(store, &replies);
             crate::local_cache::cache_thread_replies_dtos_and_items_at(
@@ -3859,7 +4512,12 @@ compact_items! {
             batch(|| {
                 store.messages.update(|all| {
                     preserve_client_keys(all, &mut replies, &dto_clients);
-                    all.retain(|m| !reply_ids.contains(&m.id) && (m.parent_id != Some(root_id) || (m.pending_outbox && !client_ids.contains(&m.id))));
+                    all.retain(|m| {
+                        !reply_ids.contains(&m.id)
+                            && (m.parent_id != Some(root_id)
+                                || (m.pending_outbox && !client_ids.contains(&m.id))
+                                || (max_reply_seq > 0 && m.seq > max_reply_seq))
+                    });
                     all.extend(replies);
                     sort_channel_messages(all);
                 });
@@ -3912,10 +4570,24 @@ compact_items! {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(crate) type PrevChannelPreview = (
+        DateTime<Utc>,
+        Option<DateTime<Utc>>,
+        Option<ChannelLastMessagePreviewItem>,
+    );
+
+    #[allow(clippy::too_many_arguments)]
     fn send_message_or_reply(
-        store: ClientStore, channel_id: Uuid, parent_id: Option<Uuid>, optimistic_id: Uuid,
-        body_text: String, attachments: Vec<AttachmentRequest>, mention_user_ids: Vec<Uuid>,
-        reply_to_message_id: Option<Uuid>, prev_thread_meta: Option<ThreadSummaryMeta>,
+        store: ClientStore,
+        channel_id: Uuid,
+        parent_id: Option<Uuid>,
+        optimistic_id: Uuid,
+        body_text: String,
+        attachments: Vec<AttachmentRequest>,
+        mention_user_ids: Vec<Uuid>,
+        reply_to_message_id: Option<Uuid>,
+        prev_thread_meta: Option<ThreadSummaryMeta>,
+        prev_channel_preview: Option<PrevChannelPreview>,
     ) {
         if !store.is_live_connected() { return; }
         let (sgen, user_id, ws_id, req_seq) = (
@@ -3935,26 +4607,39 @@ compact_items! {
             match authed_request_typed::<MessageDto>(store, "POST", &path, to_val(&req)).await {
                 Ok(dto) => {
                     crate::local_cache::remove_outbox_entry(optimistic_id);
-                    if current_session_generation() == sgen
-                        && store.current_user_id.get() == user_id
-                        && store.active_workspace_id.get_untracked() == ws_id
-                        && store.is_channel_live_and_unpurged(channel_id, req_seq)
-                    {
+                    let same_session = current_session_generation() == sgen
+                        && store.current_user_id.get_untracked() == user_id;
+                    let ch_unpurged = store
+                        .channel_purge_seq
+                        .with(|m| m.get(&channel_id).copied().unwrap_or(0) <= req_seq)
+                        && (ws_id.is_nil() || !store.is_workspace_revoked_since(ws_id, req_seq));
+                    if same_session && ch_unpurged {
                         let confirmed = message_from_dto(&dto, store.locale.get_untracked());
-                        if let Some(meeting_val) = dto.body.get("meeting")
-                            && let Ok(card) = serde_json::from_value::<oarchat_protocol::models::MeetingCardDto>(meeting_val.clone())
+                        crate::local_cache::upsert_confirmed_message_in_cache(
+                            channel_id,
+                            dto.clone(),
+                            confirmed.clone(),
+                            req_seq,
+                        );
+                        if store.active_workspace_id.get_untracked() == ws_id
+                            && store.is_channel_live_and_unpurged(channel_id, req_seq)
                         {
-                            let ckey = confirmed.stable_key();
-                            let sid = dto.id;
-                            store.meeting_cards.update(|m| {
-                                m.insert(ckey, card.clone());
-                                m.insert(sid, card.clone());
-                                if !optimistic_id.is_nil() {
-                                    m.insert(optimistic_id, card);
-                                }
-                            });
+                            if let Some(meeting_val) = dto.body.get("meeting")
+                                && let Ok(card) = serde_json::from_value::<oarchat_protocol::models::MeetingCardDto>(meeting_val.clone())
+                            {
+                                let ckey = confirmed.stable_key();
+                                let sid = dto.id;
+                                store.meeting_cards.update(|m| {
+                                    m.insert(ckey, card.clone());
+                                    m.insert(sid, card.clone());
+                                    if !optimistic_id.is_nil() {
+                                        m.insert(optimistic_id, card);
+                                    }
+                                });
+                            }
+                            store.update_channel_preview_for_own_message(&confirmed);
+                            store.reconcile_confirmed_message(optimistic_id, confirmed, None);
                         }
-                        store.reconcile_confirmed_message(optimistic_id, confirmed, None);
                     }
                 }
                 Err(err) if err.is_retryable() => {
@@ -3993,6 +4678,20 @@ compact_items! {
                                     root.reply_count = root.reply_count.saturating_sub(1);
                                 }
                             });
+                            if parent_id.is_none()
+                                && let Some((opt_at, prev_at, prev_pv)) = prev_channel_preview.clone()
+                            {
+                                update_vec_item(store.channels, |c| c.id == channel_id, |ch| {
+                                    if ch.last_message_at == Some(opt_at)
+                                        && ch.last_message_preview.as_ref().is_some_and(|p| {
+                                            p.text == body_text && p.sender_id == user_id
+                                        })
+                                    {
+                                        ch.last_message_at = prev_at;
+                                        ch.last_message_preview = prev_pv.clone();
+                                    }
+                                });
+                            }
                             if let Some(pid) = parent_id {
                                 update_vec_item(store.threads_list, |m| m.id == pid, |root| {
                                     root.reply_count = root.reply_count.saturating_sub(1);
@@ -4008,7 +4707,17 @@ compact_items! {
                                 });
                             }
                         });
-                        if store.is_channel_live_and_unpurged(channel_id, req_seq) {
+                        if err.code == "not_channel_member" {
+                            handle_not_channel_member_error(
+                                store,
+                                sgen,
+                                user_id,
+                                ws_id,
+                                channel_id,
+                                req_seq,
+                            );
+                            toast_err(store, &err);
+                        } else if store.is_channel_live_and_unpurged(channel_id, req_seq) {
                             toast_err(store, &err);
                         }
                     }
@@ -4016,11 +4725,35 @@ compact_items! {
             }
         });
     }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn send_live_message_with_prev_preview(
+        store: ClientStore,
+        channel_id: Uuid,
+        optimistic_id: Uuid,
+        body_text: String,
+        attachments: Vec<AttachmentRequest>,
+        mention_user_ids: Vec<Uuid>,
+        reply_to_message_id: Option<Uuid>,
+        prev_channel_preview: Option<PrevChannelPreview>,
+    ) {
+        send_message_or_reply(
+            store,
+            channel_id,
+            None,
+            optimistic_id,
+            body_text,
+            attachments,
+            mention_user_ids,
+            reply_to_message_id,
+            None,
+            prev_channel_preview,
+        );
+    }
     pub fn send_live_message(
         store: ClientStore, channel_id: Uuid, optimistic_id: Uuid, body_text: String,
         attachments: Vec<AttachmentRequest>, mention_user_ids: Vec<Uuid>, reply_to_message_id: Option<Uuid>,
     ) {
-        send_message_or_reply(store, channel_id, None, optimistic_id, body_text, attachments, mention_user_ids, reply_to_message_id, None);
+        send_message_or_reply(store, channel_id, None, optimistic_id, body_text, attachments, mention_user_ids, reply_to_message_id, None, None);
     }
     #[allow(clippy::too_many_arguments)]
     pub fn send_live_reply(
@@ -4033,18 +4766,95 @@ compact_items! {
         mention_user_ids: Vec<Uuid>,
         prev_thread_meta: Option<ThreadSummaryMeta>,
     ) {
-        send_message_or_reply(store, channel_id, Some(root_id), optimistic_id, body_text, attachments, mention_user_ids, None, prev_thread_meta);
+        send_message_or_reply(store, channel_id, Some(root_id), optimistic_id, body_text, attachments, mention_user_ids, None, prev_thread_meta, None);
     }
-    pub fn edit_live_message(store: ClientStore, msg_id: Uuid, new_text: String) {
-        if store.is_live_connected() {
-            let req = EditMessageRequest { text: new_text, mention_user_ids: None, mention_all: None };
-            spawn_authed_ok(store, "PATCH", format!("/v1/messages/{msg_id}"), to_val(&req), |_| {});
+    pub fn edit_live_message(
+        store: ClientStore,
+        msg_id: Uuid,
+        new_text: String,
+        rollback: Option<(String, bool)>,
+        edit_ver: u64,
+    ) {
+        if !store.is_live_connected_untracked() {
+            return;
         }
+        let mut mention_ids = Vec::new();
+        store.append_body_mention_ids(&new_text, &mut mention_ids);
+        let mention_all = crate::composer::contains_broadcast_mention(&new_text);
+        let req = EditMessageRequest {
+            text: new_text,
+            mention_user_ids: Some(mention_ids),
+            mention_all: Some(mention_all),
+        };
+        let (sgen, me_id, req_seq) = (
+            current_session_generation(),
+            store.current_user_id.get_untracked(),
+            crate::local_cache::next_cache_op_seq(),
+        );
+        spawn_app(async move {
+            match authed_request_typed::<MessageDto>(
+                store,
+                "PATCH",
+                &format!("/v1/messages/{msg_id}"),
+                to_val(&req),
+            )
+            .await
+            {
+                Ok(dto) => {
+                    let confirmed_body = dto
+                        .body
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    if current_session_generation() == sgen
+                        && store.current_user_id.get_untracked() == me_id
+                        && store.confirm_message_edit_version(
+                            msg_id,
+                            edit_ver,
+                            confirmed_body,
+                            dto.edited_at.is_some(),
+                        )
+                    {
+                        let ch_id = dto.channel_id;
+                        if store.is_channel_live_and_unpurged(ch_id, req_seq) {
+                            let confirmed_item =
+                                message_from_dto(&dto, store.locale.get_untracked());
+                            crate::local_cache::upsert_confirmed_message_in_cache(
+                                ch_id,
+                                dto,
+                                confirmed_item,
+                                req_seq,
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    if current_session_generation() != sgen
+                        || store.current_user_id.get_untracked() != me_id
+                    {
+                        return;
+                    }
+                    if store.rollback_local_message_edit_if_latest(msg_id, edit_ver, rollback) {
+                        crate::live_api_ext::toast_err(store, &e);
+                    }
+                }
+            }
+        });
     }
     pub fn delete_live_message(
         store: ClientStore,
         msg_id: Uuid,
         channel_id: Option<Uuid>,
+        deleted_keys: Vec<Uuid>,
+    ) {
+        delete_live_message_with_parent(store, msg_id, channel_id, None, deleted_keys);
+    }
+    pub(crate) fn delete_live_message_with_parent(
+        store: ClientStore,
+        msg_id: Uuid,
+        channel_id: Option<Uuid>,
+        parent_id: Option<Uuid>,
         deleted_keys: Vec<Uuid>,
     ) {
         if !store.is_live_connected() {
@@ -4070,7 +4880,7 @@ compact_items! {
                     {
                         return;
                     }
-                    // Roll back the optimistic in-memory tombstone and resync the channel so a
+                    // Roll back the optimistic in-memory tombstone and resync the channel/thread so a
                     // rejected/failed DELETE never hides the message permanently on this device.
                     store.recently_deleted_message_ids.with(|d| {
                         d.remove(&msg_id);
@@ -4079,11 +4889,13 @@ compact_items! {
                         }
                     });
                     crate::live_api_ext::toast_err(store, &e);
-                    if store.workspace_generation.with(|g| *g == wgen)
-                        && let Some(cid) = channel_id
-                        && !cid.is_nil()
-                    {
-                        fetch_channel_messages(store, cid, None);
+                    if store.workspace_generation.with(|g| *g == wgen) {
+                        if let Some(pid) = parent_id {
+                            fetch_thread_replies(store, pid, channel_id.unwrap_or_else(Uuid::nil));
+                        }
+                        if let Some(cid) = channel_id && !cid.is_nil() {
+                            fetch_channel_messages(store, cid, None);
+                        }
                     }
                 }
             }
@@ -4091,15 +4903,78 @@ compact_items! {
     }
     pub fn toggle_live_reaction(store: ClientStore, msg_id: Uuid, emoji: String) {
         if !store.is_live_connected() { return; }
-        let (sgen, req) = (current_session_generation(), ReactionRequest { emoji });
+        let optimistic_added = store.messages.with_untracked(|all| {
+            all.iter()
+                .find(|m| m.id == msg_id)
+                .is_some_and(|m| m.reactions.iter().any(|r| r.emoji == emoji && r.mine))
+        });
+        let (sgen, me_id, emoji_rb, req) = (
+            current_session_generation(),
+            store.current_user_id.get_untracked(),
+            emoji.clone(),
+            ReactionRequest { emoji },
+        );
         spawn_app(async move {
-            if let Ok(resp) = authed_request_typed::<ReactionResponse>(store, "POST", &format!("/v1/messages/{msg_id}/reactions"), to_val(&req)).await
-                && current_session_generation() == sgen
+            match authed_request_typed::<ReactionResponse>(
+                store,
+                "POST",
+                &format!("/v1/messages/{msg_id}/reactions"),
+                to_val(&req),
+            )
+            .await
             {
-                let mapped: Vec<ReactionItem> = resp.reactions.into_iter().map(|r| ReactionItem { emoji: r.emoji, count: r.count.max(0) as u32, mine: r.mine }).collect();
-                if store.messages.with_untracked(|all| all.iter().find(|m| m.id == resp.message_id).is_some_and(|m| m.reactions != mapped)) {
-                    update_vec_item(store.messages, |m| m.id == resp.message_id, |m| m.reactions = mapped.clone());
+                Ok(resp)
+                    if current_session_generation() == sgen
+                        && store.current_user_id.get_untracked() == me_id =>
+                {
+                    let mapped: Vec<ReactionItem> = resp
+                        .reactions
+                        .into_iter()
+                        .map(|r| ReactionItem {
+                            emoji: r.emoji,
+                            count: r.count.max(0) as u32,
+                            mine: r.mine,
+                        })
+                        .collect();
+                    if store.messages.with_untracked(|all| {
+                        all.iter()
+                            .find(|m| m.id == resp.message_id)
+                            .is_some_and(|m| m.reactions != mapped)
+                    }) {
+                        update_vec_item(store.messages, |m| m.id == resp.message_id, |m| {
+                            m.reactions = mapped.clone();
+                        });
+                    }
                 }
+                Err(e)
+                    if current_session_generation() == sgen
+                        && store.current_user_id.get_untracked() == me_id =>
+                {
+                    update_vec_item(store.messages, |m| m.id == msg_id, |m| {
+                        if optimistic_added {
+                            if let Some(rx) = m.reactions.iter_mut().find(|r| r.emoji == emoji_rb)
+                                && rx.mine
+                            {
+                                rx.mine = false;
+                                rx.count = rx.count.saturating_sub(1);
+                            }
+                            m.reactions.retain(|r| r.count > 0);
+                        } else if let Some(rx) = m.reactions.iter_mut().find(|r| r.emoji == emoji_rb) {
+                            if !rx.mine {
+                                rx.mine = true;
+                                rx.count = rx.count.saturating_add(1);
+                            }
+                        } else {
+                            m.reactions.push(ReactionItem {
+                                emoji: emoji_rb.clone(),
+                                count: 1,
+                                mine: true,
+                            });
+                        }
+                    });
+                    toast_err(store, &e);
+                }
+                _ => {}
             }
         });
     }
@@ -4558,12 +5433,14 @@ compact_items! {
             });
         }
 
+        let mut returned_ids: HashSet<Uuid> = HashSet::with_capacity(dtos.len());
         for dto in dtos {
             let rid = dto.parent.id;
             if filter_channels && !allowed_ch.contains(&dto.parent.channel_id) {
                 disallowed_ids.insert(rid);
                 continue;
             }
+            returned_ids.insert(rid);
             let root = message_from_dto_at(&dto.parent, locale, now);
             let uc = u32::try_from(dto.unread_reply_count.max(0)).unwrap_or(u32::MAX);
             if uc > 0 {
@@ -4601,6 +5478,9 @@ compact_items! {
             meta.remove(bad_id);
             by_id.remove(bad_id);
         }
+        // Scrub stale ghost keys from `thread_unread_counts` that are neither returned by
+        // `/v1/threads` nor an active followed thread preserved in `threads_list`.
+        unread.retain(|id, _| returned_ids.contains(id) || (by_id.contains_key(id) && followed.contains(id)));
 
         let mut list: Vec<ChatMessageItem> = by_id.into_values().collect();
         list.sort_by(|a, b| {
@@ -4883,6 +5763,7 @@ compact_items! {
         batch(|| {
             store.files_loading.set(true);
             store.files_loading_more.set(false);
+            store.files_load_error.set(None);
             if clear_existing {
                 store.workspace_files.set(Vec::new());
                 store.files_cursor_created_at.set(None);
@@ -4903,13 +5784,13 @@ compact_items! {
                     batch(|| {
                         apply_file_dtos(store, dtos, false);
                         store.files_loading.set(false);
+                        store.files_load_error.set(None);
                     });
                     if !active_query.trim().is_empty() {
                         search_workspace_files_remote(store, active_query);
                     }
                 }
                 Err(e) => {
-                    store.files_loading.set(false);
                     let msg = if e.code.trim().is_empty() && e.message.trim().is_empty() {
                         store.tr("filesLoadFailedToast")
                     } else {
@@ -4919,6 +5800,10 @@ compact_items! {
                             (!e.message.trim().is_empty()).then_some(e.message.as_str()),
                         )
                     };
+                    batch(|| {
+                        store.files_loading.set(false);
+                        store.files_load_error.set(Some(msg.clone()));
+                    });
                     store.show_toast(msg, OpsToastTone::Error);
                 }
             }
@@ -4962,7 +5847,10 @@ compact_items! {
             Some(FILES_PAGE_SIZE),
             Some((cursor_ts, cursor_id)),
         );
-        store.files_loading_more.set(true);
+        batch(|| {
+            store.files_loading_more.set(true);
+            store.files_load_error.set(None);
+        });
         spawn_app(async move {
             let res = authed_request_typed::<Vec<FileDto>>(store, "GET", &path, None).await;
             if current_session_generation() != sgen
@@ -4976,10 +5864,12 @@ compact_items! {
                     batch(|| {
                         apply_file_dtos(store, dtos, true);
                         store.files_loading_more.set(false);
+                        store.files_load_error.set(None);
                     });
                 }
-                Err(_) => {
+                Err(e) => {
                     store.files_loading_more.set(false);
+                    toast_err(store, &e);
                 }
             }
         });
@@ -5885,7 +6775,7 @@ compact_items! {
         let sgen = current_session_generation();
         spawn_app(async move {
             // Await keychain removal on both offline and online logout paths.
-            let _ = crate::local_cache::clear_credentials_and_wait().await;
+            let _ = crate::local_cache::clear_credentials_and_wait(sgen).await;
             let mut server_ok = true;
             if has_server_session {
                 let call_logout = || {
@@ -6020,11 +6910,12 @@ compact_items! {
             crate::live_api_ext::retry_failed_orphan_file_deletes(store);
         });
         crate::local_cache::flush_pending_credential_save_if_needed();
+        store.clear_media_negative_cache();
+        replay_pending_live_media_resolutions(store);
+        store.bump_media_retry_epoch();
         if *connected_once {
-            // Clear transient media failures from before reconnect so any images/avatars
-            // that failed during network drop recover immediately, and re-sync workspace
-            // members so teammate avatar/profile changes made while offline are picked up.
-            store.clear_media_negative_cache();
+            // Re-sync workspace members so teammate avatar/profile changes made while offline
+            // are picked up immediately on reconnect.
             let ws_id = store.active_workspace_id.get_untracked();
             if !ws_id.is_nil() {
                 refresh_workspace_members_and_presence(store, ws_id);
@@ -6439,4 +7330,140 @@ compact_items! {
     }
     #[cfg(not(target_arch = "wasm32"))]
     enum WsIncoming { Connected, Disconnected, Event(WsServerEvent) }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use nsh_core::geometry::{Points, Size};
+    use nsh_core::prelude::*;
+    use nsh_engine::EngineConfig;
+    use nsh_testing::{Headless, windowed_root};
+
+    #[test]
+    fn v5_reconciled_channel_messages_unchanged_preserves_newer_inflight_ws_messages() {
+        let ch = Uuid::new_v4();
+        let now = Utc::now();
+        let mk = |seq: i64, text: &str| {
+            let mut m = ChatMessageItem::new_base(
+                Uuid::new_v4(),
+                ch,
+                Some(Uuid::new_v4()),
+                "Alice",
+                text,
+                now,
+                "Today",
+            );
+            m.seq = seq;
+            m
+        };
+        let m10 = mk(10, "msg-10");
+        let m11 = mk(11, "msg-11");
+        let m12_ws = mk(12, "inflight-ws-12");
+        let existing = vec![m10.clone(), m11.clone(), m12_ws];
+        let mut fetched = vec![m10, m11];
+        let fetched_ids: HashSet<Uuid> = fetched.iter().map(|m| m.id).collect();
+        let client_ids: HashSet<Uuid> = HashSet::new();
+        let deleted = crate::state::FifoSet::new(16);
+
+        assert!(
+            reconciled_channel_messages_unchanged(
+                &existing,
+                ch,
+                &fetched,
+                &fetched_ids,
+                &client_ids,
+                0,
+                10,
+                false,
+                &deleted,
+            ),
+            "newer in-flight WS message (seq > max_seq) must not cause false mismatch or eviction"
+        );
+
+        fetched[1].body = "msg-11-edited".into();
+        assert!(
+            !reconciled_channel_messages_unchanged(
+                &existing,
+                ch,
+                &fetched,
+                &fetched_ids,
+                &client_ids,
+                0,
+                10,
+                false,
+                &deleted,
+            ),
+            "edited message inside fetched window must still trigger reconciliation"
+        );
+    }
+
+    #[component]
+    fn ThreadSummaryGhostScrubFixture() -> impl IntoElement {
+        let store = ClientStore::init_with_fixture(Some("chat_light"));
+        let ch_id = store.active_channel_id.get_untracked();
+        let now = Utc::now();
+        let ghost_tid = Uuid::new_v4();
+        let returned_tid = Uuid::new_v4();
+        store.thread_unread_counts.update(|m| {
+            m.insert(ghost_tid, 4);
+        });
+        let dto = ThreadSummaryDto {
+            parent: MessageDto {
+                id: returned_tid,
+                channel_id: ch_id,
+                parent_id: None,
+                sender_id: Uuid::new_v4(),
+                sender_name: "Alice".into(),
+                webhook: false,
+                seq: 30,
+                body: json!({"text": "Active thread"}),
+                client_msg_id: returned_tid,
+                created_at: now,
+                edited_at: None,
+                reactions: Vec::new(),
+                mentions: Vec::new(),
+                reply_count: 2,
+                rank: None,
+                pinned: false,
+                saved: false,
+            },
+            channel_name: "general".into(),
+            last_reply_text: "reply".into(),
+            last_reply_sender_name: "Bob".into(),
+            last_reply_sender_id: None,
+            last_reply_attachment_kind: None,
+            last_reply_seq: 32,
+            last_reply_id: None,
+            last_reply_at: now,
+            unread_reply_count: 2,
+            following: true,
+            participant_ids: Vec::new(),
+            participant_names: Vec::new(),
+        };
+        apply_thread_summary_dtos(store, vec![dto], Locale::En, now);
+        assert_eq!(
+            store
+                .thread_unread_counts
+                .with_untracked(|m| m.get(&ghost_tid).copied()),
+            None,
+            "V8: stale ghost key must be scrubbed from thread_unread_counts"
+        );
+        assert_eq!(
+            store
+                .thread_unread_counts
+                .with_untracked(|m| m.get(&returned_tid).copied()),
+            Some(2)
+        );
+        view().child(text("v8-ghost-scrub-ok"))
+    }
+
+    #[test]
+    fn v8_apply_thread_summary_dtos_scrubs_ghost_unread_keys() {
+        let mut cfg = EngineConfig::new(windowed_root::<ThreadSummaryGhostScrubFixture>());
+        cfg.viewport = Size::new(Points(800.0), Points(600.0));
+        let mut app = Headless::start(cfg).expect("start ThreadSummaryGhostScrubFixture");
+        app.wait_for("v8-ghost-scrub-ok")
+            .expect("ghost thread unread key scrubbed");
+    }
 }

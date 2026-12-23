@@ -89,9 +89,19 @@ pub fn start_in_app_auth_session<F>(
     }
 }
 
+#[cfg(any(target_os = "ios", test))]
+const AS_WEB_AUTH_ERROR_DOMAIN: &str = "com.apple.AuthenticationServices.WebAuthenticationSession";
+#[cfg(any(target_os = "ios", test))]
+const AS_WEB_AUTH_ERROR_CANCELED_LOGIN: isize = 1;
+
+#[cfg(any(target_os = "ios", test))]
+fn is_as_web_auth_cancelled(domain: Option<&str>, code: isize) -> bool {
+    code == AS_WEB_AUTH_ERROR_CANCELED_LOGIN && domain == Some(AS_WEB_AUTH_ERROR_DOMAIN)
+}
+
 #[cfg(target_os = "ios")]
 mod ios_auth {
-    use super::NativeAuthSessionResult;
+    use super::{NativeAuthSessionResult, is_as_web_auth_cancelled};
     use crate::share::{apple_helpers, ios_impl};
     use block2::RcBlock;
     use objc2::{
@@ -101,6 +111,7 @@ mod ios_auth {
     };
     use std::cell::RefCell;
     use std::ffi::CStr;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
     #[link(name = "AuthenticationServices", kind = "framework")]
@@ -109,8 +120,13 @@ mod ios_auth {
     type DoneCallback =
         Arc<Mutex<Option<Box<dyn FnOnce(NativeAuthSessionResult) + Send + 'static>>>>;
 
-    // ASWebAuthenticationSessionErrorCodeCanceledLogin = 1
-    const AS_WEB_AUTH_ERROR_CANCELED_LOGIN: isize = 1;
+    static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
+    struct ActiveAuthSession {
+        id: u64,
+        session: Retained<AnyObject>,
+        _provider: Retained<AuthPresentationContextProvider>,
+    }
 
     struct ProviderIvars {
         window: Retained<AnyObject>,
@@ -133,9 +149,7 @@ mod ios_auth {
     );
 
     thread_local! {
-        static ACTIVE_SESSION: RefCell<
-            Option<(Retained<AnyObject>, Retained<AuthPresentationContextProvider>)>
-        > = const { RefCell::new(None) };
+        static ACTIVE_SESSION: RefCell<Option<ActiveAuthSession>> = const { RefCell::new(None) };
     }
 
     fn finish_once(cb: &DoneCallback, result: NativeAuthSessionResult) {
@@ -156,10 +170,12 @@ mod ios_auth {
         )
     }
 
-    fn clear_active_session_on_main() {
-        dispatch2::DispatchQueue::main().exec_async(|| {
+    fn clear_active_session_on_main(expected_id: u64) {
+        dispatch2::DispatchQueue::main().exec_async(move || {
             ACTIVE_SESSION.with_borrow_mut(|slot| {
-                let _ = slot.take();
+                if slot.as_ref().is_some_and(|active| active.id == expected_id) {
+                    let _ = slot.take();
+                }
             });
         });
     }
@@ -207,6 +223,7 @@ mod ios_auth {
                 return;
             };
 
+            let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
             let cb_for_block = on_done.clone();
             let completion =
                 RcBlock::new(move |callback_url: *mut AnyObject, error: *mut AnyObject| {
@@ -221,7 +238,9 @@ mod ios_auth {
                         }
                     } else if !error.is_null() {
                         let code: isize = msg_send![&*error, code];
-                        if code == AS_WEB_AUTH_ERROR_CANCELED_LOGIN {
+                        let domain_obj: Option<Retained<AnyObject>> = msg_send![&*error, domain];
+                        let domain = domain_obj.as_deref().and_then(|s| nsstring_to_rust(s));
+                        if is_as_web_auth_cancelled(domain.as_deref(), code) {
                             NativeAuthSessionResult::Cancelled
                         } else {
                             let desc: Option<Retained<AnyObject>> =
@@ -235,7 +254,7 @@ mod ios_auth {
                     } else {
                         NativeAuthSessionResult::Cancelled
                     };
-                    clear_active_session_on_main();
+                    clear_active_session_on_main(session_id);
                     finish_once(&cb_for_block, result);
                 });
 
@@ -260,16 +279,22 @@ mod ios_auth {
             let _: () = msg_send![&*session, setPrefersEphemeralWebBrowserSession: Bool::NO];
 
             ACTIVE_SESSION.with_borrow_mut(|slot| {
-                if let Some((prev_session, _)) = slot.take() {
-                    let _: () = msg_send![&*prev_session, cancel];
+                if let Some(prev) = slot.take() {
+                    let _: () = msg_send![&*prev.session, cancel];
                 }
-                *slot = Some((session.clone(), provider));
+                *slot = Some(ActiveAuthSession {
+                    id: session_id,
+                    session: session.clone(),
+                    _provider: provider,
+                });
             });
 
             let started: Bool = msg_send![&*session, start];
             if !started.as_bool() {
                 ACTIVE_SESSION.with_borrow_mut(|slot| {
-                    let _ = slot.take();
+                    if slot.as_ref().is_some_and(|active| active.id == session_id) {
+                        let _ = slot.take();
+                    }
                 });
                 finish_once(
                     &on_done,
@@ -318,7 +343,9 @@ mod android_auth {
         let Ok(mut env) = vm.attach_current_thread() else {
             return NativeAuthSessionResult::Unavailable;
         };
-        let res = launch_on_activity(&mut env, url, dark_mode, toolbar_argb);
+        let res = env.with_local_frame(64, |env| {
+            launch_on_activity(env, url, dark_mode, toolbar_argb)
+        });
         if env.exception_check().unwrap_or(false) {
             let _ = env.exception_clear();
             return NativeAuthSessionResult::Unavailable;
@@ -475,6 +502,23 @@ mod tests {
             "https://accounts.google.com",
             "oarchat://bad"
         ));
+    }
+
+    #[test]
+    fn as_web_auth_cancellation_requires_matching_error_domain_and_code() {
+        assert!(is_as_web_auth_cancelled(
+            Some(AS_WEB_AUTH_ERROR_DOMAIN),
+            AS_WEB_AUTH_ERROR_CANCELED_LOGIN
+        ));
+        assert!(!is_as_web_auth_cancelled(
+            Some("NSURLErrorDomain"),
+            AS_WEB_AUTH_ERROR_CANCELED_LOGIN
+        ));
+        assert!(!is_as_web_auth_cancelled(
+            None,
+            AS_WEB_AUTH_ERROR_CANCELED_LOGIN
+        ));
+        assert!(!is_as_web_auth_cancelled(Some(AS_WEB_AUTH_ERROR_DOMAIN), 2));
     }
 
     #[test]

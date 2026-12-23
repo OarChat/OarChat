@@ -6858,15 +6858,259 @@ static HANZI_PINYIN: [(u16, u16); 6817] = [
     (20896, 223),
 ];
 
-/// Returns the lowercase ASCII Mandarin pinyin syllable for a CJK Hanzi character.
-pub fn char_pinyin(ch: char) -> Option<&'static str> {
+/// Supplemental Traditional and modern Chinese given-name / surname Hanzi outside GB2312,
+/// sorted strictly by `cp - HANZI_BASE` for `binary_search_by_key`.
+static EXTRA_HANZI_PINYIN: [(u16, &str); 148] = [
+    (585, "wei"),
+    (657, "jie"),
+    (1009, "kai"),
+    (1165, "jian"),
+    (1245, "sheng"),
+    (1267, "xun"),
+    (1344, "qu"),
+    (1875, "qi"),
+    (1887, "qi"),
+    (1926, "zhe"),
+    (1964, "qiao"),
+    (1966, "dan"),
+    (2315, "guo"),
+    (2458, "yao"),
+    (2850, "meng"),
+    (3323, "xian"),
+    (3340, "jiao"),
+    (3448, "xue"),
+    (3558, "shi"),
+    (3559, "ning"),
+    (3574, "bao"),
+    (3823, "feng"),
+    (3920, "lan"),
+    (4026, "ling"),
+    (4029, "yue"),
+    (4323, "guang"),
+    (4407, "qiang"),
+    (4453, "yan"),
+    (4741, "yue"),
+    (4891, "ai"),
+    (4982, "qing"),
+    (5042, "xian"),
+    (5065, "ying"),
+    (5111, "huai"),
+    (5594, "yang"),
+    (6345, "xiao"),
+    (6392, "shu"),
+    (6403, "hui"),
+    (6513, "dong"),
+    (6995, "feng"),
+    (7021, "ye"),
+    (7086, "rong"),
+    (7170, "le"),
+    (7187, "lou"),
+    (7225, "shu"),
+    (7226, "hua"),
+    (7434, "quan"),
+    (7504, "ou"),
+    (7521, "huan"),
+    (7538, "sui"),
+    (8181, "yuan"),
+    (8363, "wen"),
+    (8482, "han"),
+    (8532, "jie"),
+    (8612, "ze"),
+    (8676, "tao"),
+    (8689, "bin"),
+    (8766, "lan"),
+    (8797, "hao"),
+    (8890, "wei"),
+    (9042, "wei"),
+    (9190, "can"),
+    (9637, "yue"),
+    (9803, "wei"),
+    (9828, "yao"),
+    (9833, "ying"),
+    (9904, "huan"),
+    (9917, "xi"),
+    (9930, "qiong"),
+    (10102, "dang"),
+    (11342, "ying"),
+    (12032, "ji"),
+    (12713, "yi"),
+    (12886, "sheng"),
+    (12911, "lian"),
+    (12912, "cong"),
+    (13320, "xing"),
+    (13321, "ju"),
+    (13706, "zhuang"),
+    (13807, "hua"),
+    (14027, "gai"),
+    (14062, "lian"),
+    (14285, "lan"),
+    (14301, "yi"),
+    (14381, "lan"),
+    (14431, "hao"),
+    (14939, "wei"),
+    (15243, "jian"),
+    (15274, "qin"),
+    (15465, "shi"),
+    (15518, "yu"),
+    (15520, "cheng"),
+    (15530, "shuo"),
+    (15641, "qian"),
+    (15952, "feng"),
+    (16059, "fei"),
+    (16098, "xian"),
+    (16106, "zhi"),
+    (16116, "lai"),
+    (16594, "xuan"),
+    (16669, "hui"),
+    (16946, "jin"),
+    (16980, "da"),
+    (16992, "yuan"),
+    (17016, "xuan"),
+    (17025, "mai"),
+    (17028, "huan"),
+    (17438, "jun"),
+    (17466, "yu"),
+    (17536, "yin"),
+    (17541, "tong"),
+    (17560, "ming"),
+    (17587, "rui"),
+    (17618, "feng"),
+    (17660, "gang"),
+    (17702, "jin"),
+    (17735, "kai"),
+    (17781, "jian"),
+    (17838, "zhen"),
+    (17973, "tie"),
+    (18295, "chang"),
+    (18304, "men"),
+    (18396, "guan"),
+    (18544, "yin"),
+    (18557, "yang"),
+    (18649, "shuang"),
+    (18674, "yun"),
+    (18683, "dian"),
+    (18760, "ling"),
+    (18780, "jing"),
+    (18939, "yun"),
+    (18949, "xiang"),
+    (18989, "tou"),
+    (19020, "ti"),
+    (19023, "yan"),
+    (19032, "yuan"),
+    (19112, "feng"),
+    (19163, "fei"),
+    (19455, "jun"),
+    (19504, "teng"),
+    (20211, "feng"),
+    (20283, "hong"),
+    (20332, "peng"),
+    (20404, "he"),
+    (20631, "li"),
+    (20645, "mai"),
+    (20810, "qi"),
+    (20892, "gui"),
+];
+
+/// High-frequency polyphonic Hanzi and `ü` (`lv`/`nv`/`lve`/`nve`) characters,
+/// sorted strictly by `cp - HANZI_BASE` for `binary_search_by_key`.
+static POLYPHONIC_HANZI: [(u16, &[&str]); 69] = [
+    (7, &["wan", "mo"]),
+    (80, &["le", "yue"]),
+    (199, &["qiu", "chou"]),
+    (288, &["chuan", "zhuan"]),
+    (419, &["lv", "lu"]),
+    (1338, &["qu", "ou"]),
+    (1344, &["qu", "ou"]),
+    (1365, &["dan", "shan"]),
+    (1474, &["can", "shen"]),
+    (1557, &["lv", "lu"]),
+    (1602, &["lv", "lu"]),
+    (1624, &["yuan", "yun"]),
+    (1676, &["he", "huo"]),
+    (1966, &["dan", "shan"]),
+    (2931, &["nv", "nu"]),
+    (3593, &["yu", "wei"]),
+    (3681, &["lv", "lu"]),
+    (3685, &["lv", "lu"]),
+    (4078, &["cha", "chai"]),
+    (4491, &["lv", "lu"]),
+    (5272, &["zhe", "she"]),
+    (5536, &["lve", "lue"]),
+    (6085, &["lv", "lu"]),
+    (6398, &["zeng", "ceng"]),
+    (6429, &["chao", "zhao"]),
+    (6452, &["piao", "pu"]),
+    (6607, &["bai", "bo"]),
+    (6629, &["cha", "zha"]),
+    (6689, &["xiao", "jiao"]),
+    (7048, &["lv", "lu"]),
+    (7170, &["le", "yue"]),
+    (7727, &["lv", "lu"]),
+    (7816, &["shen", "chen"]),
+    (8420, &["lv", "lu"]),
+    (9607, &["lv", "lu", "shuai"]),
+    (10085, &["lve", "lue"]),
+    (10143, &["nve", "nue"]),
+    (10454, &["gai", "ge"]),
+    (10459, &["sheng", "cheng"]),
+    (11117, &["ji", "zhai"]),
+    (11213, &["zhong", "chong"]),
+    (11224, &["mi", "bi"]),
+    (12353, &["fan", "po"]),
+    (12543, &["lv", "lu"]),
+    (12565, &["lv", "lu"]),
+    (12586, &["miao", "miu"]),
+    (12767, &["zhai", "di"]),
+    (14027, &["gai", "ge"]),
+    (14287, &["cang", "zang"]),
+    (14416, &["nve", "nue"]),
+    (14417, &["lv", "lu"]),
+    (14924, &["xing", "hang"]),
+    (15235, &["qin", "tan"]),
+    (15305, &["jue", "jiao"]),
+    (15331, &["jie", "xie"]),
+    (15875, &["diao", "tiao"]),
+    (16190, &["jia", "gu"]),
+    (17059, &["na", "nuo"]),
+    (17149, &["dou", "du"]),
+    (17357, &["chong", "zhong"]),
+    (18069, &["nv", "nu"]),
+    (18141, &["lv", "lu"]),
+    (18295, &["chang", "zhang"]),
+    (18303, &["zhang", "chang"]),
+    (18430, &["lv", "lu"]),
+    (18495, &["a", "e"]),
+    (18502, &["lu", "liu"]),
+    (18509, &["jiang", "xiang"]),
+    (19572, &["lv", "lu"]),
+];
+
+/// Returns all recognized lowercase ASCII Mandarin pinyin readings for a CJK Hanzi character,
+/// including `v` = `ü` forms (`lv`/`nv`/`lve`/`nve`) and common polyphonic readings.
+pub fn char_pinyins(ch: char) -> &'static [&'static str] {
     let cp = ch as u32;
     if !(HANZI_BASE..=0x9FA5).contains(&cp) {
-        return None;
+        return &[];
     }
     let off = (cp - HANZI_BASE) as u16;
-    let pos = HANZI_PINYIN.binary_search_by_key(&off, |&(k, _)| k).ok()?;
-    SYLLABLES.get(HANZI_PINYIN[pos].1 as usize).copied()
+    if let Ok(pos) = POLYPHONIC_HANZI.binary_search_by_key(&off, |&(k, _)| k) {
+        return POLYPHONIC_HANZI[pos].1;
+    }
+    if let Ok(pos) = HANZI_PINYIN.binary_search_by_key(&off, |&(k, _)| k) {
+        let idx = HANZI_PINYIN[pos].1 as usize;
+        if idx < SYLLABLES.len() {
+            return &SYLLABLES[idx..=idx];
+        }
+    }
+    if let Ok(pos) = EXTRA_HANZI_PINYIN.binary_search_by_key(&off, |&(k, _)| k) {
+        return std::slice::from_ref(&EXTRA_HANZI_PINYIN[pos].1);
+    }
+    &[]
+}
+
+/// Returns the primary lowercase ASCII Mandarin pinyin syllable for a CJK Hanzi character.
+pub fn char_pinyin(ch: char) -> Option<&'static str> {
+    char_pinyins(ch).first().copied()
 }
 
 /// Converts text into `(full_pinyin, initials)` in lowercase ASCII.
@@ -6897,14 +7141,17 @@ pub fn to_pinyin_full_and_initials(text: &str) -> (String, String) {
     (full, initials)
 }
 
-/// Matches a lowercase ASCII query against CJK text's pinyin initials or full pinyin.
-/// Returns `Some((rank, full_pinyin))` where higher `rank` indicates a tighter match:
+/// Matches a lowercase ASCII query against CJK text's pinyin initials or full pinyin
+/// (including `v` = `ü` forms and polyphonic readings, bounded to at most 32 combinations).
+/// Returns `Some((rank, matched_full_pinyin))` where higher `rank` indicates a tighter match:
 /// - `98`: initials prefix (e.g. `xxf` -> 许雄峰, `gt` -> 果同)
-/// - `94`: full pinyin prefix (e.g. `xuxiong` -> 许雄峰)
+/// - `94`: full pinyin prefix (e.g. `xuxiong` -> 许雄峰, `lv` -> 吕洋)
 /// - `88`: initials substring
 /// - `82`: full pinyin substring
 pub fn match_pinyin(text: &str, query_lower: &str) -> Option<(u8, String)> {
-    let q = query_lower.trim();
+    const MAX_COMBOS: usize = 32;
+    let q_norm = query_lower.trim().replace('\u{00FC}', "v");
+    let q = q_norm.as_str();
     if q.is_empty() || !q.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return None;
     }
@@ -6914,18 +7161,78 @@ pub fn match_pinyin(text: &str, query_lower: &str) -> Option<(u8, String)> {
     if !has_hanzi {
         return None;
     }
-    let (full, initials) = to_pinyin_full_and_initials(text);
-    if initials.starts_with(q) {
-        Some((98, full))
-    } else if full.starts_with(q) {
-        Some((94, full))
-    } else if initials.contains(q) {
-        Some((88, full))
-    } else if full.contains(q) {
-        Some((82, full))
-    } else {
-        None
+    let mut combos: Vec<(String, String)> = vec![(
+        String::with_capacity(text.len() * 2),
+        String::with_capacity(text.len()),
+    )];
+    let mut in_ascii_word = false;
+    for ch in text.chars() {
+        let readings = char_pinyins(ch);
+        if !readings.is_empty() {
+            if readings.len() == 1 || combos.len() >= MAX_COMBOS {
+                let syl = readings[0];
+                let first = syl.bytes().next().map(|b| b as char);
+                for (full, ini) in &mut combos {
+                    full.push_str(syl);
+                    if let Some(f) = first {
+                        ini.push(f);
+                    }
+                }
+            } else {
+                let mut next = Vec::with_capacity((combos.len() * readings.len()).min(MAX_COMBOS));
+                for (full, ini) in &combos {
+                    for &syl in readings {
+                        if next.len() >= MAX_COMBOS {
+                            break;
+                        }
+                        let mut nf = full.clone();
+                        nf.push_str(syl);
+                        let mut ni = ini.clone();
+                        if let Some(first) = syl.bytes().next() {
+                            ni.push(first as char);
+                        }
+                        next.push((nf, ni));
+                    }
+                }
+                combos = next;
+            }
+            in_ascii_word = false;
+        } else if ch.is_ascii_alphanumeric() {
+            let low = ch.to_ascii_lowercase();
+            for (full, ini) in &mut combos {
+                full.push(low);
+                if !in_ascii_word {
+                    ini.push(low);
+                }
+            }
+            in_ascii_word = true;
+        } else {
+            in_ascii_word = false;
+        }
     }
+    let mut best: Option<(u8, String)> = None;
+    for (full, initials) in combos {
+        let rank = if initials.starts_with(q) {
+            Some(98)
+        } else if full.starts_with(q) {
+            Some(94)
+        } else if initials.contains(q) {
+            Some(88)
+        } else if full.contains(q) {
+            Some(82)
+        } else {
+            None
+        };
+        if let Some(r) = rank
+            && best.as_ref().is_none_or(|&(br, _)| r > br)
+        {
+            best = Some((r, full));
+            if r == 98 {
+                break;
+            }
+        }
+    }
+    best
 }
 
 #[cfg(test)]
@@ -6977,5 +7284,81 @@ mod tests {
         );
         assert_eq!(match_pinyin("\u{8BB8}\u{96C4}\u{5CF0}", "zzz"), None);
         assert_eq!(match_pinyin("Alice", "al"), None);
+    }
+
+    #[test]
+    fn supports_umlaut_v_polyphones_and_traditional_modern_name_hanzi() {
+        // Ensure static supplemental tables remain strictly sorted for binary search.
+        assert!(EXTRA_HANZI_PINYIN.windows(2).all(|w| w[0].0 < w[1].0));
+        assert!(POLYPHONIC_HANZI.windows(2).all(|w| w[0].0 < w[1].0));
+
+        // ü (v) support: 吕洋 (U+5415 U+6D0B), 女生 (U+5973 U+751F), 略/虐
+        assert!(match_pinyin("\u{5415}\u{6D0B}", "lv").is_some());
+        assert!(match_pinyin("\u{5415}\u{6D0B}", "lvyang").is_some());
+        assert!(match_pinyin("\u{5415}\u{6D0B}", "luyang").is_some());
+        assert_eq!(char_pinyin('\u{5442}'), Some("lv"));
+        assert!(match_pinyin("\u{5442}\u{6D0B}", "lv").is_some());
+        assert!(match_pinyin("\u{5442}\u{6D0B}", "lvyang").is_some());
+        assert!(match_pinyin("\u{5442}\u{6D0B}", "luyang").is_some());
+        assert!(match_pinyin("\u{5973}\u{751F}", "nv").is_some());
+        assert!(match_pinyin("\u{5973}\u{751F}", "nvsheng").is_some());
+        assert!(match_pinyin("\u{7565}\u{8FC7}", "lve").is_some());
+        assert!(match_pinyin("\u{8650}\u{5F85}", "nve").is_some());
+
+        // High-frequency polyphones: 长/区/单/解/查/重/行/乐/都/盖
+        assert!(match_pinyin("\u{957F}\u{6C99}", "cs").is_some());
+        assert!(match_pinyin("\u{957F}\u{6C99}", "changsha").is_some());
+        assert!(match_pinyin("\u{957F}\u{6C99}", "zs").is_some());
+        assert!(match_pinyin("\u{533A}\u{57DF}", "qu").is_some());
+        assert!(match_pinyin("\u{533A}\u{57DF}", "ou").is_some());
+        assert!(match_pinyin("\u{5355}\u{4F1F}", "dw").is_some());
+        assert!(match_pinyin("\u{5355}\u{4F1F}", "sw").is_some());
+        assert!(match_pinyin("\u{89E3}\u{6770}", "jj").is_some());
+        assert!(match_pinyin("\u{89E3}\u{6770}", "xj").is_some());
+        assert!(match_pinyin("\u{67E5}\u{660E}", "cm").is_some());
+        assert!(match_pinyin("\u{67E5}\u{660E}", "zm").is_some());
+        assert!(match_pinyin("\u{91CD}\u{5E86}", "cq").is_some());
+        assert!(match_pinyin("\u{91CD}\u{8981}", "zy").is_some());
+        assert!(match_pinyin("\u{884C}\u{4E1A}", "hy").is_some());
+        assert!(match_pinyin("\u{884C}\u{52A8}", "xd").is_some());
+        assert!(match_pinyin("\u{4E50}\u{56E2}", "yt").is_some());
+        assert!(match_pinyin("\u{4E50}\u{89C2}", "lg").is_some());
+        assert!(match_pinyin("\u{90FD}\u{5E02}", "ds").is_some());
+        assert!(match_pinyin("\u{90FD}\u{5E02}", "du").is_some());
+        assert!(match_pinyin("\u{76D6}\u{7AE0}", "gai").is_some());
+        assert!(match_pinyin("\u{76D6}\u{7AE0}", "ge").is_some());
+
+        // All 19 explicitly requested Traditional & modern given-name Hanzi
+        let required: [(char, &str); 19] = [
+            ('\u{83EF}', "hua"),  // 華
+            ('\u{8CF4}', "lai"),  // 賴
+            ('\u{5091}', "jie"),  // 傑
+            ('\u{5049}', "wei"),  // 偉
+            ('\u{570B}', "guo"),  // 國
+            ('\u{66F8}', "shu"),  // 書
+            ('\u{6771}', "dong"), // 東
+            ('\u{96F2}', "yun"),  // 雲
+            ('\u{9CF3}', "feng"), // 鳳
+            ('\u{9E97}', "li"),   // 麗
+            ('\u{69AE}', "rong"), // 榮
+            ('\u{6176}', "qing"), // 慶
+            ('\u{9298}', "ming"), // 銘
+            ('\u{6FA4}', "ze"),   // 澤
+            ('\u{8ED2}', "xuan"), // 軒
+            ('\u{7464}', "yao"),  // 瑤
+            ('\u{73A5}', "yue"),  // 玥
+            ('\u{579A}', "yao"),  // 垚
+            ('\u{5586}', "zhe"),  // 喆
+        ];
+        for (ch, expected) in required {
+            assert_eq!(
+                char_pinyin(ch),
+                Some(expected),
+                "missing/wrong pinyin for U+{:04X}",
+                ch as u32
+            );
+        }
+        assert!(match_pinyin("\u{83EF}\u{8CF4}\u{5091}", "hlj").is_some());
+        assert!(match_pinyin("\u{7464}\u{73A5}\u{579A}\u{5586}", "yyyz").is_some());
     }
 }

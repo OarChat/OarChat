@@ -159,7 +159,10 @@ fn desktop_later_context_menu(
         .offset(Points(4.0))
         .margin(Points(8.0))
         .on_press_outside(move |_: &Point<Points>| close())
-        .on_cancel(move |_: &()| close())
+        .on_cancel(move |_: &()| {
+            store.mark_escape_consumed();
+            close();
+        })
         .child(menu)
 }
 
@@ -389,6 +392,9 @@ pub(crate) fn overlay_later_action_sheet(store: ClientStore, message_id: Uuid) -
                 .with_untracked(|list| list.iter().find(|m| m.id == message_id).cloned())
         });
     let Some(msg) = msg_opt else {
+        if store.overlay.get_untracked() == Some(Ov::LaterActionSheet(message_id)) {
+            store.overlay.set(None);
+        }
         return view();
     };
     let cid = msg.channel_id;

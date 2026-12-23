@@ -54,7 +54,9 @@ def_colors!(
     ACCENT_RING: 0x2E2B5B84, RED: 0xFFDC2626, RED_SOFT: 0xFFFEF2F2, GREEN: 0xFF16A34A,
     GREEN_DOT: 0xFF22C55E, GREEN_SOFT: 0xFFECFDF3, AMBER: 0xFFD97706, AMBER_SOFT: 0xFFFEF3C7,
     PURPLE: 0xFF7C3AED, PURPLE_SOFT: 0xFFF3E8FF, DARK_BRAND_SURFACE: 0xFF3B6E9C,
-    DARK_ON_INK: 0xFF111214, LIGHT_AMBER_TEXT: 0xFFB45309, LIGHT_BACKDROP: 0x55141413,
+    DARK_ON_INK: 0xFF111214, LIGHT_AMBER_TEXT: 0xFFB45309, LIGHT_GREEN_TEXT: 0xFF147639,
+    LIGHT_RED_TEXT: 0xFFB91C1C, DARK_RED_TEXT: 0xFFFCA5A5, LIGHT_DANGER_SURFACE: 0xFFDC2626,
+    DARK_DANGER_SURFACE: 0xFFC81E1E, LIGHT_BACKDROP: 0x55141413,
     DARK_BACKDROP: 0x88000000, LIGHTBOX_SCRIM: 0xE0090A0D, LIGHTBOX_MOBILE_BG: 0xFF000000,
     LIGHTBOX_WINDOWS_BAR: 0xBA0C0D11, LIGHTBOX_CHROME_BG: 0xAD181A1F, LIGHTBOX_CHROME_HOVER: 0xD82E323C,
     LIGHTBOX_DOCK_BG: 0xD6181A1F, LIGHTBOX_DOCK_HOVER: 0x21FFFFFF, LIGHTBOX_CIRCLE_BG: 0x66181A1F,
@@ -85,11 +87,53 @@ def_colors!(
     OBSIDIAN_SHEET_LINE: 0x14FFFFFF, OBSIDIAN_SHEET_ICON_BG: 0x16FFFFFF,
     OBSIDIAN_SHEET_GRAB: 0x3DFFFFFF, OBSIDIAN_SHEET_CLOSE_BG: 0x1AFFFFFF,
     OBSIDIAN_SHEET_CLOSE_HOVER: 0x2EFFFFFF, OBSIDIAN_SHEET_ACCENT_BG: 0x386EA8DC,
-    OBSIDIAN_SHEET_ACCENT_FG: 0xFF8FC0EB, OBSIDIAN_SHEET_DANGER_BG: 0x29F87171,
+    OBSIDIAN_SHEET_ACCENT_FG: 0xFF8FC0EB, OBSIDIAN_SHEET_AMBER_BG: 0x33FBBF24,
+    OBSIDIAN_SHEET_AMBER_FG: 0xFFFCD34D, OBSIDIAN_SHEET_DANGER_BG: 0x29F87171,
     OBSIDIAN_SHEET_DANGER_FG: 0xFFF87171,
 );
 
 pub const GOOGLE_G_MARK_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/><path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/><path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"/><path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"/></svg>"##;
+
+const OARCHAT_TWIN_OAR_PATH_A: &str = "M 10.161,41.953 A 24.000 24.000 0 0 1 40.405,9.520 A 4.550 4.550 0 0 1 40.066,18.155 C 26.800,21.959 18.095,29.657 15.144,41.495 A 2.650 2.650 0 0 1 10.161,41.953 Z";
+const OARCHAT_TWIN_OAR_PATH_B: &str = "M 53.839,22.047 A 24.000 24.000 0 0 1 23.595,54.480 A 4.550 4.550 0 0 1 23.934,45.845 C 37.200,42.041 45.905,34.343 48.856,22.505 A 2.650 2.650 0 0 1 53.839,22.047 Z";
+
+/// Generates the OarChat desktop status-bar / system-tray icon SVG using the official
+/// twin-oar brand mark and Quiet Precision v5.0 palette tokens.
+///
+/// - `template_monochrome = true` (macOS): transparent canvas + black alpha-channel twin-oar
+///   mark so AppKit `NSImage::setTemplate(true)` automatically renders crisp white on dark
+///   menu bars and crisp black on light menu bars (`dimmed_dnd` softens alpha to 0.45).
+/// - `template_monochrome = false` (Windows / Linux): high-contrast carbon ceramic squircle
+///   with subtle light border and white twin-oar mark so the icon stays legible on both Light
+///   and Dark taskbars/panels, plus an optional top-right red unread notification dot.
+pub fn desktop_tray_icon_svg(
+    template_monochrome: bool,
+    unread_dot: bool,
+    dimmed_dnd: bool,
+) -> String {
+    if template_monochrome {
+        let opacity = if dimmed_dnd { "0.45" } else { "1" };
+        let fill = TideColors::INK.to_css_rgba();
+        return format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 64 64" fill="none"><g fill="{fill}" fill-opacity="{opacity}" transform="translate(-1.92 -1.92) scale(1.06)"><path d="{OARCHAT_TWIN_OAR_PATH_A}"/><path d="{OARCHAT_TWIN_OAR_PATH_B}"/></g></svg>"#
+        );
+    }
+    let bg = TideColors::INK.to_css_rgba();
+    let border = TideColors::WHITE.with_alpha_f32(0.24).to_css_rgba();
+    let fg = TideColors::WHITE.to_css_rgba();
+    let fg_opacity = if dimmed_dnd { "0.55" } else { "1" };
+    let dot = if unread_dot && !dimmed_dnd {
+        let red = TideColors::RED.to_css_rgba();
+        format!(
+            r#"<circle cx="53" cy="11" r="9.5" fill="{red}" stroke="{bg}" stroke-width="2.5"/>"#
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 64 64" fill="none"><rect x="2" y="2" width="60" height="60" rx="15" fill="{bg}" stroke="{border}" stroke-width="2"/><g fill="{fg}" fill-opacity="{fg_opacity}" transform="translate(8 8) scale(0.75)"><path d="{OARCHAT_TWIN_OAR_PATH_A}"/><path d="{OARCHAT_TWIN_OAR_PATH_B}"/></g>{dot}</svg>"#
+    )
+}
 
 macro_rules! def_palette {
     ($($f:ident: $light:ident / $dark:literal),* $(,)?) => {
@@ -137,7 +181,10 @@ pal_methods!(
         brand_surface(self) => [self.accent, TideColors::DARK_BRAND_SURFACE][self.is_dark as usize],
         brand_surface_deep(self) => [TideColors::LIGHT_BRAND_SURFACE_DEEP, TideColors::DARK_BRAND_SURFACE_DEEP][self.is_dark as usize],
         backdrop(self) => [TideColors::LIGHT_BACKDROP, TideColors::DARK_BACKDROP][self.is_dark as usize],
+        danger_surface(self) => [TideColors::LIGHT_DANGER_SURFACE, TideColors::DARK_DANGER_SURFACE][self.is_dark as usize],
         amber_text(self) => [TideColors::LIGHT_AMBER_TEXT, self.amber][self.is_dark as usize],
+        green_text(self) => [TideColors::LIGHT_GREEN_TEXT, self.green][self.is_dark as usize],
+        red_text(self) => [TideColors::LIGHT_RED_TEXT, TideColors::DARK_RED_TEXT][self.is_dark as usize],
         accent_ring(self) => [TideColors::ACCENT_RING, Rgba8::from_argb(0x3D6EA8DC)][self.is_dark as usize],
         green_dot(self) => [TideColors::GREEN_DOT, self.green][self.is_dark as usize],
         focus_halo(self) => Rgba8::from_argb([0x242B5B84, 0x336EA8DC][self.is_dark as usize]),
@@ -169,6 +216,8 @@ pal_methods!(
         obsidian_sheet_close_hover(self) => TideColors::OBSIDIAN_SHEET_CLOSE_HOVER,
         obsidian_sheet_accent_bg(self) => TideColors::OBSIDIAN_SHEET_ACCENT_BG,
         obsidian_sheet_accent_fg(self) => TideColors::OBSIDIAN_SHEET_ACCENT_FG,
+        obsidian_sheet_amber_bg(self) => TideColors::OBSIDIAN_SHEET_AMBER_BG,
+        obsidian_sheet_amber_fg(self) => TideColors::OBSIDIAN_SHEET_AMBER_FG,
         obsidian_sheet_danger_bg(self) => TideColors::OBSIDIAN_SHEET_DANGER_BG,
         obsidian_sheet_danger_fg(self) => TideColors::OBSIDIAN_SHEET_DANGER_FG,
     }
@@ -209,6 +258,42 @@ mod tests {
                 .amber_text()
                 .contrast_ratio(light.amber_soft.over(light.surface()))
                 >= 4.5
+        );
+
+        // Destructive button surface + semantic success/error banner text WCAG AA (>= 4.5:1)
+        assert!(
+            light.on_brand().contrast_ratio(light.danger_surface()) >= 4.5,
+            "light Danger button contrast must meet WCAG AA"
+        );
+        assert!(
+            dark.on_brand().contrast_ratio(dark.danger_surface()) >= 4.5,
+            "dark Danger button contrast must meet WCAG AA"
+        );
+        assert!(
+            light
+                .green_text()
+                .contrast_ratio(light.green_soft.over(light.surface()))
+                >= 4.5,
+            "light Success banner text contrast must meet WCAG AA"
+        );
+        assert!(
+            dark.green_text()
+                .contrast_ratio(dark.green_soft.over(dark.surface()))
+                >= 4.5,
+            "dark Success banner text contrast must meet WCAG AA"
+        );
+        assert!(
+            light
+                .red_text()
+                .contrast_ratio(light.red_soft.over(light.surface()))
+                >= 4.5,
+            "light Error banner text contrast must meet WCAG AA"
+        );
+        assert!(
+            dark.red_text()
+                .contrast_ratio(dark.red_soft.over(dark.surface()))
+                >= 4.5,
+            "dark Error banner text contrast must meet WCAG AA"
         );
 
         // Semantic diff token contrast on code_surface (Light & Dark AA+)

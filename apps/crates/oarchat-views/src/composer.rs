@@ -14,7 +14,7 @@ use nsh_core::{
 };
 use oarchat_markdown::{ALL_FORMATTING_MODES, MarkdownMode, apply_markdown};
 use oarchat_protocol::Utf16Offset;
-use oarchat_theme::{OpsToastTone, TideFontFamilies, TideRadius as R, TideTypography as T};
+use oarchat_theme::{OpsToastTone, TideFontFamilies, TideRadius as R};
 use oarchat_ui::{
     TideAdaptivePalette as P, TideIcon as I, ViewportProfile, enter_bar_up, enter_popover,
     enter_surface_fade, oarchat_tooltip, tide_icon, ui_col, ui_pressable, ui_row, ui_txt,
@@ -276,7 +276,9 @@ comp_fns! {
             let new_caret_u16 = before_u16 + blk.encode_utf16().count();
             let delta = new_caret_u16 as isize - old_caret_u16 as isize;
             shift_draft_mentions(store, before_u16, old_caret_u16, delta);
-            store.draft_dirty.replace(true);
+            if store.editing_message_id.get_untracked().is_none() {
+                store.draft_dirty.replace(true);
+            }
             batch(|| {
                 store.composer_draft.set(next);
                 store.composer_selection.set((new_caret_u16, new_caret_u16));
@@ -349,33 +351,47 @@ comp_fns! {
         }
         out
     };
-    pub(crate) fn is_valid_mention_at(text: &str, s_u16: usize, display_name: &str) -> bool => {
+    pub(crate) fn mention_token_variants(display_name: &str) -> Vec<String> => {
+        let raw = format!("@{display_name}");
+        let esc = format!("@{}", escape_markdown_mention_label(display_name));
+        let clean = format!("@{}", sanitize_mention_label(display_name));
+        let wysiwyg_label = sanitize_wysiwyg_mention_label(display_name);
+        let wysiwyg = format!("@{wysiwyg_label}");
+        let wysiwyg_esc = format!("@{}", escape_markdown_mention_label(&wysiwyg_label));
+        let mut out = Vec::with_capacity(5);
+        for tok in [esc, wysiwyg_esc, raw, clean, wysiwyg] {
+            if tok.len() > 1 && !out.contains(&tok) {
+                out.push(tok);
+            }
+        }
+        out.sort_by_key(|a| std::cmp::Reverse(a.len()));
+        out
+    };
+    pub(crate) fn matched_mention_len_u16_at(text: &str, s_u16: usize, display_name: &str) -> Option<usize> => {
         let is_cont = |c: char| c.is_alphanumeric() || c == '_';
-        let raw_tok = format!("@{display_name}");
-        let esc_label = escape_markdown_mention_label(display_name);
-        let esc_tok = format!("@{esc_label}");
-        // Accept every token form the composers can actually insert: raw, escaped,
-        // sanitized (plain composer) and WYSIWYG-sanitized (strips `| < > $`).
-        let clean_tok = format!("@{}", sanitize_mention_label(display_name));
-        let wysiwyg_tok = format!("@{}", sanitize_wysiwyg_mention_label(display_name));
         let b = utf16_to_byte_offset(text, s_u16);
         let prev_ok = text
             .get(..b)
             .and_then(|before| before.chars().next_back())
             .is_none_or(|c| !is_cont(c) && c != '.');
-        prev_ok
-            && text.get(b..).is_some_and(|rest| {
-                [raw_tok.as_str(), esc_tok.as_str(), clean_tok.as_str(), wysiwyg_tok.as_str()]
-                    .into_iter()
-                    .filter(|token| token.len() > 1)
-                    .any(|token| {
-                    rest.starts_with(token)
-                        && rest[token.len()..]
-                            .chars()
-                            .next()
-                            .is_none_or(|c| !is_cont(c))
-                })
-            })
+        if !prev_ok {
+            return None;
+        }
+        let rest = text.get(b..)?;
+        for token in mention_token_variants(display_name) {
+            if rest.starts_with(token.as_str())
+                && rest[token.len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !is_cont(c))
+            {
+                return Some(token.encode_utf16().count());
+            }
+        }
+        None
+    };
+    pub(crate) fn is_valid_mention_at(text: &str, s_u16: usize, display_name: &str) -> bool => {
+        matched_mention_len_u16_at(text, s_u16, display_name).is_some()
     };
     pub(crate) fn reconcile_draft_mentions_for_edit(old: &str, new: &str, mentions: &mut Vec<DraftMention>) => {
         if mentions.is_empty() || old == new {
@@ -404,29 +420,35 @@ comp_fns! {
             let ms_l = m.length.0 as usize;
             let ms_e = ms_s.saturating_add(ms_l);
             let candidate = if ms_e <= old_edit_start {
-                Some(ms_s)
+                matched_mention_len_u16_at(new, ms_s, &m.display_name).map(|l| (ms_s, l))
             } else if ms_s >= old_edit_end {
                 let shifted = (ms_s as isize + delta).max(0) as usize;
-                Some(shifted)
+                matched_mention_len_u16_at(new, shifted, &m.display_name).map(|l| (shifted, l))
             } else {
-                // Inside edited span (e.g., wrapped in **bold**): re-anchor to nearest unclaimed `@display_name`.
-                let token = format!("@{}", m.display_name);
+                // Inside edited span (e.g., wrapped in **bold** or escaped by WYSIWYG serializer):
+                // re-anchor across all valid mention token variants (`raw`/`escaped`/`sanitized`/`wysiwyg`).
                 let target = (ms_s as isize + delta).max(0) as usize;
-                new.match_indices(&token)
-                    .map(|(b_pos, _)| new[..b_pos].encode_utf16().count())
-                    .filter(|&u16_pos| {
-                        let end_u16 = u16_pos + ms_l;
-                        !claimed.iter().any(|&(cs, ce)| u16_pos < ce && end_u16 > cs)
-                            && is_valid_mention_at(new, u16_pos, &m.display_name)
+                mention_token_variants(&m.display_name)
+                    .into_iter()
+                    .flat_map(|token| {
+                        new.match_indices(&token)
+                            .map(|(b_pos, _)| new[..b_pos].encode_utf16().count())
+                            .collect::<Vec<_>>()
                     })
-                    .min_by_key(|&u16_pos| u16_pos.abs_diff(target))
+                    .filter_map(|u16_pos| {
+                        let len_u16 = matched_mention_len_u16_at(new, u16_pos, &m.display_name)?;
+                        let end_u16 = u16_pos + len_u16;
+                        (!claimed.iter().any(|&(cs, ce)| u16_pos < ce && end_u16 > cs))
+                            .then_some((u16_pos, len_u16))
+                    })
+                    .min_by_key(|&(u16_pos, _)| u16_pos.abs_diff(target))
             };
-            if let Some(pos) = candidate
-                && is_valid_mention_at(new, pos, &m.display_name)
-                && !claimed.iter().any(|&(cs, ce)| pos < ce && pos + ms_l > cs)
+            if let Some((pos, len_u16)) = candidate
+                && !claimed.iter().any(|&(cs, ce)| pos < ce && pos + len_u16 > cs)
             {
                 m.start = Utf16Offset(pos as u32);
-                claimed.push((pos, pos + ms_l));
+                m.length = Utf16Offset(len_u16 as u32);
+                claimed.push((pos, pos + len_u16));
                 updated.push(m);
             }
         }
@@ -444,7 +466,9 @@ comp_fns! {
                 reconcile_draft_mentions_for_edit(&prev, &next, ms);
             });
         }
-        store.draft_dirty.replace(true);
+        if store.editing_message_id.get_untracked().is_none() {
+            store.draft_dirty.replace(true);
+        }
         batch(|| {
             if prev != next {
                 store.composer_draft.set(next);
@@ -569,11 +593,14 @@ comp_fns! {
     };
     pub fn active_mention_query(draft: &str) -> Option<(usize, String)> => {
         let at = draft.rfind('@')?;
-        if at > 0 && !draft[..at].chars().next_back()?.is_whitespace() && !matches!(draft[..at].chars().next_back()?, '(' | '[' | ',' | '\u{FF0C}') {
-            return None;
+        if at > 0 {
+            let prev = draft[..at].chars().next_back()?;
+            if !prev.is_whitespace() && !matches!(prev, '(' | '[' | ',' | '\u{FF0C}' | '\u{3001}' | '\u{FFFC}') {
+                return None;
+            }
         }
         let q = &draft[at + 1..];
-        (!q.chars().any(char::is_whitespace)).then(|| (at, q.to_lowercase()))
+        (!q.chars().any(|c| c.is_whitespace() || c == '\u{FFFC}')).then(|| (at, q.to_lowercase()))
     };
     pub fn active_mention_query_at_caret(draft: &str, sel: (usize, usize)) -> Option<(usize, usize, String)> => {
         if sel.0 != sel.1 {
@@ -598,7 +625,9 @@ comp_fns! {
             let next = format!("{}{}", &cur[..at], &cur[caret_b..]);
             let at_u16 = cur[..at].encode_utf16().count();
             shift_draft_mentions(store, at_u16, s_u16, -1);
-            store.draft_dirty.replace(true);
+            if store.editing_message_id.get_untracked().is_none() {
+                store.draft_dirty.replace(true);
+            }
             batch(|| {
                 store.composer_draft.set(next);
                 store.composer_selection.set((at_u16, at_u16));
@@ -615,7 +644,9 @@ comp_fns! {
         let new_caret = s_u16 + ins.encode_utf16().count();
         let delta = ins.encode_utf16().count() as isize - (e_u16 - s_u16) as isize;
         shift_draft_mentions(store, s_u16, e_u16, delta);
-        store.draft_dirty.replace(true);
+        if store.editing_message_id.get_untracked().is_none() {
+            store.draft_dirty.replace(true);
+        }
         batch(|| {
             store.composer_draft.set(next);
             store.composer_selection.set((new_caret, new_caret));
@@ -684,6 +715,13 @@ comp_fns! {
         uris: &[String],
         has_too_large: bool,
     ) => {
+        let in_edit_mode = match scope {
+            ComposerScope::Main => store.editing_message_id.get_untracked().is_some(),
+            ComposerScope::Thread => store.thread_editing_message_id.get_untracked().is_some(),
+        };
+        if in_edit_mode {
+            return;
+        }
         if has_too_large {
             let lim = crate::billing_view::format_upload_limit_label(MAX_UPLOAD_BYTES as i64);
             store.show_toast(store.tr_args("fileTooLarge", &[("limit", &lim)]), OpsToastTone::Warning);
@@ -708,6 +746,13 @@ comp_fns! {
         }
     };
     pub fn trigger_composer_pick_files_for_scope(store: ClientStore, scope: ComposerScope) => {
+        let in_edit_mode = match scope {
+            ComposerScope::Main => store.editing_message_id.get_untracked().is_some(),
+            ComposerScope::Thread => store.thread_editing_message_id.get_untracked().is_some(),
+        };
+        if in_edit_mode {
+            return;
+        }
         if !store.is_live_connected_untracked() {
             store.show_toast(store.tr("toastCannotUploadOffline"), OpsToastTone::Warning);
             return;
@@ -725,11 +770,22 @@ comp_fns! {
         let pick_fut = nsh_core::prelude::pick_files(req);
         crate::live_api::spawn_app(async move {
             let picked = pick_fut.await;
-            if !target.matches_store(store) || picked.is_empty() { return; }
+            let in_edit_now = match scope {
+                ComposerScope::Main => store.editing_message_id.get_untracked().is_some(),
+                ComposerScope::Thread => store.thread_editing_message_id.get_untracked().is_some(),
+            };
+            if in_edit_now || !target.matches_store(store) || picked.is_empty() { return; }
             crate::live_api_ext::ingest_composer_upload_candidates(store, target, picked_files_to_candidates(picked));
         });
     };
     pub fn trigger_composer_pick_media_for_scope(store: ClientStore, scope: ComposerScope) => {
+        let in_edit_mode = match scope {
+            ComposerScope::Main => store.editing_message_id.get_untracked().is_some(),
+            ComposerScope::Thread => store.thread_editing_message_id.get_untracked().is_some(),
+        };
+        if in_edit_mode {
+            return;
+        }
         if !store.is_live_connected_untracked() {
             store.show_toast(store.tr("toastCannotUploadOffline"), OpsToastTone::Warning);
             return;
@@ -749,9 +805,13 @@ comp_fns! {
                 let _ = tx.send(res);
             });
             crate::live_api::spawn_app(async move {
+                let in_edit_now = || match scope {
+                    ComposerScope::Main => store.editing_message_id.get_untracked().is_some(),
+                    ComposerScope::Thread => store.thread_editing_message_id.get_untracked().is_some(),
+                };
                 match rx.await.ok().flatten() {
                     Some(native_items) => {
-                        if !target.matches_store(store) || native_items.is_empty() { return; }
+                        if in_edit_now() || !target.matches_store(store) || native_items.is_empty() { return; }
                         crate::live_api_ext::ingest_composer_upload_candidates(
                             store,
                             target,
@@ -759,12 +819,12 @@ comp_fns! {
                         );
                     }
                     None => {
-                        if !target.matches_store(store) { return; }
+                        if in_edit_now() || !target.matches_store(store) { return; }
                         let req = nsh_core::picker::FilePickRequest::new(true, remaining as u32)
                             .max_size(MAX_UPLOAD_BYTES)
                             .filter(FileFilter::new(filter_label, MEDIA_PICK_EXTS.iter().copied()));
                         let picked = nsh_core::prelude::pick_files(req).await;
-                        if !target.matches_store(store) || picked.is_empty() { return; }
+                        if in_edit_now() || !target.matches_store(store) || picked.is_empty() { return; }
                         crate::live_api_ext::ingest_composer_upload_candidates(store, target, picked_files_to_candidates(picked));
                     }
                 }
@@ -781,7 +841,11 @@ comp_fns! {
             let pick_fut = nsh_core::prelude::pick_files(req);
             crate::live_api::spawn_app(async move {
                 let picked = pick_fut.await;
-                if !target.matches_store(store) || picked.is_empty() { return; }
+                let in_edit_now = match scope {
+                    ComposerScope::Main => store.editing_message_id.get_untracked().is_some(),
+                    ComposerScope::Thread => store.thread_editing_message_id.get_untracked().is_some(),
+                };
+                if in_edit_now || !target.matches_store(store) || picked.is_empty() { return; }
                 crate::live_api_ext::ingest_composer_upload_candidates(store, target, picked_files_to_candidates(picked));
             });
         }
@@ -792,6 +856,7 @@ comp_fns! {
     pub fn trigger_composer_pick_images(store: ClientStore) => {
         trigger_composer_pick_media_for_scope(store, ComposerScope::Main);
     };
+    #[allow(dead_code)]
     pub(crate) fn collect_mention_choices(store: ClientStore, query: &str) -> Vec<MentionChoice> => {
         crate::mention_picker::collect_mention_results(store, query, false).choices_only()
     };
@@ -850,7 +915,9 @@ comp_fns! {
         let delta = ins_u16 as isize - (old_end_u16 - pfx_u16) as isize;
         let next = format!("{pfx}{inserted}{after}");
         shift_draft_mentions(store, pfx_u16, old_end_u16, delta);
-        store.draft_dirty.replace(true);
+        if store.editing_message_id.get_untracked().is_none() {
+            store.draft_dirty.replace(true);
+        }
         batch(|| {
             store.composer_draft.set(next);
             store.composer_selection.set((new_caret, new_caret));
@@ -929,14 +996,63 @@ comp_fns! {
         } else {
             v.border_b_1().border_color(P::line())
         };
-        if s.editing_message_id.get().is_some() {
-            let lead = ui_row(6.0).flex_1().min_w(px(0.0))
-                .child(view().flex_shrink_0().child(tide_icon(I::Edit, 13.0, P::accent())))
-                .child(ui_txt(s.t("nshComposerEditing"), T::CAPTION, FontWeight::MEDIUM, P::accent()).flex_1().min_w(px(0.0)).truncate());
-            let b = ui_row(8.0).test_id("composer-mode-banner").w_full().px(px(12.0)).py(px([7.0, 4.0][touch as usize]))
-                .bg(P::accent_soft()).justify_between().child(lead)
+        if let Some(edit_id) = s.editing_message_id.get() {
+            let orig_raw = s.editing_original_body.with(|o| {
+                if !o.trim().is_empty() {
+                    o.clone()
+                } else {
+                    s.find_message_body_untracked(edit_id).unwrap_or_default()
+                }
+            });
+            let preview = crate::mentions_view::strip_markdown_fast(&orig_raw);
+            let has_preview = !preview.trim().is_empty();
+            let title_row = ui_row(5.0)
+                .w_full()
+                .overflow_hidden()
+                .child(view().flex_shrink_0().child(tide_icon(I::Edit, 12.0, P::accent())))
+                .child(
+                    ui_txt(s.t("nshComposerEditing"), 12.0, FontWeight::SEMIBOLD, P::accent())
+                        .truncate()
+                        .line_height(px(16.0)),
+                );
+            let mut col = view()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(1.0))
+                .overflow_hidden()
+                .child(title_row);
+            if has_preview {
+                col = col.child(
+                    text(preview)
+                        .truncate()
+                        .text_size(px(12.0))
+                        .line_height(px(16.0))
+                        .text_color(P::ink2()),
+                );
+            }
+            let accent_bar = view()
+                .w(px(2.5))
+                .h(px(if has_preview { 26.0 } else { 16.0 }))
+                .mr(px(8.0))
+                .flex_shrink_0()
+                .rounded(px(R::FULL))
+                .bg(P::accent());
+            let b = ui_row(4.0)
+                .test_id("composer-mode-banner")
+                .w_full()
+                .pl(px(10.0))
+                .pr(px([8.0, 4.0][touch as usize]))
+                .py(px([7.0, 6.0][touch as usize]))
+                .bg(if compact { P::subtle() } else { P::accent_soft() })
+                .items_center()
+                .child(accent_bar)
+                .child(col)
                 .child(close_btn(Box::new(move || cancel_editing_in_composer(s))));
-            return frame(b, P::accent_border()).key("composer-banner-edit");
+            return enter_bar_up(
+                frame(b, P::accent_border()).key("composer-banner-edit"),
+                s.viewport.get_untracked().reduce_motion,
+            );
         }
         if let Some(quote) = s.active_reply_target() {
             let sender = if quote.sender_name.trim().is_empty() {
@@ -1095,7 +1211,20 @@ comp_fns! {
         }
         view().key("composer-banner-none")
     });
-    fn render_desktop_fmt_bar(s: ClientStore, h: ComposerRichHandle, mask: Memo<u16>, compact: bool) -> impl IntoElement => {
+    fn commit_main_composer_ime(store: ClientStore, h: &ComposerRichHandle, source_iref: ElementRef) => {
+        if !store.composer_preview_mode.get_untracked() {
+            if store.markdown_source_mode.get_untracked() {
+                source_iref.commit_composition();
+            } else {
+                if store.composer_composing.get_untracked() || h.session.composing() {
+                    h.session.blur();
+                }
+                let _ = h.sync_to_store(store);
+            }
+        }
+        store.composer_composing.set(false);
+    };
+    fn render_desktop_fmt_bar(s: ClientStore, h: ComposerRichHandle, source_iref: ElementRef, mask: Memo<u16>, compact: bool) -> impl IntoElement => {
         when(move || !compact && s.formatting_bar_open.get(), move || {
             let is_mac = nsh_core::prelude::try_apple_keys().unwrap_or(cfg!(target_os = "macos"));
             let sep = || view().px(px(5.0)).child(view().w(px(1.0)).h(px(15.0)).bg(P::line_strong()));
@@ -1145,8 +1274,10 @@ comp_fns! {
                         ))
                 },
             );
+            let h_src = h.clone();
             let src_btn = ui_pressable("composer-source-mode-toggle", move || {
-                s.markdown_source_mode.set(!s.markdown_source_mode.get());
+                commit_main_composer_ime(s, &h_src, source_iref);
+                s.markdown_source_mode.set(!s.markdown_source_mode.get_untracked());
                 crate::live_api_ext::sync_preferences(s);
             }).flex_shrink_0().h(px(25.0)).px(px(7.0)).rounded(px(6.5))
               .bg(move || [P::transparent(), P::accent_soft()][s.markdown_source_mode.get() as usize])
@@ -1159,7 +1290,11 @@ comp_fns! {
                   move || s.tr(if s.markdown_source_mode.get() { "composerMarkdownSourceMode" } else { "composerMarkdownWysiwygMode" }),
                   11.5, FontWeight::MEDIUM, P::ink3(),
               ).text_color(move || [P::ink3(), P::accent()][s.markdown_source_mode.get() as usize]));
-            let prv = ui_pressable("composer-preview-toggle", move || s.composer_preview_mode.set(!s.composer_preview_mode.get()))
+            let h_prv = h.clone();
+            let prv = ui_pressable("composer-preview-toggle", move || {
+                commit_main_composer_ime(s, &h_prv, source_iref);
+                s.composer_preview_mode.set(!s.composer_preview_mode.get_untracked());
+            })
                 .flex_shrink_0().h(px(25.0)).px(px(7.0)).rounded(px(6.5))
                 .bg(move || [P::transparent(), P::accent_soft()][s.composer_preview_mode.get() as usize])
                 .border_1().border_color(move || [P::transparent(), P::accent_border()][s.composer_preview_mode.get() as usize])
@@ -1183,7 +1318,7 @@ comp_fns! {
             enter_surface_fade(bar, s.viewport.get_untracked().reduce_motion)
         })
     };
-    fn render_mobile_fmt_strip(s: ClientStore, _h: ComposerRichHandle, mask: Memo<u16>, compact: bool) -> impl IntoElement => {
+    fn render_mobile_fmt_strip(s: ClientStore, h: ComposerRichHandle, source_iref: ElementRef, mask: Memo<u16>, compact: bool) -> impl IntoElement => {
         when(move || compact && s.formatting_bar_open.get(), move || {
             let mk_tile = |id: &str, tip: Box<dyn Fn() -> SharedString>, act: Box<dyn Fn() -> bool>, ic: AnyElement, cb: Box<dyn Fn()>| {
                 let a1 = Rc::new(act);
@@ -1207,6 +1342,7 @@ comp_fns! {
                     Box::new(move || { if !s.composer_preview_mode.get() { apply_composer_markdown_mode(s, mode); } }),
                 ));
             }
+            let h_src = h.clone();
             let src_ic = tide_icon(I::FileCode, 16.0, move || [P::ink2(), P::accent()][s.markdown_source_mode.get() as usize]).into_element();
             row = row.child(mk_tile(
                 "composer-source-mode-toggle",
@@ -1214,10 +1350,12 @@ comp_fns! {
                 Box::new(move || s.markdown_source_mode.get()),
                 src_ic,
                 Box::new(move || {
-                    s.markdown_source_mode.set(!s.markdown_source_mode.get());
+                    commit_main_composer_ime(s, &h_src, source_iref);
+                    s.markdown_source_mode.set(!s.markdown_source_mode.get_untracked());
                     crate::live_api_ext::sync_preferences(s);
                 }),
             ));
+            let h_prv = h.clone();
             let prv_ic = dynamic(move || {
                 let a = s.composer_preview_mode.get();
                 tide_icon([I::Eye, I::EyeOff][a as usize], 16.0, [P::ink2(), P::accent()][a as usize])
@@ -1227,7 +1365,10 @@ comp_fns! {
                 Box::new(move || SharedString::from(s.tr(if s.composer_preview_mode.get() { "hidePreview" } else { "showPreview" }))),
                 Box::new(move || s.composer_preview_mode.get()),
                 prv_ic,
-                Box::new(move || s.composer_preview_mode.set(!s.composer_preview_mode.get())),
+                Box::new(move || {
+                    commit_main_composer_ime(s, &h_prv, source_iref);
+                    s.composer_preview_mode.set(!s.composer_preview_mode.get_untracked());
+                }),
             ));
             let sc = scroll().horizontal().bounces(false).w_full().fading_edge_length(|| nsh_core::FadingEdge::both(px(16.0))).child(row);
             let strip = view().test_id("mobile-composer-format-strip").w_full().px(px(7.0)).pb(px(2.0)).border_t_1().border_color(P::line()).child(sc);
@@ -1355,29 +1496,66 @@ comp_fns! {
         cur.to_string()
     };
     fn convert_large_paste_to_attachment(store: ClientStore, pasted: String) => {
+        convert_large_paste_to_attachment_with_limit(store, pasted, MAX_UPLOAD_BYTES);
+    };
+    fn convert_large_paste_to_attachment_with_limit(
+        store: ClientStore,
+        pasted: String,
+        max_upload_bytes: u64,
+    ) => {
+        if store.editing_message_id.get_untracked().is_some() {
+            return;
+        }
+        let size_bytes = pasted.len() as u64;
+        if size_bytes == 0 {
+            return;
+        }
+        if size_bytes > max_upload_bytes {
+            let lim = crate::billing_view::format_upload_limit_label(max_upload_bytes as i64);
+            store.show_toast(
+                store.tr_args("fileTooLarge", &[("limit", &lim)]),
+                OpsToastTone::Error,
+            );
+            return;
+        }
+        if store.remaining_attachment_slots_untracked(ComposerScope::Main) == 0 {
+            let max_s = MAX_ATTACHMENTS_PER_MSG.to_string();
+            store.show_toast(
+                store.tr_args("composerMaxAttachmentsError", &[("count", &max_s)]),
+                OpsToastTone::Error,
+            );
+            return;
+        }
+        let upload_target = if store.live_mode.get_untracked() {
+            let Some(target) = crate::live_api_ext::AttachmentUploadTarget::capture(store) else {
+                store.show_toast(store.tr("composerLargePasteOffline"), OpsToastTone::Error);
+                return;
+            };
+            Some(target)
+        } else {
+            None
+        };
+
         let filename = oarchat_markdown::suggest_code_filename(&pasted);
-        let bytes = pasted.as_bytes().to_vec();
-        let size_bytes = bytes.len() as u64;
         // Strip the pasted block from draft cleanly in both WYSIWYG and Source modes
         let cur = store.composer_draft.get_untracked();
         let stripped = strip_pasted_from_draft(&cur, &pasted);
         let stripped_u16 = stripped.encode_utf16().count();
+        let bytes = pasted.into_bytes();
         batch(|| {
             store.composer_large_paste.set(None);
             if cur != stripped {
                 apply_source_draft_update(store, stripped, Some((stripped_u16, stripped_u16)));
             }
         });
-        if store.is_live_connected_untracked() {
-            if let Some(target) = crate::live_api_ext::AttachmentUploadTarget::capture(store) {
-                crate::live_api_ext::upload_file_and_attach_to_target(
-                    store,
-                    target,
-                    filename,
-                    "text/plain".to_string(),
-                    bytes,
-                );
-            }
+        if let Some(target) = upload_target {
+            crate::live_api_ext::upload_file_and_attach_to_target(
+                store,
+                target,
+                filename,
+                "text/plain".to_string(),
+                bytes,
+            );
         } else {
             store.pending_attachments.update(|list| {
                 list.push(AttachmentItem {
@@ -1394,6 +1572,9 @@ comp_fns! {
         }
     };
     fn render_large_paste_banner(s: ClientStore, compact: bool, touch: bool) -> impl IntoElement => dynamic(move || {
+        if s.editing_message_id.get().is_some() {
+            return view().key("composer-paste-none");
+        }
         let Some(pasted) = s.composer_large_paste.get() else { return view().key("composer-paste-none"); };
         if s.composer_draft.with(|d| d.trim().is_empty()) {
             return view().key("composer-paste-none");
@@ -1451,6 +1632,9 @@ comp_fns! {
     ) -> View => {
         let rk = iref;
         let focused = signal(false);
+        cleanup(move || {
+            let _ = store.composer_composing.try_set(false);
+        });
         let pending_paste_tbl: Stored<Option<PendingSourcePaste>> = stored(None);
         let last_native_sel: Stored<(usize, usize)> = stored(store.composer_selection.get_untracked());
         let controlled_sel: Signal<(u32, u32)> = signal({
@@ -1562,9 +1746,13 @@ comp_fns! {
                 on_key_with("shift+alt+8", key_opts, move |_| apply_composer_markdown_mode(store, MarkdownMode::Ul));
                 on_key_with("shift+alt+7", key_opts, move |_| apply_composer_markdown_mode(store, MarkdownMode::Ol));
                 on_key_with("shift+mod+p", key_opts, move |_| {
+                    rk.commit_composition();
+                    store.composer_composing.set(false);
                     store.composer_preview_mode.set(!store.composer_preview_mode.get_untracked());
                 });
                 on_key_with("ctrl+alt+p", key_opts, move |_| {
+                    rk.commit_composition();
+                    store.composer_composing.set(false);
                     store.composer_preview_mode.set(!store.composer_preview_mode.get_untracked());
                 });
                 if !is_compact {
@@ -1623,6 +1811,35 @@ comp_fns! {
             },
         );
 
+        // Quick-edit last own message when pressing ArrowUp in an empty desktop source composer
+        let quick_edit_up = when(
+            move || {
+                !is_compact
+                    && focused.get()
+                    && !store.composer_composing.get()
+                    && !slash_open.get()
+                    && !ment_open.get()
+                    && !store.composer_emoji_open.get()
+                    && store.editing_message_id.get().is_none()
+                    && store.inline_editing_message_id.get().is_none()
+                    && store.overlay.get().is_none()
+                    && store.active_reply_target().is_none()
+                    && store.composer_draft.with(String::is_empty)
+            },
+            move || {
+                on_key_with("up", key_opts, move |_| {
+                    if store.composer_draft.with_untracked(String::is_empty)
+                        && store.editing_message_id.get_untracked().is_none()
+                        && store.inline_editing_message_id.get_untracked().is_none()
+                        && store.overlay.with_untracked(Option::is_none)
+                    {
+                        let _ = store.start_edit_last_own_message();
+                    }
+                });
+                view()
+            },
+        );
+
         let ed = input().test_id("composer-source-input").element_ref(&iref).multiline(true)
             .w_full().min_h(px([44.0, 34.0][is_compact as usize])).max_h(px([220.0, 148.0][is_compact as usize]))
             .bg(P::transparent()).font_family(TideFontFamilies::MONO)
@@ -1656,13 +1873,18 @@ comp_fns! {
             .on_selection_change(move |sel: &Selection| {
                 let ns = (sel.start as usize, sel.end as usize);
                 last_native_sel.replace(ns);
-                let txt = store.composer_draft.with_untracked(|d| {
+                let (txt, clear_slash, clear_ment) = store.composer_draft.with_untracked(|d| {
                     let (a, b) = (utf16_to_byte_offset(d, ns.0.min(ns.1)), utf16_to_byte_offset(d, ns.0.max(ns.1)));
-                    if a < b && b <= d.len() { d[a..b].to_string() } else { String::new() }
+                    let txt = if a < b && b <= d.len() { d[a..b].to_string() } else { String::new() };
+                    let cs = slash_dis.get_untracked().is_some() && source_slash_query_at_caret(d, ns).is_none();
+                    let cm = ment_dis.get_untracked().is_some() && active_mention_query_at_caret(d, ns).is_none();
+                    (txt, cs, cm)
                 });
                 batch(|| {
                     if store.composer_selection.get_untracked() != ns { store.composer_selection.set(ns); }
                     if store.composer_selected_text.with_untracked(|cur| cur != &txt) { store.composer_selected_text.set(txt); }
+                    if clear_slash { slash_dis.set(None); }
+                    if clear_ment { ment_dis.set(None); }
                 });
             })
             .on_change(move |v: &str| {
@@ -1673,7 +1895,14 @@ comp_fns! {
                     (v.to_string(), None)
                 };
                 let is_empty = next.trim().is_empty();
+                let eff_sel = paste_sel.unwrap_or_else(|| store.composer_selection.get_untracked());
+                let clear_slash = slash_dis.get_untracked().is_some()
+                    && source_slash_query_at_caret(&next, eff_sel).is_none();
+                let clear_ment = ment_dis.get_untracked().is_some()
+                    && active_mention_query_at_caret(&next, eff_sel).is_none();
                 apply_source_draft_update(store, next, paste_sel);
+                if clear_slash { slash_dis.set(None); }
+                if clear_ment { ment_dis.set(None); }
                 if is_empty && store.composer_large_paste.with_untracked(Option::is_some) {
                     store.composer_large_paste.set(None);
                 }
@@ -1700,16 +1929,21 @@ comp_fns! {
                 let cur = store.composer_draft.get_untracked();
                 if let Some(url_paste) = prepare_source_url_wrap_paste(&cur, sel, &ev.text) {
                     pending_paste_tbl.replace(Some(url_paste));
-                } else if oarchat_markdown::should_suggest_code_attachment(&ev.text) {
+                } else if store.editing_message_id.get_untracked().is_none()
+                    && oarchat_markdown::should_suggest_code_attachment(&ev.text)
+                {
                     store.composer_large_paste.set(Some(ev.text.clone()));
                 } else if let Some(tbl_paste) = prepare_source_table_paste(sel, &ev.text) {
                     pending_paste_tbl.replace(Some(tbl_paste));
                 }
             });
-        view().w_full().child(popup_keys).child(focus_keys).child(esc_keys).child(ed)
+        view().w_full().child(popup_keys).child(focus_keys).child(esc_keys).child(quick_edit_up).child(ed)
     };
     fn render_attachment_tray(s: ClientStore, compact: bool, touch: bool) -> impl IntoElement => dynamic(move || {
         let _loc = s.locale.get();
+        if s.editing_message_id.get().is_some() {
+            return view();
+        }
         crate::attachments::render_composer_attachment_tray(
             s,
             ComposerScope::Main,
@@ -1740,6 +1974,7 @@ comp_fns! {
                 open.set(false);
             })
             .on_cancel(move |_: &()| {
+                s.mark_escape_consumed();
                 let sp = if s.markdown_source_mode.get_untracked() {
                     let sel = s.composer_selection.get_untracked();
                     s.composer_draft.with_untracked(|d| source_slash_query_at_caret(d, sel).map(|(p, _, _)| p))
@@ -1824,7 +2059,10 @@ comp_fns! {
             });
             return overlay().anchor(&anchor).placement(Placement::Top).align(Align::Start).offset(Points(6.0)).margin(Points(8.0))
                 .on_press_outside(move |_: &Point<Points>| dismiss())
-                .on_cancel(move |_: &()| dismiss())
+                .on_cancel(move |_: &()| {
+                    s.mark_escape_consumed();
+                    dismiss();
+                })
                 .child(crate::mention_picker::mobile_inline_mention_strip(
                     s,
                     p,
@@ -1848,7 +2086,10 @@ comp_fns! {
         let dismiss_cb = std::rc::Rc::new(dismiss);
         overlay().anchor(&anchor).placement(Placement::Top).align(Align::Start).offset(Points(6.0)).margin(Points(8.0))
             .on_press_outside(move |_: &Point<Points>| dismiss())
-            .on_cancel(move |_: &()| dismiss())
+            .on_cancel(move |_: &()| {
+                s.mark_escape_consumed();
+                dismiss();
+            })
             .child(crate::mention_picker::desktop_mention_popover_surface(
                 s,
                 p,
@@ -1978,6 +2219,13 @@ comp_fns! {
             s.show_toast(s.tr("toastCannotUploadOffline"), OpsToastTone::Warning);
             return;
         }
+        let in_edit_mode = match scope {
+            ComposerScope::Main => s.editing_message_id.get_untracked().is_some(),
+            ComposerScope::Thread => s.thread_editing_message_id.get_untracked().is_some(),
+        };
+        if in_edit_mode {
+            return;
+        }
         let Some(target) = AttachmentUploadTarget::capture_for_scope(s, scope) else { return };
         if target.channel_id != channel_id {
             return;
@@ -2005,7 +2253,11 @@ comp_fns! {
                 let norm = crate::media::normalize_upload_mime(&mime, &nm, &b);
                 Ok(Cand::Valid { name: nm, mime: norm, bytes: b })
             }).collect::<Vec<_>>()).await.unwrap_or_default();
-            if !target.matches_store(s) { return; }
+            let in_edit_now = match scope {
+                ComposerScope::Main => s.editing_message_id.get_untracked().is_some(),
+                ComposerScope::Thread => s.thread_editing_message_id.get_untracked().is_some(),
+            };
+            if in_edit_now || !target.matches_store(s) { return; }
             let mut cands = Vec::with_capacity(res.len());
             for r in res {
                 match r {
@@ -2025,6 +2277,13 @@ comp_fns! {
     ) => {};
     pub fn handle_file_drop_for_scope(s: ClientStore, scope: ComposerScope, ev: &FileDropEvent) => {
         use crate::live_api_ext::AttachmentUploadTarget;
+        let in_edit_mode = match scope {
+            ComposerScope::Main => s.editing_message_id.get_untracked().is_some(),
+            ComposerScope::Thread => s.thread_editing_message_id.get_untracked().is_some(),
+        };
+        if in_edit_mode {
+            return;
+        }
         if !s.is_live_connected_untracked() {
             s.show_toast(s.tr("toastCannotUploadOffline"), OpsToastTone::Warning);
             return;
@@ -2051,15 +2310,15 @@ comp_fns! {
         if store.composer_composing.get_untracked() { store.composer_composing.set(false); }
         let profile = store.viewport.get_untracked();
         let vf = store.viewport_flags_memo.get_untracked();
-        let (compact, touch, box_ref) = (vf.is_compact_shell, vf.is_touch_or_compact, element_ref());
+        let (compact, touch, box_ref, source_iref) = (vf.is_compact_shell, vf.is_touch_or_compact, element_ref(), element_ref());
         let (slash_open, slash_manual, slash_q, slash_dis) = (signal(false), signal(false), signal(String::new()), signal(None));
         let slash_sel = linked_signal(move || { let _ = slash_q.get(); 0usize });
-        let (ment_q, ment_dis) = (signal(String::new()), signal(None));
+        let (ment_open, ment_q, ment_dis) = (signal(false), signal(String::new()), signal(None));
         let ment_sel = linked_signal(move || { let _ = ment_q.get(); 0usize });
 
         let rh = ComposerRichHandle::new(&store.composer_draft.get_untracked(), compact, store.enter_to_send.get_untracked());
         let ph = rh.clone();
-        bind_composer_rich_lifecycle(store, rh.clone(), slash_open, ment_dis, move |ev| match ev {
+        bind_composer_rich_lifecycle(store, rh.clone(), slash_open, ment_open, move |ev| match ev {
             ComposerPluginEvent::SlashMove(d) => {
                 let q = ph.active_slash_query_at_caret().map(|(_, _, q)| q).unwrap_or_default();
                 let ch = filter_slash_modes(store, &q);
@@ -2114,7 +2373,10 @@ comp_fns! {
                     apply_mention_choice(store, &ch[idx]);
                 }
             }
-            ComposerPluginEvent::TogglePreview => store.composer_preview_mode.set(!store.composer_preview_mode.get()),
+            ComposerPluginEvent::TogglePreview => {
+                commit_main_composer_ime(store, &ph, source_iref);
+                store.composer_preview_mode.set(!store.composer_preview_mode.get_untracked());
+            }
             ComposerPluginEvent::ToggleMode(m) => ph.apply_mode(m, store),
             ComposerPluginEvent::OpenInsertLink => open_insert_link_dialog(store),
             ComposerPluginEvent::EscapeDismiss => {
@@ -2130,8 +2392,20 @@ comp_fns! {
                     let _ = store.try_send_composer(false);
                 }
             }
+            ComposerPluginEvent::EditLastMessage => {
+                if !compact
+                    && store.composer_draft.with_untracked(String::is_empty)
+                    && store.editing_message_id.get_untracked().is_none()
+                    && store.inline_editing_message_id.get_untracked().is_none()
+                    && store.overlay.with_untracked(Option::is_none)
+                {
+                    let _ = store.start_edit_last_own_message();
+                }
+            }
             ComposerPluginEvent::LargePasteDetected(text) => {
-                store.composer_large_paste.set(Some(text));
+                if store.editing_message_id.get_untracked().is_none() {
+                    store.composer_large_paste.set(Some(text));
+                }
             }
         });
 
@@ -2187,7 +2461,30 @@ comp_fns! {
             if ment_dis.get() == Some(ap) { return None; }
             Some((ap, q))
         });
-        let ment_open = signal(false);
+        const MAX_EMPTY_INLINE_MENTION_QUERY_CHARS: usize = 24;
+        let last_inline_ment: Stored<Option<(usize, String)>> = stored(None);
+        effect(move || {
+            let inline = inline_ment_memo.get();
+            if last_inline_ment.get() == inline {
+                return;
+            }
+            last_inline_ment.replace(inline.clone());
+            if let Some((_, ref iq)) = inline {
+                if store.mention_picker_query.get_untracked() != *iq {
+                    store.mention_picker_query.set(iq.clone());
+                }
+                if ment_q.get_untracked() != *iq {
+                    ment_q.set(iq.clone());
+                }
+            } else if !(!compact && store.composer_mention_manual_open.get_untracked()) {
+                if !store.mention_picker_query.with_untracked(String::is_empty) {
+                    store.mention_picker_query.set(String::new());
+                }
+                if store.mention_picker_online_only.get_untracked() {
+                    store.mention_picker_online_only.set(false);
+                }
+            }
+        });
         effect(move || {
             let active_surf = composer_surface_active.get();
             let manual = !compact && store.composer_mention_manual_open.get();
@@ -2198,25 +2495,12 @@ comp_fns! {
                 }
                 return;
             }
-            if let Some((_, ref iq)) = inline {
-                if store.mention_picker_query.get_untracked() != *iq {
-                    store.mention_picker_query.set(iq.clone());
-                }
-                if ment_q.get_untracked() != *iq {
-                    ment_q.set(iq.clone());
-                }
-            } else if !manual {
-                if !store.mention_picker_query.with_untracked(String::is_empty) {
-                    store.mention_picker_query.set(String::new());
-                }
-                if store.mention_picker_online_only.get_untracked() {
-                    store.mention_picker_online_only.set(false);
-                }
-            }
             let open = if manual {
                 true
             } else if let Some((_, ref iq)) = inline {
-                !crate::mention_picker::collect_mention_results(store, iq, false).is_empty()
+                let has_matches =
+                    !crate::mention_picker::collect_mention_results(store, iq, false).is_empty();
+                has_matches || (!compact && iq.chars().count() <= MAX_EMPTY_INLINE_MENTION_QUERY_CHARS)
             } else {
                 false
             };
@@ -2228,7 +2512,10 @@ comp_fns! {
                 store.composer_popup_open.set(pop);
             }
         });
-        cleanup(move || store.composer_popup_open.set(false));
+        cleanup(move || {
+            let _ = store.composer_popup_open.try_set(false);
+            let _ = store.composer_composing.try_set(false);
+        });
         crate::message_stream::bind_debounced_draft_prewarm(store, store.composer_draft);
 
         let fh = rh.clone();
@@ -2250,8 +2537,8 @@ comp_fns! {
         });
         let banner = render_mode_banner(store, compact, touch);
         let large_paste_banner = render_large_paste_banner(store, compact, touch);
-        let d_fmt = render_desktop_fmt_bar(store, rh.clone(), mask, compact);
-        let m_fmt = render_mobile_fmt_strip(store, rh.clone(), mask, compact);
+        let d_fmt = render_desktop_fmt_bar(store, rh.clone(), source_iref, mask, compact);
+        let m_fmt = render_mobile_fmt_strip(store, rh.clone(), source_iref, mask, compact);
         let code_bar = composer_code_context_bar(store, rh.clone(), compact);
         let tbl_bar = composer_table_context_bar(store, rh.clone(), compact);
         let tray = render_attachment_tray(store, compact, touch);
@@ -2261,14 +2548,16 @@ comp_fns! {
         let emoji_pop = when(move || !compact && store.composer_emoji_open.get() && composer_surface_active.get(), move || {
             overlay().anchor(&box_ref).placement(Placement::Top).align(Align::Start).offset(Points(8.0)).margin(Points(12.0))
                 .on_press_outside(move |_: &Point<Points>| store.composer_emoji_open.set(false))
-                .on_cancel(move |_: &()| store.composer_emoji_open.set(false))
+                .on_cancel(move |_: &()| {
+                    store.mark_escape_consumed();
+                    store.composer_emoji_open.set(false);
+                })
                 .child(crate::emoji_picker::desktop_emoji_popover_surface(store, profile))
         });
 
         let bsz = profile.chat_body_size();
         let blh = (([23.0, 24.0][compact as usize]) * profile.text_scale.clamp(1.0, 1.3)).round();
         let ed_h = rh.clone();
-        let source_iref = element_ref();
         let draft_in = view().w_full().px(px([14.0, 14.0][compact as usize])).pt(px([12.0, 10.0][compact as usize])).pb(px(6.0))
             .child(when(move || store.composer_preview_mode.get(), move || render_preview_canvas(store, compact, bsz, blh)))
             .child(when(move || !store.composer_preview_mode.get() && store.markdown_source_mode.get(), move || {
@@ -2279,17 +2568,28 @@ comp_fns! {
             }));
 
         let has_c_memo = computed(move || {
-            store.composer_draft.with(|d| !d.trim().is_empty())
-                || store.pending_attachments.with(|a| !a.is_empty())
-                || store.composer_composing.get()
+            let text_ready = store.composer_draft.with(|d| !d.trim().is_empty())
+                || store.composer_composing.get();
+            if store.editing_message_id.get().is_some() {
+                text_ready
+            } else {
+                text_ready || store.pending_attachments.with(|a| !a.is_empty())
+            }
         });
-        let uploading_memo = computed(move || store.has_active_uploads(ComposerScope::Main));
+        let editing_memo = computed(move || store.editing_message_id.get().is_some());
+        let is_editing = move || editing_memo.get();
+        let uploading_memo = computed(move || !editing_memo.get() && store.has_active_uploads(ComposerScope::Main));
         let has_c = move || has_c_memo.get();
         let is_up = move || uploading_memo.get();
         let hint_h = rh.clone();
         let send_h = rh;
         let ime_send_pending: Stored<bool> = stored(false);
         let trigger_send = move || {
+            if store.composer_preview_mode.get_untracked() {
+                store.composer_composing.set(false);
+                let _ = store.try_send_composer(true);
+                return;
+            }
             let is_src = store.markdown_source_mode.get_untracked();
             let ch_id = store.active_channel_id.get_untracked();
             let edit_id = store.editing_message_id.get_untracked();
@@ -2309,6 +2609,8 @@ comp_fns! {
                 move || {
                     store.active_channel_id.get_untracked() == ch_id
                         && store.editing_message_id.get_untracked() == edit_id
+                        && store.markdown_source_mode.get_untracked() == is_src
+                        && !store.composer_preview_mode.get_untracked()
                 },
                 move || {
                     let _ = store.try_send_composer(true);
@@ -2317,8 +2619,10 @@ comp_fns! {
         };
         let toolbar = if compact {
             let strip = ui_row(0.0)
-                .child(mobile_thumb_icon_btn("composer-attach-btn", I::Plus, 18.0, "addAttachment", store, move || {
-                    store.overlay.set(Some(ActiveOverlay::MobileComposerPlusTray));
+                .child(when(move || !is_editing(), move || {
+                    mobile_thumb_icon_btn("composer-attach-btn", I::Plus, 18.0, "addAttachment", store, move || {
+                        store.overlay.set(Some(ActiveOverlay::MobileComposerPlusTray));
+                    })
                 }))
                 .child(mobile_thumb_text_chip("composer-format-btn", "Aa", move || store.formatting_bar_open.get(),
                     move || SharedString::from(store.tr(if store.formatting_bar_open.get() { "hideFormatting" } else { "showFormatting" })),
@@ -2338,17 +2642,21 @@ comp_fns! {
                     }))
                 .child(mobile_thumb_icon_btn("composer-emoji-btn", I::Smile, 18.0, "emoji", store, move || {
                     store.emoji_target_message_id.set(None);
+                    store.reaction_picker_anchor.set(crate::state::ReactionPickerAnchor::None);
                     store.emoji_picker_for_thread.set(false);
                     store.emoji_search_query.set(String::new());
+                    store.emoji_category.set(0);
                     store.overlay.set(Some(ActiveOverlay::EmojiPicker));
                 }))
-                .child(mobile_thumb_icon_btn("composer-image-btn", I::Image, 17.0, "photosAndVideos", store, move || trigger_composer_pick_media_for_scope(store, ComposerScope::Main)));
-            let send_btn = crate::attachments::render_composer_send_button("composer-send-btn", store, has_c, is_up, true, trigger_send);
+                .child(when(move || !is_editing(), move || {
+                    mobile_thumb_icon_btn("composer-image-btn", I::Image, 17.0, "photosAndVideos", store, move || trigger_composer_pick_media_for_scope(store, ComposerScope::Main))
+                }));
+            let send_btn = crate::attachments::render_composer_send_button_ext("composer-send-btn", store, has_c, is_up, is_editing, true, trigger_send);
             ui_row(0.0).w_full().pl(px(7.0)).pr(px(4.0)).pb(px(4.0)).justify_between()
                 .child(scroll().horizontal().bounces(false).flex_1().min_w(px(0.0)).fading_edge_length(|| nsh_core::FadingEdge::both(px(14.0))).child(strip))
                 .child(send_btn)
         } else {
-            let attach = if touch {
+            let mk_attach = move || if touch {
                 let circle = view()
                     .w(px(32.0))
                     .h(px(32.0))
@@ -2429,7 +2737,8 @@ comp_fns! {
                 .items_center().justify_center()
                 .child(text("Aa").text_size(px(if touch { 14.5 } else { 12.5 })).font_weight(FontWeight::SEMIBOLD)
                     .text_color(move || [P::ink3(), P::accent()][store.formatting_bar_open.get() as usize]));
-            let left = ui_row(3.0).child(attach)
+            let left = ui_row(3.0)
+                .child(when(move || !is_editing(), mk_attach))
                 .child(slash_btn)
                 .child(aa)
                 .child(desktop_icon_btn("composer-mention-btn", I::At, "mentionMember", store, move || ment_open.get(), move || {
@@ -2464,8 +2773,10 @@ comp_fns! {
                     let next = !store.composer_emoji_open.get();
                     if next {
                         store.emoji_target_message_id.set(None);
+                        store.reaction_picker_anchor.set(crate::state::ReactionPickerAnchor::None);
                         store.emoji_picker_for_thread.set(false);
                         store.emoji_search_query.set(String::new());
+                        store.emoji_category.set(0);
                         store.overlay.set(None);
                     }
                     store.composer_emoji_open.set(next);
@@ -2477,7 +2788,14 @@ comp_fns! {
                     return crate::attachments::render_composer_upload_status_badge(store, ComposerScope::Main)
                         .into_element();
                 }
-                let txt = if !store.markdown_source_mode.get() && hint_h.is_caret_in_code_block() {
+                let txt = if is_editing() {
+                    if store.enter_to_send.get() {
+                        store.tr("inlineEditHint")
+                    } else {
+                        let mod_lbl = if is_mac { "⌘" } else { "Ctrl" };
+                        store.tr_args("inlineEditHintMod", &[("mod", mod_lbl)])
+                    }
+                } else if !store.markdown_source_mode.get() && hint_h.is_caret_in_code_block() {
                     let mod_lbl = if is_mac { "⌘" } else { "Ctrl" };
                     store.tr_args("composerCodeBlockSendHint", &[("mod", mod_lbl)])
                 } else if store.enter_to_send.get() {
@@ -2487,7 +2805,7 @@ comp_fns! {
                 };
                 text(txt).text_size(px(11.0)).text_color(P::ink3()).into_element()
             });
-            let send = crate::attachments::render_composer_send_button("composer-send-btn", store, has_c, is_up, touch, trigger_send);
+            let send = crate::attachments::render_composer_send_button_ext("composer-send-btn", store, has_c, is_up, is_editing, touch, trigger_send);
             ui_row(0.0).w_full().pl(px(if touch { 6.0 } else { 10.0 })).pr(px(8.0)).pt(px(2.0)).pb(px(if touch { 6.0 } else { 8.0 })).justify_between()
                 .child(left).child(ui_row(10.0).child(right_status).child(send))
         };
@@ -2517,7 +2835,12 @@ comp_fns! {
         compact: bool,
         surface_active: Memo<bool>,
     ) -> impl IntoElement => when(
-        move || !compact && store.composer_plus_menu_open.get() && surface_active.get(),
+        move || {
+            !compact
+                && store.composer_plus_menu_open.get()
+                && surface_active.get()
+                && store.editing_message_id.get().is_none()
+        },
         move || {
             let is_mac = nsh_core::prelude::try_apple_keys().unwrap_or(cfg!(target_os = "macos"));
             let (kbd_paste, kbd_upload) = if is_mac { ("⌘V", "⌘U") } else { ("Ctrl+V", "Ctrl+U") };
@@ -2675,7 +2998,10 @@ comp_fns! {
                 .offset(Points(8.0))
                 .margin(Points(12.0))
                 .on_press_outside(move |_: &Point<Points>| store.composer_plus_menu_open.set(false))
-                .on_cancel(move |_: &()| store.composer_plus_menu_open.set(false))
+                .on_cancel(move |_: &()| {
+                    store.mark_escape_consumed();
+                    store.composer_plus_menu_open.set(false);
+                })
                 .child(enter_popover(card, profile.reduce_motion))
         },
     );
@@ -2685,7 +3011,11 @@ comp_fns! {
             .inset_0()
             .pointer_events(PointerEvents::None)
             .child(when(
-                move || store.composer_drag_hover.get() && store.overlay.with(Option::is_none),
+                move || {
+                    store.composer_drag_hover.get()
+                        && store.overlay.with(Option::is_none)
+                        && store.editing_message_id.get().is_none()
+                },
                 move || {
                     let rm = store.viewport.get_untracked().reduce_motion;
                     let target_name = store.active_channel_meta_memo.with_untracked(|ch| match ch {
@@ -2827,4 +3157,216 @@ comp_fns! {
         let path = std::path::PathBuf::from(dec);
         is_safe_local_file_path(&path).then_some(path)
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn u3_active_mention_query_handles_shift_enter_object_replacement_boundary_and_terminator() {
+        assert_eq!(
+            active_mention_query("hello\u{FFFC}@al"),
+            Some(("hello\u{FFFC}".len(), "al".to_string())),
+            "U+FFFC (WYSIWYG Shift+Enter hardBreak) must be a valid preceding boundary before @"
+        );
+        assert_eq!(
+            active_mention_query("hello\u{FFFC}@"),
+            Some(("hello\u{FFFC}".len(), String::new()))
+        );
+        assert_eq!(
+            active_mention_query("@alice\u{FFFC}next"),
+            None,
+            "U+FFFC must terminate an active @mention query"
+        );
+        assert_eq!(
+            active_mention_query("hello\u{FFFC}@alice\u{FFFC}@bo"),
+            Some(("hello\u{FFFC}@alice\u{FFFC}".len(), "bo".to_string()))
+        );
+    }
+
+    #[test]
+    fn u8_reconcile_draft_mentions_preserves_markdown_metacharacter_nicknames_and_updates_length() {
+        let uid1 = Uuid::new_v4();
+        let uid2 = Uuid::new_v4();
+        let uid3 = Uuid::new_v4();
+
+        // 1. Wrapping an escaped underscore nickname `@Alice\_Dev` in **bold** must preserve DraftMention
+        let old_esc = "hi @Alice\\_Dev";
+        let new_bold = "hi **@Alice\\_Dev**";
+        let mut mentions = vec![DraftMention {
+            user_id: uid1,
+            display_name: "Alice_Dev".to_string(),
+            start: Utf16Offset(3),
+            length: Utf16Offset("@Alice\\_Dev".encode_utf16().count() as u32),
+        }];
+        reconcile_draft_mentions_for_edit(old_esc, new_bold, &mut mentions);
+        assert_eq!(mentions.len(), 1);
+        assert_eq!(mentions[0].start.0, 5);
+        assert_eq!(
+            mentions[0].length.0 as usize,
+            "@Alice\\_Dev".encode_utf16().count()
+        );
+
+        // 2. WYSIWYG serializing raw `@Alice_Dev` -> escaped `@Alice\_Dev` updates length cleanly
+        let old_raw = "hi @Alice_Dev";
+        let new_esc = "hi @Alice\\_Dev";
+        let mut m_raw = vec![DraftMention {
+            user_id: uid1,
+            display_name: "Alice_Dev".to_string(),
+            start: Utf16Offset(3),
+            length: Utf16Offset("@Alice_Dev".encode_utf16().count() as u32),
+        }];
+        reconcile_draft_mentions_for_edit(old_raw, new_esc, &mut m_raw);
+        assert_eq!(m_raw.len(), 1);
+        assert_eq!(m_raw[0].start.0, 3);
+        assert_eq!(
+            m_raw[0].length.0 as usize,
+            "@Alice\\_Dev".encode_utf16().count()
+        );
+
+        // 3. Nicknames with brackets (`Alice [Ops]`) and pipes (`Bob | PM`) survive wrapping edits
+        let old_multi = "@Alice \\[Ops\\] and @Bob  PM";
+        let new_multi = "**@Alice \\[Ops\\]** and *@Bob  PM*";
+        let mut m_multi = vec![
+            DraftMention {
+                user_id: uid2,
+                display_name: "Alice [Ops]".to_string(),
+                start: Utf16Offset(0),
+                length: Utf16Offset("@Alice \\[Ops\\]".encode_utf16().count() as u32),
+            },
+            DraftMention {
+                user_id: uid3,
+                display_name: "Bob | PM".to_string(),
+                start: Utf16Offset("@Alice \\[Ops\\] and ".encode_utf16().count() as u32),
+                length: Utf16Offset("@Bob  PM".encode_utf16().count() as u32),
+            },
+        ];
+        reconcile_draft_mentions_for_edit(old_multi, new_multi, &mut m_multi);
+        assert_eq!(m_multi.len(), 2);
+        assert_eq!(m_multi[0].user_id, uid2);
+        assert_eq!(m_multi[0].start.0, 2);
+        assert_eq!(
+            m_multi[0].length.0 as usize,
+            "@Alice \\[Ops\\]".encode_utf16().count()
+        );
+        assert_eq!(m_multi[1].user_id, uid3);
+        assert_eq!(
+            m_multi[1].start.0 as usize,
+            "**@Alice \\[Ops\\]** and *".encode_utf16().count()
+        );
+        assert_eq!(
+            m_multi[1].length.0 as usize,
+            "@Bob  PM".encode_utf16().count()
+        );
+
+        // 4. Appending alphanumeric continuation characters invalidates and drops the mention
+        let mut m_drop = vec![DraftMention {
+            user_id: uid1,
+            display_name: "Alice_Dev".to_string(),
+            start: Utf16Offset(3),
+            length: Utf16Offset("@Alice\\_Dev".encode_utf16().count() as u32),
+        }];
+        reconcile_draft_mentions_for_edit("hi @Alice\\_Dev", "hi @Alice\\_DevX", &mut m_drop);
+        assert!(m_drop.is_empty());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn u5_convert_large_paste_validates_preconditions_before_mutating_draft() {
+        use nsh_engine::EngineConfig;
+        use nsh_testing::{Headless, windowed_root};
+
+        #[component]
+        fn U5LargePasteValidationFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            let sample_paste = "fn main() {\n    println!(\"hello\");\n}\n".to_string();
+
+            // 1. Edit mode: must NOT strip composer_draft or clear composer_large_paste
+            store.editing_message_id.set(Some(Uuid::new_v4()));
+            store.composer_draft.set(sample_paste.clone());
+            store.composer_large_paste.set(Some(sample_paste.clone()));
+            convert_large_paste_to_attachment(store, sample_paste.clone());
+            assert_eq!(store.composer_draft.get_untracked(), sample_paste);
+            assert_eq!(
+                store.composer_large_paste.get_untracked(),
+                Some(sample_paste.clone())
+            );
+            assert!(store.pending_attachments.with_untracked(Vec::is_empty));
+            store.editing_message_id.set(None);
+
+            // 2. Attachment cap reached: must show error toast and leave draft untouched
+            store.pending_attachments.set(
+                (0..MAX_ATTACHMENTS_PER_MSG)
+                    .map(|i| AttachmentItem {
+                        id: Uuid::new_v4(),
+                        name: format!("file_{i}.txt"),
+                        mime: "text/plain".to_string(),
+                        size_bytes: 16,
+                        width: None,
+                        height: None,
+                        thumbhash: None,
+                    })
+                    .collect(),
+            );
+            store.toast.set(None);
+            store.composer_draft.set(sample_paste.clone());
+            store.composer_large_paste.set(Some(sample_paste.clone()));
+            convert_large_paste_to_attachment(store, sample_paste.clone());
+            assert_eq!(store.composer_draft.get_untracked(), sample_paste);
+            assert_eq!(
+                store.composer_large_paste.get_untracked(),
+                Some(sample_paste.clone())
+            );
+            assert_eq!(
+                store.toast.get_untracked().map(|(_, tone)| tone),
+                Some(OpsToastTone::Error)
+            );
+            store.pending_attachments.set(Vec::new());
+
+            // 3. Live mode without valid AttachmentUploadTarget (offline / unverified / nil target):
+            //    must show error toast and leave draft untouched
+            store.live_mode.set(true);
+            store.access_token.set(None);
+            store.session_identity_verified.set(false);
+            store.toast.set(None);
+            store.composer_draft.set(sample_paste.clone());
+            store.composer_large_paste.set(Some(sample_paste.clone()));
+            convert_large_paste_to_attachment(store, sample_paste.clone());
+            assert_eq!(store.composer_draft.get_untracked(), sample_paste);
+            assert_eq!(
+                store.composer_large_paste.get_untracked(),
+                Some(sample_paste.clone())
+            );
+            assert!(store.pending_attachments.with_untracked(Vec::is_empty));
+            assert_eq!(
+                store.toast.get_untracked().map(|(_, tone)| tone),
+                Some(OpsToastTone::Error)
+            );
+
+            // 4. Oversized paste (> max_upload_bytes): must show error toast and leave draft untouched
+            store.live_mode.set(false);
+            store.toast.set(None);
+            store.composer_draft.set(sample_paste.clone());
+            store.composer_large_paste.set(Some(sample_paste.clone()));
+            convert_large_paste_to_attachment_with_limit(store, sample_paste.clone(), 8);
+            assert_eq!(store.composer_draft.get_untracked(), sample_paste);
+            assert_eq!(
+                store.composer_large_paste.get_untracked(),
+                Some(sample_paste)
+            );
+            assert_eq!(
+                store.toast.get_untracked().map(|(_, tone)| tone),
+                Some(OpsToastTone::Error)
+            );
+
+            view().child(text("u5-large-paste-ok"))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<U5LargePasteValidationFixture>());
+        cfg.viewport = Size::new(Points(400.0), Points(200.0));
+        let mut app = Headless::start(cfg).expect("start U5LargePasteValidationFixture");
+        app.wait_for("text:u5-large-paste-ok")
+            .expect("U5 large paste validation assertions must pass");
+    }
 }

@@ -1,30 +1,24 @@
-//! Concrete NSH views for all 7 Official Web Admin Console routes + overlays.
+//! Redesigned Quiet Precision v5.0 (Tide Slate) NSH views for all Official Ops Console routes & overlays.
 
 use crate::api::*;
+use crate::config_view;
+use crate::kit::*;
 use crate::{
-    OpsConsoleState, OpsDrawer, OpsRoute, PendingConfirm, PendingSponsor,
-    format_soft_deleted_purge_days, parse_soft_deleted_purge_days, toast_for_storage_gc,
+    ConfirmClearField, OpsConsoleState, OpsDrawer, OpsRoute, PendingConfirm, PendingSponsor,
+    email_delivery_failure_toast, toast_for_storage_gc,
 };
 use nsh_core::prelude::*;
 use oarchat_protocol::ops::OpsAbuseHitItem;
-use oarchat_theme::{OpsToastTone, TideFontFamilies as F, TideRadius as R, TideTypography as T};
+use oarchat_theme::{OpsToastTone, TideRadius as R, TideTypography as T};
 use oarchat_ui::{
-    OarChatButtonVariant as V, TideAdaptivePalette as P, ViewportProfile, oarchat_badge,
-    oarchat_button, oarchat_input, ui_col, ui_pressable, ui_row, ui_txt,
+    OarChatButtonVariant as V, TideAdaptivePalette as P, TideIcon, ViewportProfile,
+    oarchat_action_button, oarchat_brand_mark, tide_icon, ui_col, ui_pressable, ui_row,
 };
-use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use serde_json::{Value, json};
 
-macro_rules! st {
-    ($e:expr; $($m:ident $(($($a:tt)*))?),+ $(,)?) => {{ let v = $e; $(let v = v.$m($($($a)*)?);)+ v }};
-}
-macro_rules! col { ($g:expr; $($c:expr),+ $(,)?) => {{ let v = ui_col($g); $(let v = v.child($c);)+ v }}; }
-macro_rules! row { ($g:expr; $($c:expr),+ $(,)?) => {{ let v = ui_row($g); $(let v = v.child($c);)+ v }}; }
-macro_rules! wrap { ($g:expr; $($c:expr),+ $(,)?) => {{ let v = ui_row($g).flex_wrap(); $(let v = v.child($c);)+ v }}; }
-macro_rules! flds { ($g:expr; $(($l:expr, $id:expr, $s:expr, $ph:expr)),+ $(,)?) => { wrap!($g; $(fld($l, $id, $s, $ph)),+) }; }
 macro_rules! confirm {
     ($s:expr, $dest:expr, $m:expr, $ep:expr, $pl:expr; $t:expr, $b:expr, $lbl:expr, $ok:expr) => {
-        $s.pending_confirm.set(Some(PendingConfirm(
+        $s.pending_confirm.set(Some(PendingConfirm::new(
             [
                 $t.into(),
                 $b.into(),
@@ -37,402 +31,97 @@ macro_rules! confirm {
             $pl,
         )))
     };
+    ($s:expr, $dest:expr, $m:expr, $ep:expr, $pl:expr, clear: [$($cf:expr),+ $(,)?]; $t:expr, $b:expr, $lbl:expr, $ok:expr) => {
+        $s.pending_confirm.set(Some(PendingConfirm::with_clear(
+            [
+                $t.into(),
+                $b.into(),
+                $lbl.into(),
+                $m.into(),
+                $ep.into(),
+                $ok.into(),
+            ],
+            $dest,
+            $pl,
+            vec![$($cf),+],
+        )))
+    };
+}
+
+pub fn normalize_totp_code(raw: &str) -> Option<String> {
+    let code: String = raw
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .collect();
+    (code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit())).then_some(code)
+}
+
+pub fn is_failed_mail_status(status: &str) -> bool {
+    matches!(status, "retrying" | "abandoned")
+}
+
+pub fn ws_status_badge_spec(raw: &str) -> (&'static str, PillTone) {
+    match raw {
+        "suspended" => ("已冻结", PillTone::Red),
+        "read_only_frozen" => ("只读冻结", PillTone::Red),
+        "quota_warn" => ("存储告警", PillTone::Amber),
+        _ => ("活跃", PillTone::Green),
+    }
+}
+
+pub fn storage_lease_badge_spec(raw: &str) -> (&'static str, PillTone) {
+    match raw {
+        "committed" => ("已提交", PillTone::Green),
+        "stale_lease" => ("待回收租约", PillTone::Amber),
+        "uploading" => ("上传中", PillTone::Accent),
+        "presigned" => ("已预签名", PillTone::Neutral),
+        "expired_ticket" => ("票据已过期", PillTone::Red),
+        _ => ("未知状态", PillTone::Neutral),
+    }
+}
+
+pub fn matches_audit_category(cat: &str, action: &str) -> bool {
+    match cat {
+        "all" => true,
+        "security" | "security." => {
+            action.starts_with("ratelimit.")
+                || action.starts_with("webhook.")
+                || action.starts_with("storage.")
+                || action.starts_with("admin_operator.")
+        }
+        prefix => action.starts_with(prefix),
+    }
+}
+
+pub fn parse_license_duration_days(raw: &str) -> Result<i64, &'static str> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Err("请输入有效授权天数（1 ~ 3650 之间的正整数）");
+    }
+    let days = t
+        .parse::<i64>()
+        .map_err(|_| "有效天数必须为正整数（1 ~ 3650）")?;
+    if !(1..=3650).contains(&days) {
+        return Err("有效天数必须在 1 ~ 3650 天之间");
+    }
+    Ok(days)
 }
 
 fn to_val(v: impl serde::Serialize) -> Value {
     serde_json::to_value(v).unwrap_or_else(|_| json!({}))
 }
-fn txt(c: impl IntoReactive<SharedString>, sz: f32, col: AdaptiveColor) -> Text {
-    ui_txt(c, sz, FontWeight::NORMAL, col)
-}
-fn txt_m(c: impl IntoReactive<SharedString>, sz: f32, col: AdaptiveColor) -> Text {
-    ui_txt(c, sz, FontWeight::MEDIUM, col)
-}
-fn txt_sb(c: impl IntoReactive<SharedString>, sz: f32, col: AdaptiveColor) -> Text {
-    ui_txt(c, sz, FontWeight::SEMIBOLD, col)
-}
-fn mono(c: impl IntoReactive<SharedString>, sz: f32, col: AdaptiveColor) -> Text {
-    st!(text(c); font_family(F::MONO), text_size(px(sz)), text_color(col))
-}
-fn btn(id: &str, lbl: impl IntoReactive<SharedString>, var: V, cb: impl Fn() + 'static) -> View {
-    oarchat_button(id, lbl, var, ViewportProfile::default(), cb)
-}
-fn sec_btn(id: &str, lbl: impl IntoReactive<SharedString>, cb: impl Fn() + 'static) -> View {
-    btn(id, lbl, V::Secondary, cb)
-}
-fn danger_btn(id: &str, lbl: impl IntoReactive<SharedString>, cb: impl Fn() + 'static) -> View {
-    btn(id, lbl, V::Danger, cb)
-}
-fn pri_btn(s: OpsConsoleState, id: &str, lbl: &'static str, cb: impl Fn() + 'static) -> View {
-    let busy = s.active_drawer.get().is_some()
-        || s.pending_confirm.get().is_some_and(|c| !c.1)
-        || s.pending_sponsor.get().is_some()
-        || s.pending_revoke_jti.get().is_some();
-    btn(id, lbl, if busy { V::Secondary } else { V::Primary }, cb)
-}
-fn inp(id: &str, sig: Signal<String>, ph: &str, masked: bool) -> Input {
-    oarchat_input(id, sig, ph, ViewportProfile::default(), masked)
-}
-fn perm_when(
-    s: OpsConsoleState,
-    p: &'static str,
-    f: impl Fn() -> View + 'static,
-) -> impl IntoElement {
-    when(move || s.has_perm(p), f)
-}
-fn section_header(title: &str, sub: &str) -> View {
-    st!(col!(4.0; txt_sb(title.to_string(), T::TITLE_LG, P::ink()), txt(sub.to_string(), T::CAPTION, P::ink2()));
-        pb(px(12.0)), border_b_1, border_color(P::line()))
-}
-fn ops_page(title: &str, sub: &str, gap: f32) -> View {
-    st!(ui_col(gap); p(px(20.0)), child(section_header(title, sub)))
-}
-fn subtle_box(pad: f32, gap: f32) -> View {
-    st!(ui_col(gap); p(px(pad)), rounded(px(R::MD)), bg(P::subtle()), border_1, border_color(P::line()))
-}
-fn kpi_card(lbl: &str, val: String, hint: &str) -> View {
-    st!(subtle_box(14.0, 4.0); flex_1, min_w(px(170.0)), child(txt(lbl.to_string(), T::CAPTION, P::ink2())),
-        child(mono(val, 22.0, P::ink()).font_weight(FontWeight::BOLD)), child(txt(hint.to_string(), T::MICRO, P::ink3())))
-}
-fn fmt_bytes(bytes: i64) -> String {
-    let b = bytes.max(0) as f64;
-    if b >= 1073741824.0 {
-        format!("{:.2} GB", b / 1073741824.0)
-    } else if b >= 1048576.0 {
-        format!("{:.1} MB", b / 1048576.0)
-    } else if b >= 1024.0 {
-        format!("{:.0} KB", b / 1024.0)
-    } else {
-        format!("{bytes} B")
-    }
-}
-fn fld(lbl: &str, id: &str, sig: Signal<String>, ph: &str) -> View {
-    st!(col!(4.0; txt_m(lbl.to_string(), T::CAPTION, P::ink2()), inp(id, sig, ph, false)); flex_1, min_w(px(220.0)))
-}
-fn sec_fld(lbl: &str, id: &str, sig: Signal<String>, ph: &str) -> View {
-    st!(col!(4.0; txt_m(lbl.to_string(), T::CAPTION, P::ink2()), inp(id, sig, ph, true)); flex_1, min_w(px(220.0)))
-}
-fn toggle_row(lbl: &str, id: &str, sig: Signal<bool>) -> View {
-    let b = sec_btn(
-        id,
-        move || SharedString::from(if sig.get() { "已启用" } else { "已关闭" }),
-        move || sig.set(!sig.get()),
-    );
-    st!(row!(8.0; txt(lbl.to_string(), T::CAPTION, P::ink()), b);
-        justify_between, p(px(10.0)), rounded(px(R::SM)), bg(P::subtle()), border_1, border_color(P::line()))
-}
-fn ops_table(cols: &[(&str, f32)]) -> View {
-    let base = st!(ui_row(10.0); px(px(12.0)), py(px(8.0)), bg(P::subtle()), border_b_1, border_color(P::line()));
-    let hdr = cols.iter().fold(base, |r, &(l, w)| {
-        let t = txt_sb(l.to_string(), T::MICRO, P::ink2());
-        r.child(if w > 0.0 { t.w(px(w)) } else { t.flex_1() })
-    });
-    st!(view(); flex_col, rounded(px(R::MD)), border_1, border_color(P::line()), overflow_hidden, child(hdr))
-}
+
 fn mut_ok(s: OpsConsoleState, m: &str, ep: &str, b: Value, msg: &str) {
     s.run_mutation(m, ep, b, msg, OpsToastTone::Success);
 }
+
 fn mut_info(s: OpsConsoleState, m: &str, ep: &str, b: Value, msg: &str) {
     s.run_mutation(m, ep, b, msg, OpsToastTone::Info);
 }
-fn ops_tr(id: &str, py: f32, cb: impl Fn() + 'static) -> View {
-    st!(ui_pressable(id, cb); px(px(12.0)), py(px(py)), border_b_1, border_color(P::line()),
-        hover(|s| s.bg(P::subtle())), active(|s| s.bg(P::well())), flex_row, items_center, gap(px(10.0)))
-}
-fn ops_empty(msg: &str) -> View {
-    view()
-        .p(px(16.0))
-        .child(txt(msg.to_string(), T::CAPTION, P::ink3()))
-}
-fn copy_with_toast(
-    s: OpsConsoleState,
-    payload: String,
-    ok_msg: &'static str,
-    err_msg: &'static str,
-) {
-    spawn(async move {
-        match set_clipboard_text(payload).await {
-            nsh_core::element::ClipboardWrite::Failed => s.show_toast(err_msg, OpsToastTone::Error),
-            _ => s.show_toast(ok_msg, OpsToastTone::Success),
-        }
-    });
-}
-fn req_int<N: std::str::FromStr + PartialOrd + std::fmt::Display + Copy>(
-    lbl: &str,
-    raw: &str,
-    min: N,
-) -> Result<N, String> {
-    let v = raw
-        .trim()
-        .parse::<N>()
-        .map_err(|_| format!("{lbl} 必须为有效整数"))?;
-    (v >= min)
-        .then_some(v)
-        .ok_or_else(|| format!("{lbl} 不能小于 {min}"))
-}
 
-type StrFn = fn(OpsConsoleState) -> Signal<String>;
-type BoolFn = fn(OpsConsoleState) -> Signal<bool>;
-type SStr = &'static str;
-
-#[derive(Clone, Copy)]
-enum CfgOp {
-    Str(SStr, bool, StrFn),
-    Bool(SStr, BoolFn),
-    I64(SStr, i64, SStr, StrFn),
-    U64(SStr, u64, SStr, StrFn),
-    Plan(SStr, SStr, SStr, StrFn),
-    Purge(SStr, StrFn),
-    Probe(StrFn),
-    Sec(SStr, StrFn),
-}
-type CfgSpec = (SStr, SStr, SStr, CfgOp);
-
-macro_rules! cfg_op {
-    (str($f:ident, $id:literal, $l:literal, $ph:literal, $k:literal, $ne:literal)) => {
-        ($id, $l, $ph, CfgOp::Str($k, $ne, |s| s.$f))
-    };
-    (bool($f:ident, $id:literal, $l:literal, $k:literal)) => {
-        ($id, $l, "", CfgOp::Bool($k, |s| s.$f))
-    };
-    (int(i64, $f:ident, $id:literal, $l:literal, $ph:literal, $k:literal, $m:literal, $e:literal)) => {
-        ($id, $l, $ph, CfgOp::I64($k, $m, $e, |s| s.$f))
-    };
-    (int(u64, $f:ident, $id:literal, $l:literal, $ph:literal, $k:literal, $m:literal, $e:literal)) => {
-        ($id, $l, $ph, CfgOp::U64($k, $m, $e, |s| s.$f))
-    };
-    (plan($f:ident, $id:literal, $l:literal, $ph:literal, $p:literal, $t:literal, $e:literal)) => {
-        ($id, $l, $ph, CfgOp::Plan($p, $t, $e, |s| s.$f))
-    };
-    (purge($f:ident, $id:literal, $l:literal, $ph:literal, $k:literal)) => {
-        ($id, $l, $ph, CfgOp::Purge($k, |s| s.$f))
-    };
-    (probe_to($f:ident, $id:literal, $l:literal, $ph:literal)) => {
-        ($id, $l, $ph, CfgOp::Probe(|s| s.$f))
-    };
-    (secret($f:ident, $id:literal, $l:literal, $ph:literal, $k:literal)) => {
-        ($id, $l, $ph, CfgOp::Sec($k, |s| s.$f))
-    };
-}
-
-macro_rules! cfg_domains {
-    ($( $dom:literal => [ $( $kind:ident ( $($arg:tt)* ) ),+ $(,)? ] );+ $(;)?) => {
-        const ALL_CFG: &[(&str, &[CfgSpec])] = &[ $( ($dom, &[ $( cfg_op!($kind($($arg)*)) ),+ ]) ),+ ];
-    };
-}
-
-fn cfg_specs(dom: &str) -> &'static [CfgSpec] {
-    ALL_CFG
-        .iter()
-        .find(|(k, _)| *k == dom)
-        .or_else(|| ALL_CFG.last())
-        .map_or(&[], |(_, v)| *v)
-}
-fn set_s(f: StrFn, s: OpsConsoleState, v: Option<impl ToString>) {
-    if let Some(x) = v {
-        f(s).set(x.to_string());
-    }
-}
-
-pub(crate) fn hydrate_domains(s: OpsConsoleState, cfg: &OpsAllConfigsResponse) {
-    s.reset_config_defaults();
-    for &(dom, specs) in ALL_CFG {
-        let Some(d) = cfg.domains.get(dom) else {
-            continue;
-        };
-        let p = &d.config_public;
-        for &(_, _, _, op) in specs {
-            match op {
-                CfgOp::Str(k, ne, f) => set_s(
-                    f,
-                    s,
-                    st!(p.get(k); and_then(Value::as_str), filter(|v| !ne || !v.is_empty())),
-                ),
-                CfgOp::Bool(k, f) => p
-                    .get(k)
-                    .and_then(Value::as_bool)
-                    .into_iter()
-                    .for_each(|v| f(s).set(v)),
-                CfgOp::I64(k, _, _, f) => set_s(f, s, p.get(k).and_then(Value::as_i64)),
-                CfgOp::U64(k, _, _, f) => set_s(f, s, p.get(k).and_then(Value::as_u64)),
-                CfgOp::Plan(ptr, _, _, f) => set_s(f, s, p.pointer(ptr).and_then(Value::as_i64)),
-                CfgOp::Purge(k, f) => set_s(
-                    f,
-                    s,
-                    p.get(k)
-                        .and_then(Value::as_u64)
-                        .map(|v| format_soft_deleted_purge_days(Some(v as u32))),
-                ),
-                _ => {}
-            }
-        }
-    }
-}
-
-fn render_domain_fields(s: OpsConsoleState, dom: &str) -> View {
-    cfg_specs(dom)
-        .iter()
-        .fold(ui_row(10.0).flex_wrap(), |r, &(id, l, ph, op)| {
-            r.child(match op {
-                CfgOp::Bool(_, f) => toggle_row(l, id, f(s)).w_full(),
-                CfgOp::Sec(_, f) => sec_fld(l, id, f(s), ph).w_full(),
-                CfgOp::Str(_, true, f) | CfgOp::Probe(f) => fld(l, id, f(s), ph).w_full(),
-                CfgOp::Str(_, _, f) | CfgOp::Purge(_, f) => fld(l, id, f(s), ph),
-                CfgOp::I64(_, _, _, f) | CfgOp::U64(_, _, _, f) | CfgOp::Plan(_, _, _, f) => {
-                    fld(l, id, f(s), ph)
-                }
-            })
-        })
-}
-
-fn patch_domain(
-    s: OpsConsoleState,
-    dom: &str,
-    obj: &mut Map<String, Value>,
-    sec: &mut BTreeMap<String, Value>,
-) -> Result<Option<Signal<String>>, String> {
-    let mut clr = None;
-    for &(_, _, _, op) in cfg_specs(dom) {
-        match op {
-            CfgOp::Str(k, _, f) => drop(obj.insert(k.into(), json!(f(s).get().trim()))),
-            CfgOp::Bool(k, f) => drop(obj.insert(k.into(), json!(f(s).get()))),
-            CfgOp::I64(k, m, e, f) => {
-                drop(obj.insert(k.into(), json!(req_int::<i64>(e, &f(s).get(), m)?)))
-            }
-            CfgOp::U64(k, m, e, f) => {
-                drop(obj.insert(k.into(), json!(req_int::<u64>(e, &f(s).get(), m)?)))
-            }
-            CfgOp::Purge(k, f) => drop(obj.insert(
-                k.into(),
-                json!(parse_soft_deleted_purge_days(&f(s).get()).map_err(str::to_string)?),
-            )),
-            CfgOp::Plan(_, t, e, f) => {
-                let v = req_int::<i64>(e, &f(s).get(), 1)?;
-                obj.entry(t)
-                    .or_insert_with(|| json!({}))
-                    .as_object_mut()
-                    .map(|m| m.insert("storage_gb".into(), json!(v)));
-            }
-            CfgOp::Sec(k, f) => {
-                let v = f(s).get().trim().to_string();
-                if !v.is_empty() {
-                    sec.insert(k.into(), Value::String(v));
-                    clr = Some(f(s));
-                }
-            }
-            CfgOp::Probe(_) => {}
-        }
-    }
-    Ok(clr)
-}
-
-cfg_domains! {
-    "mail" => [
-        str(mail_transport_input, "cfg-mail-transport", "投递通道 (transport: resend | webhook | log)", "log", "transport", false),
-        str(unsaved_mail_from, "cfg-mail-from", "发件人地址 (mail_from)", "OarChat <noreply@oarchat.com>", "mail_from", false),
-        str(mail_resend_url_input, "cfg-mail-resend", "Resend API URL (resend_api_url)", "https://api.resend.com/emails", "resend_api_url", false),
-        int(i64, mail_verify_ttl_input, "cfg-mail-verify-ttl", "验证链接有效期（小时 verify_ttl_hours）", "24", "verify_ttl_hours", 1, "验证链接有效期 (verify_ttl_hours)"),
-        probe_to(mail_probe_to_input, "cfg-mail-probe-to", "连通性探测测试收件人 (to)", "owner@oarchat.com"),
-        secret(secret_resend_api_key, "cfg-secret-resend", "Resend API Key（密文写入 resend_api_key，留空保持不变）", "re_...", "resend_api_key"),
-    ];
-    "auth" => [
-        bool(auth_public_reg, "cfg-auth-public-reg", "允许公开自助注册 (public_registration)", "public_registration"),
-        int(i64, auth_access_ttl_mins, "cfg-auth-ttl", "Access Token TTL（分钟 access_token_ttl_minutes）", "15", "access_token_ttl_minutes", 1, "Access Token TTL"),
-        int(u64, auth_min_password, "cfg-auth-min-pw", "最短密码长度 (min_password_chars)", "8", "min_password_chars", 6, "最短密码长度"),
-    ];
-    "oauth" => [
-        bool(oauth_google_enabled, "cfg-oauth-google-en", "启用 Google OAuth (google_enabled)", "google_enabled"),
-        str(oauth_google_client_id, "cfg-oauth-google-id", "Google Client ID (google_client_id)", "xxx.apps.googleusercontent.com", "google_client_id", false),
-        secret(secret_google_client_secret, "cfg-oauth-google-secret", "Google Client Secret (密文写入 google_client_secret，留空保持不变)", "GOCSPX-...", "google_client_secret"),
-    ];
-    "push" => [
-        str(push_delivery_mode, "cfg-push-delivery-mode", "派发模式 (delivery_mode: direct | relay)", "direct", "delivery_mode", false),
-        str(push_relay_url, "cfg-push-relay-url", "官方 ID-Only 推送中继 URL (relay_url)", "https://push.oarchat.com", "relay_url", false),
-        str(push_relay_instance_id, "cfg-push-relay-inst", "自托管实例标识 (relay_instance_id)", "inst-eu-01", "relay_instance_id", false),
-        secret(secret_push_relay_auth_secret, "cfg-secret-push-relay", "推送中继认证密钥（密文写入 relay_auth_secret，留空保持不变）", "relay-secret-...", "relay_auth_secret"),
-        bool(push_vapid_enabled, "cfg-push-vapid-en", "启用免费浏览器 VAPID Web Push (vapid_enabled)", "vapid_enabled"),
-        str(push_vapid_subject, "cfg-push-vapid-subj", "VAPID Subject (vapid_subject: mailto:... | https://...)", "mailto:admin@oarchat.com", "vapid_subject", false),
-        bool(push_unifiedpush_enabled, "cfg-push-up-en", "启用免费 Android UnifiedPush / ntfy (unifiedpush_enabled)", "unifiedpush_enabled"),
-        bool(push_apns_enabled, "cfg-push-en", "启用直连 APNs 推送 (apns_enabled)", "apns_enabled"),
-        str(push_apns_env, "cfg-push-env", "APNs 环境 (auto | production | sandbox)", "auto", "apns_env", false),
-        str(push_bundle_id, "cfg-push-bundle", "APNs Bundle ID (apns_bundle_id)", "com.oarchat.app", "apns_bundle_id", false),
-        str(push_team_id, "cfg-push-team", "Apple Team ID (apns_team_id)", "TEAMID1234", "apns_team_id", false),
-        str(push_apns_key_id, "cfg-push-key-id", "APNs Key ID (apns_key_id)", "KEYID12345", "apns_key_id", false),
-        secret(secret_apns_p8_key, "cfg-secret-apns", "APNs .p8 私钥（密文写入 apns_p8_key，留空保持不变）", "-----BEGIN PRIVATE KEY-----", "apns_p8_key"),
-    ];
-    "storage" => [
-        str(storage_backend, "cfg-storage-backend", "存储后端 (local | r2 | s3)", "local", "backend", false),
-        str(storage_endpoint, "cfg-storage-endpoint", "S3/COS Endpoint (endpoint)", "https://<account>.r2.cloudflarestorage.com", "endpoint", false),
-        str(storage_access_key_id, "cfg-storage-access-key", "Access Key ID (access_key_id)", "AKIA...", "access_key_id", false),
-        str(storage_bucket, "cfg-storage-bucket", "存储桶 (bucket)", "oarchat-media", "bucket", false),
-        str(storage_region, "cfg-storage-region", "区域 (region)", "auto", "region", false),
-        int(i64, storage_max_file_mb, "cfg-storage-maxmb", "单文件上限 MB (max_file_size_mb)", "512", "max_file_size_mb", 1, "单文件上限 MB"),
-        secret(secret_s3_secret_access_key, "cfg-secret-s3", "S3/COS Secret Key（密文写入 s3_secret_access_key，留空保持不变）", "SK...", "s3_secret_access_key"),
-    ];
-    "messaging" => [
-        int(u64, messaging_max_chars, "cfg-msg-maxchars", "单条消息最大字符数 (max_message_chars)", "10000", "max_message_chars", 1, "单条消息最大字符数"),
-        int(u64, messaging_max_attachments, "cfg-msg-maxatt", "单条消息最大附件数 (max_attachments_per_msg)", "10", "max_attachments_per_msg", 1, "单条消息最大附件数"),
-        int(i64, messaging_presence_ttl, "cfg-msg-presence", "在线状态 TTL 秒 (presence_ttl_secs)", "90", "presence_ttl_secs", 1, "在线状态 TTL 秒"),
-    ];
-    "plans" => [
-        bool(plans_self_hosted_unrestricted, "cfg-plans-self-hosted-unrestricted", "自托管 AGPLv3 永久免费无限制模式 (self_hosted_unrestricted)", "self_hosted_unrestricted"),
-        bool(plans_cloud_trial_enforced, "cfg-plans-trial-enforced", "启用旧版 14 天试用 + 只读冻结（默认关闭，改用永久 Cloud Free 5 GB）", "cloud_trial_enforced"),
-        int(i64, plans_trial_days, "cfg-plans-trial-days", "试用天数 (trial_days)", "14", "trial_days", 1, "试用天数"),
-        int(i64, plans_trial_storage_gb, "cfg-plans-trial-gb", "试用期存储 GB (trial_storage_gb)", "10", "trial_storage_gb", 1, "试用期存储 GB"),
-        int(i64, plans_trial_invite_daily_limit, "cfg-plans-trial-inv-limit", "试用期单日外发邀请邮件上限 (trial_invite_daily_limit)", "20", "trial_invite_daily_limit", 1, "试用期单日邀请邮件上限"),
-        int(i64, plans_grace_period_days, "cfg-plans-grace-days", "续费失败可写宽限天数 (grace_period_days)", "7", "grace_period_days", 1, "续费失败宽限天数"),
-        plan(plans_free_gb, "cfg-plans-free-gb", "Cloud Free 默认存储 GB (free.storage_gb)", "5", "/free/storage_gb", "free", "Free 默认存储 GB"),
-        plan(plans_team_gb, "cfg-plans-team-gb", "Cloud Team 默认存储 GB (team.storage_gb)", "100", "/team/storage_gb", "team", "Team 默认存储 GB"),
-        plan(plans_business_gb, "cfg-plans-biz-gb", "Cloud Business 默认存储 GB (business.storage_gb)", "500", "/business/storage_gb", "business", "Business 默认存储 GB"),
-    ];
-    "billing" => [
-        bool(billing_enabled, "cfg-billing-en", "启用 Waffo 账单订阅 (enabled)", "enabled"),
-        str(billing_env, "cfg-billing-env", "账单环境 (test | prod)", "test", "environment", false),
-        str(billing_merchant_id, "cfg-billing-merchant", "Waffo Merchant ID (merchant_id)", "MER_...", "merchant_id", false),
-        str(billing_store_id, "cfg-billing-store", "Waffo Store ID (store_id)", "STO_...", "store_id", false),
-        str(billing_currency, "cfg-billing-curr", "结算币种 (currency)", "USD", "currency", false),
-        int(i64, billing_founding_cap, "cfg-billing-founding-cap", "创始锁价席位上限 (founding_lock_cap)", "100", "founding_lock_cap", 0, "创始锁价席位上限"),
-        str(billing_team_monthly_pid, "cfg-billing-team-m", "Cloud Team 月付 Product ID ($29/月)", "PROD_TEAM_M", "team_monthly_product_id", false),
-        str(billing_team_yearly_pid, "cfg-billing-team-y", "Cloud Team 年付 Product ID ($288/年)", "PROD_TEAM_Y", "team_yearly_product_id", false),
-        str(billing_founding_coupon_id, "cfg-billing-founding-c", "创始锁价月付 Coupon ID ($19/月)", "COUPON_FOUNDING_M", "founding_coupon_id", false),
-        str(billing_team_founding_yearly_pid, "cfg-billing-founding-y-pid", "创始锁价年付独立 Product ID ($199/年，可选)", "PROD_FOUNDING_Y", "team_founding_yearly_product_id", false),
-        str(billing_founding_yearly_coupon_id, "cfg-billing-founding-y-c", "创始锁价年付 Coupon ID ($199/年，可选)", "COUPON_FOUNDING_Y", "founding_yearly_coupon_id", false),
-        str(billing_biz_monthly_pid, "cfg-billing-biz-m", "Cloud Business 月付 Product ID ($99/月)", "PROD_BIZ_M", "business_monthly_product_id", false),
-        str(billing_biz_yearly_pid, "cfg-billing-biz-y", "Cloud Business 年付 Product ID ($948/年)", "PROD_BIZ_Y", "business_yearly_product_id", false),
-        str(billing_storage_100gb_pid, "cfg-billing-st-100m", "+100 GB 存储月付 Product ID ($5/月)", "PROD_ST_100M", "storage_pack_100gb_product_id", false),
-        str(billing_storage_100gb_yearly_pid, "cfg-billing-st-100y", "+100 GB 存储年付 Product ID ($50/年)", "PROD_ST_100Y", "storage_pack_100gb_yearly_product_id", false),
-        str(billing_storage_500gb_pid, "cfg-billing-st-500m", "+500 GB 存储月付 Product ID ($20/月)", "PROD_ST_500M", "storage_pack_500gb_monthly_product_id", false),
-        str(billing_push_relay_monthly_pid, "cfg-billing-relay-m", "自托管推送中继包月付 Product ID ($9/月)", "PROD_RELAY_M", "push_relay_monthly_product_id", false),
-        str(billing_push_relay_yearly_pid, "cfg-billing-relay-y", "自托管推送中继包年付 Product ID ($90/年)", "PROD_RELAY_Y", "push_relay_yearly_product_id", false),
-        str(billing_sh_pro_monthly_pid, "cfg-billing-sh-pro-m", "旧版自托管 Pro 月付 Product ID（兼容）", "PROD_SH_PRO_M", "self_hosted_pro_monthly_product_id", false),
-        str(billing_sh_pro_yearly_pid, "cfg-billing-sh-pro-y", "旧版自托管 Pro 年付 Product ID（兼容）", "PROD_SH_PRO_Y", "self_hosted_pro_yearly_product_id", false),
-        str(billing_sh_biz_yearly_pid, "cfg-billing-sh-biz-y", "企业定制授权年付 Product ID（兼容）", "PROD_SH_BIZ_Y", "self_hosted_business_yearly_product_id", false),
-        str(billing_checkout_success_url, "cfg-billing-success-url", "支付成功跳转地址 (checkout_success_url，可选 https://)", "https://oarchat.com/billing/success", "checkout_success_url", true),
-        str(billing_webhook_public_key, "cfg-billing-webhook-pk", "Waffo Webhook 验签公钥 (webhook_public_key，生产模式必填 LIVE 公钥)", "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A... 或 -----BEGIN PUBLIC KEY-----", "webhook_public_key", true),
-        secret(secret_waffo_private_key, "cfg-secret-waffo", "Waffo 私钥（密文写入 waffo_private_key，留空保持不变）", "-----BEGIN PRIVATE KEY-----", "waffo_private_key"),
-    ];
-    "ratelimit" => [
-        int(u64, ratelimit_msg_rpm, "cfg-rl-msg", "单用户发消息/分钟 (msg_per_user_min)", "30", "msg_per_user_min", 1, "单用户发消息/分钟"),
-        int(u64, ratelimit_login_rpm, "cfg-rl-login", "单 IP 登录/分钟 (login_per_ip_min)", "10", "login_per_ip_min", 1, "单 IP 登录/分钟"),
-        int(u64, ratelimit_upload_rpm, "cfg-rl-upload", "单用户上传/分钟 (upload_per_user_min)", "20", "upload_per_user_min", 1, "单用户上传/分钟"),
-    ];
-    "release" => [
-        str(release_min_version, "cfg-rel-min", "最低客户端协议版本 (min_client_protocol)", "1.0.0", "min_client_protocol", false),
-        str(release_macos_latest, "cfg-rel-macos", "macOS 最新版本 (macos_latest)", "1.4.2", "macos_latest", false),
-        str(release_win_latest, "cfg-rel-win", "Windows 最新版本 (win_latest)", "1.4.2", "win_latest", false),
-        str(release_app_base_url, "cfg-rel-url", "客户端基础 URL (app_base_url)", "https://oarchat.com", "app_base_url", false),
-        bool(maintenance_active, "cfg-rel-drain", "维护排空广播开关 (drain_mode)", "drain_mode"),
-        str(maintenance_banner_input, "cfg-rel-banner", "全站维护横幅文案 (maintenance_banner)", "系统维护升级中…", "maintenance_banner", true),
-    ];
-    "ops_self" => [
-        purge(purge_days_input, "cfg-purge-days", "软删消息自动清理天数 (默认 30，0 = 永不自动清理)", "30", "soft_deleted_purge_days"),
-        int(i64, ops_audit_retention_input, "cfg-audit-days", "审计日志保留天数 (audit_retention_days)", "365", "audit_retention_days", 1, "审计日志保留天数"),
-        int(u64, ops_slow_ack_ms_input, "cfg-slow-ack", "慢确认告警阈值 ms (slow_ack_threshold_ms)", "500", "slow_ack_threshold_ms", 1, "慢确认告警阈值 ms"),
-        int(i64, ops_session_ttl_input, "cfg-sess-ttl", "运维会话有效期小时 (admin_session_ttl_hours)", "4", "admin_session_ttl_hours", 1, "运维会话有效期小时"),
-        bool(ops_require_four_eyes_on_suspend, "cfg-ops-four-eyes", "工作区冻结强制四眼审批 (require_four_eyes_on_suspend)", "require_four_eyes_on_suspend"),
-    ];
-}
-
+/* ============================================================================
+Auth Gate & Forced MFA Enrollment
+============================================================================ */
 pub fn render_auth_gate(state: OpsConsoleState) -> View {
     let show_dev = move || {
         state
@@ -441,149 +130,309 @@ pub fn render_auth_gate(state: OpsConsoleState) -> View {
             .is_some_and(|b| !b.has_operators && b.allow_dev_setup)
     };
     let on_login = move || {
+        let Some((epoch, seq)) = state.begin_auth_request() else {
+            return;
+        };
         let (base, email, pw, totp) = (
-            state.base_url.get(),
-            state.login_email.get(),
-            state.login_password.get(),
-            state.login_totp_code.get(),
+            state.base_url.get_untracked(),
+            state.login_email.get_untracked(),
+            state.login_password.get_untracked(),
+            state.login_totp_code.get_untracked(),
         );
-        let (setup, name) = (show_dev(), state.bootstrap_name.get());
-        spawn(async move {
-            let dn = if name.trim().is_empty() {
-                "Official Owner"
-            } else {
-                name.trim()
-            };
-            let (p, b) = if setup {
-                (
-                    "/ops/v1/auth/setup-dev",
-                    json!({ "email": email, "password": pw, "display_name": dn }),
-                )
-            } else {
-                let mut payload = json!({ "email": email, "password": pw });
-                if !totp.trim().is_empty() {
-                    payload["totp_code"] = json!(totp.trim());
-                }
-                ("/ops/v1/auth/login", payload)
-            };
-            match ops_request_typed::<Value, OperatorSession>(&base, "POST", p, None, Some(&b))
-                .await
-            {
-                Ok(sess) => {
-                    let needs_mfa = sess.mfa_enrollment_required;
-                    state.mail_probe_to_input.set(sess.operator.email.clone());
-                    if let Some(first) = OpsRoute::ALL
-                        .into_iter()
-                        .find(|r| sess.has_perm(r.read_perm()))
-                        && !sess.has_perm(state.route.get().read_perm())
-                    {
-                        state.route.set(first);
+        let (setup, name) = (show_dev(), state.bootstrap_name.get_untracked());
+        Owner::detached().run(move || {
+            spawn(async move {
+                let dn = if name.trim().is_empty() {
+                    "Official Owner"
+                } else {
+                    name.trim()
+                };
+                let (p, b) = if setup {
+                    (
+                        "/ops/v1/auth/setup-dev",
+                        json!({ "email": email, "password": pw, "display_name": dn }),
+                    )
+                } else {
+                    let mut payload = json!({ "email": email, "password": pw });
+                    let clean_totp: String = totp
+                        .chars()
+                        .filter(|c| !c.is_whitespace() && *c != '-')
+                        .collect();
+                    if !clean_totp.is_empty() {
+                        payload["totp_code"] = json!(clean_totp);
                     }
-                    state.session.set(Some(sess));
-                    state.login_password.set(String::new());
-                    state.login_totp_code.set(String::new());
-                    if needs_mfa {
-                        state.show_toast(
-                            "生产环境必须先完成 TOTP 双因素认证绑定",
-                            OpsToastTone::Warning,
-                        );
-                    } else {
-                        state.show_toast("已登录 OarChat 官方运维台", OpsToastTone::Success);
-                        state.refresh_active_route();
+                    ("/ops/v1/auth/login", payload)
+                };
+                match ops_request_typed::<Value, OperatorSession>(&base, "POST", p, None, Some(&b))
+                    .await
+                {
+                    Ok(sess) => {
+                        if !state.finish_auth_request(epoch, seq) {
+                            return;
+                        }
+                        state.bump_session_epoch();
+                        let needs_mfa = sess.mfa_enrollment_required;
+                        state.mail_probe_to_input.set(sess.operator.email.clone());
+                        let cur = state.route.get_untracked();
+                        let cur_allowed =
+                            cur == OpsRoute::StaffAdmins || sess.has_perm(cur.read_perm());
+                        if !cur_allowed
+                            && let Some(first) = OpsRoute::ALL
+                                .into_iter()
+                                .find(|r| sess.has_perm(r.read_perm()))
+                        {
+                            state.route.set(first);
+                            state.bump_route_epoch();
+                            crate::replace_browser_path(&state.route_browser_path(first));
+                        }
+                        state.session.set(Some(sess));
+                        state.login_password.set(String::new());
+                        state.login_totp_code.set(String::new());
+                        if needs_mfa {
+                            state.show_toast(
+                                "生产环境必须先完成 TOTP 双因素认证绑定",
+                                OpsToastTone::Warning,
+                            );
+                        } else {
+                            state.show_toast("已登录 OarChat 官方运维台", OpsToastTone::Success);
+                            state.refresh_active_route();
+                        }
+                    }
+                    Err(e) => {
+                        if !state.finish_auth_request(epoch, seq) {
+                            return;
+                        }
+                        state.show_toast(e.message, OpsToastTone::Error);
                     }
                 }
-                Err(e) => state.show_toast(e.message, OpsToastTone::Error),
-            }
+            });
         });
     };
-    let card = col!(14.0;
-        section_header("OarChat Official Ops Console", "内部平台运维台 · Zero-Content-Peek · CSRF + RBAC + TOTP MFA"),
-        when(show_dev, move || inp("ops-bootstrap-name", state.bootstrap_name, "管理员显示名称（开发引导）", false)),
-        inp("ops-login-email", state.login_email, "管理员邮箱 (owner@oarchat.com)", false),
-        inp("ops-login-password", state.login_password, "管理员密码", true),
-        when(move || !show_dev(), move || inp("ops-login-totp", state.login_totp_code, "6 位 TOTP 动态验证码（已启用 MFA 时必填）", false)),
-        btn("btnOpsLogin", "安全登录运维台", V::Primary, on_login));
-    let card = st!(card; test_id("ops-auth-card"), w(px(420.0)), p(px(24.0)), rounded(px(R::LG)), bg(P::surface()), border_1, border_color(P::line()));
-    st!(view(); size_full, bg(P::canvas()), items_center, justify_center, p(px(24.0)), child(card))
+
+    let brand = ui_row(10.0)
+        .pb(px(14.0))
+        .border_b_1()
+        .border_color(P::line())
+        .child(
+            view()
+                .w(px(34.0))
+                .h(px(34.0))
+                .rounded(px(9.0))
+                .bg(P::ink())
+                .items_center()
+                .justify_center()
+                .child(oarchat_brand_mark(20.0, P::on_ink())),
+        )
+        .child(
+            ui_col(1.0)
+                .child(txt_sb("OarChat Official Ops Console", T::TITLE, P::ink()))
+                .child(txt(
+                    "Zero-Content-Peek · CSRF + RBAC + TOTP MFA",
+                    T::MICRO,
+                    P::ink3(),
+                )),
+        );
+
+    let card = ui_col(12.0)
+        .test_id("ops-auth-card")
+        .w(px(420.0))
+        .max_w(px(420.0))
+        .p(px(24.0))
+        .rounded(px(R::LG))
+        .bg(P::surface())
+        .border_1()
+        .border_color(P::line_strong())
+        .shadow_md()
+        .child(brand)
+        .child(when(show_dev, move || {
+            inp(
+                "ops-bootstrap-name",
+                state.bootstrap_name,
+                "管理员显示名称（开发引导）",
+                false,
+            )
+        }))
+        .child(inp(
+            "ops-login-email",
+            state.login_email,
+            "管理员邮箱 (owner@oarchat.com)",
+            false,
+        ))
+        .child(inp(
+            "ops-login-password",
+            state.login_password,
+            "管理员密码",
+            true,
+        ))
+        .child(when(
+            move || !show_dev(),
+            move || {
+                inp(
+                    "ops-login-totp",
+                    state.login_totp_code,
+                    "6 位 TOTP 动态验证码（已启用 MFA 时必填）",
+                    false,
+                )
+            },
+        ))
+        .child(busy_btn(
+            "btnOpsLogin",
+            "安全登录运维台",
+            "正在安全登录…",
+            V::Primary,
+            state.auth_busy,
+            on_login,
+        ));
+
+    view()
+        .size_full()
+        .bg(P::canvas())
+        .items_center()
+        .justify_center()
+        .p(px(24.0))
+        .child(card)
 }
 
 fn render_mfa_box(state: OpsConsoleState, standalone: bool) -> View {
     let on_setup = move || {
-        let password = state.totp_setup_password.get();
+        if state.auth_busy.get_untracked() {
+            return;
+        }
+        let password = state.totp_setup_password.get_untracked();
         if password.is_empty() {
             return state.show_toast("请先输入当前管理员密码以验证身份", OpsToastTone::Warning);
         }
-        spawn(async move {
-            match state
-                .req_json(
-                    "POST",
-                    "/ops/v1/auth/totp/setup",
-                    json!({ "password": password }),
-                )
-                .await
-            {
-                Ok(v) => {
-                    if let Some(sec) = v.get("secret_base32").and_then(Value::as_str) {
-                        state.totp_setup_secret.set(Some(sec.into()));
+        let Some((epoch, seq)) = state.begin_auth_request() else {
+            return;
+        };
+        Owner::detached().run(move || {
+            spawn(async move {
+                match state
+                    .req_json(
+                        "POST",
+                        "/ops/v1/auth/totp/setup",
+                        json!({ "password": password }),
+                    )
+                    .await
+                {
+                    Ok(v) => {
+                        if !state.finish_auth_request(epoch, seq) {
+                            return;
+                        }
+                        if let Some(sec) = v.get("secret_base32").and_then(Value::as_str) {
+                            state.totp_setup_secret.set(Some(sec.into()));
+                        }
+                        if let Some(uri) = v.get("otpauth_uri").and_then(Value::as_str) {
+                            state.totp_setup_uri.set(Some(uri.into()));
+                        }
+                        state.show_toast(
+                            "已生成 TOTP 密钥，请在验证器中添加并输入 6 位验证码完成绑定",
+                            OpsToastTone::Info,
+                        );
                     }
-                    if let Some(uri) = v.get("otpauth_uri").and_then(Value::as_str) {
-                        state.totp_setup_uri.set(Some(uri.into()));
+                    Err(e) => {
+                        if !state.finish_auth_request(epoch, seq) {
+                            return;
+                        }
+                        state.report_err(e);
                     }
-                    state.show_toast(
-                        "已生成 TOTP 密钥，请在验证器中添加并输入 6 位验证码完成绑定",
-                        OpsToastTone::Info,
-                    );
                 }
-                Err(e) => state.report_err(e),
-            }
+            });
         });
     };
     let on_enable = move || {
-        let password = state.totp_setup_password.get();
+        if state.auth_busy.get_untracked() {
+            return;
+        }
+        let password = state.totp_setup_password.get_untracked();
         if password.is_empty() {
             return state.show_toast("请输入当前管理员密码", OpsToastTone::Warning);
         }
-        let code = state.totp_verify_code.get().trim().to_string();
-        if code.len() != 6 {
-            return state.show_toast("请输入 6 位 TOTP 动态验证码", OpsToastTone::Warning);
-        }
-        spawn(async move {
-            match state
-                .req_json(
-                    "POST",
-                    "/ops/v1/auth/totp/enable",
-                    json!({ "password": password, "code": code }),
-                )
-                .await
-            {
-                Ok(val) => {
-                    if let Some(new_csrf) = val.get("csrf_token").and_then(Value::as_str)
-                        && let Some(mut sess) = state.session.get_untracked()
-                    {
-                        sess.csrf_token = new_csrf.to_string();
-                        sess.operator.mfa_enabled = true;
-                        sess.mfa_enrollment_required = false;
-                        state.session.set(Some(sess));
+        let Some(code) = normalize_totp_code(&state.totp_verify_code.get_untracked()) else {
+            return state.show_toast("请输入 6 位数字 TOTP 动态验证码", OpsToastTone::Warning);
+        };
+        let Some((epoch, seq)) = state.begin_auth_request() else {
+            return;
+        };
+        Owner::detached().run(move || {
+            spawn(async move {
+                match state
+                    .req_json(
+                        "POST",
+                        "/ops/v1/auth/totp/enable",
+                        json!({ "password": password, "code": code }),
+                    )
+                    .await
+                {
+                    Ok(val) => {
+                        if !state.finish_auth_request(epoch, seq) {
+                            return;
+                        }
+                        if let Some(new_csrf) = val.get("csrf_token").and_then(Value::as_str)
+                            && let Some(mut sess) = state.session.get_untracked()
+                        {
+                            sess.csrf_token = new_csrf.to_string();
+                            sess.operator.mfa_enabled = true;
+                            sess.mfa_enrollment_required = false;
+                            state.session.set(Some(sess));
+                        }
+                        state.totp_setup_password.set(String::new());
+                        state.totp_verify_code.set(String::new());
+                        state.totp_setup_secret.set(None);
+                        state.totp_setup_uri.set(None);
+                        state.show_toast("TOTP 双因素认证已启用", OpsToastTone::Success);
+                        state.refresh_session();
                     }
-                    state.totp_setup_password.set(String::new());
-                    state.totp_verify_code.set(String::new());
-                    state.totp_setup_secret.set(None);
-                    state.totp_setup_uri.set(None);
-                    state.show_toast("TOTP 双因素认证已启用", OpsToastTone::Success);
-                    state.refresh_session();
+                    Err(e) => {
+                        if !state.finish_auth_request(epoch, seq) {
+                            return;
+                        }
+                        state.report_err(e);
+                    }
                 }
-                Err(e) => state.report_err(e),
-            }
+            });
         });
     };
-    let enabled = move || {
-        state
-            .session
-            .with(|s| s.as_ref().is_some_and(|x| x.operator.mfa_enabled))
-    };
+
     let body = dynamic(move || {
-        if enabled() {
-            return row!(8.0; oarchat_badge("TOTP MFA 已启用", false), txt("当前管理员账号受 RFC 6238 TOTP 双因素认证保护。", T::CAPTION, P::ink2()));
+        let sess = state.session.get();
+        let enabled = sess.as_ref().is_some_and(|x| x.operator.mfa_enabled);
+        if enabled {
+            let op = sess.as_ref().map(|s| &s.operator);
+            let email = op.map_or("-", |o| o.email.as_str());
+            let name = op.map_or("-", |o| o.display_name.as_str());
+            let role = op.map_or("OPS", |o| o.role.as_str()).to_ascii_uppercase();
+            let ip = op.and_then(|o| o.last_login_ip.as_deref()).unwrap_or("-");
+            let perms_n = sess.as_ref().map_or(0, |s| s.permissions.len());
+            return ui_col(12.0)
+                .child(
+                    ui_row(10.0)
+                        .w_full()
+                        .justify_between()
+                        .flex_wrap()
+                        .child(
+                            ui_col(2.0)
+                                .child(txt_sb("管理员双因素认证 (TOTP MFA)", T::TITLE, P::ink()))
+                                .child(txt(
+                                    "当前管理员账号受 RFC 6238 TOTP 动态验证码保护。",
+                                    T::CAPTION,
+                                    P::ink2(),
+                                )),
+                        )
+                        .child(status_pill("TOTP MFA 已启用", PillTone::Green, true)),
+                )
+                .child(
+                    ui_row(10.0)
+                        .w_full()
+                        .flex_wrap()
+                        .child(kv_tile("当前管理员", format!("{name} ({email})"), false))
+                        .child(kv_tile(
+                            "RBAC 角色与权限",
+                            format!("{role} · {perms_n} 项权限"),
+                            true,
+                        ))
+                        .child(kv_tile("最近登录来源 IP", ip.to_string(), true)),
+                );
         }
         let pw_inp = inp(
             "ops-totp-setup-password",
@@ -591,375 +440,1314 @@ fn render_mfa_box(state: OpsConsoleState, standalone: bool) -> View {
             "确认当前管理员密码",
             true,
         );
-        let setup_btn = sec_btn("btnSetupTotp", "生成 TOTP 绑定密钥", on_setup);
+        let setup_btn = busy_btn(
+            "btnSetupTotp",
+            "生成 TOTP 绑定密钥",
+            "生成中…",
+            V::Secondary,
+            state.auth_busy,
+            on_setup,
+        );
         let secret_box = match (state.totp_setup_secret.get(), state.totp_setup_uri.get()) {
             (Some(sec), Some(uri)) => {
                 let sc = sec.clone();
                 let enable_var = if standalone { V::Primary } else { V::Secondary };
-                col!(8.0;
-                    mono(format!("Base32 Secret: {sec}"), T::MICRO, P::ink()),
-                    mono(format!("OTPAuth URI: {uri}"), T::MICRO, P::ink2()),
-                    row!(8.0;
-                        sec_btn("btnCopyTotpSecret", "复制 Base32 密钥", move || {
-                            copy_with_toast(state, sc.clone(), "TOTP 密钥已复制", "剪贴板写入失败");
-                        }),
-                        inp("ops-totp-verify-code", state.totp_verify_code, "输入 6 位验证码", false),
-                        btn("btnEnableTotp", "验证并启用 TOTP", enable_var, on_enable)))
+                ui_col(8.0)
+                    .p(px(12.0))
+                    .rounded(px(R::SM))
+                    .bg(P::code_surface())
+                    .border_1()
+                    .border_color(P::line())
+                    .child(mono(format!("Base32 Secret: {sec}"), T::MICRO, P::ink()))
+                    .child(mono(format!("OTPAuth URI: {uri}"), T::MICRO, P::ink2()))
+                    .child(
+                        ui_row(8.0)
+                            .flex_wrap()
+                            .child(sec_btn(
+                                "btnCopyTotpSecret",
+                                "复制 Base32 密钥",
+                                move || {
+                                    copy_with_toast(
+                                        state,
+                                        sc.clone(),
+                                        "TOTP 密钥已复制",
+                                        "剪贴板写入失败",
+                                    );
+                                },
+                            ))
+                            .child(inp(
+                                "ops-totp-verify-code",
+                                state.totp_verify_code,
+                                "输入 6 位验证码",
+                                false,
+                            ))
+                            .child(busy_btn(
+                                "btnEnableTotp",
+                                "验证并启用 TOTP",
+                                "验证中…",
+                                enable_var,
+                                state.auth_busy,
+                                on_enable,
+                            )),
+                    )
             }
             _ => view(),
         };
-        col!(10.0;
-            row!(8.0; oarchat_badge("未绑定 MFA", true), txt("请先确认管理员密码并使用 1Password / Authenticator 绑定 TOTP 密钥。", T::CAPTION, P::ink2())),
-            row!(8.0; pw_inp, setup_btn),
-            secret_box)
+        ui_col(12.0)
+            .child(
+                ui_row(8.0)
+                    .justify_between()
+                    .child(txt_sb("管理员双因素认证 (TOTP MFA)", T::TITLE, P::ink()))
+                    .child(status_pill("未绑定 MFA", PillTone::Amber, true)),
+            )
+            .child(txt(
+                "请先确认管理员密码并使用 1Password / Authenticator 绑定 TOTP 密钥。",
+                T::CAPTION,
+                P::ink2(),
+            ))
+            .child(ui_row(8.0).flex_wrap().child(pw_inp).child(setup_btn))
+            .child(secret_box)
     });
-    st!(subtle_box(14.0, 10.0); child(txt_sb("管理员双因素认证 (TOTP MFA)", T::SUBHEAD, P::ink())), child(body))
+
+    surface_card()
+        .w_full()
+        .max_w(px(760.0))
+        .p(px(18.0))
+        .child(body)
 }
 
 pub fn render_mfa_enrollment_gate(state: OpsConsoleState) -> View {
-    ops_page(
+    page_shell(
         "强制启用 TOTP 双因素认证",
-        "生产环境下所有官方运维账号必须先绑定 TOTP MFA 后，方可访问业务配置与租户管理接口",
-        14.0,
+        "生产环境下所有官方运维账号必须先绑定 TOTP MFA 后，方可访问业务配置与租户管理接口。",
+        None,
+        render_mfa_box(state, true),
     )
-    .child(render_mfa_box(state, true))
-}
-
-pub fn render_overview(state: OpsConsoleState) -> View {
-    ops_page("概览遥测 (Overview)", "实时在线 WebSocket、24h 消息吞吐、租户/用户状态、存储租约与动态配置摘要", 16.0).child(dynamic(move || {
-        let ov = state.overview.get().unwrap_or_default();
-        let r1 = wrap!(12.0;
-            kpi_card("活跃 WebSocket 连接", ov.ws_connections_active.to_string(), "实时长连数"),
-            kpi_card("24h 消息吞吐", ov.messages_24h.to_string(), "全平台聚合（零正文窥探）"),
-            kpi_card("租户工作区", ov.workspaces.total.to_string(), &format!("付费 {} · 冻结 {}", ov.workspaces.paid, ov.workspaces.suspended)),
-            kpi_card("注册用户总数", ov.users.total.to_string(), &format!("重置锁定 {} · 停用 {}", ov.users.reset_blocked, ov.users.deactivated)));
-        let r2 = wrap!(12.0;
-            kpi_card("邮件队列积压", ov.mail_outbox.pending.to_string(), &format!("重试 {} · 24h 已发 {}", ov.mail_outbox.retrying, ov.mail_outbox.sent_24h)),
-            kpi_card("对象存储总占用", fmt_bytes(ov.storage.total_bytes), &format!("{} · 已提交 {} 文件", ov.storage.active_backend, ov.storage.committed_files)),
-            kpi_card("待回收孤儿租约", ov.storage.stale_leases.to_string(), &format!("异常风控命中 {}", ov.abuse_hits_count)),
-            kpi_card("活跃官方运维员", ov.operators_active.to_string(), &format!("JWT KID: {}", ov.config_summary.active_jwt_kid)));
-        let cs = &ov.config_summary;
-        let sum = format!("配置版本 r{} · 邮件: {} ({}) · 维护排空: {}", cs.revision_max, cs.mail_transport,
-            if cs.mail_ready { "就绪" } else { "未配置" }, if cs.drain_mode { "已开启" } else { "正常服务" });
-        let drain_btn = if state.has_perm("drain") {
-            let lbl = move || SharedString::from(if state.maintenance_active.get() { "关闭维护广播" } else { "开启维护排空" });
-            sec_btn("btnToggleDrain", lbl, move || state.set_maintenance_drain_mode(!state.maintenance_active.get()))
-        } else { view() };
-        let bar = st!(row!(8.0; txt(sum, T::CAPTION, P::ink2()), drain_btn); p(px(12.0)), rounded(px(R::MD)), bg(P::subtle()), border_1, border_color(P::line()), justify_between);
-        col!(12.0; r1, r2, bar)
-    }))
 }
 
 pub fn render_no_permission_view() -> View {
-    ops_page(
+    page_shell(
         "无访问权限",
         "当前运维账号角色未授予任何可访问视图权限，请联系平台 Owner。",
-        12.0,
+        None,
+        ops_empty_state(
+            TideIcon::Lock,
+            "暂无可访问的运维视图",
+            "请确认账号 RBAC 角色配置。",
+        ),
     )
 }
 
-pub fn render_config(state: OpsConsoleState) -> View {
-    if !state.has_perm("cfg_read") {
-        return ops_page(
-            "11 域加密动态配置中心",
-            "当前运维账号缺少配置读取权限 (cfg_read)，已阻止访问。",
-            12.0,
+/* ============================================================================
+1. Overview — Actionable Operations Cockpit
+============================================================================ */
+fn health_cell(
+    id: &str,
+    name: &str,
+    detail: String,
+    badge: &str,
+    tone: PillTone,
+    on_press: Option<Box<dyn Fn()>>,
+) -> View {
+    let left = ui_col(2.0)
+        .flex_1()
+        .min_w(px(120.0))
+        .child(txt_sb(name.to_string(), T::CAPTION, P::ink()))
+        .child(mono(detail, T::MICRO, P::ink3()));
+    let base = match on_press {
+        Some(cb) => {
+            ui_pressable(id, cb).hover(|s| s.bg(P::surface()).border_color(P::line_strong()))
+        }
+        None => view().test_id(id),
+    };
+    base.flex_1()
+        .min_w(px(230.0))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .px(px(14.0))
+        .py(px(11.0))
+        .rounded(px(R::SM))
+        .bg(P::subtle())
+        .border_1()
+        .border_color(P::line())
+        .child(left)
+        .child(status_pill(badge.to_string(), tone, true))
+}
+
+fn attention_row(
+    id: &str,
+    icon: TideIcon,
+    tone: PillTone,
+    title: String,
+    sub: String,
+    act_lbl: &str,
+    on_press: Option<Box<dyn Fn()>>,
+) -> View {
+    let (ibg, ifg) = match tone {
+        PillTone::Red => (P::red_soft(), P::red()),
+        PillTone::Amber => (P::amber_soft(), P::amber_text()),
+        _ => (P::green_soft(), P::green()),
+    };
+    let icon_tile = view()
+        .w(px(26.0))
+        .h(px(26.0))
+        .rounded(px(7.0))
+        .bg(ibg)
+        .items_center()
+        .justify_center()
+        .child(tide_icon(icon, 13.5, ifg));
+    let left = ui_row(10.0)
+        .flex_1()
+        .min_w(px(160.0))
+        .child(icon_tile)
+        .child(
+            ui_col(1.0)
+                .flex_1()
+                .min_w(px(120.0))
+                .child(txt_sb(title, T::CAPTION, P::ink()))
+                .child(txt(sub, T::MICRO, P::ink3())),
         );
+    let can_act = on_press.is_some();
+    let base = match on_press {
+        Some(cb) => ui_pressable(id, cb).hover(|s| s.bg(P::subtle())),
+        None => view().test_id(id),
+    };
+    let row = base
+        .w_full()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .px(px(14.0))
+        .py(px(11.0))
+        .border_b_1()
+        .border_color(P::line())
+        .child(left);
+    if can_act {
+        row.child(
+            view()
+                .px(px(9.0))
+                .py(px(4.0))
+                .rounded(px(7.0))
+                .bg(P::subtle())
+                .border_1()
+                .border_color(P::line())
+                .child(txt_m(act_lbl.to_string(), T::MICRO, P::ink2())),
+        )
+    } else {
+        row.child(txt("只读", T::MICRO, P::ink3()))
     }
-    let tabs = CONFIG_DOMAINS.iter().fold(ui_row(6.0).flex_wrap(), |r, &(k, _)| {
-        let act = move || (state.active_config_domain.get() == k) as usize;
-        let t = st!(text(k.to_string()); font_family(F::MONO), text_size(px(T::CAPTION)), text_color(move || [P::ink(), P::accent()][act()]));
-        r.child(st!(ui_pressable(&format!("ops-cfg-tab-{k}"), move || state.select_config_domain(k));
-            px(px(10.0)), py(px(6.0)), rounded(px(R::SM)), border_1, border_color(move || [P::line(), P::accent_border()][act()]),
-            bg(move || [P::subtle(), P::accent_soft()][act()]), hover(move |s| s.bg(move || [P::well(), P::accent_soft()][act()])), child(t)))
-    });
-    let panel = dynamic(move || {
-        let dom = state.active_config_domain.get();
-        let lbl = CONFIG_DOMAINS
-            .iter()
-            .find_map(|&(k, l)| (k == dom).then_some(l))
-            .unwrap_or("配置域");
-        let (ds, db) = (dom.clone(), dom.clone());
-        let ver = dynamic(move || {
-            let v = state.configs.with(
-                |c| st!(c.as_ref(); and_then(|x| x.domains.get(&db)), map_or(0, |d| d.version)),
-            );
-            oarchat_badge(format!("v{v}"), false)
-        });
-        let top =
-            row!(8.0; txt_sb(format!("当前配置域：{dom} — {lbl}"), T::SUBHEAD, P::ink()), ver)
-                .justify_between();
-        let meta = flds!(10.0;
-            ("工单号 (ticket_id)", "cfg-ticket-id", state.config_ticket_id, "OPS-WEB"),
-            ("变更原因 (reason)", "cfg-change-note", state.config_change_note, "说明本次动态配置变更原因"));
-        let btns = perm_when(state, "cfg", move || {
-            let di = ds.clone();
-            let save = dynamic(move || {
-                let d = di.clone();
-                let on_s = move || save_cfg(state, &d);
-                pri_btn(state, "btnSaveConfig", "保存并热生效 (PUT)", on_s)
-            });
-            let rot = sec_btn("btnRotateJwt", "轮换 JWT 签名密钥", move || {
-                let pl =
-                    json!({ "ticket_id": state.config_ticket_id.get(), "reason": "定期密钥轮换" });
-                confirm!(state, false, "POST", "/ops/v1/config/auth/rotate-jwt", pl;
-                    "确认轮换 JWT 签名密钥", "将签发新 KID 并将旧密钥移入宽限期，现有用户会话保持平滑过渡。", "确认轮换", "JWT 密钥已轮换生效");
-            });
-            wrap!(8.0; save,
-                sec_btn("btnProbeMail", "测试邮件连通性", move || state.run_mail_probe()),
-                sec_btn("btnTestPush", "探测 APNs 凭据", move || state.run_push_probe()),
-                sec_btn("btnProbeStorage", "探测对象存储", move || state.run_storage_probe()),
-                sec_btn("btnProbeBilling", "探测计费通道", move || state.run_billing_probe()), rot)
-        });
-        st!(subtle_box(16.0, 12.0); child(top), child(render_domain_fields(state, &dom)), child(meta), child(btns))
-    });
-    let mut page = st!(ops_page("11 域加密动态配置中心", "与 backend/src/dynamic_config.rs 逐字段对齐 · 乐观锁 expected_version · 细粒度探测隔离", 14.0); child(tabs), child(panel));
-    for sig in [
-        state.mail_probe_result,
-        state.push_probe_result,
-        state.storage_probe_result,
-        state.billing_probe_result,
-    ] {
-        let r = move || txt(sig.get().unwrap_or_default(), T::CAPTION, P::accent());
-        page = page.child(when(move || sig.get().is_some(), r));
-    }
-    page
 }
 
-fn save_cfg(state: OpsConsoleState, domain: &str) {
-    if !state.has_perm("cfg") {
-        return state.show_toast("当前角色缺少 cfg 写权限", OpsToastTone::Error);
-    }
-    let snap = state
-        .configs
-        .get()
-        .and_then(|c| c.domains.get(domain).cloned());
-    let expected_version = snap.as_ref().map(|d| d.version);
-    let mut merged =
-        st!(snap; map(|d| d.config_public), filter(Value::is_object), unwrap_or_else(|| json!({})));
-    let mut secrets = BTreeMap::new();
-    let Ok(clr) = patch_domain(state, domain, merged.as_object_mut().unwrap(), &mut secrets)
-        .map_err(|m| state.show_toast(m, OpsToastTone::Error))
-    else {
-        return;
-    };
-    let req = OpsUpdateDomainConfigRequest {
-        expected_version,
-        config_public: merged,
-        secrets,
-        ticket_id: state.config_ticket_id.get(),
-        reason: state.config_change_note.get(),
-    };
-    let msg = format!("配置域 {domain} 已通过乐观锁校验并热生效");
-    state.mutate(
-        "PUT",
-        &format!("/ops/v1/config/{domain}"),
-        to_val(&req),
-        &msg,
-        OpsToastTone::Success,
-        clr,
-    );
-}
-
-fn render_mail_row(state: OpsConsoleState, item: &OpsMailOutboxItem) -> View {
-    let id_r = item.id.clone();
-    let err_s = item
-        .last_error
-        .as_deref()
-        .map(|e| format!(" · {e}"))
-        .unwrap_or_default();
-    let info = col!(2.0; txt_m(format!("{} · {}", item.kind, item.recipient), T::CAPTION, P::ink()),
-        txt(format!("状态: {} · 尝试 {} 次{err_s}", item.status, item.attempts), T::MICRO, P::ink3()));
-    let mut r = st!(ui_row(8.0); p(px(10.0)), rounded(px(R::SM)), bg(P::subtle()), border_1, border_color(P::line()), justify_between, child(info));
-    if item.status != "sent" && state.has_perm("mail_retry") {
-        let on_retry = move || {
-            mut_info(
-                state,
-                "POST",
-                &format!("/ops/v1/mail-outbox/{id_r}/retry"),
-                json!({}),
-                "已重新入队该邮件任务",
+pub fn render_overview(state: OpsConsoleState) -> View {
+    let drain_action = dynamic(move || {
+        if !state.has_perm("drain") && !state.has_perm("cfg_trust") {
+            return view();
+        }
+        let busy = state.mutation_busy.get();
+        if state.live_drain_mode.get() {
+            icon_action_btn(
+                "btnToggleDrain",
+                TideIcon::Sliders,
+                "维护广播设置",
+                V::Secondary,
+                !busy,
+                move || {
+                    if state.has_perm("cfg_read") {
+                        state.navigate_config_domain("release");
+                    } else {
+                        state.set_maintenance_drain_mode(false);
+                    }
+                },
             )
+        } else {
+            icon_action_btn(
+                "btnToggleDrain",
+                TideIcon::AlertTriangle,
+                "开启维护排空",
+                V::Secondary,
+                !busy,
+                move || {
+                    state.open_drain_modal();
+                },
+            )
+        }
+    });
+
+    let body = dynamic(move || {
+        let ov = state.overview.get().unwrap_or_default();
+        let cs = &ov.config_summary;
+        let mail_backlog = ov.mail_outbox.pending + ov.mail_outbox.retrying;
+        let mail_failed = ov.mail_outbox.retrying + ov.mail_outbox.abandoned;
+        let pend_susp = state
+            .suspend_approvals
+            .with(|v| v.iter().filter(|a| a.status == "pending").count());
+        let pend_rec = state
+            .recovery_approvals
+            .with(|v| v.iter().filter(|a| a.status == "pending").count());
+
+        let can_cfg = state.has_perm("cfg_read");
+        let can_ws = state.has_perm("ws_read");
+        let can_user = state.has_perm("user_read");
+        let can_mail = state.has_perm("mail_read");
+        let can_sec = state.has_perm("security_read");
+        let can_staff = state.has_perm("audit_read") || state.has_perm("staff_read");
+
+        // Row 1: Core Live Telemetry (Actionable KPIs gated by target route read permission)
+        let r1 = ui_row(12.0)
+            .w_full()
+            .flex_wrap()
+            .child(kpi_card(
+                "kpi-ws",
+                TideIcon::Compass,
+                "活跃 WebSocket 连接",
+                ov.ws_connections_active.to_string(),
+                "实时在线长连接",
+                None,
+                Some(Box::new(move || state.refresh_with_feedback())),
+            ))
+            .child(kpi_card(
+                "kpi-msg",
+                TideIcon::Chat,
+                "24h 消息吞吐",
+                ov.messages_24h.to_string(),
+                "全平台聚合 · 零正文窥探",
+                None,
+                can_cfg.then(|| {
+                    Box::new(move || {
+                        state.navigate_config_domain("messaging");
+                    }) as Box<dyn Fn()>
+                }),
+            ))
+            .child(kpi_card(
+                "kpi-tenants",
+                TideIcon::Building,
+                "租户工作区",
+                ov.workspaces.total.to_string(),
+                &format!(
+                    "付费 {} · 冻结 {}",
+                    ov.workspaces.paid, ov.workspaces.suspended
+                ),
+                (ov.workspaces.suspended > 0).then_some(PillTone::Amber),
+                can_ws
+                    .then(|| Box::new(move || state.navigate(OpsRoute::Tenants)) as Box<dyn Fn()>),
+            ))
+            .child(kpi_card(
+                "kpi-users",
+                TideIcon::Users,
+                "注册用户总数",
+                ov.users.total.to_string(),
+                &format!(
+                    "重置锁定 {} · 停用 {}",
+                    ov.users.reset_blocked, ov.users.deactivated
+                ),
+                None,
+                can_user.then(|| {
+                    Box::new(move || state.navigate(OpsRoute::UsersRecovery)) as Box<dyn Fn()>
+                }),
+            ));
+
+        // Row 2: Operational Queues & Storage
+        let r2 = ui_row(12.0)
+            .w_full()
+            .flex_wrap()
+            .child(kpi_card(
+                "kpi-mail",
+                TideIcon::Mail,
+                "邮件队列积压",
+                mail_backlog.to_string(),
+                &format!(
+                    "重试 {} · 24h 已发 {}",
+                    ov.mail_outbox.retrying, ov.mail_outbox.sent_24h
+                ),
+                (mail_backlog > 0).then_some(PillTone::Amber),
+                can_mail.then(|| {
+                    Box::new(move || state.navigate(OpsRoute::MailOutbox)) as Box<dyn Fn()>
+                }),
+            ))
+            .child(kpi_card(
+                "kpi-storage",
+                TideIcon::Folder,
+                "对象存储总占用",
+                fmt_bytes(ov.storage.total_bytes),
+                &format!(
+                    "{} · 已提交 {} 文件",
+                    ov.storage.active_backend, ov.storage.committed_files
+                ),
+                None,
+                can_sec.then(|| {
+                    Box::new(move || {
+                        state.security_tab.set("storage".into());
+                        state.navigate(OpsRoute::SecurityOps);
+                    }) as Box<dyn Fn()>
+                }),
+            ))
+            .child(kpi_card(
+                "kpi-leases",
+                TideIcon::Shield,
+                "待回收孤儿租约",
+                ov.storage.stale_leases.to_string(),
+                &format!("异常风控命中 {}", ov.abuse_hits_count),
+                (ov.storage.stale_leases > 0 || ov.abuse_hits_count > 0).then_some(PillTone::Red),
+                can_sec.then(|| {
+                    let tab = if ov.abuse_hits_count > 0 {
+                        "abuse"
+                    } else {
+                        "storage"
+                    };
+                    Box::new(move || {
+                        state.security_tab.set(tab.into());
+                        state.navigate(OpsRoute::SecurityOps);
+                    }) as Box<dyn Fn()>
+                }),
+            ))
+            .child(kpi_card(
+                "kpi-ops",
+                TideIcon::FileText,
+                "活跃官方运维员",
+                ov.operators_active.to_string(),
+                &format!("配置版本 r{} · KID {}", cs.revision_max, cs.active_jwt_kid),
+                None,
+                can_staff.then(|| {
+                    Box::new(move || state.navigate(OpsRoute::StaffAdmins)) as Box<dyn Fn()>
+                }),
+            ));
+
+        // Subsystem Health Matrix (powered by real OpsConfigSummary fields)
+        let bucket_lbl = if cs.storage_bucket.is_empty() {
+            ov.storage.active_target.clone()
+        } else {
+            cs.storage_bucket.clone()
         };
-        r = r.child(sec_btn(
-            &format!("btn-retry-mail-{}", item.id),
-            "重试",
-            on_retry,
+        let bill_env = if cs.billing_environment.is_empty() {
+            "test"
+        } else {
+            cs.billing_environment.as_str()
+        };
+        let cfg_jump = |dom: &'static str| -> Option<Box<dyn Fn()>> {
+            can_cfg.then(|| {
+                Box::new(move || {
+                    state.navigate_config_domain(dom);
+                }) as Box<dyn Fn()>
+            })
+        };
+        let health_grid = ui_row(8.0)
+            .w_full()
+            .flex_wrap()
+            .p(px(12.0))
+            .child(health_cell(
+                "health-mail",
+                "邮件投递",
+                format!("{} · {}", cs.mail_transport, cs.mail_from),
+                if cs.mail_ready { "就绪" } else { "未配置" },
+                if cs.mail_ready {
+                    PillTone::Green
+                } else {
+                    PillTone::Amber
+                },
+                cfg_jump("mail"),
+            ))
+            .child(health_cell(
+                "health-storage",
+                "对象存储",
+                format!(
+                    "{} · {}",
+                    ov.storage.active_backend.to_ascii_uppercase(),
+                    bucket_lbl
+                ),
+                "已连接",
+                PillTone::Green,
+                cfg_jump("storage"),
+            ))
+            .child(health_cell(
+                "health-billing",
+                "账单订阅",
+                format!("Waffo {}", bill_env.to_ascii_uppercase()),
+                if cs.billing_enabled {
+                    "已开启"
+                } else {
+                    "未开启"
+                },
+                if cs.billing_enabled {
+                    PillTone::Green
+                } else {
+                    PillTone::Neutral
+                },
+                cfg_jump("billing"),
+            ))
+            .child(health_cell(
+                "health-oauth",
+                "第三方登录",
+                if cs.google_enabled {
+                    "Google OAuth 2.0".into()
+                } else {
+                    "仅密码认证".into()
+                },
+                if cs.google_enabled {
+                    "已启用"
+                } else {
+                    "未启用"
+                },
+                if cs.google_enabled {
+                    PillTone::Green
+                } else {
+                    PillTone::Neutral
+                },
+                cfg_jump("oauth"),
+            ))
+            .child(health_cell(
+                "health-push",
+                "推送通知",
+                format!(
+                    "APNs {}",
+                    if cs.apns_env.is_empty() {
+                        "auto"
+                    } else {
+                        cs.apns_env.as_str()
+                    }
+                ),
+                if cs.apns_ready {
+                    "直连就绪"
+                } else {
+                    "中继 / Web"
+                },
+                if cs.apns_ready {
+                    PillTone::Green
+                } else {
+                    PillTone::Accent
+                },
+                cfg_jump("push"),
+            ))
+            .child(health_cell(
+                "health-auth",
+                "认证与注册",
+                format!("JWT {}", cs.active_jwt_kid),
+                if cs.public_registration {
+                    "开放注册"
+                } else {
+                    "仅邀请"
+                },
+                if cs.public_registration {
+                    PillTone::Green
+                } else {
+                    PillTone::Amber
+                },
+                cfg_jump("auth"),
+            ));
+
+        let health_card = surface_card()
+            .flex_1()
+            .min_w(px(460.0))
+            .child(card_header(
+                TideIcon::Sliders,
+                "核心子系统运行状态",
+                can_cfg.then(|| {
+                    ghost_btn("btnHealthGotoCfg", "前往配置中心 →", move || {
+                        state.navigate(OpsRoute::Config);
+                    })
+                }),
+            ))
+            .child(health_grid);
+
+        // Attention Inbox (Dynamic operational triage, drilldowns gated by read permission)
+        let mut att_items: Vec<View> = Vec::new();
+        if pend_susp > 0 {
+            att_items.push(attention_row(
+                "att-susp",
+                TideIcon::Building,
+                PillTone::Amber,
+                format!("{pend_susp} 项工作区冻结待四眼审批"),
+                "需第二名具备 ws 权限的管理员复核后生效".into(),
+                "立即处理",
+                can_ws.then(|| {
+                    Box::new(move || {
+                        state.tenants_tab.set("approvals".into());
+                        state.navigate(OpsRoute::Tenants);
+                    }) as Box<dyn Fn()>
+                }),
+            ));
+        }
+        if pend_rec > 0 {
+            att_items.push(attention_row(
+                "att-rec",
+                TideIcon::Users,
+                PillTone::Amber,
+                format!("{pend_rec} 项用户邮箱换绑救援待审批"),
+                "批准后通过邮件直投一次性救援链接".into(),
+                "前往审批",
+                can_user.then(|| {
+                    Box::new(move || {
+                        state.users_tab.set("approvals".into());
+                        state.navigate(OpsRoute::UsersRecovery);
+                    }) as Box<dyn Fn()>
+                }),
+            ));
+        }
+        if mail_failed > 0 {
+            att_items.push(attention_row(
+                "att-mail",
+                TideIcon::Mail,
+                PillTone::Red,
+                format!("{mail_failed} 封邮件投递异常"),
+                format!(
+                    "重试中 {} · 已放弃 {}",
+                    ov.mail_outbox.retrying, ov.mail_outbox.abandoned
+                ),
+                "查看队列",
+                can_mail.then(|| {
+                    Box::new(move || {
+                        state.mail_filter.set("failed".into());
+                        state.navigate(OpsRoute::MailOutbox);
+                    }) as Box<dyn Fn()>
+                }),
+            ));
+        }
+        if ov.storage.stale_leases > 0 {
+            att_items.push(attention_row(
+                "att-leases",
+                TideIcon::Folder,
+                PillTone::Amber,
+                format!("{} 个待回收存储孤儿租约", ov.storage.stale_leases),
+                "可执行存储 GC 清理过期未提交对象".into(),
+                "去执行 GC",
+                can_sec.then(|| {
+                    Box::new(move || {
+                        state.security_tab.set("storage".into());
+                        state.lease_filter.set("stale_lease".into());
+                        state.navigate(OpsRoute::SecurityOps);
+                    }) as Box<dyn Fn()>
+                }),
+            ));
+        }
+        if ov.abuse_hits_count > 0 {
+            att_items.push(attention_row(
+                "att-abuse",
+                TideIcon::Shield,
+                PillTone::Red,
+                format!("{} 个来源触发高频 429 风控", ov.abuse_hits_count),
+                "建议排查异常流量并按需加入 IP 黑名单".into(),
+                "前往封禁",
+                can_sec.then(|| {
+                    Box::new(move || {
+                        state.security_tab.set("abuse".into());
+                        state.navigate(OpsRoute::SecurityOps);
+                    }) as Box<dyn Fn()>
+                }),
+            ));
+        }
+        let in_lic_grace = state
+            .license_panel
+            .with(|p| p.as_ref().is_some_and(|l| l.active.in_grace_period));
+        if in_lic_grace {
+            att_items.push(attention_row(
+                "att-license-grace",
+                TideIcon::KeyRound,
+                PillTone::Amber,
+                "商业授权已进入宽限期".into(),
+                "请尽快续约并安装新 .oar-license，避免到期后商业特性自动回退".into(),
+                "续约授权",
+                can_cfg.then(|| {
+                    Box::new(move || {
+                        state.license_tab.set("active".into());
+                        state.navigate(OpsRoute::License);
+                    }) as Box<dyn Fn()>
+                }),
+            ));
+        }
+        let att_count = att_items.len();
+        let mut att_card = surface_card().flex_1().min_w(px(340.0)).child(card_header(
+            TideIcon::AlertTriangle,
+            "待关注事项",
+            Some(if att_count > 0 {
+                status_pill(format!("{att_count} 项待处理"), PillTone::Amber, false)
+            } else {
+                status_pill("全部正常", PillTone::Green, false)
+            }),
         ));
+        if att_items.is_empty() {
+            att_card = att_card.child(ops_empty_state(
+                TideIcon::CheckCircle,
+                "所有运维队列与风控状态平稳",
+                "当前无待复核四眼审批、无失败邮件积压、无异常 429 命中与待回收孤儿租约。",
+            ));
+        } else {
+            for item in att_items {
+                att_card = att_card.child(item);
+            }
+        }
+
+        let mid = ui_row(14.0)
+            .w_full()
+            .flex_wrap()
+            .items_stretch()
+            .child(health_card)
+            .child(att_card);
+
+        // Recent Audit Activity preview (when audit_read permitted & loaded)
+        let recent_logs: Vec<OpsAuditLogItem> = state
+            .audit_logs
+            .with(|l| l.iter().take(4).cloned().collect());
+        let audit_preview = if !recent_logs.is_empty() {
+            let thead = ui_row(12.0)
+                .w_full()
+                .px(px(14.0))
+                .py(px(8.0))
+                .bg(P::subtle())
+                .border_b_1()
+                .border_color(P::line())
+                .child(txt_sb("动作 / 工单", T::MICRO, P::ink2()).w(px(230.0)))
+                .child(txt_sb("操作员 / IP", T::MICRO, P::ink2()).w(px(165.0)))
+                .child(txt_sb("目标 / 变更说明", T::MICRO, P::ink2()).flex_1())
+                .child(txt_sb("时间", T::MICRO, P::ink2()).w(px(160.0)));
+            let mut tbl = surface_card()
+                .child(card_header(
+                    TideIcon::Clock,
+                    "最近运维变更与审计记录",
+                    Some(ghost_btn(
+                        "btnOvAllAudit",
+                        "查看全部审计日志 →",
+                        move || {
+                            state.staff_tab.set("audit".into());
+                            state.navigate(OpsRoute::StaffAdmins);
+                        },
+                    )),
+                ))
+                .child(thead);
+            for e in &recent_logs {
+                tbl = tbl.child(render_audit_row(state, e));
+            }
+            tbl
+        } else {
+            view()
+        };
+
+        ui_col(16.0)
+            .child(r1)
+            .child(r2)
+            .child(mid)
+            .child(audit_preview)
+    });
+
+    page_shell(
+        "概览遥测",
+        "实时监控全平台连接、吞吐、租户规模与核心子系统健康状态。点击任意指标或子系统卡片可一键下钻。",
+        Some(view().child(drain_action)),
+        view().child(body),
+    )
+}
+
+/* ============================================================================
+2. Dynamic Config Center (delegated to config_view.rs)
+============================================================================ */
+pub fn render_config(state: OpsConsoleState) -> View {
+    config_view::render_config(state)
+}
+
+/* ============================================================================
+3. Mail Outbox — Summary Strip + Filters + Scannable Table
+============================================================================ */
+fn mail_kind_label(kind: &str) -> &str {
+    match kind {
+        "verify" => "邮箱验证",
+        "password_reset" => "密码重置",
+        "recovery_link" => "账户救援",
+        "workspace_invite" => "工作区邀请",
+        "probe" => "通道探测",
+        other => other,
     }
-    r
 }
 
 pub fn render_mail_outbox(state: OpsConsoleState) -> View {
-    let on_all = move || {
-        mut_info(
-            state,
-            "POST",
-            "/ops/v1/mail-outbox/retry-all",
-            json!({}),
-            "已触发失败邮件队列全量重试",
-        )
-    };
-    let top_btn = perm_when(state, "mail_retry", move || {
-        ui_row(8.0).child(dynamic(move || {
-            pri_btn(state, "btnRetryAllMail", "重试全部失败任务", on_all)
-        }))
-    });
-    let list_v = dynamic(move || {
-        state.mail_outbox.with(|items| {
-            if items.is_empty() {
-                ops_empty("当前没有待处理或历史邮件队列记录。")
+    let top_actions = dynamic(move || {
+        let failed_n = state.mail_outbox.with(|items| {
+            items
+                .iter()
+                .filter(|i| is_failed_mail_status(&i.status))
+                .count()
+        });
+        let mut r = ui_row(8.0);
+        if state.has_perm("cfg_read") {
+            r = r.child(sec_btn(
+                "btnMailCfgShortcut",
+                "邮件通道设置",
+                move || {
+                    state.navigate_config_domain("mail");
+                },
+            ));
+        }
+        if state.has_perm("mail_retry") {
+            let busy = state.mutation_busy.get();
+            let var = if failed_n > 0 && !state.has_blocking_overlay() {
+                V::Primary
             } else {
-                items
-                    .iter()
-                    .take(40)
-                    .fold(ui_col(6.0), |l, it| l.child(render_mail_row(state, it)))
-            }
-        })
+                V::Soft
+            };
+            r = r.child(icon_action_btn(
+                "btnRetryAllMail",
+                TideIcon::RotateCcw,
+                format!("重试全部异常任务 ({failed_n})"),
+                var,
+                failed_n > 0 && !busy,
+                move || {
+                    if failed_n == 0 || state.mutation_busy.get_untracked() {
+                        return;
+                    }
+                    mut_info(
+                        state,
+                        "POST",
+                        "/ops/v1/mail-outbox/retry-all",
+                        json!({}),
+                        "已触发失败邮件队列全量重试",
+                    )
+                },
+            ));
+        }
+        r
     });
-    st!(ops_page("邮件投递队列 (Mail Outbox)", "展示真实 mail_outbox 队列状态，支持单条与全量重试", 14.0); child(top_btn), child(list_v))
+
+    let kpis = dynamic(move || {
+        let items = state.mail_outbox.get();
+        let c_sent = items.iter().filter(|i| i.status == "sent").count();
+        let c_pend = items.iter().filter(|i| i.status == "pending").count();
+        let c_retry = items.iter().filter(|i| i.status == "retrying").count();
+        let c_aband = items.iter().filter(|i| i.status == "abandoned").count();
+
+        ui_row(12.0)
+            .w_full()
+            .flex_wrap()
+            .child(kpi_card(
+                "",
+                TideIcon::CheckCircle,
+                "已送达记录",
+                c_sent.to_string(),
+                "投递成功",
+                None,
+                None,
+            ))
+            .child(kpi_card(
+                "",
+                TideIcon::Clock,
+                "待投递队列",
+                c_pend.to_string(),
+                "等待 Worker 消费",
+                None,
+                None,
+            ))
+            .child(kpi_card(
+                "",
+                TideIcon::RotateCcw,
+                "退避重试中",
+                c_retry.to_string(),
+                "支持立即手工重试",
+                (c_retry > 0).then_some(PillTone::Amber),
+                None,
+            ))
+            .child(kpi_card(
+                "",
+                TideIcon::AlertTriangle,
+                "投递已放弃",
+                c_aband.to_string(),
+                "超过最大重试次数",
+                (c_aband > 0).then_some(PillTone::Red),
+                None,
+            ))
+    });
+
+    // Keep search_bar OUTSIDE search-dependent `dynamic` so typing never destroys focus or CJK IME.
+    let filter_seg = dynamic(move || {
+        let filter = state.mail_filter.get();
+        seg_control(
+            "mail-filter",
+            &[
+                ("all", "全部"),
+                ("failed", "异常"),
+                ("pending", "待发送"),
+                ("sent", "已送达"),
+            ],
+            &filter,
+            move |k| state.mail_filter.set(k.to_string()),
+        )
+    });
+    let toolbar = ui_row(10.0)
+        .w_full()
+        .flex_wrap()
+        .justify_between()
+        .child(search_bar(
+            "ops-mail-search",
+            state.mail_search_query,
+            "按收件人邮箱或任务类型过滤…",
+        ))
+        .child(filter_seg);
+
+    let table_v = dynamic(move || {
+        let items = state.mail_outbox.get();
+        let filter = state.mail_filter.get();
+        let q = state.mail_search_query.get().trim().to_lowercase();
+        let matched: Vec<OpsMailOutboxItem> = items
+            .into_iter()
+            .filter(|i| match filter.as_str() {
+                "failed" => i.status == "retrying" || i.status == "abandoned",
+                "pending" => i.status == "pending",
+                "sent" => i.status == "sent",
+                _ => true,
+            })
+            .filter(|i| {
+                q.is_empty()
+                    || i.recipient.to_lowercase().contains(&q)
+                    || i.kind.to_lowercase().contains(&q)
+            })
+            .collect();
+        let total = matched.len();
+        let filtered: Vec<OpsMailOutboxItem> = matched.into_iter().take(50).collect();
+        let shown = filtered.len();
+
+        let can_retry = state.has_perm("mail_retry");
+        let mut tbl = ops_table(&[
+            ("收件人", 0.0),
+            ("邮件类型", 130.0),
+            ("状态", 100.0),
+            ("尝试", 64.0),
+            ("创建时间", 160.0),
+            ("操作", 120.0),
+        ]);
+        if filtered.is_empty() {
+            tbl = tbl.child(ops_empty_state(
+                TideIcon::Mail,
+                "没有匹配的邮件投递记录",
+                "尝试清空搜索关键词或切换状态筛选标签。",
+            ));
+        } else {
+            for item in filtered {
+                let (st_lbl, st_tone) = match item.status.as_str() {
+                    "sent" => ("已送达", PillTone::Green),
+                    "pending" => ("待发送", PillTone::Accent),
+                    "retrying" => ("重试中", PillTone::Amber),
+                    "abandoned" => ("已放弃", PillTone::Red),
+                    other => (other, PillTone::Neutral),
+                };
+                let mut recip_col = ui_col(2.0).flex_1().min_w(px(160.0)).child(
+                    mono(item.recipient.clone(), T::CAPTION, P::ink())
+                        .font_weight(FontWeight::MEDIUM),
+                );
+                if let Some(ref err) = item.last_error {
+                    recip_col = recip_col.child(mono(err.clone(), T::MICRO, P::red()));
+                }
+                let kind_col = ui_col(1.0)
+                    .w(px(130.0))
+                    .child(txt_m(
+                        mail_kind_label(&item.kind).to_string(),
+                        T::CAPTION,
+                        P::ink(),
+                    ))
+                    .child(mono(item.kind.clone(), 10.5, P::ink3()));
+                let id_r = item.id.clone();
+                let act = if item.status == "sent" {
+                    view().child(txt("已完成", T::MICRO, P::ink3()))
+                } else if can_retry {
+                    sec_btn(
+                        &format!("btn-retry-mail-{}", item.id),
+                        "重试",
+                        move || {
+                            mut_info(
+                                state,
+                                "POST",
+                                &format!("/ops/v1/mail-outbox/{id_r}/retry"),
+                                json!({}),
+                                "已重新入队该邮件任务",
+                            )
+                        },
+                    )
+                } else {
+                    view().child(txt("只读（无重试权）", T::MICRO, P::ink3()))
+                };
+                tbl = tbl.child(
+                    ops_static_tr(10.0)
+                        .child(recip_col)
+                        .child(kind_col)
+                        .child(view().w(px(100.0)).items_start().child(status_pill(
+                            st_lbl.to_string(),
+                            st_tone,
+                            true,
+                        )))
+                        .child(
+                            mono(format!("{} 次", item.attempts), T::MICRO, P::ink2()).w(px(64.0)),
+                        )
+                        .child(mono(short_ts(&item.created_at), T::MICRO, P::ink3()).w(px(160.0)))
+                        .child(view().w(px(120.0)).items_start().child(act)),
+                );
+            }
+            if total > shown {
+                tbl = tbl.child(table_truncation_footer(shown, total));
+            }
+        }
+        tbl
+    });
+
+    page_shell(
+        "邮件投递队列",
+        "实时查看 mail_outbox 投递状态、错误详情，并支持单条与全量异常任务重试。",
+        Some(view().child(top_actions)),
+        ui_col(14.0).child(kpis).child(toolbar).child(table_v),
+    )
 }
 
+/* ============================================================================
+4. Tenants / Workspaces — Zero Duplicate Form, Search + Meters + 3-Tab Drawer
+============================================================================ */
 fn lifecycle_badge(raw: &str) -> View {
-    let (label, bg, fg, border) = match raw {
-        "sponsored" => ("公益赞助", P::green_soft(), P::green(), P::green_border()),
-        "trialing" => (
-            "14d 试用",
-            P::accent_soft(),
-            P::accent(),
-            P::accent_border(),
-        ),
-        "grace_period" => (
-            "宽限 7d",
-            P::amber_soft(),
-            P::amber_text(),
-            P::amber_border(),
-        ),
-        "read_only_frozen" => ("只读冻结", P::red_soft(), P::red(), P::danger_border()),
-        _ => ("正常生效", P::subtle(), P::ink2(), P::line()),
-    };
-    view()
-        .px(px(8.0))
-        .py(px(3.0))
-        .rounded(px(R::FULL))
-        .bg(bg)
-        .border_1()
-        .border_color(border)
-        .child(
-            ui_txt(label, T::MICRO, FontWeight::MEDIUM, fg)
-                .line_height(px(14.0))
-                .tabular_nums(),
-        )
+    match raw {
+        "sponsored" => status_pill("公益赞助", PillTone::Green, false),
+        "trialing" => status_pill("14d 试用", PillTone::Accent, false),
+        "grace_period" => status_pill("宽限 7d", PillTone::Amber, false),
+        "read_only_frozen" => status_pill("只读冻结", PillTone::Red, false),
+        _ => status_pill("正常生效", PillTone::Neutral, false),
+    }
+}
+
+fn ws_status_badge(raw: &str) -> View {
+    let (lbl, tone) = ws_status_badge_spec(raw);
+    status_pill(lbl, tone, true)
+}
+
+fn open_tenant_drawer(state: OpsConsoleState, ws: OpsWorkspaceItem) {
+    let div_s = |v: Option<i64>, d: i64| v.map(|b| (b / d).max(1).to_string()).unwrap_or_default();
+    state.target_plan_tier.set(ws.plan_tier.clone());
+    state.target_seat_limit.set(
+        ws.seat_limit_override
+            .map(|s| s.to_string())
+            .unwrap_or_default(),
+    );
+    state
+        .target_quota_gb
+        .set(div_s(ws.storage_quota_bytes_override, 1_073_741_824));
+    state
+        .target_max_upload_mb
+        .set(div_s(ws.max_upload_bytes_override, 1_048_576));
+    state.action_ticket_id.set(String::new());
+    state.action_reason.set("官方运维工单核验操作".into());
+    state.tenant_drawer_tab.set("overview".into());
+    state
+        .active_drawer
+        .set(Some(OpsDrawer::Tenant(Box::new(ws))));
 }
 
 fn render_tenant_row(state: OpsConsoleState, ws: &OpsWorkspaceItem) -> View {
     let wd = ws.clone();
-    let seat = ws.seat_limit.map_or_else(
-        || format!("{} · {}", ws.plan_tier, ws.active_members),
-        |l| format!("{} · {}/{l}", ws.plan_tier, ws.active_members),
+    let seat_str = ws.seat_limit.map_or_else(
+        || format!("{} 成员", ws.active_members),
+        |l| format!("{} / {l} 成员", ws.active_members),
     );
-    let r = ops_tr(&format!("ops-tenant-row-{}", ws.id), 10.0, move || {
-        let div_s =
-            |v: Option<i64>, d: i64| v.map(|b| (b / d).max(1).to_string()).unwrap_or_default();
-        state.target_workspace_id.set(wd.id.clone());
-        state.target_plan_tier.set(wd.plan_tier.clone());
-        state.target_seat_limit.set(
-            wd.seat_limit_override
-                .map(|s| s.to_string())
-                .unwrap_or_default(),
-        );
-        state
-            .target_quota_gb
-            .set(div_s(wd.storage_quota_bytes_override, 1073741824));
-        state
-            .target_max_upload_mb
-            .set(div_s(wd.max_upload_bytes_override, 1048576));
-        state
-            .active_drawer
-            .set(Some(OpsDrawer::Tenant(Box::new(wd.clone()))));
+    let frac = if ws.storage_quota_bytes > 0 {
+        let f = (ws.storage_bytes as f32 / ws.storage_quota_bytes as f32).clamp(0.0, 1.0);
+        if ws.storage_bytes > 0 {
+            f.max(0.03)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    let r = ops_tr(&format!("ops-tenant-row-{}", ws.id), 11.0, move || {
+        open_tenant_drawer(state, wd.clone());
     });
-    let nc = col!(0.0; txt_m(ws.name.clone(), T::CAPTION, P::ink()), mono(ws.slug.clone(), T::MICRO, P::ink3())).flex_1();
-    st!(r; child(nc), child(txt(ws.owner_email.clone(), T::MICRO, P::ink2()).w(px(160.0))),
-        child(mono(seat, T::MICRO, P::ink2()).w(px(105.0))), child(mono(fmt_bytes(ws.storage_bytes), T::MICRO, P::ink2()).w(px(95.0))),
-        child(view().w(px(96.0)).items_start().child(lifecycle_badge(&ws.lifecycle_status))),
-        child(view().w(px(80.0)).child(oarchat_badge(ws.status.clone(), ws.status == "suspended"))))
+    let nc = ui_col(1.0)
+        .flex_1()
+        .min_w(px(150.0))
+        .child(txt_m(ws.name.clone(), T::CAPTION, P::ink()))
+        .child(mono(ws.slug.clone(), T::MICRO, P::ink3()));
+    let plan_col = ui_col(1.0)
+        .w(px(110.0))
+        .child(
+            mono(ws.plan_tier.to_ascii_uppercase(), T::MICRO, P::ink())
+                .font_weight(FontWeight::SEMIBOLD),
+        )
+        .child(mono(seat_str, 10.5, P::ink3()));
+    let storage_col = view().w(px(165.0)).child(progress_meter(
+        fmt_bytes(ws.storage_bytes),
+        format!("/ {}", fmt_bytes(ws.storage_quota_bytes)),
+        frac,
+    ));
+    r.child(nc)
+        .child(txt(ws.owner_email.clone(), T::MICRO, P::ink2()).w(px(180.0)))
+        .child(plan_col)
+        .child(storage_col)
+        .child(
+            view()
+                .w(px(96.0))
+                .items_start()
+                .child(lifecycle_badge(&ws.lifecycle_status)),
+        )
+        .child(
+            view()
+                .w(px(84.0))
+                .items_start()
+                .child(ws_status_badge(&ws.status)),
+        )
 }
 
 pub fn render_tenants(state: OpsConsoleState) -> View {
-    let tbl = dynamic(move || {
-        state.workspaces.with(|items| {
-            let t = ops_table(&[
-                ("工作区 / Slug", 0.0),
-                ("所有者", 160.0),
-                ("套餐 / 成员", 105.0),
-                ("存储占用", 95.0),
-                ("生命周期", 96.0),
-                ("状态", 80.0),
-            ]);
-            if items.is_empty() {
-                t.child(ops_empty("暂无工作区记录"))
+    let tabs = dynamic(move || {
+        let total_ws = state.workspaces.with(Vec::len);
+        let pend_n = state
+            .suspend_approvals
+            .with(|v| v.iter().filter(|a| a.status == "pending").count());
+        let active_tab = state.tenants_tab.get();
+
+        subtab_bar(vec![
+            subtab_btn(
+                "tab-tenants-all",
+                "全部工作区",
+                active_tab == "all",
+                Some((total_ws.to_string(), PillTone::Neutral)),
+                move || {
+                    state.tenants_tab.set("all".into());
+                },
+            ),
+            subtab_btn(
+                "tab-tenants-approvals",
+                "冻结四眼审批队列",
+                active_tab == "approvals",
+                Some((
+                    pend_n.to_string(),
+                    if pend_n > 0 {
+                        PillTone::Amber
+                    } else {
+                        PillTone::Neutral
+                    },
+                )),
+                move || state.tenants_tab.set("approvals".into()),
+            ),
+        ])
+    });
+
+    // Only depends on `tenants_tab`, keeping `search_bar` mounted across every keystroke!
+    let pane = dynamic(move || {
+        if state.tenants_tab.get() == "approvals" {
+            return view().child(dynamic(move || {
+                let approvals = state.suspend_approvals.get();
+                let total = approvals.len();
+                let mut box_v = surface_card().child(card_header(
+                    TideIcon::Shield,
+                    format!("租户工作区冻结四眼审批队列 ({total})"),
+                    None,
+                ));
+                if approvals.is_empty() {
+                    box_v = box_v.child(ops_empty_state(
+                        TideIcon::CheckCircle,
+                        "当前无工作区冻结四眼审批记录",
+                        "当开启四眼审批护栏后，高危工作区冻结请求会在此等待第二名管理员批准。",
+                    ));
+                } else {
+                    let can_decide = state.has_perm("ws");
+                    let visible: Vec<OpsSuspendApprovalItem> =
+                        approvals.into_iter().take(25).collect();
+                    let shown = visible.len();
+                    for a in visible {
+                        let (aid, rid) = (a.id.clone(), a.id.clone());
+                        let ws_label = if a.workspace_name.is_empty() {
+                            a.workspace_id.clone()
+                        } else {
+                            format!("{} ({})", a.workspace_name, a.workspace_slug)
+                        };
+                        let desc = format!(
+                            "{ws_label} · 工单 [{}] · 申请人 {} · 原因: {} · 状态: {}",
+                            a.ticket_id, a.requested_by_email, a.reason, a.status
+                        );
+                        let acts = if can_decide && a.status == "pending" {
+                            ui_row(6.0)
+                                .child(danger_btn(&format!("btn-approve-suspend-{aid}"), "批准并冻结", move || {
+                                    confirm!(state, true, "POST", format!("/ops/v1/workspaces/suspend-approvals/{aid}/approve"), json!({});
+                                        "确认四眼批准工作区冻结", "批准后将立即冻结目标工作区并断开其全部活跃连接与邀请链接。", "确认批准冻结", "四眼审批已通过，工作区已冻结");
+                                }))
+                                .child(sec_btn(&format!("btn-reject-suspend-{rid}"), "驳回", move || {
+                                    confirm!(state, false, "POST", format!("/ops/v1/workspaces/suspend-approvals/{rid}/reject"), json!({});
+                                        "确认驳回工作区冻结申请", "驳回后该冻结申请将失效，目标工作区保持正常状态。", "确认驳回", "已驳回工作区冻结申请");
+                                }))
+                        } else {
+                            status_pill(
+                                a.status.clone(),
+                                if a.status == "pending" {
+                                    PillTone::Amber
+                                } else {
+                                    PillTone::Neutral
+                                },
+                                false,
+                            )
+                        };
+                        box_v = box_v.child(
+                            ops_static_tr(11.0)
+                                .justify_between()
+                                .child(mono(desc, T::MICRO, P::ink()).flex_1())
+                                .child(acts),
+                        );
+                    }
+                    if total > shown {
+                        box_v = box_v.child(table_truncation_footer(shown, total));
+                    }
+                }
+                box_v
+            }));
+        }
+
+        let pending_callout = dynamic(move || {
+            let pend_n = state
+                .suspend_approvals
+                .with(|v| v.iter().filter(|a| a.status == "pending").count());
+            if pend_n > 0 {
+                ui_row(10.0)
+                    .w_full()
+                    .justify_between()
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .rounded(px(R::MD))
+                    .bg(P::amber_soft())
+                    .border_1()
+                    .border_color(P::amber_border())
+                    .child(
+                        ui_row(8.0)
+                            .child(tide_icon(TideIcon::AlertTriangle, 14.5, P::amber_text()))
+                            .child(txt_m(
+                                format!("当前有 {pend_n} 项租户工作区冻结申请正在等待四眼审批复核"),
+                                T::CAPTION,
+                                P::amber_text(),
+                            )),
+                    )
+                    .child(sec_btn(
+                        "btnJumpSuspendApprovals",
+                        "前往复核",
+                        move || {
+                            state.tenants_tab.set("approvals".into());
+                        },
+                    ))
             } else {
-                items
-                    .iter()
-                    .take(50)
-                    .fold(t, |acc, ws| acc.child(render_tenant_row(state, ws)))
+                view()
             }
-        })
-    });
-    let flds = flds!(8.0;
-        ("工作区 UUID", "ops-ws-id", state.target_workspace_id, "点击上方表格行自动填充"),
-        ("套餐 (free | team | business | enterprise)", "ops-ws-plan", state.target_plan_tier, "team"),
-        ("席位上限覆盖（留空不修改）", "ops-ws-seats", state.target_seat_limit, "留空保持原覆盖"),
-        ("基础存储覆盖 GB（不含扩容包，留空不修改）", "ops-ws-quota-gb", state.target_quota_gb, "留空保持原覆盖"),
-        ("单文件上限覆盖 MB（留空不修改）", "ops-ws-max-upload-mb", state.target_max_upload_mb, "留空保持原覆盖"));
-    let btns = perm_when(state, "ws", move || {
-        wrap!(8.0;
-            dynamic(move || pri_btn(state, "btnUpdateQuota", "保存套餐与配额 (PUT)", move || { let _ = submit_workspace_quota_update(state, false); })),
-            sec_btn("btnResetQuotaOverrides", "清空覆盖恢复套餐默认", move || { let _ = submit_workspace_quota_update(state, true); }),
-            danger_btn("btnSuspendWs", "冻结工作区", move || queue_workspace_suspend(state, true)))
-    });
-    let form = st!(subtle_box(14.0, 10.0); child(txt_sb("快速配额调整 (PUT /ops/v1/workspaces/{id}/quota)", T::SUBHEAD, P::ink())), child(flds), child(btns));
-    let approvals_v = dynamic(move || {
-        let items = state.suspend_approvals.get();
-        let mut box_v = subtle_box(12.0, 8.0).child(txt_sb(
-            format!("租户工作区冻结四眼审批队列 ({})", items.len()),
-            T::SUBHEAD,
-            P::ink(),
-        ));
-        if items.is_empty() {
-            return box_v.child(txt("当前无工作区冻结四眼审批记录", T::CAPTION, P::ink3()));
-        }
-        let can_decide = state.has_perm("ws");
-        for a in items.into_iter().take(20) {
-            let aid = a.id.clone();
-            let rid = a.id.clone();
-            let ws_label = if a.workspace_name.is_empty() {
-                a.workspace_id.clone()
-            } else {
-                format!("{} ({})", a.workspace_name, a.workspace_slug)
-            };
-            let desc = format!(
-                "{ws_label} · 工单 [{}] · 申请人 {} · 原因: {} · 状态: {}",
-                a.ticket_id, a.requested_by_email, a.reason, a.status
+        });
+
+        let plan_seg = dynamic(move || {
+            let plan_f = state.tenants_plan_filter.get();
+            seg_control(
+                "tenants-plan",
+                &[
+                    ("all", "全部套餐"),
+                    ("free", "Free"),
+                    ("team", "Team"),
+                    ("business", "Business"),
+                ],
+                &plan_f,
+                move |k| state.tenants_plan_filter.set(k.to_string()),
+            )
+        });
+        let lc_seg = dynamic(move || {
+            let lc_f = state.tenants_lifecycle_filter.get();
+            seg_control(
+                "tenants-lifecycle",
+                &[
+                    ("all", "全部周期"),
+                    ("active", "正常生效"),
+                    ("trialing", "14d 试用"),
+                    ("sponsored", "公益赞助"),
+                    ("grace_period", "宽限 7d"),
+                    ("read_only_frozen", "只读冻结"),
+                ],
+                &lc_f,
+                move |k| state.tenants_lifecycle_filter.set(k.to_string()),
+            )
+        });
+        let toolbar = ui_col(8.0)
+            .w_full()
+            .child(
+                ui_row(10.0)
+                    .w_full()
+                    .flex_wrap()
+                    .justify_between()
+                    .child(search_bar(
+                        "ops-tenants-search",
+                        state.tenants_search_query,
+                        "按工作区名称、Slug 或所有者邮箱搜索…",
+                    ))
+                    .child(plan_seg),
+            )
+            .child(
+                ui_row(8.0)
+                    .w_full()
+                    .flex_wrap()
+                    .justify_between()
+                    .child(txt("生命周期筛选", T::MICRO, P::ink3()))
+                    .child(lc_seg),
             );
-            let acts = if can_decide && a.status == "pending" {
-                row!(6.0;
-                danger_btn(&format!("btn-approve-suspend-{aid}"), "批准并冻结", move || {
-                    confirm!(state, true, "POST", format!("/ops/v1/workspaces/suspend-approvals/{aid}/approve"), json!({});
-                        "确认四眼批准工作区冻结", "批准后将立即冻结目标工作区并断开其全部活跃连接与邀请链接。", "确认批准冻结", "四眼审批已通过，工作区已冻结");
-                }),
-                sec_btn(&format!("btn-reject-suspend-{rid}"), "驳回", move || {
-                    confirm!(state, false, "POST", format!("/ops/v1/workspaces/suspend-approvals/{rid}/reject"), json!({});
-                        "确认驳回工作区冻结申请", "驳回后该冻结申请将失效，目标工作区保持正常状态。", "确认驳回", "已驳回工作区冻结申请");
-                }))
+
+        let table_v = dynamic(move || {
+            let all_ws = state.workspaces.get();
+            let plan_f = state.tenants_plan_filter.get();
+            let lc_f = state.tenants_lifecycle_filter.get();
+            let q = state.tenants_search_query.get().trim().to_lowercase();
+            let matched: Vec<&OpsWorkspaceItem> = all_ws
+                .iter()
+                .filter(|w| plan_f == "all" || w.plan_tier == plan_f)
+                .filter(|w| {
+                    let ls = if w.lifecycle_status.is_empty() {
+                        "active"
+                    } else {
+                        w.lifecycle_status.as_str()
+                    };
+                    lc_f == "all" || ls == lc_f
+                })
+                .filter(|w| {
+                    q.is_empty()
+                        || [
+                            w.name.as_str(),
+                            w.slug.as_str(),
+                            w.owner_email.as_str(),
+                            w.id.as_str(),
+                        ]
+                        .iter()
+                        .any(|s| s.to_lowercase().contains(&q))
+                })
+                .collect();
+            let total = matched.len();
+            let filtered: Vec<&OpsWorkspaceItem> = matched.into_iter().take(50).collect();
+            let shown = filtered.len();
+
+            let mut tbl = ops_table(&[
+                ("工作区 / Slug", 0.0),
+                ("所有者", 180.0),
+                ("套餐 / 成员", 110.0),
+                ("存储用量与配额", 165.0),
+                ("生命周期", 96.0),
+                ("状态", 84.0),
+            ]);
+            if filtered.is_empty() {
+                tbl = tbl.child(ops_empty_state(
+                    TideIcon::Building,
+                    "没有匹配的工作区",
+                    "尝试清空搜索关键词或切换套餐筛选条件。",
+                ));
             } else {
-                oarchat_badge(a.status.clone(), a.status == "pending")
-            };
-            box_v = box_v.child(st!(row!(8.0; mono(desc, T::MICRO, P::ink()).flex_1(), acts); justify_between, py(px(4.0))));
-        }
-        box_v
+                for ws in filtered {
+                    tbl = tbl.child(render_tenant_row(state, ws));
+                }
+                if total > shown {
+                    tbl = tbl.child(table_truncation_footer(shown, total));
+                }
+            }
+            tbl
+        });
+
+        ui_col(14.0)
+            .child(pending_callout)
+            .child(toolbar)
+            .child(table_v)
     });
-    st!(ops_page("租户工作区 (Zero-Content-Peek)", "展示全部真实工作区元数据与配额（绝不读取私聊或频道正文），点击行打开操作抽屉", 14.0); child(tbl), child(approvals_v), child(form))
+
+    page_shell(
+        "租户工作区",
+        "管理全平台工作区配额、套餐、生命周期与公益赞助标记（严格遵守零正文窥探，点击任意行打开工作区检视抽屉）。",
+        None,
+        ui_col(14.0).child(tabs).child(pane),
+    )
 }
 
 fn is_valid_uuid_str(s: &str) -> bool {
@@ -972,6 +1760,7 @@ fn is_valid_uuid_str(s: &str) -> bool {
             }
         })
 }
+
 fn opt_pos<N: std::str::FromStr + PartialOrd + Default>(
     s: OpsConsoleState,
     lbl: &str,
@@ -993,20 +1782,26 @@ fn opt_pos<N: std::str::FromStr + PartialOrd + Default>(
         Err(())
     }
 }
-fn require_ws_uuid(state: OpsConsoleState) -> Option<String> {
+
+fn require_ws_uuid(state: OpsConsoleState, explicit_id: &str) -> Option<String> {
     if !state.has_perm("ws") {
         state.show_toast("当前角色缺少 ws 写权限", OpsToastTone::Error);
         return None;
     }
-    let id = state.target_workspace_id.get().trim().to_string();
+    let id = explicit_id.trim().to_string();
     is_valid_uuid_str(&id).then_some(id).or_else(|| {
         state.show_toast("请输入或选择合法的工作区 UUID", OpsToastTone::Warning);
         None
     })
 }
 
-fn submit_workspace_quota_update(state: OpsConsoleState, reset: bool) -> bool {
-    let Some(ws_id) = require_ws_uuid(state) else {
+fn submit_workspace_quota_update(
+    state: OpsConsoleState,
+    ws_id: &str,
+    reset: bool,
+    on_ok: Option<Box<dyn FnOnce()>>,
+) -> bool {
+    let Some(ws_id) = require_ws_uuid(state, ws_id) else {
         return false;
     };
     let (seat_limit, storage_quota_gb, max_upload_mb) = if reset {
@@ -1034,18 +1829,20 @@ fn submit_workspace_quota_update(state: OpsConsoleState, reset: bool) -> bool {
     } else {
         "租户工作区套餐与配额已更新"
     };
-    mut_ok(
-        state,
+    state.mutate_on_ok(
         "PUT",
         &format!("/ops/v1/workspaces/{ws_id}/quota"),
         to_val(&req),
         msg,
+        OpsToastTone::Success,
+        Vec::new(),
+        on_ok,
     );
     true
 }
 
-fn queue_workspace_suspend(state: OpsConsoleState, suspend: bool) {
-    let Some(ws_id) = require_ws_uuid(state) else {
+fn queue_workspace_suspend(state: OpsConsoleState, ws_id: &str, suspend: bool) {
+    let Some(ws_id) = require_ws_uuid(state, ws_id) else {
         return;
     };
     let val = to_val(OpsSuspendActionRequest {
@@ -1066,30 +1863,77 @@ fn queue_workspace_suspend(state: OpsConsoleState, suspend: bool) {
     }
 }
 
+/* ============================================================================
+5. Users & Account Recovery — Clean Terminology + Filters + Safe Drawer
+============================================================================ */
+fn open_user_drawer(state: OpsConsoleState, u: OpsUserItem) {
+    state.recovery_new_email.set(String::new());
+    state.action_ticket_id.set(String::new());
+    state.action_reason.set("官方运维工单核验操作".into());
+    state.active_drawer.set(Some(OpsDrawer::User(u)));
+}
+
 fn render_user_row(state: OpsConsoleState, u: &OpsUserItem) -> View {
     let ud = u.clone();
-    let st = if u.deactivated_at.is_some() {
-        "已停用"
+    let (st_lbl, st_tone) = if u.deactivated_at.is_some() {
+        ("已停用", PillTone::Red)
     } else if u.email_reset_blocked {
-        "重置锁定"
+        ("重置锁定", PillTone::Amber)
     } else {
-        "正常"
+        ("正常", PillTone::Green)
     };
     let r = ops_tr(&format!("ops-user-row-{}", u.id), 10.0, move || {
-        state.target_user_id.set(ud.id.clone());
-        state.recovery_new_email.set(String::new());
-        state.active_drawer.set(Some(OpsDrawer::User(ud.clone())));
+        open_user_drawer(state, ud.clone());
     });
-    st!(r; child(txt_m(u.email.clone(), T::CAPTION, P::ink()).flex_1()), child(txt(u.display_name.clone(), T::CAPTION, P::ink2()).w(px(140.0))),
-        child(mono(format!("{} · {} ws", u.auth_kind, u.workspace_count), T::MICRO, P::ink3()).w(px(130.0))),
-        child(view().w(px(90.0)).child(oarchat_badge(st, u.deactivated_at.is_some() || u.email_reset_blocked))))
+    let verify_tag = if u.email_verified {
+        txt("✓ 已验证", T::MICRO, P::green())
+    } else {
+        txt("未验证", T::MICRO, P::ink3())
+    };
+    let name_col = ui_col(1.0)
+        .flex_1()
+        .min_w(px(180.0))
+        .child(
+            ui_row(6.0)
+                .child(txt_m(u.display_name.clone(), T::CAPTION, P::ink()))
+                .child(verify_tag),
+        )
+        .child(mono(u.email.clone(), T::MICRO, P::ink3()));
+    r.child(name_col)
+        .child(view().w(px(120.0)).items_start().child(status_pill(
+            u.auth_kind.clone(),
+            PillTone::Neutral,
+            false,
+        )))
+        .child(mono(format!("{} 个", u.workspace_count), T::MICRO, P::ink2()).w(px(90.0)))
+        .child(
+            mono(
+                u.created_at.get(..10).unwrap_or(&u.created_at).to_string(),
+                T::MICRO,
+                P::ink3(),
+            )
+            .w(px(110.0)),
+        )
+        .child(
+            view()
+                .w(px(100.0))
+                .items_start()
+                .child(status_pill(st_lbl, st_tone, true)),
+        )
 }
 
 pub fn render_users_recovery(state: OpsConsoleState) -> View {
     let filtered = computed(move || {
         let q = state.user_search_query.with(|s| s.trim().to_lowercase());
+        let st_f = state.users_status_filter.get();
         std::sync::Arc::new(state.users.with(|all| {
             all.iter()
+                .filter(|u| match st_f.as_str() {
+                    "active" => u.deactivated_at.is_none() && !u.email_reset_blocked,
+                    "locked" => u.email_reset_blocked && u.deactivated_at.is_none(),
+                    "deactivated" => u.deactivated_at.is_some(),
+                    _ => true,
+                })
                 .filter(|u| {
                     q.is_empty()
                         || [u.email.as_str(), u.display_name.as_str(), u.id.as_str()]
@@ -1100,89 +1944,268 @@ pub fn render_users_recovery(state: OpsConsoleState) -> View {
                 .collect::<Vec<_>>()
         }))
     });
-    let list_v = dynamic(move || {
-        let users = filtered.get();
-        let t = ops_table(&[
-            ("邮箱", 0.0),
-            ("显示名", 140.0),
-            ("认证 / 工作区", 130.0),
-            ("状态", 90.0),
-        ]);
-        if users.is_empty() {
-            t.child(ops_empty("未找到匹配的用户"))
-        } else if users.len() > 20 {
-            let (n, uk, ur) = (users.len(), users.clone(), users);
-            let vl = list(n, move |pos: Position| {
-                let rows = ur.clone();
-                dynamic(move || {
-                    rows.get(pos.index())
-                        .map_or_else(view, |u| render_user_row(state, u))
-                })
-            });
-            t.child(st!(vl; key_at(move |i: usize| uk.get(i).map_or_else(|| i.to_string(), |u| u.id.clone())), estimated_item_size(px(44.0)), bounces(false), w_full, h(px(460.0))))
-        } else {
-            users
-                .iter()
-                .fold(t, |acc, u| acc.child(render_user_row(state, u)))
-        }
+
+    let tabs = dynamic(move || {
+        let total_u = state.users.with(Vec::len);
+        let pend_n = state
+            .recovery_approvals
+            .with(|v| v.iter().filter(|a| a.status == "pending").count());
+        let active_tab = state.users_tab.get();
+
+        subtab_bar(vec![
+            subtab_btn(
+                "tab-users-all",
+                "全部用户",
+                active_tab == "all",
+                Some((total_u.to_string(), PillTone::Neutral)),
+                move || {
+                    state.users_tab.set("all".into());
+                },
+            ),
+            subtab_btn(
+                "tab-users-approvals",
+                "邮箱换绑四眼审批",
+                active_tab == "approvals",
+                Some((
+                    pend_n.to_string(),
+                    if pend_n > 0 {
+                        PillTone::Amber
+                    } else {
+                        PillTone::Neutral
+                    },
+                )),
+                move || state.users_tab.set("approvals".into()),
+            ),
+        ])
     });
-    let approvals_v = dynamic(move || {
-        let items = state.recovery_approvals.get();
-        let mut box_v = subtle_box(12.0, 8.0).child(txt_sb(
-            format!("邮箱换绑救援四眼审批队列 ({})", items.len()),
-            T::SUBHEAD,
-            P::ink(),
-        ));
-        if items.is_empty() {
-            return box_v.child(txt("当前无邮箱换绑四眼审批记录", T::CAPTION, P::ink3()));
+
+    // Outer dynamic depends ONLY on `users_tab`, keeping `ops-user-search` mounted across keystrokes!
+    let pane = dynamic(move || {
+        if state.users_tab.get() == "approvals" {
+            return view().child(dynamic(move || {
+                let approvals = state.recovery_approvals.get();
+                let total = approvals.len();
+                let mut box_v = surface_card().child(card_header(
+                    TideIcon::Mail,
+                    format!("邮箱换绑救援四眼审批队列 ({total})"),
+                    None,
+                ));
+                if approvals.is_empty() {
+                    box_v = box_v.child(ops_empty_state(
+                        TideIcon::CheckCircle,
+                        "当前无邮箱换绑四眼审批记录",
+                        "涉及修改用户主邮箱的账户救援请求会自动进入此队列，由第二名管理员复核批准发信。",
+                    ));
+                } else {
+                    let can_decide = state.has_perm("user");
+                    let visible: Vec<OpsRecoveryApprovalItem> =
+                        approvals.into_iter().take(25).collect();
+                    let shown = visible.len();
+                    for a in visible {
+                        let (aid, rid) = (a.id.clone(), a.id.clone());
+                        let desc = format!(
+                            "{} -> {} · 工单 [{}] · 申请人 {} · 状态: {}",
+                            a.current_email,
+                            a.new_email.as_deref().unwrap_or("-"),
+                            a.ticket_id,
+                            a.requested_by_email,
+                            a.status
+                        );
+                        let acts = if can_decide && a.status == "pending" {
+                            ui_row(6.0)
+                                .child(soft_btn(&format!("btn-approve-rec-{aid}"), "批准并投递邮件", move || {
+                                    confirm!(state, false, "POST", format!("/ops/v1/users/recovery-approvals/{aid}/approve"), json!({});
+                                        "确认四眼批准换绑救援", "批准后将换绑目标用户邮箱并通过官方邮件直接投递一次性救援链接（后台不回显明文令牌）。", "确认批准", "四眼审批已通过并已发送救援邮件");
+                                }))
+                                .child(danger_soft_btn(&format!("btn-reject-rec-{rid}"), "驳回", move || {
+                                    confirm!(state, true, "POST", format!("/ops/v1/users/recovery-approvals/{rid}/reject"), json!({});
+                                        "确认驳回换绑救援申请", "驳回后该申请将失效且不会修改用户邮箱。", "确认驳回", "已驳回换绑救援申请");
+                                }))
+                        } else {
+                            status_pill(
+                                a.status.clone(),
+                                if a.status == "pending" {
+                                    PillTone::Amber
+                                } else {
+                                    PillTone::Neutral
+                                },
+                                false,
+                            )
+                        };
+                        box_v = box_v.child(
+                            ops_static_tr(11.0)
+                                .justify_between()
+                                .child(mono(desc, T::MICRO, P::ink()).flex_1())
+                                .child(acts),
+                        );
+                    }
+                    if total > shown {
+                        box_v = box_v.child(table_truncation_footer(shown, total));
+                    }
+                }
+                box_v
+            }));
         }
-        let can_decide = state.has_perm("user");
-        for a in items.into_iter().take(20) {
-            let aid = a.id.clone();
-            let rid = a.id.clone();
-            let desc = format!(
-                "{} -> {} · 工单 [{}] · 申请人 {} · 状态: {}",
-                a.current_email,
-                a.new_email.as_deref().unwrap_or("-"),
-                a.ticket_id,
-                a.requested_by_email,
-                a.status
-            );
-            let acts = if can_decide && a.status == "pending" {
-                row!(6.0;
-                sec_btn(&format!("btn-approve-rec-{aid}"), "批准并投递邮件", move || {
-                    confirm!(state, false, "POST", format!("/ops/v1/users/recovery-approvals/{aid}/approve"), json!({});
-                        "确认四眼批准换绑救援", "批准后将换绑目标用户邮箱并通过官方邮件直接投递一次性救援链接（后台不回显明文令牌）。", "确认批准", "四眼审批已通过并入队发信");
-                }),
-                danger_btn(&format!("btn-reject-rec-{rid}"), "驳回", move || {
-                    confirm!(state, true, "POST", format!("/ops/v1/users/recovery-approvals/{rid}/reject"), json!({});
-                        "确认驳回换绑救援申请", "驳回后该申请将失效且不会修改用户邮箱。", "确认驳回", "已驳回换绑救援申请");
-                }))
+
+        let pending_callout = dynamic(move || {
+            let pend_n = state
+                .recovery_approvals
+                .with(|v| v.iter().filter(|a| a.status == "pending").count());
+            if pend_n > 0 {
+                ui_row(10.0)
+                    .w_full()
+                    .justify_between()
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .rounded(px(R::MD))
+                    .bg(P::amber_soft())
+                    .border_1()
+                    .border_color(P::amber_border())
+                    .child(
+                        ui_row(8.0)
+                            .child(tide_icon(TideIcon::AlertTriangle, 14.5, P::amber_text()))
+                            .child(txt_m(
+                                format!(
+                                    "当前有 {pend_n} 项用户换绑邮箱救援申请正在等待四眼审批复核"
+                                ),
+                                T::CAPTION,
+                                P::amber_text(),
+                            )),
+                    )
+                    .child(sec_btn(
+                        "btnJumpRecoveryApprovals",
+                        "前往复核",
+                        move || {
+                            state.users_tab.set("approvals".into());
+                        },
+                    ))
             } else {
-                oarchat_badge(a.status.clone(), a.status == "pending")
-            };
-            box_v = box_v.child(st!(row!(8.0; mono(desc, T::MICRO, P::ink()).flex_1(), acts); justify_between, py(px(4.0))));
-        }
-        box_v
+                view()
+            }
+        });
+
+        let status_seg = dynamic(move || {
+            let st_f = state.users_status_filter.get();
+            seg_control(
+                "users-status",
+                &[
+                    ("all", "全部"),
+                    ("active", "正常"),
+                    ("locked", "重置锁定"),
+                    ("deactivated", "已停用"),
+                ],
+                &st_f,
+                move |k| {
+                    state.users_status_filter.set(k.to_string());
+                    state.schedule_users_search(0, false);
+                },
+            )
+        });
+
+        let search_btn = dynamic(move || {
+            let searching = state.users_searching.get();
+            icon_action_btn(
+                "btnSearchUsersServer",
+                TideIcon::Search,
+                if searching {
+                    "检索中…"
+                } else {
+                    "服务端检索"
+                },
+                V::Secondary,
+                !searching,
+                move || state.schedule_users_search(0, true),
+            )
+        });
+
+        let toolbar = ui_row(10.0)
+            .w_full()
+            .flex_wrap()
+            .justify_between()
+            .child(
+                ui_row(8.0)
+                    .flex_wrap()
+                    .child(search_bar_with_on_change(
+                        "ops-user-search",
+                        state.user_search_query,
+                        "按邮箱、显示名或 UUID 检索全库用户…",
+                        move |_| state.schedule_users_search(250, false),
+                    ))
+                    .child(search_btn),
+            )
+            .child(status_seg);
+
+        let table_v = dynamic(move || {
+            let users = filtered.get();
+            let t = ops_table(&[
+                ("用户与邮箱", 0.0),
+                ("登录认证", 120.0),
+                ("所属工作区", 90.0),
+                ("注册日期", 110.0),
+                ("账号状态", 100.0),
+            ]);
+            if users.is_empty() {
+                t.child(ops_empty_state(
+                    TideIcon::Users,
+                    "未找到匹配的用户",
+                    "尝试清空搜索词、点击「服务端检索」全库查询或切换账号状态筛选。",
+                ))
+            } else if users.len() > 25 {
+                let (n, uk, ur) = (users.len(), users.clone(), users);
+                let vl = list(n, move |pos: Position| {
+                    let rows = ur.clone();
+                    dynamic(move || {
+                        rows.get(pos.index())
+                            .map_or_else(view, |u| render_user_row(state, u))
+                    })
+                })
+                .key_at(move |i: usize| uk.get(i).map_or_else(|| i.to_string(), |u| u.id.clone()))
+                .estimated_item_size(px(48.0))
+                .bounces(false)
+                .w_full()
+                .h(px(480.0));
+                t.child(vl)
+            } else {
+                users
+                    .iter()
+                    .fold(t, |acc, u| acc.child(render_user_row(state, u)))
+            }
+        });
+
+        ui_col(14.0)
+            .child(pending_callout)
+            .child(toolbar)
+            .child(table_v)
     });
-    st!(ops_page("全局用户与 0032 账户救援", "按邮箱或姓名检索用户列表；救援令牌强制邮件直投（绝不回显明文链接），换绑新邮箱需第二人四眼审批", 14.0);
-        child(inp("ops-user-search", state.user_search_query, "按邮箱、显示名或 UUID 过滤用户…", false)), child(list_v), child(approvals_v))
+
+    page_shell(
+        "用户与账户救援",
+        "检索全局注册用户、强制吊销设备会话或触发账户救援邮件（令牌强制邮件直投，后台绝不回显明文；换绑新邮箱强制四眼审批）。",
+        None,
+        ui_col(14.0).child(tabs).child(pane),
+    )
 }
 
-fn issue_recovery_for_user(state: OpsConsoleState, user_id: String) -> bool {
+fn issue_recovery_for_user(state: OpsConsoleState, user_id: String) {
+    if state.mutation_busy.get_untracked() {
+        return;
+    }
     let (ticket, reason) = (
-        state.action_ticket_id.get().trim().to_string(),
-        state.action_reason.get().trim().to_string(),
+        state.action_ticket_id.get_untracked().trim().to_string(),
+        state.action_reason.get_untracked().trim().to_string(),
     );
     if ticket.is_empty() || reason.is_empty() {
         state.show_toast(
-            "签发 0032 救援令牌必须填写工单号与核验说明",
+            "签发账户救援邮件必须填写工单号与核验说明",
             OpsToastTone::Warning,
         );
-        return false;
+        return;
     }
+    let Some((epoch, seq)) = state.begin_mutation() else {
+        return;
+    };
     let new_email =
-        Some(state.recovery_new_email.get().trim().to_string()).filter(|s| !s.is_empty());
+        Some(state.recovery_new_email.get_untracked().trim().to_string()).filter(|s| !s.is_empty());
     let body = to_val(OpsIssueRecoveryRequest {
         new_email,
         send_email: true,
@@ -1190,42 +2213,68 @@ fn issue_recovery_for_user(state: OpsConsoleState, user_id: String) -> bool {
         reason,
     });
     let path = format!("/ops/v1/users/{user_id}/recovery-token");
-    spawn(async move {
-        match state.req_json("POST", &path, body).await {
-            Ok(val) => {
-                state.recovery_new_email.set(String::new());
-                if val.get("requires_approval").and_then(Value::as_bool) == Some(true)
-                    || val.get("status").and_then(Value::as_str) == Some("pending")
-                {
-                    state.show_toast(
-                        "邮箱换绑救援申请已提交，等待第二名管理员复核批准",
-                        OpsToastTone::Warning,
-                    );
-                } else {
-                    state.show_toast(
-                        "一次性 0032 账户救援邮件已进入投递队列（令牌不经后台回显）",
-                        OpsToastTone::Success,
-                    );
+    Owner::detached().run(move || {
+        spawn(async move {
+            match state.req_json("POST", &path, body).await {
+                Ok(val) => {
+                    if !state.finish_mutation(epoch, seq) {
+                        return;
+                    }
+                    state.recovery_new_email.set(String::new());
+                    if matches!(
+                        state.active_drawer.get_untracked(),
+                        Some(OpsDrawer::User(ref cur)) if cur.id == user_id
+                    ) {
+                        state.active_drawer.set(None);
+                    }
+                    if val.get("requires_approval").and_then(Value::as_bool) == Some(true)
+                        || val.get("status").and_then(Value::as_str) == Some("pending")
+                    {
+                        state.show_toast(
+                            "邮箱换绑救援申请已提交，等待第二名管理员复核批准",
+                            OpsToastTone::Warning,
+                        );
+                    } else if let Some(fail) = email_delivery_failure_toast(&val) {
+                        state.show_toast(fail.text, fail.tone);
+                    } else {
+                        state.show_toast(
+                            "一次性账户救援邮件已进入投递队列（令牌不经后台回显）",
+                            OpsToastTone::Success,
+                        );
+                    }
+                    state.refresh_active_route();
                 }
-                state.refresh_active_route();
+                Err(e) => {
+                    if !state.finish_mutation(epoch, seq) {
+                        return;
+                    }
+                    state.report_err(e);
+                }
             }
-            Err(e) => state.report_err(e),
-        }
+        });
     });
-    true
 }
 
-fn render_abuse_box(state: OpsConsoleState, hits: Vec<OpsAbuseHitItem>) -> View {
-    let hdr = txt_sb(
-        format!("高频风控命中 (abuse_hits: {})", hits.len()),
-        T::SUBHEAD,
-        P::ink(),
-    );
-    let mut b = subtle_box(12.0, 6.0).child(hdr);
+/* ============================================================================
+6. Security & Storage GC — Split into 3 Clean Sub-Tabs (No Mashup!)
+============================================================================ */
+fn render_abuse_table(state: OpsConsoleState, hits: Vec<OpsAbuseHitItem>) -> View {
+    let total = hits.len();
+    let mut card = surface_card().child(card_header(
+        TideIcon::Shield,
+        format!("高频 429 风控命中 ({total})"),
+        None,
+    ));
     if hits.is_empty() {
-        return b.child(txt("当前无异常限流命中", T::CAPTION, P::ink3()));
+        return card.child(ops_empty_state(
+            TideIcon::CheckCircle,
+            "当前无异常限流命中",
+            "登录、邀请与发消息接口均处于正常请求速率范围内。",
+        ));
     }
-    for h in hits.into_iter().take(15) {
+    let visible: Vec<OpsAbuseHitItem> = hits.into_iter().take(20).collect();
+    let shown = visible.len();
+    for h in visible {
         let sc = if h.scope.is_empty() {
             "rate_limit".into()
         } else {
@@ -1237,7 +2286,7 @@ fn render_abuse_box(state: OpsConsoleState, hits: Vec<OpsAbuseHitItem>) -> View 
             h.subject
         };
         let act = match h.blockable_ip.filter(|_| state.has_perm("security")) {
-            Some(ip) => danger_btn(&format!("btn-block-hit-{ip}"), "封禁 IP", move || {
+            Some(ip) => danger_soft_btn(&format!("btn-block-hit-{ip}"), "封禁 IP", move || {
                 let pl = to_val(OpsBlockIpRequest {
                     ip: ip.clone(),
                     reason: "风控高频触发封禁".into(),
@@ -1247,22 +2296,43 @@ fn render_abuse_box(state: OpsConsoleState, hits: Vec<OpsAbuseHitItem>) -> View 
             }),
             None => view(),
         };
-        b = b.child(st!(row!(8.0; mono(format!("{sc} · {sbj} · {} hits", h.hits_429), T::CAPTION, P::ink()), act); justify_between, py(px(4.0))));
+        card = card.child(
+            ops_static_tr(10.0)
+                .justify_between()
+                .child(
+                    mono(
+                        format!("{sc} · {sbj} · {} hits", h.hits_429),
+                        T::CAPTION,
+                        P::ink(),
+                    )
+                    .flex_1(),
+                )
+                .child(act),
+        );
     }
-    b
+    if total > shown {
+        card = card.child(table_truncation_footer(shown, total));
+    }
+    card
 }
 
-fn render_hooks_box(state: OpsConsoleState, hooks: Vec<Value>) -> View {
-    let hdr = txt_sb(
-        format!("活跃 Incoming Webhooks ({})", hooks.len()),
-        T::SUBHEAD,
-        P::ink(),
-    );
-    let mut b = subtle_box(12.0, 6.0).child(hdr);
+fn render_webhooks_table(state: OpsConsoleState, hooks: Vec<Value>) -> View {
+    let total = hooks.len();
+    let mut card = surface_card().child(card_header(
+        TideIcon::Webhook,
+        format!("活跃 Incoming Webhooks ({total})"),
+        None,
+    ));
     if hooks.is_empty() {
-        return b.child(txt("当前无活跃 Webhook", T::CAPTION, P::ink3()));
+        return card.child(ops_empty_state(
+            TideIcon::Webhook,
+            "当前无活跃 Webhook",
+            "工作区配置第三方 Incoming Webhook 后将在此展示，支持安全事件时应急吊销。",
+        ));
     }
-    for wh in hooks.into_iter().take(15) {
+    let visible: Vec<Value> = hooks.into_iter().take(25).collect();
+    let shown = visible.len();
+    for wh in visible {
         let g = |k, d| wh.get(k).and_then(Value::as_str).unwrap_or(d);
         let (wid, lbl) = (
             g("id", "").to_string(),
@@ -1275,231 +2345,552 @@ fn render_hooks_box(state: OpsConsoleState, hooks: Vec<Value>) -> View {
         );
         let rid = wid.clone();
         let act = if state.has_perm("security") {
-            danger_btn(&format!("btn-revoke-wh-{wid}"), "紧急吊销", move || {
+            danger_soft_btn(&format!("btn-revoke-wh-{wid}"), "紧急吊销", move || {
                 confirm!(state, true, "POST", format!("/ops/v1/webhooks/{rid}/revoke"), json!({});
                     "确认紧急吊销 Webhook", format!("吊销 Webhook {rid} 后所有推送将立即 401 失效。"), "确认吊销", "已紧急吊销该 Webhook");
             })
         } else {
             view()
         };
-        b = b.child(
-            st!(row!(8.0; txt(lbl, T::CAPTION, P::ink()), act); justify_between, py(px(4.0))),
+        card = card.child(
+            ops_static_tr(10.0)
+                .justify_between()
+                .child(txt_m(lbl, T::CAPTION, P::ink()).flex_1())
+                .child(act),
         );
     }
-    b
+    if total > shown {
+        card = card.child(table_truncation_footer(shown, total));
+    }
+    card
 }
 
 pub fn render_security_ops(state: OpsConsoleState) -> View {
-    let btns = perm_when(state, "security", move || {
-        let blk = danger_btn("btnBlockIp", "加入全局黑名单", move || {
-            let ip = state.block_ip_input.get().trim().to_string();
-            if ip.is_empty() {
-                return state.show_toast("请输入合法 IP 或 CIDR", OpsToastTone::Warning);
-            }
-            let pl = to_val(OpsBlockIpRequest {
-                ip: ip.clone(),
-                reason: state.action_reason.get(),
-            });
-            state.block_ip_input.set(String::new());
-            confirm!(state, true, "POST", "/ops/v1/security/block-ip", pl;
-                "确认封禁目标 IP / CIDR", format!("将永久拦截来自 {ip} 的所有 API 与 WebSocket 访问。"), "确认封禁", "已将目标 IP 加入全局黑名单");
+    let gc_cta = dynamic(move || {
+        if !state.has_perm("security") || state.security_tab.get() != "storage" {
+            return view();
+        }
+        let busy = state.mutation_busy.get();
+        let stale_n = state.security.with(|s| {
+            s.as_ref().map_or(0, |x| {
+                x.storage_leases
+                    .iter()
+                    .filter(|l| l.get("state").and_then(Value::as_str) == Some("stale_lease"))
+                    .count()
+            })
         });
-        wrap!(8.0; blk, dynamic(move || pri_btn(state, "btnRunGc", "执行存储租约 GC", move || run_gc_request(state))))
+        let lbl = if busy {
+            "正在执行 GC…".to_string()
+        } else if stale_n > 0 {
+            format!("执行存储租约 GC ({stale_n})")
+        } else {
+            "执行存储租约 GC".to_string()
+        };
+        let var = if state.has_blocking_overlay() {
+            V::Secondary
+        } else {
+            V::Primary
+        };
+        icon_action_btn(
+            "btnRunGc",
+            TideIcon::RotateCcw,
+            lbl,
+            var,
+            !busy,
+            move || {
+                run_gc_request(state);
+            },
+        )
     });
-    let top = st!(view(); flex_row, flex_wrap, items_end, gap(px(8.0)),
-        child(fld("封禁 IP / CIDR", "ops-block-ip", state.block_ip_input, "203.0.113.42 或 198.51.100.0/24")), child(btns));
+
     let body = dynamic(move || {
         let sec = state.security.get().unwrap_or_default();
-        let l_hdr = txt_sb(
-            format!(
-                "最近存储租约与上传状态 (storage_leases: {})",
-                sec.storage_leases.len()
+        let abuse_n = sec.abuse_hits.len();
+        let hook_n = sec.active_webhooks.len();
+        let stale_n = sec
+            .storage_leases
+            .iter()
+            .filter(|l| l.get("state").and_then(Value::as_str) == Some("stale_lease"))
+            .count();
+        let active_tab = state.security_tab.get();
+
+        let tabs = subtab_bar(vec![
+            subtab_btn(
+                "tab-sec-abuse",
+                "风控与 IP 封禁",
+                active_tab == "abuse",
+                Some((
+                    abuse_n.to_string(),
+                    if abuse_n > 0 {
+                        PillTone::Red
+                    } else {
+                        PillTone::Neutral
+                    },
+                )),
+                move || state.security_tab.set("abuse".into()),
             ),
-            T::SUBHEAD,
-            P::ink(),
-        );
-        let leases = sec.storage_leases.into_iter().take(15).fold(subtle_box(12.0, 6.0).child(l_hdr), |b, l| {
-            let ws = l.get("workspace_name").and_then(Value::as_str).unwrap_or("-");
-            let mime = l.get("mime").and_then(Value::as_str).unwrap_or("-");
-            let sz = l.get("size").and_then(Value::as_i64).unwrap_or(0);
-            let st = l.get("state").and_then(Value::as_str).unwrap_or("committed");
-            b.child(st!(row!(8.0; mono(format!("{ws} · {mime} · {}", fmt_bytes(sz)), T::MICRO, P::ink2()), oarchat_badge(st.to_string(), st == "stale_lease")); justify_between, py(px(3.0))))
-        });
-        col!(12.0; render_abuse_box(state, sec.abuse_hits), render_hooks_box(state, sec.active_webhooks), leases)
+            subtab_btn(
+                "tab-sec-webhooks",
+                "活跃 Webhooks",
+                active_tab == "webhooks",
+                Some((hook_n.to_string(), PillTone::Neutral)),
+                move || state.security_tab.set("webhooks".into()),
+            ),
+            subtab_btn(
+                "tab-sec-storage",
+                "存储租约与 GC",
+                active_tab == "storage",
+                Some((
+                    if stale_n > 0 {
+                        stale_n
+                    } else {
+                        sec.storage_leases.len()
+                    }
+                    .to_string(),
+                    if stale_n > 0 {
+                        PillTone::Amber
+                    } else {
+                        PillTone::Neutral
+                    },
+                )),
+                move || state.security_tab.set("storage".into()),
+            ),
+        ]);
+
+        let pane = match active_tab.as_str() {
+            "webhooks" => render_webhooks_table(state, sec.active_webhooks),
+            "storage" => {
+                let lf = state.lease_filter.get();
+                let toolbar =
+                    ui_row(10.0)
+                        .w_full()
+                        .flex_wrap()
+                        .justify_between()
+                        .child(seg_control(
+                            "lease-filter",
+                            &[
+                                ("all", "全部租约"),
+                                ("stale_lease", "待回收孤儿租约"),
+                                ("uploading", "上传中"),
+                                ("presigned", "已预签名"),
+                                ("expired_ticket", "票据已过期"),
+                                ("committed", "已提交"),
+                            ],
+                            &lf,
+                            move |k| state.lease_filter.set(k.to_string()),
+                        ));
+                let matched: Vec<Value> = sec
+                    .storage_leases
+                    .into_iter()
+                    .filter(|l| {
+                        let st = l.get("state").and_then(Value::as_str).unwrap_or("unknown");
+                        lf == "all" || st == lf
+                    })
+                    .collect();
+                let total = matched.len();
+                let filtered: Vec<Value> = matched.into_iter().take(40).collect();
+                let shown = filtered.len();
+                let mut tbl = ops_table(&[
+                    ("所属工作区", 0.0),
+                    ("MIME 类型", 220.0),
+                    ("文件大小", 110.0),
+                    ("租约状态", 120.0),
+                ]);
+                if filtered.is_empty() {
+                    tbl = tbl.child(ops_empty_state(
+                        TideIcon::CheckCircle,
+                        "当前筛选条件下无存储租约记录",
+                        if lf == "stale_lease" {
+                            "没有过期未提交的孤儿上传租约，存储桶保持整洁。"
+                        } else {
+                            "暂无上传租约记录。"
+                        },
+                    ));
+                } else {
+                    for l in filtered {
+                        let ws = l
+                            .get("workspace_name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("-");
+                        let mime = l.get("mime").and_then(Value::as_str).unwrap_or("-");
+                        let sz = l.get("size").and_then(Value::as_i64).unwrap_or(0);
+                        let st = l.get("state").and_then(Value::as_str).unwrap_or("unknown");
+                        let (lbl, tone) = storage_lease_badge_spec(st);
+                        let pill = status_pill(lbl, tone, true);
+                        tbl = tbl.child(
+                            ops_static_tr(9.0)
+                                .child(txt_m(ws.to_string(), T::CAPTION, P::ink()).flex_1())
+                                .child(mono(mime.to_string(), T::MICRO, P::ink2()).w(px(220.0)))
+                                .child(mono(fmt_bytes(sz), T::MICRO, P::ink()).w(px(110.0)))
+                                .child(view().w(px(120.0)).items_start().child(pill)),
+                        );
+                    }
+                    if total > shown {
+                        tbl = tbl.child(table_truncation_footer(shown, total));
+                    }
+                }
+                ui_col(12.0).child(toolbar).child(tbl)
+            }
+            _ => {
+                let manual_card = if state.has_perm("security") {
+                    let blk_btn = danger_soft_btn(
+                        "btnBlockIp",
+                        "加入全局黑名单",
+                        move || {
+                            let ip = state.block_ip_input.get_untracked().trim().to_string();
+                            if ip.is_empty() {
+                                return state
+                                    .show_toast("请输入合法 IP 或 CIDR", OpsToastTone::Warning);
+                            }
+                            let raw_reason = state.block_ip_reason_input.get_untracked();
+                            let reason = if raw_reason.trim().is_empty() {
+                                "运维后台手动风控封禁".to_string()
+                            } else {
+                                raw_reason.trim().to_string()
+                            };
+                            let pl = to_val(OpsBlockIpRequest {
+                                ip: ip.clone(),
+                                reason,
+                            });
+                            confirm!(state, true, "POST", "/ops/v1/security/block-ip", pl, clear: [ConfirmClearField::BlockIp];
+                            "确认封禁目标 IP / CIDR", format!("将永久拦截来自 {ip} 的所有 API 与 WebSocket 访问。"), "确认封禁", "已将目标 IP 加入全局黑名单");
+                        },
+                    );
+                    surface_card()
+                        .w_full()
+                        .max_w(px(760.0))
+                        .p(px(16.0))
+                        .gap(px(10.0))
+                        .child(txt_sb("手动封禁 IP / CIDR", T::SUBHEAD, P::ink()))
+                        .child(
+                            ui_row(8.0)
+                                .w_full()
+                                .flex_wrap()
+                                .child(
+                                    mono_inp(
+                                        "ops-block-ip",
+                                        state.block_ip_input,
+                                        "203.0.113.42 或 198.51.100.0/24",
+                                        false,
+                                    )
+                                    .flex_1()
+                                    .min_w(px(220.0)),
+                                )
+                                .child(
+                                    inp(
+                                        "ops-block-ip-reason",
+                                        state.block_ip_reason_input,
+                                        "封禁原因（可选，默认：运维后台手动风控封禁）",
+                                        false,
+                                    )
+                                    .flex_1()
+                                    .min_w(px(220.0)),
+                                )
+                                .child(blk_btn),
+                        )
+                } else {
+                    view()
+                };
+                ui_col(14.0)
+                    .child(manual_card)
+                    .child(render_abuse_table(state, sec.abuse_hits))
+            }
+        };
+
+        ui_col(14.0).child(tabs).child(pane)
     });
-    st!(ops_page("安全风控、Webhook 应急吊销与存储租约 GC", "实时展示 abuse_hits、活跃 Webhook 与孤儿上传租约；支持一键封禁 IP 与执行存储 GC", 14.0); child(top), child(body))
+
+    page_shell(
+        "安全风控与存储 GC",
+        "按风控封禁、Webhook 应急吊销与对象存储租约回收分栏管理，保持单一聚焦、避免误操作。",
+        Some(view().child(gc_cta)),
+        view().child(body),
+    )
 }
 
 pub fn run_gc_request(state: OpsConsoleState) {
-    spawn(async move {
-        match state
-            .req_json("POST", "/ops/v1/storage/gc", json!({}))
-            .await
-            .and_then(|v| {
-                serde_json::from_value::<StorageGcOutcome>(v).map_err(|e| OpsApiError {
-                    status: 500,
-                    code: "decode_error".into(),
-                    message: e.to_string(),
-                })
-            }) {
-            Ok(out) => {
-                let msg = toast_for_storage_gc(&out);
-                state.show_toast(msg.text, msg.tone);
-                state.refresh_active_route();
+    let Some((epoch, seq)) = state.begin_mutation() else {
+        return;
+    };
+    Owner::detached().run(move || {
+        spawn(async move {
+            match state
+                .req_json("POST", "/ops/v1/storage/gc", json!({}))
+                .await
+                .and_then(|v| {
+                    serde_json::from_value::<StorageGcOutcome>(v).map_err(|e| OpsApiError {
+                        status: 500,
+                        code: "decode_error".into(),
+                        message: e.to_string(),
+                    })
+                }) {
+                Ok(out) => {
+                    if !state.finish_mutation(epoch, seq) {
+                        return;
+                    }
+                    let msg = toast_for_storage_gc(&out);
+                    state.show_toast(msg.text, msg.tone);
+                    state.refresh_active_route();
+                }
+                Err(e) => {
+                    if !state.finish_mutation(epoch, seq) {
+                        return;
+                    }
+                    state.report_err(e);
+                }
             }
-            Err(e) => state.report_err(e),
-        }
+        });
     });
 }
 
-fn render_operator_row(state: OpsConsoleState, op: &OperatorInfo) -> View {
-    let deact = op.deactivated_at.is_some();
-    let nr = match op.role.as_str() {
-        "owner" => "sre",
-        "sre" => "support",
-        "support" => "auditor",
-        _ => "owner",
-    };
-    let mut acts = ui_row(6.0).child(oarchat_badge(op.role.to_ascii_uppercase(), deact));
-    if state.has_perm("staff") {
-        let (idr, emr) = (op.id.clone(), op.email.clone());
-        let (idd, emd) = (op.id.clone(), op.email.clone());
-        let on_role = move || {
-            let pl = to_val(OpsPatchOperatorRequest {
-                role: Some(nr.into()),
-                deactivated: None,
-            });
-            confirm!(state, true, "PATCH", format!("/ops/v1/operators/{idr}"), pl;
-                format!("确认变更运维员角色为 {nr}"), format!("将修改 {emr} 的 RBAC 角色为 {nr}。"), "确认变更", "运维员角色已通过 PATCH 更新");
-        };
-        let on_tog = move || {
-            let (bv, ep) = (
-                to_val(OpsPatchOperatorRequest {
-                    role: None,
-                    deactivated: Some(!deact),
-                }),
-                format!("/ops/v1/operators/{idd}"),
-            );
-            if deact {
-                mut_info(state, "PATCH", &ep, bv, "运维员账号已重新启用");
-            } else {
-                confirm!(state, true, "PATCH", ep, bv;
-                    "确认停用官方运维员", format!("停用后 {emd} 将立即失去 Ops Console 登录与审计权限。"), "确认停用", "运维员账号已停用");
-            }
-        };
-        let (rid, tid) = (
-            format!("btn-op-role-{}", op.id),
-            format!("btn-op-toggle-{}", op.id),
-        );
-        let (tl, tv) = if deact {
-            ("重新启用", V::Secondary)
+/* ============================================================================
+7. Commercial License & ID-Only Push Relay — Tabs + Progress Meter + Matrix
+============================================================================ */
+fn cap_tile(label: &str, category: &str, active: bool) -> View {
+    let mark_box = view()
+        .w(px(18.0))
+        .h(px(18.0))
+        .rounded(px(5.0))
+        .bg(if active { P::accent_soft() } else { P::well() })
+        .items_center()
+        .justify_center()
+        .child(txt_sb(
+            if active { "✓" } else { "·" },
+            T::MICRO,
+            if active { P::accent() } else { P::ink3() },
+        ));
+    ui_row(8.0)
+        .flex_1()
+        .min_w(px(300.0))
+        .items_start()
+        .p(px(11.0))
+        .rounded(px(R::SM))
+        .bg(if active { P::surface() } else { P::subtle() })
+        .border_1()
+        .border_color(if active {
+            P::accent_border()
         } else {
-            ("停用", V::Danger)
-        };
-        acts = st!(acts; child(sec_btn(&rid, format!("切换为 {nr}"), on_role)), child(btn(&tid, tl, tv, on_tog)));
-    }
-    let info = col!(2.0; txt_m(format!("{} ({})", op.display_name, op.email), T::CAPTION, P::ink()),
-        mono(format!("角色: {} · 最近登录 IP: {}", op.role, op.last_login_ip.as_deref().unwrap_or("-")), T::MICRO, P::ink3()));
-    st!(row!(8.0; info, acts); test_id(&format!("ops-operator-row-{}", op.id)), px(px(12.0)), py(px(10.0)), border_b_1, border_color(P::line()), justify_between)
+            P::line()
+        })
+        .child(mark_box)
+        .child(
+            ui_col(1.0)
+                .child(txt_m(
+                    label.to_string(),
+                    T::CAPTION,
+                    if active { P::ink() } else { P::ink3() },
+                ))
+                .child(txt(category.to_string(), 10.5, P::ink3())),
+        )
 }
 
-fn render_audit_row(state: OpsConsoleState, e: &OpsAuditLogItem) -> View {
-    let p = serde_json::to_string_pretty(e).unwrap_or_default();
-    let ts = e
-        .created_at
-        .get(..19)
-        .unwrap_or(&e.created_at)
-        .replace('T', " ");
-    let r = ops_tr("", 9.0, move || {
-        state
-            .active_drawer
-            .set(Some(OpsDrawer::AuditJson(p.clone())))
-    });
-    st!(r; child(mono(format!("{} [{}]", e.action, e.ticket_id), T::MICRO, P::accent()).w(px(200.0))),
-        child(txt(e.operator_email.clone(), T::MICRO, P::ink2()).w(px(160.0))),
-        child(txt(format!("{} — {}", e.target_id, e.reason), T::MICRO, P::ink()).flex_1()),
-        child(mono(ts, T::MICRO, P::ink3()).w(px(150.0))))
-}
-
-fn license_status_pill(status: &str, tier: &str, air_gapped: bool) -> View {
-    let (label, bg, fg, bd) = match status {
-        "valid" => match tier {
-            "self_hosted_business" => (
-                "Business 商业授权有效",
-                P::green_soft(),
-                P::green(),
-                P::line(),
-            ),
-            "push_relay_addon" => (
-                "官方推送中继扩容包有效",
-                P::green_soft(),
-                P::green(),
-                P::line(),
-            ),
-            _ => ("Pro 商业授权有效", P::green_soft(), P::green(), P::line()),
-        },
-        "grace_period" => (
-            "14 天宽限期中",
-            P::amber_soft(),
-            P::amber_text(),
-            P::amber_border(),
-        ),
-        "expired_fallback_community" => (
-            "已过期 · 平滑回退 Community",
-            P::subtle(),
-            P::ink2(),
-            P::line_strong(),
-        ),
-        _ => ("Community (AGPLv3)", P::subtle(), P::ink2(), P::line()),
-    };
-    let main_pill = st!(view(); px(px(10.0)), py(px(4.0)), rounded(px(R::FULL)), bg(bg), border_1, border_color(bd),
-        child(txt_sb(label.to_string(), T::MICRO, fg)));
-    if air_gapped {
-        let ag = st!(view(); px(px(10.0)), py(px(4.0)), rounded(px(R::FULL)), bg(P::accent_soft()), border_1, border_color(P::accent_border()),
-            child(txt_sb("纯内网气隙离线 (Air-Gapped)".to_string(), T::MICRO, P::accent())));
-        row!(6.0; main_pill, ag)
-    } else {
-        main_pill
-    }
-}
-
-fn cap_chip(label: &str, active: bool) -> View {
-    let (bg, fg, bd, mark) = if active {
-        (P::surface(), P::ink(), P::selection_border(), "✓")
-    } else {
-        (P::subtle(), P::ink3(), P::line(), "·")
-    };
-    st!(row!(6.0; txt_sb(mark.to_string(), T::MICRO, if active { P::accent() } else { P::ink3() }), txt_m(label.to_string(), T::MICRO, fg));
-        px(px(10.0)), py(px(6.0)), rounded(px(R::SM)), bg(bg), border_1, border_color(bd))
-}
-
-fn fmt_limit_num(limit: u64) -> String {
-    if limit >= 500_000 {
-        "500,000 次/月".into()
-    } else if limit == 1_500 {
-        "1,500 次/月".into()
-    } else {
-        format!("{limit} 次/月")
-    }
+pub fn fmt_limit_num(limit: u64) -> String {
+    format!("{} 次/月", fmt_u64_commas(limit))
 }
 
 pub fn render_license(state: OpsConsoleState) -> View {
+    let issue_btn = dynamic(move || {
+        let can_issue = state.has_perm("cfg_trust")
+            && state
+                .license_panel
+                .with(|p| p.as_ref().is_some_and(|x| x.can_issue));
+        if can_issue {
+            icon_action_btn(
+                "btnOpenIssueLicense",
+                TideIcon::Plus,
+                "签发 .oar-license",
+                V::Secondary,
+                true,
+                move || {
+                    state.issue_license_modal_open.set(true);
+                },
+            )
+        } else {
+            view()
+        }
+    });
+
     let body = dynamic(move || {
         let Some(panel) = state.license_panel.get() else {
-            return ops_empty("正在加载离线商业授权状态与官方推送中继配额…");
+            return ops_empty_state(
+                TideIcon::KeyRound,
+                "正在加载商业授权状态",
+                "正在验证本地 Ed25519 授权与推送中继配额…",
+            );
         };
+        let active_tab = state.license_tab.get();
+        let tabs = subtab_bar(vec![
+            subtab_btn(
+                "tab-lic-active",
+                "当前实例状态",
+                active_tab == "active",
+                None,
+                move || {
+                    state.license_tab.set("active".into());
+                },
+            ),
+            subtab_btn(
+                "tab-lic-issued",
+                "官方签发记录",
+                active_tab == "issued",
+                Some((panel.issued_licenses.len().to_string(), PillTone::Neutral)),
+                move || state.license_tab.set("issued".into()),
+            ),
+            subtab_btn(
+                "tab-lic-revoked",
+                "JTI 吊销黑名单",
+                active_tab == "revoked",
+                Some((panel.revoked_jtis.len().to_string(), PillTone::Neutral)),
+                move || state.license_tab.set("revoked".into()),
+            ),
+        ]);
+
+        let can_trust = state.has_perm("cfg_trust");
+        if active_tab == "issued" {
+            let mut tbl = ops_table(&[
+                ("级别 / 客户", 0.0),
+                ("JTI / 订单", 190.0),
+                ("有效期", 110.0),
+                ("状态", 90.0),
+                ("操作", 175.0),
+            ]);
+            if panel.issued_licenses.is_empty() {
+                tbl = tbl.child(ops_empty_state(
+                    TideIcon::KeyRound,
+                    "暂无官方签发记录",
+                    "配置官方签名私钥后可签发自托管 .oar-license 商业授权。",
+                ));
+            } else {
+                for item in &panel.issued_licenses {
+                    let blob_copy = item.license_blob.clone();
+                    let jti_rev = item.jti.clone();
+                    let revoked = item.revoked_at.is_some();
+                    let exp = item
+                        .expires_at
+                        .get(..10)
+                        .unwrap_or(&item.expires_at)
+                        .to_string();
+                    let short_jti = item.jti.get(..12).unwrap_or(&item.jti).to_string();
+                    let mut acts = ui_row(6.0).w(px(175.0));
+                    if !blob_copy.is_empty() {
+                        acts = acts.child(sec_btn(
+                            &format!("btnCopyLic-{short_jti}"),
+                            "复制密钥",
+                            move || {
+                                copy_with_toast(
+                                    state,
+                                    blob_copy.clone(),
+                                    "已复制 .oar-license 密钥",
+                                    "复制失败",
+                                );
+                            },
+                        ));
+                    }
+                    if can_trust && !revoked {
+                        acts = acts.child(danger_soft_btn(
+                            &format!("btnRevokeLic-{short_jti}"),
+                            "吊销",
+                            move || {
+                                state.license_revoke_reason_input.set(String::new());
+                                state.license_revoke_ticket_id.set(String::new());
+                                state.pending_revoke_jti.set(Some(jti_rev.clone()));
+                            },
+                        ));
+                    }
+                    tbl = tbl.child(
+                        ops_static_tr(10.0)
+                            .child(
+                                ui_col(1.0)
+                                    .flex_1()
+                                    .child(txt_m(
+                                        format!("{} · {}", item.tier, item.customer_name),
+                                        T::CAPTION,
+                                        P::ink(),
+                                    ))
+                                    .child(txt(item.customer_email.clone(), T::MICRO, P::ink3())),
+                            )
+                            .child(
+                                mono(
+                                    format!(
+                                        "{short_jti}… {}",
+                                        item.order_id.as_deref().unwrap_or("")
+                                    ),
+                                    T::MICRO,
+                                    P::ink2(),
+                                )
+                                .w(px(190.0)),
+                            )
+                            .child(mono(exp, T::MICRO, P::ink2()).w(px(110.0)))
+                            .child(view().w(px(90.0)).items_start().child(status_pill(
+                                if revoked { "已吊销" } else { "有效" },
+                                if revoked {
+                                    PillTone::Red
+                                } else {
+                                    PillTone::Green
+                                },
+                                true,
+                            )))
+                            .child(acts),
+                    );
+                }
+            }
+            return ui_col(14.0).child(tabs).child(tbl);
+        }
+
+        if active_tab == "revoked" {
+            let mut tbl = ops_table(&[
+                ("吊销 JTI", 260.0),
+                ("原因", 0.0),
+                ("推送中继同步状态", 190.0),
+            ]);
+            if panel.revoked_jtis.is_empty() {
+                tbl = tbl.child(ops_empty_state(
+                    TideIcon::CheckCircle,
+                    "当前无 JTI 吊销记录",
+                    "因退款、拒付或密钥泄漏吊销的授权会同步至推送中继黑名单。",
+                ));
+            } else {
+                for r in &panel.revoked_jtis {
+                    let sync_lbl = r
+                        .synced_to_relay_at
+                        .as_deref()
+                        .map(|s| format!("已同步 {}", s.get(..16).unwrap_or(s)))
+                        .unwrap_or_else(|| "仅本地黑名单".into());
+                    tbl = tbl.child(
+                        ops_static_tr(9.0)
+                            .child(mono(r.jti.clone(), T::MICRO, P::red()).w(px(260.0)))
+                            .child(txt(r.reason.clone(), T::CAPTION, P::ink()).flex_1())
+                            .child(mono(sync_lbl, T::MICRO, P::ink3()).w(px(190.0))),
+                    );
+                }
+            }
+            return ui_col(14.0).child(tabs).child(tbl);
+        }
+
+        // Active Instance License Tab
         let act = panel.active.clone();
         let tier_label = match act.effective_tier.as_str() {
             "self_hosted_business" => "Self-Hosted Business",
-            "push_relay_addon" => "官方手机推送中继扩容包（500k/月）",
+            "push_relay_addon" => "官方手机推送中继扩容包 (500k/月)",
             "self_hosted_pro" => "Self-Hosted Pro",
-            _ => "Community (AGPLv3)",
+            _ => "Community (AGPLv3 开源免费)",
         };
-        let source_label = match act.source.as_str() {
-            "env_file" => "环境变量文件 (OARCHAT_LICENSE_FILE)",
-            "env_key" => "环境变量密钥 (OARCHAT_LICENSE_KEY)",
-            "db" => "运维后台数据库安装",
-            _ => "未安装商业授权（AGPLv3 开源免费）",
+        let verify_error = act
+            .verify_error
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let pill = if verify_error.is_some() {
+            status_pill("授权验签异常 · Community", PillTone::Red, true)
+        } else {
+            match act.status.as_str() {
+                "valid" => status_pill("商业授权有效", PillTone::Green, true),
+                "grace_period" => status_pill("14 天宽限期中", PillTone::Amber, true),
+                "expired_fallback_community" => {
+                    status_pill("已过期 · 平滑回退 Community", PillTone::Neutral, false)
+                }
+                _ => status_pill("Community (AGPLv3)", PillTone::Neutral, true),
+            }
         };
         let expiry_str = act
             .expires_at
@@ -1508,7 +2899,7 @@ pub fn render_license(state: OpsConsoleState) -> View {
             .unwrap_or_else(|| "永久有效".into());
         let expiry_hint = if act.in_grace_period {
             format!(
-                "宽限期截至 {}",
+                "宽限截止 {}",
                 act.grace_ends_at
                     .as_deref()
                     .map(|s| s.get(..10).unwrap_or(s))
@@ -1519,30 +2910,206 @@ pub fn render_license(state: OpsConsoleState) -> View {
         } else {
             "永不锁定或删除工作区数据".into()
         };
+        let cust = act
+            .customer_name
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "AGPLv3 Self-Hosted".into());
+        let inst = act.instance_id.as_deref().unwrap_or("*");
 
-        let kpis = wrap!(10.0;
-            kpi_card("当前有效授权等级", tier_label.into(), source_label),
-            kpi_card("ID-Only 推送中继月额度", fmt_limit_num(act.capabilities.push_relay_monthly_limit), "UTC 自然月自动重置"),
-            kpi_card("授权有效期", expiry_str, &expiry_hint),
-            kpi_card("客户 / 实例标识", act.customer_name.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| "AGPLv3 Self-Hosted".into()), act.instance_id.as_deref().unwrap_or("*"))
-        );
+        let hero_head = ui_row(12.0)
+            .w_full()
+            .flex_wrap()
+            .justify_between()
+            .items_start()
+            .child(
+                ui_col(4.0)
+                    .child(
+                        ui_row(8.0)
+                            .flex_wrap()
+                            .child(txt_sb(tier_label, 17.0, P::ink()))
+                            .child(pill)
+                            .child(if act.air_gapped {
+                                status_pill("纯内网气隙离线", PillTone::Accent, false)
+                            } else {
+                                view()
+                            }),
+                    )
+                    .child(
+                        ui_row(6.0)
+                            .flex_wrap()
+                            .child(txt("客户：", T::CAPTION, P::ink3()))
+                            .child(txt_m(cust, T::CAPTION, P::ink()))
+                            .child(txt("· 实例标识：", T::CAPTION, P::ink3()))
+                            .child(mono(inst.to_string(), T::CAPTION, P::ink2()))
+                            .child(txt("· 推送中继月额度：", T::CAPTION, P::ink3()))
+                            .child(mono(
+                                fmt_limit_num(act.capabilities.push_relay_monthly_limit),
+                                T::CAPTION,
+                                P::ink(),
+                            )),
+                    ),
+            )
+            .child(
+                ui_col(2.0)
+                    .items_end()
+                    .child(txt("授权有效期", T::MICRO, P::ink3()))
+                    .child(mono(expiry_str, 15.0, P::ink()).font_weight(FontWeight::SEMIBOLD))
+                    .child(txt(expiry_hint, T::MICRO, P::ink3())),
+            );
 
-        let caps = wrap!(8.0;
-            cap_chip("官方 ID-Only 推送中继 50 万/月", act.capabilities.push_relay_monthly_limit >= 500_000),
-            cap_chip("单频道 Magic Link 外部访客", act.capabilities.magic_link_single_channel),
-            cap_chip("多频道外部访客", act.capabilities.magic_link_multi_channel),
-            cap_chip("ee/ 官方一键集成", act.capabilities.ee_integrations),
-            cap_chip("SAML 2.0 / OIDC SSO + SCIM", act.capabilities.sso_scim),
-            cap_chip("离职一键全令牌熔断", act.capabilities.offboarding_kill_switch),
-            cap_chip("SIEM 审计流导出", act.capabilities.siem_audit_export),
-            cap_chip("自定义白标登录页", act.capabilities.white_label_login),
-            cap_chip("纯内网气隙离线授权", act.capabilities.air_gapped_offline)
-        );
+        // Push Relay Meter & Notice — unify bar denominator and displayed quota cap
+        let used_c = panel
+            .latest_relay_notice
+            .as_ref()
+            .map_or(0u64, |n| n.used_count.max(0) as u64);
+        let cap_u64 = if act.capabilities.push_relay_monthly_limit > 0 {
+            act.capabilities.push_relay_monthly_limit
+        } else {
+            panel
+                .latest_relay_notice
+                .as_ref()
+                .map_or(1, |n| n.limit_count.max(1) as u64)
+        };
+        let frac = (used_c as f32 / cap_u64 as f32).clamp(0.0, 1.0);
+        let mut relay_card = subtle_card(14.0, 8.0)
+            .child(
+                ui_row(8.0)
+                    .w_full()
+                    .justify_between()
+                    .child(txt_sb(
+                        "官方 ID-Only 推送中继与免费社区推送状态",
+                        T::CAPTION,
+                        P::ink(),
+                    ))
+                    .child(ghost_btn(
+                        "btnLicGotoPush",
+                        "配置推送模式 →",
+                        move || {
+                            state.navigate_config_domain("push");
+                        },
+                    )),
+            )
+            .child(progress_meter(
+                format!("已用 {} 次", fmt_u64_commas(used_c)),
+                format!("上限 {}", fmt_limit_num(cap_u64)),
+                frac,
+            ))
+            .child(mono(
+                format!(
+                    "派发模式：{} · 中继地址：{} · 实例 ID：{}",
+                    panel.push_delivery_mode,
+                    if panel.push_relay_url.is_empty() {
+                        "未配置"
+                    } else {
+                        &panel.push_relay_url
+                    },
+                    if panel.push_relay_instance_id.is_empty() {
+                        "未配置"
+                    } else {
+                        &panel.push_relay_instance_id
+                    }
+                ),
+                T::MICRO,
+                P::ink3(),
+            ));
+        if let Some(ref notice) = panel.latest_relay_notice {
+            let warn_txt = format!(
+                "本月 ({}) 官方 ID-Only 推送中继免费额度已达上限（{} / {} 次），重置时间：{}。成员登录、实时聊天、浏览器 VAPID Web Push 与 Android UnifiedPush（ntfy）均不受任何影响。",
+                notice.year_month,
+                notice.used_count,
+                notice.limit_count,
+                notice.reset_at.as_deref().unwrap_or("下个 UTC 自然月 1 日"),
+            );
+            relay_card = relay_card.child(
+                view()
+                    .p(px(10.0))
+                    .rounded(px(R::SM))
+                    .bg(P::amber_soft())
+                    .border_1()
+                    .border_color(P::amber_border())
+                    .child(txt(warn_txt, T::CAPTION, P::amber_text()).line_height(px(19.0))),
+            );
+        }
 
-        let mut hero = st!(subtle_box(16.0, 12.0);
-            child(row!(10.0; txt_sb("当前实例离线验签状态 (Ed25519 · 零外网回传)", T::SUBHEAD, P::ink()), license_status_pill(&act.status, &act.effective_tier, act.air_gapped)).justify_between()),
-            child(kpis),
-            child(caps)
+        // 3-Column Capability Matrix
+        let caps = ui_row(8.0)
+            .w_full()
+            .flex_wrap()
+            .child(cap_tile(
+                "官方 ID-Only 推送中继 50 万/月",
+                "移动推送",
+                act.capabilities.push_relay_monthly_limit >= 500_000,
+            ))
+            .child(cap_tile(
+                "单频道 Magic Link 外部访客",
+                "协作扩展",
+                act.capabilities.magic_link_single_channel,
+            ))
+            .child(cap_tile(
+                "多频道外部访客协作",
+                "协作扩展",
+                act.capabilities.magic_link_multi_channel,
+            ))
+            .child(cap_tile(
+                "ee/ 官方一键企业集成",
+                "协作扩展",
+                act.capabilities.ee_integrations,
+            ))
+            .child(cap_tile(
+                "SAML 2.0 / OIDC SSO + SCIM",
+                "企业身份",
+                act.capabilities.sso_scim,
+            ))
+            .child(cap_tile(
+                "离职一键全令牌熔断",
+                "安全治理",
+                act.capabilities.offboarding_kill_switch,
+            ))
+            .child(cap_tile(
+                "SIEM 审计流导出",
+                "安全治理",
+                act.capabilities.siem_audit_export,
+            ))
+            .child(cap_tile(
+                "自定义白标登录页",
+                "品牌定制",
+                act.capabilities.white_label_login,
+            ))
+            .child(cap_tile(
+                "纯内网气隙离线授权",
+                "离线部署",
+                act.capabilities.air_gapped_offline,
+            ));
+
+        let mut hero = surface_card().p(px(18.0)).gap(px(14.0)).child(hero_head);
+        if let Some(verr) = verify_error {
+            hero = hero.child(
+                ui_row(8.0)
+                    .test_id("ops-license-verify-error")
+                    .w_full()
+                    .p(px(12.0))
+                    .rounded(px(R::SM))
+                    .bg(P::red_soft())
+                    .border_1()
+                    .border_color(P::danger_border())
+                    .child(tide_icon(TideIcon::AlertTriangle, 14.5, P::red()))
+                    .child(
+                        ui_col(2.0)
+                            .flex_1()
+                            .child(txt_sb(
+                                "商业授权验签失败（已自动平滑回退至 Community）",
+                                T::CAPTION,
+                                P::red(),
+                            ))
+                            .child(mono(verr.to_string(), T::MICRO, P::red())),
+                    ),
+            );
+        }
+        hero = hero.child(relay_card).child(
+            ui_col(8.0)
+                .child(txt_sb("当前实例授权能力矩阵", T::CAPTION, P::ink2()))
+                .child(caps),
         );
         if let Some(ref jti) = act.jti {
             hero = hero.child(mono(
@@ -1555,47 +3122,18 @@ pub fn render_license(state: OpsConsoleState) -> View {
                 P::ink3(),
             ));
         }
-        if let Some(ref err) = act.verify_error {
-            hero = hero.child(st!(view(); p(px(10.0)), rounded(px(R::SM)), bg(P::amber_soft()), border_1, border_color(P::amber_border()),
-                child(txt(format!("授权验签异常（已安全回退 Community，数据未受影响）：{err}"), T::MICRO, P::amber_text()))));
-        }
 
-        // Push relay quota & Apple 4.5.4 compliant admin notice strip
-        let relay_info = format!(
-            "当前推送派发模式：{} · 中继地址：{} · 实例标识：{}",
-            panel.push_delivery_mode,
-            if panel.push_relay_url.is_empty() {
-                "未配置"
-            } else {
-                &panel.push_relay_url
-            },
-            if panel.push_relay_instance_id.is_empty() {
-                "未配置"
-            } else {
-                &panel.push_relay_instance_id
-            },
-        );
-        let mut relay_box = st!(subtle_box(14.0, 8.0);
-            child(txt_sb("官方 ID-Only 推送中继与免费社区推送状态", T::SUBHEAD, P::ink())),
-            child(mono(relay_info, T::MICRO, P::ink2()))
-        );
-        if let Some(ref notice) = panel.latest_relay_notice {
-            let warn_txt = format!(
-                "本月 ({}) 官方 ID-Only 推送中继免费额度已达上限（{} / {} 次），重置时间：{}。成员登录、实时聊天、浏览器 VAPID Web Push 与 Android UnifiedPush（ntfy）均不受任何影响。",
-                notice.year_month,
-                notice.used_count,
-                notice.limit_count,
-                notice.reset_at.as_deref().unwrap_or("下个 UTC 自然月 1 日"),
-            );
-            relay_box = relay_box.child(st!(view(); p(px(10.0)), rounded(px(R::SM)), bg(P::amber_soft()), border_1, border_color(P::amber_border()),
-                child(txt(warn_txt, T::CAPTION, P::amber_text()).line_height(px(19.0)))));
-        }
-
-        // Self-hosted install / remove card
-        let can_cfg = state.has_perm("cfg");
-        let install_card = if can_cfg {
+        // Offline Install Card (Remove button shown ONLY when a DB license is installed!)
+        let install_card = if can_trust {
             let on_install = move || {
-                let blob = state.license_install_blob_input.get().trim().to_string();
+                if state.mutation_busy.get_untracked() {
+                    return;
+                }
+                let blob = state
+                    .license_install_blob_input
+                    .get_untracked()
+                    .trim()
+                    .to_string();
                 if blob.is_empty() {
                     return state
                         .show_toast("请先粘贴 .oar-license 授权文本", OpsToastTone::Warning);
@@ -1605,12 +3143,12 @@ pub fn render_license(state: OpsConsoleState) -> View {
                     "/ops/v1/license",
                     to_val(OpsInstallLicenseRequest {
                         license_blob: blob,
-                        ticket_id: state.config_ticket_id.get(),
+                        ticket_id: "OPS-LICENSE".into(),
                         reason: "运维后台导入 .oar-license 商业授权".into(),
                     }),
                     "离线商业授权已通过 Ed25519 验签并激活",
                     OpsToastTone::Success,
-                    Some(state.license_install_blob_input),
+                    vec![state.license_install_blob_input],
                 );
             };
             let on_remove = move || {
@@ -1620,392 +3158,1816 @@ pub fn render_license(state: OpsConsoleState) -> View {
                     "确认移除",
                     "已移除商业授权并平滑回退至 AGPLv3 Community");
             };
-            let btns = wrap!(8.0;
-                dynamic(move || pri_btn(state, "btnInstallLicense", "离线验签并激活授权", on_install)),
-                danger_btn("btnRemoveLicense", "移除后台安装的授权", on_remove)
-            );
-            st!(subtle_box(14.0, 10.0);
-                child(txt_sb("导入 / 更新 .oar-license 商业授权（100% 本地离线验签）", T::SUBHEAD, P::ink())),
-                child(txt("支持粘贴完整 OARLIC1.<payload>.<signature> 字符串或含注释的 .oar-license 文件内容；也可直接通过环境变量 OARCHAT_LICENSE_FILE 挂载以适配纯内网气隙环境。", T::CAPTION, P::ink2()).line_height(px(19.0))),
-                child(fld("商业授权文本 (.oar-license)", "ops-license-blob-input", state.license_install_blob_input, "OARLIC1....")),
-                child(btns)
-            )
+            let mut action_row =
+                ui_row(10.0)
+                    .w_full()
+                    .flex_wrap()
+                    .justify_between()
+                    .child(dynamic(move || {
+                        let busy = state.mutation_busy.get();
+                        let var = if state.has_blocking_overlay() {
+                            V::Secondary
+                        } else {
+                            V::Primary
+                        };
+                        oarchat_action_button(
+                            "btnInstallLicense",
+                            None,
+                            if busy {
+                                "验签激活中…"
+                            } else {
+                                "离线验签并激活授权"
+                            },
+                            var,
+                            ViewportProfile::default(),
+                            !busy,
+                            false,
+                            false,
+                            on_install,
+                        )
+                    }));
+            if act.source == "db" {
+                action_row = action_row.child(danger_soft_btn(
+                    "btnRemoveLicense",
+                    "移除后台安装的授权",
+                    on_remove,
+                ));
+            }
+            surface_card()
+                .w_full()
+                .max_w(px(820.0))
+                .p(px(18.0))
+                .gap(px(12.0))
+                .child(txt_sb("导入或更新 .oar-license 商业授权（100% 本地离线验签）", T::SUBHEAD, P::ink()))
+                .child(txt(
+                    "支持粘贴完整 OARLIC1.<payload>.<signature> 字符串；纯内网气隙环境亦可通过环境变量 OARCHAT_LICENSE_FILE 挂载。",
+                    T::CAPTION,
+                    P::ink2(),
+                ))
+                .child(multiline_inp("ops-license-blob-input", state.license_install_blob_input, "OARLIC1....", false))
+                .child(action_row)
         } else {
             view()
         };
 
-        let mut page_col = ui_col(14.0)
-            .child(hero)
-            .child(relay_box)
-            .child(install_card);
-
-        // Official issuance section (visible when official signing key configured)
-        if can_cfg && panel.can_issue {
-            let on_issue = move || {
-                let name = state.license_issue_customer_name.get().trim().to_string();
-                let email = state.license_issue_customer_email.get().trim().to_string();
-                if name.is_empty() || email.is_empty() {
-                    return state.show_toast("请填写客户名称与客户邮箱", OpsToastTone::Warning);
-                }
-                let days = state
-                    .license_issue_days
-                    .get()
-                    .trim()
-                    .parse::<i64>()
-                    .unwrap_or(365)
-                    .clamp(1, 3650);
-                let req = OpsIssueLicenseRequest {
-                    tier: state.license_issue_tier.get().trim().to_string(),
-                    instance_id: state.license_issue_instance_id.get().trim().to_string(),
-                    customer_name: name,
-                    customer_email: email,
-                    duration_days: Some(days),
-                    grace_days: Some(14),
-                    air_gapped: state.license_issue_air_gapped.get(),
-                    order_id: None,
-                    ticket_id: state.config_ticket_id.get(),
-                    reason: "官方管理员签发 .oar-license".into(),
-                };
-                state.mutate(
-                    "POST",
-                    "/ops/v1/license/issue",
-                    to_val(&req),
-                    "已签发新的 Ed25519 .oar-license 商业授权",
-                    OpsToastTone::Success,
-                    None,
-                );
-            };
-            let form_fields = flds!(10.0;
-                ("授权等级 (push_relay_addon | self_hosted_pro | self_hosted_business)", "ops-lic-tier", state.license_issue_tier, "push_relay_addon"),
-                ("绑定实例 ID（留空或 * 表示不限）", "ops-lic-inst", state.license_issue_instance_id, "*"),
-                ("客户 / 团队名称", "ops-lic-cname", state.license_issue_customer_name, "Acme Corp"),
-                ("客户邮箱", "ops-lic-cemail", state.license_issue_customer_email, "ops@acme.dev"),
-                ("有效天数 (默认 365)", "ops-lic-days", state.license_issue_days, "365"),
-            );
-            let issue_card = st!(subtle_box(14.0, 10.0);
-                child(txt_sb("官方侧：签发新的 .oar-license (Ed25519)", T::SUBHEAD, P::ink())),
-                child(form_fields),
-                child(toggle_row("允许纯内网气隙离线模式 (air_gapped)", "ops-lic-airgapped", state.license_issue_air_gapped)),
-                child(sec_btn("btnIssueLicense", "签发 .oar-license", on_issue))
-            );
-            page_col = page_col.child(issue_card);
-        }
-
-        if !panel.issued_licenses.is_empty() {
-            let hdr_t = ops_table(&[
-                ("级别 / 客户", 0.0),
-                ("JTI / 订单", 180.0),
-                ("有效期", 110.0),
-                ("状态", 100.0),
-                ("操作", 180.0),
-            ]);
-            let table = panel.issued_licenses.iter().fold(hdr_t, |acc, item| {
-                let blob_copy = item.license_blob.clone();
-                let jti_rev = item.jti.clone();
-                let revoked = item.revoked_at.is_some();
-                let exp = item.expires_at.get(..10).unwrap_or(&item.expires_at).to_string();
-                let short_jti = item.jti.get(..12).unwrap_or(&item.jti).to_string();
-                let mut acts = ui_row(6.0).w(px(180.0));
-                if !blob_copy.is_empty() {
-                    acts = acts.child(sec_btn(&format!("btnCopyLic-{short_jti}"), "复制密钥", move || {
-                        copy_with_toast(state, blob_copy.clone(), "已复制 .oar-license 密钥", "复制失败");
-                    }));
-                }
-                if can_cfg && !revoked {
-                    acts = acts.child(danger_btn(&format!("btnRevokeLic-{short_jti}"), "吊销", move || {
-                        state.license_revoke_reason_input.set(String::new());
-                        state.pending_revoke_jti.set(Some(jti_rev.clone()));
-                    }));
-                }
-                let row_v = st!(ui_row(10.0); px(px(12.0)), py(px(10.0)), border_b_1, border_color(P::line()),
-                    child(col!(2.0; txt_m(format!("{} · {}", item.tier, item.customer_name), T::CAPTION, P::ink()), txt(item.customer_email.clone(), T::MICRO, P::ink3())).flex_1()),
-                    child(mono(format!("{short_jti}… {}", item.order_id.as_deref().unwrap_or("")), T::MICRO, P::ink2()).w(px(180.0))),
-                    child(mono(exp, T::MICRO, P::ink2()).w(px(110.0))),
-                    child(oarchat_badge(if revoked { "已吊销" } else { "有效" }, false).w(px(100.0))),
-                    child(acts)
-                );
-                acc.child(row_v)
-            });
-            page_col = page_col
-                .child(col!(8.0; txt_sb("已签发自托管商业授权记录", T::SUBHEAD, P::ink()), table));
-        }
-
-        if !panel.revoked_jtis.is_empty() {
-            let hdr_r = ops_table(&[
-                ("吊销 JTI", 260.0),
-                ("原因", 0.0),
-                ("推送中继同步状态", 180.0),
-            ]);
-            let rtable = panel.revoked_jtis.iter().fold(hdr_r, |acc, r| {
-                let sync_lbl = r
-                    .synced_to_relay_at
-                    .as_deref()
-                    .map(|s| format!("已同步 {}", s.get(..16).unwrap_or(s)))
-                    .unwrap_or_else(|| "仅本地黑名单".into());
-                acc.child(st!(ui_row(10.0); px(px(12.0)), py(px(9.0)), border_b_1, border_color(P::line()),
-                    child(mono(r.jti.clone(), T::MICRO, P::red()).w(px(260.0))),
-                    child(txt(r.reason.clone(), T::CAPTION, P::ink()).flex_1()),
-                    child(mono(sync_lbl, T::MICRO, P::ink3()).w(px(180.0)))
-                ))
-            });
-            page_col = page_col.child(
-                col!(8.0; txt_sb("退款 / 拒付 JTI 吊销黑名单", T::SUBHEAD, P::ink()), rtable),
-            );
-        }
-
-        page_col
+        ui_col(14.0).child(tabs).child(hero).child(install_card)
     });
 
-    st!(ops_page("离线商业授权与 ID-Only 推送中继", "管理 AGPLv3 免费 1,500 条/月与可选 $9/月官方 ID-Only 推送中继扩容包（.oar-license 本地离线验签、14 天宽限平滑回退与 JTI 吊销同步）", 14.0);
-        child(body))
+    page_shell(
+        "离线商业授权与 ID-Only 推送中继",
+        "管理 AGPLv3 免费 1,500 条/月与可选官方 ID-Only 推送中继扩容包（.oar-license 本地离线验签、14 天宽限平滑回退与 JTI 吊销同步）。",
+        Some(view().child(issue_btn)),
+        view().child(body),
+    )
+}
+
+/* ============================================================================
+8. Staff Admins & Immutable Audit Logs — 3 Sub-Tabs + Search + Modal Create
+============================================================================ */
+fn render_operator_row(state: OpsConsoleState, op: &OperatorInfo) -> View {
+    let deact = op.deactivated_at.is_some();
+    let is_self = state
+        .session
+        .with(|s| s.as_ref().is_some_and(|x| x.operator.id == op.id));
+    let can_staff = state.has_perm("staff");
+
+    let info = ui_col(1.0)
+        .flex_1()
+        .min_w(px(200.0))
+        .child(
+            ui_row(6.0)
+                .child(txt_m(
+                    format!("{} ({})", op.display_name, op.email),
+                    T::CAPTION,
+                    P::ink(),
+                ))
+                .child(if is_self {
+                    status_pill("当前登录", PillTone::Accent, false)
+                } else {
+                    view()
+                }),
+        )
+        .child(mono(
+            format!(
+                "角色: {} · 最近登录 IP: {}",
+                op.role,
+                op.last_login_ip.as_deref().unwrap_or("-")
+            ),
+            T::MICRO,
+            P::ink3(),
+        ));
+
+    let role_ctrl = if can_staff && !is_self {
+        let id_r = op.id.clone();
+        let em_r = op.email.clone();
+        let cur_role = op.role.clone();
+        seg_control(
+            &format!("op-role-{}", op.id),
+            &[
+                ("owner", "OWNER"),
+                ("sre", "SRE"),
+                ("support", "SUPPORT"),
+                ("auditor", "AUDITOR"),
+            ],
+            &op.role,
+            move |nr| {
+                if nr == cur_role {
+                    return;
+                }
+                let pl = to_val(OpsPatchOperatorRequest {
+                    role: Some(nr.into()),
+                    deactivated: None,
+                });
+                confirm!(state, true, "PATCH", format!("/ops/v1/operators/{id_r}"), pl;
+                    format!("确认变更运维员角色为 {}", nr.to_ascii_uppercase()),
+                    format!("将修改 {em_r} 的 RBAC 角色为 {}。", nr.to_ascii_uppercase()),
+                    "确认变更", "运维员角色已通过 PATCH 更新");
+            },
+        )
+    } else {
+        status_pill(op.role.to_ascii_uppercase(), PillTone::Accent, false)
+    };
+
+    let mfa_pill = if op.mfa_enabled {
+        status_pill("TOTP 已绑定", PillTone::Green, true)
+    } else {
+        status_pill("待绑定 MFA", PillTone::Amber, true)
+    };
+
+    let status_act = if is_self {
+        view().child(txt("自我保护", T::MICRO, P::ink3()))
+    } else if can_staff {
+        let (idd, emd) = (op.id.clone(), op.email.clone());
+        let tid = format!("btn-op-toggle-{}", op.id);
+        let on_tog = move || {
+            let bv = to_val(OpsPatchOperatorRequest {
+                role: None,
+                deactivated: Some(!deact),
+            });
+            let ep = format!("/ops/v1/operators/{idd}");
+            if deact {
+                mut_info(state, "PATCH", &ep, bv, "运维员账号已重新启用");
+            } else {
+                confirm!(state, true, "PATCH", ep, bv;
+                    "确认停用官方运维员", format!("停用后 {emd} 将立即失去 Ops Console 登录与审计权限。"), "确认停用", "运维员账号已停用");
+            }
+        };
+        if deact {
+            sec_btn(&tid, "重新启用", on_tog)
+        } else {
+            danger_soft_btn(&tid, "停用", on_tog)
+        }
+    } else {
+        status_pill(
+            if deact { "已停用" } else { "正常" },
+            if deact {
+                PillTone::Red
+            } else {
+                PillTone::Green
+            },
+            true,
+        )
+    };
+
+    ops_static_tr(10.0)
+        .test_id(&format!("ops-operator-row-{}", op.id))
+        .justify_between()
+        .flex_wrap()
+        .child(info)
+        .child(
+            ui_row(10.0)
+                .flex_wrap()
+                .child(role_ctrl)
+                .child(mfa_pill)
+                .child(status_act),
+        )
+}
+
+fn render_audit_row(state: OpsConsoleState, e: &OpsAuditLogItem) -> View {
+    let item = e.clone();
+    let ts = short_ts(&e.created_at);
+    let r = ops_tr("", 10.0, move || {
+        state
+            .active_drawer
+            .set(Some(OpsDrawer::AuditItem(Box::new(item.clone()))));
+    });
+    let act_col = ui_col(1.0).w(px(230.0)).child(
+        mono(
+            format!("{} [{}]", e.action, e.ticket_id),
+            T::MICRO,
+            P::accent(),
+        )
+        .font_weight(FontWeight::MEDIUM),
+    );
+    let op_col = ui_col(1.0)
+        .w(px(165.0))
+        .child(txt(e.operator_email.clone(), T::MICRO, P::ink2()))
+        .child(mono(
+            e.peer_ip.clone().unwrap_or_else(|| "-".into()),
+            10.5,
+            P::ink3(),
+        ));
+    r.child(act_col)
+        .child(op_col)
+        .child(
+            txt(
+                format!("{} — {}", e.target_id, e.reason),
+                T::MICRO,
+                P::ink(),
+            )
+            .flex_1(),
+        )
+        .child(mono(ts, T::MICRO, P::ink3()).w(px(160.0)))
+}
+
+pub(crate) fn create_operator_button_variant(state: OpsConsoleState) -> V {
+    if state.has_blocking_overlay() {
+        V::Secondary
+    } else {
+        V::Primary
+    }
 }
 
 pub fn render_staff_admins(state: OpsConsoleState) -> View {
-    let ops_v = perm_when(state, "staff_read", move || {
-        view().child(dynamic(move || {
-            state.operators.with(|ops| {
-                let hdr = st!(view(); px(px(12.0)), py(px(8.0)), bg(P::subtle()), border_b_1, border_color(P::line()),
-                    child(txt_sb(format!("官方运维团队 ({} 人)", ops.len()), T::SUBHEAD, P::ink())));
-                let sh = st!(view(); flex_col, rounded(px(R::MD)), border_1, border_color(P::line()), overflow_hidden, child(hdr));
-                ops.iter().fold(sh, |acc, op| acc.child(render_operator_row(state, op)))
-            })
-        }))
-    });
-    let on_create = move || {
-        let req = OpsCreateOperatorRequest {
-            email: state.new_operator_email.get().trim().to_string(),
-            display_name: state.new_operator_name.get().trim().to_string(),
-            password: state.new_operator_password.get(),
-            role: state.new_operator_role.get().trim().to_string(),
-        };
-        if req.email.is_empty() || req.display_name.is_empty() || req.password.len() < 8 {
-            return state.show_toast("请填写邮箱、姓名和至少 8 位初始密码", OpsToastTone::Warning);
+    let add_op_btn = dynamic(move || {
+        if state.has_perm("staff") && state.staff_tab.get() == "team" {
+            let var = create_operator_button_variant(state);
+            icon_action_btn(
+                "btnOpenCreateOperator",
+                TideIcon::UserPlus,
+                "新增运维员",
+                var,
+                true,
+                move || {
+                    state.create_operator_modal_open.set(true);
+                },
+            )
+        } else {
+            view()
         }
-        mut_ok(
-            state,
-            "POST",
-            "/ops/v1/operators",
-            to_val(&req),
-            "已创建新运维员账号",
-        );
-        for s in [
-            state.new_operator_email,
-            state.new_operator_name,
-            state.new_operator_password,
-        ] {
-            s.set(String::new());
+    });
+
+    let resolve_staff_tab = move || -> &'static str {
+        let has_audit = state.has_perm("audit_read");
+        let has_staff = state.has_perm("staff_read");
+        match state.staff_tab.get().as_str() {
+            "audit" if has_audit => "audit",
+            "team" if has_staff => "team",
+            "mfa" => "mfa",
+            _ if has_audit => "audit",
+            _ if has_staff => "team",
+            _ => "mfa",
         }
     };
-    let create_v = perm_when(state, "staff", move || {
-        let inputs = wrap!(8.0;
-            fld("管理员邮箱", "ops-new-op-email", state.new_operator_email, "sre@oarchat.com"),
-            fld("显示名称", "ops-new-op-name", state.new_operator_name, "SRE Engineer"),
-            sec_fld("初始密码（至少 8 位）", "ops-new-op-password", state.new_operator_password, "输入初始密码…"),
-            fld("角色 (owner | sre | support | auditor)", "ops-new-op-role", state.new_operator_role, "sre"));
-        let cbtn =
-            dynamic(move || pri_btn(state, "btnCreateOperator", "创建运维员账号", on_create));
-        st!(subtle_box(14.0, 10.0); child(txt_sb("新增官方运维员 (POST /ops/v1/operators)", T::SUBHEAD, P::ink())), child(inputs), child(cbtn))
+
+    let tabs = dynamic(move || {
+        let logs_n = state.audit_logs.with(Vec::len);
+        let ops_n = state.operators.with(Vec::len);
+        let has_audit = state.has_perm("audit_read");
+        let has_staff = state.has_perm("staff_read");
+        let active_tab = resolve_staff_tab();
+
+        let mut tab_items = Vec::new();
+        if has_audit {
+            tab_items.push(subtab_btn(
+                "tab-staff-audit",
+                "不可变审计日志",
+                active_tab == "audit",
+                Some((logs_n.to_string(), PillTone::Neutral)),
+                move || state.staff_tab.set("audit".into()),
+            ));
+        }
+        if has_staff {
+            tab_items.push(subtab_btn(
+                "tab-staff-team",
+                "运维团队与 RBAC",
+                active_tab == "team",
+                Some((ops_n.to_string(), PillTone::Neutral)),
+                move || state.staff_tab.set("team".into()),
+            ));
+        }
+        tab_items.push(subtab_btn(
+            "tab-staff-mfa",
+            "我的安全与 MFA",
+            active_tab == "mfa",
+            None,
+            move || {
+                state.staff_tab.set("mfa".into());
+            },
+        ));
+        subtab_bar(tab_items)
     });
-    let logs_v = dynamic(move || {
-        state.audit_logs.with(|logs| {
-            let t = ops_table(&[
-                ("动作 / 工单", 200.0),
-                ("操作员", 160.0),
-                ("目标 / 说明", 0.0),
-                ("时间", 150.0),
-            ]);
-            if logs.is_empty() {
-                t.child(ops_empty("暂无运维审计日志"))
+
+    // Outer dynamic depends ONLY on `active_tab`, keeping `ops-audit-search` mounted across keystrokes!
+    let pane = dynamic(move || match resolve_staff_tab() {
+        "team" => view().child(dynamic(move || {
+            let ops = state.operators.get();
+            let mut card = surface_card().child(card_header(
+                TideIcon::Users,
+                format!("官方运维团队 ({} 人)", ops.len()),
+                None,
+            ));
+            if ops.is_empty() {
+                card = card.child(ops_empty_state(
+                    TideIcon::Users,
+                    "暂无运维人员记录",
+                    "点击右上角「新增运维员」创建团队账号。",
+                ));
             } else {
-                logs.iter()
-                    .take(50)
-                    .fold(t, |acc, e| acc.child(render_audit_row(state, e)))
+                for op in &ops {
+                    card = card.child(render_operator_row(state, op));
+                }
             }
-        })
+            card
+        })),
+        "mfa" => render_mfa_box(state, false),
+        _ => {
+            let cat_seg = dynamic(move || {
+                let cat = state.audit_category_filter.get();
+                seg_control(
+                    "audit-cat",
+                    &[
+                        ("all", "全部"),
+                        ("config.", "配置变更"),
+                        ("workspace.", "租户治理"),
+                        ("user.", "用户救援"),
+                        ("security", "安全风控"),
+                    ],
+                    &cat,
+                    move |k| state.audit_category_filter.set(k.to_string()),
+                )
+            });
+            let toolbar = ui_row(10.0)
+                .w_full()
+                .flex_wrap()
+                .justify_between()
+                .child(search_bar(
+                    "ops-audit-search",
+                    state.audit_search_query,
+                    "按动作、工单号、操作员或变更说明检索…",
+                ))
+                .child(cat_seg);
+            let table_v = dynamic(move || {
+                let logs = state.audit_logs.get();
+                let cat = state.audit_category_filter.get();
+                let q = state.audit_search_query.get().trim().to_lowercase();
+                let matched: Vec<&OpsAuditLogItem> = logs
+                    .iter()
+                    .filter(|e| matches_audit_category(&cat, &e.action))
+                    .filter(|e| {
+                        q.is_empty()
+                            || [
+                                e.action.as_str(),
+                                e.ticket_id.as_str(),
+                                e.operator_email.as_str(),
+                                e.target_id.as_str(),
+                                e.reason.as_str(),
+                            ]
+                            .iter()
+                            .any(|s| s.to_lowercase().contains(&q))
+                    })
+                    .collect();
+                let total = matched.len();
+                let filtered: Vec<&OpsAuditLogItem> = matched.into_iter().take(60).collect();
+                let shown = filtered.len();
+                let mut tbl = ops_table(&[
+                    ("动作 / 工单", 230.0),
+                    ("操作员 / IP", 165.0),
+                    ("目标 / 变更说明", 0.0),
+                    ("时间", 160.0),
+                ]);
+                if filtered.is_empty() {
+                    tbl = tbl.child(ops_empty_state(
+                        TideIcon::FileText,
+                        "暂无匹配的审计日志",
+                        "尝试清空检索关键词或切换动作分类。",
+                    ));
+                } else {
+                    for e in filtered {
+                        tbl = tbl.child(render_audit_row(state, e));
+                    }
+                    if total > shown {
+                        tbl = tbl.child(table_truncation_footer(shown, total));
+                    }
+                }
+                tbl
+            });
+            ui_col(12.0).child(toolbar).child(table_v)
+        }
     });
-    st!(ops_page("官方运维人员与不可变审计日志", "管理内部 RBAC 运维人员账号、绑定 TOTP MFA，并检视全部带工单号的不可变审计记录", 14.0);
-        child(render_mfa_box(state, false)), child(ops_v), child(create_v), child(logs_v))
+
+    let (title, desc) = if !state.has_perm("audit_read") && !state.has_perm("staff_read") {
+        (
+            "我的安全与 MFA",
+            "查看当前运维员账号信息与管理个人 TOTP 双因素认证。",
+        )
+    } else {
+        (
+            "运维人员与不可变审计",
+            "检视全量带工单号与变更 Diff 的不可变审计日志，管理内部 RBAC 运维人员账号与个人 TOTP 双因素认证。",
+        )
+    };
+    page_shell(
+        title,
+        desc,
+        Some(view().child(add_op_btn)),
+        ui_col(14.0).child(tabs).child(pane),
+    )
 }
 
+/* ============================================================================
+Command Palette (⌘K) — Categorized Routes, Config Domains & Quick Commands
+============================================================================ */
 pub fn render_cmd_palette(state: OpsConsoleState) -> View {
     let list_v = dynamic(move || {
         let q = state.cmd_query.get().trim().to_lowercase();
         let mut list = ui_col(4.0);
+        let mut route_rows = Vec::new();
         for route in OpsRoute::ALL {
             if !state.has_perm(route.read_perm()) {
                 continue;
             }
-            let lbl = format!("跳转 · {} ({})", route.label(), route.path());
+            let lbl = format!("{} ({})", route.label(), route.path());
             if q.is_empty() || lbl.to_lowercase().contains(&q) {
-                let r = ui_pressable("", move || {
-                    state.cmd_palette_open.set(false);
-                    state.navigate(route);
-                });
-                list = list.child(st!(r; px(px(10.0)), py(px(8.0)), rounded(px(R::SM)), bg(P::subtle()), hover(|s| s.bg(P::well())), child(txt(lbl, T::CAPTION, P::ink()))));
+                route_rows.push(
+                    ui_pressable("", move || {
+                        state.cmd_palette_open.set(false);
+                        state.navigate(route);
+                    })
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(R::SM))
+                    .hover(|s| s.bg(P::accent_soft()))
+                    .child(txt_m(route.label(), T::CAPTION, P::ink()))
+                    .child(mono(route.path(), T::MICRO, P::ink3())),
+                );
+            }
+        }
+        if !route_rows.is_empty() {
+            list = list.child(view().px(px(10.0)).pt(px(4.0)).child(txt_sb(
+                "跳转视图",
+                T::MICRO,
+                P::ink3(),
+            )));
+            for r in route_rows {
+                list = list.child(r);
+            }
+        }
+        if state.has_perm("cfg_read") {
+            let mut dom_rows = Vec::new();
+            let featured = ["mail", "storage", "billing", "release"];
+            for &(k, _) in &CONFIG_DOMAINS {
+                let m = config_domain_meta(k);
+                let show = if q.is_empty() {
+                    featured.contains(&k)
+                } else {
+                    k.contains(&q)
+                        || m.title.to_lowercase().contains(&q)
+                        || m.desc.to_lowercase().contains(&q)
+                };
+                if show {
+                    dom_rows.push(
+                        ui_pressable(&format!("ops-cmd-cfg-{k}"), move || {
+                            state.cmd_palette_open.set(false);
+                            state.navigate_config_domain(k);
+                        })
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(R::SM))
+                        .hover(|s| s.bg(P::accent_soft()))
+                        .child(txt_m(format!("配置域 · {}", m.title), T::CAPTION, P::ink()))
+                        .child(mono(
+                            format!("/config/{k}"),
+                            T::MICRO,
+                            P::ink3(),
+                        )),
+                    );
+                }
+            }
+            if !dom_rows.is_empty() {
+                list = list.child(view().px(px(10.0)).pt(px(6.0)).child(txt_sb(
+                    if q.is_empty() {
+                        "常用配置域"
+                    } else {
+                        "动态配置域"
+                    },
+                    T::MICRO,
+                    P::ink3(),
+                )));
+                for r in dom_rows {
+                    list = list.child(r);
+                }
+            }
+        }
+        if !q.is_empty() && state.has_perm("ws_read") {
+            let ws_matches: Vec<OpsWorkspaceItem> = state.workspaces.with(|v| {
+                v.iter()
+                    .filter(|w| {
+                        w.name.to_lowercase().contains(&q)
+                            || w.slug.to_lowercase().contains(&q)
+                            || w.owner_email.to_lowercase().contains(&q)
+                    })
+                    .take(3)
+                    .cloned()
+                    .collect()
+            });
+            if !ws_matches.is_empty() {
+                list = list.child(view().px(px(10.0)).pt(px(6.0)).child(txt_sb(
+                    "工作区直达",
+                    T::MICRO,
+                    P::ink3(),
+                )));
+                for ws in ws_matches {
+                    let ws_cl = ws.clone();
+                    list = list.child(
+                        ui_pressable(&format!("cmd-ws-{}", ws.id), move || {
+                            state.cmd_palette_open.set(false);
+                            state.navigate(OpsRoute::Tenants);
+                            open_tenant_drawer(state, ws_cl.clone());
+                        })
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(R::SM))
+                        .hover(|s| s.bg(P::accent_soft()))
+                        .child(txt_m(ws.name, T::CAPTION, P::ink()))
+                        .child(mono(ws.slug, T::MICRO, P::ink3())),
+                    );
+                }
+            }
+        }
+        if !q.is_empty() && state.has_perm("user_read") {
+            let u_matches: Vec<OpsUserItem> = state.users.with(|v| {
+                v.iter()
+                    .filter(|u| {
+                        u.display_name.to_lowercase().contains(&q)
+                            || u.email.to_lowercase().contains(&q)
+                    })
+                    .take(3)
+                    .cloned()
+                    .collect()
+            });
+            if !u_matches.is_empty() {
+                list = list.child(view().px(px(10.0)).pt(px(6.0)).child(txt_sb(
+                    "用户直达",
+                    T::MICRO,
+                    P::ink3(),
+                )));
+                for u in u_matches {
+                    let u_cl = u.clone();
+                    list = list.child(
+                        ui_pressable(&format!("cmd-user-{}", u.id), move || {
+                            state.cmd_palette_open.set(false);
+                            state.navigate(OpsRoute::UsersRecovery);
+                            open_user_drawer(state, u_cl.clone());
+                        })
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(R::SM))
+                        .hover(|s| s.bg(P::accent_soft()))
+                        .child(txt_m(u.display_name, T::CAPTION, P::ink()))
+                        .child(mono(u.email, T::MICRO, P::ink3())),
+                    );
+                }
             }
         }
         let acts: [(&str, &str, Option<&str>); 5] = [
-            ("refresh", "执行 · 刷新当前运维视图数据", None),
-            ("gc", "执行 · 立即运行存储孤儿租约 GC", Some("security")),
-            ("drain", "执行 · 切换全站维护排空广播开关", Some("drain")),
-            ("mail", "执行 · 立即探测邮件通道连通性", Some("cfg")),
-            ("theme", "执行 · 切换深色 / 浅色外观", None),
+            ("refresh", "刷新当前运维视图数据", None),
+            ("gc", "立即运行存储孤儿租约 GC", Some("security")),
+            ("drain", "切换全站维护排空广播开关", Some("drain")),
+            ("mail", "立即探测邮件通道连通性", Some("cfg")),
+            ("theme", "切换深色 / 浅色外观", None),
         ];
+        let mut act_rows = Vec::new();
         for (aid, lbl, perm) in acts {
-            if perm.is_some_and(|p| !state.has_perm(p))
+            let permitted = match perm {
+                Some("drain") => state.has_perm("drain") || state.has_perm("cfg_trust"),
+                Some(p) => state.has_perm(p),
+                None => true,
+            };
+            if !permitted
                 || (!q.is_empty() && !lbl.to_lowercase().contains(&q) && !aid.contains(&q))
             {
                 continue;
             }
-            let r = ui_pressable(&format!("ops-cmd-act-{aid}"), move || {
-                state.cmd_palette_open.set(false);
-                match aid {
-                    "refresh" => state.refresh_with_feedback(),
-                    "gc" => state.run_storage_gc(),
-                    "drain" => state.set_maintenance_drain_mode(!state.maintenance_active.get()),
-                    "mail" => state.run_mail_probe(),
-                    "theme" => state.toggle_theme(),
-                    _ => {}
-                }
-            });
-            list = list.child(st!(r; px(px(10.0)), py(px(8.0)), rounded(px(R::SM)), bg(P::accent_soft()), hover(|s| s.opacity(0.88)), child(txt_m(lbl.to_string(), T::CAPTION, P::accent()))));
+            act_rows.push(
+                ui_pressable(&format!("ops-cmd-act-{aid}"), move || {
+                    state.cmd_palette_open.set(false);
+                    match aid {
+                        "refresh" => state.refresh_with_feedback(),
+                        "gc" => state.run_storage_gc(),
+                        "drain" => {
+                            if state.live_drain_mode.get_untracked() {
+                                state.set_maintenance_drain_mode(false);
+                            } else {
+                                state.open_drain_modal();
+                            }
+                        }
+                        "mail" => state.run_mail_probe(),
+                        "theme" => state.toggle_theme(),
+                        _ => {}
+                    }
+                })
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(px(R::SM))
+                .bg(P::accent_soft())
+                .hover(|s| s.opacity(0.86))
+                .child(txt_m(lbl.to_string(), T::CAPTION, P::accent()))
+                .child(mono(aid, T::MICRO, P::accent())),
+            );
+        }
+        if !act_rows.is_empty() {
+            list = list.child(view().px(px(10.0)).pt(px(6.0)).child(txt_sb(
+                "快捷运维命令",
+                T::MICRO,
+                P::ink3(),
+            )));
+            for r in act_rows {
+                list = list.child(r);
+            }
         }
         list
     });
-    let scrim = st!(view(); test_id("ops-cmd-palette-scrim"), absolute, inset_0, bg(P::backdrop()), on_press(move |_: &()| state.cmd_palette_open.set(false)));
-    let card = st!(col!(10.0; inp("ops-cmd-input", state.cmd_query, "⌘K 搜索运维视图或执行快捷命令（刷新 / GC / 维护广播 / 主题）…", false), list_v);
-        relative, w(px(540.0)), max_w(px(540.0)), p(px(16.0)), rounded(px(R::LG)), bg(P::surface()), border_1, border_color(P::line_strong()));
-    st!(view(); test_id("ops-cmd-palette-overlay"), absolute, inset_0, items_center, justify_start, pt(px(80.0)), child(scrim), child(card))
+
+    let scrim = view()
+        .test_id("ops-cmd-palette-scrim")
+        .absolute()
+        .inset_0()
+        .bg(P::backdrop())
+        .on_press(move |_: &()| state.cmd_palette_open.set(false));
+
+    let foot = ui_row(8.0)
+        .w_full()
+        .justify_between()
+        .pt(px(8.0))
+        .border_t_1()
+        .border_color(P::line())
+        .child(mono("ESC 关闭 · 点击即执行", 10.5, P::ink3()))
+        .child(txt("Zero-Content-Peek · 审计留痕", 10.5, P::ink3()));
+
+    let card = ui_col(10.0)
+        .relative()
+        .w(px(560.0))
+        .max_w(px(560.0))
+        .p(px(16.0))
+        .rounded(px(R::LG))
+        .bg(P::surface())
+        .border_1()
+        .border_color(P::line_strong())
+        .shadow_lg()
+        .child(inp(
+            "ops-cmd-input",
+            state.cmd_query,
+            "⌘K 搜索运维视图、11 域配置、工作区或快捷命令…",
+            false,
+        ))
+        .child(scroll().max_h(px(380.0)).bounces(false).child(list_v))
+        .child(foot);
+
+    view()
+        .test_id("ops-cmd-palette-overlay")
+        .absolute()
+        .inset_0()
+        .items_center()
+        .justify_start()
+        .pt(px(84.0))
+        .child(scrim)
+        .child(card)
 }
 
+pub(crate) fn drawer_primary_cta_variant(state: OpsConsoleState) -> V {
+    if state.has_modal_above_drawer() {
+        V::Secondary
+    } else {
+        V::Primary
+    }
+}
+
+/* ============================================================================
+Slide-Over Inspector Drawers (3-Tab Tenant, Safe User, Structured Audit, Revisions)
+============================================================================ */
 fn render_tenant_drawer(state: OpsConsoleState, ws: OpsWorkspaceItem) -> View {
-    let (ws_id, ws_name, susp, is_sponsored) = (
-        ws.id.clone(),
-        ws.name.clone(),
-        ws.status == "suspended",
-        ws.lifecycle_status == "sponsored",
-    );
-    let sb = format!(
-        "{} / {}",
-        fmt_bytes(ws.storage_bytes),
-        fmt_bytes(ws.storage_quota_bytes)
-    );
-    let mut meta_lines = vec![
-        format!("ID: {}", ws.id),
-        format!("所有者: {}", ws.owner_email),
-        format!(
-            "套餐: {} · 生命周期: {} · 成员: {} · 30d 消息: {}",
-            ws.plan_tier, ws.lifecycle_status, ws.active_members, ws.msg_30d
-        ),
-        format!("存储: {sb}（扩容包: +{}）", ws.extra_storage_packs),
-        format!("单文件上限: {}", fmt_bytes(ws.max_upload_bytes)),
-    ];
-    if let Some(ref ts) = ws.trial_ends_at {
-        meta_lines.push(format!("试用截止: {ts}"));
-    }
-    if let Some(ref ts) = ws.grace_ends_at {
-        meta_lines.push(format!("宽限截止: {ts}"));
-    }
-    if let Some(ref ts) = ws.frozen_at {
-        meta_lines.push(format!("只读冻结时间: {ts}"));
-    }
-    if let Some(ref ts) = ws.storage_cleaned_at {
-        meta_lines.push(format!("90d 存储清理完成: {ts}"));
-    }
-    if let Some(ref rsn) = ws.sponsored_reason {
-        meta_lines.push(format!("公益赞助审核备注: {rsn}"));
-    }
-    let meta = meta_lines.join("\n");
-    let btns = perm_when(state, "ws", move || {
-        let rid = ws_id.clone();
-        let sid = ws_id.clone();
-        let sname = ws_name.clone();
-        wrap!(8.0;
-        btn("drawerBtnSaveQuota", "更新配额 (PUT)", V::Primary, move || if submit_workspace_quota_update(state, false) { state.active_drawer.set(None); }),
-        sec_btn("drawerBtnResetQuota", "恢复套餐默认", move || if submit_workspace_quota_update(state, true) { state.active_drawer.set(None); }),
-        sec_btn("drawerBtnToggleSponsor", if is_sponsored { "取消公益赞助云" } else { "设为公益赞助云" }, move || {
-            state.active_drawer.set(None);
-            state.sponsor_reason_input.set(String::new());
-            state.pending_sponsor.set(Some(PendingSponsor {
-                ws_id: sid.clone(),
-                ws_name: sname.clone(),
-                target_sponsored: !is_sponsored,
-            }));
-        }),
-        btn("drawerBtnToggleSuspend", if susp { "解冻工作区" } else { "冻结工作区" }, if susp { V::Secondary } else { V::Danger }, move || {
-            state.active_drawer.set(None);
-            queue_workspace_suspend(state, !susp);
-        }),
-        danger_btn("drawerBtnRevokeWsHooks", "吊销全部 Webhooks", move || {
-            state.active_drawer.set(None);
-            let pl = json!({ "ticket_id": state.action_ticket_id.get(), "reason": state.action_reason.get() });
-            confirm!(state, true, "POST", format!("/ops/v1/workspaces/{rid}/revoke-webhooks"), pl;
-                "确认吊销工作区全部 Webhooks", format!("将立即吊销工作区 {rid} 下所有 Webhook。"), "确认吊销", "已吊销工作区全部 Webhooks");
-        }))
-    });
-    let hdr_row = row!(8.0;
-        txt_sb(format!("{} ({})", ws.name, ws.slug), T::TITLE, P::ink()),
-        lifecycle_badge(&ws.lifecycle_status)
-    );
-    col!(12.0; hdr_row, mono(meta, T::MICRO, P::ink2()),
-        fld("套餐等级 (free | team | business | enterprise)", "drawer-ws-plan", state.target_plan_tier, "team"),
-        fld("基础存储覆盖 GB（不含扩容包，留空不修改）", "drawer-ws-quota-gb", state.target_quota_gb, "留空保持原覆盖"),
-        fld("单文件大小上限覆盖 MB（留空不修改）", "drawer-ws-max-upload-mb", state.target_max_upload_mb, "留空保持原覆盖"),
-        fld("工单号 (ticket_id)", "drawer-ws-ticket", state.action_ticket_id, "OPS-TICKET"),
-        fld("操作原因 (reason)", "drawer-ws-reason", state.action_reason, "原因说明"), btns)
+    view().child(dynamic(move || {
+        let tab = state.tenant_drawer_tab.get();
+        let (ws_id, ws_name, susp, is_sponsored) = (
+            ws.id.clone(),
+            ws.name.clone(),
+            ws.status == "suspended",
+            ws.lifecycle_status == "sponsored",
+        );
+
+        let tabs = subtab_bar(vec![
+            subtab_btn("dr-ws-tab-overview", "概览与用量", tab == "overview", None, move || {
+                state.tenant_drawer_tab.set("overview".into());
+            }),
+            subtab_btn("dr-ws-tab-quota", "套餐与配额", tab == "quota", None, move || {
+                state.tenant_drawer_tab.set("quota".into());
+            }),
+            subtab_btn("dr-ws-tab-gov", "治理与高危操作", tab == "gov", None, move || {
+                state.tenant_drawer_tab.set("gov".into());
+            }),
+        ]);
+
+        let content = match tab.as_str() {
+            "quota" => {
+                let cur_plan = state.target_plan_tier.get();
+                let plan_picker = ui_col(6.0)
+                    .w_full()
+                    .child(txt_m("套餐等级", T::CAPTION, P::ink()))
+                    .child(seg_control(
+                        "drawer-ws-plan",
+                        &[("free", "Free"), ("team", "Team"), ("business", "Business"), ("enterprise", "Enterprise")],
+                        &cur_plan,
+                        move |k| state.target_plan_tier.set(k.to_string()),
+                    ));
+                let q_ws_id = ws_id.clone();
+                let btns = perm_when(state, "ws", move || {
+                    let save_id = q_ws_id.clone();
+                    let reset_id = q_ws_id.clone();
+                    ui_row(8.0)
+                        .flex_wrap()
+                        .pt(px(6.0))
+                        .child(dynamic(move || {
+                            let save_id_i = save_id.clone();
+                            let busy = state.mutation_busy.get();
+                            let save_var = drawer_primary_cta_variant(state);
+                            oarchat_action_button(
+                                "drawerBtnSaveQuota",
+                                None,
+                                if busy {
+                                    "保存中…"
+                                } else {
+                                    "保存套餐与配额 (PUT)"
+                                },
+                                save_var,
+                                ViewportProfile::default(),
+                                !busy,
+                                false,
+                                false,
+                                move || {
+                                    let id_chk = save_id_i.clone();
+                                    submit_workspace_quota_update(
+                                        state,
+                                        &save_id_i,
+                                        false,
+                                        Some(Box::new(move || {
+                                            if matches!(
+                                                state.active_drawer.get_untracked(),
+                                                Some(OpsDrawer::Tenant(ref cur)) if cur.id == id_chk
+                                            ) {
+                                                state.active_drawer.set(None);
+                                            }
+                                        })),
+                                    );
+                                },
+                            )
+                        }))
+                        .child(busy_btn(
+                            "drawerBtnResetQuota",
+                            "恢复套餐默认",
+                            "恢复中…",
+                            V::Secondary,
+                            state.mutation_busy,
+                            move || {
+                                let id_chk = reset_id.clone();
+                                submit_workspace_quota_update(
+                                    state,
+                                    &reset_id,
+                                    true,
+                                    Some(Box::new(move || {
+                                        if matches!(
+                                            state.active_drawer.get_untracked(),
+                                            Some(OpsDrawer::Tenant(ref cur)) if cur.id == id_chk
+                                        ) {
+                                            state.active_drawer.set(None);
+                                        }
+                                    })),
+                                );
+                            },
+                        ))
+                });
+                ui_col(12.0)
+                    .child(plan_picker)
+                    .child(labeled_field("席位上限覆盖（留空保持原覆盖）", "seat_limit", "drawer-ws-seats", state.target_seat_limit, "留空不修改", true, false, true))
+                    .child(labeled_field("基础存储覆盖 GB（不含扩容包）", "storage_quota_gb", "drawer-ws-quota-gb", state.target_quota_gb, "留空不修改", true, false, true))
+                    .child(labeled_field("单文件大小上限覆盖 MB", "max_upload_mb", "drawer-ws-max-upload-mb", state.target_max_upload_mb, "留空不修改", true, false, true))
+                    .child(labeled_field("关联工单号", "ticket_id", "drawer-ws-ticket", state.action_ticket_id, "OPS-TICKET", true, false, true))
+                    .child(labeled_field("操作原因", "reason", "drawer-ws-reason", state.action_reason, "原因说明", false, false, true))
+                    .child(btns)
+            }
+            "gov" => {
+                if !state.has_perm("ws") {
+                    ops_empty_state(TideIcon::Lock, "只读权限", "当前角色缺少 ws 写权限，无法执行治理操作。")
+                } else {
+                    let (rid, sid, sname, susp_id) =
+                        (ws_id.clone(), ws_id.clone(), ws_name.clone(), ws_id.clone());
+                    let sponsor_card = surface_card().p(px(14.0)).child(
+                        ui_row(12.0)
+                            .w_full()
+                            .justify_between()
+                            .child(
+                                ui_col(2.0)
+                                    .flex_1()
+                                    .child(txt_sb("公益赞助云资格 (Sponsored Cloud)", T::CAPTION, P::ink()))
+                                    .child(txt("为开源、教育或公益组织永久授予 Cloud Team 级配额与官方推送。", T::MICRO, P::ink3())),
+                            )
+                            .child(sec_btn(
+                                "drawerBtnToggleSponsor",
+                                if is_sponsored { "取消公益赞助云" } else { "设为公益赞助云" },
+                                move || {
+                                    state.active_drawer.set(None);
+                                    state.sponsor_reason_input.set(String::new());
+                                    state.sponsor_ticket_id.set(String::new());
+                                    state.pending_sponsor.set(Some(PendingSponsor {
+                                        ws_id: sid.clone(),
+                                        ws_name: sname.clone(),
+                                        target_sponsored: !is_sponsored,
+                                    }));
+                                },
+                            )),
+                    );
+                    let gov_audit = surface_card()
+                        .p(px(14.0))
+                        .gap(px(10.0))
+                        .child(txt_sb("治理操作工单与原因（写入审计日志）", T::CAPTION, P::ink()))
+                        .child(labeled_field(
+                            "关联工单号",
+                            "ticket_id",
+                            "drawer-ws-gov-ticket",
+                            state.action_ticket_id,
+                            "OPS-WS-GOV",
+                            true,
+                            false,
+                            true,
+                        ))
+                        .child(labeled_field(
+                            "操作原因",
+                            "reason",
+                            "drawer-ws-gov-reason",
+                            state.action_reason,
+                            "说明吊销 Webhook 或冻结工作区原因",
+                            false,
+                            false,
+                            true,
+                        ));
+                    let dz = danger_zone(
+                        "高危治理操作 (Danger Zone)",
+                        vec![
+                            danger_zone_row(
+                                "吊销工作区全部 Webhooks",
+                                &format!("立即使该工作区下全部 {} 个 Incoming Webhooks 失效。", ws.active_webhooks),
+                                danger_soft_btn("drawerBtnRevokeWsHooks", "全部吊销", move || {
+                                    state.active_drawer.set(None);
+                                    let pl = json!({ "ticket_id": state.action_ticket_id.get_untracked(), "reason": state.action_reason.get_untracked() });
+                                    confirm!(state, true, "POST", format!("/ops/v1/workspaces/{rid}/revoke-webhooks"), pl;
+                                        "确认吊销工作区全部 Webhooks", format!("将立即吊销工作区 {rid} 下所有 Webhook。"), "确认吊销", "已吊销工作区全部 Webhooks");
+                                }),
+                            ),
+                            danger_zone_row(
+                                if susp { "解冻恢复工作区" } else { "冻结工作区" },
+                                if susp {
+                                    "恢复成员访问权限与实时连接。"
+                                } else {
+                                    "断开全部活跃连接与邀请链接（若开启四眼审批将先进入审批队列）。"
+                                },
+                                btn(
+                                    "drawerBtnToggleSuspend",
+                                    if susp { "解冻工作区" } else { "冻结工作区" },
+                                    if susp { V::Secondary } else { V::Danger },
+                                    move || {
+                                        state.active_drawer.set(None);
+                                        queue_workspace_suspend(state, &susp_id, !susp);
+                                    },
+                                ),
+                            ),
+                        ],
+                    );
+                    ui_col(14.0).child(sponsor_card).child(gov_audit).child(dz)
+                }
+            }
+            _ => {
+                let frac = if ws.storage_quota_bytes > 0 {
+                    (ws.storage_bytes as f32 / ws.storage_quota_bytes as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let quick_sponsor = perm_when(state, "ws", {
+                    let sid = ws_id.clone();
+                    let sname = ws_name.clone();
+                    move || {
+                        let (sid_i, sname_i) = (sid.clone(), sname.clone());
+                        sec_btn(
+                            "drawerBtnToggleSponsor",
+                            if is_sponsored { "取消公益赞助云" } else { "设为公益赞助云" },
+                            move || {
+                                state.active_drawer.set(None);
+                                state.sponsor_reason_input.set(String::new());
+                                state.sponsor_ticket_id.set(String::new());
+                                state.pending_sponsor.set(Some(PendingSponsor {
+                                    ws_id: sid_i.clone(),
+                                    ws_name: sname_i.clone(),
+                                    target_sponsored: !is_sponsored,
+                                }));
+                            },
+                        )
+                    }
+                });
+                let mut col = ui_col(12.0)
+                    .child(
+                        ui_row(8.0)
+                            .flex_wrap()
+                            .justify_between()
+                            .child(
+                                ui_row(6.0)
+                                    .child(ws_status_badge(&ws.status))
+                                    .child(lifecycle_badge(&ws.lifecycle_status))
+                                    .child(status_pill(ws.plan_tier.to_ascii_uppercase(), PillTone::Neutral, false)),
+                            )
+                            .child(quick_sponsor),
+                    )
+                    .child(
+                        ui_row(10.0)
+                            .w_full()
+                            .flex_wrap()
+                            .child(kv_tile("所有者邮箱", ws.owner_email.clone(), false))
+                            .child(kv_tile(
+                                "成员 / 席位上限",
+                                ws.seat_limit.map_or_else(|| ws.active_members.to_string(), |l| format!("{} / {l}", ws.active_members)),
+                                true,
+                            ))
+                            .child(kv_tile("30 日消息吞吐", ws.msg_30d.to_string(), true))
+                            .child(kv_tile("活跃 Webhooks", format!("{} 个", ws.active_webhooks), true))
+                            .child(kv_tile("单文件上限", fmt_bytes(ws.max_upload_bytes), true))
+                            .child(kv_tile("创建时间", short_ts(&ws.created_at), true)),
+                    )
+                    .child(subtle_card(12.0, 6.0).child(progress_meter(
+                        format!("存储占用：{} (扩容包 +{})", fmt_bytes(ws.storage_bytes), ws.extra_storage_packs),
+                        format!("配额 {}", fmt_bytes(ws.storage_quota_bytes)),
+                        frac,
+                    )))
+                    .child(kv_tile("工作区 UUID", ws.id.clone(), true));
+                if let Some(ref rsn) = ws.sponsored_reason {
+                    col = col.child(subtle_card(12.0, 2.0).child(txt_sb("公益赞助审核备注", T::MICRO, P::green())).child(txt(rsn.clone(), T::CAPTION, P::ink())));
+                }
+                col
+            }
+        };
+
+        ui_col(14.0).child(tabs).child(content)
+    }))
 }
 
 fn render_user_drawer(state: OpsConsoleState, u: OpsUserItem) -> View {
     let (uid, deact) = (u.id.clone(), u.deactivated_at.is_some());
-    let meta = format!(
-        "ID: {}\n认证方式: {} · 已验证邮箱: {} · 重置锁定: {} · 工作区数: {}",
-        u.id, u.auth_kind, u.email_verified, u.email_reset_blocked, u.workspace_count
-    );
-    let btns = perm_when(state, "user", move || {
-        let (u1, u2, u3) = (uid.clone(), uid.clone(), uid.clone());
-        wrap!(8.0;
-        btn("drawerBtnIssueRecovery", "签发 0032 救援令牌", V::Primary, move || if issue_recovery_for_user(state, u1.clone()) { state.active_drawer.set(None); }),
-        sec_btn("drawerBtnRevokeSessions", "吊销全部登录会话", move || {
-            state.active_drawer.set(None);
-            confirm!(state, true, "POST", format!("/ops/v1/users/{u2}/revoke-sessions"), json!({});
-                "确认强制吊销全部设备会话", "该用户的所有桌面、移动与 Web 登录态将被立即撤销并强制重新认证。", "确认吊销", "已强制吊销该用户全部设备会话");
-        }),
-        btn("drawerBtnToggleDeact", if deact { "重新启用账号" } else { "停用账号" }, if deact { V::Secondary } else { V::Danger }, move || {
-            let bv = to_val(OpsUserDeactivationRequest { deactivated: !deact, ticket_id: state.action_ticket_id.get(), reason: state.action_reason.get() });
-            let ep = format!("/ops/v1/users/{u3}/deactivation");
-            state.active_drawer.set(None);
-            if deact { mut_info(state, "POST", &ep, bv, "用户账号已重新启用"); }
-            else {
-                confirm!(state, true, "POST", ep, bv;
-                    "确认停用用户账号", "停用后该用户将被强制下线且无法登录任何工作区，直到管理员重新启用。", "确认停用", "用户账号已停用");
+    let summary = ui_row(10.0)
+        .w_full()
+        .flex_wrap()
+        .child(kv_tile("认证方式", u.auth_kind.clone(), true))
+        .child(kv_tile(
+            "所属工作区",
+            format!("{} 个", u.workspace_count),
+            true,
+        ))
+        .child(kv_tile(
+            "邮箱验证状态",
+            if u.email_verified {
+                "已验证"
+            } else {
+                "未验证"
             }
-        }))
+            .into(),
+            false,
+        ))
+        .child(kv_tile(
+            "重置锁定状态",
+            if u.email_reset_blocked {
+                "已锁定"
+            } else {
+                "正常"
+            }
+            .into(),
+            false,
+        ));
+
+    let recovery_card = perm_when(state, "user", {
+        let u1 = uid.clone();
+        move || {
+            let u1_i = u1.clone();
+            surface_card()
+                .p(px(14.0))
+                .gap(px(10.0))
+                .child(txt_sb("发起账户救援（一次性邮件直投）", T::SUBHEAD, P::ink()))
+                .child(txt(
+                    "救援令牌直接进入邮件队列投递给用户，后台绝不展示明文链接。若填写新邮箱将自动进入四眼复核审批队列。",
+                    T::MICRO,
+                    P::ink3(),
+                ))
+                .child(labeled_field("客服核验工单号（必填）", "ticket_id", "drawer-user-ticket", state.action_ticket_id, "SUPPORT-2026-001", true, false, true))
+                .child(labeled_field("核验说明（必填）", "reason", "drawer-user-reason", state.action_reason, "已核验身份并批准账户救援", false, false, true))
+                .child(labeled_field("可选：换绑新邮箱（填写后触发四眼审批）", "new_email", "drawer-user-new-email", state.recovery_new_email, "留空则向原邮箱发信", true, false, true))
+                .child(ui_row(8.0).child(dynamic(move || {
+                    let u1_c = u1_i.clone();
+                    let busy = state.mutation_busy.get();
+                    let rec_var = drawer_primary_cta_variant(state);
+                    oarchat_action_button(
+                        "drawerBtnIssueRecovery",
+                        None,
+                        if busy { "发送中…" } else { "发送账户救援邮件" },
+                        rec_var,
+                        ViewportProfile::default(),
+                        !busy,
+                        false,
+                        false,
+                        move || {
+                            issue_recovery_for_user(state, u1_c.clone());
+                        },
+                    )
+                })))
+        }
     });
-    col!(12.0; txt_sb(format!("{} ({})", u.display_name, u.email), T::TITLE, P::ink()), mono(meta, T::MICRO, P::ink2()),
-        fld("客服核验工单号 (必填 ticket_id)", "drawer-user-ticket", state.action_ticket_id, "SUPPORT-2026-001"),
-        fld("核验说明 (必填 reason)", "drawer-user-reason", state.action_reason, "已核验身份并批准账户救援"),
-        fld("可选：换绑新邮箱 (new_email)", "drawer-user-new-email", state.recovery_new_email, "留空则保持原邮箱"), btns)
+
+    let danger_card = perm_when(state, "user", {
+        let (u2, u3) = (uid.clone(), uid.clone());
+        move || {
+            let (u2_i, u3_i) = (u2.clone(), u3.clone());
+            danger_zone(
+                "账号安全干预 (Danger Zone)",
+                vec![
+                    danger_zone_row(
+                        "吊销全部设备登录会话",
+                        "立即撤销该用户在桌面、移动与 Web 端的所有登录态。",
+                        danger_soft_btn("drawerBtnRevokeSessions", "吊销会话", move || {
+                            state.active_drawer.set(None);
+                            confirm!(state, true, "POST", format!("/ops/v1/users/{u2_i}/revoke-sessions"), json!({});
+                                "确认强制吊销全部设备会话", "该用户的所有桌面、移动与 Web 登录态将被立即撤销并强制重新认证。", "确认吊销", "已强制吊销该用户全部设备会话");
+                        }),
+                    ),
+                    danger_zone_row(
+                        if deact {
+                            "重新启用用户账号"
+                        } else {
+                            "停用用户账号"
+                        },
+                        if deact {
+                            "恢复账号正常登录权限。"
+                        } else {
+                            "强制下线并阻止登录任何工作区，直到重新启用。"
+                        },
+                        btn(
+                            "drawerBtnToggleDeact",
+                            if deact {
+                                "重新启用账号"
+                            } else {
+                                "停用账号"
+                            },
+                            if deact { V::Secondary } else { V::Danger },
+                            move || {
+                                let bv = to_val(OpsUserDeactivationRequest {
+                                    deactivated: !deact,
+                                    ticket_id: state.action_ticket_id.get(),
+                                    reason: state.action_reason.get(),
+                                });
+                                let ep = format!("/ops/v1/users/{u3_i}/deactivation");
+                                state.active_drawer.set(None);
+                                if deact {
+                                    mut_info(state, "POST", &ep, bv, "用户账号已重新启用");
+                                } else {
+                                    confirm!(state, true, "POST", ep, bv;
+                                        "确认停用用户账号", "停用后该用户将被强制下线且无法登录任何工作区，直到管理员重新启用。", "确认停用", "用户账号已停用");
+                                }
+                            },
+                        ),
+                    ),
+                ],
+            )
+        }
+    });
+
+    ui_col(14.0)
+        .child(summary)
+        .child(kv_tile("用户 UUID", u.id, true))
+        .child(recovery_card)
+        .child(danger_card)
+}
+
+fn fmt_diff_val(v: &Value) -> String {
+    match v {
+        Value::Null => "(空)".into(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => {
+            if s.is_empty() {
+                "(空)".into()
+            } else {
+                s.clone()
+            }
+        }
+        other => other.to_string(),
+    }
+}
+
+fn extract_audit_diffs(diff: &Value) -> Vec<(String, Option<String>, String)> {
+    let mut rows = Vec::new();
+    let Some(obj) = diff.as_object() else {
+        return rows;
+    };
+    if let (Some(before), Some(after)) = (
+        obj.get("before").and_then(Value::as_object),
+        obj.get("after").and_then(Value::as_object),
+    ) {
+        let mut keys: Vec<&String> = before.keys().chain(after.keys()).collect();
+        keys.sort();
+        keys.dedup();
+        for k in keys {
+            let bv = before.get(k);
+            let av = after.get(k);
+            if bv != av {
+                rows.push((
+                    k.clone(),
+                    bv.map(fmt_diff_val),
+                    av.map_or_else(|| "(已移除)".into(), fmt_diff_val),
+                ));
+            }
+        }
+        if let Some(secs) = obj.get("rotated_secrets").and_then(Value::as_array) {
+            for s in secs {
+                if let Some(sk) = s.as_str() {
+                    rows.push((
+                        format!("secret.{sk}"),
+                        Some("••••••••".into()),
+                        "已轮换 (新密文)".into(),
+                    ));
+                }
+            }
+        }
+        return rows;
+    }
+    for (k, v) in obj {
+        if let Some(arr) = v.as_array()
+            && arr.len() == 2
+        {
+            rows.push((
+                k.clone(),
+                Some(fmt_diff_val(&arr[0])),
+                fmt_diff_val(&arr[1]),
+            ));
+        } else if let Some(m) = v.as_object()
+            && (m.contains_key("before") || m.contains_key("after"))
+        {
+            rows.push((
+                k.clone(),
+                m.get("before").map(fmt_diff_val),
+                m.get("after").map_or_else(|| "(空)".into(), fmt_diff_val),
+            ));
+        } else {
+            rows.push((k.clone(), None, fmt_diff_val(v)));
+        }
+    }
+    rows
+}
+
+fn render_audit_drawer(state: OpsConsoleState, e: OpsAuditLogItem) -> View {
+    let raw = serde_json::to_string_pretty(&e).unwrap_or_default();
+    let raw_copy = raw.clone();
+    let ip_ts_tile = ui_col(3.0)
+        .flex_1()
+        .min_w(px(195.0))
+        .p(px(10.0))
+        .rounded(px(R::SM))
+        .bg(P::subtle())
+        .border_1()
+        .border_color(P::line())
+        .child(txt("来源 IP / 时间", T::MICRO, P::ink3()))
+        .child(
+            mono(
+                e.peer_ip.as_deref().unwrap_or("-").to_string(),
+                T::CAPTION,
+                P::ink(),
+            )
+            .font_weight(FontWeight::SEMIBOLD),
+        )
+        .child(mono(short_ts(&e.created_at), 10.5, P::ink3()));
+
+    let meta = ui_row(10.0)
+        .w_full()
+        .flex_wrap()
+        .child(kv_tile("操作员", e.operator_email.clone(), true))
+        .child(kv_tile("关联工单", e.ticket_id.clone(), true))
+        .child(kv_tile("目标对象", e.target_id.clone(), true))
+        .child(ip_ts_tile);
+
+    let diff_rows = extract_audit_diffs(&e.diff);
+    let diff_section = if diff_rows.is_empty() {
+        view()
+    } else {
+        let mut box_v = ui_col(6.0).w_full();
+        for (k, old_opt, new_val) in diff_rows {
+            let mut vals = ui_row(6.0).min_w(px(0.0)).flex_shrink(1.0).flex_wrap();
+            if let Some(ov) = old_opt {
+                vals = vals
+                    .child(
+                        view()
+                            .min_w(px(0.0))
+                            .max_w(px(210.0))
+                            .overflow_hidden()
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(5.0))
+                            .bg(P::diff_del_bg())
+                            .child(mono(ov, 11.0, P::diff_del_text()).truncate()),
+                    )
+                    .child(txt("→", T::MICRO, P::ink3()));
+            }
+            vals = vals.child(
+                view()
+                    .min_w(px(0.0))
+                    .max_w(px(210.0))
+                    .overflow_hidden()
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(5.0))
+                    .bg(P::diff_add_bg())
+                    .child(mono(new_val, 11.0, P::diff_add_text()).truncate()),
+            );
+            box_v = box_v.child(
+                ui_row(8.0)
+                    .w_full()
+                    .flex_wrap()
+                    .justify_between()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(7.0))
+                    .bg(P::subtle())
+                    .border_1()
+                    .border_color(P::line())
+                    .child(
+                        mono(k, T::MICRO, P::ink())
+                            .font_weight(FontWeight::MEDIUM)
+                            .min_w(px(0.0))
+                            .max_w(px(200.0))
+                            .truncate(),
+                    )
+                    .child(vals),
+            );
+        }
+        ui_col(8.0)
+            .test_id("ops-audit-structured-diff")
+            .w_full()
+            .child(txt_sb("结构化变更对比 (Diff)", T::CAPTION, P::ink2()))
+            .child(box_v)
+    };
+
+    let code_box = view()
+        .w_full()
+        .p(px(12.0))
+        .rounded(px(R::SM))
+        .bg(P::code_surface())
+        .border_1()
+        .border_color(P::line())
+        .child(mono(raw, 11.5, P::ink()));
+
+    ui_col(12.0)
+        .child(meta)
+        .child(kv_tile("操作原因说明", e.reason, false))
+        .child(diff_section)
+        .child(
+            ui_row(8.0)
+                .w_full()
+                .justify_between()
+                .child(txt_sb("原始不可变审计 JSON", T::CAPTION, P::ink2()))
+                .child(sec_btn("btnCopyDrawerJson", "复制 JSON", move || {
+                    copy_with_toast(
+                        state,
+                        raw_copy.clone(),
+                        "审计 JSON 已复制到剪贴板",
+                        "剪贴板写入被拒绝，请手动复制",
+                    );
+                })),
+        )
+        .child(code_box)
 }
 
 pub fn render_ops_drawer(state: OpsConsoleState) -> View {
-    let Some(drawer) = state.active_drawer.get() else {
-        return view();
-    };
-    let (title, body): (&str, View) = match drawer {
-        OpsDrawer::Tenant(ws) => ("租户工作区详情与操作", render_tenant_drawer(state, *ws)),
-        OpsDrawer::User(u) => ("全局用户详情与 0032 救援操作", render_user_drawer(state, u)),
-        OpsDrawer::AuditJson(raw) => {
-            let c = raw.clone();
-            let b = col!(10.0; mono(raw, 12.0, P::ink()), sec_btn("btnCopyDrawerJson", "复制 JSON", move || {
-                copy_with_toast(state, c.clone(), "审计 JSON 已复制到剪贴板", "剪贴板写入被拒绝，请手动复制");
-            }));
-            ("不可变审计日志 JSON 详情", b)
+    view()
+        .test_id("ops-drawer-overlay")
+        .absolute()
+        .inset_0()
+        .child(dynamic(move || {
+            let Some(drawer) = state.active_drawer.get() else {
+                return view();
+            };
+            let (title, sub, body): (String, String, View) = match drawer {
+                OpsDrawer::Tenant(ws) => (
+                    ws.name.clone(),
+                    format!("{} · {}", ws.slug, ws.owner_email),
+                    render_tenant_drawer(state, *ws),
+                ),
+                OpsDrawer::User(u) => (
+                    u.display_name.clone(),
+                    u.email.clone(),
+                    render_user_drawer(state, u),
+                ),
+                OpsDrawer::AuditItem(e) => (
+                    "不可变审计日志详情".into(),
+                    format!("{} · #{}", e.action, e.id),
+                    render_audit_drawer(state, *e),
+                ),
+                OpsDrawer::ConfigRevisions(dom) => {
+                    let m = config_domain_meta(&dom);
+                    (
+                        format!("版本历史与回滚 · {}", m.title),
+                        format!("domain: {dom}"),
+                        config_view::render_revisions_drawer(state, dom),
+                    )
+                }
+            };
+
+            let scrim = view()
+                .test_id("ops-drawer-scrim")
+                .absolute()
+                .inset_0()
+                .bg(P::backdrop())
+                .on_press(move |_: &()| {
+                    if !state.mutation_busy.get_untracked() {
+                        state.active_drawer.set(None);
+                    }
+                });
+
+            let hdr = ui_row(10.0)
+                .w_full()
+                .px(px(18.0))
+                .py(px(14.0))
+                .border_b_1()
+                .border_color(P::line())
+                .justify_between()
+                .child(
+                    ui_col(1.0)
+                        .flex_1()
+                        .min_w(px(180.0))
+                        .child(txt_sb(title, T::TITLE, P::ink()))
+                        .child(mono(sub, T::MICRO, P::ink3())),
+                )
+                .child(busy_btn(
+                    "btnCloseDrawer",
+                    "关闭",
+                    "关闭",
+                    V::Ghost,
+                    state.mutation_busy,
+                    move || {
+                        if !state.mutation_busy.get_untracked() {
+                            state.active_drawer.set(None);
+                        }
+                    },
+                ));
+
+            let panel = view()
+                .relative()
+                .w(px(540.0))
+                .max_w(px(540.0))
+                .h_full()
+                .bg(P::surface())
+                .border_l_1()
+                .border_color(P::line_strong())
+                .shadow_lg()
+                .flex_col()
+                .child(hdr)
+                .child(scroll().flex_1().bounces(false).p(px(18.0)).child(body));
+
+            view()
+                .size_full()
+                .flex_row()
+                .justify_end()
+                .child(scrim)
+                .child(panel)
+        }))
+}
+
+/* ============================================================================
+Centered Modals: Create Operator & Issue License
+============================================================================ */
+pub fn render_create_operator_modal(state: OpsConsoleState) -> View {
+    let on_close = move || {
+        if !state.mutation_busy.get_untracked() {
+            state.create_operator_modal_open.set(false);
         }
     };
-    let scrim = st!(view(); test_id("ops-drawer-scrim"), absolute, inset_0, bg(P::backdrop()), on_press(move |_: &()| state.active_drawer.set(None)));
-    let hdr = st!(row!(8.0; txt_sb(title, T::SUBHEAD, P::ink()), btn("btnCloseDrawer", "关闭", V::Ghost, move || state.active_drawer.set(None)));
-        h(px(52.0)), px(px(16.0)), border_b_1, border_color(P::line()), justify_between);
-    let panel = st!(view(); relative, w(px(520.0)), max_w(px(520.0)), h_full, bg(P::surface()),
-        border_l_1, border_color(P::line_strong()), flex_col, child(hdr), child(scroll().flex_1().bounces(false).p(px(16.0)).child(body)));
-    st!(view(); test_id("ops-drawer-overlay"), absolute, inset_0, flex_row, justify_end, child(scrim), child(panel))
+    let on_create = move || {
+        if state.mutation_busy.get_untracked() {
+            return;
+        }
+        let req = OpsCreateOperatorRequest {
+            email: state.new_operator_email.get_untracked().trim().to_string(),
+            display_name: state.new_operator_name.get_untracked().trim().to_string(),
+            password: state.new_operator_password.get_untracked(),
+            role: state.new_operator_role.get_untracked().trim().to_string(),
+        };
+        if req.email.is_empty() || req.display_name.is_empty() || req.password.len() < 8 {
+            return state.show_toast("请填写邮箱、姓名和至少 8 位初始密码", OpsToastTone::Warning);
+        }
+        state.mutate_on_ok(
+            "POST",
+            "/ops/v1/operators",
+            to_val(&req),
+            "已创建新运维员账号",
+            OpsToastTone::Success,
+            vec![
+                state.new_operator_email,
+                state.new_operator_name,
+                state.new_operator_password,
+            ],
+            Some(Box::new(move || {
+                state.create_operator_modal_open.set(false);
+            })),
+        );
+    };
+    let role_picker = dynamic(move || {
+        let cur = state.new_operator_role.get();
+        ui_col(5.0)
+            .w_full()
+            .child(txt_m("RBAC 角色", T::CAPTION, P::ink()))
+            .child(seg_control(
+                "new-op-role",
+                &[
+                    ("sre", "SRE"),
+                    ("support", "Support"),
+                    ("auditor", "Auditor"),
+                    ("owner", "Owner"),
+                ],
+                &cur,
+                move |k| state.new_operator_role.set(k.to_string()),
+            ))
+    });
+    let card = ui_col(12.0)
+        .test_id("ops-create-operator-dialog")
+        .relative()
+        .w(px(460.0))
+        .max_w(px(460.0))
+        .p(px(20.0))
+        .rounded(px(R::LG))
+        .bg(P::surface())
+        .border_1()
+        .border_color(P::line_strong())
+        .shadow_lg()
+        .on_press(|_: &()| {})
+        .child(txt_sb("新增官方运维员", T::TITLE, P::ink()))
+        .child(txt(
+            "新运维员首次在生产环境登录时，将被强制引导完成 TOTP 双因素认证绑定。",
+            T::CAPTION,
+            P::ink2(),
+        ))
+        .child(labeled_field(
+            "管理员邮箱",
+            "email",
+            "ops-new-op-email",
+            state.new_operator_email,
+            "sre@oarchat.com",
+            true,
+            false,
+            true,
+        ))
+        .child(labeled_field(
+            "显示名称",
+            "display_name",
+            "ops-new-op-name",
+            state.new_operator_name,
+            "SRE Engineer",
+            false,
+            false,
+            true,
+        ))
+        .child(
+            ui_col(5.0)
+                .w_full()
+                .child(txt_m("初始密码（至少 8 位）", T::CAPTION, P::ink()))
+                .child(inp(
+                    "ops-new-op-password",
+                    state.new_operator_password,
+                    "输入至少 8 位初始密码…",
+                    true,
+                )),
+        )
+        .child(role_picker)
+        .child(
+            ui_row(8.0)
+                .w_full()
+                .justify_end()
+                .pt(px(6.0))
+                .child(busy_btn(
+                    "btnCancelCreateOperator",
+                    "取消",
+                    "取消",
+                    V::Secondary,
+                    state.mutation_busy,
+                    on_close,
+                ))
+                .child(busy_btn(
+                    "btnCreateOperator",
+                    "创建运维员账号",
+                    "创建中…",
+                    V::Primary,
+                    state.mutation_busy,
+                    on_create,
+                )),
+        );
+    let scrim = view()
+        .test_id("ops-create-operator-scrim")
+        .absolute()
+        .inset_0()
+        .bg(P::backdrop())
+        .on_press(move |_: &()| on_close());
+    view()
+        .absolute()
+        .inset_0()
+        .items_center()
+        .justify_center()
+        .p(px(16.0))
+        .child(scrim)
+        .child(card)
+}
+
+pub fn render_issue_license_modal(state: OpsConsoleState) -> View {
+    let on_close = move || {
+        if !state.mutation_busy.get_untracked() {
+            state.issue_license_modal_open.set(false);
+        }
+    };
+    let on_issue = move || {
+        if state.mutation_busy.get_untracked() {
+            return;
+        }
+        if !state.has_perm("cfg_trust") {
+            return state.show_toast("当前角色缺少 cfg_trust 权限", OpsToastTone::Error);
+        }
+        let name = state
+            .license_issue_customer_name
+            .get_untracked()
+            .trim()
+            .to_string();
+        let email = state
+            .license_issue_customer_email
+            .get_untracked()
+            .trim()
+            .to_string();
+        if name.is_empty() || email.is_empty() {
+            return state.show_toast("请填写客户名称与客户邮箱", OpsToastTone::Warning);
+        }
+        let days = match parse_license_duration_days(&state.license_issue_days.get_untracked()) {
+            Ok(d) => d,
+            Err(msg) => return state.show_toast(msg, OpsToastTone::Error),
+        };
+        let req = OpsIssueLicenseRequest {
+            tier: state.license_issue_tier.get_untracked().trim().to_string(),
+            instance_id: state
+                .license_issue_instance_id
+                .get_untracked()
+                .trim()
+                .to_string(),
+            customer_name: name,
+            customer_email: email,
+            duration_days: Some(days),
+            grace_days: Some(14),
+            air_gapped: state.license_issue_air_gapped.get_untracked(),
+            order_id: None,
+            ticket_id: "OPS-LICENSE".into(),
+            reason: "官方管理员签发 .oar-license".into(),
+        };
+        state.mutate_on_ok(
+            "POST",
+            "/ops/v1/license/issue",
+            to_val(&req),
+            "已签发新的 Ed25519 .oar-license 商业授权",
+            OpsToastTone::Success,
+            vec![
+                state.license_issue_customer_name,
+                state.license_issue_customer_email,
+                state.license_issue_instance_id,
+            ],
+            Some(Box::new(move || {
+                state.issue_license_modal_open.set(false);
+            })),
+        );
+    };
+    let tier_picker = dynamic(move || {
+        let cur = state.license_issue_tier.get();
+        ui_col(5.0)
+            .w_full()
+            .child(txt_m("授权等级", T::CAPTION, P::ink()))
+            .child(seg_control(
+                "ops-lic-tier",
+                &[
+                    ("push_relay_addon", "推送中继包"),
+                    ("self_hosted_pro", "Pro"),
+                    ("self_hosted_business", "Business"),
+                ],
+                &cur,
+                move |k| state.license_issue_tier.set(k.to_string()),
+            ))
+    });
+    let card = ui_col(12.0)
+        .test_id("ops-issue-license-dialog")
+        .relative()
+        .w(px(480.0))
+        .max_w(px(480.0))
+        .p(px(20.0))
+        .rounded(px(R::LG))
+        .bg(P::surface())
+        .border_1()
+        .border_color(P::line_strong())
+        .shadow_lg()
+        .on_press(|_: &()| {})
+        .child(txt_sb(
+            "官方侧：签发新的 .oar-license (Ed25519)",
+            T::TITLE,
+            P::ink(),
+        ))
+        .child(tier_picker)
+        .child(labeled_field(
+            "客户 / 团队名称",
+            "customer_name",
+            "ops-lic-cname",
+            state.license_issue_customer_name,
+            "Acme Corp",
+            false,
+            false,
+            true,
+        ))
+        .child(labeled_field(
+            "客户邮箱",
+            "customer_email",
+            "ops-lic-cemail",
+            state.license_issue_customer_email,
+            "ops@acme.dev",
+            true,
+            false,
+            true,
+        ))
+        .child(labeled_field(
+            "绑定实例 ID（* 表示不限）",
+            "instance_id",
+            "ops-lic-inst",
+            state.license_issue_instance_id,
+            "*",
+            true,
+            false,
+            true,
+        ))
+        .child(labeled_field(
+            "有效天数（默认 365）",
+            "duration_days",
+            "ops-lic-days",
+            state.license_issue_days,
+            "365",
+            true,
+            false,
+            true,
+        ))
+        .child(switch_row(
+            "ops-lic-airgapped",
+            "允许纯内网气隙离线模式",
+            "air_gapped",
+            "允许无外网环境纯离线运行",
+            state.license_issue_air_gapped,
+        ))
+        .child(
+            ui_row(8.0)
+                .w_full()
+                .justify_end()
+                .pt(px(6.0))
+                .child(busy_btn(
+                    "btnCancelIssueLicense",
+                    "取消",
+                    "取消",
+                    V::Secondary,
+                    state.mutation_busy,
+                    on_close,
+                ))
+                .child(busy_btn(
+                    "btnIssueLicense",
+                    "签发 .oar-license",
+                    "签发中…",
+                    V::Primary,
+                    state.mutation_busy,
+                    on_issue,
+                )),
+        );
+    let scrim = view()
+        .test_id("ops-issue-license-scrim")
+        .absolute()
+        .inset_0()
+        .bg(P::backdrop())
+        .on_press(move |_: &()| on_close());
+    view()
+        .absolute()
+        .inset_0()
+        .items_center()
+        .justify_center()
+        .p(px(16.0))
+        .child(scrim)
+        .child(card)
+}
+
+pub fn render_drain_modal(state: OpsConsoleState) -> View {
+    if !state.drain_modal_open.get() {
+        return view();
+    }
+    let on_close = move || {
+        if !state.mutation_busy.get_untracked() {
+            state.drain_modal_open.set(false);
+        }
+    };
+    let on_confirm = move || {
+        if !state.mutation_busy.get_untracked() {
+            state.set_maintenance_drain_mode(true);
+        }
+    };
+    let card = ui_col(12.0)
+        .test_id("ops-drain-modal")
+        .relative()
+        .w(px(480.0))
+        .max_w(px(480.0))
+        .p(px(20.0))
+        .rounded(px(R::LG))
+        .bg(P::surface())
+        .border_1()
+        .border_color(P::line_strong())
+        .shadow_lg()
+        .on_press(|_: &()| {})
+        .child(
+            ui_row(8.0)
+                .child(tide_icon(TideIcon::AlertTriangle, 18.0, P::amber_text()))
+                .child(txt_sb("开启全站维护排空广播", T::TITLE, P::ink())),
+        )
+        .child(txt(
+            "开启后将向全部在线客户端推送顶部维护横幅通知，并逐步排空非核心后台任务。此变更将写入不可变审计日志并立即生效。",
+            T::CAPTION,
+            P::ink2(),
+        ))
+        .child(labeled_field(
+            "维护广播文案",
+            "maintenance_banner",
+            "ops-drain-modal-banner",
+            state.drain_modal_banner_input,
+            "系统即将进行例行维护升级，请提前保存工作。",
+            false,
+            false,
+            true,
+        ))
+        .child(
+            ui_row(8.0)
+                .w_full()
+                .justify_end()
+                .pt(px(6.0))
+                .child(danger_cancel_btn_busy(
+                    "btnCancelDrainModal",
+                    "取消",
+                    state.mutation_busy,
+                    on_close,
+                ))
+                .child(busy_btn(
+                    "btnConfirmDrainModal",
+                    "确认开启维护排空",
+                    "提交中…",
+                    V::Danger,
+                    state.mutation_busy,
+                    on_confirm,
+                )),
+        );
+    let scrim = view()
+        .test_id("ops-drain-modal-scrim")
+        .absolute()
+        .inset_0()
+        .bg(P::backdrop())
+        .on_press(move |_: &()| on_close());
+    view()
+        .absolute()
+        .inset_0()
+        .items_center()
+        .justify_center()
+        .p(px(16.0))
+        .child(scrim)
+        .child(card)
+}
+
+pub fn hydrate_domains(s: OpsConsoleState, cfg: &OpsAllConfigsResponse) {
+    config_view::hydrate_domains(s, cfg);
 }

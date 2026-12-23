@@ -41,7 +41,7 @@
     "title": "OarChat",
     "defaultSize": { "width": 1280, "height": 800 },
     "defaultPosition": "center",
-    "minSize": { "width": 320, "height": 560 },
+    "minSize": { "width": 520, "height": 520 },
     "restoreBounds": true
   },
   "schemes": ["oarchat"],

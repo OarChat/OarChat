@@ -1,6 +1,9 @@
 use crate::{
-    InlineNode, MAX_DETAILS_NESTING_DEPTH, MAX_DETAILS_SUBPARSES, MAX_MARKDOWN_INLINE_NESTING,
-    MarkdownBlock, TableAlignment, TableData, find_matching_details_close, has_html_tag_prefix,
+    InlineNode, LineTickIndex, MAX_DETAILS_NESTING_DEPTH, MAX_DETAILS_SUBPARSES,
+    MAX_MARKDOWN_INLINE_NESTING, MarkdownBlock, ParaLookahead, TableAlignment, TableData,
+    extract_leading_summary, find_matching_details_close, has_html_tag_prefix,
+    is_bare_url_escape_byte, is_indented_code_line, strip_blockquote_prefixes_with_depth,
+    strip_n_blockquote_prefixes,
 };
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use serde::{Deserialize, Serialize};
@@ -248,6 +251,9 @@ fn find_nth_task_range(
     let mut in_details_fence = false;
     let mut html_details_depth = 0usize;
     let mut containers: Vec<ContainerPrefix> = Vec::new();
+    let mut container_details_depths: Vec<usize> = Vec::new();
+    let mut list_details_depths: Vec<usize> = Vec::new();
+    let mut table_details_depths: Vec<usize> = Vec::new();
     let mut html_buf_span: Option<(usize, usize)> = None;
 
     let flush_html_span = |span: &mut Option<(usize, usize)>,
@@ -285,6 +291,7 @@ fn find_nth_task_range(
                     return Some(found);
                 }
                 containers.push(ContainerPrefix::BlockQuote);
+                container_details_depths.push(html_details_depth);
             }
             Event::End(TagEnd::BlockQuote(_)) => {
                 if !in_details_fence
@@ -303,6 +310,10 @@ fn find_nth_task_range(
                     .rposition(|c| matches!(c, ContainerPrefix::BlockQuote))
                 {
                     containers.remove(pos);
+                    if pos < container_details_depths.len() {
+                        let saved = container_details_depths.remove(pos);
+                        html_details_depth = html_details_depth.min(saved);
+                    }
                 }
             }
             Event::Start(Tag::Item) => {
@@ -319,6 +330,7 @@ fn find_nth_task_range(
                 }
                 let indent = measure_list_item_indent(markdown, range.start, &containers);
                 containers.push(ContainerPrefix::ListIndent(indent));
+                container_details_depths.push(html_details_depth);
             }
             Event::End(TagEnd::Item) => {
                 if !in_details_fence
@@ -337,6 +349,70 @@ fn find_nth_task_range(
                     .rposition(|c| matches!(c, ContainerPrefix::ListIndent(_)))
                 {
                     containers.remove(pos);
+                    if pos < container_details_depths.len() {
+                        let saved = container_details_depths.remove(pos);
+                        html_details_depth = html_details_depth.min(saved);
+                    }
+                }
+            }
+            Event::Start(Tag::List(_)) => {
+                if !in_details_fence
+                    && let Some(found) = flush_html_span(
+                        &mut html_buf_span,
+                        seen,
+                        html_details_depth,
+                        &containers,
+                        budget,
+                    )
+                {
+                    return Some(found);
+                }
+                list_details_depths.push(html_details_depth);
+            }
+            Event::End(TagEnd::List(_)) => {
+                if !in_details_fence
+                    && let Some(found) = flush_html_span(
+                        &mut html_buf_span,
+                        seen,
+                        html_details_depth,
+                        &containers,
+                        budget,
+                    )
+                {
+                    return Some(found);
+                }
+                if let Some(saved) = list_details_depths.pop() {
+                    html_details_depth = html_details_depth.min(saved);
+                }
+            }
+            Event::Start(Tag::Table(_)) => {
+                if !in_details_fence
+                    && let Some(found) = flush_html_span(
+                        &mut html_buf_span,
+                        seen,
+                        html_details_depth,
+                        &containers,
+                        budget,
+                    )
+                {
+                    return Some(found);
+                }
+                table_details_depths.push(html_details_depth);
+            }
+            Event::End(TagEnd::Table) => {
+                if !in_details_fence
+                    && let Some(found) = flush_html_span(
+                        &mut html_buf_span,
+                        seen,
+                        html_details_depth,
+                        &containers,
+                        budget,
+                    )
+                {
+                    return Some(found);
+                }
+                if let Some(saved) = table_details_depths.pop() {
+                    html_details_depth = html_details_depth.min(saved);
                 }
             }
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(ref info)))
@@ -419,12 +495,12 @@ fn find_nth_task_range(
                         let after_open_lower = &span_lower[after_open - range.start..];
                         if let Some(dc) = find_matching_details_close(after_open_lower) {
                             let close_abs = after_open + dc;
+                            let span_raw = &markdown[after_open..close_abs];
                             let span_in_det =
                                 &span_lower[after_open - range.start..close_abs - range.start];
-                            let abs_s = if let Some(sc) = span_in_det.find("</summary>") {
-                                after_open + sc + "</summary>".len()
-                            } else {
-                                after_open
+                            let abs_s = match extract_leading_summary(span_raw, span_in_det) {
+                                Some((_, body_start_rel)) => after_open + body_start_rel,
+                                None => after_open,
                             };
                             if let Some(found) = scan_task_subslice(
                                 markdown,
@@ -442,10 +518,10 @@ fn find_nth_task_range(
                             continue;
                         } else {
                             html_details_depth += 1;
-                            let abs_s = if let Some(sc) = after_open_lower.find("</summary>") {
-                                after_open + sc + "</summary>".len()
-                            } else {
-                                after_open
+                            let span_raw = &markdown[after_open..range.end];
+                            let abs_s = match extract_leading_summary(span_raw, after_open_lower) {
+                                Some((_, body_start_rel)) => after_open + body_start_rel,
+                                None => after_open,
                             };
                             if let Some(found) = scan_task_subslice(
                                 markdown,
@@ -466,9 +542,10 @@ fn find_nth_task_range(
                         && trimmed.contains('>')
                     {
                         let raw_lower_slice = &span_lower[cur_start - range.start..];
-                        if let Some(sc) = raw_lower_slice.find("</summary>") {
+                        if let Some((_, after_sum_rel)) =
+                            extract_leading_summary(raw, raw_lower_slice)
+                        {
                             handled_any = true;
-                            let after_sum_rel = sc + "</summary>".len();
                             let abs_s = cur_start + after_sum_rel;
                             let tail_lower = &raw_lower_slice[after_sum_rel..];
                             let (end_rel, closed) = match find_matching_details_close(tail_lower) {
@@ -1600,6 +1677,8 @@ fn percent_decode_utf8(input: &str) -> String {
     while i < b.len() {
         if b[i] == b'%'
             && i + 2 < b.len()
+            && b[i + 1].is_ascii_hexdigit()
+            && b[i + 2].is_ascii_hexdigit()
             && let Ok(hex) = std::str::from_utf8(&b[i + 1..i + 3])
             && let Ok(val) = u8::from_str_radix(hex, 16)
         {
@@ -1744,63 +1823,144 @@ pub fn detect_smart_link_chip(url: &str) -> Option<SmartLinkChip> {
 /// Restores OarChat Markdown extensions (Callouts `> [!NOTE]`, inline spoilers `||...||`,
 /// and `<details>` / `<summary>` disclosure tags) that a generic ProseMirror Markdown
 /// serializer conservatively escapes with backslashes — while never modifying anything
-/// inside fenced code blocks or inline code spans.
+/// inside fenced code blocks (including inside blockquotes), 4-space indented code blocks,
+/// or single- and multi-line inline code spans.
 pub fn unescape_wysiwyg_extensions(md: &str) -> String {
     if !md.contains('\\') {
         return md.to_string();
     }
+    let lines: Vec<&str> = md.split('\n').collect();
     let mut out = String::with_capacity(md.len());
     let mut in_fence = false;
     let mut fence_char = '`';
     let mut fence_len = 0usize;
+    let mut fence_bq_depth = 0usize;
+    let mut open_code_ticks: Option<usize> = None;
+    let mut prev_blank_or_indented = true;
+    let mut prev_bq_depth = 0usize;
+    let mut para_cache: Option<ParaLookahead> = None;
 
-    for (idx, line) in md.split('\n').enumerate() {
+    for (idx, &line) in lines.iter().enumerate() {
         if idx > 0 {
             out.push('\n');
         }
-        // CommonMark §4.5: fenced code delimiters allow at most 0..=3 leading spaces.
-        let lead_spaces = line.bytes().take_while(|&b| b == b' ').count();
+        if para_cache.as_ref().is_some_and(|p| idx >= p.para_end) {
+            para_cache = None;
+        }
+
+        if in_fence {
+            let (after_fence_bq, matched_depth) = strip_n_blockquote_prefixes(line, fence_bq_depth);
+            if matched_depth < fence_bq_depth {
+                // The enclosing blockquote ended, which implicitly closes the fence inside it.
+                in_fence = false;
+                fence_bq_depth = 0;
+                open_code_ticks = None;
+                prev_blank_or_indented = true;
+                para_cache = None;
+            } else {
+                let lead_spaces = after_fence_bq.bytes().take_while(|&b| b == b' ').count();
+                if lead_spaces <= 3 {
+                    let trimmed = &after_fence_bq[lead_spaces..];
+                    if trimmed.starts_with(fence_char) {
+                        let run = trimmed.chars().take_while(|&c| c == fence_char).count();
+                        if run >= fence_len && trimmed[run..].trim().is_empty() {
+                            in_fence = false;
+                            fence_bq_depth = 0;
+                            open_code_ticks = None;
+                            prev_blank_or_indented = true;
+                            prev_bq_depth = matched_depth;
+                            para_cache = None;
+                            out.push_str(line);
+                            continue;
+                        }
+                    }
+                }
+                out.push_str(line);
+                continue;
+            }
+        }
+
+        let (after_bq, bq_depth) = strip_blockquote_prefixes_with_depth(line);
+        let is_blank = after_bq.trim().is_empty();
+        if is_blank {
+            open_code_ticks = None;
+            prev_blank_or_indented = true;
+            prev_bq_depth = bq_depth;
+            para_cache = None;
+            out.push_str(line);
+            continue;
+        }
+        if bq_depth > prev_bq_depth {
+            // Entering a deeper blockquote starts a new container/paragraph.
+            open_code_ticks = None;
+            prev_blank_or_indented = true;
+            para_cache = None;
+        }
+
+        // CommonMark §4.5: fenced code delimiters allow at most 0..=3 leading spaces
+        // (after stripping any enclosing blockquote markers).
+        let lead_spaces = after_bq.bytes().take_while(|&b| b == b' ').count();
         if lead_spaces <= 3 {
-            let trimmed = &line[lead_spaces..];
+            let trimmed = &after_bq[lead_spaces..];
             if let Some(first) = trimmed.chars().next()
                 && (first == '`' || first == '~')
             {
                 let run = trimmed.chars().take_while(|&c| c == first).count();
-                if run >= 3 {
-                    if !in_fence {
-                        // CommonMark §4.5: backtick info strings cannot contain backticks.
-                        if first == '~' || !trimmed[run..].contains('`') {
-                            in_fence = true;
-                            fence_char = first;
-                            fence_len = run;
-                            out.push_str(line);
-                            continue;
-                        }
-                    } else if first == fence_char
-                        && run >= fence_len
-                        && trimmed[run..].trim().is_empty()
-                    {
-                        in_fence = false;
-                        out.push_str(line);
-                        continue;
-                    }
+                if run >= 3 && (first == '~' || !trimmed[run..].contains('`')) {
+                    in_fence = true;
+                    fence_char = first;
+                    fence_len = run;
+                    fence_bq_depth = bq_depth;
+                    open_code_ticks = None;
+                    prev_blank_or_indented = false;
+                    prev_bq_depth = bq_depth;
+                    para_cache = None;
+                    out.push_str(line);
+                    continue;
                 }
             }
         }
-        if in_fence {
+
+        // CommonMark §4.4: 4-space / tab indented code blocks after blank/indented lines
+        // (or on the first line of a newly opened blockquote).
+        if open_code_ticks.is_none() && prev_blank_or_indented && is_indented_code_line(after_bq) {
+            prev_blank_or_indented = true;
+            prev_bq_depth = bq_depth;
             out.push_str(line);
             continue;
         }
-        let fixed = unescape_line_outside_inline_code(line);
+
+        prev_blank_or_indented = false;
+        prev_bq_depth = bq_depth;
+        let fixed = unescape_line_outside_inline_code(
+            line,
+            &lines,
+            idx,
+            &mut para_cache,
+            &mut open_code_ticks,
+        );
         out.push_str(&fixed);
     }
     out
 }
 
-fn unescape_line_outside_inline_code(line: &str) -> String {
+fn unescape_line_outside_inline_code(
+    line: &str,
+    lines: &[&str],
+    line_idx: usize,
+    para_cache: &mut Option<ParaLookahead>,
+    open_code_ticks: &mut Option<usize>,
+) -> String {
+    // Fast-path when continuing an open multi-line inline code span across a line
+    // with no backticks at all: the entire line stays verbatim code.
+    if open_code_ticks.is_some() && !line.contains('`') {
+        return line.to_string();
+    }
+
     // Handle single- and multi-level blockquote callout prefixes (`> > \[!NOTE\]` -> `> > [!NOTE]`)
+    // only when not continuing an open multi-line inline code span.
     let mut working = line.to_string();
-    {
+    if open_code_ticks.is_none() {
         let mut cursor = 0usize;
         let mut quote_depth = 0usize;
         loop {
@@ -1829,45 +1989,44 @@ fn unescape_line_outside_inline_code(line: &str) -> String {
     }
 
     // Tokenize into Plain / CodeSpan segments per CommonMark exact backtick-run length
-    // and backslash parity so inline code is never modified while `\|\|...\|\|` can pair
-    // cleanly even when spanning across an inline code span (e.g. `\|\|**bold** `code`\|\|`).
+    // using `LineTickIndex` (`O(L)`), so inline code (single- and multi-line) is never
+    // modified while `\|\|...\|\|` can pair cleanly across inline code spans.
     enum LineSeg {
         Plain(String),
         Code(String),
     }
 
-    let mut segs: Vec<LineSeg> = Vec::new();
     let bytes = working.as_bytes();
+    let tick_index = working.contains('`').then(|| LineTickIndex::build(bytes));
+    let mut segs: Vec<LineSeg> = Vec::new();
     let mut pos = 0usize;
     let mut plain_start = 0usize;
+
+    if let Some(tick_len) = *open_code_ticks {
+        if let Some(close_end) = tick_index
+            .as_ref()
+            .and_then(|ti| ti.find_closing_end(0, tick_len))
+        {
+            segs.push(LineSeg::Code(working[..close_end].to_string()));
+            *open_code_ticks = None;
+            pos = close_end;
+            plain_start = close_end;
+        } else {
+            return working;
+        }
+    }
+
     while pos < bytes.len() {
+        if bytes[pos] == b'\\' && pos + 1 < bytes.len() && bytes[pos + 1].is_ascii_punctuation() {
+            pos += 2;
+            continue;
+        }
         if bytes[pos] == b'`' {
-            let bs = bytes[..pos]
-                .iter()
-                .rev()
-                .take_while(|&&b| b == b'\\')
-                .count();
-            if bs % 2 == 1 {
-                pos += 1;
-                continue;
-            }
             let tick_len = bytes[pos..].iter().take_while(|&&b| b == b'`').count();
-            // Find the first closing run of EXACT length `tick_len`
-            let mut scan = pos + tick_len;
-            let mut close_end = None;
-            while scan < bytes.len() {
-                if bytes[scan] == b'`' {
-                    let run = bytes[scan..].iter().take_while(|&&b| b == b'`').count();
-                    if run == tick_len {
-                        close_end = Some(scan + run);
-                        break;
-                    }
-                    scan += run;
-                } else {
-                    scan += 1;
-                }
-            }
-            if let Some(end) = close_end {
+            if let Some(end) = tick_index
+                .as_ref()
+                .and_then(|ti| ti.find_closing_end(pos + tick_len, tick_len))
+            {
                 if plain_start < pos {
                     segs.push(LineSeg::Plain(unescape_html_tags(
                         &working[plain_start..pos],
@@ -1876,8 +2035,18 @@ fn unescape_line_outside_inline_code(line: &str) -> String {
                 segs.push(LineSeg::Code(working[pos..end].to_string()));
                 pos = end;
                 plain_start = end;
+            } else if ParaLookahead::has_exact_ticks_after(para_cache, lines, line_idx, tick_len) {
+                if plain_start < pos {
+                    segs.push(LineSeg::Plain(unescape_html_tags(
+                        &working[plain_start..pos],
+                    )));
+                }
+                segs.push(LineSeg::Code(working[pos..].to_string()));
+                *open_code_ticks = Some(tick_len);
+                plain_start = working.len();
+                break;
             } else {
-                // Unclosed backtick run is literal text in CommonMark; skip the whole run
+                // Unclosed backtick run is literal text in CommonMark; skip the whole run.
                 pos += tick_len;
             }
         } else {
@@ -1926,26 +2095,218 @@ fn unescape_line_outside_inline_code(line: &str) -> String {
         }
     }
 
-    // Reconstruct the line replacing only matched `\|\|` markers with `||`
+    // Reconstruct the line replacing only matched `\|\|` markers with `||`,
+    // then unescape Markdown backslash-escapes (`\&`, `\_`, `\~`, `\*`, `\[`, `\]`)
+    // that `MarkdownFormat::serialize` injected inside bare URLs.
     let mut out = String::with_capacity(working.len());
     let mut r_idx = 0usize;
     for (si, seg) in segs.into_iter().enumerate() {
         match seg {
             LineSeg::Code(c) => out.push_str(&c),
             LineSeg::Plain(s) => {
+                let mut plain_buf = String::with_capacity(s.len());
                 let mut cur = 0usize;
                 while r_idx < replace_positions.len() && replace_positions[r_idx].0 == si {
                     let at = replace_positions[r_idx].1;
-                    out.push_str(&s[cur..at]);
-                    out.push_str("||");
+                    plain_buf.push_str(&s[cur..at]);
+                    plain_buf.push_str("||");
                     cur = at + ESC_SP.len();
                     r_idx += 1;
                 }
-                out.push_str(&s[cur..]);
+                plain_buf.push_str(&s[cur..]);
+                out.push_str(&unescape_bare_url_escapes(&plain_buf));
             }
         }
     }
     out
+}
+
+#[inline]
+fn is_bare_url_boundary_before(c: char) -> bool {
+    crate::url_bound(c) || matches!(c, '*' | '_' | '~' | '|')
+}
+
+#[inline]
+fn bare_url_prefix_len(rb: &[u8]) -> usize {
+    if rb.len() >= 8 && rb[..8].eq_ignore_ascii_case(b"https://") {
+        8
+    } else if rb.len() >= 7 && rb[..7].eq_ignore_ascii_case(b"http://") {
+        7
+    } else if rb.len() >= 4 && rb[..4].eq_ignore_ascii_case(b"www.") {
+        4
+    } else {
+        0
+    }
+}
+
+fn build_paren_close_map(bytes: &[u8]) -> std::collections::HashMap<usize, usize> {
+    let mut paren_close = std::collections::HashMap::new();
+    let mut stack: Vec<usize> = Vec::new();
+    let mut p = 0usize;
+    while p < bytes.len() {
+        match bytes[p] {
+            b'\\' if p + 1 < bytes.len() && bytes[p + 1].is_ascii_punctuation() => p += 2,
+            b'(' => {
+                stack.push(p);
+                p += 1;
+            }
+            b')' => {
+                if let Some(open) = stack.pop() {
+                    paren_close.insert(open, p);
+                }
+                p += 1;
+            }
+            _ => p += 1,
+        }
+    }
+    paren_close
+}
+
+/// Removes Markdown backslash escapes (`\&`, `\_`, `\~`, `\*`, `\[`, `\]`, `\!`, `\$`)
+/// injected inside bare `http://` / `https://` / `www.` URLs by WYSIWYG
+/// Markdown serializers, without touching code spans, `<url>` autolinks,
+/// explicit `](url)` destinations, or non-URL text after unbalanced `]` / `)`.
+pub fn unescape_bare_url_escapes(seg: &str) -> String {
+    if !seg.contains('\\') || !crate::contains_url_hint_ci(seg) {
+        return seg.to_string();
+    }
+    let bytes = seg.as_bytes();
+    let len = bytes.len();
+    let paren_close = seg.contains("](").then(|| build_paren_close_map(bytes));
+    let mut out = String::with_capacity(len);
+    let mut no_gt_from = usize::MAX;
+    let mut i = 0usize;
+    while i < len {
+        // Respect backslash escapes outside bare URLs (`\<`, `\]`, etc.).
+        if bytes[i] == b'\\' && i + 1 < len && bytes[i + 1].is_ascii_punctuation() {
+            out.push_str(&seg[i..i + 2]);
+            i += 2;
+            continue;
+        }
+        // Never rewrite `<url>` autolinks or HTML tags (`<a href="...">`).
+        if bytes[i] == b'<'
+            && i + 1 < len
+            && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'/')
+            && i < no_gt_from
+        {
+            if let Some(rel_gt) = seg[i..].find('>') {
+                let end = i + rel_gt + 1;
+                out.push_str(&seg[i..end]);
+                i = end;
+                continue;
+            }
+            no_gt_from = i;
+        }
+        // Never rewrite balanced explicit Markdown link destinations `](...)`.
+        // Pre-matched O(N) parens ensure an earlier unclosed `](` never breaks
+        // skipping a subsequent valid `[label](url)` span.
+        if bytes[i] == b']'
+            && i + 1 < len
+            && bytes[i + 1] == b'('
+            && let Some(&close_paren) = paren_close.as_ref().and_then(|m| m.get(&(i + 1)))
+        {
+            let end = close_paren + 1;
+            out.push_str(&seg[i..end]);
+            i = end;
+            continue;
+        }
+
+        let plen = bare_url_prefix_len(&bytes[i..]);
+        if plen > 0 {
+            let at_bound = i == 0
+                || seg[..i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(is_bare_url_boundary_before);
+            let inside_md_dest = (i >= 2 && &bytes[i - 2..i] == b"](")
+                || seg[..i].trim_end_matches([' ', '\t']).ends_with("](");
+            let inside_angle = i >= 1 && bytes[i - 1] == b'<' && {
+                let bs = bytes[..i - 1]
+                    .iter()
+                    .rev()
+                    .take_while(|&&b| b == b'\\')
+                    .count();
+                bs % 2 == 0
+            };
+            if at_bound && !inside_md_dest && !inside_angle {
+                out.push_str(&seg[i..i + plen]);
+                i += plen;
+                let mut in_path = false;
+                let mut prev_ch: Option<char> = None;
+                let mut po = 0usize;
+                let mut pc = 0usize;
+                let mut bo = 0usize;
+                let mut bc = 0usize;
+                while i < len {
+                    let b = bytes[i];
+                    if b == b'\\' && i + 1 < len && is_bare_url_escape_byte(bytes[i + 1]) {
+                        if bytes[i + 1] == b']' && bc >= bo {
+                            break;
+                        }
+                        let next_c = bytes[i + 1] as char;
+                        match next_c {
+                            '[' => bo += 1,
+                            ']' => bc += 1,
+                            _ => {}
+                        }
+                        out.push(next_c);
+                        prev_ch = Some(next_c);
+                        i += 2;
+                        continue;
+                    }
+                    let ch = seg[i..].chars().next().unwrap();
+                    if !crate::url_ch(ch) || (ch == ']' && bc >= bo) || (ch == ')' && pc >= po) {
+                        break;
+                    }
+                    if crate::is_cjk_ideograph(ch) {
+                        let prev_allows_iri = in_path
+                            && prev_ch.is_some_and(|p| {
+                                crate::is_cjk_ideograph(p)
+                                    || matches!(p, '/' | '=' | '#' | '_' | '-' | '&' | '%' | '?')
+                            });
+                        if !prev_allows_iri {
+                            break;
+                        }
+                    }
+                    if matches!(ch, '/' | '?' | '#') {
+                        in_path = true;
+                    }
+                    match ch {
+                        '(' => po += 1,
+                        ')' => pc += 1,
+                        '[' => bo += 1,
+                        ']' => bc += 1,
+                        _ => {}
+                    }
+                    out.push(ch);
+                    prev_ch = Some(ch);
+                    i += ch.len_utf8();
+                }
+                continue;
+            }
+        }
+        let ch = seg[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn matched_details_or_summary_prefix_len(tail: &str) -> Option<usize> {
+    for tag in ["<details", "</details", "<summary", "</summary"] {
+        if tail
+            .as_bytes()
+            .get(..tag.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(tag.as_bytes()))
+            && tail[tag.len()..]
+                .chars()
+                .next()
+                .is_some_and(|c| c == '>' || c.is_whitespace())
+        {
+            return Some(tag.len());
+        }
+    }
+    None
 }
 
 fn unescape_html_tags(seg: &str) -> String {
@@ -1954,6 +2315,7 @@ fn unescape_html_tags(seg: &str) -> String {
     }
     let bytes = seg.as_bytes();
     let mut out = String::with_capacity(seg.len());
+    let mut no_gt_from = usize::MAX;
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'\\' {
@@ -1962,20 +2324,22 @@ fn unescape_html_tags(seg: &str) -> String {
                 i += 1;
             }
             let bs_count = i - bs_start;
-            let is_details_or_summary =
-                (bs_count % 2 == 1) && i < bytes.len() && bytes[i] == b'<' && {
-                    let tail = &seg[i..];
-                    tail.find('>').is_some_and(|gt| {
-                        let tag = &tail[..=gt];
-                        !tag[1..gt].contains('<') && {
-                            let lower = tag.to_ascii_lowercase();
-                            has_html_tag_prefix(&lower, "<details")
-                                || has_html_tag_prefix(&lower, "</details")
-                                || has_html_tag_prefix(&lower, "<summary")
-                                || has_html_tag_prefix(&lower, "</summary")
+            let is_details_or_summary = (bs_count % 2 == 1)
+                && i < bytes.len()
+                && bytes[i] == b'<'
+                && i < no_gt_from
+                && matched_details_or_summary_prefix_len(&seg[i..]).is_some_and(|pfx_len| {
+                    let mut p = i + pfx_len;
+                    while p < bytes.len() {
+                        match bytes[p] {
+                            b'>' => return true,
+                            b'<' => return false,
+                            _ => p += 1,
                         }
-                    })
-                };
+                    }
+                    no_gt_from = i;
+                    false
+                });
             if is_details_or_summary {
                 // Drop only the single escaping backslash immediately before `<`.
                 out.push_str(&seg[bs_start..i - 1]);
@@ -2076,4 +2440,131 @@ pub fn extract_obsidian_callout(
         (!joined.is_empty()).then_some(joined)
     };
     Ok((kind, custom_title, blocks))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{toggle_task_checkbox, unescape_bare_url_escapes};
+
+    #[test]
+    fn unescape_bare_url_escapes_is_linear_on_whitespace_heavy_input() {
+        let spaces = " ".repeat(50_000);
+        let bare = format!("{spaces}https://example.com/a\\&b\\_c");
+        let expected_bare = format!("{spaces}https://example.com/a&b_c");
+        let in_md_dest = format!("]({spaces}https://example.com/a\\&b");
+
+        let t0 = std::time::Instant::now();
+        assert_eq!(unescape_bare_url_escapes(&bare), expected_bare);
+        assert_eq!(unescape_bare_url_escapes(&in_md_dest), in_md_dest);
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "unescape_bare_url_escapes must be linear on whitespace-heavy strings, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn toggle_task_checkbox_unwinds_unclosed_details_at_blockquote_list_item_and_table_end() {
+        // 1. Unclosed `<details>` inside BlockQuote, Item, and Table must unwind when those
+        // containers close so a subsequent raw `<summary>Fake</summary>\n- [ ] raw\n</details>`
+        // block outside the container is NOT mis-scanned as task 0 (fails without unwind!).
+        let trailing_probe = concat!(
+            "<summary>Fake</summary>\n",
+            "- [ ] raw\n",
+            "</details>\n",
+            "\n",
+            "- [ ] real"
+        );
+        let cases = [
+            (
+                "blockquote",
+                format!("> <details><summary>Open</summary>\n\n{trailing_probe}"),
+            ),
+            (
+                "list_item",
+                format!("- <details><summary>Open</summary>\n\n{trailing_probe}"),
+            ),
+            (
+                "table",
+                format!("| Col |\n| --- |\n| <details> |\n\n{trailing_probe}"),
+            ),
+        ];
+        for (label, md) in cases {
+            let toggled = toggle_task_checkbox(&md, 0)
+                .unwrap_or_else(|| panic!("{label}: expected task 0 to toggle"));
+            assert!(
+                toggled.contains("- [ ] raw") && toggled.contains("- [x] real"),
+                "{label}: container end must unwind html_details_depth so raw block is not treated as task 0:\n{toggled}"
+            );
+        }
+
+        // 2. >= 8 unclosed `<details>` inside Table cells, List Items, and BlockQuotes must
+        // unwind rather than saturating MAX_DETAILS_NESTING_DEPTH (8) and hiding a following
+        // `<details>` task checkbox (fails without unwind!).
+        let table_8 = concat!(
+            "| A | B |\n",
+            "| --- | --- |\n",
+            "| <details> | <details> |\n",
+            "| <details> | <details> |\n",
+            "| <details> | <details> |\n",
+            "| <details> | <details> |\n",
+            "\n",
+            "<details><summary>After table</summary>\n",
+            "\n",
+            "- [ ] after table checkbox\n",
+            "\n",
+            "</details>"
+        );
+        let toggled_t = toggle_task_checkbox(table_8, 0)
+            .expect("toggle checkbox after 8 unclosed table-cell details");
+        assert!(
+            toggled_t.contains("- [x] after table checkbox"),
+            "table end must unwind html_details_depth: {toggled_t}"
+        );
+
+        let list_8 = concat!(
+            "- <details><summary>1</summary>\n",
+            "- <details><summary>2</summary>\n",
+            "- <details><summary>3</summary>\n",
+            "- <details><summary>4</summary>\n",
+            "- <details><summary>5</summary>\n",
+            "- <details><summary>6</summary>\n",
+            "- <details><summary>7</summary>\n",
+            "- <details><summary>8</summary>\n",
+            "\n",
+            "<details><summary>After list</summary>\n",
+            "\n",
+            "- [ ] after list checkbox\n",
+            "\n",
+            "</details>"
+        );
+        let toggled_l =
+            toggle_task_checkbox(list_8, 0).expect("toggle checkbox after 8 unclosed list details");
+        assert!(
+            toggled_l.contains("- [x] after list checkbox"),
+            "list/item end must unwind html_details_depth: {toggled_l}"
+        );
+
+        let quote_8 = concat!(
+            "> <details><summary>1</summary>\n\n",
+            "> <details><summary>2</summary>\n\n",
+            "> <details><summary>3</summary>\n\n",
+            "> <details><summary>4</summary>\n\n",
+            "> <details><summary>5</summary>\n\n",
+            "> <details><summary>6</summary>\n\n",
+            "> <details><summary>7</summary>\n\n",
+            "> <details><summary>8</summary>\n\n",
+            "<details><summary>After quotes</summary>\n",
+            "\n",
+            "- [ ] after quotes checkbox\n",
+            "\n",
+            "</details>"
+        );
+        let toggled_q = toggle_task_checkbox(quote_8, 0)
+            .expect("toggle checkbox after 8 unclosed blockquote details");
+        assert!(
+            toggled_q.contains("- [x] after quotes checkbox"),
+            "blockquote end must unwind html_details_depth: {toggled_q}"
+        );
+    }
 }

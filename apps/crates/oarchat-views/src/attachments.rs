@@ -5,9 +5,9 @@ use crate::state::{
 use nsh_core::{element::ImageSrc, prelude::*};
 use oarchat_theme::{TideFontFamilies, TideMotion as M, TideRadius as R};
 use oarchat_ui::{
-    TideAdaptivePalette as P, TideIcon as I, ViewportProfile, enter_surface_fade,
-    oarchat_confirm_dialog, oarchat_tooltip, skeleton_pulse, tide_icon, ui_col, ui_divider,
-    ui_pressable, ui_row, ui_txt,
+    ContextMenuGroup, ContextMenuRow, ContextMenuSpec, TideAdaptivePalette as P, TideIcon as I,
+    ViewportProfile, enter_surface_fade, oarchat_confirm_dialog, oarchat_context_menu_card,
+    oarchat_tooltip, skeleton_pulse, tide_icon, ui_col, ui_divider, ui_pressable, ui_row, ui_txt,
 };
 use uuid::Uuid;
 
@@ -455,6 +455,37 @@ att_fns! {
           .tooltip(oarchat_tooltip(move || SharedString::from(s.tr("download"))))
           .items_center().justify_center().child(tide_icon(I::Download, isz, P::ink3()))
     };
+    fn resolve_origin_message(s: ClientStore, mid: Uuid) -> Option<crate::state::ChatMessageItem> => {
+        s.messages
+            .with_untracked(|ms| ms.iter().find(|m| m.id == mid || m.stable_key() == mid).cloned())
+            .or_else(|| {
+                [
+                    s.threads_list,
+                    s.pinned_items,
+                    s.saved_items,
+                    s.later_items,
+                    s.mentions_list,
+                ]
+                .into_iter()
+                .find_map(|sig| {
+                    sig.with_untracked(|ms| {
+                        ms.iter()
+                            .find(|m| m.id == mid || m.stable_key() == mid)
+                            .cloned()
+                    })
+                })
+            })
+    };
+    fn resolve_origin_message_id(s: ClientStore, mid: Uuid) -> Uuid => {
+        resolve_origin_message(s, mid).map_or(mid, |m| m.id)
+    };
+    fn resolve_preview_origin(s: ClientStore, origin: Option<crate::state::PreviewOrigin>) -> Option<crate::state::PreviewOrigin> => {
+        origin.map(|orig| crate::state::PreviewOrigin {
+            channel_id: orig.channel_id,
+            message_id: resolve_origin_message_id(s, orig.message_id),
+            parent_id: orig.parent_id.map(|pid| resolve_origin_message_id(s, pid)),
+        })
+    };
     fn open_file_preview_modal(s: ClientStore, att: &AttachmentItem, origin: Option<crate::state::PreviewOrigin>) => {
         s.trigger_haptic(nsh_core::Haptic::Selection);
         let _ = s.begin_file_preview_request();
@@ -464,7 +495,7 @@ att_fns! {
             mime: att.mime.clone(),
             size_bytes: att.size_bytes,
             snippet: String::new(),
-            origin,
+            origin: resolve_preview_origin(s, origin),
         }));
         if is_inline_previewable(&att.name, &att.mime, att.size_bytes) {
             crate::live_api_ext::fetch_file_text_preview(s, att.id, att.name.clone(), att.mime.clone());
@@ -492,7 +523,7 @@ att_fns! {
             height: att.height,
             gallery,
             index,
-            origin,
+            origin: resolve_preview_origin(s, origin),
         }));
     };
     fn open_media_overlay(s: ClientStore, att: &AttachmentItem, video: bool, origin: Option<crate::state::PreviewOrigin>) => {
@@ -509,7 +540,7 @@ att_fns! {
             title: att.name.clone(),
             url: None,
             size_bytes: att.size_bytes,
-            origin,
+            origin: resolve_preview_origin(s, origin),
         }));
     };
     fn single_hero_image_frame(att: &AttachmentItem, touch: bool) -> (f32, f32, ResizeMode, bool) => {
@@ -542,6 +573,10 @@ att_fns! {
     ) -> View => {
         let (gallery, gallery_index) = gallery_ctx;
         let (fid, nm, hov) = (att.id, att.name.clone(), signal(false));
+        let att_size = att.size_bytes;
+        let att_w = att.width;
+        let att_h = att.height;
+        let att_th = att.thumbhash.clone();
         let (tile_w, tile_h, fit_mode, show_long) = if hero {
             let (w, h, fit, long) = single_hero_image_frame(att, touch);
             (Some(w), h, fit, long && more == 0)
@@ -652,12 +687,268 @@ att_fns! {
                 }
             }
         });
-        let mut card = ui_pressable(&format!("att-img-{fid}"), move || open_image_lightbox(s, gallery.clone(), gallery_index, origin))
+        let tile_ref = element_ref();
+        let ctx_pos: Signal<Option<Point<Points>>> = signal(None);
+        let prewarm_gen: Stored<u64> = stored(0);
+        let tile_owner = Owner::current();
+        let prewarm_mime = att.mime.clone();
+        let ctx_mime = att.mime.clone();
+        let gallery_press = gallery.clone();
+        let mut card = ui_pressable(&format!("att-img-{fid}"), move || open_image_lightbox(s, gallery_press.clone(), gallery_index, origin))
+            .element_ref(&tile_ref)
             .relative().rounded(px(10.0)).bg(P::paper2()).border_1().border_color(P::line())
             .hover(|st| st.border_color(P::line_strong())).overflow_hidden()
-            .on_mouse_enter(move |_: &MouseEvent| { if !touch { hov.set(true); } })
-            .on_mouse_leave(move |_: &MouseEvent| hov.set(false))
+            .on_mouse_enter(move |_: &MouseEvent| {
+                if !touch {
+                    hov.set(true);
+                    // Like Telegram/WeChat Desktop: after a brief 180ms hover dwell on an inline
+                    // image, pre-warm its Original variant so right-click Copy Image or opening
+                    // the Lightbox is instantaneous without wasting bandwidth while scrolling past.
+                    if s.is_live_connected_untracked()
+                        && att_size <= 16 * 1024 * 1024
+                        && s.resolved_file_urls
+                            .get_untracked(&(fid, MediaVariant::Original))
+                            .is_none()
+                    {
+                        let g = prewarm_gen.with(|c| {
+                            *c = c.wrapping_add(1);
+                            *c
+                        });
+                        let pm = prewarm_mime.clone();
+                        tile_owner.run(|| {
+                            drop(nsh_core::prelude::spawn(async move {
+                                nsh_core::prelude::timer(std::time::Duration::from_millis(180)).await;
+                                if prewarm_gen.try_with(|c| *c == g) == Some(true)
+                                    && hov.try_get() == Some(true)
+                                    && s.is_live_connected_untracked()
+                                    && s.resolved_file_urls
+                                        .get_untracked(&(fid, MediaVariant::Original))
+                                        .is_none()
+                                {
+                                    crate::live_api::resolve_file_media_url_priority(
+                                        s, fid, "original", &pm, false,
+                                    );
+                                }
+                            }));
+                        });
+                    }
+                }
+            })
+            .on_mouse_leave(move |_: &MouseEvent| {
+                prewarm_gen.with(|c| *c = c.wrapping_add(1));
+                hov.set(false);
+            })
             .child(surf);
+        if !touch {
+            static NEXT_IMG_CTX_INSTANCE_ID: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(1);
+            let ctx_open_key =
+                NEXT_IMG_CTX_INSTANCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let gallery_ctx_menu = gallery.clone();
+            let nm_ctx = nm.clone();
+            let mm_ctx = att.mime.clone();
+            let th_ctx = att_th.clone();
+            card = card
+                .on_context_menu(move |ev: &ContextMenuEvent| {
+                    // Immediately high-priority pre-warm Original on right-click (strictly within
+                    // the 16 MiB media fetch/cache cap) so by the time the user clicks "Copy image",
+                    // it is already resident in RAM/disk cache.
+                    const IMAGE_PREWARM_MAX_BYTES: u64 = 16 * 1024 * 1024;
+                    if s.is_live_connected_untracked()
+                        && att_size <= IMAGE_PREWARM_MAX_BYTES
+                        && s.resolved_file_urls
+                            .get_untracked(&(fid, MediaVariant::Original))
+                            .is_none()
+                    {
+                        crate::live_api::resolve_file_media_url_priority(
+                            s, fid, "original", &ctx_mime, true,
+                        );
+                    }
+                    let pt = (ev.pointer_type.is_some()
+                        && (ev.page_position.x.0 > 0.0 || ev.page_position.y.0 > 0.0))
+                    .then_some(ev.page_position);
+                    ctx_pos.set(pt);
+                    batch(|| {
+                        s.dismiss_anchored_reaction_picker();
+                        s.dismiss_link_context_menu();
+                        s.context_menu_message_id.set(None);
+                        s.hover_menu_open.set(false);
+                        s.image_context_menu_key.set(Some(ctx_open_key));
+                    });
+                })
+                .child(when(
+                    move || s.image_context_menu_key.get() == Some(ctx_open_key),
+                    move || {
+                        let close = move || {
+                            if s.image_context_menu_key.get_untracked() == Some(ctx_open_key) {
+                                s.image_context_menu_key.set(None);
+                            }
+                        };
+                        let nm_sv = nm_ctx.clone();
+                        let mm_sv = mm_ctx.clone();
+                        let nm_fw = nm_ctx.clone();
+                        let mm_fw = mm_ctx.clone();
+                        let th_fw = th_ctx.clone();
+                        let gal_vw = gallery_ctx_menu.clone();
+                        let img_rows = vec![
+                            ContextMenuRow::action(
+                                "img-ctx-copy",
+                                I::Copy,
+                                s.tr("mediaCopyImageAction"),
+                                move || {
+                                    close();
+                                    crate::live_api_ext::copy_image_to_clipboard(s, Some(fid), None);
+                                },
+                            ),
+                            ContextMenuRow::action(
+                                "img-ctx-save",
+                                I::Download,
+                                s.tr("mediaSaveImageDesktopAction"),
+                                move || {
+                                    close();
+                                    crate::live_api_ext::save_file_to_device(
+                                        s,
+                                        fid,
+                                        (!nm_sv.trim().is_empty()).then_some(nm_sv.clone()),
+                                        (!mm_sv.trim().is_empty()).then_some(mm_sv.clone()),
+                                    );
+                                },
+                            ),
+                            ContextMenuRow::action(
+                                "img-ctx-view",
+                                I::Maximize2,
+                                s.tr("mediaViewFullImageAction"),
+                                move || {
+                                    close();
+                                    open_image_lightbox(s, gal_vw.clone(), gallery_index, origin);
+                                },
+                            ),
+                            ContextMenuRow::action(
+                                "img-ctx-forward",
+                                I::ArrowUpRight,
+                                s.tr("mediaForwardShortLabel"),
+                                move || {
+                                    close();
+                                    let (rn, rm, rsz, rw, rh, rth) = s.resolve_known_file_meta(
+                                        fid,
+                                        (!nm_fw.trim().is_empty()).then_some(nm_fw.as_str()),
+                                        (!mm_fw.trim().is_empty()).then_some(mm_fw.as_str()),
+                                    );
+                                    s.overlay.set(Some(ActiveOverlay::ForwardAttachment {
+                                        file_id: fid,
+                                        name: rn,
+                                        mime: rm,
+                                        size_bytes: if att_size > 0 { att_size } else { rsz },
+                                        width: att_w.or(rw),
+                                        height: att_h.or(rh),
+                                        thumbhash: th_fw.clone().or(rth),
+                                    }));
+                                },
+                            ),
+                        ];
+                        let mut spec =
+                            ContextMenuSpec::new(format!("image-context-menu-{fid}"), 224.0)
+                                .group(ContextMenuGroup::unnamed(img_rows));
+
+                        if let Some(orig) = origin {
+                            let found_msg = resolve_origin_message(s, orig.message_id);
+                            if let Some(msg) = found_msg
+                                && !msg.pending_outbox
+                            {
+                                let mid = msg.id;
+                                let is_sav = s.saved_ids.with_untracked(|ids| ids.contains(&mid));
+                                let can_mod = crate::message_stream::can_modify_message(s, &msg);
+                                let mut msg_rows = Vec::with_capacity(3);
+                                if msg.parent_id.is_none() {
+                                    let qm = msg.clone();
+                                    msg_rows.push(ContextMenuRow::action(
+                                        "img-ctx-quote",
+                                        I::Reply,
+                                        s.tr("nshCtxQuote"),
+                                        move || {
+                                            close();
+                                            let _ = s.set_reply_target(&qm);
+                                        },
+                                    ));
+                                }
+                                let thread_target = orig
+                                    .parent_id
+                                    .map(|pid| resolve_origin_message_id(s, pid))
+                                    .unwrap_or(mid);
+                                msg_rows.push(ContextMenuRow::action(
+                                    "img-ctx-thread",
+                                    I::Threads,
+                                    s.tr("nshCtxThread"),
+                                    move || {
+                                        close();
+                                        s.open_thread(thread_target);
+                                    },
+                                ));
+                                msg_rows.push(ContextMenuRow::action(
+                                    "img-ctx-save-msg",
+                                    I::Saved,
+                                    s.tr(if is_sav { "nshCtxUnsave" } else { "nshCtxSave" }),
+                                    move || {
+                                        close();
+                                        s.toggle_saved(mid);
+                                    },
+                                ));
+                                spec = spec.group(ContextMenuGroup::unnamed(msg_rows));
+                                if can_mod {
+                                    spec = spec.group(ContextMenuGroup::unnamed(vec![
+                                        ContextMenuRow::danger(
+                                            "img-ctx-delete",
+                                            I::Trash,
+                                            s.tr("nshCtxDelete"),
+                                            move || {
+                                                close();
+                                                s.overlay.set(Some(
+                                                    ActiveOverlay::ConfirmDeleteMessage(mid),
+                                                ));
+                                            },
+                                        ),
+                                    ]));
+                                }
+                            }
+                        }
+
+                        let card = oarchat_context_menu_card(
+                            spec,
+                            s.viewport.get_untracked().reduce_motion,
+                            false,
+                        );
+                        let ov = if let Some(pt) = ctx_pos.get_untracked() {
+                            overlay()
+                                .anchor_point(move || pt)
+                                .placement(Placement::Bottom)
+                                .align(Align::Start)
+                                .offset(Points(2.0))
+                        } else {
+                            overlay()
+                                .anchor(&tile_ref)
+                                .placement(Placement::Bottom)
+                                .align(Align::Start)
+                                .offset(Points(4.0))
+                        };
+                        ov.margin(Points(8.0))
+                            .on_press_outside(move |_: &Point<Points>| close())
+                            .on_cancel(move |_: &()| {
+                                s.mark_escape_consumed();
+                                close();
+                            })
+                            .child(card)
+                    },
+                ));
+        }
+        if touch && let Some(orig) = origin {
+            let msg_id = orig.message_id;
+            card = card.on_long_press(move |_: &()| {
+                let resolved_id = resolve_origin_message_id(s, msg_id);
+                dismiss_keyboard();
+                s.trigger_haptic(nsh_core::Haptic::Impact(nsh_core::HapticImpact::Medium));
+                s.overlay.set(Some(ActiveOverlay::MessageActionSheet(resolved_id)));
+            });
+        }
         if !touch && !nm.is_empty() {
             let tip_nm = nm.clone();
             card = card.tooltip(oarchat_tooltip(move || SharedString::from(tip_nm.clone())));
@@ -819,7 +1110,22 @@ att_fns! {
                     .tabular_nums()
                     .line_height(px(13.0)),
             );
-        view()
+        let mut play_hit = ui_pressable("", move || open_media_overlay(s, &att_op, true, origin))
+            .absolute()
+            .inset_0()
+            .items_center()
+            .justify_center()
+            .child(play);
+        if touch && let Some(orig) = origin {
+            let msg_id = orig.message_id;
+            play_hit = play_hit.on_long_press(move |_: &()| {
+                let resolved_id = resolve_origin_message_id(s, msg_id);
+                dismiss_keyboard();
+                s.trigger_haptic(nsh_core::Haptic::Impact(nsh_core::HapticImpact::Medium));
+                s.overlay.set(Some(ActiveOverlay::MessageActionSheet(resolved_id)));
+            });
+        }
+        let mut vid_card = view()
             .test_id(&format!("att-video-{fid}"))
             .relative()
             .w(px(w))
@@ -832,16 +1138,19 @@ att_fns! {
             .hover(|st| st.border_color(P::line_strong()))
             .overflow_hidden()
             .child(backdrop)
-            .child(
-                ui_pressable("", move || open_media_overlay(s, &att_op, true, origin))
-                    .absolute()
-                    .inset_0()
-                    .items_center()
-                    .justify_center()
-                    .child(play),
-            )
+            .child(play_hit)
             .child(top_bar)
-            .child(pill)
+            .child(pill);
+        if touch && let Some(orig) = origin {
+            let msg_id = orig.message_id;
+            vid_card = vid_card.on_long_press(move |_: &()| {
+                let resolved_id = resolve_origin_message_id(s, msg_id);
+                dismiss_keyboard();
+                s.trigger_haptic(nsh_core::Haptic::Impact(nsh_core::HapticImpact::Medium));
+                s.overlay.set(Some(ActiveOverlay::MessageActionSheet(resolved_id)));
+            });
+        }
+        vid_card
     };
     fn render_audio_card(s: ClientStore, att: &AttachmentItem, touch: bool, origin: Option<crate::state::PreviewOrigin>) -> View => {
         const WAVE: [f32; 16] = [6.0, 12.0, 9.0, 16.0, 11.0, 7.0, 15.0, 13.0, 8.0, 14.0, 10.0, 6.0, 11.0, 8.0, 13.0, 7.0];
@@ -857,14 +1166,33 @@ att_fns! {
         let play_circle = view()
             .w(px(36.0)).h(px(36.0)).rounded(px(R::FULL)).bg(P::ink())
             .items_center().justify_center().pl(px(1.5)).child(tide_icon(I::Play, 15.0, P::on_ink()));
-        let pbtn = ui_pressable(&format!("att-audio-play-{fid}"), move || open_media_overlay(s, &att_op, true, origin)).flex_shrink_0()
+        let mut pbtn = ui_pressable(&format!("att-audio-play-{fid}"), move || open_media_overlay(s, &att_op, true, origin)).flex_shrink_0()
             .w(px([36.0, 44.0][t])).h(px([36.0, 44.0][t])).items_center().justify_center().child(play_circle);
+        if touch && let Some(orig) = origin {
+            let msg_id = orig.message_id;
+            pbtn = pbtn.on_long_press(move |_: &()| {
+                let resolved_id = resolve_origin_message_id(s, msg_id);
+                dismiss_keyboard();
+                s.trigger_haptic(nsh_core::Haptic::Impact(nsh_core::HapticImpact::Medium));
+                s.overlay.set(Some(ActiveOverlay::MessageActionSheet(resolved_id)));
+            });
+        }
         let info = ui_col(3.5).flex_1().min_w(px(0.0))
             .child(extension_preserving_filename(&att.name, [12.5, 13.0][t]))
             .child(ui_row(8.0).child(wf).child(text(meta).truncate().text_size(px(10.5)).tabular_nums().text_color(P::ink3())));
-        ui_row([10.0, 6.0][t]).test_id(&format!("att-audio-{fid}")).w_full().max_w(px([400.0, 440.0][t])).rounded(px(12.0))
+        let mut row = ui_row([10.0, 6.0][t]).test_id(&format!("att-audio-{fid}")).w_full().max_w(px([400.0, 440.0][t])).rounded(px(12.0))
             .bg(P::subtle()).border_1().border_color(P::line()).hover(|st| st.bg(P::paper2()).border_color(P::line_strong()))
-            .pl(px([10.0, 6.0][t])).pr(px([8.0, 4.0][t])).py(px([9.0, 5.0][t])).child(pbtn).child(info).child(ghost_download_button(s, fid, touch))
+            .pl(px([10.0, 6.0][t])).pr(px([8.0, 4.0][t])).py(px([9.0, 5.0][t])).child(pbtn).child(info).child(ghost_download_button(s, fid, touch));
+        if touch && let Some(orig) = origin {
+            let msg_id = orig.message_id;
+            row = row.on_long_press(move |_: &()| {
+                let resolved_id = resolve_origin_message_id(s, msg_id);
+                dismiss_keyboard();
+                s.trigger_haptic(nsh_core::Haptic::Impact(nsh_core::HapticImpact::Medium));
+                s.overlay.set(Some(ActiveOverlay::MessageActionSheet(resolved_id)));
+            });
+        }
+        row
     };
     fn doc_meta(s: ClientStore, att: &AttachmentItem, badge: &FileBadgeStyle, show_preview_hint: bool) -> String => {
         let mut p = Vec::new();
@@ -877,12 +1205,22 @@ att_fns! {
         let (t, att_op, badge) = (touch as usize, att.clone(), file_badge_style(&att.name, &att.mime));
         let meta = doc_meta(s, att, &badge, !mini);
         let py = if mini { 8.0 } else { [9.5, 8.5][t] };
-        ui_pressable(btn_id, move || open_file_preview_modal(s, &att_op, origin)).flex_1().min_w(px(0.0))
+        let mut area = ui_pressable(btn_id, move || open_file_preview_modal(s, &att_op, origin)).flex_1().min_w(px(0.0))
             .pl(px(11.0)).pr(px(4.0)).py(px(py)).flex_row().items_center().gap(px([11.0, 10.0][mini as usize]))
             .child(file_emblem_box(&badge, touch, mini))
             .child(ui_col([3.0, 2.0][mini as usize]).flex_1().min_w(px(0.0))
                 .child(extension_preserving_filename(&att.name, [13.0, 13.5][t]))
-                .child(text(meta).truncate().text_size(px(11.5)).tabular_nums().text_color(P::ink3())))
+                .child(text(meta).truncate().text_size(px(11.5)).tabular_nums().text_color(P::ink3())));
+        if touch && let Some(orig) = origin {
+            let msg_id = orig.message_id;
+            area = area.on_long_press(move |_: &()| {
+                let resolved_id = resolve_origin_message_id(s, msg_id);
+                dismiss_keyboard();
+                s.trigger_haptic(nsh_core::Haptic::Impact(nsh_core::HapticImpact::Medium));
+                s.overlay.set(Some(ActiveOverlay::MessageActionSheet(resolved_id)));
+            });
+        }
+        area
     };
     fn render_document_card(s: ClientStore, att: &AttachmentItem, touch: bool, origin: Option<crate::state::PreviewOrigin>) -> View => {
         ui_row(0.0).test_id(&format!("att-{}", att.id)).w_full().max_w(px([420.0, 560.0][touch as usize]))
@@ -1975,10 +2313,24 @@ pub fn render_composer_send_button(
     is_mobile: bool,
     on_send: impl Fn() + 'static,
 ) -> View {
+    render_composer_send_button_ext(id, s, can_send, uploading, || false, is_mobile, on_send)
+}
+
+pub fn render_composer_send_button_ext(
+    id: &str,
+    s: ClientStore,
+    can_send: impl Fn() -> bool + Copy + 'static,
+    uploading: impl Fn() -> bool + Copy + 'static,
+    is_editing: impl Fn() -> bool + Copy + 'static,
+    is_mobile: bool,
+    on_send: impl Fn() + 'static,
+) -> View {
     let active_send = move || can_send() && !uploading();
     let tip = move || {
         SharedString::from(if uploading() {
             s.tr("composerSendUploadingTooltip")
+        } else if is_editing() {
+            s.tr("editSaveTooltip")
         } else {
             s.tr("sendTooltip")
         })
@@ -1992,6 +2344,12 @@ pub fn render_composer_send_button(
     };
     let dur = move || M::duration(M::CONTROL_MS, s.reduce_motion_memo.get());
     if is_mobile {
+        let icon_el = dynamic(move || {
+            let ic = if is_editing() { I::Check } else { I::ArrowUp };
+            tide_icon(ic, 18.0, move || {
+                [P::ink4(), P::on_brand()][active_send() as usize]
+            })
+        });
         let circle = view()
             .w(px(36.0))
             .h(px(36.0))
@@ -2010,9 +2368,7 @@ pub fn render_composer_send_button(
             )
             .items_center()
             .justify_center()
-            .child(tide_icon(I::ArrowUp, 18.0, move || {
-                [P::ink4(), P::on_brand()][active_send() as usize]
-            }));
+            .child(icon_el);
         return ui_pressable(id, on_tap)
             .cursor(move || {
                 if active_send() || uploading() {
@@ -2030,6 +2386,12 @@ pub fn render_composer_send_button(
             .tooltip(oarchat_tooltip(tip))
             .child(circle);
     }
+    let icon_el = dynamic(move || {
+        let ic = if is_editing() { I::Check } else { I::ArrowUp };
+        tide_icon(ic, 15.0, move || {
+            [P::ink4(), P::on_brand()][active_send() as usize]
+        })
+    });
     ui_pressable(id, on_tap)
         .cursor(move || {
             if active_send() || uploading() {
@@ -2060,9 +2422,7 @@ pub fn render_composer_send_button(
         .items_center()
         .justify_center()
         .tooltip(oarchat_tooltip(tip))
-        .child(tide_icon(I::ArrowUp, 15.0, move || {
-            [P::ink4(), P::on_brand()][active_send() as usize]
-        }))
+        .child(icon_el)
 }
 
 /// 1:1 Flutter `ComposerAttachmentTray` (Option A: Unified Compact Horizontal

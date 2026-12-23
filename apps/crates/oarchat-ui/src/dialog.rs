@@ -50,13 +50,13 @@ pub fn oarchat_dialog_banner(
         OarChatDialogBannerTone::Error => (
             P::red_soft(),
             P::danger_border(),
-            P::red(),
+            P::red_text(),
             TideIcon::AlertCircle,
         ),
         OarChatDialogBannerTone::Success => (
             P::green_soft(),
             P::green_border(),
-            P::green(),
+            P::green_text(),
             TideIcon::CheckCircle,
         ),
         OarChatDialogBannerTone::Info => (P::subtle(), P::line(), P::ink2(), TideIcon::Info),
@@ -167,17 +167,22 @@ pub fn oarchat_rich_dialog_reactive(
     footer_leading: Option<AnyElement>,
     footer_actions: impl IntoElement,
 ) -> View {
-    let compact = p.is_compact_overlay();
+    let win_h = untracked(window).height.0;
+    let compact = p.is_compact_overlay_with_height(win_h);
     let touch = p.is_touch || compact;
     let has_sub = sub.is_some();
-    let ttl = ui_txt(
+    let ttl_base = ui_txt(
         title,
         T::scaled(if touch { 16.0 } else { 15.5 }, p.text_scale),
         FontWeight::SEMIBOLD,
         P::ink(),
     )
-    .line_height(px(T::scaled_line_height(21.0, p.text_scale)))
-    .truncate();
+    .line_height(px(T::scaled_line_height(21.0, p.text_scale)));
+    let ttl = if compact {
+        ttl_base
+    } else {
+        ttl_base.truncate()
+    };
     let mut title_col = ui_col(2.0).flex_1().min_w(px(0.0)).child(ttl);
     if let Some(sub_el) = sub {
         title_col = title_col.child(sub_el);
@@ -188,15 +193,21 @@ pub fn oarchat_rich_dialog_reactive(
     let close_id = format!("{id}-close");
     let close_btn = view().flex_shrink_0().child(dynamic(move || {
         if close_enabled() {
-            ui_pressable(&close_id, on_close)
-                .w(px(close_sz))
-                .h(px(close_sz))
-                .rounded(px(close_rad))
-                .hover(|s| s.bg(P::subtle()))
-                .active(|s| s.bg(P::well()))
-                .items_center()
-                .justify_center()
-                .child(tide_icon(TideIcon::Close, close_ic_sz, P::ink3()))
+            ui_pressable(&close_id, move || {
+                if close_enabled() {
+                    on_close();
+                }
+            })
+            .accessible(true)
+            .label("Close")
+            .w(px(close_sz))
+            .h(px(close_sz))
+            .rounded(px(close_rad))
+            .hover(|s| s.bg(P::subtle()))
+            .active(|s| s.bg(P::well()))
+            .items_center()
+            .justify_center()
+            .child(tide_icon(TideIcon::Close, close_ic_sz, P::ink3()))
         } else {
             view()
                 .test_id(&close_id)
@@ -233,7 +244,9 @@ pub fn oarchat_rich_dialog_reactive(
         let (bg, bc, fg) = match tone {
             OarChatDialogIconTone::Neutral => (P::subtle(), P::line(), P::ink()),
             OarChatDialogIconTone::Accent => (P::accent_soft(), P::accent_border(), P::accent()),
-            OarChatDialogIconTone::Destructive => (P::red_soft(), P::danger_border(), P::red()),
+            OarChatDialogIconTone::Destructive => {
+                (P::red_soft(), P::danger_border(), P::red_text())
+            }
         };
         let mut badge = view()
             .flex_shrink_0()
@@ -254,7 +267,6 @@ pub fn oarchat_rich_dialog_reactive(
     let hdr = hdr_row.child(title_col).child(close_btn);
 
     let body_pad_x = if compact { 16.0 } else { 20.0 };
-    let win_h = untracked(window).height.0;
     let short_landscape = (p.is_touch || p.is_compact_shell()) && win_h > 0.0 && win_h <= 500.0;
     let body_inner = view()
         .w_full()
@@ -321,7 +333,8 @@ pub fn oarchat_rich_dialog_reactive(
         };
         let h = win.height.0;
         let fg = FoldGeometry::resolve(reserved_regions(), w, h);
-        fg.modal_horizontal_insets(&p, if compact { 16.0 } else { 20.0 })
+        let live_p = ViewportProfile { width: w, ..p };
+        fg.modal_horizontal_insets(&live_p, if compact { 16.0 } else { 20.0 })
     });
 
     let card = view()
@@ -402,7 +415,7 @@ pub fn oarchat_rich_dialog_reactive(
             } else if compact {
                 px(16.0 + p.chrome.safe_bottom)
             } else {
-                px(24.0)
+                px(24.0 + p.chrome.safe_bottom)
             }
         })
         .on_press(move |_: &()| {
@@ -439,27 +452,84 @@ impl ContextMenuAction {
     }
 }
 
-pub fn oarchat_dialog(
+type DialogCloseCfg = (std::rc::Rc<dyn Fn() -> bool>, std::rc::Rc<dyn Fn()>);
+
+#[allow(clippy::too_many_arguments)]
+fn oarchat_dialog_inner(
     id: &str,
     title: &str,
     sub: Option<&str>,
     p: ViewportProfile,
+    close_cfg: Option<DialogCloseCfg>,
     body: impl IntoElement,
     footer: impl IntoElement,
 ) -> View {
+    let win_h = untracked(window).height.0;
+    let compact = p.is_compact_overlay_with_height(win_h);
+    let touch = p.is_touch || compact;
     let ttl = ui_txt(
         title.to_string(),
         T::scaled(T::TITLE, p.text_scale),
         FontWeight::SEMIBOLD,
         P::ink(),
     );
-    let mut hdr = ui_col(4.0).flex_shrink_0().child(ttl);
+    let mut title_col = ui_col(4.0).flex_1().min_w(px(0.0)).child(ttl);
     if let Some(s) = sub {
         let st = text(s.to_string()).text_size(px(T::scaled(T::CAPTION, p.text_scale)));
-        hdr = hdr.child(st.text_color(P::ink3()));
+        title_col = title_col.child(st.text_color(P::ink3()));
     }
-    let compact = p.is_compact_overlay();
-    let win_h = untracked(window).height.0;
+    let hdr = if let Some((ref can_close, ref on_close)) = close_cfg {
+        let close_sz = if touch { 44.0 } else { 28.0 };
+        let close_rad = if touch { R::MD } else { R::SM };
+        let close_ic_sz = if touch { 18.0 } else { 16.0 };
+        let close_id = format!("{id}-close");
+        let can_c = std::rc::Rc::clone(can_close);
+        let on_c = std::rc::Rc::clone(on_close);
+        let close_btn = view().flex_shrink_0().child(dynamic(move || {
+            if can_c() {
+                let can_press_c = std::rc::Rc::clone(&can_c);
+                let on_press_c = std::rc::Rc::clone(&on_c);
+                ui_pressable(&close_id, move || {
+                    if can_press_c() {
+                        on_press_c();
+                    }
+                })
+                .accessible(true)
+                .label("Close")
+                .w(px(close_sz))
+                .h(px(close_sz))
+                .rounded(px(close_rad))
+                .hover(|s| s.bg(P::subtle()))
+                .active(|s| s.bg(P::well()))
+                .items_center()
+                .justify_center()
+                .child(tide_icon(TideIcon::Close, close_ic_sz, P::ink3()))
+            } else {
+                view()
+                    .test_id(&close_id)
+                    .w(px(close_sz))
+                    .h(px(close_sz))
+                    .opacity(0.4)
+                    .items_center()
+                    .justify_center()
+                    .child(tide_icon(TideIcon::Close, close_ic_sz, P::ink4()))
+            }
+        }));
+        let row = view()
+            .flex_shrink_0()
+            .flex_row()
+            .gap(px(8.0))
+            .w_full()
+            .child(title_col)
+            .child(close_btn);
+        if sub.is_some() {
+            row.items_start()
+        } else {
+            row.items_center()
+        }
+    } else {
+        view().flex_shrink_0().w_full().child(title_col)
+    };
     let short_landscape = (p.is_touch || p.is_compact_shell()) && win_h > 0.0 && win_h <= 500.0;
     let mw = [480.0, 360.0][compact as usize];
     let fold_insets = computed(move || {
@@ -471,9 +541,15 @@ pub fn oarchat_dialog(
         };
         let h = win.height.0;
         let fg = FoldGeometry::resolve(reserved_regions(), w, h);
-        fg.modal_horizontal_insets(&p, 16.0)
+        let live_p = ViewportProfile { width: w, ..p };
+        fg.modal_horizontal_insets(&live_p, 16.0)
     });
-    let foot = ui_row(8.0).flex_shrink_0().justify_end().child(footer);
+    let foot = ui_row(8.0)
+        .w_full()
+        .flex_wrap()
+        .flex_shrink_0()
+        .justify_end()
+        .child(footer);
     let c = view()
         .test_id(id)
         .w_full()
@@ -484,7 +560,8 @@ pub fn oarchat_dialog(
         .border_1()
         .border_color(P::line_strong())
         .overflow_hidden()
-        .flex_col();
+        .flex_col()
+        .on_press(|_: &()| {});
     let c = if short_landscape {
         c.child(
             scroll()
@@ -525,11 +602,11 @@ pub fn oarchat_dialog(
             .pointer_events(PointerEvents::None),
         p.reduce_motion,
     );
-    let bd = view()
+    let mut bd = view()
         .test_id(&format!("{id}-backdrop"))
         .absolute()
-        .inset_0();
-    bd.items_center()
+        .inset_0()
+        .items_center()
         .justify_center()
         .pl(move || px(fold_insets.get().0))
         .pr(move || px(fold_insets.get().1))
@@ -538,14 +615,51 @@ pub fn oarchat_dialog(
             let kb = keyboard_height().0.max(0.0);
             if kb > 0.0 {
                 px(12.0 + kb)
-            } else if compact {
-                px(16.0 + p.chrome.safe_bottom)
             } else {
-                px(16.0)
+                px(16.0 + p.chrome.safe_bottom)
             }
-        })
-        .child(scrim)
-        .child(c)
+        });
+    if let Some((can_close, on_close)) = close_cfg {
+        bd = bd.on_press(move |_: &()| {
+            if can_close() {
+                on_close();
+            }
+        });
+    }
+    bd.child(scrim).child(c)
+}
+
+pub fn oarchat_dialog(
+    id: &str,
+    title: &str,
+    sub: Option<&str>,
+    p: ViewportProfile,
+    body: impl IntoElement,
+    footer: impl IntoElement,
+) -> View {
+    oarchat_dialog_inner(id, title, sub, p, None, body, footer)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn oarchat_dialog_dismissible(
+    id: &str,
+    title: &str,
+    sub: Option<&str>,
+    p: ViewportProfile,
+    close_enabled: impl Fn() -> bool + 'static,
+    on_close: impl Fn() + 'static,
+    body: impl IntoElement,
+    footer: impl IntoElement,
+) -> View {
+    oarchat_dialog_inner(
+        id,
+        title,
+        sub,
+        p,
+        Some((std::rc::Rc::new(close_enabled), std::rc::Rc::new(on_close))),
+        body,
+        footer,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -564,7 +678,11 @@ pub fn oarchat_confirm_dialog(
         .text_size(px(p.ui_body_size()))
         .text_color(P::ink2());
     let (cid, oid) = (format!("{id}-cancel"), format!("{id}-confirm"));
-    let mut cbtn = oarchat_button(&cid, cancel_lbl.to_string(), V::Secondary, p, on_cancel);
+    let cancel_rc: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(on_cancel);
+    let cancel_btn_cb = std::rc::Rc::clone(&cancel_rc);
+    let mut cbtn = oarchat_button(&cid, cancel_lbl.to_string(), V::Secondary, p, move || {
+        cancel_btn_cb();
+    });
     if destr {
         let r = element_ref();
         let b = cbtn
@@ -588,7 +706,26 @@ pub fn oarchat_confirm_dialog(
             on_confirm();
         },
     );
-    oarchat_dialog(id, title, None, p, body, ui_row(8.0).child(cbtn).child(ok))
+    let stack_actions = p.is_compact_overlay() && (p.width <= 360.0 || p.text_scale > 1.1);
+    let footer = if stack_actions {
+        ui_col(8.0).w_full().child(ok.w_full()).child(cbtn.w_full())
+    } else {
+        ui_row(8.0)
+            .w_full()
+            .flex_wrap()
+            .justify_end()
+            .child(cbtn)
+            .child(ok)
+    };
+    oarchat_dialog_inner(
+        id,
+        title,
+        None,
+        p,
+        Some((std::rc::Rc::new(|| true), cancel_rc)),
+        body,
+        footer,
+    )
 }
 
 pub fn oarchat_modal_sheet(
@@ -639,4 +776,243 @@ pub fn oarchat_modal_sheet(
         p.chrome.safe_bottom,
     );
     oarchat_bottom_sheet_panel(spec, p, move || safe, Arc::new(on_cancel))
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::viewport_profile::WindowChromeInsets;
+    use nsh_engine::EngineConfig;
+    use nsh_testing::{Headless, windowed_root};
+
+    #[test]
+    fn confirm_dialog_title_wraps_without_truncation_at_320px_130_percent_scale() {
+        const LONG_TITLE: &str =
+            "Permanently delete this entire workspace and all archived channel history?";
+
+        struct ConfirmDialogProbe;
+        impl Component for ConfirmDialogProbe {
+            type Props = ();
+            type Event = NoEvent;
+            fn view(_: (), _: Scope<NoEvent>) -> impl IntoElement {
+                let p = ViewportProfile {
+                    width: 320.0,
+                    is_touch: true,
+                    text_scale: 1.3,
+                    reduce_motion: true,
+                    chrome: WindowChromeInsets::linux_ssd(),
+                };
+                oarchat_confirm_dialog(
+                    "delete-workspace-confirm",
+                    LONG_TITLE,
+                    "This action cannot be undone.",
+                    "Cancel",
+                    "Delete",
+                    true,
+                    p,
+                    || {},
+                    || {},
+                )
+            }
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<ConfirmDialogProbe>());
+        cfg.viewport = Size::new(Points(320.0), Points(640.0));
+        let mut app = Headless::start(cfg).expect("start ConfirmDialogProbe");
+        let sel = format!("text:{LONG_TITLE}");
+        app.wait_for(&sel).expect("confirm dialog title mounted");
+        app.settle();
+
+        let layout = app
+            .screen()
+            .layout(&sel)
+            .expect("query title layout")
+            .expect("confirm dialog title layout");
+        let single_line_h = T::scaled(T::TITLE, 1.3) * 1.4;
+        assert!(
+            layout.bounds.size.height.0 > single_line_h,
+            "long destructive confirmation title must wrap across multiple lines at 320px @ 130% scale instead of truncating (height={}, single_line_h={single_line_h})",
+            layout.bounds.size.height.0
+        );
+    }
+
+    #[test]
+    fn dismissible_dialog_close_button_reactively_locks_and_blocks_clicks() {
+        struct ReactiveCloseGuardProbe;
+        impl Component for ReactiveCloseGuardProbe {
+            type Props = ();
+            type Event = NoEvent;
+            fn view(_: (), _: Scope<NoEvent>) -> impl IntoElement {
+                let open = signal(true);
+                let locked = signal(false);
+                let p = ViewportProfile::default();
+                view()
+                    .relative()
+                    .size_full()
+                    .child(when(
+                        move || open.get(),
+                        move || {
+                            oarchat_dialog_dismissible(
+                                "guarded-dlg",
+                                "Guarded Dialog",
+                                None,
+                                p,
+                                move || !locked.get(),
+                                move || open.set(false),
+                                text("dialog-body"),
+                                text("dialog-footer"),
+                            )
+                        },
+                    ))
+                    .child(
+                        view().absolute().top(px(0.0)).left(px(0.0)).child(
+                            ui_pressable("toggle-lock", move || {
+                                locked.set(!locked.get_untracked());
+                            })
+                            .h(px(24.0))
+                            .child(text("toggle-lock")),
+                        ),
+                    )
+            }
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<ReactiveCloseGuardProbe>());
+        cfg.viewport = Size::new(Points(800.0), Points(600.0));
+        let mut app = Headless::start(cfg).expect("start ReactiveCloseGuardProbe");
+        app.wait_for("id:guarded-dlg").expect("dialog mounted");
+
+        // Flip locked -> true AFTER mount; X close button must reactively disable and refuse clicks.
+        app.press("id:toggle-lock").expect("enable close lock");
+        app.settle();
+        let _ = app.press("id:guarded-dlg-close");
+        app.settle();
+        assert!(
+            app.screen().layout("id:guarded-dlg").expect("q").is_some(),
+            "locked dialog X button must not dismiss dialog when can_close flips false after mount"
+        );
+
+        // Unlock -> clicking X now dismisses the dialog.
+        app.press("id:toggle-lock").expect("disable close lock");
+        app.settle();
+        app.press("id:guarded-dlg-close")
+            .expect("unlocked X button closes dialog");
+        app.wait_for_gone("id:guarded-dlg", std::time::Duration::from_secs(2))
+            .expect("dialog dismissed once unlocked");
+    }
+
+    #[test]
+    fn confirm_dialog_footer_stacks_within_320px_at_130_percent_and_rich_dialog_guards_close() {
+        struct StackedConfirmProbe;
+        impl Component for StackedConfirmProbe {
+            type Props = ();
+            type Event = NoEvent;
+            fn view(_: (), _: Scope<NoEvent>) -> impl IntoElement {
+                let p = ViewportProfile {
+                    width: 320.0,
+                    is_touch: true,
+                    text_scale: 1.3,
+                    reduce_motion: true,
+                    chrome: WindowChromeInsets::linux_ssd(),
+                };
+                oarchat_confirm_dialog(
+                    "narrow-confirm",
+                    "Confirm destructive action",
+                    "This removes all messages.",
+                    "Keep workspace data",
+                    "Permanently delete",
+                    true,
+                    p,
+                    || {},
+                    || {},
+                )
+            }
+        }
+        let mut cfg = EngineConfig::new(windowed_root::<StackedConfirmProbe>());
+        cfg.viewport = Size::new(Points(320.0), Points(640.0));
+        let mut app = Headless::start(cfg).expect("start StackedConfirmProbe");
+        app.wait_for("id:narrow-confirm-cancel")
+            .expect("cancel button rendered");
+        app.settle();
+        let c = app
+            .screen()
+            .layout("id:narrow-confirm-cancel")
+            .expect("q")
+            .expect("cancel layout")
+            .bounds;
+        let ok = app
+            .screen()
+            .layout("id:narrow-confirm-confirm")
+            .expect("q")
+            .expect("confirm layout")
+            .bounds;
+        assert!(
+            c.origin.x.0 + c.size.width.0 <= 320.5 && ok.origin.x.0 + ok.size.width.0 <= 320.5,
+            "confirm dialog buttons must fit inside 320px at 130% scale: cancel={c:?}, confirm={ok:?}"
+        );
+        assert!(
+            c.size.height.0 >= 44.0 && ok.size.height.0 >= 44.0,
+            "touch confirm buttons must stay >= 44pt tall"
+        );
+
+        // Verify oarchat_rich_dialog_reactive X close button respects reactive lock
+        struct RichDialogCloseProbe;
+        impl Component for RichDialogCloseProbe {
+            type Props = ();
+            type Event = NoEvent;
+            fn view(_: (), _: Scope<NoEvent>) -> impl IntoElement {
+                let open = signal(true);
+                let locked = signal(false);
+                let p = ViewportProfile::default();
+                view()
+                    .relative()
+                    .size_full()
+                    .child(when(
+                        move || open.get(),
+                        move || {
+                            oarchat_rich_dialog_reactive(
+                                "rich-guard",
+                                None,
+                                "Rich Guarded",
+                                None,
+                                480.0,
+                                p,
+                                move || !locked.get(),
+                                move || open.set(false),
+                                text("rich-body"),
+                                None,
+                                text("rich-footer"),
+                            )
+                        },
+                    ))
+                    .child(
+                        view().absolute().top(px(0.0)).left(px(0.0)).child(
+                            ui_pressable("rich-toggle-lock", move || {
+                                locked.set(!locked.get_untracked());
+                            })
+                            .h(px(24.0))
+                            .child(text("toggle")),
+                        ),
+                    )
+            }
+        }
+        let mut rcfg = EngineConfig::new(windowed_root::<RichDialogCloseProbe>());
+        rcfg.viewport = Size::new(Points(800.0), Points(600.0));
+        let mut rapp = Headless::start(rcfg).expect("start RichDialogCloseProbe");
+        rapp.wait_for("id:rich-guard").expect("rich dialog mounted");
+        rapp.press("id:rich-toggle-lock").expect("lock rich dialog");
+        rapp.settle();
+        let _ = rapp.press("id:rich-guard-close");
+        rapp.settle();
+        assert!(
+            rapp.screen().layout("id:rich-guard").expect("q").is_some(),
+            "locked rich dialog X button must not dismiss"
+        );
+        rapp.press("id:rich-toggle-lock")
+            .expect("unlock rich dialog");
+        rapp.settle();
+        rapp.press("id:rich-guard-close")
+            .expect("unlocked rich dialog X closes");
+        rapp.wait_for_gone("id:rich-guard", std::time::Duration::from_secs(2))
+            .expect("rich dialog dismissed once unlocked");
+    }
 }

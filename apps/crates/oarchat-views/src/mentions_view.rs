@@ -12,7 +12,7 @@ use crate::message_stream::{
 use crate::pinned_view::{render_att_thumb, resolve_pinned_sender_title};
 use crate::state::{
     ActiveOverlay as Ov, ChatMessageItem, ClientStore, RailView as RV, RightPanel as RP,
-    reactive_avatar,
+    reactive_user_avatar,
 };
 use crate::{
     with_icon_btn_feedback, with_icon_btn_feedback_store, with_row_press_feedback,
@@ -20,11 +20,11 @@ use crate::{
 };
 use chrono::{DateTime, Local, Utc};
 use nsh_core::ScrollbarSetting;
-use nsh_core::element::{ClipboardWrite, ElementRef};
+use nsh_core::element::ElementRef;
 use nsh_core::prelude::*;
 use oarchat_i18n::formatters::format_local_short_datetime;
 use oarchat_markdown::{InlineNode, MarkdownBlock, ParsedMessageContent};
-use oarchat_theme::{OpsToastTone, TideMotion as M, TideRadius as R, TideTypography as T};
+use oarchat_theme::{TideMotion as M, TideRadius as R, TideTypography as T};
 use oarchat_ui::{
     BottomSheetSpec, ContextMenuGroup, ContextMenuRow, ContextMenuSpec, K_MOBILE_TOP_BAR_HEIGHT,
     OarChatButtonVariant as BVar, PopoverAnimGuard, SheetHeader, SheetRow,
@@ -57,14 +57,7 @@ fn center_v(v: View) -> View {
 }
 
 pub(crate) fn copy_clip(store: ClientStore, val: String) {
-    crate::live_api::spawn_app(async move {
-        let res = set_clipboard_text(val).await;
-        if matches!(res, ClipboardWrite::Failed) {
-            store.show_toast(store.tr("toastCopyFailed"), OpsToastTone::Warning);
-        } else {
-            store.show_toast(store.tr("toastCopiedClipboard"), OpsToastTone::Success);
-        }
-    });
+    store.copy_text_with_toast(val, store.tr("toastCopiedClipboard"));
 }
 
 fn write_inlines_plain(nodes: &[InlineNode], out: &mut String) {
@@ -465,8 +458,9 @@ pub(crate) fn render_sender_avatar(
             .member_index_memo
             .with_untracked(|idx| idx.by_name(sender_name).map(|m| m.id))
     });
-    view().flex_shrink_0().child(reactive_avatar(
+    view().flex_shrink_0().child(reactive_user_avatar(
         store,
+        uid,
         sender_name,
         avatar_url,
         size,
@@ -481,15 +475,16 @@ fn open_mention_item(store: ClientStore, channel_id: Uuid, message_id: Uuid) {
     store.jump_to_message(channel_id, message_id);
 }
 
-fn open_mention_thread(store: ClientStore, channel_id: Uuid, root_or_msg_id: Uuid) {
+fn open_mention_thread(store: ClientStore, channel_id: Uuid, root_id: Uuid, message_id: Uuid) {
     store.trigger_haptic(nsh_core::Haptic::Selection);
-    store.overlay.set(None);
-    store.rail_view.set(RV::Home);
-    store.select_channel(channel_id);
-    if store.viewport_flags_memo.get_untracked().is_compact_shell {
-        store.mobile_chat_open.set(true);
-    }
-    store.open_thread(root_or_msg_id);
+    // Delegate through `jump_to_message(channel_id, root_id)` so historical thread roots not
+    // yet resident in RAM are fetched via jump context before opening the thread drawer.
+    store.jump_to_message(channel_id, root_id);
+    batch(|| {
+        store.open_thread(root_id);
+        store.thread_scroll_to_message_request.set(Some(message_id));
+        store.trigger_message_highlight(message_id);
+    });
 }
 
 /// Exact Flutter `OarChatFilterChip` visual styling (`accent_soft` / `accent_border` / `accent`
@@ -895,8 +890,9 @@ fn render_mention_meta_row(store: ClientStore, msg: &ChatMessageItem) -> Option<
         let cid = msg.channel_id;
         let root_id = msg.parent_id.unwrap_or(msg.id);
         let lbl = store.tr_plural("replyCount", msg.reply_count as i64, &[]);
+        let mid = msg.id;
         ui_pressable(&format!("mention-replies-{}", msg.id), move || {
-            open_mention_thread(store, cid, root_id);
+            open_mention_thread(store, cid, root_id, mid);
         })
         .h(px(26.0))
         .px(px(7.0))
@@ -1006,7 +1002,7 @@ fn desktop_mention_context_menu(
             store.tr("replyInThread"),
             move || {
                 close();
-                open_mention_thread(store, cid, root_id);
+                open_mention_thread(store, cid, root_id, mid);
             },
         )
         .with_shortcut("T"),
@@ -1035,7 +1031,10 @@ fn desktop_mention_context_menu(
         .offset(Points(4.0))
         .margin(Points(8.0))
         .on_press_outside(move |_: &Point<Points>| close())
-        .on_cancel(move |_: &()| close())
+        .on_cancel(move |_: &()| {
+            store.mark_escape_consumed();
+            close();
+        })
         .child(menu)
 }
 
@@ -1235,7 +1234,7 @@ fn render_desktop_mention_row(
             I::Chat,
             Some(store.tr("mentionsReplyShort")),
             store.tr("replyInThread"),
-            Box::new(move || open_mention_thread(store, cid, root_id)),
+            Box::new(move || open_mention_thread(store, cid, root_id, mid)),
         ));
     if is_unread {
         hover_bar = hover_bar.child(pill_btn(
@@ -1577,7 +1576,7 @@ pub(crate) fn overlay_mention_action_sheet(store: ClientStore, message_id: Uuid)
             move || {
                 store.trigger_haptic(nsh_core::Haptic::Selection);
                 close();
-                open_mention_thread(store, cid, root_id);
+                open_mention_thread(store, cid, root_id, message_id);
             },
         ),
     ];

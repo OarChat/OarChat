@@ -1812,6 +1812,7 @@ dependencies = [
  "nsh-core",
  "nsh-platform-android",
  "oarchat-core",
+ "oarchat-theme",
  "oarchat-ui",
  "objc2",
  "objc2-core-foundation",

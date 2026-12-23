@@ -230,7 +230,7 @@ mod tests {
         let en = catalog(Locale::En);
         assert_eq!(zh_unique.len(), zh.len());
         assert_eq!(en_unique.len(), en.len());
-        assert_eq!(zh.len(), 2627, "expected 2,627 symmetrical zh-CN keys");
+        assert_eq!(zh.len(), 2669, "expected 2,669 symmetrical zh-CN keys");
         assert_eq!(
             zh.len(),
             en.len(),
@@ -292,6 +292,41 @@ mod tests {
                 &[("channel", "design"), ("count", "4")]
             ),
             "#design · 4 条回复"
+        );
+        assert_eq!(
+            t_plural(Locale::En, "wsMenuMembersCount", 1, &[]),
+            "1 member"
+        );
+        assert_eq!(
+            t_plural(Locale::En, "wsMenuMembersCount", 3, &[]),
+            "3 members"
+        );
+        assert_eq!(
+            t_plural(
+                Locale::En,
+                "trayStatusUnreadWithMentions",
+                1,
+                &[("unread", "2"), ("mentions", "1")]
+            ),
+            "2 unread · 1 @mention"
+        );
+        assert_eq!(
+            t_plural(
+                Locale::En,
+                "trayTooltipUnreadWithMentions",
+                1,
+                &[("unread", "2"), ("mentions", "1")]
+            ),
+            "OarChat — 2 unread (1 @mention)"
+        );
+        assert_eq!(
+            t_plural(
+                Locale::En,
+                "trayTooltipUnreadWithMentions",
+                3,
+                &[("unread", "5"), ("mentions", "3")]
+            ),
+            "OarChat — 5 unread (3 @mentions)"
         );
     }
 

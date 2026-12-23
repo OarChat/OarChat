@@ -5,6 +5,7 @@
 # Generated store listing PNGs (60MB+) & internal design proposal HTML drafts
 /docs/store/
 /docs/design/
+/docs/design-proposals/
 
 # Environment secrets (Docker Compose, backup scripts & local overrides)
 .env

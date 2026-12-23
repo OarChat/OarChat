@@ -38,8 +38,13 @@ dto! {
     #[serde(default)] struct OpsStorageSummary [Default, PartialEq, Eq] { total_bytes: i64, committed_files: i64, stale_leases: i64, active_backend: String, active_target: String }
     #[serde(default)] struct OpsConfigSummary [Default, PartialEq, Eq] {
         revision_max: i64, mail_transport: String, mail_ready: bool, mail_from: String,
-        public_registration: bool, active_jwt_kid: String, storage_backend: String, max_file_size_mb: i64,
-        drain_mode: bool, maintenance_banner: String, billing_enabled: bool, apns_ready: bool,
+        public_registration: bool, active_jwt_kid: String, storage_backend: String,
+        storage_bucket: String, max_file_size_mb: i64,
+        drain_mode: bool, maintenance_banner: String, billing_enabled: bool,
+        billing_environment: String, apns_ready: bool,
+        apns_env: String,
+        google_enabled: bool, apple_enabled: bool,
+        slow_ack_threshold_ms: u64,
     }
     #[serde(default)] struct OpsOverviewResponse [Default, PartialEq, Eq] {
         ws_connections_active: i64, messages_24h: i64, workspaces: OpsWorkspacesSummary,
@@ -50,6 +55,7 @@ dto! {
     struct OpsConfigRevision [Default, PartialEq] { id: i64, domain: String, version: i64, #[serde(default)] change_note: String, #[serde(default)] operator_name: Option<String>, #[serde(default)] created_at: String }
     #[serde(default)] struct OpsAllConfigsResponse [Default, PartialEq] { domains: BTreeMap<String, OpsDomainSnapshot>, revisions: Vec<OpsConfigRevision> }
     struct OpsUpdateDomainConfigRequest { expected_version: Option<i64>, config_public: Value, #[serde(default)] secrets: BTreeMap<String, Value>, #[serde(default)] ticket_id: String, #[serde(default)] reason: String }
+    struct OpsRollbackConfigRequest [Default, PartialEq, Eq] { expected_version: Option<i64>, target_version: Option<i64>, #[serde(default)] ticket_id: String, #[serde(default)] reason: String }
     struct OpsTestSendMailRequest { to: String, #[serde(default)] kind: String }
     struct OpsMailOutboxItem [PartialEq, Eq] {
         id: String, #[serde(default)] kind: String, #[serde(default)] recipient: String, #[serde(default)] attempts: i32,
@@ -208,5 +214,74 @@ dto! {
     struct OpsRevokeLicenseRequest {
         #[serde(default)] ticket_id: String,
         #[serde(default)] reason: String,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ops_config_summary_defaults_and_roundtrips_json() {
+        let empty: OpsConfigSummary = serde_json::from_str("{}").expect("empty object defaults");
+        assert_eq!(empty, OpsConfigSummary::default());
+
+        let partial: OpsConfigSummary = serde_json::from_str(
+            r#"{
+                "revision_max": 7,
+                "mail_transport": "resend",
+                "mail_ready": true,
+                "mail_from": "no-reply@example.com",
+                "public_registration": true,
+                "active_jwt_kid": "kid-1",
+                "storage_backend": "s3",
+                "max_file_size_mb": 25,
+                "drain_mode": false,
+                "maintenance_banner": "",
+                "billing_enabled": true,
+                "apns_ready": true
+            }"#,
+        )
+        .expect("partial config summary deserializes with defaults");
+        assert_eq!(partial.revision_max, 7);
+        assert_eq!(partial.storage_bucket, "");
+        assert_eq!(partial.billing_environment, "");
+        assert_eq!(partial.apns_env, "");
+        assert!(!partial.google_enabled);
+        assert!(!partial.apple_enabled);
+        assert_eq!(partial.slow_ack_threshold_ms, 0);
+
+        let encoded = serde_json::to_string(&partial).expect("serialize summary");
+        let roundtrip: OpsConfigSummary = serde_json::from_str(&encoded).expect("roundtrip");
+        assert_eq!(roundtrip, partial);
+    }
+
+    #[test]
+    fn ops_rollback_config_request_defaults_and_roundtrips_json() {
+        let empty: OpsRollbackConfigRequest =
+            serde_json::from_str("{}").expect("empty rollback request");
+        assert_eq!(empty, OpsRollbackConfigRequest::default());
+        assert_eq!(empty.expected_version, None);
+        assert_eq!(empty.target_version, None);
+        assert_eq!(empty.ticket_id, "");
+        assert_eq!(empty.reason, "");
+
+        let partial: OpsRollbackConfigRequest =
+            serde_json::from_str(r#"{"expected_version":5,"target_version":3}"#)
+                .expect("partial rollback request");
+        assert_eq!(partial.expected_version, Some(5));
+        assert_eq!(partial.target_version, Some(3));
+        assert_eq!(partial.ticket_id, "");
+        assert_eq!(partial.reason, "");
+
+        let full = OpsRollbackConfigRequest {
+            expected_version: Some(5),
+            target_version: Some(3),
+            ticket_id: "OPS-42".to_string(),
+            reason: "revert regression".to_string(),
+        };
+        let encoded = serde_json::to_string(&full).expect("serialize rollback");
+        let decoded: OpsRollbackConfigRequest = serde_json::from_str(&encoded).expect("decode");
+        assert_eq!(decoded, full);
     }
 }

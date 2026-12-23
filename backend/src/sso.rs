@@ -125,6 +125,7 @@ pub enum SsoCallbackOutcome {
         return_origin: Option<String>,
     },
     DirectAuth(AuthResponse),
+    MissingHandoffChallenge,
 }
 
 pub(crate) fn is_public_consumer_email_domain(domain: &str) -> bool {
@@ -937,6 +938,132 @@ async fn load_enabled_sso_workspace(
     })
 }
 
+const DEFAULT_MAX_PENDING_SSO_ATTEMPTS_PER_IP: i64 = 128;
+const MAX_PENDING_SSO_ATTEMPTS_UNKNOWN_IP: i64 = 4;
+const MAX_PENDING_SSO_ATTEMPTS_PER_CHALLENGE: i64 = 4;
+const SSO_SOURCE_LOCK_NAMESPACE: i32 = 0x5353_4F41;
+
+fn compute_sso_attempt_ip_cap(source_ip: &str, soft_cap: i64, env_override: Option<i64>) -> i64 {
+    if source_ip == "unknown" {
+        MAX_PENDING_SSO_ATTEMPTS_UNKNOWN_IP
+    } else {
+        let max_per_ip =
+            env_override.map_or(DEFAULT_MAX_PENDING_SSO_ATTEMPTS_PER_IP, |n| n.clamp(4, 512));
+        (soft_cap / 16).clamp(4, max_per_ip)
+    }
+}
+
+fn max_pending_sso_attempts_per_ip_env() -> Option<i64> {
+    std::env::var("SSO_MAX_PENDING_PER_IP")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+}
+
+async fn admit_sso_auth_attempt_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    soft_cap: i64,
+    client_ip: Option<&str>,
+    challenge: Option<&str>,
+) -> ApiResult<String> {
+    let source_ip = client_ip
+        .map(str::trim)
+        .filter(|ip| !ip.is_empty())
+        .unwrap_or("unknown");
+    let soft_cap = soft_cap.max(64);
+    let ip_cap =
+        compute_sso_attempt_ip_cap(source_ip, soft_cap, max_pending_sso_attempts_per_ip_env());
+
+    // Serialize per-source admission in deterministic lock order (`ip:` then `ch:`)
+    // matching `oauth_login_attempts` so concurrent bursts cannot race past quotas.
+    let ip_lock_key = format!("ip:{source_ip}");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1), $2)")
+        .bind(&ip_lock_key)
+        .bind(SSO_SOURCE_LOCK_NAMESPACE)
+        .execute(&mut **tx)
+        .await?;
+    if let Some(ch) = challenge {
+        let ch_lock_key = format!("ch:{ch}");
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1), $2)")
+            .bind(&ch_lock_key)
+            .bind(SSO_SOURCE_LOCK_NAMESPACE)
+            .execute(&mut **tx)
+            .await?;
+    }
+
+    // Purge expired rows in bounded batches so stale attempts never pin quotas or bloat the table.
+    sqlx::query(
+        "DELETE FROM sso_auth_attempts
+         WHERE id IN (SELECT id FROM sso_auth_attempts WHERE expires_at <= now() LIMIT 256)",
+    )
+    .execute(&mut **tx)
+    .await?;
+
+    // Independent per-source-IP active quota: reject ONLY the over-quota IP.
+    let ip_cnt: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sso_auth_attempts
+         WHERE client_ip = $1 AND expires_at > now() AND consumed_at IS NULL",
+    )
+    .bind(source_ip)
+    .fetch_one(&mut **tx)
+    .await?;
+    if ip_cnt >= ip_cap {
+        return Err(ApiError::rate_limited(60));
+    }
+
+    // Independent per-challenge active quota when PKCE challenge is provided.
+    if let Some(ch) = challenge {
+        let ch_cnt: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM sso_auth_attempts
+             WHERE client_challenge = $1 AND expires_at > now() AND consumed_at IS NULL",
+        )
+        .bind(ch)
+        .fetch_one(&mut **tx)
+        .await?;
+        if ch_cnt >= MAX_PENDING_SSO_ATTEMPTS_PER_CHALLENGE {
+            return Err(ApiError::rate_limited(60));
+        }
+    }
+
+    // Fair-share capacity control: evict the oldest unconsumed attempts without an issued handoff
+    // from the heaviest other source IP(s) first so one attacker cannot starve fresh IPs.
+    let global_cnt: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sso_auth_attempts
+         WHERE expires_at > now() AND consumed_at IS NULL",
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+    if global_cnt >= soft_cap {
+        let excess = (global_cnt - soft_cap + 1).min(32);
+        sqlx::query(
+            "WITH ip_load AS (
+                SELECT COALESCE(client_ip, 'unknown') AS ip, count(*)::bigint AS cnt
+                FROM sso_auth_attempts
+                WHERE expires_at > now() AND consumed_at IS NULL AND handoff_hash IS NULL
+                GROUP BY COALESCE(client_ip, 'unknown')
+            ), victims AS (
+                SELECT a.id
+                FROM sso_auth_attempts a
+                JOIN ip_load l ON l.ip = COALESCE(a.client_ip, 'unknown')
+                WHERE a.expires_at > now()
+                  AND a.consumed_at IS NULL
+                  AND a.handoff_hash IS NULL
+                  AND COALESCE(a.client_ip, 'unknown') <> $1
+                ORDER BY l.cnt DESC, a.expires_at ASC
+                LIMIT $2
+                FOR UPDATE OF a SKIP LOCKED
+            )
+            DELETE FROM sso_auth_attempts
+            WHERE id IN (SELECT id FROM victims)",
+        )
+        .bind(source_ip)
+        .bind(excess)
+        .execute(&mut **tx)
+        .await?;
+    }
+
+    Ok(source_ip.to_string())
+}
+
 fn normalize_handoff_params<'a>(
     handoff_challenge: Option<&'a str>,
     client_kind: Option<&'a str>,
@@ -959,10 +1086,13 @@ fn normalize_handoff_params<'a>(
         (true, Some("mobile")) => "mobile",
         (true, None | Some("manual")) => "manual",
         (false, None | Some("api")) => "api",
-        (false, Some("web")) => "web",
         (false, Some("native")) => "native",
-        (false, Some("mobile")) => "mobile",
-        (false, Some("manual")) => "manual",
+        (false, Some("web" | "mobile" | "manual")) => {
+            return Err(ApiError::bad_request(
+                "sso_handoff_challenge_required",
+                "浏览器或移动端发起企业 SSO 登录必须提供 PKCE handoff_challenge",
+            ));
+        }
         _ => {
             return Err(ApiError::bad_request(
                 "sso_state_invalid",
@@ -980,14 +1110,34 @@ pub async fn start_oidc_authorize(
     handoff_challenge: Option<&str>,
     client_kind: Option<&str>,
 ) -> ApiResult<(String, Uuid, String, String)> {
-    start_oidc_authorize_with_origin(st, ws_slug, handoff_challenge, client_kind, None).await
+    start_oidc_authorize_for_request(st, ws_slug, handoff_challenge, client_kind, None, None).await
 }
 
+#[allow(dead_code)]
 pub async fn start_oidc_authorize_with_origin(
     st: &AppState,
     ws_slug: &str,
     handoff_challenge: Option<&str>,
     client_kind: Option<&str>,
+    return_origin: Option<&str>,
+) -> ApiResult<(String, Uuid, String, String)> {
+    start_oidc_authorize_for_request(
+        st,
+        ws_slug,
+        handoff_challenge,
+        client_kind,
+        None,
+        return_origin,
+    )
+    .await
+}
+
+pub async fn start_oidc_authorize_for_request(
+    st: &AppState,
+    ws_slug: &str,
+    handoff_challenge: Option<&str>,
+    client_kind: Option<&str>,
+    client_ip: Option<&str>,
     return_origin: Option<&str>,
 ) -> ApiResult<(String, Uuid, String, String)> {
     let (challenge, kind) = normalize_handoff_params(handoff_challenge, client_kind)?;
@@ -1004,12 +1154,15 @@ pub async fn start_oidc_authorize_with_origin(
     let pkce_challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(pkce_verifier.as_bytes()));
     let api_base = api_base_for_state(st);
     let callback_url = format!("{api_base}/v1/auth/sso/{}/oidc/callback", cfg.slug);
+    let soft_cap = st.runtime.load().oauth.max_pending_attempts;
 
+    let mut tx = st.db.begin().await?;
+    let source_ip = admit_sso_auth_attempt_in_tx(&mut tx, soft_cap, client_ip, challenge).await?;
     sqlx::query(
         "INSERT INTO sso_auth_attempts
             (id, workspace_id, protocol, state_token, nonce, pkce_verifier, redirect_uri,
-             client_challenge, client_kind, return_origin, expires_at)
-         VALUES ($1, $2, 'oidc', $3, $4, $5, $6, $7, $8, $9, now() + interval '10 minutes')",
+             client_challenge, client_kind, client_ip, return_origin, expires_at)
+         VALUES ($1, $2, 'oidc', $3, $4, $5, $6, $7, $8, $9, $10, now() + interval '10 minutes')",
     )
     .bind(attempt_id)
     .bind(cfg.workspace_id)
@@ -1019,9 +1172,11 @@ pub async fn start_oidc_authorize_with_origin(
     .bind(&callback_url)
     .bind(challenge)
     .bind(kind)
+    .bind(&source_ip)
     .bind(stored_return_origin)
-    .execute(&st.db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
 
     let mut url = reqwest::Url::parse(&cfg.oidc_authorize_url)
         .map_err(|_| ApiError::bad_request("invalid_sso_url", "OIDC authorize_url 无效"))?;
@@ -1036,6 +1191,37 @@ pub async fn start_oidc_authorize_with_origin(
         .append_pair("code_challenge_method", "S256");
 
     Ok((url.to_string(), attempt_id, state_token, nonce))
+}
+
+/// Atomically consumes an active unconsumed OIDC attempt when the IdP returns an `error` callback,
+/// returning `(attempt_id, client_kind, return_origin)` so Web/Mobile clients can be redirected back cleanly.
+pub async fn cancel_oidc_attempt(
+    st: &AppState,
+    ws_slug: &str,
+    state_token: &str,
+) -> ApiResult<Option<(Uuid, String, Option<String>)>> {
+    let state_token = state_token.trim();
+    if state_token.is_empty() {
+        return Ok(None);
+    }
+    let row: Option<(Uuid, String, Option<String>)> = sqlx::query_as(
+        "UPDATE sso_auth_attempts a
+         SET consumed_at = now()
+         FROM workspaces w
+         WHERE a.workspace_id = w.id
+           AND w.slug = $1
+           AND w.suspended_at IS NULL
+           AND a.protocol = 'oidc'
+           AND a.state_token = $2
+           AND a.consumed_at IS NULL
+           AND a.expires_at > now()
+         RETURNING a.id, a.client_kind, a.return_origin",
+    )
+    .bind(ws_slug.trim())
+    .bind(state_token)
+    .fetch_optional(&st.db)
+    .await?;
+    Ok(row)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1080,6 +1266,7 @@ pub async fn complete_oidc_callback(
     code: &str,
     state_token: &str,
     meta: &SessionMetadata,
+    allow_direct_auth: bool,
 ) -> ApiResult<SsoCallbackOutcome> {
     if code.trim().is_empty() || state_token.trim().is_empty() {
         return Err(ApiError::bad_request(
@@ -1125,6 +1312,12 @@ pub async fn complete_oidc_callback(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+
+    // Reject browser HTML callbacks lacking a PKCE handoff challenge BEFORE exchanging tokens
+    // or provisioning an orphan user/session.
+    if client_challenge.is_none() && !allow_direct_auth {
+        return Ok(SsoCallbackOutcome::MissingHandoffChallenge);
+    }
 
     let client_secret = match cfg.oidc_client_secret_enc.as_deref() {
         Some(enc) => {
@@ -1403,14 +1596,34 @@ pub async fn start_saml_login(
     handoff_challenge: Option<&str>,
     client_kind: Option<&str>,
 ) -> ApiResult<(String, Uuid, String, String)> {
-    start_saml_login_with_origin(st, ws_slug, handoff_challenge, client_kind, None).await
+    start_saml_login_for_request(st, ws_slug, handoff_challenge, client_kind, None, None).await
 }
 
+#[allow(dead_code)]
 pub async fn start_saml_login_with_origin(
     st: &AppState,
     ws_slug: &str,
     handoff_challenge: Option<&str>,
     client_kind: Option<&str>,
+    return_origin: Option<&str>,
+) -> ApiResult<(String, Uuid, String, String)> {
+    start_saml_login_for_request(
+        st,
+        ws_slug,
+        handoff_challenge,
+        client_kind,
+        None,
+        return_origin,
+    )
+    .await
+}
+
+pub async fn start_saml_login_for_request(
+    st: &AppState,
+    ws_slug: &str,
+    handoff_challenge: Option<&str>,
+    client_kind: Option<&str>,
+    client_ip: Option<&str>,
     return_origin: Option<&str>,
 ) -> ApiResult<(String, Uuid, String, String)> {
     let (challenge, kind) = normalize_handoff_params(handoff_challenge, client_kind)?;
@@ -1430,12 +1643,15 @@ pub async fn start_saml_login_with_origin(
     } else {
         cfg.saml_sp_entity_id.trim().to_string()
     };
+    let soft_cap = st.runtime.load().oauth.max_pending_attempts;
 
+    let mut tx = st.db.begin().await?;
+    let source_ip = admit_sso_auth_attempt_in_tx(&mut tx, soft_cap, client_ip, challenge).await?;
     sqlx::query(
         "INSERT INTO sso_auth_attempts
             (id, workspace_id, protocol, state_token, saml_request_id, redirect_uri,
-             client_challenge, client_kind, return_origin, expires_at)
-         VALUES ($1, $2, 'saml', $3, $4, $5, $6, $7, $8, now() + interval '10 minutes')",
+             client_challenge, client_kind, client_ip, return_origin, expires_at)
+         VALUES ($1, $2, 'saml', $3, $4, $5, $6, $7, $8, $9, now() + interval '10 minutes')",
     )
     .bind(attempt_id)
     .bind(cfg.workspace_id)
@@ -1444,9 +1660,11 @@ pub async fn start_saml_login_with_origin(
     .bind(&acs_url)
     .bind(challenge)
     .bind(kind)
+    .bind(&source_ip)
     .bind(stored_return_origin)
-    .execute(&st.db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
 
     let issue_instant = Utc::now().format("%Y-%m-%dT%H:%M:%SZ");
     let authn_xml = format!(
@@ -1485,6 +1703,7 @@ pub async fn complete_saml_acs(
     saml_response_b64: &str,
     relay_state: Option<&str>,
     meta: &SessionMetadata,
+    allow_direct_auth: bool,
 ) -> ApiResult<SsoCallbackOutcome> {
     let cfg = load_enabled_sso_workspace(st, ws_slug, "saml").await?;
     let cleaned_b64: String = saml_response_b64
@@ -1620,6 +1839,12 @@ pub async fn complete_saml_acs(
             verified.display_name.as_deref(),
         )
         .await;
+    }
+
+    // Reject browser HTML callbacks lacking a PKCE handoff challenge BEFORE provisioning
+    // an orphan user, membership, or session via `finalize_sso_login`.
+    if !allow_direct_auth {
+        return Ok(SsoCallbackOutcome::MissingHandoffChallenge);
     }
 
     let auth = finalize_sso_login(
@@ -2232,6 +2457,60 @@ pub async fn workspace_has_live_sso_scim_in_tx(
         return Ok(true);
     }
     Ok(false)
+}
+
+/// Rejects non-SSO authentication (third-party OAuth, Guest Magic Link) inside a transaction
+/// whenever the user belongs to an active workspace enforcing SSO on their email domain AND
+/// that workspace holds live `sso_scim` capability (plus DNS verification in multi-tenant Cloud).
+pub async fn ensure_user_not_sso_enforced_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user_id: Uuid,
+    email_lower: &str,
+) -> ApiResult<()> {
+    let Some((_, domain)) = email_lower.split_once('@') else {
+        return Ok(());
+    };
+    let require_verified = requires_dns_domain_verification_in_tx(tx).await?;
+    let sql = if require_verified {
+        "SELECT m.workspace_id
+         FROM memberships m
+         JOIN workspaces w ON w.id = m.workspace_id
+         JOIN workspace_sso_configs c ON c.workspace_id = m.workspace_id
+         WHERE m.user_id = $1
+           AND m.deactivated_at IS NULL
+           AND m.role IN ('admin', 'member')
+           AND w.suspended_at IS NULL
+           AND c.enabled = TRUE
+           AND c.enforce_sso = TRUE
+           AND $2 = ANY(c.email_domains)
+           AND $2 = ANY(c.verified_email_domains)"
+    } else {
+        "SELECT m.workspace_id
+         FROM memberships m
+         JOIN workspaces w ON w.id = m.workspace_id
+         JOIN workspace_sso_configs c ON c.workspace_id = m.workspace_id
+         WHERE m.user_id = $1
+           AND m.deactivated_at IS NULL
+           AND m.role IN ('admin', 'member')
+           AND w.suspended_at IS NULL
+           AND c.enabled = TRUE
+           AND c.enforce_sso = TRUE
+           AND $2 = ANY(c.email_domains)"
+    };
+    let enforced_ws_ids: Vec<Uuid> = sqlx::query_scalar(sql)
+        .bind(user_id)
+        .bind(domain)
+        .fetch_all(&mut **tx)
+        .await?;
+    for ws_id in enforced_ws_ids {
+        if workspace_has_live_sso_scim_in_tx(tx, ws_id).await? {
+            return Err(ApiError::forbidden(
+                "sso_enforced",
+                "您的企业工作区已开启强制企业单点登录（SSO），请使用企业 SSO 登录",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Returns `Some((workspace_slug, protocol))` if `user_id` is bound by an active workspace's
@@ -4179,5 +4458,50 @@ mod tests {
             "a\nb\nc"
         );
         assert_eq!(root.child_by_local("ent").unwrap().text_content(), "x\r\ry");
+    }
+
+    #[test]
+    fn normalize_handoff_params_requires_challenge_for_browser_mobile_and_manual() {
+        // Interactive web/mobile/manual flows without PKCE challenge must be rejected up front.
+        for kind in ["web", "mobile", "manual"] {
+            let err = normalize_handoff_params(None, Some(kind)).unwrap_err();
+            assert_eq!(
+                err.code(),
+                "sso_handoff_challenge_required",
+                "client_kind={kind} without handoff_challenge must fail"
+            );
+        }
+        // API-mode callbacks without challenge remain supported for programmatic clients/tests.
+        assert_eq!(normalize_handoff_params(None, None).unwrap(), (None, "api"));
+        assert_eq!(
+            normalize_handoff_params(None, Some("api")).unwrap(),
+            (None, "api")
+        );
+        // Valid 43-char S256 challenge succeeds for web, mobile, native, manual.
+        let ch = "B".repeat(43);
+        for kind in ["web", "mobile", "native", "manual"] {
+            assert_eq!(
+                normalize_handoff_params(Some(&ch), Some(kind)).unwrap(),
+                (Some(ch.as_str()), kind)
+            );
+        }
+    }
+
+    #[test]
+    fn compute_sso_attempt_ip_cap_bounds_unknown_and_known_ips() {
+        assert_eq!(
+            compute_sso_attempt_ip_cap("unknown", 4096, None),
+            MAX_PENDING_SSO_ATTEMPTS_UNKNOWN_IP
+        );
+        assert_eq!(
+            compute_sso_attempt_ip_cap("203.0.113.10", 4096, None),
+            DEFAULT_MAX_PENDING_SSO_ATTEMPTS_PER_IP
+        );
+        assert_eq!(compute_sso_attempt_ip_cap("203.0.113.10", 64, None), 4);
+        assert_eq!(
+            compute_sso_attempt_ip_cap("203.0.113.10", 4096, Some(1000)),
+            256
+        );
+        assert_eq!(compute_sso_attempt_ip_cap("203.0.113.10", 4096, Some(1)), 4);
     }
 }

@@ -5,6 +5,28 @@ use std::fmt::Write as _;
 
 const MAX_DIM: u32 = 8192;
 const MAX_PX: usize = 33_554_432;
+const WASM_SYNC_FALLBACK_MAX_BYTES: usize = 4 * 1024 * 1024;
+const WASM_SYNC_FALLBACK_MAX_DIM: u32 = 2048;
+const WASM_SYNC_FALLBACK_MAX_PX: usize = 4_194_304;
+
+/// Enforces tight byte and dimension bounds on the `wasm32` synchronous non-PNG fallback
+/// decode path (when `createImageBitmap` is unavailable) so large JPEG/WebP images cannot
+/// stall the single-threaded Web main loop or exhaust WASM linear memory.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) fn check_wasm_sync_fallback_bounds(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.is_empty() || bytes.len() > WASM_SYNC_FALLBACK_MAX_BYTES {
+        return None;
+    }
+    let (w, h) = probe_image_dimensions(bytes)?;
+    let (wu, hu) = (u32::try_from(w).ok()?, u32::try_from(h).ok()?);
+    let px = (wu as usize).checked_mul(hu as usize)?;
+    (wu > 0
+        && hu > 0
+        && wu <= WASM_SYNC_FALLBACK_MAX_DIM
+        && hu <= WASM_SYNC_FALLBACK_MAX_DIM
+        && px <= WASM_SYNC_FALLBACK_MAX_PX)
+        .then_some((wu, hu))
+}
 
 macro_rules! media_fns {
     ($($vis:vis fn $n:ident($($a:tt)*) -> $r:ty => $b:expr;)*) => { $($vis fn $n($($a)*) -> $r { $b })* };
@@ -29,6 +51,54 @@ media_fns! {
         let _ = write!(out, "data:{mime};base64,");
         BASE64_STD.encode_string(bytes, &mut out);
         out
+    };
+    pub fn decode_image_data_uri(uri: &str) -> Option<(Vec<u8>, String)> => {
+        let (hdr, b64) = uri.split_once(',')?;
+        let hdr_lower = hdr.trim().to_ascii_lowercase();
+        if !hdr_lower.ends_with(";base64") {
+            return None;
+        }
+        let mime = hdr_lower
+            .strip_prefix("data:")
+            .and_then(|s| s.split(';').next())?
+            .trim();
+        if !matches!(
+            mime,
+            "image/png"
+                | "image/jpeg"
+                | "image/jpg"
+                | "image/gif"
+                | "image/webp"
+                | "image/bmp"
+                | "image/tiff"
+        ) {
+            return None;
+        }
+        let bytes = BASE64_STD.decode(b64.trim()).ok()?;
+        let verified = oarchat_ui::detect_safe_raster_image_mime(&bytes)?;
+        Some((bytes, verified.to_string()))
+    };
+    // Prepares raw image bytes for system clipboard pasting: strictly verifies raster
+    // magic bytes (never trusting caller-provided MIME) and, on native targets, transcodes
+    // WebP payloads to universal PNG off-thread. On `wasm32`, NSH's `writeClipboardImage`
+    // converts WebP/JPEG via async browser `createImageBitmap` + `OffscreenCanvas`, keeping
+    // the single-threaded Web frame budget <= 4ms.
+    pub fn normalize_clipboard_image_bytes(
+        bytes: Vec<u8>,
+        _fallback_mime: &str,
+    ) -> Option<(Vec<u8>, &'static str)> => {
+        if bytes.is_empty() {
+            return None;
+        }
+        let detected = oarchat_ui::detect_safe_raster_image_mime(&bytes)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if detected == "image/webp"
+            && let Some((w, h, rgba)) = decode_webp_rgba(&bytes)
+            && let Some(png) = encode_png(w, h, &rgba, (w as usize).saturating_mul(h as usize) * 2)
+        {
+            return Some((png, "image/png"));
+        }
+        Some((bytes, detected))
     };
 }
 
@@ -1484,7 +1554,15 @@ mod web_avatar {
         let (w, h, raw) = if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
             decode_png_rgba_cooperative(bytes, &perf, &mut t0).await?
         } else {
-            decode_avatar_rgba(bytes)?
+            check_wasm_sync_fallback_bounds(bytes)?;
+            let (dw, dh, drgba) = decode_avatar_rgba(bytes)?;
+            if dw > WASM_SYNC_FALLBACK_MAX_DIM
+                || dh > WASM_SYNC_FALLBACK_MAX_DIM
+                || (dw as usize).saturating_mul(dh as usize) > WASM_SYNC_FALLBACK_MAX_PX
+            {
+                return None;
+            }
+            (dw, dh, drgba)
         };
         yield_if_over_budget(&perf, &mut t0).await;
         let crop = compute_rotated_crop_box(w, h, zoom, pan_x, pan_y, quarter_turns)?;
@@ -1925,5 +2003,47 @@ mod tests {
         // 90 deg CW: top row (red) becomes right column (x=1), bottom row (blue) becomes left column (x=0).
         assert_eq!(&rot[0..4], &[0, 0, 255, 255]);
         assert_eq!(&rot[4..8], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn u15_wasm_sync_fallback_bounds_rejects_oversized_bytes_and_dims() {
+        let jpg = include_bytes!("../../oarchat-ui/assets/ui/avatar-su.jpg");
+        assert!(
+            check_wasm_sync_fallback_bounds(jpg).is_some(),
+            "small valid JPEG must pass wasm sync fallback bounds"
+        );
+        assert!(check_wasm_sync_fallback_bounds(&[]).is_none());
+
+        // Minimal PNG header (IHDR) helper for boundary dimension checks.
+        let fake_png_hdr = |w: u32, h: u32| -> Vec<u8> {
+            let mut b = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+            b.extend_from_slice(&13u32.to_be_bytes());
+            b.extend_from_slice(b"IHDR");
+            b.extend_from_slice(&w.to_be_bytes());
+            b.extend_from_slice(&h.to_be_bytes());
+            b.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+            b
+        };
+        assert_eq!(
+            check_wasm_sync_fallback_bounds(&fake_png_hdr(2048, 2048)),
+            Some((2048, 2048))
+        );
+        assert_eq!(
+            check_wasm_sync_fallback_bounds(&fake_png_hdr(2049, 100)),
+            None,
+            "width > 2048 must be rejected on wasm sync fallback path"
+        );
+        assert_eq!(
+            check_wasm_sync_fallback_bounds(&fake_png_hdr(100, 2049)),
+            None,
+            "height > 2048 must be rejected on wasm sync fallback path"
+        );
+        let mut oversized = fake_png_hdr(64, 64);
+        oversized.resize(WASM_SYNC_FALLBACK_MAX_BYTES + 1, 0);
+        assert_eq!(
+            check_wasm_sync_fallback_bounds(&oversized),
+            None,
+            "payload > 4 MiB must be rejected on wasm sync fallback path"
+        );
     }
 }

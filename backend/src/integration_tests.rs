@@ -5258,8 +5258,9 @@ async fn http_and_ws_realtime_fixes_end_to_end() {
     .unwrap();
     assert_eq!(reset_logged, 1);
     assert_eq!(
-        reset_ip, None,
-        "trust_proxy_headers=true must never inject ConnectInfo peer_ip when forwarded headers are absent"
+        reset_ip.as_deref(),
+        Some("127.0.0.1"),
+        "trust_proxy_headers=true preserves direct trusted peer_ip when no forwarding headers are sent"
     );
 
     // H01 R2 HTTP: Merged non-UTF-8 client prefix + valid rightmost proxy IP in X-Forwarded-For

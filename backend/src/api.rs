@@ -416,42 +416,125 @@ fn env_cors_allowlists() -> (Vec<(String, String, u16)>, Vec<String>) {
     (extra_origins, extra_hosts)
 }
 
-fn resolve_trusted_web_return_origin(state: &AppState, headers: &HeaderMap) -> Option<String> {
-    let (extra_origins, extra_hosts) = env_cors_allowlists();
-    let check_candidate = |raw: &str| -> Option<String> {
+fn env_web_return_origins() -> Vec<(String, String, u16)> {
+    std::env::var("WEB_RETURN_ORIGINS")
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(parse_strict_origin_key)
+        .collect()
+}
+
+/// Strictly validates whether `origin_raw` is an allowed Web Client App return origin for
+/// OAuth/SSO callback redirects. Intentionally separate from `is_allowed_cors_origin`:
+/// never treats pure API domains (`public_api_base_url`) or marketing/docs CORS domains
+/// (`CORS_ALLOWED_ORIGINS` / `ALLOWED_APP_BASE_HOSTS`) as valid Web App return origins
+/// unless they match the configured Web App origin (`app_base_url`) or `WEB_RETURN_ORIGINS`.
+fn is_allowed_web_return_origin(
+    state: &AppState,
+    extra_web_origins: &[(String, String, u16)],
+    origin_raw: &str,
+) -> bool {
+    let Some((scheme, host, port)) = parse_strict_origin_key(origin_raw) else {
+        return false;
+    };
+    let deployed = state.is_deployed_env();
+    if deployed && scheme != "https" {
+        return false;
+    }
+    if extra_web_origins
+        .iter()
+        .any(|(s, h, p)| s == &scheme && h == &host && *p == port)
+    {
+        return true;
+    }
+    let snap = state.runtime.load();
+    let web_app_urls = [
+        state.app_base_url.as_str(),
+        snap.release.app_base_url.as_str(),
+    ];
+    for candidate in web_app_urls {
+        if let Some((s, h, p)) = extract_url_origin_key(candidate)
+            && s == scheme
+            && h == host
+            && p == port
+        {
+            return true;
+        }
+    }
+    !deployed && is_loopback_origin_host(&host)
+}
+
+fn resolve_trusted_web_return_origin_with_extra(
+    state: &AppState,
+    headers: &HeaderMap,
+    query_return_origin: Option<&str>,
+    extra_web_origins: &[(String, String, u16)],
+) -> Option<String> {
+    let check_strict = |raw: &str| -> Option<String> {
+        let (scheme, host, port) = parse_strict_origin_key(raw)?;
+        let canonical = format_canonical_origin(&scheme, &host, port);
+        is_allowed_web_return_origin(state, extra_web_origins, &canonical).then_some(canonical)
+    };
+    let check_url = |raw: &str| -> Option<String> {
         let (scheme, host, port) = extract_url_origin_key(raw)?;
         let canonical = format_canonical_origin(&scheme, &host, port);
-        is_allowed_cors_origin(state, &extra_origins, &extra_hosts, &canonical).then_some(canonical)
+        is_allowed_web_return_origin(state, extra_web_origins, &canonical).then_some(canonical)
     };
+    if let Some(raw) = query_return_origin.map(str::trim).filter(|s| !s.is_empty()) {
+        return check_strict(raw);
+    }
     if let Some(origin) = headers.get(ORIGIN).and_then(|v| v.to_str().ok()) {
-        return check_candidate(origin);
+        return check_strict(origin);
     }
     if let Some(referer) = headers.get(REFERER).and_then(|v| v.to_str().ok()) {
-        return check_candidate(referer);
+        return check_url(referer);
     }
-    if let Some(host) = headers
-        .get(HOST)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|h| !h.is_empty() && !h.contains('/') && !h.contains('@'))
-    {
-        let proto = headers
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|raw| raw.split(',').next())
-            .map(str::trim)
-            .filter(|p| p.eq_ignore_ascii_case("https") || p.eq_ignore_ascii_case("http"))
-            .map(str::to_ascii_lowercase)
-            .unwrap_or_else(|| {
-                if state.is_deployed_env() {
-                    "https".into()
-                } else {
-                    "http".into()
-                }
-            });
-        return check_candidate(&format!("{proto}://{host}"));
-    }
+    // Never guess `return_origin` from the API request's `Host` / `X-Forwarded-Proto` headers:
+    // on split-host deployments with `Referrer-Policy: no-referrer`, returning `None` lets the
+    // callback cleanly fall back to `effective_app_base_url`.
     None
+}
+
+fn resolve_trusted_web_return_origin(
+    state: &AppState,
+    headers: &HeaderMap,
+    query_return_origin: Option<&str>,
+) -> Option<String> {
+    let extra_web_origins = env_web_return_origins();
+    resolve_trusted_web_return_origin_with_extra(
+        state,
+        headers,
+        query_return_origin,
+        &extra_web_origins,
+    )
+}
+
+fn resolve_callback_web_app_base_with_extra(
+    state: &AppState,
+    snap: &crate::dynamic_config::RuntimeSnapshot,
+    stored_return_origin: Option<&str>,
+    extra_web_origins: &[(String, String, u16)],
+) -> String {
+    if let Some(raw) = stored_return_origin
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Some((scheme, host, port)) = parse_strict_origin_key(raw)
+    {
+        let canonical = format_canonical_origin(&scheme, &host, port);
+        if is_allowed_web_return_origin(state, extra_web_origins, &canonical) {
+            return canonical;
+        }
+    }
+    effective_app_base_url(state, snap).to_string()
+}
+
+fn resolve_callback_web_app_base(
+    state: &AppState,
+    snap: &crate::dynamic_config::RuntimeSnapshot,
+    stored_return_origin: Option<&str>,
+) -> String {
+    let extra_web_origins = env_web_return_origins();
+    resolve_callback_web_app_base_with_extra(state, snap, stored_return_origin, &extra_web_origins)
 }
 
 fn build_cors_layer(state: AppState) -> tower_http::cors::CorsLayer {
@@ -803,6 +886,7 @@ async fn metrics_endpoint(
     State(state): St,
     headers: HeaderMap,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    had_proxy_hop: Option<Extension<HadProxyHopHeader>>,
 ) -> Response {
     if let Some(expected) = state.metrics_bearer_token.as_deref() {
         let authorized = bearer_token(&headers)
@@ -821,9 +905,10 @@ async fn metrics_endpoint(
         }
         let peer_ip = connect_info.map(|Extension(ConnectInfo(a))| a.ip());
         let client_ip = audit::client_ip(&headers).and_then(|s| s.parse::<std::net::IpAddr>().ok());
-        let has_proxy_hop = ["forwarded", "via", "x-forwarded-host", "x-forwarded-proto"]
-            .iter()
-            .any(|h| headers.contains_key(*h));
+        let has_proxy_hop = had_proxy_hop.is_some_and(|Extension(HadProxyHopHeader(v))| v)
+            || ["forwarded", "via", "x-forwarded-host", "x-forwarded-proto"]
+                .iter()
+                .any(|h| headers.contains_key(*h));
         let allowed = !has_proxy_hop
             && is_loopback_host_header(&headers)
             && match peer_ip {
@@ -855,7 +940,14 @@ async fn http_metrics(State(state): St, req: axum::extract::Request, next: axum:
 #[derive(Clone, Debug)]
 struct ResolvedClientIp(String);
 
+#[derive(Clone, Copy, Debug)]
+struct HadProxyHopHeader(bool);
+
 async fn strip_untrusted_forwarded_headers(State(state): St, mut req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let had_proxy_hop = ["forwarded", "via", "x-forwarded-host", "x-forwarded-proto"]
+        .iter()
+        .any(|h| req.headers().contains_key(*h));
+    req.extensions_mut().insert(HadProxyHopHeader(had_proxy_hop));
     let peer_ip = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|ConnectInfo(a)| a.ip());
     audit::sanitize_forwarded_headers_with_trusted_proxies(
         req.headers_mut(),
@@ -1306,6 +1398,7 @@ fn should_set_secure_cookie(state: &AppState, headers: &HeaderMap) -> bool {
         || headers
             .get("x-forwarded-proto")
             .and_then(|v| v.to_str().ok())
+            .and_then(|raw| raw.split(',').next())
             .is_some_and(|p| p.trim().eq_ignore_ascii_case("https"))
     {
         return true;
@@ -1432,14 +1525,17 @@ raw_ep! { send_password_reset(state, headers; Json(body): Json<PasswordResetSend
     }
     let snap = state.runtime.load();
     enforce_rate(&state, "password_reset_send", &request_ip(&headers), snap.ratelimit.reset_mail_per_ip_min, 60).await?;
-    let norm_email = email_tokens::preflight_password_reset_send(&state.db, &body.email).await?;
-    enforce_rate(&state, "password_reset_cooldown", &norm_email, 1, 60)
-        .await
-        .map_err(|_| bad_req("verification_code_cooldown", "重置邮件发送过于频繁，请 60 秒后再试"))?;
+    let norm_email = crate::auth::normalize_lookup_email(&body.email)
+        .ok_or_else(|| bad_req("invalid_email", "请输入有效邮箱"))?;
     enforce_rate(&state, "password_reset_recipient", &norm_email, 3, 300)
         .await
         .map_err(|_| bad_req("verification_code_cooldown", "重置邮件发送过于频繁，请稍后再试"))?;
+    if !peek_rate(&state, "password_reset_cooldown", &norm_email, 1, 60).await.allowed {
+        return Err(bad_req("verification_code_cooldown", "重置邮件发送过于频繁，请 60 秒后再试"));
+    }
+    let norm_email = email_tokens::preflight_password_reset_send(&state.db, &norm_email).await?;
     email_tokens::enqueue_password_reset_with_limit(&state.db, effective_app_base_raw(&state, &snap), &norm_email, snap.mail.max_pending_jobs).await?;
+    let _ = enforce_rate(&state, "password_reset_cooldown", &norm_email, 1, 60).await;
     ok_json()
 } }
 
@@ -2059,6 +2155,45 @@ async fn analyze_small_raster_with_timeout(state: &AppState, source: Bytes) -> O
     }).await.ok().flatten()
 }
 
+async fn verify_uploaded_object_checksum(
+    storage: &Arc<dyn crate::storage::Storage>,
+    object_key: &str,
+    expected_hex: &str,
+    expected_size: u64,
+    prefetched: Option<&Bytes>,
+) -> ApiResult<bool> {
+    use sha2::Digest as _;
+    let expected = expected_hex.trim();
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(false);
+    }
+    if let Some(bytes) = prefetched {
+        if bytes.len() as u64 != expected_size {
+            return Ok(false);
+        }
+        return Ok(files::checksum_hex(bytes).eq_ignore_ascii_case(expected));
+    }
+    let mut stream = storage
+        .get_stream(object_key)
+        .await
+        .map_err(|_| bad_req("upload_incomplete", "文件尚未上传完成，请重试"))?;
+    let mut hasher = sha2::Sha256::new();
+    let mut total_read: u64 = 0;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(internal_err)?;
+        total_read = total_read.saturating_add(chunk.len() as u64);
+        if total_read > expected_size {
+            return Ok(false);
+        }
+        hasher.update(&chunk);
+    }
+    if total_read != expected_size {
+        return Ok(false);
+    }
+    let actual_hex = hex::encode(hasher.finalize());
+    Ok(actual_hex.eq_ignore_ascii_case(expected))
+}
+
 user_ep! { complete_file_upload(state, user_id, headers; Path(file_id): Path<Uuid>, Json(body): Json<CompleteFileUploadRequest>) -> Json<CompleteFileUploadResponse> {
     let snap = state.runtime.load();
     let max_file_bytes = snap.storage.max_file_size_mb * 1024 * 1024;
@@ -2104,21 +2239,39 @@ user_ep! { complete_file_upload(state, user_id, headers; Path(file_id): Path<Uui
 
     let is_raster = files::is_raster_thumbnail_mime(&file.mime);
     let mut prefetched_small: Option<Bytes> = None;
+    if is_raster && file.size > 0 && file.size <= 2 * 1024 * 1024 {
+        let (st_cl, key_cl) = (storage.clone(), file.object_key.clone());
+        if let Ok(Ok(raw)) = tokio::time::timeout(Duration::from_millis(500), async move {
+            st_cl.get(&key_cl).await
+        }).await {
+            prefetched_small = Some(Bytes::from(raw));
+        }
+    }
+
+    // When the object store does not return `x-amz-checksum-sha256` on HEAD (e.g. COS/OSS
+    // fallback omitting `x-amz-checksum-mode`), compute SHA-256 server-side before trusting
+    // or decoding the uploaded payload.
+    if info.checksum_sha256.is_none() && !file.checksum.is_empty() {
+        let matched = verify_uploaded_object_checksum(
+            &storage,
+            &file.object_key,
+            &file.checksum,
+            expected_size,
+            prefetched_small.as_ref(),
+        )
+        .await?;
+        if !matched {
+            let _ = storage.delete(&file.object_key).await;
+            return Err(bad_req("checksum_invalid", "checksum 不匹配"));
+        }
+    }
+
     let image_meta = if is_raster {
         let client_dims = files::sanitize_client_image_dimensions(body.width, body.height);
-        if file.size > 0 && file.size <= 2 * 1024 * 1024 {
-            let (st_cl, key_cl, st_ref) = (storage.clone(), file.object_key.clone(), state.clone());
-            match tokio::time::timeout(Duration::from_millis(500), async move {
-                let shared = Bytes::from(st_cl.get(&key_cl).await.ok()?);
-                let meta = analyze_small_raster_with_timeout(&st_ref, shared.clone()).await;
-                Some((shared, meta))
-            }).await {
-                Ok(Some((shared, fast_meta))) => {
-                    prefetched_small = Some(shared);
-                    fast_meta.or(client_dims)
-                }
-                _ => client_dims,
-            }
+        if let Some(ref shared) = prefetched_small {
+            analyze_small_raster_with_timeout(&state, shared.clone())
+                .await
+                .or(client_dims)
         } else {
             client_dims
         }
@@ -2507,6 +2660,7 @@ fn bytes_range_file_response(
     mime: &str,
     thumbnail_mode: Option<&'static str>,
     range_hdr: Option<&str>,
+    filename: Option<&str>,
 ) -> Response {
     let total = bytes.len() as u64;
     if let Some(hdr) = range_hdr {
@@ -2521,7 +2675,7 @@ fn bytes_range_file_response(
             }
             ParsedByteRange::Satisfiable(start, end) => {
                 let slice = bytes.slice(start as usize..=end as usize);
-                let mut resp = file_response(slice, mime, thumbnail_mode);
+                let mut resp = file_response_with_name(slice, mime, thumbnail_mode, filename);
                 *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
                 resp.headers_mut().insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
                 if let Ok(len) = HeaderValue::from_str(&(end - start + 1).to_string()) {
@@ -2535,7 +2689,7 @@ fn bytes_range_file_response(
             ParsedByteRange::Ignore => {}
         }
     }
-    let mut resp = file_response(bytes, mime, thumbnail_mode);
+    let mut resp = file_response_with_name(bytes, mime, thumbnail_mode, filename);
     resp.headers_mut().insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     if let Ok(len) = HeaderValue::from_str(&total.to_string()) {
         resp.headers_mut().insert(CONTENT_LENGTH, len);
@@ -2550,19 +2704,19 @@ user_ep! { download_thumbnail(state, user_id, headers; Path(file_id): Path<Uuid>
     if files::is_raster_thumbnail_mime(&file.mime) && file.size <= 64 * 1024 * 1024 {
         let thumb_key = files::thumbnail_object_key(&file.object_key);
         if let Ok(cached) = storage.get(&thumb_key).await {
-            return Ok(bytes_range_file_response(Bytes::from(cached), "image/webp", Some("cached"), range_hdr));
+            return Ok(bytes_range_file_response(Bytes::from(cached), "image/webp", Some("cached"), range_hdr, None));
         }
         let permit = state.runtime.load().thumbnail_semaphore.clone()
             .acquire_owned().await.map_err(|_| internal_err(anyhow::anyhow!("thumbnail semaphore closed")))?;
         if let Ok(cached) = storage.get(&thumb_key).await {
             drop(permit);
-            return Ok(bytes_range_file_response(Bytes::from(cached), "image/webp", Some("cached"), range_hdr));
+            return Ok(bytes_range_file_response(Bytes::from(cached), "image/webp", Some("cached"), range_hdr, None));
         }
         let original = Bytes::from(storage.get(&file.object_key).await.map_err(|_| ApiError::NotFound)?);
         if let Some((bytes, mime)) = transcode_and_persist_thumbnail(&state, &storage, file_id, &file.storage_location, &thumb_key, original.clone(), permit).await {
-            return Ok(bytes_range_file_response(Bytes::from(bytes), mime, Some("generated"), range_hdr));
+            return Ok(bytes_range_file_response(Bytes::from(bytes), mime, Some("generated"), range_hdr, None));
         }
-        return Ok(bytes_range_file_response(original, &file.mime, Some("fallback"), range_hdr));
+        return Ok(bytes_range_file_response(original, &file.mime, Some("fallback"), range_hdr, Some(&file.name)));
     }
     if let (Some(total), Some(hdr)) = (u64::try_from(file.size).ok(), range_hdr) {
         match parse_http_byte_range(hdr, total) {
@@ -2576,7 +2730,7 @@ user_ep! { download_thumbnail(state, user_id, headers; Path(file_id): Path<Uuid>
             }
             ParsedByteRange::Satisfiable(start, end) => {
                 let stream = storage.get_range_stream(&file.object_key, start, end).await.map_err(|_| ApiError::NotFound)?;
-                let mut resp = file_response(Body::from_stream(stream), &file.mime, Some("passthrough"));
+                let mut resp = file_response_with_name(Body::from_stream(stream), &file.mime, Some("passthrough"), Some(&file.name));
                 *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
                 resp.headers_mut().insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
                 if let Ok(len) = HeaderValue::from_str(&(end - start + 1).to_string()) {
@@ -2591,7 +2745,7 @@ user_ep! { download_thumbnail(state, user_id, headers; Path(file_id): Path<Uuid>
         }
     }
     let stream = storage.get_stream(&file.object_key).await.map_err(|_| ApiError::NotFound)?;
-    let mut resp = file_response(Body::from_stream(stream), &file.mime, Some("passthrough"));
+    let mut resp = file_response_with_name(Body::from_stream(stream), &file.mime, Some("passthrough"), Some(&file.name));
     resp.headers_mut().insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     if file.size >= 0
         && let Ok(len) = HeaderValue::from_str(&file.size.to_string())
@@ -2668,10 +2822,6 @@ fn spawn_raster_thumbnail_prewarm(
         };
         let _ = transcode_and_persist_thumbnail(&state, &storage, file_id, &storage_location, &thumb_key, source, permit).await;
     });
-}
-
-fn file_response(bytes: impl Into<Body>, mime: &str, thumbnail_mode: Option<&'static str>) -> Response {
-    file_response_with_name(bytes, mime, thumbnail_mode, None)
 }
 
 fn encode_content_disposition_str(disposition: &str, filename: &str) -> Option<String> {
@@ -4516,7 +4666,7 @@ async fn publish_message(
         }
     }
     publish_event(state, event).await;
-    if state.runtime.load().push.apns_enabled {
+    if push::has_any_push_channel_enabled(&state.runtime.load()) {
         state.push_wakeup.notify_one();
     }
 }
@@ -4545,10 +4695,29 @@ async fn auth_providers(State(state): St) -> Json<AuthProvidersResponse> {
     Json(AuthProvidersResponse { password: true, providers })
 }
 
-raw_ep! { oauth_authorize(state, headers; Path(provider): Path<String>, Query(query): Query<OAuthAuthorizeQuery>) -> ([(axum::http::header::HeaderName, &'static str); 1], Json<crate::models::OAuthAuthorizeResponse>) {
+#[derive(Debug, serde::Deserialize)]
+struct OAuthAuthorizeHttpQuery {
+    #[serde(default)]
+    invite_code: Option<String>,
+    #[serde(default)]
+    redirect_uri: Option<String>,
+    handoff_challenge: String,
+    #[serde(default)]
+    client_kind: Option<String>,
+    #[serde(default)]
+    return_origin: Option<String>,
+}
+
+raw_ep! { oauth_authorize(state, headers; Path(provider): Path<String>, Query(raw_query): Query<OAuthAuthorizeHttpQuery>) -> ([(axum::http::header::HeaderName, &'static str); 1], Json<crate::models::OAuthAuthorizeResponse>) {
     let ip = request_ip(&headers);
     enforce_rate(&state, "oauth_authorize", &ip, 20, 60).await?;
-    let return_origin = resolve_trusted_web_return_origin(&state, &headers);
+    let return_origin = resolve_trusted_web_return_origin(&state, &headers, raw_query.return_origin.as_deref());
+    let query = OAuthAuthorizeQuery {
+        invite_code: raw_query.invite_code,
+        redirect_uri: raw_query.redirect_uri,
+        handoff_challenge: raw_query.handoff_challenge,
+        client_kind: raw_query.client_kind,
+    };
     Ok(([(CACHE_CONTROL, "no-store")], Json(oauth::begin_login_for_request(&state, &provider, query, Some(&ip), return_origin.as_deref()).await?)))
 } }
 
@@ -4579,10 +4748,7 @@ fn oauth_web_redirect(
     query_param: &str,
 ) -> ApiResult<Response> {
     let snap = state.runtime.load();
-    let app_base = return_origin
-        .map(|s| s.trim().trim_end_matches('/'))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| effective_app_base_url(state, &snap));
+    let app_base = resolve_callback_web_app_base(state, &snap, return_origin);
     let location = format!(
         "{app_base}/#/oauth?{query_param}&state={id}&provider={}",
         provider.trim().to_ascii_lowercase()
@@ -5249,6 +5415,44 @@ struct SsoAuthorizeQuery {
     handoff_challenge: Option<String>,
     #[serde(default)]
     client_kind: Option<String>,
+    #[serde(default)]
+    return_origin: Option<String>,
+}
+
+fn request_accepts_html(headers: &HeaderMap) -> bool {
+    headers
+        .get(ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("text/html"))
+}
+
+fn sso_web_redirect(
+    st: &AppState,
+    return_origin: Option<&str>,
+    query_param: &str,
+) -> ApiResult<Response> {
+    let csp = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'";
+    let snap = st.runtime.load();
+    let app_base = resolve_callback_web_app_base(st, &snap, return_origin);
+    let location = format!("{app_base}/#/sso?{query_param}");
+    let loc_val = HeaderValue::from_str(&location)
+        .map_err(|e| internal_err(anyhow::anyhow!("invalid SSO redirect location: {e}")))?;
+    Ok((
+        StatusCode::SEE_OTHER,
+        [
+            (LOCATION, loc_val),
+            (CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            (REFERRER_POLICY, HeaderValue::from_static("no-referrer")),
+            (CONTENT_SECURITY_POLICY, HeaderValue::from_static(csp)),
+        ],
+    )
+        .into_response())
+}
+
+fn sso_missing_handoff_html_response() -> Response {
+    let csp = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'";
+    let html = r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>OarChat Enterprise SSO</title></head><body style="font-family:system-ui,sans-serif;max-width:520px;margin:72px auto;padding:0 20px;line-height:1.6"><h1>Restart SSO from OarChat</h1><p>This browser SSO session is missing a PKCE handoff challenge. Please start Enterprise SSO directly from the OarChat desktop, mobile, or web app.</p><p lang="zh-CN">当前浏览器回调缺少客户端 PKCE 交接参数，请返回 OarChat 客户端重新发起企业 SSO 登录。</p></body></html>"#;
+    html_security_response(StatusCode::BAD_REQUEST, csp, html)
 }
 
 fn render_sso_callback_response(
@@ -5266,27 +5470,11 @@ fn render_sso_callback_response(
             ..
         } => {
             if client_kind == "web" {
-                let snap = st.runtime.load();
-                let app_base = return_origin
-                    .as_deref()
-                    .map(|s| s.trim().trim_end_matches('/'))
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| effective_app_base_url(st, &snap));
-                let location =
-                    format!("{app_base}/#/sso?handoff={handoff_code}&state={attempt_id}");
-                let loc_val = HeaderValue::from_str(&location).map_err(|e| {
-                    internal_err(anyhow::anyhow!("invalid SSO redirect location: {e}"))
-                })?;
-                return Ok((
-                    StatusCode::SEE_OTHER,
-                    [
-                        (LOCATION, loc_val),
-                        (CACHE_CONTROL, HeaderValue::from_static("no-store")),
-                        (REFERRER_POLICY, HeaderValue::from_static("no-referrer")),
-                        (CONTENT_SECURITY_POLICY, HeaderValue::from_static(csp)),
-                    ],
-                )
-                    .into_response());
+                return sso_web_redirect(
+                    st,
+                    return_origin.as_deref(),
+                    &format!("handoff={handoff_code}&state={attempt_id}"),
+                );
             }
             let deep_link = format!("oarchat://sso#handoff={handoff_code}&state={attempt_id}");
             if client_kind == "mobile" {
@@ -5310,15 +5498,11 @@ fn render_sso_callback_response(
             );
             Ok(html_security_response(StatusCode::OK, csp, html))
         }
+        sso::SsoCallbackOutcome::MissingHandoffChallenge => Ok(sso_missing_handoff_html_response()),
         sso::SsoCallbackOutcome::DirectAuth(auth) => {
             // Security (P0-3): Never dump plaintext JWT/refresh_token into a browser page!
-            let accepts_html = headers
-                .get(ACCEPT)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| v.to_ascii_lowercase().contains("text/html"));
-            if accepts_html {
-                let html = r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>OarChat Enterprise SSO</title></head><body style="font-family:system-ui,sans-serif;max-width:520px;margin:72px auto;padding:0 20px;line-height:1.6"><h1>Restart SSO from OarChat</h1><p>This browser SSO session is missing a PKCE handoff challenge. Please start Enterprise SSO directly from the OarChat desktop, mobile, or web app.</p><p lang="zh-CN">当前浏览器回调缺少客户端 PKCE 交接参数，请返回 OarChat 客户端重新发起企业 SSO 登录。</p></body></html>"#;
-                return Ok(html_security_response(StatusCode::BAD_REQUEST, csp, html));
+            if request_accepts_html(headers) {
+                return Ok(sso_missing_handoff_html_response());
             }
             Ok((
                 [
@@ -5366,13 +5550,16 @@ async fn sso_oidc_authorize(
     Path(ws_slug): Path<String>,
     Query(q): Query<SsoAuthorizeQuery>,
 ) -> ApiResult<Response> {
-    enforce_rate(&st, "sso_authorize", &request_ip(&headers), 30, 60).await?;
-    let return_origin = resolve_trusted_web_return_origin(&st, &headers);
-    let (redirect_url, attempt_id, _, _) = sso::start_oidc_authorize_with_origin(
+    let ip = request_ip(&headers);
+    enforce_rate(&st, "sso_authorize", &ip, 30, 60).await?;
+    let return_origin =
+        resolve_trusted_web_return_origin(&st, &headers, q.return_origin.as_deref());
+    let (redirect_url, attempt_id, _, _) = sso::start_oidc_authorize_for_request(
         &st,
         &ws_slug,
         q.handoff_challenge.as_deref(),
         q.client_kind.as_deref(),
+        Some(&ip),
         return_origin.as_deref(),
     )
     .await?;
@@ -5395,6 +5582,11 @@ struct SsoOidcCallbackQuery {
     code: String,
     #[serde(default)]
     state: String,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    error_description: Option<String>,
 }
 
 async fn sso_oidc_callback(
@@ -5404,13 +5596,40 @@ async fn sso_oidc_callback(
     Query(q): Query<SsoOidcCallbackQuery>,
 ) -> ApiResult<Response> {
     enforce_rate(&st, "sso_callback", &request_ip(&headers), 30, 60).await?;
+    if q.error.as_deref().is_some_and(|e| !e.trim().is_empty()) {
+        let csp = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'";
+        let cancelled = if !q.state.trim().is_empty() {
+            sso::cancel_oidc_attempt(&st, &ws_slug, &q.state).await?
+        } else {
+            None
+        };
+        if let Some((attempt_id, kind, ret_origin)) = cancelled {
+            if kind == "web" {
+                return sso_web_redirect(
+                    &st,
+                    ret_origin.as_deref(),
+                    &format!("error=sso_exchange_failed&state={attempt_id}"),
+                );
+            }
+            if kind == "mobile" {
+                return oauth_mobile_redirect(&format!(
+                    "oarchat://sso#error=sso_exchange_failed&state={attempt_id}"
+                ));
+            }
+        }
+        let html = r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>OarChat Enterprise SSO cancelled</title></head><body style="font-family:system-ui,sans-serif;max-width:520px;margin:72px auto;padding:0 20px;line-height:1.6"><h1>Enterprise SSO sign-in was cancelled</h1><p>Identity provider authorization was cancelled or denied. You can close this tab and try again in OarChat.</p><p lang="zh-CN">企业单点登录已取消或未获授权，请关闭此页面并返回 OarChat 重试。</p></body></html>"#;
+        return Ok(html_security_response(StatusCode::BAD_REQUEST, csp, html));
+    }
     let meta = session_metadata_from_request(
         &headers,
         Some("Enterprise OIDC SSO"),
         Some("web"),
         audit::client_ip(&headers),
     );
-    let outcome = sso::complete_oidc_callback(&st, &ws_slug, &q.code, &q.state, &meta).await?;
+    let allow_direct_auth = !request_accepts_html(&headers);
+    let outcome =
+        sso::complete_oidc_callback(&st, &ws_slug, &q.code, &q.state, &meta, allow_direct_auth)
+            .await?;
     render_sso_callback_response(&st, &headers, outcome)
 }
 
@@ -5433,13 +5652,16 @@ async fn sso_saml_login(
     Path(ws_slug): Path<String>,
     Query(q): Query<SsoAuthorizeQuery>,
 ) -> ApiResult<Response> {
-    enforce_rate(&st, "sso_saml_login", &request_ip(&headers), 30, 60).await?;
-    let return_origin = resolve_trusted_web_return_origin(&st, &headers);
-    let (redirect_url, attempt_id, req_id, _) = sso::start_saml_login_with_origin(
+    let ip = request_ip(&headers);
+    enforce_rate(&st, "sso_saml_login", &ip, 30, 60).await?;
+    let return_origin =
+        resolve_trusted_web_return_origin(&st, &headers, q.return_origin.as_deref());
+    let (redirect_url, attempt_id, req_id, _) = sso::start_saml_login_for_request(
         &st,
         &ws_slug,
         q.handoff_challenge.as_deref(),
         q.client_kind.as_deref(),
+        Some(&ip),
         return_origin.as_deref(),
     )
     .await?;
@@ -5509,8 +5731,16 @@ async fn sso_saml_acs(
         Some("web"),
         audit::client_ip(&headers),
     );
-    let outcome =
-        sso::complete_saml_acs(&st, &ws_slug, &saml_b64, relay_state.as_deref(), &meta).await?;
+    let allow_direct_auth = !request_accepts_html(&headers);
+    let outcome = sso::complete_saml_acs(
+        &st,
+        &ws_slug,
+        &saml_b64,
+        relay_state.as_deref(),
+        &meta,
+        allow_direct_auth,
+    )
+    .await?;
     render_sso_callback_response(&st, &headers, outcome)
 }
 
@@ -6071,6 +6301,9 @@ mod tests {
 
     #[test]
     fn thumbnail_responses_must_not_be_cached_by_private_caches() {
+        let file_response = |bytes: Vec<u8>, mime: &str, thumbnail_mode: Option<&'static str>| {
+            file_response_with_name(bytes, mime, thumbnail_mode, None)
+        };
         let response = file_response(b"thumb".to_vec(), "image/png", Some("generated"));
         assert_eq!(
             response
@@ -6583,5 +6816,500 @@ mod tests {
         assert!(!wire_v2.contains("_suppressed_user_ids"));
         let wire_v1 = project_event_for_ws_client(&ev, false);
         assert!(!wire_v1.contains("_suppressed_user_ids"));
+    }
+
+    #[test]
+    fn web_return_origin_policy_isolates_web_app_from_api_and_cors_domains() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let pool = rt.block_on(async {
+            sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy("postgres://oarchat:test@127.0.0.1:5432/oarchat")
+                .unwrap()
+        });
+        let (hub, _) = tokio::sync::broadcast::channel(4);
+        let (_tx, rx) = watch::channel(false);
+        let storage: Arc<dyn crate::storage::Storage> =
+            Arc::new(crate::storage::LocalStorage::new(std::env::temp_dir()));
+
+        let make_state = |env: &str, app_url: &str, api_url: &str| {
+            let mut st = AppState::with_optional_redis(
+                pool.clone(),
+                None,
+                "test-jwt-secret-0123456789abcdef".to_string(),
+                hub.clone(),
+                storage.clone(),
+                app_url.to_string(),
+                true,
+                crate::oauth::OAuthConfig::default(),
+                rx.clone(),
+            )
+            .with_public_api_base_url(api_url.to_string());
+            st.app_env = env.to_string();
+            st
+        };
+
+        let extra_web_origins =
+            vec![parse_strict_origin_key("https://cn.app.example.com").unwrap()];
+        let cors_extra_origins = vec![parse_strict_origin_key("https://oarchat.example").unwrap()];
+        let cors_extra_hosts = vec!["docs.example.com".to_string()];
+
+        // Split-host deployed: app.example.com + api.example.com
+        let split = make_state(
+            "production",
+            "https://app.example.com",
+            "https://api.example.com",
+        );
+        // CORS still permits api/marketing/docs origins, but Web App return_origin strictly excludes them.
+        assert!(is_allowed_cors_origin(
+            &split,
+            &cors_extra_origins,
+            &cors_extra_hosts,
+            "https://api.example.com"
+        ));
+        assert!(is_allowed_cors_origin(
+            &split,
+            &cors_extra_origins,
+            &cors_extra_hosts,
+            "https://oarchat.example"
+        ));
+        assert!(is_allowed_web_return_origin(
+            &split,
+            &extra_web_origins,
+            "https://app.example.com"
+        ));
+        assert!(is_allowed_web_return_origin(
+            &split,
+            &extra_web_origins,
+            "https://cn.app.example.com"
+        ));
+        assert!(!is_allowed_web_return_origin(
+            &split,
+            &extra_web_origins,
+            "https://api.example.com"
+        ));
+        assert!(!is_allowed_web_return_origin(
+            &split,
+            &extra_web_origins,
+            "https://oarchat.example"
+        ));
+        assert!(!is_allowed_web_return_origin(
+            &split,
+            &extra_web_origins,
+            "https://docs.example.com"
+        ));
+        assert!(!is_allowed_web_return_origin(
+            &split,
+            &extra_web_origins,
+            "http://app.example.com"
+        ));
+        assert!(!is_allowed_web_return_origin(
+            &split,
+            &extra_web_origins,
+            "http://localhost:5173"
+        ));
+        assert!(!is_allowed_web_return_origin(
+            &split,
+            &extra_web_origins,
+            "https://evil.example"
+        ));
+
+        // Single-domain self-hosting: app_base_url == public_api_base_url works seamlessly.
+        let single = make_state(
+            "production",
+            "https://chat.acme.example",
+            "https://chat.acme.example",
+        );
+        assert!(is_allowed_web_return_origin(
+            &single,
+            &[],
+            "https://chat.acme.example"
+        ));
+        assert!(!is_allowed_web_return_origin(
+            &single,
+            &[],
+            "https://evil.example"
+        ));
+
+        // Dev mode still allows loopback origins while rejecting untrusted remote hosts.
+        let dev = make_state(
+            "development",
+            "http://127.0.0.1:8091",
+            "http://127.0.0.1:8091",
+        );
+        assert!(is_allowed_web_return_origin(
+            &dev,
+            &[],
+            "http://localhost:5173"
+        ));
+        assert!(!is_allowed_web_return_origin(
+            &dev,
+            &[],
+            "https://evil.example"
+        ));
+    }
+
+    #[test]
+    fn resolve_trusted_web_return_origin_accepts_query_param_and_never_guesses_host() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let pool = rt.block_on(async {
+            sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy("postgres://oarchat:test@127.0.0.1:5432/oarchat")
+                .unwrap()
+        });
+        let (hub, _) = tokio::sync::broadcast::channel(4);
+        let (_tx, rx) = watch::channel(false);
+        let storage: Arc<dyn crate::storage::Storage> =
+            Arc::new(crate::storage::LocalStorage::new(std::env::temp_dir()));
+        let mut st = AppState::with_optional_redis(
+            pool,
+            None,
+            "test-jwt-secret-0123456789abcdef".to_string(),
+            hub,
+            storage,
+            "https://app.example.com".to_string(),
+            true,
+            crate::oauth::OAuthConfig::default(),
+            rx,
+        )
+        .with_public_api_base_url("https://api.example.com".to_string());
+        st.app_env = "production".to_string();
+
+        // Top-level GET with Referrer-Policy: no-referrer (no Origin/Referer, only Host: api.example.com)
+        let mut api_host_headers = HeaderMap::new();
+        api_host_headers.insert(HOST, HeaderValue::from_static("api.example.com"));
+        api_host_headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        assert_eq!(
+            resolve_trusted_web_return_origin_with_extra(&st, &api_host_headers, None, &[]),
+            None
+        );
+
+        // Explicit valid `return_origin` query param succeeds even without Origin/Referer.
+        assert_eq!(
+            resolve_trusted_web_return_origin_with_extra(
+                &st,
+                &api_host_headers,
+                Some("https://app.example.com"),
+                &[]
+            )
+            .as_deref(),
+            Some("https://app.example.com")
+        );
+
+        // Pure API domain or attacker domain in `return_origin` query param is rejected.
+        assert_eq!(
+            resolve_trusted_web_return_origin_with_extra(
+                &st,
+                &api_host_headers,
+                Some("https://api.example.com"),
+                &[]
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_trusted_web_return_origin_with_extra(
+                &st,
+                &api_host_headers,
+                Some("https://evil.example"),
+                &[]
+            ),
+            None
+        );
+
+        // Valid Referer / Origin are accepted; API Referer is rejected.
+        let mut app_ref_headers = HeaderMap::new();
+        app_ref_headers.insert(
+            REFERER,
+            HeaderValue::from_static("https://app.example.com/#/login"),
+        );
+        assert_eq!(
+            resolve_trusted_web_return_origin_with_extra(&st, &app_ref_headers, None, &[])
+                .as_deref(),
+            Some("https://app.example.com")
+        );
+        let mut api_ref_headers = HeaderMap::new();
+        api_ref_headers.insert(
+            REFERER,
+            HeaderValue::from_static("https://api.example.com/"),
+        );
+        assert_eq!(
+            resolve_trusted_web_return_origin_with_extra(&st, &api_ref_headers, None, &[]),
+            None
+        );
+    }
+
+    #[test]
+    fn callback_web_redirects_revalidate_stored_return_origin() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let pool = rt.block_on(async {
+            sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy("postgres://oarchat:test@127.0.0.1:5432/oarchat")
+                .unwrap()
+        });
+        let (hub, _) = tokio::sync::broadcast::channel(4);
+        let (_tx, rx) = watch::channel(false);
+        let storage: Arc<dyn crate::storage::Storage> =
+            Arc::new(crate::storage::LocalStorage::new(std::env::temp_dir()));
+        let mut st = AppState::with_optional_redis(
+            pool,
+            None,
+            "test-jwt-secret-0123456789abcdef".to_string(),
+            hub,
+            storage,
+            "https://app.example.com".to_string(),
+            true,
+            crate::oauth::OAuthConfig::default(),
+            rx,
+        )
+        .with_public_api_base_url("https://api.example.com".to_string());
+        st.app_env = "production".to_string();
+
+        let id = Uuid::new_v4();
+        // OAuth web redirect rejects tampered/stale API or attacker return_origin from DB.
+        for bad_origin in [
+            Some("https://api.example.com"),
+            Some("https://evil.example"),
+            Some("http://app.example.com"),
+        ] {
+            let resp = oauth_web_redirect(&st, bad_origin, "google", id, "handoff=abc123").unwrap();
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+            let loc = resp.headers().get(LOCATION).unwrap().to_str().unwrap();
+            assert!(
+                loc.starts_with("https://app.example.com/#/oauth?handoff=abc123"),
+                "oauth_web_redirect must fall back to effective_app_base_url, got: {loc}"
+            );
+        }
+
+        // SSO web redirect also re-validates stored return_origin from DB.
+        let sso_resp = render_sso_callback_response(
+            &st,
+            &HeaderMap::new(),
+            sso::SsoCallbackOutcome::Handoff {
+                attempt_id: id,
+                handoff_code: "deadbeef".repeat(4),
+                client_kind: "web".to_string(),
+                workspace_slug: "acme".to_string(),
+                return_origin: Some("https://api.example.com".to_string()),
+            },
+        )
+        .unwrap();
+        assert_eq!(sso_resp.status(), StatusCode::SEE_OTHER);
+        let sso_loc = sso_resp.headers().get(LOCATION).unwrap().to_str().unwrap();
+        assert!(
+            sso_loc.starts_with("https://app.example.com/#/sso?handoff="),
+            "render_sso_callback_response must fall back to effective_app_base_url, got: {sso_loc}"
+        );
+
+        // MissingHandoffChallenge renders 400 HTML with no-store & no-referrer without creating a user/session.
+        let missing_resp = render_sso_callback_response(
+            &st,
+            &HeaderMap::new(),
+            sso::SsoCallbackOutcome::MissingHandoffChallenge,
+        )
+        .unwrap();
+        assert_eq!(missing_resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            missing_resp.headers().get(CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+        assert_eq!(
+            missing_resp.headers().get(REFERRER_POLICY).unwrap(),
+            "no-referrer"
+        );
+
+        // OIDC callback query accepts IdP `error` + `error_description` without requiring `code`.
+        let q: SsoOidcCallbackQuery = Query::try_from_uri(
+            &"/v1/auth/sso/acme/oidc/callback?error=access_denied&error_description=User+denied&state=s1"
+                .parse()
+                .unwrap(),
+        )
+        .expect("deserialize OIDC error callback query")
+        .0;
+        assert_eq!(q.error.as_deref(), Some("access_denied"));
+        assert_eq!(q.state, "s1");
+        assert!(q.code.is_empty());
+
+        // SSO error redirect re-validates return_origin and never leaks raw IdP descriptions.
+        let err_redir = sso_web_redirect(
+            &st,
+            Some("https://evil.example"),
+            &format!("error=sso_exchange_failed&state={id}"),
+        )
+        .unwrap();
+        assert_eq!(err_redir.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            err_redir.headers().get(LOCATION).unwrap().to_str().unwrap(),
+            format!("https://app.example.com/#/sso?error=sso_exchange_failed&state={id}")
+        );
+    }
+
+    #[tokio::test]
+    async fn send_password_reset_checks_recipient_rate_first_and_defers_cooldown_until_enqueue() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://oarchat:test@127.0.0.1:5432/oarchat")
+            .unwrap();
+        let (hub, _) = tokio::sync::broadcast::channel(4);
+        let (_tx, rx) = watch::channel(false);
+        let storage: Arc<dyn crate::storage::Storage> =
+            Arc::new(crate::storage::LocalStorage::new(std::env::temp_dir()));
+        let st = AppState::with_optional_redis(
+            pool,
+            None,
+            "test-jwt-secret-0123456789abcdef".to_string(),
+            hub,
+            storage,
+            "http://127.0.0.1:8091".to_string(),
+            false,
+            crate::oauth::OAuthConfig::default(),
+            rx,
+        );
+
+        // Peeking `password_reset_cooldown` multiple times must NOT burn the 60s cooldown token.
+        assert!(
+            peek_rate(&st, "password_reset_cooldown", "alice@example.com", 1, 60)
+                .await
+                .allowed
+        );
+        assert!(
+            peek_rate(&st, "password_reset_cooldown", "alice@example.com", 1, 60)
+                .await
+                .allowed
+        );
+        // Once enqueue succeeds and cooldown is recorded, subsequent peeks are blocked.
+        enforce_rate(&st, "password_reset_cooldown", "alice@example.com", 1, 60)
+            .await
+            .unwrap();
+        assert!(
+            !peek_rate(&st, "password_reset_cooldown", "alice@example.com", 1, 60)
+                .await
+                .allowed
+        );
+
+        // Verify ordering inside `send_password_reset`:
+        // `password_reset_recipient` < `preflight_password_reset_send` < `enqueue_password_reset_with_limit` < `enforce_rate(..., "password_reset_cooldown", ...)`.
+        let src = include_str!("api.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap();
+        let fn_body = prod
+            .split("raw_ep! { send_password_reset(")
+            .nth(1)
+            .and_then(|s| s.split("raw_ep! { reset_password(").next())
+            .expect("send_password_reset body");
+        let pos_recipient = fn_body.find("\"password_reset_recipient\"").unwrap();
+        let pos_preflight = fn_body.find("preflight_password_reset_send").unwrap();
+        let pos_enqueue = fn_body.find("enqueue_password_reset_with_limit").unwrap();
+        let pos_enforce_cd = fn_body
+            .find("enforce_rate(&state, \"password_reset_cooldown\"")
+            .unwrap();
+        assert!(pos_recipient < pos_preflight);
+        assert!(pos_preflight < pos_enqueue);
+        assert!(pos_enqueue < pos_enforce_cd);
+    }
+
+    #[tokio::test]
+    async fn verify_uploaded_object_checksum_validates_prefetched_and_streamed_payloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn crate::storage::Storage> =
+            Arc::new(crate::storage::LocalStorage::new(dir.path().to_path_buf()));
+        let payload = b"direct-s3-fallback-payload-0123456789".to_vec();
+        let expected_sha = files::checksum_hex(&payload);
+        storage.put("obj-check-1", &payload).await.unwrap();
+
+        // Prefetched path
+        let prefetched = Bytes::from(payload.clone());
+        assert!(
+            verify_uploaded_object_checksum(
+                &storage,
+                "obj-check-1",
+                &expected_sha,
+                payload.len() as u64,
+                Some(&prefetched)
+            )
+            .await
+            .unwrap()
+        );
+        let tampered = Bytes::from(b"tampered-fallback-payload-0123456789!".to_vec());
+        assert!(
+            !verify_uploaded_object_checksum(
+                &storage,
+                "obj-check-1",
+                &expected_sha,
+                payload.len() as u64,
+                Some(&tampered)
+            )
+            .await
+            .unwrap()
+        );
+
+        // Streaming fallback path (no prefetched bytes)
+        assert!(
+            verify_uploaded_object_checksum(
+                &storage,
+                "obj-check-1",
+                &expected_sha,
+                payload.len() as u64,
+                None
+            )
+            .await
+            .unwrap()
+        );
+        let wrong_sha = files::checksum_hex(b"different-content");
+        assert!(
+            !verify_uploaded_object_checksum(
+                &storage,
+                "obj-check-1",
+                &wrong_sha,
+                payload.len() as u64,
+                None
+            )
+            .await
+            .unwrap()
+        );
+        // Size overflow guard rejects objects exceeding expected_size
+        assert!(
+            !verify_uploaded_object_checksum(
+                &storage,
+                "obj-check-1",
+                &expected_sha,
+                (payload.len() - 1) as u64,
+                None
+            )
+            .await
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn bytes_range_file_response_sanitizes_active_filename_on_fallback_not_transcoded_webp() {
+        // Fallback path passes `Some(&file.name)` so disguised active extensions downgrade to attachment.
+        let fallback = bytes_range_file_response(
+            Bytes::from_static(b"<svg onload=alert(1)/>"),
+            "image/png",
+            Some("fallback"),
+            None,
+            Some("evil.svg."),
+        );
+        assert_eq!(
+            fallback.headers().get(CONTENT_TYPE).unwrap(),
+            "application/octet-stream"
+        );
+        assert!(
+            fallback
+                .headers()
+                .get(CONTENT_DISPOSITION)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("attachment;")
+        );
+
+        // Transcoded WebP thumbnails pass `None` and stay inline image/webp.
+        let webp = bytes_range_file_response(
+            Bytes::from_static(b"RIFF\x00\x00\x00\x00WEBP"),
+            "image/webp",
+            Some("generated"),
+            None,
+            None,
+        );
+        assert_eq!(webp.headers().get(CONTENT_TYPE).unwrap(), "image/webp");
+        assert_eq!(webp.headers().get(CONTENT_DISPOSITION).unwrap(), "inline");
     }
 }

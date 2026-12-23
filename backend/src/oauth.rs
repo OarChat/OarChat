@@ -685,48 +685,7 @@ async fn authenticate_external_identity_in_tx(
     // Security (P0-3 & P1): Enforce workspace `enforce_sso` policy on third-party OAuth sign-in
     // ONLY when the workspace holds live `sso_scim` capability AND (in multi-tenant Cloud) the
     // domain is DNS-verified, preventing dual-lockout if DNS verification lapses.
-    if let Some((_, domain)) = locked_auth.email_lower.split_once('@') {
-        let require_verified = crate::sso::requires_dns_domain_verification_in_tx(tx).await?;
-        let sql = if require_verified {
-            "SELECT m.workspace_id
-             FROM memberships m
-             JOIN workspaces w ON w.id = m.workspace_id
-             JOIN workspace_sso_configs c ON c.workspace_id = m.workspace_id
-             WHERE m.user_id = $1
-               AND m.deactivated_at IS NULL
-               AND m.role IN ('admin', 'member')
-               AND w.suspended_at IS NULL
-               AND c.enabled = TRUE
-               AND c.enforce_sso = TRUE
-               AND $2 = ANY(c.email_domains)
-               AND $2 = ANY(c.verified_email_domains)"
-        } else {
-            "SELECT m.workspace_id
-             FROM memberships m
-             JOIN workspaces w ON w.id = m.workspace_id
-             JOIN workspace_sso_configs c ON c.workspace_id = m.workspace_id
-             WHERE m.user_id = $1
-               AND m.deactivated_at IS NULL
-               AND m.role IN ('admin', 'member')
-               AND w.suspended_at IS NULL
-               AND c.enabled = TRUE
-               AND c.enforce_sso = TRUE
-               AND $2 = ANY(c.email_domains)"
-        };
-        let enforced_ws_ids: Vec<Uuid> = sqlx::query_scalar(sql)
-            .bind(user.id)
-            .bind(domain)
-            .fetch_all(&mut **tx)
-            .await?;
-        for ws_id in enforced_ws_ids {
-            if crate::sso::workspace_has_live_sso_scim_in_tx(tx, ws_id).await? {
-                return Err(ApiError::forbidden(
-                    "sso_enforced",
-                    "您的企业工作区已开启强制企业单点登录（SSO），请使用企业 SSO 登录",
-                ));
-            }
-        }
-    }
+    crate::sso::ensure_user_not_sso_enforced_in_tx(tx, user.id, &locked_auth.email_lower).await?;
     if !linking_existing_user && pending_link_email.is_none() && locked_auth.email_reset_blocked {
         return Err(ApiError::bad_request(
             "recovery_email_required",

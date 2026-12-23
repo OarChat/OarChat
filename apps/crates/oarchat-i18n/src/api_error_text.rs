@@ -141,8 +141,34 @@ pub fn api_error_text(locale: Locale, code: &str, fallback_message: Option<&str>
             "oauth_email_not_verified" => ("该第三方账号邮箱尚未验证，请先通过第三方登录并验证邮箱", "This third-party account email is not verified yet. Sign in with your provider and verify it first."),
             "email_domain_blocked" => ("该邮箱域名已被安全策略限制注册，请使用常用或企业邮箱", "This email domain is restricted from registration. Please use another email address."),
             "email_domain_not_allowed" => ("当前服务仅限白名单企业邮箱域名注册", "Registration is restricted to approved organization email domains."),
-            "registration_disabled" => ("当前服务已关闭开放注册，仅限持工作区邀请码受邀注册", "Public registration is disabled. A workspace invite code is required."),
             "sso_enforced" => ("该企业账号受企业 SSO 策略保护，请使用企业 SSO 登录", "This account requires Enterprise SSO sign-in."),
+            "sso_not_enabled" => ("当前工作区尚未启用企业 SSO 登录", "Enterprise SSO is not enabled for this workspace."),
+            "sso_state_invalid" => ("企业 SSO 登录状态无效或已过期，请重新发起登录", "Enterprise SSO session expired or is invalid. Please sign in again."),
+            "sso_domain_not_allowed" => ("该邮箱域名不在工作区允许的企业 SSO 域名列表中", "This email domain is not allowed for Enterprise SSO in this workspace."),
+            "sso_domain_not_verified" => ("该企业域名尚未完成所有权校验，请先在设置中验证 DNS 记录", "This organization domain has not been verified yet. Verify the DNS record first."),
+            "sso_email_invalid" => ("企业 SSO 返回的邮箱格式无效", "The email address returned by your identity provider is invalid."),
+            "sso_email_changed" => ("企业 SSO 身份绑定的邮箱已变更，请联系工作区管理员核验", "The email address bound to this Enterprise SSO identity changed. Contact a workspace admin."),
+            "seat_limit_exceeded" | "seat_limit_exceeded_archived" => ("工作区成员席位已达上限，请升级方案或释放闲置席位", "Workspace seat limit reached. Upgrade your plan or free up unused seats."),
+            "export_consent_revoked" => ("部分成员已撤回私信导出授权，请重新确认后导出", "One or more members withdrew DM export consent. Review consent status and retry."),
+            "export_quota_exceeded" => ("当前工作区导出配额已达上限，请稍后再试", "Workspace export quota has been reached. Please try again later."),
+            "export_server_busy" => ("当前服务器正在处理其他导出任务，请稍后重试", "The export server is currently busy. Please try again shortly."),
+            "import_staging_expired" => ("导入预检暂存文件已过期，请重新上传归档", "The staged import preview has expired. Please upload the archive again."),
+            "guest_cannot_create_channel" => ("外部访客账号无法创建频道", "External guest accounts cannot create channels."),
+            "guest_cannot_create_dm" => ("外部访客账号无法主动发起新私信", "External guest accounts cannot start new direct messages."),
+            "guest_cannot_join_channels" => ("外部访客账号无法自行加入其他频道", "External guest accounts cannot join additional channels."),
+            "guest_channel_directory_forbidden" => ("外部访客账号无权浏览工作区频道目录", "External guest accounts cannot browse the workspace channel directory."),
+            "guest_access_revoked" | "guest_revoked" => ("外部访客访问权限已被撤销", "External guest access has been revoked."),
+            "guest_channel_invalid" => ("所选访客频道不存在或不可用于外部访客邀请", "The selected channel is invalid or cannot be assigned to an external guest."),
+            "guest_channels_limit" => ("外部访客可分配的频道数量超过当前上限", "The number of assigned guest channels exceeds the allowed limit."),
+            "guest_channels_required" => ("请至少为外部访客指定一个可访问频道", "Select at least one channel for the external guest."),
+            "guest_email_changed" => ("该外部访客邀请对应的邮箱信息已变更，请重新发送邀请", "The email associated with this guest invitation changed. Please resend the invite."),
+            "already_workspace_member" => ("该用户已是当前工作区成员", "This user is already a member of the workspace."),
+            "account_platform_deactivated" => ("该账号已被平台管理员停用，无法登录或加入工作区", "This account has been deactivated by a platform administrator."),
+            "account_state_changed" => ("账号状态已发生变更，请重新登录或刷新后重试", "Your account state has changed. Please sign in again or refresh."),
+            "invalid_license_key" | "invalid_license_tier" => ("商业授权密钥无效或套餐等级不匹配，请检查后重试", "The license key is invalid or does not match the expected tier."),
+            "waffo_unreachable" | "waffo_api_error" | "waffo_store_not_found" | "waffo_config_incomplete" => ("计费服务暂时不可用或尚未配置完成，请稍后重试", "Billing service is temporarily unavailable or not configured. Please try again shortly."),
+            "session_expired" | "session_revoked" => ("当前登录会话已过期或被撤销，请重新登录", "Your session has expired or was revoked. Please sign in again."),
+            "session_limit_exceeded" => ("已登录设备数量已达上限，请先退出部分旧设备后再登录", "Active session limit reached. Sign out from an older device first."),
             "password_too_weak" => ("该密码过于简单常见，请更换更安全的密码", "This password is too common. Please choose a stronger password."),
             "display_name_invalid" => ("显示名不能包含控制字符或换行", "Display name cannot contain control characters or line breaks."),
             "demo_sandbox_disabled" => ("在线演示沙盒模式已关闭此功能", "This action is disabled in the live demo sandbox."),
@@ -172,4 +198,46 @@ pub fn api_error_text(locale: Locale, code: &str, fallback_message: Option<&str>
 
 fn is_cjk(ch: char) -> bool {
     matches!(ch as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x3000..=0x303F | 0xFF00..=0xFFEF)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_extended_backend_error_codes_bilingually_without_cjk_leak_in_en() {
+        let codes = [
+            "registration_disabled",
+            "seat_limit_exceeded",
+            "export_consent_revoked",
+            "export_quota_exceeded",
+            "export_server_busy",
+            "import_staging_expired",
+            "guest_cannot_create_channel",
+            "guest_access_revoked",
+            "already_workspace_member",
+            "account_platform_deactivated",
+            "account_state_changed",
+            "sso_not_enabled",
+            "sso_state_invalid",
+            "sso_domain_not_verified",
+            "invalid_license_key",
+            "waffo_unreachable",
+            "session_expired",
+            "session_revoked",
+        ];
+        for code in codes {
+            let zh = api_error_text(Locale::ZhCn, code, None);
+            let en = api_error_text(Locale::En, code, None);
+            assert_ne!(zh, "请求失败，请稍后重试", "missing zh mapping for {code}");
+            assert_ne!(
+                en, "Request failed. Please try again.",
+                "missing en mapping for {code}"
+            );
+            assert!(
+                !en.chars().any(is_cjk),
+                "English error text leaked CJK for {code}: {en}"
+            );
+        }
+    }
 }

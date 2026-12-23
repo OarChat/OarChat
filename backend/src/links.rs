@@ -12,7 +12,9 @@ use tokio::sync::watch;
 const MAX_HTML_BYTES: usize = 512 * 1024;
 const BODY_FALLBACK_SCAN_BYTES: usize = 192 * 1024;
 const MAX_OEMBED_BYTES: usize = 64 * 1024;
-const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CONCURRENT_PREVIEW_IMAGE_FETCHES: usize = 4;
+const MAX_CONCURRENT_UNFURL_FETCHES: usize = 16;
 const MAX_REDIRECTS: usize = 6;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -27,6 +29,7 @@ const IMAGE_ORIGIN_MAX: usize = 512;
 const IMAGE_ORIGIN_TTL: Duration = Duration::from_secs(30 * 60);
 const HTML_STOP_SCAN_STRIDE: usize = 4 * 1024;
 const USER_AGENT: &str = "Mozilla/5.0 (compatible; OarChatLinkPreview/1.0; +https://oarchat.com)";
+const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 macro_rules! err_if { ($($c:expr => $e:expr);+ $(;)?) => { $(if $c { return Err($e); })+ }; }
 macro_rules! fns {
@@ -250,33 +253,114 @@ fn shared_link_preview_client() -> &'static reqwest::Client {
     &CLIENT
 }
 
-fn map_link_fetch_error(err: &reqwest::Error) -> ApiError {
+fn shared_preview_image_fetch_semaphore() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
+    static SEM: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::LazyLock::new(|| {
+            std::sync::Arc::new(tokio::sync::Semaphore::new(
+                MAX_CONCURRENT_PREVIEW_IMAGE_FETCHES,
+            ))
+        });
+    &SEM
+}
+
+fn shared_unfurl_fetch_semaphore() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
+    static SEM: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::LazyLock::new(|| {
+            std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_UNFURL_FETCHES))
+        });
+    &SEM
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FetchMode {
+    HtmlUnfurl,
+    StructuredApi,
+    PreviewImage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FetchFailure {
+    InvalidUrl,
+    SsrfBlocked,
+    Timeout,
+    TooManyRedirects,
+    InvalidContentType,
+    PayloadTooLarge,
+    HttpStatus(u16),
+    Transport,
+}
+
+impl FetchFailure {
+    fn is_retryable_image_error(&self) -> bool {
+        match self {
+            Self::InvalidUrl
+            | Self::SsrfBlocked
+            | Self::Timeout
+            | Self::TooManyRedirects
+            | Self::InvalidContentType
+            | Self::PayloadTooLarge => false,
+            Self::HttpStatus(code) => matches!(code, 406 | 418 | 500..=599),
+            Self::Transport => true,
+        }
+    }
+
+    fn into_api_error(self) -> ApiError {
+        match self {
+            Self::InvalidUrl => bad_err("invalid_url", "链接格式不合法"),
+            Self::SsrfBlocked => bad_err("url_blocked", "禁止预览内网或本机链接"),
+            Self::Timeout => bad_err("unfurl_timeout", "链接解析超时"),
+            Self::TooManyRedirects => bad_err("unfurl_failed", "重定向次数过多"),
+            Self::InvalidContentType => bad_err("unfurl_failed", "不支持的内容类型"),
+            Self::PayloadTooLarge => bad_err("unfurl_failed", "目标内容过大"),
+            Self::HttpStatus(_) => bad_err("unfurl_failed", "目标页面不可访问"),
+            Self::Transport => bad_err("unfurl_failed", "无法获取链接内容"),
+        }
+    }
+}
+
+fn validate_target_url_for_fetch(raw: &str) -> Result<reqwest::Url, FetchFailure> {
+    validate_target_url(raw).map_err(|err| match err.code() {
+        "url_blocked" => FetchFailure::SsrfBlocked,
+        _ => FetchFailure::InvalidUrl,
+    })
+}
+
+fn map_reqwest_fetch_failure(err: &reqwest::Error) -> FetchFailure {
     let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
     while let Some(e) = cur {
         if let Some(io_err) = e.downcast_ref::<std::io::Error>() {
             match io_err.kind() {
-                std::io::ErrorKind::PermissionDenied => {
-                    return bad_err("url_blocked", "禁止预览内网或本机链接");
-                }
-                std::io::ErrorKind::TimedOut => {
-                    return bad_err("unfurl_timeout", "链接解析超时");
-                }
+                std::io::ErrorKind::PermissionDenied => return FetchFailure::SsrfBlocked,
+                std::io::ErrorKind::TimedOut => return FetchFailure::Timeout,
                 _ => {}
             }
         }
         let msg = e.to_string();
         if msg.contains("SSRF policy") || msg.contains("blocked internal/private") {
-            return bad_err("url_blocked", "禁止预览内网或本机链接");
+            return FetchFailure::SsrfBlocked;
         }
         if msg.contains("DNS resolution timed out") {
-            return bad_err("unfurl_timeout", "链接解析超时");
+            return FetchFailure::Timeout;
         }
         cur = e.source();
     }
     if err.is_timeout() {
-        return bad_err("unfurl_timeout", "链接解析超时");
+        return FetchFailure::Timeout;
     }
-    bad_err("unfurl_failed", "无法获取链接内容")
+    FetchFailure::Transport
+}
+
+fn is_acceptable_preview_image_content_type(content_type: &str) -> bool {
+    let mime = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if mime.is_empty() || mime == "application/octet-stream" {
+        return true;
+    }
+    mime.starts_with("image/") && !mime.contains("svg")
 }
 
 async fn safe_get_bounded(
@@ -286,32 +370,87 @@ async fn safe_get_bounded(
     stop_html: bool,
     referer: Option<&str>,
 ) -> ApiResult<(reqwest::Url, String, Vec<u8>)> {
-    let mut cur = validate_target_url(init_url)?;
-    let client = shared_link_preview_client();
+    safe_get_bounded_with_ua(init_url, accept, max_b, stop_html, referer, None).await
+}
+
+async fn safe_get_bounded_with_ua(
+    init_url: &str,
+    accept: &str,
+    max_b: usize,
+    stop_html: bool,
+    referer: Option<&str>,
+    ua_override: Option<&str>,
+) -> ApiResult<(reqwest::Url, String, Vec<u8>)> {
+    let cur = validate_target_url(init_url)?;
+    let _fetch_permit = shared_unfurl_fetch_semaphore()
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::Internal(anyhow::anyhow!("link unfurl fetch semaphore closed")))?;
+    let mode = if stop_html {
+        FetchMode::HtmlUnfurl
+    } else {
+        FetchMode::StructuredApi
+    };
+    fetch_bounded_with_client(
+        shared_link_preview_client(),
+        cur,
+        accept,
+        max_b,
+        mode,
+        referer,
+        ua_override,
+        validate_target_url_for_fetch,
+    )
+    .await
+    .map_err(FetchFailure::into_api_error)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_bounded_with_client(
+    client: &reqwest::Client,
+    mut cur: reqwest::Url,
+    accept: &str,
+    max_b: usize,
+    mode: FetchMode,
+    referer: Option<&str>,
+    ua_override: Option<&str>,
+    validate_hop: fn(&str) -> Result<reqwest::Url, FetchFailure>,
+) -> Result<(reqwest::Url, String, Vec<u8>), FetchFailure> {
     for hop in 0..=MAX_REDIRECTS {
         let mut req = client
             .get(cur.clone())
             .header(hdr::ACCEPT, accept)
             .header(hdr::ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7");
+        if mode == FetchMode::PreviewImage {
+            req = req.header(hdr::ACCEPT_ENCODING, "identity");
+        }
+        if let Some(ua) = ua_override {
+            req = req.header(hdr::USER_AGENT, ua);
+        }
         if let Some(r) = referer {
             req = req.header(hdr::REFERER, r);
         }
-        let resp = req.send().await.map_err(|e| map_link_fetch_error(&e))?;
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| map_reqwest_fetch_failure(&e))?;
         if resp.status().is_redirection() {
-            err_if! { hop == MAX_REDIRECTS => bad_err("unfurl_failed", "重定向次数过多"); }
+            if hop == MAX_REDIRECTS {
+                return Err(FetchFailure::TooManyRedirects);
+            }
             let loc = resp
                 .headers()
                 .get(hdr::LOCATION)
                 .and_then(|v| v.to_str().ok())
-                .ok_or_else(|| bad_err("unfurl_failed", "重定向缺少目标地址"))?;
-            cur = validate_target_url(
-                cur.join(loc.trim())
-                    .map_err(|_| bad_err("invalid_url", "重定向链接不合法"))?
-                    .as_str(),
-            )?;
+                .ok_or(FetchFailure::Transport)?;
+            let joined = cur.join(loc.trim()).map_err(|_| FetchFailure::InvalidUrl)?;
+            cur = validate_hop(joined.as_str())?;
             continue;
         }
-        err_if! { !resp.status().is_success() => bad_err("unfurl_failed", "目标页面不可访问"); }
+        if !resp.status().is_success() {
+            return Err(FetchFailure::HttpStatus(resp.status().as_u16()));
+        }
         let ct = resp
             .headers()
             .get(hdr::CONTENT_TYPE)
@@ -320,10 +459,24 @@ async fn safe_get_bounded(
             .to_ascii_lowercase();
         // Skip buffering bodies for direct raster image URLs or non-HTML payloads
         // (e.g. PDF/JSON/binary downloads) during metadata unfurl.
-        if stop_html
+        if mode == FetchMode::HtmlUnfurl
             && (!is_html_like_content_type(&ct) || is_direct_raster_image_content_type(&ct))
         {
             return Ok((cur, ct, Vec::new()));
+        }
+        if mode == FetchMode::PreviewImage {
+            if !is_acceptable_preview_image_content_type(&ct) {
+                return Err(FetchFailure::InvalidContentType);
+            }
+            let declared_len = resp.content_length().or_else(|| {
+                resp.headers()
+                    .get(hdr::CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+            });
+            if declared_len.is_some_and(|len| len > max_b as u64) {
+                return Err(FetchFailure::PayloadTooLarge);
+            }
         }
         let (mut buf, mut scanner, mut stream) = (
             Vec::with_capacity(max_b.min(32768)),
@@ -331,19 +484,28 @@ async fn safe_get_bounded(
             resp.bytes_stream(),
         );
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|_| bad_err("unfurl_failed", "读取页面内容失败"))?;
+            let chunk = chunk.map_err(|e| map_reqwest_fetch_failure(&e))?;
+            if mode == FetchMode::PreviewImage {
+                if buf.len().saturating_add(chunk.len()) > max_b {
+                    return Err(FetchFailure::PayloadTooLarge);
+                }
+                buf.extend_from_slice(&chunk);
+                continue;
+            }
             let rem = max_b.saturating_sub(buf.len());
             if rem == 0 {
                 break;
             }
             buf.extend_from_slice(&chunk[..chunk.len().min(rem)]);
-            if chunk.len() > rem || (stop_html && scanner.should_stop_unfurl_streaming(&buf)) {
+            if chunk.len() > rem
+                || (mode == FetchMode::HtmlUnfurl && scanner.should_stop_unfurl_streaming(&buf))
+            {
                 break;
             }
         }
         return Ok((cur, ct, buf));
     }
-    Err(bad_err("unfurl_failed", "无法获取链接内容"))
+    Err(FetchFailure::Transport)
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -366,6 +528,7 @@ struct HtmlStopScanner {
     seen_twitter_title: bool,
     seen_og_description: bool,
     seen_og_image: bool,
+    seen_twitter_image: bool,
     seen_wechat_title: bool,
     seen_wechat_cdn: bool,
 }
@@ -377,6 +540,7 @@ impl HtmlStopScanner {
         self.seen_twitter_title |= find_ascii_case_insensitive(s, b"twitter:title").is_some();
         self.seen_og_description |= find_ascii_case_insensitive(s, b"og:description").is_some();
         self.seen_og_image |= find_ascii_case_insensitive(s, b"og:image").is_some();
+        self.seen_twitter_image |= find_ascii_case_insensitive(s, b"twitter:image").is_some();
         self.seen_wechat_title |= find_ascii_case_insensitive(s, b"msg_title").is_some();
         self.seen_wechat_cdn |= find_ascii_case_insensitive(s, b"msg_cdn_url").is_some();
         self.og_cursor = buf.len();
@@ -392,24 +556,27 @@ impl HtmlStopScanner {
     fn scan_unfurl_incremental(&mut self, buf: &[u8]) -> bool {
         self.scan_meta_markers(buf);
         let has_core_meta = (self.seen_og_title || self.seen_twitter_title)
-            && (self.seen_og_description || self.seen_og_image);
+            && (self.seen_og_image || self.seen_twitter_image);
         if self.head_end_pos.is_none() && self.advance_head_end(buf) {
             self.head_end_pos = Some(self.head_cursor);
         }
         if let Some(head_pos) = self.head_end_pos {
-            // Fast path: stop immediately after `</head>` when core OG/Twitter tags are present.
+            // Fast path: stop immediately after `</head>` when core title + image meta tags are present.
             if has_core_meta {
                 return true;
             }
             // Body fallback path: keep streaming past `</head>` for WeChat `var msg_title` /
-            // Next.js streaming metadata / body JSON-LD / `<h1>`, capped at BODY_FALLBACK_SCAN_BYTES.
+            // Next.js streaming metadata / body JSON-LD / hero `<img>` / `<h1>`, capped at BODY_FALLBACK_SCAN_BYTES.
             if self.seen_wechat_title && self.seen_wechat_cdn {
                 return true;
             }
             return buf.len().saturating_sub(head_pos) >= BODY_FALLBACK_SCAN_BYTES;
         }
         // Huge inline-CSS `<head>` fast path (e.g. WeChat 300KB+ style block after OG metas).
-        buf.len() >= 65536 && self.seen_og_title && self.seen_og_description && self.seen_og_image
+        buf.len() >= 65536
+            && self.seen_og_title
+            && self.seen_og_description
+            && (self.seen_og_image || self.seen_twitter_image)
     }
 
     #[cfg(test)]
@@ -543,9 +710,31 @@ fn origin_string(url: &reqwest::Url) -> Option<String> {
     })
 }
 
+fn is_data_uri(raw: &str) -> bool {
+    raw.as_bytes()
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"data:"))
+}
+
 fn is_non_raster_image_url(url: &reqwest::Url) -> bool {
     let path = url.path().to_ascii_lowercase();
-    path.ends_with(".svg") || path.ends_with(".svgz") || path.ends_with(".ico")
+    path.ends_with(".svg")
+        || path.ends_with(".svgz")
+        || path.ends_with(".ico")
+        || path.ends_with(".mp4")
+        || path.ends_with(".m4v")
+        || path.ends_with(".mov")
+        || path.ends_with(".webm")
+        || path.ends_with(".m3u8")
+        || path.ends_with(".mpd")
+}
+
+fn is_allowed_twitter_media_host(url: &reqwest::Url) -> bool {
+    let host = normalize_host(url.host_str().unwrap_or_default());
+    matches!(
+        host.as_str(),
+        "pbs.twimg.com" | "abs.twimg.com" | "video.twimg.com" | "ton.twimg.com"
+    )
 }
 
 fn is_direct_raster_image_content_type(content_type: &str) -> bool {
@@ -588,12 +777,29 @@ fn build_direct_image_preview(
 fn build_proxied_image_path(base_url: &reqwest::Url, raw_image: &str) -> Option<String> {
     let decoded = decode_html_entities(raw_image.trim());
     let cleaned = decoded.trim();
-    if cleaned.is_empty() || cleaned.starts_with("data:") {
+    if cleaned.is_empty() || is_data_uri(cleaned) {
         return None;
     }
     let resolved = base_url.join(cleaned).ok()?;
     let validated = validate_target_url(resolved.as_str()).ok()?;
     if is_non_raster_image_url(&validated) {
+        return None;
+    }
+    Some(format!(
+        "/v1/links/image?url={}",
+        percent_encode_query(validated.as_str())
+    ))
+}
+
+fn build_proxied_twitter_media_path(base_url: &reqwest::Url, raw_image: &str) -> Option<String> {
+    let decoded = decode_html_entities(raw_image.trim());
+    let cleaned = decoded.trim();
+    if cleaned.is_empty() || is_data_uri(cleaned) {
+        return None;
+    }
+    let resolved = base_url.join(cleaned).ok()?;
+    let validated = validate_target_url(resolved.as_str()).ok()?;
+    if is_non_raster_image_url(&validated) || !is_allowed_twitter_media_host(&validated) {
         return None;
     }
     Some(format!(
@@ -638,11 +844,143 @@ fn is_youtube_watch_or_short(url: &reqwest::Url) -> bool {
     false
 }
 
-fn is_x_status_url(url: &reqwest::Url) -> bool {
+fn is_explicit_fxtwitter_host(url: &reqwest::Url) -> bool {
     let host = normalize_host(url.host_str().unwrap_or_default());
     let h = host.strip_prefix("www.").unwrap_or(&host);
     let h = h.strip_prefix("mobile.").unwrap_or(h);
-    (h == "x.com" || h == "twitter.com") && url.path().contains("/status/")
+    matches!(
+        h,
+        "fxtwitter.com" | "vxtwitter.com" | "fixupx.com" | "fixvx.com"
+    )
+}
+
+fn should_query_fxtwitter(url: &reqwest::Url, synd_preview: Option<&LinkPreviewDto>) -> bool {
+    is_explicit_fxtwitter_host(url) && synd_preview.is_none_or(|p| p.image_path.is_none())
+}
+
+fn extract_x_status_id(url: &reqwest::Url) -> Option<String> {
+    let host = normalize_host(url.host_str().unwrap_or_default());
+    let h = host.strip_prefix("www.").unwrap_or(&host);
+    let h = h.strip_prefix("mobile.").unwrap_or(h);
+    if !matches!(
+        h,
+        "x.com" | "twitter.com" | "fxtwitter.com" | "vxtwitter.com" | "fixupx.com" | "fixvx.com"
+    ) {
+        return None;
+    }
+    let segs: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
+    for win in segs.windows(2) {
+        if (win[0].eq_ignore_ascii_case("status") || win[0].eq_ignore_ascii_case("statuses"))
+            && !win[1].is_empty()
+            && win[1].len() <= 24
+            && win[1].chars().all(|c| c.is_ascii_digit())
+        {
+            return Some(win[1].to_string());
+        }
+    }
+    None
+}
+
+/// Exact ECMAScript / V8 `((Number(id) / 1e15) * Math.PI).toString(36).replace(/(0+|\.)/g, '')`.
+fn twitter_syndication_token(tweet_id: &str) -> Option<String> {
+    const RADIX: f64 = 36.0;
+    const RADIX_U8: u8 = 36;
+    const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_992.0; // 2^53
+
+    let id_num: f64 = tweet_id.parse().ok()?;
+    if !id_num.is_finite() || id_num <= 0.0 {
+        return None;
+    }
+    let val = (id_num / 1e15) * std::f64::consts::PI;
+    if !val.is_finite() || val <= 0.0 || val >= MAX_SAFE_INTEGER {
+        return None;
+    }
+
+    let integer = val.floor();
+    let mut fraction = val - integer;
+    // Half-ULP spacing matching V8 `DoubleToRadixCString` for shortest radix-36 representation.
+    let mut delta = (0.5 * (val.next_up() - val)).max(f64::from_bits(1));
+
+    let mut int_digits: Vec<u8> = Vec::new();
+    let mut int_part = integer as u64;
+    if int_part == 0 {
+        int_digits.push(0);
+    } else {
+        while int_part > 0 {
+            int_digits.push((int_part % u64::from(RADIX_U8)) as u8);
+            int_part /= u64::from(RADIX_U8);
+        }
+        int_digits.reverse();
+    }
+
+    let mut frac_digits: Vec<u8> = Vec::new();
+    if fraction >= delta {
+        loop {
+            fraction *= RADIX;
+            delta *= RADIX;
+            let digit = (fraction.floor() as u8).min(RADIX_U8 - 1);
+            frac_digits.push(digit);
+            fraction -= f64::from(digit);
+            if (fraction > 0.5 || (fraction == 0.5 && (digit & 1) != 0)) && fraction + delta > 1.0 {
+                let mut carry = true;
+                while let Some(&last) = frac_digits.last() {
+                    if last + 1 < RADIX_U8 {
+                        if let Some(slot) = frac_digits.last_mut() {
+                            *slot += 1;
+                        }
+                        carry = false;
+                        break;
+                    }
+                    frac_digits.pop();
+                }
+                if carry {
+                    for slot in int_digits.iter_mut().rev() {
+                        if *slot + 1 < RADIX_U8 {
+                            *slot += 1;
+                            carry = false;
+                            break;
+                        }
+                        *slot = 0;
+                    }
+                    if carry {
+                        int_digits.insert(0, 1);
+                    }
+                }
+                break;
+            }
+            if fraction < delta {
+                break;
+            }
+        }
+    }
+
+    let cleaned: String = int_digits
+        .into_iter()
+        .chain(frac_digits)
+        .filter(|&d| d != 0)
+        .map(|d| DIGITS[usize::from(d)] as char)
+        .collect();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+fn strip_x_media_shortlinks(input: &str) -> String {
+    let mut tokens: Vec<&str> = input.split_whitespace().collect();
+    while let Some(&last) = tokens.last() {
+        let l = last.to_ascii_lowercase();
+        let is_media_short = l.starts_with("pic.twitter.com/")
+            || l.starts_with("pic.x.com/")
+            || l.starts_with("https://pic.twitter.com/")
+            || l.starts_with("https://pic.x.com/")
+            || l.starts_with("https://t.co/")
+            || l.starts_with("http://t.co/");
+        if is_media_short {
+            tokens.pop();
+        } else {
+            break;
+        }
+    }
+    tokens.join(" ")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -935,6 +1273,33 @@ async fn fetch_youtube_oembed(target_url: &reqwest::Url) -> Option<LinkPreviewDt
     parse_oembed_json(target_url, &bytes, Some("youtube"), Some("YouTube"))
 }
 
+async fn fetch_x_syndication(target_url: &reqwest::Url, tweet_id: &str) -> Option<LinkPreviewDto> {
+    let token = twitter_syndication_token(tweet_id)?;
+    let endpoint = format!(
+        "https://cdn.syndication.twimg.com/tweet-result?id={tweet_id}&lang=zh-cn&token={token}"
+    );
+    let (_, _, bytes) = safe_get_bounded_with_ua(
+        &endpoint,
+        "application/json",
+        MAX_OEMBED_BYTES,
+        false,
+        None,
+        Some(BROWSER_USER_AGENT),
+    )
+    .await
+    .ok()?;
+    parse_x_syndication_json(target_url, &bytes)
+}
+
+async fn fetch_x_fxtwitter(target_url: &reqwest::Url, tweet_id: &str) -> Option<LinkPreviewDto> {
+    let endpoint = format!("https://api.fxtwitter.com/status/{tweet_id}");
+    let (_, _, bytes) =
+        safe_get_bounded(&endpoint, "application/json", MAX_OEMBED_BYTES, false, None)
+            .await
+            .ok()?;
+    parse_x_fxtwitter_json(target_url, &bytes)
+}
+
 async fn fetch_x_oembed(target_url: &reqwest::Url) -> Option<LinkPreviewDto> {
     let endpoint = format!(
         "https://publish.twitter.com/oembed?url={}&omit_script=true",
@@ -1009,6 +1374,34 @@ async fn fetch_reddit_oembed(target_url: &reqwest::Url) -> Option<LinkPreviewDto
             .await
             .ok()?;
     parse_reddit_oembed_json(target_url, &bytes)
+}
+
+fn build_reddit_post_json_url(target_url: &reqwest::Url) -> reqwest::Url {
+    let mut json_url = target_url.clone();
+    json_url.set_query(Some("raw_json=1&limit=0&depth=0"));
+    json_url.set_fragment(None);
+    let path = json_url.path().trim_end_matches('/');
+    let json_path = if path.ends_with(".json") {
+        path.to_string()
+    } else {
+        format!("{path}.json")
+    };
+    json_url.set_path(&json_path);
+    json_url
+}
+
+async fn fetch_reddit_post_json(target_url: &reqwest::Url) -> Option<LinkPreviewDto> {
+    let json_url = build_reddit_post_json_url(target_url);
+    let (_, _, bytes) = safe_get_bounded(
+        json_url.as_str(),
+        "application/json",
+        MAX_OEMBED_BYTES * 2,
+        false,
+        None,
+    )
+    .await
+    .ok()?;
+    parse_reddit_post_json(target_url, &bytes)
 }
 
 async fn fetch_stackexchange_question(
@@ -1314,6 +1707,85 @@ fn parse_reddit_oembed_json(target_url: &reqwest::Url, bytes: &[u8]) -> Option<L
     })
 }
 
+fn parse_reddit_post_json(target_url: &reqwest::Url, bytes: &[u8]) -> Option<LinkPreviewDto> {
+    let json: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let post = json
+        .as_array()?
+        .first()?
+        .get("data")?
+        .get("children")?
+        .as_array()?
+        .first()?
+        .get("data")?;
+    let title = post
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(|s| clean_text(s, 160))
+        .filter(|s| !s.is_empty())?;
+    let sub = post
+        .get("subreddit_name_prefixed")
+        .and_then(|v| v.as_str())
+        .map(|s| clean_text(s, 64))
+        .filter(|s| !s.is_empty());
+    let author = post
+        .get("author")
+        .and_then(|v| v.as_str())
+        .map(|s| clean_text(s, 64))
+        .filter(|s| !s.is_empty() && s != "[deleted]");
+    let selftext = post
+        .get("selftext")
+        .and_then(|v| v.as_str())
+        .map(|s| clean_text(s, 200))
+        .filter(|s| !s.is_empty());
+    let meta = match (sub, author) {
+        (Some(s), Some(a)) => Some(format!("{s} · u/{a}")),
+        (Some(s), None) => Some(s),
+        (None, Some(a)) => Some(format!("u/{a}")),
+        (None, None) => None,
+    };
+    let description = match (meta, selftext) {
+        (Some(m), Some(t)) => Some(clamp_chars(&format!("{m} · {t}"), 280)),
+        (Some(m), None) => Some(m),
+        (None, Some(t)) => Some(t),
+        (None, None) => None,
+    };
+    let img_candidate = post
+        .get("preview")
+        .and_then(|p| p.get("images"))
+        .and_then(|arr| arr.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|im| im.get("source"))
+        .and_then(|src| src.get("url"))
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            post.get("url_overridden_by_dest")
+                .and_then(|v| v.as_str())
+                .filter(|u| {
+                    let l = u.to_ascii_lowercase();
+                    l.ends_with(".jpg")
+                        || l.ends_with(".jpeg")
+                        || l.ends_with(".png")
+                        || l.ends_with(".webp")
+                })
+        })
+        .or_else(|| {
+            post.get("thumbnail")
+                .and_then(|v| v.as_str())
+                .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+        });
+    let image_path = img_candidate.and_then(|u| build_proxied_image_path(target_url, u));
+    Some(LinkPreviewDto {
+        url: target_url.as_str().to_string(),
+        host: "reddit.com".to_string(),
+        provider: "reddit".to_string(),
+        site_name: Some("Reddit".to_string()),
+        title: Some(title),
+        description,
+        image_path,
+        theme_color: None,
+    })
+}
+
 fn parse_stackexchange_json(
     target_url: &reqwest::Url,
     bytes: &[u8],
@@ -1434,6 +1906,226 @@ fn parse_crates_io_json(target_url: &reqwest::Url, bytes: &[u8]) -> Option<LinkP
     })
 }
 
+fn extract_x_syndication_media_url(obj: &serde_json::Value) -> Option<&str> {
+    if let Some(u) = obj
+        .get("photos")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .and_then(|p| p.get("url"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        return Some(u);
+    }
+    if let Some(u) = obj
+        .get("mediaDetails")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .and_then(|m| {
+            m.get("media_url_https")
+                .or_else(|| m.get("media_url"))
+                .and_then(|v| v.as_str())
+        })
+        .filter(|s| !s.trim().is_empty())
+    {
+        return Some(u);
+    }
+    if let Some(u) = obj
+        .get("video")
+        .and_then(|v| v.get("poster"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        return Some(u);
+    }
+    if let Some(bv) = obj.get("card").and_then(|c| c.get("binding_values")) {
+        for key in [
+            "photo_image_full_size_large",
+            "summary_photo_image_large",
+            "thumbnail_image_large",
+            "player_image_large",
+            "photo_image_full_size",
+            "summary_photo_image",
+            "thumbnail_image",
+        ] {
+            if let Some(u) = bv
+                .get(key)
+                .and_then(|k| k.get("image_value"))
+                .and_then(|iv| iv.get("url"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                return Some(u);
+            }
+        }
+    }
+    None
+}
+
+fn parse_x_syndication_json(target_url: &reqwest::Url, bytes: &[u8]) -> Option<LinkPreviewDto> {
+    let json: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let raw_text = json.get("text").and_then(|v| v.as_str()).unwrap_or("");
+    let cleaned_text = strip_x_media_shortlinks(&clean_text(raw_text, 320));
+    let author = json
+        .get("user")
+        .and_then(|u| u.get("name"))
+        .and_then(|v| v.as_str())
+        .map(|s| clean_text(s, 80))
+        .filter(|s| !s.is_empty());
+    let media_url = extract_x_syndication_media_url(&json).or_else(|| {
+        json.get("quoted_tweet")
+            .and_then(extract_x_syndication_media_url)
+    });
+    let image_path = media_url.and_then(|u| build_proxied_image_path(target_url, u));
+    if cleaned_text.is_empty() && image_path.is_none() {
+        return None;
+    }
+    let title = match (&author, cleaned_text.is_empty()) {
+        (Some(a), false) => Some(clamp_chars(&format!("{a} on X: \"{cleaned_text}\""), 160)),
+        (Some(a), true) => Some(format!("{a} on X")),
+        (None, false) => Some(clamp_chars(&cleaned_text, 160)),
+        (None, true) => None,
+    };
+    let description = (!cleaned_text.is_empty()).then(|| clamp_chars(&cleaned_text, 280));
+    Some(LinkPreviewDto {
+        url: target_url.as_str().to_string(),
+        host: "x.com".to_string(),
+        provider: "x".to_string(),
+        site_name: Some("X".to_string()),
+        title,
+        description,
+        image_path,
+        theme_color: None,
+    })
+}
+
+fn collect_fxtwitter_media_candidates<'a>(tweet: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+    let mut push_non_empty = |opt: Option<&'a str>| {
+        if let Some(u) = opt.map(str::trim).filter(|s| !s.is_empty()) {
+            out.push(u);
+        }
+    };
+    if let Some(media) = tweet.get("media") {
+        if let Some(photos) = media.get("photos").and_then(|v| v.as_array()) {
+            for photo in photos {
+                push_non_empty(photo.get("url").and_then(|v| v.as_str()));
+            }
+        }
+        if let Some(videos) = media.get("videos").and_then(|v| v.as_array()) {
+            for video in videos {
+                push_non_empty(video.get("thumbnail_url").and_then(|v| v.as_str()));
+            }
+        }
+        if let Some(all) = media.get("all").and_then(|v| v.as_array()) {
+            for item in all {
+                push_non_empty(item.get("thumbnail_url").and_then(|v| v.as_str()));
+                let is_video_or_gif = item.get("type").and_then(|v| v.as_str()).is_some_and(|t| {
+                    t.eq_ignore_ascii_case("video") || t.eq_ignore_ascii_case("gif")
+                });
+                if !is_video_or_gif {
+                    push_non_empty(item.get("url").and_then(|v| v.as_str()));
+                }
+            }
+        }
+    }
+    if let Some(article) = tweet.get("article") {
+        push_non_empty(
+            article
+                .get("cover_media")
+                .and_then(|c| c.get("media_info"))
+                .and_then(|m| m.get("original_img_url"))
+                .and_then(|v| v.as_str()),
+        );
+        push_non_empty(article.get("image_url").and_then(|v| v.as_str()));
+    }
+    if let Some(card) = tweet.get("card") {
+        push_non_empty(card.get("image_url").and_then(|v| v.as_str()));
+    }
+}
+
+fn extract_fxtwitter_media_url(
+    target_url: &reqwest::Url,
+    tweet: &serde_json::Value,
+) -> Option<String> {
+    let mut candidates = Vec::new();
+    collect_fxtwitter_media_candidates(tweet, &mut candidates);
+    if let Some(quote) = tweet.get("quote") {
+        collect_fxtwitter_media_candidates(quote, &mut candidates);
+    }
+    candidates
+        .into_iter()
+        .find_map(|u| build_proxied_twitter_media_path(target_url, u))
+}
+
+fn parse_x_fxtwitter_json(target_url: &reqwest::Url, bytes: &[u8]) -> Option<LinkPreviewDto> {
+    let json: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let tweet = json.get("tweet").or_else(|| json.get("status"))?;
+    let author = tweet
+        .get("author")
+        .and_then(|a| a.get("name"))
+        .and_then(|v| v.as_str())
+        .map(|s| clean_text(s, 80))
+        .filter(|s| !s.is_empty());
+    let article_title = tweet
+        .get("article")
+        .and_then(|a| a.get("title"))
+        .and_then(|v| v.as_str())
+        .map(|s| clean_text(s, 160))
+        .filter(|s| !s.is_empty());
+    let article_desc = tweet
+        .get("article")
+        .and_then(|a| a.get("preview_text").or_else(|| a.get("description")))
+        .and_then(|v| v.as_str())
+        .map(|s| clean_text(s, 280))
+        .filter(|s| !s.is_empty());
+    let raw_text = tweet.get("text").and_then(|v| v.as_str()).unwrap_or("");
+    let cleaned_text = strip_x_media_shortlinks(&clean_text(raw_text, 320));
+    let body_text = if !cleaned_text.is_empty() {
+        cleaned_text
+    } else {
+        article_desc.clone().unwrap_or_default()
+    };
+    let image_path = extract_fxtwitter_media_url(target_url, tweet);
+    if article_title.is_none() && body_text.is_empty() && image_path.is_none() {
+        return None;
+    }
+    let title = if let Some(at) = article_title {
+        Some(match &author {
+            Some(a) => clamp_chars(&format!("{a} on X: \"{at}\""), 160),
+            None => at,
+        })
+    } else {
+        match (&author, body_text.is_empty()) {
+            (Some(a), false) => Some(clamp_chars(&format!("{a} on X: \"{body_text}\""), 160)),
+            (Some(a), true) => Some(format!("{a} on X")),
+            (None, false) => Some(clamp_chars(&body_text, 160)),
+            (None, true) => None,
+        }
+    };
+    let description = if !body_text.is_empty() {
+        Some(clamp_chars(&body_text, 280))
+    } else {
+        article_desc
+    };
+    let raw_host = normalize_host(target_url.host_str().unwrap_or_default());
+    let display_host = raw_host.strip_prefix("www.").unwrap_or(&raw_host);
+    let host = if display_host.is_empty() {
+        "x.com".to_string()
+    } else {
+        display_host.to_string()
+    };
+    Some(LinkPreviewDto {
+        url: target_url.as_str().to_string(),
+        host,
+        provider: "x".to_string(),
+        site_name: Some("X".to_string()),
+        title,
+        description,
+        image_path,
+        theme_color: None,
+    })
+}
+
 fn parse_x_oembed_json(target_url: &reqwest::Url, bytes: &[u8]) -> Option<LinkPreviewDto> {
     let json: serde_json::Value = serde_json::from_slice(bytes).ok()?;
     let author = json
@@ -1442,8 +2134,9 @@ fn parse_x_oembed_json(target_url: &reqwest::Url, bytes: &[u8]) -> Option<LinkPr
         .map(|s| clean_text(s, 80))
         .filter(|s| !s.is_empty());
     let tweet_html = json.get("html").and_then(|v| v.as_str())?;
-    let tweet_text = extract_first_p_text(tweet_html).map(|s| clean_text(&s, 280));
-    let tweet_text = tweet_text.filter(|s| !s.is_empty())?;
+    let tweet_text = extract_first_p_text(tweet_html)
+        .map(|s| strip_x_media_shortlinks(&clean_text(&s, 280)))
+        .filter(|s| !s.is_empty())?;
     let title = match &author {
         Some(a) => clamp_chars(&format!("{a} on X: \"{tweet_text}\""), 160),
         None => clamp_chars(&tweet_text, 160),
@@ -1633,10 +2326,20 @@ async fn unfurl_url_uncached(
         record_preview_image_origin(cache, validated, &preview);
         return Some(preview);
     }
-    if is_reddit_post_url(validated)
-        && let Some(preview) = fetch_reddit_oembed(validated).await
-    {
-        return Some(preview);
+    if is_reddit_post_url(validated) {
+        let reddit_json = fetch_reddit_post_json(validated).await;
+        let preview = match reddit_json {
+            Some(p) if p.image_path.is_some() => Some(p),
+            Some(p) => match fetch_reddit_oembed(validated).await {
+                Some(oe) => Some(merge_preview_enrichment(p, oe)),
+                None => Some(p),
+            },
+            None => fetch_reddit_oembed(validated).await,
+        };
+        if let Some(preview) = preview {
+            record_preview_image_origin(cache, validated, &preview);
+            return Some(preview);
+        }
     }
     if let Some((site, qid, site_name)) = extract_stackexchange_question(validated)
         && let Some(preview) = fetch_stackexchange_question(validated, &site, &qid, site_name).await
@@ -1667,7 +2370,26 @@ async fn unfurl_url_uncached(
         return Some(preview);
     }
     let mut x_oembed_preview = None;
-    if is_x_status_url(validated) {
+    if let Some(tweet_id) = extract_x_status_id(validated) {
+        let synd = fetch_x_syndication(validated, &tweet_id).await;
+        let rich_x = if should_query_fxtwitter(validated, synd.as_ref()) {
+            match synd {
+                Some(p) => match fetch_x_fxtwitter(validated, &tweet_id).await {
+                    Some(fx) => Some(merge_preview_enrichment(p, fx)),
+                    None => Some(p),
+                },
+                None => fetch_x_fxtwitter(validated, &tweet_id).await,
+            }
+        } else {
+            // Regular x.com / twitter.com URLs only query official Twitter endpoints;
+            // explicit fxtwitter/fixupx/vxtwitter/fixvx links with syndication media
+            // also skip unnecessary third-party calls.
+            synd
+        };
+        if let Some(preview) = rich_x {
+            record_preview_image_origin(cache, validated, &preview);
+            return Some(preview);
+        }
         x_oembed_preview = fetch_x_oembed(validated).await;
     }
 
@@ -1797,45 +2519,106 @@ pub async fn unfurl_url(
     }
 }
 
+async fn fetch_preview_image_bytes(
+    client: &reqwest::Client,
+    validated: &reqwest::Url,
+    referer: Option<&str>,
+    max_b: usize,
+    validate_hop: fn(&str) -> Result<reqwest::Url, FetchFailure>,
+) -> Result<(reqwest::Url, String, Vec<u8>), FetchFailure> {
+    let img_accept = "image/webp,image/png,image/jpeg,image/*;q=0.8";
+    // First attempt with honest bot UA without Referer (best privacy; works for
+    // WeChat `mmbiz.qpic.cn`, Bilibili `i0.hdslb.com`, GitHub, YouTube, Spotify).
+    // Only retry on retryable failures (transient 5xx / transport); never loop on
+    // SSRF blocks, 4xx permanent statuses, invalid Content-Type, oversized payloads, or timeouts.
+    let mut fetched = fetch_bounded_with_client(
+        client,
+        validated.clone(),
+        img_accept,
+        max_b,
+        FetchMode::PreviewImage,
+        None,
+        None,
+        validate_hop,
+    )
+    .await;
+    if let Err(ref err) = fetched
+        && err.is_retryable_image_error()
+        && let Some(r) = referer
+    {
+        fetched = fetch_bounded_with_client(
+            client,
+            validated.clone(),
+            img_accept,
+            max_b,
+            FetchMode::PreviewImage,
+            Some(r),
+            Some(BROWSER_USER_AGENT),
+            validate_hop,
+        )
+        .await;
+    }
+    if let Err(ref err) = fetched
+        && err.is_retryable_image_error()
+    {
+        fetched = fetch_bounded_with_client(
+            client,
+            validated.clone(),
+            img_accept,
+            max_b,
+            FetchMode::PreviewImage,
+            None,
+            Some(BROWSER_USER_AGENT),
+            validate_hop,
+        )
+        .await;
+    }
+    if let Err(ref err) = fetched
+        && err.is_retryable_image_error()
+        && let Some(https_url) = upgrade_http_to_https_url(validated)
+    {
+        fetched = fetch_bounded_with_client(
+            client,
+            https_url,
+            img_accept,
+            max_b,
+            FetchMode::PreviewImage,
+            referer,
+            Some(BROWSER_USER_AGENT),
+            validate_hop,
+        )
+        .await;
+    }
+    fetched
+}
+
 async fn fetch_preview_image_uncached(
     cache: &LinkPreviewCache,
     thumbnail_semaphore: &std::sync::Arc<tokio::sync::Semaphore>,
     validated: &reqwest::Url,
 ) -> ApiResult<Option<Vec<u8>>> {
-    let key = validated.as_str();
-    let img_accept = "image/webp,image/png,image/jpeg,image/*;q=0.8";
-    // First attempt with honest bot UA without Referer (best privacy; works for
-    // WeChat `mmbiz.qpic.cn`, Bilibili `i0.hdslb.com`, GitHub, YouTube, Spotify).
-    // If a hotlink-protected CDN rejects it (e.g. Douban / CSDN), retry once with
-    // the verified page origin Referer.
-    let mut fetched = safe_get_bounded(key, img_accept, MAX_IMAGE_BYTES, false, None).await;
+    // Bound concurrent upstream image fetches + buffered raw payloads BEFORE acquiring
+    // `thumbnail_semaphore` so distinct URLs cannot stack unbounded 8 MiB buffers in heap.
+    let fetch_permit = shared_preview_image_fetch_semaphore()
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::Internal(anyhow::anyhow!("preview image fetch semaphore closed")))?;
     let referer = cache
-        .get_image_origin(key)
+        .get_image_origin(validated.as_str())
         .or_else(|| origin_string(validated));
-    if fetched.is_err()
-        && let Some(ref r) = referer
-    {
-        fetched = safe_get_bounded(key, img_accept, MAX_IMAGE_BYTES, false, Some(r)).await;
-    }
-    if fetched.is_err()
-        && let Some(https_url) = upgrade_http_to_https_url(validated)
-    {
-        fetched = safe_get_bounded(
-            https_url.as_str(),
-            img_accept,
-            MAX_IMAGE_BYTES,
-            false,
-            referer.as_deref(),
-        )
-        .await;
-    }
+    let fetched = fetch_preview_image_bytes(
+        shared_link_preview_client(),
+        validated,
+        referer.as_deref(),
+        MAX_IMAGE_BYTES,
+        validate_target_url_for_fetch,
+    )
+    .await;
 
     match fetched {
         Ok((_, content_type, bytes)) => {
-            let ct_ok = content_type.is_empty()
-                || content_type.starts_with("image/")
-                || content_type.starts_with("application/octet-stream");
-            if content_type.contains("svg") || !ct_ok {
+            if !is_acceptable_preview_image_content_type(&content_type) {
                 Ok(None)
             } else {
                 // Share the file-thumbnail decode budget so parallel unfurls
@@ -1848,6 +2631,7 @@ async fn fetch_preview_image_uncached(
                         ApiError::Internal(anyhow::anyhow!("thumbnail semaphore closed"))
                     })?;
                 let webp = tokio::task::spawn_blocking(move || {
+                    let _fetch_permit = fetch_permit;
                     let _permit = permit;
                     generate_bounded_webp_thumbnail(&bytes, crate::files::DEFAULT_THUMBNAIL_MAX_DIM)
                         .map(|(webp, _)| webp)
@@ -1932,7 +2716,15 @@ pub fn detect_provider(host: &str) -> &'static str {
         "feishu"
     } else if h == "docs.google.com" || h == "drive.google.com" {
         "google_docs"
-    } else if h == "x.com" || h == "twitter.com" || h.ends_with(".x.com") {
+    } else if h == "x.com"
+        || h == "twitter.com"
+        || h == "fxtwitter.com"
+        || h == "vxtwitter.com"
+        || h == "fixupx.com"
+        || h == "fixvx.com"
+        || h.ends_with(".x.com")
+        || h.ends_with(".twitter.com")
+    {
         "x"
     } else if h == "zhihu.com" || h.ends_with(".zhihu.com") {
         "zhihu"
@@ -2350,6 +3142,10 @@ fn extract_js_string_var(html: &str, var_name: &str) -> Option<String> {
                     .replace("\\'", "'")
                     .replace("\\/", "/")
                     .replace("\\x26", "&")
+                    .replace("\\x2f", "/")
+                    .replace("\\x2F", "/")
+                    .replace("\\x3a", ":")
+                    .replace("\\x3A", ":")
                     .replace("\\n", " ");
                 let cleaned = clean_text(&unescaped, 300);
                 if !cleaned.is_empty() {
@@ -2368,8 +3164,61 @@ fn extract_wechat_script_metadata(html: &str) -> JsonLdMeta {
         title: extract_js_string_var(html, "msg_title"),
         description: extract_js_string_var(html, "msg_desc"),
         site_name: extract_js_string_var(html, "nickname"),
-        image: extract_js_string_var(html, "msg_cdn_url"),
+        image: extract_js_string_var(html, "msg_cdn_url")
+            .or_else(|| extract_js_string_var(html, "cdn_url_235_1"))
+            .or_else(|| extract_js_string_var(html, "cdn_url_1_1")),
     }
+}
+
+fn extract_first_content_image(final_url: &reqwest::Url, markup: &str) -> Option<String> {
+    const SRC_ATTRS: &[&str] = &["src", "data-src", "data-original", "data-lazy-src"];
+    for tag in iter_tags(markup, "img").into_iter().take(24) {
+        let attrs = parse_tag_attrs(tag);
+        let raw_src = SRC_ATTRS
+            .iter()
+            .filter_map(|k| attrs.get(*k))
+            .map(|s| s.trim())
+            .find(|s| !s.is_empty() && !is_data_uri(s));
+        let Some(src) = raw_src else {
+            continue;
+        };
+        let too_small = ["width", "height"].iter().any(|k| {
+            attrs
+                .get(*k)
+                .and_then(|v| {
+                    let trimmed = v.trim();
+                    let num = trimmed
+                        .strip_suffix("px")
+                        .or_else(|| trimmed.strip_suffix("PX"))
+                        .unwrap_or(trimmed)
+                        .trim();
+                    num.parse::<u32>().ok()
+                })
+                .is_some_and(|n| n < 64)
+        });
+        if too_small {
+            continue;
+        }
+        let lower_src = src.to_ascii_lowercase();
+        let lower_cls = attrs
+            .get("class")
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        const SKIP_TOKENS: &[&str] = &[
+            "avatar", "favicon", "icon", "logo", "badge", "emoji", "spacer", "pixel", "tracker",
+            "1x1", "spinner", "loading", "sprite",
+        ];
+        if SKIP_TOKENS
+            .iter()
+            .any(|tok| lower_src.contains(tok) || lower_cls.contains(tok))
+        {
+            continue;
+        }
+        if let Some(proxied) = build_proxied_image_path(final_url, src) {
+            return Some(proxied);
+        }
+    }
+    None
 }
 
 fn extract_first_h1_text(html: &str) -> Option<String> {
@@ -2588,7 +3437,7 @@ pub fn parse_html_metadata(final_url: &reqwest::Url, html: &str) -> Option<LinkP
 
     // Try image candidates in priority order so an `.svg` / `.ico` or invalid
     // `og:image` cleanly falls through to a valid raster `twitter:image` / JSON-LD image
-    // / `apple-touch-icon`.
+    // / first real content `<img>` / `apple-touch-icon`.
     let image_path = [
         meta.og_image.as_deref(),
         meta.tw_image.as_deref(),
@@ -2596,11 +3445,16 @@ pub fn parse_html_metadata(final_url: &reqwest::Url, html: &str) -> Option<LinkP
         ld.image.as_deref(),
         meta.link_image.as_deref(),
         wechat_fallback.image.as_deref(),
-        meta.apple_touch_icon.as_deref(),
     ]
     .into_iter()
     .flatten()
-    .find_map(|img| build_proxied_image_path(final_url, img));
+    .find_map(|img| build_proxied_image_path(final_url, img))
+    .or_else(|| extract_first_content_image(final_url, &markup))
+    .or_else(|| {
+        meta.apple_touch_icon
+            .as_deref()
+            .and_then(|img| build_proxied_image_path(final_url, img))
+    });
 
     if title.is_none() && description.is_none() && image_path.is_none() {
         return None;
@@ -3762,6 +4616,768 @@ mod tests {
         assert_eq!(wx_dto.title.as_deref(), Some("正文延迟标题"));
         assert_eq!(wx_dto.description.as_deref(), Some("正文延迟摘要"));
         assert!(wx_dto.image_path.is_some());
+
+        server.abort();
+    }
+
+    #[test]
+    fn x_rich_media_parsers_content_image_fallback_and_scanner_image_continuation() {
+        // 1. X / Twitter status ID extraction across x.com, twitter.com, fxtwitter, vxtwitter
+        for raw in [
+            "https://x.com/survivors492814/status/2135183356396732534?a=eKh-P6qCWRQ7HTPsNJE&s=46",
+            "https://mobile.twitter.com/jack/status/20",
+            "https://fxtwitter.com/karpathy/status/1899001122",
+            "https://vxtwitter.com/i/status/1899001122",
+        ] {
+            let u = reqwest::Url::parse(raw).unwrap();
+            assert!(
+                extract_x_status_id(&u).is_some(),
+                "expected tweet id for {raw}"
+            );
+            assert_eq!(detect_provider(u.host_str().unwrap()), "x");
+        }
+        assert!(twitter_syndication_token("2135183356396732534").is_some());
+
+        // 2. Twitter Syndication JSON extracts photo + strips trailing t.co / pic.twitter.com
+        let x_url = reqwest::Url::parse(
+            "https://x.com/survivors492814/status/2135183356396732534?a=eKh-P6qCWRQ7HTPsNJE&s=46",
+        )
+        .unwrap();
+        let synd_json = r#"{
+            "text": "Opus 5.6 做了冲浪游戏！ https://t.co/abc123 pic.twitter.com/xyz789",
+            "user": { "name": "高松灯", "screen_name": "survivors492814" },
+            "photos": [{ "url": "https://pbs.twimg.com/media/G12345.jpg", "width": 1200, "height": 675 }]
+        }"#
+        .as_bytes();
+        let synd_preview =
+            parse_x_syndication_json(&x_url, synd_json).expect("syndication preview");
+        assert_eq!(synd_preview.provider, "x");
+        assert_eq!(
+            synd_preview.description.as_deref(),
+            Some("Opus 5.6 做了冲浪游戏！")
+        );
+        assert!(
+            synd_preview
+                .image_path
+                .as_deref()
+                .is_some_and(|p| p.contains("pbs.twimg.com") && p.contains("G12345.jpg")),
+            "expected proxied pbs.twimg.com photo, got {:?}",
+            synd_preview.image_path
+        );
+
+        // 3. FxTwitter JSON extracts video thumbnail_url & X Article cover cleanly
+        let fx_video_json = r#"{
+            "code": 200,
+            "tweet": {
+                "text": "浏览器大浪冲浪演示",
+                "author": { "name": "高松灯", "screen_name": "survivors492814" },
+                "media": {
+                    "videos": [{
+                        "thumbnail_url": "https://pbs.twimg.com/ext_tw_video_thumb/999/pu/img/frame.jpg",
+                        "width": 1280,
+                        "height": 720
+                    }]
+                }
+            }
+        }"#
+        .as_bytes();
+        let fx_preview = parse_x_fxtwitter_json(&x_url, fx_video_json).expect("fxtwitter preview");
+        assert!(
+            fx_preview
+                .image_path
+                .as_deref()
+                .is_some_and(|p| p.contains("ext_tw_video_thumb")),
+            "expected proxied video poster, got {:?}",
+            fx_preview.image_path
+        );
+
+        // 4. oEmbed fallback also strips ugly `pic.twitter.com/...` suffix
+        let oembed_json = r#"{"author_name":"高松灯","html":"<blockquote class=\"twitter-tweet\"><p>纯手写冲浪游戏！ pic.twitter.com/abc123</p></blockquote>"}"#.as_bytes();
+        let oe = parse_x_oembed_json(&x_url, oembed_json).expect("x oembed");
+        assert_eq!(oe.description.as_deref(), Some("纯手写冲浪游戏！"));
+
+        // 5. HtmlStopScanner continues past </head> when <head> lacks an image (even if og:description exists)
+        let mut scanner = HtmlStopScanner::default();
+        let mut head_no_img = br#"<html><head><meta property="og:title" content="Blog" /><meta property="og:description" content="Desc" /></head><body>"#.to_vec();
+        head_no_img.extend_from_slice(&vec![b' '; HTML_STOP_SCAN_STRIDE]);
+        assert!(
+            !scanner.should_stop_unfurl_streaming(&head_no_img),
+            "<head> without og:image or twitter:image must continue streaming body for hero image / JSON-LD"
+        );
+
+        // 6. General HTML without og:image falls back to first real content <img> (skipping avatars/icons)
+        let blog_url = reqwest::Url::parse("https://blog.example.com/posts/surf").unwrap();
+        let blog_html = r#"<html><head><title>Surf Engine</title><meta name="description" content="Pure JS surf" /></head>
+            <body>
+                <img class="author-avatar" src="/images/avatar.png" width="32" height="32" />
+                <img src="/images/pixel.gif" width="1" height="1" />
+                <article><img data-src="https://cdn.example.com/hero-wave.jpg" width="1200" height="630" /></article>
+            </body></html>"#;
+        let blog_preview = parse_html_metadata(&blog_url, blog_html).expect("blog preview");
+        assert!(
+            blog_preview
+                .image_path
+                .as_deref()
+                .is_some_and(|p| p.contains("hero-wave.jpg")),
+            "expected first real content <img> fallback, got {:?}",
+            blog_preview.image_path
+        );
+
+        // 7. WeChat fallback captures `cdn_url_235_1` with `\x2f` / `\x3a` escapes
+        let wx_url = reqwest::Url::parse("https://mp.weixin.qq.com/s/test123").unwrap();
+        let wx_html = r#"<html><head><title></title></head><body><script>
+            var msg_title = "微信文章标题";
+            var cdn_url_235_1 = "https\x3a\x2f\x2fmmbiz.qpic.cn\x2fmmbiz_jpg\x2fcover.jpg";
+        </script></body></html>"#;
+        let wx_preview = parse_html_metadata(&wx_url, wx_html).expect("wechat preview");
+        assert!(
+            wx_preview
+                .image_path
+                .as_deref()
+                .is_some_and(|p| p.contains("mmbiz.qpic.cn") && p.contains("cover.jpg")),
+            "expected WeChat cdn_url_235_1 cover, got {:?}",
+            wx_preview.image_path
+        );
+    }
+
+    #[test]
+    fn fxtwitter_is_gated_to_explicit_hosts_and_enforces_twitter_media_allowlist() {
+        let plain_synd = LinkPreviewDto {
+            url: "https://x.com/jack/status/20".to_string(),
+            host: "x.com".to_string(),
+            provider: "x".to_string(),
+            site_name: Some("X".to_string()),
+            title: Some("jack on X: \"just setting up my twttr\"".to_string()),
+            description: Some("just setting up my twttr".to_string()),
+            image_path: None,
+            theme_color: None,
+        };
+        let rich_synd = LinkPreviewDto {
+            image_path: Some(
+                "/v1/links/image?url=https%3A%2F%2Fpbs.twimg.com%2Fmedia%2Fa.jpg".to_string(),
+            ),
+            ..plain_synd.clone()
+        };
+
+        // Regular x.com / twitter.com URLs must NEVER query unofficial api.fxtwitter.com.
+        for official in [
+            "https://x.com/jack/status/20",
+            "https://www.x.com/jack/status/20",
+            "https://mobile.x.com/jack/status/20",
+            "https://twitter.com/jack/status/20",
+            "https://www.twitter.com/jack/status/20",
+            "https://mobile.twitter.com/jack/status/20",
+            "https://fxtwitter.com.evil.example/jack/status/20",
+        ] {
+            let u = reqwest::Url::parse(official).unwrap();
+            assert!(!is_explicit_fxtwitter_host(&u), "must reject {official}");
+            assert!(
+                !should_query_fxtwitter(&u, None),
+                "must not leak {official} on synd failure"
+            );
+            assert!(
+                !should_query_fxtwitter(&u, Some(&plain_synd)),
+                "must not leak {official} on plain-text synd"
+            );
+            assert!(!should_query_fxtwitter(&u, Some(&rich_synd)));
+        }
+
+        // Explicit fxtwitter / fixupx / vxtwitter / fixvx URLs allow api.fxtwitter.com only when needed.
+        for explicit in [
+            "https://fxtwitter.com/jack/status/20",
+            "https://www.fxtwitter.com/jack/status/20",
+            "https://fixupx.com/jack/status/20",
+            "https://www.fixupx.com/jack/status/20",
+            "https://vxtwitter.com/jack/status/20",
+            "https://mobile.vxtwitter.com/jack/status/20",
+            "https://fixvx.com/jack/status/20",
+        ] {
+            let u = reqwest::Url::parse(explicit).unwrap();
+            assert!(is_explicit_fxtwitter_host(&u), "must allow {explicit}");
+            assert!(should_query_fxtwitter(&u, None));
+            assert!(should_query_fxtwitter(&u, Some(&plain_synd)));
+            assert!(
+                !should_query_fxtwitter(&u, Some(&rich_synd)),
+                "must skip extra fxtwitter request when syndication already returned media"
+            );
+        }
+
+        // FxTwitter parser rejects arbitrary/non-Twitter media hosts and .mp4 videos.
+        let fx_url =
+            reqwest::Url::parse("https://fxtwitter.com/karpathy/status/1899001122").unwrap();
+        let hostile_media_json = r#"{
+            "tweet": {
+                "text": "Hostile third-party image injection",
+                "author": { "name": "Demo" },
+                "media": {
+                    "photos": [{ "url": "https://evil.example/track.jpg" }],
+                    "all": [
+                        { "type": "video", "url": "https://video.twimg.com/ext_tw_video/1/vid/720x1280/clip.mp4?tag=12" },
+                        { "type": "photo", "url": "https://pbs.twimg.com.evil.example/fake.jpg" }
+                    ],
+                    "mosaic": { "formats": { "webp": "https://mosaic.fxtwitter.com/webp/1/a/b" } }
+                }
+            }
+        }"#
+        .as_bytes();
+        let parsed_hostile =
+            parse_x_fxtwitter_json(&fx_url, hostile_media_json).expect("text preview still parsed");
+        assert_eq!(parsed_hostile.host, "fxtwitter.com");
+        assert!(
+            parsed_hostile.image_path.is_none(),
+            "non-Twitter hosts and .mp4 URLs must be rejected, got {:?}",
+            parsed_hostile.image_path
+        );
+
+        // Video item in media.all without thumbnail_url must not shadow a later official photo.
+        let video_then_photo_json = r#"{
+            "tweet": {
+                "text": "Mixed media tweet",
+                "author": { "name": "Demo" },
+                "media": {
+                    "all": [
+                        { "type": "video", "url": "https://video.twimg.com/ext_tw_video/1/vid/clip.mp4" },
+                        { "type": "photo", "url": "https://pbs.twimg.com/media/ValidPhoto.jpg" }
+                    ]
+                }
+            }
+        }"#
+        .as_bytes();
+        let parsed_mixed =
+            parse_x_fxtwitter_json(&fx_url, video_then_photo_json).expect("mixed preview");
+        assert!(
+            parsed_mixed
+                .image_path
+                .as_deref()
+                .is_some_and(|p| p.contains("pbs.twimg.com") && p.contains("ValidPhoto.jpg")),
+            "expected fallback past .mp4 to ValidPhoto.jpg, got {:?}",
+            parsed_mixed.image_path
+        );
+
+        // Video-only media.all with only a .mp4 url produces no image_path.
+        let mp4_only_json = r#"{
+            "tweet": {
+                "text": "MP4 only",
+                "author": { "name": "Demo" },
+                "media": {
+                    "all": [
+                        { "type": "video", "url": "https://video.twimg.com/ext_tw_video/1/vid/clip.mp4?tag=12" }
+                    ]
+                }
+            }
+        }"#
+        .as_bytes();
+        let parsed_mp4 = parse_x_fxtwitter_json(&fx_url, mp4_only_json).expect("mp4 text preview");
+        assert!(parsed_mp4.image_path.is_none());
+    }
+
+    #[test]
+    fn extract_first_content_image_handles_lazy_data_src_and_rejects_zero_pixels() {
+        let base = reqwest::Url::parse("https://blog.example.com/articles/lazy").unwrap();
+
+        // `src="data:..."` must not shadow `data-src`
+        let lazy_data_uri = r#"<html><body>
+            <img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" data-src="https://cdn.example.com/lazy-hero.jpg" width="800" height="450" />
+        </body></html>"#;
+        let found = extract_first_content_image(&base, lazy_data_uri).expect("lazy data-src");
+        assert!(found.contains("lazy-hero.jpg"), "got {found}");
+
+        // Case-insensitive `DATA:` and empty `src=""` must fall through to `data-original` / `data-lazy-src`
+        let uppercase_data = r#"<html><body>
+            <img src="DATA:image/svg+xml,<svg/>" data-original="https://cdn.example.com/orig-cover.png" />
+        </body></html>"#;
+        let found_orig = extract_first_content_image(&base, uppercase_data).expect("data-original");
+        assert!(found_orig.contains("orig-cover.png"), "got {found_orig}");
+
+        let empty_src = r#"<html><body>
+            <img src="" data-src="   " data-lazy-src="https://cdn.example.com/lazy-cover.webp" />
+        </body></html>"#;
+        let found_lazy = extract_first_content_image(&base, empty_src).expect("data-lazy-src");
+        assert!(found_lazy.contains("lazy-cover.webp"), "got {found_lazy}");
+
+        // `0x0` and `0px` tracking pixels must be rejected
+        let zero_pixels = r#"<html><body>
+            <img src="https://cdn.example.com/track-zero.png" width="0" height="0" />
+            <img src="https://cdn.example.com/track-zero-px.png" width="0px" height="200" />
+            <img src="https://cdn.example.com/track-zero-h.png" width="300" height="0PX" />
+            <img src="https://cdn.example.com/real-banner.jpg" width="640" height="360" />
+        </body></html>"#;
+        let found_real = extract_first_content_image(&base, zero_pixels).expect("real banner");
+        assert!(found_real.contains("real-banner.jpg"), "got {found_real}");
+
+        let only_zero = r#"<html><body><img src="https://cdn.example.com/zero.png" width="0" height="0" /></body></html>"#;
+        assert!(extract_first_content_image(&base, only_zero).is_none());
+    }
+
+    #[test]
+    fn reddit_post_json_url_limits_comment_tree_and_syndication_token_matches_js() {
+        let reddit = reqwest::Url::parse(
+            "https://www.reddit.com/r/rust/comments/1b0p5q9/example/?utm_source=share#comments",
+        )
+        .unwrap();
+        let json_url = build_reddit_post_json_url(&reddit);
+        assert_eq!(
+            json_url.as_str(),
+            "https://www.reddit.com/r/rust/comments/1b0p5q9/example.json?raw_json=1&limit=0&depth=0"
+        );
+
+        let already_json =
+            reqwest::Url::parse("https://old.reddit.com/r/rust/comments/1b0p5q9/example.json")
+                .unwrap();
+        assert_eq!(
+            build_reddit_post_json_url(&already_json).as_str(),
+            "https://old.reddit.com/r/rust/comments/1b0p5q9/example.json?raw_json=1&limit=0&depth=0"
+        );
+
+        // Reference outputs verified against Node.js/V8:
+        // `((Number(id) / 1e15) * Math.PI).toString(36).replace(/(0+|\.)/g, '')`
+        for (id, expected) in [
+            ("1", "bhi2ay3f28n"),
+            ("20", "6dq1a2xwd93"),
+            ("100", "vwm6eephu8"),
+            ("1000000", "6u6shudm3l"),
+            ("1899001122", "aqfto4qfy3"),
+            ("1349129669258448897", "39qeyy97t9x"),
+            ("1628832338187636740", "3y54libozsy"),
+            ("1900000000000000000", "4ltxr9b3f"),
+            ("2135183356396732534", "56bvjqtn3uu"),
+            ("9999999999999999999", "o8nxcsgioad"),
+        ] {
+            assert_eq!(
+                twitter_syndication_token(id).as_deref(),
+                Some(expected),
+                "token mismatch for tweet id {id}"
+            );
+        }
+        assert!(twitter_syndication_token("0").is_none());
+        assert!(twitter_syndication_token("-20").is_none());
+        assert!(twitter_syndication_token("abc").is_none());
+    }
+
+    #[tokio::test]
+    async fn preview_image_fetch_bails_without_retries_and_rejects_bad_ct_or_oversize_early() {
+        use axum::{
+            Router,
+            body::Body,
+            extract::Path as AxumPath,
+            http::{HeaderMap, StatusCode},
+            routing::get,
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        fn allow_loopback_for_test(raw: &str) -> Result<reqwest::Url, FetchFailure> {
+            reqwest::Url::parse(raw).map_err(|_| FetchFailure::InvalidUrl)
+        }
+
+        // Content-Type classifier unit assertions
+        for ok_ct in [
+            "",
+            "image/png",
+            "image/webp; charset=binary",
+            "application/octet-stream",
+        ] {
+            assert!(
+                is_acceptable_preview_image_content_type(ok_ct),
+                "expected {ok_ct} accepted"
+            );
+        }
+        for bad_ct in [
+            "video/mp4",
+            "text/html; charset=utf-8",
+            "text/plain",
+            "application/json",
+            "application/pdf",
+            "image/svg+xml",
+        ] {
+            assert!(
+                !is_acceptable_preview_image_content_type(bad_ct),
+                "expected {bad_ct} rejected"
+            );
+        }
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let streamed_chunks = Arc::new(AtomicUsize::new(0));
+        let transient_hits = Arc::new(AtomicUsize::new(0));
+
+        let hits_status = hits.clone();
+        let hits_ssrf = hits.clone();
+        let hits_timeout = hits.clone();
+        let hits_ct = hits.clone();
+        let hits_cl = hits.clone();
+        let hits_stream = hits.clone();
+        let streamed_for_ct = streamed_chunks.clone();
+        let streamed_for_over = streamed_chunks.clone();
+        let transient_counter = transient_hits.clone();
+
+        let router = Router::new()
+            .route(
+                "/status/{code}",
+                get(move |AxumPath(code): AxumPath<u16>| {
+                    let c = hits_status.clone();
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST)
+                    }
+                }),
+            )
+            .route(
+                "/redirect-ssrf",
+                get(move || {
+                    let c = hits_ssrf.clone();
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        let mut headers = HeaderMap::new();
+                        headers.insert(
+                            axum::http::header::LOCATION,
+                            "http://127.0.0.1/internal".parse().unwrap(),
+                        );
+                        (StatusCode::FOUND, headers)
+                    }
+                }),
+            )
+            .route(
+                "/timeout",
+                get(move || {
+                    let c = hits_timeout.clone();
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        (StatusCode::OK, "late")
+                    }
+                }),
+            )
+            .route(
+                "/bad-ct/{kind}",
+                get(move |AxumPath(kind): AxumPath<String>| {
+                    let c = hits_ct.clone();
+                    let sc = streamed_for_ct.clone();
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        let ct = match kind.as_str() {
+                            "video" => "video/mp4",
+                            "html" => "text/html; charset=utf-8",
+                            "json" => "application/json",
+                            _ => "image/svg+xml",
+                        };
+                        let mut headers = HeaderMap::new();
+                        headers.insert(axum::http::header::CONTENT_TYPE, ct.parse().unwrap());
+                        let body =
+                            Body::from_stream(futures_util::stream::unfold(0usize, move |n| {
+                                let sc = sc.clone();
+                                async move {
+                                    if n >= 32 {
+                                        return None;
+                                    }
+                                    sc.fetch_add(1, Ordering::SeqCst);
+                                    tokio::time::sleep(Duration::from_millis(20)).await;
+                                    Some((Ok::<_, std::io::Error>(vec![b'x'; 4096]), n + 1))
+                                }
+                            }));
+                        (StatusCode::OK, headers, body)
+                    }
+                }),
+            )
+            .route(
+                "/oversized-header",
+                get(move || {
+                    let c = hits_cl.clone();
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        let mut headers = HeaderMap::new();
+                        headers.insert(
+                            axum::http::header::CONTENT_TYPE,
+                            "image/png".parse().unwrap(),
+                        );
+                        headers.insert(
+                            axum::http::header::CONTENT_LENGTH,
+                            "16777216".parse().unwrap(),
+                        );
+                        // Stream never finishes unless drained; client must reject immediately on Content-Length.
+                        let body = Body::from_stream(futures_util::stream::pending::<
+                            Result<Vec<u8>, std::io::Error>,
+                        >());
+                        (StatusCode::OK, headers, body)
+                    }
+                }),
+            )
+            .route(
+                "/oversized-stream",
+                get(move || {
+                    let c = hits_stream.clone();
+                    let sc = streamed_for_over.clone();
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        let mut headers = HeaderMap::new();
+                        headers.insert(
+                            axum::http::header::CONTENT_TYPE,
+                            "image/png".parse().unwrap(),
+                        );
+                        let body =
+                            Body::from_stream(futures_util::stream::unfold(0usize, move |n| {
+                                let sc = sc.clone();
+                                async move {
+                                    if n >= 64 {
+                                        return None;
+                                    }
+                                    sc.fetch_add(1, Ordering::SeqCst);
+                                    Some((Ok::<_, std::io::Error>(vec![b'a'; 512]), n + 1))
+                                }
+                            }));
+                        (StatusCode::OK, headers, body)
+                    }
+                }),
+            )
+            .route(
+                "/transient-503",
+                get(move || {
+                    let c = transient_counter.clone();
+                    async move {
+                        let attempt = c.fetch_add(1, Ordering::SeqCst);
+                        if attempt == 0 {
+                            (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                HeaderMap::new(),
+                                Vec::new(),
+                            )
+                        } else {
+                            let mut headers = HeaderMap::new();
+                            headers.insert(
+                                axum::http::header::CONTENT_TYPE,
+                                "image/png".parse().unwrap(),
+                            );
+                            (StatusCode::OK, headers, b"png-bytes".to_vec())
+                        }
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_millis(120))
+            .no_proxy()
+            .build()
+            .unwrap();
+
+        // 1. Non-retryable 4xx statuses bail out after exactly 1 request (no 4x loop).
+        for code in [400u16, 401, 403, 404, 410, 415, 422] {
+            hits.store(0, Ordering::SeqCst);
+            let url = reqwest::Url::parse(&format!("http://{addr}/status/{code}")).unwrap();
+            let err = fetch_preview_image_bytes(
+                &client,
+                &url,
+                Some("https://example.com/"),
+                1024,
+                allow_loopback_for_test,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err, FetchFailure::HttpStatus(code));
+            assert_eq!(hits.load(Ordering::SeqCst), 1, "HTTP {code} must not retry");
+        }
+
+        // 2. SSRF redirect block bails out after exactly 1 request.
+        hits.store(0, Ordering::SeqCst);
+        let ssrf_url = reqwest::Url::parse(&format!("http://{addr}/redirect-ssrf")).unwrap();
+        let ssrf_err = fetch_preview_image_bytes(
+            &client,
+            &ssrf_url,
+            Some("https://example.com/"),
+            1024,
+            validate_target_url_for_fetch,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(ssrf_err, FetchFailure::SsrfBlocked);
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "SSRF block must not retry");
+
+        // 3. Timeout bails out after exactly 1 request.
+        hits.store(0, Ordering::SeqCst);
+        let timeout_url = reqwest::Url::parse(&format!("http://{addr}/timeout")).unwrap();
+        let timeout_err = fetch_preview_image_bytes(
+            &client,
+            &timeout_url,
+            Some("https://example.com/"),
+            1024,
+            allow_loopback_for_test,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(timeout_err, FetchFailure::Timeout);
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "timeout must not retry");
+
+        // 4. Invalid Content-Type rejects before buffering and never retries.
+        for kind in ["video", "html", "json", "svg"] {
+            hits.store(0, Ordering::SeqCst);
+            streamed_chunks.store(0, Ordering::SeqCst);
+            let url = reqwest::Url::parse(&format!("http://{addr}/bad-ct/{kind}")).unwrap();
+            let err = fetch_preview_image_bytes(
+                &client,
+                &url,
+                Some("https://example.com/"),
+                1024,
+                allow_loopback_for_test,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err, FetchFailure::InvalidContentType);
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                1,
+                "bad CT {kind} must not retry"
+            );
+            assert!(
+                streamed_chunks.load(Ordering::SeqCst) <= 1,
+                "bad CT {kind} should reject before draining stream"
+            );
+        }
+
+        // 5. Oversized Content-Length rejects immediately before reading body and never retries.
+        hits.store(0, Ordering::SeqCst);
+        let cl_url = reqwest::Url::parse(&format!("http://{addr}/oversized-header")).unwrap();
+        let cl_err = fetch_preview_image_bytes(
+            &client,
+            &cl_url,
+            Some("https://example.com/"),
+            1024,
+            allow_loopback_for_test,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(cl_err, FetchFailure::PayloadTooLarge);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "oversized header must not retry"
+        );
+
+        // 6. Oversized chunked stream aborts as soon as max_b is exceeded and never retries.
+        hits.store(0, Ordering::SeqCst);
+        streamed_chunks.store(0, Ordering::SeqCst);
+        let over_url = reqwest::Url::parse(&format!("http://{addr}/oversized-stream")).unwrap();
+        let over_err = fetch_preview_image_bytes(
+            &client,
+            &over_url,
+            Some("https://example.com/"),
+            1024,
+            allow_loopback_for_test,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(over_err, FetchFailure::PayloadTooLarge);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "oversized stream must not retry"
+        );
+
+        // 7. Transient 5xx still retries with fallback attempt and succeeds.
+        let retry_url = reqwest::Url::parse(&format!("http://{addr}/transient-503")).unwrap();
+        let (_, ct, bytes) = fetch_preview_image_bytes(
+            &client,
+            &retry_url,
+            Some("https://example.com/"),
+            1024,
+            allow_loopback_for_test,
+        )
+        .await
+        .expect("transient 503 should recover on retry");
+        assert_eq!(ct, "image/png");
+        assert_eq!(bytes, b"png-bytes");
+        assert_eq!(transient_hits.load(Ordering::SeqCst), 2);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn preview_image_fetch_sends_identity_accept_encoding_and_concurrency_is_bounded() {
+        use axum::{Router, http::HeaderMap, http::StatusCode, routing::get};
+        use std::sync::Arc;
+
+        fn allow_loopback_for_test(raw: &str) -> Result<reqwest::Url, FetchFailure> {
+            reqwest::Url::parse(raw).map_err(|_| FetchFailure::InvalidUrl)
+        }
+
+        let captured_ae = Arc::new(Mutex::new(Option::<String>::None));
+        let ae_clone = captured_ae.clone();
+        let app = Router::new().route(
+            "/img.png",
+            get(move |headers: HeaderMap| {
+                let ae_clone = ae_clone.clone();
+                async move {
+                    *ae_clone.lock().unwrap() = headers
+                        .get(axum::http::header::ACCEPT_ENCODING)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    (
+                        StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "image/png")],
+                        b"png-bytes".to_vec(),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let url = reqwest::Url::parse(&format!("http://{addr}/img.png")).unwrap();
+        let (_, ct, bytes) = fetch_bounded_with_client(
+            &client,
+            url,
+            "image/*",
+            1024,
+            FetchMode::PreviewImage,
+            None,
+            None,
+            allow_loopback_for_test,
+        )
+        .await
+        .expect("preview image fetch");
+        assert_eq!(ct, "image/png");
+        assert_eq!(bytes, b"png-bytes");
+        assert_eq!(
+            captured_ae.lock().unwrap().as_deref(),
+            Some("identity"),
+            "PreviewImage fetch must request Accept-Encoding: identity"
+        );
+
+        // Verify global preview image and unfurl fetch concurrency semaphores are strictly bounded.
+        let img_sem = shared_preview_image_fetch_semaphore();
+        let mut img_permits = Vec::new();
+        for _ in 0..MAX_CONCURRENT_PREVIEW_IMAGE_FETCHES {
+            img_permits.push(img_sem.try_acquire().expect("permit within cap"));
+        }
+        assert!(
+            img_sem.try_acquire().is_err(),
+            "preview image fetch semaphore must block beyond MAX_CONCURRENT_PREVIEW_IMAGE_FETCHES"
+        );
+        drop(img_permits);
+
+        let unfurl_sem = shared_unfurl_fetch_semaphore();
+        let mut unfurl_permits = Vec::new();
+        for _ in 0..MAX_CONCURRENT_UNFURL_FETCHES {
+            unfurl_permits.push(unfurl_sem.try_acquire().expect("permit within cap"));
+        }
+        assert!(
+            unfurl_sem.try_acquire().is_err(),
+            "unfurl fetch semaphore must block beyond MAX_CONCURRENT_UNFURL_FETCHES"
+        );
+        drop(unfurl_permits);
 
         server.abort();
     }

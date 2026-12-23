@@ -6,8 +6,8 @@ pub mod share;
 pub use auth_session::{NativeAuthSessionResult, start_in_app_auth_session};
 pub use media_picker::{NativePickedMedia, pick_native_media};
 pub use share::{
-    NativeShareResult, copy_local_image_to_clipboard, export_document_to_user,
-    save_media_to_photos, share_local_file,
+    NativeShareResult, copy_image_bytes_to_clipboard, copy_local_image_to_clipboard,
+    export_document_to_user, save_media_to_photos, share_local_file,
 };
 
 use oarchat_core::{
@@ -144,7 +144,7 @@ mod android_display {
         // SAFETY: `nsh-platform-android` initializes `ndk_context` with a valid JavaVM.
         let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }.ok()?;
         let mut env = vm.attach_current_thread().ok()?;
-        let res = apply_on_presenting_activity(&mut env);
+        let res = env.with_local_frame(64, apply_on_presenting_activity);
         if env.exception_check().unwrap_or(false) {
             let _ = env.exception_clear();
             return None;
@@ -1054,7 +1054,7 @@ mod android_keystore {
     }
 
     fn with_android_ctx<T>(
-        f: impl FnOnce(&mut JNIEnv<'_>, &JObject<'_>) -> Result<T, String>,
+        f: impl for<'local> FnOnce(&mut JNIEnv<'local>, &JObject<'local>) -> Result<T, String>,
     ) -> Result<T, String> {
         let ctx = ndk_context::android_context();
         if ctx.vm().is_null() || ctx.context().is_null() {
@@ -1067,9 +1067,17 @@ mod android_keystore {
         let mut env = vm
             .attach_current_thread()
             .map_err(|e| format!("JNI attach_current_thread failed: {e}"))?;
-        // Wrap global context ref in ManuallyDrop so dropping never deletes the host's global ref.
-        let app_ctx = ManuallyDrop::new(unsafe { JObject::from_raw(ctx.context().cast()) });
-        let res = f(&mut env, &app_ctx);
+        let res = env
+            .with_local_frame(64, |env| -> jni::errors::Result<Result<T, String>> {
+                // Wrap global context ref in ManuallyDrop so dropping never deletes the host's global ref.
+                let app_ctx = ManuallyDrop::new(unsafe { JObject::from_raw(ctx.context().cast()) });
+                let out = f(env, &app_ctx);
+                if env.exception_check().unwrap_or(false) {
+                    let _ = env.exception_clear();
+                }
+                Ok(out)
+            })
+            .map_err(|e| format!("JNI with_local_frame failed: {e}"))?;
         if env.exception_check().unwrap_or(false) {
             let _ = env.exception_clear();
         }
@@ -1393,6 +1401,10 @@ mod android_keystore {
         Ok(Some(raw))
     }
 
+    fn legacy_flutter_pref_key(key: &str) -> String {
+        format!("{LEGACY_FLUTTER_KEY_PREFIX}_{key}")
+    }
+
     /// Best-effort read of legacy Flutter `flutter_secure_storage` Android entries
     /// (`FlutterSecureStorage` SharedPreferences with AndroidKeyStore RSA-wrapped AES key,
     /// supporting both AES/GCM/NoPadding and AES/CBC/PKCS7Padding) so users upgrading
@@ -1403,7 +1415,7 @@ mod android_keystore {
         key: &str,
     ) -> Option<String> {
         let prefs = open_named_prefs(env, app_ctx, LEGACY_FLUTTER_PREFS_NAME).ok()?;
-        let pref_key = format!("{LEGACY_FLUTTER_KEY_PREFIX}_{key}");
+        let pref_key = legacy_flutter_pref_key(key);
         let encoded_val = prefs_get_string(env, &prefs, &pref_key).ok().flatten()?;
         let wrapped_key_b64 = prefs_get_string(env, &prefs, LEGACY_FLUTTER_AES_KEY_PREF)
             .ok()
@@ -1657,8 +1669,53 @@ mod android_keystore {
         })
     }
 
+    fn remove_legacy_flutter_entry(env: &mut JNIEnv<'_>, app_ctx: &JObject<'_>, key: &str) {
+        let _ = (|| -> Result<(), String> {
+            let prefs = open_named_prefs(env, app_ctx, LEGACY_FLUTTER_PREFS_NAME)?;
+            if prefs.is_null() {
+                return Ok(());
+            }
+            let editor = env
+                .call_method(
+                    &prefs,
+                    "edit",
+                    "()Landroid/content/SharedPreferences$Editor;",
+                    &[],
+                )
+                .map_err(|e| e.to_string())?
+                .l()
+                .map_err(|e| e.to_string())?;
+            if editor.is_null() {
+                return Ok(());
+            }
+            let pref_key = legacy_flutter_pref_key(key);
+            let k = env.new_string(&pref_key).map_err(|e| e.to_string())?;
+            let ed2 = env
+                .call_method(
+                    &editor,
+                    "remove",
+                    "(Ljava/lang/String;)Landroid/content/SharedPreferences$Editor;",
+                    &[JValue::Object(&k)],
+                )
+                .map_err(|e| e.to_string())?
+                .l()
+                .map_err(|e| e.to_string())?;
+            if !ed2.is_null() {
+                let _ = env.call_method(&ed2, "commit", "()Z", &[]);
+            }
+            Ok(())
+        })();
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+    }
+
     pub(super) fn remove(key: &str) -> Result<(), String> {
         with_android_ctx(|env, app_ctx| {
+            // Best-effort clear any legacy FlutterSecureStorage entry for this key so
+            // logout cannot silently re-authenticate from stale pre-migration credentials.
+            remove_legacy_flutter_entry(env, app_ctx, key);
+
             let prefs = open_prefs(env, app_ctx)?;
             let editor = env
                 .call_method(
@@ -1802,38 +1859,181 @@ impl CredentialStore for PlatformCredentialStore {
     }
 }
 
+pub fn format_desktop_badge_label(unread_count: u32) -> String {
+    match unread_count {
+        0 => String::new(),
+        1..=99 => unread_count.to_string(),
+        _ => "99+".to_string(),
+    }
+}
+
+pub fn format_desktop_window_title(unread_count: u32, include_count_in_title: bool) -> String {
+    if !include_count_in_title || unread_count == 0 {
+        "OarChat".to_string()
+    } else {
+        format!("({}) OarChat", format_desktop_badge_label(unread_count))
+    }
+}
+
+pub fn desktop_tray_svg(
+    template_monochrome: bool,
+    unread_count: u32,
+    focus_active: bool,
+) -> String {
+    oarchat_theme::desktop_tray_icon_svg(template_monochrome, unread_count > 0, focus_active)
+}
+
+pub fn build_tray_title_runs(
+    unread_count: u32,
+    unread_mentions: u32,
+    focus_active: bool,
+    dark_appearance: bool,
+) -> Vec<nsh_core::desktop::TrayTitleRun> {
+    use nsh_core::desktop::TrayTitleRun;
+    if focus_active {
+        return vec![TrayTitleRun::new(" \u{263E}")];
+    }
+    if unread_count == 0 {
+        return Vec::new();
+    }
+    let badge = format_desktop_badge_label(unread_count);
+    let label = format!(" {badge}");
+    if unread_mentions > 0 {
+        let pal = if dark_appearance {
+            oarchat_theme::TidePalette::dark()
+        } else {
+            oarchat_theme::TidePalette::light()
+        };
+        vec![TrayTitleRun::new(label).color(oarchat_ui::to_nsh_color(pal.red))]
+    } else {
+        vec![TrayTitleRun::new(label)]
+    }
+}
+
+/// Synchronizes the application's OS icon badge count through NSH's ordered
+/// notification command pipeline (`NSDockTile.badgeLabel` on macOS,
+/// `UNUserNotificationCenter.setBadgeCount:` on iOS, and badge commands on
+/// Android/Web). Routing exclusively through `nsh_core::prelude::set_badge`
+/// avoids both out-of-order Dock badge races on macOS and unpumped GCD main
+/// queue dispatches during headless test runs in downstream crates.
 pub fn sync_app_badge(unread_count: u32) {
     nsh_core::prelude::set_badge(unread_count);
 }
 
 pub fn dispatch_native_notification(id: &str, title: &str, body: &str, silent: bool) {
+    dispatch_native_notification_with_status(id, title, body, silent, |_| {});
+}
+
+pub fn dispatch_native_notification_with_status<F>(
+    id: &str,
+    title: &str,
+    body: &str,
+    silent: bool,
+    on_permission: F,
+) where
+    F: FnOnce(nsh_core::notifications::NotificationPermission) + 'static,
+{
+    #[cfg(not(target_arch = "wasm32"))]
+    thread_local! {
+        static AUTO_REQUEST_ATTEMPTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
     let notif = nsh_core::notifications::Notification::new(id, title, body).silent(silent);
     nsh_core::prelude::spawn(async move {
-        let _ = nsh_core::prelude::show_notification(notif).await;
+        use nsh_core::notifications::NotificationPermission as Perm;
+        #[allow(unused_mut)]
+        let mut perm = nsh_core::prelude::notification_permission().await;
+        // On Web (`wasm32`), never invoke `Notification.requestPermission()` outside an
+        // explicit user gesture (incoming WS messages are non-gesture events).
+        #[cfg(not(target_arch = "wasm32"))]
+        if perm == Perm::Default && !AUTO_REQUEST_ATTEMPTED.with(|f| f.replace(true)) {
+            perm = nsh_core::prelude::request_notification_permission().await;
+        }
+        on_permission(perm);
+        if perm == Perm::Granted {
+            let _ = nsh_core::prelude::show_notification(notif).await;
+        }
     });
+}
+
+/// Applies the platform-native desktop status-bar / system-tray icon, live title runs,
+/// tooltip, and menu across macOS, Windows, and Linux.
+///
+/// - **macOS**: monochrome template twin-oar SVG + live unread/DND `TrayTitleRun`; omits
+///   `on_click` so left-click opens the rich native menu directly per macOS HIG.
+/// - **Windows / Linux**: high-contrast carbon ceramic squircle SVG (+ red unread dot when
+///   `unread_count > 0`); left-click invokes `on_primary_click` to restore/focus the main
+///   window and right-click opens the tray menu (Linux panels also show `TrayTitleRun`).
+pub fn apply_desktop_tray(
+    tooltip: &str,
+    unread_count: u32,
+    unread_mentions: u32,
+    focus_active: bool,
+    menu: Vec<nsh_core::element::desktop::MenuItem>,
+    on_primary_click: impl Fn() + 'static,
+) {
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    {
+        use nsh_core::desktop::TrayTitlePlacement;
+        use nsh_core::element::{
+            ImageSrc,
+            desktop::{set_tray, tray},
+        };
+        let is_mac = cfg!(target_os = "macos");
+        let svg = desktop_tray_svg(is_mac, unread_count, focus_active);
+        let mut t = tray()
+            .icon(ImageSrc::svg_markup(&svg))
+            .tooltip(tooltip)
+            .title_placement(TrayTitlePlacement::Right)
+            .menu(menu);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let dark_bar = nsh_core::prelude::dark();
+            let runs = build_tray_title_runs(unread_count, unread_mentions, focus_active, dark_bar);
+            if !runs.is_empty() {
+                t = t.title(runs);
+            }
+        }
+        #[cfg(target_os = "windows")]
+        let _ = unread_mentions;
+        #[cfg(not(target_os = "macos"))]
+        {
+            t = t.on_click(move |_| on_primary_click());
+        }
+        #[cfg(target_os = "macos")]
+        let _ = on_primary_click;
+        set_tray(t);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    let _ = (
+        tooltip,
+        unread_count,
+        unread_mentions,
+        focus_active,
+        menu,
+        on_primary_click,
+    );
 }
 
 pub fn setup_desktop_tray(tooltip: &str, show_label: &str, quit_label: &str) {
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     {
-        use nsh_core::element::{
-            ImageSrc,
-            desktop::{MenuItem as MI, main_window, quit, set_tray, tray},
+        use nsh_core::element::desktop::{MenuItem as MI, current_window, quit};
+        let win = current_window();
+        let show_win = win.clone();
+        let show = move || {
+            show_win.show();
+            show_win.focus();
         };
-        const SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M8.5 14.5c2-3.5 5-5 7-5"/></svg>"##;
-        let show = || {
-            let w = main_window();
-            w.show();
-            w.focus();
-        };
-        let m = [
+        let click_win = win;
+        let menu = vec![
             MI::new(show_label).on_select(show),
             MI::separator(),
             MI::new(quit_label).on_select(quit),
         ];
-        set_tray(
-            st!(tray(); icon(ImageSrc::svg_markup(SVG)), tooltip(tooltip), on_click(move |_| show()), menu(m)),
-        );
+        apply_desktop_tray(tooltip, 0, 0, false, menu, move || {
+            click_win.show();
+            click_win.focus();
+        });
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     let _ = (tooltip, show_label, quit_label);
@@ -2266,5 +2466,63 @@ mod tests {
             "exclude_path_from_backup must set NSURLIsExcludedFromBackupKey = YES"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desktop_tray_svg_title_runs_and_window_title_cover_all_desktop_os_states() {
+        // 1. macOS monochrome template SVG: transparent background (no squircle rect), twin-oar paths, DND alpha dimming.
+        let mac_idle = desktop_tray_svg(true, 0, false);
+        assert!(mac_idle.contains("<svg") && mac_idle.contains("viewBox=\"0 0 64 64\""));
+        assert!(
+            !mac_idle.contains("<rect"),
+            "macOS template icon must have transparent background"
+        );
+        assert!(mac_idle.contains("fill-opacity=\"1\""));
+        let mac_dnd = desktop_tray_svg(true, 9, true);
+        assert!(
+            mac_dnd.contains("fill-opacity=\"0.45\""),
+            "macOS DND template icon must dim"
+        );
+
+        // 2. Windows / Linux color squircle SVG: high-contrast squircle + unread red dot toggling.
+        let win_idle = desktop_tray_svg(false, 0, false);
+        assert!(win_idle.contains("<rect") && !win_idle.contains("<circle"));
+        let win_unread = desktop_tray_svg(false, 5, false);
+        assert!(win_unread.contains("<rect") && win_unread.contains("<circle"));
+        let win_dnd = desktop_tray_svg(false, 5, true);
+        assert!(
+            !win_dnd.contains("<circle"),
+            "Windows/Linux tray icon must suppress unread dot while Focus Mode is active"
+        );
+        assert!(win_dnd.contains("fill-opacity=\"0.55\""));
+
+        // 3. Badge & window title formatting across macOS (no count in title) and Windows/Linux.
+        assert_eq!(format_desktop_badge_label(0), "");
+        assert_eq!(format_desktop_badge_label(7), "7");
+        assert_eq!(format_desktop_badge_label(99), "99");
+        assert_eq!(format_desktop_badge_label(142), "99+");
+        assert_eq!(format_desktop_window_title(5, false), "OarChat");
+        assert_eq!(format_desktop_window_title(0, true), "OarChat");
+        assert_eq!(format_desktop_window_title(5, true), "(5) OarChat");
+        assert_eq!(format_desktop_window_title(120, true), "(99+) OarChat");
+
+        // 4. Tray title runs (macOS menu bar / Linux AppIndicator).
+        assert!(build_tray_title_runs(0, 0, false, false).is_empty());
+        let plain = build_tray_title_runs(3, 0, false, false);
+        assert_eq!(plain.len(), 1);
+        assert_eq!(plain[0].text, " 3");
+        assert!(
+            plain[0].color.is_none(),
+            "regular unread count must use plain adaptive menu bar ink"
+        );
+        let mention_dark = build_tray_title_runs(120, 2, false, true);
+        let mention_light = build_tray_title_runs(120, 2, false, false);
+        assert_eq!(mention_dark[0].text, " 99+");
+        assert!(mention_dark[0].color.is_some());
+        assert_ne!(mention_dark[0].color, mention_light[0].color);
+        let dnd_runs = build_tray_title_runs(42, 4, true, false);
+        assert_eq!(dnd_runs.len(), 1);
+        assert_eq!(dnd_runs[0].text, " \u{263E}");
+        assert!(dnd_runs[0].color.is_none());
     }
 }

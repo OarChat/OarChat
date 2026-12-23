@@ -64,8 +64,27 @@ macro_rules! def_fmts {
     ($($f:ident : $zh:literal, $en:literal);+ $(;)?) => {
         pub fn format_date_divider(loc: Locale, dt: DateTime<Utc>, now: DateTime<Utc>) -> String { format_date_divider_local(loc, dt, now.with_timezone(&Local)) }
         pub fn format_bytes(bytes: u64) -> String {
+            const KB: f64 = 1024.0;
+            const MB: f64 = 1024.0 * 1024.0;
+            const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+            const TB: f64 = 1024.0 * 1024.0 * 1024.0 * 1024.0;
+            if bytes < 1024 {
+                return format!("{bytes} B");
+            }
             let b = bytes as f64;
-            if b >= 1073741824.0 { format!("{:.2} GB", b / 1073741824.0) } else if b >= 1048576.0 { format!("{:.1} MB", b / 1048576.0) } else if b >= 1024.0 { format!("{:.0} KB", b / 1024.0) } else { format!("{bytes} B") }
+            let kb_rounded = (b / KB).round();
+            if kb_rounded < 1024.0 {
+                return format!("{kb_rounded:.0} KB");
+            }
+            let mb_tenths = (b / MB * 10.0).round();
+            if mb_tenths < 10240.0 {
+                return format!("{:.1} MB", mb_tenths / 10.0);
+            }
+            let gb_hundredths = (b / GB * 100.0).round();
+            if gb_hundredths < 102400.0 {
+                return format!("{:.2} GB", gb_hundredths / 100.0);
+            }
+            format!("{:.2} TB", b / TB)
         }
         $(pub fn $f(loc: Locale, dt: DateTime<Utc>) -> String { dt.with_timezone(&Local).format([$zh, $en][(loc == Locale::En) as usize]).to_string() })+
     };
@@ -94,7 +113,7 @@ pub fn format_search_timestamp(
     let local_now = now.with_timezone(&Local);
     let diff = (local_now.date_naive() - local_dt.date_naive()).num_days();
     let same_year = local_dt.year() == local_now.year();
-    let hhmm = format_chat_time(dt);
+    let hhmm = format!("{:02}:{:02}", local_dt.hour(), local_dt.minute());
     match (loc, diff, same_year, compact) {
         (Locale::ZhCn, 0, _, _) => format!("今天 {hhmm}"),
         (Locale::ZhCn, 1, _, _) => format!("昨天 {hhmm}"),
@@ -163,5 +182,22 @@ mod tests {
                 "English search timestamp leaked CJK: {s}"
             );
         }
+    }
+
+    #[test]
+    fn format_bytes_handles_rounding_carry_and_terabytes() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(1023), "1023 B");
+        assert_eq!(format_bytes(1024), "1 KB");
+        // 1_048_575 would previously round to "1024 KB"
+        assert_eq!(format_bytes(1_048_575), "1.0 MB");
+        assert_eq!(format_bytes(1_048_576), "1.0 MB");
+        // 1_073_741_823 would previously round to "1024.0 MB"
+        assert_eq!(format_bytes(1_073_741_823), "1.00 GB");
+        assert_eq!(format_bytes(1_073_741_824), "1.00 GB");
+        // Terabyte boundary & carry-over
+        assert_eq!(format_bytes(1_099_511_627_775), "1.00 TB");
+        assert_eq!(format_bytes(1_099_511_627_776), "1.00 TB");
+        assert_eq!(format_bytes(2_748_779_069_440), "2.50 TB");
     }
 }

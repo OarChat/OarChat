@@ -73,14 +73,20 @@ fn decode_base64_prefix_12(b64: &str) -> Option<Vec<u8>> {
     while i + 3 < take {
         let (a, b) = (val(bytes[i])?, val(bytes[i + 1])?);
         out.push((a << 2) | (b >> 4));
-        if bytes[i + 2] != b'=' {
-            let c = val(bytes[i + 2])?;
-            out.push((b << 4) | (c >> 2));
+        if bytes[i + 2] == b'=' {
+            // Padding terminates a Base64 stream; reject single '=' with non-'=' 4th byte.
             if bytes[i + 3] != b'=' {
-                let d = val(bytes[i + 3])?;
-                out.push((c << 6) | d);
+                return None;
             }
+            break;
         }
+        let c = val(bytes[i + 2])?;
+        out.push((b << 4) | (c >> 2));
+        if bytes[i + 3] == b'=' {
+            break;
+        }
+        let d = val(bytes[i + 3])?;
+        out.push((c << 6) | d);
         i += 4;
     }
     Some(out)
@@ -108,6 +114,146 @@ pub fn is_safe_raster_data_uri_with_limit(raw: &str, max_len: usize) -> bool {
 
 pub fn is_safe_raster_data_uri(raw: &str) -> bool {
     is_safe_raster_data_uri_with_limit(raw, MAX_SAFE_RASTER_DATA_URI_LEN)
+}
+
+fn is_invisible_initial_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c as u32,
+            0x00AD
+                | 0x061C
+                | 0x180E
+                | 0x200B..=0x200F
+                | 0x202A..=0x202E
+                | 0x2060..=0x206F
+                | 0xFEFF
+        )
+}
+
+fn is_regional_indicator(c: char) -> bool {
+    (0x1F1E6..=0x1F1FF).contains(&(c as u32))
+}
+
+fn is_grapheme_extend(c: char) -> bool {
+    let u = c as u32;
+    // Combining Diacritical Marks, Variation Selectors, Keycap Enclosing,
+    // Fitzpatrick Skin Tone Modifiers, Emoji Tag Specifiers, and general Mn/Me ranges.
+    matches!(
+        u,
+        0x0300..=0x036F
+            | 0x0483..=0x0489
+            | 0x0591..=0x05BD
+            | 0x05BF
+            | 0x05C1..=0x05C2
+            | 0x05C4..=0x05C5
+            | 0x05C7
+            | 0x0610..=0x061A
+            | 0x064B..=0x065F
+            | 0x0670
+            | 0x06D6..=0x06DC
+            | 0x06DF..=0x06E4
+            | 0x06E7..=0x06E8
+            | 0x06EA..=0x06ED
+            | 0x0900..=0x0903
+            | 0x093A..=0x094F
+            | 0x0951..=0x0957
+            | 0x0962..=0x0963
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0x1F3FB..=0x1F3FF
+            | 0xE0020..=0xE007F
+            | 0xE0100..=0xE01EF
+    )
+}
+
+/// Extracts the first visible extended grapheme cluster from `s`, skipping leading
+/// control and zero-width format characters while preserving combining marks,
+/// regional indicator flag pairs, variation selectors, skin-tone modifiers, and ZWJ sequences.
+fn first_visible_grapheme(s: &str) -> Option<&str> {
+    let mut it = s.char_indices().peekable();
+    let (start, first) = loop {
+        let (idx, ch) = it.next()?;
+        if !is_invisible_initial_char(ch) && !is_grapheme_extend(ch) {
+            break (idx, ch);
+        }
+    };
+    let mut end = start + first.len_utf8();
+    if is_regional_indicator(first)
+        && let Some(&(idx, next)) = it.peek()
+        && is_regional_indicator(next)
+    {
+        it.next();
+        end = idx + next.len_utf8();
+    }
+    while let Some(&(idx, next)) = it.peek() {
+        if next == '\u{200D}' {
+            // ZWJ joins the following visible scalar (e.g. 👨‍👩‍👧‍👦 or 👩‍💻).
+            it.next();
+            if let Some(&(after_idx, after_ch)) = it.peek()
+                && !after_ch.is_whitespace()
+                && !is_invisible_initial_char(after_ch)
+            {
+                it.next();
+                end = after_idx + after_ch.len_utf8();
+                continue;
+            }
+            break;
+        }
+        if is_grapheme_extend(next) {
+            it.next();
+            end = idx + next.len_utf8();
+            continue;
+        }
+        break;
+    }
+    Some(&s[start..end])
+}
+
+fn split_graphemes_capped(s: &str, max_clusters: usize) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    let mut count = 0usize;
+    while count < max_clusters && !rest.is_empty() {
+        let Some(cluster) = first_visible_grapheme(rest) else {
+            break;
+        };
+        out.push_str(cluster);
+        count += 1;
+        let offset = cluster.as_ptr() as usize - rest.as_ptr() as usize + cluster.len();
+        rest = &rest[offset..];
+    }
+    out
+}
+
+fn initials(name: &str) -> String {
+    let mut out = String::new();
+    let mut clusters = 0usize;
+    for word in name.split_whitespace() {
+        if clusters >= 2 {
+            break;
+        }
+        let Some(g) = first_visible_grapheme(word) else {
+            continue;
+        };
+        let upper = g.to_uppercase();
+        let remaining = 2 - clusters;
+        let piece = split_graphemes_capped(&upper, remaining);
+        if piece.is_empty() {
+            continue;
+        }
+        // Count how many clusters were actually appended (e.g. "ß" -> "SS" uses 2 clusters).
+        let mut r = piece.as_str();
+        while let Some(c) = first_visible_grapheme(r) {
+            clusters += 1;
+            let off = c.as_ptr() as usize - r.as_ptr() as usize + c.len();
+            r = &r[off..];
+        }
+        out.push_str(&piece);
+    }
+    if out.is_empty() { "?".into() } else { out }
 }
 
 av_fns! {
@@ -148,14 +294,33 @@ av_fns! {
         if let Some(u) = bundled_avatar_uri(r) { return Some(SharedString::from(u)); }
         is_url(r).then(|| if r.len() == sh.len() { sh.clone() } else { r.to_string().into() })
     };
-    fn initials(name: &str) -> String => {
-        let s: String = name.split_whitespace().take(2).filter_map(|p| p.chars().next()).flat_map(char::to_uppercase).collect();
-        if s.is_empty() { "?".into() } else { s }
-    };
     pub fn tide_avatar(n: &str, u: Option<&str>, sz: f32, c: bool, on: Option<bool>) -> View => avatar_inner_styled(n, resolve_avatar_src(u, n), sz, c, on, false, P::surface(), None);
     pub fn tide_avatar_shared(n: &str, u: Option<&SharedString>, sz: f32, c: bool, on: Option<bool>) -> View => avatar_inner_styled(n, resolve_avatar_shared_src(u), sz, c, on, false, P::surface(), None);
     pub fn tide_avatar_shared_recoverable(n: &str, u: Option<&SharedString>, sz: f32, c: bool, on: Option<bool>, on_err: Option<std::rc::Rc<dyn Fn()>>) -> View => avatar_inner_styled(n, resolve_avatar_shared_src(u), sz, c, on, false, P::surface(), on_err);
     pub fn tide_avatar_status(n: &str, u: Option<&SharedString>, sz: f32, c: bool, on: Option<bool>, focus_active: bool, ring_color: AdaptiveColor) -> View => avatar_inner_styled(n, resolve_avatar_shared_src(u), sz, c, on, focus_active, ring_color, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn tide_avatar_status_recoverable(
+    n: &str,
+    u: Option<&SharedString>,
+    sz: f32,
+    c: bool,
+    on: Option<bool>,
+    focus_active: bool,
+    ring_color: AdaptiveColor,
+    on_err: Option<std::rc::Rc<dyn Fn()>>,
+) -> View {
+    avatar_inner_styled(
+        n,
+        resolve_avatar_shared_src(u),
+        sz,
+        c,
+        on,
+        focus_active,
+        ring_color,
+        on_err,
+    )
 }
 
 pub fn preset_avatar_svg_view(preset: &PresetAvatar, sz: f32) -> View {
@@ -317,6 +482,25 @@ pub fn mobile_avatar_stack(
         .child(stack_avatars(m, 2, 24.0, -8.0))
 }
 
+pub fn mobile_avatar_stack_views(id: &str, avatars: Vec<View>, cb: impl Fn() + 'static) -> View {
+    let mut st = ui_row(0.0);
+    for (i, av) in avatars.into_iter().take(2).enumerate() {
+        let it = view()
+            .rounded(px(R::FULL))
+            .border_2()
+            .border_color(P::surface())
+            .child(av);
+        st = st.child(if i > 0 { it.ml(px(-8.0)) } else { it });
+    }
+    let v = ui_pressable(id, cb)
+        .min_w(px(44.0))
+        .h(px(44.0))
+        .px(px(4.0))
+        .rounded(px(R::MD));
+    let v = v.hover(|s| s.bg(P::subtle())).active(|s| s.opacity(0.82));
+    v.items_center().justify_center().child(st)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -346,5 +530,27 @@ mod tests {
         let huge_uri = format!("data:image/png;base64,{}", encode_b64(&huge_png));
         assert!(huge_uri.len() > MAX_AVATAR_DATA_URI_LEN);
         assert!(resolve_avatar_src(Some(&huge_uri), "Alice").is_none());
+    }
+
+    #[test]
+    fn avatar_initials_preserve_grapheme_clusters_and_base64_stops_at_padding() {
+        assert_eq!(initials("Alice Bob"), "AB");
+        assert_eq!(initials("许雄峰"), "许");
+        // Skip leading zero-width/control characters cleanly
+        assert_eq!(initials("\u{200B}\u{FEFF}Bob \u{0007}Chen"), "BC");
+        assert_eq!(initials("\u{200B}\u{200C}\u{FEFF}"), "?");
+        // Preserve regional indicator flag pairs, ZWJ emoji, and NFD combining marks
+        assert_eq!(initials("🇺🇸 Team"), "🇺🇸T");
+        assert_eq!(initials("👩‍💻 Dev"), "👩‍💻D");
+        assert_eq!(initials("e\u{0301}lan vital"), "E\u{0301}V");
+        // Cap uppercase expansion (ß -> SS) to at most 2 grapheme clusters
+        assert_eq!(initials("ß ß"), "SS");
+        assert_eq!(initials("ß Alice"), "SS");
+
+        // decode_base64_prefix_12 stops immediately at '=' padding (never reads past it)
+        // "AA==" is 1 byte [0x00]; trailing junk "AAAA" after "==" must be ignored.
+        assert_eq!(decode_base64_prefix_12("AA==AAAA"), Some(vec![0x00]));
+        // Malformed single '=' in third position without fourth '=' is rejected.
+        assert_eq!(decode_base64_prefix_12("AA=A"), None);
     }
 }

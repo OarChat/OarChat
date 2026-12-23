@@ -1,12 +1,22 @@
 use nsh_core::platform::{ReservedRegionKind, ReservedRegions};
 use oarchat_theme::TideTypography as T;
 
-/// `< 600pt`: Phone, iPhone Duo 5.4" outer (`466×678`), Z Fold cover (`344×832`),
-/// iPad 1/3 Split / Slide Over, narrow desktop -> `mobile_hub_shell`.
+/// `< 600pt` on touch devices: Phone, iPhone Duo 5.4" outer (`466×678`), Z Fold cover (`344×832`),
+/// iPad 1/3 Split / Slide Over -> `mobile_hub_shell`.
 /// `>= 600pt`: iPhone Duo 7.6" portrait (`669×951`), Android foldables, iPad Portrait -> floating island shell.
 pub const K_COMPACT_SHELL_BREAKPOINT: f32 = 600.0;
 /// Alias retained for call sites referencing the compact-shell threshold.
 pub const K_MOBILE_SHELL_BREAKPOINT: f32 = K_COMPACT_SHELL_BREAKPOINT;
+/// Native desktop minimum window dimensions (points) on macOS / Windows / Linux.
+pub const K_DESKTOP_MIN_WINDOW_WIDTH: f32 = 520.0;
+pub const K_DESKTOP_MIN_WINDOW_HEIGHT: f32 = 520.0;
+/// Desktop (`!is_touch`) auto-collapses the channel sidebar into the seamless slide-over
+/// canvas sidebar below `900pt`, while keeping it docked at `900..1023pt`.
+pub const K_DESKTOP_SIDEBAR_DRAWER_BREAKPOINT: f32 = 900.0;
+/// Frameless web pointer viewports (`!is_touch && controls_side == None`) stay on
+/// `desktop_island_shell` down to `500pt` and only fall back to `Compact` below that.
+/// Native desktop windows (`controls_side != None`) never drop into `mobile_hub_shell`.
+pub const K_DESKTOP_COMPACT_FALLBACK_WIDTH: f32 = 500.0;
 /// `>= 716pt` on square/landscape unfolded foldables (`height <= 900pt`, `w/h >= 0.82`, e.g.
 /// Android Z Fold / Mate X `736×820` & iPhone Duo landscape `951×669`): defaults to compact 2-pane
 /// floating island (docked collapsible sidebar + main island) while tall iPad Portrait (`834×1194`)
@@ -253,12 +263,27 @@ vp_impls!(
     }
     vp {
         fn size_class(&self) -> ShellSizeClass => {
+            if !self.is_touch {
+                // Desktop stays on `desktop_island_shell` continuously across all usable
+                // desktop widths (never switching to mobile bottom tabs or push-stack nav);
+                // native desktop windows with OS window controls never fall back to `Compact`,
+                // and frameless desktop web stays on desktop down to `500pt`.
+                if self.chrome.controls_side == WindowControlsSide::None
+                    && self.width < K_DESKTOP_COMPACT_FALLBACK_WIDTH
+                {
+                    return ShellSizeClass::Compact;
+                }
+                return if self.width < K_EXPANDED_SHELL_BREAKPOINT {
+                    ShellSizeClass::Medium
+                } else {
+                    ShellSizeClass::Expanded
+                };
+            }
             // Symmetric horizontal safe areas (>= 24pt on BOTH sides) identify a notched/Dynamic Island
             // phone rotated into landscape even when height wasn't provided, while allowing iPhone Duo's
             // asymmetric single-side vertical bar (`safe_left = 0, safe_right = 72`) on inner landscape
             // (`951×669`) to remain in Medium/Foldable mode.
-            let symmetric_phone_landscape_insets = self.is_touch
-                && self.width < K_EXPANDED_SHELL_BREAKPOINT
+            let symmetric_phone_landscape_insets = self.width < K_EXPANDED_SHELL_BREAKPOINT
                 && self.chrome.safe_left >= 24.0
                 && self.chrome.safe_right >= 24.0;
             if self.width < K_COMPACT_SHELL_BREAKPOINT || symmetric_phone_landscape_insets {
@@ -295,6 +320,7 @@ vp_impls!(
         fn is_medium_shell(&self) -> bool => self.size_class() == ShellSizeClass::Medium;
         fn is_expanded_shell(&self) -> bool => self.size_class() == ShellSizeClass::Expanded;
         fn is_pad_shell(&self) -> bool => self.is_touch && !self.is_compact_shell();
+        fn is_pad_shell_with_height(&self, height: f32) -> bool => self.is_touch && self.size_class_with_height(height) != ShellSizeClass::Compact;
         /// Unfolded book-style foldables (Android Z Fold / Mate X `736×820`, iPhone Duo landscape
         /// `951×669`) open directly into a 2-pane floating island (collapsible sidebar + main island),
         /// while tall iPad Portrait (`834×1194`) and iPhone Duo Portrait (`669×951`) use a slide-over drawer.
@@ -332,6 +358,7 @@ vp_impls!(
             }
         };
         fn is_compact_overlay(&self) -> bool => self.width < K_COMPACT_OVERLAY_BREAKPOINT || (self.is_touch && self.is_compact_shell());
+        fn is_compact_overlay_with_height(&self, height: f32) -> bool => self.width < K_COMPACT_OVERLAY_BREAKPOINT || (self.is_touch && self.size_class_with_height(height) == ShellSizeClass::Compact);
         fn right_panel_as_overlay(&self) -> bool => self.size_class() == ShellSizeClass::Medium;
         fn should_tuck_sidebar_for_right(&self) -> bool => self.size_class() == ShellSizeClass::Expanded && self.width < K_THREE_PANE_BREAKPOINT;
         fn control_height(&self) -> f32 => [32.0, 44.0][self.is_touch as usize];
@@ -381,6 +408,11 @@ mod tests {
             phone_land.size_class_with_height(430.0),
             ShellSizeClass::Compact
         );
+        assert!(phone_land.is_compact_overlay_with_height(430.0));
+        assert!(!phone_land.is_pad_shell_with_height(430.0));
+        // iPad Landscape (932x768) -> stays Pad / non-compact overlay
+        assert!(!phone_land.is_compact_overlay_with_height(768.0));
+        assert!(phone_land.is_pad_shell_with_height(768.0));
 
         // Notched / Dynamic Island phone landscape (844pt, safe_left=59pt, safe_right=59pt) -> stays Compact
         let notched_phone_land = ViewportProfile {
@@ -603,5 +635,45 @@ mod tests {
             ShellSizeClass::Medium
         );
         assert!(narrow_book_vp.is_foldable_dual_pane(720.0, narrow_book_geo));
+    }
+
+    #[test]
+    fn desktop_narrow_stays_on_desktop_island_and_decouples_from_mobile_hub() {
+        // macOS companion narrow windows (520pt, 560pt) must stay Medium (desktop_island_shell),
+        // never dropping into Compact (mobile_hub_shell) where traffic lights collide.
+        for w in [520.0, 560.0, 760.0, 960.0] {
+            let mac = ViewportProfile {
+                width: w,
+                is_touch: false,
+                chrome: WindowChromeInsets::macos_windowed(69.0),
+                ..Default::default()
+            };
+            assert_eq!(mac.size_class(), ShellSizeClass::Medium);
+            assert!(!mac.is_compact_shell());
+            assert!(!mac.is_pad_shell());
+            assert_eq!(mac.control_height(), 32.0);
+        }
+
+        // Windows/Linux companion narrow windows (520pt, 560pt) also stay Medium.
+        for w in [520.0, 560.0] {
+            let win = ViewportProfile {
+                width: w,
+                is_touch: false,
+                chrome: WindowChromeInsets::windows_app_controls(),
+                ..Default::default()
+            };
+            assert_eq!(win.size_class(), ShellSizeClass::Medium);
+            assert!(!win.is_compact_shell());
+        }
+
+        // Frameless desktop web stays Medium down to 500pt, and falls back to Compact below 500pt.
+        let web_520 = vp(520.0, false);
+        assert_eq!(web_520.size_class(), ShellSizeClass::Medium);
+        let web_390 = vp(390.0, false);
+        assert_eq!(web_390.size_class(), ShellSizeClass::Compact);
+
+        // Touch mobile (< 600pt) remains Compact.
+        let ios_390 = vp(390.0, true);
+        assert_eq!(ios_390.size_class(), ShellSizeClass::Compact);
     }
 }

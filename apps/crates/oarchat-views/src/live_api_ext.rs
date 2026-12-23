@@ -230,7 +230,7 @@ compact_items! {
         } else if !is_allowed_external_url(&url, base_url) {
             return Err(400);
         }
-        let mut get_headers = base_headers;
+        let mut get_headers = base_headers.clone();
         if max_bytes > 0 {
             // Request `bytes=0..=max_bytes` (or `0..(max_bytes - 1)` when partial truncation is
             // allowed) in a single round trip without a redundant HEAD preflight. Any Range-capable
@@ -245,7 +245,8 @@ compact_items! {
             get_headers.push(("Range".into(), format!("bytes=0-{range_end}")));
         }
         // Always disable redirects on direct/external fetches as well as authenticated fetches (M4, L32).
-        let r = match fetch(HttpRequest {
+        let mut sent_range = max_bytes > 0;
+        let mut r = match fetch(HttpRequest {
             method: "GET".into(),
             url: url.clone(),
             headers: get_headers,
@@ -257,14 +258,14 @@ compact_items! {
         {
             Ok(resp) => resp,
             Err(_) => {
-                // On Web (`wasm32`), `Range` is not a CORS-safelisted request header and can
-                // trigger an `OPTIONS` preflight blocked by S3/R2/COS bucket CORS policies.
-                // Retry once as a CORS-simple `GET` without `Range` and still enforce `max_bytes`.
-                #[cfg(target_arch = "wasm32")]
+                // Retry once without `Range` when a direct CDN/S3/COS/R2 endpoint rejects
+                // `Range` (e.g., CORS preflight on Web or strict proxy/CDN on mobile/desktop),
+                // while still strictly enforcing `max_bytes` on the returned body.
                 if !has_bearer && max_bytes > 0 {
+                    sent_range = false;
                     fetch(HttpRequest {
                         method: "GET".into(),
-                        url,
+                        url: url.clone(),
                         headers: Vec::new(),
                         body: HttpBody::Empty,
                         follow_redirects: false,
@@ -275,12 +276,27 @@ compact_items! {
                 } else {
                     return Err(0u16);
                 }
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    return Err(0u16);
-                }
             }
         };
+        let range_rejected = sent_range
+            && (matches!(r.status(), 400 | 501)
+                || (r.status() == 416
+                    && !r
+                        .header("content-range")
+                        .is_some_and(|cr| cr.trim().ends_with("/0"))));
+        if range_rejected
+            && let Ok(plain) = fetch(HttpRequest {
+                method: "GET".into(),
+                url,
+                headers: base_headers,
+                body: HttpBody::Empty,
+                follow_redirects: false,
+                cache,
+            })
+            .await
+        {
+            r = plain;
+        }
         if r.status() == 416
             && r.header("content-range")
                 .is_some_and(|cr| cr.trim().ends_with("/0"))
@@ -717,22 +733,27 @@ compact_items! {
         });
     }
     pub fn resync_workspace(store: ClientStore) {
-        if store.advanced_resyncing.get_untracked() {
+        let sgen = current_session_generation();
+        if store.advanced_resyncing.get_untracked() == Some(sgen) {
             return;
         }
-        store.advanced_resyncing.set(true);
+        store.advanced_resyncing.set(Some(sgen));
+        let clear_resyncing = move || {
+            if store.advanced_resyncing.get_untracked() == Some(sgen) {
+                store.advanced_resyncing.set(None);
+            }
+        };
         if !store.live_mode.get_untracked() {
-            store.advanced_resyncing.set(false);
+            clear_resyncing();
             store.toast_ok("settingsAdvancedResyncDone");
             return;
         }
         if !store.is_live_connected_untracked() {
-            store.advanced_resyncing.set(false);
+            clear_resyncing();
             store.toast_err("settingsAdvancedResyncFailed");
             return;
         }
-        let (sgen, me_id, base_url, prev_ws, req_seq) = (
-            current_session_generation(),
+        let (me_id, base_url, prev_ws, req_seq) = (
             store.current_user_id.get_untracked(),
             store.api_base_url.get_untracked(),
             store.active_workspace_id.get_untracked(),
@@ -751,7 +772,7 @@ compact_items! {
             )
             .await;
             if current_session_generation() != sgen || store.current_user_id.get_untracked() != me_id {
-                store.advanced_resyncing.set(false);
+                clear_resyncing();
                 return;
             }
             if let Ok(cfg) = cfg_res
@@ -772,11 +793,11 @@ compact_items! {
                     if !store.ws_connected.get_untracked() {
                         crate::live_api::start_live_websocket(store);
                     }
-                    store.advanced_resyncing.set(false);
+                    clear_resyncing();
                     store.toast_ok("settingsAdvancedResyncDone");
                 }
                 Err(_) => {
-                    store.advanced_resyncing.set(false);
+                    clear_resyncing();
                     store.toast_err("settingsAdvancedResyncFailed");
                 }
             }
@@ -873,9 +894,64 @@ compact_items! {
         }
     }
 
+    pub fn handle_sso_error(store: ClientStore, error_code: String, _state_opt: Option<String>) {
+        if store.auth_stage.get_untracked() == AuthStage::Authenticated {
+            store.pending_sso_verifier.set(None);
+            clear_session_sso_verifier();
+            return;
+        }
+        let locale = store.locale.get_untracked();
+        let code = error_code.trim().to_ascii_lowercase();
+        let generic_fallback = oarchat_i18n::api_error_text::api_error_text(locale, "", None);
+        let msg = if code.is_empty() {
+            store.tr("toastSsoFailed")
+        } else {
+            let localized = oarchat_i18n::api_error_text::api_error_text(locale, &code, None);
+            if localized.trim().is_empty()
+                || localized.eq_ignore_ascii_case(&code)
+                || localized == generic_fallback
+            {
+                store.tr("toastSsoFailed")
+            } else {
+                localized
+            }
+        };
+        batch(|| {
+            store.pending_sso_verifier.set(None);
+            store.auth_loading.set(false);
+            if matches!(
+                store.auth_stage.get_untracked(),
+                AuthStage::Register | AuthStage::Restoring
+            ) {
+                store.auth_register_step.set(1);
+                store.auth_register_code.set(String::new());
+                store.auth_stage.set(AuthStage::SignIn);
+            }
+            store.auth_status_banner.set(Some(msg.clone()));
+            store.auth_status_banner_is_error.set(true);
+            store.auth_status_banner_go_signin.set(false);
+        });
+        clear_session_sso_verifier();
+        store.show_toast(msg, OpsToastTone::Error);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn current_web_return_origin() -> Option<String> {
+        web_sys::window()
+            .and_then(|w| w.location().origin().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s != "null")
+    }
+
     pub fn start_oauth_login(store: ClientStore, provider: String) {
-        if store.auth_loading.get() { return; }
+        if store.auth_loading.get_untracked()
+            || store.auth_stage.get_untracked() == AuthStage::Authenticated
+        {
+            return;
+        }
+        let sgen = current_session_generation();
         let base_url = store.api_base_url.get();
+        let expected_origin = crate::state::normalize_api_origin(&base_url);
         let verifier = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
         let kind = oauth_client_kind();
@@ -896,7 +972,19 @@ compact_items! {
         spawn_app(async move {
             let mut path = format!("/v1/auth/oauth/{}/authorize?handoff_challenge={challenge}&client_kind={kind}", url_encode(&provider));
             if let Some(c) = invite_code { path.push_str(&format!("&invite_code={}", url_encode(&c))); }
-            match api_request_typed::<OAuthAuthorizeResponse>(&base_url, "GET", &path, None, None).await {
+            #[cfg(target_arch = "wasm32")]
+            if let Some(ret_origin) = current_web_return_origin() {
+                path.push_str(&format!("&return_origin={}", url_encode(&ret_origin)));
+            }
+            let res = api_request_typed::<OAuthAuthorizeResponse>(&base_url, "GET", &path, None, None).await;
+            if current_session_generation() != sgen
+                || crate::state::normalize_api_origin(&store.api_base_url.get_untracked())
+                    != expected_origin
+                || store.auth_stage.get_untracked() == AuthStage::Authenticated
+            {
+                return;
+            }
+            match res {
                 Ok(resp) => {
                     if !is_allowed_oauth_authorize_url(&provider, &resp.authorize_url, &base_url) {
                         store.pending_oauth_pkce.set(None);
@@ -907,7 +995,7 @@ compact_items! {
                     }
                     store.pending_oauth_pkce.set(Some((provider.clone(), resp.state.to_string(), verifier.clone())));
                     persist_session_oauth_pkce(&provider, &resp.state.to_string(), &verifier);
-                    launch_external_auth_session(store, resp.authorize_url.trim().to_string(), false).await;
+                    launch_external_auth_session(store, resp.authorize_url.trim().to_string(), false, sgen, base_url).await;
                 }
                 Err(e) => {
                     apply_oauth_exchange_error(store, &e);
@@ -916,6 +1004,14 @@ compact_items! {
         });
     }
     pub fn complete_oauth_callback(store: ClientStore, code: String, state_str: String) {
+        if store.auth_stage.get_untracked() == AuthStage::Authenticated {
+            store.pending_oauth_pkce.set(None);
+            clear_session_oauth_pkce();
+            return;
+        }
+        if store.auth_loading.get_untracked() {
+            return;
+        }
         let trimmed_state = state_str.trim();
         let pkce_slot = store
             .pending_oauth_pkce
@@ -944,14 +1040,17 @@ compact_items! {
             store.show_toast(msg, OpsToastTone::Error);
             return;
         };
-        clear_session_oauth_pkce();
+        let sgen = current_session_generation();
         let base_url = store.api_base_url.get();
+        let expected_origin = crate::state::normalize_api_origin(&base_url);
         batch(|| {
+            store.pending_oauth_pkce.set(None);
             store.auth_status_banner.set(None);
             store.auth_status_banner_is_error.set(false);
             store.auth_status_banner_go_signin.set(false);
             store.auth_loading.set(true);
         });
+        clear_session_oauth_pkce();
         store.toast_info("toastOAuthCompleting");
         spawn_app(async move {
             let req = OAuthExchangeRequest {
@@ -960,7 +1059,15 @@ compact_items! {
                 platform: Some(client_platform_tag().into()),
             };
             let path = format!("/v1/auth/oauth/{}/exchange", url_encode(&provider));
-            match api_request_typed::<AuthResponse>(&base_url, "POST", &path, None, to_val(&req)).await {
+            let res = api_request_typed::<AuthResponse>(&base_url, "POST", &path, None, to_val(&req)).await;
+            if current_session_generation() != sgen
+                || crate::state::normalize_api_origin(&store.api_base_url.get_untracked())
+                    != expected_origin
+                || store.auth_stage.get_untracked() == AuthStage::Authenticated
+            {
+                return;
+            }
+            match res {
                 Ok(auth) => {
                     store.pending_oauth_pkce.set(None);
                     clear_session_oauth_pkce();
@@ -1534,14 +1641,43 @@ compact_items! {
         });
     }
 
+    /// Strictly read-only OS notification permission check (never triggers a system prompt).
     pub fn check_os_notification_permission(store: ClientStore) {
         spawn_app(async move {
-            let perm = nsh_core::prelude::notification_permission().await;
-            match perm {
-                nsh_core::notifications::NotificationPermission::Denied => {
+            use nsh_core::notifications::NotificationPermission as Perm;
+            match nsh_core::prelude::notification_permission().await {
+                Perm::Denied => {
                     store.notification_permission_denied.set(true);
                 }
-                nsh_core::notifications::NotificationPermission::Granted => {
+                Perm::Granted => {
+                    store.notification_permission_denied.set(false);
+                }
+                _ => {}
+            }
+        });
+    }
+    pub fn ensure_os_notification_permission(store: ClientStore) {
+        if !store.desktop_notifications_enabled.get_untracked() {
+            return;
+        }
+        // On Web (`wasm32`), browsers block or penalize non-user-gesture `Notification.requestPermission()`
+        // calls on startup/login; only perform a passive read-only status sync there.
+        #[cfg(target_arch = "wasm32")]
+        {
+            check_os_notification_permission(store);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        spawn_app(async move {
+            use nsh_core::notifications::NotificationPermission as Perm;
+            let mut perm = nsh_core::prelude::notification_permission().await;
+            if perm == Perm::Default && store.desktop_notifications_enabled.get_untracked() {
+                perm = nsh_core::prelude::request_notification_permission().await;
+            }
+            match perm {
+                Perm::Denied => {
+                    store.notification_permission_denied.set(true);
+                }
+                Perm::Granted => {
                     store.notification_permission_denied.set(false);
                 }
                 _ => {}
@@ -2053,7 +2189,8 @@ compact_items! {
                     let mut notify_map = HashMap::new();
                     for p in prefs {
                         if store.channel_purge_seq.with(|m| m.get(&p.channel_id).copied().unwrap_or(0) <= req_seq) {
-                            store.record_channel_notify_level(p.channel_id, p.notify_level.clone(), false);
+                            let is_dm = p.kind == "direct" || p.kind == "dm";
+                            store.record_channel_notify_level(p.channel_id, p.notify_level.clone(), is_dm);
                             if p.notify_level != "inherit" && !store.is_channel_currently_purged(p.channel_id) {
                                 notify_map.insert(p.channel_id, p.notify_level);
                             }
@@ -2086,6 +2223,7 @@ compact_items! {
             if current_session_generation() != sgen || store.current_user_id.get_untracked() != me_id { return; }
             batch(|| {
                 if let Ok(resp) = pref_res {
+                    store.preferences_authoritative.replace(true);
                     crate::local_cache::cache_user_preferences_json(resp.data.clone());
                     apply_fetched_prefs(store, &resp.data);
                 }
@@ -2094,12 +2232,17 @@ compact_items! {
                     && !store.is_workspace_revoked_since(ws_id, req_seq)
                     && store.workspaces.with_untracked(|ws| ws.iter().any(|w| w.id == ws_id))
                 {
-                    let map: HashMap<Uuid, String> = prefs
-                        .into_iter()
-                        .filter(|p| store.channel_purge_seq.with(|m| m.get(&p.channel_id).copied().unwrap_or(0) <= req_seq))
-                        .map(|p| (p.channel_id, p.notify_level))
-                        .collect();
+                    let mut map: HashMap<Uuid, String> = HashMap::new();
                     let in_flight: HashSet<Uuid> = store.channel_notify_sync.with(|m| m.keys().copied().collect());
+                    for p in prefs {
+                        if store.channel_purge_seq.with(|m| m.get(&p.channel_id).copied().unwrap_or(0) <= req_seq) {
+                            let is_dm = p.kind == "direct" || p.kind == "dm";
+                            if !in_flight.contains(&p.channel_id) {
+                                store.record_channel_notify_level(p.channel_id, p.notify_level.clone(), is_dm);
+                            }
+                            map.insert(p.channel_id, p.notify_level);
+                        }
+                    }
                     if store.channels.with_untracked(|chs| {
                         chs.iter().any(|c| {
                             !in_flight.contains(&c.id)
@@ -2264,6 +2407,7 @@ compact_items! {
         spawn_app(async move {
             match authed_request(store, "PATCH", "/v1/me/preferences", Some(payload)).await {
                 Ok(_) if current_session_generation() == sgen && store.current_user_id.get_untracked() == me_id => {
+                    store.preferences_authoritative.replace(true);
                     batch(|| {
                         store.set_current_user_status_parts_local(em, tx, eff_exp);
                         store.status_editor_busy.set(false);
@@ -2271,6 +2415,7 @@ compact_items! {
                         store.status_draft_expiry_key.set(String::new());
                         store.close_overlay_if(|ov| matches!(ov, ActiveOverlay::CustomStatusSheet));
                     });
+                    crate::local_cache::cache_user_preferences_json(build_preferences_payload(store));
                     store.toast_ok(toast_key);
                 }
                 Err(e) if current_session_generation() == sgen && store.current_user_id.get_untracked() == me_id => {
@@ -2327,6 +2472,7 @@ compact_items! {
             return Some((next_val, latest_gen));
         }
         store.dm_consent_inflight.replace(false);
+        store.dm_consent_inflight_sgen.replace(None);
         if !ok {
             let confirmed = store.dm_consent_confirmed.with(|c| c.unwrap_or(!sent_val));
             let cur_ui = store.privacy_export_dm_consent.get_untracked();
@@ -2342,6 +2488,7 @@ compact_items! {
     /// serializes rapid toggles in-order (at most 1 PATCH in flight), and reconciles
     /// strictly against the latest user intent & server-confirmed value (#12, M4).
     pub fn set_export_dm_consent(store: ClientStore, next: bool) {
+        store.preferences_authoritative.replace(true);
         let prev = store.privacy_export_dm_consent.get_untracked();
         if store.dm_consent_confirmed.with(|v| v.is_none()) {
             store.dm_consent_confirmed.replace(Some(prev));
@@ -2360,11 +2507,14 @@ compact_items! {
             store.dm_consent_desired.replace(None);
             return;
         }
-        if store.dm_consent_inflight.with(|f| *f) {
+        let sgen = current_session_generation();
+        if store.dm_consent_inflight.with(|f| *f)
+            && store.dm_consent_inflight_sgen.with(|g| *g == Some(sgen))
+        {
             return;
         }
         store.dm_consent_inflight.replace(true);
-        let sgen = current_session_generation();
+        store.dm_consent_inflight_sgen.replace(Some(sgen));
         let me_id = store.current_user_id.get_untracked();
         let first_val = store.dm_consent_desired.with(Option::take).unwrap_or(next);
         spawn_app(async move {
@@ -2381,7 +2531,10 @@ compact_items! {
                 if current_session_generation() != sgen
                     || store.current_user_id.get_untracked() != me_id
                 {
-                    store.dm_consent_inflight.replace(false);
+                    if store.dm_consent_inflight_sgen.with(|g| *g == Some(sgen)) {
+                        store.dm_consent_inflight.replace(false);
+                        store.dm_consent_inflight_sgen.replace(None);
+                    }
                     return;
                 }
                 let ok = res.is_ok();
@@ -2402,6 +2555,7 @@ compact_items! {
         });
     }
     pub fn sync_preferences(store: ClientStore) {
+        store.preferences_authoritative.replace(true);
         if !store.is_live_connected_untracked() { return; }
         if let Some(me_id) = store.current_user_id.get_untracked() {
             let (em, tx, exp) = match store.active_user_status_untracked() {
@@ -2412,22 +2566,40 @@ compact_items! {
                 update_vec_item(store.members, |m| m.id == me_id, |m| { m.status_emoji = em.clone(); m.status_text = tx.clone(); m.status_expires_at = exp; });
             }
         }
+        crate::local_cache::cache_user_preferences_json(build_preferences_payload(store));
         let sgen = current_session_generation();
         let sync_gen = store.pref_sync_gen.with(|g| { *g = g.wrapping_add(1); *g });
-        if store.pref_sync_inflight.with(|f| *f) { store.pref_sync_pending.replace(true); return; }
+        if store.pref_sync_inflight.with(|slot| *slot == Some(sgen)) {
+            store.pref_sync_pending.replace(true);
+            return;
+        }
         spawn_app(async move {
             timer(Duration::from_millis(300)).await;
             if current_session_generation() != sgen || store.pref_sync_gen.with(|g| *g != sync_gen) { return; }
-            let acquired = store.pref_sync_inflight.with(|flag| if *flag { store.pref_sync_pending.replace(true); false } else { *flag = true; true });
+            let acquired = store.pref_sync_inflight.with(|slot| {
+                if *slot == Some(sgen) {
+                    store.pref_sync_pending.replace(true);
+                    false
+                } else {
+                    *slot = Some(sgen);
+                    true
+                }
+            });
             if !acquired { return; }
             loop {
                 store.pref_sync_pending.replace(false);
                 if current_session_generation() != sgen || !store.is_live_connected_untracked() { break; }
-                let _ = authed_request(store, "PATCH", "/v1/me/preferences", Some(build_preferences_payload(store))).await;
-                if !store.pref_sync_pending.with(|p| *p) { break; }
+                let payload = build_preferences_payload(store);
+                crate::local_cache::cache_user_preferences_json(payload.clone());
+                let _ = authed_request(store, "PATCH", "/v1/me/preferences", Some(payload)).await;
+                if current_session_generation() != sgen || !store.pref_sync_pending.with(|p| *p) { break; }
                 timer(Duration::from_millis(250)).await;
             }
-            store.pref_sync_inflight.replace(false);
+            store.pref_sync_inflight.with(|slot| {
+                if *slot == Some(sgen) {
+                    *slot = None;
+                }
+            });
         });
     }
 
@@ -4297,9 +4469,10 @@ compact_items! {
         let Some(bearer) = store.access_token.get_untracked() else {
             return UnfurlImageFetchOutcome::TransientError;
         };
+        let req_url = resolve_backend_url(base_url, remote_path.to_string());
         let bytes = match fetch_authed_bytes_bounded_with_status(
             base_url,
-            resolve_backend_url(base_url, remote_path.to_string()),
+            req_url.clone(),
             Some(bearer),
             HttpCache::Default,
             2 * 1024 * 1024,
@@ -4308,6 +4481,33 @@ compact_items! {
         .await
         {
             Ok(b) => b,
+            Err(401) if valid() && refresh_session_single_flight(store).await.is_ok() => {
+                if !valid() {
+                    return UnfurlImageFetchOutcome::TransientError;
+                }
+                let Some(fresh_bearer) = store.access_token.get_untracked() else {
+                    return UnfurlImageFetchOutcome::TransientError;
+                };
+                match fetch_authed_bytes_bounded_with_status(
+                    base_url,
+                    req_url,
+                    Some(fresh_bearer),
+                    HttpCache::Default,
+                    2 * 1024 * 1024,
+                    false,
+                )
+                .await
+                {
+                    Ok(b) => b,
+                    Err(status) => {
+                        return if matches!(status, 400 | 404 | 410 | 413 | 415) {
+                            UnfurlImageFetchOutcome::PermanentMiss
+                        } else {
+                            UnfurlImageFetchOutcome::TransientError
+                        };
+                    }
+                }
+            }
             Err(status) => {
                 return if matches!(status, 400 | 404 | 410 | 413 | 415) {
                     UnfurlImageFetchOutcome::PermanentMiss
@@ -6194,7 +6394,6 @@ compact_items! {
             store.is_live_connected_untracked()
                 && current_session_generation() == sgen
                 && store.current_user_id.get_untracked() == Some(me_id)
-                && store.active_workspace_id.get_untracked() == ws_id
         };
         batch(|| {
             store.avatar_picker_busy.set(true);
@@ -6289,7 +6488,6 @@ compact_items! {
             store.is_live_connected_untracked()
                 && current_session_generation() == sgen
                 && store.current_user_id.get_untracked() == Some(me_id)
-                && store.active_workspace_id.get_untracked() == ws_id
         };
         let (zoom, px, py, turns) = (
             store.avatar_crop_zoom.get_untracked(),
@@ -6800,6 +6998,10 @@ compact_items! {
     const WEB_MEDIA_CACHE_NAME: &str = "oarchat-media-v1";
     #[cfg(target_arch = "wasm32")]
     const WEB_MEDIA_CACHE_MAX_ENTRY_BYTES: usize = 16 * 1024 * 1024;
+    #[cfg(target_arch = "wasm32")]
+    const WEB_MEDIA_CACHE_MAX_ENTRIES: usize = 256;
+    #[cfg(target_arch = "wasm32")]
+    const WEB_MEDIA_CACHE_MAX_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
 
     #[cfg(target_arch = "wasm32")]
     fn web_media_cache_url(owner_uid: Uuid, origin: &str, cache_key: &str) -> Option<String> {
@@ -6858,6 +7060,76 @@ compact_items! {
     }
 
     #[cfg(target_arch = "wasm32")]
+    async fn web_media_cache_response_len(resp: &web_sys::Response) -> u64 {
+        use wasm_bindgen::JsCast as _;
+        if let Some(len) = resp
+            .headers()
+            .get("content-length")
+            .ok()
+            .flatten()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+        {
+            return len;
+        }
+        if let Ok(blob_p) = resp.blob()
+            && let Ok(blob_val) = crate::media::await_js_promise(blob_p).await
+            && let Ok(blob) = blob_val.dyn_into::<web_sys::Blob>()
+        {
+            return blob.size().max(0.0) as u64;
+        }
+        0
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    async fn web_media_cache_prune(cache: &web_sys::Cache) {
+        use wasm_bindgen::JsCast as _;
+        let Ok(keys_val) = crate::media::await_js_promise(cache.keys()).await else {
+            return;
+        };
+        let arr = js_sys::Array::from(&keys_val);
+        let len = arr.length() as usize;
+        if len <= 16 {
+            return;
+        }
+        let perf = web_sys::window().and_then(|w| w.performance());
+        let mut t0 = perf.as_ref().map_or(0.0, |p| p.now());
+        let mut entries: Vec<(web_sys::Request, u64)> = Vec::with_capacity(len);
+        let mut total_bytes: u64 = 0;
+        for req_val in arr.iter() {
+            let Ok(req) = req_val.dyn_into::<web_sys::Request>() else {
+                continue;
+            };
+            let entry_len = if let Ok(resp_val) =
+                crate::media::await_js_promise(cache.match_with_request(&req)).await
+                && let Ok(resp) = resp_val.dyn_into::<web_sys::Response>()
+            {
+                web_media_cache_response_len(&resp).await
+            } else {
+                0
+            };
+            total_bytes = total_bytes.saturating_add(entry_len);
+            entries.push((req, entry_len));
+            if let Some(ref p) = perf
+                && p.now() - t0 >= 3.5
+            {
+                nsh_core::prelude::next_frame().await;
+                t0 = p.now();
+            }
+        }
+        let mut remaining = entries.len();
+        for (req, entry_len) in entries {
+            if remaining <= WEB_MEDIA_CACHE_MAX_ENTRIES
+                && total_bytes <= WEB_MEDIA_CACHE_MAX_TOTAL_BYTES
+            {
+                break;
+            }
+            let _ = crate::media::await_js_promise(cache.delete_with_request(&req)).await;
+            remaining = remaining.saturating_sub(1);
+            total_bytes = total_bytes.saturating_sub(entry_len);
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
     pub(crate) async fn web_media_cache_write(
         owner_uid: Uuid,
         origin: &str,
@@ -6878,6 +7150,7 @@ compact_items! {
             return;
         };
         let _ = headers.set("Content-Type", mime);
+        let _ = headers.set("Content-Length", &bytes.len().to_string());
         let _ = headers.set("Cache-Control", "private, max-age=2592000, immutable");
         let init = web_sys::ResponseInit::new();
         init.set_status(200);
@@ -6888,6 +7161,7 @@ compact_items! {
             return;
         };
         let _ = crate::media::await_js_promise(cache.put_with_str(&url, &resp)).await;
+        web_media_cache_prune(&cache).await;
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -7052,14 +7326,12 @@ compact_items! {
     pub(crate) type CachedImageRead = (String, usize, Option<(u32, u32)>);
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn read_img_media_cache_in(
+    pub(crate) fn read_img_media_cache_raw_in(
         root: &std::path::Path,
         owner_uid: Uuid,
         origin: &str,
         cache_key: &str,
-        fallback_mime: &str,
-        probe_dims: bool,
-    ) -> Option<CachedImageRead> {
+    ) -> Option<(Vec<u8>, &'static str)> {
         if !is_safe_cache_key(cache_key)
             || !ensure_media_cache_owner_in(root, owner_uid, origin, false)
         {
@@ -7079,15 +7351,36 @@ compact_items! {
         if bytes.is_empty() || bytes.len() > IMG_CACHE_MAX_ENTRY_BYTES {
             return None;
         }
-        let mime = crate::media::detect_mime_from_magic_bytes(&bytes)
-            .or_else(|| {
-                fallback_mime
-                    .to_ascii_lowercase()
-                    .starts_with("image/")
-                    .then_some(fallback_mime)
-            })
-            .unwrap_or("image/png");
+        let Some(mime) = oarchat_ui::detect_safe_raster_image_mime(&bytes) else {
+            let _ = std::fs::remove_file(&path);
+            return None;
+        };
         touch_mtime_if_stale(&path);
+        Some((bytes, mime))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn read_img_media_cache_raw_with_root(
+        engine_data_dir: Option<&std::path::Path>,
+        owner_uid: Uuid,
+        origin: &str,
+        cache_key: &str,
+    ) -> Option<(Vec<u8>, &'static str)> {
+        let root = private_user_cache_root(engine_data_dir).ok()?;
+        read_img_media_cache_raw_in(&root, owner_uid, origin, cache_key)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn read_img_media_cache_in(
+        root: &std::path::Path,
+        owner_uid: Uuid,
+        origin: &str,
+        cache_key: &str,
+        fallback_mime: &str,
+        probe_dims: bool,
+    ) -> Option<CachedImageRead> {
+        let _ = fallback_mime;
+        let (bytes, mime) = read_img_media_cache_raw_in(root, owner_uid, origin, cache_key)?;
         let dims = probe_dims
             .then(|| crate::link_preview::probe_image_dimensions(&bytes))
             .flatten();
@@ -7345,6 +7638,24 @@ compact_items! {
         }
     }
 
+    /// Offloads staged handoff file and UUID parent directory cleanup off the Engine thread.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn spawn_remove_staged_handoff_file(path: std::path::PathBuf) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            spawn_app(async move {
+                let _ = nsh_core::prelude::blocking(move || {
+                    remove_staged_handoff_file(&path);
+                })
+                .await;
+            });
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = path;
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn prune_handoff_dir(dir: &std::path::Path, keep: Option<&std::path::Path>) {
         let now = std::time::SystemTime::now();
@@ -7467,7 +7778,7 @@ compact_items! {
                 if current_session_generation() != sgen {
                     return;
                 }
-                let _ = nsh_core::prelude::blocking(move || {
+                let evicted_av_ids = nsh_core::prelude::blocking(move || {
                     if is_img && bytes.len() <= IMG_CACHE_MAX_ENTRY_BYTES {
                         let orig_key = file_img_cache_key(file_id, "original");
                         let _ = write_img_media_cache_with_root(
@@ -7487,18 +7798,29 @@ compact_items! {
                                 &bytes,
                             );
                         }
+                        Vec::new()
                     } else if is_av {
-                        let _ = write_av_media_cache_file_with_root(
+                        write_av_media_cache_file_with_root(
                             engine_data_dir.as_deref(),
                             owner_uid,
                             &norm_origin,
                             file_id,
                             &eff_mime,
                             &bytes,
-                        );
+                        )
+                        .map_or_else(Vec::new, |(_, evicted)| evicted)
+                    } else {
+                        Vec::new()
                     }
                 })
-                .await;
+                .await
+                .unwrap_or_default();
+                if !evicted_av_ids.is_empty() && current_session_generation() == sgen {
+                    store.resolved_file_urls.retain_with(
+                        |(fid, _), _| !evicted_av_ids.contains(fid),
+                        |old| crate::state::revoke_blob_url_if_needed(old.as_str()),
+                    );
+                }
             });
         }
         #[cfg(target_arch = "wasm32")]
@@ -7560,6 +7882,8 @@ compact_items! {
             return 0;
         };
         let arr = js_sys::Array::from(&keys_val);
+        let perf = web_sys::window().and_then(|w| w.performance());
+        let mut t0 = perf.as_ref().map_or(0.0, |p| p.now());
         let mut total: u64 = 0;
         for req_val in arr.iter().take(512) {
             let Ok(req) = req_val.dyn_into::<web_sys::Request>() else {
@@ -7572,10 +7896,12 @@ compact_items! {
             let Ok(resp) = resp_val.dyn_into::<web_sys::Response>() else {
                 continue;
             };
-            if let Ok(ab_p) = resp.array_buffer()
-                && let Ok(ab) = crate::media::await_js_promise(ab_p).await
+            total = total.saturating_add(web_media_cache_response_len(&resp).await);
+            if let Some(ref p) = perf
+                && p.now() - t0 >= 3.5
             {
-                total = total.saturating_add(js_sys::Uint8Array::new(&ab).byte_length() as u64);
+                nsh_core::prelude::next_frame().await;
+                t0 = p.now();
             }
         }
         total
@@ -7720,6 +8046,7 @@ compact_items! {
     }
 
     /// Verifies that a local `file://` URL still points to an existing regular file on disk.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn file_url_exists_on_disk(url: &str) -> bool {
         #[cfg(target_arch = "wasm32")]
         {
@@ -8417,7 +8744,7 @@ compact_items! {
         expected_uid: Option<Uuid>,
     ) -> bool {
         if !is_same_live_session(store, expected_sgen, expected_uid) {
-            remove_staged_handoff_file(&staged_path);
+            spawn_remove_staged_handoff_file(staged_path);
             return false;
         }
         let safe_name = sanitize_download_filename(&filename, fallback_id);
@@ -8429,7 +8756,7 @@ compact_items! {
                 match nsh_core::prelude::pick_save_path(dialog).await {
                     Ok(Some(chosen)) => (chosen, true),
                     Ok(None) => {
-                        remove_staged_handoff_file(&staged_path);
+                        spawn_remove_staged_handoff_file(staged_path);
                         return false;
                     }
                     Err(_) => (
@@ -8441,7 +8768,7 @@ compact_items! {
                     ),
                 };
             if !is_same_live_session(store, expected_sgen, expected_uid) {
-                remove_staged_handoff_file(&staged_path);
+                spawn_remove_staged_handoff_file(staged_path);
                 return false;
             }
             let saved = nsh_core::prelude::blocking(move || -> Result<std::path::PathBuf, String> {
@@ -8497,19 +8824,19 @@ compact_items! {
                 .await
                 .unwrap_or(oarchat_nshm::NativeShareResult::Unavailable);
             if !is_same_live_session(store, expected_sgen, expected_uid) {
-                remove_staged_handoff_file(&staged_path);
+                spawn_remove_staged_handoff_file(staged_path);
                 return false;
             }
             match res {
                 oarchat_nshm::NativeShareResult::SavedToDownloads => {
-                    remove_staged_handoff_file(&staged_path);
+                    spawn_remove_staged_handoff_file(staged_path);
                     true
                 }
                 // Picker/share sheet is now reading the staged file asynchronously; keep it
                 // intact until `prune_handoff_dir` TTL reclaims it, and avoid premature toast.
                 oarchat_nshm::NativeShareResult::Presented => false,
                 _ => {
-                    remove_staged_handoff_file(&staged_path);
+                    spawn_remove_staged_handoff_file(staged_path);
                     store.toast_err("downloadErrWriteFailed");
                     false
                 }
@@ -8755,7 +9082,7 @@ compact_items! {
                     }
                 };
                 if !is_same_live_session(store, sgen, expected_uid) {
-                    remove_staged_handoff_file(&staged_path);
+                    spawn_remove_staged_handoff_file(staged_path);
                     clear_dl();
                     return;
                 }
@@ -8778,19 +9105,19 @@ compact_items! {
                             .await
                             .unwrap_or(oarchat_nshm::NativeShareResult::Unavailable);
                         if !is_same_live_session(store, sgen, expected_uid) {
-                            remove_staged_handoff_file(&staged_path);
+                            spawn_remove_staged_handoff_file(staged_path);
                             clear_dl();
                             return;
                         }
                         match res {
                             oarchat_nshm::NativeShareResult::SavedToPhotos => {
-                                remove_staged_handoff_file(&staged_path);
+                                spawn_remove_staged_handoff_file(staged_path);
                                 clear_dl();
                                 store.toast_ok("mediaSavedToPhotosToast");
                                 return;
                             }
                             oarchat_nshm::NativeShareResult::PermissionDenied => {
-                                remove_staged_handoff_file(&staged_path);
+                                spawn_remove_staged_handoff_file(staged_path);
                                 clear_dl();
                                 store.toast_err("mediaPhotosPermissionDeniedToast");
                                 return;
@@ -8809,7 +9136,7 @@ compact_items! {
                                     .unwrap_or(oarchat_nshm::NativeShareResult::Unavailable);
                                 clear_dl();
                                 if !matches!(sr, oarchat_nshm::NativeShareResult::Presented) {
-                                    remove_staged_handoff_file(&staged_path);
+                                    spawn_remove_staged_handoff_file(staged_path);
                                     if is_same_live_session(store, sgen, expected_uid) {
                                         store.toast_err("downloadErrWriteFailed");
                                     }
@@ -9051,7 +9378,7 @@ compact_items! {
                     }
                 };
                 if !is_same_live_session(store, sgen, expected_uid) {
-                    remove_staged_handoff_file(&path);
+                    spawn_remove_staged_handoff_file(path);
                     clear_dl();
                     return;
                 }
@@ -9064,13 +9391,13 @@ compact_items! {
                     .unwrap_or(oarchat_nshm::NativeShareResult::Unavailable);
                 clear_dl();
                 if !is_same_live_session(store, sgen, expected_uid) {
-                    remove_staged_handoff_file(&path);
+                    spawn_remove_staged_handoff_file(path);
                     return;
                 }
                 match res {
                     oarchat_nshm::NativeShareResult::Presented => {}
                     oarchat_nshm::NativeShareResult::Unavailable => {
-                        remove_staged_handoff_file(&path);
+                        spawn_remove_staged_handoff_file(path);
                         store.overlay.set(Some(ActiveOverlay::ForwardAttachment {
                             file_id,
                             name: eff_name,
@@ -9087,7 +9414,7 @@ compact_items! {
                         {
                             return;
                         }
-                        remove_staged_handoff_file(&path);
+                        spawn_remove_staged_handoff_file(path);
                         store.toast_err("mediaShareFailedToast");
                     }
                 }
@@ -9281,7 +9608,7 @@ compact_items! {
                     }
                 };
                 if !is_same_live_session(store, sgen, expected_uid) {
-                    remove_staged_handoff_file(&path);
+                    spawn_remove_staged_handoff_file(path);
                     clear_dl();
                     return;
                 }
@@ -9310,7 +9637,7 @@ compact_items! {
                     return;
                 }
                 if !is_same_live_session(store, sgen, expected_uid) {
-                    remove_staged_handoff_file(&path);
+                    spawn_remove_staged_handoff_file(path);
                     clear_dl();
                     return;
                 }
@@ -9323,7 +9650,7 @@ compact_items! {
                     .unwrap_or(oarchat_nshm::NativeShareResult::Unavailable);
                 clear_dl();
                 if !matches!(res, oarchat_nshm::NativeShareResult::Presented) {
-                    remove_staged_handoff_file(&path);
+                    spawn_remove_staged_handoff_file(path);
                     if is_same_live_session(store, sgen, expected_uid) {
                         store.toast_err("mediaNoLocalAppToast");
                     }
@@ -9410,7 +9737,7 @@ compact_items! {
             }
         });
     }
-    /// Maximum raw raster image size allowed for in-memory Base64 clipboard copy (20 MiB).
+    /// Maximum raw raster image size allowed for in-memory clipboard copy (20 MiB).
     pub(crate) const MAX_CLIPBOARD_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
 
     pub(crate) fn exceeds_clipboard_data_uri_limit(uri: &str) -> bool {
@@ -9418,6 +9745,90 @@ compact_items! {
             let trimmed_len = b64.trim_end_matches('=').len() as u64;
             trimmed_len.saturating_mul(3) / 4 > MAX_CLIPBOARD_IMAGE_BYTES
         })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    enum ClipboardImageFetchErr {
+        TooLarge,
+        Failed,
+    }
+
+    /// Downloads original image bytes directly into memory (bounded to `MAX_CLIPBOARD_IMAGE_BYTES`)
+    /// without staging a throwaway temporary file on disk, so clipboard copy completes with minimal
+    /// latency and can immediately warm both the persistent disk `img-cache` and RAM cache.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn fetch_original_image_bytes_native(
+        store: ClientStore,
+        file_id: Uuid,
+        expected_sgen: u64,
+        expected_uid: Option<Uuid>,
+    ) -> Result<(Vec<u8>, String), ClipboardImageFetchErr> {
+        let base_url = store.api_base_url.get_untracked();
+        let (_, known_mime, _, _, _, _) = store.resolve_known_file_meta(file_id, None, None);
+        let resp = authed_request_typed::<FileDownloadUrlResponse>(
+            store,
+            "GET",
+            &format!("/v1/files/{file_id}/download-url?variant=original"),
+            None,
+        )
+        .await
+        .map_err(|_| ClipboardImageFetchErr::Failed)?;
+        if !is_same_live_session(store, expected_sgen, expected_uid) {
+            return Err(ClipboardImageFetchErr::Failed);
+        }
+        let max_bytes = MAX_CLIPBOARD_IMAGE_BYTES as usize;
+        let mut downloaded: Option<Vec<u8>> = None;
+        if let Some(trimmed) = resp
+            .direct_url
+            .map(|d| d.trim().to_string())
+            .filter(|d| is_allowed_external_url(d, &base_url))
+        {
+            match fetch_authed_bytes_bounded_with_status(
+                &base_url,
+                trimmed,
+                None,
+                HttpCache::Default,
+                max_bytes,
+                false,
+            )
+            .await
+            {
+                Ok(b) if !b.is_empty() => downloaded = Some(b),
+                Err(413) => return Err(ClipboardImageFetchErr::TooLarge),
+                _ => {}
+            }
+        }
+        if downloaded.is_none() {
+            if !is_same_live_session(store, expected_sgen, expected_uid) {
+                return Err(ClipboardImageFetchErr::Failed);
+            }
+            let fb = resolve_backend_url(&base_url, resp.fallback_url);
+            match fetch_authed_bytes_bounded_with_refresh(
+                store,
+                &base_url,
+                fb,
+                HttpCache::Default,
+                max_bytes,
+            )
+            .await
+            {
+                Ok(b) if !b.is_empty() => downloaded = Some(b),
+                Err(413) => return Err(ClipboardImageFetchErr::TooLarge),
+                _ => return Err(ClipboardImageFetchErr::Failed),
+            }
+        }
+        let bytes = downloaded.ok_or(ClipboardImageFetchErr::Failed)?;
+        if (bytes.len() as u64) > MAX_CLIPBOARD_IMAGE_BYTES {
+            return Err(ClipboardImageFetchErr::TooLarge);
+        }
+        let eff_mime = oarchat_ui::detect_safe_raster_image_mime(&bytes)
+            .map(str::to_string)
+            .or_else(|| {
+                (!known_mime.trim().is_empty() && known_mime.starts_with("image/"))
+                    .then_some(known_mime)
+            })
+            .unwrap_or_else(|| "image/png".to_string());
+        Ok((bytes, eff_mime))
     }
 
     pub fn copy_image_to_clipboard(
@@ -9429,35 +9840,171 @@ compact_items! {
             store.toast_warn("mediaForwardNotConnectedToast");
             return;
         }
-        #[cfg(target_os = "android")]
+        if let Some(fid) = file_id
+            && store.files_downloading_ids.with_untracked(|s| s.contains(&fid))
         {
-            if let Some(fid) = file_id
-                && store.files_downloading_ids.with_untracked(|s| s.contains(&fid))
-            {
-                return;
-            }
-            // NSH 0.10.1's `set_clipboard_image` is a no-op on Android; use our verified
-            // `FileProvider` + `ClipData.newUri` + `ClipboardManager.setPrimaryClip` bridge.
-            let cached_uri = file_id
-                .and_then(|id| {
-                    store
-                        .resolved_file_urls
-                        .get_untracked(&(id, MediaVariant::Original))
-                })
-                .filter(|u| u.starts_with("data:image/"))
-                .or_else(|| fallback_url.filter(|u| u.starts_with("data:image/")));
-            if let Some(ref uri) = cached_uri
-                && exceeds_clipboard_data_uri_limit(uri.as_str())
-            {
+            return;
+        }
+        let ram_uri = file_id
+            .and_then(|id| {
+                store
+                    .resolved_file_urls
+                    .get_untracked(&(id, MediaVariant::Original))
+            })
+            .filter(|u| u.starts_with("data:image/"))
+            .or_else(|| fallback_url.filter(|u| u.starts_with("data:image/")));
+        if let Some(ref uri) = ram_uri
+            && exceeds_clipboard_data_uri_limit(uri.as_str())
+        {
+            store.toast_err("mediaCopyImageTooLargeToast");
+            return;
+        }
+        if ram_uri.is_none()
+            && let Some(fid) = file_id
+        {
+            let (_, _, known_size, _, _, _) = store.resolve_known_file_meta(fid, None, None);
+            if known_size > MAX_CLIPBOARD_IMAGE_BYTES {
                 store.toast_err("mediaCopyImageTooLargeToast");
                 return;
             }
-            if !store.is_live_connected_untracked() && cached_uri.is_none() {
+        }
+
+        // Synchronous ultra-fast path for non-Apple/non-Android targets (Windows, Linux, Web,
+        // and headless tests) when a non-WebP original `data:image/` URI is already in RAM.
+        // Preserves synchronous user-gesture activation on Web browsers as well.
+        #[cfg(any(
+            test,
+            target_arch = "wasm32",
+            not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+        ))]
+        if let Some(ref uri) = ram_uri
+            && !uri.as_str().starts_with("data:image/webp")
+        {
+            nsh_core::prelude::set_clipboard_image(uri.as_str());
+            store.toast_ok("mediaImageCopiedToast");
+            return;
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            let live_connected = store.is_live_connected_untracked();
+            if !live_connected && ram_uri.is_none() && file_id.is_none() {
                 store.toast_ok("mediaImageCopiedToast");
                 return;
             }
             let sgen = current_session_generation();
             let expected_uid = store.current_user_id.get_untracked();
+            let norm_origin = crate::state::normalize_api_origin(&store.api_base_url.get_untracked());
+            if let Some(fid) = file_id {
+                store.files_downloading_ids.update(|s| {
+                    s.insert(fid);
+                });
+            }
+            spawn_app(async move {
+                let clear_dl = || {
+                    if let Some(fid) = file_id
+                        && current_session_generation() == sgen
+                    {
+                        store.files_downloading_ids.update(|s| {
+                            s.remove(&fid);
+                        });
+                    }
+                };
+                // Tier 0/1: RAM WebP or persistent Web Cache Storage hit (zero network).
+                let mut resolved_bytes: Option<(Vec<u8>, String)> = ram_uri
+                    .as_ref()
+                    .and_then(|u| crate::media::decode_image_data_uri(u.as_str()));
+                if resolved_bytes.is_none()
+                    && let (Some(fid), Some(uid)) = (file_id, expected_uid)
+                    && !norm_origin.is_empty()
+                {
+                    let cache_key = file_img_cache_key(fid, "original");
+                    if let Some((bytes, mime_opt)) =
+                        web_media_cache_read(uid, &norm_origin, &cache_key).await
+                    {
+                        let mime = mime_opt
+                            .filter(|m| m.starts_with("image/"))
+                            .unwrap_or_else(|| "image/png".to_string());
+                        resolved_bytes = Some((bytes, mime));
+                    }
+                }
+                if resolved_bytes.is_none() {
+                    if !live_connected {
+                        clear_dl();
+                        if !store.live_mode.get_untracked()
+                            || is_same_live_session(store, sgen, expected_uid)
+                        {
+                            store.toast_ok("mediaImageCopiedToast");
+                        }
+                        return;
+                    }
+                    let Some(fid) = file_id else {
+                        clear_dl();
+                        store.toast_err("mediaCopyImageFailedToast");
+                        return;
+                    };
+                    let Ok((_, eff_mime, bytes)) =
+                        fetch_original_file_bytes_wasm(store, fid, None, None).await
+                    else {
+                        clear_dl();
+                        if is_same_live_session(store, sgen, expected_uid) {
+                            store.toast_err("mediaCopyImageFailedToast");
+                        }
+                        return;
+                    };
+                    if let Some(uid) = expected_uid
+                        && !norm_origin.is_empty()
+                        && oarchat_ui::detect_safe_raster_image_mime(&bytes).is_some()
+                    {
+                        let cache_key = file_img_cache_key(fid, "original");
+                        web_media_cache_write(uid, &norm_origin, &cache_key, &eff_mime, &bytes)
+                            .await;
+                    }
+                    if is_same_live_session(store, sgen, expected_uid)
+                        && let Some(blob) = bytes_to_blob_object_url(&eff_mime, &bytes)
+                    {
+                        store.insert_resolved_file_url(
+                            fid,
+                            MediaVariant::Original,
+                            SharedString::from(blob),
+                        );
+                    }
+                    resolved_bytes = Some((bytes, eff_mime));
+                }
+                clear_dl();
+                if store.live_mode.get_untracked()
+                    && !is_same_live_session(store, sgen, expected_uid)
+                {
+                    return;
+                }
+                let Some((raw_bytes, raw_mime)) = resolved_bytes else {
+                    store.toast_err("mediaCopyImageFailedToast");
+                    return;
+                };
+                if (raw_bytes.len() as u64) > MAX_CLIPBOARD_IMAGE_BYTES {
+                    store.toast_err("mediaCopyImageTooLargeToast");
+                    return;
+                }
+                let Some((norm_bytes, norm_mime)) =
+                    crate::media::normalize_clipboard_image_bytes(raw_bytes, &raw_mime)
+                else {
+                    store.toast_err("mediaCopyImageFailedToast");
+                    return;
+                };
+                let uri =
+                    crate::media::bytes_to_data_uri_budgeted_wasm(norm_mime, &norm_bytes).await;
+                nsh_core::prelude::set_clipboard_image(uri);
+                store.toast_ok("mediaImageCopiedToast");
+            });
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let live_connected = store.is_live_connected_untracked();
+            let sgen = current_session_generation();
+            let expected_uid = store.current_user_id.get_untracked();
+            let norm_origin =
+                crate::state::normalize_api_origin(&store.api_base_url.get_untracked());
             let engine_data_dir = capture_engine_data_dir();
             if let Some(fid) = file_id {
                 store.files_downloading_ids.update(|s| {
@@ -9474,215 +10021,247 @@ compact_items! {
                         });
                     }
                 };
-                let staged_path = if let Some(uri) = cached_uri {
-                    let fid = file_id.unwrap_or_else(Uuid::new_v4);
-                    nsh_core::prelude::blocking(move || -> Option<std::path::PathBuf> {
-                        let (hdr, b64) = uri.split_once(',')?;
-                        let mime = hdr
-                            .strip_prefix("data:")
-                            .and_then(|s| s.split(';').next())
-                            .unwrap_or("image/png");
-                        let bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
-                        let dir = private_user_cache_dir("share", engine_data_dir.as_deref()).ok()?;
-                        let ext = infer_ext_from_mime(mime).unwrap_or("png");
+                // Tier 0/1 (zero network): read raw bytes straight from persistent `img-cache`
+                // on disk (fast OS page-cache hit, no Base64 round-trip) OR decode the RAM
+                // `data:image/` URI off the main thread.
+                let cached_bytes: Option<(Vec<u8>, String)> = {
+                    let ram_c = ram_uri.clone();
+                    let dir_c = engine_data_dir.clone();
+                    let orig_c = norm_origin.clone();
+                    nsh_core::prelude::blocking(move || {
+                        if let (Some(fid), Some(uid)) = (file_id, expected_uid)
+                            && !orig_c.is_empty()
+                        {
+                            let cache_key = file_img_cache_key(fid, "original");
+                            if let Some((b, m)) = read_img_media_cache_raw_with_root(
+                                dir_c.as_deref(),
+                                uid,
+                                &orig_c,
+                                &cache_key,
+                            ) {
+                                return Some((b, m.to_string()));
+                            }
+                        }
+                        ram_c
+                            .as_deref()
+                            .and_then(crate::media::decode_image_data_uri)
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                };
+
+                let (raw_bytes, raw_mime, from_network) = if let Some((b, m)) = cached_bytes {
+                    (b, m, false)
+                } else {
+                    if !live_connected {
+                        clear_dl();
+                        if !store.live_mode.get_untracked()
+                            || is_same_live_session(store, sgen, expected_uid)
+                        {
+                            store.toast_ok("mediaImageCopiedToast");
+                        }
+                        return;
+                    }
+                    let Some(fid) = file_id else {
+                        clear_dl();
+                        store.toast_err("mediaCopyImageFailedToast");
+                        return;
+                    };
+                    match fetch_original_image_bytes_native(store, fid, sgen, expected_uid).await {
+                        Ok((b, m)) => (b, m, true),
+                        Err(ClipboardImageFetchErr::TooLarge) => {
+                            clear_dl();
+                            if is_same_live_session(store, sgen, expected_uid) {
+                                store.toast_err("mediaCopyImageTooLargeToast");
+                            }
+                            return;
+                        }
+                        Err(ClipboardImageFetchErr::Failed) => {
+                            clear_dl();
+                            if is_same_live_session(store, sgen, expected_uid) {
+                                store.toast_err("mediaCopyImageFailedToast");
+                            }
+                            return;
+                        }
+                    }
+                };
+
+                if store.live_mode.get_untracked()
+                    && !is_same_live_session(store, sgen, expected_uid)
+                {
+                    clear_dl();
+                    return;
+                }
+                if (raw_bytes.len() as u64) > MAX_CLIPBOARD_IMAGE_BYTES {
+                    clear_dl();
+                    store.toast_err("mediaCopyImageTooLargeToast");
+                    return;
+                }
+
+                // Off-thread: persist network-fetched original into `img-cache`, prepare RAM
+                // cache URI when within budget, and normalize WebP -> universal PNG.
+                let dir_c = engine_data_dir.clone();
+                let orig_c = norm_origin.clone();
+                let prep = nsh_core::prelude::blocking(move || {
+                    let mut ram_cache_uri: Option<String> = None;
+                    if from_network
+                        && let Some(fid) = file_id
+                        && oarchat_ui::detect_safe_raster_image_mime(&raw_bytes).is_some()
+                    {
+                        if let Some(uid) = expected_uid
+                            && !orig_c.is_empty()
+                        {
+                            let cache_key = file_img_cache_key(fid, "original");
+                            let _ = write_img_media_cache_with_root(
+                                dir_c.as_deref(),
+                                uid,
+                                &orig_c,
+                                &cache_key,
+                                &raw_bytes,
+                            );
+                        }
+                        if raw_bytes.len() <= IMG_CACHE_MAX_ENTRY_BYTES {
+                            let uri = crate::media::bytes_to_data_uri(&raw_mime, &raw_bytes);
+                            ram_cache_uri = Some(uri);
+                        }
+                    }
+                    let (norm_bytes, norm_mime) =
+                        crate::media::normalize_clipboard_image_bytes(raw_bytes, &raw_mime)?;
+                    Some((norm_bytes, norm_mime, ram_cache_uri))
+                })
+                .await
+                .ok()
+                .flatten();
+
+                let Some((norm_bytes, norm_mime, ram_cache_uri)) = prep else {
+                    clear_dl();
+                    store.toast_err("mediaCopyImageFailedToast");
+                    return;
+                };
+                if let (Some(fid), Some(uri)) = (file_id, ram_cache_uri)
+                    && (!store.live_mode.get_untracked()
+                        || is_same_live_session(store, sgen, expected_uid))
+                {
+                    store.insert_resolved_file_url(
+                        fid,
+                        MediaVariant::Original,
+                        SharedString::from(uri),
+                    );
+                }
+
+                #[cfg(target_os = "android")]
+                {
+                    let fid_name = file_id.unwrap_or_else(Uuid::new_v4);
+                    let dir_s = engine_data_dir.clone();
+                    let staged = nsh_core::prelude::blocking(move || {
+                        let dir = private_user_cache_dir("share", dir_s.as_deref()).ok()?;
+                        let ext = infer_ext_from_mime(norm_mime).unwrap_or("png");
                         let (op_dir, p) =
-                            create_isolated_handoff_path(&dir, &format!("clip-{fid}.{ext}"))
+                            create_isolated_handoff_path(&dir, &format!("clip-{fid_name}.{ext}"))
                                 .ok()?;
-                        write_private_file_bytes(&p, &bytes).ok()?;
+                        write_private_file_bytes(&p, &norm_bytes).ok()?;
                         prune_handoff_dir(&dir, Some(op_dir.as_path()));
                         Some(p)
                     })
                     .await
                     .ok()
-                    .flatten()
-                } else if let Some(fid) = file_id {
-                    fetch_original_file_to_private_path(store, fid, None, None, sgen, expected_uid)
-                        .await
-                        .ok()
-                        .map(|(_, _, p)| p)
-                } else {
-                    None
-                };
-                if store.live_mode.get_untracked()
-                    && !is_same_live_session(store, sgen, expected_uid)
-                {
-                    if let Some(ref p) = staged_path {
-                        remove_staged_handoff_file(p);
-                    }
-                    clear_dl();
-                    return;
-                }
-                let Some(path) = staged_path else {
-                    clear_dl();
-                    store.toast_err("mediaCopyImageFailedToast");
-                    return;
-                };
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                oarchat_nshm::copy_local_image_to_clipboard(path, move |res| {
-                    let _ = tx.send(res);
-                });
-                let res = rx
-                    .await
-                    .unwrap_or(oarchat_nshm::NativeShareResult::Unavailable);
-                clear_dl();
-                if store.live_mode.get_untracked()
-                    && !is_same_live_session(store, sgen, expected_uid)
-                {
-                    return;
-                }
-                if matches!(res, oarchat_nshm::NativeShareResult::Presented) {
-                    store.toast_ok("mediaImageCopiedToast");
-                } else {
-                    store.toast_err("mediaCopyImageFailedToast");
-                }
-            });
-            return;
-        }
-        #[cfg(not(target_os = "android"))]
-        {
-            if let Some(id) = file_id
-                && let Some(cached) = store
-                    .resolved_file_urls
-                    .get_untracked(&(id, MediaVariant::Original))
-                && cached.starts_with("data:image/")
-            {
-                if exceeds_clipboard_data_uri_limit(cached.as_str()) {
-                    store.toast_err("mediaCopyImageTooLargeToast");
-                    return;
-                }
-                nsh_core::prelude::set_clipboard_image(cached.as_str());
-                store.toast_ok("mediaImageCopiedToast");
-                return;
-            }
-            if let Some(ref fb) = fallback_url
-                && fb.starts_with("data:image/")
-            {
-                if exceeds_clipboard_data_uri_limit(fb.as_str()) {
-                    store.toast_err("mediaCopyImageTooLargeToast");
-                    return;
-                }
-                nsh_core::prelude::set_clipboard_image(fb.as_str());
-                store.toast_ok("mediaImageCopiedToast");
-                return;
-            }
-            if let Some(fid) = file_id {
-                let (_, _, known_size, _, _, _) = store.resolve_known_file_meta(fid, None, None);
-                if known_size > MAX_CLIPBOARD_IMAGE_BYTES {
-                    store.toast_err("mediaCopyImageTooLargeToast");
-                    return;
-                }
-            }
-            if !store.is_live_connected_untracked() {
-                store.toast_ok("mediaImageCopiedToast");
-                return;
-            }
-            let Some(fid) = file_id else {
-                store.toast_err("mediaCopyImageFailedToast");
-                return;
-            };
-            if store.files_downloading_ids.with_untracked(|s| s.contains(&fid)) {
-                return;
-            }
-            let sgen = current_session_generation();
-            let expected_uid = store.current_user_id.get_untracked();
-            store.files_downloading_ids.update(|s| {
-                s.insert(fid);
-            });
-            spawn_app(async move {
-                let clear_dl = || {
-                    if current_session_generation() == sgen {
-                        store.files_downloading_ids.update(|s| {
-                            s.remove(&fid);
-                        });
-                    }
-                };
-                #[allow(dead_code)]
-                enum CopyImageOutcome {
-                    Ready(String),
-                    TooLarge,
-                    Failed,
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                let outcome = {
-                    let Ok((_, eff_mime, path)) = fetch_original_file_to_private_path(
-                        store,
-                        fid,
-                        None,
-                        None,
-                        sgen,
-                        expected_uid,
-                    )
-                    .await
-                    else {
-                        clear_dl();
-                        if is_same_live_session(store, sgen, expected_uid) {
-                            store.toast_err("mediaCopyImageFailedToast");
+                    .flatten();
+                    if store.live_mode.get_untracked()
+                        && !is_same_live_session(store, sgen, expected_uid)
+                    {
+                        if let Some(p) = staged {
+                            spawn_remove_staged_handoff_file(p);
                         }
+                        clear_dl();
+                        return;
+                    }
+                    let Some(path) = staged else {
+                        clear_dl();
+                        store.toast_err("mediaCopyImageFailedToast");
                         return;
                     };
-                    let copy_mime = if eff_mime.starts_with("image/") {
-                        eff_mime
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    oarchat_nshm::copy_local_image_to_clipboard(path, move |res| {
+                        let _ = tx.send(res);
+                    });
+                    let res = rx
+                        .await
+                        .unwrap_or(oarchat_nshm::NativeShareResult::Unavailable);
+                    clear_dl();
+                    if store.live_mode.get_untracked()
+                        && !is_same_live_session(store, sgen, expected_uid)
+                    {
+                        return;
+                    }
+                    if matches!(res, oarchat_nshm::NativeShareResult::Presented) {
+                        store.toast_ok("mediaImageCopiedToast");
                     } else {
-                        "image/png".to_string()
-                    };
-                    nsh_core::prelude::blocking(move || {
-                        let meta_len = std::fs::metadata(&path).map(|m| m.len()).ok();
-                        if meta_len.is_some_and(|len| len > MAX_CLIPBOARD_IMAGE_BYTES) {
-                            remove_staged_handoff_file(&path);
-                            return CopyImageOutcome::TooLarge;
+                        store.toast_err("mediaCopyImageFailedToast");
+                    }
+                }
+
+                #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test)))]
+                {
+                    let fallback_bytes = norm_bytes.clone();
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    oarchat_nshm::copy_image_bytes_to_clipboard(
+                        norm_bytes,
+                        norm_mime.to_string(),
+                        move |res| {
+                            let _ = tx.send(res);
+                        },
+                    );
+                    let res = rx
+                        .await
+                        .unwrap_or(oarchat_nshm::NativeShareResult::Unavailable);
+                    clear_dl();
+                    if store.live_mode.get_untracked()
+                        && !is_same_live_session(store, sgen, expected_uid)
+                    {
+                        return;
+                    }
+                    match res {
+                        oarchat_nshm::NativeShareResult::Presented => {
+                            store.toast_ok("mediaImageCopiedToast");
                         }
-                        let bytes = std::fs::read(&path).ok();
-                        remove_staged_handoff_file(&path);
-                        match bytes {
-                            Some(b) if (b.len() as u64) > MAX_CLIPBOARD_IMAGE_BYTES => {
-                                CopyImageOutcome::TooLarge
+                        oarchat_nshm::NativeShareResult::Unavailable => {
+                            let uri = nsh_core::prelude::blocking(move || {
+                                crate::media::bytes_to_data_uri(norm_mime, &fallback_bytes)
+                            })
+                            .await
+                            .ok();
+                            if let Some(u) = uri {
+                                nsh_core::prelude::set_clipboard_image(u);
+                                store.toast_ok("mediaImageCopiedToast");
+                            } else {
+                                store.toast_err("mediaCopyImageFailedToast");
                             }
-                            Some(b) => CopyImageOutcome::Ready(crate::media::bytes_to_data_uri(
-                                &copy_mime, &b,
-                            )),
-                            None => CopyImageOutcome::Failed,
                         }
+                        _ => store.toast_err("mediaCopyImageFailedToast"),
+                    }
+                }
+
+                #[cfg(all(
+                    not(target_os = "android"),
+                    any(test, not(any(target_os = "macos", target_os = "ios")))
+                ))]
+                {
+                    let uri = nsh_core::prelude::blocking(move || {
+                        crate::media::bytes_to_data_uri(norm_mime, &norm_bytes)
                     })
                     .await
-                    .unwrap_or(CopyImageOutcome::Failed)
-                };
-                #[cfg(target_arch = "wasm32")]
-                let outcome = {
-                    let Ok((_, eff_mime, bytes)) =
-                        fetch_original_file_bytes_wasm(store, fid, None, None).await
-                    else {
-                        clear_dl();
-                        if is_same_live_session(store, sgen, expected_uid) {
-                            store.toast_err("mediaCopyImageFailedToast");
-                        }
+                    .ok();
+                    clear_dl();
+                    if store.live_mode.get_untracked()
+                        && !is_same_live_session(store, sgen, expected_uid)
+                    {
                         return;
-                    };
-                    if (bytes.len() as u64) > MAX_CLIPBOARD_IMAGE_BYTES {
-                        CopyImageOutcome::TooLarge
-                    } else {
-                        let copy_mime = if eff_mime.starts_with("image/") {
-                            eff_mime
-                        } else {
-                            "image/png".to_string()
-                        };
-                        CopyImageOutcome::Ready(
-                            crate::media::bytes_to_data_uri_budgeted_wasm(&copy_mime, &bytes).await,
-                        )
                     }
-                };
-                clear_dl();
-                if !is_same_live_session(store, sgen, expected_uid) {
-                    return;
-                }
-                match outcome {
-                    CopyImageOutcome::Ready(uri) => {
-                        nsh_core::prelude::set_clipboard_image(uri);
+                    if let Some(u) = uri {
+                        nsh_core::prelude::set_clipboard_image(u);
                         store.toast_ok("mediaImageCopiedToast");
-                    }
-                    CopyImageOutcome::TooLarge => {
-                        store.toast_err("mediaCopyImageTooLargeToast");
-                    }
-                    CopyImageOutcome::Failed => {
+                    } else {
                         store.toast_err("mediaCopyImageFailedToast");
                     }
                 }
@@ -10606,12 +11185,12 @@ compact_items! {
                 .unwrap_or(oarchat_nshm::NativeShareResult::Unavailable);
             match res {
                 oarchat_nshm::NativeShareResult::SavedToDownloads => {
-                    remove_staged_handoff_file(&staged_path);
+                    spawn_remove_staged_handoff_file(staged_path);
                     true
                 }
                 oarchat_nshm::NativeShareResult::Presented => false,
                 _ => {
-                    remove_staged_handoff_file(&staged_path);
+                    spawn_remove_staged_handoff_file(staged_path);
                     store.toast_err("downloadErrWriteFailed");
                     false
                 }
@@ -12350,13 +12929,20 @@ compact_items! {
                 pending: true,
                 last_magic_link_expires_at: Some(Utc::now() + chrono::Duration::hours(24)),
             };
-            store.workspace_guests.update(|list| list.insert(0, guest));
-            store.guest_invite_email.set(String::new());
-            store.guest_invite_name.set(String::new());
-            store.overlay.set(None);
+            batch(|| {
+                store.workspace_guests.update(|list| list.insert(0, guest));
+                store.guest_invite_email.set(String::new());
+                store.guest_invite_name.set(String::new());
+                store.guest_invite_channel_ids.set(Vec::new());
+                store.close_overlay_if(|ov| matches!(ov, ActiveOverlay::InviteGuest));
+            });
             store.toast_ok("settingsGuestInvitedToast");
             return;
         }
+        if ws_id.is_nil() || store.guest_invite_busy.get_untracked() {
+            return;
+        }
+        let sgen = current_session_generation();
         store.guest_invite_busy.set(true);
         let req = oarchat_protocol::models::CreateGuestRequest {
             email,
@@ -12372,16 +12958,24 @@ compact_items! {
                 to_val(&req),
             )
             .await;
+            if current_session_generation() != sgen
+                || store.active_workspace_id.get_untracked() != ws_id
+            {
+                return;
+            }
             store.guest_invite_busy.set(false);
             match res {
                 Ok(created) => {
-                    store.workspace_guests.update(|list| {
-                        list.retain(|g| g.user_id != created.guest.user_id);
-                        list.insert(0, created.guest);
+                    batch(|| {
+                        store.workspace_guests.update(|list| {
+                            list.retain(|g| g.user_id != created.guest.user_id);
+                            list.insert(0, created.guest);
+                        });
+                        store.guest_invite_email.set(String::new());
+                        store.guest_invite_name.set(String::new());
+                        store.guest_invite_channel_ids.set(Vec::new());
+                        store.close_overlay_if(|ov| matches!(ov, ActiveOverlay::InviteGuest));
                     });
-                    store.guest_invite_email.set(String::new());
-                    store.guest_invite_name.set(String::new());
-                    store.overlay.set(None);
                     store.toast_ok("settingsGuestInvitedToast");
                 }
                 Err(err) => {
@@ -12463,6 +13057,9 @@ compact_items! {
     }
 
     pub fn preview_magic_link(store: ClientStore, raw_token: String) {
+        if store.auth_stage.get_untracked() == AuthStage::Authenticated {
+            return;
+        }
         let token = raw_token.trim().to_string();
         if token.is_empty() {
             return;
@@ -12485,14 +13082,24 @@ compact_items! {
             ));
             return;
         }
-        store.magic_link_busy.set(true);
+        let sgen = current_session_generation();
         let base_url = store.api_base_url.get_untracked();
+        let expected_origin = crate::state::normalize_api_origin(&base_url);
+        store.magic_link_busy.set(true);
         let path = format!("/v1/auth/magic-link/{}/preview", url_encode(&token));
         spawn_app(async move {
             let res = api_request_typed::<oarchat_protocol::models::MagicLinkPreviewDto>(
                 &base_url, "GET", &path, None, None,
             )
             .await;
+            if current_session_generation() != sgen
+                || crate::state::normalize_api_origin(&store.api_base_url.get_untracked())
+                    != expected_origin
+                || store.auth_stage.get_untracked() == AuthStage::Authenticated
+                || store.magic_link_token.get_untracked().trim() != token
+            {
+                return;
+            }
             store.magic_link_busy.set(false);
             match res {
                 Ok(preview) => {
@@ -12510,7 +13117,9 @@ compact_items! {
     }
 
     pub fn request_magic_link(store: ClientStore, email: String, workspace_slug: String) {
-        if store.magic_link_busy.get_untracked() {
+        if store.magic_link_busy.get_untracked()
+            || store.auth_stage.get_untracked() == AuthStage::Authenticated
+        {
             return;
         }
         let em = email.trim().to_string();
@@ -12526,7 +13135,10 @@ compact_items! {
             store.toast_info("nshAuthResetOfflineHint");
             return;
         }
+        let sgen = current_session_generation();
         let base_url = store.api_base_url.get_untracked();
+        let expected_origin = crate::state::normalize_api_origin(&base_url);
+        let expected_token = store.magic_link_token.get_untracked().trim().to_string();
         let req = oarchat_protocol::models::RequestMagicLinkRequest {
             email: em,
             workspace_slug: Some(slug),
@@ -12541,6 +13153,14 @@ compact_items! {
                 to_val(&req),
             )
             .await;
+            if current_session_generation() != sgen
+                || crate::state::normalize_api_origin(&store.api_base_url.get_untracked())
+                    != expected_origin
+                || store.auth_stage.get_untracked() == AuthStage::Authenticated
+                || store.magic_link_token.get_untracked().trim() != expected_token
+            {
+                return;
+            }
             store.magic_link_busy.set(false);
             match res {
                 Ok(_) => store.toast_ok("settingsGuestResentToast"),
@@ -12555,15 +13175,27 @@ compact_items! {
     }
 
     pub fn redeem_magic_link(store: ClientStore) {
+        if store.auth_stage.get_untracked() == AuthStage::Authenticated {
+            return;
+        }
         let token = store.magic_link_token.get_untracked().trim().to_string();
         if !store.is_live_connected_untracked() && !store.live_mode.get_untracked() {
-            store.magic_link_preview.set(None);
-            store.auth_stage.set(crate::state::AuthStage::Authenticated);
+            batch(|| {
+                store.magic_link_preview.set(None);
+                store.auth_loading.set(false);
+                store.auth_register_sending_code.set(false);
+                store.magic_link_busy.set(false);
+                store.auth_stage.set(crate::state::AuthStage::Authenticated);
+            });
             return;
         }
         if token.is_empty() || store.magic_link_busy.get_untracked() {
             return;
         }
+        let sgen = current_session_generation();
+        let base_url = store.api_base_url.get_untracked();
+        let expected_origin = crate::state::normalize_api_origin(&base_url);
+        let expected_token = token.clone();
         store.magic_link_busy.set(true);
         let req = oarchat_protocol::models::RedeemMagicLinkRequest {
             token,
@@ -12571,7 +13203,6 @@ compact_items! {
             device_name: Some("OarChat Client".into()),
             platform: Some("desktop".into()),
         };
-        let base_url = store.api_base_url.get_untracked();
         spawn_app(async move {
             let res = api_request_typed::<AuthResponse>(
                 &base_url,
@@ -12581,6 +13212,14 @@ compact_items! {
                 to_val(&req),
             )
             .await;
+            if current_session_generation() != sgen
+                || crate::state::normalize_api_origin(&store.api_base_url.get_untracked())
+                    != expected_origin
+                || store.auth_stage.get_untracked() == AuthStage::Authenticated
+                || store.magic_link_token.get_untracked().trim() != expected_token
+            {
+                return;
+            }
             store.magic_link_busy.set(false);
             match res {
                 Ok(auth) => {
@@ -12626,6 +13265,11 @@ compact_items! {
             );
             return;
         }
+        let ws_id = store.active_workspace_id.get_untracked();
+        if ws_id.is_nil() || store.integration_busy.get_untracked() {
+            return;
+        }
+        let sgen = current_session_generation();
         store.integration_busy.set(true);
         let req = oarchat_protocol::models::CreateWebhookRequest {
             name: format!("{name} Integration"),
@@ -12641,6 +13285,11 @@ compact_items! {
                 to_val(&req),
             )
             .await;
+            if current_session_generation() != sgen
+                || store.active_workspace_id.get_untracked() != ws_id
+            {
+                return;
+            }
             store.integration_busy.set(false);
             match res {
                 Ok(created) => {
@@ -12914,20 +13563,37 @@ compact_items! {
     }
 
     pub fn discover_enterprise_sso(store: ClientStore, email: String) {
+        if store.auth_stage.get_untracked() == AuthStage::Authenticated {
+            return;
+        }
         let em = email.trim().to_string();
         if em.is_empty() || !store.live_mode.get_untracked() {
             store.sso_discover_result.set(None);
             store.toast_info("authEnterpriseSsoNotFoundToast");
             return;
         }
+        let sgen = current_session_generation();
         let base = store.api_base_url.get_untracked();
+        let expected_origin = crate::state::normalize_api_origin(&base);
         let path = format!("/v1/auth/sso/discover?email={}", url_encode(&em));
         spawn_app(async move {
-            match api_request_typed::<oarchat_protocol::models::SsoDiscoverResponse>(
+            let res = api_request_typed::<oarchat_protocol::models::SsoDiscoverResponse>(
                 &base, "GET", &path, None, None,
             )
-            .await
+            .await;
+            if current_session_generation() != sgen
+                || crate::state::normalize_api_origin(&store.api_base_url.get_untracked())
+                    != expected_origin
+                || store.auth_stage.get_untracked() == AuthStage::Authenticated
+                || !store
+                    .auth_email
+                    .get_untracked()
+                    .trim()
+                    .eq_ignore_ascii_case(&em)
             {
+                return;
+            }
+            match res {
                 Ok(disc) if disc.sso_enabled || disc.white_label_hide_oarchat_brand => {
                     store.sso_discover_result.set(Some(disc));
                 }
@@ -13150,7 +13816,23 @@ compact_items! {
     /// - **Android**: in-app Chrome Custom Tabs inside the host Activity task.
     /// - **Desktop**: default system browser (auto-returns via `<meta http-equiv="refresh">` to `oarchat://`).
     /// - **Web**: same-tab `window.location.assign` (returns to validated `return_origin`).
-    async fn launch_external_auth_session(store: ClientStore, url: String, is_sso: bool) {
+    async fn launch_external_auth_session(
+        store: ClientStore,
+        url: String,
+        is_sso: bool,
+        sgen: u64,
+        base_url: String,
+    ) {
+        let expected_origin = crate::state::normalize_api_origin(&base_url);
+        let is_stale = || {
+            current_session_generation() != sgen
+                || crate::state::normalize_api_origin(&store.api_base_url.get_untracked())
+                    != expected_origin
+                || store.auth_stage.get_untracked() == AuthStage::Authenticated
+        };
+        if is_stale() {
+            return;
+        }
         #[cfg(any(target_os = "ios", target_os = "android"))]
         {
             let is_dark = match store.theme.get_untracked() {
@@ -13173,7 +13855,11 @@ compact_items! {
                     let _ = tx.send(res);
                 },
             );
-            match rx.await {
+            let res = rx.await;
+            if is_stale() {
+                return;
+            }
+            match res {
                 Ok(oarchat_nshm::NativeAuthSessionResult::CallbackUrl(cb_url)) => {
                     store.auth_loading.set(false);
                     match oarchat_core::parse_oarchat_link(&cb_url) {
@@ -13191,6 +13877,11 @@ compact_items! {
                             code, state, ..
                         }) => {
                             complete_sso_callback(store, code, state);
+                        }
+                        Some(oarchat_core::ParsedOarChatLink::SsoError {
+                            error, state, ..
+                        }) => {
+                            handle_sso_error(store, error, state);
                         }
                         _ => {
                             if is_sso {
@@ -13235,15 +13926,25 @@ compact_items! {
             }
         }
         let _ = is_sso;
+        if is_stale() {
+            return;
+        }
         store.auth_loading.set(false);
         navigate_for_external_auth(url).await;
     }
 
     pub fn start_enterprise_sso_login(store: ClientStore, authorize_url: String) {
+        if store.auth_loading.get_untracked()
+            || store.auth_stage.get_untracked() == AuthStage::Authenticated
+        {
+            return;
+        }
         let trimmed = authorize_url.trim();
         if trimmed.is_empty() {
             return;
         }
+        let sgen = current_session_generation();
+        let base_url = store.api_base_url.get_untracked();
         let verifier = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
         let kind = oauth_client_kind();
@@ -13256,13 +13957,27 @@ compact_items! {
             store.auth_loading.set(true);
         });
         let sep = if trimmed.contains('?') { '&' } else { '?' };
-        let launch_url = format!("{trimmed}{sep}handoff_challenge={challenge}&client_kind={kind}");
+        #[allow(unused_mut)]
+        let mut launch_url =
+            format!("{trimmed}{sep}handoff_challenge={challenge}&client_kind={kind}");
+        #[cfg(target_arch = "wasm32")]
+        if let Some(ret_origin) = current_web_return_origin() {
+            launch_url.push_str(&format!("&return_origin={}", url_encode(&ret_origin)));
+        }
         spawn_app(async move {
-            launch_external_auth_session(store, launch_url, true).await;
+            launch_external_auth_session(store, launch_url, true, sgen, base_url).await;
         });
     }
 
     pub fn complete_sso_callback(store: ClientStore, code: String, state_str: String) {
+        if store.auth_stage.get_untracked() == AuthStage::Authenticated {
+            store.pending_sso_verifier.set(None);
+            clear_session_sso_verifier();
+            return;
+        }
+        if store.auth_loading.get_untracked() {
+            return;
+        }
         let trimmed_state = state_str.trim();
         let verifier_opt = store
             .pending_sso_verifier
@@ -13282,9 +13997,14 @@ compact_items! {
             store.show_toast(msg, OpsToastTone::Error);
             return;
         };
-        clear_session_sso_verifier();
+        let sgen = current_session_generation();
         let base_url = store.api_base_url.get_untracked();
-        store.auth_loading.set(true);
+        let expected_origin = crate::state::normalize_api_origin(&base_url);
+        batch(|| {
+            store.pending_sso_verifier.set(None);
+            store.auth_loading.set(true);
+        });
+        clear_session_sso_verifier();
         store.toast_info("toastSsoCompleting");
         spawn_app(async move {
             let req = oarchat_protocol::models::SsoExchangeRequest {
@@ -13294,15 +14014,22 @@ compact_items! {
                 device_name: Some(client_device_name()),
                 platform: Some(client_platform_tag().into()),
             };
-            match api_request_typed::<AuthResponse>(
+            let res = api_request_typed::<AuthResponse>(
                 &base_url,
                 "POST",
                 "/v1/auth/sso/exchange",
                 None,
                 to_val(&req),
             )
-            .await
+            .await;
+            if current_session_generation() != sgen
+                || crate::state::normalize_api_origin(&store.api_base_url.get_untracked())
+                    != expected_origin
+                || store.auth_stage.get_untracked() == AuthStage::Authenticated
             {
+                return;
+            }
+            match res {
                 Ok(auth) => {
                     store.pending_sso_verifier.set(None);
                     clear_session_sso_verifier();

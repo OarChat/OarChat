@@ -522,7 +522,43 @@ fns! {
     fn bad_err(c: &'static str, m: impl Into<String>) -> ApiError => ApiError::bad_request(c, m);
     fn perr(status: u16, r: impl Into<String>) -> ApnsDeliveryResult => ApnsDeliveryResult::PermanentError { status, reason: r.into() };
     fn rerr(status: Option<u16>, r: impl Into<String>) -> ApnsDeliveryResult => ApnsDeliveryResult::RetryableError { status, reason: r.into() };
-    pub fn normalize_p8_pem(raw: &str) -> String => raw.trim().replace("\r\n", "\n").replace("\\n", "\n").trim().to_string();
+    pub fn normalize_p8_pem(raw: &str) -> String => {
+        let norm = raw
+            .trim_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}')
+            .replace("\r\n", "\n")
+            .replace("\\r\\n", "\n")
+            .replace("\\n", "\n");
+        let norm = norm.trim_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}');
+        // Browsers collapse newlines when pasting multi-line PEM into a masked single-line
+        // `<input type="password">`. Re-wrap the PKCS#8 base64 payload into canonical 64-column
+        // PEM lines only when the stripped body is pure ASCII so non-ASCII corruption is never
+        // silently dropped across 64-byte boundaries.
+        const BEGIN: &str = "-----BEGIN PRIVATE KEY-----";
+        const END: &str = "-----END PRIVATE KEY-----";
+        if let Some(start) = norm.find(BEGIN) {
+            let after_begin = &norm[start + BEGIN.len()..];
+            if let Some(end) = after_begin.find(END) {
+                let body: String = after_begin[..end]
+                    .chars()
+                    .filter(|&c| !c.is_whitespace() && c != '\u{FEFF}')
+                    .collect();
+                if !body.is_empty() && body.is_ascii() {
+                    let mut out = String::with_capacity(
+                        BEGIN.len() + END.len() + body.len() + body.len() / 64 + 4,
+                    );
+                    out.push_str(BEGIN);
+                    out.push('\n');
+                    for chunk in body.as_bytes().chunks(64) {
+                        out.push_str(std::str::from_utf8(chunk).expect("body verified ASCII"));
+                        out.push('\n');
+                    }
+                    out.push_str(END);
+                    return out;
+                }
+            }
+        }
+        norm.to_string()
+    };
     fn normalize_push_locale(raw: &str) -> &'static str => { let t = raw.trim().to_ascii_lowercase(); if t.is_empty() || t == "zh" || t.starts_with("zh-") || t.starts_with("zh_") { "zh" } else { "en" } };
     fn sanitize_label(raw: &str, max: usize) -> String => raw.trim().chars().filter(|c| !c.is_control()).take(max).collect();
     pub fn is_within_quiet_hours(now_utc: UtcDt, tz_min: i32, qh: Option<&Value>) -> bool => quiet_hours_active(now_utc, tz_min, qh, false);
@@ -624,7 +660,36 @@ fns! {
         }
         crate::net_guard::ensure_ssrf_safe_url(&parsed, allow_loopback)
             .map_err(|msg| bad_err("push_endpoint_ssrf_blocked", format!("推送端点被安全策略拦截：{msg}")))?;
+        let is_loopback_host = parsed.host_str().is_some_and(|raw_host| {
+            let host_norm = crate::net_guard::normalize_host(raw_host);
+            let unbracketed = raw_host.trim_matches(['[', ']']);
+            host_norm == "localhost"
+                || host_norm.ends_with(".localhost")
+                || unbracketed
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(crate::net_guard::is_loopback_ip)
+        });
+        let port_allowed = match parsed.port_or_known_default() {
+            Some(443) => true,
+            Some(80) if allow_loopback => true,
+            Some(_) if allow_loopback && is_loopback_host => true,
+            _ => false,
+        };
+        if !port_allowed {
+            return Err(bad_err(
+                "invalid_push_endpoint",
+                "推送端点仅允许使用标准端口（HTTPS 443）",
+            ));
+        }
         Ok(trimmed.to_string())
+    };
+    pub(crate) fn has_any_push_channel_enabled(snap: &RuntimeSnapshot) -> bool => {
+        let p = &snap.push;
+        p.apns_enabled
+            || p.fcm_enabled
+            || p.vapid_enabled
+            || p.unifiedpush_enabled
+            || (p.delivery_mode == "relay" && !p.relay_url.trim().is_empty())
     };
     pub fn vapid_public_key_response(snap: &RuntimeSnapshot) -> VapidPublicKeyResponse => {
         if !snap.push.vapid_enabled {
@@ -791,7 +856,13 @@ impl ApnsClient {
         pub fn new_with_optional_sandbox(env_mode: ApnsEnvMode, bid: String, tid: String, pri: StrCreds<'_>, sbx: StrCreds<'_>) -> Result<Self, String> => {
             let (primary, sandbox_override) = (opt_signer(pri)?, opt_signer(sbx)?);
             err_if! { primary.is_none() && sandbox_override.is_none() => "至少需要配置一组有效的 APNs Key ID 与 .p8 私钥".to_string(); }
-            let http = reqwest::Client::builder().timeout(StdDuration::from_secs(10)).pool_idle_timeout(StdDuration::from_secs(60)).build().map_err(|e| format!("构建 APNs HTTP/2 客户端失败：{e}"))?;
+            let http = reqwest::Client::builder()
+                .timeout(StdDuration::from_secs(10))
+                .pool_idle_timeout(StdDuration::from_secs(60))
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .build()
+                .map_err(|e| format!("构建 APNs HTTP/2 客户端失败：{e}"))?;
             Ok(Self { env_mode, bundle_id: bid.trim().into(), team_id: tid.trim().into(), primary, sandbox_override, http, endpoint_override: None })
         };
     }
@@ -1028,7 +1099,18 @@ afns! {
         };
         match res {
             Ok(status) => Ok(TestPushDeviceResponse { ok: true, provider, status, detail: "ok".into() }),
-            Err((status, msg)) => Ok(TestPushDeviceResponse { ok: false, provider, status: status.unwrap_or(0), detail: msg }),
+            Err((Some(status), _)) => Ok(TestPushDeviceResponse {
+                ok: false,
+                provider,
+                status,
+                detail: format!("upstream returned HTTP {status}"),
+            }),
+            Err((None, _)) => Ok(TestPushDeviceResponse {
+                ok: false,
+                provider,
+                status: 0,
+                detail: "upstream push endpoint unreachable".into(),
+            }),
         }
     };
     pub async fn unregister_device(p: &PgPool, s: &AuthSession, r: &UnregisterPushDeviceRequest) -> ApiResult<bool> => {
@@ -1168,10 +1250,10 @@ afns! {
         priv_b64: &str,
         allow_loopback: bool,
     ) -> Result<u16, (Option<u16>, String)> => {
-        let parsed = reqwest::Url::parse(endpoint).map_err(|e| (Some(400), e.to_string()))?;
-        crate::net_guard::ensure_ssrf_safe_url(&parsed, allow_loopback)
-            .map_err(|msg| (Some(403), msg))?;
-        let auth = build_vapid_authorization_header(endpoint, subject, priv_b64)
+        let valid_ep = validate_push_endpoint_url(endpoint, allow_loopback)
+            .map_err(|_| (Some(403), "push_endpoint_blocked".into()))?;
+        let parsed = reqwest::Url::parse(&valid_ep).map_err(|e| (Some(400), e.to_string()))?;
+        let auth = build_vapid_authorization_header(&valid_ep, subject, priv_b64)
             .map_err(|msg| (Some(500), msg))?;
         let resp = http
             .post(parsed)
@@ -1200,9 +1282,9 @@ afns! {
         msg_id: Uuid,
         allow_loopback: bool,
     ) -> Result<u16, (Option<u16>, String)> => {
-        let parsed = reqwest::Url::parse(endpoint).map_err(|e| (Some(400), e.to_string()))?;
-        crate::net_guard::ensure_ssrf_safe_url(&parsed, allow_loopback)
-            .map_err(|msg| (Some(403), msg))?;
+        let valid_ep = validate_push_endpoint_url(endpoint, allow_loopback)
+            .map_err(|_| (Some(403), "push_endpoint_blocked".into()))?;
+        let parsed = reqwest::Url::parse(&valid_ep).map_err(|e| (Some(400), e.to_string()))?;
         let payload = json!({
             "type": "oarchat.wake",
             "workspace_id": ws_id.to_string(),
@@ -1680,6 +1762,30 @@ mod tests {
 
         let escaped = pem.replace('\n', "\\n");
         assert!(validate_apns_p8_key(&escaped).is_ok());
+
+        // Single-line collapsed pastes produced by browser `<input type="password">`.
+        let collapsed_no_ws = pem.replace('\n', "");
+        assert!(validate_apns_p8_key(&collapsed_no_ws).is_ok());
+        let collapsed_spaces = pem.replace('\n', " ");
+        assert!(validate_apns_p8_key(&collapsed_spaces).is_ok());
+
+        // Leading UTF-8 BOM and Unicode whitespace (NBSP / ideographic space) are stripped cleanly.
+        let with_bom_and_unicode_ws = format!("\u{FEFF}{}\u{3000}", pem.replace('\n', "\u{00A0}"));
+        assert!(validate_apns_p8_key(&with_bom_and_unicode_ws).is_ok());
+
+        // Non-ASCII character crossing a 64-byte chunk boundary must NOT be silently dropped;
+        // `normalize_p8_pem` preserves the body verbatim so `validate_apns_p8_key` surfaces an error.
+        let non_ascii_crossing_64 = format!(
+            "-----BEGIN PRIVATE KEY-----\n{}中{}\n-----END PRIVATE KEY-----",
+            "A".repeat(63),
+            "B".repeat(64),
+        );
+        let normalized = normalize_p8_pem(&non_ascii_crossing_64);
+        assert!(
+            normalized.contains(&format!("{}中{}", "A".repeat(63), "B".repeat(64))),
+            "normalize_p8_pem must not silently drop non-ASCII chunks, got: {normalized}"
+        );
+        assert!(validate_apns_p8_key(&non_ascii_crossing_64).is_err());
 
         assert!(validate_apns_p8_key("not-a-key").is_err());
     }
@@ -2190,7 +2296,185 @@ mod tests {
         assert!(validate_push_endpoint_url("https://10.0.0.5/ntfy", true).is_err());
         assert!(validate_push_endpoint_url("http://ntfy.sh/topic123", false).is_err());
         assert!(validate_push_endpoint_url("https://ntfy.sh/oarchat-topic", false).is_ok());
+        assert!(validate_push_endpoint_url("https://ntfy.sh:443/oarchat-topic", false).is_ok());
+        // Non-443 ports are rejected for remote endpoints in prod; dev allows 443, 80, and loopback mock ports.
+        assert!(validate_push_endpoint_url("https://ntfy.sh:8443/oarchat-topic", false).is_err());
+        assert!(validate_push_endpoint_url("https://ntfy.sh:6379/oarchat-topic", false).is_err());
+        assert!(validate_push_endpoint_url("http://ntfy.sh:80/oarchat-topic", false).is_err());
+        assert!(validate_push_endpoint_url("http://ntfy.sh:80/oarchat-topic", true).is_ok());
+        assert!(validate_push_endpoint_url("https://ntfy.sh:8443/oarchat-topic", true).is_err());
+        assert!(validate_push_endpoint_url("http://ntfy.sh:8080/oarchat-topic", true).is_err());
         assert!(validate_push_endpoint_url("http://127.0.0.1:8080/up", true).is_ok());
+    }
+
+    #[test]
+    fn has_any_push_channel_enabled_covers_all_channels() {
+        let base = RuntimeSnapshot::default_from_state(
+            "test-jwt-secret-0123456789abcdef",
+            "https://app.example.com",
+            "https://api.example.com",
+            &crate::oauth::OAuthConfig::default(),
+        );
+        let mut all_off = base.clone();
+        all_off.push.apns_enabled = false;
+        all_off.push.fcm_enabled = false;
+        all_off.push.vapid_enabled = false;
+        all_off.push.unifiedpush_enabled = false;
+        all_off.push.delivery_mode = "direct".into();
+        all_off.push.relay_url.clear();
+        assert!(!has_any_push_channel_enabled(&all_off));
+
+        let mut apns_only = all_off.clone();
+        apns_only.push.apns_enabled = true;
+        assert!(has_any_push_channel_enabled(&apns_only));
+
+        let mut fcm_only = all_off.clone();
+        fcm_only.push.fcm_enabled = true;
+        assert!(has_any_push_channel_enabled(&fcm_only));
+
+        let mut vapid_only = all_off.clone();
+        vapid_only.push.vapid_enabled = true;
+        assert!(has_any_push_channel_enabled(&vapid_only));
+
+        let mut up_only = all_off.clone();
+        up_only.push.unifiedpush_enabled = true;
+        assert!(has_any_push_channel_enabled(&up_only));
+
+        let mut relay_only = all_off.clone();
+        relay_only.push.delivery_mode = "relay".into();
+        relay_only.push.relay_url = "https://relay.example.com".into();
+        assert!(has_any_push_channel_enabled(&relay_only));
+    }
+
+    #[tokio::test]
+    async fn apns_client_refuses_http_redirects() {
+        let followed = Arc::new(AtomicUsize::new(0));
+        let followed_post = followed.clone();
+        let followed_get = followed.clone();
+        let app = Router::new()
+            .route(
+                "/3/device/dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+                post(|| async {
+                    (
+                        StatusCode::FOUND,
+                        [(axum::http::header::LOCATION, "/secret-target")],
+                    )
+                }),
+            )
+            .route(
+                "/secret-target",
+                post(move || {
+                    let followed_post = followed_post.clone();
+                    async move {
+                        followed_post.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::OK
+                    }
+                })
+                .get(move || {
+                    let followed_get = followed_get.clone();
+                    async move {
+                        followed_get.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::OK
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let pem = generate_test_p8_pem();
+        let client = ApnsClient::with_endpoint(
+            format!("http://{addr}"),
+            ApnsEnvMode::Production,
+            "com.oarchat.app".to_string(),
+            "TEAMID0001".to_string(),
+            "KEY1234567".to_string(),
+            &pem,
+        )
+        .unwrap();
+        let res = client
+            .send_alert(&ApnsSendRequest {
+                device_token: "d".repeat(64),
+                device_environment: "production".to_string(),
+                device_bundle_id: "com.oarchat.app".to_string(),
+                payload: json!({ "aps": { "alert": { "title": "Hi", "body": "Test" } } }),
+                collapse_id: None,
+            })
+            .await;
+        assert!(matches!(
+            res,
+            ApnsDeliveryResult::PermanentError { status: 302, .. }
+        ));
+        assert_eq!(
+            followed.load(Ordering::SeqCst),
+            0,
+            "APNs client must NEVER follow HTTP redirects"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_push_device_sanitizes_upstream_error_body() {
+        let app = Router::new().route(
+            "/up/fail",
+            post(|| async {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "SENSITIVE-INTERNAL-STACKTRACE-SECRET-TOKEN",
+                )
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://oarchat:test@127.0.0.1:5432/oarchat")
+            .unwrap();
+        let (hub, _) = tokio::sync::broadcast::channel(4);
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let storage: Arc<dyn crate::storage::Storage> =
+            Arc::new(crate::storage::LocalStorage::new(std::env::temp_dir()));
+        let state = AppState::with_optional_redis(
+            pool,
+            None,
+            "test-jwt-secret-0123456789abcdef".to_string(),
+            hub,
+            storage,
+            "http://127.0.0.1:8091".to_string(),
+            false,
+            crate::oauth::OAuthConfig::default(),
+            rx,
+        );
+        let sess = AuthSession {
+            user_id: Uuid::new_v4(),
+            token_version: 0,
+            token_hash: "h".into(),
+            expires_at: Utc::now() + Duration::hours(1),
+            jwt_kid: "k1".into(),
+            issued_at: Utc::now(),
+            session_id: None,
+        };
+        let resp = test_push_device(
+            &state,
+            &sess,
+            &TestPushDeviceRequest {
+                provider: Some("unifiedpush".into()),
+                endpoint: Some(format!("http://{addr}/up/fail")),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("test_push_device response");
+        assert!(!resp.ok);
+        assert_eq!(resp.status, 500);
+        assert_eq!(resp.detail, "upstream returned HTTP 500");
+        assert!(!resp.detail.contains("SENSITIVE"));
+        server.abort();
     }
 
     #[test]

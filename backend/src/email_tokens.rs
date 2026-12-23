@@ -307,7 +307,10 @@ impl ResendMailer {
         let pay = mail_json(&self.from, json!([to]), s, t, h);
         let req = client.post(&self.endpoint).bearer_auth(&self.api_key);
         let r = req.json(&pay).send().await?;
-        let (st, body) = (r.status(), r.text().await.unwrap_or_default());
+        let st = r.status();
+        let body = crate::net_guard::read_bounded_response_text(r, 64 * 1024)
+            .await
+            .unwrap_or_default();
         if !st.is_success() {
             let ws = body.split_whitespace().collect::<Vec<_>>().join(" ");
             let d: String = ws.chars().take(400).collect();
@@ -2072,5 +2075,42 @@ mod tests {
             "deadbeef"
         );
         assert_eq!(extract_raw_or_url_token("  rawtoken99  "), "rawtoken99");
+    }
+
+    #[tokio::test]
+    async fn resend_mailer_bounds_large_error_response_body() {
+        use axum::{Router, http::StatusCode, routing::post};
+        let huge = "E".repeat(128 * 1024);
+        let app = Router::new().route(
+            "/emails",
+            post(move || {
+                let body = huge.clone();
+                async move { (StatusCode::INTERNAL_SERVER_ERROR, body) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let mailer = ResendMailer::with_endpoint_for_env(
+            format!("http://{addr}/emails"),
+            "re_test_key".into(),
+            "OarChat <noreply@example.com>".into(),
+            "development",
+        );
+        let err = mailer
+            .send_html("alice@example.com", "Test", "hello", "<p>hello</p>")
+            .await
+            .expect_err("500 response should return error");
+        let msg = err.to_string();
+        assert!(msg.contains("500"), "unexpected error: {msg}");
+        assert!(
+            msg.len() < 512,
+            "error diagnostic must remain bounded, got len {}",
+            msg.len()
+        );
+        server.abort();
     }
 }

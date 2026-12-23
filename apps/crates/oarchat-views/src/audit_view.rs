@@ -49,14 +49,7 @@ fn center_v(v: View) -> View {
 }
 
 fn copy_clip(store: ClientStore, val: String, ok_key: &'static str) {
-    spawn(async move {
-        let res = set_clipboard_text(val).await;
-        if matches!(res, ClipboardWrite::Failed) {
-            store.show_toast(store.tr("toastCopyFailed"), OpsToastTone::Warning);
-        } else {
-            store.show_toast(store.tr(ok_key), OpsToastTone::Success);
-        }
-    });
+    store.copy_text_with_toast(val, store.tr(ok_key));
 }
 
 /// Escapes a CSV cell according to RFC 4180 and neutralizes spreadsheet formula
@@ -90,43 +83,75 @@ pub fn escape_audit_csv_cell(raw: &str) -> String {
     out
 }
 
+fn append_audit_csv_row(csv: &mut String, log: &AuditLogItem) {
+    let created = log
+        .created_at_dt
+        .map(|dt| dt.to_rfc3339())
+        .unwrap_or_else(|| log.timestamp.clone());
+    let actor_id = log.actor_id.map_or_else(String::new, |u| u.to_string());
+    let meta = if log.meta_json.trim().is_empty() {
+        "{}"
+    } else {
+        log.meta_json.as_str()
+    };
+    let ip = if log.ip == "-" { "" } else { log.ip.as_str() };
+    let cells = [
+        log.id.as_str(),
+        created.as_str(),
+        actor_id.as_str(),
+        log.actor.as_str(),
+        log.event_code.as_str(),
+        log.target_type.as_str(),
+        log.target_id.as_str(),
+        ip,
+        meta,
+    ];
+    for (i, cell) in cells.into_iter().enumerate() {
+        if i > 0 {
+            csv.push(',');
+        }
+        csv.push_str(&escape_audit_csv_cell(cell));
+    }
+    csv.push('\n');
+}
+
 /// Builds a UTF-8 BOM CSV matching Flutter's 9-column schema for Excel compatibility.
 pub fn build_audit_logs_csv(logs: &[AuditLogItem]) -> String {
     let mut csv = String::with_capacity(80 + logs.len().saturating_mul(160));
     csv.push('\u{FEFF}');
     csv.push_str("id,created_at,actor_id,actor_name,action,target_type,target_id,ip,meta_json\n");
     for log in logs {
-        let created = log
-            .created_at_dt
-            .map(|dt| dt.to_rfc3339())
-            .unwrap_or_else(|| log.timestamp.clone());
-        let actor_id = log.actor_id.map_or_else(String::new, |u| u.to_string());
-        let meta = if log.meta_json.trim().is_empty() {
-            "{}"
-        } else {
-            log.meta_json.as_str()
-        };
-        let ip = if log.ip == "-" { "" } else { log.ip.as_str() };
-        let cells = [
-            log.id.as_str(),
-            created.as_str(),
-            actor_id.as_str(),
-            log.actor.as_str(),
-            log.event_code.as_str(),
-            log.target_type.as_str(),
-            log.target_id.as_str(),
-            ip,
-            meta,
-        ];
-        for (i, cell) in cells.into_iter().enumerate() {
-            if i > 0 {
-                csv.push(',');
-            }
-            csv.push_str(&escape_audit_csv_cell(cell));
-        }
-        csv.push('\n');
+        append_audit_csv_row(&mut csv, log);
     }
     csv
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn build_audit_logs_csv_cooperative(
+    logs: &[AuditLogItem],
+    still_same_context: impl Fn() -> bool,
+) -> Option<String> {
+    let mut csv = String::with_capacity(80 + logs.len().saturating_mul(160));
+    csv.push('\u{FEFF}');
+    csv.push_str("id,created_at,actor_id,actor_name,action,target_type,target_id,ip,meta_json\n");
+    let perf = web_sys::window().and_then(|w| w.performance());
+    let mut slice_start = perf.as_ref().map_or(0.0, |p| p.now());
+    for (idx, log) in logs.iter().enumerate() {
+        append_audit_csv_row(&mut csv, log);
+        if (idx + 1) % 32 == 0 {
+            let should_yield = perf
+                .as_ref()
+                .map_or((idx + 1) % 128 == 0, |p| p.now() - slice_start >= 3.0);
+            if should_yield {
+                nsh_core::prelude::next_frame().await;
+                if !still_same_context() {
+                    return None;
+                }
+                slice_start = perf.as_ref().map_or(0.0, |p| p.now());
+            }
+        }
+    }
+    Some(csv)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -796,7 +821,10 @@ fn export_audit_logs_csv_with_target(store: ClientStore, copy_to_clipboard: bool
             .await
             .unwrap_or_default();
         #[cfg(target_arch = "wasm32")]
-        let csv = build_audit_logs_csv(&items);
+        let Some(csv) = build_audit_logs_csv_cooperative(&items, still_same_context).await else {
+            store.audit_exporting.set(false);
+            return;
+        };
         if !still_same_context() {
             store.audit_exporting.set(false);
             return;
@@ -899,7 +927,9 @@ fn actor_filter_display(store: ClientStore) -> String {
     val
 }
 
+#[allow(clippy::too_many_arguments)]
 fn anchored_filter_menu(
+    store: ClientStore,
     anchor: &ElementRef,
     width: f32,
     touch: bool,
@@ -920,7 +950,13 @@ fn anchored_filter_menu(
             .shadow_lg()
             .flex_col()
             .on_press(|_: &()| {})
-            .child(body),
+            .child(
+                scroll()
+                    .w_full()
+                    .max_h(px(290.0))
+                    .bounces(false)
+                    .child(body),
+            ),
         reduce_motion,
     );
     overlay()
@@ -930,7 +966,10 @@ fn anchored_filter_menu(
         .offset(Points(4.0))
         .margin(Points(8.0))
         .on_press_outside(move |_: &Point<Points>| close())
-        .on_cancel(move |_: &()| close())
+        .on_cancel(move |_: &()| {
+            store.mark_escape_consumed();
+            close();
+        })
         .child(card)
 }
 
@@ -1662,6 +1701,7 @@ pub(crate) fn desktop_audit_header_actions(store: ClientStore, vp: ViewportProfi
                     },
                 ));
             anchored_filter_menu(
+                store,
                 &more_pop_ref,
                 220.0,
                 false,
@@ -1989,32 +2029,52 @@ pub(crate) fn overlay_audit_filter_sheet(store: ClientStore, vp: ViewportProfile
         },
     );
 
+    let sheet_scroll_body = scroll()
+        .w_full()
+        .flex_shrink(1.0)
+        .min_h(px(0.0))
+        .bounces(false)
+        .child(
+            ui_col(12.0)
+                .w_full()
+                .child(
+                    ui_col(8.0)
+                        .w_full()
+                        .child(tsb(store.tr("auditWhen"), 12.0, P::ink3()))
+                        .child(range_chips),
+                )
+                .child(
+                    ui_col(8.0)
+                        .w_full()
+                        .child(tsb(store.tr("auditActor"), 12.0, P::ink3()))
+                        .child(actor_list),
+                ),
+        );
+
     let sheet = ui_col(12.0)
         .test_id("audit-mobile-filter-sheet")
         .w_full()
         .max_w(px(460.0))
+        .max_h(nsh_core::geometry::relative(0.88))
+        .overflow_hidden()
         .rounded_t(px(R::LG))
         .bg(P::menu_surface())
         .border_t_1()
         .border_color(P::line())
         .px(px(16.0))
-        .pb(px(16.0 + vp.chrome.safe_bottom))
+        .pb(move || {
+            let sb = if keyboard_height().0 > 0.5 {
+                0.0
+            } else {
+                store.viewport_chrome_memo.get().safe_bottom
+            };
+            px(16.0 + sb)
+        })
         .on_press(|_: &()| {})
         .child(grabber)
         .child(hdr)
-        .child(
-            ui_col(8.0)
-                .w_full()
-                .child(tsb(store.tr("auditWhen"), 12.0, P::ink3()))
-                .child(range_chips),
-        )
-        .child(
-            ui_col(8.0)
-                .w_full()
-                .child(tsb(store.tr("auditActor"), 12.0, P::ink3()))
-                .child(actor_list),
-        )
-        .child(view().w_full().pt(px(4.0)).child(apply_btn));
+        .child(sheet_scroll_body)
+        .child(view().w_full().flex_shrink_0().pt(px(4.0)).child(apply_btn));
 
     let rm = store.viewport.get_untracked().reduce_motion;
     let scrim = fade_backdrop(
@@ -2029,6 +2089,8 @@ pub(crate) fn overlay_audit_filter_sheet(store: ClientStore, vp: ViewportProfile
         .test_id("audit-mobile-filter-sheet-backdrop")
         .absolute()
         .inset_0()
+        .pt(move || px(store.viewport_chrome_memo.get().safe_top.max(0.0)))
+        .pb(move || px(keyboard_height().0.max(0.0)))
         .flex_col()
         .justify_end()
         .items_center()
@@ -2269,6 +2331,7 @@ pub(crate) fn audit_section(store: ClientStore) -> View {
                                 ));
                             }
                             anchored_filter_menu(
+                                store,
                                 &actor_ref,
                                 200.0,
                                 false,
@@ -2374,6 +2437,7 @@ pub(crate) fn audit_section(store: ClientStore) -> View {
                                 ))
                             });
                             anchored_filter_menu(
+                                store,
                                 &range_ref,
                                 172.0,
                                 false,
@@ -2491,6 +2555,7 @@ pub(crate) fn audit_section(store: ClientStore) -> View {
                 let _sys = store.audit_system_only.get();
                 let _tf = store.audit_time_filter.get();
                 let loading = store.audit_loading.get();
+                let load_err = store.audit_load_error.get();
                 let has_more = store.audit_has_more.get();
                 let _logs_watch = store.audit_logs.get();
 
@@ -2513,6 +2578,83 @@ pub(crate) fn audit_section(store: ClientStore) -> View {
 
                 if loading && filtered.is_empty() {
                     return body.child(loading_skeleton(narrow));
+                }
+
+                if let Some(ref err_msg) = load_err {
+                    let display_err = if err_msg.trim().is_empty() {
+                        store.tr("errNetwork")
+                    } else {
+                        err_msg.clone()
+                    };
+                    let retry_vp = ViewportProfile {
+                        is_touch: touch,
+                        ..vp
+                    };
+                    if filtered.is_empty() {
+                        let err_col = ui_col(8.0)
+                            .test_id("audit-error-state")
+                            .w_full()
+                            .px(px(20.0))
+                            .py(px(28.0))
+                            .items_center()
+                            .child(tide_icon(I::AlertCircle, 24.0, P::red_text()))
+                            .child(
+                                tc(display_err, 13.5, P::ink2())
+                                    .text_center()
+                                    .line_height(px(20.0)),
+                            )
+                            .child(view().pt(px(4.0)).child(oarchat_action_button(
+                                "audit-error-retry-btn",
+                                Some(I::RefreshCw),
+                                store.t("settingsBillingRetry"),
+                                BVar::Secondary,
+                                retry_vp,
+                                true,
+                                false,
+                                false,
+                                move || live_api::fetch_audit_logs(store),
+                            )));
+                        return body.child(audit_card_shell(narrow).child(err_col));
+                    }
+                    let err_banner = ui_row(10.0)
+                        .test_id("audit-inline-error")
+                        .w_full()
+                        .flex_wrap()
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .rounded(px(R::MD))
+                        .bg(P::red_soft())
+                        .border_1()
+                        .border_color(P::danger_border())
+                        .justify_between()
+                        .child(
+                            ui_row(8.0)
+                                .flex_1()
+                                .min_w(px(140.0))
+                                .child(view().flex_shrink_0().child(tide_icon(
+                                    I::AlertCircle,
+                                    15.0,
+                                    P::red_text(),
+                                )))
+                                .child(
+                                    tc(display_err, 12.5, P::red_text())
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .line_height(px(18.0)),
+                                ),
+                        )
+                        .child(oarchat_action_button(
+                            "audit-error-retry-btn",
+                            Some(I::RefreshCw),
+                            store.t("settingsBillingRetry"),
+                            BVar::Secondary,
+                            retry_vp,
+                            true,
+                            false,
+                            false,
+                            move || live_api::fetch_audit_logs(store),
+                        ));
+                    body = body.child(err_banner);
                 }
 
                 if filtered.is_empty() {

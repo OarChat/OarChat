@@ -63,6 +63,124 @@ where
     }
 }
 
+/// Maps a raster image MIME type to the corresponding Apple Uniform Type
+/// Identifier (`NSPasteboard` / `UIPasteboard`).
+pub fn apple_clipboard_uti_for_mime(mime: &str) -> Option<&'static str> {
+    match mime.trim().to_ascii_lowercase().as_str() {
+        "image/png" => Some("public.png"),
+        "image/jpeg" | "image/jpg" => Some("public.jpeg"),
+        "image/gif" => Some("com.compuserve.gif"),
+        "image/webp" => Some("org.webmproject.webp"),
+        "image/bmp" => Some("com.microsoft.bmp"),
+        "image/tiff" => Some("public.tiff"),
+        "image/heic" => Some("public.heic"),
+        "image/heif" => Some("public.heif"),
+        _ => None,
+    }
+}
+
+/// Sniffs a verified raster image MIME type strictly from `bytes` magic headers.
+/// Never trusts caller-supplied MIME hints; returns `None` for empty, corrupt,
+/// SVG, HTML, or unrecognized payloads.
+pub fn detect_clipboard_raster_mime(bytes: &[u8]) -> Option<&'static str> {
+    if let Some(mime) = oarchat_ui::detect_safe_raster_image_mime(bytes) {
+        return Some(mime);
+    }
+    // BMP: "BM" + 14-byte file header + known DIB header size (12/40/52/56/64/108/124).
+    if bytes.len() >= 18
+        && &bytes[..2] == b"BM"
+        && matches!(
+            u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]),
+            12 | 40 | 52 | 56 | 64 | 108 | 124
+        )
+    {
+        return Some("image/bmp");
+    }
+    // TIFF: little-endian ("II*\0") or big-endian ("MM\0*") with >= 8-byte header.
+    if bytes.len() >= 8 && (&bytes[..4] == b"II*\x00" || &bytes[..4] == b"MM\x00*") {
+        return Some("image/tiff");
+    }
+    // HEIC / HEIF: ISO BMFF `ftyp` box with valid box size and HEIF/HEIC major brand.
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        let box_size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        if box_size >= 12 {
+            match &bytes[8..12] {
+                b"heic" | b"heix" | b"hevc" | b"hevx" | b"heim" | b"heis" => {
+                    return Some("image/heic");
+                }
+                b"mif1" | b"msf1" => return Some("image/heif"),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
+fn resolve_verified_apple_clipboard_uti(bytes: &[u8]) -> Result<&'static str, String> {
+    if bytes.is_empty() {
+        return Err("empty clipboard image payload".into());
+    }
+    let Some(verified_mime) = detect_clipboard_raster_mime(bytes) else {
+        return Err("unverified or unsupported clipboard image payload".into());
+    };
+    apple_clipboard_uti_for_mime(verified_mime)
+        .ok_or_else(|| format!("unsupported clipboard image mime: {verified_mime}"))
+}
+
+/// Writes raw raster image bytes directly to the native Apple system pasteboard
+/// (`NSPasteboard` on macOS, `UIPasteboard` on iOS) without Base64 round-trips
+/// or blocking main-thread uncompressed TIFF re-encoding.
+///
+/// The payload's image format is verified strictly from magic bytes — the
+/// caller-supplied `mime` hint is never trusted as a fallback.
+///
+/// Returns `Presented` when the OS confirmed the clipboard write, `Unavailable`
+/// on non-Apple targets (callers fall back to Android `FileProvider` or
+/// `nsh_core::set_clipboard_image`), or `Failed`.
+pub fn copy_image_bytes_to_clipboard<F>(bytes: Vec<u8>, mime: String, on_done: F)
+where
+    F: FnOnce(NativeShareResult) + Send + 'static,
+{
+    #[cfg(target_os = "macos")]
+    {
+        let _ = mime;
+        let uti = match resolve_verified_apple_clipboard_uti(&bytes) {
+            Ok(uti) => uti,
+            Err(err) => {
+                on_done(NativeShareResult::Failed(err));
+                return;
+            }
+        };
+        dispatch2::DispatchQueue::main().exec_async(move || {
+            on_done(macos_impl::copy_verified_image_bytes_to_clipboard(
+                &bytes, uti,
+            ));
+        });
+    }
+    #[cfg(target_os = "ios")]
+    {
+        let _ = mime;
+        let uti = match resolve_verified_apple_clipboard_uti(&bytes) {
+            Ok(uti) => uti,
+            Err(err) => {
+                on_done(NativeShareResult::Failed(err));
+                return;
+            }
+        };
+        dispatch2::DispatchQueue::main().exec_async(move || {
+            on_done(ios_impl::copy_verified_image_bytes_to_clipboard(
+                &bytes, uti,
+            ));
+        });
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    {
+        let _ = (bytes, mime);
+        on_done(NativeShareResult::Unavailable);
+    }
+}
+
 /// Copies a local image file on disk to the native system clipboard on platforms
 /// where NSH's built-in `set_clipboard_image` is not yet wired (Android via
 /// `FileProvider` + `ClipData.newUri` + `ClipboardManager.setPrimaryClip`).
@@ -74,8 +192,16 @@ where
 {
     #[cfg(target_os = "android")]
     {
-        std::thread::spawn(move || {
-            on_done(android_impl::copy_image_to_clipboard(&path));
+        // Android `ClipboardManager` constructs an internal `Handler` requiring a `Looper`
+        // (crashes on raw `std::thread::spawn` threads on minSdk 26+). Dispatch onto the
+        // Android main thread asynchronously and forward the result without blocking UI.
+        nsh_core::prelude::spawn(async move {
+            let res = nsh_core::prelude::run_on_main_thread(move || {
+                android_impl::copy_image_to_clipboard(&path)
+            })
+            .await
+            .unwrap_or(NativeShareResult::Unavailable);
+            on_done(res);
         });
     }
     #[cfg(not(target_os = "android"))]
@@ -170,6 +296,17 @@ pub(crate) mod apple_helpers {
         let cls = AnyClass::get(c"NSArray")?;
         unsafe { msg_send![cls, arrayWithObject: obj] }
     }
+
+    pub(super) unsafe fn nsdata_from_bytes(bytes: &[u8]) -> Option<Retained<AnyObject>> {
+        let cls = AnyClass::get(c"NSData")?;
+        unsafe {
+            msg_send![
+                cls,
+                dataWithBytes: bytes.as_ptr() as *const std::ffi::c_void,
+                length: bytes.len()
+            ]
+        }
+    }
 }
 
 #[cfg(target_os = "ios")]
@@ -187,6 +324,7 @@ pub(crate) mod ios_impl {
     use std::sync::{Arc, Mutex};
 
     #[link(name = "Photos", kind = "framework")]
+    #[link(name = "UIKit", kind = "framework")]
     unsafe extern "C" {}
 
     pub(crate) unsafe fn active_window() -> Option<Retained<AnyObject>> {
@@ -485,6 +623,30 @@ pub(crate) mod ios_impl {
             ]
         };
     }
+
+    pub(super) fn copy_verified_image_bytes_to_clipboard(
+        bytes: &[u8],
+        uti: &str,
+    ) -> NativeShareResult {
+        if bytes.is_empty() {
+            return NativeShareResult::Failed("empty clipboard image payload".into());
+        }
+        let Some(pb_cls) = AnyClass::get(c"UIPasteboard") else {
+            return NativeShareResult::Unavailable;
+        };
+        let pb: Option<Retained<AnyObject>> = unsafe { msg_send![pb_cls, generalPasteboard] };
+        let Some(pb) = pb else {
+            return NativeShareResult::Unavailable;
+        };
+        let Some(ns_data) = (unsafe { apple_helpers::nsdata_from_bytes(bytes) }) else {
+            return NativeShareResult::Failed("failed to allocate NSData".into());
+        };
+        let Some(ns_uti) = (unsafe { apple_helpers::nsstring_from_str(uti) }) else {
+            return NativeShareResult::Failed("failed to allocate UTI NSString".into());
+        };
+        let _: () = unsafe { msg_send![&*pb, setData: &*ns_data, forPasteboardType: &*ns_uti] };
+        NativeShareResult::Presented
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -493,11 +655,14 @@ mod macos_impl {
     use objc2::{
         msg_send,
         rc::{Allocated, Retained},
-        runtime::{AnyClass, AnyObject},
+        runtime::{AnyClass, AnyObject, Bool},
     };
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
     use std::cell::RefCell;
     use std::path::Path;
+
+    #[link(name = "AppKit", kind = "framework")]
+    unsafe extern "C" {}
 
     thread_local! {
         // Keep the latest NSSharingServicePicker alive while its AppKit menu is displayed.
@@ -577,6 +742,210 @@ mod macos_impl {
         });
         NativeShareResult::Presented
     }
+
+    pub(super) fn write_image_bytes_to_pasteboard(
+        pb: &AnyObject,
+        bytes: &[u8],
+        uti: &str,
+    ) -> NativeShareResult {
+        let Some(ns_data) = (unsafe { apple_helpers::nsdata_from_bytes(bytes) }) else {
+            return NativeShareResult::Failed("failed to allocate NSData".into());
+        };
+        let Some(ns_uti) = (unsafe { apple_helpers::nsstring_from_str(uti) }) else {
+            return NativeShareResult::Failed("failed to allocate UTI NSString".into());
+        };
+        let _: isize = unsafe { msg_send![pb, clearContents] };
+        let ok: Bool = unsafe { msg_send![pb, setData: &*ns_data, forType: &*ns_uti] };
+        if ok.as_bool() {
+            NativeShareResult::Presented
+        } else {
+            NativeShareResult::Failed("NSPasteboard setData:forType: returned NO".into())
+        }
+    }
+
+    pub(super) fn copy_verified_image_bytes_to_clipboard(
+        bytes: &[u8],
+        uti: &str,
+    ) -> NativeShareResult {
+        if bytes.is_empty() {
+            return NativeShareResult::Failed("empty clipboard image payload".into());
+        }
+        let Some(pb_cls) = AnyClass::get(c"NSPasteboard") else {
+            return NativeShareResult::Unavailable;
+        };
+        let pb: Option<Retained<AnyObject>> = unsafe { msg_send![pb_cls, generalPasteboard] };
+        let Some(pb) = pb else {
+            return NativeShareResult::Unavailable;
+        };
+        write_image_bytes_to_pasteboard(&pb, bytes, uti)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apple_clipboard_uti_maps_standard_raster_mimes() {
+        assert_eq!(
+            apple_clipboard_uti_for_mime("image/png"),
+            Some("public.png")
+        );
+        assert_eq!(
+            apple_clipboard_uti_for_mime("IMAGE/JPEG"),
+            Some("public.jpeg")
+        );
+        assert_eq!(
+            apple_clipboard_uti_for_mime("image/jpg"),
+            Some("public.jpeg")
+        );
+        assert_eq!(
+            apple_clipboard_uti_for_mime("image/gif"),
+            Some("com.compuserve.gif")
+        );
+        assert_eq!(
+            apple_clipboard_uti_for_mime("image/webp"),
+            Some("org.webmproject.webp")
+        );
+        assert_eq!(
+            apple_clipboard_uti_for_mime("image/bmp"),
+            Some("com.microsoft.bmp")
+        );
+        assert_eq!(
+            apple_clipboard_uti_for_mime("image/tiff"),
+            Some("public.tiff")
+        );
+        assert_eq!(
+            apple_clipboard_uti_for_mime("image/heic"),
+            Some("public.heic")
+        );
+        assert_eq!(
+            apple_clipboard_uti_for_mime("image/heif"),
+            Some("public.heif")
+        );
+        assert_eq!(apple_clipboard_uti_for_mime("image/svg+xml"), None);
+        assert_eq!(apple_clipboard_uti_for_mime("application/pdf"), None);
+    }
+
+    #[test]
+    fn clipboard_raster_sniffer_verifies_magic_headers_and_rejects_spoofed_payloads() {
+        let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let jpeg = [0xFF, 0xD8, 0xFF, 0xE0];
+        let gif = b"GIF89a\x01\x00";
+        let webp = b"RIFF\x24\x00\x00\x00WEBPVP8 ";
+        let mut bmp = [0u8; 18];
+        bmp[0..2].copy_from_slice(b"BM");
+        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        let tiff_le = [b'I', b'I', 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00];
+        let tiff_be = [b'M', b'M', 0x00, 0x2A, 0x00, 0x00, 0x00, 0x08];
+        let heic = b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00";
+        let heif = b"\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00";
+
+        assert_eq!(resolve_verified_apple_clipboard_uti(&png), Ok("public.png"));
+        assert_eq!(
+            resolve_verified_apple_clipboard_uti(&jpeg),
+            Ok("public.jpeg")
+        );
+        assert_eq!(
+            resolve_verified_apple_clipboard_uti(gif),
+            Ok("com.compuserve.gif")
+        );
+        assert_eq!(
+            resolve_verified_apple_clipboard_uti(webp),
+            Ok("org.webmproject.webp")
+        );
+        assert_eq!(
+            resolve_verified_apple_clipboard_uti(&bmp),
+            Ok("com.microsoft.bmp")
+        );
+        assert_eq!(
+            resolve_verified_apple_clipboard_uti(&tiff_le),
+            Ok("public.tiff")
+        );
+        assert_eq!(
+            resolve_verified_apple_clipboard_uti(&tiff_be),
+            Ok("public.tiff")
+        );
+        assert_eq!(
+            resolve_verified_apple_clipboard_uti(heic),
+            Ok("public.heic")
+        );
+        assert_eq!(
+            resolve_verified_apple_clipboard_uti(heif),
+            Ok("public.heif")
+        );
+
+        // Must reject empty, SVG, HTML, PDF, plain text, and corrupt BMP/HEIC/MP4 headers.
+        for bad in [
+            &b""[..],
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>",
+            b"<!DOCTYPE html><html><body>hi</body></html>",
+            b"%PDF-1.7\n...",
+            b"BMnot-a-valid-dib-header-size",
+            b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00",
+            b"random corrupt bytes",
+        ] {
+            assert!(
+                resolve_verified_apple_clipboard_uti(bad).is_err(),
+                "must reject unverified payload: {bad:?}"
+            );
+        }
+
+        // On Apple targets, copy_image_bytes_to_clipboard must NEVER fall back to a
+        // spoofed caller MIME (`image/png`) when magic-byte verification fails.
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        for spoofed in [
+            &b"<svg><script>alert(1)</script></svg>"[..],
+            b"<html>not an image</html>",
+            b"corrupt-bytes",
+            b"",
+        ] {
+            let outcome = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let slot = std::sync::Arc::clone(&outcome);
+            copy_image_bytes_to_clipboard(spoofed.to_vec(), "image/png".into(), move |res| {
+                *slot.lock().unwrap() = Some(res);
+            });
+            let res = outcome.lock().unwrap().take();
+            assert!(
+                matches!(res, Some(NativeShareResult::Failed(_))),
+                "spoofed payload with image/png hint must fail immediately, got {res:?}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_private_pasteboard_writes_raw_png_bytes_losslessly() {
+        use objc2::{
+            msg_send,
+            rc::Retained,
+            runtime::{AnyClass, AnyObject},
+        };
+        // Minimal valid 1x1 PNG header + payload.
+        const SAMPLE_PNG: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, b'I', b'D', b'A', b'T', 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let pb_cls = AnyClass::get(c"NSPasteboard").expect("NSPasteboard class");
+        let pb: Option<Retained<AnyObject>> =
+            unsafe { msg_send![pb_cls, pasteboardWithUniqueName] };
+        let pb = pb.expect("unique private pasteboard");
+        let res = macos_impl::write_image_bytes_to_pasteboard(&pb, SAMPLE_PNG, "public.png");
+        assert_eq!(res, NativeShareResult::Presented);
+        let ns_uti = unsafe { apple_helpers::nsstring_from_str("public.png") }.expect("uti");
+        let read_data: Option<Retained<AnyObject>> =
+            unsafe { msg_send![&*pb, dataForType: &*ns_uti] };
+        let read_data = read_data.expect("pasteboard PNG data");
+        let len: usize = unsafe { msg_send![&*read_data, length] };
+        let ptr: *const std::ffi::c_void = unsafe { msg_send![&*read_data, bytes] };
+        assert_eq!(len, SAMPLE_PNG.len());
+        let roundtrip = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) };
+        assert_eq!(roundtrip, SAMPLE_PNG);
+        let _: () = unsafe { msg_send![&*pb, releaseGlobally] };
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -588,6 +957,11 @@ mod android_impl {
     };
     use std::mem::ManuallyDrop;
     use std::path::Path;
+
+    enum MediaStoreError {
+        PermissionDenied,
+        Other(String),
+    }
 
     fn with_android_ctx<T>(
         f: impl for<'local> FnOnce(&mut JNIEnv<'local>, &JObject<'local>) -> Result<T, String>,
@@ -601,8 +975,16 @@ mod android_impl {
         let mut env = vm
             .attach_current_thread()
             .map_err(|e| format!("JNI attach_current_thread failed: {e}"))?;
-        let app_ctx = ManuallyDrop::new(unsafe { JObject::from_raw(ctx.context().cast()) });
-        let res = f(&mut env, &app_ctx);
+        let res = env
+            .with_local_frame(64, |env| -> jni::errors::Result<Result<T, String>> {
+                let app_ctx = ManuallyDrop::new(unsafe { JObject::from_raw(ctx.context().cast()) });
+                let out = f(env, &app_ctx);
+                if env.exception_check().unwrap_or(false) {
+                    let _ = env.exception_clear();
+                }
+                Ok(out)
+            })
+            .map_err(|e| format!("JNI with_local_frame failed: {e}"))?;
         if env.exception_check().unwrap_or(false) {
             let _ = env.exception_clear();
         }
@@ -615,6 +997,78 @@ mod android_impl {
             return Err(format!("Android JNI exception during {step}"));
         }
         Ok(())
+    }
+
+    fn is_pending_security_exception(env: &mut JNIEnv<'_>) -> bool {
+        let Ok(true) = env.exception_check() else {
+            return false;
+        };
+        let Ok(exc) = env.exception_occurred() else {
+            let _ = env.exception_clear();
+            return false;
+        };
+        // Clear pending exception BEFORE invoking any JNI checks on `exc` (avoids JNI UB).
+        let _ = env.exception_clear();
+        if exc.is_null() {
+            return false;
+        }
+        let is_sec = env
+            .is_instance_of(&exc, "java/lang/SecurityException")
+            .unwrap_or(false);
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+        is_sec
+    }
+
+    fn map_mediastore_jni_err(
+        env: &mut JNIEnv<'_>,
+        err: jni::errors::Error,
+        step: &str,
+    ) -> MediaStoreError {
+        if is_pending_security_exception(env) {
+            return MediaStoreError::PermissionDenied;
+        }
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+        MediaStoreError::Other(format!("{step}: {err}"))
+    }
+
+    fn check_mediastore_exc(env: &mut JNIEnv<'_>, step: &str) -> Result<(), MediaStoreError> {
+        if env.exception_check().unwrap_or(false) {
+            if is_pending_security_exception(env) {
+                return Err(MediaStoreError::PermissionDenied);
+            }
+            let _ = env.exception_clear();
+            return Err(MediaStoreError::Other(format!(
+                "Android JNI exception during {step}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn has_write_external_storage_permission(env: &mut JNIEnv<'_>, app_ctx: &JObject<'_>) -> bool {
+        let Ok(perm) = env.new_string("android.permission.WRITE_EXTERNAL_STORAGE") else {
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            return false;
+        };
+        let granted = env
+            .call_method(
+                app_ctx,
+                "checkSelfPermission",
+                "(Ljava/lang/String;)I",
+                &[JValue::Object(&perm)],
+            )
+            .and_then(|v| v.i())
+            .is_ok_and(|rc| rc == 0);
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+            return false;
+        }
+        granted
     }
 
     /// Resolves a `content:` URI served by NSH 0.10.1's `com.longbridge.nsh.FilesProvider`
@@ -649,16 +1103,21 @@ mod android_impl {
         let cls_name = env
             .new_string("com.longbridge.nsh.FilesProvider")
             .map_err(|e| e.to_string())?;
-        let cls_obj = env
+        let cls_obj = match env
             .call_method(
                 &loader,
                 "loadClass",
                 "(Ljava/lang/String;)Ljava/lang/Class;",
                 &[JValue::Object(&cls_name)],
             )
-            .map_err(|e| e.to_string())?
-            .l()
-            .map_err(|e| e.to_string())?;
+            .and_then(|v| v.l())
+        {
+            Ok(obj) => obj,
+            Err(_) => {
+                let _ = env.exception_clear();
+                return Ok(None);
+            }
+        };
         if env.exception_check().unwrap_or(false) {
             let _ = env.exception_clear();
             return Ok(None);
@@ -724,7 +1183,7 @@ mod android_impl {
         eff_mime: &str,
         relative_path: &str,
         use_pending: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), MediaStoreError> {
         use std::io::Read as _;
         let resolver = env
             .call_method(
@@ -733,27 +1192,32 @@ mod android_impl {
                 "()Landroid/content/ContentResolver;",
                 &[],
             )
-            .map_err(|e| e.to_string())?
-            .l()
-            .map_err(|e| e.to_string())?;
+            .and_then(|v| v.l())
+            .map_err(|e| map_mediastore_jni_err(env, e, "getContentResolver"))?;
         let cv = env
             .new_object("android/content/ContentValues", "()V", &[])
-            .map_err(|e| e.to_string())?;
-        let put_str = |env: &mut JNIEnv<'_>, k: &str, v: &str| -> Result<(), String> {
-            let jk = env.new_string(k).map_err(|e| e.to_string())?;
-            let jv = env.new_string(v).map_err(|e| e.to_string())?;
+            .map_err(|e| map_mediastore_jni_err(env, e, "new ContentValues"))?;
+        let put_str = |env: &mut JNIEnv<'_>, k: &str, v: &str| -> Result<(), MediaStoreError> {
+            let jk = env
+                .new_string(k)
+                .map_err(|e| map_mediastore_jni_err(env, e, "new_string"))?;
+            let jv = env
+                .new_string(v)
+                .map_err(|e| map_mediastore_jni_err(env, e, "new_string"))?;
             env.call_method(
                 &cv,
                 "put",
                 "(Ljava/lang/String;Ljava/lang/String;)V",
                 &[JValue::Object(&jk), JValue::Object(&jv)],
             )
-            .map_err(|e| e.to_string())?;
-            check_jni_exc(env, "ContentValues.put")
+            .map_err(|e| map_mediastore_jni_err(env, e, "ContentValues.put"))?;
+            check_mediastore_exc(env, "ContentValues.put")
         };
         put_str(env, "_display_name", display_name)?;
         put_str(env, "mime_type", eff_mime)?;
-        let k_pending = env.new_string("is_pending").map_err(|e| e.to_string())?;
+        let k_pending = env
+            .new_string("is_pending")
+            .map_err(|e| map_mediastore_jni_err(env, e, "new_string(is_pending)"))?;
         if use_pending {
             put_str(env, "relative_path", relative_path)?;
             let v_one = env
@@ -763,24 +1227,22 @@ mod android_impl {
                     "(I)Ljava/lang/Integer;",
                     &[JValue::Int(1)],
                 )
-                .map_err(|e| e.to_string())?
-                .l()
-                .map_err(|e| e.to_string())?;
+                .and_then(|v| v.l())
+                .map_err(|e| map_mediastore_jni_err(env, e, "Integer.valueOf(1)"))?;
             env.call_method(
                 &cv,
                 "put",
                 "(Ljava/lang/String;Ljava/lang/Integer;)V",
                 &[JValue::Object(&k_pending), JValue::Object(&v_one)],
             )
-            .map_err(|e| e.to_string())?;
-            check_jni_exc(env, "ContentValues.put(is_pending=1)")?;
+            .map_err(|e| map_mediastore_jni_err(env, e, "ContentValues.put(is_pending=1)"))?;
+            check_mediastore_exc(env, "ContentValues.put(is_pending=1)")?;
         }
 
         let collection_uri = env
             .get_static_field(collection_cls, "EXTERNAL_CONTENT_URI", "Landroid/net/Uri;")
-            .map_err(|e| e.to_string())?
-            .l()
-            .map_err(|e| e.to_string())?;
+            .and_then(|v| v.l())
+            .map_err(|e| map_mediastore_jni_err(env, e, "EXTERNAL_CONTENT_URI"))?;
 
         let item_uri = env
             .call_method(
@@ -789,15 +1251,16 @@ mod android_impl {
                 "(Landroid/net/Uri;Landroid/content/ContentValues;)Landroid/net/Uri;",
                 &[JValue::Object(&collection_uri), JValue::Object(&cv)],
             )
-            .map_err(|e| e.to_string())?
-            .l()
-            .map_err(|e| e.to_string())?;
-        check_jni_exc(env, "MediaStore.insert")?;
+            .and_then(|v| v.l())
+            .map_err(|e| map_mediastore_jni_err(env, e, "MediaStore.insert"))?;
+        check_mediastore_exc(env, "MediaStore.insert")?;
         if item_uri.is_null() {
-            return Err("MediaStore insert returned null".into());
+            return Err(MediaStoreError::Other(
+                "MediaStore insert returned null".into(),
+            ));
         }
 
-        let write_and_publish = (|| -> Result<(), String> {
+        let write_and_publish = (|| -> Result<(), MediaStoreError> {
             let out_stream = env
                 .call_method(
                     &resolver,
@@ -805,12 +1268,13 @@ mod android_impl {
                     "(Landroid/net/Uri;)Ljava/io/OutputStream;",
                     &[JValue::Object(&item_uri)],
                 )
-                .map_err(|e| e.to_string())?
-                .l()
-                .map_err(|e| e.to_string())?;
-            check_jni_exc(env, "openOutputStream")?;
+                .and_then(|v| v.l())
+                .map_err(|e| map_mediastore_jni_err(env, e, "openOutputStream"))?;
+            check_mediastore_exc(env, "openOutputStream")?;
             if out_stream.is_null() {
-                return Err("openOutputStream returned null".into());
+                return Err(MediaStoreError::Other(
+                    "openOutputStream returned null".into(),
+                ));
             }
 
             const CHUNK_LEN: usize = 64 * 1024;
@@ -818,8 +1282,8 @@ mod android_impl {
             let mut i8_buf = vec![0i8; CHUNK_LEN];
             let jchunk = env
                 .new_byte_array(CHUNK_LEN as i32)
-                .map_err(|e| e.to_string())?;
-            let mut stream_res: Result<(), String> = Ok(());
+                .map_err(|e| map_mediastore_jni_err(env, e, "new_byte_array"))?;
+            let mut stream_res: Result<(), MediaStoreError> = Ok(());
             loop {
                 match file.read(&mut buf) {
                     Ok(0) => break,
@@ -828,7 +1292,8 @@ mod android_impl {
                             *dst = src as i8;
                         }
                         if let Err(e) = env.set_byte_array_region(&jchunk, 0, &i8_buf[..n]) {
-                            stream_res = Err(e.to_string());
+                            stream_res =
+                                Err(map_mediastore_jni_err(env, e, "set_byte_array_region"));
                             break;
                         }
                         if let Err(e) = env.call_method(
@@ -841,38 +1306,46 @@ mod android_impl {
                                 JValue::Int(n as i32),
                             ],
                         ) {
-                            stream_res = Err(e.to_string());
+                            stream_res = Err(map_mediastore_jni_err(env, e, "OutputStream.write"));
                             break;
                         }
-                        if let Err(e) = check_jni_exc(env, "OutputStream.write") {
+                        if let Err(e) = check_mediastore_exc(env, "OutputStream.write") {
                             stream_res = Err(e);
                             break;
                         }
                     }
                     Err(e) => {
-                        stream_res = Err(format!("read chunk failed: {e}"));
+                        stream_res = Err(MediaStoreError::Other(format!("read chunk failed: {e}")));
                         break;
                     }
                 }
             }
             if stream_res.is_ok() {
                 if let Err(e) = env.call_method(&out_stream, "flush", "()V", &[]) {
-                    stream_res = Err(e.to_string());
-                } else if let Err(e) = check_jni_exc(env, "OutputStream.flush") {
+                    stream_res = Err(map_mediastore_jni_err(env, e, "OutputStream.flush"));
+                } else if let Err(e) = check_mediastore_exc(env, "OutputStream.flush") {
                     stream_res = Err(e);
                 }
             }
+            // Clear any pending Java exception BEFORE calling `OutputStream.close()` so JNI
+            // never invokes a method with an uncleared exception (JNI UB).
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
             let close_res = env
                 .call_method(&out_stream, "close", "()V", &[])
-                .map_err(|e| e.to_string())
-                .and_then(|_| check_jni_exc(env, "OutputStream.close"));
+                .map_err(|e| map_mediastore_jni_err(env, e, "OutputStream.close"))
+                .and_then(|_| check_mediastore_exc(env, "OutputStream.close"));
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
             stream_res?;
             close_res?;
 
             if use_pending {
                 let cv_done = env
                     .new_object("android/content/ContentValues", "()V", &[])
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| map_mediastore_jni_err(env, e, "new ContentValues"))?;
                 let v_zero = env
                     .call_static_method(
                         "java/lang/Integer",
@@ -880,17 +1353,16 @@ mod android_impl {
                         "(I)Ljava/lang/Integer;",
                         &[JValue::Int(0)],
                     )
-                    .map_err(|e| e.to_string())?
-                    .l()
-                    .map_err(|e| e.to_string())?;
+                    .and_then(|v| v.l())
+                    .map_err(|e| map_mediastore_jni_err(env, e, "Integer.valueOf(0)"))?;
                 env.call_method(
                     &cv_done,
                     "put",
                     "(Ljava/lang/String;Ljava/lang/Integer;)V",
                     &[JValue::Object(&k_pending), JValue::Object(&v_zero)],
                 )
-                .map_err(|e| e.to_string())?;
-                check_jni_exc(env, "ContentValues.put(is_pending=0)")?;
+                .map_err(|e| map_mediastore_jni_err(env, e, "ContentValues.put(is_pending=0)"))?;
+                check_mediastore_exc(env, "ContentValues.put(is_pending=0)")?;
 
                 let updated = env
                     .call_method(
@@ -904,12 +1376,13 @@ mod android_impl {
                             JValue::Object(&JObject::null()),
                         ],
                     )
-                    .map_err(|e| e.to_string())?
-                    .i()
-                    .map_err(|e| e.to_string())?;
-                check_jni_exc(env, "MediaStore.update(is_pending=0)")?;
+                    .and_then(|v| v.i())
+                    .map_err(|e| map_mediastore_jni_err(env, e, "MediaStore.update(is_pending=0)"))?;
+                check_mediastore_exc(env, "MediaStore.update(is_pending=0)")?;
                 if updated <= 0 {
-                    return Err("MediaStore publish (is_pending=0) updated 0 rows".into());
+                    return Err(MediaStoreError::Other(
+                        "MediaStore publish (is_pending=0) updated 0 rows".into(),
+                    ));
                 }
             }
             Ok(())
@@ -956,9 +1429,22 @@ mod android_impl {
             "Pictures/OarChat"
         };
 
+        enum MediaSaveOutcome {
+            Saved,
+            PermissionDenied,
+            DegradeToCallerShare,
+        }
+
         let res = with_android_ctx(|env, app_ctx| {
-            let use_pending = android_sdk_int(env) >= 29;
-            stream_into_mediastore(
+            let sdk = android_sdk_int(env);
+            // Android 8–9 (API 26–28) requires legacy `WRITE_EXTERNAL_STORAGE` to insert into
+            // MediaStore. When ungranted, return `Unavailable` so the caller degrades cleanly
+            // to a single `share_local_file` chooser instead of throwing SecurityException or
+            // presenting a duplicate share sheet.
+            if sdk < 29 && !has_write_external_storage_permission(env, app_ctx) {
+                return Ok(MediaSaveOutcome::DegradeToCallerShare);
+            }
+            match stream_into_mediastore(
                 env,
                 app_ctx,
                 &mut file,
@@ -966,12 +1452,18 @@ mod android_impl {
                 &display_name,
                 eff_mime,
                 rel_path,
-                use_pending,
-            )
+                sdk >= 29,
+            ) {
+                Ok(()) => Ok(MediaSaveOutcome::Saved),
+                Err(MediaStoreError::PermissionDenied) => Ok(MediaSaveOutcome::PermissionDenied),
+                Err(MediaStoreError::Other(msg)) => Err(msg),
+            }
         });
 
         match res {
-            Ok(()) => NativeShareResult::SavedToPhotos,
+            Ok(MediaSaveOutcome::Saved) => NativeShareResult::SavedToPhotos,
+            Ok(MediaSaveOutcome::PermissionDenied) => NativeShareResult::PermissionDenied,
+            Ok(MediaSaveOutcome::DegradeToCallerShare) => NativeShareResult::Unavailable,
             Err(e) => NativeShareResult::Failed(e),
         }
     }
@@ -1002,13 +1494,14 @@ mod android_impl {
 
         enum DownloadOutcome {
             Saved,
+            PermissionDenied,
             FallbackShare,
         }
         let res = with_android_ctx(|env, app_ctx| {
             if android_sdk_int(env) < 29 {
                 return Ok(DownloadOutcome::FallbackShare);
             }
-            stream_into_mediastore(
+            match stream_into_mediastore(
                 env,
                 app_ctx,
                 &mut file,
@@ -1017,12 +1510,16 @@ mod android_impl {
                 eff_mime,
                 "Download/OarChat",
                 true,
-            )?;
-            Ok(DownloadOutcome::Saved)
+            ) {
+                Ok(()) => Ok(DownloadOutcome::Saved),
+                Err(MediaStoreError::PermissionDenied) => Ok(DownloadOutcome::PermissionDenied),
+                Err(MediaStoreError::Other(msg)) => Err(msg),
+            }
         });
 
         match res {
             Ok(DownloadOutcome::Saved) => NativeShareResult::SavedToDownloads,
+            Ok(DownloadOutcome::PermissionDenied) => NativeShareResult::PermissionDenied,
             Ok(DownloadOutcome::FallbackShare) => share_file(path, eff_mime),
             Err(e) => NativeShareResult::Failed(e),
         }

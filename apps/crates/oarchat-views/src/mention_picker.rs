@@ -69,6 +69,13 @@ impl MentionQueryResult {
     pub fn choices_only(&self) -> Vec<MentionChoice> {
         self.flat.iter().map(|e| e.choice.clone()).collect()
     }
+    pub fn broadcast_before_channel(&self) -> bool {
+        self.broadcast_all.is_some()
+            && self
+                .flat
+                .first()
+                .is_some_and(|e| matches!(e.choice, MentionChoice::BroadcastAll { .. }))
+    }
 }
 
 fn format_member_status(m: &MemberItem) -> Option<String> {
@@ -197,16 +204,18 @@ pub fn collect_mention_results(
     let in_channel: Vec<MentionEntry> = in_scored.into_iter().map(|(_, _, e)| e).collect();
     let outside_channel: Vec<MentionEntry> = out_scored.into_iter().map(|(_, _, e)| e).collect();
 
+    const BROADCAST_ALIASES: [&str; 5] = ["all", "everyone", "channel", "suoyouren", "syr"];
     let allow_broadcast = !is_dm || is_group_dm;
+    let mut is_exact_broadcast = false;
     let broadcast_all = if allow_broadcast && !online_only {
         let lbl = store.tr("mentionAllLabel");
         let lbl_low = lbl.to_lowercase();
+        is_exact_broadcast =
+            !ql.is_empty() && (BROADCAST_ALIASES.iter().any(|&a| a == ql) || lbl_low == ql);
         let all_match = ql.is_empty()
-            || ["all", "everyone", "channel", "suoyouren", "syr"]
-                .iter()
-                .any(|a| a.contains(&ql))
-            || lbl_low.contains(&ql)
-            || oarchat_i18n::pinyin::match_pinyin(&lbl, &ql).is_some();
+            || BROADCAST_ALIASES.iter().any(|a| a.starts_with(&ql))
+            || lbl_low.starts_with(&ql)
+            || oarchat_i18n::pinyin::match_pinyin(&lbl, &ql).is_some_and(|(rank, _)| rank >= 94);
         if all_match {
             let sub = if is_group_dm {
                 store.tr("mentionAllGroupSubtitle")
@@ -236,13 +245,28 @@ pub fn collect_mention_results(
         None
     };
 
+    let has_direct_channel_match = !ql.is_empty()
+        && in_channel.iter().any(|e| {
+            let name = e.display_label();
+            name.to_lowercase().starts_with(&ql)
+                || oarchat_i18n::pinyin::match_pinyin(name, &ql).is_some_and(|(rank, _)| rank >= 94)
+        });
+    let demote_broadcast = !ql.is_empty() && !is_exact_broadcast && has_direct_channel_match;
+
     let mut flat = Vec::with_capacity(
         usize::from(broadcast_all.is_some()) + in_channel.len() + outside_channel.len(),
     );
-    if let Some(ref b) = broadcast_all {
-        flat.push(b.clone());
+    if demote_broadcast {
+        flat.extend(in_channel.iter().cloned());
+        if let Some(ref b) = broadcast_all {
+            flat.push(b.clone());
+        }
+    } else {
+        if let Some(ref b) = broadcast_all {
+            flat.push(b.clone());
+        }
+        flat.extend(in_channel.iter().cloned());
     }
-    flat.extend(in_channel.iter().cloned());
     flat.extend(outside_channel.iter().cloned());
 
     MentionQueryResult {
@@ -269,6 +293,10 @@ pub fn apply_mention_choices_to_target(
         return;
     }
     store.trigger_haptic(nsh_core::Haptic::Selection);
+    if crate::composer_editor::try_apply_thread_mentions_at_caret(store.thread_reply_draft, choices)
+    {
+        return;
+    }
     let mut cur = store.thread_reply_draft.get_untracked();
     let end_u16 = cur.encode_utf16().count();
     let mut tokens = Vec::with_capacity(choices.len());
@@ -301,6 +329,7 @@ pub fn open_mobile_mention_sheet(store: ClientStore, for_thread: bool, initial_q
     batch(|| {
         store.composer_emoji_open.set(false);
         store.thread_emoji_open.set(false);
+        store.dismiss_anchored_reaction_picker();
         store.composer_plus_menu_open.set(false);
         store.composer_mention_manual_open.set(false);
         store.thread_mention_manual_open.set(false);
@@ -787,7 +816,8 @@ pub fn desktop_mention_popover_surface(
             )
         };
 
-        if let Some(ref b) = res.broadcast_all {
+        let broadcast_first = res.broadcast_before_channel();
+        if broadcast_first && let Some(ref b) = res.broadcast_all {
             col = col.child(build_row(flat_idx, b, pick_list.clone()));
             flat_idx += 1;
         }
@@ -800,6 +830,10 @@ pub fn desktop_mention_popover_surface(
                 col = col.child(build_row(flat_idx, entry, pick_list.clone()));
                 flat_idx += 1;
             }
+        }
+        if !broadcast_first && let Some(ref b) = res.broadcast_all {
+            col = col.child(build_row(flat_idx, b, pick_list.clone()));
+            flat_idx += 1;
         }
         if !res.outside_channel.is_empty() {
             col = col.child(section_header_row(
@@ -876,25 +910,31 @@ pub fn mobile_inline_mention_strip(
         }
         let q_expand = q.clone();
         let expand_cb = on_expand.clone();
+        let expand_pill = view()
+            .px(px(9.0))
+            .py(px(5.0))
+            .rounded(px(R::FULL))
+            .bg(P::accent_soft())
+            .border_1()
+            .border_color(P::accent_border())
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .child(tide_icon(I::Search, 11.5, P::accent()))
+            .child(ui_txt(
+                move || store.t("mentionPickerExpandSearch"),
+                11.5,
+                FontWeight::SEMIBOLD,
+                P::accent(),
+            ));
         let expand_btn = ui_pressable("mention-inline-expand", move || {
             expand_cb(q_expand.clone());
         })
-        .px(px(9.0))
-        .py(px(4.0))
-        .rounded(px(R::FULL))
-        .bg(P::accent_soft())
-        .border_1()
-        .border_color(P::accent_border())
-        .flex_row()
+        .min_h(px(44.0))
+        .min_w(px(44.0))
         .items_center()
-        .gap(px(4.0))
-        .child(tide_icon(I::Search, 11.5, P::accent()))
-        .child(ui_txt(
-            move || store.t("mentionPickerExpandSearch"),
-            11.5,
-            FontWeight::SEMIBOLD,
-            P::accent(),
-        ));
+        .justify_center()
+        .child(expand_pill);
 
         let status_txt = if q.trim().is_empty() {
             store.tr_args(
@@ -910,7 +950,7 @@ pub fn mobile_inline_mention_strip(
         let hdr = ui_row(8.0)
             .w_full()
             .px(px(10.0))
-            .py(px(7.0))
+            .py(px(2.0))
             .bg(P::sheet_bg())
             .border_b_1()
             .border_color(P::line())
@@ -1054,6 +1094,36 @@ pub fn mobile_mention_picker_sheet(store: ClientStore, profile: ViewportProfile)
                 .bg(P::line_strong()),
         );
 
+    let multi_pill = view()
+        .h(px(34.0))
+        .px(px(11.0))
+        .rounded(px(R::FULL))
+        .bg(move || {
+            [P::surface(), P::accent_soft()][store.mention_picker_multi_select.get() as usize]
+        })
+        .border_1()
+        .border_color(move || {
+            [P::line_strong(), P::accent_border()][store.mention_picker_multi_select.get() as usize]
+        })
+        .items_center()
+        .justify_center()
+        .child(
+            ui_txt(
+                move || {
+                    store.t(if store.mention_picker_multi_select.get() {
+                        "mentionPickerMultiDone"
+                    } else {
+                        "mentionPickerMultiSelect"
+                    })
+                },
+                12.5,
+                FontWeight::SEMIBOLD,
+                P::ink2(),
+            )
+            .text_color(move || {
+                [P::ink2(), P::accent()][store.mention_picker_multi_select.get() as usize]
+            }),
+        );
     let multi_btn = ui_pressable("mention-multi-toggle", move || {
         let next = !store.mention_picker_multi_select.get_untracked();
         batch(|| {
@@ -1063,50 +1133,36 @@ pub fn mobile_mention_picker_sheet(store: ClientStore, profile: ViewportProfile)
             }
         });
     })
-    .h(px(34.0))
-    .px(px(11.0))
-    .rounded(px(R::FULL))
-    .bg(move || [P::surface(), P::accent_soft()][store.mention_picker_multi_select.get() as usize])
-    .border_1()
-    .border_color(move || {
-        [P::line_strong(), P::accent_border()][store.mention_picker_multi_select.get() as usize]
-    })
+    .min_h(px(44.0))
+    .min_w(px(44.0))
     .items_center()
     .justify_center()
-    .child(
-        ui_txt(
-            move || {
-                store.t(if store.mention_picker_multi_select.get() {
-                    "mentionPickerMultiDone"
-                } else {
-                    "mentionPickerMultiSelect"
-                })
-            },
-            12.5,
-            FontWeight::SEMIBOLD,
-            P::ink2(),
-        )
-        .text_color(move || {
-            [P::ink2(), P::accent()][store.mention_picker_multi_select.get() as usize]
-        }),
-    );
+    .child(multi_pill);
 
     let close_btn = ui_pressable("mention-sheet-close", move || {
         store.dismiss_mention_picker();
     })
-    .w(px(34.0))
-    .h(px(34.0))
-    .rounded(px(R::FULL))
-    .bg(P::well())
+    .w(px(44.0))
+    .h(px(44.0))
     .items_center()
     .justify_center()
-    .child(tide_icon(I::Close, 15.0, P::ink2()));
+    .child(
+        view()
+            .w(px(34.0))
+            .h(px(34.0))
+            .rounded(px(R::FULL))
+            .bg(P::well())
+            .items_center()
+            .justify_center()
+            .child(tide_icon(I::Close, 15.0, P::ink2())),
+    );
 
     let header = ui_row(8.0)
         .w_full()
-        .px(px(14.0))
-        .pt(px(2.0))
-        .pb(px(10.0))
+        .pl(px(14.0))
+        .pr(px(9.0))
+        .pt(px(0.0))
+        .pb(px(6.0))
         .justify_between()
         .child(ui_txt(
             move || store.t("mentionMember"),
@@ -1114,7 +1170,7 @@ pub fn mobile_mention_picker_sheet(store: ClientStore, profile: ViewportProfile)
             FontWeight::BOLD,
             P::ink(),
         ))
-        .child(ui_row(6.0).child(multi_btn).child(close_btn));
+        .child(ui_row(2.0).child(multi_btn).child(close_btn));
 
     // 44pt Touch-Native Search Capsule (15px font avoids iOS auto-zoom)
     let search_in = input()
@@ -1141,8 +1197,8 @@ pub fn mobile_mention_picker_sheet(store: ClientStore, profile: ViewportProfile)
             ui_pressable("mention-search-clear", move || {
                 store.mention_picker_query.set(String::new());
             })
-            .w(px(40.0))
-            .h(px(40.0))
+            .w(px(44.0))
+            .h(px(44.0))
             .rounded(px(R::SM))
             .items_center()
             .justify_center()
@@ -1154,7 +1210,7 @@ pub fn mobile_mention_picker_sheet(store: ClientStore, profile: ViewportProfile)
         .w_full()
         .min_h(px(44.0))
         .pl(px(12.0))
-        .pr(px(4.0))
+        .pr(px(2.0))
         .rounded(px(11.0))
         .bg(P::surface())
         .border_1()
@@ -1169,50 +1225,56 @@ pub fn mobile_mention_picker_sheet(store: ClientStore, profile: ViewportProfile)
         .child(clr);
 
     let pill_btn = |tid: &'static str, target_online: bool| {
+        let pill = view()
+            .h(px(32.0))
+            .px(px(11.0))
+            .rounded(px(R::FULL))
+            .bg(move || {
+                [P::surface(), P::accent_soft()]
+                    [(store.mention_picker_online_only.get() == target_online) as usize]
+            })
+            .border_1()
+            .border_color(move || {
+                [P::line(), P::accent_border()]
+                    [(store.mention_picker_online_only.get() == target_online) as usize]
+            })
+            .items_center()
+            .justify_center()
+            .child(
+                ui_txt(
+                    move || {
+                        res_memo.with(|r| {
+                            if target_online {
+                                store.tr_args(
+                                    "mentionPickerFilterOnlineOnly",
+                                    &[("count", &r.online_channel_members.to_string())],
+                                )
+                            } else {
+                                store.tr_args(
+                                    "mentionPickerFilterAllCount",
+                                    &[("count", &r.total_channel_members.to_string())],
+                                )
+                            }
+                        })
+                    },
+                    12.0,
+                    FontWeight::MEDIUM,
+                    P::ink2(),
+                )
+                .text_color(move || {
+                    [P::ink2(), P::accent()]
+                        [(store.mention_picker_online_only.get() == target_online) as usize]
+                })
+                .tabular_nums(),
+            );
         ui_pressable(tid, move || {
             store.mention_picker_online_only.set(target_online);
         })
-        .h(px(32.0))
-        .px(px(11.0))
-        .rounded(px(R::FULL))
-        .bg(move || {
-            [P::surface(), P::accent_soft()]
-                [(store.mention_picker_online_only.get() == target_online) as usize]
-        })
-        .border_1()
-        .border_color(move || {
-            [P::line(), P::accent_border()]
-                [(store.mention_picker_online_only.get() == target_online) as usize]
-        })
+        .min_h(px(44.0))
+        .min_w(px(44.0))
         .items_center()
         .justify_center()
-        .child(
-            ui_txt(
-                move || {
-                    res_memo.with(|r| {
-                        if target_online {
-                            store.tr_args(
-                                "mentionPickerFilterOnlineOnly",
-                                &[("count", &r.online_channel_members.to_string())],
-                            )
-                        } else {
-                            store.tr_args(
-                                "mentionPickerFilterAllCount",
-                                &[("count", &r.total_channel_members.to_string())],
-                            )
-                        }
-                    })
-                },
-                12.0,
-                FontWeight::MEDIUM,
-                P::ink2(),
-            )
-            .text_color(move || {
-                [P::ink2(), P::accent()]
-                    [(store.mention_picker_online_only.get() == target_online) as usize]
-            })
-            .tabular_nums(),
-        )
+        .child(pill)
     };
 
     let filter_row = ui_row(6.0)
@@ -1227,7 +1289,7 @@ pub fn mobile_mention_picker_sheet(store: ClientStore, profile: ViewportProfile)
                 && store.mention_picker_selected_ids.with(|v| !v.is_empty())
         },
         move || {
-            view().w_full().px(px(14.0)).pb(px(8.0)).child(
+            view().w_full().px(px(14.0)).pb(px(4.0)).child(
                 scroll().horizontal().bounces(false).child(dynamic(move || {
                     let keys = store.mention_picker_selected_ids.get();
                     let all_lbl = store.tr("mentionAllLabel");
@@ -1243,12 +1305,7 @@ pub fn mobile_mention_picker_sheet(store: ClientStore, profile: ViewportProfile)
                             })
                         };
                         let k_rm = key.clone();
-                        row = row.child(
-                            ui_pressable(&format!("mention-chip-rm-{key}"), move || {
-                                store.mention_picker_selected_ids.update(|v| {
-                                    v.retain(|x| x != &k_rm);
-                                });
-                            })
+                        let chip = view()
                             .px(px(10.0))
                             .py(px(5.0))
                             .rounded(px(R::FULL))
@@ -1264,11 +1321,18 @@ pub fn mobile_mention_picker_sheet(store: ClientStore, profile: ViewportProfile)
                                 FontWeight::SEMIBOLD,
                                 P::accent(),
                             ))
-                            .child(tide_icon(
-                                I::Close,
-                                12.0,
-                                P::accent(),
-                            )),
+                            .child(tide_icon(I::Close, 12.0, P::accent()));
+                        row = row.child(
+                            ui_pressable(&format!("mention-chip-rm-{key}"), move || {
+                                store.mention_picker_selected_ids.update(|v| {
+                                    v.retain(|x| x != &k_rm);
+                                });
+                            })
+                            .min_h(px(44.0))
+                            .min_w(px(44.0))
+                            .items_center()
+                            .justify_center()
+                            .child(chip),
                         );
                     }
                     row
@@ -1293,7 +1357,8 @@ pub fn mobile_mention_picker_sheet(store: ClientStore, profile: ViewportProfile)
                     });
                 })
                 .mt(px(6.0))
-                .min_h(px(40.0))
+                .min_h(px(44.0))
+                .min_w(px(44.0))
                 .px(px(16.0))
                 .rounded(px(R::MD))
                 .bg(P::surface())
@@ -1506,8 +1571,9 @@ pub fn mobile_mention_picker_sheet(store: ClientStore, profile: ViewportProfile)
                 }
             };
 
+            let broadcast_first = res.broadcast_before_channel();
             let mut stack_col = ui_col(8.0).w_full().px(px(12.0)).pb(px(16.0));
-            if let Some(ref b) = res.broadcast_all {
+            if broadcast_first && let Some(ref b) = res.broadcast_all {
                 let card = view()
                     .w_full()
                     .rounded(px(12.0))
@@ -1536,6 +1602,17 @@ pub fn mobile_mention_picker_sheet(store: ClientStore, profile: ViewportProfile)
                         n,
                     ))
                     .child(card);
+            }
+            if !broadcast_first && let Some(ref b) = res.broadcast_all {
+                let card = view()
+                    .w_full()
+                    .rounded(px(12.0))
+                    .bg(P::surface())
+                    .border_1()
+                    .border_color(P::line())
+                    .overflow_hidden()
+                    .child(build_mobile_row(b, true));
+                stack_col = stack_col.child(card);
             }
             if !res.outside_channel.is_empty() {
                 let n = res.outside_channel.len();
@@ -1606,11 +1683,7 @@ pub fn mobile_mention_picker_sheet(store: ClientStore, profile: ViewportProfile)
             .rounded(px(11.0))
             .bg(move || [P::well(), P::brand_surface()][has_sel() as usize])
             .hover(move |st| {
-                st.bg(if has_sel() {
-                    P::brand_surface_deep()
-                } else {
-                    P::well()
-                })
+                st.bg(move || [P::well(), P::brand_surface_deep()][has_sel() as usize])
             })
             .items_center()
             .justify_center()
@@ -1644,10 +1717,10 @@ pub fn mobile_mention_picker_sheet(store: ClientStore, profile: ViewportProfile)
         },
     );
 
-    let search_zone = ui_col(8.0)
+    let search_zone = ui_col(4.0)
         .w_full()
         .px(px(14.0))
-        .pb(px(10.0))
+        .pb(px(4.0))
         .child(search_box)
         .child(filter_row);
 
@@ -1698,4 +1771,125 @@ pub fn mobile_mention_picker_sheet(store: ClientStore, profile: ViewportProfile)
         .justify_end()
         .child(sc)
         .child(enter_modal_sheet(sh, profile.reduce_motion))
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    fn test_member(name: &str) -> MemberItem {
+        MemberItem {
+            id: Uuid::new_v4(),
+            display_name: name.to_string(),
+            email: format!("{}@example.com", name.to_lowercase().replace(' ', ".")),
+            role: "member".to_string(),
+            title: String::new(),
+            status_emoji: None,
+            status_text: None,
+            status_expires_at: None,
+            avatar_url: None,
+            online: true,
+            last_active: String::new(),
+            last_active_at: None,
+            deactivated: false,
+        }
+    }
+
+    #[test]
+    fn u1_broadcast_uses_prefix_matching_and_demotes_behind_channel_member_prefix_matches() {
+        use nsh_engine::EngineConfig;
+        use nsh_testing::{Headless, windowed_root};
+
+        #[component]
+        fn U1MentionRankingFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            store.locale.set(oarchat_i18n::Locale::En);
+            let alice = test_member("Alice");
+            let hannah = test_member("Hannah");
+            let ren = test_member("Renee");
+            let ryan = test_member("Ryan");
+            let ned = test_member("Ned");
+            store.members.set(vec![alice, hannah, ren, ryan, ned]);
+
+            // Substring queries must NEVER match @channel / @everyone / @All
+            for bad_q in ["han", "ren", "ry", "ne"] {
+                let res = collect_mention_results(store, bad_q, false);
+                assert!(
+                    res.broadcast_all.is_none(),
+                    "substring query {bad_q:?} must not match broadcast_all, got {:?}",
+                    res.broadcast_all
+                );
+                assert!(
+                    !res.flat
+                        .iter()
+                        .any(|e| matches!(e.choice, MentionChoice::BroadcastAll { .. })),
+                    "substring query {bad_q:?} must not include BroadcastAll in flat results"
+                );
+            }
+
+            // Prefix query "al" matches both Alice and @All, but @All is NOT exact -> Alice MUST occupy index 0
+            let res_al = collect_mention_results(store, "al", false);
+            assert!(res_al.broadcast_all.is_some());
+            assert!(!res_al.broadcast_before_channel());
+            assert_eq!(res_al.flat[0].display_label(), "Alice");
+            assert!(matches!(
+                res_al.flat[1].choice,
+                MentionChoice::BroadcastAll { .. }
+            ));
+
+            // Exact broadcast query "all" keeps @All at index 0
+            let res_all = collect_mention_results(store, "all", false);
+            assert!(res_all.broadcast_before_channel());
+            assert!(matches!(
+                res_all.flat[0].choice,
+                MentionChoice::BroadcastAll { .. }
+            ));
+
+            // Empty query keeps @All at index 0
+            let res_empty = collect_mention_results(store, "", false);
+            assert!(res_empty.broadcast_before_channel());
+            assert!(matches!(
+                res_empty.flat[0].choice,
+                MentionChoice::BroadcastAll { .. }
+            ));
+
+            // ZH-CN locale: "ren" / "yr" must NOT match \u{6240}\u{6709}\u{4EBA} (suoyouren),
+            // while exact \u{6240}\u{6709}\u{4EBA} / "syr" matches at index 0,
+            // and prefix "su" with channel member \u{82CF}\u{7720} (sumian) places \u{82CF}\u{7720} before broadcast.
+            store.locale.set(oarchat_i18n::Locale::ZhCn);
+            store
+                .members
+                .set(vec![test_member("\u{82CF}\u{7720}"), test_member("Ren")]);
+            assert!(
+                collect_mention_results(store, "ren", false)
+                    .broadcast_all
+                    .is_none()
+            );
+            assert!(
+                collect_mention_results(store, "yr", false)
+                    .broadcast_all
+                    .is_none()
+            );
+
+            let res_su = collect_mention_results(store, "su", false);
+            assert!(res_su.broadcast_all.is_some());
+            assert!(!res_su.broadcast_before_channel());
+            assert_eq!(res_su.flat[0].display_label(), "\u{82CF}\u{7720}");
+
+            let res_exact_zh = collect_mention_results(store, "\u{6240}\u{6709}\u{4EBA}", false);
+            assert!(res_exact_zh.broadcast_before_channel());
+            assert!(matches!(
+                res_exact_zh.flat[0].choice,
+                MentionChoice::BroadcastAll { .. }
+            ));
+
+            view().child(text("u1-mention-ranking-ok"))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<U1MentionRankingFixture>());
+        cfg.viewport = Size::new(Points(400.0), Points(200.0));
+        let mut app = Headless::start(cfg).expect("start U1MentionRankingFixture");
+        app.wait_for("text:u1-mention-ranking-ok")
+            .expect("U1 mention ranking assertions must pass");
+    }
 }

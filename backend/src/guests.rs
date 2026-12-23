@@ -962,6 +962,7 @@ pub async fn redeem_magic_link(
         Option<Uuid>,
         Option<String>,
         i64,
+        bool,
     );
 
     let (
@@ -1033,16 +1034,33 @@ pub async fn redeem_magic_link(
             .execute(&mut *tx)
             .await?;
 
-            // 5. Lock `users` LAST and verify email + platform/global deactivation status (any Err rolls back tx).
+            // 5. Lock `users` LAST and verify email + platform/global deactivation + SSO/recovery lock status (any Err rolls back tx).
             let locked_user: Option<RedeemUserRow> = sqlx::query_as(
-                "SELECT id, lower(email), deactivated_at, platform_deactivated_at, token_version,
-                        display_name, avatar_file_id, title, profile_version
-                 FROM users WHERE id = $1 FOR UPDATE",
+                "SELECT u.id, lower(u.email), u.deactivated_at, u.platform_deactivated_at, u.token_version,
+                        u.display_name, u.avatar_file_id, u.title, u.profile_version,
+                        (u.email_reset_blocked OR (
+                            u.email_version = 1
+                            AND u.password_hash = '!oauth'
+                            AND EXISTS (SELECT 1 FROM oauth_identities oi WHERE oi.user_id = u.id AND oi.provider = 'github')
+                            AND NOT EXISTS (SELECT 1 FROM oauth_identities oi WHERE oi.user_id = u.id AND oi.provider = 'google')
+                        )) AS effective_email_reset_blocked
+                 FROM users u WHERE u.id = $1 FOR UPDATE",
             )
             .bind(uid)
             .fetch_optional(&mut *tx)
             .await?;
-            let Some((_, locked_email, user_deact, plat_deact, tv, dname, av, t, pv)) = locked_user
+            let Some((
+                _,
+                locked_email,
+                user_deact,
+                plat_deact,
+                tv,
+                dname,
+                av,
+                t,
+                pv,
+                effective_email_reset_blocked,
+            )) = locked_user
             else {
                 return Err(ApiError::forbidden(
                     "guest_access_revoked",
@@ -1059,6 +1077,13 @@ pub async fn redeem_magic_link(
                 return Err(ApiError::forbidden(
                     "guest_access_revoked",
                     "该外部访客访问权限已被撤回",
+                ));
+            }
+            crate::sso::ensure_user_not_sso_enforced_in_tx(&mut tx, uid, &locked_email).await?;
+            if effective_email_reset_blocked {
+                return Err(ApiError::bad_request(
+                    "recovery_email_required",
+                    "该账号处于安全恢复锁定状态，请先完成恢复邮箱验证并重置密码",
                 ));
             }
             if user_deact.is_some() {
@@ -1255,6 +1280,19 @@ pub async fn request_guest_magic_link(
     }
 
     let mut tx = st.db.begin().await?;
+    // Strict global lock order: `workspaces -> guest_magic_links`.
+    let ws_susp: Option<Option<DateTime<Utc>>> =
+        sqlx::query_scalar("SELECT suspended_at FROM workspaces WHERE id = $1 FOR UPDATE")
+            .bind(workspace_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    match ws_susp {
+        None => return Err(ApiError::NotFound),
+        Some(Some(_)) => return Err(ApiError::Forbidden),
+        Some(None) => {}
+    }
+    crate::billing::ensure_workspace_writable_in_tx(&mut tx, workspace_id).await?;
+
     let ch_rows = sqlx::query(
         "SELECT c.id, c.name FROM channel_members cm JOIN channels c ON c.id = cm.channel_id
          WHERE c.workspace_id = $1 AND cm.user_id = $2 AND c.kind IN ('public', 'private')
@@ -1272,6 +1310,19 @@ pub async fn request_guest_magic_link(
     }
     let ch_ids: Vec<Uuid> = ch_rows.iter().map(|r| r.get("id")).collect();
     let ch_names: Vec<String> = ch_rows.iter().map(|r| r.get("name")).collect();
+
+    // Supersede any previously unconsumed magic links for this guest in this workspace
+    // before issuing a fresh link.
+    sqlx::query(
+        "UPDATE guest_magic_links
+         SET revoked_at = now()
+         WHERE workspace_id = $1 AND lower(email) = $2
+           AND consumed_at IS NULL AND revoked_at IS NULL",
+    )
+    .bind(workspace_id)
+    .bind(&email)
+    .execute(&mut *tx)
+    .await?;
 
     let raw_token = generate_magic_token();
     let hash = magic_token_hash(&raw_token);
@@ -1365,4 +1416,47 @@ pub async fn purge_expired_magic_links(pool: &PgPool) -> Result<u64, sqlx::Error
     .execute(pool)
     .await?;
     Ok(res.rows_affected())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn guest_magic_link_security_invariants_are_enforced() {
+        let src = include_str!("guests.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap();
+
+        // 1. redeem_magic_link must enforce SSO and recovery-email lock inside its transaction.
+        let redeem_body = prod
+            .split("pub async fn redeem_magic_link(")
+            .nth(1)
+            .and_then(|s| s.split("pub async fn request_guest_magic_link(").next())
+            .expect("redeem_magic_link body");
+        assert!(
+            redeem_body.contains("ensure_user_not_sso_enforced_in_tx"),
+            "redeem_magic_link must check enforce_sso inside its transaction"
+        );
+        assert!(
+            redeem_body.contains("effective_email_reset_blocked")
+                && redeem_body.contains("\"recovery_email_required\""),
+            "redeem_magic_link must enforce effective_email_reset_blocked -> recovery_email_required"
+        );
+
+        // 2. request_guest_magic_link must verify workspace writability and revoke prior unconsumed links before inserting.
+        let req_body = prod
+            .split("pub async fn request_guest_magic_link(")
+            .nth(1)
+            .and_then(|s| s.split("pub async fn guest_shares_channel_with(").next())
+            .expect("request_guest_magic_link body");
+        let pos_writable = req_body
+            .find("ensure_workspace_writable_in_tx")
+            .expect("request_guest_magic_link must call ensure_workspace_writable_in_tx");
+        let pos_revoke = req_body
+            .find("SET revoked_at = now()")
+            .expect("request_guest_magic_link must revoke prior unconsumed magic links");
+        let pos_insert = req_body
+            .find("INSERT INTO guest_magic_links")
+            .expect("request_guest_magic_link must insert new magic link");
+        assert!(pos_writable < pos_revoke);
+        assert!(pos_revoke < pos_insert);
+    }
 }

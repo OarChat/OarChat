@@ -19,6 +19,19 @@ pub fn same_origin_base_url() -> String {
     "http://ops.local".into()
 }
 
+pub fn encode_query_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpsApiError {
     pub status: u16,
@@ -124,3 +137,76 @@ pub const CONFIG_DOMAINS: [(&str, &str); 11] = [
     ("release", "版本发布、功能开关与维护排空"),
     ("ops_self", "后台安全、审计保留与清理策略"),
 ];
+
+pub struct ConfigDomainMeta {
+    pub key: &'static str,
+    pub title: &'static str,
+    pub desc: &'static str,
+}
+
+pub const CONFIG_DOMAIN_GROUPS: [(&str, &[&str]); 4] = [
+    ("基础设施", &["mail", "storage", "push"]),
+    ("身份与风控", &["auth", "oauth", "ratelimit"]),
+    ("业务与商业化", &["messaging", "plans", "billing"]),
+    ("发布与治理", &["release", "ops_self"]),
+];
+
+pub fn config_domain_meta(key: &str) -> ConfigDomainMeta {
+    match key {
+        "mail" => ConfigDomainMeta {
+            key: "mail",
+            title: "邮件投递",
+            desc: "配置验证邮件、密码重置与账户救援发信通道",
+        },
+        "storage" => ConfigDomainMeta {
+            key: "storage",
+            title: "对象存储",
+            desc: "管理附件、图片与大文件上传后端（Local / R2 / S3）",
+        },
+        "push" => ConfigDomainMeta {
+            key: "push",
+            title: "推送通知",
+            desc: "ID-Only 推送中继、免费浏览器 VAPID / UnifiedPush 与直连 APNs",
+        },
+        "auth" => ConfigDomainMeta {
+            key: "auth",
+            title: "认证与 JWT",
+            desc: "注册开关、密码策略、会话有效期与无感 JWT 密钥轮换",
+        },
+        "oauth" => ConfigDomainMeta {
+            key: "oauth",
+            title: "第三方登录",
+            desc: "Google OAuth 2.0 生产登录接入与回调凭据",
+        },
+        "ratelimit" => ConfigDomainMeta {
+            key: "ratelimit",
+            title: "限流与防护",
+            desc: "全局 API、上传与登录频率上限，防刷与防爆破阈值",
+        },
+        "messaging" => ConfigDomainMeta {
+            key: "messaging",
+            title: "消息与会话",
+            desc: "单条消息长度上限、附件数量与实时在线心跳 TTL",
+        },
+        "plans" => ConfigDomainMeta {
+            key: "plans",
+            title: "套餐配额模板",
+            desc: "Cloud Free / Team / Business 默认存储与宽限期规则",
+        },
+        "billing" => ConfigDomainMeta {
+            key: "billing",
+            title: "账单与订阅",
+            desc: "Waffo 生产订阅接入、商品目录映射与 Webhook 验签公钥",
+        },
+        "release" => ConfigDomainMeta {
+            key: "release",
+            title: "发布与维护排空",
+            desc: "客户端最低协议版本、最新版本推送与全站维护横幅广播",
+        },
+        _ => ConfigDomainMeta {
+            key: "ops_self",
+            title: "后台安全与清理",
+            desc: "四眼审批开关、运维会话 TTL、审计日志与软删保留天数",
+        },
+    }
+}

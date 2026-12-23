@@ -10,13 +10,11 @@ use crate::{
     with_icon_btn_feedback, with_icon_btn_feedback_store, with_row_press_feedback_touch,
     with_sheet_row_feedback,
 };
-use nsh_core::element::{ClipboardWrite, Composition, ElementRef, ImageSrc, input};
+use nsh_core::element::{Composition, ElementRef, ImageSrc, input};
 use nsh_core::prelude::*;
 use oarchat_core::{FocusModeState, QuietHours};
 use oarchat_i18n::formatters::format_local_short_datetime;
-use oarchat_theme::{
-    OpsToastTone, TideFontFamilies as F, TidePalette, TideRadius as R, TideTypography as T,
-};
+use oarchat_theme::{TideFontFamilies as F, TidePalette, TideRadius as R, TideTypography as T};
 use oarchat_ui::{
     BottomSheetSpec, K_MOBILE_TOP_BAR_HEIGHT, OarChatButtonVariant as BVar,
     OarChatDialogBannerTone as BTone, OarChatDialogIconTone as ITone, SheetBadgeTone, SheetHeader,
@@ -127,21 +125,12 @@ fn can_see_workspace_settings(st: ClientStore) -> bool {
     matches!(my_ws_role(st).as_str(), "owner" | "admin")
 }
 
-fn copy_clip(st: ClientStore, val: String, ok_key: &'static str, check_fail: bool) {
-    spawn(async move {
-        let res = set_clipboard_text(val).await;
-        if check_fail && matches!(res, ClipboardWrite::Failed) {
-            st.show_toast(st.tr("toastCopyFailed"), OpsToastTone::Warning);
-        } else if check_fail {
-            st.show_toast(st.t(ok_key).to_string(), OpsToastTone::Success);
-        }
-    });
-    if !check_fail {
-        st.show_toast(st.t(ok_key).to_string(), OpsToastTone::Success);
-    }
+fn copy_clip(st: ClientStore, val: String, ok_key: &'static str) {
+    st.copy_text_with_toast(val, st.tr(ok_key));
 }
 
 fn anchored_menu(
+    store: ClientStore,
     anchor: &ElementRef,
     spec: (Align, f32, f32, &str),
     close: impl Fn() + Copy + 'static,
@@ -160,7 +149,11 @@ fn anchored_menu(
     let ov = overlay().anchor(anchor).placement(Placement::Bottom);
     let ov = ov.align(align).offset(Points(4.0)).margin(Points(8.0));
     let ov = ov.on_press_outside(move |_: &Point<Points>| close());
-    ov.on_cancel(move |_: &()| close()).child(m)
+    ov.on_cancel(move |_: &()| {
+        store.mark_escape_consumed();
+        close();
+    })
+    .child(m)
 }
 
 fn menu_choice_row(
@@ -325,7 +318,8 @@ fn render_section_body(store: ClientStore, sec: S) -> View {
 fn settings_uses_single_column(store: ClientStore) -> bool {
     let vf = store.viewport_flags_memo.get();
     vf.is_compact_shell
-        || (vf.fold_kind != oarchat_ui::FoldPostureKind::BookVertical
+        || (vf.is_touch
+            && vf.fold_kind != oarchat_ui::FoldPostureKind::BookVertical
             && store.viewport.get().width < oarchat_ui::K_COMPACT_SHELL_BREAKPOINT)
 }
 
@@ -523,8 +517,10 @@ fn render_desktop_settings(store: ClientStore) -> View {
             return (hinge_left - store.viewport_chrome_memo.get().safe_left - 6.0).max(204.0);
         }
         let w = store.viewport.get().width;
-        if w < 760.0 {
-            204.0
+        if w < 640.0 {
+            176.0
+        } else if w < 760.0 {
+            196.0
         } else if w < 960.0 {
             216.0
         } else {
@@ -747,7 +743,9 @@ fn render_desktop_settings(store: ClientStore) -> View {
 
     let pad_px = computed(move || {
         let w = store.viewport.get().width;
-        if w < 840.0 {
+        if w < 640.0 {
+            16.0
+        } else if w < 840.0 {
             24.0
         } else if w < 1024.0 {
             32.0
@@ -1168,6 +1166,7 @@ fn account_section(store: ClientStore) -> View {
                     Box::new(move || store.overlay.set(Some(Ov::ConfirmRemoveAvatar))),
                 ));
             anchored_menu(
+                store,
                 &av_ref,
                 (Align::Start, 188.0, R::MD, "account-avatar-menu"),
                 close,
@@ -1423,7 +1422,7 @@ fn account_section(store: ClientStore) -> View {
         let cp_sz = if touch { 44.0 } else { 28.0 };
         let cp_btn = center_v(with_icon_btn_feedback(
             ui_pressable("account-copy-email", move || {
-                copy_clip(store, email_cp.clone(), "copiedEmailToast", true);
+                copy_clip(store, email_cp.clone(), "copiedEmailToast");
             })
             .w(px(cp_sz))
             .h(px(cp_sz))
@@ -2332,6 +2331,7 @@ fn render_quiet_hour_dropdown(
                 grid = grid.child(row);
             }
             anchored_menu(
+                store,
                 &tref,
                 (
                     Align::Start,
@@ -2557,6 +2557,7 @@ fn render_notify_exception_row(
                     col.child(r)
                 });
             anchored_menu(
+                store,
                 &tref,
                 (
                     Align::End,
@@ -3930,7 +3931,7 @@ fn render_export_job_row(
                 10.0,
                 R::SM,
                 move || {
-                    copy_clip(store, cmd_cp.clone(), "exportCliCopiedToast", false);
+                    copy_clip(store, cmd_cp.clone(), "exportCliCopiedToast");
                 },
             )
             .flex_shrink_0()
@@ -4653,7 +4654,7 @@ fn data_import_tab_desktop(store: ClientStore, is_owner: bool) -> View {
                 let cmd = import_cli_example(&src, &slug_in);
                 let cmd_cp = cmd.clone();
                 let cp_btn = surf_btn("import-cli-copy-btn", 30.0, 10.0, R::SM, move || {
-                    copy_clip(store, cmd_cp.clone(), "importCliCopiedToast", false);
+                    copy_clip(store, cmd_cp.clone(), "importCliCopiedToast");
                 })
                 .flex_shrink_0()
                 .child(tm(store.t("importCliCopyBtn"), T::CAPTION, P::ink()));
@@ -5401,7 +5402,7 @@ fn about_section(store: ClientStore) -> View {
     let server_url = store.api_base_url.get();
     let ws_connected = store.ws_connected.get();
     let ws_connecting = store.ws_connecting.get();
-    let resyncing = store.advanced_resyncing.get();
+    let resyncing = store.advanced_resyncing.with(Option::is_some);
     let clearing = store.advanced_clearing_cache.get();
     let tos_url = store.client_tos_url.get();
     let privacy_url = store.client_privacy_url.get();
@@ -5853,7 +5854,7 @@ fn workspace_section(store: ClientStore) -> View {
         let cp_btn = with_row_press_feedback_touch(
             ui_pressable("ws-copy-slug", move || {
                 store.trigger_haptic(nsh_core::Haptic::Selection);
-                copy_clip(store, slug_cp.clone(), "settingsWorkspaceSlugCopied", true);
+                copy_clip(store, slug_cp.clone(), "settingsWorkspaceSlugCopied");
             })
             .flex_shrink_0()
             .min_h(px(if touch { 44.0 } else { 30.0 }))
@@ -6195,7 +6196,6 @@ fn workspace_sso_scim_card(store: ClientStore, vp: ViewportProfile, touch: bool)
                                             store,
                                             txt_cp.clone(),
                                             "settingsSsoTxtCopiedToast",
-                                            true,
                                         );
                                     },
                                 )
@@ -6259,7 +6259,6 @@ fn workspace_sso_scim_card(store: ClientStore, vp: ViewportProfile, touch: bool)
                                             store,
                                             meta_cp.clone(),
                                             "settingsIntegrationsCopiedToast",
-                                            false,
                                         );
                                     },
                                 )
@@ -6297,7 +6296,6 @@ fn workspace_sso_scim_card(store: ClientStore, vp: ViewportProfile, touch: bool)
                                             store,
                                             acs_cp.clone(),
                                             "settingsIntegrationsCopiedToast",
-                                            false,
                                         );
                                     },
                                 )
@@ -6579,12 +6577,7 @@ fn workspace_sso_scim_card(store: ClientStore, vp: ViewportProfile, touch: bool)
                             10.0,
                             R::SM,
                             move || {
-                                copy_clip(
-                                    store,
-                                    tok_cp.clone(),
-                                    "settingsScimTokenCopiedToast",
-                                    true,
-                                );
+                                copy_clip(store, tok_cp.clone(), "settingsScimTokenCopiedToast");
                             },
                         )
                         .child(tm(
@@ -6679,6 +6672,8 @@ pub(crate) fn overlay_rename_workspace(store: ClientStore, vp: ViewportProfile) 
     };
     let submit = move || {
         if !store.rename_workspace_busy.get_untracked() {
+            iref.commit_composition();
+            composing.set(false);
             let raw = store.rename_workspace_input.get_untracked();
             live_api::rename_live_workspace(store, raw);
         }
@@ -6958,7 +6953,7 @@ pub(crate) fn render_siem_tokens_card(store: ClientStore, narrow: bool) -> View 
                     10.0,
                     R::SM,
                     move || {
-                        copy_clip(store, cmd_c.clone(), "siemCopiedCmdToast", false);
+                        copy_clip(store, cmd_c.clone(), "siemCopiedCmdToast");
                     },
                 )
                 .child(tm(store.t("siemCopyCmdBtn"), T::CAPTION, P::ink()));

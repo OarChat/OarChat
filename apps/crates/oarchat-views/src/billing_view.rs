@@ -2282,6 +2282,7 @@ fn build_issued_licenses_card(
             .bg(P::subtle())
             .border_1()
             .border_color(P::line())
+            .overflow_hidden()
             .child(
                 ui_row(8.0)
                     .w_full()
@@ -2299,30 +2300,21 @@ fn build_issued_licenses_card(
                         false,
                         false,
                         move || {
-                            let val = blob.clone();
-                            spawn(async move {
-                                let res = set_clipboard_text(val).await;
-                                if matches!(res, ClipboardWrite::Failed) {
-                                    store.show_toast(
-                                        store.tr("toastCopyFailed"),
-                                        oarchat_theme::OpsToastTone::Warning,
-                                    );
-                                } else {
-                                    store.show_toast(
-                                        store.tr("settingsBillingLicenseCopiedToast"),
-                                        oarchat_theme::OpsToastTone::Success,
-                                    );
-                                }
-                            });
+                            store.copy_text_with_toast(
+                                blob.clone(),
+                                store.tr("settingsBillingLicenseCopiedToast"),
+                            );
                         },
                     )),
             )
             .child(
-                text(lic.license_blob.clone())
-                    .font_family(oarchat_theme::TideFontFamilies::MONO)
-                    .text_size(px(11.5))
-                    .line_height(px(16.0))
-                    .text_color(P::ink2()),
+                scroll().horizontal().w_full().bounces(false).child(
+                    text(lic.license_blob.clone())
+                        .font_family(oarchat_theme::TideFontFamilies::MONO)
+                        .text_size(px(11.5))
+                        .line_height(px(16.0))
+                        .text_color(P::ink2()),
+                ),
             );
         body = body.child(row);
     }

@@ -84,6 +84,7 @@ fns! {
             )
             || base.ends_with("+xml");
         let active_ext = filename
+            .map(|name| name.trim_end_matches(|c: char| c == '.' || c.is_whitespace()))
             .and_then(|name| name.rsplit_once('.').map(|(_, ext)| ext.trim().to_ascii_lowercase()))
             .is_some_and(|ext| {
                 matches!(
@@ -1419,5 +1420,31 @@ mod tests {
             );
             server.abort();
         }
+    }
+
+    #[test]
+    fn is_active_web_content_trims_trailing_dots_and_whitespace() {
+        for tricky in [
+            "payload.html.",
+            "payload.htm. . ",
+            "payload.svg...",
+            "payload.svg   ",
+            "payload.js.",
+            "payload.xhtml. ",
+        ] {
+            assert!(
+                is_active_web_content("image/png", Some(tricky)),
+                "expected active web content detection for `{tricky}`"
+            );
+            assert_eq!(
+                safe_storage_content_type("image/png", Some(tricky)),
+                "application/octet-stream"
+            );
+        }
+        assert!(!is_active_web_content("image/png", Some("photo.png.")));
+        assert_eq!(
+            safe_storage_content_type("image/png", Some("photo.png.")),
+            "image/png"
+        );
     }
 }

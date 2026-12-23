@@ -1987,3 +1987,432 @@ async fn wave4_security_multi_tenant_sso_saml_ssrf_and_scim_boundaries() {
     idp_srv.abort();
     srv.abort();
 }
+
+#[tokio::test]
+async fn wave4_batch1_guest_magic_link_sso_callback_and_attempt_cap_hardening() {
+    let tdb = TestDb::new().await;
+    let (base, state, _sd, _tmp, srv) = spawn_public_server(tdb.pool.clone()).await;
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // Create Workspace A (enforces SSO on `sso-corp.test`) and Workspace B (guest host).
+    let owner_a = register_user(&http, &tdb.pool, &base, "owner-a@sso-corp.test", "Owner A").await;
+    let owner_a_tok = owner_a["token"].as_str().unwrap();
+    let ws_a = Uuid::parse_str(owner_a["workspaces"][0]["id"].as_str().unwrap()).unwrap();
+    let ws_a_slug = owner_a["workspaces"][0]["slug"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    set_workspace_plan(&tdb.pool, ws_a, "business").await;
+
+    let owner_b = register_user(&http, &tdb.pool, &base, "owner-b@host.test", "Owner B").await;
+    let owner_b_tok = owner_b["token"].as_str().unwrap();
+    let ws_b = Uuid::parse_str(owner_b["workspaces"][0]["id"].as_str().unwrap()).unwrap();
+    let ws_b_slug = owner_b["workspaces"][0]["slug"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    set_workspace_plan(&tdb.pool, ws_b, "business").await;
+
+    // Create a channel in Workspace B for guest invitations.
+    let ch_b_resp: Value = http
+        .post(format!("{base}/v1/workspaces/{ws_b}/channels"))
+        .bearer_auth(owner_b_tok)
+        .json(&json!({ "name": "partner-room", "kind": "private" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ch_b = Uuid::parse_str(ch_b_resp["id"].as_str().unwrap()).unwrap();
+
+    // Configure Workspace A with OIDC SSO + enforce_sso = true for `sso-corp.test`.
+    let rng = SystemRandom::new();
+    let oidc_pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+    let oidc_kp =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, oidc_pkcs8.as_ref(), &rng)
+            .unwrap();
+    let pub_u = oidc_kp.public_key().as_ref();
+    let jwks_json = json!({
+        "keys": [{
+            "kty": "EC", "crv": "P-256", "kid": "k1",
+            "x": URL_SAFE_NO_PAD.encode(&pub_u[1..33]),
+            "y": URL_SAFE_NO_PAD.encode(&pub_u[33..65]),
+        }]
+    })
+    .to_string();
+    let put_sso = http
+        .put(format!("{base}/v1/workspaces/{ws_a}/sso"))
+        .bearer_auth(owner_a_tok)
+        .json(&json!({
+            "protocol": "oidc",
+            "enabled": true,
+            "enforce_sso": true,
+            "email_domains": ["sso-corp.test"],
+            "oidc_issuer": "http://127.0.0.1:9999",
+            "oidc_client_id": "client-a",
+            "oidc_authorize_url": "http://127.0.0.1:9999/authorize",
+            "oidc_token_url": "http://127.0.0.1:9999/token",
+            "oidc_jwks_json": jwks_json,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_sso.status(), StatusCode::OK);
+
+    // 1. Item #2a: Existing member of enforce_sso workspace cannot bypass SSO via Guest Magic Link.
+    let corp_member = register_user(&http, &tdb.pool, &base, "emp@sso-corp.test", "Corp Emp").await;
+    let corp_uid = Uuid::parse_str(corp_member["user"]["id"].as_str().unwrap()).unwrap();
+    http.post(format!("{base}/v1/workspaces/{ws_a}/members/{corp_uid}"))
+        .bearer_auth(owner_a_tok)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    let invite_corp = http
+        .post(format!("{base}/v1/workspaces/{ws_b}/guests"))
+        .bearer_auth(owner_b_tok)
+        .json(&json!({
+            "email": "emp@sso-corp.test",
+            "display_name": "Corp Guest",
+            "channel_ids": [ch_b],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invite_corp.status(), StatusCode::CREATED);
+    let corp_magic_url: String = sqlx::query_scalar(
+        "SELECT payload->>'magic_url' FROM mail_outbox
+         WHERE kind = 'guest_magic_link' AND lower(email) = 'emp@sso-corp.test'
+         ORDER BY created_at DESC LIMIT 1",
+    )
+    .fetch_one(&tdb.pool)
+    .await
+    .unwrap();
+    let corp_tok = corp_magic_url.split("#token=").nth(1).unwrap().to_string();
+    let redeem_sso = http
+        .post(format!("{base}/v1/auth/magic-link/redeem"))
+        .json(&json!({ "token": corp_tok }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(redeem_sso.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        redeem_sso.json::<Value>().await.unwrap()["code"],
+        "sso_enforced"
+    );
+
+    // 2. Item #2a: Existing user with email_reset_blocked=true cannot bypass lock via Guest Magic Link.
+    let locked_user =
+        register_user(&http, &tdb.pool, &base, "locked@other.test", "Locked User").await;
+    let locked_uid = Uuid::parse_str(locked_user["user"]["id"].as_str().unwrap()).unwrap();
+    sqlx::query("UPDATE users SET email_reset_blocked = TRUE WHERE id = $1")
+        .bind(locked_uid)
+        .execute(&tdb.pool)
+        .await
+        .unwrap();
+    let invite_locked = http
+        .post(format!("{base}/v1/workspaces/{ws_b}/guests"))
+        .bearer_auth(owner_b_tok)
+        .json(&json!({
+            "email": "locked@other.test",
+            "display_name": "Locked Guest",
+            "channel_ids": [ch_b],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invite_locked.status(), StatusCode::CREATED);
+    let locked_url: String = sqlx::query_scalar(
+        "SELECT payload->>'magic_url' FROM mail_outbox
+         WHERE kind = 'guest_magic_link' AND lower(email) = 'locked@other.test'
+         ORDER BY created_at DESC LIMIT 1",
+    )
+    .fetch_one(&tdb.pool)
+    .await
+    .unwrap();
+    let locked_tok = locked_url.split("#token=").nth(1).unwrap().to_string();
+    let redeem_locked = http
+        .post(format!("{base}/v1/auth/magic-link/redeem"))
+        .json(&json!({ "token": locked_tok }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(redeem_locked.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        redeem_locked.json::<Value>().await.unwrap()["code"],
+        "recovery_email_required"
+    );
+
+    // 3. Item #2b: request_guest_magic_link revokes previously unconsumed links and checks workspace writability.
+    let invite_ext = http
+        .post(format!("{base}/v1/workspaces/{ws_b}/guests"))
+        .bearer_auth(owner_b_tok)
+        .json(&json!({
+            "email": "ext-guest@partner.test",
+            "display_name": "External Guest",
+            "channel_ids": [ch_b],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invite_ext.status(), StatusCode::CREATED);
+    let first_url: String = sqlx::query_scalar(
+        "SELECT payload->>'magic_url' FROM mail_outbox
+         WHERE kind = 'guest_magic_link' AND lower(email) = 'ext-guest@partner.test'
+         ORDER BY created_at DESC LIMIT 1",
+    )
+    .fetch_one(&tdb.pool)
+    .await
+    .unwrap();
+    let first_tok = first_url.split("#token=").nth(1).unwrap().to_string();
+    // Redeem once so the guest membership exists, then issue two fresh magic-link requests.
+    assert_eq!(
+        http.post(format!("{base}/v1/auth/magic-link/redeem"))
+            .json(&json!({ "token": first_tok }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        http.post(format!("{base}/v1/auth/magic-link/request"))
+            .json(&json!({ "email": "ext-guest@partner.test", "workspace_slug": ws_b_slug }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let old_link_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM guest_magic_links
+         WHERE workspace_id = $1 AND lower(email) = 'ext-guest@partner.test'
+           AND consumed_at IS NULL AND revoked_at IS NULL
+         ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(ws_b)
+    .fetch_one(&tdb.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        http.post(format!("{base}/v1/auth/magic-link/request"))
+            .json(&json!({ "email": "ext-guest@partner.test", "workspace_slug": ws_b_slug }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let old_revoked: Option<chrono::DateTime<Utc>> =
+        sqlx::query_scalar("SELECT revoked_at FROM guest_magic_links WHERE id = $1")
+            .bind(old_link_id)
+            .fetch_one(&tdb.pool)
+            .await
+            .unwrap();
+    assert!(
+        old_revoked.is_some(),
+        "request_guest_magic_link must revoke prior unconsumed magic links for the same guest"
+    );
+    // Freezing Workspace B blocks further magic-link requests via ensure_workspace_writable_in_tx.
+    sqlx::query(
+        "UPDATE workspace_quotas SET lifecycle_status = 'read_only_frozen' WHERE workspace_id = $1",
+    )
+    .bind(ws_b)
+    .execute(&tdb.pool)
+    .await
+    .unwrap();
+    let frozen_req = http
+        .post(format!("{base}/v1/auth/magic-link/request"))
+        .json(&json!({ "email": "ext-guest@partner.test", "workspace_slug": ws_b_slug }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(frozen_req.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        frozen_req.json::<Value>().await.unwrap()["code"],
+        "workspace_read_only_frozen"
+    );
+
+    // 4. Item #4a: Web authorize without handoff_challenge rejected upfront; HTML callback for API attempt
+    //    rejected BEFORE creating any orphan user/session.
+    let no_ch_web = http
+        .get(format!(
+            "{base}/v1/auth/sso/{ws_a_slug}/oidc/authorize?client_kind=web"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_ch_web.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        no_ch_web.json::<Value>().await.unwrap()["code"],
+        "sso_handoff_challenge_required"
+    );
+
+    let api_az = http
+        .get(format!("{base}/v1/auth/sso/{ws_a_slug}/oidc/authorize"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(api_az.status(), StatusCode::FOUND);
+    let api_loc =
+        reqwest::Url::parse(api_az.headers().get("location").unwrap().to_str().unwrap()).unwrap();
+    let api_state = api_loc
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .unwrap()
+        .1
+        .into_owned();
+    let users_before: i64 = sqlx::query_scalar("SELECT count(*) FROM users")
+        .fetch_one(&tdb.pool)
+        .await
+        .unwrap();
+    let sessions_before: i64 = sqlx::query_scalar("SELECT count(*) FROM user_sessions")
+        .fetch_one(&tdb.pool)
+        .await
+        .unwrap();
+    let html_cb = http
+        .get(format!(
+            "{base}/v1/auth/sso/{ws_a_slug}/oidc/callback?code=fake&state={api_state}"
+        ))
+        .header("accept", "text/html,application/xhtml+xml")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(html_cb.status(), StatusCode::BAD_REQUEST);
+    let users_after: i64 = sqlx::query_scalar("SELECT count(*) FROM users")
+        .fetch_one(&tdb.pool)
+        .await
+        .unwrap();
+    let sessions_after: i64 = sqlx::query_scalar("SELECT count(*) FROM user_sessions")
+        .fetch_one(&tdb.pool)
+        .await
+        .unwrap();
+    assert_eq!(users_after, users_before, "must not create orphan user");
+    assert_eq!(
+        sessions_after, sessions_before,
+        "must not create orphan session"
+    );
+
+    // 5. Item #4b: OIDC IdP `error=access_denied` callback cancels attempt and redirects web/mobile cleanly.
+    let web_ch = "C".repeat(43);
+    let web_az = http
+        .get(format!(
+            "{base}/v1/auth/sso/{ws_a_slug}/oidc/authorize?client_kind=web&handoff_challenge={web_ch}&return_origin=http://localhost:5173"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(web_az.status(), StatusCode::FOUND);
+    let web_attempt_id = web_az
+        .headers()
+        .get("x-sso-state")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let web_state_tok =
+        reqwest::Url::parse(web_az.headers().get("location").unwrap().to_str().unwrap())
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .unwrap()
+            .1
+            .into_owned();
+    let web_err_cb = http
+        .get(format!(
+            "{base}/v1/auth/sso/{ws_a_slug}/oidc/callback?error=access_denied&error_description=User+denied&state={web_state_tok}"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(web_err_cb.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        web_err_cb
+            .headers()
+            .get("location")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        format!("http://localhost:5173/#/sso?error=sso_exchange_failed&state={web_attempt_id}")
+    );
+    // Replaying the already-cancelled attempt must NOT redirect again (falls back to 400 HTML).
+    let replay_err = http
+        .get(format!(
+            "{base}/v1/auth/sso/{ws_a_slug}/oidc/callback?error=access_denied&state={web_state_tok}"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay_err.status(), StatusCode::BAD_REQUEST);
+
+    // Mobile OIDC error redirect uses oarchat://sso#error=sso_exchange_failed&state=...
+    let mob_ch = "D".repeat(43);
+    let mob_az = http
+        .get(format!(
+            "{base}/v1/auth/sso/{ws_a_slug}/oidc/authorize?client_kind=mobile&handoff_challenge={mob_ch}"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mob_az.status(), StatusCode::FOUND);
+    let mob_attempt_id = mob_az
+        .headers()
+        .get("x-sso-state")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let mob_state_tok =
+        reqwest::Url::parse(mob_az.headers().get("location").unwrap().to_str().unwrap())
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .unwrap()
+            .1
+            .into_owned();
+    let mob_err_cb = http
+        .get(format!(
+            "{base}/v1/auth/sso/{ws_a_slug}/oidc/callback?error=login_required&state={mob_state_tok}"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mob_err_cb.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        mob_err_cb
+            .headers()
+            .get("location")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        format!("oarchat://sso#error=sso_exchange_failed&state={mob_attempt_id}")
+    );
+
+    // 6. Item #7e: Per-challenge active attempt cap rejects the 5th active attempt with 429.
+    let cap_ch = "E".repeat(43);
+    for i in 0..4 {
+        let r = http
+            .get(format!(
+                "{base}/v1/auth/sso/{ws_a_slug}/oidc/authorize?client_kind=web&handoff_challenge={cap_ch}"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::FOUND, "attempt {i} should succeed");
+    }
+    let capped = http
+        .get(format!(
+            "{base}/v1/auth/sso/{ws_a_slug}/oidc/authorize?client_kind=web&handoff_challenge={cap_ch}"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(capped.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    let _ = state;
+    srv.abort();
+}

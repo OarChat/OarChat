@@ -324,10 +324,10 @@ pub fn oarchat_sheet_row_view(row: SheetRow, tone: SheetSurfaceTone, p: Viewport
             )
         } else {
             (
-                P::red(),
+                P::red_text(),
                 P::ink3(),
                 P::red_soft(),
-                P::red(),
+                P::red_text(),
                 P::transparent(),
                 P::red_soft(),
                 P::red_soft(),
@@ -423,8 +423,30 @@ pub fn oarchat_sheet_row_view(row: SheetRow, tone: SheetSurfaceTone, p: Viewport
                     P::accent()
                 },
             ),
-            SheetBadgeTone::Amber => (P::amber_soft(), P::amber_text()),
-            SheetBadgeTone::Danger => (P::red_soft(), P::red()),
+            SheetBadgeTone::Amber => (
+                if is_obs {
+                    P::obsidian_sheet_amber_bg()
+                } else {
+                    P::amber_soft()
+                },
+                if is_obs {
+                    P::obsidian_sheet_amber_fg()
+                } else {
+                    P::amber_text()
+                },
+            ),
+            SheetBadgeTone::Danger => (
+                if is_obs {
+                    P::obsidian_sheet_danger_bg()
+                } else {
+                    P::red_soft()
+                },
+                if is_obs {
+                    P::obsidian_sheet_danger_fg()
+                } else {
+                    P::red_text()
+                },
+            ),
         };
         (
             if is_obs { P::lightbox_ink() } else { P::ink() },
@@ -470,7 +492,7 @@ pub fn oarchat_sheet_row_view(row: SheetRow, tone: SheetSurfaceTone, p: Viewport
                 FontWeight::NORMAL,
                 sub_fg,
             )
-            .line_height(px(16.0))
+            .line_height(px(T::scaled_line_height(16.0, p.text_scale)))
             .truncate(),
         );
     }
@@ -626,8 +648,30 @@ pub fn oarchat_bottom_sheet_panel(
                         P::accent()
                     },
                 ),
-                SheetBadgeTone::Amber => (P::amber_soft(), P::amber_text()),
-                SheetBadgeTone::Danger => (P::red_soft(), P::red()),
+                SheetBadgeTone::Amber => (
+                    if is_obs {
+                        P::obsidian_sheet_amber_bg()
+                    } else {
+                        P::amber_soft()
+                    },
+                    if is_obs {
+                        P::obsidian_sheet_amber_fg()
+                    } else {
+                        P::amber_text()
+                    },
+                ),
+                SheetBadgeTone::Danger => (
+                    if is_obs {
+                        P::obsidian_sheet_danger_bg()
+                    } else {
+                        P::red_soft()
+                    },
+                    if is_obs {
+                        P::obsidian_sheet_danger_fg()
+                    } else {
+                        P::red_text()
+                    },
+                ),
             };
             let badge = view()
                 .flex_shrink_0()
@@ -648,7 +692,7 @@ pub fn oarchat_bottom_sheet_panel(
                 FontWeight::SEMIBOLD,
                 title_fg,
             )
-            .line_height(px(19.0))
+            .line_height(px(T::scaled_line_height(19.0, p.text_scale)))
             .truncate(),
         );
         if let Some(sub) = hdr.subtitle.filter(|s| !s.is_empty()) {
@@ -659,7 +703,7 @@ pub fn oarchat_bottom_sheet_panel(
                     FontWeight::NORMAL,
                     sub_fg,
                 )
-                .line_height(px(16.0))
+                .line_height(px(T::scaled_line_height(16.0, p.text_scale)))
                 .tabular_nums()
                 .truncate(),
             );
@@ -761,7 +805,7 @@ pub fn oarchat_bottom_sheet_panel(
                 FontWeight::MEDIUM,
                 tile_lbl_fg,
             )
-            .line_height(px(14.0))
+            .line_height(px(T::scaled_line_height(14.0, p.text_scale)))
             .truncate();
             qrow = qrow.child(btn.child(ic_box).child(lbl));
         }
@@ -793,7 +837,7 @@ pub fn oarchat_bottom_sheet_panel(
                     FontWeight::NORMAL,
                     sub_fg,
                 )
-                .line_height(px(16.5)),
+                .line_height(px(T::scaled_line_height(16.5, p.text_scale))),
             ),
         );
     }
@@ -803,6 +847,7 @@ pub fn oarchat_bottom_sheet_panel(
         .flex_shrink(1.0)
         .min_h(px(0.0))
         .bounces(false)
+        .keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)
         .scrollbar(ScrollbarSetting::Hidden)
         .child(sections);
 
@@ -853,6 +898,7 @@ pub fn oarchat_bottom_sheet_overlay(
     let mut dismiss_zone = view()
         .relative()
         .flex_1()
+        .min_h(px(24.0))
         .w_full()
         .on_press(move |_: &()| close_scrim());
     if let Some(tid) = scrim_id.or(backdrop_id) {
@@ -880,9 +926,10 @@ pub fn oarchat_bottom_sheet_overlay(
         move || {
             let (sl, sr, sb) = safe_insets();
             // Outer wrapper already clears asymmetric side safe areas & Book Mode vertical hinge,
-            // so avoid double-padding horizontally inside the sheet panel when wrapper insets apply.
+            // and lifts above the software keyboard when visible, so avoid double bottom padding.
             let (wl, wr, _) = fold_insets.get();
-            ((sl - wl).max(0.0), (sr - wr).max(0.0), sb)
+            let eff_sb = if keyboard_height().0 > 0.5 { 0.0 } else { sb };
+            ((sl - wl).max(0.0), (sr - wr).max(0.0), eff_sb)
         },
         close_arc,
     );
@@ -894,6 +941,8 @@ pub fn oarchat_bottom_sheet_overlay(
         .items_center()
         .pl(move || px(fold_insets.get().0))
         .pr(move || px(fold_insets.get().1))
+        .pt(px(p.chrome.safe_top.max(0.0)))
+        .pb(move || px(keyboard_height().0.max(0.0)))
         .on_press(move |_: &()| close_wrap())
         .child(scrim_bg)
         .child(dismiss_zone)
@@ -1092,23 +1141,8 @@ impl ContextMenuSpec {
     }
 }
 
-/// Formats a canonical shortcut badge (e.g. `"⌘C"`, `"⇧⌘C"`, `"⌘S"`, `"⌫"`, `"⇧⎋"`)
-/// for the active desktop platform: preserves Apple symbols on macOS and renders
-/// familiar Windows/Linux labels (`Ctrl+C`, `Ctrl+Shift+C`, `Bksp`, `Shift+Esc`)
-/// on non-Apple desktops.
-pub fn format_shortcut_badge(label: &str, apple_keys: bool) -> String {
-    let raw = label.trim();
-    if raw.is_empty() || apple_keys {
-        return raw.to_string();
-    }
-    match raw {
-        "Space" | "space" => return "Space".to_string(),
-        "\u{232B}" | "Backspace" | "backspace" => return "Bksp".to_string(),
-        "\u{21E7}\u{238B}" | "Shift+Esc" | "shift+escape" => return "Shift+Esc".to_string(),
-        "\u{238B}" | "Esc" | "escape" => return "Esc".to_string(),
-        _ => {}
-    }
-    let mut rest = raw;
+fn parse_shortcut_parts(raw: &str) -> (bool, bool, bool, &str) {
+    let mut rest = raw.trim();
     let mut has_mod = false;
     let mut has_shift = false;
     let mut has_alt = false;
@@ -1122,20 +1156,92 @@ pub fn format_shortcut_badge(label: &str, apple_keys: bool) -> String {
         } else if let Some(r) = rest.strip_prefix('\u{2325}') {
             has_alt = true;
             rest = r;
+        } else if let Some((head, tail)) = rest.split_once('+') {
+            match head.trim().to_ascii_lowercase().as_str() {
+                "ctrl" | "control" | "cmd" | "command" | "meta" | "mod" => {
+                    has_mod = true;
+                    rest = tail.trim_start();
+                }
+                "shift" => {
+                    has_shift = true;
+                    rest = tail.trim_start();
+                }
+                "alt" | "opt" | "option" => {
+                    has_alt = true;
+                    rest = tail.trim_start();
+                }
+                _ => break,
+            }
         } else {
             break;
         }
     }
-    if !has_mod && !has_shift && !has_alt {
-        return raw.to_string();
+    (has_mod, has_shift, has_alt, rest.trim())
+}
+
+/// Formats a canonical shortcut badge (e.g. `"⌘C"`, `"⇧⌘C"`, `"⌘S"`, `"⌫"`, `"⇧⎋"`, `"Ctrl+C"`)
+/// for the active desktop platform: preserves Apple symbols on macOS and renders
+/// familiar Windows/Linux labels (`Ctrl+C`, `Ctrl+Shift+C`, `Bksp`, `Shift+Esc`)
+/// on non-Apple desktops.
+pub fn format_shortcut_badge(label: &str, apple_keys: bool) -> String {
+    let raw = label.trim();
+    if raw.is_empty() {
+        return String::new();
     }
-    let key = match rest {
-        "\u{238B}" => "Esc".to_string(),
-        "\u{232B}" => "Bksp".to_string(),
-        s if s.len() == 1 && s.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) => {
-            s.to_ascii_uppercase()
+    let (has_mod, has_shift, has_alt, rest) = parse_shortcut_parts(raw);
+    if apple_keys {
+        // Keep already-canonical Apple symbol chords verbatim; normalize text chords like Ctrl+C.
+        if !raw.contains('+') {
+            return raw.to_string();
         }
-        other => other.to_string(),
+        let mut out = String::new();
+        if has_alt {
+            out.push('\u{2325}');
+        }
+        if has_shift {
+            out.push('\u{21E7}');
+        }
+        if has_mod {
+            out.push('\u{2318}');
+        }
+        let key_sym = match rest.to_ascii_lowercase().as_str() {
+            "esc" | "escape" | "\u{238b}" => "\u{238B}".to_string(),
+            "bksp" | "backspace" | "\u{232b}" => "\u{232B}".to_string(),
+            "space" => "Space".to_string(),
+            _ if rest.len() == 1
+                && rest
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric()) =>
+            {
+                rest.to_ascii_uppercase()
+            }
+            _ => rest.to_string(),
+        };
+        out.push_str(&key_sym);
+        return out;
+    }
+    if !has_mod && !has_shift && !has_alt {
+        return match rest.to_ascii_lowercase().as_str() {
+            "space" => "Space".to_string(),
+            "bksp" | "backspace" | "\u{232b}" => "Bksp".to_string(),
+            "esc" | "escape" | "\u{238b}" => "Esc".to_string(),
+            _ => raw.to_string(),
+        };
+    }
+    let key = match rest.to_ascii_lowercase().as_str() {
+        "esc" | "escape" | "\u{238b}" => "Esc".to_string(),
+        "bksp" | "backspace" | "\u{232b}" => "Bksp".to_string(),
+        "space" => "Space".to_string(),
+        _ if rest.len() == 1
+            && rest
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric()) =>
+        {
+            rest.to_ascii_uppercase()
+        }
+        _ => rest.to_string(),
     };
     let mut parts: Vec<&str> = Vec::with_capacity(4);
     if has_mod {
@@ -1153,7 +1259,7 @@ pub fn format_shortcut_badge(label: &str, apple_keys: bool) -> String {
     parts.join("+")
 }
 
-/// Translates a menu shortcut badge (e.g. `"P"`, `"⌘C"`, `"⇧⌘C"`, `"Space"`, `"⌫"`, `"⇧⎋"`)
+/// Translates a menu shortcut badge (e.g. `"P"`, `"⌘C"`, `"Ctrl+C"`, `"⇧⌘C"`, `"Space"`, `"⌫"`, `"⇧⎋"`)
 /// into a canonical NSH keystroke chord for `on_key_with`. Returns `None` for unrecognized
 /// strings so menu cards never display unbound shortcut hints.
 fn shortcut_label_to_nsh_chord(label: &str) -> Option<String> {
@@ -1161,37 +1267,13 @@ fn shortcut_label_to_nsh_chord(label: &str) -> Option<String> {
     if raw.is_empty() {
         return None;
     }
-    match raw {
-        "Space" | "space" => return Some("space".to_string()),
-        "\u{232B}" | "Backspace" | "backspace" => return Some("backspace".to_string()),
-        "\u{21E7}\u{238B}" | "Shift+Esc" | "shift+escape" => {
-            return Some("shift+escape".to_string());
-        }
-        _ => {}
-    }
-    let mut rest = raw;
-    let mut has_mod = false;
-    let mut has_shift = false;
-    let mut has_alt = false;
-    loop {
-        if let Some(r) = rest.strip_prefix('\u{2318}') {
-            has_mod = true;
-            rest = r;
-        } else if let Some(r) = rest.strip_prefix('\u{21E7}') {
-            has_shift = true;
-            rest = r;
-        } else if let Some(r) = rest.strip_prefix('\u{2325}') {
-            has_alt = true;
-            rest = r;
-        } else {
-            break;
-        }
-    }
-    let key = match rest {
-        "\u{238B}" => "escape".to_string(),
-        "\u{232B}" => "backspace".to_string(),
+    let (has_mod, has_shift, has_alt, rest) = parse_shortcut_parts(raw);
+    let key = match rest.to_ascii_lowercase().as_str() {
+        "space" => "space".to_string(),
+        "\u{238b}" | "esc" | "escape" => "escape".to_string(),
+        "\u{232b}" | "bksp" | "backspace" => "backspace".to_string(),
         s if s.len() == 1 && s.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) => {
-            s.to_ascii_lowercase()
+            s.to_string()
         }
         _ => return None,
     };
@@ -1207,6 +1289,18 @@ fn shortcut_label_to_nsh_chord(label: &str) -> Option<String> {
     }
     parts.push(&key);
     Some(parts.join("+"))
+}
+
+/// Chooses the `When` guard for a desktop context menu shortcut binding.
+/// Unmodified single-character shortcuts, Space, and Backspace (including `mod+backspace`)
+/// must NOT fire while a text input has keyboard focus so background typing cannot trigger
+/// destructive menu actions.
+fn context_menu_shortcut_when(chord: &str) -> When {
+    if !chord.contains('+') || chord.ends_with("+backspace") {
+        When::NotEditing
+    } else {
+        When::Auto
+    }
 }
 
 /// Renders a unified Quiet Precision v5.0 desktop floating context menu card
@@ -1242,7 +1336,22 @@ pub fn oarchat_context_menu_card(
         )
     };
 
-    let mut col = ui_col(1.5).w_full();
+    let focus_ref = element_ref();
+    let focus_ready = signal(false);
+    let mut col = ui_col(1.5)
+        .w_full()
+        .element_ref(&focus_ref)
+        .focusable(true)
+        .on_layout(move |_: &Bounds<Points>| {
+            if !focus_ready.get_untracked() {
+                focus_ready.set(true);
+            }
+        });
+    effect(move || {
+        if focus_ready.get() {
+            focus_ref.focus();
+        }
+    });
 
     if let Some(hdr) = spec.header {
         let mut hrow = ui_row(9.0)
@@ -1269,9 +1378,42 @@ pub fn oarchat_context_menu_card(
                         P::ink2()
                     },
                 ),
-                SheetBadgeTone::Accent => (P::accent_soft(), P::accent()),
-                SheetBadgeTone::Amber => (P::amber_soft(), P::amber_text()),
-                SheetBadgeTone::Danger => (P::red_soft(), P::red()),
+                SheetBadgeTone::Accent => (
+                    if is_obs {
+                        P::obsidian_sheet_accent_bg()
+                    } else {
+                        P::accent_soft()
+                    },
+                    if is_obs {
+                        P::obsidian_sheet_accent_fg()
+                    } else {
+                        P::accent()
+                    },
+                ),
+                SheetBadgeTone::Amber => (
+                    if is_obs {
+                        P::obsidian_sheet_amber_bg()
+                    } else {
+                        P::amber_soft()
+                    },
+                    if is_obs {
+                        P::obsidian_sheet_amber_fg()
+                    } else {
+                        P::amber_text()
+                    },
+                ),
+                SheetBadgeTone::Danger => (
+                    if is_obs {
+                        P::obsidian_sheet_danger_bg()
+                    } else {
+                        P::red_soft()
+                    },
+                    if is_obs {
+                        P::obsidian_sheet_danger_fg()
+                    } else {
+                        P::red_text()
+                    },
+                ),
             };
             hrow = hrow.child(
                 view()
@@ -1380,7 +1522,12 @@ pub fn oarchat_context_menu_card(
                         P::obsidian_sheet_danger_bg(),
                     )
                 } else {
-                    (P::red(), P::red(), P::transparent(), P::red_soft())
+                    (
+                        P::red_text(),
+                        P::red_text(),
+                        P::transparent(),
+                        P::red_soft(),
+                    )
                 }
             } else if row.muted {
                 (
@@ -1478,7 +1625,7 @@ pub fn oarchat_context_menu_card(
                 if !row.muted {
                     let key_cb = Arc::clone(&row.on_press);
                     let opts = KeyOptions {
-                        when: When::Always,
+                        when: context_menu_shortcut_when(&chord),
                         ..Default::default()
                     };
                     on_key_with(&chord, opts, move |_| key_cb());
@@ -1541,12 +1688,15 @@ pub fn oarchat_context_menu_card(
 
 #[cfg(test)]
 mod tests {
-    use super::{format_shortcut_badge, shortcut_label_to_nsh_chord};
+    use super::{
+        When, context_menu_shortcut_when, format_shortcut_badge, shortcut_label_to_nsh_chord,
+    };
 
     #[test]
     fn shortcut_badges_adapt_for_apple_vs_non_apple_desktops() {
         // macOS preserves Apple glyphs verbatim
         assert_eq!(format_shortcut_badge("\u{2318}C", true), "\u{2318}C");
+        assert_eq!(format_shortcut_badge("Ctrl+C", true), "\u{2318}C");
         assert_eq!(
             format_shortcut_badge("\u{21E7}\u{2318}C", true),
             "\u{21E7}\u{2318}C"
@@ -1564,6 +1714,7 @@ mod tests {
             "Ctrl+Shift+C"
         );
         assert_eq!(format_shortcut_badge("\u{2318}S", false), "Ctrl+S");
+        assert_eq!(format_shortcut_badge("Ctrl+S", false), "Ctrl+S");
         assert_eq!(
             format_shortcut_badge("\u{2325}\u{2318}I", false),
             "Ctrl+Alt+I"
@@ -1580,10 +1731,34 @@ mod tests {
         assert_eq!(format_shortcut_badge("Space", false), "Space");
         assert_eq!(format_shortcut_badge("R", false), "R");
 
-        // Underlying NSH keystroke chords always map ⌘ to cross-platform "mod"
+        // Underlying NSH keystroke chords map both Apple symbols and text prefixes to "mod"
         assert_eq!(
             shortcut_label_to_nsh_chord("\u{2318}C").as_deref(),
             Some("mod+c")
+        );
+        assert_eq!(
+            shortcut_label_to_nsh_chord("Ctrl+C").as_deref(),
+            Some("mod+c")
+        );
+        assert_eq!(
+            shortcut_label_to_nsh_chord("ctrl+s").as_deref(),
+            Some("mod+s")
+        );
+        assert_eq!(
+            shortcut_label_to_nsh_chord("Cmd+Shift+C").as_deref(),
+            Some("mod+shift+c")
+        );
+        assert_eq!(
+            shortcut_label_to_nsh_chord("Mod+Alt+I").as_deref(),
+            Some("mod+alt+i")
+        );
+        assert_eq!(
+            shortcut_label_to_nsh_chord("Esc").as_deref(),
+            Some("escape")
+        );
+        assert_eq!(
+            shortcut_label_to_nsh_chord("escape").as_deref(),
+            Some("escape")
         );
         assert_eq!(
             shortcut_label_to_nsh_chord("\u{21E7}\u{2318}C").as_deref(),
@@ -1596,6 +1771,156 @@ mod tests {
         assert_eq!(
             shortcut_label_to_nsh_chord("\u{21E7}\u{238B}").as_deref(),
             Some("shift+escape")
+        );
+
+        // Unmodified single keys and Backspace never use When::Always
+        assert_eq!(context_menu_shortcut_when("r"), When::NotEditing);
+        assert_eq!(context_menu_shortcut_when("backspace"), When::NotEditing);
+        assert_eq!(context_menu_shortcut_when("space"), When::NotEditing);
+        assert_eq!(
+            context_menu_shortcut_when("mod+backspace"),
+            When::NotEditing
+        );
+        assert_eq!(context_menu_shortcut_when("mod+c"), When::Auto);
+        assert_eq!(context_menu_shortcut_when("mod+s"), When::Auto);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn context_menu_blurs_background_input_so_shortcuts_fire_without_leaking_keystrokes() {
+        use super::{
+            ContextMenuGroup, ContextMenuRow, ContextMenuSpec, TideIcon, oarchat_context_menu_card,
+        };
+        use crate::controls::oarchat_input;
+        use crate::viewport_profile::ViewportProfile;
+        use nsh_core::prelude::*;
+        use nsh_engine::EngineConfig;
+        use nsh_testing::{Headless, windowed_root};
+
+        struct ContextMenuFocusProbe;
+        impl Component for ContextMenuFocusProbe {
+            type Props = ();
+            type Event = NoEvent;
+            fn view(_: (), _: Scope<NoEvent>) -> impl IntoElement {
+                let draft = signal(String::new());
+                let menu_open = signal(false);
+                let reply_hits = signal(0usize);
+                let preview_hits = signal(0usize);
+                let delete_hits = signal(0usize);
+                let copy_hits = signal(0usize);
+
+                // Open the context menu via a global keybinding so focus stays on the
+                // background text input until `oarchat_context_menu_card` mounts and claims it.
+                on_key_with(
+                    "mod+j",
+                    KeyOptions {
+                        when: When::Always,
+                        ..Default::default()
+                    },
+                    move |_| menu_open.set(true),
+                );
+
+                let p = ViewportProfile::default();
+                view()
+                    .relative()
+                    .size_full()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .p(px(16.0))
+                    .child(oarchat_input("bg-input", draft, "Type here", p, false))
+                    .child(text(move || format!("input:{}", draft.get())))
+                    .child(text(move || {
+                        format!(
+                            "hits:r={} space={} bksp={} copy={}",
+                            reply_hits.get(),
+                            preview_hits.get(),
+                            delete_hits.get(),
+                            copy_hits.get(),
+                        )
+                    }))
+                    .child(when(
+                        move || menu_open.get(),
+                        move || {
+                            let spec = ContextMenuSpec::new("ctx-menu-probe", 220.0).group(
+                                ContextMenuGroup::unnamed(vec![
+                                    ContextMenuRow::action(
+                                        "row-reply",
+                                        TideIcon::Reply,
+                                        "Reply",
+                                        move || {
+                                            reply_hits.set(reply_hits.get_untracked() + 1);
+                                        },
+                                    )
+                                    .with_shortcut("R"),
+                                    ContextMenuRow::action(
+                                        "row-preview",
+                                        TideIcon::Eye,
+                                        "Preview",
+                                        move || {
+                                            preview_hits.set(preview_hits.get_untracked() + 1);
+                                        },
+                                    )
+                                    .with_shortcut("Space"),
+                                    ContextMenuRow::danger(
+                                        "row-delete",
+                                        TideIcon::Trash,
+                                        "Delete",
+                                        move || {
+                                            delete_hits.set(delete_hits.get_untracked() + 1);
+                                        },
+                                    )
+                                    .with_shortcut("\u{232B}"),
+                                    ContextMenuRow::action(
+                                        "row-copy",
+                                        TideIcon::Copy,
+                                        "Copy",
+                                        move || {
+                                            copy_hits.set(copy_hits.get_untracked() + 1);
+                                        },
+                                    )
+                                    .with_shortcut("\u{2318}C"),
+                                ]),
+                            );
+                            oarchat_context_menu_card(spec, true, false)
+                        },
+                    ))
+            }
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<ContextMenuFocusProbe>());
+        cfg.viewport = Size::new(Points(800.0), Points(600.0));
+        let mut app = Headless::start(cfg).expect("start ContextMenuFocusProbe");
+        app.wait_for("id:bg-input")
+            .expect("background input mounted");
+
+        // Focus the background text input and type into it.
+        app.type_text("id:bg-input", "hello")
+            .expect("type into background input");
+        app.wait_for("text:input:hello")
+            .expect("background input holds typed text");
+
+        // Open the desktop context menu while `bg-input` still has keyboard focus.
+        app.press_key("mod+j").expect("open context menu");
+        app.wait_for("id:ctx-menu-probe")
+            .expect("context menu mounted");
+        app.settle();
+
+        // Trigger unmodified single-key (`R`, `Space`, `Backspace`) and modified (`⌘C`) shortcuts.
+        app.press_key("r").expect("press R shortcut");
+        app.press_key("space").expect("press Space shortcut");
+        app.press_key("backspace")
+            .expect("press Backspace shortcut");
+        app.press_key("mod+c").expect("press Mod+C shortcut");
+        app.settle();
+
+        app.wait_for("text:hits:r=1 space=1 bksp=1 copy=1")
+            .expect("all context menu shortcuts must fire cleanly");
+        assert!(
+            app.screen()
+                .layout("text:input:hello")
+                .expect("query input mirror")
+                .is_some(),
+            "context menu keystrokes must not leak into the background text input"
         );
     }
 }

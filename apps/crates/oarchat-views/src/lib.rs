@@ -46,13 +46,13 @@ pub use settings::{
 };
 pub use state::{
     ActiveOverlay, AttachmentItem, AuditLogItem, AuthStage, BillingSummary, ChannelItem,
-    ChatMessageItem, ClientStore, ComposerScope, DesktopUpdateChannel, DesktopUpdateInfo,
-    DesktopUpdateState, DeviceSessionItem, DraftMention, EndpointRegion, FilesSortOrder,
-    FilesViewMode, LaterMeta, LocalePreference, MemberItem, MembersFilter, MentionMeta,
-    MessageDensity, MobileMessagesSegment, MobileTab, PendingPostAuthAction, PinnedMeta, RailView,
-    ReactionItem, RightPanel, SavedMeta, SearchCategory, SettingsSection, ThemePreference,
-    ThreadSummaryMeta, ThreadsFilter, WorkspaceFileItem, WorkspaceInviteItem, WorkspaceItem,
-    wire_system_locale_sync,
+    ChatMessageItem, ClientStore, ComposerScope, DesktopUnreadConversation, DesktopUpdateChannel,
+    DesktopUpdateInfo, DesktopUpdateState, DeviceSessionItem, DraftMention, EndpointRegion,
+    FilesSortOrder, FilesViewMode, LaterMeta, LocalePreference, MemberItem, MembersFilter,
+    MentionMeta, MessageDensity, MobileMessagesSegment, MobileTab, PendingPostAuthAction,
+    PinnedMeta, RailView, ReactionItem, ReactionPickerAnchor, RightPanel, SavedMeta,
+    SearchCategory, SettingsSection, ThemePreference, ThreadSummaryMeta, ThreadsFilter,
+    WorkspaceFileItem, WorkspaceInviteItem, WorkspaceItem, wire_system_locale_sync,
 };
 pub use workspace_chrome::{
     SidebarChromeLayout, channel_island_header, channel_notify_menu_overlay,
@@ -3724,8 +3724,36 @@ mod tests {
             (y_home, y_men, y_lat, y_thr, y_files, y_saved)
         );
 
-        // Clicking workspace header opens switcher menu listing all 3 workspaces
-        app.press("id:sidebar-ws-menu-trigger")
+        // Clicking the right-side company title must NEVER open the workspace switcher popover;
+        // ONLY the left-rail workspace monogram opens it.
+        assert!(
+            app.screen()
+                .layout("id:sidebar-ws-menu-trigger")
+                .unwrap()
+                .is_none(),
+            "right-side company title must not be a workspace menu trigger"
+        );
+        assert!(
+            app.screen()
+                .layout("id:sidebar-ws-title")
+                .unwrap()
+                .is_some(),
+            "right-side company title must still be rendered"
+        );
+        assert!(
+            app.press("id:sidebar-ws-title").is_err(),
+            "right-side company title must not be pressable"
+        );
+        assert!(
+            app.screen()
+                .layout("id:workspace-menu-popover")
+                .unwrap()
+                .is_none(),
+            "clicking company title must not open workspace switcher popover"
+        );
+
+        // Clicking left-rail workspace monogram opens switcher menu listing all 3 workspaces
+        app.press("id:rail-ws-active")
             .expect("open workspace switcher popover");
         app.wait_for("Edge Lab")
             .expect("secondary workspace listed inside popover menu");
@@ -4166,9 +4194,11 @@ mod tests {
         app.wait_for("id:composer-att-chip-00000000-0000-0000-0000-00000000bb04")
             .expect("composer pending attachment tray must render semantic file chip");
 
-        // 4. Collapsible rich link preview card: collapse -> 1-line summary -> expand
+        // 4. Collapsible rich link preview card: hover reveals collapse action -> 1-line summary -> expand
         app.wait_for("id:link-preview-card-00000000-0000-0000-0000-00000000aa01")
             .expect("rich link preview card must render");
+        app.hover("id:link-preview-card-00000000-0000-0000-0000-00000000aa01")
+            .expect("hover rich link preview card to reveal hover action buttons");
         app.press("id:link-preview-collapse-00000000-0000-0000-0000-00000000aa01")
             .expect("collapse link preview");
         app.wait_for("id:link-preview-collapsed-00000000-0000-0000-0000-00000000aa01")
@@ -37228,5 +37258,4028 @@ mod tests {
                 .unwrap_or_else(|e| panic!("photo-only message tile {id} failed to mount: {e}"));
         }
         let _ = (old_av_fid, new_av_fid, tiny_png);
+    }
+
+    #[test]
+    fn workspace_switcher_redesign_long_name_zero_overflow_and_company_title_no_popup() {
+        fn seed_long_workspaces(store: ClientStore) {
+            let ws1_id = uuid::Uuid::new_v4();
+            let ws2_id = uuid::Uuid::new_v4();
+            store.workspaces.set(vec![
+                WorkspaceItem {
+                    id: ws1_id,
+                    name: "长沙好圆电子商务有限公司".to_string(),
+                    slug: "changsha-haoyuan-ecommerce-co-ltd".to_string(),
+                    role: "owner".to_string(),
+                    plan: "Team".to_string(),
+                    member_count: 18,
+                },
+                WorkspaceItem {
+                    id: ws2_id,
+                    name: "深圳极简科技有限责任公司".to_string(),
+                    slug: "shenzhen-jijian-tech".to_string(),
+                    role: "admin".to_string(),
+                    plan: "Pro".to_string(),
+                    member_count: 7,
+                },
+            ]);
+            store.active_workspace_id.set(ws1_id);
+        }
+
+        // 1. Desktop (1280x800): clicking company title never opens popover; rail badge opens
+        // 288pt overflow-free popover with full Desktop/Mobile parity (including CreateWorkspace).
+        #[component]
+        fn DesktopWsSwitcherFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            store.viewport.set(ViewportProfile {
+                width: 1280.0,
+                chrome: oarchat_ui::WindowChromeInsets::macos_windowed(69.0),
+                ..Default::default()
+            });
+            seed_long_workspaces(store);
+            let layout = SidebarChromeLayout::resolve(&store.viewport.get_untracked());
+            let create_marker = when(
+                move || store.overlay.get() == Some(ActiveOverlay::CreateWorkspace),
+                || {
+                    view()
+                        .test_id("create-workspace-opened-marker")
+                        .w(px(120.0))
+                        .h(px(24.0))
+                        .child(text("create-ws-opened"))
+                },
+            );
+            view()
+                .relative()
+                .size_full()
+                .flex_row()
+                .child(workspace_icon_rail(store, layout.rail_top_inset))
+                .child(workspace_channel_sidebar(store, layout.header_top_inset))
+                .child(workspace_menu_overlay(store))
+                .child(create_marker)
+        }
+
+        let mut dcfg = EngineConfig::new(windowed_root::<DesktopWsSwitcherFixture>());
+        dcfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut dapp = Headless::start(dcfg).expect("start DesktopWsSwitcherFixture");
+        dapp.wait_for("id:sidebar-ws-title")
+            .expect("desktop static company title rendered");
+        assert!(
+            dapp.press("id:sidebar-ws-title").is_err(),
+            "desktop right-side company title must not be pressable"
+        );
+        assert!(
+            dapp.screen()
+                .layout("id:workspace-menu-popover")
+                .unwrap()
+                .is_none(),
+            "clicking desktop right-side company title must never open workspace popover"
+        );
+
+        dapp.press("id:rail-ws-active")
+            .expect("open desktop workspace switcher popover from rail badge");
+        dapp.wait_for("id:workspace-menu-popover")
+            .expect("desktop workspace popover mounted");
+        let pop = dapp
+            .screen()
+            .layout("id:workspace-menu-popover")
+            .unwrap()
+            .expect("popover layout")
+            .bounds;
+        assert!(
+            (pop.size.width.0 - 288.0).abs() <= 0.5,
+            "desktop workspace popover must be 288pt wide, got {}",
+            pop.size.width.0
+        );
+        let pop_right = pop.origin.x.0 + pop.size.width.0;
+        for tid in [
+            "id:ws-menu-hero",
+            "id:ws-menu-item-active",
+            "id:ws-menu-item-switch",
+            "id:ws-menu-invite",
+            "id:ws-menu-settings",
+            "id:ws-menu-rename",
+            "id:ws-menu-join",
+            "id:ws-menu-create",
+        ] {
+            let b = dapp
+                .screen()
+                .layout(tid)
+                .unwrap()
+                .unwrap_or_else(|| panic!("expected desktop workspace menu node {tid}"))
+                .bounds;
+            let right = b.origin.x.0 + b.size.width.0;
+            assert!(
+                b.origin.x.0 >= pop.origin.x.0 - 0.5 && right <= pop_right + 0.5,
+                "{tid} overflowed desktop popover: item=[{}, {}], popover=[{}, {}]",
+                b.origin.x.0,
+                right,
+                pop.origin.x.0,
+                pop_right
+            );
+        }
+        let dtexts = dapp.screen().texts();
+        assert!(
+            dtexts.contains(&"邀请成员"),
+            "desktop invite row must use concise '邀请成员' label, got {dtexts:?}"
+        );
+        assert!(
+            !dtexts.iter().any(|t| t.contains("邀请成员到")),
+            "desktop invite row must not repeat long company name, got {dtexts:?}"
+        );
+        dapp.press("id:ws-menu-create")
+            .expect("click create workspace action in desktop popover");
+        assert!(
+            dapp.screen()
+                .layout("id:workspace-menu-popover")
+                .unwrap()
+                .is_none(),
+            "clicking create workspace must dismiss desktop popover"
+        );
+        dapp.wait_for("id:create-workspace-opened-marker")
+            .expect("desktop popover '创建工作区' must open CreateWorkspace overlay");
+
+        // 2. Compact Mobile (320x640 @ 130% text scale): tapping company title never opens sheet;
+        // tapping left monogram opens Quiet Precision bottom sheet with zero overflow & >= 44pt rows.
+        #[component]
+        fn MobileWsSwitcherFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            store.viewport.set(ViewportProfile {
+                width: 320.0,
+                is_touch: true,
+                text_scale: 1.3,
+                ..Default::default()
+            });
+            seed_long_workspaces(store);
+            view()
+                .relative()
+                .size_full()
+                .flex_col()
+                .child(mobile_home_hub_view(store))
+                .child(mobile_workspace_switcher_sheet(store))
+        }
+
+        let mut mcfg = EngineConfig::new(windowed_root::<MobileWsSwitcherFixture>());
+        mcfg.viewport = Size::new(Points(320.0), Points(640.0));
+        let mut mapp = Headless::start(mcfg).expect("start MobileWsSwitcherFixture");
+        mapp.wait_for("id:mobile-ws-title-static")
+            .expect("mobile static company title rendered");
+        assert!(
+            mapp.press("id:mobile-ws-title-static").is_err(),
+            "mobile right-side company title must not be pressable"
+        );
+        assert!(
+            mapp.screen()
+                .layout("id:mobile-ws-switcher-sheet")
+                .unwrap()
+                .is_none(),
+            "tapping mobile right-side company title must never open workspace sheet"
+        );
+
+        let mob_btn = mapp
+            .screen()
+            .layout("id:mobile-ws-switcher-btn")
+            .unwrap()
+            .expect("mobile switcher button layout")
+            .bounds;
+        assert!(
+            mob_btn.size.width.0 >= 44.0 - 0.5 && mob_btn.size.height.0 >= 44.0 - 0.5,
+            "mobile workspace monogram button must be >= 44x44pt, got {:?}",
+            mob_btn.size
+        );
+        mapp.press("id:mobile-ws-switcher-btn")
+            .expect("tap mobile left workspace monogram");
+        mapp.wait_for("id:mobile-ws-switcher-sheet")
+            .expect("mobile workspace switcher sheet mounted");
+        for tid in [
+            "id:mobile-ws-item-active",
+            "id:mobile-ws-item-switch",
+            "id:mobile-ws-sheet-invite",
+            "id:mobile-ws-sheet-settings",
+            "id:mobile-ws-sheet-rename",
+            "id:mobile-ws-sheet-join",
+            "id:mobile-ws-sheet-create",
+        ] {
+            let b = mapp
+                .screen()
+                .layout(tid)
+                .unwrap()
+                .unwrap_or_else(|| panic!("expected mobile sheet row {tid}"))
+                .bounds;
+            let right = b.origin.x.0 + b.size.width.0;
+            assert!(
+                b.size.height.0 >= 44.0 - 0.5,
+                "{tid} must be >= 44pt tall, got {}",
+                b.size.height.0
+            );
+            assert!(
+                b.origin.x.0 >= -0.5 && right <= 320.5,
+                "{tid} overflowed 320pt compact mobile sheet: [{}, {}]",
+                b.origin.x.0,
+                right
+            );
+        }
+        mapp.press("id:mobile-ws-sheet-close")
+            .expect("dismiss mobile workspace sheet via close button");
+        assert!(
+            mapp.screen()
+                .layout("id:mobile-ws-switcher-sheet")
+                .unwrap()
+                .is_none(),
+            "tapping close button must dismiss mobile workspace switcher sheet"
+        );
+    }
+
+    #[test]
+    fn emoji_memory_persistence_dynamic_quick_reactions_and_anchored_picker_desktop_and_mobile() {
+        // 1. Persistent per-user frecency emoji memory + skin-tone persistence + account isolation.
+        #[component]
+        fn EmojiMemoryPersistenceFixture() -> impl IntoElement {
+            let uid_a = uuid::Uuid::new_v4();
+            let uid_b = uuid::Uuid::new_v4();
+            let key_a = format!("oarchat.pref.emoji_memory.{uid_a}");
+            let key_b = format!("oarchat.pref.emoji_memory.{uid_b}");
+            nsh_core::storage::Storage::remove_item(&key_a);
+            nsh_core::storage::Storage::remove_item(&key_b);
+
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            store.apply_user_dto(&oarchat_protocol::models::UserDto {
+                id: uid_a,
+                email: "emoji_a@example.com".into(),
+                email_verified: true,
+                display_name: "Emoji A".into(),
+                title: None,
+                avatar_file_id: None,
+                profile_version: 1,
+            });
+            store.record_recent_emoji("👌");
+            store.record_recent_emoji("🔥");
+            store.record_recent_emoji("🔥");
+            store.record_recent_emoji("🔥");
+            store.record_recent_emoji("🚀");
+            store.set_emoji_skin_tone("\u{1F3FD}".into());
+
+            // Instant recency puts 🚀 first, frecency puts 🔥 (count 3) ahead of 👌 (count 1),
+            // and skin tone applies ONLY to tone-capable glyphs (👌🏽, never 🔥🏽 or 🚀🏽).
+            let top3 = store.quick_reaction_emojis(3);
+            assert_eq!(top3, vec!["🚀", "🔥", "👌🏽"]);
+
+            // Removing an existing reaction must NOT bump that emoji to slot 0.
+            let msg_id = store
+                .messages
+                .with_untracked(|all| all.iter().find(|m| !m.reactions.is_empty()).unwrap().id);
+            store.toggle_reaction(msg_id, "👍"); // 👍 had mine=true in fixture -> removes it
+            assert_eq!(store.quick_reaction_emojis(1), vec!["🚀"]);
+
+            // Simulate app restart with a fresh ClientStore: uid_a's memory & skin tone restore!
+            let restarted = ClientStore::init_with_fixture(Some("chat_light"));
+            restarted.apply_user_dto(&oarchat_protocol::models::UserDto {
+                id: uid_a,
+                email: "emoji_a@example.com".into(),
+                email_verified: true,
+                display_name: "Emoji A".into(),
+                title: None,
+                avatar_file_id: None,
+                profile_version: 1,
+            });
+            assert_eq!(restarted.emoji_skin_tone.get_untracked(), "\u{1F3FD}");
+            assert_eq!(restarted.quick_reaction_emojis(3), vec!["🚀", "🔥", "👌🏽"]);
+
+            // Switching to uid_b must NOT inherit uid_a's emoji memory or skin tone.
+            restarted.apply_user_dto(&oarchat_protocol::models::UserDto {
+                id: uid_b,
+                email: "emoji_b@example.com".into(),
+                email_verified: true,
+                display_name: "Emoji B".into(),
+                title: None,
+                avatar_file_id: None,
+                profile_version: 1,
+            });
+            assert_eq!(restarted.emoji_skin_tone.get_untracked(), "");
+            assert_eq!(restarted.quick_reaction_emojis(3), vec!["👍", "❤️", "👀"]);
+
+            nsh_core::storage::Storage::remove_item(&key_a);
+            nsh_core::storage::Storage::remove_item(&key_b);
+            view().child(text("emoji-memory-ok"))
+        }
+        let mut papp = Headless::start(EngineConfig::new(windowed_root::<
+            EmojiMemoryPersistenceFixture,
+        >()))
+        .expect("start EmojiMemoryPersistenceFixture");
+        papp.wait_for("emoji-memory-ok")
+            .expect("emoji memory persistence assertions passed");
+
+        // 2. Desktop (1280x800): clicking rx-add-{mid} anchors emoji popover directly beside the
+        // trigger button (NOT dead center of the window!), displays reaction footer hint, and
+        // selecting 👌 updates memorized quick reactions in the context menu & hover bar immediately.
+        #[component]
+        fn DesktopAnchoredEmojiFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            store.viewport.set(ViewportProfile {
+                width: 1280.0,
+                ..Default::default()
+            });
+            let target_mid = store.messages.with_untracked(|all| {
+                all.iter()
+                    .find(|m| !m.reactions.is_empty())
+                    .expect("fixture message with reaction")
+                    .id
+            });
+            view()
+                .relative()
+                .size_full()
+                .flex_col()
+                .child(view().flex_1().w_full().child(message_stream(store)))
+                .child(
+                    view()
+                        .test_id("open-ctx-for-target")
+                        .role(AccessibilityRole::Button)
+                        .absolute()
+                        .top(px(4.0))
+                        .right(px(4.0))
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .on_press(move |_: &()| {
+                            store.hover_menu_open.set(true);
+                            store.context_menu_message_id.set(Some(target_mid));
+                        }),
+                )
+                .child(
+                    view()
+                        .absolute()
+                        .top(px(4.0))
+                        .left(px(4.0))
+                        .child(text(format!("target_mid={target_mid}"))),
+                )
+                .child(active_overlay_layer(store))
+        }
+
+        let mut dcfg = EngineConfig::new(windowed_root::<DesktopAnchoredEmojiFixture>());
+        dcfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut dapp = Headless::start(dcfg).expect("start DesktopAnchoredEmojiFixture");
+        dapp.wait_for("id:open-ctx-for-target")
+            .expect("desktop fixture rendered");
+        let target_mid = dapp
+            .screen()
+            .texts()
+            .into_iter()
+            .find_map(|t| t.strip_prefix("target_mid=").map(str::to_string))
+            .expect("target_mid probe");
+        let rx_add_tid = format!("id:rx-add-{target_mid}");
+        dapp.wait_for(&rx_add_tid)
+            .expect("rx-add reaction chip rendered");
+        let rx_add_bounds = dapp
+            .screen()
+            .layout(&rx_add_tid)
+            .unwrap()
+            .expect("rx-add bounds")
+            .bounds;
+
+        dapp.press(&rx_add_tid)
+            .expect("open anchored desktop reaction emoji picker");
+        dapp.wait_for("id:emoji-picker-popover")
+            .expect("anchored desktop reaction emoji picker mounted");
+        dapp.wait_for("点击添加表情回应 · Esc 关闭")
+            .expect("reaction-mode footer hint rendered");
+        let pop_bounds = dapp
+            .screen()
+            .layout("id:emoji-picker-popover")
+            .unwrap()
+            .expect("popover bounds")
+            .bounds;
+        assert!(
+            (pop_bounds.origin.x.0 - rx_add_bounds.origin.x.0).abs() <= 24.0,
+            "reaction emoji picker must anchor beside rx-add chip, NOT center of 1280pt window (pop_x={}, rx_add_x={})",
+            pop_bounds.origin.x.0,
+            rx_add_bounds.origin.x.0
+        );
+        assert!(
+            pop_bounds.origin.x.0 >= 11.5
+                && pop_bounds.origin.x.0 + pop_bounds.size.width.0 <= 1280.0 - 11.5
+                && pop_bounds.origin.y.0 >= 11.5
+                && pop_bounds.origin.y.0 + pop_bounds.size.height.0 <= 800.0 - 11.5,
+            "anchored reaction emoji picker must stay strictly inside viewport margins, got {:?}",
+            pop_bounds
+        );
+
+        // Pick 👌 -> adds reaction, closes picker, and promotes 👌 into memorized quick reactions!
+        dapp.type_text("id:emoji-search-input", "ok")
+            .expect("search ok emoji");
+        dapp.wait_for("id:emoji-tile-👌")
+            .expect("👌 search result visible");
+        dapp.press("id:emoji-tile-👌")
+            .expect("select 👌 reaction from anchored picker");
+        dapp.settle();
+        assert!(
+            dapp.screen()
+                .layout("id:emoji-picker-popover")
+                .unwrap()
+                .is_none(),
+            "selecting reaction emoji must dismiss anchored popover"
+        );
+        dapp.wait_for(&format!("id:rx-{target_mid}-👌"))
+            .expect("👌 reaction chip added to message");
+
+        // Open desktop context menu -> memorized 👌 must now sit in slot 0 (`ctx-rx-0`)
+        // AND pressing `ctx-rx-more` opens the anchored popover on the right side!
+        dapp.press("id:open-ctx-for-target")
+            .expect("open context menu for target message");
+        dapp.wait_for("id:ctx-rx-0")
+            .expect("context menu quick reactions visible");
+        assert!(
+            dapp.screen().texts().contains(&"👌"),
+            "memorized 👌 must appear in context menu quick reactions"
+        );
+        dapp.press("id:ctx-rx-more")
+            .expect("open anchored emoji picker from context menu +");
+        dapp.wait_for("id:emoji-picker-popover")
+            .expect("context-menu + opens anchored emoji picker");
+        let ctx_pop = dapp
+            .screen()
+            .layout("id:emoji-picker-popover")
+            .unwrap()
+            .expect("ctx popover bounds")
+            .bounds;
+        assert!(
+            ctx_pop.origin.x.0 + ctx_pop.size.width.0 >= 1200.0,
+            "context-menu + emoji picker must align to the right side of the message row, got {:?}",
+            ctx_pop
+        );
+
+        // 3. Mobile (390x844): memorized 👌 immediately populates Mobile MessageActionSheet
+        // quick reactions, and tapping + opens the bottom sheet with header + close button.
+        #[component]
+        fn MobileEmojiMemoryFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("mobile_chat_light"));
+            store.viewport.set(ViewportProfile {
+                width: 390.0,
+                is_touch: true,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: Default::default(),
+            });
+            store.record_recent_emoji("👌");
+            let target_mid = store.messages.with_untracked(|all| {
+                all.iter()
+                    .find(|m| !m.reactions.is_empty())
+                    .expect("mobile fixture message")
+                    .id
+            });
+            store
+                .overlay
+                .set(Some(ActiveOverlay::MessageActionSheet(target_mid)));
+            view()
+                .relative()
+                .size_full()
+                .child(message_stream(store))
+                .child(active_overlay_layer(store))
+        }
+
+        let mut mcfg = EngineConfig::new(windowed_root::<MobileEmojiMemoryFixture>());
+        mcfg.viewport = Size::new(Points(390.0), Points(844.0));
+        let mut mapp = Headless::start(mcfg).expect("start MobileEmojiMemoryFixture");
+        mapp.wait_for("id:message-action-quick-reactions")
+            .expect("mobile quick reaction bar rendered");
+        assert!(
+            mapp.screen().texts().contains(&"👌"),
+            "mobile long-press quick reactions must reflect memorized 👌"
+        );
+        mapp.press("id:message-action-rx-more")
+            .expect("open mobile emoji picker from long-press sheet +");
+        mapp.wait_for("id:mobile-emoji-picker-sheet")
+            .expect("mobile emoji bottom sheet opened");
+        mapp.wait_for("添加表情回应")
+            .expect("mobile reaction sheet header title visible");
+        mapp.press("id:mobile-emoji-sheet-close")
+            .expect("dismiss mobile emoji sheet via close button");
+        assert!(
+            mapp.screen()
+                .layout("id:mobile-emoji-picker-sheet")
+                .unwrap()
+                .is_none(),
+            "close button must dismiss mobile emoji bottom sheet"
+        );
+    }
+
+    #[test]
+    fn x_and_multi_param_links_render_intact_with_rich_media_cover_on_desktop_and_mobile() {
+        // 1. Both clean AND legacy WYSIWYG-escaped multi-param URLs extract intact & match standalone pill
+        let clean_x =
+            "https://x.com/survivors492814/status/2135183356396732534?a=eKh-P6qCWRQ7HTPsNJE&s=46";
+        let legacy_x =
+            r"https://x.com/survivors492814/status/2135183356396732534?a=eKh-P6qCWRQ7HTPsNJE\&s=46";
+        assert_eq!(
+            link_preview::extract_preview_urls(clean_x, 3),
+            vec![clean_x.to_string()]
+        );
+        assert_eq!(
+            link_preview::extract_preview_urls(legacy_x, 3),
+            vec![clean_x.to_string()]
+        );
+        assert!(link_preview::is_standalone_single_url_message(
+            clean_x,
+            &[clean_x.to_string()]
+        ));
+        assert!(link_preview::is_standalone_single_url_message(
+            legacy_x,
+            &[clean_x.to_string()]
+        ));
+
+        // 2. X metadata cleanup strips ugly `pic.twitter.com/...` & `https://t.co/...` suffix
+        let x_item = state::LinkPreviewItem {
+            url: clean_x.to_string(),
+            title: "高松灯 on X: \"我宣布传统游戏引擎公司今天就可以集体原地解散了！ pic.twitter.com/abc123\"".to_string(),
+            description: "我宣布传统游戏引擎公司今天就可以集体原地解散了！ pic.twitter.com/abc123 https://t.co/xyz".to_string(),
+            site_name: "X".to_string(),
+            host: "x.com".to_string(),
+            provider: "x".to_string(),
+            image_url: None,
+            image_width: Some(1200),
+            image_height: Some(675),
+        };
+        let cleaned = link_preview::clean_link_preview_meta(&x_item, "微信公众平台");
+        assert_eq!(cleaned.site_line, "X · 高松灯");
+        assert_eq!(
+            cleaned.title.as_deref(),
+            Some("我宣布传统游戏引擎公司今天就可以集体原地解散了！")
+        );
+        assert_eq!(cleaned.description, None);
+
+        // 3. Desktop (1200x900) & Mobile (320x568): legacy `\&s=46` URL heals into standalone
+        // compact link pill + rich X social media card WITH 180pt (desktop) / 152pt (mobile) cover image!
+        let tiny_png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Z2ZkAAAAASUVORK5CYII=".to_string();
+        let msg_x_id = uuid::Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_0000_e901);
+
+        #[component]
+        fn XRichPreviewDesktopFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            store.viewport.set(ViewportProfile {
+                width: 1200.0,
+                ..Default::default()
+            });
+            let ch_id = store.active_channel_id.get_untracked();
+            let clean_x = "https://x.com/survivors492814/status/2135183356396732534?a=eKh-P6qCWRQ7HTPsNJE&s=46";
+            let legacy_x = r"https://x.com/survivors492814/status/2135183356396732534?a=eKh-P6qCWRQ7HTPsNJE\&s=46";
+            let msg_id = uuid::Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_0000_e901);
+            let tiny_png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Z2ZkAAAAASUVORK5CYII=".to_string();
+            store.insert_link_preview_with_bytes(
+                state::LinkPreviewItem {
+                    url: clean_x.to_string(),
+                    title:
+                        "高松灯 on X: \"大浪冲浪游戏，全靠手写代码和数学！ pic.twitter.com/abc123\""
+                            .to_string(),
+                    description: "大浪冲浪游戏，全靠手写代码和数学！ pic.twitter.com/abc123"
+                        .to_string(),
+                    site_name: "X".to_string(),
+                    host: "x.com".to_string(),
+                    provider: "x".to_string(),
+                    image_url: Some(tiny_png),
+                    image_width: Some(1200),
+                    image_height: Some(675),
+                },
+                128,
+            );
+            store.messages.set(vec![ChatMessageItem {
+                id: msg_id,
+                client_key: None,
+                seq: 1,
+                channel_id: ch_id,
+                sender_id: None,
+                sender_name: "许雄峰".into(),
+                sender_title: None,
+                sender_avatar_url: None,
+                is_webhook: false,
+                body: legacy_x.to_string(),
+                created_at: chrono::Utc::now(),
+                edited: false,
+                pinned: false,
+                saved: false,
+                parent_id: None,
+                reply_count: 0,
+                reply_to: None,
+                reactions: Vec::new(),
+                attachments: Vec::new(),
+                pending_outbox: false,
+                date_group: "Today".into(),
+            }]);
+            view().size_full().child(message_stream(store))
+        }
+
+        let mut dcfg = EngineConfig::new(windowed_root::<XRichPreviewDesktopFixture>());
+        dcfg.viewport = Size::new(Points(1200.0), Points(900.0));
+        let mut dapp = Headless::start(dcfg).expect("start XRichPreviewDesktopFixture");
+        dapp.wait_for("id:compact-link-pill")
+            .expect("legacy escaped X URL must heal into compact link pill");
+        dapp.wait_for(&format!("id:link-preview-cover-{msg_x_id}"))
+            .expect("X post with photo must render rich full-width cover image");
+        let dcover = dapp
+            .screen()
+            .layout(&format!("id:link-preview-cover-{msg_x_id}"))
+            .unwrap()
+            .expect("desktop X cover bounds")
+            .bounds;
+        assert!(
+            (dcover.size.height.0 - 180.0).abs() <= 1.0,
+            "desktop X social cover height must be 180pt, got {:?}",
+            dcover
+        );
+        assert!(
+            !dapp
+                .screen()
+                .texts()
+                .iter()
+                .any(|t| t.contains("&s=46") || t.contains("pic.twitter")),
+            "standalone X card must not show broken `&s=46` tail or `pic.twitter`: {:?}",
+            dapp.screen().texts()
+        );
+
+        #[component]
+        fn XRichPreviewMobileFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("mobile_chat_light"));
+            store.viewport.set(ViewportProfile {
+                width: 320.0,
+                is_touch: true,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: Default::default(),
+            });
+            let ch_id = store.active_channel_id.get_untracked();
+            let clean_x = "https://x.com/survivors492814/status/2135183356396732534?a=eKh-P6qCWRQ7HTPsNJE&s=46";
+            let msg_id = uuid::Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_0000_e901);
+            let tiny_png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Z2ZkAAAAASUVORK5CYII=".to_string();
+            store.insert_link_preview_with_bytes(
+                state::LinkPreviewItem {
+                    url: clean_x.to_string(),
+                    title: "高松灯 on X: \"大浪冲浪游戏！\"".to_string(),
+                    description: "大浪冲浪游戏！".to_string(),
+                    site_name: "X".to_string(),
+                    host: "x.com".to_string(),
+                    provider: "x".to_string(),
+                    image_url: Some(tiny_png),
+                    image_width: Some(1200),
+                    image_height: Some(675),
+                },
+                128,
+            );
+            store.messages.set(vec![ChatMessageItem {
+                id: msg_id,
+                client_key: None,
+                seq: 1,
+                channel_id: ch_id,
+                sender_id: None,
+                sender_name: "许雄峰".into(),
+                sender_title: None,
+                sender_avatar_url: None,
+                is_webhook: false,
+                body: clean_x.to_string(),
+                created_at: chrono::Utc::now(),
+                edited: false,
+                pinned: false,
+                saved: false,
+                parent_id: None,
+                reply_count: 0,
+                reply_to: None,
+                reactions: Vec::new(),
+                attachments: Vec::new(),
+                pending_outbox: false,
+                date_group: "Today".into(),
+            }]);
+            view().size_full().child(message_stream(store))
+        }
+
+        let mut mcfg = EngineConfig::new(windowed_root::<XRichPreviewMobileFixture>());
+        mcfg.viewport = Size::new(Points(320.0), Points(568.0));
+        let mut mapp = Headless::start(mcfg).expect("start XRichPreviewMobileFixture");
+        mapp.wait_for(&format!("id:link-preview-cover-{msg_x_id}"))
+            .expect("mobile X cover rendered");
+        let mcover = mapp
+            .screen()
+            .layout(&format!("id:link-preview-cover-{msg_x_id}"))
+            .unwrap()
+            .expect("mobile X cover bounds")
+            .bounds;
+        assert!(
+            (mcover.size.height.0 - 152.0).abs() <= 1.0
+                && mcover.origin.x.0 + mcover.size.width.0 <= 320.5,
+            "mobile 320px X cover must be 152pt tall with zero horizontal overflow, got {:?}",
+            mcover
+        );
+        let _ = tiny_png;
+    }
+
+    #[test]
+    fn message_editing_desktop_inline_mobile_composer_and_thread_parity() {
+        use uuid::Uuid;
+
+        let m2_id = Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_0000_ed02);
+        let tr_id = Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_0000_ed03);
+
+        #[component]
+        fn DesktopEditFixture() -> impl IntoElement {
+            use oarchat_ui::ui_pressable;
+            use uuid::Uuid;
+
+            let store = ClientStore::init_with_fixture(Some("workspace_design"));
+            store.viewport.set(ViewportProfile {
+                width: 1200.0,
+                is_touch: false,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: Default::default(),
+            });
+            let ch_id = store.active_channel_id.get_untracked();
+            let me_id = store.current_user_id.get_untracked();
+            let me_name = store.current_user_name.get_untracked();
+            let now = chrono::Utc::now();
+            let m1_id = Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_0000_ed01);
+            let m2_id = Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_0000_ed02);
+            let tr_id = Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_0000_ed03);
+            let mut m1 = ChatMessageItem::new_base(
+                m1_id,
+                ch_id,
+                me_id,
+                me_name.clone(),
+                "第一条消息",
+                now,
+                "Today",
+            );
+            m1.seq = 1;
+            m1.reply_count = 1;
+            let mut m2 = ChatMessageItem::new_base(
+                m2_id,
+                ch_id,
+                me_id,
+                me_name.clone(),
+                "需要带图片，末尾的链接也异常",
+                now,
+                "Today",
+            );
+            m2.seq = 2;
+            let mut tr = ChatMessageItem::new_base(
+                tr_id,
+                ch_id,
+                me_id,
+                me_name,
+                "话题串回复原文",
+                now,
+                "Today",
+            );
+            tr.seq = 3;
+            tr.parent_id = Some(m1_id);
+            store.messages.set(vec![m1, m2, tr]);
+
+            let status = text(move || {
+                let (b2, e2, bt, et) = store.messages.with(|all| {
+                    let g = |id| {
+                        all.iter()
+                            .find(|m| m.id == id)
+                            .map_or((String::new(), false), |m| (m.body.clone(), m.edited))
+                    };
+                    let (a, b) = g(m2_id);
+                    let (c, d) = g(tr_id);
+                    (a, b, c, d)
+                });
+                format!(
+                    "ed-st|inl={}|cmp={}|b2={}|e2={}|bt={}|et={}",
+                    store.inline_editing_message_id.get().is_some(),
+                    store.editing_message_id.get().is_some(),
+                    b2,
+                    e2,
+                    bt,
+                    et,
+                )
+            });
+
+            let b_up = ui_pressable("test-desktop-edit-last", move || {
+                let _ = store.start_edit_last_own_message();
+            })
+            .h(px(24.0))
+            .child(text("UpEdit"));
+            let b_empty = ui_pressable("test-desktop-set-empty", move || {
+                store.inline_edit_draft.set("   ".into());
+            })
+            .h(px(24.0))
+            .child(text("SetEmpty"));
+            let b_change = ui_pressable("test-desktop-set-changed", move || {
+                store.inline_edit_draft.set("已优化编辑体验".into());
+            })
+            .h(px(24.0))
+            .child(text("SetChanged"));
+            let b_thread = ui_pressable("test-desktop-edit-thread", move || {
+                store.open_thread(m1_id);
+                store.start_edit_message(tr_id, true);
+            })
+            .h(px(24.0))
+            .child(text("ThreadEdit"));
+            let b_thread_chg = ui_pressable("test-desktop-thread-change", move || {
+                store.inline_edit_draft.set("话题串回复已更新".into());
+            })
+            .h(px(24.0))
+            .child(text("ThreadChg"));
+
+            view()
+                .size_full()
+                .flex_col()
+                .child(status)
+                .child(
+                    view()
+                        .flex_row()
+                        .gap(px(4.0))
+                        .child(b_up)
+                        .child(b_empty)
+                        .child(b_change)
+                        .child(b_thread)
+                        .child(b_thread_chg),
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .w_full()
+                        .flex_row()
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .h_full()
+                                .child(message_stream(store)),
+                        )
+                        .child(when(
+                            move || store.right_panel.get() == state::RightPanel::Thread,
+                            move || {
+                                view()
+                                    .w(px(360.0))
+                                    .h_full()
+                                    .child(crate::panels::embedded_thread_detail_panel(store))
+                            },
+                        )),
+                )
+        }
+
+        let mut dcfg = EngineConfig::new(windowed_root::<DesktopEditFixture>());
+        dcfg.viewport = Size::new(Points(1200.0), Points(820.0));
+        let mut dapp = Headless::start(dcfg).expect("start DesktopEditFixture");
+
+        // 1. Desktop ArrowUp / quick-edit opens clean single-frame inline editor on grouped row
+        dapp.wait_for("id:test-desktop-edit-last")
+            .expect("desktop fixture mounted");
+        dapp.press("id:test-desktop-edit-last")
+            .expect("trigger quick-edit last own message");
+        dapp.wait_for(&format!("id:inline-editor-{m2_id}"))
+            .expect("desktop inline editor card mounted on m2");
+        dapp.wait_for("id:inline-edit-input")
+            .expect("inline edit input visible");
+        let ed_bounds = dapp
+            .screen()
+            .layout(&format!("id:inline-editor-{m2_id}"))
+            .unwrap()
+            .expect("inline editor bounds")
+            .bounds;
+        assert!(
+            ed_bounds.origin.x.0 + ed_bounds.size.width.0 <= 1200.5,
+            "desktop inline editor must stay within viewport, got {:?}",
+            ed_bounds
+        );
+
+        // 2. Saving UNCHANGED draft closes edit cleanly with ZERO fake `(已编辑)` mutation
+        dapp.press("id:inline-edit-save")
+            .expect("save unchanged inline edit");
+        dapp.wait_for("text:ed-st|inl=false|cmp=false|b2=需要带图片，末尾的链接也异常|e2=false|bt=话题串回复原文|et=false")
+            .expect("unchanged save must close edit without marking edited=true");
+
+        // 3. Re-open edit: empty draft refuses to save/close; modified draft saves cleanly
+        dapp.press("id:test-desktop-edit-last")
+            .expect("re-open inline edit");
+        dapp.wait_for("id:inline-edit-save")
+            .expect("inline edit reopened");
+        dapp.press("id:test-desktop-set-empty")
+            .expect("clear draft to whitespace");
+        dapp.press("id:inline-edit-save")
+            .expect("attempt empty save");
+        dapp.wait_for("text:ed-st|inl=true|cmp=false|b2=需要带图片，末尾的链接也异常|e2=false|bt=话题串回复原文|et=false")
+            .expect("empty inline edit must refuse save and stay open");
+        dapp.press("id:test-desktop-set-changed")
+            .expect("enter new body");
+        dapp.press("id:inline-edit-save")
+            .expect("commit modified inline edit");
+        dapp.wait_for(
+            "text:ed-st|inl=false|cmp=false|b2=已优化编辑体验|e2=true|bt=话题串回复原文|et=false",
+        )
+        .expect("modified inline edit must update message and set edited=true");
+
+        // 4. Desktop Thread reply inline editing works right inside thread panel
+        dapp.press("id:test-desktop-edit-thread")
+            .expect("open thread and edit reply inline");
+        dapp.wait_for(&format!("id:inline-editor-{tr_id}"))
+            .expect("thread reply inline editor mounted");
+        dapp.press("id:test-desktop-thread-change")
+            .expect("change thread reply draft");
+        dapp.press("id:inline-edit-save")
+            .expect("save thread reply inline edit");
+        dapp.wait_for(
+            "text:ed-st|inl=false|cmp=false|b2=已优化编辑体验|e2=true|bt=话题串回复已更新|et=true",
+        )
+        .expect("thread reply inline edit must persist and set edited=true");
+
+        // 5. Mobile 320px: editing docks into bottom composer (main & thread) with draft stash/restore
+        #[component]
+        fn MobileEdit320Fixture() -> impl IntoElement {
+            use oarchat_ui::ui_pressable;
+            use uuid::Uuid;
+
+            let store = ClientStore::init_with_fixture(Some("mobile_chat_light"));
+            store.viewport.set(ViewportProfile {
+                width: 320.0,
+                is_touch: true,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: Default::default(),
+            });
+            let ch_id = store.active_channel_id.get_untracked();
+            let me_id = store.current_user_id.get_untracked();
+            let me_name = store.current_user_name.get_untracked();
+            let now = chrono::Utc::now();
+            let m1_id = Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_0000_ed01);
+            let tr_id = Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_0000_ed03);
+            let mut m1 = ChatMessageItem::new_base(
+                m1_id,
+                ch_id,
+                me_id,
+                me_name.clone(),
+                "手机端原始消息内容",
+                now,
+                "Today",
+            );
+            m1.seq = 1;
+            let mut tr = ChatMessageItem::new_base(
+                tr_id,
+                ch_id,
+                me_id,
+                me_name,
+                "手机端话题串回复",
+                now,
+                "Today",
+            );
+            tr.seq = 2;
+            tr.parent_id = Some(m1_id);
+            store.messages.set(vec![m1, tr]);
+            store.composer_draft.set("未发送草稿".into());
+
+            let st = text(move || {
+                let (b1, e1, bt, et) = store.messages.with(|all| {
+                    let g = |id| {
+                        all.iter()
+                            .find(|m| m.id == id)
+                            .map_or((String::new(), false), |m| (m.body.clone(), m.edited))
+                    };
+                    let (a, b) = g(m1_id);
+                    let (c, d) = g(tr_id);
+                    (a, b, c, d)
+                });
+                format!(
+                    "mob-ed|inl={}|cmp={}|ted={}|dr={}|tdr={}|b1={}|e1={}|bt={}|et={}",
+                    store.inline_editing_message_id.get().is_some(),
+                    store.editing_message_id.get().is_some(),
+                    store.thread_editing_message_id.get().is_some(),
+                    store.composer_draft.get(),
+                    store.thread_reply_draft.get(),
+                    b1,
+                    e1,
+                    bt,
+                    et,
+                )
+            });
+
+            let b_start = ui_pressable("mob-start-edit", move || {
+                store.start_edit_message(m1_id, false);
+            })
+            .h(px(24.0))
+            .child(text("StartMobEdit"));
+            let b_mod = ui_pressable("mob-mod-edit", move || {
+                store.composer_draft.set("手机端编辑后内容".into());
+            })
+            .h(px(24.0))
+            .child(text("ModMobEdit"));
+            let b_save = ui_pressable("mob-save-edit", move || {
+                let _ = store.try_send_composer(true);
+            })
+            .h(px(24.0))
+            .child(text("SaveMobEdit"));
+            let b_th = ui_pressable("mob-start-thread-edit", move || {
+                store.open_thread(m1_id);
+                store.thread_reply_draft.set("话题串草稿".into());
+                store.start_edit_message(tr_id, true);
+            })
+            .h(px(24.0))
+            .child(text("StartMobThEdit"));
+            let b_th_save = ui_pressable("mob-save-thread-edit", move || {
+                store.thread_reply_draft.set("话题串编辑完成".into());
+                let _ = store.send_thread_reply();
+            })
+            .h(px(24.0))
+            .child(text("SaveMobThEdit"));
+
+            view()
+                .size_full()
+                .flex_col()
+                .child(st)
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(4.0))
+                        .child(b_start)
+                        .child(b_mod)
+                        .child(b_save)
+                        .child(b_th)
+                        .child(b_th_save),
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .w_full()
+                        .child(message_stream(store)),
+                )
+                .child(crate::composer::message_composer(store))
+        }
+
+        let mut mcfg = EngineConfig::new(windowed_root::<MobileEdit320Fixture>());
+        mcfg.viewport = Size::new(Points(320.0), Points(568.0));
+        let mut mapp = Headless::start(mcfg).expect("start MobileEdit320Fixture");
+
+        // Trigger mobile edit -> docks in bottom composer (NOT inline in list!) and stashes prior draft
+        mapp.wait_for("id:mob-start-edit")
+            .expect("mobile fixture mounted");
+        mapp.press("id:mob-start-edit")
+            .expect("start mobile channel edit");
+        mapp.wait_for("id:composer-mode-banner")
+            .expect("mobile bottom composer edit banner mounted");
+        mapp.wait_for("text:mob-ed|inl=false|cmp=true|ted=false|dr=手机端原始消息内容|tdr=|b1=手机端原始消息内容|e1=false|bt=手机端话题串回复|et=false")
+            .expect("mobile edit must dock in bottom composer, never inline in message list");
+        let banner_bounds = mapp
+            .screen()
+            .layout("id:composer-mode-banner")
+            .unwrap()
+            .expect("mobile edit banner bounds")
+            .bounds;
+        assert!(
+            banner_bounds.origin.x.0 + banner_bounds.size.width.0 <= 320.5,
+            "320px mobile edit banner must not overflow horizontally, got {:?}",
+            banner_bounds
+        );
+
+        // Cancel restores stashed unsent draft!
+        mapp.press("id:composer-mode-cancel")
+            .expect("cancel mobile composer edit");
+        mapp.wait_for("text:mob-ed|inl=false|cmp=false|ted=false|dr=未发送草稿|tdr=|b1=手机端原始消息内容|e1=false|bt=手机端话题串回复|et=false")
+            .expect("cancelling mobile edit must restore prior unsent channel draft");
+
+        // Re-open, edit, and save -> updates message AND restores prior unsent channel draft
+        mapp.press("id:mob-start-edit").expect("reopen mobile edit");
+        mapp.press("id:mob-mod-edit").expect("modify draft");
+        mapp.press("id:mob-save-edit").expect("save mobile edit");
+        mapp.wait_for("text:mob-ed|inl=false|cmp=false|ted=false|dr=未发送草稿|tdr=|b1=手机端编辑后内容|e1=true|bt=手机端话题串回复|et=false")
+            .expect("saving mobile edit must update message and restore stashed draft");
+
+        // Mobile thread reply edit docks into thread bottom composer & restores thread draft!
+        mapp.press("id:mob-start-thread-edit")
+            .expect("start mobile thread reply edit");
+        mapp.wait_for("text:mob-ed|inl=false|cmp=false|ted=true|dr=未发送草稿|tdr=手机端话题串回复|b1=手机端编辑后内容|e1=true|bt=手机端话题串回复|et=false")
+            .expect("mobile thread reply edit must dock in thread composer");
+        mapp.press("id:mob-save-thread-edit")
+            .expect("save mobile thread reply edit");
+        mapp.wait_for("text:mob-ed|inl=false|cmp=false|ted=false|dr=未发送草稿|tdr=话题串草稿|b1=手机端编辑后内容|e1=true|bt=话题串编辑完成|et=true")
+            .expect("saving mobile thread edit must update reply and restore stashed thread draft");
+    }
+
+    #[test]
+    fn member_profile_and_dialogs_backdrop_dismiss_desktop_and_mobile() {
+        use nsh_core::geometry::{Points, Size};
+        use nsh_core::prelude::*;
+        use nsh_testing::Headless;
+
+        #[component]
+        fn DesktopDialogDismissFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            let other_uid = store.members.with_untracked(|ms| {
+                let me = store.current_user_id.get_untracked();
+                ms.iter()
+                    .find(|m| Some(m.id) != me)
+                    .expect("other member")
+                    .id
+            });
+            let ws_id = store.active_workspace_id.get_untracked();
+            let mk_btn = |id: &'static str, cb: Box<dyn Fn()>| {
+                oarchat_ui::ui_pressable(id, cb).w(px(20.0)).h(px(20.0))
+            };
+            let b_prof = mk_btn(
+                "t-open-profile",
+                Box::new(move || {
+                    store
+                        .overlay
+                        .set(Some(ActiveOverlay::MemberProfile(other_uid)));
+                }),
+            );
+            let b_cfm = mk_btn(
+                "t-open-signout",
+                Box::new(move || {
+                    store.overlay.set(Some(ActiveOverlay::ConfirmSignOut));
+                }),
+            );
+            let b_back = mk_btn(
+                "t-open-revoke-others",
+                Box::new(move || {
+                    store
+                        .overlay
+                        .set(Some(ActiveOverlay::ConfirmRevokeOtherSessions));
+                }),
+            );
+            let b_forgot_busy = mk_btn(
+                "t-open-forgot-busy",
+                Box::new(move || {
+                    store.forgot_reset_busy.set(true);
+                    store.overlay.set(Some(ActiveOverlay::ForgotPassword));
+                }),
+            );
+            let b_forgot_idle = mk_btn(
+                "t-forgot-idle",
+                Box::new(move || {
+                    store.forgot_reset_busy.set(false);
+                }),
+            );
+            let b_siem = mk_btn(
+                "t-open-siem",
+                Box::new(move || {
+                    store.overlay.set(Some(ActiveOverlay::SiemTokenCreated {
+                        workspace_id: ws_id,
+                        name: "Splunk".into(),
+                        token: "siem_secret_token_value".into(),
+                    }));
+                }),
+            );
+            let status = text(move || {
+                let ov = match store.overlay.get() {
+                    None => "none",
+                    Some(ActiveOverlay::MemberProfile(_)) => "profile",
+                    Some(ActiveOverlay::ConfirmSignOut) => "signout",
+                    Some(ActiveOverlay::ConfirmRevokeOtherSessions) => "revoke_others",
+                    Some(ActiveOverlay::ManageSessions) => "sessions",
+                    Some(ActiveOverlay::ForgotPassword) => "forgot",
+                    Some(ActiveOverlay::SiemTokenCreated { .. }) => "siem",
+                    Some(_) => "other",
+                };
+                SharedString::from(format!("dlg-ov={ov}|uid={other_uid}"))
+            });
+            view()
+                .relative()
+                .size_full()
+                .child(active_overlay_layer(store))
+                .child(
+                    view()
+                        .absolute()
+                        .top(px(0.0))
+                        .left(px(0.0))
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(4.0))
+                        .child(status)
+                        .child(b_prof)
+                        .child(b_cfm)
+                        .child(b_back)
+                        .child(b_forgot_busy)
+                        .child(b_forgot_idle)
+                        .child(b_siem),
+                )
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<DesktopDialogDismissFixture>());
+        cfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut app = Headless::start(cfg).expect("start DesktopDialogDismissFixture");
+
+        // 1. Member Profile card: tapping inside keeps it open, tapping backdrop or X closes it.
+        app.wait_for("id:t-open-profile").expect("controls mounted");
+        app.press("id:t-open-profile").expect("open member profile");
+        app.wait_for("id:dialog-member-profile")
+            .expect("member profile dialog open");
+        app.wait_for("id:dialog-member-profile-close")
+            .expect("member profile header X close button rendered");
+        app.press("id:dialog-member-profile")
+            .expect("press inside member profile card");
+        app.wait_for("id:dialog-member-profile")
+            .expect("pressing inside member profile card must NOT close it");
+        app.press("id:dialog-member-profile-backdrop")
+            .expect("press dimmed backdrop outside member profile card");
+        app.wait_for_gone(
+            "id:dialog-member-profile",
+            std::time::Duration::from_secs(2),
+        )
+        .expect("clicking backdrop outside member profile MUST close dialog");
+
+        app.press("id:t-open-profile")
+            .expect("re-open member profile");
+        app.wait_for("id:dialog-member-profile-close")
+            .expect("close button visible");
+        app.press("id:dialog-member-profile-close")
+            .expect("click header X button");
+        app.wait_for_gone(
+            "id:dialog-member-profile",
+            std::time::Duration::from_secs(2),
+        )
+        .expect("clicking X button MUST close member profile");
+
+        // 2. Standard confirm dialog: tapping inside keeps open, tapping backdrop dismisses.
+        app.press("id:t-open-signout")
+            .expect("open confirm signout");
+        app.wait_for("id:confirm-sign-out")
+            .expect("confirm dialog open");
+        app.press("id:confirm-sign-out")
+            .expect("press inside confirm dialog");
+        app.wait_for("id:confirm-sign-out")
+            .expect("pressing inside confirm dialog must keep it open");
+        app.press("id:confirm-sign-out-backdrop")
+            .expect("press confirm backdrop");
+        app.wait_for_gone("id:confirm-sign-out", std::time::Duration::from_secs(2))
+            .expect("pressing backdrop must close confirm dialog");
+
+        // 3. Nested confirm-back dialog: backdrop returns to parent ManageSessions overlay.
+        app.press("id:t-open-revoke-others")
+            .expect("open nested confirm dialog");
+        app.wait_for("id:confirm-revoke-other-sessions")
+            .expect("nested confirm open");
+        app.press("id:confirm-revoke-other-sessions-backdrop")
+            .expect("press nested confirm backdrop");
+        app.wait_for("id:dialog-manage-sessions")
+            .expect("backdrop on cfm_back must return cleanly to parent ManageSessions");
+        app.press("id:dialog-manage-sessions-backdrop")
+            .expect("close parent ManageSessions via backdrop");
+        app.wait_for_gone(
+            "id:dialog-manage-sessions",
+            std::time::Duration::from_secs(2),
+        )
+        .expect("ManageSessions closed");
+
+        // 4. Busy-guarded ForgotPassword dialog blocks backdrop close while busy, allows when idle.
+        app.press("id:t-open-forgot-busy")
+            .expect("open forgot password busy");
+        app.wait_for("id:dialog-forgot-password")
+            .expect("forgot password open");
+        app.press("id:dialog-forgot-password-backdrop")
+            .expect("press backdrop while busy");
+        app.wait_for("id:dialog-forgot-password")
+            .expect("busy guard must prevent accidental backdrop close");
+        app.press("id:t-forgot-idle").expect("clear busy flag");
+        app.press("id:dialog-forgot-password-backdrop")
+            .expect("press backdrop once idle");
+        app.wait_for_gone(
+            "id:dialog-forgot-password",
+            std::time::Duration::from_secs(2),
+        )
+        .expect("idle forgot password closes on backdrop");
+
+        // 5. Locked one-time SIEM secret dialog stays open on backdrop click (H4 security guard).
+        app.press("id:t-open-siem").expect("open SIEM token dialog");
+        app.wait_for("id:dialog-siem-token-created")
+            .expect("SIEM dialog open");
+        assert!(
+            app.press("id:dialog-siem-token-created-backdrop").is_err(),
+            "locked one-time SIEM secret dialog backdrop must not be press-dismissible"
+        );
+        assert!(
+            app.screen()
+                .layout("id:dialog-siem-token-created-close")
+                .unwrap()
+                .is_none(),
+            "locked one-time SIEM secret dialog must omit header X close button"
+        );
+        app.wait_for("id:dialog-siem-token-created")
+            .expect("one-time secret SIEM dialog must stay open");
+        app.press("id:siem-created-close")
+            .expect("explicit manual close button prevents clipboard-failure soft-lock (U9)");
+        app.wait_for_gone(
+            "id:dialog-siem-token-created",
+            std::time::Duration::from_secs(2),
+        )
+        .expect("SIEM dialog closes via explicit secondary close button");
+
+        // 6. Mobile iOS 390x844 and ultra-compact 320x640 @ 130% text scale:
+        //    Member Profile has >=44pt close button, closes on backdrop tap, zero overflow.
+        #[component]
+        fn MobileMemberProfileDismissFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("mobile_chat_light"));
+            store.viewport.set(ViewportProfile {
+                width: 390.0,
+                is_touch: true,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: Default::default(),
+            });
+            let other_uid = store.members.with_untracked(|ms| {
+                let me = store.current_user_id.get_untracked();
+                ms.iter()
+                    .find(|m| Some(m.id) != me)
+                    .expect("other member")
+                    .id
+            });
+            let b_open = oarchat_ui::ui_pressable("mob-open-profile", move || {
+                store
+                    .overlay
+                    .set(Some(ActiveOverlay::MemberProfile(other_uid)));
+            })
+            .w(px(20.0))
+            .h(px(20.0));
+            let b_320 = oarchat_ui::ui_pressable("mob-set-320", move || {
+                store.viewport.set(ViewportProfile {
+                    width: 320.0,
+                    is_touch: true,
+                    text_scale: 1.3,
+                    reduce_motion: true,
+                    chrome: Default::default(),
+                });
+            })
+            .w(px(20.0))
+            .h(px(20.0));
+            view()
+                .relative()
+                .size_full()
+                .child(oarchat_ui::ui_row(4.0).child(b_open).child(b_320))
+                .child(active_overlay_layer(store))
+        }
+
+        let mut mcfg = EngineConfig::new(windowed_root::<MobileMemberProfileDismissFixture>());
+        mcfg.environment.os = nsh_core::platform::Os::Ios;
+        mcfg.viewport = Size::new(Points(390.0), Points(844.0));
+        let mut mob = Headless::start(mcfg).expect("start MobileMemberProfileDismissFixture");
+        mob.wait_for("id:mob-open-profile")
+            .expect("mobile controls mounted");
+        mob.press("id:mob-open-profile")
+            .expect("open mobile member profile");
+        mob.wait_for("id:dialog-member-profile")
+            .expect("mobile member profile open");
+        let close_bounds = mob
+            .screen()
+            .layout("id:dialog-member-profile-close")
+            .unwrap()
+            .expect("mobile close button bounds")
+            .bounds;
+        assert!(
+            close_bounds.size.width.0 >= 44.0 && close_bounds.size.height.0 >= 44.0,
+            "mobile member profile X button must be >=44x44pt, got {:?}",
+            close_bounds
+        );
+        // Tap inside card -> stays open
+        mob.press("id:dialog-member-profile")
+            .expect("tap inside mobile member profile");
+        mob.wait_for("id:dialog-member-profile")
+            .expect("tapping inside mobile member profile must NOT close it");
+        // Tap outside backdrop -> closes!
+        mob.press("id:dialog-member-profile-backdrop")
+            .expect("tap dimmed backdrop outside mobile member profile");
+        mob.wait_for_gone(
+            "id:dialog-member-profile",
+            std::time::Duration::from_secs(2),
+        )
+        .expect("tapping blank backdrop on mobile MUST close member profile");
+
+        // Re-open at 320x640 @ 130% text scale: zero horizontal overflow and X closes cleanly.
+        mob.set_viewport(Size::new(Points(320.0), Points(640.0)))
+            .expect("resize to 320x640");
+        mob.press("id:mob-set-320").expect("apply 320px @ 130%");
+        mob.press("id:mob-open-profile")
+            .expect("re-open member profile at 320px");
+        mob.wait_for("id:dialog-member-profile-close")
+            .expect("320px close button rendered");
+        let card_320 = mob
+            .screen()
+            .layout("id:dialog-member-profile")
+            .unwrap()
+            .expect("320px member profile bounds")
+            .bounds;
+        let close_320 = mob
+            .screen()
+            .layout("id:dialog-member-profile-close")
+            .unwrap()
+            .expect("320px close button bounds")
+            .bounds;
+        assert!(
+            card_320.origin.x.0 >= -0.5
+                && card_320.origin.x.0 + card_320.size.width.0 <= 320.5
+                && close_320.origin.x.0 + close_320.size.width.0 <= 320.5,
+            "320px member profile must not overflow horizontally: card={card_320:?} close={close_320:?}"
+        );
+        mob.press("id:dialog-member-profile-close")
+            .expect("close 320px member profile via X");
+        mob.wait_for_gone(
+            "id:dialog-member-profile",
+            std::time::Duration::from_secs(2),
+        )
+        .expect("320px member profile closed via X");
+    }
+
+    #[test]
+    fn avatar_corrupt_cache_recovery_and_reactive_mobile_profile_sync() {
+        use nsh_core::geometry::{Points, Size};
+        use nsh_core::prelude::*;
+        use nsh_testing::Headless;
+
+        // 1. Corrupt non-raster bytes (e.g., proxy HTML 502 page) cached under `img-cache`
+        //    must be rejected and evicted instead of poisoning avatars permanently.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let tmp = std::env::temp_dir()
+                .join(format!("oarchat-av-corrupt-test-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&tmp).expect("create temp cache dir");
+            let uid = uuid::Uuid::new_v4();
+            let origin = "https://api.example.test";
+            let key_bad =
+                crate::live_api_ext::file_img_cache_key(uuid::Uuid::new_v4(), "thumbnail");
+            let key_ok = crate::live_api_ext::file_img_cache_key(uuid::Uuid::new_v4(), "thumbnail");
+
+            crate::live_api_ext::write_img_media_cache_in_with_limits(
+                &tmp,
+                uid,
+                origin,
+                &key_bad,
+                b"<html><body>502 Bad Gateway</body></html>",
+                128,
+                8 * 1024 * 1024,
+                4 * 1024 * 1024,
+            )
+            .expect("write corrupt entry");
+            let bad_path = tmp.join("img-cache").join(format!("{key_bad}.cache"));
+            assert!(bad_path.exists());
+            let read_bad = crate::live_api_ext::read_img_media_cache_in(
+                &tmp,
+                uid,
+                origin,
+                &key_bad,
+                "image/png",
+                false,
+            );
+            assert!(
+                read_bad.is_none(),
+                "corrupt non-raster cache file must NEVER be served as image/png data URI"
+            );
+            assert!(
+                !bad_path.exists(),
+                "corrupt non-raster cache file must be purged from disk on read"
+            );
+
+            // Valid 1x1 PNG must succeed and preserve its magic-detected MIME.
+            let valid_png: &[u8] = &[
+                0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+                b'D', b'R',
+            ];
+            crate::live_api_ext::write_img_media_cache_in_with_limits(
+                &tmp,
+                uid,
+                origin,
+                &key_ok,
+                valid_png,
+                128,
+                8 * 1024 * 1024,
+                4 * 1024 * 1024,
+            )
+            .expect("write valid png");
+            let (uri, sz, _) = crate::live_api_ext::read_img_media_cache_in(
+                &tmp,
+                uid,
+                origin,
+                &key_ok,
+                "image/webp",
+                false,
+            )
+            .expect("valid png cache entry must load");
+            assert!(uri.starts_with("data:image/png;base64,"));
+            assert_eq!(sz, valid_png.len());
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        // 2. Reactive live avatar resolution across mobile header stack & Member Profile card,
+        //    plus Restoring-stage pending queue & negative-cache recovery on foreground resume.
+        let tiny_png_a = SharedString::from(
+            "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=",
+        );
+        let tiny_png_b = SharedString::from(
+            "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+        );
+        let fid_a = uuid::Uuid::from_u128(0xAA10_0001);
+        let fid_b = uuid::Uuid::from_u128(0xAA10_0002);
+
+        #[component]
+        fn MobileReactiveAvatarFixture() -> impl IntoElement {
+            use crate::state::MediaVariant;
+            let store = ClientStore::init_with_fixture(Some("mobile_chat_light"));
+            let fid_a = uuid::Uuid::from_u128(0xAA10_0001);
+            let fid_b = uuid::Uuid::from_u128(0xAA10_0002);
+            let target_uid = store.members.with_untracked(|ms| ms[0].id);
+            let target_name = store
+                .members
+                .with_untracked(|ms| ms[0].display_name.clone());
+            // Start with unresolved `file:<fid_a>` avatar while simulating cold-boot Restoring state.
+            store.members.update(|ms| {
+                if let Some(m) = ms.iter_mut().find(|m| m.id == target_uid) {
+                    m.avatar_url = Some(format!("file:{fid_a}"));
+                }
+            });
+            let png_a = SharedString::from(
+                "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=",
+            );
+            let png_b = SharedString::from(
+                "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+            );
+
+            let b_queue_restoring =
+                oarchat_ui::ui_pressable("av-test-restoring-queue", move || {
+                    store.live_mode.set(true);
+                    store.auth_stage.set(AuthStage::Restoring);
+                    store.session_identity_verified.set(false);
+                    crate::live_api::resolve_avatar_media_url(store, fid_a);
+                })
+                .w(px(20.0))
+                .h(px(20.0));
+            let b_open_prof = oarchat_ui::ui_pressable("av-open-prof", move || {
+                store.live_mode.set(false);
+                store.auth_stage.set(AuthStage::Authenticated);
+                store.session_identity_verified.set(true);
+                store
+                    .overlay
+                    .set(Some(ActiveOverlay::MemberProfile(target_uid)));
+            })
+            .w(px(20.0))
+            .h(px(20.0));
+            let b_resolve_a = oarchat_ui::ui_pressable("av-resolve-a", move || {
+                store.insert_resolved_avatar_url_with_bytes(fid_a, png_a.clone(), png_a.len());
+            })
+            .w(px(20.0))
+            .h(px(20.0));
+            let nm_swap = target_name.clone();
+            let b_swap_b = oarchat_ui::ui_pressable("av-swap-b", move || {
+                store.apply_user_profile_update(
+                    target_uid,
+                    nm_swap.clone(),
+                    Some(fid_b),
+                    Some("超级赛亚人".into()),
+                );
+                store.insert_resolved_avatar_url_with_bytes(fid_b, png_b.clone(), png_b.len());
+            })
+            .w(px(20.0))
+            .h(px(20.0));
+            let b_resume = oarchat_ui::ui_pressable("av-resume", move || {
+                store.file_url_negative_cache.with(|c| {
+                    c.insert_ttl((fid_b, MediaVariant::Thumbnail), 60, chrono::Utc::now())
+                });
+                store.clear_media_negative_cache();
+                store.bump_media_retry_epoch();
+            })
+            .w(px(20.0))
+            .h(px(20.0));
+            let probe = text(move || {
+                let raw = store.resolve_user_avatar_ref(Some(target_uid), &target_name, None);
+                let resolved = store.resolved_avatar_shared(raw.as_deref());
+                let pending = store
+                    .pending_live_media_resolutions
+                    .with(|m| m.contains_key(&(fid_a, MediaVariant::Thumbnail)));
+                let neg_active = store
+                    .file_url_negative_cache
+                    .with(|c| c.is_active(&(fid_b, MediaVariant::Thumbnail), chrono::Utc::now()));
+                let epoch = store.media_retry_epoch.get();
+                let res_tag = match resolved.as_deref() {
+                    Some(u) if u.contains("AAwMCAO") => "a",
+                    Some(u) if u.contains("WjR9aw") => "b",
+                    Some(_) => "other",
+                    None => "none",
+                };
+                SharedString::from(format!(
+                    "av-probe|raw={}|res={res_tag}|pend={pending}|neg={neg_active}|ep={epoch}",
+                    raw.as_deref().unwrap_or("")
+                ))
+            });
+            view()
+                .relative()
+                .size_full()
+                .child(
+                    view().size_full().flex_col().child(
+                        view()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .w_full()
+                            .child(mobile_channel_chat_view(store)),
+                    ),
+                )
+                .child(active_overlay_layer(store))
+                .child(
+                    view()
+                        .absolute()
+                        .top(px(0.0))
+                        .left(px(0.0))
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(4.0))
+                        .child(probe)
+                        .child(b_queue_restoring)
+                        .child(b_open_prof)
+                        .child(b_resolve_a)
+                        .child(b_swap_b)
+                        .child(b_resume),
+                )
+        }
+
+        let _ = (&tiny_png_a, &tiny_png_b);
+        let mut cfg = EngineConfig::new(windowed_root::<MobileReactiveAvatarFixture>());
+        cfg.environment.os = nsh_core::platform::Os::Ios;
+        cfg.viewport = Size::new(Points(390.0), Points(844.0));
+        let mut app = Headless::start(cfg).expect("start MobileReactiveAvatarFixture");
+
+        // A. Cold-boot Restoring stage queues avatar resolution into `pending_live_media_resolutions`.
+        app.wait_for("id:av-test-restoring-queue")
+            .expect("mobile avatar fixture mounted");
+        app.press("id:av-test-restoring-queue")
+            .expect("trigger avatar resolve during Restoring");
+        app.press("id:av-open-prof")
+            .expect("open member profile before avatar bytes arrive");
+        app.wait_for("id:dialog-member-profile")
+            .expect("member profile open");
+        app.wait_for(&format!(
+            "text:av-probe|raw=file:{fid_a}|res=none|pend=true|neg=false|ep=0"
+        ))
+        .expect("Restoring-stage avatar fetch must queue in pending_live_media_resolutions");
+
+        // B. Resolving `fid_a` reactively updates BOTH mobile header stack AND open Member Profile,
+        //    replacing every monogram initial ("苏") with the resolved image surface!
+        app.wait_for("苏")
+            .expect("unresolved file avatar shows monogram initial before bytes arrive");
+        app.press("id:av-resolve-a")
+            .expect("insert resolved avatar A");
+        app.wait_for(&format!(
+            "text:av-probe|raw=file:{fid_a}|res=a|pend=true|neg=false|ep=0"
+        ))
+        .expect("resolved avatar A must propagate immediately");
+        app.wait_for_gone("苏", std::time::Duration::from_secs(2))
+            .expect("resolving avatar must replace monograms in Member Profile, header stack, and stream");
+
+        // C. Live teammate avatar swap to `fid_b` while Member Profile stays open updates reactively.
+        app.press("id:av-swap-b")
+            .expect("swap teammate avatar to B while profile open");
+        app.wait_for(&format!(
+            "text:av-probe|raw=file:{fid_b}|res=b|pend=true|neg=false|ep=0"
+        ))
+        .expect("Member Profile and mobile header must reactively switch to swapped avatar B");
+
+        // D. Foreground resume / negative-cache clear drops backoff and bumps media_retry_epoch.
+        app.press("id:av-resume")
+            .expect("trigger negative-cache clear + epoch bump");
+        app.wait_for(&format!(
+            "text:av-probe|raw=file:{fid_b}|res=b|pend=true|neg=false|ep=1"
+        ))
+        .expect("media_retry_epoch must increment and negative cache must clear cleanly");
+    }
+
+    #[test]
+    fn mobile_sheets_clear_soft_keyboard_and_long_press_attachments_open_actions() {
+        use nsh_core::geometry::{Points, Size};
+        use nsh_core::prelude::*;
+        use nsh_testing::Headless;
+
+        let msg_id = uuid::Uuid::from_u128(0xDD10_0001);
+        let img_fid = uuid::Uuid::from_u128(0xDD10_0002);
+
+        #[component]
+        fn MobileKeyboardSheetFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("mobile_chat_light"));
+            store.viewport.set(ViewportProfile {
+                width: 390.0,
+                is_touch: true,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: oarchat_ui::WindowChromeInsets {
+                    safe_top: 59.0,
+                    safe_bottom: 34.0,
+                    ..Default::default()
+                },
+            });
+            let ch_id = store.active_channel_id.get_untracked();
+            let lin = store.members.with_untracked(|ms| ms[0].clone());
+            let msg_id = uuid::Uuid::from_u128(0xDD10_0001);
+            let img_fid = uuid::Uuid::from_u128(0xDD10_0002);
+            let tiny_png = SharedString::from(
+                "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=",
+            );
+            store.insert_resolved_file_url(
+                img_fid,
+                crate::state::MediaVariant::Thumbnail,
+                tiny_png,
+            );
+            store.messages.set(vec![ChatMessageItem {
+                id: msg_id,
+                seq: 100,
+                attachments: vec![crate::state::AttachmentItem {
+                    id: img_fid,
+                    name: "bug-shot.png".into(),
+                    mime: "image/png".into(),
+                    size_bytes: 2048,
+                    thumbhash: None,
+                    width: Some(300),
+                    height: Some(200),
+                }],
+                ..ChatMessageItem::new_base(
+                    msg_id,
+                    ch_id,
+                    Some(lin.id),
+                    lin.display_name,
+                    String::new(),
+                    chrono::Utc::now(),
+                    "今天",
+                )
+            }]);
+
+            let mk = |id: &'static str, ov: Option<ActiveOverlay>| {
+                oarchat_ui::ui_pressable(id, move || {
+                    store.overlay.set(ov.clone());
+                })
+                .w(px(20.0))
+                .h(px(20.0))
+            };
+            let b_plus = mk("kb-open-plus", Some(ActiveOverlay::MobileComposerPlusTray));
+            let b_files = mk("kb-open-files", Some(ActiveOverlay::FilesSortPickerSheet));
+            let b_audit = mk("kb-open-audit", Some(ActiveOverlay::AuditFilterSheet));
+            let b_focus = mk("kb-open-focus", Some(ActiveOverlay::MobileFocusSheet));
+            let b_close = mk("kb-close-ov", None);
+
+            view()
+                .relative()
+                .size_full()
+                .child(
+                    view().size_full().flex_col().child(
+                        view()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .w_full()
+                            .child(message_stream(store)),
+                    ),
+                )
+                .child(active_overlay_layer(store))
+                .child(
+                    view()
+                        .absolute()
+                        .top(px(0.0))
+                        .left(px(0.0))
+                        .flex_row()
+                        .gap(px(4.0))
+                        .child(b_plus)
+                        .child(b_files)
+                        .child(b_audit)
+                        .child(b_focus)
+                        .child(b_close),
+                )
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<MobileKeyboardSheetFixture>());
+        cfg.environment.os = nsh_core::platform::Os::Ios;
+        cfg.viewport = Size::new(Points(390.0), Points(844.0));
+        cfg.environment.keyboard_height = Points(336.0);
+        let mut app = Headless::start(cfg).expect("start MobileKeyboardSheetFixture");
+
+        let assert_above_keyboard = |app: &mut Headless, sheet_id: &str| {
+            app.wait_for(sheet_id)
+                .unwrap_or_else(|e| panic!("expected {sheet_id} visible: {e}"));
+            let b = app
+                .screen()
+                .layout(sheet_id)
+                .unwrap()
+                .unwrap_or_else(|| panic!("layout missing for {sheet_id}"))
+                .bounds;
+            assert!(
+                b.origin.y.0 >= 58.5,
+                "{sheet_id} must stay below 59pt status bar / Dynamic Island, got {b:?}"
+            );
+            assert!(
+                b.origin.y.0 + b.size.height.0 <= 844.0 - 336.0 + 0.5,
+                "{sheet_id} must stay 100% above 336pt soft keyboard (bottom <= 508.5pt), got {b:?}"
+            );
+        };
+
+        // 1. Long-pressing a photo attachment directly opens MessageActionSheet (with Quote/Reply)
+        //    AND clears the 336pt iOS soft keyboard!
+        let img_sel = format!("id:att-img-{img_fid}");
+        app.wait_for(&img_sel).expect("image attachment mounted");
+        app.long_press(&img_sel)
+            .expect("long-press image attachment");
+        assert_above_keyboard(&mut app, "id:sheet-message-actions");
+        app.wait_for("id:sheet-message-actions-action-quote")
+            .expect("long-pressing image attachment must offer Quote/Reply action");
+        let _ = msg_id;
+
+        // When soft keyboard retracts to 0pt, sheet smoothly docks to bottom of 844pt screen.
+        app.set_environment("retract soft keyboard", |env| {
+            env.keyboard_height = Points(0.0);
+            env.keyboard_duration = 0.0;
+        })
+        .expect("retract soft keyboard");
+        let settled = app
+            .screen()
+            .layout("id:sheet-message-actions")
+            .unwrap()
+            .expect("sheet bounds after keyboard hide")
+            .bounds;
+        assert!(
+            settled.origin.y.0 + settled.size.height.0 >= 843.0,
+            "sheet must dock to viewport bottom once keyboard retracts, got {settled:?}"
+        );
+
+        // 2. Restore 336pt keyboard and verify every other mobile bottom sheet clears it too!
+        app.set_environment("show soft keyboard", |env| {
+            env.keyboard_height = Points(336.0);
+            env.keyboard_duration = 0.0;
+        })
+        .expect("show soft keyboard");
+
+        for (btn, sheet) in [
+            ("id:kb-open-plus", "id:mobile-plus-tray-sheet"),
+            ("id:kb-open-files", "id:files-sort-picker-sheet"),
+            ("id:kb-open-audit", "id:audit-mobile-filter-sheet"),
+            ("id:kb-open-focus", "id:mobile-focus-sheet"),
+        ] {
+            app.press(btn)
+                .unwrap_or_else(|e| panic!("press {btn}: {e}"));
+            assert_above_keyboard(&mut app, sheet);
+        }
+        app.press("id:kb-close-ov").expect("close final overlay");
+    }
+
+    #[test]
+    fn long_press_sheet_and_closing_menus_copy_text_and_open_urls_reliably() {
+        use nsh_core::Command;
+        use nsh_core::geometry::{Points, Size};
+        use nsh_core::prelude::*;
+        use nsh_testing::Headless;
+        use uuid::Uuid;
+
+        let msg_id = Uuid::from_u128(0x9988_0001);
+
+        #[component]
+        fn CopySurvivalFixture() -> impl IntoElement {
+            let msg_id = Uuid::from_u128(0x9988_0001);
+            let store = ClientStore::init_with_fixture(Some("mobile_chat_light"));
+            store.viewport.set(ViewportProfile {
+                width: 390.0,
+                is_touch: true,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: Default::default(),
+            });
+            let ch_id = store.active_channel_id.get_untracked();
+            let lin = store.members.with_untracked(|ms| ms[0].clone());
+            store.current_user_id.set(Some(lin.id));
+            store.messages.set(vec![ChatMessageItem::new_base(
+                msg_id,
+                ch_id,
+                Some(lin.id),
+                lin.display_name,
+                "Hello **bold** world https://example.com/docs",
+                chrono::Utc::now(),
+                "今天",
+            )]);
+
+            let b_sheet = oarchat_ui::ui_pressable("test-open-msg-sheet", move || {
+                store
+                    .overlay
+                    .set(Some(ActiveOverlay::MessageActionSheet(msg_id)));
+            })
+            .w(px(20.0))
+            .h(px(20.0));
+            let b_free = oarchat_ui::ui_pressable("test-open-free-copy", move || {
+                store.overlay.set(Some(ActiveOverlay::FreeCopyDialog {
+                    body: "Free copy excerpt payload".into(),
+                    into_thread: false,
+                }));
+            })
+            .w(px(20.0))
+            .h(px(20.0));
+            let b_link = oarchat_ui::ui_pressable("test-open-link-sheet", move || {
+                store.overlay.set(Some(ActiveOverlay::LinkActionSheet {
+                    url: "https://example.com/docs".into(),
+                    collapse_key: None,
+                    collapsed: false,
+                }));
+            })
+            .w(px(20.0))
+            .h(px(20.0));
+            let b_desktop = oarchat_ui::ui_pressable("test-switch-desktop", move || {
+                store.overlay.set(None);
+                store.viewport.set(ViewportProfile {
+                    width: 1280.0,
+                    is_touch: false,
+                    text_scale: 1.0,
+                    reduce_motion: true,
+                    chrome: Default::default(),
+                });
+            })
+            .w(px(20.0))
+            .h(px(20.0));
+
+            view()
+                .relative()
+                .size_full()
+                .child(
+                    view().size_full().flex_col().child(
+                        view()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .w_full()
+                            .child(message_stream(store)),
+                    ),
+                )
+                .child(active_overlay_layer(store))
+                .child(
+                    view()
+                        .absolute()
+                        .top(px(0.0))
+                        .left(px(0.0))
+                        .flex_row()
+                        .gap(px(4.0))
+                        .child(b_sheet)
+                        .child(b_free)
+                        .child(b_link)
+                        .child(b_desktop),
+                )
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<CopySurvivalFixture>());
+        cfg.environment.os = nsh_core::platform::Os::Ios;
+        cfg.viewport = Size::new(Points(390.0), Points(844.0));
+        let mut app = Headless::start(cfg).expect("start CopySurvivalFixture");
+        app.first_render().expect("initial render");
+
+        // 1. Mobile long-press MessageActionSheet -> Copy closes sheet immediately AND writes
+        //    plain text to the clipboard (regression guard for cancelled scoped `spawn`).
+        app.press("id:test-open-msg-sheet")
+            .expect("open MessageActionSheet");
+        app.wait_for("id:sheet-message-actions-action-copy")
+            .expect("copy quick tile visible");
+        app.press("id:sheet-message-actions-action-copy")
+            .expect("tap Copy in MessageActionSheet");
+        assert_eq!(
+            app.screen().clipboard(),
+            Some("Hello bold world https://example.com/docs"),
+            "long-press sheet Copy must actually write plain text to clipboard even as sheet unmounts"
+        );
+        assert!(
+            app.screen()
+                .layout("id:sheet-message-actions")
+                .unwrap()
+                .is_none(),
+            "MessageActionSheet must close after tapping Copy"
+        );
+
+        // 2. FreeCopyDialog -> Copy all closes dialog immediately AND writes full text.
+        app.press("id:test-open-free-copy")
+            .expect("open FreeCopyDialog");
+        app.wait_for("id:free-copy-all")
+            .expect("free-copy-all visible");
+        app.press("id:free-copy-all")
+            .expect("tap Copy all in FreeCopyDialog");
+        assert_eq!(
+            app.screen().clipboard(),
+            Some("Free copy excerpt payload"),
+            "FreeCopyDialog Copy must survive immediate overlay close"
+        );
+
+        // 3. LinkActionSheet -> Copy link & Open link both survive immediate sheet close.
+        app.press("id:test-open-link-sheet")
+            .expect("open LinkActionSheet");
+        app.wait_for("id:link-action-sheet-action-copy")
+            .expect("link copy row visible");
+        app.press("id:link-action-sheet-action-copy")
+            .expect("tap Copy link in LinkActionSheet");
+        assert_eq!(
+            app.screen().clipboard(),
+            Some("https://example.com/docs"),
+            "LinkActionSheet Copy link must write URL to clipboard"
+        );
+        app.press("id:test-open-link-sheet")
+            .expect("reopen LinkActionSheet");
+        app.wait_for("id:link-action-sheet-action-open")
+            .expect("link open row visible");
+        app.press("id:link-action-sheet-action-open")
+            .expect("tap Open link in LinkActionSheet");
+        assert!(
+            app.screen().commands().iter().any(|(_, cmd)| matches!(
+                cmd,
+                Command::OpenUrl { url, .. } if url == "https://example.com/docs"
+            )),
+            "LinkActionSheet Open link must dispatch Command::OpenUrl synchronously"
+        );
+
+        // 4. Desktop right-click message context menu -> Copy text & Copy Markdown survive close.
+        #[component]
+        fn DesktopCopySurvivalFixture() -> impl IntoElement {
+            let msg_id = Uuid::from_u128(0x9988_0001);
+            let store = ClientStore::init_with_fixture(Some("desktop_chat_light"));
+            store.viewport.set(ViewportProfile {
+                width: 1280.0,
+                is_touch: false,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: Default::default(),
+            });
+            let ch_id = store.active_channel_id.get_untracked();
+            let lin = store.members.with_untracked(|ms| ms[0].clone());
+            store.current_user_id.set(Some(lin.id));
+            store.messages.set(vec![ChatMessageItem::new_base(
+                msg_id,
+                ch_id,
+                Some(lin.id),
+                lin.display_name,
+                "Hello **bold** world https://example.com/docs",
+                chrono::Utc::now(),
+                "今天",
+            )]);
+            view()
+                .relative()
+                .size_full()
+                .child(
+                    view().size_full().flex_col().child(
+                        view()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .w_full()
+                            .child(message_stream(store)),
+                    ),
+                )
+                .child(active_overlay_layer(store))
+        }
+        let mut dcfg = EngineConfig::new(windowed_root::<DesktopCopySurvivalFixture>());
+        dcfg.environment.os = nsh_core::platform::Os::MacOs;
+        dcfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut dapp = Headless::start(dcfg).expect("start DesktopCopySurvivalFixture");
+        dapp.first_render().expect("desktop initial render");
+        let row_sel = format!("id:msg-row-{msg_id}");
+        dapp.wait_for(&row_sel).expect("message row mounted");
+        dapp.right_click(&row_sel).expect("right-click message row");
+        dapp.wait_for("id:ctx-copy-text")
+            .expect("ctx-copy-text visible");
+        dapp.press("id:ctx-copy-text").expect("click Copy text");
+        assert_eq!(
+            dapp.screen().clipboard(),
+            Some("Hello bold world https://example.com/docs"),
+            "desktop context menu Copy text must write to clipboard even as menu closes"
+        );
+
+        dapp.right_click(&row_sel)
+            .expect("right-click message row for Markdown");
+        dapp.wait_for("id:ctx-copy-md")
+            .expect("ctx-copy-md visible");
+        dapp.press("id:ctx-copy-md").expect("click Copy Markdown");
+        assert_eq!(
+            dapp.screen().clipboard(),
+            Some("Hello **bold** world https://example.com/docs"),
+            "desktop context menu Copy Markdown must write raw Markdown to clipboard"
+        );
+    }
+
+    #[test]
+    fn desktop_right_click_image_context_menu_inline_and_lightbox() {
+        use nsh_core::Command;
+        use nsh_core::geometry::{Points, Size};
+        use nsh_core::prelude::*;
+        use nsh_testing::Headless;
+        use uuid::Uuid;
+
+        const SAMPLE_PNG: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, b'I', b'D', b'A', b'T', 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let png_uri = crate::media::bytes_to_data_uri("image/png", SAMPLE_PNG);
+        let msg_id = Uuid::from_u128(0x9988_0010);
+        let img_fid = Uuid::from_u128(0x9988_0011);
+
+        #[component]
+        fn DesktopImageCtxFixture() -> impl IntoElement {
+            const PNG: &[u8] = &[
+                0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+                b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+                0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, b'I', b'D', b'A', b'T', 0x78,
+                0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+                0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+            ];
+            let msg_id = Uuid::from_u128(0x9988_0010);
+            let img_fid = Uuid::from_u128(0x9988_0011);
+            let store = ClientStore::init_with_fixture(Some("desktop_chat_light"));
+            store.viewport.set(ViewportProfile {
+                width: 1280.0,
+                is_touch: false,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: Default::default(),
+            });
+            let ch_id = store.active_channel_id.get_untracked();
+            let lin = store.members.with_untracked(|ms| ms[0].clone());
+            store.current_user_id.set(Some(lin.id));
+            let uri = SharedString::from(crate::media::bytes_to_data_uri("image/png", PNG));
+            store.insert_resolved_file_url(img_fid, crate::state::MediaVariant::Original, uri);
+            store.messages.set(vec![ChatMessageItem {
+                attachments: vec![AttachmentItem {
+                    id: img_fid,
+                    name: "design-spec.png".into(),
+                    mime: "image/png".into(),
+                    size_bytes: PNG.len() as u64,
+                    thumbhash: None,
+                    width: Some(320),
+                    height: Some(220),
+                }],
+                ..ChatMessageItem::new_base(
+                    msg_id,
+                    ch_id,
+                    Some(lin.id),
+                    lin.display_name,
+                    "Check this mockup",
+                    chrono::Utc::now(),
+                    "今天",
+                )
+            }]);
+
+            let b_en = oarchat_ui::ui_pressable("img-ctx-set-en", move || {
+                store.set_locale(oarchat_i18n::Locale::En);
+            })
+            .w(px(20.0))
+            .h(px(20.0));
+
+            view()
+                .relative()
+                .size_full()
+                .child(
+                    view().size_full().flex_col().child(
+                        view()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .w_full()
+                            .child(message_stream(store)),
+                    ),
+                )
+                .child(active_overlay_layer(store))
+                .child(view().absolute().top(px(0.0)).left(px(0.0)).child(b_en))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<DesktopImageCtxFixture>());
+        cfg.environment.os = nsh_core::platform::Os::MacOs;
+        cfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut app = Headless::start(cfg).expect("start DesktopImageCtxFixture");
+        app.first_render().expect("initial render");
+
+        let img_sel = format!("id:att-img-{img_fid}");
+        let menu_sel = format!("id:image-context-menu-{img_fid}");
+        app.wait_for(&img_sel).expect("inline image tile mounted");
+
+        // 1. Right-click inline image opens image-specific context menu with image + message actions.
+        app.right_click(&img_sel).expect("right-click inline image");
+        app.wait_for(&menu_sel)
+            .expect("inline image context menu opened");
+        for item in [
+            "id:img-ctx-copy",
+            "id:img-ctx-save",
+            "id:img-ctx-view",
+            "id:img-ctx-forward",
+            "id:img-ctx-quote",
+            "id:img-ctx-thread",
+            "id:img-ctx-save-msg",
+            "id:img-ctx-delete",
+        ] {
+            app.wait_for(item)
+                .unwrap_or_else(|e| panic!("expected {item} in inline image menu: {e}"));
+        }
+
+        // 2. Clicking "Copy image" dispatches Command::SetClipboardImage with cached original PNG.
+        app.press("id:img-ctx-copy")
+            .expect("click Copy image in inline menu");
+        assert!(
+            app.screen()
+                .sent(&Command::SetClipboardImage(png_uri.clone())),
+            "inline image context menu Copy image must dispatch Command::SetClipboardImage"
+        );
+        assert!(
+            app.screen().layout(&menu_sel).unwrap().is_none(),
+            "inline image context menu must close after Copy image"
+        );
+
+        // 3. Escape dismisses the inline image context menu cleanly.
+        app.right_click(&img_sel)
+            .expect("reopen inline image context menu");
+        app.wait_for(&menu_sel).expect("menu visible before Escape");
+        app.press_key("escape").expect("press Escape");
+        assert!(
+            app.screen().layout(&menu_sel).unwrap().is_none(),
+            "Escape must dismiss inline image context menu"
+        );
+
+        // 4. Switch to English locale -> verify zero-CJK parity on inline & Lightbox image menus.
+        app.press("id:img-ctx-set-en")
+            .expect("switch to English locale");
+        app.right_click(&img_sel)
+            .expect("right-click inline image in English");
+        app.wait_for("id:img-ctx-view")
+            .expect("img-ctx-view visible in English");
+        let en_inline_text = app.screen().texts().join(" ");
+        assert!(
+            en_inline_text.contains("Copy image")
+                && en_inline_text.contains("Save image")
+                && en_inline_text.contains("View full image"),
+            "English inline image menu must show English labels, got: {en_inline_text}"
+        );
+
+        // 5. Click "View full image" -> opens Desktop Lightbox -> right-click opens Obsidian menu.
+        app.press("id:img-ctx-view")
+            .expect("open Lightbox from inline image context menu");
+        app.wait_for("id:overlay-image-lightbox")
+            .expect("Desktop Lightbox opened");
+        app.right_click("id:image-preview-canvas")
+            .expect("right-click Desktop Lightbox canvas");
+        app.wait_for("id:lightbox-image-context-menu")
+            .expect("Obsidian Lightbox image context menu opened");
+        for item in [
+            "id:lightbox-ctx-copy",
+            "id:lightbox-ctx-save",
+            "id:lightbox-ctx-forward",
+            "id:lightbox-ctx-share",
+            "id:lightbox-ctx-rotate",
+            "id:lightbox-ctx-open-ext",
+            "id:lightbox-ctx-jump",
+        ] {
+            app.wait_for(item)
+                .unwrap_or_else(|e| panic!("expected {item} in Lightbox context menu: {e}"));
+        }
+        let en_lb_text = app.screen().texts().join(" ");
+        assert!(
+            en_lb_text.contains("Copy image") && en_lb_text.contains("Save image"),
+            "English Lightbox context menu must show English labels, got: {en_lb_text}"
+        );
+        app.press("id:lightbox-ctx-copy")
+            .expect("click Copy image in Lightbox context menu");
+        assert!(
+            app.screen().sent(&Command::SetClipboardImage(png_uri)),
+            "Lightbox context menu Copy image must dispatch Command::SetClipboardImage"
+        );
+        assert!(
+            app.screen()
+                .layout("id:lightbox-image-context-menu")
+                .unwrap()
+                .is_none(),
+            "Lightbox context menu must close after Copy image"
+        );
+        let _ = msg_id;
+    }
+
+    #[test]
+    fn clipboard_image_raw_disk_cache_and_webp_to_png_normalization() {
+        use uuid::Uuid;
+
+        const SAMPLE_PNG: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, b'I', b'D', b'A', b'T', 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+        ];
+        // Minimal valid 1x1 lossless WebP (VP8L) image.
+        let mut webp_buf = Vec::new();
+        {
+            let enc = image_webp::WebPEncoder::new(&mut webp_buf);
+            enc.encode(&[42, 128, 220, 255], 1, 1, image_webp::ColorType::Rgba8)
+                .expect("encode 1x1 lossless WebP");
+        }
+        assert_eq!(
+            oarchat_ui::detect_safe_raster_image_mime(&webp_buf),
+            Some("image/webp")
+        );
+
+        // 1. WebP bytes are automatically transcoded to universal PNG for clipboard paste.
+        let (norm_bytes, norm_mime) =
+            crate::media::normalize_clipboard_image_bytes(webp_buf, "image/webp")
+                .expect("normalize WebP");
+        assert_eq!(norm_mime, "image/png");
+        assert!(
+            norm_bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+            "WebP clipboard payload must transcode to valid PNG bytes"
+        );
+
+        // 2. PNG bytes pass through zero-reencode & round-trip via decode_image_data_uri.
+        let (png_out, png_mime) =
+            crate::media::normalize_clipboard_image_bytes(SAMPLE_PNG.to_vec(), "image/png")
+                .expect("normalize PNG");
+        assert_eq!(png_mime, "image/png");
+        assert_eq!(png_out, SAMPLE_PNG);
+        let uri = crate::media::bytes_to_data_uri("image/png", SAMPLE_PNG);
+        let (decoded, dec_mime) =
+            crate::media::decode_image_data_uri(&uri).expect("decode PNG data URI");
+        assert_eq!(dec_mime, "image/png");
+        assert_eq!(decoded, SAMPLE_PNG);
+        assert!(
+            crate::media::decode_image_data_uri("data:text/plain;base64,SGVsbG8=").is_none(),
+            "non-image data URIs must be rejected"
+        );
+
+        // 3. Raw persistent disk cache reader serves original image bytes directly (zero Base64).
+        let tmp = std::env::temp_dir().join(format!("oarchat-clip-raw-cache-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("create temp cache dir");
+        let uid = Uuid::from_u128(0xABCD_0001);
+        let fid = Uuid::from_u128(0xABCD_0002);
+        let key = crate::live_api_ext::file_img_cache_key(fid, "original");
+        crate::live_api_ext::write_img_media_cache_in_with_limits(
+            &tmp,
+            uid,
+            "https://chat.example.com",
+            &key,
+            SAMPLE_PNG,
+            16,
+            1024 * 1024,
+            512 * 1024,
+        )
+        .expect("write raw original image to disk cache");
+        let (raw_hit, raw_mime) = crate::live_api_ext::read_img_media_cache_raw_in(
+            &tmp,
+            uid,
+            "https://chat.example.com",
+            &key,
+        )
+        .expect("read raw original image directly from disk cache");
+        assert_eq!(raw_mime, "image/png");
+        assert_eq!(raw_hit, SAMPLE_PNG);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn desktop_mentions_and_triage_jump_centers_target_on_remount() {
+        use chrono::{Duration as ChronoDuration, Utc};
+        use nsh_core::geometry::{Points, Size};
+        use nsh_core::prelude::*;
+        use nsh_testing::Headless;
+        use uuid::Uuid;
+
+        let msg_id = |i: usize| Uuid::from_u128(0xAA22_0000 + i as u128);
+        let reply_id = |i: usize| Uuid::from_u128(0xAA23_0000 + i as u128);
+
+        #[component]
+        fn DesktopMentionsJumpFixture() -> impl IntoElement {
+            let msg_id = |i: usize| Uuid::from_u128(0xAA22_0000 + i as u128);
+            let reply_id = |i: usize| Uuid::from_u128(0xAA23_0000 + i as u128);
+            let store = ClientStore::init_with_fixture(Some("desktop_chat_light"));
+            store.viewport.set(ViewportProfile {
+                width: 1280.0,
+                is_touch: false,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: Default::default(),
+            });
+            let ch_id = store.active_channel_id.get_untracked();
+            let lin = store.members.with_untracked(|ms| ms[0].clone());
+            store.current_user_id.set(Some(lin.id));
+            let base_t = Utc::now() - ChronoDuration::hours(6);
+            let mut all = Vec::with_capacity(75);
+            for i in 0..40usize {
+                let mut m = ChatMessageItem::new_base(
+                    msg_id(i),
+                    ch_id,
+                    Some(lin.id),
+                    lin.display_name.clone(),
+                    format!(
+                        "BOSS channel message #{i} — long enough line to ensure clear vertical spacing across the virtualized stream"
+                    ),
+                    base_t + ChronoDuration::minutes(i as i64 * 6),
+                    "今天",
+                );
+                m.seq = (i + 1) as i64;
+                if i == 10 {
+                    m.reply_count = 30;
+                }
+                all.push(m);
+            }
+            for r in 0..30usize {
+                let mut rep = ChatMessageItem::new_base(
+                    reply_id(r),
+                    ch_id,
+                    Some(lin.id),
+                    lin.display_name.clone(),
+                    format!(
+                        "Thread reply #{r} mentioning @{} with detail text",
+                        lin.display_name
+                    ),
+                    base_t + ChronoDuration::minutes(240 + r as i64 * 2),
+                    "今天",
+                );
+                rep.parent_id = Some(msg_id(10));
+                rep.seq = (100 + r) as i64;
+                all.push(rep);
+            }
+            let mention_root = all[4].clone();
+            let mention_reply = all[40 + 2].clone();
+            store.messages.set(all);
+            store
+                .mentions_list
+                .set(vec![mention_root.clone(), mention_reply.clone()]);
+            // Seed stale anchor & unread divider near bottom to prove jump overrides both.
+            store.save_channel_scroll_anchor(ch_id, Some(msg_id(35)));
+            store.first_unread_message_id.set(Some(msg_id(36)));
+            // Start on @ Mentions rail (message_stream is UNMOUNTED, matching the bug screenshot!).
+            store.rail_view.set(crate::state::RailView::Mentions);
+
+            let open_mentions = oarchat_ui::ui_pressable("test-go-mentions", move || {
+                store.right_panel.set(RightPanel::None);
+                store.rail_view.set(crate::state::RailView::Mentions);
+            })
+            .w(px(20.0))
+            .h(px(20.0));
+            let jump_file_reply = oarchat_ui::ui_pressable("test-open-file-reply", move || {
+                let file = crate::state::WorkspaceFileItem {
+                    id: Uuid::from_u128(0xAA24_0001),
+                    name: "spec.png".into(),
+                    mime: "image/png".into(),
+                    size_bytes: 1024,
+                    uploader: lin.display_name.clone(),
+                    uploader_id: Some(lin.id),
+                    channel_id: Some(ch_id),
+                    channel_name: "BOSS".into(),
+                    channel_kind: Some("public".into()),
+                    message_id: Some(reply_id(3)),
+                    parent_id: Some(msg_id(10)),
+                    created_at: Utc::now(),
+                    uploader_avatar_url: None,
+                };
+                store.open_file_in_channel(&file);
+            })
+            .w(px(20.0))
+            .h(px(20.0));
+
+            let body = dynamic(move || {
+                if store.rail_view.get() == crate::state::RailView::Home {
+                    view()
+                        .key("test-home")
+                        .size_full()
+                        .flex_row()
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_h(px(0.0))
+                                .h_full()
+                                .child(message_stream(store)),
+                        )
+                        .child(when(
+                            move || store.right_panel.get() != RightPanel::None,
+                            move || {
+                                view()
+                                    .w(px(340.0))
+                                    .h_full()
+                                    .child(right_inspector_panel(store))
+                            },
+                        ))
+                } else {
+                    view()
+                        .key("test-rail")
+                        .size_full()
+                        .child(rail_workspace_view(store))
+                }
+            });
+
+            view().relative().size_full().child(body).child(
+                view()
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(0.0))
+                    .flex_row()
+                    .gap(px(4.0))
+                    .child(open_mentions)
+                    .child(jump_file_reply),
+            )
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<DesktopMentionsJumpFixture>());
+        cfg.environment.os = nsh_core::platform::Os::MacOs;
+        cfg.viewport = Size::new(Points(1280.0), Points(620.0));
+        let mut app = Headless::start(cfg).expect("start DesktopMentionsJumpFixture");
+        app.first_render().expect("initial render");
+
+        let assert_in_list_viewport = |app: &Headless, list_id: &str, row_id: &str, ctx: &str| {
+            let lb = app
+                .screen()
+                .layout(list_id)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{ctx}: list {list_id} missing"))
+                .bounds;
+            let rb = app
+                .screen()
+                .layout(row_id)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{ctx}: row {row_id} missing"))
+                .bounds;
+            let top = rb.origin.y.0;
+            let bot = top + rb.size.height.0;
+            let ltop = lb.origin.y.0;
+            let lbot = ltop + lb.size.height.0;
+            assert!(
+                top >= ltop - 4.0 && bot <= lbot + 4.0,
+                "{ctx}: {row_id} [{top:.1}..{bot:.1}] must land inside {list_id} [{ltop:.1}..{lbot:.1}]"
+            );
+        };
+
+        // 1. Click a mention card (msg #4) while on @ Mentions (unmounted message_stream):
+        //    must switch to Home, mount message_stream, wait for list_ref node commit, and center #4!
+        let m4_card = format!("id:mention-row-{}", msg_id(4));
+        app.wait_for(&m4_card).expect("mention card #4 mounted");
+        app.press(&m4_card).expect("click mention card #4");
+        let m4_row = format!("id:msg-row-{}", msg_id(4));
+        app.wait_for(&m4_row)
+            .expect("jumping from @ Mentions must mount stream and scroll directly to msg #4");
+        assert_in_list_viewport(
+            &app,
+            "id:message-stream-list",
+            &m4_row,
+            "desktop @ Mentions -> msg #4",
+        );
+
+        // 2. Return to @ Mentions and click a thread-reply mention (reply #2 of msg #10):
+        //    must mount BOTH message_stream AND thread_panel fresh and scroll thread directly to reply #2!
+        app.press("id:test-go-mentions").expect("back to Mentions");
+        let r2_card = format!("id:mention-row-{}", reply_id(2));
+        app.wait_for(&r2_card).expect("reply mention card mounted");
+        app.press(&r2_card).expect("click reply mention card");
+        let r2_row = format!("id:thread-msg-row-{}", reply_id(2));
+        app.wait_for(&r2_row)
+            .expect("jumping to thread-reply mention must scroll fresh thread_panel to reply #2");
+        assert_in_list_viewport(
+            &app,
+            "id:thread-message-list",
+            &r2_row,
+            "desktop @ Mentions -> thread reply #2",
+        );
+
+        // 3. Jump from Files view (`open_file_in_channel`) to an attachment inside thread reply #3:
+        //    must scroll thread_panel directly to reply #3!
+        app.press("id:test-go-mentions").expect("return to rail");
+        app.press("id:test-open-file-reply")
+            .expect("open file attached to thread reply #3");
+        let r3_row = format!("id:thread-msg-row-{}", reply_id(3));
+        app.wait_for(&r3_row)
+            .expect("open_file_in_channel on thread reply must scroll thread to reply #3");
+        assert_in_list_viewport(
+            &app,
+            "id:thread-message-list",
+            &r3_row,
+            "desktop Files -> thread reply #3",
+        );
+    }
+
+    #[test]
+    fn mobile_mentions_and_inspector_jump_dismisses_inspector_and_scrolls_target() {
+        use chrono::{Duration as ChronoDuration, Utc};
+        use nsh_core::geometry::{Points, Size};
+        use nsh_core::prelude::*;
+        use nsh_testing::Headless;
+        use uuid::Uuid;
+
+        let msg_id = |i: usize| Uuid::from_u128(0xBB33_0000 + i as u128);
+
+        #[component]
+        fn MobileMentionsJumpFixture() -> impl IntoElement {
+            let msg_id = |i: usize| Uuid::from_u128(0xBB33_0000 + i as u128);
+            let store = ClientStore::init_with_fixture(Some("mobile_chat_light"));
+            store.viewport.set(ViewportProfile {
+                width: 390.0,
+                is_touch: true,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: Default::default(),
+            });
+            let ch_id = store.active_channel_id.get_untracked();
+            let lin = store.members.with_untracked(|ms| ms[0].clone());
+            store.current_user_id.set(Some(lin.id));
+            let base_t = Utc::now() - ChronoDuration::hours(4);
+            let mut all = Vec::with_capacity(40);
+            for i in 0..40usize {
+                let mut m = ChatMessageItem::new_base(
+                    msg_id(i),
+                    ch_id,
+                    Some(lin.id),
+                    lin.display_name.clone(),
+                    format!("Mobile chat message #{i} body content for scroll height verification"),
+                    base_t + ChronoDuration::minutes(i as i64 * 5),
+                    "今天",
+                );
+                m.seq = (i + 1) as i64;
+                all.push(m);
+            }
+            let mention_m5 = all[5].clone();
+            store.messages.set(all);
+            store.mentions_list.set(vec![mention_m5]);
+            store.mobile_chat_open.set(false);
+            store.rail_view.set(crate::state::RailView::Mentions);
+
+            let open_files_and_jump = oarchat_ui::ui_pressable("mob-files-then-jump", move || {
+                store.right_panel.set(RightPanel::Files);
+                store.jump_to_message(ch_id, msg_id(8));
+            })
+            .w(px(20.0))
+            .h(px(20.0));
+
+            let body = dynamic(move || {
+                if store.rail_view.get() != crate::state::RailView::Home {
+                    view()
+                        .key("mob-rail")
+                        .size_full()
+                        .child(rail_workspace_view(store))
+                } else if store.right_panel.get() != RightPanel::None {
+                    view()
+                        .key("mob-inspector")
+                        .size_full()
+                        .child(right_inspector_panel(store))
+                } else if store.mobile_chat_open.get() {
+                    view()
+                        .key("mob-chat")
+                        .size_full()
+                        .child(message_stream(store))
+                } else {
+                    view().key("mob-hub").size_full()
+                }
+            });
+
+            view().relative().size_full().child(body).child(
+                view()
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(0.0))
+                    .child(open_files_and_jump),
+            )
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<MobileMentionsJumpFixture>());
+        cfg.environment.os = nsh_core::platform::Os::Ios;
+        cfg.viewport = Size::new(Points(390.0), Points(700.0));
+        let mut app = Headless::start(cfg).expect("start MobileMentionsJumpFixture");
+        app.first_render().expect("initial render");
+
+        // 1. Mobile @ Mentions -> tap card #5 -> pushes Chat, mounts message_stream, scrolls to #5!
+        let m5_card = format!("id:mention-card-{}", msg_id(5));
+        app.wait_for(&m5_card).expect("mobile mention card mounted");
+        app.press(&m5_card).expect("tap mobile mention card #5");
+        let m5_row = format!("id:msg-row-{}", msg_id(5));
+        app.wait_for(&m5_row)
+            .expect("mobile @ Mentions tap must open Chat and scroll to msg #5");
+        let lb = app
+            .screen()
+            .layout("id:message-stream-list")
+            .unwrap()
+            .expect("mobile list layout")
+            .bounds;
+        let rb = app
+            .screen()
+            .layout(&m5_row)
+            .unwrap()
+            .expect("msg #5 row layout")
+            .bounds;
+        assert!(
+            rb.origin.y.0 >= lb.origin.y.0 - 4.0
+                && rb.origin.y.0 + rb.size.height.0 <= lb.origin.y.0 + lb.size.height.0 + 4.0,
+            "mobile msg #5 [{:?}] must land inside viewport [{:?}]",
+            rb,
+            lb
+        );
+
+        // 2. Jumping to a non-thread message on mobile while RightPanel::Files is open must
+        //    dismiss ChatInspector so Chat is uncovered and scrolled directly to msg #8!
+        app.press("id:mob-files-then-jump")
+            .expect("jump from Files inspector on mobile");
+        let m8_row = format!("id:msg-row-{}", msg_id(8));
+        app.wait_for(&m8_row)
+            .expect("mobile jump must dismiss non-thread ChatInspector and show msg #8");
+    }
+
+    #[test]
+    fn jump_context_guards_ram_cap_and_archive_gap_state() {
+        use chrono::Utc;
+        use nsh_core::geometry::{Points, Size};
+        use nsh_core::prelude::*;
+        use nsh_testing::Headless;
+        use uuid::Uuid;
+
+        #[component]
+        fn JumpGuardStateFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("desktop_chat_light"));
+            let ch_id = store.active_channel_id.get_untracked();
+            let other_ch = store
+                .channels
+                .with_untracked(|chs| chs.iter().find(|c| c.id != ch_id).map(|c| c.id))
+                .expect("second channel");
+            let lin = store.members.with_untracked(|ms| ms[0].clone());
+
+            // 1. `select_channel_for_jump` resets stale `has_more_history = false` to `true`
+            //    and clears `first_unread_message_id` + saved scroll anchor.
+            store.channels.update(|chs| {
+                if let Some(ch) = chs.iter_mut().find(|c| c.id == other_ch) {
+                    ch.last_seq = 500;
+                }
+            });
+            store.has_more_history.set(false);
+            store.first_unread_message_id.set(Some(Uuid::from_u128(1)));
+            store.save_channel_scroll_anchor(other_ch, Some(Uuid::from_u128(2)));
+            store.live_mode.set(true);
+            store.access_token.set(Some("test-token".into()));
+            store.session_identity_verified.set(true);
+            store.select_channel_for_jump(other_ch);
+            assert!(
+                store.has_more_history.get_untracked(),
+                "select_channel_for_jump must reset stale has_more_history=false"
+            );
+            assert_eq!(
+                store.first_unread_message_id.get_untracked(),
+                None,
+                "select_channel_for_jump must not let unread divider hijack an explicit jump"
+            );
+            assert!(
+                store
+                    .channel_scroll_anchors
+                    .with_untracked(|m| !m.contains_key(&other_ch)),
+                "select_channel_for_jump must clear saved anchor on target channel"
+            );
+            store.live_mode.set(false);
+            store.access_token.set(None);
+
+            // 2. `enforce_channel_ram_cap` does NOT evict older history pages while a jump
+            //    request is active (eliminating infinite load_older/evict loops).
+            let mut many = Vec::with_capacity(900);
+            for i in 0..900usize {
+                let mut m = ChatMessageItem::new_base(
+                    Uuid::from_u128(0xCC44_0000 + i as u128),
+                    other_ch,
+                    Some(lin.id),
+                    lin.display_name.clone(),
+                    format!("history #{i}"),
+                    Utc::now(),
+                    "今天",
+                );
+                m.seq = (i + 1) as i64;
+                many.push(m);
+            }
+            let oldest_id = many[0].id;
+            store.messages.set(many);
+            store.scroll_to_message_request.set(Some(oldest_id));
+            store.enforce_channel_ram_cap(other_ch);
+            assert!(
+                store
+                    .messages
+                    .with_untracked(|all| all.iter().any(|m| m.id == oldest_id)),
+                "enforce_channel_ram_cap must preserve older loaded messages during active jump"
+            );
+
+            // 3. Incoming live WS message while viewing a deep-archive jump window must NOT
+            //    splice a disjoint newest message into the archive window, and must increment
+            //    `unread_below_count`.
+            store.scroll_to_message_request.set(None);
+            store.channel_has_newer_gap.set(Some(other_ch));
+            store.show_scroll_to_bottom.set(true);
+            store.unread_below_count.set(0);
+            let live_ws_id = Uuid::from_u128(0xCC55_0001);
+            let ws_dto = oarchat_protocol::models::MessageDto {
+                id: live_ws_id,
+                channel_id: other_ch,
+                parent_id: None,
+                sender_id: Uuid::from_u128(0xCC55_9999),
+                sender_name: "Teammate".into(),
+                client_msg_id: Uuid::new_v4(),
+                seq: 5000,
+                body: serde_json::json!({ "text": "brand new message far ahead" }),
+                mentions: Vec::new(),
+                reactions: Vec::new(),
+                reply_count: 0,
+                rank: None,
+                pinned: false,
+                saved: false,
+                edited_at: None,
+                created_at: Utc::now(),
+                webhook: false,
+            };
+            store.apply_ws_event(oarchat_protocol::models::WsServerEvent::MessageCreated {
+                channel_id: other_ch,
+                message: Box::new(ws_dto),
+                direct_mentions: Vec::new(),
+                parent_reply_count: None,
+            });
+            assert!(
+                store
+                    .messages
+                    .with_untracked(|all| !all.iter().any(|m| m.id == live_ws_id)),
+                "WS message must not be spliced into a disconnected archive jump window"
+            );
+            assert_eq!(
+                store.unread_below_count.get_untracked(),
+                1,
+                "WS message during archive jump window must still increment unread_below_count"
+            );
+            view().child(text("jump-guards-ok"))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<JumpGuardStateFixture>());
+        cfg.viewport = Size::new(Points(400.0), Points(300.0));
+        let mut app = Headless::start(cfg).expect("start JumpGuardStateFixture");
+        app.wait_for("jump-guards-ok")
+            .expect("jump guard assertions must pass");
+    }
+
+    #[test]
+    fn desktop_notification_focus_formatting_and_press_navigation() {
+        #[component]
+        fn DesktopNotifyFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            let (ch_a, ch_b) = store.channels.with_untracked(|chs| (chs[0].id, chs[1].id));
+            let root_id = store
+                .messages
+                .with_untracked(|ms| ms.iter().find(|m| m.channel_id == ch_a).unwrap().id);
+
+            // 1. Focus detection: active channel on focused desktop Home is focused;
+            //    unfocused/minimized desktop window, Settings, Mentions rail, or unread thread reply are NOT focused.
+            assert!(store.incoming_message_is_focused(true, None, true, true));
+            assert!(!store.incoming_message_is_focused(true, None, true, false));
+            assert!(!store.incoming_message_is_focused(true, None, false, true));
+            assert!(!store.incoming_message_is_focused(false, None, true, true));
+
+            store.settings_open.set(true);
+            assert!(!store.incoming_message_is_focused(true, None, true, true));
+            store.settings_open.set(false);
+
+            store.rail_view.set(RailView::Mentions);
+            assert!(!store.incoming_message_is_focused(true, None, true, true));
+            store.rail_view.set(RailView::Home);
+
+            // Thread reply in active channel when Thread panel is NOT open -> NOT focused (must notify!)
+            assert!(!store.incoming_message_is_focused(true, Some(root_id), true, true));
+            store.open_thread(root_id);
+            assert!(store.incoming_message_is_focused(true, Some(root_id), true, true));
+            assert!(!store.incoming_message_is_focused(true, Some(root_id), true, false));
+            store.right_panel.set(RightPanel::None);
+
+            // 2. Notification payload formatting (channel, 1:1 DM, group DM, media/file-only previews).
+            let (t_ch, b_ch) = ClientStore::format_desktop_notification_payload(
+                oarchat_i18n::Locale::ZhCn,
+                "Alice",
+                ("BUG反馈", false, false),
+                "你好",
+                &[],
+                None,
+            );
+            assert_eq!((t_ch.as_str(), b_ch.as_str()), ("Alice · #BUG反馈", "你好"));
+
+            let (t_dm, _) = ClientStore::format_desktop_notification_payload(
+                oarchat_i18n::Locale::ZhCn,
+                "Alice",
+                ("Alice", true, false),
+                "hi",
+                &[],
+                None,
+            );
+            assert_eq!(t_dm, "Alice");
+
+            let (t_gdm, _) = ClientStore::format_desktop_notification_payload(
+                oarchat_i18n::Locale::ZhCn,
+                "Alice",
+                ("Core Team", true, true),
+                "hi",
+                &[],
+                None,
+            );
+            assert_eq!(t_gdm, "Alice · Core Team");
+
+            let img_att = AttachmentItem {
+                id: uuid::Uuid::new_v4(),
+                name: "photo.png".into(),
+                mime: "image/png".into(),
+                size_bytes: 1024,
+                thumbhash: None,
+                width: Some(100),
+                height: Some(100),
+            };
+            let (_, b_img_zh) = ClientStore::format_desktop_notification_payload(
+                oarchat_i18n::Locale::ZhCn,
+                "Alice",
+                ("general", false, false),
+                "",
+                std::slice::from_ref(&img_att),
+                None,
+            );
+            assert_eq!(b_img_zh, "[图片]");
+            let (_, b_img_en) = ClientStore::format_desktop_notification_payload(
+                oarchat_i18n::Locale::En,
+                "Alice",
+                ("general", false, false),
+                "",
+                std::slice::from_ref(&img_att),
+                None,
+            );
+            assert_eq!(b_img_en, "[Image]");
+
+            let pdf_att = AttachmentItem {
+                id: uuid::Uuid::new_v4(),
+                name: "report.pdf".into(),
+                mime: "application/pdf".into(),
+                size_bytes: 2048,
+                thumbhash: None,
+                width: None,
+                height: None,
+            };
+            let (_, b_pdf) = ClientStore::format_desktop_notification_payload(
+                oarchat_i18n::Locale::En,
+                "Alice",
+                ("general", false, false),
+                "   ",
+                std::slice::from_ref(&pdf_att),
+                None,
+            );
+            assert_eq!(b_pdf, "[File] report.pdf");
+
+            // 3. Clicking a recorded notification closes Settings/Mentions and navigates directly.
+            let target_msg = uuid::Uuid::new_v4();
+            store.record_notification_click_target("notif-root".into(), ch_b, None, target_msg);
+            store.settings_open.set(true);
+            store.rail_view.set(RailView::Mentions);
+            assert!(store.handle_notification_press("notif-root"));
+            assert!(!store.settings_open.get_untracked());
+            assert_eq!(store.rail_view.get_untracked(), RailView::Home);
+            assert_eq!(store.active_channel_id.get_untracked(), ch_b);
+
+            let thread_reply_id = uuid::Uuid::new_v4();
+            store.record_notification_click_target(
+                "notif-thread".into(),
+                ch_a,
+                Some(root_id),
+                thread_reply_id,
+            );
+            assert!(store.handle_notification_press("notif-thread"));
+            assert_eq!(store.active_channel_id.get_untracked(), ch_a);
+            assert_eq!(store.right_panel.get_untracked(), RightPanel::Thread);
+            assert_eq!(store.active_thread_root_id.get_untracked(), Some(root_id));
+            assert_eq!(
+                store.thread_scroll_to_message_request.get_untracked(),
+                Some(thread_reply_id)
+            );
+            assert!(!store.handle_notification_press("unknown-notif-id"));
+
+            view().child(text("desktop-notify-ok"))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<DesktopNotifyFixture>());
+        cfg.viewport = Size::new(Points(400.0), Points(300.0));
+        let mut app = Headless::start(cfg).expect("start DesktopNotifyFixture");
+        app.wait_for("desktop-notify-ok")
+            .expect("desktop notification assertions must pass");
+    }
+
+    #[test]
+    fn desktop_badge_active_channel_background_unread_threads_and_auto_read() {
+        #[component]
+        fn DesktopBadgeFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            // Start with clean unread state across all channels and threads.
+            let _ = store.mark_all_conversations_read();
+            assert_eq!(store.desktop_badge_count(), 0);
+
+            let (active_ch, muted_ch, dm_ch) = store.channels.with_untracked(|chs| {
+                let active = store.active_channel_id.get_untracked();
+                let muted = chs
+                    .iter()
+                    .find(|c| c.id != active && c.kind != "dm")
+                    .expect("secondary channel")
+                    .id;
+                let dm = chs.iter().find(|c| c.kind == "dm").expect("dm channel").id;
+                (active, muted, dm)
+            });
+            let other_sender = store.members.with_untracked(|ms| {
+                let me = store.current_user_name.get_untracked();
+                ms.iter()
+                    .find(|m| m.display_name != me)
+                    .expect("other member")
+                    .id
+            });
+
+            // 1. Muted channel non-mention unreads must NOT inflate desktop Dock/Taskbar badge,
+            //    while non-muted DMs and unread threads MUST be included.
+            store.set_channel_notify_level(muted_ch, "none");
+            store.channels.update(|chs| {
+                if let Some(c) = chs.iter_mut().find(|c| c.id == muted_ch) {
+                    c.unread_count = 4;
+                    c.mention_count = 0;
+                }
+                if let Some(c) = chs.iter_mut().find(|c| c.id == dm_ch) {
+                    c.unread_count = 2;
+                    c.mention_count = 0;
+                }
+            });
+            let thread_root = uuid::Uuid::new_v4();
+            store.thread_unread_counts.update(|m| {
+                m.insert(thread_root, 3);
+            });
+            assert_eq!(
+                store.desktop_badge_count(),
+                5,
+                "desktop_badge_count must include DM (2) + unread threads (3) and exclude muted channel (4)"
+            );
+
+            // 2. Focus mode suppresses desktop badge & unread conversation list cleanly.
+            store.set_focus_duration_mins(60);
+            assert_eq!(store.desktop_badge_count(), 0);
+            assert!(store.desktop_unread_conversations(5).is_empty());
+            store.clear_focus();
+            assert_eq!(store.desktop_badge_count(), 5);
+
+            // 3. Incoming WS message in the ACTIVE channel while user is away (Settings open)
+            //    must increment active channel unread_count & desktop_badge_count, and deliver
+            //    desktop attention when channel notification policy permits delivery (`all` / DM / @mention).
+            store.settings_open.set(true);
+            store.set_channel_notify_level(active_ch, "all");
+            let attn_before = store.desktop_attention_seq.get_untracked();
+            let now = chrono::Utc::now();
+            store.apply_ws_event(oarchat_protocol::WsServerEvent::MessageCreated {
+                channel_id: active_ch,
+                message: Box::new(oarchat_protocol::MessageDto {
+                    id: uuid::Uuid::new_v4(),
+                    channel_id: active_ch,
+                    parent_id: None,
+                    sender_id: other_sender,
+                    sender_name: "林一".into(),
+                    webhook: false,
+                    seq: 9999,
+                    body: serde_json::json!({ "text": "后台活跃频道新消息" }),
+                    client_msg_id: uuid::Uuid::new_v4(),
+                    created_at: now,
+                    edited_at: None,
+                    reactions: Vec::new(),
+                    mentions: Vec::new(),
+                    reply_count: 0,
+                    rank: None,
+                    pinned: false,
+                    saved: false,
+                }),
+                parent_reply_count: None,
+                direct_mentions: Vec::new(),
+            });
+            let active_unread_after = store.channels.with_untracked(|chs| {
+                chs.iter()
+                    .find(|c| c.id == active_ch)
+                    .map_or(0, |c| c.unread_count)
+            });
+            assert_eq!(
+                active_unread_after, 1,
+                "active channel message while away must increment unread_count"
+            );
+            assert_eq!(store.desktop_badge_count(), 6);
+            assert!(
+                store.desktop_attention_seq.get_untracked() > attn_before,
+                "delivered unfocused notification must increment desktop_attention_seq"
+            );
+
+            // 4. desktop_unread_conversations excludes muted non-mention channel and orders DM ahead of regular channel.
+            let top = store.desktop_unread_conversations(5);
+            assert_eq!(top.len(), 2);
+            assert_eq!(top[0].channel_id, dm_ch);
+            assert_eq!(top[1].channel_id, active_ch);
+
+            // 5. Returning to Home clears active channel unread count via mark_active_channel_read_if_visible.
+            store.settings_open.set(false);
+            store.mark_active_channel_read_if_visible();
+            let active_unread_cleared = store.channels.with_untracked(|chs| {
+                chs.iter()
+                    .find(|c| c.id == active_ch)
+                    .map_or(0, |c| c.unread_count)
+            });
+            assert_eq!(active_unread_cleared, 0);
+            assert_eq!(store.desktop_badge_count(), 5);
+
+            // 5b. Window v2 hidden/unfocused/minimized (`desktop_window_focused == false`, even while
+            //     `Lifecycle::Active` and Settings closed on Home) MUST still count unread, bump
+            //     `desktop_attention_seq`, and NOT auto-clear read until window regains focus.
+            store.desktop_window_focused.set(false);
+            let attn_before_unfocused = store.desktop_attention_seq.get_untracked();
+            store.apply_ws_event(oarchat_protocol::WsServerEvent::MessageCreated {
+                channel_id: active_ch,
+                message: Box::new(oarchat_protocol::MessageDto {
+                    id: uuid::Uuid::new_v4(),
+                    channel_id: active_ch,
+                    parent_id: None,
+                    sender_id: other_sender,
+                    sender_name: "林一".into(),
+                    webhook: false,
+                    seq: 10000,
+                    body: serde_json::json!({ "text": "隐藏到 Dock 后的新消息" }),
+                    client_msg_id: uuid::Uuid::new_v4(),
+                    created_at: chrono::Utc::now(),
+                    edited_at: None,
+                    reactions: Vec::new(),
+                    mentions: Vec::new(),
+                    reply_count: 0,
+                    rank: None,
+                    pinned: false,
+                    saved: false,
+                }),
+                parent_reply_count: None,
+                direct_mentions: Vec::new(),
+            });
+            let hidden_unread = store.channels.with_untracked(|chs| {
+                chs.iter()
+                    .find(|c| c.id == active_ch)
+                    .map_or(0, |c| c.unread_count)
+            });
+            assert_eq!(
+                hidden_unread, 1,
+                "unfocused/hidden desktop window must increment active channel unread_count"
+            );
+            assert!(
+                store.desktop_attention_seq.get_untracked() > attn_before_unfocused,
+                "unfocused/hidden desktop window must bump desktop_attention_seq"
+            );
+            store.mark_active_channel_read_if_visible();
+            assert_eq!(
+                store.channels.with_untracked(|chs| {
+                    chs.iter()
+                        .find(|c| c.id == active_ch)
+                        .map_or(0, |c| c.unread_count)
+                }),
+                1,
+                "mark_active_channel_read_if_visible must NOT mark read while desktop window is unfocused/hidden"
+            );
+            store.desktop_window_focused.set(true);
+            store.mark_active_channel_read_if_visible();
+            assert_eq!(
+                store.channels.with_untracked(|chs| {
+                    chs.iter()
+                        .find(|c| c.id == active_ch)
+                        .map_or(0, |c| c.unread_count)
+                }),
+                0
+            );
+            assert_eq!(store.desktop_badge_count(), 5);
+
+            // 6. mark_all_conversations_read clears remaining DMs, muted channels, and threads.
+            assert!(store.mark_all_conversations_read());
+            assert_eq!(store.desktop_badge_count(), 0);
+            assert_eq!(store.total_unread(), 0);
+            assert!(!store.mark_all_conversations_read());
+
+            view().child(text("desktop-badge-ok"))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<DesktopBadgeFixture>());
+        cfg.environment.os = nsh_core::platform::Os::MacOs;
+        cfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut app = Headless::start(cfg).expect("start DesktopBadgeFixture");
+        app.wait_for("desktop-badge-ok")
+            .expect("desktop badge assertions must pass");
+    }
+
+    #[test]
+    fn message_stream_load_older_header_timing_desktop_and_mobile() {
+        // 1. Pure scroll-state timing invariants for ChatBottomFollowState::should_auto_load_older
+        let cid = uuid::Uuid::new_v4();
+        let mut fs = crate::message_stream::ChatBottomFollowState::new(cid, false);
+        let mk_scroll = |y: f32, content_h: f32, vp_h: f32| ScrollEvent {
+            offset: Point::new(px(0.0), px(y)),
+            content_size: Size::new(px(800.0), px(content_h)),
+            size: Size::new(px(800.0), px(vp_h)),
+            zoom_scale: 1.0,
+        };
+
+        // At bottom of a long channel -> never auto-load older history.
+        let (d, sup, up) = fs.on_scroll_with_direction(cid, &mk_scroll(2400.0, 3100.0, 700.0));
+        assert!(!fs.should_auto_load_older(cid, 2400.0, 3100.0, 700.0, d, sup, up));
+
+        // Fresh channel without any prior scroll: transient y=0 layout event before upward drag must NOT fire.
+        let mut fresh = crate::message_stream::ChatBottomFollowState::new(cid, false);
+        let (d0, sup0, up0) = fresh.on_scroll_with_direction(cid, &mk_scroll(0.0, 3100.0, 700.0));
+        assert!(
+            !fresh.should_auto_load_older(cid, 0.0, 3100.0, 700.0, d0, sup0, up0),
+            "initial mount y=0 without user upward movement must NOT auto-load older messages"
+        );
+
+        // User scrolls upward near top (within 35% viewport = 245pt) -> seamlessly triggers auto-load!
+        let (d1, sup1, up1) = fs.on_scroll_with_direction(cid, &mk_scroll(210.0, 3100.0, 700.0));
+        assert!(up1);
+        assert!(
+            fs.should_auto_load_older(cid, 210.0, 3100.0, 700.0, d1, sup1, up1),
+            "scrolling upward into top 35% of viewport must trigger seamless older-history auto-load"
+        );
+
+        // Short unscrollable channel (content_h <= viewport + 40) -> never auto-loops.
+        let (ds, sups, ups) = fs.on_scroll_with_direction(cid, &mk_scroll(0.0, 420.0, 700.0));
+        assert!(!fs.should_auto_load_older(cid, 0.0, 420.0, 700.0, ds, sups, ups));
+
+        // Returning to bottom resets user_scrolled_up and blocks auto-load.
+        let (db, supb, upb) = fs.on_scroll_with_direction(cid, &mk_scroll(2400.0, 3100.0, 700.0));
+        assert!(!fs.user_scrolled_up);
+        assert!(!fs.should_auto_load_older(cid, 2400.0, 3100.0, 700.0, db, supb, upb));
+
+        // 2. Desktop Headless: long live channel opened at bottom must NOT pin "加载更早消息" in view!
+        #[component]
+        fn DesktopLongStreamFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            let cid = store.active_channel_id.get_untracked();
+            let sender = store.members.with_untracked(|ms| ms[0].clone());
+            let now = chrono::Utc::now();
+            let mut msgs = Vec::with_capacity(30);
+            for i in 0..30usize {
+                let mut m = ChatMessageItem::new_base(
+                    uuid::Uuid::from_u128(0xABCD_0000 + i as u128),
+                    cid,
+                    Some(sender.id),
+                    sender.display_name.clone(),
+                    format!(
+                        "第 {} 条长历史消息，用于验证顶部加载更早消息按钮不会在底部常驻占位。",
+                        i + 101
+                    ),
+                    now - chrono::Duration::minutes((30 - i) as i64),
+                    "今天",
+                );
+                m.seq = (i + 101) as i64;
+                msgs.push(m);
+            }
+            store.messages.set(msgs);
+            store.live_mode.set(true);
+            store.access_token.set(Some("live-tok".into()));
+            store.session_identity_verified.set(true);
+            store.has_more_history.set(true);
+            store.history_more_confirmed.set(true);
+            store.history_loading.set(false);
+            store.history_load_error.set(false);
+            view().size_full().flex_col().child(message_stream(store))
+        }
+
+        let mut dcfg = EngineConfig::new(windowed_root::<DesktopLongStreamFixture>());
+        dcfg.viewport = Size::new(Points(1024.0), Points(640.0));
+        let mut dapp = Headless::start(dcfg).expect("start DesktopLongStreamFixture");
+        dapp.wait_for("id:message-stream-list")
+            .expect("desktop message stream rendered");
+        let list_bounds = dapp
+            .screen()
+            .layout("id:message-stream-list")
+            .unwrap()
+            .expect("list bounds")
+            .bounds;
+        if let Some(btn_layout) = dapp.screen().layout("id:load-older-messages-btn").unwrap() {
+            assert!(
+                btn_layout.bounds.origin.y.0 + btn_layout.bounds.size.height.0
+                    <= list_bounds.origin.y.0 + 1.0,
+                "load-older pill must be scrolled above the viewport when opened at bottom (btn={:?}, list={:?})",
+                btn_layout.bounds,
+                list_bounds
+            );
+        }
+
+        // 3. Mobile 320px @ 130% scale: unconfirmed short channel must NOT flash pill;
+        //    retry error pill & beginning divider must stay touch-native (>= 44pt) within 320px!
+        #[component]
+        fn MobileHistoryStatesFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("compact_320_scale_130"));
+            let cid = store.active_channel_id.get_untracked();
+            let sender = store.members.with_untracked(|ms| ms[0].clone());
+            let now = chrono::Utc::now();
+            let mut short_msgs = Vec::with_capacity(3);
+            for i in 0..3usize {
+                let mut m = ChatMessageItem::new_base(
+                    uuid::Uuid::from_u128(0xBEEF_0000 + i as u128),
+                    cid,
+                    Some(sender.id),
+                    sender.display_name.clone(),
+                    format!("短消息 #{}", i + 10),
+                    now - chrono::Duration::minutes((3 - i) as i64),
+                    "今天",
+                );
+                m.seq = (i + 10) as i64;
+                short_msgs.push(m);
+            }
+            store.messages.set(short_msgs);
+            store.live_mode.set(true);
+            store.access_token.set(Some("live-tok".into()));
+            store.session_identity_verified.set(true);
+            // Initially unconfirmed -> must NOT show premature load-older button!
+            store.has_more_history.set(true);
+            store.history_more_confirmed.set(false);
+            store.history_loading.set(false);
+            store.history_load_error.set(false);
+
+            let trigger_retry = oarchat_ui::ui_pressable("test-trigger-retry-state", move || {
+                store.history_more_confirmed.set(true);
+                store.history_load_error.set(true);
+            })
+            .h(px(20.0))
+            .child(text("trigger-retry"));
+            let trigger_loading =
+                oarchat_ui::ui_pressable("test-trigger-loading-state", move || {
+                    store.history_load_error.set(false);
+                    store.history_loading.set(true);
+                })
+                .h(px(20.0))
+                .child(text("trigger-loading"));
+
+            view()
+                .size_full()
+                .flex_col()
+                .child(
+                    oarchat_ui::ui_row(4.0)
+                        .child(trigger_retry)
+                        .child(trigger_loading),
+                )
+                .child(message_stream(store))
+        }
+
+        let mut mcfg = EngineConfig::new(windowed_root::<MobileHistoryStatesFixture>());
+        mcfg.viewport = Size::new(Points(320.0), Points(640.0));
+        let mut mapp = Headless::start(mcfg).expect("start MobileHistoryStatesFixture");
+        mapp.wait_for("id:message-stream-list")
+            .expect("mobile stream mounted");
+        assert!(
+            mapp.screen()
+                .layout("id:load-older-messages-btn")
+                .unwrap()
+                .is_none(),
+            "unconfirmed short channel must NOT prematurely flash load-older-messages-btn"
+        );
+
+        mapp.press("id:test-trigger-retry-state")
+            .expect("switch to retryable error state");
+        mapp.wait_for("id:load-older-messages-btn")
+            .expect("retry pill must appear on load failure");
+        mapp.wait_for("加载更早消息失败 · 点击重试")
+            .expect("retry pill shows localized failure copy");
+        let retry_bounds = mapp
+            .screen()
+            .layout("id:load-older-messages-btn")
+            .unwrap()
+            .expect("retry bounds")
+            .bounds;
+        assert!(
+            retry_bounds.size.height.0 >= 44.0 - 0.5,
+            "mobile retry pill touch target must be >= 44pt, got {:?}",
+            retry_bounds
+        );
+        assert!(
+            retry_bounds.origin.x.0 >= -0.5
+                && retry_bounds.origin.x.0 + retry_bounds.size.width.0 <= 320.5,
+            "mobile retry pill must not overflow 320px at 130% scale: {:?}",
+            retry_bounds
+        );
+
+        mapp.press("id:test-trigger-loading-state")
+            .expect("switch to loading state");
+        mapp.wait_for("id:message-history-loading-skeleton")
+            .expect("loading shimmer appears inside list header");
+        assert!(
+            mapp.screen()
+                .layout("id:load-older-messages-btn")
+                .unwrap()
+                .is_none(),
+            "loading state must replace button with calm inline shimmer"
+        );
+    }
+
+    #[test]
+    fn audit_regressions_edit_draft_notification_ws_jump_gap_thread_rx_and_edit_version() {
+        // 1. Pure jump-window gap resolution (#7): overlapping two deep-archive windows
+        //    must keep `has_newer_gap = true` while still below `ch_last_seq`.
+        assert_eq!(
+            crate::live_api::resolve_jump_window_gap((921, 1000), (56, 135), 1000, false),
+            (true, true),
+            "disjoint archive jump replaces window and sets newer gap"
+        );
+        assert_eq!(
+            crate::live_api::resolve_jump_window_gap((56, 135), (106, 185), 1000, true),
+            (false, true),
+            "overlapping two archive windows must NOT clear newer gap before reaching ch_last_seq"
+        );
+        assert_eq!(
+            crate::live_api::resolve_jump_window_gap((880, 960), (920, 1000), 1000, true),
+            (false, false),
+            "overlapping window that reaches ch_last_seq clears newer gap"
+        );
+        assert_eq!(
+            crate::live_api::resolve_jump_window_gap((56, 135), (921, 1000), 1000, true),
+            (true, false),
+            "disjoint forward jump from archive to latest must replace existing window (zero interior hole) and clear newer gap"
+        );
+
+        // Strict clipboard raster image validation (M6): never trust caller MIME on SVG/HTML/corrupt bytes.
+        assert!(
+            crate::media::normalize_clipboard_image_bytes(
+                b"<svg xmlns='http://www.w3.org/2000/svg'/>".to_vec(),
+                "image/png"
+            )
+            .is_none(),
+            "SVG payload claiming image/png must be rejected"
+        );
+        assert!(
+            crate::media::decode_image_data_uri("data:image/svg+xml;base64,PHN2Zz4=").is_none(),
+            "SVG data URI must be rejected"
+        );
+        assert!(
+            crate::media::decode_image_data_uri("data:image/png,not-base64").is_none(),
+            "data URI missing ;base64 must be rejected"
+        );
+
+        // 2. State regressions (#4 mobile edit switch channel draft, #5 notification workspace
+        //    mismatch, #6 jump req seq invalidation, #13 per-message edit version rollback)
+        #[component]
+        fn AuditStateFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("mobile_chat_dark"));
+            let (ch_a, ch_b) = store.channels.with_untracked(|chs| (chs[0].id, chs[1].id));
+            let own_msg_id = store.messages.with_untracked(|ms| {
+                ms.iter()
+                    .find(|m| m.channel_id == ch_a && m.parent_id.is_none())
+                    .expect("msg in ch_a")
+                    .id
+            });
+
+            // #4: Mobile composer edit mode must NOT leak edit text into draft preview or overwrite
+            //     original unsent draft on channel switch or active DM hide.
+            store.select_channel(ch_a);
+            store.composer_draft.set("原本未发送的草稿内容".into());
+            store.draft_dirty.replace(true);
+            store.start_composer_edit(own_msg_id, "旧消息正文".into());
+            assert_eq!(store.editing_message_id.get_untracked(), Some(own_msg_id));
+            crate::composer::apply_source_draft_update(store, "未提交的编辑中内容".into(), None);
+            assert_eq!(
+                store.channel_draft_preview(ch_a).map(|d| d.text).as_deref(),
+                Some("原本未发送的草稿内容"),
+                "channel_draft_preview during edit mode must read stashed pre-edit draft, never uncommitted edit text"
+            );
+            store.select_channel(ch_b);
+            assert_eq!(
+                store.channel_drafts.with_untracked(|m| {
+                    m.get(&ch_a).map(|d| d.text.clone()).unwrap_or_default()
+                }),
+                "原本未发送的草稿内容",
+                "switching channel while editing must persist original stashed draft, not uncommitted edit text"
+            );
+            assert_eq!(store.editing_message_id.get_untracked(), None);
+
+            // Hiding an active DM while editing must also restore stashed pre-edit draft first.
+            let dm_ch_id = uuid::Uuid::new_v4();
+            store.channels.update(|chs| {
+                chs.push(ChannelItem {
+                    id: dm_ch_id,
+                    name: "DM Alice".into(),
+                    topic: String::new(),
+                    kind: "dm".into(),
+                    is_default: false,
+                    can_manage: false,
+                    unread_count: 0,
+                    mention_count: 0,
+                    pinned_count: 0,
+                    last_seq: 1,
+                    last_read_seq: 1,
+                    notify_level: "inherit".into(),
+                    last_message_at: None,
+                    last_message_preview: None,
+                    participants: Vec::new(),
+                    cleared_before_seq: 0,
+                    is_group_dm: false,
+                });
+            });
+            store.select_channel(dm_ch_id);
+            store.composer_draft.set("私信原始草稿".into());
+            store.start_composer_edit(own_msg_id, "旧私信正文".into());
+            crate::composer::apply_source_draft_update(store, "编辑中的私信内容".into(), None);
+            store.hide_direct_channel_sidebar_data(dm_ch_id);
+            assert_eq!(
+                store.channel_drafts.with_untracked(|m| {
+                    m.get(&dm_ch_id).map(|d| d.text.clone()).unwrap_or_default()
+                }),
+                "私信原始草稿",
+                "hiding active DM while editing must flush stashed pre-edit draft, not edit text"
+            );
+            store.select_channel(ch_a);
+
+            // #5: Clicking notification from workspace A while in workspace B switches workspace
+            //     and never leaves active_channel_id belonging to A under workspace B.
+            let ws_a = store.active_workspace_id.get_untracked();
+            let ws_b = store
+                .workspaces
+                .with_untracked(|ws| ws.iter().find(|w| w.id != ws_a).map(|w| w.id))
+                .unwrap_or_else(|| {
+                    let id = uuid::Uuid::new_v4();
+                    store.workspaces.update(|ws| {
+                        ws.push(WorkspaceItem {
+                            id,
+                            name: "Workspace B".into(),
+                            slug: "ws-b".into(),
+                            role: "member".into(),
+                            plan: "Cloud Free".into(),
+                            member_count: 1,
+                        });
+                    });
+                    id
+                });
+            store.record_notification_click_target_in_workspace(
+                "notif-ws-a".into(),
+                ws_a,
+                ch_a,
+                None,
+                own_msg_id,
+            );
+            store.active_workspace_id.set(ws_b);
+            let ch_b_only = ChannelItem {
+                id: uuid::Uuid::new_v4(),
+                name: "ws-b-general".into(),
+                topic: String::new(),
+                kind: "public".into(),
+                is_default: true,
+                can_manage: false,
+                unread_count: 0,
+                mention_count: 0,
+                pinned_count: 0,
+                last_seq: 1,
+                last_read_seq: 1,
+                notify_level: "inherit".into(),
+                last_message_at: None,
+                last_message_preview: None,
+                participants: Vec::new(),
+                cleared_before_seq: 0,
+                is_group_dm: false,
+            };
+            let ws_b_ch_id = ch_b_only.id;
+            let saved_ws_a_channels = store.channels.get_untracked();
+            let saved_ws_a_messages = store.messages.get_untracked();
+            store.channels.set(vec![ch_b_only]);
+            store.active_channel_id.set(ws_b_ch_id);
+
+            // Clicking a notification from a foreign channel without a matching workspace returns false cleanly.
+            store.record_notification_click_target_in_workspace(
+                "notif-orphan".into(),
+                ws_b,
+                ch_a,
+                None,
+                own_msg_id,
+            );
+            assert!(
+                !store.handle_notification_press("notif-orphan"),
+                "channel not belonging to active workspace must be rejected"
+            );
+            assert_eq!(store.active_channel_id.get_untracked(), ws_b_ch_id);
+
+            // Clicking workspace A notification switches active_workspace_id to A and queues/resolves jump cleanly.
+            assert!(store.handle_notification_press("notif-ws-a"));
+            assert_eq!(
+                store.active_workspace_id.get_untracked(),
+                ws_a,
+                "cross-workspace notification press must switch active workspace to target workspace"
+            );
+            store.channels.set(saved_ws_a_channels);
+            store.messages.set(saved_ws_a_messages);
+            assert!(store.consume_pending_notification_jump_if_ready());
+            assert_eq!(store.active_channel_id.get_untracked(), ch_a);
+
+            // #6: Jump context request sequence invalidates stale concurrent jump requests,
+            //     including same-channel in-RAM jump and open-thread early-return jump.
+            let j1 = store.next_jump_context_req_seq();
+            assert!(store.is_latest_jump_context_req(j1));
+            let j2 = store.next_jump_context_req_seq();
+            assert!(!store.is_latest_jump_context_req(j1));
+            assert!(store.is_latest_jump_context_req(j2));
+            store.invalidate_jump_context_requests();
+            assert!(!store.is_latest_jump_context_req(j2));
+
+            let inflight_remote = store.next_jump_context_req_seq();
+            store.jump_context_loading.set(Some(uuid::Uuid::new_v4()));
+            store.jump_to_message(ch_a, own_msg_id);
+            assert!(
+                !store.is_latest_jump_context_req(inflight_remote),
+                "same-channel in-RAM jump_to_message must invalidate any in-flight remote jump"
+            );
+            assert_eq!(store.jump_context_loading.get_untracked(), None);
+
+            store.open_thread(own_msg_id);
+            store.mobile_chat_open.set(true);
+            let inflight_thread = store.next_jump_context_req_seq();
+            store.jump_context_loading.set(Some(uuid::Uuid::new_v4()));
+            store.jump_to_message(ch_a, own_msg_id);
+            assert!(
+                !store.is_latest_jump_context_req(inflight_thread),
+                "open-thread early-return jump_to_message must invalidate any in-flight remote jump"
+            );
+            assert_eq!(store.jump_context_loading.get_untracked(), None);
+
+            // #13: Per-message edit version prevents stale rollback AND advances confirmed baseline
+            //      monotonically when an earlier edit commits before a newer edit fails.
+            let orig_body = store.messages.with_untracked(|ms| {
+                ms.iter()
+                    .find(|m| m.id == own_msg_id)
+                    .expect("msg")
+                    .body
+                    .clone()
+            });
+            let v1 = store.begin_message_edit_version(own_msg_id, Some((orig_body.clone(), false)));
+            store.edit_message_body(own_msg_id, "edit-v1".into());
+            let v2 = store.begin_message_edit_version(own_msg_id, Some(("edit-v1".into(), true)));
+            store.edit_message_body(own_msg_id, "edit-v2".into());
+            assert!(
+                !store.rollback_local_message_edit_if_latest(
+                    own_msg_id,
+                    v1,
+                    Some((orig_body.clone(), false)),
+                ),
+                "stale edit v1 failure must NOT overwrite newer edit v2"
+            );
+            assert_eq!(
+                store.find_message_body_untracked(own_msg_id).as_deref(),
+                Some("edit-v2")
+            );
+            assert!(
+                store.rollback_local_message_edit_if_latest(
+                    own_msg_id,
+                    v2,
+                    Some(("edit-v1".into(), true)),
+                ),
+                "latest edit v2 failure must roll back to server-confirmed original body"
+            );
+            assert_eq!(
+                store.find_message_body_untracked(own_msg_id).as_deref(),
+                Some(orig_body.as_str())
+            );
+
+            // Sequential orig -> s1 -> s2 where s1 succeeds FIRST and s2 fails LATER:
+            // s2 failure MUST roll back to server-persisted "seq-v1" (edited=true), NOT orig_body!
+            let s1 = store.begin_message_edit_version(own_msg_id, Some((orig_body.clone(), false)));
+            store.edit_message_body(own_msg_id, "seq-v1".into());
+            let s2 = store.begin_message_edit_version(own_msg_id, Some(("seq-v1".into(), true)));
+            store.edit_message_body(own_msg_id, "seq-v2".into());
+            assert!(
+                store.confirm_message_edit_version(own_msg_id, s1, "seq-v1".into(), true),
+                "earlier edit s1 committing while s2 is in-flight must advance confirmed baseline"
+            );
+            assert_eq!(
+                store.find_message_body_untracked(own_msg_id).as_deref(),
+                Some("seq-v2"),
+                "confirming earlier edit s1 must keep optimistic latest text seq-v2 on screen"
+            );
+            assert!(
+                store.rollback_local_message_edit_if_latest(
+                    own_msg_id,
+                    s2,
+                    Some((orig_body.clone(), false)),
+                ),
+                "s2 failure must roll back to server-committed seq-v1"
+            );
+            assert_eq!(
+                store.find_message_body_untracked(own_msg_id).as_deref(),
+                Some("seq-v1")
+            );
+
+            // Out-of-order t2 Ok -> t1 Ok -> t3 Err: stale t1 Ok must not regress baseline below t2.
+            let t1 = store.begin_message_edit_version(own_msg_id, Some(("seq-v1".into(), true)));
+            let t2 = store.begin_message_edit_version(own_msg_id, Some(("ooo-v1".into(), true)));
+            let t3 = store.begin_message_edit_version(own_msg_id, Some(("ooo-v2".into(), true)));
+            store.edit_message_body(own_msg_id, "ooo-v3".into());
+            assert!(store.confirm_message_edit_version(own_msg_id, t2, "ooo-v2".into(), true));
+            assert!(
+                !store.confirm_message_edit_version(own_msg_id, t1, "ooo-v1".into(), true),
+                "out-of-order older edit t1 Ok must not regress confirmed baseline below t2"
+            );
+            assert!(store.rollback_local_message_edit_if_latest(
+                own_msg_id,
+                t3,
+                Some(("seq-v1".into(), true)),
+            ));
+            assert_eq!(
+                store.find_message_body_untracked(own_msg_id).as_deref(),
+                Some("ooo-v2")
+            );
+            assert!(
+                store
+                    .message_edit_versions
+                    .with(|m| !m.contains_key(&own_msg_id)),
+                "completed/rolled-back edit must clean up message_edit_versions entry"
+            );
+
+            // Confirming latest edit syncs server-normalized body back into RAM and cleans version map.
+            let n1 = store.begin_message_edit_version(own_msg_id, Some(("ooo-v2".into(), true)));
+            store.edit_message_body(own_msg_id, "raw-client-text".into());
+            assert!(store.confirm_message_edit_version(
+                own_msg_id,
+                n1,
+                "server-normalized-text".into(),
+                true
+            ));
+            assert_eq!(
+                store.find_message_body_untracked(own_msg_id).as_deref(),
+                Some("server-normalized-text")
+            );
+            assert!(
+                store
+                    .message_edit_versions
+                    .with(|m| !m.contains_key(&own_msg_id)),
+                "confirmed latest edit must remove message_edit_versions entry"
+            );
+            // #25 ABA guard: subsequent edits allocate strictly greater monotonic versions
+            // even after previous entries were cleaned up, so stale responses never collide.
+            let n2 = store.begin_message_edit_version(
+                own_msg_id,
+                Some(("server-normalized-text".into(), true)),
+            );
+            assert!(
+                n2 > n1,
+                "message edit version must remain monotonically increasing across cleanup (n1={n1}, n2={n2})"
+            );
+            store.edit_message_body(own_msg_id, "fresh-edit-after-cleanup".into());
+            assert!(
+                !store.confirm_message_edit_version(own_msg_id, n1, "stale-old-edit".into(), true),
+                "stale version n1 must not confirm or regress newer edit n2"
+            );
+            assert!(
+                !store.rollback_local_message_edit_if_latest(
+                    own_msg_id,
+                    n1,
+                    Some(("stale-old-edit".into(), true)),
+                ),
+                "stale version n1 must not roll back newer edit n2"
+            );
+            assert!(store.confirm_message_edit_version(
+                own_msg_id,
+                n2,
+                "fresh-edit-after-cleanup".into(),
+                true
+            ));
+
+            // H5: Overlay lock/busy/cleanup guards on request_cancel_active_overlay.
+            store.overlay.set(Some(ActiveOverlay::SiemTokenCreated {
+                workspace_id: ws_a,
+                name: "siem".into(),
+                token: "oarchat_siem_secret".into(),
+            }));
+            assert!(store.request_cancel_active_overlay());
+            assert!(
+                matches!(
+                    store.overlay.get_untracked(),
+                    Some(ActiveOverlay::SiemTokenCreated { .. })
+                ),
+                "Escape must NOT dismiss locked SiemTokenCreated dialog"
+            );
+
+            store.integration_secret_input.set("whsec_secret".into());
+            store
+                .integration_created_url
+                .set(Some("https://hooks.example/one-time".into()));
+            store.overlay.set(Some(ActiveOverlay::ConnectIntegration {
+                provider: "github".into(),
+            }));
+            assert!(store.request_cancel_active_overlay());
+            assert!(
+                matches!(
+                    store.overlay.get_untracked(),
+                    Some(ActiveOverlay::ConnectIntegration { .. })
+                ),
+                "Escape must NOT dismiss ConnectIntegration while one-time webhook URL is displayed"
+            );
+            store.integration_created_url.set(None);
+            store.integration_busy.set(true);
+            assert!(store.request_cancel_active_overlay());
+            assert!(
+                matches!(
+                    store.overlay.get_untracked(),
+                    Some(ActiveOverlay::ConnectIntegration { .. })
+                ),
+                "Escape must NOT dismiss ConnectIntegration while request is busy"
+            );
+            store.integration_busy.set(false);
+            assert!(store.request_cancel_active_overlay());
+            assert_eq!(store.overlay.get_untracked(), None);
+            assert!(
+                store.integration_secret_input.get_untracked().is_empty()
+                    && store.integration_created_url.get_untracked().is_none(),
+                "closing ConnectIntegration must scrub secret input and created URL"
+            );
+
+            store.import_wizard_loading.set(true);
+            store.overlay.set(Some(ActiveOverlay::ImportWizard {
+                source: "slack".into(),
+            }));
+            assert!(store.request_cancel_active_overlay());
+            assert!(
+                matches!(
+                    store.overlay.get_untracked(),
+                    Some(ActiveOverlay::ImportWizard { .. })
+                ),
+                "Escape must NOT abort active ImportWizard upload"
+            );
+            store.import_wizard_loading.set(false);
+            assert!(store.request_cancel_active_overlay());
+            assert_eq!(store.overlay.get_untracked(), None);
+
+            store.guest_invite_busy.set(true);
+            store.overlay.set(Some(ActiveOverlay::InviteGuest));
+            assert!(store.request_cancel_active_overlay());
+            assert_eq!(
+                store.overlay.get_untracked(),
+                Some(ActiveOverlay::InviteGuest),
+                "Escape must NOT dismiss InviteGuest while busy"
+            );
+            store.guest_invite_busy.set(false);
+            assert!(store.request_cancel_active_overlay());
+            assert_eq!(store.overlay.get_untracked(), None);
+
+            // L3: open_conversation_from_desktop_chrome rejects unknown channel IDs and closes overlays on valid IDs.
+            store.overlay.set(Some(ActiveOverlay::CreateWorkspace));
+            store.open_conversation_from_desktop_chrome(uuid::Uuid::new_v4());
+            assert_eq!(
+                store.overlay.get_untracked(),
+                Some(ActiveOverlay::CreateWorkspace),
+                "unknown channel id must be ignored"
+            );
+            store.open_conversation_from_desktop_chrome(ch_a);
+            assert_eq!(store.overlay.get_untracked(), None);
+            assert_eq!(store.active_channel_id.get_untracked(), ch_a);
+
+            view().child(text("audit-state-ok"))
+        }
+
+        let mut scfg = EngineConfig::new(windowed_root::<AuditStateFixture>());
+        scfg.viewport = Size::new(Points(390.0), Points(844.0));
+        let mut sapp = Headless::start(scfg).expect("start AuditStateFixture");
+        sapp.wait_for("audit-state-ok")
+            .expect("state audit regression assertions must pass");
+
+        // 3. Desktop Thread Reply more-emoji reaction picker (#12) mounts cleanly inside thread panel.
+        #[component]
+        fn DesktopThreadReactionPickerFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            let root_id = store
+                .messages
+                .with_untracked(|ms| {
+                    ms.iter()
+                        .find(|m| m.parent_id.is_some())
+                        .and_then(|m| m.parent_id)
+                })
+                .expect("fixture thread root");
+            let reply_id = store
+                .messages
+                .with_untracked(|ms| {
+                    ms.iter()
+                        .find(|m| m.parent_id == Some(root_id))
+                        .map(|m| m.id)
+                })
+                .expect("fixture thread reply");
+            store.open_thread(root_id);
+            let open_more_btn = oarchat_ui::ui_pressable("test-open-thread-reply-rx", move || {
+                store.emoji_target_message_id.set(Some(reply_id));
+                store
+                    .reaction_picker_anchor
+                    .set(ReactionPickerAnchor::ThreadContextMenu);
+            })
+            .h(px(24.0))
+            .child(text("open-thread-rx"));
+            view()
+                .size_full()
+                .flex_col()
+                .child(open_more_btn)
+                .child(view().flex_1().w_full().child(right_inspector_panel(store)))
+        }
+
+        let mut tcfg = EngineConfig::new(windowed_root::<DesktopThreadReactionPickerFixture>());
+        tcfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut tapp = Headless::start(tcfg).expect("start DesktopThreadReactionPickerFixture");
+        tapp.wait_for("id:thread-message-list")
+            .expect("desktop thread panel mounted");
+        tapp.press("id:test-open-thread-reply-rx")
+            .expect("trigger thread reply more-emoji picker");
+        tapp.wait_for("id:emoji-picker-popover")
+            .expect("desktop thread reply reaction picker popover must render inside thread panel");
+
+        // 4. Residual #7: Reactive X close button & dlg-guest-cancel respect busy / one-time-secret locks.
+        #[component]
+        fn DialogCloseGuardFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            let open_guest = oarchat_ui::ui_pressable("open-guest-dlg", move || {
+                store.guest_invite_busy.set(false);
+                store.overlay.set(Some(ActiveOverlay::InviteGuest));
+            })
+            .h(px(20.0))
+            .child(text("open-guest"));
+            let lock_guest = oarchat_ui::ui_pressable("lock-guest-dlg", move || {
+                store.guest_invite_busy.set(true);
+            })
+            .h(px(20.0))
+            .child(text("lock-guest"));
+            let unlock_guest = oarchat_ui::ui_pressable("unlock-guest-dlg", move || {
+                store.guest_invite_busy.set(false);
+            })
+            .h(px(20.0))
+            .child(text("unlock-guest"));
+            let open_integ = oarchat_ui::ui_pressable("open-integ-dlg", move || {
+                store.integration_busy.set(false);
+                store.integration_created_url.set(None);
+                store.overlay.set(Some(ActiveOverlay::ConnectIntegration {
+                    provider: "github".into(),
+                }));
+            })
+            .h(px(20.0))
+            .child(text("open-integ"));
+            let show_secret_url = oarchat_ui::ui_pressable("set-integ-secret-url", move || {
+                store
+                    .integration_created_url
+                    .set(Some("https://hooks.example/one-time".into()));
+            })
+            .h(px(20.0))
+            .child(text("set-url"));
+            let open_wizard = oarchat_ui::ui_pressable("open-wiz-dlg", move || {
+                store.import_wizard_loading.set(false);
+                store.overlay.set(Some(ActiveOverlay::ImportWizard {
+                    source: "slack".into(),
+                }));
+            })
+            .h(px(20.0))
+            .child(text("open-wiz"));
+            let lock_wizard = oarchat_ui::ui_pressable("lock-wiz-dlg", move || {
+                store.import_wizard_loading.set(true);
+            })
+            .h(px(20.0))
+            .child(text("lock-wiz"));
+            view()
+                .relative()
+                .size_full()
+                .child(panels::active_overlay_layer(store))
+                .child(
+                    view()
+                        .absolute()
+                        .top(px(0.0))
+                        .left(px(0.0))
+                        .flex_row()
+                        .gap(px(4.0))
+                        .child(open_guest)
+                        .child(lock_guest)
+                        .child(unlock_guest)
+                        .child(open_integ)
+                        .child(show_secret_url)
+                        .child(open_wizard)
+                        .child(lock_wizard),
+                )
+        }
+
+        let mut dcfg = EngineConfig::new(windowed_root::<DialogCloseGuardFixture>());
+        dcfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut dapp = Headless::start(dcfg).expect("start DialogCloseGuardFixture");
+        dapp.wait_for("id:open-guest-dlg")
+            .expect("DialogCloseGuardFixture mounted");
+
+        // InviteGuest: lock after mount -> neither X button nor Cancel button closes it.
+        dapp.press("id:open-guest-dlg").expect("open InviteGuest");
+        dapp.wait_for("id:dlg-invite-guest")
+            .expect("InviteGuest mounted");
+        dapp.press("id:lock-guest-dlg")
+            .expect("set guest_invite_busy=true");
+        dapp.settle();
+        let _ = dapp.press("id:dlg-invite-guest-close");
+        let _ = dapp.press("id:dlg-guest-cancel");
+        dapp.settle();
+        assert!(
+            dapp.screen()
+                .layout("id:dlg-invite-guest")
+                .expect("q")
+                .is_some(),
+            "InviteGuest X and Cancel buttons must not dismiss while guest_invite_busy is true"
+        );
+        dapp.press("id:unlock-guest-dlg")
+            .expect("set guest_invite_busy=false");
+        dapp.settle();
+        dapp.press("id:dlg-guest-cancel")
+            .expect("Cancel closes InviteGuest once idle");
+        dapp.wait_for_gone("id:dlg-invite-guest", std::time::Duration::from_secs(2))
+            .expect("InviteGuest closed");
+
+        // ConnectIntegration: displaying one-time webhook URL after mount disables X button.
+        dapp.press("id:open-integ-dlg")
+            .expect("open ConnectIntegration");
+        dapp.wait_for("id:dlg-integration-setup")
+            .expect("ConnectIntegration mounted");
+        dapp.press("id:set-integ-secret-url")
+            .expect("show one-time webhook URL");
+        dapp.settle();
+        let _ = dapp.press("id:dlg-integration-setup-close");
+        dapp.settle();
+        assert!(
+            dapp.screen()
+                .layout("id:dlg-integration-setup")
+                .expect("q")
+                .is_some(),
+            "ConnectIntegration X button must lock reactively when integration_created_url is set"
+        );
+
+        // ImportWizard: setting import_wizard_loading=true after mount disables X button.
+        dapp.press("id:open-wiz-dlg").expect("open ImportWizard");
+        dapp.wait_for("id:dialog-import-wizard")
+            .expect("ImportWizard mounted");
+        dapp.press("id:lock-wiz-dlg")
+            .expect("set import_wizard_loading=true");
+        dapp.settle();
+        let _ = dapp.press("id:dialog-import-wizard-close");
+        dapp.settle();
+        assert!(
+            dapp.screen()
+                .layout("id:dialog-import-wizard")
+                .expect("q")
+                .is_some(),
+            "ImportWizard X button must lock reactively when import_wizard_loading is true"
+        );
     }
 }

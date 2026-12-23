@@ -477,8 +477,9 @@ async fn main() -> Result<()> {
     let _cfg_listener = call_fn! { dynamic_config::spawn_config_listener { cfg.database_url, db.clone(), crypto.clone(), cfg.app_env.clone(), cfg.jwt_secret.clone(), runtime.clone(), reload_lock.clone(), shutdown_rx.clone() } };
     let mail_worker = call_fn! { email_tokens::spawn_mail_worker_with_crypto { db.clone(), Arc::new(DynamicMailer { runtime: runtime.clone() }), crypto.clone(), shutdown_rx.clone() } };
 
-    let web_client = oarchat_server::web_client::WebClientBundle::discover_and_load(
+    let web_client = oarchat_server::web_client::WebClientBundle::discover_and_load_for_env(
         cfg.web_client_dir.as_deref(),
+        &cfg.app_env,
     );
     let state = call_fn! { AppState::with_optional_redis { db, redis, cfg.jwt_secret, hub, storage, cfg.app_base_url, cfg.trust_proxy_headers, cfg.oauth, shutdown_rx.clone() } }
         .with_trusted_proxy_cidrs(cfg.trusted_proxy_cidrs)

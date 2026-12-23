@@ -7,8 +7,8 @@
 //! - `TabletopHorizontal` (`reserved_regions()` horizontal `Division`): Upper pane (`[0..hinge_top - 6]`) hosts the reading stream/header above the crease, central `P::canvas()` hinge gutter clears the crease, Lower pane (`[hinge_bottom + 6..height]`) hosts the quiet composer / inspector desk.
 
 use nsh_core::prelude::*;
-use nsh_core::{BoxShadow, Color};
-use oarchat_theme::{BoxShadowSpec, TideElevation, TideRadius as R};
+use nsh_core::{BackdropMaterial, BoxShadow, Color};
+use oarchat_theme::{BoxShadowSpec, TideElevation, TidePalette, TideRadius as R};
 use oarchat_ui::{
     FoldPosture, FoldPostureKind, TideAdaptivePalette as P, TideIcon, enter_left_drawer,
     enter_right_drawer, enter_surface_fade, fade_backdrop, tide_icon, to_nsh_color, ui_pressable,
@@ -42,20 +42,145 @@ fn shadow_from_spec(spec: BoxShadowSpec) -> BoxShadow {
     }
 }
 
-fn drawer_shadows(store: ClientStore) -> Vec<BoxShadow> {
-    let is_dark = match store.theme.get_untracked() {
+fn is_dark_resolved(store: ClientStore) -> bool {
+    match store.theme.get_untracked() {
         ThemePreference::Dark => true,
         ThemePreference::Light => false,
         ThemePreference::System => dark(),
-    };
-    TideElevation::island_shadows(is_dark)
+    }
+}
+
+fn drawer_shadows(store: ClientStore) -> Vec<BoxShadow> {
+    TideElevation::island_shadows(is_dark_resolved(store))
         .iter()
         .copied()
         .map(shadow_from_spec)
         .collect()
 }
 
-fn render_main_island(store: ClientStore, is_home: Memo<bool>) -> View {
+fn left_sidebar_overlay_shadows(store: ClientStore) -> Vec<BoxShadow> {
+    if is_dark_resolved(store) {
+        vec![
+            BoxShadow {
+                offset_x: px(14.0),
+                offset_y: px(0.0),
+                blur: px(36.0),
+                spread: px(-6.0),
+                color: Color::from(black().opacity(0.54)),
+                inset: false,
+            },
+            BoxShadow {
+                offset_x: px(2.0),
+                offset_y: px(0.0),
+                blur: px(8.0),
+                spread: px(0.0),
+                color: Color::from(black().opacity(0.28)),
+                inset: false,
+            },
+        ]
+    } else {
+        let ink = to_nsh_color(TidePalette::light().ink);
+        vec![
+            BoxShadow {
+                offset_x: px(10.0),
+                offset_y: px(0.0),
+                blur: px(28.0),
+                spread: px(-8.0),
+                color: Color::from(ink.opacity(0.10)),
+                inset: false,
+            },
+            BoxShadow {
+                offset_x: px(1.0),
+                offset_y: px(0.0),
+                blur: px(3.0),
+                spread: px(0.0),
+                color: Color::from(ink.opacity(0.04)),
+                inset: false,
+            },
+        ]
+    }
+}
+
+fn right_sheet_overlay_shadows(store: ClientStore) -> Vec<BoxShadow> {
+    if is_dark_resolved(store) {
+        vec![
+            BoxShadow {
+                offset_x: px(-14.0),
+                offset_y: px(0.0),
+                blur: px(38.0),
+                spread: px(-6.0),
+                color: Color::from(black().opacity(0.56)),
+                inset: false,
+            },
+            BoxShadow {
+                offset_x: px(-2.0),
+                offset_y: px(0.0),
+                blur: px(8.0),
+                spread: px(0.0),
+                color: Color::from(black().opacity(0.30)),
+                inset: false,
+            },
+        ]
+    } else {
+        let ink = to_nsh_color(TidePalette::light().ink);
+        vec![
+            BoxShadow {
+                offset_x: px(-12.0),
+                offset_y: px(0.0),
+                blur: px(32.0),
+                spread: px(-8.0),
+                color: Color::from(ink.opacity(0.11)),
+                inset: false,
+            },
+            BoxShadow {
+                offset_x: px(-2.0),
+                offset_y: px(0.0),
+                blur: px(6.0),
+                spread: px(-1.0),
+                color: Color::from(ink.opacity(0.04)),
+                inset: false,
+            },
+        ]
+    }
+}
+
+fn warm_island_veil_color() -> AdaptiveColor {
+    AdaptiveColor::new(
+        to_nsh_color(TidePalette::light().canvas()).opacity(0.58),
+        to_nsh_color(TidePalette::dark().canvas()).opacity(0.54),
+    )
+}
+
+fn resolve_overlay_drawer_width(store: ClientStore) -> f32 {
+    let vp = store.viewport.get();
+    if vp.is_touch {
+        (vp.width - 56.0).clamp(220.0, SidebarChromeLayout::PAD_DRAWER_WIDTH)
+    } else {
+        let rw = SidebarChromeLayout::resolve(&vp).rail_width;
+        (vp.width - rw - 48.0).clamp(212.0, SidebarChromeLayout::DESKTOP_DRAWER_WIDTH)
+    }
+}
+
+fn resolve_floating_right_width(store: ClientStore, book_pane: bool) -> f32 {
+    let vp = store.viewport.get();
+    if book_pane
+        && let FoldPosture::BookVertical { hinge_right, .. } = store.fold_geometry.get().posture
+    {
+        let avail = (vp.width - hinge_right - vp.chrome.safe_right - 20.0).max(260.0);
+        avail.min(372.0)
+    } else {
+        let rw = SidebarChromeLayout::resolve(&vp).rail_width;
+        let max_w = if vp.is_touch { 372.0 } else { 344.0 };
+        (vp.width - rw - 24.0).clamp(300.0, max_w)
+    }
+}
+
+fn render_main_island(
+    store: ClientStore,
+    is_home: Memo<bool>,
+    has_right: Memo<bool>,
+    book_pane: bool,
+) -> View {
     let prev_rail: Stored<RailView> = stored(store.rail_view.get_untracked());
     let body = dynamic(move || {
         let cur = store.rail_view.get();
@@ -67,7 +192,11 @@ fn render_main_island(store: ClientStore, is_home: Memo<bool>) -> View {
         let rm = store.viewport.get_untracked().reduce_motion;
         let inner = if is_home.get() {
             st!(view(); key("island-body-home"), relative, flex_1, size_full, flex_col,
-                on_file_drag_enter(move |_: &FileDragEvent| store.composer_drag_hover.set(true)),
+                on_file_drag_enter(move |_: &FileDragEvent| {
+                    if store.editing_message_id.get_untracked().is_none() {
+                        store.composer_drag_hover.set(true);
+                    }
+                }),
                 on_file_drag_leave(move |_: &()| store.composer_drag_hover.set(false)),
                 on_file_drop(move |ev: &FileDropEvent| {
                     store.composer_drag_hover.set(false);
@@ -87,65 +216,108 @@ fn render_main_island(store: ClientStore, is_home: Memo<bool>) -> View {
             inner
         }
     });
-    st!(island_card(); test_id("desktop-floating-island"), relative, flex_1, flex_col, child(body), child(channel_notify_menu_overlay(store)))
-}
-
-fn render_floating_right_sheet(store: ClientStore, has_right: Memo<bool>, book_pane: bool) -> View {
-    view().absolute().inset_0().pointer_events(PointerEvents::BoxNone).child(when(
-        move || has_right.get() && (book_pane || store.viewport_flags_memo.get().right_panel_as_overlay),
+    // Warm Alabaster/Obsidian veil strictly clipped INSIDE the floating island card
+    // (never smudging the outer 8pt canvas bezel), sized to the exposed click-away region.
+    let sidebar_veil = when(
+        move || {
+            !book_pane
+                && is_home.get()
+                && store.viewport_flags_memo.get().sidebar_as_drawer
+                && store.pad_sidebar_drawer_open.get()
+        },
         move || {
             let rm = store.viewport.get_untracked().reduce_motion;
-            let scrim = fade_backdrop(
+            fade_backdrop(
+                view()
+                    .test_id("pad-sidebar-drawer-scrim")
+                    .absolute()
+                    .top(px(0.0))
+                    .bottom(px(0.0))
+                    .left(move || px(resolve_overlay_drawer_width(store)))
+                    .right(px(0.0))
+                    .bg(warm_island_veil_color())
+                    .backdrop_material(BackdropMaterial::Thin)
+                    .on_press(move |_: &()| store.close_pad_sidebar_drawer()),
+                rm,
+            )
+        },
+    );
+    let right_veil = when(
+        move || {
+            has_right.get() && (book_pane || store.viewport_flags_memo.get().right_panel_as_overlay)
+        },
+        move || {
+            let rm = store.viewport.get_untracked().reduce_motion;
+            fade_backdrop(
                 view()
                     .test_id("pad-right-inspector-scrim")
                     .absolute()
-                    .inset_0()
-                    .bg(P::backdrop())
+                    .top(px(0.0))
+                    .bottom(px(0.0))
+                    .left(px(0.0))
+                    .right(move || px(resolve_floating_right_width(store, book_pane)))
+                    .bg(warm_island_veil_color())
+                    .backdrop_material(BackdropMaterial::Thin)
                     .on_press(move |_: &()| store.set_right_panel_adaptive(RightPanel::None)),
                 rm,
-            );
-            let card = st!(
-                island_card();
-                test_id("pad-right-inspector-sheet"),
-                w(move || {
-                    let vp = store.viewport.get();
-                    if book_pane
-                        && let FoldPosture::BookVertical { hinge_right, .. } =
-                            store.fold_geometry.get().posture
-                    {
-                        let avail = (vp.width - hinge_right - vp.chrome.safe_right - 20.0).max(260.0);
-                        px(avail.min(372.0))
-                    } else {
-                        let rw = SidebarChromeLayout::resolve(&vp).rail_width;
-                        px((vp.width - rw - 24.0).clamp(300.0, 372.0))
-                    }
-                }),
-                border_color(P::line_strong()),
-                shadow(drawer_shadows(store)),
-                child(right_inspector_panel(store))
-            );
-            st!(
-                view();
-                absolute,
-                inset_0,
-                py(px(8.0)),
-                pr(px(8.0)),
-                flex_row,
-                justify_end,
-                child(scrim),
-                child(enter_right_drawer(card, rm))
             )
         },
-    ))
+    );
+    st!(
+        island_card();
+        test_id("desktop-floating-island"),
+        relative,
+        flex_1,
+        flex_col,
+        child(body),
+        child(channel_notify_menu_overlay(store)),
+        child(sidebar_veil),
+        child(right_veil)
+    )
+}
+
+fn render_floating_right_sheet(store: ClientStore, has_right: Memo<bool>, book_pane: bool) -> View {
+    view()
+        .absolute()
+        .inset_0()
+        .pointer_events(PointerEvents::BoxNone)
+        .child(when(
+            move || {
+                has_right.get()
+                    && (book_pane || store.viewport_flags_memo.get().right_panel_as_overlay)
+            },
+            move || {
+                let rm = store.viewport.get_untracked().reduce_motion;
+                let card = st!(
+                    island_card();
+                    test_id("pad-right-inspector-sheet"),
+                    w(move || px(resolve_floating_right_width(store, book_pane))),
+                    border_color(P::line_strong()),
+                    shadow(right_sheet_overlay_shadows(store)),
+                    child(right_inspector_panel(store))
+                );
+                st!(
+                    view();
+                    absolute,
+                    inset_0,
+                    py(px(8.0)),
+                    pr(px(8.0)),
+                    flex_row,
+                    justify_end,
+                    pointer_events(PointerEvents::BoxNone),
+                    child(enter_right_drawer(card, rm))
+                )
+            },
+        ))
 }
 
 fn render_flat_island_row(
     store: ClientStore,
-    layout: SidebarChromeLayout,
+    layout: Memo<SidebarChromeLayout>,
     is_home: Memo<bool>,
     has_right: Memo<bool>,
 ) -> View {
-    let main = render_main_island(store, is_home);
+    let main = render_main_island(store, is_home, has_right, false);
 
     // Expanded (>= 1024pt): right inspector docks side-by-side beside the main island.
     let docked_right = when(
@@ -163,20 +335,26 @@ fn render_flat_island_row(
         },
     );
 
-    // Medium / FoldableDualPane (600..1023pt): right inspector floats over the main island with a soft scrim.
+    // Medium / FoldableDualPane (520..1023pt): right inspector floats cleanly over the island with warm veil.
     let floating_right = render_floating_right_sheet(store, has_right, false);
 
-    // Expanded & FoldableDualPane: inline collapsible channel sidebar.
+    // Expanded, Desktop 900..1023pt, & FoldableDualPane: inline collapsible channel sidebar.
     let docked_sidebar = when(
         move || {
             is_home.get()
                 && !store.viewport_flags_memo.get().sidebar_as_drawer
                 && !store.sidebar_collapsed_desktop.get()
         },
-        move || workspace_channel_sidebar(store, layout.header_top_inset),
+        move || {
+            dynamic(move || {
+                let l = layout.get();
+                workspace_channel_sidebar(store, l.header_top_inset)
+            })
+        },
     );
 
-    // Medium Pad Portrait / iPhone Duo Portrait: slide-over ceramic channel drawer anchored beside the icon rail.
+    // Seamless unified canvas sidebar overlay anchored flush beside the Left Icon Rail
+    // (top 0..bottom 0, P::canvas(), zero muddy dark fog, exact Rail baseline alignment).
     let pad_sidebar_drawer = when(
         move || {
             is_home.get()
@@ -185,54 +363,31 @@ fn render_flat_island_row(
         },
         move || {
             let rm = store.viewport.get_untracked().reduce_motion;
-            let scrim = fade_backdrop(
-                view()
-                    .test_id("pad-sidebar-drawer-scrim")
-                    .absolute()
-                    .inset_0()
-                    .bg(P::backdrop())
-                    .on_press(move |_: &()| store.close_pad_sidebar_drawer()),
-                rm,
-            );
             let drawer_card = st!(
                 view();
                 test_id("pad-sidebar-drawer"),
                 relative,
-                w(move || {
-                    px((store.viewport.get().width - 56.0)
-                        .clamp(220.0, SidebarChromeLayout::PAD_DRAWER_WIDTH))
-                }),
+                w(move || px(resolve_overlay_drawer_width(store))),
                 h_full,
-                rounded(px(R::LG)),
-                bg(P::sheet_bg()),
-                border_1,
+                bg(P::canvas()),
+                border_r_1,
                 border_color(P::line_strong()),
                 overflow_hidden,
-                shadow(drawer_shadows(store)),
-                child(workspace_channel_sidebar_drawer(store))
+                shadow(left_sidebar_overlay_shadows(store)),
+                child(dynamic(move || {
+                    let _ = layout.get();
+                    workspace_channel_sidebar_drawer(store)
+                }))
             );
-            let rail_w_memo = computed(move || {
-                let c = store.viewport_chrome_memo.get();
-                let is_touch = store.viewport_flags_memo.get().is_touch;
-                if c.controls_side == oarchat_ui::WindowControlsSide::Leading {
-                    SidebarChromeLayout::MACOS_CENTERED_RAIL_WIDTH
-                } else if is_touch {
-                    SidebarChromeLayout::PAD_TOUCH_RAIL_WIDTH
-                } else {
-                    SidebarChromeLayout::BASE_ICON_RAIL_WIDTH
-                }
-            });
             st!(
                 view();
                 absolute,
                 top(px(0.0)),
                 bottom(px(0.0)),
-                left(move || px(rail_w_memo.get())),
+                left(move || px(layout.get().rail_width)),
                 right(px(0.0)),
-                py(px(8.0)),
-                pl(px(4.0)),
                 flex_row,
-                child(scrim),
+                pointer_events(PointerEvents::BoxNone),
                 child(enter_left_drawer(drawer_card, rm))
             )
         },
@@ -251,6 +406,10 @@ fn render_flat_island_row(
         child(docked_right),
         child(floating_right)
     );
+    let icon_rail = dynamic(move || {
+        let l = layout.get();
+        workspace_icon_rail(store, l.rail_top_inset)
+    });
     st!(
         view();
         key("island-posture-flat"),
@@ -258,7 +417,7 @@ fn render_flat_island_row(
         flex_1,
         size_full,
         flex_row,
-        child(workspace_icon_rail(store, layout.rail_top_inset)),
+        child(icon_rail),
         child(docked_sidebar),
         child(center),
         child(pad_sidebar_drawer)
@@ -271,10 +430,18 @@ fn render_flat_island_row(
 /// hosts the Main Floating Island + Floating Right Sheet.
 fn render_book_vertical_row(
     store: ClientStore,
-    layout: SidebarChromeLayout,
+    layout: Memo<SidebarChromeLayout>,
     is_home: Memo<bool>,
     has_right: Memo<bool>,
 ) -> View {
+    let icon_rail = dynamic(move || {
+        let l = layout.get();
+        workspace_icon_rail(store, l.rail_top_inset)
+    });
+    let book_sidebar = dynamic(move || {
+        let _ = layout.get();
+        workspace_channel_sidebar_book(store)
+    });
     let left_pane = st!(
         view();
         test_id("fold-book-left-pane"),
@@ -290,8 +457,8 @@ fn render_book_vertical_row(
                 px(320.0)
             }
         }),
-        child(workspace_icon_rail(store, layout.rail_top_inset)),
-        child(workspace_channel_sidebar_book(store))
+        child(icon_rail),
+        child(book_sidebar)
     );
     let hinge_gutter = st!(
         view();
@@ -311,7 +478,7 @@ fn render_book_vertical_row(
             }
         })
     );
-    let main = render_main_island(store, is_home);
+    let main = render_main_island(store, is_home, has_right, true);
     let floating_right = render_floating_right_sheet(store, has_right, true);
     let right_pane = st!(
         view();
@@ -503,7 +670,11 @@ fn render_tabletop_column(store: ClientStore, is_home: Memo<bool>, has_right: Me
         } else {
             st!(view(); key("tabletop-bottom-composer"), relative, flex_1, size_full, flex_col,
                 justify_between,
-                on_file_drag_enter(move |_: &FileDragEvent| store.composer_drag_hover.set(true)),
+                on_file_drag_enter(move |_: &FileDragEvent| {
+                    if store.editing_message_id.get_untracked().is_none() {
+                        store.composer_drag_hover.set(true);
+                    }
+                }),
                 on_file_drag_leave(move |_: &()| store.composer_drag_hover.set(false)),
                 on_file_drop(move |ev: &FileDropEvent| {
                     store.composer_drag_hover.set(false);
@@ -591,7 +762,7 @@ fn render_tabletop_column(store: ClientStore, is_home: Memo<bool>, has_right: Me
 }
 
 pub fn desktop_island_shell(store: ClientStore) -> View {
-    let layout = SidebarChromeLayout::resolve(&store.viewport.get_untracked());
+    let layout = computed(move || SidebarChromeLayout::resolve(&store.viewport.get()));
     let is_home = computed(move || store.rail_view.get() == RailView::Home);
     let has_right = computed(move || store.right_panel.get() != RightPanel::None);
     let fold_kind = computed(move || store.viewport_flags_memo.get().fold_kind);
