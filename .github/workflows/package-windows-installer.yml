@@ -127,7 +127,7 @@ jobs:
   attach-release:
     name: Attach Windows .exe Installers to Release
     needs: build-installer
-    if: ${{ github.event.inputs.attach_to_release == true }}
+    if: ${{ inputs.attach_to_release }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 10
     permissions:
