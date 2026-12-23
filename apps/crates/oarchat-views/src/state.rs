@@ -1182,7 +1182,7 @@ compact_items! {
     }
     #[derive(Default)]
     struct FixtureSeed {
-        ws_id: Uuid, ch_design: Uuid, workspaces: Vec<WorkspaceItem>, channels: Vec<ChannelItem>,
+        ws_id: Uuid, ch_design: Uuid, me_id: Uuid, workspaces: Vec<WorkspaceItem>, channels: Vec<ChannelItem>,
         members: Vec<MemberItem>, messages: Vec<ChatMessageItem>, audit_logs: Vec<AuditLogItem>,
         workspace_files: Vec<WorkspaceFileItem>, workspace_invites: Vec<WorkspaceInviteItem>,
         active_sessions: Vec<DeviceSessionItem>, saved_items: Vec<ChatMessageItem>,
@@ -1326,7 +1326,7 @@ compact_items! {
                 ("1001", Some(mem_lin), "林一", Some("bundled:lin"), "channel.created", "channels", "channel", "design", "#design", now - chrono::Duration::hours(26), "127.0.0.1", "public · #design", r#"{"name":"design","is_private":false}"#);
             };
             Self {
-                ws_id, ch_design,
+                ws_id, ch_design, me_id: mem_su,
                 workspaces: vec![WorkspaceItem { id: ws_id, name: "Acme Studio".into(), slug: "acme-studio".into(), role: "owner".into(), plan: "Cloud Team".into(), member_count: 12 }],
                 channels, members,
                 saved_items: vec![messages[1].clone()], later_items: vec![messages[0].clone()],
@@ -1436,7 +1436,8 @@ define_client_store! {
     sig_def {
         access_token: Option<String>, refresh_token: Option<String>, ws_connected: bool, ws_connecting: bool, ws_generation: u64,
         auth_loading: bool, quiet_hours: QuietHours, notification_permission_denied: bool,
-        demo_sandbox_mode: bool, demo_reset_interval_hours: u64,
+        demo_enabled: bool, demo_sandbox_mode: bool, demo_reset_interval_hours: u64,
+        local_demo_active: bool,
         vapid_push_enabled: bool, vapid_public_key: Option<String>,
         unifiedpush_endpoint_input: String, unifiedpush_saved_endpoint: Option<String>,
         unifiedpush_busy: bool,
@@ -2783,6 +2784,7 @@ impl_store_inlines! {
             self.maintenance_banner.set(banner);
             self.client_tos_url.set(tos);
             self.client_privacy_url.set(privacy);
+            self.demo_enabled.set(cfg.demo_enabled);
             self.demo_sandbox_mode.set(cfg.demo_sandbox_mode);
             let hrs = if cfg.demo_reset_interval_hours > 0 {
                 cfg.demo_reset_interval_hours
@@ -2878,6 +2880,7 @@ impl_store_inlines! {
         self.advanced_clearing_cache.set(true);
         self.clear_local_cache_in_memory();
         let live_mode = self.live_mode.get_untracked();
+        let is_local_demo = self.local_demo_active.get_untracked();
         let sgen = crate::local_cache::current_session_generation();
         let engine_data_dir = crate::live_api_ext::capture_engine_data_dir();
         live_api::spawn_app(async move {
@@ -2886,8 +2889,11 @@ impl_store_inlines! {
             } else {
                 Ok(())
             };
-            let media_res =
-                crate::live_api_ext::purge_private_media_caches_async(engine_data_dir).await;
+            let media_res = if is_local_demo {
+                Ok(())
+            } else {
+                crate::live_api_ext::purge_private_media_caches_async(engine_data_dir).await
+            };
             let res = db_res.and(media_res);
             if crate::local_cache::current_session_generation() != sgen {
                 self.advanced_clearing_cache.set(false);
@@ -4095,6 +4101,16 @@ compact_items! {
             self.command_palette_open.set(open);
         }
         fn reset_workspace_data_and_caches(self, preserve_own_avatar: Option<Uuid>) {
+            self.reset_workspace_data_and_caches_inner(
+                preserve_own_avatar,
+                !self.local_demo_active.get_untracked(),
+            );
+        }
+        fn reset_workspace_data_and_caches_inner(
+            self,
+            preserve_own_avatar: Option<Uuid>,
+            hydrate_tombstones: bool,
+        ) {
             self.bump_workspace_generation();
             self.export_poll_gen.set(self.export_poll_gen.get_untracked().wrapping_add(1));
             self.import_poll_gen.set(self.import_poll_gen.get_untracked().wrapping_add(1));
@@ -4184,7 +4200,9 @@ compact_items! {
             self.pending_granted_channel_hints.with(HashMap::clear);
             // Preserve deleted-message tombstones across workspace switches (only wiped on
             // full account logout/switch) and re-hydrate persisted SQLite tombstones (L4).
-            crate::local_cache::hydrate_deleted_tombstones(self);
+            if hydrate_tombstones {
+                crate::local_cache::hydrate_deleted_tombstones(self);
+            }
             self.unfurl_active_count.replace(0);
             self.unfurl_queue.with(VecDeque::clear);
             self.link_preview_remote_images.with(HashMap::clear);
@@ -4263,15 +4281,33 @@ compact_items! {
             }
         }
         fn wipe_user_scoped_memory(self) {
-            self.wipe_user_scoped_memory_inner(false);
+            self.wipe_user_scoped_memory_inner(false, true);
         }
-        fn wipe_user_scoped_memory_inner(self, preserve_deep_link_auth: bool) {
+        fn wipe_user_scoped_memory_inner(
+            self,
+            preserve_deep_link_auth: bool,
+            touch_disk_caches: bool,
+        ) {
             self.release_upload_item_previews(ComposerScope::Main, false);
             self.release_upload_item_previews(ComposerScope::Thread, false);
-            crate::live_api_ext::purge_private_media_caches();
+            if touch_disk_caches {
+                crate::live_api_ext::purge_private_media_caches();
+            }
             batch(|| {
                 self.active_workspace_id.set(Uuid::nil());
-                self.clear_sensitive_auth_inputs_inner(preserve_deep_link_auth);
+                if touch_disk_caches {
+                    self.clear_sensitive_auth_inputs_inner(preserve_deep_link_auth);
+                } else {
+                    set_defaults!(
+                        self.auth_password, self.auth_handoff_input,
+                        self.password_current_input, self.password_new_input,
+                        self.password_confirm_input, self.password_code_input,
+                        self.import_slack_token_input, self.import_passphrase_input,
+                        self.new_export_passphrase_input, self.sso_oidc_client_secret,
+                        self.scim_last_created_token, self.integration_secret_input,
+                        self.integration_created_url,
+                    );
+                }
                 set_defaults!(
                     self.current_user_name, self.current_user_email, self.current_user_email_verified,
                     self.current_user_title, self.current_user_status, self.current_user_status_emoji,
@@ -4340,7 +4376,7 @@ compact_items! {
                 self.dm_consent_inflight.replace(false);
                 self.dm_consent_desired.replace(None);
                 self.dm_consent_confirmed.replace(None);
-                self.reset_workspace_data_and_caches(None);
+                self.reset_workspace_data_and_caches_inner(None, touch_disk_caches);
                 let keep_auth_overlay = preserve_deep_link_auth
                     && matches!(
                         self.overlay.get_untracked(),
@@ -4557,8 +4593,162 @@ compact_items! {
                 if !preserve_deep_link_auth {
                     self.set_pending_post_auth_action(None);
                 }
-                self.wipe_user_scoped_memory_inner(preserve_deep_link_auth);
+                self.wipe_user_scoped_memory_inner(preserve_deep_link_auth, true);
             });
+        }
+        /// Enters a pure in-memory offline interactive demo workspace from a live
+        /// server login screen (used when the connected server has `demo_enabled == false`
+        /// and `demo_sandbox_mode == false`, e.g. production `api.oarchat.com`).
+        /// Performs zero network requests and never mutates OS Keychain, boot snapshots,
+        /// or SQLite local caches.
+        pub fn enter_local_demo(self) {
+            let next_gen = crate::local_cache::bump_session_generation();
+            live_api::clear_ws_outbound_tx();
+            let locale = self.locale.get_untracked();
+            let prev_density = self.density.get_untracked();
+            let seed = FixtureSeed::demo(locale);
+            let online_ids: HashSet<Uuid> = seed
+                .members
+                .iter()
+                .filter(|m| m.online)
+                .map(|m| m.id)
+                .collect();
+            let ws_id = seed.ws_id;
+            let ch_design = seed.ch_design;
+            let me_id = seed.me_id;
+            let ws_name = seed
+                .workspaces
+                .first()
+                .map(|w| w.name.clone())
+                .unwrap_or_default();
+            let (me_name, me_email, me_title, me_avatar) = seed
+                .members
+                .first()
+                .map(|m| {
+                    (
+                        m.display_name.clone(),
+                        m.email.clone(),
+                        m.title.clone(),
+                        m.avatar_url.clone(),
+                    )
+                })
+                .unwrap_or_default();
+            let unparsed_md: Vec<((u64, u64), String)> = seed
+                .messages
+                .iter()
+                .map(|m| (Self::markdown_content_key(&m.body), m.body.clone()))
+                .collect();
+
+            batch(|| {
+                self.local_demo_active.set(true);
+                self.live_mode.set(false);
+                self.session_generation.set(next_gen);
+                self.session_restore_inflight.replace((next_gen, false));
+                self.session_restore_retry_attempt.replace(0);
+                self.session_restore_retry_actions_visible.set(false);
+                self.ws_generation
+                    .set(self.ws_generation.get_untracked().wrapping_add(1));
+                set_defaults!(
+                    self.access_token,
+                    self.refresh_token,
+                    self.ws_connected,
+                    self.ws_connecting,
+                    self.auth_loading,
+                    self.auth_status_banner
+                );
+                self.wipe_user_scoped_memory_inner(false, false);
+                self.density.set(prev_density);
+                self.current_user_id.set(Some(me_id));
+                self.current_user_name.set(me_name);
+                self.current_user_email.set(me_email);
+                self.current_user_email_verified.set(true);
+                self.current_user_title.set(me_title);
+                self.current_user_avatar_url.set(me_avatar);
+                self.session_identity_verified.set(true);
+                self.workspaces.set(seed.workspaces);
+                self.active_workspace_id.set(ws_id);
+                self.rename_workspace_input.set(ws_name);
+                self.channels.set(seed.channels);
+                self.active_channel_id.set(ch_design);
+                self.members.set(seed.members);
+                self.replace_online_users(online_ids);
+                self.messages.set(seed.messages);
+                self.saved_items.set(seed.saved_items);
+                self.later_items.set(seed.later_items);
+                self.pinned_items.set(seed.pinned_items);
+                self.mentions_list.set(seed.mentions_list);
+                self.threads_list.set(seed.threads_list);
+                self.later_ids.set(seed.later_ids);
+                self.saved_ids.set(seed.saved_ids);
+                self.audit_logs.set(seed.audit_logs);
+                self.workspace_files.set(seed.workspace_files);
+                self.workspace_invites.set(seed.workspace_invites);
+                self.active_sessions.set(seed.active_sessions);
+                self.billing_summary.set(BillingSummary {
+                    plan_name: "Cloud Team".into(),
+                    plan_tier: "team".into(),
+                    self_hosted_unrestricted: false,
+                    active_seats: 12,
+                    seat_limit: 50,
+                    storage_used_mb: 142,
+                    storage_limit_mb: 102_400,
+                    renewal_date: "2027-01-01".into(),
+                    status: "active".into(),
+                });
+                self.workspace_billing.set(Some(WorkspaceBillingState::new(
+                    demo_workspace_billing(ws_id),
+                )));
+                self.export_consent.set(ExportConsentSummary {
+                    consented_members: 2,
+                    total_active_members: 3,
+                });
+                self.rail_view.set(RailView::Home);
+                self.mobile_tab.set(MobileTab::Home);
+                self.mobile_chat_open.set(false);
+                self.right_panel.set(RightPanel::None);
+                self.pad_sidebar_drawer_open.set(false);
+                self.settings_open.set(false);
+                self.auth_stage.set(AuthStage::Authenticated);
+            });
+            crate::message_stream::schedule_markdown_parse(self, unparsed_md);
+        }
+        /// Exits the pure in-memory offline demo workspace and restores live server
+        /// sign-in mode cleanly without touching Keychain, boot snapshots, or SQLite.
+        pub fn exit_local_demo(self) {
+            let next_gen = crate::local_cache::bump_session_generation();
+            let prev_density = self.density.get_untracked();
+            live_api::clear_ws_outbound_tx();
+            batch(|| {
+                self.session_generation.set(next_gen);
+                self.session_restore_inflight.replace((next_gen, false));
+                self.session_restore_retry_attempt.replace(0);
+                self.session_restore_retry_actions_visible.set(false);
+                self.ws_generation
+                    .set(self.ws_generation.get_untracked().wrapping_add(1));
+                set_defaults!(
+                    self.access_token,
+                    self.refresh_token,
+                    self.current_user_id,
+                    self.ws_connected,
+                    self.ws_connecting,
+                    self.auth_loading,
+                    self.auth_status_banner,
+                    self.auth_email,
+                    self.rename_workspace_input
+                );
+                self.wipe_user_scoped_memory_inner(false, false);
+                self.density.set(prev_density);
+                self.rail_view.set(RailView::Home);
+                self.mobile_tab.set(MobileTab::Home);
+                self.mobile_chat_open.set(false);
+                self.right_panel.set(RightPanel::None);
+                self.pad_sidebar_drawer_open.set(false);
+                self.local_demo_active.set(false);
+                self.live_mode.set(true);
+                self.session_identity_verified.set(false);
+                self.auth_stage.set(AuthStage::SignIn);
+            });
+            self.toast_info("localDemoExitedToast");
         }
         pub fn clear_persisted_session(self) {
             self.clear_persisted_session_inner(false);
@@ -4819,7 +5009,7 @@ compact_items! {
                     if !id.is_nil() { d.insert(id); }
                 }
             });
-            if persist_tombstone {
+            if persist_tombstone && !self.local_demo_active.get_untracked() {
                 crate::local_cache::delete_cached_message(message_id);
             }
             self.pin_sync.with(|map| {
@@ -5741,7 +5931,9 @@ compact_items! {
             if nonempty || was_known || was_dirty {
                 if update_known_set { self.known_nonempty_draft_channels.with(|s| { if nonempty { s.insert(prev_cid); } else { s.remove(&prev_cid); } }); }
                 self.sync_channel_draft_preview(prev_cid, &draft, Utc::now());
-                crate::local_cache::persist_local_draft(prev_cid, draft.clone(), mentions.clone());
+                if !self.local_demo_active.get_untracked() {
+                    crate::local_cache::persist_local_draft(prev_cid, draft.clone(), mentions.clone());
+                }
                 if self.is_live_connected_untracked() { crate::live_api_ext::save_live_draft(self, prev_cid, draft, mentions); }
             }
         }
@@ -6042,7 +6234,9 @@ compact_items! {
                 });
                 self.sync_channel_draft_preview(ch_id, &next, Utc::now());
                 let mentions = self.composer_mentions.get_untracked();
-                crate::local_cache::persist_local_draft(ch_id, next.clone(), mentions.clone());
+                if !self.local_demo_active.get_untracked() {
+                    crate::local_cache::persist_local_draft(ch_id, next.clone(), mentions.clone());
+                }
                 if self.is_live_connected_untracked() {
                     crate::live_api_ext::save_live_draft(self, ch_id, next.clone(), mentions);
                 }
@@ -6082,7 +6276,9 @@ compact_items! {
                 });
                 self.sync_channel_draft_preview(ch_id, &next, Utc::now());
                 let mentions = self.composer_mentions.get_untracked();
-                crate::local_cache::persist_local_draft(ch_id, next.clone(), mentions.clone());
+                if !self.local_demo_active.get_untracked() {
+                    crate::local_cache::persist_local_draft(ch_id, next.clone(), mentions.clone());
+                }
                 if self.is_live_connected_untracked() {
                     crate::live_api_ext::save_live_draft(self, ch_id, next.clone(), mentions);
                 }
@@ -6254,7 +6450,9 @@ compact_items! {
                     reply_to_id,
                 );
             }
-            if had_draft { crate::local_cache::persist_local_draft(ch_id, String::new(), Vec::new()); }
+            if had_draft && !self.local_demo_active.get_untracked() {
+                crate::local_cache::persist_local_draft(ch_id, String::new(), Vec::new());
+            }
             if is_live {
                 if had_draft { crate::live_api_ext::save_live_draft(self, ch_id, String::new(), Vec::new()); }
                 live_api::send_live_message(self, ch_id, optimistic_id, body, att_reqs, mention_ids, reply_to_id);

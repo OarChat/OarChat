@@ -831,7 +831,9 @@ ce_fns! {
                 });
                 store.sync_channel_draft_preview(ch_id, md, chrono::Utc::now());
                 let mentions = store.composer_mentions.get_untracked();
-                crate::local_cache::persist_local_draft(ch_id, md.to_string(), mentions.clone());
+                if !store.local_demo_active.get_untracked() {
+                    crate::local_cache::persist_local_draft(ch_id, md.to_string(), mentions.clone());
+                }
                 if store.is_live_connected_untracked() {
                     crate::live_api_ext::save_live_draft(store, ch_id, md.to_string(), mentions);
                 }

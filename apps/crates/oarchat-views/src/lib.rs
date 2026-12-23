@@ -35355,4 +35355,162 @@ mod tests {
         app.wait_for("text:result=true:true:true:true")
             .expect("boot 401 preservation, logout wipe, and meeting_cards sync must all pass");
     }
+
+    #[test]
+    fn production_demo_button_enters_and_exits_local_offline_demo_cleanly() {
+        #[component]
+        fn LocalOfflineDemoHarness() -> impl IntoElement {
+            let store = ClientStore::build_base(Some("auth_light"), false);
+            store.live_mode.set(true);
+            store.session_identity_verified.set(false);
+            store.workspaces.set(Vec::new());
+            store.channels.set(Vec::new());
+            store.messages.set(Vec::new());
+            store.members.set(Vec::new());
+            store.apply_client_config(&oarchat_protocol::models::ClientConfigResponse {
+                demo_enabled: false,
+                demo_sandbox_mode: false,
+                ..Default::default()
+            });
+            store.auth_stage.set(crate::state::AuthStage::SignIn);
+
+            let status_probe = dynamic(move || {
+                let stage = match store.auth_stage.get() {
+                    crate::state::AuthStage::SignIn => "sign_in",
+                    crate::state::AuthStage::Authenticated => "authed",
+                    _ => "other",
+                };
+                let live = store.live_mode.get();
+                let local_demo = store.local_demo_active.get();
+                let verified = store.session_identity_verified.get();
+                let ws_n = store.workspaces.with(Vec::len);
+                let ch_n = store.channels.with(Vec::len);
+                let msg_n = store.messages.with(Vec::len);
+                let uid_some = store.current_user_id.with(Option::is_some);
+                let err_none = store.auth_status_banner.with(Option::is_none);
+                text(SharedString::from(format!(
+                    "probe={stage}:live={live}:demo={local_demo}:ver={verified}:ws={ws_n}:ch={ch_n}:msg={msg_n}:uid={uid_some}:err_none={err_none}"
+                )))
+            });
+
+            let logout_btn = oarchat_ui::ui_pressable("test-trigger-logout", move || {
+                crate::live_api::live_logout(store);
+            })
+            .child(text("trigger-logout"));
+
+            let config_enable_btn = oarchat_ui::ui_pressable("test-enable-demo-cfg", move || {
+                store.apply_client_config(&oarchat_protocol::models::ClientConfigResponse {
+                    demo_enabled: true,
+                    demo_sandbox_mode: false,
+                    ..Default::default()
+                });
+            })
+            .child(dynamic(move || {
+                text(SharedString::from(format!(
+                    "cfg_demo_enabled={}",
+                    store.demo_enabled.get()
+                )))
+            }));
+
+            view()
+                .size_full()
+                .flex_col()
+                .child(status_probe)
+                .child(logout_btn)
+                .child(config_enable_btn)
+                .child(view().flex_1().min_h(px(0.0)).child(dynamic(move || {
+                    if store.auth_stage.get() == crate::state::AuthStage::Authenticated {
+                        view()
+                            .size_full()
+                            .flex_col()
+                            .child(crate::billing_view::workspace_lifecycle_banner(store))
+                            .child(text("local-demo-authed-view"))
+                    } else {
+                        crate::auth::auth_screen(store)
+                    }
+                })))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<LocalOfflineDemoHarness>());
+        cfg.viewport = Size::new(Points(1280.0), Points(820.0));
+        let mut app = Headless::start(cfg).expect("start LocalOfflineDemoHarness");
+
+        // 1. Initial production live sign-in state (demo_enabled=false, demo_sandbox_mode=false)
+        app.wait_for("text:probe=sign_in:live=true:demo=false:ver=false:ws=0:ch=0:msg=0:uid=false:err_none=true")
+            .expect("initial live sign-in state must have empty data and live_mode=true");
+        app.wait_for("id:auth-enter-demo-btn")
+            .expect("demo entry button visible on sign-in screen");
+
+        // 2. Clicking Try demo workspace enters pure local offline demo with zero password error
+        app.press("id:auth-enter-demo-btn")
+            .expect("press demo button");
+        app.wait_for("id:local-demo-banner")
+            .expect("local demo banner visible in workspace");
+        app.wait_for("id:local-demo-exit-btn")
+            .expect("exit local demo button visible in banner");
+        app.wait_for("text:probe=authed:live=false:demo=true:ver=true:ws=1:ch=4:msg=6:uid=true:err_none=true")
+            .expect("local demo hydrated Acme Studio with 4 channels, 6 messages, and live_mode=false");
+
+        // 3. Clicking Exit demo & sign in cleanly wipes demo data and restores live_mode=true
+        app.press("id:local-demo-exit-btn")
+            .expect("press exit local demo button");
+        app.wait_for("id:auth-enter-demo-btn")
+            .expect("returned to sign-in screen after exiting local demo");
+        app.wait_for("text:probe=sign_in:live=true:demo=false:ver=false:ws=0:ch=0:msg=0:uid=false:err_none=true")
+            .expect("exiting local demo must wipe all demo data and restore live_mode=true");
+
+        // 4. Re-entering local demo and triggering live_logout also exits cleanly to live_mode=true
+        app.press("id:auth-enter-demo-btn")
+            .expect("re-enter local demo");
+        app.wait_for("id:local-demo-banner")
+            .expect("local demo banner shown on second entry");
+        app.press("id:test-trigger-logout")
+            .expect("invoke live_logout while in local demo");
+        app.wait_for("text:probe=sign_in:live=true:demo=false:ver=false:ws=0:ch=0:msg=0:uid=false:err_none=true")
+            .expect("live_logout during local demo must cleanly restore live sign-in state");
+
+        // 5. apply_client_config properly propagates demo_enabled=true
+        app.wait_for("text:cfg_demo_enabled=false")
+            .expect("demo_enabled starts false");
+        app.press("id:test-enable-demo-cfg")
+            .expect("apply demo_enabled=true config");
+        app.wait_for("text:cfg_demo_enabled=true")
+            .expect("apply_client_config must update demo_enabled signal");
+    }
+
+    #[test]
+    fn local_demo_banner_compact_mobile_touch_target_and_layout() {
+        #[component]
+        fn LocalDemoCompactHarness() -> impl IntoElement {
+            let store = ClientStore::build_base(Some("compact_320_scale_130"), false);
+            store.live_mode.set(true);
+            store.enter_local_demo();
+            view()
+                .size_full()
+                .flex_col()
+                .child(crate::billing_view::workspace_lifecycle_banner(store))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<LocalDemoCompactHarness>());
+        cfg.viewport = Size::new(Points(320.0), Points(568.0));
+        let mut app = Headless::start(cfg).expect("start LocalDemoCompactHarness");
+        app.wait_for("id:local-demo-banner")
+            .expect("compact local demo banner rendered at 320px/130%");
+        let btn_bounds = app
+            .screen()
+            .layout("id:local-demo-exit-btn")
+            .expect("query compact local-demo-exit-btn layout")
+            .expect("exit button bounds on compact mobile")
+            .bounds;
+        assert!(
+            btn_bounds.size.height.0 >= 44.0,
+            "local-demo-exit-btn must keep >= 44pt touch height on compact mobile, got {}",
+            btn_bounds.size.height.0
+        );
+        assert!(
+            btn_bounds.origin.x.0 >= 0.0
+                && btn_bounds.origin.x.0 + btn_bounds.size.width.0 <= 320.5,
+            "local-demo-exit-btn must fit within 320px compact viewport: {btn_bounds:?}"
+        );
+    }
 }

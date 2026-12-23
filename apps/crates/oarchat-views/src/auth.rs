@@ -991,11 +991,14 @@ pub fn auth_screen(store: ClientStore) -> View {
             if !store.auth_loading.get() {
                 if store.demo_sandbox_mode.get() {
                     live_api::submit_demo_sandbox_login(store);
-                } else if store.live_mode.get() {
+                } else if store.live_mode.get() && store.demo_enabled.get() {
                     let (e, p) = ("demo@oarchat.com".to_string(), "oarchat-demo".to_string());
                     store.auth_email.set(e.clone());
                     store.auth_password.set(p.clone());
                     live_api::submit_live_auth(store, false, e, p, String::new(), None);
+                } else if store.live_mode.get() {
+                    store.enter_local_demo();
+                    toast(store, "nshAuthEnteredDemo", OpsToastTone::Success);
                 } else {
                     store.auth_stage.set(AuthStage::Authenticated);
                     toast(store, "nshAuthEnteredDemo", OpsToastTone::Success);

@@ -1788,8 +1788,9 @@ pub fn workspace_lifecycle_banner(store: ClientStore) -> AnyElement {
         let billing_hidden = store.is_mobile_store_billing_hidden();
         let compact = vf.is_compact_shell || vp.width < 680.0;
         let is_sandbox = store.demo_sandbox_mode.get();
+        let is_local_demo = !is_sandbox && store.local_demo_active.get();
 
-        let sandbox_strip = is_sandbox.then(|| {
+        let demo_strip = if is_sandbox {
             let hours = store.demo_reset_interval_hours.get().max(1).to_string();
             let text_str = store.tr_args("demoSandboxWorkspaceBanner", &[("hours", &hours)]);
             let dot = view()
@@ -1798,15 +1799,39 @@ pub fn workspace_lifecycle_banner(store: ClientStore) -> AnyElement {
                 .h(px(6.0))
                 .rounded(px(R::FULL))
                 .bg(P::accent());
-            view()
-                .test_id("demo-sandbox-banner")
+            Some(
+                view()
+                    .test_id("demo-sandbox-banner")
+                    .flex_shrink_0()
+                    .w_full()
+                    .px(px(if compact { 12.0 } else { 16.0 }))
+                    .py(px(if compact { 8.0 } else { 7.0 }))
+                    .bg(P::subtle())
+                    .border_b_1()
+                    .border_color(P::line())
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(dot)
+                    .child(
+                        tm(text_str, 12.5, P::ink2())
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .line_height(px(18.0))
+                            .tabular_nums(),
+                    ),
+            )
+        } else if is_local_demo {
+            let text_str = store.tr("localDemoWorkspaceBanner");
+            let dot = view()
                 .flex_shrink_0()
-                .w_full()
-                .px(px(if compact { 12.0 } else { 16.0 }))
-                .py(px(if compact { 8.0 } else { 7.0 }))
-                .bg(P::subtle())
-                .border_b_1()
-                .border_color(P::line())
+                .w(px(6.0))
+                .h(px(6.0))
+                .rounded(px(R::FULL))
+                .bg(P::accent());
+            let left = view()
+                .flex_1()
+                .min_w(px(0.0))
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
@@ -1815,10 +1840,46 @@ pub fn workspace_lifecycle_banner(store: ClientStore) -> AnyElement {
                     tm(text_str, 12.5, P::ink2())
                         .flex_1()
                         .min_w(px(0.0))
-                        .line_height(px(18.0))
-                        .tabular_nums(),
-                )
-        });
+                        .line_height(px(18.0)),
+                );
+            let exit_btn = oarchat_action_button(
+                "local-demo-exit-btn",
+                None,
+                store.t("localDemoExitBtn"),
+                BVar::Secondary,
+                vp,
+                true,
+                compact,
+                false,
+                move || {
+                    store.trigger_haptic(nsh_core::Haptic::Selection);
+                    store.exit_local_demo();
+                },
+            );
+            let mut strip = view()
+                .test_id("local-demo-banner")
+                .flex_shrink_0()
+                .w_full()
+                .px(px(if compact { 12.0 } else { 16.0 }))
+                .py(px(if compact { 8.0 } else { 7.0 }))
+                .bg(P::subtle())
+                .border_b_1()
+                .border_color(P::line());
+            if compact {
+                strip = strip.flex_col().gap(px(8.0)).child(left).child(exit_btn);
+            } else {
+                strip = strip
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(left)
+                    .child(exit_btn);
+            }
+            Some(strip)
+        } else {
+            None
+        };
 
         let billing_strip = store.workspace_billing.get().and_then(|billing| {
             let ls = billing.lifecycle_status.as_str();
@@ -1968,10 +2029,21 @@ pub fn workspace_lifecycle_banner(store: ClientStore) -> AnyElement {
             Some(strip)
         });
 
-        match (sandbox_strip, billing_strip) {
+        let demo_tag = if is_sandbox {
+            "sandbox"
+        } else if is_local_demo {
+            if compact {
+                "local-demo-compact"
+            } else {
+                "local-demo"
+            }
+        } else {
+            "none"
+        };
+        match (demo_strip, billing_strip) {
             (None, None) => view().key("ws-lifecycle-none"),
             (Some(sb), None) => view()
-                .key("ws-sandbox-only")
+                .key(format!("ws-{demo_tag}-only"))
                 .flex_shrink_0()
                 .w_full()
                 .flex_col()
@@ -1983,7 +2055,10 @@ pub fn workspace_lifecycle_banner(store: ClientStore) -> AnyElement {
                 .flex_col()
                 .child(bs),
             (Some(sb), Some(bs)) => view()
-                .key(format!("ws-sandbox-and-lifecycle-{}", billing_hidden as u8))
+                .key(format!(
+                    "ws-{demo_tag}-and-lifecycle-{}",
+                    billing_hidden as u8
+                ))
                 .flex_shrink_0()
                 .w_full()
                 .flex_col()
