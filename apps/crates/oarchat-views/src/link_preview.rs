@@ -1,6 +1,6 @@
 use crate::state::{ActiveOverlay, ClientStore, LinkPreviewItem};
 use nsh_core::prelude::*;
-use oarchat_theme::{OpsToastTone, TideRadius as R};
+use oarchat_theme::TideRadius as R;
 use oarchat_ui::{
     TideAdaptivePalette as P, TideIcon as I, oarchat_tooltip, skeleton_pulse, tide_icon, ui_col,
     ui_divider, ui_pressable, ui_row, ui_txt,
@@ -46,6 +46,8 @@ const HOST_PROVIDERS: &[(&str, bool, &str)] = &[
     ("twitter.com", true, "x"),
     ("fxtwitter.com", false, "x"),
     ("vxtwitter.com", false, "x"),
+    ("fixupx.com", false, "x"),
+    ("fixvx.com", false, "x"),
     ("mp.weixin.qq.com", false, "wechat"),
     ("weixin.qq.com", true, "wechat"),
     ("github.com", true, "github"),
@@ -188,24 +190,11 @@ pub fn normalize_user_link_input(raw: &str) -> Option<String> {
 
 pub fn copy_link_url(s: ClientStore, u: String) {
     s.trigger_haptic(nsh_core::Haptic::Selection);
-    spawn(async move {
-        if !matches!(
-            set_clipboard_text(u).await,
-            nsh_core::element::ClipboardWrite::Failed
-        ) {
-            s.show_toast(s.tr("linkCopied"), OpsToastTone::Success);
-        }
-    });
+    s.copy_text_with_toast(u, s.tr("linkCopied"));
 }
 
 pub fn open_link_url(s: ClientStore, url: String) {
-    if !oarchat_markdown::is_safe_link_url(&url) {
-        s.show_toast(s.tr("errLinkUnsupportedScheme"), OpsToastTone::Warning);
-    } else {
-        spawn(async move {
-            let _ = open_url(url).await;
-        });
-    }
+    s.open_safe_external_url(&url);
 }
 
 fn strip_code_regions<'a>(raw: &'a str) -> Cow<'a, str> {
@@ -407,7 +396,12 @@ pub fn extract_preview_urls(raw: &str, max_count: usize) -> Vec<String> {
     {
         return Vec::new();
     }
-    let cleaned = strip_code_regions(raw);
+    let cleaned_code = strip_code_regions(raw);
+    let cleaned = if cleaned_code.contains('\\') {
+        Cow::Owned(oarchat_markdown::unescape_bare_url_escapes(&cleaned_code))
+    } else {
+        cleaned_code
+    };
     let mut urls = Vec::new();
 
     // 1. Standalone bare URL fast-path (matches Flutter IRI preservation)
@@ -546,7 +540,12 @@ pub fn is_standalone_single_url_message(raw_text: &str, preview_urls: &[String])
     if preview_urls.len() != 1 {
         return false;
     }
-    let mut t = raw_text.trim();
+    let unescaped = if raw_text.contains('\\') {
+        Cow::Owned(oarchat_markdown::unescape_bare_url_escapes(raw_text))
+    } else {
+        Cow::Borrowed(raw_text)
+    };
+    let mut t = unescaped.trim();
     if t.starts_with('<') && t.ends_with('>') && t.len() > 2 {
         t = t[1..t.len() - 1].trim();
     }
@@ -738,6 +737,25 @@ fn strip_bilibili_suffix(title: &str) -> String {
     t.to_string()
 }
 
+fn strip_x_media_shortlinks_client(input: &str) -> String {
+    let mut tokens: Vec<&str> = input.split_whitespace().collect();
+    while let Some(&last) = tokens.last() {
+        let l = last.to_ascii_lowercase();
+        let is_media_short = l.starts_with("pic.twitter.com/")
+            || l.starts_with("pic.x.com/")
+            || l.starts_with("https://pic.twitter.com/")
+            || l.starts_with("https://pic.x.com/")
+            || l.starts_with("https://t.co/")
+            || l.starts_with("http://t.co/");
+        if is_media_short {
+            tokens.pop();
+        } else {
+            break;
+        }
+    }
+    tokens.join(" ")
+}
+
 fn extract_x_author_and_body(title: &str) -> Option<(String, String)> {
     let t = title.trim();
     // Chinese form: "X <on> Author: \"body\""
@@ -849,12 +867,21 @@ pub fn clean_link_preview_meta(p: &LinkPreviewItem, wechat_lbl: &str) -> Cleaned
     };
 
     let mut extracted_author: Option<String> = None;
-    if provider == "x"
-        && let Some(ref ct) = clean_title
-        && let Some((author, body)) = extract_x_author_and_body(ct)
-    {
-        extracted_author = Some(author);
-        clean_title = Some(body);
+    if provider == "x" {
+        if let Some(ref ct) = clean_title
+            && let Some((author, body)) = extract_x_author_and_body(ct)
+        {
+            extracted_author = Some(author);
+            let cleaned_body = strip_x_media_shortlinks_client(&body);
+            clean_title = (!cleaned_body.is_empty()).then_some(cleaned_body);
+        } else if let Some(ref ct) = clean_title {
+            let cleaned_body = strip_x_media_shortlinks_client(ct);
+            clean_title = (!cleaned_body.is_empty()).then_some(cleaned_body);
+        }
+        if let Some(ref cd) = clean_desc {
+            let cleaned_desc = strip_x_media_shortlinks_client(cd);
+            clean_desc = (!cleaned_desc.is_empty()).then_some(cleaned_desc);
+        }
     }
 
     if let (Some(ct), Some(cd)) = (clean_title.as_deref(), clean_desc.as_deref()) {
@@ -987,16 +1014,28 @@ fn provider_micro_badge(s: ClientStore, provider: &str) -> View {
         .child(inner)
 }
 
+static NEXT_LINK_CTX_INSTANCE_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+fn next_link_ctx_key() -> u64 {
+    NEXT_LINK_CTX_INSTANCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 fn desktop_link_context_overlay(
     s: ClientStore,
     anchor: &ElementRef,
-    open: Signal<bool>,
+    menu_key: u64,
     url: String,
     collapse_key: Option<(String, bool)>,
 ) -> Overlay {
+    let close = move || {
+        if s.link_context_menu_key.get_untracked() == Some(menu_key) {
+            s.dismiss_link_context_menu();
+        }
+    };
     let mk_item = |tid: &str, ic: I, lbl: &'static str, cb: Box<dyn Fn()>| {
         ui_pressable(tid, move || {
-            open.set(false);
+            close();
             cb();
         })
         .w_full()
@@ -1065,8 +1104,11 @@ fn desktop_link_context_overlay(
         .align(Align::Start)
         .offset(Points(4.0))
         .margin(Points(8.0))
-        .on_press_outside(move |_: &Point<Points>| open.set(false))
-        .on_cancel(move |_: &()| open.set(false))
+        .on_press_outside(move |_: &Point<Points>| close())
+        .on_cancel(move |_: &()| {
+            s.mark_escape_consumed();
+            close();
+        })
         .child(menu)
 }
 
@@ -1081,7 +1123,9 @@ pub fn render_compact_message_link_pill(s: ClientStore, url: String, touch: bool
     let t = touch as usize;
     let lbl = format_compact_url_display(&url, [54, 36][t]);
     let (u_open, u_cp, u_tip, u_ctx) = (url.clone(), url.clone(), url.clone(), url);
-    let (hov, ctx_open, pill_ref) = (signal(false), signal(false), element_ref());
+    let menu_key = next_link_ctx_key();
+    let (hov, pill_ref) = (signal(false), element_ref());
+    let ctx_open = move || s.link_context_menu_key.get() == Some(menu_key);
 
     let mut pill = view()
         .test_id("compact-link-pill")
@@ -1120,7 +1164,7 @@ pub fn render_compact_message_link_pill(s: ClientStore, url: String, touch: bool
             .px(px(8.0))
             .tooltip(oarchat_tooltip(move || SharedString::from(u_tip.clone())))
             .on_context_menu(move |_: &ContextMenuEvent| {
-                ctx_open.set(true);
+                s.open_link_context_menu(menu_key);
             });
     }
 
@@ -1134,7 +1178,7 @@ pub fn render_compact_message_link_pill(s: ClientStore, url: String, touch: bool
         return view().w_full().pt(px(2.0)).flex_row().child(pill);
     }
 
-    let show_copy = move || hov.get() || ctx_open.get();
+    let show_copy = move || hov.get() || ctx_open();
     let copy_btn = ui_pressable("compact-link-pill-copy", move || {
         copy_link_url(s, u_cp.clone())
     })
@@ -1150,12 +1194,18 @@ pub fn render_compact_message_link_pill(s: ClientStore, url: String, touch: bool
     .justify_center()
     .transition()
     .opacity(move || if show_copy() { 1.0_f32 } else { 0.0_f32 })
+    .pointer_events(move || {
+        if show_copy() {
+            PointerEvents::Auto
+        } else {
+            PointerEvents::None
+        }
+    })
     .child(tide_icon(I::Copy, 12.0, P::ink3()));
 
-    let ctx_ov = when(
-        move || ctx_open.get(),
-        move || desktop_link_context_overlay(s, &pill_ref, ctx_open, u_ctx.clone(), None),
-    );
+    let ctx_ov = when(ctx_open, move || {
+        desktop_link_context_overlay(s, &pill_ref, menu_key, u_ctx.clone(), None)
+    });
 
     ui_row(4.0)
         .pt(px(2.0))
@@ -1198,20 +1248,24 @@ fn render_card(
         return view();
     }
 
-    let is_wide_img = p
-        .image_width
-        .zip(p.image_height)
-        .is_some_and(|(w, h)| is_wide_cover_dimensions(w, h));
+    let is_wide_img = p.image_width.zip(p.image_height).is_some_and(|(w, h)| {
+        is_wide_cover_dimensions(w, h) || (w >= 280 && h > 0 && (w as f32 / h as f32) >= 1.25)
+    });
+    let is_social_media_card = has_image
+        && matches!(meta.provider, "x" | "xiaohongshu" | "weibo" | "reddit")
+        && p.image_width.is_none_or(|w| w >= 180);
     let use_wide_cover =
-        has_image && (meta.is_video_provider || (is_wide_img && meta.provider != "x"));
+        has_image && !is_social_media_card && (meta.is_video_provider || is_wide_img);
+    let is_social_body_only = matches!(meta.provider, "x" | "weibo") && has_title && !has_desc;
 
     let (k_m, k_e, k_c) = (ck.clone(), ck.clone(), ck);
     let (u_op, u_cp, img_opt) = (p.url.clone(), p.url, safe_img_opt);
     let is_col = computed(move || s.collapsed_link_previews.with(|set| set.contains(&k_m)));
+    let menu_key = next_link_ctx_key();
 
     view().w_full().child(dynamic(move || {
         let card_ref = element_ref();
-        let ctx_open = signal(false);
+        let ctx_open = move || s.link_context_menu_key.get() == Some(menu_key);
 
         if is_col.get() {
             let ek = k_e.clone();
@@ -1275,7 +1329,9 @@ fn render_card(
                     .tooltip(oarchat_tooltip(move || {
                         SharedString::from(s.tr("linkExpandPreview"))
                     }))
-                    .on_context_menu(move |_: &ContextMenuEvent| ctx_open.set(true));
+                    .on_context_menu(move |_: &ContextMenuEvent| {
+                        s.open_link_context_menu(menu_key);
+                    });
             } else {
                 row = row.on_long_press(move |_: &()| {
                     s.trigger_haptic(nsh_core::Haptic::Impact(nsh_core::HapticImpact::Medium));
@@ -1290,23 +1346,20 @@ fn render_card(
             if touch {
                 return row.key("lp-collapsed");
             }
-            let ctx_ov = when(
-                move || ctx_open.get(),
-                move || {
-                    desktop_link_context_overlay(
-                        s,
-                        &card_ref,
-                        ctx_open,
-                        u_ctx.clone(),
-                        Some((ek_ctx.clone(), true)),
-                    )
-                },
-            );
+            let ctx_ov = when(ctx_open, move || {
+                desktop_link_context_overlay(
+                    s,
+                    &card_ref,
+                    menu_key,
+                    u_ctx.clone(),
+                    Some((ek_ctx.clone(), true)),
+                )
+            });
             return view().key("lp-collapsed").w_full().child(row).child(ctx_ov);
         }
 
         let hov = signal(false);
-        let show_tools = move || !touch && (hov.get() || ctx_open.get());
+        let show_tools = move || !touch && (hov.get() || ctx_open());
         let (op_u, cp_u, ck_u, u_sheet, ck_sheet, u_ctx, ck_ctx) = (
             u_op.clone(),
             u_cp.clone(),
@@ -1316,7 +1369,7 @@ fn render_card(
             u_op.clone(),
             k_c.clone(),
         );
-        let show_ext_arrow = !has_image && !use_wide_cover;
+        let show_ext_arrow = !has_image || is_social_media_card;
 
         // Meta row: STRICT FIXED 24px HEIGHT -> 0.0px vertical or horizontal layout shift on hover!
         let mut meta_row = view()
@@ -1375,6 +1428,13 @@ fn render_card(
                 .h(px(24.0))
                 .transition()
                 .opacity(move || if show_tools() { 1.0_f32 } else { 0.0_f32 })
+                .pointer_events(move || {
+                    if show_tools() {
+                        PointerEvents::Auto
+                    } else {
+                        PointerEvents::None
+                    }
+                })
                 .child(mk_tool(
                     format!("link-preview-copy-{mid}"),
                     I::Copy,
@@ -1401,16 +1461,27 @@ fn render_card(
         });
         let title_max_lines: u32 = if !has_title {
             1
+        } else if is_social_body_only {
+            4
         } else if use_wide_cover || has_desc {
             2
         } else {
             3
         };
         let desc_max_lines: u32 = if use_wide_cover { 1 } else { 2 };
+        let title_weight = if is_social_body_only {
+            FontWeight::NORMAL
+        } else {
+            FontWeight::SEMIBOLD
+        };
 
         let mut text_stack = ui_col(2.0).flex_1().min_w(px(0.0)).child(meta_row).child(
-            ui_txt(title_str, [13.0, 13.5][t], FontWeight::SEMIBOLD, P::ink())
-                .line_height(px([18.0, 18.5][t]))
+            ui_txt(title_str, [13.0, 13.5][t], title_weight, P::ink())
+                .line_height(px(if is_social_body_only {
+                    [19.0, 19.5][t]
+                } else {
+                    [18.0, 18.5][t]
+                }))
                 .number_of_lines(title_max_lines),
         );
         if let Some(ref d) = meta.description {
@@ -1424,47 +1495,91 @@ fn render_card(
             );
         }
 
-        let card_body = if use_wide_cover && let Some(ref tu) = img_opt {
-            let cover_h = [164.0, 136.0][t];
-            let mut cover = view()
-                .test_id(&format!("link-preview-cover-{mid}"))
-                .relative()
+        let img_broken = signal(false);
+        let card_body = if is_social_media_card && let Some(ref tu) = img_opt {
+            let media_h = [180.0, 152.0][t];
+            let media_src = tu.clone();
+            let media_box = when(
+                move || !img_broken.get(),
+                move || {
+                    view()
+                        .test_id(&format!("link-preview-cover-{mid}"))
+                        .relative()
+                        .w_full()
+                        .h(px(media_h))
+                        .mt(px(8.0))
+                        .rounded(px(R::SM))
+                        .bg(P::paper2())
+                        .border_1()
+                        .border_color(P::line())
+                        .overflow_hidden()
+                        .child(
+                            image(media_src.clone())
+                                .w_full()
+                                .h(px(media_h))
+                                .object_fit(ResizeMode::Cover)
+                                .on_error(move |_: &str| img_broken.set(true)),
+                        )
+                },
+            );
+            view()
                 .w_full()
-                .h(px(cover_h))
-                .bg(P::paper2())
-                .border_b_1()
-                .border_color(P::line())
-                .overflow_hidden()
-                .child(
-                    image(tu.clone())
+                .flex_col()
+                .px(px(12.0))
+                .pt(px(8.0))
+                .pb(px(11.0))
+                .child(text_stack)
+                .child(media_box)
+        } else if use_wide_cover && let Some(ref tu) = img_opt {
+            let cover_h = [164.0, 136.0][t];
+            let cover_src = tu.clone();
+            let is_vid = meta.is_video_provider;
+            let cover_slot = when(
+                move || !img_broken.get(),
+                move || {
+                    let mut cover = view()
+                        .test_id(&format!("link-preview-cover-{mid}"))
+                        .relative()
                         .w_full()
                         .h(px(cover_h))
-                        .object_fit(ResizeMode::Cover),
-                );
-            if meta.is_video_provider {
-                let play_circle = view()
-                    .test_id(&format!("link-preview-play-{mid}"))
-                    .w(px(40.0))
-                    .h(px(40.0))
-                    .rounded(px(R::FULL))
-                    .bg(P::media_play_circle_bg())
-                    .border_1()
-                    .border_color(P::media_play_circle_border())
-                    .items_center()
-                    .justify_center()
-                    .pl(px(2.0))
-                    .child(tide_icon(I::Play, 16.0, P::lightbox_ink()));
-                cover = cover.child(
-                    view()
-                        .absolute()
-                        .inset(px(0.0))
-                        .items_center()
-                        .justify_center()
-                        .pointer_events(PointerEvents::None)
-                        .child(play_circle),
-                );
-            }
-            view().w_full().flex_col().child(cover).child(
+                        .bg(P::paper2())
+                        .border_b_1()
+                        .border_color(P::line())
+                        .overflow_hidden()
+                        .child(
+                            image(cover_src.clone())
+                                .w_full()
+                                .h(px(cover_h))
+                                .object_fit(ResizeMode::Cover)
+                                .on_error(move |_: &str| img_broken.set(true)),
+                        );
+                    if is_vid {
+                        let play_circle = view()
+                            .test_id(&format!("link-preview-play-{mid}"))
+                            .w(px(40.0))
+                            .h(px(40.0))
+                            .rounded(px(R::FULL))
+                            .bg(P::media_play_circle_bg())
+                            .border_1()
+                            .border_color(P::media_play_circle_border())
+                            .items_center()
+                            .justify_center()
+                            .pl(px(2.0))
+                            .child(tide_icon(I::Play, 16.0, P::lightbox_ink()));
+                        cover = cover.child(
+                            view()
+                                .absolute()
+                                .inset(px(0.0))
+                                .items_center()
+                                .justify_center()
+                                .pointer_events(PointerEvents::None)
+                                .child(play_circle),
+                        );
+                    }
+                    cover
+                },
+            );
+            view().w_full().flex_col().child(cover_slot).child(
                 view()
                     .w_full()
                     .pl(px(12.0))
@@ -1486,23 +1601,28 @@ fn render_card(
                 .child(text_stack);
             if let Some(ref tu) = img_opt {
                 let sz = [76.0, 68.0][t];
-                row = row.child(
-                    view()
-                        .flex_shrink_0()
-                        .w(px(sz))
-                        .h(px(sz))
-                        .rounded(px(R::SM))
-                        .overflow_hidden()
-                        .bg(P::paper2())
-                        .border_1()
-                        .border_color(P::line())
-                        .child(
-                            image(tu.clone())
-                                .w(px(sz))
-                                .h(px(sz))
-                                .object_fit(ResizeMode::Cover),
-                        ),
-                );
+                let thumb_src = tu.clone();
+                row = row.child(when(
+                    move || !img_broken.get(),
+                    move || {
+                        view()
+                            .flex_shrink_0()
+                            .w(px(sz))
+                            .h(px(sz))
+                            .rounded(px(R::SM))
+                            .overflow_hidden()
+                            .bg(P::paper2())
+                            .border_1()
+                            .border_color(P::line())
+                            .child(
+                                image(thumb_src.clone())
+                                    .w(px(sz))
+                                    .h(px(sz))
+                                    .object_fit(ResizeMode::Cover)
+                                    .on_error(move |_: &str| img_broken.set(true)),
+                            )
+                    },
+                ));
             }
             row
         };
@@ -1533,19 +1653,18 @@ fn render_card(
                 .max_w(px(460.0))
                 .on_mouse_enter(move |_: &MouseEvent| hov.set(true))
                 .on_mouse_leave(move |_: &MouseEvent| hov.set(false))
-                .on_context_menu(move |_: &ContextMenuEvent| ctx_open.set(true));
-            let ctx_ov = when(
-                move || ctx_open.get(),
-                move || {
-                    desktop_link_context_overlay(
-                        s,
-                        &card_ref,
-                        ctx_open,
-                        u_ctx.clone(),
-                        Some((ck_ctx.clone(), false)),
-                    )
-                },
-            );
+                .on_context_menu(move |_: &ContextMenuEvent| {
+                    s.open_link_context_menu(menu_key);
+                });
+            let ctx_ov = when(ctx_open, move || {
+                desktop_link_context_overlay(
+                    s,
+                    &card_ref,
+                    menu_key,
+                    u_ctx.clone(),
+                    Some((ck_ctx.clone(), false)),
+                )
+            });
             view().key("lp-expanded").w_full().child(card).child(ctx_ov)
         } else {
             card.key("lp-expanded").on_long_press(move |_: &()| {

@@ -14,10 +14,11 @@ pub mod viewport_profile;
 pub mod zoomable_viewport;
 
 pub use avatar::{
-    MAX_SAFE_RASTER_DATA_URI_LEN, avatar_stack_pill, bundled_avatar_uri,
+    MAX_AVATAR_DATA_URI_LEN, MAX_SAFE_RASTER_DATA_URI_LEN, avatar_stack_pill, bundled_avatar_uri,
     detect_safe_raster_image_mime, is_safe_raster_data_uri, is_safe_raster_data_uri_with_limit,
-    mobile_avatar_stack, preset_avatar_svg_view, resolve_avatar_shared_src, resolve_avatar_src,
-    tide_avatar, tide_avatar_shared, tide_avatar_status,
+    mobile_avatar_stack, mobile_avatar_stack_views, preset_avatar_svg_view,
+    resolve_avatar_shared_src, resolve_avatar_src, tide_avatar, tide_avatar_shared,
+    tide_avatar_shared_recoverable, tide_avatar_status, tide_avatar_status_recoverable,
 };
 pub use chrome::{ChromeBrightness, windows_caption_buttons};
 pub use color::{TideAdaptivePalette, adaptive, to_nsh_color};
@@ -28,8 +29,9 @@ pub use controls::{
 };
 pub use dialog::{
     ContextMenuAction, OarChatDialogBannerTone, OarChatDialogIconTone, oarchat_confirm_dialog,
-    oarchat_dialog, oarchat_dialog_banner, oarchat_dialog_esc_hint, oarchat_dialog_field,
-    oarchat_icon_badge, oarchat_modal_sheet, oarchat_rich_dialog, oarchat_rich_dialog_reactive,
+    oarchat_dialog, oarchat_dialog_banner, oarchat_dialog_dismissible, oarchat_dialog_esc_hint,
+    oarchat_dialog_field, oarchat_icon_badge, oarchat_modal_sheet, oarchat_rich_dialog,
+    oarchat_rich_dialog_reactive,
 };
 pub use fonts::register_oarchat_fonts;
 pub use icons::{TideIcon, google_brand_mark, oarchat_brand_mark, tide_icon};
@@ -51,9 +53,10 @@ pub use sheet_menu::{
 pub use toast::{tide_toast_reactive, tide_toast_reactive_for_viewport, tide_toast_view};
 pub use viewport_profile::{
     FoldGeometry, FoldPosture, FoldPostureKind, K_COMPACT_OVERLAY_BREAKPOINT,
-    K_COMPACT_SHELL_BREAKPOINT, K_DESKTOP_TOP_BAR_HEIGHT, K_EXPANDED_SHELL_BREAKPOINT,
-    K_FOLDABLE_DUAL_PANE_BREAKPOINT, K_MOBILE_SHELL_BREAKPOINT, K_MOBILE_TOP_BAR_HEIGHT,
-    K_PHONE_LANDSCAPE_MAX_HEIGHT, K_THREE_PANE_BREAKPOINT, ShellSizeClass, VerticalBarSide,
-    ViewportProfile, WindowChromeInsets, WindowControlsSide,
+    K_COMPACT_SHELL_BREAKPOINT, K_DESKTOP_COMPACT_FALLBACK_WIDTH, K_DESKTOP_MIN_WINDOW_HEIGHT,
+    K_DESKTOP_MIN_WINDOW_WIDTH, K_DESKTOP_SIDEBAR_DRAWER_BREAKPOINT, K_DESKTOP_TOP_BAR_HEIGHT,
+    K_EXPANDED_SHELL_BREAKPOINT, K_FOLDABLE_DUAL_PANE_BREAKPOINT, K_MOBILE_SHELL_BREAKPOINT,
+    K_MOBILE_TOP_BAR_HEIGHT, K_PHONE_LANDSCAPE_MAX_HEIGHT, K_THREE_PANE_BREAKPOINT, ShellSizeClass,
+    VerticalBarSide, ViewportProfile, WindowChromeInsets, WindowControlsSide,
 };
 pub use zoomable_viewport::ZoomViewportState;

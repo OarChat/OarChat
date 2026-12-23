@@ -12,7 +12,7 @@ use crate::message_stream::{
 use crate::pinned_view::{render_att_thumb, resolve_pinned_sender_title};
 use crate::state::{
     ActiveOverlay as Ov, ChatMessageItem, ClientStore, RailView as RV, RightPanel as RP,
-    reactive_avatar,
+    reactive_user_avatar,
 };
 use crate::{
     with_icon_btn_feedback, with_icon_btn_feedback_store, with_row_press_feedback,
@@ -20,11 +20,11 @@ use crate::{
 };
 use chrono::{DateTime, Local, Utc};
 use nsh_core::ScrollbarSetting;
-use nsh_core::element::{ClipboardWrite, ElementRef};
+use nsh_core::element::ElementRef;
 use nsh_core::prelude::*;
 use oarchat_i18n::formatters::format_local_short_datetime;
 use oarchat_markdown::{InlineNode, MarkdownBlock, ParsedMessageContent};
-use oarchat_theme::{OpsToastTone, TideMotion as M, TideRadius as R, TideTypography as T};
+use oarchat_theme::{TideMotion as M, TideRadius as R, TideTypography as T};
 use oarchat_ui::{
     BottomSheetSpec, ContextMenuGroup, ContextMenuRow, ContextMenuSpec, K_MOBILE_TOP_BAR_HEIGHT,
     OarChatButtonVariant as BVar, PopoverAnimGuard, SheetHeader, SheetRow,
@@ -57,14 +57,7 @@ fn center_v(v: View) -> View {
 }
 
 pub(crate) fn copy_clip(store: ClientStore, val: String) {
-    crate::live_api::spawn_app(async move {
-        let res = set_clipboard_text(val).await;
-        if matches!(res, ClipboardWrite::Failed) {
-            store.show_toast(store.tr("toastCopyFailed"), OpsToastTone::Warning);
-        } else {
-            store.show_toast(store.tr("toastCopiedClipboard"), OpsToastTone::Success);
-        }
-    });
+    store.copy_text_with_toast(val, store.tr("toastCopiedClipboard"));
 }
 
 fn write_inlines_plain(nodes: &[InlineNode], out: &mut String) {
@@ -418,19 +411,25 @@ pub(crate) fn resolve_sender_display(
                     .with_untracked(|idx| idx.by_name(msg.sender_name.trim()).cloned())
             })?
         });
-    let name = if !msg.sender_name.trim().is_empty() {
-        msg.sender_name.trim().to_string()
-    } else if let Some(ref m) = mem
+    let name = if let Some(ref m) = mem
         && !m.display_name.trim().is_empty()
+        && !msg.is_webhook
     {
         m.display_name.clone()
+    } else if !msg.sender_name.trim().is_empty() {
+        msg.sender_name.trim().to_string()
     } else {
         store.tr("member")
     };
-    let av = msg
-        .sender_avatar_url
-        .clone()
-        .or_else(|| mem.and_then(|m| m.avatar_url.clone()));
+    let av = if msg.is_webhook {
+        msg.sender_avatar_url.clone()
+    } else {
+        store.resolve_user_avatar_ref_untracked(
+            msg.sender_id,
+            &name,
+            msg.sender_avatar_url.as_deref(),
+        )
+    };
     (name, av)
 }
 
@@ -459,8 +458,9 @@ pub(crate) fn render_sender_avatar(
             .member_index_memo
             .with_untracked(|idx| idx.by_name(sender_name).map(|m| m.id))
     });
-    view().flex_shrink_0().child(reactive_avatar(
+    view().flex_shrink_0().child(reactive_user_avatar(
         store,
+        uid,
         sender_name,
         avatar_url,
         size,
@@ -475,15 +475,16 @@ fn open_mention_item(store: ClientStore, channel_id: Uuid, message_id: Uuid) {
     store.jump_to_message(channel_id, message_id);
 }
 
-fn open_mention_thread(store: ClientStore, channel_id: Uuid, root_or_msg_id: Uuid) {
+fn open_mention_thread(store: ClientStore, channel_id: Uuid, root_id: Uuid, message_id: Uuid) {
     store.trigger_haptic(nsh_core::Haptic::Selection);
-    store.overlay.set(None);
-    store.rail_view.set(RV::Home);
-    store.select_channel(channel_id);
-    if store.viewport_flags_memo.get_untracked().is_compact_shell {
-        store.mobile_chat_open.set(true);
-    }
-    store.open_thread(root_or_msg_id);
+    // Delegate through `jump_to_message(channel_id, root_id)` so historical thread roots not
+    // yet resident in RAM are fetched via jump context before opening the thread drawer.
+    store.jump_to_message(channel_id, root_id);
+    batch(|| {
+        store.open_thread(root_id);
+        store.thread_scroll_to_message_request.set(Some(message_id));
+        store.trigger_message_highlight(message_id);
+    });
 }
 
 /// Exact Flutter `OarChatFilterChip` visual styling (`accent_soft` / `accent_border` / `accent`
@@ -889,8 +890,9 @@ fn render_mention_meta_row(store: ClientStore, msg: &ChatMessageItem) -> Option<
         let cid = msg.channel_id;
         let root_id = msg.parent_id.unwrap_or(msg.id);
         let lbl = store.tr_plural("replyCount", msg.reply_count as i64, &[]);
+        let mid = msg.id;
         ui_pressable(&format!("mention-replies-{}", msg.id), move || {
-            open_mention_thread(store, cid, root_id);
+            open_mention_thread(store, cid, root_id, mid);
         })
         .h(px(26.0))
         .px(px(7.0))
@@ -1000,7 +1002,7 @@ fn desktop_mention_context_menu(
             store.tr("replyInThread"),
             move || {
                 close();
-                open_mention_thread(store, cid, root_id);
+                open_mention_thread(store, cid, root_id, mid);
             },
         )
         .with_shortcut("T"),
@@ -1029,7 +1031,10 @@ fn desktop_mention_context_menu(
         .offset(Points(4.0))
         .margin(Points(8.0))
         .on_press_outside(move |_: &Point<Points>| close())
-        .on_cancel(move |_: &()| close())
+        .on_cancel(move |_: &()| {
+            store.mark_escape_consumed();
+            close();
+        })
         .child(menu)
 }
 
@@ -1039,6 +1044,7 @@ fn render_desktop_mention_row(
     open_ctx: Signal<Option<Uuid>>,
     ctx_anim: PopoverAnimGuard<Uuid>,
     now: DateTime<Utc>,
+    hover_gate: crate::message_stream::StreamHoverGate,
 ) -> View {
     let hovered: Signal<bool> = signal(false);
     let (mid, cid) = (msg.id, msg.channel_id);
@@ -1213,7 +1219,7 @@ fn render_desktop_mention_row(
             }
         })
         .transition_opacity()
-        .duration(move || M::duration(M::HOVER_BAR_MS, store.viewport.get().reduce_motion))
+        .duration(move || M::duration(M::HOVER_BAR_MS, store.reduce_motion_memo.get()))
         .ease_out()
         .on_press(|_: &()| {})
         .child(pill_btn(
@@ -1228,7 +1234,7 @@ fn render_desktop_mention_row(
             I::Chat,
             Some(store.tr("mentionsReplyShort")),
             store.tr("replyInThread"),
-            Box::new(move || open_mention_thread(store, cid, root_id)),
+            Box::new(move || open_mention_thread(store, cid, root_id, mid)),
         ));
     if is_unread {
         hover_bar = hover_bar.child(pill_btn(
@@ -1294,7 +1300,8 @@ fn render_desktop_mention_row(
     .child(ctx_row)
     .child(main_row);
 
-    view()
+    #[allow(unused_mut)]
+    let mut card = view()
         .relative()
         .w_full()
         .rounded(px(R::LG))
@@ -1311,12 +1318,23 @@ fn render_desktop_mention_row(
         })
         .overflow_hidden()
         .hover(|s| s.bg(P::subtle()))
-        .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
-        .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
+        .on_mouse_enter(move |_: &MouseEvent| hover_gate.enter_item(mid, hovered))
+        .on_mouse_leave(move |_: &MouseEvent| hover_gate.leave_item(mid, hovered))
         .child(unread_rail)
         .child(press_body)
         .child(hover_bar)
-        .child(ctx_pop)
+        .child(ctx_pop);
+    #[cfg(target_arch = "wasm32")]
+    {
+        card = card.pointer_events(move || {
+            if hover_gate.suppress_pointer_active() && open_ctx.get() != Some(mid) {
+                nsh_core::PointerEvents::None
+            } else {
+                nsh_core::PointerEvents::Auto
+            }
+        });
+    }
+    card
 }
 
 fn render_mobile_mention_card(
@@ -1558,7 +1576,7 @@ pub(crate) fn overlay_mention_action_sheet(store: ClientStore, message_id: Uuid)
             move || {
                 store.trigger_haptic(nsh_core::Haptic::Selection);
                 close();
-                open_mention_thread(store, cid, root_id);
+                open_mention_thread(store, cid, root_id, message_id);
             },
         ),
     ];
@@ -1617,7 +1635,7 @@ pub(crate) fn overlay_mention_action_sheet(store: ClientStore, message_id: Uuid)
         spec,
         vp,
         move || {
-            let c = store.viewport.get().chrome;
+            let c = store.viewport_chrome_memo.get();
             (c.safe_left, c.safe_right, c.safe_bottom)
         },
         close,
@@ -1789,10 +1807,10 @@ pub fn desktop_mentions_view(store: ClientStore) -> View {
             .child(left)
             .child(right);
         if compact {
-            bar.h(move || px(K_MOBILE_TOP_BAR_HEIGHT + store.viewport.get().chrome.safe_top))
-                .pt(move || px(store.viewport.get().chrome.safe_top))
-                .pl(move || px(4.0 + store.viewport.get().chrome.safe_left))
-                .pr(move || px(6.0 + store.viewport.get().chrome.safe_right))
+            bar.h(move || px(K_MOBILE_TOP_BAR_HEIGHT + store.viewport_chrome_memo.get().safe_top))
+                .pt(move || px(store.viewport_chrome_memo.get().safe_top))
+                .pl(move || px(4.0 + store.viewport_chrome_memo.get().safe_left))
+                .pr(move || px(6.0 + store.viewport_chrome_memo.get().safe_right))
         } else {
             bar.h(px(52.0)).px(px(20.0)).window_drag(true)
         }
@@ -1939,10 +1957,10 @@ pub fn desktop_mentions_view(store: ClientStore) -> View {
                 let mut stack = ui_col(10.0)
                     .test_id("mentions-mobile-list")
                     .w_full()
-                    .pl(move || px(16.0 + store.viewport.get().chrome.safe_left))
-                    .pr(move || px(16.0 + store.viewport.get().chrome.safe_right))
+                    .pl(move || px(16.0 + store.viewport_chrome_memo.get().safe_left))
+                    .pr(move || px(16.0 + store.viewport_chrome_memo.get().safe_right))
                     .pt(px(10.0))
-                    .pb(move || px(16.0 + store.viewport.get().chrome.safe_bottom));
+                    .pb(move || px(16.0 + store.viewport_chrome_memo.get().safe_bottom));
                 let mut last_group = String::new();
                 for item in items.iter() {
                     let grp =
@@ -1960,6 +1978,8 @@ pub fn desktop_mentions_view(store: ClientStore) -> View {
                     .child(stack)
                     .into_element();
             }
+            let hover_gate =
+                crate::message_stream::StreamHoverGate::new(nsh_core::prelude::Owner::current());
             let items_c = items.clone();
             if items.len() > 24 {
                 let items_k = items.clone();
@@ -1980,7 +2000,7 @@ pub fn desktop_mentions_view(store: ClientStore) -> View {
                             cell = cell.child(render_time_group_header(grp, true));
                         }
                         cell = cell.child(render_desktop_mention_row(
-                            store, m, open_ctx, ctx_anim, now,
+                            store, m, open_ctx, ctx_anim, now, hover_gate,
                         ));
                         view().w_full().px(px(24.0)).items_center().child(cell)
                     })
@@ -1988,6 +2008,9 @@ pub fn desktop_mentions_view(store: ClientStore) -> View {
                 .key_at(move |i| items_k.get(i).map_or_else(Uuid::nil, |m| m.id))
                 .estimated_item_size(px(108.0))
                 .bounces(false)
+                .on_scroll(move |ev: &ScrollEvent| {
+                    hover_gate.on_scroll_offset(ev.offset.y.0);
+                })
                 .size_full();
                 view()
                     .test_id("mentions-desktop-list")
@@ -2013,6 +2036,7 @@ pub fn desktop_mentions_view(store: ClientStore) -> View {
                         open_ctx,
                         ctx_anim,
                         now,
+                        hover_gate,
                     ));
                 }
                 let outer = view()
@@ -2025,6 +2049,9 @@ pub fn desktop_mentions_view(store: ClientStore) -> View {
                 scroll()
                     .size_full()
                     .bounces(false)
+                    .on_scroll(move |ev: &ScrollEvent| {
+                        hover_gate.on_scroll_offset(ev.offset.y.0);
+                    })
                     .child(outer)
                     .into_element()
             }
@@ -2102,8 +2129,8 @@ pub fn mobile_mentions_tab_view(store: ClientStore) -> View {
         ui_row(8.0)
             .test_id("mobile-mentions-filters")
             .w_full()
-            .pl(move || px(16.0 + store.viewport.get().chrome.safe_left))
-            .pr(move || px(14.0 + store.viewport.get().chrome.safe_right))
+            .pl(move || px(16.0 + store.viewport_chrome_memo.get().safe_left))
+            .pr(move || px(14.0 + store.viewport_chrome_memo.get().safe_right))
             .pb(px(4.0))
             .justify_between()
             .child(
@@ -2156,14 +2183,14 @@ pub fn mobile_mentions_tab_view(store: ClientStore) -> View {
             let mut stack = ui_col(10.0)
                 .test_id("mentions-mobile-list")
                 .w_full()
-                .pl(move || px(16.0 + store.viewport.get().chrome.safe_left))
-                .pr(move || px(16.0 + store.viewport.get().chrome.safe_right))
+                .pl(move || px(16.0 + store.viewport_chrome_memo.get().safe_left))
+                .pr(move || px(16.0 + store.viewport_chrome_memo.get().safe_right))
                 .pt(px(2.0))
                 .pb(move || {
                     px(if keyboard_height().0 > 0.5 {
                         16.0
                     } else {
-                        56.0 + store.viewport.get().chrome.safe_bottom.max(10.0) + 18.0
+                        56.0 + store.viewport_chrome_memo.get().safe_bottom.max(10.0) + 18.0
                     })
                 });
             let mut last_group = String::new();

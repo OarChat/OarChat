@@ -2243,12 +2243,25 @@ async fn oauth_admission_and_disable_override_plus_bootstrap_idempotency_and_str
     assert_eq!(blocked_body["code"], "email_domain_blocked");
 
     // --- High-Risk #5 HTTP enforcement: CIDR allowlist fails closed even when empty (loopback-only) ---
-    // Missing X-Forwarded-For (peer_ip == None under trust_proxy_headers=true) MUST be 403 even with empty admin_allowed_cidrs!
+    // Direct connection from trusted loopback peer (127.0.0.1) without forwarding headers keeps peer_ip=127.0.0.1 (allowed when empty = loopback-only),
+    // while malformed X-Forwarded-For (peer_ip == None under trust_proxy_headers=true) MUST fail closed (403) even with empty admin_allowed_cidrs!
     assert_eq!(
         owner
             .http
             .get(format!("{}/ops/v1/overview", harness.admin_base))
             .header("Cookie", &owner.cookie)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        owner
+            .http
+            .get(format!("{}/ops/v1/overview", harness.admin_base))
+            .header("Cookie", &owner.cookie)
+            .header("X-Forwarded-For", "invalid-ip")
             .send()
             .await
             .unwrap()
@@ -2306,12 +2319,25 @@ async fn oauth_admission_and_disable_override_plus_bootstrap_idempotency_and_str
         StatusCode::OK
     );
 
-    // Missing X-Forwarded-For (peer_ip == None under trust_proxy_headers=true) MUST be 403!
+    // Direct loopback without X-Forwarded-For (peer_ip == 127.0.0.1, outside 10.88.0.0/24)
+    // and malformed X-Forwarded-For (peer_ip == None) MUST both be 403!
     assert_eq!(
         owner
             .http
             .get(format!("{}/ops/v1/overview", harness.admin_base))
             .header("Cookie", &owner.cookie)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        owner
+            .http
+            .get(format!("{}/ops/v1/overview", harness.admin_base))
+            .header("Cookie", &owner.cookie)
+            .header("X-Forwarded-For", "invalid-ip")
             .send()
             .await
             .unwrap()
@@ -7374,7 +7400,8 @@ async fn ocr_round2_null_peer_ip_lockout_gc_lease_metrics_and_nullable_quota_ove
     .await;
     let http = reqwest::Client::new();
 
-    // --- High #1: `peer_ip == None` (TRUST_PROXY_HEADERS=true without X-Forwarded-For) MUST fail closed (403) even when `admin_allowed_cidrs` is empty,
+    // --- High #1: Direct trusted loopback without forwarding headers preserves peer_ip=127.0.0.1 (allowed under empty=loopback-only),
+    // while `peer_ip == None` (malformed X-Forwarded-For under TRUST_PROXY_HEADERS=true) MUST fail closed (403) even when `admin_allowed_cidrs` is empty,
     // and saving/rolling back a CIDR list that excludes the current admin IP MUST fail with `admin_cidr_self_lockout`! ---
     assert_eq!(
         http.get(format!("{}/ops/v1/config", harness.admin_base))
@@ -7383,8 +7410,19 @@ async fn ocr_round2_null_peer_ip_lockout_gc_lease_metrics_and_nullable_quota_ove
             .await
             .unwrap()
             .status(),
+        StatusCode::OK,
+        "direct trusted loopback peer without forwarding headers preserves 127.0.0.1 under empty loopback-only allowlist"
+    );
+    assert_eq!(
+        http.get(format!("{}/ops/v1/config", harness.admin_base))
+            .header("cookie", &owner.cookie)
+            .header("x-forwarded-for", "invalid-ip")
+            .send()
+            .await
+            .unwrap()
+            .status(),
         StatusCode::FORBIDDEN,
-        "missing X-Forwarded-For under trust_proxy_headers=true must fail closed even when admin_allowed_cidrs is empty"
+        "malformed X-Forwarded-For (peer_ip == None) under trust_proxy_headers=true must fail closed even when admin_allowed_cidrs is empty"
     );
     let cfg0: Value = owner.get("/ops/v1/config").await.json().await.unwrap();
     let mut ops_self_non_empty = cfg0["domains"]["ops_self"]["config_public"].clone();

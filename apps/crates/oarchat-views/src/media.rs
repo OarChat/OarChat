@@ -5,6 +5,28 @@ use std::fmt::Write as _;
 
 const MAX_DIM: u32 = 8192;
 const MAX_PX: usize = 33_554_432;
+const WASM_SYNC_FALLBACK_MAX_BYTES: usize = 4 * 1024 * 1024;
+const WASM_SYNC_FALLBACK_MAX_DIM: u32 = 2048;
+const WASM_SYNC_FALLBACK_MAX_PX: usize = 4_194_304;
+
+/// Enforces tight byte and dimension bounds on the `wasm32` synchronous non-PNG fallback
+/// decode path (when `createImageBitmap` is unavailable) so large JPEG/WebP images cannot
+/// stall the single-threaded Web main loop or exhaust WASM linear memory.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) fn check_wasm_sync_fallback_bounds(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.is_empty() || bytes.len() > WASM_SYNC_FALLBACK_MAX_BYTES {
+        return None;
+    }
+    let (w, h) = probe_image_dimensions(bytes)?;
+    let (wu, hu) = (u32::try_from(w).ok()?, u32::try_from(h).ok()?);
+    let px = (wu as usize).checked_mul(hu as usize)?;
+    (wu > 0
+        && hu > 0
+        && wu <= WASM_SYNC_FALLBACK_MAX_DIM
+        && hu <= WASM_SYNC_FALLBACK_MAX_DIM
+        && px <= WASM_SYNC_FALLBACK_MAX_PX)
+        .then_some((wu, hu))
+}
 
 macro_rules! media_fns {
     ($($vis:vis fn $n:ident($($a:tt)*) -> $r:ty => $b:expr;)*) => { $($vis fn $n($($a)*) -> $r { $b })* };
@@ -29,6 +51,54 @@ media_fns! {
         let _ = write!(out, "data:{mime};base64,");
         BASE64_STD.encode_string(bytes, &mut out);
         out
+    };
+    pub fn decode_image_data_uri(uri: &str) -> Option<(Vec<u8>, String)> => {
+        let (hdr, b64) = uri.split_once(',')?;
+        let hdr_lower = hdr.trim().to_ascii_lowercase();
+        if !hdr_lower.ends_with(";base64") {
+            return None;
+        }
+        let mime = hdr_lower
+            .strip_prefix("data:")
+            .and_then(|s| s.split(';').next())?
+            .trim();
+        if !matches!(
+            mime,
+            "image/png"
+                | "image/jpeg"
+                | "image/jpg"
+                | "image/gif"
+                | "image/webp"
+                | "image/bmp"
+                | "image/tiff"
+        ) {
+            return None;
+        }
+        let bytes = BASE64_STD.decode(b64.trim()).ok()?;
+        let verified = oarchat_ui::detect_safe_raster_image_mime(&bytes)?;
+        Some((bytes, verified.to_string()))
+    };
+    // Prepares raw image bytes for system clipboard pasting: strictly verifies raster
+    // magic bytes (never trusting caller-provided MIME) and, on native targets, transcodes
+    // WebP payloads to universal PNG off-thread. On `wasm32`, NSH's `writeClipboardImage`
+    // converts WebP/JPEG via async browser `createImageBitmap` + `OffscreenCanvas`, keeping
+    // the single-threaded Web frame budget <= 4ms.
+    pub fn normalize_clipboard_image_bytes(
+        bytes: Vec<u8>,
+        _fallback_mime: &str,
+    ) -> Option<(Vec<u8>, &'static str)> => {
+        if bytes.is_empty() {
+            return None;
+        }
+        let detected = oarchat_ui::detect_safe_raster_image_mime(&bytes)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if detected == "image/webp"
+            && let Some((w, h, rgba)) = decode_webp_rgba(&bytes)
+            && let Some(png) = encode_png(w, h, &rgba, (w as usize).saturating_mul(h as usize) * 2)
+        {
+            return Some((png, "image/png"));
+        }
+        Some((bytes, detected))
     };
 }
 
@@ -438,12 +508,24 @@ pub fn detect_mime_from_magic_bytes(bytes: &[u8]) -> Option<&'static str> {
             b"mif1" | b"msf1" | b"heif" => Some("image/heif"),
             b"avif" | b"avis" => Some("image/avif"),
             b"qt  " => Some("video/quicktime"),
-            b"M4A " => Some("audio/mp4"),
-            b"isom" | b"iso2" | b"mp41" | b"mp42" | b"M4V " | b"avc1" | b"3gp4" | b"3gp5" => {
-                Some("video/mp4")
-            }
+            b"M4A " | b"M4B " => Some("audio/mp4"),
+            b"3g2a" | b"3g2b" | b"3g2c" => Some("video/3gpp2"),
+            b"isom" | b"iso2" | b"iso5" | b"iso6" | b"mp41" | b"mp42" | b"mp71" | b"M4V "
+            | b"M4VH" | b"M4VP" | b"f4v " | b"avc1" | b"hev1" | b"hvc1" | b"dash" | b"msdh"
+            | b"msix" | b"3gp4" | b"3gp5" | b"3gp6" => Some("video/mp4"),
             _ => None,
         };
+    }
+    if bytes.len() >= 4 && bytes.starts_with(b"FLV\x01") {
+        return Some("video/x-flv");
+    }
+    if bytes.len() >= 16
+        && bytes.starts_with(&[
+            0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62,
+            0xCE, 0x6C,
+        ])
+    {
+        return Some("video/x-ms-wmv");
     }
     if bytes.len() >= 4 && bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
         let head = &bytes[..bytes.len().min(64)];
@@ -500,6 +582,9 @@ pub fn mime_for_extension(ext_raw: &str) -> Option<&'static str> {
         "mpg" | "mpeg" => Some("video/mpeg"),
         "flv" => Some("video/x-flv"),
         "3gp" => Some("video/3gpp"),
+        "3g2" => Some("video/3gpp2"),
+        "mts" | "m2ts" => Some("video/mp2t"),
+        "ogv" => Some("video/ogg"),
         "mp3" => Some("audio/mpeg"),
         "wav" => Some("audio/wav"),
         "m4a" | "m4r" => Some("audio/mp4"),
@@ -570,6 +655,13 @@ pub fn extension_for_mime(mime: &str) -> Option<&'static str> {
         "video/webm" => Some("webm"),
         "video/x-matroska" => Some("mkv"),
         "video/x-msvideo" => Some("avi"),
+        "video/x-ms-wmv" => Some("wmv"),
+        "video/mpeg" => Some("mpg"),
+        "video/x-flv" => Some("flv"),
+        "video/3gpp" => Some("3gp"),
+        "video/3gpp2" => Some("3g2"),
+        "video/mp2t" => Some("mts"),
+        "video/ogg" => Some("ogv"),
         "audio/mpeg" => Some("mp3"),
         "audio/wav" => Some("wav"),
         "audio/mp4" => Some("m4a"),
@@ -585,17 +677,33 @@ pub fn extension_for_mime(mime: &str) -> Option<&'static str> {
     }
 }
 
+fn is_valid_upload_mime(mime: &str) -> bool {
+    let tok = |p: &str| {
+        !p.is_empty()
+            && p.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&b))
+    };
+    mime.len() <= 128
+        && mime
+            .split_once('/')
+            .is_some_and(|(k, s)| !s.contains('/') && tok(k) && tok(s))
+}
+
 pub fn normalize_upload_mime(declared: &str, filename: &str, bytes: &[u8]) -> String {
-    let decl = declared
+    let decl_raw = declared
         .split(';')
         .next()
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    let decl = if decl == "image/jpg" {
-        "image/jpeg".to_string()
-    } else {
-        decl
+    let decl = match decl_raw.as_str() {
+        "image/jpg" | "image/pjpeg" => "image/jpeg".to_string(),
+        "video/x-m4v" => "video/mp4".to_string(),
+        "audio/x-m4a" => "audio/mp4".to_string(),
+        "audio/x-wav" => "audio/wav".to_string(),
+        "audio/mp3" => "audio/mpeg".to_string(),
+        "application/x-zip-compressed" => "application/zip".to_string(),
+        _ => decl_raw,
     };
     let ext = filename
         .rsplit_once('.')
@@ -612,10 +720,18 @@ pub fn normalize_upload_mime(declared: &str, filename: &str, bytes: &[u8]) -> St
     {
         return ext_m.to_string();
     }
+    // Preserve `.ogv` video extension when OggS magic header is detected.
+    if sniffed == Some("audio/ogg") && by_ext == Some("video/ogg") {
+        return "video/ogg".to_string();
+    }
     if let Some(m) = sniffed {
         return m.to_string();
     }
-    if !decl.is_empty() && decl != "application/octet-stream" {
+    if !decl.is_empty()
+        && decl != "application/octet-stream"
+        && decl != "binary/octet-stream"
+        && is_valid_upload_mime(&decl)
+    {
         return decl;
     }
     if let Some(m) = by_ext {
@@ -1438,7 +1554,15 @@ mod web_avatar {
         let (w, h, raw) = if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
             decode_png_rgba_cooperative(bytes, &perf, &mut t0).await?
         } else {
-            decode_avatar_rgba(bytes)?
+            check_wasm_sync_fallback_bounds(bytes)?;
+            let (dw, dh, drgba) = decode_avatar_rgba(bytes)?;
+            if dw > WASM_SYNC_FALLBACK_MAX_DIM
+                || dh > WASM_SYNC_FALLBACK_MAX_DIM
+                || (dw as usize).saturating_mul(dh as usize) > WASM_SYNC_FALLBACK_MAX_PX
+            {
+                return None;
+            }
+            (dw, dh, drgba)
         };
         yield_if_over_budget(&perf, &mut t0).await;
         let crop = compute_rotated_crop_box(w, h, zoom, pan_x, pan_y, quarter_turns)?;
@@ -1665,6 +1789,23 @@ mod tests {
             detect_mime_from_magic_bytes(b"\x00\x00\x00\x14ftypqt  "),
             Some("video/quicktime")
         );
+        for (hdr, expected) in [
+            (&b"\x00\x00\x00\x18ftypiso5"[..], "video/mp4"),
+            (&b"\x00\x00\x00\x18ftyphvc1"[..], "video/mp4"),
+            (&b"\x00\x00\x00\x18ftyphev1"[..], "video/mp4"),
+            (&b"\x00\x00\x00\x18ftyp3gp6"[..], "video/mp4"),
+            (&b"\x00\x00\x00\x18ftyp3g2a"[..], "video/3gpp2"),
+            (&b"FLV\x01\x05\x00\x00\x00\x09"[..], "video/x-flv"),
+            (
+                &[
+                    0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00,
+                    0x62, 0xCE, 0x6C,
+                ][..],
+                "video/x-ms-wmv",
+            ),
+        ] {
+            assert_eq!(detect_mime_from_magic_bytes(hdr), Some(expected));
+        }
         assert_eq!(
             detect_mime_from_magic_bytes(b"%PDF-1.7\n"),
             Some("application/pdf")
@@ -1672,6 +1813,38 @@ mod tests {
         assert_eq!(
             normalize_upload_mime("application/octet-stream", "clip.mp4", b""),
             "video/mp4"
+        );
+        assert_eq!(
+            normalize_upload_mime("binary/octet-stream", "cam.mts", b""),
+            "video/mp2t"
+        );
+        assert_eq!(
+            normalize_upload_mime("application/octet-stream", "app.ts", b""),
+            "text/typescript"
+        );
+        assert_eq!(
+            normalize_upload_mime("video/x-m4v", "movie.m4v", b""),
+            "video/mp4"
+        );
+        assert_eq!(
+            normalize_upload_mime("image/pjpeg", "photo.jpg", b""),
+            "image/jpeg"
+        );
+        assert_eq!(
+            normalize_upload_mime("audio/x-m4a", "voice.m4a", b""),
+            "audio/mp4"
+        );
+        assert_eq!(
+            normalize_upload_mime("application/octet-stream", "clip.ogv", b"OggS\x00\x02"),
+            "video/ogg"
+        );
+        assert_eq!(
+            normalize_upload_mime("invalid mime\r\n", "clip.webm", b""),
+            "video/webm"
+        );
+        assert_eq!(
+            normalize_upload_mime("not-a-mime", "unknown.xyz", b""),
+            "application/octet-stream"
         );
         assert_eq!(
             normalize_upload_mime("", "deck.mov", b""),
@@ -1830,5 +2003,47 @@ mod tests {
         // 90 deg CW: top row (red) becomes right column (x=1), bottom row (blue) becomes left column (x=0).
         assert_eq!(&rot[0..4], &[0, 0, 255, 255]);
         assert_eq!(&rot[4..8], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn u15_wasm_sync_fallback_bounds_rejects_oversized_bytes_and_dims() {
+        let jpg = include_bytes!("../../oarchat-ui/assets/ui/avatar-su.jpg");
+        assert!(
+            check_wasm_sync_fallback_bounds(jpg).is_some(),
+            "small valid JPEG must pass wasm sync fallback bounds"
+        );
+        assert!(check_wasm_sync_fallback_bounds(&[]).is_none());
+
+        // Minimal PNG header (IHDR) helper for boundary dimension checks.
+        let fake_png_hdr = |w: u32, h: u32| -> Vec<u8> {
+            let mut b = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+            b.extend_from_slice(&13u32.to_be_bytes());
+            b.extend_from_slice(b"IHDR");
+            b.extend_from_slice(&w.to_be_bytes());
+            b.extend_from_slice(&h.to_be_bytes());
+            b.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+            b
+        };
+        assert_eq!(
+            check_wasm_sync_fallback_bounds(&fake_png_hdr(2048, 2048)),
+            Some((2048, 2048))
+        );
+        assert_eq!(
+            check_wasm_sync_fallback_bounds(&fake_png_hdr(2049, 100)),
+            None,
+            "width > 2048 must be rejected on wasm sync fallback path"
+        );
+        assert_eq!(
+            check_wasm_sync_fallback_bounds(&fake_png_hdr(100, 2049)),
+            None,
+            "height > 2048 must be rejected on wasm sync fallback path"
+        );
+        let mut oversized = fake_png_hdr(64, 64);
+        oversized.resize(WASM_SYNC_FALLBACK_MAX_BYTES + 1, 0);
+        assert_eq!(
+            check_wasm_sync_fallback_bounds(&oversized),
+            None,
+            "payload > 4 MiB must be rejected on wasm sync fallback path"
+        );
     }
 }

@@ -11,8 +11,8 @@ use std::sync::Arc;
 
 const WEB_SOURCE_FINGERPRINT_KEY: &str = "__source_fingerprint__";
 
-const WEB_CLIENT_CSP_PROD: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' blob: data: https:; media-src 'self' blob: https:; font-src 'self' data:; connect-src 'self' wss: https:; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'";
-const WEB_CLIENT_CSP_DEV: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' blob: data: http: https:; media-src 'self' blob: http: https:; font-src 'self' data:; connect-src 'self' ws: wss: http: https:; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'";
+const WEB_CLIENT_CSP_PROD: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' blob: data: https:; media-src 'self' blob: data: https:; font-src 'self' data:; connect-src 'self' wss: https:; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'";
+const WEB_CLIENT_CSP_DEV: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' blob: data: http: https:; media-src 'self' blob: data: http: https:; font-src 'self' data:; connect-src 'self' ws: wss: http: https:; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'";
 
 #[derive(Debug, Clone)]
 struct ValidatedAsset {
@@ -179,8 +179,15 @@ pub(crate) fn accepts_brotli(headers: &HeaderMap) -> bool {
 
 impl WebClientBundle {
     pub fn discover_and_load(configured_dir: Option<&Path>) -> Option<Arc<Self>> {
+        Self::discover_and_load_for_env(configured_dir, "production")
+    }
+
+    pub fn discover_and_load_for_env(
+        configured_dir: Option<&Path>,
+        app_env: &str,
+    ) -> Option<Arc<Self>> {
         if let Some(explicit) = configured_dir {
-            match Self::load_from_dir(explicit) {
+            match Self::load_from_dir_for_env(explicit, app_env) {
                 Ok(bundle) => {
                     tracing::info!(
                         dir = %bundle.root_dir.display(),
@@ -205,7 +212,7 @@ impl WebClientBundle {
             Path::new("assets/web_client_dist"),
         ] {
             if candidate.join("index.html").is_file() {
-                match Self::load_from_dir(candidate) {
+                match Self::load_from_dir_for_env(candidate, app_env) {
                     Ok(bundle) => {
                         tracing::info!(
                             dir = %bundle.root_dir.display(),
@@ -228,6 +235,19 @@ impl WebClientBundle {
     }
 
     pub fn load_from_dir(dir: &Path) -> anyhow::Result<Self> {
+        Self::load_from_dir_with_manifest_policy(dir, true)
+    }
+
+    pub fn load_from_dir_for_env(dir: &Path, app_env: &str) -> anyhow::Result<Self> {
+        // Fail closed unless running in explicit local development mode.
+        let require_manifest = app_env != "development";
+        Self::load_from_dir_with_manifest_policy(dir, require_manifest)
+    }
+
+    fn load_from_dir_with_manifest_policy(
+        dir: &Path,
+        require_manifest: bool,
+    ) -> anyhow::Result<Self> {
         let canonical_root = fs::canonicalize(dir)?;
         let index_path = canonical_root.join("index.html");
         anyhow::ensure!(
@@ -255,6 +275,16 @@ impl WebClientBundle {
             anyhow::ensure!(
                 expected == actual,
                 "web client bundle failed manifest.json SHA-256 verification"
+            );
+        } else if require_manifest {
+            anyhow::bail!(
+                "missing manifest.json in web client bundle {}",
+                canonical_root.display()
+            );
+        } else {
+            tracing::warn!(
+                dir = %canonical_root.display(),
+                "loading web client bundle without manifest.json in local development mode"
             );
         }
 
@@ -395,6 +425,7 @@ mod tests {
             .unwrap();
         assert!(csp.contains("script-src 'self' 'wasm-unsafe-eval'"));
         assert!(csp.contains("connect-src 'self' wss: https:"));
+        assert!(csp.contains("media-src 'self' blob: data: https:"));
         assert_eq!(
             idx.headers().get("x-robots-tag").unwrap(),
             "noindex, nofollow"
@@ -494,6 +525,20 @@ mod tests {
         )
         .unwrap();
         assert!(WebClientBundle::load_from_dir(dir).is_err());
+    }
+
+    #[test]
+    fn web_client_bundle_fails_closed_when_manifest_missing_outside_dev() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path();
+        fs::write(dir.join("index.html"), "<html>unverified</html>").unwrap();
+
+        assert!(WebClientBundle::load_from_dir(dir).is_err());
+        assert!(WebClientBundle::load_from_dir_for_env(dir, "production").is_err());
+        assert!(WebClientBundle::load_from_dir_for_env(dir, "staging").is_err());
+        assert!(WebClientBundle::load_from_dir_for_env(dir, "test").is_err());
+        assert!(WebClientBundle::load_from_dir_for_env(dir, "").is_err());
+        assert!(WebClientBundle::load_from_dir_for_env(dir, "development").is_ok());
     }
 
     #[tokio::test]

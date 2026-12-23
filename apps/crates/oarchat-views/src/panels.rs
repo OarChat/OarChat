@@ -6,7 +6,7 @@ use crate::state::{
     ActiveOverlay, AttachmentItem, ChannelCategoryItem, ChannelItem, ChannelParticipantItem,
     ChatMessageItem, ClientStore, ComposerEditorAction, ComposerScope, FifoSet, MediaVariant,
     MemberItem, MembersFilter, MobileTab, RailView, RightPanel, SearchCategory, SettingsSection,
-    WebhookItem, WorkspaceFileItem, WorkspaceInviteItem, reactive_avatar,
+    WebhookItem, WorkspaceFileItem, WorkspaceInviteItem, reactive_avatar, reactive_user_avatar,
 };
 use crate::{
     account_dialogs as acct, attachments as att, composer as cmp_mod, emoji_picker as epk,
@@ -30,9 +30,9 @@ use oarchat_ui::{
     TideIcon as Ic, ViewportProfile, WindowControlsSide, enter_command_palette, enter_dialog,
     enter_lightbox_content, enter_modal_sheet, enter_surface_fade, fade_backdrop, oarchat_badge,
     oarchat_bottom_sheet_overlay, oarchat_button, oarchat_confirm_dialog,
-    oarchat_context_menu_card, oarchat_dialog, oarchat_filter_chip, oarchat_input,
-    oarchat_sheet_inset_card, oarchat_switch_visual, oarchat_tooltip, skeleton_pulse,
-    tide_icon as ico, ui_card, ui_col, ui_divider, ui_pressable, ui_row, ui_txt,
+    oarchat_context_menu_card, oarchat_dialog, oarchat_dialog_dismissible, oarchat_filter_chip,
+    oarchat_input, oarchat_sheet_inset_card, oarchat_switch_visual, oarchat_tooltip,
+    skeleton_pulse, tide_icon as ico, ui_card, ui_col, ui_divider, ui_pressable, ui_row, ui_txt,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -162,28 +162,24 @@ fn half_pair(a: View, b: View) -> View {
     let u0 = ui_row(8.0).w_full().child(flex1().child(a));
     u0.child(flex1().child(b))
 }
-fn anchor_pop(r: &ElementRef, al: Align, dis: impl Act + Copy, card: View) -> Overlay {
+fn anchor_pop(s: S, r: &ElementRef, al: Align, dis: impl Act + Copy, card: View) -> Overlay {
     let u0 = overlay().anchor(r).placement(Placement::Bottom).align(al);
     let u0 = u0.offset(Points(4.0)).margin(Points(8.0));
     let u0 = u0.on_press_outside(move |_: &Point<Points>| dis());
-    u0.on_cancel(move |_: &()| dis()).child(card)
+    u0.on_cancel(move |_: &()| {
+        s.mark_escape_consumed();
+        dis();
+    })
+    .child(card)
 }
 pub(crate) fn open_safe_url(s: S, u: &str) {
-    if !u.is_empty() {
-        if oarchat_markdown::is_safe_link_url(u) {
-            let u = u.to_string();
-            spawn(async move {
-                let _ = open_url(u).await;
-            });
-        } else {
-            s.show_toast(s.tr("errLinkUnsupportedScheme"), Ot::Warning);
-        }
-    }
+    s.open_safe_external_url(u);
 }
 fn watch_resolved_url(s: S, fid: UId) -> Option<SS> {
     fid.and_then(|id| {
         s.resolved_file_urls
             .watch((id, MV::Original))
+            .or_else(|| s.resolved_avatar_urls.watch(id))
             .or_else(|| s.resolved_file_urls.watch((id, MV::Thumbnail)))
     })
 }
@@ -230,10 +226,10 @@ fn inspector_hdr(s: S, left: View, right: View) -> View {
             .test_id("right-inspector-header")
             .flex_shrink_0()
             .w_full()
-            .h(move || px(K_MOBILE_TOP_BAR_HEIGHT + s.viewport.get().chrome.safe_top))
-            .pt(move || px(s.viewport.get().chrome.safe_top))
-            .pl(move || px(4.0 + s.viewport.get().chrome.safe_left))
-            .pr(move || px(6.0 + s.viewport.get().chrome.safe_right))
+            .h(move || px(K_MOBILE_TOP_BAR_HEIGHT + s.viewport_chrome_memo.get().safe_top))
+            .pt(move || px(s.viewport_chrome_memo.get().safe_top))
+            .pl(move || px(4.0 + s.viewport_chrome_memo.get().safe_left))
+            .pr(move || px(6.0 + s.viewport_chrome_memo.get().safe_right))
             .bg(P::surface())
             .overflow_hidden()
             .border_b_1()
@@ -259,7 +255,7 @@ fn inspector_ft(s: S, body: View) -> View {
         .pt(px(12.0))
         .pl(move || {
             let sl = if compact {
-                s.viewport.get().chrome.safe_left
+                s.viewport_chrome_memo.get().safe_left
             } else {
                 0.0
             };
@@ -267,7 +263,7 @@ fn inspector_ft(s: S, body: View) -> View {
         })
         .pr(move || {
             let sr = if compact {
-                s.viewport.get().chrome.safe_right
+                s.viewport_chrome_memo.get().safe_right
             } else {
                 0.0
             };
@@ -276,7 +272,7 @@ fn inspector_ft(s: S, body: View) -> View {
     let u0 = u0.pb(move || {
         if compact {
             let kb = keyboard_height().0.max(0.0);
-            let sb = s.viewport.get().chrome.safe_bottom.max(0.0);
+            let sb = s.viewport_chrome_memo.get().safe_bottom.max(0.0);
             px(if kb > 0.0 { kb + 8.0 } else { 12.0 + sb })
         } else {
             px(12.0)
@@ -362,16 +358,41 @@ impl Cx {
         self.btn(id, lk, v, move || s.close_overlay())
     }
     fn dlg(self, id: &str, tk: K, sk: K, b: impl El, f: impl El) -> View {
+        let s = self.s;
+        let (q1, q0) = (s.t(tk), (!sk.is_empty()).then(|| s.t(sk)));
+        oarchat_dialog_dismissible(id, q1, q0, self.p, || true, move || s.close_overlay(), b, f)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn dlg_guarded(
+        self,
+        id: &str,
+        tk: K,
+        sk: K,
+        can_close: impl Fn() -> bool + 'static,
+        on_close: impl Act,
+        b: impl El,
+        f: impl El,
+    ) -> View {
+        let (q1, q0) = (self.s.t(tk), (!sk.is_empty()).then(|| self.s.t(sk)));
+        oarchat_dialog_dismissible(id, q1, q0, self.p, can_close, on_close, b, f)
+    }
+    fn dlg_locked(self, id: &str, tk: K, sk: K, b: impl El, f: impl El) -> View {
         let (q1, q0) = (self.s.t(tk), (!sk.is_empty()).then(|| self.s.t(sk)));
         oarchat_dialog(id, q1, q0, self.p, b, f)
     }
     fn pair(self, id1: &str, k1: K, id2: &str, k2: K, cb: impl Act) -> View {
         let u1 = self.btn(id2, k2, V::Primary, cb);
-        let u0 = ui_row(8.0).child(self.cbtn(id1, k1, V::Secondary));
+        let u0 = ui_row(8.0)
+            .flex_wrap()
+            .justify_end()
+            .child(self.cbtn(id1, k1, V::Secondary));
         u0.child(u1)
     }
     fn pair_cb(self, a: (&str, K, V), c1: impl Act, b: (&str, K, V), c2: impl Act) -> View {
-        let u2 = ui_row(8.0).child(self.btn(a.0, a.1, a.2, c1));
+        let u2 = ui_row(8.0)
+            .flex_wrap()
+            .justify_end()
+            .child(self.btn(a.0, a.1, a.2, c1));
         u2.child(self.btn(b.0, b.1, b.2, c2))
     }
     fn cfm(self, id: &str, ttl: impl StrR, msg: impl StrR, ok: K, cb: impl Act) -> View {
@@ -408,19 +429,10 @@ impl Cx {
     }
 }
 fn copy_toast(s: S, payload: String, ok_msg: String) {
-    spawn(async move {
-        let _ = set_clipboard_text(payload).await;
-    });
-    s.show_toast(ok_msg, Ot::Success);
+    s.copy_text_with_toast(payload, ok_msg);
 }
 fn copy_checked(s: S, payload: String, ok_msg: String) {
-    spawn(async move {
-        if matches!(set_clipboard_text(payload).await, ClipboardWrite::Failed) {
-            s.show_toast(s.tr("toastCopyFailed"), Ot::Warning);
-        } else {
-            s.show_toast(ok_msg, Ot::Success);
-        }
-    });
+    s.copy_text_with_toast(payload, ok_msg);
 }
 fn right_panel_close_btn(s: S) -> View {
     let (q0, q1) = (move || s.right_panel.set(RP::None), tc_px(s, 26.0, 44.0));
@@ -714,7 +726,7 @@ pub fn right_inspector_panel(s: ClientStore) -> View {
                 }
             })
             .window_drag(true);
-        u0.h(move || px(s.viewport.get().chrome.titlebar_height.max(32.0)))
+        u0.h(move || px(s.viewport_chrome_memo.get().titlebar_height.max(32.0)))
     };
     let sp = when(q1, q0);
     let prev_rp: Stored<RP> = stored(s.right_panel.get_untracked());
@@ -789,19 +801,46 @@ struct ThreadCardSnap {
     is_webhook: bool,
     reply_to: Option<crate::state::MessageQuoteItem>,
     body: String,
+    edited: bool,
+    pending_outbox: bool,
     attachments: Vec<AttachmentItem>,
+    created_at_minute: i64,
     time_str: String,
+}
+#[derive(Clone)]
+struct ThreadCardSnapRef(Arc<ThreadCardSnap>);
+impl PartialEq for ThreadCardSnapRef {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+    }
 }
 #[derive(Clone, PartialEq)]
 enum ThreadRowSnap {
-    Root(ThreadCardSnap),
+    Root(ThreadCardSnapRef),
     Divider(usize),
     LoadingSkeleton,
-    Reply(ThreadCardSnap),
+    Reply(ThreadCardSnapRef),
 }
 impl ThreadCardSnap {
-    fn from_msg(m: &Msg) -> Self {
-        Self {
+    #[inline]
+    fn matches_msg(&self, m: &Msg) -> bool {
+        self.stable_key == m.stable_key()
+            && self.channel_id == m.channel_id
+            && self.sender_id == m.sender_id
+            && self.is_webhook == m.is_webhook
+            && self.created_at_minute == m.created_at.timestamp().div_euclid(60)
+            && self.sender_name == m.sender_name
+            && self.sender_avatar_url == m.sender_avatar_url
+            && self.sender_title == m.sender_title
+            && self.body == m.body
+            && self.edited == m.edited
+            && self.pending_outbox == m.pending_outbox
+            && self.reply_to == m.reply_to
+            && self.attachments == m.attachments
+    }
+    fn from_msg(m: &Msg) -> ThreadCardSnapRef {
+        ThreadCardSnapRef(Arc::new(Self {
             stable_key: m.stable_key(),
             channel_id: m.channel_id,
             sender_id: m.sender_id,
@@ -811,17 +850,22 @@ impl ThreadCardSnap {
             is_webhook: m.is_webhook,
             reply_to: m.reply_to.clone(),
             body: m.body.clone(),
+            edited: m.edited,
+            pending_outbox: m.pending_outbox,
             attachments: m.attachments.clone(),
+            created_at_minute: m.created_at.timestamp().div_euclid(60),
             time_str: oarchat_i18n::formatters::format_chat_time(m.created_at),
-        }
+        }))
     }
 }
 fn render_thread_msg_card(
     s: S,
-    m: ThreadCardSnap,
+    m: ThreadCardSnapRef,
     cmid: Memo<Option<Uuid>>,
     is_root: bool,
+    hover_gate: ms::StreamHoverGate,
 ) -> View {
+    let m = m.0.as_ref();
     let vp = s.viewport.get_untracked();
     let q0 = [T::BODY_DESKTOP, T::BODY_MOBILE][vp.is_touch as usize];
     let b_sz = T::scaled(q0, vp.text_scale);
@@ -832,26 +876,21 @@ fn render_thread_msg_card(
     let (sid, sname, webhook) = (m.sender_id, m.sender_name.clone(), m.is_webhook);
     let (sn_av, sn_hdr) = (sname.clone(), sname.clone());
     let av_sz = [28.0, 30.0][is_root as usize];
-    let av_el = if webhook {
+    let av_el: AnyElement = if webhook {
         let z0 = ico(Ic::Bot, 15.0, P::accent());
         let b = boxed(R::SM, P::accent_soft(), P::accent_border()).flex_shrink_0();
-        b.wh(av_sz, av_sz).center().child(z0)
+        b.wh(av_sz, av_sz).center().child(z0).into_element()
     } else {
         let fallback_av = m.sender_avatar_url.clone();
         let av_st = computed(move || {
-            let (uid, mav) = s.member_index_memo.with(|idx| {
-                idx.resolve(sid, &sn_av)
-                    .map_or((None, None), |mm| (Some(mm.id), mm.avatar_url.clone()))
-            });
-            let is_me = sid.is_some() && sid == s.current_user_id.get();
-            let raw = fallback_av
-                .clone()
-                .or(mav)
-                .or_else(|| is_me.then(|| s.current_user_avatar_url.get()).flatten());
+            let uid = s
+                .member_index_memo
+                .with(|idx| idx.resolve(sid, &sn_av).map(|mm| mm.id));
+            let raw = s.resolve_user_avatar_ref(sid, &sn_av, fallback_av.as_deref());
             (uid, raw)
         });
         let cn1 = sname.clone();
-        view().flex_shrink_0().child(dynamic(move || {
+        dynamic(move || {
             let (m_uid, raw_av) = av_st.get();
             let inner = reactive_avatar(s, &cn1, raw_av.as_deref(), av_sz, false, m_uid);
             if m_uid.is_some() {
@@ -866,7 +905,8 @@ fn render_thread_msg_card(
             } else {
                 s0(inner)
             }
-        }))
+        })
+        .into_element()
     };
     let time_s = m.time_str.clone();
     let fallback_title = m.sender_title.clone();
@@ -916,27 +956,36 @@ fn render_thread_msg_card(
         });
         (m_uid, r_ttl, r_st)
     });
+    let edited_flag = m.edited;
+    let is_pending = m.pending_outbox;
     let cn2 = sname;
-    let hrow = view().w_full().child(dynamic(move || {
+    let hrow = dynamic(move || {
         let (m_uid, r_ttl, r_st) = hdr_st.get();
-        let mut nm_b = view().child(ui_txt(cn2.clone(), T::SUBHEAD, SB, P::ink()));
+        let cur_mid = cmid.get().unwrap_or(stable_key);
+        let editing_now = s.thread_editing_message_id.get() == Some(cur_mid)
+            || (s.inline_edit_in_thread.get()
+                && s.inline_editing_message_id.get() == Some(cur_mid));
+        let mut nm_b = ui_txt(cn2.clone(), T::SUBHEAD, SB, P::ink());
         if !webhook && m_uid.is_some() {
             let cn = cn2.clone();
             nm_b = nm_b.role(BTN).cursor_pointer().hover(|st| st.opacity(0.75));
             nm_b = nm_b.on_press(move |_: &()| s.open_member_profile(sid, &cn));
         }
-        let (buid, mut row) = (m_uid.or(sid), ui_row(5.0).flex_wrap().child(nm_b));
+        let (buid, mut row) = (m_uid.or(sid), ui_row(5.0).w_full().flex_wrap().child(nm_b));
         if webhook {
             let bt = boxed(4.0, P::accent_soft(), P::accent_border()).pad_xy(4.5, 1.0);
             let u3 =
                 bt.child(ui_txt(s.t("nshBotBadge"), 9.0, BLD, P::accent()).font_family(F::MONO));
             row = row.child(u3);
         }
-        append_sender_badges(row, buid, &r_ttl, &r_st)
-            .child(txt(time_s.clone(), T::MICRO, P::ink3()).tabular_nums())
-    }));
-    let q_el = m.reply_to.as_ref().map_or_else(view, |q| {
-        ms::render_quoted_message_preview(s, m.channel_id, q, true)
+        let mut row = append_sender_badges(row, buid, &r_ttl, &r_st)
+            .child(txt(time_s.clone(), T::MICRO, P::ink3()).tabular_nums());
+        if editing_now {
+            row = row.child(ms::render_editing_status_badge(s));
+        } else if edited_flag {
+            row = row.child(txt(s.t("nshEditedSuffix"), T::MICRO, P::ink3()));
+        }
+        row
     });
     let mdk = ClientStore::markdown_content_key(&m.body);
     let cached_urls = s
@@ -950,162 +999,116 @@ fn render_thread_msg_card(
         _ => false,
     };
     let allow_inline_select = !touch;
-    let body_inner = if m.body.trim().is_empty() {
-        view()
-    } else if let Some(ref urls) = cached_urls {
-        if has_no_atts && lp::is_standalone_single_url_message(&m.body, urls) {
-            lp::render_compact_message_link_pill(s, urls[0].clone(), touch)
-        } else {
-            ms::render_parsed_message_body_ext(
-                s,
-                stable_key,
-                m.body.clone(),
-                b_sz,
-                b_lh,
-                vp.text_scale,
-                can_toggle_tasks,
-                allow_inline_select,
-            )
-        }
-    } else {
-        let body_c = m.body.clone();
-        let body_u = m.body.clone();
-        let standalone_url = computed(move || {
-            if !has_no_atts {
-                return None;
-            }
-            let entry = s.parsed_markdown_cache.watch(mdk)?;
-            lp::is_standalone_single_url_message(&body_u, &entry.preview_urls)
-                .then(|| entry.preview_urls[0].clone())
-        });
-        ms::schedule_markdown_parse(s, vec![(mdk, body_c.clone())]);
-        view().w_full().child(dynamic(move || {
-            if let Some(url) = standalone_url.get() {
-                lp::render_compact_message_link_pill(s, url, touch)
-            } else {
-                ms::render_parsed_message_body_ext(
-                    s,
-                    stable_key,
-                    body_c.clone(),
-                    b_sz,
-                    b_lh,
-                    vp.text_scale,
-                    can_toggle_tasks,
-                    allow_inline_select,
-                )
-            }
-        }))
-    };
-    let body_el = if allow_inline_select {
-        let sel_excerpt = signal(String::new());
-        let chip_pressed: Stored<bool> = stored(false);
-        let clear_gen: Stored<u64> = stored(0);
-        let row_owner = nsh_core::prelude::Owner::current();
-        let excerpt_chip = when(
-            move || sel_excerpt.with(|t| !t.trim().is_empty()),
+    let mut col = grow_col(3.0).child(hrow);
+    if let Some(ref q) = m.reply_to {
+        col = col.child(ms::render_quoted_message_preview(s, m.channel_id, q, true));
+    }
+    let inline_editing_this = computed(move || {
+        let cur_mid = cmid.get().unwrap_or(stable_key);
+        s.inline_edit_in_thread.get() && s.inline_editing_message_id.get() == Some(cur_mid)
+    });
+    let m_body_for_render = m.body.clone();
+    let cached_urls_for_body = cached_urls.clone();
+    let vp_text_scale = vp.text_scale;
+    col = col
+        .child(when(
+            move || !inline_editing_this.get(),
             move || {
-                ui_row(0.0).pt(px(4.0)).child(
-                    ui_pressable("msg-selection-quote-chip", move || {
-                        chip_pressed.replace(false);
-                        let t = sel_excerpt.get_untracked();
-                        if !t.trim().is_empty() {
-                            sel_excerpt.set(String::new());
-                            s.quote_excerpt_into_thread_composer(&t);
-                            s.show_toast(s.tr("toastQuotedExcerpt"), Ot::Success);
+                let body_inner = if m_body_for_render.trim().is_empty() {
+                    None
+                } else if let Some(ref urls) = cached_urls_for_body {
+                    Some(
+                        if has_no_atts
+                            && lp::is_standalone_single_url_message(&m_body_for_render, urls)
+                        {
+                            lp::render_compact_message_link_pill(s, urls[0].clone(), touch)
+                        } else {
+                            ms::render_parsed_message_body_ext_with_gate(
+                                s,
+                                stable_key,
+                                m_body_for_render.clone(),
+                                b_sz,
+                                b_lh,
+                                vp_text_scale,
+                                can_toggle_tasks,
+                                allow_inline_select,
+                                Some(hover_gate),
+                            )
+                        },
+                    )
+                } else {
+                    let body_c = m_body_for_render.clone();
+                    let body_u = m_body_for_render.clone();
+                    let standalone_url = computed(move || {
+                        if !has_no_atts {
+                            return None;
                         }
-                    })
-                    .on_press_down(move |_: &PressEvent| {
-                        chip_pressed.replace(true);
-                    })
-                    .on_press_up(move |_: &PressEvent| {
-                        chip_pressed.replace(false);
-                    })
-                    .min_h(px(26.0))
-                    .px(px(9.0))
-                    .rounded(px(R::SM))
-                    .bg(P::surface())
-                    .border_1()
-                    .border_color(P::accent_border())
-                    .shadow_sm()
-                    .hover(|st| st.bg(P::accent_soft()))
-                    .flex_row()
-                    .items_center()
-                    .gap(px(5.0))
-                    .child(ico(Ic::Reply, 12.5, P::accent()))
-                    .child(ui_txt(
-                        s.t("freeCopyQuoteSelection"),
-                        T::MICRO,
-                        SB,
-                        P::accent(),
-                    )),
-                )
+                        let entry = s.parsed_markdown_cache.watch(mdk)?;
+                        lp::is_standalone_single_url_message(&body_u, &entry.preview_urls)
+                            .then(|| entry.preview_urls[0].clone())
+                    });
+                    ms::schedule_markdown_parse(s, vec![(mdk, body_c.clone())]);
+                    Some(view().w_full().child(dynamic(move || {
+                        if let Some(url) = standalone_url.get() {
+                            lp::render_compact_message_link_pill(s, url, touch)
+                        } else {
+                            ms::render_parsed_message_body_ext_with_gate(
+                                s,
+                                stable_key,
+                                body_c.clone(),
+                                b_sz,
+                                b_lh,
+                                vp_text_scale,
+                                can_toggle_tasks,
+                                allow_inline_select,
+                                Some(hover_gate),
+                            )
+                        }
+                    })))
+                };
+                let Some(body_inner) = body_inner else {
+                    return view().into_element();
+                };
+                if allow_inline_select {
+                    body_inner.w_full().selectable(true).into_element()
+                } else {
+                    body_inner.select_none().into_element()
+                }
             },
-        );
-        view()
-            .w_full()
-            .flex_col()
-            .child(
+        ))
+        .child(when(
+            move || inline_editing_this.get(),
+            move || {
+                let mid = cmid.get_untracked().unwrap_or(stable_key);
                 view()
                     .w_full()
-                    .selectable(true)
-                    .selection_menu(move || {
-                        vec![
-                            MenuItem::new(s.tr("freeCopyQuoteSelection")).on_select(move || {
-                                let t = sel_excerpt.get_untracked();
-                                if !t.trim().is_empty() {
-                                    sel_excerpt.set(String::new());
-                                    s.quote_excerpt_into_thread_composer(&t);
-                                    s.show_toast(s.tr("toastQuotedExcerpt"), Ot::Success);
-                                }
-                            }),
-                        ]
-                    })
-                    .on_text_selection_change(move |ev: &TextSelectionEvent| {
-                        let t = ev.text.trim().to_string();
-                        let g = clear_gen.with(|c| {
-                            *c = c.wrapping_add(1);
-                            *c
-                        });
-                        if !t.is_empty() {
-                            if sel_excerpt.with_untracked(|cur| cur != &t) {
-                                sel_excerpt.set(t);
-                            }
-                        } else if !chip_pressed.get() {
-                            row_owner.run(|| {
-                                drop(nsh_core::prelude::spawn(async move {
-                                    nsh_core::prelude::timer(std::time::Duration::from_millis(160))
-                                        .await;
-                                    if clear_gen.try_with(|c| *c == g) == Some(true)
-                                        && chip_pressed.try_with(|p| !*p) == Some(true)
-                                    {
-                                        sel_excerpt.try_set(String::new());
-                                    }
-                                }));
-                            });
-                        }
-                    })
-                    .child(body_inner),
-            )
-            .child(excerpt_chip)
-    } else {
-        view().w_full().select_none().child(body_inner)
-    };
-    let att_el = att::render_message_attachments_with_origin(
-        s,
-        &m.attachments,
-        touch,
-        Some(crate::state::PreviewOrigin {
-            channel_id: m.channel_id,
-            message_id: stable_key,
-            parent_id: (!is_root)
-                .then(|| s.active_thread_root_id.get_untracked())
-                .flatten(),
-        }),
-    );
-    let lnk_el = if let Some(urls) = cached_urls {
-        let solo_url = has_no_atts && lp::is_standalone_single_url_message(&m.body, &urls);
-        lp::render_message_link_previews_for_urls_ext(s, stable_key, urls, touch, solo_url)
-    } else {
+                    .pt(px(2.0))
+                    .child(ms::render_inline_edit_card(s, mid))
+            },
+        ));
+    col = col.child(ms::render_meeting_card_el(s, stable_key, &m.body, touch));
+    if !m.attachments.is_empty() {
+        col = col.child(att::render_message_attachments_with_origin(
+            s,
+            &m.attachments,
+            touch,
+            Some(crate::state::PreviewOrigin {
+                channel_id: m.channel_id,
+                message_id: stable_key,
+                parent_id: (!is_root)
+                    .then(|| s.active_thread_root_id.get_untracked())
+                    .flatten(),
+            }),
+        ));
+    }
+    if let Some(urls) = cached_urls {
+        if !urls.is_empty() {
+            let solo_url = has_no_atts && lp::is_standalone_single_url_message(&m.body, &urls);
+            col = col.child(lp::render_message_link_previews_for_urls_ext(
+                s, stable_key, urls, touch, solo_url,
+            ));
+        }
+    } else if ms::body_may_contain_url(&m.body) {
         let body_lp = m.body.clone();
         let lp_memo = computed(move || {
             let entry = s.parsed_markdown_cache.watch(mdk)?;
@@ -1116,38 +1119,187 @@ fn render_thread_msg_card(
             let solo_url = has_no_atts && lp::is_standalone_single_url_message(&body_lp, &urls);
             Some((urls, solo_url))
         });
-        view().w_full().child(dynamic(move || {
-            let Some((urls, solo_url)) = lp_memo.get() else {
-                return view();
+        col = col.child(when(
+            move || lp_memo.with(Option::is_some),
+            move || {
+                dynamic(move || {
+                    let Some((urls, solo_url)) = lp_memo.get() else {
+                        return view();
+                    };
+                    lp::render_message_link_previews_for_urls_ext(
+                        s, stable_key, urls, touch, solo_url,
+                    )
+                })
+            },
+        ));
+    }
+    let card_anchor = element_ref();
+    let hov = signal(false);
+    let ctx_open = computed(move || {
+        let cur_mid = cmid.get().unwrap_or(stable_key);
+        s.context_menu_in_thread.get() && s.context_menu_message_id.get() == Some(cur_mid)
+    });
+    let can_mod_card = !is_pending
+        && match (s.current_user_id.get_untracked(), sid) {
+            (Some(me), Some(u)) => me == u,
+            (None, None) => m.sender_name == s.current_user_name.get_untracked(),
+            _ => false,
+        };
+    let card_hover_bar = when(
+        move || !touch && !inline_editing_this.get() && (hov.get() || ctx_open.get()),
+        move || {
+            let mut b = ui_row(2.0)
+                .h(px(26.0))
+                .px(px(4.0))
+                .rounded(px(8.0))
+                .bg(P::active_pill())
+                .border_1()
+                .border_color(P::line_strong())
+                .shadow_sm();
+            if can_mod_card {
+                b = b.child(
+                    ui_pressable("thread-hover-edit", move || {
+                        let cur_mid = cmid.get_untracked().unwrap_or(stable_key);
+                        s.start_edit_message(cur_mid, true);
+                    })
+                    .w(px(22.0))
+                    .h(px(22.0))
+                    .rounded(px(R::XS))
+                    .hover(|st| st.bg(P::subtle()))
+                    .center()
+                    .tooltip(oarchat_tooltip(move || {
+                        SharedString::from(s.tr("nshCtxEdit"))
+                    }))
+                    .child(ico(Ic::Edit, 12.5, P::ink2())),
+                );
+            }
+            b = b.child(
+                ui_pressable("thread-hover-more", move || {
+                    let cur_mid = cmid.get_untracked().unwrap_or(stable_key);
+                    let next = if s.context_menu_in_thread.get_untracked()
+                        && s.context_menu_message_id.get_untracked() == Some(cur_mid)
+                    {
+                        s.hover_menu_open.set(false);
+                        None
+                    } else {
+                        s.dismiss_anchored_reaction_picker();
+                        s.dismiss_link_context_menu();
+                        s.image_context_menu_key.set(None);
+                        s.context_menu_in_thread.set(true);
+                        s.hover_menu_open.set(true);
+                        Some(cur_mid)
+                    };
+                    s.context_menu_message_id.set(next);
+                })
+                .w(px(22.0))
+                .h(px(22.0))
+                .rounded(px(R::XS))
+                .hover(|st| st.bg(P::subtle()))
+                .center()
+                .tooltip(oarchat_tooltip(move || {
+                    SharedString::from(s.tr("mediaMoreActions"))
+                }))
+                .child(ico(Ic::MoreHoriz, 13.0, P::ink2())),
+            );
+            b.absolute().top(px(4.0)).right(px(6.0))
+        },
+    );
+    let card_ctx_ov = when(
+        move || !touch && ctx_open.get(),
+        move || {
+            let cur_mid = cmid.get_untracked().unwrap_or(stable_key);
+            let Some(msg) = s
+                .messages
+                .with_untracked(|all| {
+                    all.iter()
+                        .find(|x| x.id == cur_mid || x.stable_key() == cur_mid)
+                        .cloned()
+                })
+                .or_else(|| {
+                    s.threads_list.with_untracked(|tl| {
+                        tl.iter()
+                            .find(|x| x.id == cur_mid || x.stable_key() == cur_mid)
+                            .cloned()
+                    })
+                })
+            else {
+                return view().into_element();
             };
-            lp::render_message_link_previews_for_urls_ext(s, stable_key, urls, touch, solo_url)
-        }))
-    };
-    let meet_el = crate::message_stream::render_meeting_card(s, stable_key, &m.body, touch);
-    let col = grow_col(3.0)
-        .c3(hrow, q_el, body_el)
-        .c3(meet_el, att_el, lnk_el);
+            ms::message_context_menu_overlay_ext(s, &card_anchor, msg, true).into_element()
+        },
+    );
+    let card_rx_emoji_open = computed(move || {
+        let cur_mid = cmid.get().unwrap_or(stable_key);
+        !touch
+            && s.emoji_target_message_id.get() == Some(cur_mid)
+            && s.reaction_picker_anchor.get()
+                == crate::state::ReactionPickerAnchor::ThreadContextMenu
+    });
+    let card_rx_emoji_ov = when(
+        move || card_rx_emoji_open.get(),
+        move || {
+            overlay()
+                .anchor(&card_anchor)
+                .placement(Placement::Bottom)
+                .align(Align::End)
+                .offset(Points(4.0))
+                .margin(Points(12.0))
+                .on_press_outside(move |_: &Point<Points>| {
+                    crate::emoji_picker::dismiss_reaction_picker(s);
+                })
+                .on_cancel(move |_: &()| {
+                    s.mark_escape_consumed();
+                    crate::emoji_picker::dismiss_reaction_picker(s);
+                })
+                .child(crate::emoji_picker::desktop_emoji_popover_surface(s, vp))
+        },
+    );
     let mut c = view()
+        .element_ref(&card_anchor)
         .test_id(&format!("thread-msg-row-{initial_mid}"))
+        .relative()
         .flex_row()
         .items_start()
         .gap(px(10.0))
         .rounded(px(R::MD))
         .child(av_el)
         .child(col)
+        .child(card_hover_bar)
+        .child(card_ctx_ov)
+        .child(card_rx_emoji_ov)
         .bg(move || {
             let cur_mid = cmid.get().unwrap_or(stable_key);
             if s.highlighted_message_id.get() == Some(cur_mid) {
                 P::amber_soft()
-            } else if is_root {
+            } else if s.thread_editing_message_id.get() == Some(cur_mid) {
+                P::accent_soft()
+            } else if is_root
+                || inline_editing_this.get()
+                || (!touch && (hov.get() || ctx_open.get()))
+            {
                 P::subtle()
             } else {
                 P::transparent()
             }
         });
+    if !touch {
+        c = c
+            .on_mouse_enter(move |_: &MouseEvent| hov.set(true))
+            .on_mouse_leave(move |_: &MouseEvent| hov.set(false))
+            .on_context_menu(move |_: &ContextMenuEvent| {
+                let cur_mid = cmid.get_untracked().unwrap_or(stable_key);
+                s.dismiss_anchored_reaction_picker();
+                s.dismiss_link_context_menu();
+                s.image_context_menu_key.set(None);
+                s.context_menu_in_thread.set(true);
+                s.hover_menu_open.set(true);
+                s.context_menu_message_id.set(Some(cur_mid));
+            });
+    }
     if touch {
         c = c.on_long_press(move |_: &()| {
             let cur_mid = cmid.get_untracked().unwrap_or(stable_key);
+            dismiss_keyboard();
             s.trigger_haptic(nsh_core::Haptic::Impact(nsh_core::HapticImpact::Medium));
             s.overlay.set(Some(AO::MessageActionSheet(cur_mid)));
         });
@@ -1155,10 +1307,24 @@ fn render_thread_msg_card(
     if is_root {
         c = c.p(px(12.0)).bdr(P::line());
     } else {
-        c = c.px(px(6.0)).py(px(4.0));
+        c = c.px(px(6.0)).py(px(5.0));
     }
-    let u4 = view().w_full().px(px(14.0));
-    let u4 = u4.pt(px([0.0, 14.0][is_root as usize])).pb(px(12.0));
+    #[allow(unused_mut)]
+    let mut u4 = view()
+        .w_full()
+        .px(px(14.0))
+        .pt(px([0.0, 14.0][is_root as usize]))
+        .pb(px(12.0));
+    #[cfg(target_arch = "wasm32")]
+    {
+        u4 = u4.pointer_events(move || {
+            if hover_gate.suppress_pointer_active() {
+                PointerEvents::None
+            } else {
+                PointerEvents::Auto
+            }
+        });
+    }
     u4.child(c)
 }
 fn apply_thread_format(s: S, mode: oarchat_markdown::MarkdownMode) {
@@ -1173,19 +1339,6 @@ fn apply_thread_block(s: S, kind: cmp_mod::ComposerBlockKind) {
     let end = cur.encode_utf16().count();
     let next = cmp_mod::apply_block_format(&cur, (end, end), kind);
     s.thread_reply_draft.set(next);
-}
-
-fn insert_thread_mention_trigger(s: S) {
-    let cur = s.thread_reply_draft.get_untracked();
-    let sp = cur
-        .chars()
-        .next_back()
-        .is_some_and(|c| !c.is_whitespace() && !matches!(c, '(' | '[' | ',' | '\u{FF0C}'));
-    s.thread_reply_draft.set(if sp {
-        format!("{cur} @")
-    } else {
-        format!("{cur}@")
-    });
 }
 
 fn thread_fmt_icon(m: oarchat_markdown::MarkdownMode) -> Ic {
@@ -1213,17 +1366,38 @@ fn thread_reply_composer(s: S) -> View {
         comp.set(false);
     }
     let ed_handle = crate::composer_editor::CompactEditorHandle::new();
+    let thread_editing_memo = computed(move || s.thread_editing_message_id.get().is_some());
+    let is_thread_editing = move || thread_editing_memo.get();
+    effect(move || {
+        if s.thread_editing_message_id.get().is_some() {
+            let src = s.markdown_source_mode.get_untracked();
+            let h = ed_handle;
+            drop(nsh_core::prelude::spawn(async move {
+                nsh_core::prelude::next_frame().await;
+                h.focus(src);
+            }));
+        }
+    });
     let has_c_memo = computed(move || {
-        dr.with(|d| !d.trim().is_empty())
-            || s.thread_pending_attachments.with(|a| !a.is_empty())
-            || comp.get()
+        let text_ready = dr.with(|d| !d.trim().is_empty()) || comp.get();
+        if s.thread_editing_message_id.get().is_some() {
+            text_ready
+        } else {
+            text_ready || s.thread_pending_attachments.with(|a| !a.is_empty())
+        }
     });
     let up_memo = computed(move || s.has_active_uploads(ComposerScope::Thread));
     let has_c = move || has_c_memo.get();
     let is_up = move || up_memo.get();
 
-    let send_btn =
-        att::render_composer_send_button("thread-reply-send", s, has_c, is_up, touch, move || {
+    let send_btn = att::render_composer_send_button_ext(
+        "thread-reply-send",
+        s,
+        has_c,
+        is_up,
+        is_thread_editing,
+        touch,
+        move || {
             let root_id = s.active_thread_root_id.get_untracked();
             ed_handle.commit_ime_and_run(
                 s.markdown_source_mode.get_untracked(),
@@ -1233,7 +1407,8 @@ fn thread_reply_composer(s: S) -> View {
                     let _ = s.send_thread_reply();
                 },
             );
-        });
+        },
+    );
 
     let fld =
         view()
@@ -1249,15 +1424,102 @@ fn thread_reply_composer(s: S) -> View {
                 touch,
                 [28.0, 34.0][touch as usize],
                 140.0,
+                Some(ComposerScope::Thread),
                 std::rc::Rc::new(move || {
                     comp.set(false);
                     let _ = s.send_thread_reply();
                 }),
-                None,
+                Some(std::rc::Rc::new(move || {
+                    if s.thread_editing_message_id.get_untracked().is_some() {
+                        s.cancel_thread_editing();
+                    }
+                })),
             ));
+
+    let thread_edit_banner = dynamic(move || {
+        let Some(edit_id) = s.thread_editing_message_id.get() else {
+            return view();
+        };
+        let orig_raw = s.thread_editing_original_body.with(|o| {
+            if !o.trim().is_empty() {
+                o.clone()
+            } else {
+                s.find_message_body_untracked(edit_id).unwrap_or_default()
+            }
+        });
+        let preview = crate::mentions_view::strip_markdown_fast(&orig_raw);
+        let has_preview = !preview.trim().is_empty();
+        let csz = [24.0, 44.0][touch as usize];
+        let close_b = ui_pressable("thread-edit-cancel", move || s.cancel_thread_editing())
+            .flex_shrink_0()
+            .w(px(csz))
+            .h(px(csz))
+            .rounded(px(R::XS))
+            .hover(|st| st.bg(P::well()))
+            .center()
+            .child(ico(Ic::Close, [13.0, 16.0][touch as usize], P::ink3()));
+        let title_row = ui_row(5.0)
+            .w_full()
+            .overflow_hidden()
+            .child(
+                view()
+                    .flex_shrink_0()
+                    .child(ico(Ic::Edit, 12.0, P::accent())),
+            )
+            .child(
+                ui_txt(s.t("nshComposerEditing"), 12.0, SB, P::accent())
+                    .truncate()
+                    .line_height(px(16.0)),
+            );
+        let mut col = view()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex_col()
+            .gap(px(1.0))
+            .overflow_hidden()
+            .child(title_row);
+        if has_preview {
+            col = col.child(
+                text(preview)
+                    .truncate()
+                    .text_size(px(12.0))
+                    .line_height(px(16.0))
+                    .text_color(P::ink2()),
+            );
+        }
+        let accent_bar = view()
+            .w(px(2.5))
+            .h(px(if has_preview { 26.0 } else { 16.0 }))
+            .mr(px(8.0))
+            .flex_shrink_0()
+            .rounded(px(R::FULL))
+            .bg(P::accent());
+        let banner = ui_row(4.0)
+            .test_id("thread-composer-edit-banner")
+            .w_full()
+            .pl(px(10.0))
+            .pr(px([8.0, 4.0][touch as usize]))
+            .py(px([7.0, 6.0][touch as usize]))
+            .bg(if touch { P::subtle() } else { P::accent_soft() })
+            .items_center()
+            .child(accent_bar)
+            .child(col)
+            .child(close_b);
+        if touch {
+            banner
+                .mb(px(6.0))
+                .rounded(px(R::MD))
+                .bdr(P::accent_border())
+        } else {
+            banner.border_b_1().border_color(P::line())
+        }
+    });
 
     let tray = dynamic(move || {
         let _loc = s.locale.get();
+        if s.thread_editing_message_id.get().is_some() {
+            return view();
+        }
         att::render_composer_attachment_tray(s, ComposerScope::Thread, true, touch, !touch, true)
     });
 
@@ -1309,7 +1571,7 @@ fn thread_reply_composer(s: S) -> View {
             },
         );
 
-        let mk_mbtn = |id: &str, ic: Ic, isz: f32, tip: &'static str, cb: Box<dyn Fn()>| {
+        let mk_mbtn = move |id: &str, ic: Ic, isz: f32, tip: &'static str, cb: Box<dyn Fn()>| {
             let tile = view()
                 .w(px(38.0))
                 .h(px(36.0))
@@ -1362,12 +1624,17 @@ fn thread_reply_composer(s: S) -> View {
         };
 
         let strip = ui_row(0.0)
-            .child(mk_mbtn(
-                "thread-attach-btn",
-                Ic::Plus,
-                18.0,
-                "addAttachment",
-                Box::new(move || s.overlay.set(Some(AO::MobileThreadPlusTray))),
+            .child(when(
+                move || !is_thread_editing(),
+                move || {
+                    mk_mbtn(
+                        "thread-attach-btn",
+                        Ic::Plus,
+                        18.0,
+                        "addAttachment",
+                        Box::new(move || s.overlay.set(Some(AO::MobileThreadPlusTray))),
+                    )
+                },
             ))
             .child(mk_mchip(
                 "thread-format-btn",
@@ -1382,9 +1649,17 @@ fn thread_reply_composer(s: S) -> View {
             .child(mk_mchip(
                 "thread-mention-btn",
                 "@",
-                Box::new(|| false),
+                Box::new(move || {
+                    s.overlay.get() == Some(AO::MentionPicker) && s.mention_picker_for_thread.get()
+                }),
                 "mentionMember",
-                Box::new(move || insert_thread_mention_trigger(s)),
+                Box::new(move || {
+                    if s.overlay.get_untracked() == Some(AO::MentionPicker) {
+                        s.dismiss_mention_picker();
+                    } else {
+                        crate::mention_picker::open_mobile_mention_sheet(s, true, String::new());
+                    }
+                }),
             ))
             .child(mk_mbtn(
                 "thread-emoji-btn",
@@ -1393,19 +1668,27 @@ fn thread_reply_composer(s: S) -> View {
                 "emoji",
                 Box::new(move || {
                     s.emoji_target_message_id.set(None);
+                    s.reaction_picker_anchor
+                        .set(crate::state::ReactionPickerAnchor::None);
                     s.emoji_picker_for_thread.set(true);
                     s.emoji_search_query.set(String::new());
+                    s.emoji_category.set(0);
                     s.overlay.set(Some(AO::EmojiPicker));
                 }),
             ))
-            .child(mk_mbtn(
-                "thread-image-btn",
-                Ic::Image,
-                17.0,
-                "photosAndVideos",
-                Box::new(move || {
-                    cmp_mod::trigger_composer_pick_media_for_scope(s, ComposerScope::Thread)
-                }),
+            .child(when(
+                move || !is_thread_editing(),
+                move || {
+                    mk_mbtn(
+                        "thread-image-btn",
+                        Ic::Image,
+                        17.0,
+                        "photosAndVideos",
+                        Box::new(move || {
+                            cmp_mod::trigger_composer_pick_media_for_scope(s, ComposerScope::Thread)
+                        }),
+                    )
+                },
             ));
         let bar = ui_row(0.0)
             .w_full()
@@ -1446,7 +1729,11 @@ fn thread_reply_composer(s: S) -> View {
             )
             .child(fmt_strip)
             .child(bar);
-        let wrap = ui_col(2.0).w_full().child(tray).child(card);
+        let wrap = ui_col(2.0)
+            .w_full()
+            .child(thread_edit_banner)
+            .child(tray)
+            .child(card);
         return inspector_ft(s, wrap);
     }
 
@@ -1484,6 +1771,66 @@ fn thread_reply_composer(s: S) -> View {
         },
     );
 
+    let thread_mention_sel = linked_signal(move || {
+        let _ = s.mention_picker_query.get();
+        0usize
+    });
+    let thread_mention_pop = when(
+        move || s.thread_mention_manual_open.get(),
+        move || {
+            let pick_cb = std::rc::Rc::new(move |ch: &cmp_mod::MentionChoice| {
+                crate::mention_picker::apply_mention_choices_to_target(
+                    s,
+                    std::slice::from_ref(ch),
+                    true,
+                );
+                batch(|| {
+                    s.thread_mention_manual_open.set(false);
+                    s.mention_picker_query.set(String::new());
+                    s.mention_picker_online_only.set(false);
+                });
+            });
+            let dismiss_cb = std::rc::Rc::new(move || {
+                batch(|| {
+                    s.thread_mention_manual_open.set(false);
+                    s.mention_picker_query.set(String::new());
+                    s.mention_picker_online_only.set(false);
+                });
+            });
+            overlay()
+                .anchor(&box_ref)
+                .placement(Placement::Top)
+                .align(Align::Start)
+                .offset(Points(8.0))
+                .margin(Points(8.0))
+                .on_press_outside(move |_: &Point<Points>| {
+                    batch(|| {
+                        s.thread_mention_manual_open.set(false);
+                        s.mention_picker_query.set(String::new());
+                        s.mention_picker_online_only.set(false);
+                    });
+                })
+                .on_cancel(move |_: &()| {
+                    s.mark_escape_consumed();
+                    batch(|| {
+                        s.thread_mention_manual_open.set(false);
+                        s.mention_picker_query.set(String::new());
+                        s.mention_picker_online_only.set(false);
+                    });
+                })
+                .child(crate::mention_picker::desktop_mention_popover_surface(
+                    s,
+                    profile,
+                    crate::mention_picker::DesktopMentionIds::COMPACT,
+                    s.mention_picker_query,
+                    s.mention_picker_online_only,
+                    thread_mention_sel,
+                    pick_cb,
+                    dismiss_cb,
+                ))
+        },
+    );
+
     let emoji_pop = when(
         move || s.thread_emoji_open.get(),
         move || {
@@ -1498,6 +1845,7 @@ fn thread_reply_composer(s: S) -> View {
                     s.emoji_picker_for_thread.set(false);
                 })
                 .on_cancel(move |_: &()| {
+                    s.mark_escape_consumed();
                     s.thread_emoji_open.set(false);
                     s.emoji_picker_for_thread.set(false);
                 })
@@ -1505,23 +1853,26 @@ fn thread_reply_composer(s: S) -> View {
         },
     );
 
-    let mk_dbtn =
-        |id: &str, ic: Ic, tip: &'static str, act: Box<dyn Fn() -> bool>, cb: Box<dyn Fn()>| {
-            let a1 = std::rc::Rc::new(act);
-            let a2 = a1.clone();
-            ui_pressable(id, cb)
-                .flex_shrink_0()
-                .w(px(26.0))
-                .h(px(26.0))
-                .rounded(px(6.0))
-                .bg(move || [P::transparent(), P::accent_soft()][a1() as usize])
-                .hover(|st| st.bg(P::subtle()))
-                .center()
-                .tooltip(oarchat_tooltip(move || SharedString::from(s.tr(tip))))
-                .child(ico(ic, 14.5, move || {
-                    [P::ink3(), P::accent()][a2() as usize]
-                }))
-        };
+    let mk_dbtn = move |id: &str,
+                        ic: Ic,
+                        tip: &'static str,
+                        act: Box<dyn Fn() -> bool>,
+                        cb: Box<dyn Fn()>| {
+        let a1 = std::rc::Rc::new(act);
+        let a2 = a1.clone();
+        ui_pressable(id, cb)
+            .flex_shrink_0()
+            .w(px(26.0))
+            .h(px(26.0))
+            .rounded(px(6.0))
+            .bg(move || [P::transparent(), P::accent_soft()][a1() as usize])
+            .hover(|st| st.bg(P::subtle()))
+            .center()
+            .tooltip(oarchat_tooltip(move || SharedString::from(s.tr(tip))))
+            .child(ico(ic, 14.5, move || {
+                [P::ink3(), P::accent()][a2() as usize]
+            }))
+    };
 
     let aa_btn = ui_pressable("thread-format-btn", move || {
         s.thread_formatting_bar_open
@@ -1552,21 +1903,34 @@ fn thread_reply_composer(s: S) -> View {
 
     let actions = ui_row(2.0)
         .flex_shrink_0()
-        .child(mk_dbtn(
-            "thread-attach-btn",
-            Ic::Plus,
-            "addAttachment",
-            Box::new(|| false),
-            Box::new(move || {
-                cmp_mod::trigger_composer_pick_files_for_scope(s, ComposerScope::Thread)
-            }),
+        .child(when(
+            move || s.thread_editing_message_id.get().is_none(),
+            move || {
+                mk_dbtn(
+                    "thread-attach-btn",
+                    Ic::Plus,
+                    "addAttachment",
+                    Box::new(|| false),
+                    Box::new(move || {
+                        cmp_mod::trigger_composer_pick_files_for_scope(s, ComposerScope::Thread)
+                    }),
+                )
+            },
         ))
         .child(mk_dbtn(
             "thread-mention-btn",
             Ic::At,
             "mentionMember",
-            Box::new(|| false),
-            Box::new(move || insert_thread_mention_trigger(s)),
+            Box::new(move || s.thread_mention_manual_open.get()),
+            Box::new(move || {
+                s.thread_emoji_open.set(false);
+                let next = !s.thread_mention_manual_open.get_untracked();
+                batch(|| {
+                    s.mention_picker_query.set(String::new());
+                    s.mention_picker_online_only.set(false);
+                    s.thread_mention_manual_open.set(next);
+                });
+            }),
         ))
         .child(mk_dbtn(
             "thread-emoji-btn",
@@ -1574,11 +1938,15 @@ fn thread_reply_composer(s: S) -> View {
             "emoji",
             Box::new(move || s.thread_emoji_open.get()),
             Box::new(move || {
+                s.thread_mention_manual_open.set(false);
                 let next = !s.thread_emoji_open.get();
                 if next {
                     s.emoji_target_message_id.set(None);
+                    s.reaction_picker_anchor
+                        .set(crate::state::ReactionPickerAnchor::None);
                     s.emoji_picker_for_thread.set(true);
                     s.emoji_search_query.set(String::new());
+                    s.emoji_category.set(0);
                 } else {
                     s.emoji_picker_for_thread.set(false);
                 }
@@ -1611,17 +1979,31 @@ fn thread_reply_composer(s: S) -> View {
         .focus_within(|st| st.border_color(P::accent_border()))
         .overflow_hidden()
         .flex_col()
-        .on_file_drag_enter(move |_: &FileDragEvent| thread_drag.set(true))
+        .on_file_drag_enter(move |_: &FileDragEvent| {
+            if s.thread_editing_message_id.get_untracked().is_none() {
+                thread_drag.set(true);
+            }
+        })
         .on_file_drag_leave(move |_: &()| thread_drag.set(false))
         .on_file_drop(move |ev: &FileDropEvent| {
             thread_drag.set(false);
-            cmp_mod::handle_file_drop_for_scope(s, ComposerScope::Thread, ev);
+            if s.thread_editing_message_id.get_untracked().is_none() {
+                cmp_mod::handle_file_drop_for_scope(s, ComposerScope::Thread, ev);
+            }
         })
+        .child(thread_edit_banner)
         .child(d_fmt)
         .child(tray)
         .child(input_row);
 
-    inspector_ft(s, view().w_full().child(emoji_pop).child(card))
+    inspector_ft(
+        s,
+        view()
+            .w_full()
+            .child(thread_mention_pop)
+            .child(emoji_pop)
+            .child(card),
+    )
 }
 pub(crate) fn embedded_thread_detail_panel(s: ClientStore) -> View {
     thread_panel_inner(s, true)
@@ -1643,7 +2025,7 @@ fn thread_follow_toggle(s: S, compact: bool, embedded: bool) -> View {
     let ic_sz = if touch { 14.0 } else { 13.0 };
     let font_sz = if touch { 12.5 } else { 11.5 };
     let line_h = if touch { 15.0 } else { 14.0 };
-    let dur = move || TM::duration(TM::SURFACE_MS, s.viewport.get().reduce_motion);
+    let dur = move || TM::duration(TM::SURFACE_MS, s.reduce_motion_memo.get());
 
     let on_tap = move || {
         if touch {
@@ -1896,11 +2278,20 @@ fn thread_panel_inner(s: S, embedded: bool) -> View {
     });
     let thread_owner = nsh_core::prelude::Owner::current();
     let thread_list_ref = element_ref();
+    let thread_list_mounted = signal(false);
+    let thread_jump_settle_gen: Stored<u64> = stored(0);
     let mount_rid = s
         .active_thread_root_id
         .get_untracked()
         .unwrap_or_else(Uuid::nil);
     let mount_jump_id = s.thread_scroll_to_message_request.get_untracked();
+    let fresh_thread_mount_jump: Stored<bool> = stored(mount_jump_id.is_some());
+    thread_owner.run(|| {
+        drop(nsh_core::prelude::spawn(async move {
+            nsh_core::prelude::next_frame().await;
+            let _ = thread_list_mounted.try_set(true);
+        }));
+    });
     let mount_jump_idx = mount_jump_id.and_then(|tid| {
         rows_m.with_untracked(|rows| {
             rows.iter().position(|r| match r {
@@ -1945,6 +2336,7 @@ fn thread_panel_inner(s: S, embedded: bool) -> View {
         }
     });
     effect(move || {
+        let _mounted = thread_list_mounted.get();
         let Some(tid) = s.thread_scroll_to_message_request.get() else {
             return;
         };
@@ -1953,16 +2345,57 @@ fn thread_panel_inner(s: S, embedded: bool) -> View {
         };
         let rows = rows_m.get();
         let loading = s.thread_replies_loading_root.get() == Some(rid)
+            || s.thread_replies_fetching_root.get() == Some(rid)
             || rows.iter().any(|r| matches!(r, TR::LoadingSkeleton));
+        // Wait until the thread virtual list has mounted its native `ElementRef` node; calling
+        // `thread_list_ref.scroll_to_index` before commit is a silent no-op (`node() == None`)!
+        if thread_list_ref.node().is_none() {
+            return;
+        }
         if let Some(idx) = rows.iter().position(|r| match r {
             TR::Root(m) | TR::Reply(m) => m.id == tid,
             _ => false,
         }) {
+            let was_fresh_mount = fresh_thread_mount_jump.with(|f| {
+                let prev = *f;
+                *f = false;
+                prev
+            });
             thread_follow.with(ms::ChatBottomFollowState::mark_non_bottom);
-            let anim = !s.viewport.get_untracked().reduce_motion;
+            let anim = !was_fresh_mount && !s.viewport.get_untracked().reduce_motion;
             thread_list_ref.scroll_to_index(idx as u32, Percentage(0.5), px(0.0), anim);
             s.trigger_message_highlight(tid);
             s.thread_scroll_to_message_request.set(None);
+            let g = thread_jump_settle_gen.with(|c| {
+                *c = c.wrapping_add(1);
+                *c
+            });
+            let lr = thread_list_ref;
+            thread_owner.run(|| {
+                drop(nsh_core::prelude::spawn(async move {
+                    nsh_core::prelude::next_frame().await;
+                    if thread_jump_settle_gen.try_with(|c| *c == g) != Some(true) {
+                        return;
+                    }
+                    if s.active_thread_root_id.get_untracked() != Some(rid)
+                        || s.thread_scroll_to_message_request.get_untracked().is_some()
+                        || thread_follow
+                            .try_with(|st| st.is_user_dragging())
+                            .unwrap_or(true)
+                    {
+                        return;
+                    }
+                    if let Some(cur_idx) = rows_m.with_untracked(|r| {
+                        r.iter().position(|row| match row {
+                            TR::Root(m) | TR::Reply(m) => m.id == tid,
+                            _ => false,
+                        })
+                    }) {
+                        thread_follow.with(ms::ChatBottomFollowState::mark_non_bottom);
+                        lr.scroll_to_index(cur_idx as u32, Percentage(0.5), px(0.0), false);
+                    }
+                }));
+            });
         } else if !loading {
             s.thread_scroll_to_message_request.set(None);
         }
@@ -2013,15 +2446,53 @@ fn thread_panel_inner(s: S, embedded: bool) -> View {
                 .active_thread_root_id
                 .get_untracked()
                 .unwrap_or_else(Uuid::nil);
-            let pill_shown = s.thread_show_scroll_to_bottom.get_untracked()
-                || s.thread_unread_below_count.get_untracked() > 0;
-            if !rid.is_nil()
-                && thread_follow.with(|st| st.should_follow_keyboard_open(rid, pill_shown))
+            if let Some(edit_mid) = s.thread_editing_message_id.get_untracked()
+                && let Some(idx) = rows_m.with_untracked(|rows| {
+                    rows.iter().position(|r| match r {
+                        TR::Root(m) | TR::Reply(m) => m.id == edit_mid,
+                        _ => false,
+                    })
+                })
             {
-                thread_list_ref.scroll_to_end(false);
+                thread_follow.with(ms::ChatBottomFollowState::mark_non_bottom);
+                thread_list_ref.scroll_to_index(idx as u32, Percentage(0.7), px(0.0), false);
+            } else {
+                let pill_shown = s.thread_show_scroll_to_bottom.get_untracked()
+                    || s.thread_unread_below_count.get_untracked() > 0;
+                if !rid.is_nil()
+                    && thread_follow.with(|st| st.should_follow_keyboard_open(rid, pill_shown))
+                {
+                    thread_list_ref.scroll_to_end(false);
+                }
             }
         }
     });
+    effect(move || {
+        let inline_mid = s
+            .inline_edit_in_thread
+            .get()
+            .then(|| s.inline_editing_message_id.get())
+            .flatten();
+        let comp_mid = s.thread_editing_message_id.get();
+        let Some(mid) = inline_mid.or(comp_mid) else {
+            return;
+        };
+        let Some((idx, is_last)) = rows_m.with_untracked(|rows| {
+            let i = rows.iter().position(|r| match r {
+                TR::Root(m) | TR::Reply(m) => m.id == mid,
+                _ => false,
+            })?;
+            Some((i, i + 1 == rows.len()))
+        }) else {
+            return;
+        };
+        let anim = !s.viewport.get_untracked().reduce_motion;
+        if !is_last {
+            thread_follow.with(ms::ChatBottomFollowState::mark_non_bottom);
+        }
+        thread_list_ref.scroll_to_index(idx as u32, Percentage(0.72), px(0.0), anim);
+    });
+    let hover_gate = ms::StreamHoverGate::new(thread_owner);
     let feed = list(
         move || rows_m.with(|r| r.len()),
         move |pos| {
@@ -2031,17 +2502,48 @@ fn thread_panel_inner(s: S, embedded: bool) -> View {
                     _ => None,
                 })
             });
+            let cached_snap: Stored<Option<ThreadRowSnap>> = stored(None);
             let rm = computed(move || {
                 rows_m.with(|r| match r.get(pos.index()) {
-                    Some(TR::Root(m)) => Some(ThreadRowSnap::Root(ThreadCardSnap::from_msg(m))),
-                    Some(TR::Divider(cnt)) => Some(ThreadRowSnap::Divider(*cnt)),
-                    Some(TR::LoadingSkeleton) => Some(ThreadRowSnap::LoadingSkeleton),
-                    Some(TR::Reply(m)) => Some(ThreadRowSnap::Reply(ThreadCardSnap::from_msg(m))),
-                    None => None,
+                    Some(TR::Root(m)) => cached_snap.with(|slot| {
+                        if let Some(ThreadRowSnap::Root(prev)) = slot
+                            && prev.0.matches_msg(m)
+                        {
+                            return Some(ThreadRowSnap::Root(prev.clone()));
+                        }
+                        let next = ThreadRowSnap::Root(ThreadCardSnap::from_msg(m));
+                        *slot = Some(next.clone());
+                        Some(next)
+                    }),
+                    Some(TR::Divider(cnt)) => {
+                        let next = ThreadRowSnap::Divider(*cnt);
+                        cached_snap.replace(Some(next.clone()));
+                        Some(next)
+                    }
+                    Some(TR::LoadingSkeleton) => {
+                        cached_snap.replace(Some(ThreadRowSnap::LoadingSkeleton));
+                        Some(ThreadRowSnap::LoadingSkeleton)
+                    }
+                    Some(TR::Reply(m)) => cached_snap.with(|slot| {
+                        if let Some(ThreadRowSnap::Reply(prev)) = slot
+                            && prev.0.matches_msg(m)
+                        {
+                            return Some(ThreadRowSnap::Reply(prev.clone()));
+                        }
+                        let next = ThreadRowSnap::Reply(ThreadCardSnap::from_msg(m));
+                        *slot = Some(next.clone());
+                        Some(next)
+                    }),
+                    None => {
+                        cached_snap.replace(None);
+                        None
+                    }
                 })
             });
             let z3 = dynamic(move || match rm.get() {
-                Some(ThreadRowSnap::Root(r)) => render_thread_msg_card(s, r, cmid, true),
+                Some(ThreadRowSnap::Root(r)) => {
+                    render_thread_msg_card(s, r, cmid, true, hover_gate)
+                }
                 Some(ThreadRowSnap::Divider(cnt)) => {
                     let d = ui_row(8.0).w_full().px(px(14.0)).pb(px(12.0));
                     let z0 = ui_txt(
@@ -2110,7 +2612,9 @@ fn thread_panel_inner(s: S, embedded: bool) -> View {
                         .child(sk_row(84.0, 0.74, Some(0.55)));
                     skeleton_pulse(col, rm_flag)
                 }
-                Some(ThreadRowSnap::Reply(rep)) => render_thread_msg_card(s, rep, cmid, false),
+                Some(ThreadRowSnap::Reply(rep)) => {
+                    render_thread_msg_card(s, rep, cmid, false, hover_gate)
+                }
                 None => view(),
             });
             view().w_full().child(z3)
@@ -2119,6 +2623,11 @@ fn thread_panel_inner(s: S, embedded: bool) -> View {
     let mut feed = feed
         .test_id("thread-message-list")
         .element_ref(&thread_list_ref)
+        .on_layout(move |_: &Bounds<Points>| {
+            if !thread_list_mounted.get_untracked() {
+                thread_list_mounted.set(true);
+            }
+        })
         .flex_1()
         .min_h(px(0.0))
         .w_full()
@@ -2151,6 +2660,7 @@ fn thread_panel_inner(s: S, embedded: bool) -> View {
             }
         })
         .on_scroll(move |ev: &ScrollEvent| {
+            hover_gate.on_scroll_offset(ev.offset.y.0);
             let rid = s
                 .active_thread_root_id
                 .get_untracked()
@@ -2328,7 +2838,7 @@ fn render_members_panel_row(s: S, m: Mb) -> View {
     let q0 = ui_row(5.0).flex_wrap().child(on_t);
     let sub = append_sender_badges(q0, Some(mid), &ttl_t, &act_st);
     let q1 = m.avatar_url.as_deref();
-    let av = reactive_avatar(s, &m.display_name, q1, 32.0, false, Some(mid));
+    let av = reactive_user_avatar(s, Some(mid), &m.display_name, q1, 32.0, false, Some(mid));
     let nm_l = ui_row(5.0).child(ui_txt(m.display_name, T::SUBHEAD, SB, P::ink()).truncate());
     let z0 = view_if(is_me, || oarchat_badge(s.t("settingsMembersYou"), false));
     let nm_l = nm_l.child(z0);
@@ -2431,7 +2941,7 @@ fn members_panel(s: S) -> View {
         .py(px(12.0))
         .pl(move || {
             let sl = if compact {
-                s.viewport.get().chrome.safe_left
+                s.viewport_chrome_memo.get().safe_left
             } else {
                 0.0
             };
@@ -2439,7 +2949,7 @@ fn members_panel(s: S) -> View {
         })
         .pr(move || {
             let sr = if compact {
-                s.viewport.get().chrome.safe_right
+                s.viewport_chrome_memo.get().safe_right
             } else {
                 0.0
             };
@@ -2485,14 +2995,14 @@ fn members_panel(s: S) -> View {
         .w_full()
         .pl(move || {
             if compact {
-                px(s.viewport.get().chrome.safe_left)
+                px(s.viewport_chrome_memo.get().safe_left)
             } else {
                 px(0.0)
             }
         })
         .pr(move || {
             if compact {
-                px(s.viewport.get().chrome.safe_right)
+                px(s.viewport_chrome_memo.get().safe_right)
             } else {
                 px(0.0)
             }
@@ -2664,7 +3174,7 @@ fn dm_hero_1v1_card(s: S, p: VP, cid: Uuid, touch: bool, narrow: bool, card_bg: 
     view().w_full().child(dynamic(move || {
         let (uid, name, avatar, title, role, status) = peer_memo.get();
         let role_l = role_badge_lbl(s, &role);
-        let av = reactive_avatar(s, &name, avatar.as_deref(), 52.0, false, uid);
+        let av = reactive_user_avatar(s, uid, &name, avatar.as_deref(), 52.0, false, uid);
         let mut nm_row = ui_row(6.0).w_full().overflow_hidden().child(
             ui_txt(name.clone(), T::TITLE, BLD, P::ink())
                 .line_height(px(22.0))
@@ -3304,7 +3814,15 @@ fn dm_participants_section(s: S, cid: Uuid, touch: bool) -> View {
                         .map(ToOwned::to_owned)
                 });
             let is_me = me_uid == Some(pid);
-            let av = reactive_avatar(s, &name, av_url.as_deref(), 32.0, false, Some(pid));
+            let av = reactive_user_avatar(
+                s,
+                Some(pid),
+                &name,
+                av_url.as_deref(),
+                32.0,
+                false,
+                Some(pid),
+            );
             let mut nm_row = ui_row(5.0)
                 .overflow_hidden()
                 .child(ui_txt(name, T::SUBHEAD, SB, P::ink()).truncate());
@@ -3768,7 +4286,7 @@ fn channel_settings_panel(s: S) -> View {
             .px(px(14.0))
             .pb(move || {
                 let kb = keyboard_height().0.max(0.0);
-                let sb = s.viewport.get().chrome.safe_bottom.max(0.0);
+                let sb = s.viewport_chrome_memo.get().safe_bottom.max(0.0);
                 px(kb + sb + 24.0)
             })
             .c3(
@@ -3798,14 +4316,14 @@ fn channel_settings_panel(s: S) -> View {
         })
         .pl(move || {
             if s.viewport_flags_memo.get().is_compact_shell {
-                px(s.viewport.get().chrome.safe_left)
+                px(s.viewport_chrome_memo.get().safe_left)
             } else {
                 px(0.0)
             }
         })
         .pr(move || {
             if s.viewport_flags_memo.get().is_compact_shell {
-                px(s.viewport.get().chrome.safe_right)
+                px(s.viewport_chrome_memo.get().safe_right)
             } else {
                 px(0.0)
             }
@@ -3849,8 +4367,8 @@ fn simple_panel_shell_raw(s: S, ic: Ic, ttl: K, body: View) -> View {
             .flex_1()
             .min_h(px(0.0))
             .w_full()
-            .pl(move || px(s.viewport.get().chrome.safe_left))
-            .pr(move || px(s.viewport.get().chrome.safe_right))
+            .pl(move || px(s.viewport_chrome_memo.get().safe_left))
+            .pr(move || px(s.viewport_chrome_memo.get().safe_right))
             .child(body)
     } else {
         body
@@ -4426,16 +4944,16 @@ fn channel_settings_dialog_view(s: S, cid: Uuid, p: VP) -> View {
     };
     let card = enter_dialog(card, p.reduce_motion);
     let u4 = bd
-        .pl(move || px(12.0 + s.viewport.get().chrome.safe_left))
-        .pr(move || px(12.0 + s.viewport.get().chrome.safe_right))
-        .pt(move || px(s.viewport.get().chrome.dialog_top_inset(16.0)));
+        .pl(move || px(12.0 + s.viewport_chrome_memo.get().safe_left))
+        .pr(move || px(12.0 + s.viewport_chrome_memo.get().safe_right))
+        .pt(move || px(s.viewport_chrome_memo.get().dialog_top_inset(16.0)));
     let u4 = u4
         .pb(move || {
             let kb = keyboard_height().0.max(0.0);
             if kb > 0.0 {
                 px(12.0 + kb)
             } else if compact {
-                let sb = s.viewport.get().chrome.safe_bottom.max(0.0);
+                let sb = s.viewport_chrome_memo.get().safe_bottom.max(0.0);
                 px(16.0 + sb)
             } else {
                 px(16.0)
@@ -4870,6 +5388,44 @@ fn activate_palette_entry(s: S, entry: PE) {
         }
     }
 }
+fn focused_preview_snippet(content: &str, query: &str) -> String {
+    let qc: Vec<char> = query.trim().chars().flat_map(char::to_lowercase).collect();
+    if qc.is_empty() || content.is_empty() {
+        return content.to_string();
+    }
+    let mut low = Vec::with_capacity(content.len());
+    let mut bs = Vec::with_capacity(content.len());
+    for (idx, ch) in content.char_indices() {
+        for l in ch.to_lowercase() {
+            low.push(l);
+            bs.push(idx);
+        }
+    }
+    let ql = qc.len();
+    if ql > low.len() {
+        return content.to_string();
+    }
+    let Some(match_pos) = (0..=low.len() - ql).find(|&i| low[i..i + ql] == qc[..]) else {
+        return content.to_string();
+    };
+    let match_byte = bs[match_pos];
+    let prefix_chars = content[..match_byte].chars().count();
+    if prefix_chars <= 36 {
+        return content.to_string();
+    }
+    let start_char = prefix_chars.saturating_sub(18);
+    let mut start_byte = content.char_indices().nth(start_char).map_or(0, |(b, _)| b);
+    // Avoid splitting an ASCII word at the leading ellipsis when a space is nearby.
+    if let Some(rel_sp) = content[start_byte..match_byte]
+        .char_indices()
+        .take(8)
+        .find(|&(_, c)| c.is_whitespace())
+        .map(|(b, c)| b + c.len_utf8())
+    {
+        start_byte += rel_sp;
+    }
+    format!("\u{2026}{}", content[start_byte..].trim_start())
+}
 fn highlighted_text(content: &str, query: &str, sz: f32, fw: FW, col: Col, single: bool) -> Text {
     let root = ui_txt("", sz, fw, col);
     let mut root = if single {
@@ -5004,7 +5560,7 @@ fn palette_filter_dropdown(
         let card = boxed(12.0, P::menu_surface(), P::menu_border());
         let card = card.test_id(menu_id).w(px(mw)).shadow_md().p(px(5.0));
         let card = card.overflow_hidden().child(z4);
-        anchor_pop(&tref, align, move || menu_sig.set(0), card)
+        anchor_pop(s, &tref, align, move || menu_sig.set(0), card)
     };
     let pop = when(q6, q5);
     view().c2(wrap, pop)
@@ -5014,7 +5570,17 @@ enum PaletteFeedItem {
     Header(String),
     Row(usize, Box<PE>),
 }
-fn pal_feed_item(s: S, mob: bool, hints: bool, total: usize, qtxt: &str, item: &PF) -> View {
+#[allow(clippy::too_many_arguments)]
+fn pal_feed_item(
+    s: S,
+    mob: bool,
+    hints: bool,
+    total: usize,
+    qtxt: &str,
+    now: chrono::DateTime<chrono::Utc>,
+    loc: oarchat_i18n::Locale,
+    item: &PF,
+) -> View {
     let (idx, entry) = match item {
         PF::Header(h) => {
             let u1 = ui_txt(h.clone(), 11.0, SB, P::ink3());
@@ -5022,9 +5588,34 @@ fn pal_feed_item(s: S, mob: bool, hints: bool, total: usize, qtxt: &str, item: &
         }
         PF::Row(idx, e) => (*idx, e.as_ref()),
     };
-    let (e_press, is_sc) = (entry.clone(), matches!(entry, PE::ChannelScope { .. }));
+    let (e_press, is_sc, is_msg) = (
+        entry.clone(),
+        matches!(entry, PE::ChannelScope { .. }),
+        matches!(entry, PE::Message { .. }),
+    );
     let q0 = move || hints && s.command_selected_index.get().min(total.saturating_sub(1)) == idx;
     let sel_m = computed(q0);
+    let make_sel_badge = move |for_msg: bool| {
+        when(
+            move || sel_m.get(),
+            move || {
+                let z7 = ico(Ic::CornerDownLeft, 11.0, P::ink3());
+                let k = ["paletteLocateAction", "paletteFilterAction"][is_sc as usize];
+                let z8 = ui_txt(s.t(k), 11.0, MED, P::ink3());
+                let u2 = boxed(5.0, P::surface(), P::line_strong()).flex_shrink_0();
+                let u2 = if for_msg {
+                    u2
+                } else {
+                    u2.ml(px(8.0)).mt(px(2.0))
+                };
+                u2.pad_xy(6.0, 2.5)
+                    .flex_row()
+                    .items_center()
+                    .gap(px(3.0))
+                    .c2(z7, z8)
+            },
+        )
+    };
     let tid = match entry {
         PE::Settings => "cmd-settings".to_string(),
         PE::CheckForUpdates => "cmd-check-updates".to_string(),
@@ -5039,21 +5630,31 @@ fn pal_feed_item(s: S, mob: bool, hints: bool, total: usize, qtxt: &str, item: &
         PE::CheckForUpdates => icon_tile(28.0, 7.0, Ic::ArrowUp, 15.0, P::accent(), true),
         PE::OpenAboutUpdates => icon_tile(28.0, 7.0, Ic::Info, 15.0, P::ink2(), false),
         PE::Message { msg, .. } => {
-            let av = msg.sender_avatar_url.clone().or_else(|| {
-                msg.sender_id.and_then(|id| {
-                    s.member_index_memo
-                        .with_untracked(|ix| ix.by_id(id).and_then(|m| m.avatar_url.clone()))
-                })
-            });
             let lbl = [msg.sender_name.as_str(), "O"][msg.sender_name.is_empty() as usize];
-            view().child(reactive_avatar(s, lbl, av.as_deref(), 28.0, false, None))
+            view().child(reactive_user_avatar(
+                s,
+                msg.sender_id,
+                lbl,
+                msg.sender_avatar_url.as_deref(),
+                28.0,
+                false,
+                None,
+            ))
         }
         PE::Channel(c) | PE::ChannelScope { channel: c, .. } => {
             icon_tile(28.0, 7.0, ch_kind_icon(&c.kind), 15.0, P::ink2(), false)
         }
         PE::Member(m) => {
             let lbl = [m.display_name.as_str(), "O"][m.display_name.is_empty() as usize];
-            let z0 = reactive_avatar(s, lbl, m.avatar_url.as_deref(), 28.0, false, Some(m.id));
+            let z0 = reactive_user_avatar(
+                s,
+                Some(m.id),
+                lbl,
+                m.avatar_url.as_deref(),
+                28.0,
+                false,
+                Some(m.id),
+            );
             view().child(z0)
         }
     };
@@ -5110,12 +5711,67 @@ fn pal_feed_item(s: S, mob: bool, hints: bool, total: usize, qtxt: &str, item: &
         } => {
             let q1 = ["paletteInChannel", "paletteInDirect"][*is_direct as usize];
             let il = s.tr_args(q1, &[("name", channel_name.as_str())]);
-            let z1 = ui_txt(msg.sender_name.clone(), 12.0, SB, P::ink()).truncate();
-            let z2 = txt(il, 11.0, P::ink3()).truncate();
-            let top = ui_row(6.0).w_full().c2(z1, z2);
-            let z3 = highlighted_text(preview_text, qtxt, 13.0, NRM, P::ink2(), false);
-            let prv = view().w_full().max_h(px(40.0)).overflow_hidden().child(z3);
-            grow_col(2.5).c2(top, prv)
+            let sender_cap = if mob { 104.0 } else { 180.0 };
+            let sender_v = view()
+                .flex_shrink_0()
+                .max_w(px(sender_cap))
+                .overflow_hidden()
+                .child(ui_txt(msg.sender_name.clone(), 12.0, SB, P::ink()).truncate());
+            let chan_v = view()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .child(txt(il, 11.0, P::ink3()).truncate());
+            let mut meta_left = ui_row(6.0)
+                .flex_1()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .c2(sender_v, chan_v);
+            if msg.parent_id.is_some() {
+                meta_left = meta_left.child(
+                    view()
+                        .flex_shrink_0()
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(P::accent_soft())
+                        .child(ui_txt(
+                            s.t("mentionsThreadReplyTag"),
+                            10.0,
+                            MED,
+                            P::accent(),
+                        )),
+                );
+            }
+            let time_lbl =
+                oarchat_i18n::formatters::format_search_timestamp(loc, msg.created_at, now, mob);
+            let time_tid = format!("cmd-msg-time-{}", msg.id);
+            let time_txt = txt(time_lbl, 11.0, P::ink3())
+                .test_id(&time_tid)
+                .tabular_nums()
+                .flex_shrink_0();
+            let time_v = if hints {
+                let full_dt = oarchat_i18n::formatters::format_local_datetime(loc, msg.created_at);
+                view()
+                    .flex_shrink_0()
+                    .tooltip(oarchat_tooltip(SS::from(full_dt)))
+                    .child(time_txt)
+            } else {
+                view().flex_shrink_0().child(time_txt)
+            };
+            let top = ui_row(8.0).w_full().justify_between().c2(meta_left, time_v);
+            let snippet = focused_preview_snippet(preview_text, qtxt);
+            let z3 = highlighted_text(&snippet, qtxt, 13.0, NRM, P::ink2(), false);
+            let prv = view()
+                .flex_1()
+                .min_w(px(0.0))
+                .max_h(px(40.0))
+                .overflow_hidden()
+                .child(z3);
+            let bottom = ui_row(8.0)
+                .w_full()
+                .items_center()
+                .c2(prv, make_sel_badge(true));
+            grow_col(3.0).c2(top, bottom)
         }
         PE::Channel(c) | PE::ChannelScope { channel: c, .. } => {
             let sub = non_empty_or(&c.topic, s.t("channelFallback"));
@@ -5132,16 +5788,6 @@ fn pal_feed_item(s: S, mob: bool, hints: bool, total: usize, qtxt: &str, item: &
             grow_row(7.0).min_h(px(28.0)).c2(u3, u4)
         }
     };
-    let q3 = move || sel_m.get();
-    let q2 = move || {
-        let z7 = ico(Ic::CornerDownLeft, 11.0, P::ink3());
-        let k = ["paletteLocateAction", "paletteFilterAction"][is_sc as usize];
-        let z8 = ui_txt(s.t(k), 11.0, MED, P::ink3());
-        let u2 = boxed(5.0, P::surface(), P::line_strong()).ml(px(8.0));
-        let u2 = u2.mt(px(2.0)).pad_xy(6.0, 2.5).flex_row().items_center();
-        u2.gap(px(3.0)).c2(z7, z8)
-    };
-    let badge = when(q3, q2);
     let card = ui_pressable(&tid, move || {
         s.command_selected_index.set(idx);
         activate_palette_entry(s, e_press.clone());
@@ -5154,7 +5800,11 @@ fn pal_feed_item(s: S, mob: bool, hints: bool, total: usize, qtxt: &str, item: &
     let card = card.bg(move || [P::transparent(), P::subtle()][sel_m.get() as usize]);
     let card =
         card.border_color(move || [P::transparent(), P::line_strong()][sel_m.get() as usize]);
-    let z9 = card.c3(ic_box, mid, badge);
+    let z9 = if is_msg {
+        card.c2(ic_box, mid)
+    } else {
+        card.c3(ic_box, mid, make_sel_badge(false))
+    };
     view().w_full().pad_xy(8.0, 1.0).child(z9)
 }
 fn pal_results_inner(s: S, mob: bool, hints: bool, data: &PaletteData, entries: &[PE]) -> View {
@@ -5256,6 +5906,7 @@ fn pal_results_inner(s: S, mob: bool, hints: bool, data: &PaletteData, entries: 
         }
         feed.push(PF::Row(idx, Box::new(e.clone())));
     }
+    let (now, loc) = (chrono::Utc::now(), s.locale.get());
     let (qt, mob_box) = (p.text.clone(), || view().flex_1().min_h(px(0.0)).w_full());
     if feed.len() > 16 {
         let arc = Arc::new(feed);
@@ -5263,11 +5914,12 @@ fn pal_results_inner(s: S, mob: bool, hints: bool, data: &PaletteData, entries: 
         let virt = list(cnt, move |pos: Position| {
             let (rows, q) = (ir.clone(), qt.clone());
             dynamic(move || {
-                rows.get(pos.index())
-                    .map_or_else(view, |it| pal_feed_item(s, mob, hints, total, &q, it))
+                rows.get(pos.index()).map_or_else(view, |it| {
+                    pal_feed_item(s, mob, hints, total, &q, now, loc, it)
+                })
             })
         });
-        let virt = virt.estimated_item_size(px(54.0)).bounces(false);
+        let virt = virt.estimated_item_size(px(56.0)).bounces(false);
         let virt = virt.key_at(move |i: usize| match ik.get(i) {
             Some(PF::Header(h)) => format!("hdr:{h}"),
             Some(PF::Row(ix, e)) => match e.as_ref() {
@@ -5287,14 +5939,18 @@ fn pal_results_inner(s: S, mob: bool, hints: bool, data: &PaletteData, entries: 
                     .keyboard_dismiss_mode(KeyboardDismissMode::OnDrag),
             )
         } else {
-            let u6 = view().w_full().py(px(6.0));
-            u6.child(virt.w_full().h(px(390.0)))
+            let u6 = view().w_full().py(px(6.0)).flex_shrink(1.0).min_h(px(0.0));
+            u6.child(virt.w_full().h(move || {
+                let wh = window().height.0;
+                let avail = if wh > 0.0 { wh - 196.0 } else { 390.0 };
+                px(avail.clamp(160.0, 390.0))
+            }))
         }
     } else {
         let col = feed
             .iter()
             .fold(view().w_full().flex_col().py(px(6.0)), |c, it| {
-                c.child(pal_feed_item(s, mob, hints, total, &qt, it))
+                c.child(pal_feed_item(s, mob, hints, total, &qt, now, loc, it))
             });
         if mob {
             mob_box().child(
@@ -5305,8 +5961,16 @@ fn pal_results_inner(s: S, mob: bool, hints: bool, data: &PaletteData, entries: 
                     .child(col),
             )
         } else {
-            let u8 = scroll().w_full().max_h(px(390.0)).bounces(false).child(col);
-            view().w_full().child(u8)
+            let u8 = scroll()
+                .w_full()
+                .max_h(move || {
+                    let wh = window().height.0;
+                    let avail = if wh > 0.0 { wh - 196.0 } else { 390.0 };
+                    px(avail.clamp(160.0, 390.0))
+                })
+                .bounces(false)
+                .child(col);
+            view().w_full().flex_shrink(1.0).min_h(px(0.0)).child(u8)
         }
     }
 }
@@ -5320,27 +5984,54 @@ fn palette_desktop_footer(s: S) -> View {
             || view().child(ui_txt(cap.unwrap_or(""), 10.0, SB, P::ink2()).font_family(F::MONO)),
             |i| view().child(ico(i, 11.0, P::ink2())),
         );
-        let b = boxed(4.0, P::surface(), P::line_strong()).h(px(18.0));
+        let b = boxed(4.0, P::surface(), P::line_strong())
+            .flex_shrink_0()
+            .h(px(18.0));
         let b = b.px(px(5.0)).center().child(g);
-        ui_row(5.0).c2(b, txt(s.t(lk), 11.0, P::ink3()))
+        ui_row(5.0)
+            .flex_shrink_0()
+            .c2(b, txt(s.t(lk), 11.0, P::ink3()))
     };
-    let z4 = txt(s.t("paletteKinds"), 11.0, P::ink4());
     let z0 = kc(Some("\u{2191}\u{2193}"), None, "paletteFooterNavigate");
     let z1 = kc(None, Some(Ic::CornerDownLeft), "paletteFooterJump");
     let z2 = kc(Some("Tab"), None, "paletteFooterSwitchTab");
-    let left = ui_row(14.0).c3(z0, z1, z2);
-    let u0 = ui_row(0.0).test_id("palette-desktop-footer").w_full();
-    let u0 = u0.h(px(36.0)).px(px(14.0)).bg(P::subtle()).border_t_1();
-    let u0 = u0.border_color(P::line()).justify_between().child(left);
-    u0.child(z4)
+    let left = ui_row(12.0).flex_shrink_0().c3(z0, z1, z2);
+    let left_scroll = scroll()
+        .horizontal()
+        .bounces(false)
+        .flex_1()
+        .min_w(px(0.0))
+        .child(left);
+    let show_kinds = computed(move || {
+        let w = s.viewport.get().width;
+        w <= 0.0 || w >= 600.0
+    });
+    let z4 = when(
+        move || show_kinds.get(),
+        move || {
+            txt(s.t("paletteKinds"), 11.0, P::ink4())
+                .flex_shrink_0()
+                .ml(px(10.0))
+        },
+    );
+    ui_row(0.0)
+        .test_id("palette-desktop-footer")
+        .flex_shrink_0()
+        .w_full()
+        .h(px(36.0))
+        .px(px(14.0))
+        .bg(P::subtle())
+        .border_t_1()
+        .border_color(P::line())
+        .justify_between()
+        .overflow_hidden()
+        .child(left_scroll)
+        .child(z4)
 }
 /// 1:1 Flutter `CommandPalette` (Desktop centered `640pt` card + Mobile full-screen
 /// search page matching `command_palette.dart` and `interaction_command_palette.png`).
 pub fn command_palette_overlay(s: ClientStore) -> View {
-    let mob_m = computed(move || {
-        let vf = s.viewport_flags_memo.get();
-        vf.is_compact_shell || vf.is_compact_overlay
-    });
+    let mob_m = computed(move || s.viewport_flags_memo.get().is_compact_shell);
     let data_m = computed(move || Arc::new(build_palette_data_unfiltered(s)));
     let vis_m = computed(move || {
         let c = s.command_category.get();
@@ -5644,17 +6335,28 @@ fn render_command_palette_inner(s: S, mob: bool, data_m: Pm, vis_m: Vm) -> View 
         let ua = view().w_full().bg(P::surface()).border_b_1();
         ua.border_color(P::line()).child(z8)
     } else {
-        let ub = ui_row(0.0).w_full().pad_xy(12.0, 7.0).bg(P::surface());
-        let ub = ub.border_b_1().border_color(P::line()).justify_center();
-        ub.child(fitems)
+        let z9 = ui_row(0.0).pad_xy(12.0, 7.0).child(fitems);
+        let z8 = scroll().horizontal().bounces(false).w_full().child(z9);
+        view()
+            .w_full()
+            .flex_shrink_0()
+            .bg(P::surface())
+            .border_b_1()
+            .border_color(P::line())
+            .child(z8)
     };
     let body = palette_results_body(s, mob, hints, data_m, vis_m);
     let zb = if mob {
         body.flex_1().min_h(px(0.0))
     } else {
-        body
+        body.flex_shrink(1.0).min_h(px(0.0))
     };
-    let pcol = view().w_full().flex_col().c2(hrow, ui_divider());
+    let pcol = view()
+        .w_full()
+        .flex_col()
+        .flex_shrink(1.0)
+        .min_h(px(0.0))
+        .c2(hrow, ui_divider());
     let mut pcol = pcol.c2(fbar, zb);
     if hints {
         pcol = pcol.child(palette_desktop_footer(s));
@@ -5662,28 +6364,31 @@ fn render_command_palette_inner(s: S, mob: bool, data_m: Pm, vis_m: Vm) -> View 
     if mob {
         let zc = abs0().test_id("command-palette-dialog").bg(P::surface());
         let zc = zc.pt(move || {
-            let vp = s.viewport.get();
-            px(if vp.chrome.titlebar_height > 0.0 && !vp.is_touch {
-                vp.chrome.titlebar_height
-            } else {
-                vp.chrome.safe_top
-            })
+            let chrome = s.viewport_chrome_memo.get();
+            px(
+                if chrome.titlebar_height > 0.0 && !s.viewport_flags_memo.get().is_touch {
+                    chrome.titlebar_height
+                } else {
+                    chrome.safe_top
+                },
+            )
         });
         let uc = zc.pb(move || {
             let kb = keyboard_height().0.max(0.0);
-            let sb = s.viewport.get().chrome.safe_bottom.max(0.0);
+            let sb = s.viewport_chrome_memo.get().safe_bottom.max(0.0);
             px(kb.max(sb))
         });
-        let uc = uc.pl(move || px(s.viewport.get().chrome.safe_left));
-        let uc = uc.pr(move || px(s.viewport.get().chrome.safe_right));
+        let uc = uc.pl(move || px(s.viewport_chrome_memo.get().safe_left));
+        let uc = uc.pr(move || px(s.viewport_chrome_memo.get().safe_right));
         uc.flex_col().child(pcol.flex_1().min_h(px(0.0)))
     } else {
         let vp_now = s.viewport.get_untracked();
         let rm = vp_now.reduce_motion;
-        let top_pad = 48.0f32.max(vp_now.chrome.full_bleed_top_inset() + 16.0);
+        let full_bleed_top = vp_now.chrome.full_bleed_top_inset();
         let fold_insets = computed(move || {
             let vp = s.viewport.get();
-            s.fold_geometry.get().modal_horizontal_insets(&vp, 32.0)
+            let pad = if vp.width < 600.0 { 16.0 } else { 32.0 };
+            s.fold_geometry.get().modal_horizontal_insets(&vp, pad)
         });
         let scrim = abs0().test_id("command-palette-scrim").bg(P::backdrop());
         let scrim = fade_backdrop(scrim.on_press(move |_: &()| s.close_command_palette()), rm);
@@ -5692,17 +6397,30 @@ fn render_command_palette_inner(s: S, mob: bool, data_m: Pm, vis_m: Vm) -> View 
             .relative()
             .w_full()
             .max_w(move || px(fold_insets.get().2.map_or(640.0, |cap| 640.0_f32.min(cap))))
-            .max_h(px(560.0));
+            .max_h(move || {
+                let wh = window().height.0;
+                px(if wh > 0.0 {
+                    (wh - 32.0).clamp(280.0, 560.0)
+                } else {
+                    560.0
+                })
+            });
         let dlg =
             enter_command_palette(dlg.shadow_lg().overflow_hidden().flex_col().child(pcol), rm);
         let ud = abs0()
             .center()
             .pl(move || px(fold_insets.get().0))
             .pr(move || px(fold_insets.get().1))
-            .pt(px(top_pad))
+            .pt(move || {
+                let wh = window().height.0;
+                let base: f32 = if wh > 0.0 && wh <= 620.0 { 16.0 } else { 48.0 };
+                px(base.max(full_bleed_top + 12.0))
+            })
             .pb(move || {
                 let kb = keyboard_height().0.max(0.0);
-                px(if kb > 0.0 { kb + 16.0 } else { 48.0 })
+                let wh = window().height.0;
+                let base = if wh > 0.0 && wh <= 620.0 { 16.0 } else { 48.0 };
+                px(if kb > 0.0 { kb + 16.0 } else { base })
             });
         ud.c2(scrim, dlg)
     }
@@ -5834,7 +6552,15 @@ fn overlay_create_channel(cx: Cx) -> View {
         reset();
     };
     let ft = cx.pair_cb(qe, reset, qf, qd);
-    cx.dlg(qg, "newChannel", "createChannelSubtitle", body, ft)
+    cx.dlg_guarded(
+        qg,
+        "newChannel",
+        "createChannelSubtitle",
+        || true,
+        reset,
+        body,
+        ft,
+    )
 }
 fn mobile_sheet_backdrop(s: S, bd_tid: K, wrap: View) -> View {
     let rm = s.viewport.get_untracked().reduce_motion;
@@ -5846,13 +6572,20 @@ fn mobile_sheet_backdrop(s: S, bd_tid: K, wrap: View) -> View {
         abs0().bg(P::backdrop()).pointer_events(PointerEvents::None),
         rm,
     );
-    let bd = view().test_id(bd_tid).relative().flex_1().w_full();
+    let bd = view()
+        .test_id(bd_tid)
+        .relative()
+        .flex_1()
+        .min_h(px(24.0))
+        .w_full();
     let bd = bd.on_press(move |_: &()| s.overlay.set(None));
     let u0 = abs0()
         .flex_col()
         .items_center()
         .pl(move || px(fold_insets.get().0))
-        .pr(move || px(fold_insets.get().1));
+        .pr(move || px(fold_insets.get().1))
+        .pt(move || px(s.viewport_chrome_memo.get().safe_top.max(0.0)))
+        .pb(move || px(keyboard_height().0.max(0.0)));
     let u0 = u0
         .on_press(move |_: &()| s.overlay.set(None))
         .child(scrim)
@@ -5994,7 +6727,14 @@ fn overlay_mobile_plus_tray(s: S, scope: ComposerScope) -> View {
     let sh = sh.rounded_t(px(24.0)).bg(P::surface()).border_t_1();
     let sh = sh.border_color(P::line_strong()).shadow_lg().px(px(16.0));
     let sh = sh.pt(px(10.0));
-    let sh = sh.pb(move || px(16.0 + s.viewport.get().chrome.safe_bottom));
+    let sh = sh.pb(move || {
+        let sb = if keyboard_height().0 > 0.5 {
+            0.0
+        } else {
+            s.viewport_chrome_memo.get().safe_bottom
+        };
+        px(16.0 + sb)
+    });
     let sh = sh.c4(hdl, title_row, top_r, u4).child(fmt_r);
     let q8 = view().w_full().max_w(px(520.0)).on_press(|_: &()| {});
     let q8 = q8.child(sh);
@@ -6041,7 +6781,14 @@ fn overlay_mobile_quick_actions(s: S) -> View {
     let sh = sh.c4(ttl, ui_divider(), r0, div());
     let sh = sh.c4(r1, div(), r2, div()).child(r3);
     let wrap = view().w_full().max_w(px(520.0)).px(px(12.0));
-    let wrap = wrap.pb(move || px(12.0 + s.viewport.get().chrome.safe_bottom));
+    let wrap = wrap.pb(move || {
+        let sb = if keyboard_height().0 > 0.5 {
+            0.0
+        } else {
+            s.viewport_chrome_memo.get().safe_bottom
+        };
+        px(12.0 + sb)
+    });
     let wrap = wrap.on_press(|_: &()| {}).child(sh);
     mobile_sheet_backdrop(s, "mobile-quick-actions-backdrop", wrap)
 }
@@ -6049,11 +6796,19 @@ fn overlay_message_actions(cx: Cx, mid: Uuid) -> View {
     let (sheet_id, s, p) = ("sheet-message-actions", cx.s, cx.p);
     let tgt = s
         .messages
-        .with_untracked(|ms| ms.iter().find(|m| m.id == mid).cloned())
+        .with_untracked(|ms| {
+            ms.iter()
+                .find(|m| m.id == mid || m.stable_key() == mid)
+                .cloned()
+        })
         .or_else(|| {
-            s.threads_list
-                .with_untracked(|tl| tl.iter().find(|m| m.id == mid).cloned())
+            s.threads_list.with_untracked(|tl| {
+                tl.iter()
+                    .find(|m| m.id == mid || m.stable_key() == mid)
+                    .cloned()
+            })
         });
+    let mid = tgt.as_ref().map_or(mid, |m| m.id);
     let is_pending = tgt.as_ref().is_some_and(|m| m.pending_outbox);
     let is_thread_reply = tgt.as_ref().is_some_and(|m| m.parent_id.is_some());
     let in_this_thread = s.right_panel.get_untracked() == RP::Thread
@@ -6077,7 +6832,6 @@ fn overlay_message_actions(cx: Cx, mid: Uuid) -> View {
     let mut spec = BottomSheetSpec::new(sheet_id);
 
     if !is_pending {
-        const QUICK_EMOJIS: [&str; 6] = ["👍", "❤️", "😂", "👀", "🎉", "🚀"];
         // On ultra-narrow viewports (e.g. 320pt where inner card width is 292pt), reduce the
         // inline emoji count so every reaction button AND the 44pt "more" trigger stay inside
         // the sheet bounds with zero clipping and full >= 44pt touch targets.
@@ -6088,18 +6842,20 @@ fn overlay_message_actions(cx: Cx, mid: Uuid) -> View {
         } else {
             6
         };
+        let quick_emojis = s.quick_reaction_emojis(max_emojis);
         let mut row = ui_row(4.0)
             .test_id("message-action-quick-reactions")
             .w_full()
             .px(px(8.0))
             .py(px(6.0))
             .justify_between();
-        for (idx, em) in QUICK_EMOJIS.into_iter().take(max_emojis).enumerate() {
+        for (idx, em) in quick_emojis.into_iter().enumerate() {
             let mine = reactions_snap.iter().any(|r| r.emoji == em && r.mine);
+            let em_click = em.clone();
             let btn = ui_pressable(&format!("message-action-rx-{idx}"), move || {
                 s.trigger_haptic(nsh_core::Haptic::Selection);
                 s.overlay.set(None);
-                s.toggle_reaction(mid, em);
+                s.toggle_reaction(mid, &em_click);
             })
             .flex_1()
             .min_w(px(40.0))
@@ -6126,8 +6882,11 @@ fn overlay_message_actions(cx: Cx, mid: Uuid) -> View {
         let more_rx = ui_pressable("message-action-rx-more", move || {
             s.trigger_haptic(nsh_core::Haptic::Selection);
             s.emoji_target_message_id.set(Some(mid));
+            s.reaction_picker_anchor
+                .set(crate::state::ReactionPickerAnchor::None);
             s.emoji_picker_for_thread.set(false);
             s.emoji_search_query.set(String::new());
+            s.emoji_category.set(0);
             s.overlay.set(Some(AO::EmojiPicker));
         })
         .flex_shrink_0()
@@ -6193,13 +6952,7 @@ fn overlay_message_actions(cx: Cx, mid: Uuid) -> View {
             move || {
                 s.trigger_haptic(nsh_core::Haptic::Selection);
                 s.overlay.set(None);
-                let plain = oarchat_markdown::plain_text_from_markdown(&eb_cp);
-                let copied = if plain.trim().is_empty() {
-                    eb_cp.clone()
-                } else {
-                    plain
-                };
-                copy_toast(s, copied, s.tr("nshToastCopiedText"));
+                ms::copy_message_plain_text(s, eb_cp.clone(), s.tr("nshToastCopiedText"));
             },
         ));
     }
@@ -6279,8 +7032,10 @@ fn overlay_message_actions(cx: Cx, mid: Uuid) -> View {
                 },
             ));
         }
-        if can_mod && !is_thread_reply {
-            let eb_ed = eb;
+        if can_mod {
+            let in_thread_ctx = is_thread_reply
+                || (s.right_panel.get_untracked() == RP::Thread
+                    && s.active_thread_root_id.get_untracked() == Some(mid));
             rows.push(SheetRow::action(
                 format!("{sheet_id}-action-edit"),
                 Ic::Edit,
@@ -6288,7 +7043,7 @@ fn overlay_message_actions(cx: Cx, mid: Uuid) -> View {
                 move || {
                     s.trigger_haptic(nsh_core::Haptic::Selection);
                     s.overlay.set(None);
-                    s.start_inline_edit(mid, eb_ed.clone());
+                    s.start_edit_message(mid, in_thread_ctx);
                 },
             ));
         }
@@ -6315,7 +7070,7 @@ fn overlay_message_actions(cx: Cx, mid: Uuid) -> View {
         spec,
         p,
         move || {
-            let c = s.viewport.get().chrome;
+            let c = s.viewport_chrome_memo.get();
             (c.safe_left, c.safe_right, c.safe_bottom)
         },
         move || s.overlay.set(None),
@@ -6558,7 +7313,7 @@ fn media_obsidian_bottom_sheet_overlay(
         spec,
         p,
         move || {
-            let c = s.viewport.get().chrome;
+            let c = s.viewport_chrome_memo.get();
             (c.safe_left, c.safe_right, c.safe_bottom)
         },
         on_cancel,
@@ -6636,34 +7391,41 @@ fn preview_dark_desktop_header(
         sub_row = sub_row.child(preview_esc_close_pill(s, close_id, narrow, on_close));
         view().w_full().flex_col().c2(win_bar, sub_row)
     } else {
-        let has_leading = c.controls_side == Wcs::Leading;
-        let pl_px = if has_leading {
-            c.top_leading_inset.max(85.0) + c.safe_left
-        } else {
-            16.0 + c.safe_left
-        };
-        let mut row = ui_row(0.0)
+        let initial_leading = c.controls_side == Wcs::Leading;
+        let row = ui_row(0.0)
             .test_id("lightbox-top-bar")
             .w_full()
-            .min_h(px(c.safe_top + 52.0))
-            .pt(px(c.safe_top + 10.0))
+            .min_h(move || px(s.viewport_chrome_memo.get().safe_top + 52.0))
+            .pt(move || px(s.viewport_chrome_memo.get().safe_top + 10.0))
             .pb(px(10.0))
-            .pl(px(pl_px))
-            .pr(px(16.0 + c.safe_right))
+            .pl(move || {
+                let ch = s.viewport_chrome_memo.get();
+                let has_leading = ch.controls_side == Wcs::Leading && ch.top_leading_inset > 0.5;
+                px(if has_leading {
+                    ch.top_leading_inset.max(85.0) + ch.safe_left
+                } else {
+                    16.0 + ch.safe_left
+                })
+            })
+            .pr(move || px(16.0 + s.viewport_chrome_memo.get().safe_right))
             .border_b_1()
             .border_color(P::lightbox_border())
-            .window_drag(has_leading);
-        if has_leading {
-            row = row.child(
-                view()
-                    .test_id("image-preview-chrome-divider")
-                    .w(px(1.0))
-                    .h(px(18.0))
-                    .mr(px(10.0))
-                    .flex_shrink_0()
-                    .bg(P::lightbox_border()),
-            );
-        }
+            .window_drag(initial_leading)
+            .child(when(
+                move || {
+                    let ch = s.viewport_chrome_memo.get();
+                    ch.controls_side == Wcs::Leading && ch.top_leading_inset > 0.5
+                },
+                || {
+                    view()
+                        .test_id("image-preview-chrome-divider")
+                        .w(px(1.0))
+                        .h(px(18.0))
+                        .mr(px(10.0))
+                        .flex_shrink_0()
+                        .bg(P::lightbox_border())
+                },
+            ));
         let titles = grow_col(1.0)
             .overflow_hidden()
             .child(
@@ -6696,18 +7458,36 @@ fn preview_dark_desktop_header(
 }
 
 fn jump_to_preview_origin(s: S, orig: crate::state::FileOriginInfo, on_close: impl Fn()) {
+    let resolve_id = |id: Uuid| -> Uuid {
+        s.messages
+            .with_untracked(|ms| {
+                ms.iter()
+                    .find(|m| m.id == id || m.stable_key() == id)
+                    .map(|m| m.id)
+            })
+            .or_else(|| {
+                s.threads_list.with_untracked(|tl| {
+                    tl.iter()
+                        .find(|m| m.id == id || m.stable_key() == id)
+                        .map(|m| m.id)
+                })
+            })
+            .unwrap_or(id)
+    };
+    let resolved_msg_id = resolve_id(orig.message_id);
+    let resolved_parent_id = orig.parent_id.map(resolve_id);
     on_close();
     batch(|| {
         s.right_panel.set(RP::None);
         s.rail_view.set(RV::Home);
-        if let Some(root_id) = orig.parent_id {
+        if let Some(root_id) = resolved_parent_id {
             s.jump_to_message(orig.channel_id, root_id);
             s.open_thread(root_id);
             s.thread_scroll_to_message_request
-                .set(Some(orig.message_id));
-            s.trigger_message_highlight(orig.message_id);
+                .set(Some(resolved_msg_id));
+            s.trigger_message_highlight(resolved_msg_id);
         } else {
-            s.jump_to_message(orig.channel_id, orig.message_id);
+            s.jump_to_message(orig.channel_id, resolved_msg_id);
         }
     });
 }
@@ -6967,6 +7747,10 @@ fn overlay_image_lightbox(
     on_key_with("0", key_opts, move |_| reset_zoom());
     on_key_with("r", key_opts, move |_| rotate_90());
     {
+        let ext_k = do_open_ext.clone();
+        on_key_with("o", key_opts, move |_| ext_k());
+    }
+    {
         let cp_k1 = do_copy_image.clone();
         let cp_k2 = do_copy_image.clone();
         let sv_k1 = do_save.clone();
@@ -7026,9 +7810,81 @@ fn overlay_image_lightbox(
         })
     };
 
+    let lb_img_err = signal(false);
+    let lb_retried_id: Stored<Option<Uuid>> = stored(None);
+    let ci_reset_err = cur_item.clone();
+    effect(move || {
+        let (cfid, _, mm, _, _, _, _, _) = ci_reset_err();
+        lb_img_err.set(false);
+        if let Some(id) = cfid
+            && s.is_live_connected_untracked()
+            && s.resolved_file_urls
+                .get_untracked(&(id, MV::Original))
+                .is_none()
+        {
+            let eff_mime = if mm.trim().is_empty() {
+                "image/png"
+            } else {
+                mm.as_str()
+            };
+            live_api::resolve_file_media_url_priority(s, id, "original", eff_mime, true);
+        }
+    });
+
     let has_msrc = computed(move || msrc.with(Option::is_some));
+    let ci_err = cur_item_untracked.clone();
+    let ci_retry = cur_item_untracked.clone();
     let media_stage = dynamic(move || {
-        if has_msrc.get() {
+        if lb_img_err.get() {
+            let ci_r = ci_retry.clone();
+            let retry_btn = ui_pressable("lightbox-retry-btn", move || {
+                lb_img_err.set(false);
+                lb_retried_id.replace(None);
+                let (cfid, _, mm, _, _, _, _, _) = ci_r();
+                if let Some(id) = cfid {
+                    s.evict_resolved_file_url(id, None);
+                    let eff_mime = if mm.trim().is_empty() {
+                        "image/png"
+                    } else {
+                        mm.as_str()
+                    };
+                    live_api::resolve_file_media_url_priority(s, id, "original", eff_mime, true);
+                }
+            })
+            .mt(px(4.0))
+            .px(px(14.0))
+            .py(px(7.0))
+            .rounded(px(R::FULL))
+            .bg(P::lightbox_chrome_bg())
+            .hover(|st| st.bg(P::lightbox_chrome_hover()))
+            .border_1()
+            .border_color(P::lightbox_border())
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(ico(Ic::RefreshCw, 13.0, P::lightbox_ink()))
+            .child(ui_txt(s.t("mediaTapToRetry"), 12.5, MED, P::lightbox_ink()));
+            view()
+                .key("lb-error")
+                .w(px([360.0, 260.0][is_mobile as usize]))
+                .h(px([240.0, 180.0][is_mobile as usize]))
+                .rounded(px(R::LG))
+                .bg(P::video_error_card_bg())
+                .border_1()
+                .border_color(P::lightbox_border())
+                .flex_col()
+                .gap(px(10.0))
+                .center()
+                .child(ico(Ic::Image, 28.0, P::lightbox_ink_muted()))
+                .child(txt(
+                    s.t("mediaOriginalFailedRetry"),
+                    T::SUBHEAD,
+                    P::lightbox_ink_muted(),
+                ))
+                .child(retry_btn)
+                .into_element()
+        } else if has_msrc.get() {
+            let ci_e = ci_err.clone();
             view()
                 .key("lb-img")
                 .w_full()
@@ -7043,6 +7899,31 @@ fn overlay_image_lightbox(
                             let (w, h) = (sz.width.0 as f32, sz.height.0 as f32);
                             if w > 1.0 && h > 1.0 {
                                 loaded_dims.set(Some((w, h)));
+                            }
+                        })
+                        .on_error(move |_: &str| {
+                            let (cfid, _, mm, _, _, _, _, _) = ci_e();
+                            if let Some(id) = cfid {
+                                let already = lb_retried_id.with(|r| {
+                                    let same = *r == Some(id);
+                                    *r = Some(id);
+                                    same
+                                });
+                                s.evict_resolved_file_url(id, None);
+                                if !already && s.is_live_connected_untracked() {
+                                    let eff_mime = if mm.trim().is_empty() {
+                                        "image/png"
+                                    } else {
+                                        mm.as_str()
+                                    };
+                                    live_api::resolve_file_media_url_priority(
+                                        s, id, "original", eff_mime, true,
+                                    );
+                                } else {
+                                    lb_img_err.set(true);
+                                }
+                            } else {
+                                lb_img_err.set(true);
                             }
                         }),
                 )
@@ -7320,7 +8201,7 @@ fn overlay_image_lightbox(
                         .absolute()
                         .left(px(16.0))
                         .right(px(16.0))
-                        .bottom(move || px(14.0 + s.viewport.get().chrome.safe_bottom))
+                        .bottom(move || px(14.0 + s.viewport_chrome_memo.get().safe_bottom))
                         .center()
                         .pointer_events(PointerEvents::BoxNone)
                         .child(row)
@@ -7337,7 +8218,7 @@ fn overlay_image_lightbox(
                     .absolute()
                     .left(px(16.0))
                     .right(px(16.0))
-                    .bottom(move || px(54.0 + s.viewport.get().chrome.safe_bottom))
+                    .bottom(move || px(54.0 + s.viewport_chrome_memo.get().safe_bottom))
                     .center()
                     .pointer_events(PointerEvents::None)
                     .child(
@@ -7552,6 +8433,9 @@ fn overlay_image_lightbox(
     };
     let more_menu_open = signal(false);
     let more_anchor = element_ref();
+    let stage_ctx_open = signal(false);
+    let stage_ctx_pos: Signal<Option<Point<Points>>> = signal(None);
+    let stage_ref = element_ref();
     let more_menu_ov = {
         let fwd_m = do_forward.clone();
         let sh_m = do_share.clone();
@@ -7671,16 +8555,20 @@ fn overlay_image_lightbox(
                     .offset(Points(6.0))
                     .margin(Points(8.0))
                     .on_press_outside(move |_: &Point<Points>| more_menu_open.set(false))
-                    .on_cancel(move |_: &()| more_menu_open.set(false))
+                    .on_cancel(move |_: &()| {
+                        s.mark_escape_consumed();
+                        more_menu_open.set(false);
+                    })
                     .child(card)
             },
         )
     };
+    let jp_header = do_jump_origin.clone();
     let header_actions = ui_row(6.0)
         .child(when(
             move || has_origin.get() && !narrow_desktop,
             move || {
-                let jp = do_jump_origin.clone();
+                let jp = jp_header.clone();
                 preview_header_ghost_btn(
                     "lightbox-jump-origin",
                     Ic::ArrowUpRight,
@@ -7703,7 +8591,10 @@ fn overlay_image_lightbox(
                 Ic::MoreHoriz,
                 s.tr("mediaMoreActions"),
                 move || more_menu_open.get(),
-                move || more_menu_open.set(!more_menu_open.get_untracked()),
+                move || {
+                    stage_ctx_open.set(false);
+                    more_menu_open.set(!more_menu_open.get_untracked());
+                },
             )
             .element_ref(&more_anchor),
         )
@@ -7787,8 +8678,127 @@ fn overlay_image_lightbox(
         .translate_y(move || px(s.lightbox_zoom.get().offset_y))
         .rotate(move || deg(s.lightbox_rotation_deg.get() as f32))
         .child(media_stage);
+    let stage_ctx_ov = {
+        let cp_c = do_copy_image.clone();
+        let sv_c = do_save.clone();
+        let fwd_c = do_forward.clone();
+        let sh_c = do_share.clone();
+        let ext_c = do_open_ext.clone();
+        let jp_c = do_jump_origin.clone();
+        when(
+            move || stage_ctx_open.get(),
+            move || {
+                let cp = cp_c.clone();
+                let sv = sv_c.clone();
+                let sh = sh_c.clone();
+                let ext_cb = ext_c.clone();
+                let mut g1 = vec![
+                    ContextMenuRow::action(
+                        "lightbox-ctx-copy",
+                        Ic::Copy,
+                        s.tr("mediaCopyImageAction"),
+                        move || {
+                            stage_ctx_open.set(false);
+                            cp();
+                        },
+                    )
+                    .with_shortcut("\u{2318}C"),
+                    ContextMenuRow::action(
+                        "lightbox-ctx-save",
+                        Ic::Download,
+                        s.tr("mediaSaveImageDesktopAction"),
+                        move || {
+                            stage_ctx_open.set(false);
+                            sv();
+                        },
+                    )
+                    .with_shortcut("\u{2318}S"),
+                ];
+                if gallery_len > 0 || fid.is_some() {
+                    let f = fwd_c.clone();
+                    g1.push(ContextMenuRow::action(
+                        "lightbox-ctx-forward",
+                        Ic::ArrowUpRight,
+                        s.tr("mediaForwardShortLabel"),
+                        move || {
+                            stage_ctx_open.set(false);
+                            f();
+                        },
+                    ));
+                }
+                g1.push(ContextMenuRow::action(
+                    "lightbox-ctx-share",
+                    Ic::Share,
+                    s.tr("mediaShareAction"),
+                    move || {
+                        stage_ctx_open.set(false);
+                        sh();
+                    },
+                ));
+                let mut g2 = vec![
+                    ContextMenuRow::action(
+                        "lightbox-ctx-rotate",
+                        Ic::RefreshCw,
+                        s.tr("nshRotate90Tooltip"),
+                        move || {
+                            stage_ctx_open.set(false);
+                            rotate_90();
+                        },
+                    )
+                    .with_shortcut("R"),
+                    ContextMenuRow::action(
+                        "lightbox-ctx-open-ext",
+                        Ic::ExternalLink,
+                        s.tr("mediaOpenWithSystemApp"),
+                        move || {
+                            stage_ctx_open.set(false);
+                            ext_cb();
+                        },
+                    )
+                    .with_shortcut("O"),
+                ];
+                if has_origin.get_untracked() {
+                    let jp = jp_c.clone();
+                    g2.push(ContextMenuRow::action(
+                        "lightbox-ctx-jump",
+                        Ic::Chat,
+                        s.tr("mediaJumpToMessageAction"),
+                        move || {
+                            stage_ctx_open.set(false);
+                            jp();
+                        },
+                    ));
+                }
+                let spec = ContextMenuSpec::obsidian("lightbox-image-context-menu", 228.0)
+                    .group(ContextMenuGroup::unnamed(g1))
+                    .group(ContextMenuGroup::unnamed(g2));
+                let card = oarchat_context_menu_card(spec, p.reduce_motion, false);
+                let ov = if let Some(pt) = stage_ctx_pos.get_untracked() {
+                    overlay()
+                        .anchor_point(move || pt)
+                        .placement(Placement::Bottom)
+                        .align(Align::Start)
+                        .offset(Points(2.0))
+                } else {
+                    overlay()
+                        .anchor(&stage_ref)
+                        .placement(Placement::Bottom)
+                        .align(Align::Center)
+                        .offset(Points(4.0))
+                };
+                ov.margin(Points(8.0))
+                    .on_press_outside(move |_: &Point<Points>| stage_ctx_open.set(false))
+                    .on_cancel(move |_: &()| {
+                        s.mark_escape_consumed();
+                        stage_ctx_open.set(false);
+                    })
+                    .child(card)
+            },
+        )
+    };
     let stage = view()
         .test_id("image-preview-canvas")
+        .element_ref(&stage_ref)
         .relative()
         .flex_1()
         .w_full()
@@ -7798,6 +8808,14 @@ fn overlay_image_lightbox(
         .pb(px(bottom_clear - 8.0))
         .center()
         .overflow_hidden()
+        .on_context_menu(move |ev: &ContextMenuEvent| {
+            more_menu_open.set(false);
+            let pt = (ev.pointer_type.is_some()
+                && (ev.page_position.x.0 > 0.0 || ev.page_position.y.0 > 0.0))
+                .then_some(ev.page_position);
+            stage_ctx_pos.set(pt);
+            stage_ctx_open.set(true);
+        })
         .on_layout(move |b: &Bounds<Points>| {
             let (w, h) = (b.size.width.0, b.size.height.0);
             if w > 1.0 && h > 1.0 {
@@ -7856,12 +8874,15 @@ fn overlay_image_lightbox(
             abs0()
                 .test_id("lightbox-backdrop-dismiss")
                 .on_press(move |_: &()| {
-                    if s.lightbox_zoom.get_untracked().scale <= 1.01 {
+                    if stage_ctx_open.get_untracked() {
+                        stage_ctx_open.set(false);
+                    } else if s.lightbox_zoom.get_untracked().scale <= 1.01 {
                         close_cb();
                     }
                 }),
         )
-        .child(desktop_img_frame);
+        .child(desktop_img_frame)
+        .child(stage_ctx_ov);
 
     let show_labels = !narrow_desktop;
     let zoom_readout = ui_pressable("lightbox-zoom-reset", reset_zoom)
@@ -8061,7 +9082,7 @@ fn overlay_image_lightbox(
         .absolute()
         .left(px(16.0))
         .right(px(16.0))
-        .bottom(move || px(16.0 + s.viewport.get().chrome.safe_bottom))
+        .bottom(move || px(16.0 + s.viewport_chrome_memo.get().safe_bottom))
         .flex_col()
         .items_center()
         .pointer_events(PointerEvents::BoxNone)
@@ -8483,21 +9504,21 @@ fn file_preview_ov(
         .min_h(px([48.0, 52.0][full_bleed_mobile as usize]))
         .pl(move || {
             px(if full_bleed_mobile {
-                12.0 + s.viewport.get().chrome.safe_left
+                12.0 + s.viewport_chrome_memo.get().safe_left
             } else {
                 16.0
             })
         })
         .pr(move || {
             px(if full_bleed_mobile {
-                6.0 + s.viewport.get().chrome.safe_right
+                6.0 + s.viewport_chrome_memo.get().safe_right
             } else {
                 16.0
             })
         })
         .pt(move || {
             px(if full_bleed_mobile {
-                6.0 + s.viewport.get().chrome.safe_top
+                6.0 + s.viewport_chrome_memo.get().safe_top
             } else {
                 10.0
             })
@@ -9266,7 +10287,7 @@ fn file_preview_ov(
                 .pt(px(6.0))
                 .pb(move || {
                     px(if full_bleed_mobile {
-                        6.0 + s.viewport.get().chrome.safe_bottom
+                        6.0 + s.viewport_chrome_memo.get().safe_bottom
                     } else {
                         6.0
                     })
@@ -9322,6 +10343,7 @@ fn file_preview_ov(
         .shadow_lg()
         .overflow_hidden()
         .flex_col()
+        .on_press(|_: &()| {})
         .child(hdr)
         .child(search_bar)
         .child(trunc_banner)
@@ -9558,11 +10580,13 @@ fn overlay_video_player(
             ("video-close", "close", V::Primary),
             close_cb,
         );
-        return oarchat_dialog(
+        return oarchat_dialog_dismissible(
             "dialog-video-player",
             &title,
             Some(&sub),
             p,
+            || true,
+            close_cb,
             ui_col(12.0).w_full().child(stage).child(actions_bar),
             ft,
         );
@@ -9698,7 +10722,7 @@ fn overlay_video_player(
             .test_id("video-preview-stage")
             .w_full()
             .h_full()
-            .pb(move || px(s.viewport.get().chrome.safe_bottom))
+            .pb(move || px(s.viewport_chrome_memo.get().safe_bottom))
             .center()
             .on_press(move |_: &()| {
                 if !s.video_mobile_sheet_open.get_untracked() {
@@ -9740,8 +10764,8 @@ fn overlay_video_player(
                     .absolute()
                     .top(px(0.0))
                     .left(px(0.0))
-                    .pt(move || px(s.viewport.get().chrome.safe_top + 10.0))
-                    .pl(move || px(s.viewport.get().chrome.safe_left + 12.0))
+                    .pt(move || px(s.viewport_chrome_memo.get().safe_top + 10.0))
+                    .pl(move || px(s.viewport_chrome_memo.get().safe_left + 12.0))
                     .child(preview_circle_btn(
                         "video-close",
                         Ic::Close,
@@ -9978,7 +11002,7 @@ fn overlay_video_player(
         .absolute()
         .left(px(16.0))
         .right(px(16.0))
-        .bottom(move || px(18.0 + s.viewport.get().chrome.safe_bottom))
+        .bottom(move || px(18.0 + s.viewport_chrome_memo.get().safe_bottom))
         .center()
         .child(dock);
 
@@ -10095,11 +11119,18 @@ fn overlay_web_share_ready(
             },
         ));
 
-    oarchat_dialog(
+    oarchat_dialog_dismissible(
         "dialog-web-share-ready",
         &s.tr("mediaWebShareReadyTitle"),
         None,
         p,
+        || true,
+        move || {
+            batch(|| {
+                s.web_share_ready_bytes.set(None);
+                s.overlay.set(None);
+            });
+        },
         body,
         footer,
     )
@@ -10376,7 +11407,15 @@ fn overlay_start_dm(cx: Cx) -> View {
         let q2 = |m: &MemberItem| m.id.to_string();
         let q1 = move |m: &MemberItem| {
             let (uid, nm, ncb) = (m.id, m.display_name.clone(), m.display_name.clone());
-            let av = reactive_avatar(s, &nm, m.avatar_url.as_deref(), 32.0, false, Some(uid));
+            let av = reactive_user_avatar(
+                s,
+                Some(uid),
+                &nm,
+                m.avatar_url.as_deref(),
+                32.0,
+                false,
+                Some(uid),
+            );
             let q6 = move || s.t(["offline", "online"][s.watch_user_online(uid) as usize]);
             let st = txt(q6, T::MICRO, P::ink3());
             let z1 = ui_txt(nm, T::SUBHEAD, SB, P::ink());
@@ -10697,7 +11736,7 @@ fn overlay_link_action_sheet(
         spec,
         cx.p,
         move || {
-            let c = s.viewport.get().chrome;
+            let c = s.viewport_chrome_memo.get();
             (c.safe_left, c.safe_right, c.safe_bottom)
         },
         move || s.overlay.set(None),
@@ -10931,7 +11970,7 @@ fn overlay_channel_context_menu(cx: Cx, cid: Uuid) -> View {
             spec,
             p,
             move || {
-                let c = s.viewport.get().chrome;
+                let c = s.viewport_chrome_memo.get();
                 (c.safe_left, c.safe_right, c.safe_bottom)
             },
             move || s.overlay.set(None),
@@ -11162,13 +12201,20 @@ fn overlay_member_profile(cx: Cx, uid: Uuid) -> View {
     if is_self {
         nrow = nrow.child(oarchat_badge(s.t("settingsMembersYou"), false));
     }
+    let live_av_ref =
+        s.resolve_user_avatar_ref_untracked(Some(uid), &m.display_name, m.avatar_url.as_deref());
+    if let Some(fid) = crate::state::parse_avatar_file_id(live_av_ref.as_deref())
+        && s.resolved_avatar_urls.get_untracked(&fid).is_none()
+    {
+        live_api::resolve_avatar_media_url_priority(s, fid, true);
+    }
     let dot = view().wh(7.0, 7.0).rounded(px(R::FULL));
     let q0 = m.avatar_url.as_deref();
     let dot = dot.bg(move || [P::ink4(), P::green_dot()][on_m.get() as usize]);
     let ptxt = text(move || s.t(["offline", "online"][on_m.get() as usize]));
     let ptxt = ptxt.text_size(px(12.0)).font_weight(MED);
     let ptxt = ptxt.text_color(move || [P::ink3(), P::green()][on_m.get() as usize]);
-    let z1 = reactive_avatar(s, &m.display_name, q0, 56.0, false, Some(uid));
+    let z1 = reactive_user_avatar(s, Some(uid), &m.display_name, q0, 56.0, false, Some(uid));
     let z3 = ui_row(5.0).c2(dot, ptxt);
     let z2 = grow_col(4.0).c2(nrow, z3);
     let ident = ui_row(14.0).w_full().c2(z1, z2);
@@ -11271,22 +12317,22 @@ fn my_workspace_role(s: S) -> String {
 /// and Dark Fullscreen Media Overlays.
 pub fn active_overlay_layer(s: ClientStore) -> AnyElement {
     let lkey = computed(move || {
-        let p = s.viewport.get();
+        let vf = s.viewport_flags_memo.get();
+        let chrome = s.viewport_chrome_memo.get();
         let is_media = s
             .overlay
             .with(|ov| matches!(ov, Some(AO::ImageLightbox { .. } | AO::VideoPlayer { .. })));
-        let q3 = (p.text_scale * 100.0).round() as i32;
-        let q6 = p.chrome.controls_side;
+        let q3 = vf.text_scale_pct;
+        let q6 = chrome.controls_side;
         if is_media {
             // Keep ImageLightbox & VideoPlayer mounted across phone rotation & safe-area
             // updates so video playback never restarts from 0:00 and zoom stays intact.
-            return (false, false, p.is_touch, q3, q6, 0, 0, 0, false);
+            return (false, false, vf.is_touch, q3, q6, 0, 0, 0, false);
         }
-        let vf = s.viewport_flags_memo.get();
         let q5 = vf.is_compact_overlay;
-        let q2 = p.chrome.titlebar_height.round() as i32;
-        let q1 = p.chrome.top_leading_inset.round() as i32;
-        let q4 = p.chrome.safe_top.round() as i32;
+        let q2 = chrome.titlebar_height.round() as i32;
+        let q1 = chrome.top_leading_inset.round() as i32;
+        let q4 = chrome.safe_top.round() as i32;
         let short_h = window().height.0 > 0.0 && window().height.0 <= 500.0;
         (
             vf.is_compact_shell,
@@ -11300,12 +12346,32 @@ pub fn active_overlay_layer(s: ClientStore) -> AnyElement {
             short_h,
         )
     });
+    let prev_ov_disc: Stored<Option<std::mem::Discriminant<AO>>> = stored(None);
     dynamic(move || {
         let (p, _l, _loc) = (s.viewport.get_untracked(), lkey.get(), s.locale.get());
         s.overlay.get().map_or_else(
-            || view().key("ov-none"),
+            || {
+                prev_ov_disc.replace(None);
+                view().key("ov-none")
+            },
             |ov| {
-                let k = format!("ov-{:?}", std::mem::discriminant(&ov));
+                let disc = std::mem::discriminant(&ov);
+                let opened_or_switched = prev_ov_disc.with(|slot| {
+                    if *slot == Some(disc) {
+                        false
+                    } else {
+                        *slot = Some(disc);
+                        true
+                    }
+                });
+                if opened_or_switched {
+                    // Immediately blur any focused background composer/search input when opening
+                    // or switching overlays so the mobile software keyboard never covers sheets,
+                    // action menus, dialogs, or media viewers. Never fires again on re-renders of
+                    // the same overlay so typing inside an overlay's own input stays uninterrupted.
+                    dismiss_keyboard();
+                }
+                let k = format!("ov-{disc:?}");
                 on_key_with(
                     "Escape",
                     KeyOptions {
@@ -11397,6 +12463,7 @@ fn render_active_overlay(cx: Cx, ov: AO) -> View {
             collapse_key,
             collapsed,
         } => overlay_link_action_sheet(cx, url, collapse_key, collapsed),
+        AO::MentionPicker => crate::mention_picker::mobile_mention_picker_sheet(s, p),
         AO::EmojiPicker
             if {
                 let vf = s.viewport_flags_memo.get_untracked();
@@ -11413,6 +12480,8 @@ fn render_active_overlay(cx: Cx, ov: AO) -> View {
             let sc = abs0().test_id("emoji-picker-scrim").bg(P::transparent());
             let sc = sc.on_press(move |_: &()| {
                 s.emoji_target_message_id.set(None);
+                s.reaction_picker_anchor
+                    .set(crate::state::ReactionPickerAnchor::None);
                 s.composer_emoji_open.set(false);
                 s.thread_emoji_open.set(false);
                 s.emoji_picker_for_thread.set(false);
@@ -11764,22 +12833,121 @@ fn render_active_overlay(cx: Cx, ov: AO) -> View {
             let (q11, qw) = ("dialog-forgot-password", "forgot-token-input");
             let i0 = cx.inp("forgot-email-input", s.auth_email, "nshAuthWorkEmail");
             let qv = move || ext::send_password_reset_code(s, s.auth_email.get());
-            let b0 = cx.btn("forgot-send-btn", "nshSendResetCode", V::Secondary, qv);
+            let b0 = view().w_full().child(dynamic(move || {
+                let sending = s.forgot_reset_sending.get();
+                let busy = s.forgot_reset_busy.get();
+                let cd = s.forgot_reset_cooldown_secs.get();
+                let lbl = if sending {
+                    s.tr("nshAuthSendingCode")
+                } else if cd > 0 {
+                    s.tr_args("nshAuthResendCountdown", &[("seconds", &cd.to_string())])
+                } else {
+                    s.tr("nshSendResetCode")
+                };
+                oarchat_ui::oarchat_action_button(
+                    "forgot-send-btn",
+                    None,
+                    lbl,
+                    V::Secondary,
+                    p,
+                    !sending && !busy && cd == 0,
+                    true,
+                    false,
+                    qv,
+                )
+            }));
+            let fb = dynamic(move || {
+                s.forgot_reset_feedback
+                    .get()
+                    .map_or_else(view, |(msg, is_err)| {
+                        let go_reg = when(
+                            move || s.forgot_reset_go_register.get(),
+                            move || {
+                                let b = ui_pressable("forgot-go-register-btn", move || {
+                                    s.close_overlay();
+                                    batch(|| {
+                                        s.auth_status_banner.set(None);
+                                        s.auth_status_banner_is_error.set(false);
+                                        s.auth_status_banner_go_signin.set(false);
+                                        s.auth_register_step.set(1);
+                                        s.auth_stage.set(crate::state::AuthStage::Register);
+                                    });
+                                });
+                                b.flex_shrink_0()
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(R::XS))
+                                    .bg(P::surface())
+                                    .border_1()
+                                    .border_color(P::line_strong())
+                                    .hover(|st| st.bg(P::subtle()))
+                                    .active(|st| st.opacity(0.76))
+                                    .items_center()
+                                    .justify_center()
+                                    .child(ui_txt(
+                                        s.t("nshAuthGoRegisterNow"),
+                                        T::CAPTION,
+                                        SB,
+                                        P::accent(),
+                                    ))
+                            },
+                        );
+                        let row = ui_row(8.0)
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                text(msg)
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_size(px(T::CAPTION))
+                                    .line_height(px(18.0))
+                                    .text_color(if is_err { P::red() } else { P::green() }),
+                            )
+                            .child(go_reg);
+                        view()
+                            .test_id("forgot-reset-feedback")
+                            .w_full()
+                            .px(px(12.0))
+                            .py(px(9.0))
+                            .rounded(px(R::MD))
+                            .bg(if is_err {
+                                P::red_soft()
+                            } else {
+                                P::green_soft()
+                            })
+                            .border_1()
+                            .border_color(if is_err {
+                                P::danger_border()
+                            } else {
+                                P::line()
+                            })
+                            .child(row)
+                    })
+            });
             let i1 = cx.inp(qw, s.auth_reset_token, "nshResetTokenHint");
             let i2 = cx.pw("forgot-new-pw-input", s.password_new_input, "nshNewPwHint");
-            let b = ui_col(10.0).c4(i0, b0, i1, i2);
+            let b = ui_col(10.0).c4(i0, b0, fb, i1).child(i2);
             let q10 = ("forgot-cancel", "cancel", V::Secondary);
             let qx = move || {
-                s.auth_reset_token.set(String::new());
-                s.password_new_input.set(String::new());
-                s.overlay.set(None);
+                if !s.forgot_reset_busy.get_untracked() && !s.forgot_reset_sending.get_untracked() {
+                    s.close_overlay();
+                }
             };
             let qz = ("forgot-submit", "resetPassword", V::Primary);
             let qy = move || {
                 ext::confirm_password_reset(s, s.auth_reset_token.get(), s.password_new_input.get())
             };
             let ft = cx.pair_cb(q10, qx, qz, qy);
-            cx.dlg(q11, "nshResetPwTitle", "nshResetPwSub", b, ft)
+            cx.dlg_guarded(
+                q11,
+                "nshResetPwTitle",
+                "nshResetPwSub",
+                move || !s.forgot_reset_busy.get() && !s.forgot_reset_sending.get(),
+                qx,
+                b,
+                ft,
+            )
         }
         AO::ManageSessions => acct::overlay_manage_sessions(s, p),
         AO::InviteQrCode { code, url } => overlay_invite_qr(cx, code, url),
@@ -11809,8 +12977,13 @@ fn render_active_overlay(cx: Cx, ov: AO) -> View {
                 s.join_invite_code_input.set(String::new());
                 s.overlay.set(None);
             };
-            let pair = cx.pair("join-ws-cancel", "cancel", "join-ws-submit", q1w, q1v);
-            let q1x = ui_row(8.0).c2(alt, pair);
+            let cancel = cx.cbtn("join-ws-cancel", "cancel", V::Secondary);
+            let submit = cx.btn("join-ws-submit", q1w, V::Primary, q1v);
+            let q1x = ui_row(8.0)
+                .w_full()
+                .flex_wrap()
+                .justify_end()
+                .c3(alt, cancel, submit);
             cx.dlg(q1y, "nshJoinWsTitle", "nshJoinWsSub", inp, q1x)
         }
         AO::InsertLink => overlay_insert_link(cx),
@@ -12129,33 +13302,54 @@ fn render_active_overlay(cx: Cx, ov: AO) -> View {
                         ))
                         .child(ch_picker),
                 );
-            let foot = ui_row(8.0)
-                .w_full()
-                .justify_end()
-                .child(oarchat_button(
-                    "dlg-guest-cancel",
-                    s.t("cancel"),
-                    V::Secondary,
-                    cx.p,
-                    move || s.overlay.set(None),
-                ))
-                .child(oarchat_button(
-                    "dlg-guest-submit",
-                    s.t("settingsGuestInviteSubmit"),
-                    V::Primary,
-                    cx.p,
-                    move || {
-                        let em = s.guest_invite_email.get_untracked();
-                        let nm = s.guest_invite_name.get_untracked();
-                        let chs = s.guest_invite_channel_ids.get_untracked();
-                        ext::invite_workspace_guest(s, em, nm, chs);
-                    },
-                ));
-            oarchat_dialog(
+            let foot = dynamic(move || {
+                let busy = s.guest_invite_busy.get();
+                ui_row(8.0)
+                    .w_full()
+                    .flex_wrap()
+                    .justify_end()
+                    .child(oarchat_ui::oarchat_action_button(
+                        "dlg-guest-cancel",
+                        None,
+                        s.t("cancel"),
+                        V::Secondary,
+                        cx.p,
+                        !busy,
+                        false,
+                        false,
+                        move || {
+                            if !s.guest_invite_busy.get_untracked() {
+                                s.close_overlay();
+                            }
+                        },
+                    ))
+                    .child(oarchat_ui::oarchat_action_button(
+                        "dlg-guest-submit",
+                        None,
+                        s.t("settingsGuestInviteSubmit"),
+                        V::Primary,
+                        cx.p,
+                        !busy,
+                        false,
+                        false,
+                        move || {
+                            if s.guest_invite_busy.get_untracked() {
+                                return;
+                            }
+                            let em = s.guest_invite_email.get_untracked();
+                            let nm = s.guest_invite_name.get_untracked();
+                            let chs = s.guest_invite_channel_ids.get_untracked();
+                            ext::invite_workspace_guest(s, em, nm, chs);
+                        },
+                    ))
+            });
+            oarchat_dialog_dismissible(
                 "dlg-invite-guest",
                 s.t("settingsGuestInviteDialogTitle"),
                 Some(s.t("settingsGuestInviteDialogSub")),
                 cx.p,
+                move || !s.guest_invite_busy.get(),
+                move || s.close_overlay(),
                 body,
                 foot,
             )
@@ -12189,6 +13383,7 @@ fn render_active_overlay(cx: Cx, ov: AO) -> View {
                     .map(|c| (c.id, c.name.clone()))
                     .collect()
             });
+            let ch_validation_err = signal(false);
             let ch_picker = dynamic(move || {
                 let sel = s.integration_target_channel_id.get();
                 let mut row = ui_row(6.0).w_full().flex_wrap();
@@ -12197,6 +13392,7 @@ fn render_active_overlay(cx: Cx, ov: AO) -> View {
                     let is_sel = sel == Some(cid_c);
                     row = row.child(
                         ui_pressable(&format!("dlg-int-ch-{cid_c}"), move || {
+                            ch_validation_err.set(false);
                             s.integration_target_channel_id.set(Some(cid_c));
                         })
                         .min_h(px(if cx.p.is_touch { 44.0 } else { 30.0 }))
@@ -12264,6 +13460,16 @@ fn render_active_overlay(cx: Cx, ov: AO) -> View {
                         },
                     )))
             });
+            let ch_err_banner = when(
+                move || ch_validation_err.get(),
+                move || {
+                    oarchat_ui::oarchat_dialog_banner(
+                        "dlg-integration-channel-error",
+                        s.t("settingsIntegrationsDialogSub"),
+                        oarchat_ui::OarChatDialogBannerTone::Error,
+                    )
+                },
+            );
             let body = ui_col(12.0)
                 .w_full()
                 .child(
@@ -12275,7 +13481,8 @@ fn render_active_overlay(cx: Cx, ov: AO) -> View {
                             FontWeight::MEDIUM,
                             P::ink2(),
                         ))
-                        .child(ch_picker),
+                        .child(ch_picker)
+                        .child(ch_err_banner),
                 )
                 .child(
                     ui_col(4.0)
@@ -12295,37 +13502,71 @@ fn render_active_overlay(cx: Cx, ov: AO) -> View {
                         )),
                 )
                 .child(created_box);
-            let foot = ui_row(8.0)
-                .w_full()
-                .justify_end()
-                .child(oarchat_button(
-                    "dlg-integration-close",
-                    s.t("close"),
-                    V::Secondary,
-                    cx.p,
-                    move || s.overlay.set(None),
-                ))
-                .child(oarchat_button(
-                    "dlg-integration-submit",
-                    s.t("settingsIntegrationsCreateBtn"),
-                    V::Primary,
-                    cx.p,
-                    move || {
-                        if let Some(cid) = s.integration_target_channel_id.get_untracked() {
-                            let sec = s.integration_secret_input.get_untracked();
-                            ext::create_official_integration(s, prov_submit.clone(), cid, sec);
-                        }
-                    },
-                ));
+            let foot = dynamic(move || {
+                let busy = s.integration_busy.get();
+                let created = s.integration_created_url.with(Option::is_some);
+                let prov_c = prov_submit.clone();
+                ui_row(8.0)
+                    .w_full()
+                    .flex_wrap()
+                    .justify_end()
+                    .child(oarchat_ui::oarchat_action_button(
+                        "dlg-integration-close",
+                        None,
+                        s.t("close"),
+                        V::Secondary,
+                        cx.p,
+                        !busy,
+                        false,
+                        false,
+                        move || {
+                            if !s.integration_busy.get_untracked() {
+                                s.close_overlay();
+                            }
+                        },
+                    ))
+                    .child(oarchat_ui::oarchat_action_button(
+                        "dlg-integration-submit",
+                        None,
+                        s.t("settingsIntegrationsCreateBtn"),
+                        V::Primary,
+                        cx.p,
+                        !busy && !created,
+                        false,
+                        false,
+                        move || {
+                            if s.integration_busy.get_untracked()
+                                || s.integration_created_url.with_untracked(Option::is_some)
+                            {
+                                return;
+                            }
+                            if let Some(cid) = s.integration_target_channel_id.get_untracked() {
+                                ch_validation_err.set(false);
+                                let sec = s.integration_secret_input.get_untracked();
+                                ext::create_official_integration(s, prov_c.clone(), cid, sec);
+                            } else {
+                                ch_validation_err.set(true);
+                                s.show_toast(
+                                    s.tr("settingsIntegrationsDialogSub"),
+                                    OpsToastTone::Warning,
+                                );
+                            }
+                        },
+                    ))
+            });
             let dlg_title = s.tr_args(
                 "settingsIntegrationsDialogTitle",
                 &[("provider", prov_name)],
             );
-            oarchat_dialog(
+            oarchat_dialog_dismissible(
                 "dlg-integration-setup",
                 &dlg_title,
                 Some(s.t("settingsIntegrationsDialogSub")),
                 cx.p,
+                move || {
+                    !s.integration_busy.get() && s.integration_created_url.with(Option::is_none)
+                },
+                move || s.close_overlay(),
                 body,
                 foot,
             )
@@ -12367,7 +13608,15 @@ fn render_active_overlay(cx: Cx, ov: AO) -> View {
                 }
             };
             let ft = cx.pair_cb(q3g, q3f, q3h, q3e);
-            cx.dlg("rename-category-dialog", "renameCategoryTitle", "", b, ft)
+            cx.dlg_guarded(
+                "rename-category-dialog",
+                "renameCategoryTitle",
+                "",
+                || true,
+                q3f,
+                b,
+                ft,
+            )
         }
     }
 }
@@ -12527,7 +13776,11 @@ impl InvLay {
         };
         let u6 = dynamic(move || ico(ic_fn(), 14.0, [P::ink3(), P::ink2()][e]));
         let u7 = ui_txt(lbl_fn, [12.5, 13.5][c], MED, [P::ink3(), P::ink()][e]).truncate();
-        let (l, q3) = (ui_row(6.0).c2(u6, u7), move || en && ap.get() == Some(tgt));
+        let (l, q3, s) = (
+            ui_row(6.0).c2(u6, u7),
+            move || en && ap.get() == Some(tgt),
+            self.s,
+        );
         let q2 = move || {
             let dis = move || {
                 if ap.get() == Some(tgt) {
@@ -12537,7 +13790,7 @@ impl InvLay {
             let card = boxed([R::MD, R::LG][c], P::menu_surface(), P::menu_border());
             let card = card.test_id(&m_id).w(px(180.0)).p(px(5.0)).shadow_lg();
             let card = card.flex_col().on_press(|_: &()| {}).child(menu_fn());
-            anchor_pop(&aref, Align::Start, dis, card)
+            anchor_pop(s, &aref, Align::Start, dis, card)
         };
         let pop = when(q3, q2);
         let u9 = view_if(en, || ico(Ic::ChevronDown, 13.0, P::ink3()));
@@ -12678,7 +13931,7 @@ impl InvLay {
             let mn = mn.w(px([220.0, 204.0][self.ultra as usize])).p(px(5.0));
             let mn = mn.shadow_lg().flex_col().on_press(|_: &()| {}).child(o0);
             let mn = mn.c3(o1, div, o2);
-            anchor_pop(&mref, Align::End, dis, mn)
+            anchor_pop(s, &mref, Align::End, dis, mn)
         };
         let (mpop, ug) = (when(qt, qs), ico(Ic::MoreHoriz, [16.0, 18.0][c], P::ink2()));
         let mbtn = ui_pressable("invite-link-more-btn", move || {
@@ -13045,20 +14298,24 @@ fn invite_workspace_dialog(s: S, p: VP) -> View {
         p.reduce_motion,
     );
     let uu = abs0().test_id("dialog-invite-workspace-backdrop");
-    let uu = uu.pt(move || px(s.viewport.get().chrome.dialog_top_inset([20.0, 12.0][c])));
+    let uu = uu.pt(move || {
+        px(s.viewport_chrome_memo
+            .get()
+            .dialog_top_inset([20.0, 12.0][c]))
+    });
     let uu = uu.pb(move || {
         let kb = keyboard_height().0.max(0.0);
         if kb > 0.0 {
             px(12.0 + kb)
         } else if compact {
-            let sb = s.viewport.get().chrome.safe_bottom.max(0.0);
+            let sb = s.viewport_chrome_memo.get().safe_bottom.max(0.0);
             px(16.0 + sb)
         } else {
             px(24.0)
         }
     });
-    uu.pl(move || px([20.0, 12.0][c] + s.viewport.get().chrome.safe_left))
-        .pr(move || px([20.0, 12.0][c] + s.viewport.get().chrome.safe_right))
+    uu.pl(move || px([20.0, 12.0][c] + s.viewport_chrome_memo.get().safe_left))
+        .pr(move || px([20.0, 12.0][c] + s.viewport_chrome_memo.get().safe_right))
         .center()
         .c2(scrim, card)
 }
@@ -13265,6 +14522,7 @@ fn overlay_create_workspace_export(cx: Cx, preset_public: bool) -> View {
                 d => Some(d),
             };
             let pass = s.new_export_passphrase_input.get();
+            let allow_pass = is_owner && sc == "workspace_migration" && fmt != "slack_zip";
             s.new_export_passphrase_input.set(String::new());
             s.overlay.set(None);
             ext::create_workspace_export(
@@ -13273,7 +14531,7 @@ fn overlay_create_workspace_export(cx: Cx, preset_public: bool) -> View {
                 (fmt == "slack_zip").then_some(fmt),
                 rd,
                 inc_att.get(),
-                (!pass.trim().is_empty()).then_some(pass),
+                (allow_pass && !pass.trim().is_empty()).then_some(pass),
             );
         },
     );
@@ -13394,7 +14652,7 @@ fn overlay_export_channel(cx: Cx, channel_id: Uuid, name: String) -> View {
         },
         &[("name", &name)],
     );
-    oarchat_dialog(
+    oarchat_dialog_dismissible(
         "dialog-channel-export",
         &ttl,
         Some(s.t(if is_dm {
@@ -13403,6 +14661,8 @@ fn overlay_export_channel(cx: Cx, channel_id: Uuid, name: String) -> View {
             "exportChannelSub"
         })),
         p,
+        || true,
+        move || s.overlay.set(None),
         body,
         ft,
     )
@@ -13540,20 +14800,18 @@ fn overlay_siem_token_created(cx: Cx, ws_id: Uuid, name: String, token: String) 
 
     let tok_copy = token;
     let curl_copy = curl_cmd;
+    // Explicit secondary manual close button prevents any clipboard-failure soft-lock
+    // while keeping the dialog backdrop & header X locked against accidental dismissal (H4).
+    let b_close = oarchat_button("siem-created-close", s.t("close"), V::Ghost, p, move || {
+        s.close_overlay();
+    });
     let b_curl = oarchat_button(
         "siem-created-copy-curl",
         s.t("siemCopyCmdBtn"),
         V::Secondary,
         p,
         move || {
-            let cmd = curl_copy.clone();
-            crate::live_api::spawn_app(async move {
-                if matches!(set_clipboard_text(cmd).await, ClipboardWrite::Failed) {
-                    s.toast_err("toastCopyFailed");
-                } else {
-                    s.toast_ok("siemCopiedCmdToast");
-                }
-            });
+            s.copy_text_with_toast(curl_copy.clone(), s.tr("siemCopiedCmdToast"));
         },
     );
     let b_done = oarchat_button(
@@ -13562,20 +14820,25 @@ fn overlay_siem_token_created(cx: Cx, ws_id: Uuid, name: String, token: String) 
         V::Primary,
         p,
         move || {
-            let tok = tok_copy.clone();
+            let write = set_clipboard_text(tok_copy.clone());
             crate::live_api::spawn_app(async move {
-                // Verify clipboard write succeeds BEFORE closing the one-time plaintext token dialog (H4).
-                if matches!(set_clipboard_text(tok).await, ClipboardWrite::Failed) {
+                // Verify clipboard write succeeds BEFORE auto-closing; on failure, keep open
+                // so the user can copy manually and dismiss via `siem-created-close`.
+                if matches!(write.await, ClipboardWrite::Failed) {
                     s.toast_err("toastCopyFailed");
                 } else {
-                    s.overlay.set(None);
+                    s.close_overlay_if(|ov| matches!(ov, AO::SiemTokenCreated { .. }));
                     s.toast_ok("siemCreatedToast");
                 }
             });
         },
     );
-    let ft = ui_row(8.0).justify_end().c2(b_curl, b_done);
-    cx.dlg(
+    let ft = ui_row(8.0)
+        .w_full()
+        .flex_wrap()
+        .justify_end()
+        .c3(b_close, b_curl, b_done);
+    cx.dlg_locked(
         "dialog-siem-token-created",
         "siemCreatedDialogTitle",
         "siemCreatedDialogSub",
@@ -14571,13 +15834,26 @@ fn overlay_import_wizard(cx: Cx, initial_source: String) -> View {
     let footer = dynamic(move || {
         let step = s.import_wizard_step.get();
         if step == 1 {
-            ui_row(8.0).justify_end().child(oarchat_button(
-                "wiz-cancel-btn",
-                s.t("cancel"),
-                V::Secondary,
-                p,
-                move || s.close_overlay(),
-            ))
+            let loading = s.import_wizard_loading.get();
+            ui_row(8.0)
+                .w_full()
+                .flex_wrap()
+                .justify_end()
+                .child(oarchat_ui::oarchat_action_button(
+                    "wiz-cancel-btn",
+                    None,
+                    s.t("cancel"),
+                    V::Secondary,
+                    p,
+                    !loading,
+                    false,
+                    false,
+                    move || {
+                        if !s.import_wizard_loading.get_untracked() {
+                            s.close_overlay();
+                        }
+                    },
+                ))
         } else if step == 2 {
             let loading = s.import_wizard_loading.get();
             let locked_encrypted = s.import_preview.with(|pr| {
@@ -14602,8 +15878,9 @@ fn overlay_import_wizard(cx: Cx, initial_source: String) -> View {
             } else {
                 V::Primary
             };
-            let b_start = oarchat_button(
+            let b_start = oarchat_ui::oarchat_action_button(
                 "wiz-start-import-btn",
+                None,
                 s.t(if loading {
                     "importUploadingLabel"
                 } else {
@@ -14611,18 +15888,20 @@ fn overlay_import_wizard(cx: Cx, initial_source: String) -> View {
                 }),
                 start_var,
                 p,
+                can_start,
+                false,
+                false,
                 move || {
                     if can_start {
                         ext::start_import_job(s);
                     }
                 },
             );
-            let b_start = if can_start {
-                b_start
-            } else {
-                b_start.opacity(0.45)
-            };
-            ui_row(8.0).justify_end().c2(b_back, b_start)
+            ui_row(8.0)
+                .w_full()
+                .flex_wrap()
+                .justify_end()
+                .c2(b_back, b_start)
         } else {
             let active_id = s.import_wizard_active_job_id.get();
             let is_failed_or_canceled = active_id
@@ -14653,10 +15932,12 @@ fn overlay_import_wizard(cx: Cx, initial_source: String) -> View {
         }
     });
 
-    cx.dlg(
+    cx.dlg_guarded(
         "dialog-import-wizard",
         "importWizardTitle",
         "importWizardSub",
+        move || !s.import_wizard_loading.get(),
+        move || s.close_overlay(),
         body,
         footer,
     )

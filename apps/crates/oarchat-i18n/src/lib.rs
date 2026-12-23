@@ -1,6 +1,7 @@
 pub mod api_error_text;
 pub mod emoji_catalog;
 pub mod formatters;
+pub mod pinyin;
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -229,7 +230,7 @@ mod tests {
         let en = catalog(Locale::En);
         assert_eq!(zh_unique.len(), zh.len());
         assert_eq!(en_unique.len(), en.len());
-        assert_eq!(zh.len(), 2601, "expected 2,601 symmetrical zh-CN keys");
+        assert_eq!(zh.len(), 2672, "expected 2,672 symmetrical zh-CN keys");
         assert_eq!(
             zh.len(),
             en.len(),
@@ -292,6 +293,41 @@ mod tests {
             ),
             "#design · 4 条回复"
         );
+        assert_eq!(
+            t_plural(Locale::En, "wsMenuMembersCount", 1, &[]),
+            "1 member"
+        );
+        assert_eq!(
+            t_plural(Locale::En, "wsMenuMembersCount", 3, &[]),
+            "3 members"
+        );
+        assert_eq!(
+            t_plural(
+                Locale::En,
+                "trayStatusUnreadWithMentions",
+                1,
+                &[("unread", "2"), ("mentions", "1")]
+            ),
+            "2 unread · 1 @mention"
+        );
+        assert_eq!(
+            t_plural(
+                Locale::En,
+                "trayTooltipUnreadWithMentions",
+                1,
+                &[("unread", "2"), ("mentions", "1")]
+            ),
+            "OarChat — 2 unread (1 @mention)"
+        );
+        assert_eq!(
+            t_plural(
+                Locale::En,
+                "trayTooltipUnreadWithMentions",
+                3,
+                &[("unread", "5"), ("mentions", "3")]
+            ),
+            "OarChat — 5 unread (3 @mentions)"
+        );
     }
 
     #[test]
@@ -331,5 +367,96 @@ mod tests {
             Locale::resolve_preferred(std::iter::empty::<&str>()),
             Locale::En
         );
+    }
+
+    #[test]
+    fn auth_api_error_codes_localize_cleanly_in_zh_and_en() {
+        for code in [
+            "email_taken",
+            "email_not_registered",
+            "mail_delivery_failed",
+            "email_delivery_failed",
+            "oauth_email_not_verified",
+            "sso_enforced",
+            "email_domain_blocked",
+            "email_domain_not_allowed",
+            "registration_disabled",
+            "password_too_weak",
+            "magic_link_guest_not_found",
+            "mail_queue_full",
+        ] {
+            let zh = api_error_text::api_error_text(Locale::ZhCn, code, Some("原始中文提示"));
+            let en = api_error_text::api_error_text(Locale::En, code, Some("原始中文提示"));
+            assert!(!zh.is_empty(), "empty zh error text for {code}");
+            assert_ne!(
+                en, "Request failed. Please try again.",
+                "en error text for {code} must not fall back to generic error"
+            );
+        }
+        assert!(
+            api_error_text::api_error_text(Locale::ZhCn, "email_taken", None).contains("已注册")
+        );
+        assert!(
+            api_error_text::api_error_text(Locale::En, "email_taken", None)
+                .to_ascii_lowercase()
+                .contains("already registered")
+        );
+        assert!(
+            api_error_text::api_error_text(Locale::ZhCn, "email_not_registered", None)
+                .contains("尚未注册")
+        );
+        assert!(
+            api_error_text::api_error_text(Locale::En, "email_not_registered", None)
+                .to_ascii_lowercase()
+                .contains("not registered")
+        );
+    }
+
+    #[test]
+    fn file_upload_api_error_codes_localize_cleanly_in_zh_and_en() {
+        for code in [
+            "file_name_length",
+            "file_extension_blocked",
+            "file_type_unsupported",
+            "invalid_file_purpose",
+            "storage_quota_exceeded",
+            "too_many_pending_uploads",
+            "upload_spool_full",
+            "service_unavailable",
+            "upload_timeout",
+            "upload_expired",
+            "upload_in_progress",
+            "upload_lease_lost",
+            "upload_interrupted",
+            "upload_incomplete",
+            "file_size_mismatch",
+            "checksum_invalid",
+            "invalid_upload_metadata",
+            "avatar_type_unsupported",
+            "avatar_too_large",
+            "avatar_not_uploaded",
+            "upload_hash_failed",
+            "file_already_uploaded",
+            "untrusted_origin",
+            "untrusted_redirect",
+            "download_empty",
+            "download_failed",
+        ] {
+            let zh = api_error_text::api_error_text(Locale::ZhCn, code, Some("原始中文提示"));
+            let en = api_error_text::api_error_text(Locale::En, code, Some("原始中文提示"));
+            assert!(!zh.is_empty(), "empty zh error text for {code}");
+            assert_ne!(
+                zh, "原始中文提示",
+                "zh error text for {code} should use localized table entry"
+            );
+            assert_ne!(
+                en, "Request failed. Please try again.",
+                "en error text for {code} must not fall back to generic error"
+            );
+            assert!(
+                !en.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+                "en error text for {code} must not contain CJK: {en}"
+            );
+        }
     }
 }

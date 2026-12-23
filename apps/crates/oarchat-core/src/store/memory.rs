@@ -1,8 +1,10 @@
 use crate::traits::{CoreError, CoreResult, LocalDraftRecord, LocalStore, OutboxEntry};
 use oarchat_protocol::{ChannelDto, MessageDto};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use uuid::Uuid;
+
+const MAX_DELETED_TOMBSTONES: usize = 2048;
 
 #[derive(Default)]
 struct State {
@@ -10,10 +12,24 @@ struct State {
     channel_order: HashMap<Uuid, usize>,
     next_channel_order: usize,
     messages: HashMap<Uuid, MessageDto>,
-    deleted_message_tombstones: std::collections::HashSet<Uuid>,
+    deleted_message_tombstones: HashSet<Uuid>,
+    deleted_message_order: VecDeque<Uuid>,
     outbox: HashMap<Uuid, OutboxEntry>,
     drafts: HashMap<Uuid, LocalDraftRecord>,
     prefs: HashMap<String, String>,
+}
+
+impl State {
+    fn record_tombstone(&mut self, id: Uuid) {
+        if self.deleted_message_tombstones.insert(id) {
+            self.deleted_message_order.push_back(id);
+            while self.deleted_message_order.len() > MAX_DELETED_TOMBSTONES {
+                if let Some(oldest) = self.deleted_message_order.pop_front() {
+                    self.deleted_message_tombstones.remove(&oldest);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -73,20 +89,23 @@ impl LocalStore for MemoryLocalStore {
         };
         fn delete_message(&self, message_id: Uuid) -> CoreResult<()> => {
             let mut s = self.w()?;
-            let mut removed = vec![message_id];
-            for m in s.messages.values() {
-                if m.parent_id == Some(message_id) {
-                    removed.push(m.id);
-                }
-            }
-            for id in removed {
+            let mut children: Vec<(i64, Uuid)> = s
+                .messages
+                .values()
+                .filter(|m| m.parent_id == Some(message_id))
+                .map(|m| (m.seq, m.id))
+                .collect();
+            children.sort_unstable();
+            s.messages.remove(&message_id);
+            s.record_tombstone(message_id);
+            for (_, id) in children {
                 s.messages.remove(&id);
-                s.deleted_message_tombstones.insert(id);
+                s.record_tombstone(id);
             }
             Ok(())
         };
         fn list_deleted_message_ids(&self) -> CoreResult<Vec<Uuid>> => {
-            Ok(self.r()?.deleted_message_tombstones.iter().copied().collect())
+            Ok(self.r()?.deleted_message_order.iter().copied().collect())
         };
         fn is_message_deleted(&self, message_id: Uuid) -> CoreResult<bool> => {
             Ok(self.r()?.deleted_message_tombstones.contains(&message_id))
@@ -192,20 +211,36 @@ impl LocalStore for MemoryLocalStore {
         Ok(out)
     }
 
+    fn list_thread_replies(&self, parent_id: Uuid, lim: usize) -> CoreResult<Vec<MessageDto>> {
+        let mut out: Vec<_> = self
+            .r()?
+            .messages
+            .values()
+            .filter(|m| m.parent_id == Some(parent_id))
+            .cloned()
+            .collect();
+        out.sort_by_key(|m| m.seq);
+        if out.len() > lim {
+            out = out.split_off(out.len() - lim);
+        }
+        Ok(out)
+    }
+
     fn search_local_messages(&self, q: &str, lim: usize) -> CoreResult<Vec<MessageDto>> {
-        let q = q.trim().to_ascii_lowercase();
-        if q.is_empty() {
+        let q = q.trim().to_lowercase();
+        if q.is_empty() || lim == 0 {
             return Ok(Vec::new());
         }
         let s = self.r()?;
         let hit = |m: &&MessageDto| {
             m.body
-                .get("text")
+                .get("search_text")
                 .and_then(|v| v.as_str())
-                .is_some_and(|t| t.to_ascii_lowercase().contains(&q))
+                .or_else(|| m.body.get("text").and_then(|v| v.as_str()))
+                .is_some_and(|t| t.to_lowercase().contains(&q))
         };
         let mut out: Vec<_> = s.messages.values().filter(hit).cloned().collect();
-        out.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+        out.sort_by_key(|a| std::cmp::Reverse((a.created_at, a.seq)));
         out.truncate(lim);
         Ok(out)
     }
@@ -240,5 +275,150 @@ impl LocalStore for MemoryLocalStore {
         st.prefs.insert(adopted_pref_key.into(), "1".into());
         st.prefs.insert(owner_pref_key.into(), owner_value.into());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{Duration, Utc};
+
+    fn mk_msg(
+        ch: Uuid,
+        parent: Option<Uuid>,
+        seq: i64,
+        created_at: chrono::DateTime<Utc>,
+        body: serde_json::Value,
+    ) -> MessageDto {
+        MessageDto {
+            id: Uuid::new_v4(),
+            channel_id: ch,
+            parent_id: parent,
+            sender_id: Uuid::new_v4(),
+            sender_name: "Alice".into(),
+            webhook: false,
+            seq,
+            body,
+            client_msg_id: Uuid::new_v4(),
+            created_at,
+            edited_at: None,
+            reactions: Vec::new(),
+            mentions: Vec::new(),
+            reply_count: 0,
+            rank: None,
+            pinned: false,
+            saved: false,
+        }
+    }
+
+    #[test]
+    fn memory_store_searches_search_text_and_orders_created_at_desc_seq_desc() {
+        let store = MemoryLocalStore::default();
+        let (ch_old, ch_new) = (Uuid::new_v4(), Uuid::new_v4());
+        let t0 = Utc::now() - Duration::hours(2);
+        let t1 = Utc::now();
+
+        let m_search_text = mk_msg(
+            ch_old,
+            None,
+            500,
+            t0,
+            serde_json::json!({"text": "raw_hidden", "search_text": "Alpha Indexed Keyword"}),
+        );
+        let m_fallback_null = mk_msg(
+            ch_new,
+            None,
+            1,
+            t1,
+            serde_json::json!({"text": "alpha fallback text", "search_text": null}),
+        );
+        let m_tie_high = mk_msg(
+            ch_new,
+            None,
+            9,
+            t1,
+            serde_json::json!({"text": "alpha higher seq same ts"}),
+        );
+        store
+            .upsert_messages(&[
+                m_search_text.clone(),
+                m_fallback_null.clone(),
+                m_tie_high.clone(),
+            ])
+            .unwrap();
+
+        assert!(store.search_local_messages("alpha", 0).unwrap().is_empty());
+        assert!(
+            store
+                .search_local_messages("raw_hidden", 10)
+                .unwrap()
+                .is_empty(),
+            "when search_text is present, search should index search_text (matching sqlite)"
+        );
+        let hits = store.search_local_messages("ALPHA", 10).unwrap();
+        let ids: Vec<Uuid> = hits.into_iter().map(|m| m.id).collect();
+        assert_eq!(
+            ids,
+            vec![m_tie_high.id, m_fallback_null.id, m_search_text.id]
+        );
+    }
+
+    #[test]
+    fn memory_store_tombstones_are_deterministic_ordered_and_bounded_to_2048() {
+        let store = MemoryLocalStore::default();
+        let ch = Uuid::new_v4();
+        let now = Utc::now();
+
+        // Deleting a parent with replies records parent then replies in deterministic (seq, id) order.
+        let parent = mk_msg(ch, None, 1, now, serde_json::json!({"text": "p"}));
+        let r2 = mk_msg(
+            ch,
+            Some(parent.id),
+            3,
+            now,
+            serde_json::json!({"text": "r2"}),
+        );
+        let r1 = mk_msg(
+            ch,
+            Some(parent.id),
+            2,
+            now,
+            serde_json::json!({"text": "r1"}),
+        );
+        store
+            .upsert_messages(&[parent.clone(), r2.clone(), r1.clone()])
+            .unwrap();
+        store.delete_message(parent.id).unwrap();
+        // Re-deleting an already tombstoned ID preserves its position without duplication.
+        store.delete_message(parent.id).unwrap();
+        assert_eq!(
+            store.list_deleted_message_ids().unwrap(),
+            vec![parent.id, r1.id, r2.id]
+        );
+        assert!(store.is_message_deleted(parent.id).unwrap());
+        assert!(store.is_message_deleted(r1.id).unwrap());
+
+        // clear_message_cache preserves tombstones.
+        store.clear_message_cache().unwrap();
+        assert_eq!(store.list_deleted_message_ids().unwrap().len(), 3);
+
+        // Bounding to 2048 evicts oldest entries first while preserving oldest -> newest order.
+        let mut extra = Vec::with_capacity(2100);
+        for _ in 0..2100 {
+            let id = Uuid::new_v4();
+            extra.push(id);
+            store.delete_message(id).unwrap();
+        }
+        let listed = store.list_deleted_message_ids().unwrap();
+        assert_eq!(listed.len(), MAX_DELETED_TOMBSTONES);
+        assert!(!store.is_message_deleted(parent.id).unwrap());
+        assert!(!store.is_message_deleted(extra[0]).unwrap());
+        assert!(!store.is_message_deleted(extra[51]).unwrap());
+        assert!(store.is_message_deleted(extra[52]).unwrap());
+        assert_eq!(listed, extra[52..].to_vec());
+
+        // clear_all resets tombstones.
+        store.clear_all().unwrap();
+        assert!(store.list_deleted_message_ids().unwrap().is_empty());
     }
 }

@@ -1,6 +1,9 @@
 use crate::traits::{CoreError, CoreResult, LocalDraftRecord, LocalStore, OutboxEntry};
 use oarchat_protocol::{ChannelDto, MessageDto};
-use rusqlite::{CachedStatement, Connection, OptionalExtension, Params, Transaction, params};
+use rusqlite::{
+    CachedStatement, Connection, OptionalExtension, Params, Transaction, TransactionBehavior,
+    params,
+};
 use serde::{Serialize, de::DeserializeOwned};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
@@ -19,12 +22,18 @@ fn prep<'a>(c: &'a Connection, sql: &str) -> CoreResult<CachedStatement<'a>> {
     c.prepare_cached(sql).map_err(se)
 }
 
+#[inline]
+fn usize_to_i64(n: usize) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
+}
+
 fn has_col(c: &Connection, tbl: &str, col: &str) -> CoreResult<bool> {
     let mut s = c
         .prepare(&format!("PRAGMA table_info({tbl})"))
         .map_err(se)?;
     let rows = s.query_map([], |r| r.get::<_, String>(1)).map_err(se)?;
-    Ok(rows.flatten().any(|n| n == col))
+    let cols: Vec<String> = rows.collect::<Result<_, _>>().map_err(se)?;
+    Ok(cols.iter().any(|n| n == col))
 }
 
 macro_rules! sql_consts { ($($k:ident : $v:literal);* $(;)?) => { $(const $k: &str = $v;)* }; }
@@ -47,7 +56,8 @@ sql_consts!(
     S_INS_FTS: "INSERT INTO messages_fts(rowid,body_text) VALUES(?1,?2)";
     S_DEL_MSG: "DELETE FROM messages WHERE rowid=?1";
     S_LS_MSG: "SELECT payload_json FROM (SELECT seq,payload_json FROM messages WHERE channel_id=?1 AND parent_id IS NULL ORDER BY seq DESC LIMIT ?2) ORDER BY seq ASC";
-    S_SRCH: "SELECT m.payload_json FROM (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?1 ORDER BY rowid DESC LIMIT ?2) f JOIN messages m ON m.rowid=f.rowid ORDER BY m.seq DESC LIMIT ?3";
+    S_LS_REPLIES: "SELECT payload_json FROM (SELECT seq,payload_json FROM messages WHERE parent_id=?1 ORDER BY seq DESC LIMIT ?2) ORDER BY seq ASC";
+    S_SRCH: "SELECT m.payload_json FROM messages_fts JOIN messages m ON m.rowid=messages_fts.rowid WHERE messages_fts MATCH ?1 ORDER BY COALESCE(unixepoch(json_extract(m.payload_json,'$.created_at'),'subsec'),0) DESC, m.seq DESC LIMIT ?2";
     S_PRUNE: "SELECT rowid, id FROM messages WHERE channel_id=?1 AND parent_id IS NULL ORDER BY seq DESC LIMIT -1 OFFSET ?2";
     S_PRUNE_REPLIES: "SELECT rowid FROM messages WHERE channel_id=?1 AND parent_id=?2";
     S_PRUNE_ORPHAN_REPLIES: "SELECT rowid FROM messages WHERE channel_id=?1 AND parent_id IS NOT NULL AND parent_id NOT IN (SELECT id FROM messages WHERE channel_id=?1 AND parent_id IS NULL)";
@@ -114,31 +124,42 @@ impl SqliteLocalStore {
         Self::init(Connection::open_in_memory().map_err(se)?)
     }
 
-    fn init(c: Connection) -> CoreResult<Self> {
+    fn init(mut c: Connection) -> CoreResult<Self> {
         c.execute_batch(S_PRAGMAS).map_err(se)?;
         let ver = c
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
-            .unwrap_or(0);
+            .map_err(se)?;
         if ver >= 6 {
             return Ok(Self {
                 conn: Mutex::new(c),
             });
         }
-        c.execute_batch(S_SCHEMA).map_err(se)?;
-        if !has_col(&c, "channels", "sort_index")? {
-            c.execute_batch(S_UPG_CH_SORT).map_err(se)?;
+        {
+            let tx = c
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(se)?;
+            let locked_ver = tx
+                .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .map_err(se)?;
+            if locked_ver < 6 {
+                tx.execute_batch(S_SCHEMA).map_err(se)?;
+                if !has_col(&tx, "channels", "sort_index")? {
+                    tx.execute_batch(S_UPG_CH_SORT).map_err(se)?;
+                }
+                tx.execute(S_IDX_CH_SORT, []).map_err(se)?;
+                if !has_col(&tx, "outbox", "channel_id")? {
+                    tx.execute_batch(S_UPG_OB).map_err(se)?;
+                }
+                tx.execute(S_IDX_OB, []).map_err(se)?;
+                if has_col(&tx, "messages_fts", "message_id")? {
+                    tx.execute_batch(S_UPG_FTS).map_err(se)?;
+                }
+                tx.execute_batch(S_UPG_TOMBSTONES).map_err(se)?;
+                tx.execute_batch(S_IDX_MSG_EXTRA).map_err(se)?;
+                tx.execute_batch("PRAGMA user_version = 6;").map_err(se)?;
+            }
+            tx.commit().map_err(se)?;
         }
-        c.execute(S_IDX_CH_SORT, []).map_err(se)?;
-        if !has_col(&c, "outbox", "channel_id")? {
-            c.execute_batch(S_UPG_OB).map_err(se)?;
-        }
-        c.execute(S_IDX_OB, []).map_err(se)?;
-        if has_col(&c, "messages_fts", "message_id")? {
-            c.execute_batch(S_UPG_FTS).map_err(se)?;
-        }
-        c.execute_batch(S_UPG_TOMBSTONES).map_err(se)?;
-        c.execute_batch(S_IDX_MSG_EXTRA).map_err(se)?;
-        c.execute_batch("PRAGMA user_version = 6;").map_err(se)?;
         Ok(Self {
             conn: Mutex::new(c),
         })
@@ -237,7 +258,7 @@ impl LocalStore for SqliteLocalStore {
             let rows: Vec<_> = chs
                 .iter()
                 .enumerate()
-                .map(|(idx, c)| Ok((c.id.to_string(), c.workspace_id.to_string(), c.name.clone(), idx as i64, to_json(c)?)))
+                .map(|(idx, c)| Ok((c.id.to_string(), c.workspace_id.to_string(), c.name.clone(), usize_to_i64(idx), to_json(c)?)))
                 .collect::<CoreResult<_>>()?;
             self.with_tx(|tx| {
                 let mut s = prep(tx, S_UP_CH)?;
@@ -275,7 +296,17 @@ impl LocalStore for SqliteLocalStore {
             })
         };
         fn list_channels(&self, ws: Uuid) -> CoreResult<Vec<ChannelDto>> => self.q_json(S_LS_CH, params![ws.to_string()]);
-        fn list_channel_messages(&self, ch: Uuid, lim: usize) -> CoreResult<Vec<MessageDto>> => self.q_json(S_LS_MSG, params![ch.to_string(), lim as i64]);
+        fn list_channel_messages(&self, ch: Uuid, lim: usize) -> CoreResult<Vec<MessageDto>> => self.q_json(S_LS_MSG, params![ch.to_string(), usize_to_i64(lim)]);
+        fn list_thread_replies(&self, parent_id: Uuid, lim: usize) -> CoreResult<Vec<MessageDto>> => self.q_json(S_LS_REPLIES, params![parent_id.to_string(), usize_to_i64(lim)]);
+        fn checkpoint_wal(&self, truncate: bool) -> CoreResult<()> => {
+            let c = self.lock()?;
+            let sql = if truncate {
+                "PRAGMA wal_checkpoint(TRUNCATE);"
+            } else {
+                "PRAGMA wal_checkpoint(PASSIVE);"
+            };
+            c.execute_batch(sql).map_err(se)
+        };
         fn enqueue_outbox(&self, e: &OutboxEntry) -> CoreResult<()> => self.enqueue_outbox_batch(std::slice::from_ref(e));
         fn enqueue_outbox_batch(&self, es: &[OutboxEntry]) -> CoreResult<()> => self.batch4(es, S_UP_OB, |e| Ok((e.client_msg_id.to_string(), e.channel_id.to_string(), e.created_at.to_rfc3339(), to_json(e)?)));
         fn list_outbox(&self) -> CoreResult<Vec<OutboxEntry>> => self.q_json(S_LS_OB, []);
@@ -289,7 +320,17 @@ impl LocalStore for SqliteLocalStore {
         fn get_preference(&self, k: &str) -> CoreResult<Option<String>> => self.q_opt("SELECT value FROM preferences WHERE key=?1", params![k]);
         fn search_local_messages(&self, q: &str, lim: usize) -> CoreResult<Vec<MessageDto>> => {
             let t = q.trim();
-            if t.is_empty() || lim == 0 { Ok(Vec::new()) } else { self.q_json(S_SRCH, params![format!("\"{}\"", t.replace('"', "\"\"")), lim.saturating_mul(4).max(200) as i64, lim as i64]) }
+            if t.is_empty() || lim == 0 {
+                Ok(Vec::new())
+            } else {
+                self.q_json(
+                    S_SRCH,
+                    params![
+                        format!("\"{}\"", t.replace('"', "\"\"")),
+                        usize_to_i64(lim)
+                    ],
+                )
+            }
         };
         fn clear_message_cache(&self) -> CoreResult<()> => self.with_tx(|tx| {
             tx.execute_batch(S_CLEAR_MSG_CACHE).map_err(se)
@@ -343,7 +384,7 @@ impl LocalStore for SqliteLocalStore {
             if !keep_rows.is_empty() {
                 let mut up = prep(tx, S_UP_CH)?;
                 for (idx, (_, id, w, name, json)) in keep_rows.iter().enumerate() {
-                    up.execute(params![id, w, name, idx as i64, json])
+                    up.execute(params![id, w, name, usize_to_i64(idx), json])
                         .map_err(se)?;
                 }
             }
@@ -361,8 +402,8 @@ impl LocalStore for SqliteLocalStore {
                 let bt = m
                     .body
                     .get("search_text")
-                    .or_else(|| m.body.get("text"))
                     .and_then(|v| v.as_str())
+                    .or_else(|| m.body.get("text").and_then(|v| v.as_str()))
                     .unwrap_or("");
                 Ok((
                     m.id.to_string(),
@@ -382,20 +423,20 @@ impl LocalStore for SqliteLocalStore {
                 "SELECT 1 FROM deleted_message_tombstones WHERE message_id=?1",
             )?;
             for (id, ch, pid, seq, bt, json) in &rows {
-                if is_del
+                let id_deleted = is_del
                     .query_row(params![id], |_| Ok(()))
                     .optional()
                     .map_err(se)?
-                    .is_some()
-                    || pid.as_deref().is_some_and(|p| {
-                        is_del
-                            .query_row(params![p], |_| Ok(()))
-                            .optional()
-                            .ok()
-                            .flatten()
-                            .is_some()
-                    })
-                {
+                    .is_some();
+                let parent_deleted = match pid.as_deref() {
+                    Some(p) => is_del
+                        .query_row(params![p], |_| Ok(()))
+                        .optional()
+                        .map_err(se)?
+                        .is_some(),
+                    None => false,
+                };
+                if id_deleted || parent_deleted {
                     continue;
                 }
                 let prev: Option<(i64, String, String)> = ex
@@ -465,9 +506,13 @@ impl LocalStore for SqliteLocalStore {
             "SELECT message_id FROM (SELECT rowid AS r, message_id FROM deleted_message_tombstones \
              ORDER BY rowid DESC LIMIT 2048) ORDER BY r ASC",
         )?;
-        let rows = s.query_map([], |r| r.get::<_, String>(0)).map_err(se)?;
+        let rows: Vec<String> = s
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(se)?
+            .collect::<Result<_, _>>()
+            .map_err(se)?;
         Ok(rows
-            .flatten()
+            .into_iter()
             .filter_map(|raw| Uuid::parse_str(&raw).ok())
             .collect())
     }
@@ -500,10 +545,12 @@ impl LocalStore for SqliteLocalStore {
             let ch_s = ch.to_string();
             let mut s = prep(tx, S_PRUNE)?;
             let roots: Vec<(i64, String)> = s
-                .query_map(params![&ch_s, keep as i64], |r| Ok((r.get(0)?, r.get(1)?)))
+                .query_map(params![&ch_s, usize_to_i64(keep)], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
                 .map_err(se)?
-                .flatten()
-                .collect();
+                .collect::<Result<_, _>>()
+                .map_err(se)?;
             let mut rids_to_del: Vec<i64> = Vec::with_capacity(roots.len());
             if !roots.is_empty() {
                 let mut sr = prep(tx, S_PRUNE_REPLIES)?;
@@ -512,8 +559,8 @@ impl LocalStore for SqliteLocalStore {
                     let child_rids: Vec<i64> = sr
                         .query_map(params![&ch_s, root_id], |r| r.get(0))
                         .map_err(se)?
-                        .flatten()
-                        .collect();
+                        .collect::<Result<_, _>>()
+                        .map_err(se)?;
                     rids_to_del.extend(child_rids);
                 }
             }
@@ -528,8 +575,8 @@ impl LocalStore for SqliteLocalStore {
             let orphan_rids: Vec<i64> = prep(tx, S_PRUNE_ORPHAN_REPLIES)?
                 .query_map(params![&ch_s], |r| r.get(0))
                 .map_err(se)?
-                .flatten()
-                .collect();
+                .collect::<Result<_, _>>()
+                .map_err(se)?;
             if !orphan_rids.is_empty() {
                 let (mut df, mut dm) = (prep(tx, S_DEL_FTS)?, prep(tx, S_DEL_MSG)?);
                 for r in &orphan_rids {
@@ -1199,6 +1246,378 @@ mod tests {
                 .unwrap()
                 .len(),
             1
+        );
+    }
+
+    #[test]
+    fn sqlite_checkpoint_wal_and_list_thread_replies_survive_reopen() {
+        let dir = std::env::temp_dir().join(format!("oarchat-sqlite-wal-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("oarchat_nsh.sqlite");
+        let ch = Uuid::new_v4();
+        let root_id = Uuid::new_v4();
+        let r1 = Uuid::new_v4();
+        let r2 = Uuid::new_v4();
+        let now = Utc::now();
+        let mk = |id: Uuid, parent_id: Option<Uuid>, seq: i64, text: &str| MessageDto {
+            id,
+            channel_id: ch,
+            parent_id,
+            sender_id: Uuid::new_v4(),
+            sender_name: "Alice".into(),
+            webhook: false,
+            seq,
+            body: serde_json::json!({ "text": text }),
+            client_msg_id: Uuid::new_v4(),
+            created_at: now,
+            edited_at: None,
+            reactions: Vec::new(),
+            mentions: Vec::new(),
+            reply_count: 0,
+            rank: None,
+            pinned: false,
+            saved: false,
+        };
+        {
+            let store = SqliteLocalStore::open(&db_path).expect("open file sqlite");
+            store
+                .upsert_messages(&[
+                    mk(root_id, None, 10, "root message"),
+                    mk(r2, Some(root_id), 12, "second reply"),
+                    mk(r1, Some(root_id), 11, "first reply"),
+                ])
+                .unwrap();
+            store
+                .set_preference("oarchat.members.test", "[1,2]")
+                .unwrap();
+            store.checkpoint_wal(false).expect("passive WAL checkpoint");
+            store.checkpoint_wal(true).expect("truncate WAL checkpoint");
+        }
+        // Reopen DB (simulating post-update app relaunch) and verify zero data loss.
+        let reopened = SqliteLocalStore::open(&db_path).expect("reopen sqlite after restart");
+        let roots = reopened.list_channel_messages(ch, 20).unwrap();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].id, root_id);
+        let replies = reopened.list_thread_replies(root_id, 20).unwrap();
+        assert_eq!(replies.len(), 2);
+        assert_eq!(
+            replies[0].id, r1,
+            "thread replies must be sorted ascending by seq"
+        );
+        assert_eq!(replies[1].id, r2);
+        assert_eq!(
+            reopened.get_preference("oarchat.members.test").unwrap(),
+            Some("[1,2]".into())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sqlite_v5_to_v6_migration_rolls_back_atomically_on_error_and_succeeds_after_clear() {
+        let dir = std::env::temp_dir().join(format!("oarchat-sqlite-mig-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("legacy_v5.sqlite");
+        let ch = Uuid::new_v4();
+        let msg_id = Uuid::new_v4();
+        let now = Utc::now();
+        let msg = MessageDto {
+            id: msg_id,
+            channel_id: ch,
+            parent_id: None,
+            sender_id: Uuid::new_v4(),
+            sender_name: "Alice".into(),
+            webhook: false,
+            seq: 7,
+            body: serde_json::json!({"text": "migrated_fts_needle"}),
+            client_msg_id: Uuid::new_v4(),
+            created_at: now,
+            edited_at: None,
+            reactions: Vec::new(),
+            mentions: Vec::new(),
+            reply_count: 0,
+            rank: None,
+            pinned: false,
+            saved: false,
+        };
+        let payload_json = serde_json::to_string(&msg).unwrap();
+
+        // Build a v5 schema DB with old 2-column `messages_fts(message_id, body_text)`,
+        // legacy `channels` (no `sort_index`), legacy `outbox` (no `channel_id`), AND
+        // a conflicting table named `idx_messages_parent_id` that triggers failure AFTER
+        // `S_UPG_FTS` has already executed inside the migration.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE channels(id TEXT PRIMARY KEY,workspace_id TEXT NOT NULL,name TEXT NOT NULL,payload_json TEXT NOT NULL);
+                 CREATE TABLE messages(id TEXT PRIMARY KEY,channel_id TEXT NOT NULL,parent_id TEXT,seq INTEGER NOT NULL,body_text TEXT NOT NULL,payload_json TEXT NOT NULL);
+                 CREATE VIRTUAL TABLE messages_fts USING fts5(message_id, body_text);
+                 CREATE TABLE outbox(client_msg_id TEXT PRIMARY KEY,created_at TEXT NOT NULL,payload_json TEXT NOT NULL);
+                 CREATE TABLE drafts(channel_id TEXT PRIMARY KEY,payload_json TEXT NOT NULL);
+                 CREATE TABLE preferences(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+                 CREATE TABLE idx_messages_parent_id(blocker INTEGER);
+                 PRAGMA user_version = 5;",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages(id,channel_id,parent_id,seq,body_text,payload_json) VALUES(?1,?2,NULL,7,'migrated_fts_needle',?3)",
+                params![msg_id.to_string(), ch.to_string(), &payload_json],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages_fts(message_id,body_text) VALUES(?1,'migrated_fts_needle')",
+                params![msg_id.to_string()],
+            )
+            .unwrap();
+        }
+
+        // Open must fail AND roll back the entire v5 -> v6 migration atomically.
+        let err = SqliteLocalStore::open(&db_path)
+            .err()
+            .expect("conflicting table must fail migration");
+        assert!(
+            err.to_string().contains("idx_messages_parent_id"),
+            "unexpected error: {err}"
+        );
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            let ver: i64 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(ver, 5, "failed migration must roll back user_version to 5");
+            assert!(
+                has_col(&conn, "messages_fts", "message_id").unwrap(),
+                "failed migration must roll back DROP/CREATE of messages_fts"
+            );
+            assert!(
+                !has_col(&conn, "channels", "sort_index").unwrap(),
+                "failed migration must roll back ALTER TABLE channels"
+            );
+            assert!(
+                !has_col(&conn, "outbox", "channel_id").unwrap(),
+                "failed migration must roll back ALTER TABLE outbox"
+            );
+            // Remove the injected blocker and retry cleanly.
+            conn.execute_batch("DROP TABLE idx_messages_parent_id;")
+                .unwrap();
+        }
+
+        let store = SqliteLocalStore::open(&db_path).expect("retry v5->v6 migration");
+        {
+            let conn = store.lock().unwrap();
+            let ver: i64 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(ver, 6);
+            assert!(!has_col(&conn, "messages_fts", "message_id").unwrap());
+        }
+        let hits = store
+            .search_local_messages("migrated_fts_needle", 10)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, msg_id);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sqlite_prune_usize_max_guard_cross_channel_search_order_and_parent_tombstone_error() {
+        let store = SqliteLocalStore::open_in_memory().unwrap();
+        let (ch_old_busy, ch_recent_dm, ch_tie) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let t_old = chrono::DateTime::parse_from_rfc3339("2025-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let t_recent_whole = chrono::DateTime::parse_from_rfc3339("2026-12-23T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let t_recent_subsec = chrono::DateTime::parse_from_rfc3339("2026-12-23T12:00:00.250Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let mk = |ch: Uuid,
+                  parent: Option<Uuid>,
+                  seq: i64,
+                  created_at: chrono::DateTime<Utc>,
+                  text: &str| MessageDto {
+            id: Uuid::new_v4(),
+            channel_id: ch,
+            parent_id: parent,
+            sender_id: Uuid::new_v4(),
+            sender_name: "Alice".into(),
+            webhook: false,
+            seq,
+            body: serde_json::json!({"text": text}),
+            client_msg_id: Uuid::new_v4(),
+            created_at,
+            edited_at: None,
+            reactions: Vec::new(),
+            mentions: Vec::new(),
+            reply_count: 0,
+            rank: None,
+            pinned: false,
+            saved: false,
+        };
+
+        let old_high_seq = mk(ch_old_busy, None, 50_000, t_old, "deploy_order_needle old");
+        let recent_dm_whole = mk(
+            ch_recent_dm,
+            None,
+            1,
+            t_recent_whole,
+            "deploy_order_needle dm_whole",
+        );
+        let recent_tie_low = mk(
+            ch_recent_dm,
+            None,
+            2,
+            t_recent_subsec,
+            "deploy_order_needle tie_low",
+        );
+        let recent_tie_high = mk(
+            ch_tie,
+            None,
+            10,
+            t_recent_subsec,
+            "deploy_order_needle tie_high",
+        );
+        store
+            .upsert_messages(&[
+                old_high_seq.clone(),
+                recent_dm_whole.clone(),
+                recent_tie_low.clone(),
+                recent_tie_high.clone(),
+            ])
+            .unwrap();
+
+        // 21(b): `usize::MAX` keep/lim must saturate to `i64::MAX` (never negative OFFSET/LIMIT).
+        assert_eq!(
+            store
+                .prune_channel_messages(ch_recent_dm, usize::MAX)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            store
+                .list_channel_messages(ch_recent_dm, usize::MAX)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            store
+                .search_local_messages("deploy_order_needle", usize::MAX)
+                .unwrap()
+                .len(),
+            4
+        );
+
+        // 21(d): Cross-channel search orders by `created_at DESC, seq DESC` (subsec > whole > old high seq).
+        let hits = store
+            .search_local_messages("deploy_order_needle", 10)
+            .unwrap();
+        let hit_ids: Vec<Uuid> = hits.into_iter().map(|m| m.id).collect();
+        assert_eq!(
+            hit_ids,
+            vec![
+                recent_tie_high.id,
+                recent_tie_low.id,
+                recent_dm_whole.id,
+                old_high_seq.id
+            ],
+            "recent DM must rank above old high-volume channel, with seq DESC tie-breaker"
+        );
+
+        // 21(c): `upsert_messages` must propagate `parent_id` tombstone query errors instead of swallowing them.
+        let parent_id = Uuid::new_v4();
+        let reply = mk(ch_recent_dm, Some(parent_id), 99, t_recent_subsec, "reply");
+        {
+            let conn = store.lock().unwrap();
+            conn.execute_batch(&format!(
+                "DROP TABLE deleted_message_tombstones;
+                 CREATE TABLE tomb_backing(message_id TEXT PRIMARY KEY);
+                 INSERT INTO tomb_backing(message_id) VALUES('{parent_id}');
+                 CREATE VIEW deleted_message_tombstones AS
+                   SELECT message_id FROM tomb_backing
+                   WHERE CASE WHEN message_id = '{parent_id}' THEN json('not-valid-json') ELSE 1 END;"
+            ))
+            .unwrap();
+        }
+        let err = store
+            .upsert_messages(std::slice::from_ref(&reply))
+            .expect_err("parent tombstone SQLite error must propagate");
+        assert!(
+            err.to_string().contains("malformed JSON"),
+            "expected propagated JSON error, got {err}"
+        );
+        assert!(
+            store.list_thread_replies(parent_id, 10).unwrap().is_empty(),
+            "failed upsert must roll back and not insert reply"
+        );
+    }
+
+    #[test]
+    fn sqlite_search_returns_recent_messages_first_after_large_older_history_backfill() {
+        let store = SqliteLocalStore::open_in_memory().unwrap();
+        let ch = Uuid::new_v4();
+        let today = chrono::DateTime::parse_from_rfc3339("2026-12-23T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let old_base = chrono::DateTime::parse_from_rfc3339("2024-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let mk = |seq: i64, created_at: chrono::DateTime<Utc>, text: &str| MessageDto {
+            id: Uuid::new_v4(),
+            channel_id: ch,
+            parent_id: None,
+            sender_id: Uuid::new_v4(),
+            sender_name: "Alice".into(),
+            webhook: false,
+            seq,
+            body: serde_json::json!({"text": text}),
+            client_msg_id: Uuid::new_v4(),
+            created_at,
+            edited_at: None,
+            reactions: Vec::new(),
+            mentions: Vec::new(),
+            reply_count: 0,
+            rank: None,
+            pinned: false,
+            saved: false,
+        };
+
+        // Insert today's messages first so they receive the smallest SQLite rowids (1, 2).
+        let today_older = mk(
+            10_001,
+            today - chrono::Duration::seconds(10),
+            "backfill_needle today_older",
+        );
+        let today_newest = mk(10_002, today, "backfill_needle today_newest");
+        store
+            .upsert_messages(&[today_older.clone(), today_newest.clone()])
+            .unwrap();
+
+        // Backfill 250 older messages matching the same keyword AFTER today's messages,
+        // giving the older history strictly larger SQLite rowids (3..=252).
+        let backfill: Vec<MessageDto> = (1..=250i64)
+            .map(|i| {
+                mk(
+                    i,
+                    old_base + chrono::Duration::seconds(i),
+                    &format!("backfill_needle legacy_{i}"),
+                )
+            })
+            .collect();
+        store.upsert_messages(&backfill).unwrap();
+
+        let hits = store.search_local_messages("backfill_needle", 5).unwrap();
+        assert_eq!(hits.len(), 5);
+        assert_eq!(
+            hits[0].id, today_newest.id,
+            "newest today message must rank first despite having the smallest SQLite rowid"
+        );
+        assert_eq!(
+            hits[1].id, today_older.id,
+            "second today message must rank second despite large older history backfill"
         );
     }
 }

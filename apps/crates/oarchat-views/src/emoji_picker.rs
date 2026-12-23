@@ -1,8 +1,8 @@
-use crate::state::{ClientStore, ComposerEditorAction};
+use crate::state::{ActiveOverlay, ClientStore, ComposerEditorAction, ReactionPickerAnchor};
 use nsh_core::{element::input, geometry::relative, prelude::*};
 use oarchat_i18n::emoji_catalog::{
     ALL_EMOJI_CATEGORIES, EmojiCategory, EmojiEntry, SKIN_TONES, apply_skin_tone_to_glyph,
-    emoji_catalog, strip_skin_tone_modifiers,
+    emoji_catalog,
 };
 use oarchat_theme::TideRadius as R;
 use oarchat_ui::{
@@ -54,18 +54,24 @@ ep_fns! {
             batch(|| {
                 s.emoji_picker_for_status.set(false);
                 s.emoji_search_query.set(String::new());
-                if s.overlay.get_untracked() == Some(crate::state::ActiveOverlay::EmojiPicker) {
-                    s.overlay.set(Some(crate::state::ActiveOverlay::CustomStatusSheet));
+                s.reaction_picker_anchor.set(ReactionPickerAnchor::None);
+                if s.overlay.get_untracked() == Some(ActiveOverlay::EmojiPicker) {
+                    s.overlay.set(Some(ActiveOverlay::CustomStatusSheet));
                 }
             });
             return;
         }
-        s.emoji_target_message_id.set(None);
-        s.emoji_picker_for_thread.set(false);
-        s.composer_emoji_open.set(false);
-        s.thread_emoji_open.set(false);
-        s.emoji_search_query.set(String::new());
-        s.overlay.set(None);
+        batch(|| {
+            s.emoji_target_message_id.set(None);
+            s.reaction_picker_anchor.set(ReactionPickerAnchor::None);
+            s.emoji_picker_for_thread.set(false);
+            s.composer_emoji_open.set(false);
+            s.thread_emoji_open.set(false);
+            s.emoji_search_query.set(String::new());
+            if s.overlay.get_untracked() == Some(ActiveOverlay::EmojiPicker) {
+                s.overlay.set(None);
+            }
+        });
     };
     fn render_skin_tone_control(s: ClientStore, open: Signal<bool>, mob: bool) -> View => {
         let m = mob as usize;
@@ -89,7 +95,7 @@ ep_fns! {
                     .bg([P::transparent(), P::subtle()][sel as usize]).hover(|st| st.bg(P::subtle()))
                     .child(text(apply_skin_tone_to_glyph("✋", tone)).text_size(px([13.0, 16.0][m])));
                 let b = ui_pressable(&format!("emoji-skin-tone-{i}"), move || {
-                    s.emoji_skin_tone.set(ts.clone());
+                    s.set_emoji_skin_tone(ts.clone());
                     open.set(false);
                 });
                 t = t.child(cbox(b, [22.0, 44.0][m], [20.0, 44.0][m], 0.0).child(ic));
@@ -98,9 +104,10 @@ ep_fns! {
         }))
     };
     fn render_emoji_row(
-        s: ClientStore, entries: &[&'static EmojiEntry], cols: usize, mob: bool,
-        pad: f32, hov: Signal<Option<&'static EmojiEntry>>, pfx: &'static str,
+        s: ClientStore, entries: &[&'static EmojiEntry], grid_geom: (usize, f32), mob: bool,
+        hov: Signal<Option<&'static EmojiEntry>>, hover_gate: crate::message_stream::StreamHoverGate, pfx: &'static str,
     ) -> View => {
+        let (cols, pad) = grid_geom;
         let (ch, gs) = ([38.0, 44.0][mob as usize], [22.0, 26.0][mob as usize]);
         let mut row = ui_row(2.0).w_full().px(px(pad)).pb(px(2.0));
         for &e in entries {
@@ -112,25 +119,47 @@ ep_fns! {
             }).flex_1().min_w(px(0.0)).h(px(ch)).rounded(px(7.0))
               .bg(P::transparent()).hover(|st| st.bg(P::subtle())).items_center().justify_center().child(gt);
             if !mob {
-                c = c.on_mouse_enter(move |_: &MouseEvent| hov.set(Some(e)))
-                    .on_mouse_leave(move |_: &MouseEvent| {
-                        if hov.get_untracked().is_some_and(|x| x.glyph == e.glyph) { hov.set(None); }
-                    });
+                c = c.on_mouse_enter(move |_: &MouseEvent| {
+                    if !hover_gate.is_scrolling() {
+                        hov.set(Some(e));
+                    }
+                })
+                .on_mouse_leave(move |_: &MouseEvent| {
+                    if hov.get_untracked().is_some_and(|x| x.glyph == e.glyph) { hov.set(None); }
+                });
             }
             row = row.child(c);
         }
-        (entries.len()..cols).fold(row, |r, _| r.child(view().flex_1().min_w(px(0.0)).h(px(ch))))
+        #[allow(unused_mut)]
+        let mut out = (entries.len()..cols).fold(row, |r, _| r.child(view().flex_1().min_w(px(0.0)).h(px(ch))));
+        #[cfg(target_arch = "wasm32")]
+        if !mob {
+            out = out.pointer_events(move || {
+                if hover_gate.suppress_pointer_active() {
+                    PointerEvents::None
+                } else {
+                    PointerEvents::Auto
+                }
+            });
+        }
+        out
     };
     fn render_search_bar(s: ClientStore, m: usize) -> View => {
+        let composing = signal(false);
         let i = input().test_id("emoji-search-input").flex_1().min_w(px(0.0)).h(px([30.0, 40.0][m]))
             .bg(P::transparent()).text_color(P::ink()).text_size(px([13.0, 14.0][m]))
             .value(move || s.emoji_search_query.get())
             .placeholder(move || s.t("emojiSearchHint").to_string())
+            .on_composition_change(move |c: &nsh_core::element::Composition| {
+                composing.set(c.composing);
+            })
             .on_change(move |v: &str| s.emoji_search_query.set(v.to_string()))
             .on_key_down(move |ev: &KeyEvent| {
                 if ev.key == "Escape" {
                     s.mark_escape_consumed();
-                    dismiss_picker(s);
+                    if !composing.get_untracked() {
+                        dismiss_picker(s);
+                    }
                 }
             });
         let clr = when(move || !s.emoji_search_query.get().is_empty(), move || {
@@ -198,7 +227,14 @@ ep_fns! {
                 ui_row(7.0).child(text(e.with_skin_tone(&tone)).text_size(px(16.0)))
                     .child(ui_txt(e.label(loc).to_string(), 12.0, FontWeight::MEDIUM, P::ink2()).flex_1().min_w(px(0.0)).truncate())
             } else {
-                ui_row(0.0).child(text(s.t("emojiFooterDesktopHint")).truncate().text_size(px(11.0)).text_color(P::ink4()))
+                let hint_key = if s.emoji_target_message_id.with(Option::is_some) {
+                    "emojiFooterReactionHint"
+                } else if s.emoji_picker_for_status.get() {
+                    "emojiFooterStatusHint"
+                } else {
+                    "emojiFooterDesktopHint"
+                };
+                ui_row(0.0).child(text(s.t(hint_key)).truncate().text_size(px(11.0)).text_color(P::ink4()))
             }
         }));
         ui_row(6.0).test_id("emoji-picker-footer").w_full().min_h(px(34.0)).px(px(10.0)).py(px(4.0))
@@ -207,6 +243,14 @@ ep_fns! {
     };
     fn render_emoji_picker_interior(s: ClientStore, p: ViewportProfile, mob: bool) -> View => {
         let (m, hov, open) = (mob as usize, signal(None), signal(false));
+        let hover_gate = crate::message_stream::StreamHoverGate::new(nsh_core::prelude::Owner::current());
+        if !mob {
+            hover_gate.set_on_scroll_start(std::rc::Rc::new(move || {
+                if hov.with_untracked(Option::is_some) {
+                    hov.try_set(None);
+                }
+            }));
+        }
         let (cols, pad) = (if mob && p.width < 400.0 { 7 } else { 8 }, [8.0, 10.0][m]);
         let gm = build_grid_memo(s, cols);
         let ht = ui_txt(move || {
@@ -235,7 +279,7 @@ ep_fns! {
                     view().w_full().child(dynamic(move || match rm.get() {
                         Some(GridRow::Hdr(k)) => view().key("emoji-hdr").w_full().px(px(pad + 3.0)).pt(px(10.0)).pb(px(5.0))
                             .child(ui_txt(move || s.t(k), 11.5, FontWeight::SEMIBOLD, P::ink3())),
-                        Some(GridRow::Row(px, e)) => render_emoji_row(s, &e, cols, mob, pad, hov, px).key("emoji-row"),
+                        Some(GridRow::Row(px, e)) => render_emoji_row(s, &e, (cols, pad), mob, hov, hover_gate, px).key("emoji-row"),
                         None => view().key("emoji-none"),
                     }))
                 },
@@ -243,7 +287,9 @@ ep_fns! {
                 Some(GridRow::Hdr(k)) => format!("hdr:{k}"),
                 Some(GridRow::Row(p, e)) => format!("{p}:{}", e.first().map_or("", |x| x.glyph.as_str())),
                 None => i.to_string(),
-            })).bounces(false).keyboard_dismiss_mode(KeyboardDismissMode::OnDrag).size_full().into_element()
+            })).bounces(false).keyboard_dismiss_mode(KeyboardDismissMode::OnDrag).on_scroll(move |ev: &ScrollEvent| {
+                hover_gate.on_scroll_offset(ev.offset.y.0);
+            }).size_full().into_element()
         }));
         let body = fill_box().flex_col().child(hdr).child(mtray).child(gv);
         let col = view().w_full().h_full().flex_col().child(render_search_bar(s, m))
@@ -252,33 +298,39 @@ ep_fns! {
     };
 }
 
+pub fn dismiss_reaction_picker(store: ClientStore) {
+    store.dismiss_anchored_reaction_picker();
+}
+
 pub fn handle_emoji_selected(store: ClientStore, raw_glyph: &str) {
-    let c = strip_skin_tone_modifiers(raw_glyph);
-    store.record_recent_emoji(if c.is_empty() { raw_glyph } else { &c });
     if store.emoji_picker_for_status.get_untracked() {
+        store.record_recent_emoji(raw_glyph);
         store.trigger_haptic(nsh_core::Haptic::Selection);
         batch(|| {
             store.status_draft_emoji.set(raw_glyph.to_string());
             store.status_editor_error.set(None);
             store.emoji_picker_for_status.set(false);
+            store.reaction_picker_anchor.set(ReactionPickerAnchor::None);
             store.emoji_search_query.set(String::new());
-            if store.overlay.get_untracked() == Some(crate::state::ActiveOverlay::EmojiPicker) {
-                store
-                    .overlay
-                    .set(Some(crate::state::ActiveOverlay::CustomStatusSheet));
+            if store.overlay.get_untracked() == Some(ActiveOverlay::EmojiPicker) {
+                store.overlay.set(Some(ActiveOverlay::CustomStatusSheet));
             }
         });
         return;
     }
     if let Some(mid) = store.emoji_target_message_id.get_untracked() {
+        // `toggle_reaction` records emoji memory when adding a reaction (and avoids
+        // double-counting or artificially boosting when toggling an existing reaction off).
         store.toggle_reaction(mid, raw_glyph);
     } else if store.emoji_picker_for_thread.get_untracked()
         || store.thread_emoji_open.get_untracked()
     {
+        store.record_recent_emoji(raw_glyph);
         store.trigger_haptic(nsh_core::Haptic::Selection);
         let cur = store.thread_reply_draft.get_untracked();
         store.thread_reply_draft.set(format!("{cur}{raw_glyph}"));
     } else {
+        store.record_recent_emoji(raw_glyph);
         store.trigger_haptic(nsh_core::Haptic::Selection);
         if !store
             .dispatch_composer_editor_action(ComposerEditorAction::InsertText(raw_glyph.into()))
@@ -303,8 +355,8 @@ pub fn desktop_emoji_popover_surface(store: ClientStore, profile: ViewportProfil
     let v = view().test_id("emoji-picker-popover").w(px(w)).h(px(384.0));
     let v = bdr(
         v.max_h(relative(0.80)).rounded(px(R::LG)),
-        P::surface(),
-        P::line_strong(),
+        P::menu_surface(),
+        P::menu_border(),
     );
     let pop = v
         .shadow_lg()
@@ -319,10 +371,47 @@ pub fn mobile_emoji_picker_sheet(store: ClientStore, profile: ViewportProfile) -
     let hw = view()
         .w_full()
         .pt(px(10.0))
-        .pb(px(8.0))
+        .pb(px(6.0))
         .items_center()
         .justify_center()
         .child(bar);
+    let title_key = if store
+        .emoji_target_message_id
+        .with_untracked(Option::is_some)
+    {
+        "emojiPickerTitleReact"
+    } else if store.emoji_picker_for_status.get_untracked() {
+        "emojiPickerTitleStatus"
+    } else {
+        "emojiPickerTitleSelect"
+    };
+    let close_circle = cbox(view().bg(P::sheet_close_bg()), 30.0, 30.0, R::FULL).child(tide_icon(
+        I::Close,
+        13.5,
+        P::ink2(),
+    ));
+    let close_btn = cbox(
+        ui_pressable("mobile-emoji-sheet-close", move || dismiss_picker(store))
+            .flex_shrink_0()
+            .hover(|st| st.bg(P::sheet_close_hover()))
+            .active(|st| st.opacity(0.80)),
+        44.0,
+        44.0,
+        R::FULL,
+    )
+    .child(close_circle);
+    let sheet_hdr = ui_row(8.0)
+        .w_full()
+        .px(px(14.0))
+        .pb(px(4.0))
+        .justify_between()
+        .child(
+            ui_txt(move || store.t(title_key), 15.5, FontWeight::BOLD, P::ink())
+                .flex_1()
+                .min_w(px(0.0))
+                .truncate(),
+        )
+        .child(close_btn);
     let sh = view()
         .test_id("mobile-emoji-picker-sheet")
         .relative()
@@ -330,7 +419,7 @@ pub fn mobile_emoji_picker_sheet(store: ClientStore, profile: ViewportProfile) -
     let sh = sh
         .h(move || {
             let kb = keyboard_height().0.max(0.0);
-            px(if kb > 0.0 { 320.0 } else { 410.0 + sb })
+            px(if kb > 0.0 { 336.0 } else { 436.0 + sb })
         })
         .max_h(relative(0.86))
         .pb(move || {
@@ -349,6 +438,7 @@ pub fn mobile_emoji_picker_sheet(store: ClientStore, profile: ViewportProfile) -
     let sh = enter_modal_sheet(
         sh.flex_col()
             .child(hw)
+            .child(sheet_hdr)
             .child(fill_box().child(render_emoji_picker_interior(store, profile, true))),
         profile.reduce_motion,
     );
@@ -361,7 +451,7 @@ pub fn mobile_emoji_picker_sheet(store: ClientStore, profile: ViewportProfile) -
     view()
         .absolute()
         .inset_0()
-        .pt(move || px(store.viewport.get().chrome.safe_top + 12.0))
+        .pt(move || px(store.viewport_chrome_memo.get().safe_top + 12.0))
         .pb(move || px(keyboard_height().0.max(0.0)))
         .flex_col()
         .justify_end()

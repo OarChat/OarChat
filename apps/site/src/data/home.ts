@@ -246,10 +246,10 @@ curl -fsSL https://oarchat.com/install.sh | sh
       'Create a permanent Cloud Free workspace on app.oarchat.com (5 GB EU storage, no card), or deploy AGPLv3 self-hosted in 5 minutes for $0.',
   },
   zh: {
-    title: 'OarChat — 55 MB 开源 Slack 替代 · 不按人头收费',
+    title: 'OarChat — 55 MB 开源 Slack 替代 · 不按人数收费',
     description:
       '全员一秒上手的极速开源团队聊天：55 MB 不卡电脑、永久历史、全档位无限成员。AGPLv3 自托管 $0 免费，Cloud Free 5 GB 永久免费，德国/欧盟一口价托管云。',
-    eyebrow: '团队沟通与协作软件 · 六端原生极速 · 永不按人头收费',
+    eyebrow: '团队沟通与协作软件 · 六端原生极速 · 永不按人数收费',
     heroTitle: '轻 22 倍的开源 Slack 替代品。\n55 MB 秒开，全档位无限成员。',
     heroSubtitle:
       '像 Slack 一样一秒上手的频道、话题串与私信，聊天记录永久保留不限 90 天。免费开启永久 5 GB 云端工作区（免绑卡不冻结），或 5 分钟免费部署 AGPLv3 开源自建版。',
@@ -352,7 +352,7 @@ curl -fsSL https://oarchat.com/install.sh | sh
       {
         step: 'STEP 03',
         title: '邀请全公司和外部客户，费用不涨一分钱',
-        body: '发一条邀请链接，产品、设计、运营、研发以及外部合作伙伴全部入驻——全档位不按人头收费，彻底告别席位账单焦虑。',
+        body: '发一条邀请链接，产品、设计、运营、研发以及外部合作伙伴全部入驻——全档位不按人数收费，彻底告别席位账单焦虑。',
       },
     ],
     quickstartKicker: '写给 IT 与运维 · 一行命令开源自建（AGPLv3）',
@@ -377,7 +377,7 @@ curl -fsSL https://oarchat.com/install.sh | sh
         detail: '100% Pure Rust 原生程序（longbridge/nsh），内存占用比网页套壳聊天软件轻 22 倍。',
       },
       {
-        value: '$0 / 人头',
+        value: '$0 / 人',
         label: '全档位无限成员',
         detail: 'AGPLv3 自托管 $0 与 Cloud Free 5 GB 永久免费，托管云 Team $288/年 · Business $948/年。',
       },
@@ -396,9 +396,9 @@ curl -fsSL https://oarchat.com/install.sh | sh
     faqTitle: '常见问题（FAQ）',
     faqs: [
       {
-        question: '为什么 OarChat 坚持不按人头收费，也不设 90 天历史消息限制？',
+        question: '为什么 OarChat 坚持不按人数收费，也不设 90 天历史消息限制？',
         answer:
-          '按人头收费本质上是在惩罚团队成长，甚至让公司不敢邀请外部客户、外包伙伴或实习生进群；而 90 天历史过期会让团队丢掉宝贵的过往决策。得益于单二进制 Pure Rust 服务端与高能效德国/欧盟基础设施 + R2 欧盟存储，我们提供 $0 永久免费自托管、永久免费 Cloud Free（5 GB）与工作区一口价托管云，全档位永远不限成员数和历史检索。',
+          '按人数收费本质上是在惩罚团队成长，甚至让公司不敢邀请外部客户、外包伙伴或实习生进群；而 90 天历史过期会让团队丢掉宝贵的过往决策。得益于单二进制 Pure Rust 服务端与高能效德国/欧盟基础设施 + R2 欧盟存储，我们提供 $0 永久免费自托管、永久免费 Cloud Free（5 GB）与工作区一口价托管云，全档位永远不限成员数和历史检索。',
       },
       {
         question: '产品、设计、运营、销售等非技术同事切换过来会不习惯吗？',
@@ -413,7 +413,7 @@ curl -fsSL https://oarchat.com/install.sh | sh
       {
         question: 'Cloud Free（$0 永久免费）与 Cloud Team / Cloud Business 有什么区别？',
         answer:
-          'Cloud Free $0/月永久免费、无需绑卡且永不到期冻结：不限成员与永久历史检索、5 GB R2 欧盟存储（单文件 20 MB）、10 个 Webhook、桌面端与浏览器端实时通知，以及随时一键导出。Cloud Team $288/年（折 $24/月，月付 $29，前 100 家创始锁价 $199/年 或 $19/月）解锁开箱即用 iOS/Android 官方锁屏推送、100 GB 存储（单文件 250 MB）、单频道 Magic Link 外部访客、官方集成与每日加密备份。Cloud Business $948/年（折 $79/月，月付 $99）增加 500 GB 存储（单文件 500 MB）、全员 SAML/OIDC SSO + SCIM（零人头税）、多频道访客、离职一键熔断与 SIEM 审计导出。以上均为不含 VAT/GST 的美元净价。',
+          'Cloud Free $0/月永久免费、无需绑卡且永不到期冻结：不限成员与永久历史检索、5 GB R2 欧盟存储（单文件 20 MB）、10 个 Webhook、桌面端与浏览器端实时通知，以及随时一键导出。Cloud Team $288/年（折 $24/月，月付 $29，前 100 家创始锁价 $199/年 或 $19/月）解锁开箱即用 iOS/Android 官方锁屏推送、100 GB 存储（单文件 250 MB）、单频道 Magic Link 外部访客、官方集成与每日加密备份。Cloud Business $948/年（折 $79/月，月付 $99）增加 500 GB 存储（单文件 500 MB）、全员 SAML/OIDC SSO + SCIM（不按人数加价）、多频道访客、离职一键熔断与 SIEM 审计导出。以上均为不含 VAT/GST 的美元净价。',
       },
       {
         question: '开源自托管真的 $0 永久免费吗？自建后手机怎么收推送？',

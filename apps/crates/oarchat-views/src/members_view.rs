@@ -11,10 +11,10 @@ use crate::{
     with_icon_btn_feedback_store, with_row_press_feedback,
 };
 use nsh_core::PointerEvents;
-use nsh_core::element::{ClipboardWrite, Composition, ElementRef, input};
+use nsh_core::element::{Composition, ElementRef, input};
 use nsh_core::prelude::*;
 use oarchat_i18n::formatters::format_local_short_datetime;
-use oarchat_theme::{OpsToastTone, TideFontFamilies as F, TideRadius as R};
+use oarchat_theme::{TideFontFamilies as F, TideRadius as R};
 use oarchat_ui::{
     BottomSheetSpec, OarChatButtonVariant as BVar, OarChatDialogBannerTone as BTone,
     PopoverAnimGuard, SheetHeader, SheetRow, TideAdaptivePalette as P, TideIcon as I,
@@ -114,14 +114,7 @@ fn my_ws_role(store: ClientStore) -> String {
 }
 
 fn copy_clip(store: ClientStore, val: String, ok_key: &'static str) {
-    spawn(async move {
-        let res = set_clipboard_text(val).await;
-        if matches!(res, ClipboardWrite::Failed) {
-            store.show_toast(store.tr("toastCopyFailed"), OpsToastTone::Warning);
-        } else {
-            store.show_toast(store.tr(ok_key), OpsToastTone::Success);
-        }
-    });
+    store.copy_text_with_toast(val, store.tr(ok_key));
 }
 
 pub(crate) fn format_invite_code_spaced(code: &str) -> String {
@@ -254,7 +247,9 @@ fn section_header(
     row
 }
 
+#[allow(clippy::too_many_arguments)]
 fn anchored_popup(
+    store: ClientStore,
     anchor: &ElementRef,
     width: f32,
     touch: bool,
@@ -285,7 +280,10 @@ fn anchored_popup(
         .offset(Points(4.0))
         .margin(Points(8.0))
         .on_press_outside(move |_: &Point<Points>| close())
-        .on_cancel(move |_: &()| close())
+        .on_cancel(move |_: &()| {
+            store.mark_escape_consumed();
+            close();
+        })
         .child(card)
 }
 
@@ -726,6 +724,7 @@ fn build_quick_invite_section(
                     ));
             }
             anchored_popup(
+                store,
                 &more_ref,
                 if vp.width < 360.0 { 200.0 } else { 212.0 },
                 touch_sized,
@@ -1158,6 +1157,7 @@ fn build_member_row(
                         },
                     ));
                 anchored_popup(
+                    store,
                     &role_ref,
                     168.0,
                     false,
@@ -1283,6 +1283,7 @@ fn build_member_row(
                     .child(view().w_full().py(px(4.0)).px(px(4.0)).child(ui_divider()))
                     .child(remove_row);
                 anchored_popup(
+                    store,
                     &more_ref,
                     188.0,
                     false,
@@ -2619,7 +2620,7 @@ pub(crate) fn overlay_member_action_sheet(
             spec,
             vp,
             move || {
-                let c = store.viewport.get().chrome;
+                let c = store.viewport_chrome_memo.get();
                 (c.safe_left, c.safe_right, c.safe_bottom)
             },
             close,
@@ -2732,11 +2733,13 @@ pub(crate) fn overlay_member_action_sheet(
         false,
         close,
     );
-    oarchat_ui::oarchat_dialog(
+    oarchat_ui::oarchat_dialog_dismissible(
         "dialog-member-actions",
         &name,
         Some(store.t("nshMemberActSub")),
         vp,
+        || true,
+        close,
         col,
         footer,
     )

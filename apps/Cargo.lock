@@ -1688,6 +1688,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "nsh-platform-android"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "49c6143737132c99805cc049fef8edfc03495e2fe80c755a1aee72e78da46878"
+dependencies = [
+ "jni 0.21.1",
+ "libc",
+ "log",
+ "ndk-context",
+ "nsh-base",
+ "nsh-core",
+ "nsh-engine",
+ "rustc-hash 2.1.5",
+ "serde_json",
+ "skrifa",
+ "tokio",
+]
+
+[[package]]
 name = "nsh-testing"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1791,7 +1810,9 @@ dependencies = [
  "jni 0.21.1",
  "ndk-context",
  "nsh-core",
+ "nsh-platform-android",
  "oarchat-core",
+ "oarchat-theme",
  "oarchat-ui",
  "objc2",
  "objc2-core-foundation",

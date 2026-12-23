@@ -95,6 +95,9 @@ fwd! {
         if !peer_is_trusted_proxy {
             h.remove("x-forwarded-for");
             h.remove("x-real-ip");
+            h.remove("x-forwarded-proto");
+            h.remove("x-forwarded-host");
+            h.remove("forwarded");
             if let Some(ip) = peer && let Ok(v) = HeaderValue::from_str(&ip.to_string()) {
                 h.insert("x-real-ip", v);
             }
@@ -711,5 +714,67 @@ mod tests {
         let long_input = "a".repeat(200);
         let escaped = escape_like_pattern(&long_input);
         assert_eq!(escaped.len(), 122);
+    }
+
+    #[test]
+    fn sanitize_forwarded_headers_strips_proto_host_and_forwarded_for_untrusted_peers() {
+        let untrusted_peer: IpAddr = "198.51.100.77".parse().unwrap();
+        let trusted_proxy: IpAddr = "10.0.0.2".parse().unwrap();
+        let trusted_cidrs = vec!["10.0.0.0/8".to_string()];
+
+        // Direct untrusted peer (trust=false) cannot spoof proto/host/forwarded headers.
+        let mut direct_hdrs = HeaderMap::new();
+        direct_hdrs.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.5"));
+        direct_hdrs.insert("x-real-ip", HeaderValue::from_static("203.0.113.5"));
+        direct_hdrs.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        direct_hdrs.insert("x-forwarded-host", HeaderValue::from_static("evil.example"));
+        direct_hdrs.insert(
+            "forwarded",
+            HeaderValue::from_static("for=203.0.113.5;proto=https;host=evil.example"),
+        );
+        sanitize_forwarded_headers_with_trusted_proxies(
+            &mut direct_hdrs,
+            Some(untrusted_peer),
+            false,
+            &trusted_cidrs,
+        );
+        assert!(direct_hdrs.get("x-forwarded-for").is_none());
+        assert!(direct_hdrs.get("x-forwarded-proto").is_none());
+        assert!(direct_hdrs.get("x-forwarded-host").is_none());
+        assert!(direct_hdrs.get("forwarded").is_none());
+        assert_eq!(client_ip(&direct_hdrs).as_deref(), Some("198.51.100.77"));
+
+        // Peer outside trusted_cidrs when trust=true is also untrusted and stripped.
+        let mut outside_hdrs = HeaderMap::new();
+        outside_hdrs.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        outside_hdrs.insert("x-forwarded-host", HeaderValue::from_static("evil.example"));
+        outside_hdrs.insert("forwarded", HeaderValue::from_static("proto=https"));
+        sanitize_forwarded_headers_with_trusted_proxies(
+            &mut outside_hdrs,
+            Some(untrusted_peer),
+            true,
+            &trusted_cidrs,
+        );
+        assert!(outside_hdrs.get("x-forwarded-proto").is_none());
+        assert!(outside_hdrs.get("x-forwarded-host").is_none());
+        assert!(outside_hdrs.get("forwarded").is_none());
+
+        // Peer inside trusted_cidrs retains x-forwarded-proto from the trusted reverse proxy.
+        let mut proxy_hdrs = HeaderMap::new();
+        proxy_hdrs.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.8"));
+        proxy_hdrs.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        sanitize_forwarded_headers_with_trusted_proxies(
+            &mut proxy_hdrs,
+            Some(trusted_proxy),
+            true,
+            &trusted_cidrs,
+        );
+        assert_eq!(
+            proxy_hdrs
+                .get("x-forwarded-proto")
+                .and_then(|v| v.to_str().ok()),
+            Some("https")
+        );
+        assert_eq!(client_ip(&proxy_hdrs).as_deref(), Some("203.0.113.8"));
     }
 }

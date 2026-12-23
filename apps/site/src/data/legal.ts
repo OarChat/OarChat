@@ -448,7 +448,7 @@ export const LEGAL_DOCS: Record<LegalSlug, Record<Locale, LegalDocData>> = {
           id: 'pricing-taxes',
           heading: '2. 四档一口价、净价计税（VAT / GST）与存储增购',
           paragraphs: [
-            'OarChat 官方托管云按工作区一口价计费，全系永不按成员人头收费。',
+            'OarChat 官方托管云按工作区一口价计费，全系永不按成员人数收费。',
           ],
           bullets: [
             '开源自托管（AGPLv3）：永久 $0（2 容器部署、免费 VAPID / UnifiedPush、每月含 1,500 条免费官方手机推送中继，可选 $9/月扩容至 50 万条/月）。',

@@ -11,7 +11,7 @@ pub use elevation::{BoxShadowSpec, TideElevation};
 pub use liquid_glass::{LiquidGlassPalette, LiquidGlassSpec};
 pub use motion::TideMotion;
 pub use ops_toast::{OpsToastSpec, OpsToastTone};
-pub use palette::{GOOGLE_G_MARK_SVG, Rgba8, TideColors, TidePalette};
+pub use palette::{GOOGLE_G_MARK_SVG, Rgba8, TideColors, TidePalette, desktop_tray_icon_svg};
 pub use preset_avatars::{PRESET_AVATARS, PresetAvatar, preset_avatar_by_id};
 pub use radius::TideRadius;
 pub use typography::{TideFontFamilies, TideTypography};

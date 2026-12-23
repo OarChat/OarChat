@@ -149,10 +149,28 @@ fn has_blocking_modal_or_sheet(store: ClientStore) -> bool {
     store.overlay.with(Option::is_some)
         || store.workspace_menu_open.get()
         || store.channel_notify_menu_open.get()
+        || store.image_context_menu_key.with(Option::is_some)
+        || store.link_context_menu_key.with(Option::is_some)
         || store.context_menu_message_id.with(Option::is_some)
         || store.command_palette_filter_menu_open.get() != 0
+        || store.composer_plus_menu_open.get()
         || store.composer_emoji_open.get()
         || store.thread_emoji_open.get()
+        || store.reaction_picker_anchor.get() != oarchat_views::ReactionPickerAnchor::None
+}
+
+pub(crate) fn narrow_desktop_titlebar_height(
+    is_touch: bool,
+    chrome: oarchat_ui::WindowChromeInsets,
+) -> Option<f32> {
+    if is_touch {
+        return None;
+    }
+    match chrome.controls_side {
+        WindowControlsSide::Leading => Some(chrome.titlebar_height.max(28.0)),
+        WindowControlsSide::Trailing => Some(chrome.titlebar_height.max(32.0)),
+        WindowControlsSide::None => None,
+    }
 }
 
 fn render_tab_btn(store: ClientStore, (id, tab, icon, key, badge_fn): TabSpec) -> View {
@@ -161,6 +179,7 @@ fn render_tab_btn(store: ClientStore, (id, tab, icon, key, badge_fn): TabSpec) -
     let badge_memo = computed(move || badge_fn(store));
     let badge_id = format!("{id}-badge");
     let on_tap = move || {
+        dismiss_keyboard();
         if store.mobile_tab.get_untracked() != tab {
             store.trigger_haptic(nsh_core::Haptic::Selection);
         }
@@ -209,7 +228,7 @@ fn render_tab_btn(store: ClientStore, (id, tab, icon, key, badge_fn): TabSpec) -
     st!(ui_pressable(id, on_tap); relative, flex_1, min_w(px(0.0)), h(px(DOCK_ITEM_HEIGHT)),
         px(px(2.0)), rounded(px(DOCK_LENS_RADIUS)),
         hover(move |s| s.bg(move || {
-            if is_active.get() || store.viewport.get().is_touch {
+            if is_active.get() || store.viewport_flags_memo.get().is_touch {
                 P::transparent()
             } else {
                 hover_tint
@@ -372,14 +391,14 @@ fn render_floating_dock(store: ClientStore, reduce_motion_memo: Memo<bool>) -> V
         pointer_events(PointerEvents::BoxNone),
         items_center,
         pl(move || {
-            let vp = store.viewport.get();
-            px(if vp.width < 360.0 { 12.0 } else { 16.0 } + vp.chrome.safe_left)
+            let compact = store.viewport_flags_memo.get().is_mobile_compact_avatars;
+            px(if compact { 12.0 } else { 16.0 } + store.viewport_chrome_memo.get().safe_left)
         }),
         pr(move || {
-            let vp = store.viewport.get();
-            px(if vp.width < 360.0 { 12.0 } else { 16.0 } + vp.chrome.safe_right)
+            let compact = store.viewport_flags_memo.get().is_mobile_compact_avatars;
+            px(if compact { 12.0 } else { 16.0 } + store.viewport_chrome_memo.get().safe_right)
         }),
-        pb(move || px(store.viewport.get().chrome.safe_bottom.max(10.0))),
+        pb(move || px(store.viewport_chrome_memo.get().safe_bottom.max(10.0))),
         child(capsule))
 }
 
@@ -438,9 +457,9 @@ fn render_duo_outer_vertical_bar(
     is_hub_top: Memo<bool>,
     reduce_motion_memo: Memo<bool>,
 ) -> View {
-    const VBAR_ITEM_H: f32 = 40.0;
+    const VBAR_ITEM_H: f32 = 44.0;
     const VBAR_PAD: f32 = 4.0;
-    const VBAR_PILL_W: f32 = 48.0;
+    const VBAR_PILL_W: f32 = 54.0;
 
     let active_idx = computed(move || tab_index(store.mobile_tab.get()));
     let is_dark = computed(move || match store.theme.get() {
@@ -497,7 +516,7 @@ fn render_duo_outer_vertical_bar(
                 if on_hub {
                     store.overlay.set(Some(AO::MobileQuickActions));
                 } else {
-                    pop_top_route();
+                    store.pop_mobile_screen(pop_top_route);
                 }
             })
             .w(px(44.0))
@@ -562,7 +581,7 @@ fn render_duo_outer_vertical_bar(
                 .top(px(0.0))
                 .h(px(VBAR_ITEM_H))
                 .pointer_events(PointerEvents::None)
-                .rounded(px(20.0))
+                .rounded(px(22.0))
                 .bg_linear_to_b()
                 .gradient_from(lens_top)
                 .gradient_to(lens_bot)
@@ -602,6 +621,7 @@ fn render_duo_outer_vertical_bar(
                     },
                 );
                 let item = ui_pressable(id, move || {
+                    dismiss_keyboard();
                     if store.mobile_tab.get_untracked() != tab {
                         store.trigger_haptic(nsh_core::Haptic::Selection);
                     }
@@ -620,7 +640,7 @@ fn render_duo_outer_vertical_bar(
                 .relative()
                 .w_full()
                 .h(px(VBAR_ITEM_H))
-                .rounded(px(20.0))
+                .rounded(px(22.0))
                 .items_center()
                 .justify_center()
                 .child(tide_icon(icon, 19.0, move || {
@@ -636,7 +656,7 @@ fn render_duo_outer_vertical_bar(
                 .relative()
                 .w(px(VBAR_PILL_W))
                 .p(px(VBAR_PAD))
-                .rounded(px(24.0))
+                .rounded(px(27.0))
                 .overflow_hidden()
                 .backdrop_blur(px(LiquidGlassSpec::BLUR_SIGMA))
                 .backdrop_material(BackdropMaterial::Thin)
@@ -659,10 +679,10 @@ fn render_duo_outer_vertical_bar(
             .flex_col()
             .items_center()
             .gap(px(10.0))
-            .pt(move || px(store.viewport.get().chrome.safe_top.max(46.0)))
+            .pt(move || px(store.viewport_chrome_memo.get().safe_top.max(46.0)))
             .pb(move || {
                 let kb = keyboard_height().0.max(0.0);
-                let sb = store.viewport.get().chrome.safe_bottom.max(16.0);
+                let sb = store.viewport_chrome_memo.get().safe_bottom.max(16.0);
                 px(kb.max(sb))
             })
             .child(nav_circle)
@@ -684,7 +704,7 @@ fn render_duo_outer_vertical_bar(
 
 pub fn mobile_hub_shell(store: ClientStore) -> View {
     wire_settings_hydration(store);
-    let reduce_motion_memo = computed(move || store.viewport.get().reduce_motion);
+    let reduce_motion_memo = store.reduce_motion_memo;
     let routes = computed(move || {
         let mut r = Vec::with_capacity(6);
         r.push(MobileRoute::Hub);
@@ -840,12 +860,22 @@ pub fn mobile_hub_shell(store: ClientStore) -> View {
 
     let desktop_bar = when(
         move || {
-            let vp = store.viewport.get();
-            !vp.is_touch && vp.chrome.controls_side == WindowControlsSide::Trailing
+            narrow_desktop_titlebar_height(
+                store.viewport_flags_memo.get().is_touch,
+                store.viewport_chrome_memo.get(),
+            )
+            .is_some()
         },
         move || {
             st!(view(); test_id("narrow-desktop-titlebar"), w_full, flex_shrink_0,
-                h(move || px(store.viewport.get().chrome.titlebar_height.max(32.0))),
+                h(move || {
+                    let h = narrow_desktop_titlebar_height(
+                        store.viewport_flags_memo.get().is_touch,
+                        store.viewport_chrome_memo.get(),
+                    )
+                    .unwrap_or(28.0);
+                    px(h)
+                }),
                 bg(P::canvas()), window_drag(true))
         },
     );

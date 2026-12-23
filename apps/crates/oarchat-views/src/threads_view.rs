@@ -14,7 +14,7 @@ use crate::mentions_view::{
 };
 use crate::state::{
     ActiveOverlay as Ov, ChatMessageItem, ClientStore, RailView as RV, RightPanel as RP,
-    ThreadsFilter as TF, reactive_avatar,
+    ThreadsFilter as TF, reactive_user_avatar,
 };
 use crate::{row_hover_wash, row_press_wash, with_icon_btn_feedback, with_icon_btn_feedback_store};
 use chrono::{DateTime, Datelike, Local, NaiveDate, Utc};
@@ -418,7 +418,7 @@ pub(crate) fn overlay_thread_action_sheet(store: ClientStore, root_id: Uuid) -> 
         spec,
         vp,
         move || {
-            let c = store.viewport.get().chrome;
+            let c = store.viewport_chrome_memo.get();
             (c.safe_left, c.safe_right, c.safe_bottom)
         },
         close,
@@ -664,6 +664,7 @@ fn build_threads_search_box(
     store: ClientStore,
     committed_query: Signal<String>,
     touch: bool,
+    ime_focus: Option<(Signal<bool>, Signal<bool>)>,
 ) -> View {
     let composing = signal(false);
     let inp = input()
@@ -674,8 +675,22 @@ fn build_threads_search_box(
         .placeholder(store.tr("threadsSearchHint"))
         .text_size(px(if touch { 14.0 } else { 13.0 }))
         .text_color(P::ink())
+        .on_focus(move |_: &()| {
+            if let Some((focused, _)) = ime_focus {
+                focused.set(true);
+            }
+        })
+        .on_blur(move |_: &()| {
+            if let Some((focused, comp)) = ime_focus {
+                focused.set(false);
+                comp.set(false);
+            }
+        })
         .on_composition_change(move |c: &Composition| {
             composing.set(c.composing);
+            if let Some((_, comp)) = ime_focus {
+                comp.set(c.composing);
+            }
             if !c.composing {
                 committed_query.set(store.threads_search_query.get_untracked());
             }
@@ -814,11 +829,6 @@ fn participant_avatar_stack(
     let total_w = size + (count.saturating_sub(1) as f32) * step;
     let mut stack = view().relative().flex_shrink_0().w(px(total_w)).h(px(size));
     for (i, (uid_opt, name)) in entries.into_iter().take(3).enumerate() {
-        let av_url = uid_opt.and_then(|uid| {
-            store
-                .member_index_memo
-                .with_untracked(|idx| idx.by_id(uid).and_then(|m| m.avatar_url.clone()))
-        });
         let ring = center_v(
             view()
                 .absolute()
@@ -832,13 +842,14 @@ fn participant_avatar_stack(
                 .border_color(ring_bg)
                 .overflow_hidden(),
         )
-        .child(reactive_avatar(
+        .child(reactive_user_avatar(
             store,
-            &name,
-            av_url.as_deref(),
-            size - 2.0,
-            false,
             uid_opt,
+            &name,
+            None,
+            size - 2.0,
+            true,
+            None,
         ));
         stack = stack.child(ring);
     }
@@ -917,7 +928,10 @@ fn desktop_thread_context_menu(
         .offset(Points(4.0))
         .margin(Points(8.0))
         .on_press_outside(move |_: &Point<Points>| close())
-        .on_cancel(move |_: &()| close())
+        .on_cancel(move |_: &()| {
+            store.mark_escape_consumed();
+            close();
+        })
         .child(menu)
 }
 
@@ -1294,7 +1308,7 @@ fn grouped_thread_list(
         .pt(px(if mobile { 2.0 } else { 6.0 }))
         .pb(move || {
             px(if mobile && keyboard_height().0 <= 0.5 {
-                56.0 + store.viewport.get().chrome.safe_bottom.max(10.0) + 18.0
+                56.0 + store.viewport_chrome_memo.get().safe_bottom.max(10.0) + 18.0
             } else {
                 16.0
             })
@@ -1442,7 +1456,14 @@ pub fn desktop_threads_view(store: ClientStore) -> View {
         }
     });
 
-    let search_box = build_threads_search_box(store, committed_query, false);
+    let search_focused = signal(false);
+    let search_composing = signal(false);
+    let search_box = build_threads_search_box(
+        store,
+        committed_query,
+        false,
+        Some((search_focused, search_composing)),
+    );
 
     let master_hdr = dynamic(move || {
         let _loc = store.locale.get();
@@ -1554,10 +1575,10 @@ pub fn desktop_threads_view(store: ClientStore) -> View {
             .child(left)
             .child(right);
         if compact {
-            bar.h(move || px(K_MOBILE_TOP_BAR_HEIGHT + store.viewport.get().chrome.safe_top))
-                .pt(move || px(store.viewport.get().chrome.safe_top))
-                .pl(move || px(4.0 + store.viewport.get().chrome.safe_left))
-                .pr(move || px(6.0 + store.viewport.get().chrome.safe_right))
+            bar.h(move || px(K_MOBILE_TOP_BAR_HEIGHT + store.viewport_chrome_memo.get().safe_top))
+                .pt(move || px(store.viewport_chrome_memo.get().safe_top))
+                .pl(move || px(4.0 + store.viewport_chrome_memo.get().safe_left))
+                .pr(move || px(6.0 + store.viewport_chrome_memo.get().safe_right))
         } else {
             bar.h(px(52.0)).pl(px(16.0)).pr(px(12.0)).window_drag(true)
         }
@@ -1680,6 +1701,8 @@ pub fn desktop_threads_view(store: ClientStore) -> View {
                 })
                 .on_key_down(move |ev: &KeyEvent| {
                     if is_compact.get_untracked()
+                        || search_focused.get_untracked()
+                        || search_composing.get_untracked()
                         || ev.modifiers.cmd
                         || ev.modifiers.ctrl
                         || ev.modifiers.alt
@@ -1835,10 +1858,10 @@ pub fn mobile_threads_tab_view(store: ClientStore) -> View {
         view()
             .test_id("mobile-threads-header")
             .w_full()
-            .pl(move || px(16.0 + store.viewport.get().chrome.safe_left))
-            .pr(move || px(16.0 + store.viewport.get().chrome.safe_right))
+            .pl(move || px(16.0 + store.viewport_chrome_memo.get().safe_left))
+            .pr(move || px(16.0 + store.viewport_chrome_memo.get().safe_right))
             .pt(move || {
-                let t = store.viewport.get().chrome.safe_top;
+                let t = store.viewport_chrome_memo.get().safe_top;
                 px(if t > 0.0 { t + 6.0 } else { 16.0 })
             })
             .pb(px(10.0))
@@ -1858,10 +1881,10 @@ pub fn mobile_threads_tab_view(store: ClientStore) -> View {
         move || {
             view()
                 .w_full()
-                .pl(move || px(16.0 + store.viewport.get().chrome.safe_left))
-                .pr(move || px(16.0 + store.viewport.get().chrome.safe_right))
+                .pl(move || px(16.0 + store.viewport_chrome_memo.get().safe_left))
+                .pr(move || px(16.0 + store.viewport_chrome_memo.get().safe_right))
                 .pb(px(10.0))
-                .child(build_threads_search_box(store, committed_query, true))
+                .child(build_threads_search_box(store, committed_query, true, None))
         },
     );
 
@@ -1874,8 +1897,8 @@ pub fn mobile_threads_tab_view(store: ClientStore) -> View {
         let unread_cnt = all.iter().filter(|t| t.unread_reply_count > 0).count();
         view()
             .w_full()
-            .pl(move || px(16.0 + store.viewport.get().chrome.safe_left))
-            .pr(move || px(16.0 + store.viewport.get().chrome.safe_right))
+            .pl(move || px(16.0 + store.viewport_chrome_memo.get().safe_left))
+            .pr(move || px(16.0 + store.viewport_chrome_memo.get().safe_right))
             .pb(px(8.0))
             .child(filter_segmented_control(store, unread_cnt, true))
     });
@@ -1904,11 +1927,12 @@ pub fn mobile_threads_tab_view(store: ClientStore) -> View {
         .flex_1()
         .min_h(px(0.0))
         .w_full()
-        .pl(move || px(store.viewport.get().chrome.safe_left))
-        .pr(move || px(store.viewport.get().chrome.safe_right))
+        .pl(move || px(store.viewport_chrome_memo.get().safe_left))
+        .pr(move || px(store.viewport_chrome_memo.get().safe_right))
         .child(dynamic(move || {
             let _loc = store.locale.get();
-            let vp = store.viewport.get();
+            let _vp_flags = store.viewport_flags_memo.get();
+            let vp = store.viewport.get_untracked();
             let all = all_memo.get();
             let vis = visible_memo.get();
             let loading = store.threads_loading.get();

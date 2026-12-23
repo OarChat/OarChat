@@ -143,7 +143,7 @@ export const UI_COPY: Record<
     },
     footer: {
       tagline:
-        '安静、本地优先的 AGPLv3 开源团队沟通平台。100% Pure Rust（longbridge/nsh）六端原生客户端（~55 MB 内存），全档位无限成员不按人头收费，单二进制 Rust/Axum + PostgreSQL 驱动。',
+        '安静、本地优先的 AGPLv3 开源团队沟通平台。100% Pure Rust（longbridge/nsh）六端原生客户端（~55 MB 内存），全档位无限成员不按人数收费，单二进制 Rust/Axum + PostgreSQL 驱动。',
       colProduct: '产品与方案',
       colCompare: '竞品对比',
       colResources: '资源与文档',
@@ -152,7 +152,7 @@ export const UI_COPY: Record<
       links: {
         home: '产品总览',
         download: '客户端下载',
-        pricing: '定价方案（永不按人头）',
+        pricing: '定价方案（不按人数收费）',
         quietTeams: '安静专注的研发协作',
         selfHosted: '私有化团队沟通',
         calculator: 'Slack 与 SSO 成本计算器',

@@ -154,7 +154,7 @@ export const COMPARISONS: Record<ComparisonSlug, Record<Locale, ComparisonPageDa
       ],
       chooseOarChat: [
         '产品与研发团队受够了 Electron 吃内存、掉帧以及高频红点打扰。',
-        '对数据合规、私有化部署和无限期全文历史检索有刚需，不想按人头缴纳高额年费。',
+        '对数据合规、私有化部署和无限期全文历史检索有刚需，不想按人数缴纳高额年费。',
         '需要原生六端流畅手感、克制的一级话题串与轻量 GitHub / CI Webhook 推送。',
       ],
       chooseCompetitor: [
@@ -175,10 +175,10 @@ export const COMPARISONS: Record<ComparisonSlug, Record<Locale, ComparisonPageDa
         {
           question: 'Slack 免费版超过 90 天的历史消息怎么处理？OarChat 会限制吗？',
           answer:
-            'Slack 免费版会把超过 90 天的历史聊天和文件隐藏锁定，不按人头升级就搜不到。OarChat 所有开源自建（AGPLv3）与托管云档位都永久保留全部历史消息，随时毫秒级全文检索。',
+            'Slack 免费版会把超过 90 天的历史聊天和文件隐藏锁定，不按人数升级就搜不到。OarChat 所有开源自建（AGPLv3）与托管云档位都永久保留全部历史消息，随时毫秒级全文检索。',
         },
         {
-          question: '邀请外部客户、外包和实习生加入 OarChat，会像 Slack 那样按人头加费吗？',
+          question: '邀请外部客户、外包和实习生加入 OarChat，会像 Slack 那样按人数加费吗？',
           answer:
             '不会。OarChat 全部档位不限正式员工与外部访客人数，只按工作区基础设施一口价计费，彻底消除多频道访客账单陷阱。',
         },
@@ -283,7 +283,7 @@ export const COMPARISONS: Record<ComparisonSlug, Record<Locale, ComparisonPageDa
         },
         {
           dimension: 'OIDC / SAML 单点登录与计费',
-          oarchat: 'Business 一口价零人头税：托管云 $948/年（自托管 AGPLv3 永久 $0）',
+          oarchat: 'Business 一口价不按人数收费：托管云 $948/年（自托管 AGPLv3 永久 $0）',
           competitor: 'SAML/AD 单点登录锁在 $10+/人/月 企业付费版',
         },
       ],
@@ -303,9 +303,9 @@ export const COMPARISONS: Record<ComparisonSlug, Record<Locale, ComparisonPageDa
             'Mattermost 桌面端本质上是 Electron 套壳网页，且以服务端优先渲染；OarChat 从第一行代码就按本地优先设计，100% Pure Rust 原生 NSH 客户端仅占约 55 MB 内存，切频道 0ms 直出，后端是单个 Rust 二进制。',
         },
         {
-          question: 'OarChat 会像 Mattermost 那样按人头收取企业授权费吗？',
+          question: 'OarChat 会像 Mattermost 那样按人数收取企业授权费吗？',
           answer:
-            '不会。OarChat AGPLv3 开源自建永久 $0 包含六端原生客户端、文件中心、全文搜索、Prometheus 监控、S3/R2 存储、Webhook 与每月 1,500 条推送中继（超额按需可选 $9/月扩容包）；托管云提供永久免费 Cloud Free（5 GB）与工作区一口价 Team（$288/年）/ Business（$948/年），永不按人头收费。',
+            '不会。OarChat AGPLv3 开源自建永久 $0 包含六端原生客户端、文件中心、全文搜索、Prometheus 监控、S3/R2 存储、Webhook 与每月 1,500 条推送中继（超额按需可选 $9/月扩容包）；托管云提供永久免费 Cloud Free（5 GB）与工作区一口价 Team（$288/年）/ Business（$948/年），永不按人数收费。',
         },
       ],
     },
@@ -409,12 +409,12 @@ export const COMPARISONS: Record<ComparisonSlug, Record<Locale, ComparisonPageDa
         {
           dimension: '100 人托管云年度成本',
           oarchat: '一口价 $288/年 Team（$24/月）或 $948/年 Business（$79/月 · 无限成员）',
-          competitor: '按人头 $6.67–$8/人/月（约 $8,000–$9,600/年）',
+          competitor: '按人数 $6.67–$8/人/月（约 $8,000–$9,600/年）',
         },
         {
           dimension: '私有部署移动推送',
           oarchat: 'AGPLv3 自建赠 1,500 条/月 ID-Only 中继 · 可选 $9/月扩容至 50 万条',
-          competitor: '官方推送网关免费额度受限，付费按人头计费',
+          competitor: '官方推送网关免费额度受限，付费按人数计费',
         },
       ],
       chooseOarChat: [
@@ -549,7 +549,7 @@ export const COMPARISONS: Record<ComparisonSlug, Record<Locale, ComparisonPageDa
       chooseOarChat: [
         '受够了 Rocket.Chat 社区版席位收紧，或不想再维护脆弱的 MongoDB 副本集。',
         '追求 55 MB 极致原生流畅度、标准 PostgreSQL 16 资产沉淀与 AGPLv3 无限成员自建。',
-        '需要按工作区/实例一口价的透明预算，而不是按人头递增的商业授权。',
+        '需要按工作区/实例一口价的透明预算，而不是按人数递增的商业授权。',
       ],
       chooseCompetitor: [
         '核心需求是面向外部客户的全渠道客服工作台（WhatsApp / SMS / 网站在线客服工单路由）。',
@@ -644,11 +644,11 @@ export const COMPARISONS: Record<ComparisonSlug, Record<Locale, ComparisonPageDa
       competitorName: 'Discord',
       title: 'OarChat 对比 Discord（2026）— 专业团队办公聊天',
       description:
-        '用 Discord 办公显得不够专业？对比 OarChat：同样不按人头收费、无限成员，但界面更安静商务、原生 55 MB 极速且支持私有部署与 EU GDPR。',
+        '用 Discord 办公显得不够专业？对比 OarChat：同样不按人数收费、无限成员，但界面更安静商务、原生 55 MB 极速且支持私有部署与 EU GDPR。',
       eyebrow: '深度对比 · OarChat vs Discord（团队办公）',
       h1: 'OarChat 对比 Discord：告别杂乱游戏群，零席位费升级专业工作区',
       verdict:
-        '很多初创团队和工作室一开始用 Discord 办公，是因为它不像 Slack 那样按人头收天价年费；但团队一长大、要拉甲方客户或过合规审计时，游戏化界面、私人游戏群混杂、10 MB 文件限制和无法自主管数据很快就会变成硬伤。选 OarChat 可以完整保留「无限成员与外部客户、不按人头收费」的自由，同时升级为清爽商务工作区、55 MB 真原生客户端与可控数据主权；如果你运营的是公开玩家/粉丝语音社区，则继续用 Discord 更合适。',
+        '很多初创团队和工作室一开始用 Discord 办公，是因为它不像 Slack 那样按人数收天价年费；但团队一长大、要拉甲方客户或过合规审计时，游戏化界面、私人游戏群混杂、10 MB 文件限制和无法自主管数据很快就会变成硬伤。选 OarChat 可以完整保留「无限成员与外部客户、不按人数收费」的自由，同时升级为清爽商务工作区、55 MB 真原生客户端与可控数据主权；如果你运营的是公开玩家/粉丝语音社区，则继续用 Discord 更合适。',
       rows: [
         {
           dimension: '商务专业度与防打扰',
@@ -684,16 +684,16 @@ export const COMPARISONS: Record<ComparisonSlug, Record<Locale, ComparisonPageDa
       chooseOarChat: [
         '公司一直用 Discord 办公，但拉客户、外包或大企业合作方时觉得太像游戏语音房。',
         '不想让员工的私人游戏频道和工作频道混在同一个侧边栏里天天分心。',
-        '想保留不按人头收费的爽感，同时拥有 250 MB+ 大文件传输、企业 SSO 与完全属于自己的数据。',
+        '想保留不按人数收费的爽感，同时拥有 250 MB+ 大文件传输、企业 SSO 与完全属于自己的数据。',
       ],
       chooseCompetitor: [
         '核心用途是面向数千名外部玩家、创作者或开源爱好者的公开语音社区。',
       ],
       faqs: [
         {
-          question: '有没有像 Discord 一样不按人头收费、但更适合正式公司办公的聊天软件？',
+          question: '有没有像 Discord 一样不按人数收费、但更适合正式公司办公的聊天软件？',
           answer:
-            'OarChat 正是为此设计：既有 Slack 级别的专业频道、话题串、全文检索和商务质感，又彻底取消了按人头席位费。AGPLv3 开源自建永久 $0、Cloud Free 5 GB 永久免费，升级官方托管云 Team 一口价仅 $288/年（创始锁价 $199/年），团队加人、拉客户都不多收一分钱。',
+            'OarChat 正是为此设计：既有 Slack 级别的专业频道、话题串、全文检索和商务质感，又彻底取消了按人数收取的席位费。AGPLv3 开源自建永久 $0、Cloud Free 5 GB 永久免费，升级官方托管云 Team 一口价仅 $288/年（创始锁价 $199/年），团队加人、拉客户都不多收一分钱。',
         },
         {
           question: '为什么很多成长型团队最后都会从 Discord 迁出来办公？',
@@ -792,7 +792,7 @@ export const COMPARISONS: Record<ComparisonSlug, Record<Locale, ComparisonPageDa
       eyebrow: '深度对比 · OarChat vs Microsoft Teams',
       h1: 'OarChat 对比 Microsoft Teams：55 MB 清爽聊天体验 vs 臃肿庞大办公套件',
       verdict:
-        '虽然 Microsoft Teams 常随 Microsoft 365 附带，但无数团队每天都在吐槽它启动慢、吃 1 GB 内存、聊天记录藏在 SharePoint 迷宫里找不到、在 Mac 和 Linux 上体验糟糕。如果你的团队想要一个专注高效沟通、打开即用的清爽工作区（六端真原生 ~55 MB、0ms 切频道、自由拉外部客户不按人头收费，并支持私有部署或欧盟本土机房），选 OarChat；如果你高度依赖 Office 文档多人实时协同和企业电话系统，则继续使用 Teams 更顺手。',
+        '虽然 Microsoft Teams 常随 Microsoft 365 附带，但无数团队每天都在吐槽它启动慢、吃 1 GB 内存、聊天记录藏在 SharePoint 迷宫里找不到、在 Mac 和 Linux 上体验糟糕。如果你的团队想要一个专注高效沟通、打开即用的清爽工作区（六端真原生 ~55 MB、0ms 切频道、自由拉外部客户不按人数收费，并支持私有部署或欧盟本土机房），选 OarChat；如果你高度依赖 Office 文档多人实时协同和企业电话系统，则继续使用 Teams 更顺手。',
       rows: [
         {
           dimension: '启动速度与电脑内存占用',
@@ -812,7 +812,7 @@ export const COMPARISONS: Record<ComparisonSlug, Record<Locale, ComparisonPageDa
         {
           dimension: '外部协作与计费模式',
           oarchat: '全档位无限成员与客户（AGPLv3 自建 $0 · Cloud Free 5 GB $0 · 托管云 $288–$948/年）',
-          competitor: '按人头买 M365 许可，邀请外部组织需反复切换租户，体验割裂',
+          competitor: '按人数买 M365 许可，邀请外部组织需反复切换租户，体验割裂',
         },
         {
           dimension: '数据主权与欧盟 GDPR',
@@ -842,7 +842,7 @@ export const COMPARISONS: Record<ComparisonSlug, Record<Locale, ComparisonPageDa
         {
           question: '2026 年 Microsoft Teams 怎么收费？和 OarChat 相比能省多少钱？',
           answer:
-            'Microsoft Teams Essentials 按人头收 $4/人/月，Microsoft 365 Business Basic 为 $6/人/月，Business Standard 为 $12.50/人/月（年付）——100 人团队一年支出 $4,800 到 $15,000。OarChat AGPLv3 自托管永久 $0，官方托管云按工作区一口价 Cloud Team $288/年（$24/月）或 Business $948/年（$79/月），全员与外部客户人数均不设上限。',
+            'Microsoft Teams Essentials 按人数收 $4/人/月，Microsoft 365 Business Basic 为 $6/人/月，Business Standard 为 $12.50/人/月（年付）——100 人团队一年支出 $4,800 到 $15,000。OarChat AGPLv3 自托管永久 $0，官方托管云按工作区一口价 Cloud Team $288/年（$24/月）或 Business $948/年（$79/月），全员与外部客户人数均不设上限。',
         },
         {
           question: 'Teams 聊天会被管理员监控吗？OarChat 在员工私聊隐私上有什么不同？',
@@ -852,7 +852,7 @@ export const COMPARISONS: Record<ComparisonSlug, Record<Locale, ComparisonPageDa
         {
           question: '用 OarChat 还能继续用公司现有的微软 Entra ID（Azure AD）单点登录吗？',
           answer:
-            '完全可以。OarChat 支持标准 OIDC、SAML 2.0 与 SCIM（兼容 Microsoft Entra ID、Google Workspace、Okta），Cloud Business $948/年一口价覆盖无限全员，零按人头 SSO 税。',
+            '完全可以。OarChat 支持标准 OIDC、SAML 2.0 与 SCIM（兼容 Microsoft Entra ID、Google Workspace、Okta），Cloud Business $948/年一口价覆盖无限全员，不按人数加收 SSO 税。',
         },
       ],
     },

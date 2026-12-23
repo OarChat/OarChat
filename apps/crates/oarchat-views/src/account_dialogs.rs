@@ -47,7 +47,7 @@ fn footer_pair(p: ViewportProfile, left: View, right: View) -> View {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn icon_text_field(
+fn icon_text_field_with_ref(
     id: &str,
     sig: Signal<String>,
     placeholder: String,
@@ -55,6 +55,7 @@ fn icon_text_field(
     p: ViewportProfile,
     masked: bool,
     mono: bool,
+    input_ref: Option<ElementRef>,
     is_disabled: impl Fn() -> bool + Copy + 'static,
     has_error: impl Fn() -> bool + Copy + 'static,
     on_change_extra: impl Fn(&str) + 'static,
@@ -79,8 +80,24 @@ fn icon_text_field(
         .on_change(move |v: &str| {
             sig.set(v.to_string());
             on_change_extra(v);
-        })
-        .on_submit(move |_: &str| on_submit());
+        });
+    if masked {
+        inp = inp.on_submit(move |_: &str| on_submit());
+    } else {
+        let iref = input_ref.unwrap_or_else(element_ref);
+        let composing = signal(false);
+        let rk = iref;
+        inp = inp
+            .element_ref(&iref)
+            .on_composition_change(move |c: &Composition| composing.set(c.composing))
+            .on_submit(move |_: &str| {
+                if !composing.get_untracked() {
+                    rk.commit_composition();
+                    composing.set(false);
+                    on_submit();
+                }
+            });
+    }
     if mono {
         inp = inp.font_family(F::MONO);
     }
@@ -107,12 +124,43 @@ fn icon_text_field(
     box_v.child(inp)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn icon_text_field(
+    id: &str,
+    sig: Signal<String>,
+    placeholder: String,
+    prefix_icon: Option<I>,
+    p: ViewportProfile,
+    masked: bool,
+    mono: bool,
+    is_disabled: impl Fn() -> bool + Copy + 'static,
+    has_error: impl Fn() -> bool + Copy + 'static,
+    on_change_extra: impl Fn(&str) + 'static,
+    on_submit: impl Fn() + 'static,
+) -> View {
+    icon_text_field_with_ref(
+        id,
+        sig,
+        placeholder,
+        prefix_icon,
+        p,
+        masked,
+        mono,
+        None,
+        is_disabled,
+        has_error,
+        on_change_extra,
+        on_submit,
+    )
+}
+
 // ============================================================================
 // 1. Edit Display Name Dialog (`_NameDialog`)
 // ============================================================================
 
 pub fn overlay_edit_profile_name(s: ClientStore, p: ViewportProfile) -> View {
     let compact = p.is_compact_overlay();
+    let name_ref = element_ref();
     let on_close = move || {
         if !s.profile_edit_busy.get_untracked() {
             s.profile_edit_error.set(None);
@@ -121,6 +169,7 @@ pub fn overlay_edit_profile_name(s: ClientStore, p: ViewportProfile) -> View {
     };
     let on_save = move || {
         if !s.profile_edit_busy.get_untracked() {
+            name_ref.commit_composition();
             live_api::update_live_display_name(s, s.profile_edit_input.get_untracked());
         }
     };
@@ -136,7 +185,7 @@ pub fn overlay_edit_profile_name(s: ClientStore, p: ViewportProfile) -> View {
     let field = oarchat_dialog_field(
         s.t("settingsAccountDisplayName"),
         Some(counter),
-        icon_text_field(
+        icon_text_field_with_ref(
             "profile-name-input",
             s.profile_edit_input,
             s.tr("settingsAccountDisplayName"),
@@ -144,6 +193,7 @@ pub fn overlay_edit_profile_name(s: ClientStore, p: ViewportProfile) -> View {
             p,
             false,
             false,
+            Some(name_ref),
             move || s.profile_edit_busy.get(),
             move || s.profile_edit_error.with(Option::is_some),
             move |_| {
@@ -212,6 +262,7 @@ pub fn overlay_edit_profile_name(s: ClientStore, p: ViewportProfile) -> View {
 pub fn overlay_edit_profile_title(s: ClientStore, p: ViewportProfile) -> View {
     let has_existing = s.normalized_user_title_untracked().is_some();
     let compact = p.is_compact_overlay();
+    let title_ref = element_ref();
     let on_close = move || {
         if !s.profile_edit_busy.get_untracked() {
             s.profile_edit_error.set(None);
@@ -220,6 +271,7 @@ pub fn overlay_edit_profile_title(s: ClientStore, p: ViewportProfile) -> View {
     };
     let on_save = move || {
         if !s.profile_edit_busy.get_untracked() {
+            title_ref.commit_composition();
             live_api::update_live_title(s, s.profile_edit_input.get_untracked());
         }
     };
@@ -242,7 +294,7 @@ pub fn overlay_edit_profile_title(s: ClientStore, p: ViewportProfile) -> View {
     let field = oarchat_dialog_field(
         s.t("settingsAccountTitleLabel"),
         Some(counter),
-        icon_text_field(
+        icon_text_field_with_ref(
             "profile-title-input",
             s.profile_edit_input,
             s.tr("settingsAccountTitleHint"),
@@ -250,6 +302,7 @@ pub fn overlay_edit_profile_title(s: ClientStore, p: ViewportProfile) -> View {
             p,
             false,
             false,
+            Some(title_ref),
             move || s.profile_edit_busy.get(),
             move || s.profile_edit_error.with(Option::is_some),
             move |_| {
@@ -457,6 +510,8 @@ pub fn overlay_custom_status(s: ClientStore, p: ViewportProfile) -> View {
     let locale = s.locale.get_untracked();
     let emoji_lead_ref = element_ref();
     let more_btn_ref = element_ref();
+    let status_input_ref = element_ref();
+    let status_composing = signal(false);
     let emoji_anchor_slot: Signal<u8> = signal(0);
 
     let on_close = move || {
@@ -469,6 +524,8 @@ pub fn overlay_custom_status(s: ClientStore, p: ViewportProfile) -> View {
         if s.status_editor_busy.get_untracked() {
             return;
         }
+        status_input_ref.commit_composition();
+        status_composing.set(false);
         let em = s.status_draft_emoji.get_untracked();
         let tx = s.status_draft_text.get_untracked();
         let key = s.status_draft_expiry_key.get_untracked();
@@ -564,6 +621,7 @@ pub fn overlay_custom_status(s: ClientStore, p: ViewportProfile) -> View {
             })),
     ));
     let txt_inp = input()
+        .element_ref(&status_input_ref)
         .test_id("custom-status-input")
         .flex_1()
         .min_w(px(0.0))
@@ -586,13 +644,18 @@ pub fn overlay_custom_status(s: ClientStore, p: ViewportProfile) -> View {
                 P::ink()
             }
         })
+        .on_composition_change(move |c: &Composition| status_composing.set(c.composing))
         .on_change(move |v: &str| {
             s.status_draft_text.set(v.to_string());
             if s.status_editor_error.with_untracked(Option::is_some) {
                 s.status_editor_error.set(None);
             }
         })
-        .on_submit(move |_: &str| on_save());
+        .on_submit(move |_: &str| {
+            if !status_composing.get_untracked() {
+                on_save();
+            }
+        });
     let clear_draft = when(
         move || {
             !s.status_editor_busy.get()
@@ -913,7 +976,7 @@ pub fn overlay_custom_status(s: ClientStore, p: ViewportProfile) -> View {
     let presets_field =
         oarchat_dialog_field(s.t("settingsAccountStatusQuickPresets"), None, presets_grid);
 
-    // Expiry pills (aligned with Flutter `_ExpiryChoicePill`: Tide Slate brandSurface when selected, >= 44pt touch target on mobile)
+    // Expiry pills (Quiet Precision v5.0: ceramic surface + 1.5px selection_border when selected, leaving Save as sole primary CTA; >= 44pt touch target on mobile)
     let mut expiry_opts: Vec<(&'static str, String)> = Vec::new();
     if let Some(ex) = existing_exp {
         expiry_opts.push(("keep", format_local_short_datetime(locale, ex)));
@@ -939,36 +1002,38 @@ pub fn overlay_custom_status(s: ClientStore, p: ViewportProfile) -> View {
             let tid = format!("account-status-expiry-{val}");
             let pill_fs = T::scaled(if touch { 13.0 } else { 12.0 }, p.text_scale);
             let pill_lh = T::scaled_line_height(if touch { 16.0 } else { 15.0 }, p.text_scale);
+            let pill_base = view()
+                .min_h(px(32.0))
+                .px(px(if touch { 14.0 } else { 12.0 }))
+                .py(px(6.0))
+                .rounded(px(R::FULL))
+                .bg(if sel {
+                    P::surface()
+                } else {
+                    P::expiry_pill_bg()
+                });
+            let pill_base = if sel {
+                pill_base
+                    .border(px(1.5))
+                    .border_color(P::selection_border())
+                    .shadow_2xs()
+            } else {
+                pill_base.border_1().border_color(P::line_strong())
+            };
             let pill_visual = center_v(
-                view()
-                    .min_h(px(32.0))
-                    .px(px(if touch { 14.0 } else { 12.0 }))
-                    .py(px(6.0))
-                    .rounded(px(R::FULL))
-                    .bg(if sel {
-                        P::brand_surface()
-                    } else {
-                        P::expiry_pill_bg()
-                    })
-                    .border_1()
-                    .border_color(if sel {
-                        P::brand_surface()
-                    } else {
-                        P::line_strong()
-                    })
-                    .child(
-                        ui_txt(
-                            lbl.clone(),
-                            pill_fs,
-                            if sel {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            },
-                            if sel { P::on_brand() } else { P::ink2() },
-                        )
-                        .line_height(px(pill_lh)),
-                    ),
+                pill_base.child(
+                    ui_txt(
+                        lbl.clone(),
+                        pill_fs,
+                        if sel {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        },
+                        if sel { P::ink() } else { P::ink2() },
+                    )
+                    .line_height(px(pill_lh)),
+                ),
             );
             let btn = if touch {
                 let target = if busy {
@@ -997,33 +1062,27 @@ pub fn overlay_custom_status(s: ClientStore, p: ViewportProfile) -> View {
                             s.status_draft_expiry_key.set(v_set.to_string());
                         }
                     })
-                    .hover(move |st| {
-                        st.bg(if sel {
-                            P::brand_surface_deep()
-                        } else {
-                            P::subtle()
-                        })
-                    })
+                    .hover(move |st| st.bg(if sel { P::surface() } else { P::subtle() }))
                 };
-                center_v(
+                let pill_btn = pill_btn
+                    .min_h(px(32.0))
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .rounded(px(R::FULL))
+                    .bg(if sel {
+                        P::surface()
+                    } else {
+                        P::expiry_pill_bg()
+                    });
+                let pill_btn = if sel {
                     pill_btn
-                        .min_h(px(32.0))
-                        .px(px(12.0))
-                        .py(px(6.0))
-                        .rounded(px(R::FULL))
-                        .bg(if sel {
-                            P::brand_surface()
-                        } else {
-                            P::expiry_pill_bg()
-                        })
-                        .border_1()
-                        .border_color(if sel {
-                            P::brand_surface()
-                        } else {
-                            P::line_strong()
-                        }),
-                )
-                .child(
+                        .border(px(1.5))
+                        .border_color(P::selection_border())
+                        .shadow_2xs()
+                } else {
+                    pill_btn.border_1().border_color(P::line_strong())
+                };
+                center_v(pill_btn).child(
                     ui_txt(
                         lbl.clone(),
                         pill_fs,
@@ -1032,7 +1091,7 @@ pub fn overlay_custom_status(s: ClientStore, p: ViewportProfile) -> View {
                         } else {
                             FontWeight::MEDIUM
                         },
-                        if sel { P::on_brand() } else { P::ink2() },
+                        if sel { P::ink() } else { P::ink2() },
                     )
                     .line_height(px(pill_lh)),
                 )
@@ -1203,7 +1262,7 @@ pub fn overlay_custom_status(s: ClientStore, p: ViewportProfile) -> View {
                     .pt(px(8.0))
                     .pb(move || {
                         let kb = keyboard_height().0.max(0.0);
-                        let sb = s.viewport.get().chrome.safe_bottom.max(0.0);
+                        let sb = s.viewport_chrome_memo.get().safe_bottom.max(0.0);
                         px(if kb > 0.0 { 10.0 } else { 14.0 + sb })
                     })
                     .child(view().flex_1().min_w(px(0.0)).child(cancel_b))
@@ -1266,9 +1325,9 @@ pub fn overlay_custom_status(s: ClientStore, p: ViewportProfile) -> View {
         return view()
             .absolute()
             .inset_0()
-            .pt(move || px(s.viewport.get().chrome.safe_top))
-            .pl(move || px(s.viewport.get().chrome.safe_left))
-            .pr(move || px(s.viewport.get().chrome.safe_right))
+            .pt(move || px(s.viewport_chrome_memo.get().safe_top))
+            .pl(move || px(s.viewport_chrome_memo.get().safe_left))
+            .pr(move || px(s.viewport_chrome_memo.get().safe_right))
             .pb(move || px(keyboard_height().0.max(0.0)))
             .flex_col()
             .justify_end()
@@ -1387,8 +1446,19 @@ pub fn overlay_custom_status(s: ClientStore, p: ViewportProfile) -> View {
 // ============================================================================
 
 fn pick_custom_avatar_photo(s: ClientStore) {
+    let sgen = crate::local_cache::current_session_generation();
+    let me_id = s.current_user_id.get_untracked();
+    let pick_fut = pick_images(nsh_core::picker::PickRequest::default());
     live_api::spawn_app(async move {
-        let picked = pick_images(nsh_core::picker::PickRequest::default()).await;
+        let picked = pick_fut.await;
+        let is_still_open = || {
+            crate::local_cache::current_session_generation() == sgen
+                && s.current_user_id.get_untracked() == me_id
+                && s.overlay.get_untracked() == Some(AO::AvatarCrop)
+        };
+        if !is_still_open() {
+            return;
+        }
         let Some(img) = picked.into_iter().next() else {
             return;
         };
@@ -1417,6 +1487,10 @@ fn pick_custom_avatar_photo(s: ClientStore) {
                 .unwrap_or_else(|| media::bytes_to_data_uri(&img.mime, &raw)),
             media::probe_image_dimensions(&raw).map(|(w, h)| (w as u32, h as u32)),
         );
+        if !is_still_open() {
+            crate::state::revoke_blob_url_if_needed(&puri);
+            return;
+        }
         batch(|| {
             s.set_avatar_crop_preview_uri((!puri.is_empty()).then(|| SharedString::from(puri)));
             s.avatar_crop_bytes.set(Some((img.name, img.mime, raw)));
@@ -1432,6 +1506,9 @@ fn pick_custom_avatar_photo(s: ClientStore) {
 }
 
 fn apply_cropped_avatar(s: ClientStore) {
+    if s.avatar_crop_busy.get_untracked() {
+        return;
+    }
     let Some((cn, mime, raw)) = s.avatar_crop_bytes.get_untracked() else {
         return;
     };
@@ -1444,15 +1521,27 @@ fn apply_cropped_avatar(s: ClientStore) {
         ext::upload_avatar_image(s, nm, mime, raw);
         return;
     }
+    let sgen = crate::local_cache::current_session_generation();
+    let me_id = s.current_user_id.get_untracked();
     let (z, pxo, pyo, turns) = (
         s.avatar_crop_zoom.get_untracked(),
         s.avatar_crop_pan_x.get_untracked(),
         s.avatar_crop_pan_y.get_untracked(),
         s.avatar_crop_rotation_turns.get_untracked(),
     );
-    s.avatar_crop_busy.set(true);
+    batch(|| {
+        s.avatar_crop_busy.set(true);
+        s.avatar_crop_error.set(None);
+    });
     live_api::spawn_app(async move {
+        let is_still_valid = || {
+            crate::local_cache::current_session_generation() == sgen
+                && s.current_user_id.get_untracked() == me_id
+        };
         let crop = media::crop_avatar_to_png_async(raw, z, pxo, pyo, turns, 512).await;
+        if !is_still_valid() {
+            return;
+        }
         let Some(crop_bytes) = crop.filter(|b| !b.is_empty()) else {
             batch(|| {
                 s.avatar_crop_busy.set(false);
@@ -1467,6 +1556,10 @@ fn apply_cropped_avatar(s: ClientStore) {
         #[cfg(target_arch = "wasm32")]
         let uri = live_api::bytes_to_blob_object_url("image/png", &crop_bytes)
             .unwrap_or_else(|| media::bytes_to_data_uri("image/png", &crop_bytes));
+        if !is_still_valid() {
+            crate::state::revoke_blob_url_if_needed(&uri);
+            return;
+        }
         batch(|| {
             s.avatar_crop_busy.set(false);
             s.avatar_crop_bytes.set(None);
@@ -1476,7 +1569,7 @@ fn apply_cropped_avatar(s: ClientStore) {
                 s.current_avatar_preset.set(None);
                 s.current_user_avatar_url.set(Some(uri));
             }
-            s.close_overlay();
+            s.close_overlay_if(|ov| matches!(ov, AO::AvatarCrop));
         });
         s.toast_ok("avatarUpdatedToast");
     });
@@ -2203,7 +2296,7 @@ pub fn overlay_avatar_action_sheet(s: ClientStore, p: ViewportProfile) -> View {
         spec,
         p,
         move || {
-            let c = s.viewport.get().chrome;
+            let c = s.viewport_chrome_memo.get();
             (c.safe_left, c.safe_right, c.safe_bottom)
         },
         close,

@@ -10,7 +10,7 @@
 
 <p align="center">
   <strong>100% Pure Rust 打造的 55 MB 开源 Slack / Teams / Discord 替代品。</strong><br />
-  0ms 本地优先秒切 · 全档位无限成员与历史 · 永不按人头收费 · 支持欧盟原生 GDPR。
+  0ms 本地优先秒切 · 全档位无限成员与历史 · 永不按人数收费 · 支持欧盟原生 GDPR。
 </p>
 
 <p align="center">
@@ -30,7 +30,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/开源协议-AGPLv3-2B5B84?style=flat-square" alt="AGPL-3.0-only 开源协议" /></a>
   <img src="https://img.shields.io/badge/桌面待机内存-~55%20MB-2B5B84?style=flat-square" alt="约 55 MB 桌面待机内存" />
   <img src="https://img.shields.io/badge/切频道延迟-0ms%20SQLite-1C1C1B?style=flat-square" alt="0ms 本地优先切换" />
-  <img src="https://img.shields.io/badge/定价方式-%240%2F人头%20%C2%B7%20无限成员-16794C?style=flat-square" alt="永不按人头收费，无限成员与历史" />
+  <img src="https://img.shields.io/badge/定价方式-%240%2F人%20%C2%B7%20无限成员-16794C?style=flat-square" alt="永不按人数收费，无限成员与历史" />
 </p>
 
 <br />
@@ -62,7 +62,7 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <strong>全档位无限成员与历史（永不按人头）</strong><br />
+      <strong>全档位无限成员与历史（不按人数收费）</strong><br />
       AGPLv3 开源自托管永久 <code>$0</code>，官方 Cloud Free 5 GB 永久 <code>$0</code>，欧盟托管云一口价 <code>$24</code> / <code>$79</code>/月。
     </td>
     <td width="50%" valign="top">
@@ -167,7 +167,7 @@ docker compose exec omachat oarchat-server --import-slack ./slack-export-2026.zi
 
 ---
 
-## 极简四档一口价（全档位 `$0/人头`）
+## 极简四档一口价（全档位不按人数收费）
 
 全档位无限成员、无限频道、永久全文检索，Cloud Free 永不到期冻结。所有美元价格为不含 VAT/GST 净价（付费首单 30 天无理由退款 · [完整报价与计算器 →](https://oarchat.com/zh/pricing/)）。
 
@@ -176,7 +176,7 @@ docker compose exec omachat oarchat-server --import-slack ./slack-export-2026.zi
 | **开源自托管（AGPLv3）** | **`$0` 永久免费** | 自有盘 / S3 / R2 · 每月含 **1,500 条**免费手机推送中继 | AGPLv3 全功能解锁（`OARCHAT_SELF_HOSTED=true`）、六端原生客户端、免费 VAPID/UnifiedPush、零窥探管理台，可选 **`$9/月`**（`$90/年`）50 万条推送扩容包。 |
 | **Cloud Free** | **`$0/月` 永久免费**（免绑卡不冻结） | **5 GB** R2 欧盟空间（单文件 20 MB）· 桌面/Web 实时通知 | 德国/欧盟机房托管、10 个 Webhook、一键 Slack 导入与随时一键导出。 |
 | **Cloud Team** *（主力推荐）* | **`$24/月`**（`$288/年`）· *创始百队 **`$199/年`*** | **100 GB** R2 欧盟空间（250 MB）· **开箱即用 iOS/Android 锁屏推送** | 单频道 Magic Link 外部访客、50 Webhook、官方一键集成、`/meet` 会议卡片、每日异地加密备份。 |
-| **Cloud Business** *（零 SSO 税）* | **`$79/月`**（`$948/年`） | **500 GB** R2 欧盟空间（500 MB）· **开箱即用 iOS/Android 锁屏推送** | 含 Team 全部 + **全员 SAML 2.0 / OIDC SSO & SCIM（`$0/人头`）**、多频道去品牌访客、离职一键熔断、SIEM 审计流。 |
+| **Cloud Business** *（零 SSO 税）* | **`$79/月`**（`$948/年`） | **500 GB** R2 欧盟空间（500 MB）· **开箱即用 iOS/Android 锁屏推送** | 含 Team 全部 + **全员 SAML 2.0 / OIDC SSO & SCIM（不按人数加价）**、多频道去品牌访客、离职一键熔断、SIEM 审计流。 |
 
 <sub>按需可选增值包：托管云存储 <code>+$5/月</code>（<code>$50/年</code>）/ <code>+100 GB</code> 或 <code>+$20/月</code> / <code>+500 GB</code> R2 欧盟空间（零出站流量费）；自托管推送中继包 <code>$9/月</code>（<code>$90/年</code>）。AGPLv3 商业免除与 OEM 授权：<a href="mailto:admin@oarchat.com"><code>admin@oarchat.com</code></a>。</sub>
 
@@ -192,7 +192,7 @@ docker compose exec omachat oarchat-server --import-slack ./slack-export-2026.zi
 | **数据主权** | **AGPLv3 自建 / 德国欧盟云** | 仅美国 SaaS | 仅美国 SaaS | 美国消费云 | 自建（企业墙） | 自建（6 组件） | 自建（Mongo RS） |
 | **管理员私聊边界** | **零窥探隔离运维台** | 企业档可导出 | Purview 审查 | 绑定个人号 | 共享后台 | 常规后台 | 共享后台 |
 
-- **坦诚取舍**：如果你需要安静、极速（`~55 MB`）、不按人头收费且可自由在 `$0` AGPLv3 自建与欧盟托管云之间迁移的工作区，**OarChat** 是理想选择；如果你的业务高度依赖跨公司 Slack Connect、Slack 闭源应用市场或内置千人视频会议，继续使用 Slack / Mattermost 会更合适。
+- **坦诚取舍**：如果你需要安静、极速（`~55 MB`）、不按人数收费且可自由在 `$0` AGPLv3 自建与欧盟托管云之间迁移的工作区，**OarChat** 是理想选择；如果你的业务高度依赖跨公司 Slack Connect、Slack 闭源应用市场或内置千人视频会议，继续使用 Slack / Mattermost 会更合适。
 - **深度 1v1 评测与纯 Markdown 原文（`.md`）**：[对比 Slack](https://oarchat.com/zh/compare/slack/)（[`.md`](https://oarchat.com/compare/slack.md)）· [对比 Teams](https://oarchat.com/zh/compare/microsoft-teams/)（[`.md`](https://oarchat.com/compare/microsoft-teams.md)）· [对比 Discord](https://oarchat.com/zh/compare/discord/)（[`.md`](https://oarchat.com/compare/discord.md)）· [对比 Mattermost](https://oarchat.com/zh/compare/mattermost/)（[`.md`](https://oarchat.com/compare/mattermost.md)）· [对比 Zulip](https://oarchat.com/zh/compare/zulip/)（[`.md`](https://oarchat.com/compare/zulip.md)）· [对比 Rocket.Chat](https://oarchat.com/zh/compare/rocketchat/)（[`.md`](https://oarchat.com/compare/rocketchat.md)）· [2026 七大替代品横评](https://oarchat.com/zh/guides/open-source-slack-alternatives-2026/) · [安全与 EU GDPR](https://oarchat.com/zh/security/) · [`llms.txt`](https://oarchat.com/llms.txt) · [`llms-full.txt`](https://oarchat.com/llms-full.txt)
 
 ---

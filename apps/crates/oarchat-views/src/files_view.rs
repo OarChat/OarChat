@@ -166,8 +166,9 @@ pub(crate) fn open_file_preview(store: ClientStore, file: &WorkspaceFileItem) {
 }
 
 pub(crate) fn copy_file_name(store: ClientStore, name: String) {
+    let write = set_clipboard_text(name);
     spawn_app(async move {
-        let res = set_clipboard_text(name).await;
+        let res = write.await;
         if matches!(res, ClipboardWrite::Failed) {
             store.toast_err("copyFailedToast");
         } else {
@@ -261,6 +262,14 @@ pub(crate) fn compute_files_view_data(store: ClientStore) -> FilesViewData {
     let only_mine = store.files_only_mine.get();
     let sort_order = store.files_sort.get();
     let me_uid = store.effective_current_user_id();
+    let (me_name, is_live) = if only_mine && me_uid.is_none() {
+        (
+            store.current_user_name.get().trim().to_string(),
+            store.is_live_connected(),
+        )
+    } else {
+        (String::new(), false)
+    };
 
     let q = query.trim().to_lowercase();
     let mut category_counts: HashMap<WorkspaceFileCategory, usize> = HashMap::new();
@@ -274,11 +283,19 @@ pub(crate) fn compute_files_view_data(store: ClientStore) -> FilesViewData {
         {
             continue;
         }
-        if only_mine
-            && let Some(uid) = me_uid
-            && file.uploader_id != Some(uid)
-        {
-            continue;
+        if only_mine {
+            let is_mine = match me_uid {
+                Some(uid) => file.uploader_id == Some(uid),
+                None => {
+                    !is_live
+                        && !me_name.is_empty()
+                        && file.uploader_id.is_none()
+                        && file.uploader.trim().eq_ignore_ascii_case(&me_name)
+                }
+            };
+            if !is_mine {
+                continue;
+            }
         }
         if !q.is_empty() {
             let ch_lbl = format_file_channel_label(store, file).to_lowercase();
@@ -641,10 +658,10 @@ fn render_files_header(
         .child(left)
         .child(right);
     if compact {
-        hdr.h(move || px(K_MOBILE_TOP_BAR_HEIGHT + store.viewport.get().chrome.safe_top))
-            .pt(move || px(store.viewport.get().chrome.safe_top))
-            .pl(move || px(4.0 + store.viewport.get().chrome.safe_left))
-            .pr(move || px(6.0 + store.viewport.get().chrome.safe_right))
+        hdr.h(move || px(K_MOBILE_TOP_BAR_HEIGHT + store.viewport_chrome_memo.get().safe_top))
+            .pt(move || px(store.viewport_chrome_memo.get().safe_top))
+            .pl(move || px(4.0 + store.viewport_chrome_memo.get().safe_left))
+            .pr(move || px(6.0 + store.viewport_chrome_memo.get().safe_right))
     } else {
         hdr.h(px(52.0)).px(px(20.0)).window_drag(true)
     }
@@ -740,7 +757,10 @@ fn desktop_channel_menu_overlay(
         .offset(Points(4.0))
         .margin(Points(8.0))
         .on_press_outside(move |_: &Point<Points>| open.set(false))
-        .on_cancel(move |_: &()| open.set(false))
+        .on_cancel(move |_: &()| {
+            store.mark_escape_consumed();
+            open.set(false);
+        })
         .child(menu)
 }
 
@@ -819,7 +839,10 @@ fn desktop_sort_menu_overlay(
         .offset(Points(4.0))
         .margin(Points(8.0))
         .on_press_outside(move |_: &Point<Points>| open.set(false))
-        .on_cancel(move |_: &()| open.set(false))
+        .on_cancel(move |_: &()| {
+            store.mark_escape_consumed();
+            open.set(false);
+        })
         .child(menu)
 }
 
@@ -1132,7 +1155,7 @@ fn render_files_toolbar(
         .w_full()
         .pl(move || {
             let sl = if compact {
-                store.viewport.get().chrome.safe_left
+                store.viewport_chrome_memo.get().safe_left
             } else {
                 0.0
             };
@@ -1140,7 +1163,7 @@ fn render_files_toolbar(
         })
         .pr(move || {
             let sr = if compact {
-                store.viewport.get().chrome.safe_right
+                store.viewport_chrome_memo.get().safe_right
             } else {
                 0.0
             };
@@ -1476,7 +1499,10 @@ fn desktop_file_context_menu(
         .offset(Points(4.0))
         .margin(Points(8.0))
         .on_press_outside(move |_: &Point<Points>| close())
-        .on_cancel(move |_: &()| close())
+        .on_cancel(move |_: &()| {
+            store.mark_escape_consumed();
+            close();
+        })
         .child(menu)
 }
 
@@ -1485,6 +1511,7 @@ fn render_file_list_row(
     file: WorkspaceFileItem,
     compact: bool,
     touch: bool,
+    hover_gate: crate::message_stream::StreamHoverGate,
 ) -> View {
     let fid = file.id;
     let badge = att::file_badge_style(&file.name, &file.mime);
@@ -1702,7 +1729,8 @@ fn render_file_list_row(
             .child(acts_wrap)
             .child(ctx_ov)
     } else {
-        ui_row(8.0)
+        #[allow(unused_mut)]
+        let mut r = ui_row(8.0)
             .element_ref(&row_anchor)
             .w_full()
             .px(px(if compact { 14.0 } else { 6.0 }))
@@ -1715,16 +1743,27 @@ fn render_file_list_row(
                 }
             })
             .on_mouse_enter(move |_: &MouseEvent| {
-                hovered.set(true);
+                hover_gate.enter_item(fid, hovered);
             })
             .on_mouse_leave(move |_: &MouseEvent| {
                 if !menu_open.get_untracked() {
-                    hovered.set(false);
+                    hover_gate.leave_item(fid, hovered);
                 }
             })
             .child(main_tap)
             .child(actions)
-            .child(ctx_ov)
+            .child(ctx_ov);
+        #[cfg(target_arch = "wasm32")]
+        {
+            r = r.pointer_events(move || {
+                if hover_gate.suppress_pointer_active() && !menu_open.get() {
+                    PointerEvents::None
+                } else {
+                    PointerEvents::Auto
+                }
+            });
+        }
+        r
     };
 
     if !touch {
@@ -1767,7 +1806,12 @@ fn render_grid_overlay_btn(
     .child(tide_icon(icon, isz, P::on_brand()))
 }
 
-fn render_file_grid_card(store: ClientStore, file: WorkspaceFileItem, touch: bool) -> View {
+fn render_file_grid_card(
+    store: ClientStore,
+    file: WorkspaceFileItem,
+    touch: bool,
+    hover_gate: crate::message_stream::StreamHoverGate,
+) -> View {
     let fid = file.id;
     let badge = att::file_badge_style(&file.name, &file.mime);
     let channel_label = format_file_channel_label(store, &file);
@@ -1907,17 +1951,28 @@ fn render_file_grid_card(store: ClientStore, file: WorkspaceFileItem, touch: boo
         .flex_col()
         .on_mouse_enter(move |_: &MouseEvent| {
             if !touch {
-                hovered.set(true);
+                hover_gate.enter_item(fid, hovered);
             }
         })
         .on_mouse_leave(move |_: &MouseEvent| {
             if !menu_open.get_untracked() {
-                hovered.set(false);
+                hover_gate.leave_item(fid, hovered);
             }
         })
         .child(preview_stage)
         .child(footer)
         .child(ctx_ov);
+
+    #[cfg(target_arch = "wasm32")]
+    if !touch {
+        card = card.pointer_events(move || {
+            if hover_gate.suppress_pointer_active() && !menu_open.get() {
+                PointerEvents::None
+            } else {
+                PointerEvents::Auto
+            }
+        });
+    }
 
     if !touch {
         card = card.on_context_menu(move |_: &ContextMenuEvent| menu_open.set(true));
@@ -2175,10 +2230,98 @@ pub fn files_pane_view(store: ClientStore) -> View {
     let shell = dynamic(move || {
         let (compact, touch, _loc) = shell_mode.get();
         let hpad = if compact { 16.0 } else { 20.0 };
+        let grid_cols_memo = computed(move || {
+            let w = store.viewport.get().width;
+            let avail = if compact {
+                (w - hpad * 2.0).max(200.0)
+            } else {
+                (w - 320.0 - hpad * 2.0).max(240.0)
+            };
+            if w <= 340.0 {
+                1usize
+            } else {
+                ((avail / 244.0).ceil() as usize).clamp(1, 5)
+            }
+        });
+
+        let retry_fetch = move || {
+            if store.files_loading.get_untracked() {
+                return;
+            }
+            store.trigger_haptic(nsh_core::Haptic::Selection);
+            let ch = store.files_channel_filter.get_untracked();
+            let mine = store.files_only_mine.get_untracked();
+            live_api::fetch_workspace_files(store, ch, mine, false);
+        };
+
+        let inline_error_banner = when(
+            move || {
+                store.files_load_error.with(Option::is_some)
+                    && view_data.with(|d| d.total_items > 0)
+            },
+            move || {
+                let p = store.viewport.get_untracked();
+                let vp = ViewportProfile {
+                    is_touch: touch,
+                    ..p
+                };
+                view().w_full().px(px(hpad)).pt(px(8.0)).child(
+                    ui_row(10.0)
+                        .test_id("files-inline-error")
+                        .w_full()
+                        .flex_wrap()
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .rounded(px(R::MD))
+                        .bg(P::red_soft())
+                        .border_1()
+                        .border_color(P::danger_border())
+                        .justify_between()
+                        .child(
+                            ui_row(8.0)
+                                .flex_1()
+                                .min_w(px(140.0))
+                                .child(view().flex_shrink_0().child(tide_icon(
+                                    I::AlertCircle,
+                                    15.0,
+                                    P::red_text(),
+                                )))
+                                .child(
+                                    tc(
+                                        move || {
+                                            store
+                                                .files_load_error
+                                                .get()
+                                                .filter(|s| !s.trim().is_empty())
+                                                .unwrap_or_else(|| store.tr("errFilesLoadFailed"))
+                                        },
+                                        12.5,
+                                        P::red_text(),
+                                    )
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .line_height(px(18.0)),
+                                ),
+                        )
+                        .child(oarchat_action_button(
+                            "files-error-retry-btn",
+                            Some(I::RefreshCw),
+                            store.t("settingsBillingRetry"),
+                            BVar::Secondary,
+                            vp,
+                            true,
+                            false,
+                            false,
+                            retry_fetch,
+                        )),
+                )
+            },
+        );
 
         let content_area = dynamic(move || {
             let data = view_data.get();
             let loading = store.files_loading.get();
+            let load_err = store.files_load_error.get();
             let view_mode = store.files_view_mode.get();
             let filtered = has_active_filters(store);
 
@@ -2191,6 +2334,74 @@ pub fn files_pane_view(store: ClientStore) -> View {
                         compact,
                         hpad,
                     ))
+                    .into_element()
+            } else if data.total_items == 0
+                && let Some(ref err_msg) = load_err
+            {
+                let p = store.viewport.get_untracked();
+                let vp = ViewportProfile {
+                    is_touch: touch,
+                    ..p
+                };
+                let title_str = store.tr("errFilesLoadFailed");
+                let detail_str = if !err_msg.trim().is_empty() && err_msg.trim() != title_str {
+                    err_msg.clone()
+                } else {
+                    store.tr("errNetwork")
+                };
+                let icon_card = center_v(
+                    view()
+                        .w(px(48.0))
+                        .h(px(48.0))
+                        .rounded(px(R::LG))
+                        .bg(P::red_soft())
+                        .border_1()
+                        .border_color(P::danger_border()),
+                )
+                .child(tide_icon(I::AlertCircle, 20.0, P::red_text()));
+                let err_box = center_v(
+                    view()
+                        .test_id("files-error-state")
+                        .w_full()
+                        .flex_1()
+                        .px(px(24.0))
+                        .py(px(40.0)),
+                )
+                .child(
+                    ui_col(0.0)
+                        .max_w(px(300.0))
+                        .items_center()
+                        .child(icon_card)
+                        .child(
+                            view().pt(px(12.0)).child(
+                                tsb(title_str, 14.0, P::ink2())
+                                    .text_center()
+                                    .line_height(px(20.0)),
+                            ),
+                        )
+                        .child(
+                            view().pt(px(4.0)).child(
+                                tc(detail_str, 12.0, P::ink3())
+                                    .text_center()
+                                    .line_height(px(18.0)),
+                            ),
+                        )
+                        .child(view().pt(px(14.0)).child(oarchat_action_button(
+                            "files-error-retry-btn",
+                            Some(I::RefreshCw),
+                            store.t("settingsBillingRetry"),
+                            BVar::Secondary,
+                            vp,
+                            true,
+                            false,
+                            false,
+                            retry_fetch,
+                        ))),
+                );
+                scroll()
+                    .size_full()
+                    .bounces(false)
+                    .child(err_box)
                     .into_element()
             } else if data.total_items == 0 && !filtered {
                 scroll()
@@ -2210,89 +2421,118 @@ pub fn files_pane_view(store: ClientStore) -> View {
                 scroll()
                     .size_full()
                     .bounces(false)
-                    .child(render_files_empty_state(
-                        store,
-                        "files-empty-filtered",
-                        I::Search,
-                        "filesNoMatchingTitle",
-                        "filesNoMatchingHint",
-                        Some((
-                            "files-empty-clear-btn",
-                            "filesClearFilters",
-                            Box::new(move || reset_files_filters(store)),
-                        )),
-                        touch,
-                    ))
+                    .child(
+                        ui_col(0.0)
+                            .w_full()
+                            .child(render_files_empty_state(
+                                store,
+                                "files-empty-filtered",
+                                I::Search,
+                                "filesNoMatchingTitle",
+                                "filesNoMatchingHint",
+                                Some((
+                                    "files-empty-clear-btn",
+                                    "filesClearFilters",
+                                    Box::new(move || reset_files_filters(store)),
+                                )),
+                                touch,
+                            ))
+                            .child(render_load_more_footer(store, touch)),
+                    )
                     .into_element()
             } else if view_mode == FilesViewMode::List {
+                let hover_gate = crate::message_stream::StreamHoverGate::new(
+                    nsh_core::prelude::Owner::current(),
+                );
                 let safe_bottom = if compact {
-                    store.viewport.get_untracked().chrome.safe_bottom
+                    store.viewport_chrome_memo.get_untracked().safe_bottom
                 } else {
                     0.0
                 };
-                let mut list_col = ui_col(0.0).w_full();
-                for (idx, file) in data.visible.iter().enumerate() {
-                    if idx > 0 {
-                        list_col = list_col.child(if compact {
-                            view()
-                                .w_full()
-                                .pl(px(62.0))
-                                .pr(px(14.0))
-                                .child(ui_divider())
-                        } else {
-                            ui_divider()
-                        });
+                let visible_files: Arc<Vec<WorkspaceFileItem>> = Arc::new(data.visible.clone());
+                let total_len = visible_files.len();
+                let files_for_rows = visible_files.clone();
+                let files_for_keys = visible_files;
+                let lst = list(total_len + 1, move |pos: Position| {
+                    let i = pos.index();
+                    if i == total_len {
+                        return view()
+                            .w_full()
+                            .px(px(hpad))
+                            .pb(px(16.0 + safe_bottom))
+                            .child(render_load_more_footer(store, touch));
                     }
-                    list_col =
-                        list_col.child(render_file_list_row(store, file.clone(), compact, touch));
-                }
-                let wrapped = if compact {
-                    view()
-                        .test_id("files-list-view")
-                        .w_full()
-                        .px(px(hpad))
-                        .pt(px(6.0))
-                        .pb(px(16.0 + safe_bottom))
-                        .child(
-                            view()
-                                .w_full()
-                                .rounded(px(R::LG))
-                                .bg(P::surface())
-                                .border_1()
-                                .border_color(P::line())
-                                .overflow_hidden()
-                                .child(list_col),
-                        )
-                        .child(render_load_more_footer(store, touch))
-                } else {
-                    view()
-                        .test_id("files-list-view")
-                        .w_full()
-                        .px(px(hpad))
-                        .pt(px(8.0))
-                        .pb(px(16.0))
-                        .child(list_col)
-                        .child(render_load_more_footer(store, touch))
-                };
-                scroll()
-                    .size_full()
-                    .bounces(false)
-                    .keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)
-                    .child(wrapped)
-                    .into_element()
+                    let Some(file) = files_for_rows.get(i).cloned() else {
+                        return view();
+                    };
+                    let row = render_file_list_row(store, file, compact, touch, hover_gate);
+                    if compact {
+                        let is_first = i == 0;
+                        let is_last = i + 1 == total_len;
+                        let mut card = ui_col(0.0)
+                            .w_full()
+                            .bg(P::surface())
+                            .border_l_1()
+                            .border_r_1()
+                            .border_color(P::line())
+                            .overflow_hidden();
+                        if is_first {
+                            card = card.border_t_1().rounded_t(px(R::LG));
+                        } else {
+                            card = card.child(
+                                view()
+                                    .w_full()
+                                    .pl(px(62.0))
+                                    .pr(px(14.0))
+                                    .child(ui_divider()),
+                            );
+                        }
+                        if is_last {
+                            card = card.border_b_1().rounded_b(px(R::LG));
+                        }
+                        let mut cell = view().w_full().px(px(hpad)).child(card.child(row));
+                        if is_first {
+                            cell = cell.pt(px(6.0));
+                        }
+                        cell
+                    } else {
+                        let mut cell = ui_col(0.0).w_full().px(px(hpad));
+                        if i == 0 {
+                            cell = cell.pt(px(8.0));
+                        } else {
+                            cell = cell.child(ui_divider());
+                        }
+                        cell.child(row)
+                    }
+                })
+                .test_id("files-list-view")
+                .key_at(move |i| {
+                    if i == total_len {
+                        "files-list-footer".to_string()
+                    } else {
+                        files_for_keys
+                            .get(i)
+                            .map_or_else(|| i.to_string(), |f| f.id.to_string())
+                    }
+                })
+                .estimated_item_size(px(if compact { 64.0 } else { 60.0 }))
+                .bounces(false)
+                .keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)
+                .on_scroll(move |ev: &ScrollEvent| {
+                    hover_gate.on_scroll_offset(ev.offset.y.0);
+                })
+                .size_full();
+                lst.into_element()
             } else {
-                let vp = store.viewport.get();
-                let safe_bottom = if compact { vp.chrome.safe_bottom } else { 0.0 };
-                let avail = if compact {
-                    (vp.width - hpad * 2.0).max(200.0)
+                let hover_gate = crate::message_stream::StreamHoverGate::new(
+                    nsh_core::prelude::Owner::current(),
+                );
+                let safe_bottom = if compact {
+                    store.viewport_chrome_memo.get().safe_bottom
                 } else {
-                    (vp.width - 320.0 - hpad * 2.0).max(240.0)
+                    0.0
                 };
-                let cols = if vp.width <= 340.0 {
-                    1usize
-                } else {
-                    ((avail / 244.0).ceil() as usize).clamp(1, 5)
-                };
+                let cols = grid_cols_memo.get();
                 let mut grid_col = ui_col(12.0)
                     .test_id("files-grid-view")
                     .w_full()
@@ -2302,7 +2542,12 @@ pub fn files_pane_view(store: ClientStore) -> View {
                 for chunk in data.visible.chunks(cols) {
                     let mut row = ui_row(12.0).w_full();
                     for file in chunk {
-                        row = row.child(render_file_grid_card(store, file.clone(), touch));
+                        row = row.child(render_file_grid_card(
+                            store,
+                            file.clone(),
+                            touch,
+                            hover_gate,
+                        ));
                     }
                     for _ in chunk.len()..cols {
                         row = row.child(view().flex_1().min_w(px(0.0)));
@@ -2314,6 +2559,9 @@ pub fn files_pane_view(store: ClientStore) -> View {
                     .size_full()
                     .bounces(false)
                     .keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)
+                    .on_scroll(move |ev: &ScrollEvent| {
+                        hover_gate.on_scroll_offset(ev.offset.y.0);
+                    })
                     .child(grid_col)
                     .into_element()
             }
@@ -2339,21 +2587,23 @@ pub fn files_pane_view(store: ClientStore) -> View {
                     .flex_1()
                     .min_h(px(0.0))
                     .w_full()
+                    .flex_col()
                     .pl(move || {
                         if compact {
-                            px(store.viewport.get().chrome.safe_left)
+                            px(store.viewport_chrome_memo.get().safe_left)
                         } else {
                             px(0.0)
                         }
                     })
                     .pr(move || {
                         if compact {
-                            px(store.viewport.get().chrome.safe_right)
+                            px(store.viewport_chrome_memo.get().safe_right)
                         } else {
                             px(0.0)
                         }
                     })
-                    .child(content_area),
+                    .child(inline_error_banner)
+                    .child(view().flex_1().min_h(px(0.0)).w_full().child(content_area)),
             )
     });
 
@@ -2361,7 +2611,6 @@ pub fn files_pane_view(store: ClientStore) -> View {
 }
 
 fn render_sheet_shell(store: ClientStore, test_id: &str, content: View) -> View {
-    let safe_bottom = store.viewport.get_untracked().chrome.safe_bottom;
     let handle = center_v(view().w_full().pt(px(8.0)).pb(px(4.0))).child(
         view()
             .w(px(36.0))
@@ -2370,22 +2619,38 @@ fn render_sheet_shell(store: ClientStore, test_id: &str, content: View) -> View 
             .bg(P::line_strong()),
     );
     let rm = store.viewport.get_untracked().reduce_motion;
+    let sheet_body = view()
+        .w_full()
+        .flex_col()
+        .flex_shrink(1.0)
+        .min_h(px(0.0))
+        .overflow_hidden()
+        .child(content);
     let sheet = enter_modal_sheet(
         view()
             .test_id(test_id)
             .relative()
             .w_full()
             .max_w(px(520.0))
+            .max_h(nsh_core::geometry::relative(0.88))
+            .overflow_hidden()
             .rounded_t(px(16.0))
             .bg(P::surface())
             .border_t_1()
             .border_color(P::line())
             .shadow_xl()
-            .pb(px(16.0 + safe_bottom))
+            .pb(move || {
+                let sb = if keyboard_height().0 > 0.5 {
+                    0.0
+                } else {
+                    store.viewport_chrome_memo.get().safe_bottom
+                };
+                px(16.0 + sb)
+            })
             .flex_col()
             .on_press(|_: &()| {})
             .child(handle)
-            .child(content),
+            .child(sheet_body),
         rm,
     );
     let scrim = fade_backdrop(
@@ -2400,6 +2665,8 @@ fn render_sheet_shell(store: ClientStore, test_id: &str, content: View) -> View 
     view()
         .absolute()
         .inset_0()
+        .pt(move || px(store.viewport_chrome_memo.get().safe_top.max(0.0)))
+        .pb(move || px(keyboard_height().0.max(0.0)))
         .flex_col()
         .justify_end()
         .items_center()
@@ -2626,7 +2893,7 @@ pub fn overlay_file_action_sheet(store: ClientStore, file_id: Uuid) -> View {
         spec,
         vp,
         move || {
-            let c = store.viewport.get().chrome;
+            let c = store.viewport_chrome_memo.get();
             (c.safe_left, c.safe_right, c.safe_bottom)
         },
         move || store.overlay.set(None),

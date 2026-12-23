@@ -26,7 +26,7 @@ nsh-updater = { version = "=0.10.1" }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2"
-web-sys = { version = "0.3", features = ["History", "Location", "Window"] }
+web-sys = { version = "0.3", features = ["EventTarget", "History", "Location", "MediaQueryList", "Window"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 nsh-engine = { version = "=0.10.1", default-features = false }

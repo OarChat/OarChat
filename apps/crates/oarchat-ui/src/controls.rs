@@ -89,8 +89,8 @@ pub fn oarchat_button(
         Secondary => (P::surface(), P::ink(), Some(P::line_strong())),
         Soft => (P::subtle(), P::ink(), Some(P::line())),
         Ghost => (P::transparent(), P::ink2(), None),
-        Danger => (P::red(), P::on_brand(), None),
-        DangerSoft => (P::red_soft(), P::red(), Some(P::danger_border())),
+        Danger => (P::danger_surface(), P::on_brand(), None),
+        DangerSoft => (P::red_soft(), P::red_text(), Some(P::danger_border())),
     };
     let v = ui_pressable(id, cb).flex_row().items_center();
     let v = v.justify_center().min_h(px(p.control_height()));
@@ -132,8 +132,8 @@ pub fn oarchat_action_button(
         Secondary => (P::surface(), P::ink(), Some(P::line_strong())),
         Soft => (P::subtle(), P::ink(), Some(P::line())),
         Ghost => (P::transparent(), P::ink2(), None),
-        Danger => (P::red(), P::on_brand(), None),
-        DangerSoft => (P::red_soft(), P::red(), Some(P::danger_border())),
+        Danger => (P::danger_surface(), P::on_brand(), None),
+        DangerSoft => (P::red_soft(), P::red_text(), Some(P::danger_border())),
     };
     let rad = if pill { R::FULL } else { [R::SM, R::MD][t] };
     let mut v = if enabled {

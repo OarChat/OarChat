@@ -31,7 +31,7 @@ const description = isZh
   : 'Side-by-side benchmarks comparing OarChat against Slack, Microsoft Teams, Discord, Mattermost, Zulip & Rocket.Chat across RAM, speed & pricing.';
 
 const hubVerdict = isZh
-  ? '横向对比结论：不同于基于 Electron 网页套壳（590–1,240 MB 内存）并按人头收取高额年费与 SSO 税的传统聊天工具，OarChat 以 100% Pure Rust（longbridge/nsh）编译六端真原生客户端（约 55 MB 内存、0ms 本地离线切频道），配 2 容器 Rust + PostgreSQL 16 后端；AGPLv3 开源自托管永久 $0、Cloud Free（5 GB）永久 $0，以及德国/欧盟托管云全档位一口价不限成员。'
+  ? '横向对比结论：不同于基于 Electron 网页套壳（590–1,240 MB 内存）并按人数收取高额年费与 SSO 税的传统聊天工具，OarChat 以 100% Pure Rust（longbridge/nsh）编译六端真原生客户端（约 55 MB 内存、0ms 本地离线切频道），配 2 容器 Rust + PostgreSQL 16 后端；AGPLv3 开源自托管永久 $0、Cloud Free（5 GB）永久 $0，以及德国/欧盟托管云全档位一口价不限成员。'
   : 'Direct comparison summary: Unlike Electron browser wrappers (590–1,240 MB RAM) that charge per-seat and SSO markups, OarChat ships 100% Pure Rust native apps via longbridge/nsh (~55 MB RAM, 0ms offline switching) with a 2-container Rust + PostgreSQL 16 backend, $0 AGPLv3 self-hosting, permanent $0 Cloud Free (5 GB), and flat-rate unlimited-member EU Cloud tiers.';
 
 const compareFaqs: FaqItem[] = isZh
@@ -47,7 +47,7 @@ const compareFaqs: FaqItem[] = isZh
           '如果你希望部署极简（仅 2 容器：Rust + PostgreSQL 16，对比 Zulip 6 套服务或 Rocket.Chat MongoDB 副本集）、桌面手机真原生不卡顿（~55 MB），且 AGPLv3 开源自建永久 $0 无限人数并赠每月 1,500 条官方手机推送中继（超额按需可选 $9/月扩容包），首选 OarChat。',
       },
       {
-        question: '为什么 OarChat 可以做到全档位无限成员，还比按人头收费的工具更便宜？',
+        question: '为什么 OarChat 可以做到全档位无限成员，还比按人数收费的工具更便宜？',
         answer:
           '因为单二进制 Rust 服务端与本地优先架构大幅压缩了云端硬件与带宽开销。我们提供永久免费的 AGPLv3 自托管（$0）与 Cloud Free（5 GB $0），成长型团队仅需工作区一口价（Cloud Team $288/年、Business $948/年），绝不把招人或邀请客户变成按月递增的席位税。',
       },
@@ -104,7 +104,7 @@ const cards: CompareCardMeta[] = [
           { label: 'History', value: 'Forever vs 90d' },
         ],
     summary: isZh
-      ? '同样顺手的频道、话题串与私信，但告别 1.2 GB 电脑卡顿、90 天免费历史过期与按人头递增的席位账单；支持一键无损导入 Slack 历史，免费自建或一口价托管。'
+      ? '同样顺手的频道、话题串与私信，但告别 1.2 GB 电脑卡顿、90 天免费历史过期与按人数递增的席位账单；支持一键无损导入 Slack 历史，免费自建或一口价托管。'
       : 'Familiar channels, threads, and DMs without 1.2 GB Electron lag, 90-day free history cutoffs, or runaway per-seat bills. Import Slack cleanly in 1 click.',
     data: COMPARISONS.slack[locale],
   },
@@ -114,7 +114,7 @@ const cards: CompareCardMeta[] = [
     stats: isZh
       ? [
           { label: '切换频道', value: '0 ms vs 240 ms' },
-          { label: '企业 SSO', value: '$948/年 vs 按人头' },
+          { label: '企业 SSO', value: '$948/年 vs 按人数' },
           { label: '待机内存', value: '55 MB vs 680 MB' },
         ]
       : [
@@ -123,7 +123,7 @@ const cards: CompareCardMeta[] = [
           { label: 'Idle RAM', value: '55 MB vs 680 MB' },
         ],
     summary: isZh
-      ? '同样支持私有化部署，但 OarChat 提供真原生六端客户端、断网可用的本地极速缓存，AGPLv3 开源自建永久 $0 不限人数，托管云按工作区一口价，永不按人头收费。'
+      ? '同样支持私有化部署，但 OarChat 提供真原生六端客户端、断网可用的本地极速缓存，AGPLv3 开源自建永久 $0 不限人数，托管云按工作区一口价，永不按人数收费。'
       : 'Both self-host cleanly, but OarChat delivers true native clients, offline local-first SQLite caching, $0 AGPLv3 self-hosting, and flat per-workspace Cloud pricing ($0/seat).',
     data: COMPARISONS.mattermost[locale],
   },
@@ -167,7 +167,7 @@ const cards: CompareCardMeta[] = [
   },
   {
     slug: 'discord',
-    badge: isZh ? '专业商务 · 仍不按人头' : 'Business-Ready · $0/Seat',
+    badge: isZh ? '专业商务 · 不按人数收费' : 'Business-Ready · $0/Seat',
     stats: isZh
       ? [
           { label: '定位体验', value: '安静商务 vs 游戏杂乱' },
@@ -180,7 +180,7 @@ const cards: CompareCardMeta[] = [
           { label: 'Ownership', value: 'AGPLv3/EU vs Consumer' },
         ],
     summary: isZh
-      ? '保留 Discord 无限成员不按人头收费的爽感，但告别私人游戏群混杂、10 MB 文件限制与弱合规，升级为拉客户大方体面、55 MB 真原生的专业团队工作区。'
+      ? '保留 Discord 无限成员不按人数收费的爽感，但告别私人游戏群混杂、10 MB 文件限制与弱合规，升级为拉客户大方体面、55 MB 真原生的专业团队工作区。'
       : 'Keep Discord’s unlimited-member freedom without gaming clutter, 10 MB upload caps, or personal account risk—upgrade to a calm, client-ready workspace with EU GDPR & SSO.',
     data: COMPARISONS.discord[locale],
   },

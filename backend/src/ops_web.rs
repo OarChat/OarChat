@@ -1203,7 +1203,37 @@ fn detect_trust_boundary_changes(
                 }
             }
         }
-        "release" | "ops_self" | "auth" | "ratelimit" if prev_public != next_public => {
+        "release" => {
+            match (
+                serde_json::from_value::<crate::dynamic_config::ReleaseDomainConfig>(
+                    prev_public.clone(),
+                ),
+                serde_json::from_value::<crate::dynamic_config::ReleaseDomainConfig>(
+                    next_public.clone(),
+                ),
+            ) {
+                (Ok(mut p), Ok(mut n)) => {
+                    // Operators with `drain` (e.g. SRE) may toggle `drain_mode` and/or
+                    // `maintenance_banner` without `cfg_trust`; all other release fields
+                    // (download URLs, versions, app/api base URLs, flags, legal URLs)
+                    // strictly require `cfg_trust`.
+                    p.drain_mode = false;
+                    n.drain_mode = false;
+                    p.maintenance_banner.clear();
+                    n.maintenance_banner.clear();
+                    let p_rest = serde_json::to_value(&p).ok();
+                    let n_rest = serde_json::to_value(&n).ok();
+                    if p_rest.is_none() || p_rest != n_rest {
+                        requires_trust = true;
+                    }
+                }
+                _ if prev_public != next_public => {
+                    requires_trust = true;
+                }
+                _ => {}
+            }
+        }
+        "ops_self" | "auth" | "ratelimit" if prev_public != next_public => {
             requires_trust = true;
         }
         "push" => {
@@ -1282,10 +1312,22 @@ ops_ep! { update_domain_config(st, auth, PUT, Some("cfg"); Path(domain): Path<St
         &body.config_public,
         Some(&body.secrets),
     );
-    if requires_trust && !role_permissions(&auth.operator.role).contains(&"cfg_trust") {
+    let perms = role_permissions(&auth.operator.role);
+    if requires_trust && !perms.contains(&"cfg_trust") {
         return Err(ApiError::forbidden(
             "cfg_trust_required",
             "修改 OAuth、账单支付、邮件通道、存储目标、安全策略或站点基础 URL 仅限 owner 超级管理员执行",
+        ));
+    }
+    if domain == "release"
+        && !requires_trust
+        && prev_public != body.config_public
+        && !perms.contains(&"drain")
+        && !perms.contains(&"cfg_trust")
+    {
+        return Err(ApiError::forbidden(
+            "drain_permission_required",
+            "修改维护排水模式或维护公告需要 drain 权限",
         ));
     }
     // Never silently forward an existing encrypted secret to a newly changed endpoint URL.
@@ -1324,17 +1366,7 @@ ops_ep! { update_domain_config(st, auth, PUT, Some("cfg"); Path(domain): Path<St
     Ok(Json(jmap! { "domain": domain, "version": next_ver, "config_public": validated_public, "secrets_masked": secrets_masked }))
 } }
 
-#[derive(Deserialize, Default)]
-struct RollbackConfigRequest {
-    expected_version: Option<i64>,
-    target_version: Option<i64>,
-    #[serde(default)]
-    ticket_id: String,
-    #[serde(default)]
-    reason: String,
-}
-
-ops_ep! { rollback_domain_config(st, auth, POST, Some("cfg"); Path(domain): Path<String>, Json(body): Json<RollbackConfigRequest>) -> Json<Value> {
+ops_ep! { rollback_domain_config(st, auth, POST, Some("cfg"); Path(domain): Path<String>, Json(body): Json<oarchat_protocol::ops::OpsRollbackConfigRequest>) -> Json<Value> {
     let domain = domain.trim().to_ascii_lowercase();
     if !ALL_DOMAINS.contains(&domain.as_str()) {
         return Err(bad_req("unknown_domain", "未知的配置域"));
@@ -1391,10 +1423,22 @@ ops_ep! { rollback_domain_config(st, auth, POST, Some("cfg"); Path(domain): Path
     if secrets_differ_ignoring_archive(&cur_secrets, &target_secrets) {
         requires_trust = true;
     }
-    if requires_trust && !role_permissions(&auth.operator.role).contains(&"cfg_trust") {
+    let perms = role_permissions(&auth.operator.role);
+    if requires_trust && !perms.contains(&"cfg_trust") {
         return Err(ApiError::forbidden(
             "cfg_trust_required",
             "回滚涉及 OAuth、账单支付、邮件通道、存储目标、安全策略、密钥凭据或站点基础 URL 的配置版本仅限 owner 超级管理员执行",
+        ));
+    }
+    if domain == "release"
+        && !requires_trust
+        && current_public != restored_public
+        && !perms.contains(&"drain")
+        && !perms.contains(&"cfg_trust")
+    {
+        return Err(ApiError::forbidden(
+            "drain_permission_required",
+            "回滚维护排水模式或维护公告需要 drain 权限",
         ));
     }
 
@@ -1494,14 +1538,63 @@ struct TestPushApnsRequest {
     secrets: Option<Map<String, Value>>,
 }
 
+fn check_apns_probe_trust_permission(
+    role: &str,
+    config_public: Option<&Value>,
+    secrets: Option<&Map<String, Value>>,
+) -> ApiResult<()> {
+    let has_candidate_override =
+        config_public.is_some() || secrets.is_some_and(|m| !m.is_empty());
+    if has_candidate_override && !role_permissions(role).contains(&"cfg_trust") {
+        return Err(ApiError::forbidden(
+            "cfg_trust_required",
+            "使用候选参数或凭证探测 APNs 推送通道仅限 owner 超级管理员执行",
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_apns_probe_secrets(
+    active: &crate::dynamic_config::PushDomainConfig,
+    candidate: &crate::dynamic_config::PushDomainConfig,
+    persisted: &Map<String, Value>,
+    incoming: Option<&Map<String, Value>>,
+) -> Map<String, Value> {
+    let team_or_bundle_changed = candidate.apns_team_id.trim() != active.apns_team_id.trim()
+        || candidate.apns_bundle_id.trim() != active.apns_bundle_id.trim();
+    let primary_changed =
+        team_or_bundle_changed || candidate.apns_key_id.trim() != active.apns_key_id.trim();
+    let sandbox_changed = team_or_bundle_changed
+        || candidate.apns_sandbox_key_id.trim() != active.apns_sandbox_key_id.trim();
+
+    let mut out = Map::new();
+    if !primary_changed && let Some(v) = persisted.get("apns_p8_key") {
+        out.insert("apns_p8_key".to_string(), v.clone());
+    }
+    if !sandbox_changed && let Some(v) = persisted.get("apns_sandbox_p8_key") {
+        out.insert("apns_sandbox_p8_key".to_string(), v.clone());
+    }
+    if let Some(inc) = incoming {
+        merge_unmasked_secrets(&mut out, inc);
+    }
+    out
+}
+
 ops_ep! { test_push_apns(st, auth, POST, Some("cfg"); body: Option<Json<TestPushApnsRequest>>) -> Json<Value> {
     let snap = st.runtime.load();
     let req = body.map(|Json(v)| v).unwrap_or_default();
+    check_apns_probe_trust_permission(&auth.operator.role, req.config_public.as_ref(), req.secrets.as_ref())?;
     let candidate_cfg = match req.config_public {
         Some(pub_val) => serde_json::from_value::<crate::dynamic_config::PushDomainConfig>(pub_val).map_err(|e| bad_req("invalid_push_config", e.to_string()))?,
         None => snap.push.clone(),
     };
-    let merged_secrets = load_merged_domain_secrets(&st, "push", req.secrets.as_ref()).await?;
+    let persisted_secrets = load_merged_domain_secrets(&st, "push", None).await?;
+    let merged_secrets = resolve_apns_probe_secrets(
+        &snap.push,
+        &candidate_cfg,
+        &persisted_secrets,
+        req.secrets.as_ref(),
+    );
     let env_mode = crate::push::ApnsEnvMode::parse(&candidate_cfg.apns_env).ok_or_else(|| bad_req("invalid_apns_env", "APNs 环境仅支持 auto、production 或 sandbox"))?;
     let (team_id, key_id, sandbox_key_id, bundle_id) = (
         candidate_cfg.apns_team_id.trim().to_string(),
@@ -2331,13 +2424,22 @@ struct UserSearchQuery {
     q: Option<String>,
 }
 
+const LIST_USERS_SQL: &str = "SELECT u.id, u.email, u.display_name, u.email_verified, u.email_version, u.email_reset_blocked, u.recovery_email, u.deactivated_at, u.created_at, (u.password_hash <> '!oauth') AS has_password, ARRAY(SELECT oi.provider FROM oauth_identities oi WHERE oi.user_id = u.id ORDER BY oi.provider) AS oauth_providers, (SELECT count(*)::bigint FROM memberships m WHERE m.user_id = u.id AND m.deactivated_at IS NULL) AS workspace_count FROM users u WHERE ($1::text IS NULL OR lower(u.email) LIKE $1 OR lower(u.display_name) LIKE $1 OR u.id::text LIKE $1) AND ($2 = 'all' OR ($2 = 'active' AND NOT u.email_reset_blocked AND u.deactivated_at IS NULL) OR ($2 = 'locked' AND u.email_reset_blocked AND u.deactivated_at IS NULL) OR ($2 = 'github' AND EXISTS (SELECT 1 FROM oauth_identities oi WHERE oi.user_id = u.id AND oi.provider = 'github')) OR ($2 = 'deactivated' AND u.deactivated_at IS NOT NULL)) ORDER BY u.email_reset_blocked DESC, u.created_at DESC LIMIT 200";
+
+fn normalize_user_list_filter(raw: Option<&str>) -> &'static str {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("active") => "active",
+        Some("locked") => "locked",
+        Some("github") => "github",
+        Some("deactivated") => "deactivated",
+        _ => "all",
+    }
+}
+
 ops_ep! { list_users(st, _auth, GET, Some("user_read"); Query(query): Query<UserSearchQuery>) -> Json<Value> {
-    let filter = query.filter.as_deref().unwrap_or("all");
+    let filter = normalize_user_list_filter(query.filter.as_deref());
     let needle = query.q.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|s| format!("%{}%", s.to_ascii_lowercase()));
-    let rows = sql_q!(
-        "SELECT u.id, u.email, u.display_name, u.email_verified, u.email_version, u.email_reset_blocked, u.recovery_email, u.deactivated_at, u.created_at, (u.password_hash <> '!oauth') AS has_password, ARRAY(SELECT oi.provider FROM oauth_identities oi WHERE oi.user_id = u.id ORDER BY oi.provider) AS oauth_providers, (SELECT count(*)::bigint FROM memberships m WHERE m.user_id = u.id AND m.deactivated_at IS NULL) AS workspace_count FROM users u WHERE ($1::text IS NULL OR lower(u.email) LIKE $1 OR lower(u.display_name) LIKE $1 OR u.id::text LIKE $1) AND ($2 = 'all' OR ($2 = 'locked' AND u.email_reset_blocked AND u.deactivated_at IS NULL) OR ($2 = 'github' AND EXISTS (SELECT 1 FROM oauth_identities oi WHERE oi.user_id = u.id AND oi.provider = 'github')) OR ($2 = 'deactivated' AND u.deactivated_at IS NOT NULL)) ORDER BY u.email_reset_blocked DESC, u.created_at DESC LIMIT 200",
-        needle, filter,
-    ).fetch_all(&st.db).await?;
+    let rows = sql_q!(LIST_USERS_SQL, needle, filter).fetch_all(&st.db).await?;
 
     let items: Vec<Value> = rows.into_iter().map(|r| {
         let (has_pwd, providers): (bool, Vec<String>) = (r.get("has_password"), r.get("oauth_providers"));
@@ -3635,5 +3737,182 @@ mod tests {
                 .any(|line| line.trim() == "!backend/**"),
             "root .dockerignore must allowlist !backend/**"
         );
+    }
+
+    #[test]
+    fn detect_trust_boundary_changes_allows_sre_release_drain_only_and_guards_other_fields() {
+        use super::{detect_trust_boundary_changes, role_permissions};
+        use serde_json::json;
+
+        assert!(role_permissions("sre").contains(&"drain"));
+        assert!(!role_permissions("sre").contains(&"cfg_trust"));
+
+        let base = serde_json::to_value(crate::dynamic_config::ReleaseDomainConfig::default())
+            .expect("default release config");
+
+        // Changing ONLY drain_mode -> does NOT require cfg_trust
+        let mut drain_only = base.clone();
+        drain_only["drain_mode"] = json!(true);
+        let (req_trust, _) = detect_trust_boundary_changes("release", &base, &drain_only, None);
+        assert!(
+            !req_trust,
+            "toggling only drain_mode must not require cfg_trust"
+        );
+
+        // Changing ONLY maintenance_banner -> does NOT require cfg_trust
+        let mut banner_only = base.clone();
+        banner_only["maintenance_banner"] = json!("Scheduled maintenance at 02:00 UTC");
+        let (req_trust, _) = detect_trust_boundary_changes("release", &base, &banner_only, None);
+        assert!(
+            !req_trust,
+            "updating only maintenance_banner must not require cfg_trust"
+        );
+
+        // Changing BOTH drain_mode and maintenance_banner -> does NOT require cfg_trust
+        let mut both_drain = base.clone();
+        both_drain["drain_mode"] = json!(true);
+        both_drain["maintenance_banner"] = json!("Draining cluster");
+        let (req_trust, _) = detect_trust_boundary_changes("release", &base, &both_drain, None);
+        assert!(
+            !req_trust,
+            "updating drain_mode + maintenance_banner together must not require cfg_trust"
+        );
+
+        // Changing ANY other release field (even alongside drain_mode) MUST require cfg_trust
+        for (field, val) in [
+            ("download_cdn_base", json!("https://evil.example/releases")),
+            ("macos_latest", json!("9.9.9")),
+            ("app_base_url", json!("https://evil.example")),
+            ("public_api_base_url", json!("https://evil-api.example")),
+            ("tos_url", json!("https://evil.example/tos")),
+            ("flag_link_unfurl_preview", json!(false)),
+        ] {
+            let mut mutated = both_drain.clone();
+            mutated[field] = val;
+            let (req_trust, _) = detect_trust_boundary_changes("release", &base, &mutated, None);
+            assert!(
+                req_trust,
+                "changing release.{field} must strictly require cfg_trust"
+            );
+        }
+    }
+
+    #[test]
+    fn apns_probe_enforces_cfg_trust_and_blocks_persisted_p8_reuse_on_target_change() {
+        use super::{check_apns_probe_trust_permission, resolve_apns_probe_secrets};
+        use serde_json::{Map, Value, json};
+
+        // 1. RBAC: SRE can probe active config (no candidate overrides), but NOT candidate config or secrets.
+        assert!(check_apns_probe_trust_permission("sre", None, None).is_ok());
+        assert!(check_apns_probe_trust_permission("sre", None, Some(&Map::new())).is_ok());
+        assert_eq!(
+            check_apns_probe_trust_permission("sre", Some(&json!({})), None)
+                .unwrap_err()
+                .code(),
+            "cfg_trust_required"
+        );
+        let mut non_empty_sec = Map::new();
+        non_empty_sec.insert("apns_p8_key".into(), json!("-----BEGIN PRIVATE KEY-----"));
+        assert_eq!(
+            check_apns_probe_trust_permission("sre", None, Some(&non_empty_sec))
+                .unwrap_err()
+                .code(),
+            "cfg_trust_required"
+        );
+        assert!(
+            check_apns_probe_trust_permission("owner", Some(&json!({})), Some(&non_empty_sec))
+                .is_ok()
+        );
+
+        // 2. Persisted .p8 key isolation when apns_team_id / apns_bundle_id / apns_key_id differ.
+        let active = crate::dynamic_config::PushDomainConfig {
+            apns_team_id: "TEAM000001".into(),
+            apns_bundle_id: "com.oarchat.app".into(),
+            apns_key_id: "KEYPROD001".into(),
+            apns_sandbox_key_id: "KEYSBOX001".into(),
+            ..Default::default()
+        };
+        let mut persisted = Map::new();
+        persisted.insert("apns_p8_key".into(), Value::String("PROD_SECRET_P8".into()));
+        persisted.insert(
+            "apns_sandbox_p8_key".into(),
+            Value::String("SBOX_SECRET_P8".into()),
+        );
+
+        // Unchanged identity merges persisted keys.
+        let same = resolve_apns_probe_secrets(&active, &active, &persisted, None);
+        assert_eq!(
+            same.get("apns_p8_key").and_then(Value::as_str),
+            Some("PROD_SECRET_P8")
+        );
+        assert_eq!(
+            same.get("apns_sandbox_p8_key").and_then(Value::as_str),
+            Some("SBOX_SECRET_P8")
+        );
+
+        // Changed team_id drops BOTH persisted keys.
+        let mut diff_team = active.clone();
+        diff_team.apns_team_id = "TEAM999999".into();
+        let res_team = resolve_apns_probe_secrets(&active, &diff_team, &persisted, None);
+        assert!(res_team.get("apns_p8_key").is_none());
+        assert!(res_team.get("apns_sandbox_p8_key").is_none());
+
+        // Changed bundle_id drops BOTH persisted keys.
+        let mut diff_bundle = active.clone();
+        diff_bundle.apns_bundle_id = "com.attacker.app".into();
+        let res_bundle = resolve_apns_probe_secrets(&active, &diff_bundle, &persisted, None);
+        assert!(res_bundle.get("apns_p8_key").is_none());
+        assert!(res_bundle.get("apns_sandbox_p8_key").is_none());
+
+        // Changed primary key_id drops persisted apns_p8_key, while incoming candidate secret still works.
+        let mut diff_key = active.clone();
+        diff_key.apns_key_id = "KEYOTHER99".into();
+        let res_key_no_inc = resolve_apns_probe_secrets(&active, &diff_key, &persisted, None);
+        assert!(res_key_no_inc.get("apns_p8_key").is_none());
+        assert_eq!(
+            res_key_no_inc
+                .get("apns_sandbox_p8_key")
+                .and_then(Value::as_str),
+            Some("SBOX_SECRET_P8")
+        );
+
+        let mut candidate_sec = Map::new();
+        candidate_sec.insert("apns_p8_key".into(), Value::String("CANDIDATE_P8".into()));
+        let res_key_with_inc =
+            resolve_apns_probe_secrets(&active, &diff_key, &persisted, Some(&candidate_sec));
+        assert_eq!(
+            res_key_with_inc.get("apns_p8_key").and_then(Value::as_str),
+            Some("CANDIDATE_P8")
+        );
+    }
+
+    #[test]
+    fn list_users_filter_normalization_and_sql_supports_active() {
+        use super::{LIST_USERS_SQL, normalize_user_list_filter};
+
+        assert_eq!(normalize_user_list_filter(None), "all");
+        assert_eq!(normalize_user_list_filter(Some("")), "all");
+        assert_eq!(normalize_user_list_filter(Some("all")), "all");
+        assert_eq!(normalize_user_list_filter(Some("active")), "active");
+        assert_eq!(normalize_user_list_filter(Some(" ACTIVE ")), "active");
+        assert_eq!(normalize_user_list_filter(Some("locked")), "locked");
+        assert_eq!(normalize_user_list_filter(Some("github")), "github");
+        assert_eq!(
+            normalize_user_list_filter(Some("deactivated")),
+            "deactivated"
+        );
+        assert_eq!(normalize_user_list_filter(Some("unknown_filter")), "all");
+
+        assert!(
+            LIST_USERS_SQL.contains(
+                "OR ($2 = 'active' AND NOT u.email_reset_blocked AND u.deactivated_at IS NULL)"
+            ),
+            "list_users SQL must support filter=active branch"
+        );
+        assert!(LIST_USERS_SQL.contains("$2 = 'all'"));
+        assert!(LIST_USERS_SQL.contains("$2 = 'locked'"));
+        assert!(LIST_USERS_SQL.contains("$2 = 'github'"));
+        assert!(LIST_USERS_SQL.contains("$2 = 'deactivated'"));
+        assert!(validate_ops_sql_zero_content_snooping(LIST_USERS_SQL).is_ok());
     }
 }

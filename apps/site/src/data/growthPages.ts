@@ -407,11 +407,11 @@ export const MIGRATE_SLACK_PAGE: Record<Locale, MigratePageData> = {
   zh: {
     title: '从 Slack 无损搬家指南（2026）— 保留全部历史',
     description:
-      '告别 Slack 免费版 90 天消息隐藏与按人头涨价：四步完成 Slack ZIP 导出与无损导入，完整保留频道、话题串、时间戳与历史文件。',
+      '告别 Slack 免费版 90 天消息隐藏与按人数涨价：四步完成 Slack ZIP 导出与无损导入，完整保留频道、话题串、时间戳与历史文件。',
     eyebrow: '迁移实战指南 · 告别 90 天历史过期与席位税',
     h1: '如何从 Slack 无损搬家：4 步带走全部频道、话题串与历史文件',
     verdict:
-      '离开 Slack 并不需要购买昂贵的企业版导出许可。在 Slack 后台导出标准工作区 ZIP 压缩包，在 OarChat 工作区设置 → 导入迁移中上传（支持官方托管云或 AGPLv3 开源自托管服务器），即可自动还原频道结构、一级话题串回复、原始时间戳、Emoji 回应与文件附件——从此全档位永久保留全部历史，永不按人头收费。',
+      '离开 Slack 并不需要购买昂贵的企业版导出许可。在 Slack 后台导出标准工作区 ZIP 压缩包，在 OarChat 工作区设置 → 导入迁移中上传（支持官方托管云或 AGPLv3 开源自托管服务器），即可自动还原频道结构、一级话题串回复、原始时间戳、Emoji 回应与文件附件——从此全档位永久保留全部历史，永不按人数收费。',
     transfers: [
       { item: '公开与私有频道', status: '完整保留', detail: '频道名称、简介、公告主题与成员归属关系自动映射。' },
       { item: '历史消息、时间戳与话题串', status: '完整保留', detail: '原始发送时间、编辑记录与一级回复话题串全部无损还原并永久可搜。' },
@@ -441,7 +441,7 @@ export const MIGRATE_SLACK_PAGE: Record<Locale, MigratePageData> = {
       {
         step: '04',
         name: '全员零培训切换，电脑手机一秒上手',
-        text: '发出工作区邀请链接（或在 Cloud Business $948/年一口价启用 SAML 2.0 / OIDC SSO + SCIM，零按人头 SSO 税）。成员安装 ~55 MB 原生客户端（Mac/Win/Linux/iOS/Android）即可无缝继续工作。',
+        text: '发出工作区邀请链接（或在 Cloud Business $948/年一口价启用 SAML 2.0 / OIDC SSO + SCIM，不按人数加收 SSO 税）。成员安装 ~55 MB 原生客户端（Mac/Win/Linux/iOS/Android）即可无缝继续工作。',
       },
     ],
     lockinTitle: '双向自由：将来想从托管云迁走也同样只需 1 键',
@@ -451,7 +451,7 @@ export const MIGRATE_SLACK_PAGE: Record<Locale, MigratePageData> = {
       {
         question: 'Slack 免费版超过 90 天的聊天记录会被彻底删掉吗？',
         answer:
-          'Slack 免费版会将超过 90 天的历史消息与文件隐藏锁定，想翻去年做过的产品决策或找合同附件就必须按全员人头付费升级。迁到 OarChat 后，开源自建与托管云全档位均永久保留并可秒搜全部历史。',
+          'Slack 免费版会将超过 90 天的历史消息与文件隐藏锁定，想翻去年做过的产品决策或找合同附件就必须按全员人数付费升级。迁到 OarChat 后，开源自建与托管云全档位均永久保留并可秒搜全部历史。',
       },
       {
         question: '导入 Slack ZIP 时，私有频道和私信也能一起导进来吗？',
@@ -621,9 +621,9 @@ export const SECURITY_PAGE: Record<Locale, SecurityPageData> = {
           '是的。官方托管云运行在德国/欧盟机房并搭配 Cloudflare R2 欧盟区存储与标准 GDPR DPA；你也可以 100% 在自有欧洲机房或公司内网永久 $0 免费部署 AGPLv3 开源自托管版。',
       },
       {
-        question: '为什么说 OarChat 彻底取消了按人头「SSO 税」？',
+        question: '为什么说 OarChat 彻底取消了按人数收取的「SSO 税」？',
         answer:
-          'Slack 为了让你接 SAML 单点登录，会强迫全员升级到 $15/人/月 的 Business+（100 人一年 $18,000）；Mattermost 也按人头收取企业版授权。OarChat 在 Cloud Business（$948/年一口价）包含全员 SAML 2.0 / OIDC SSO、SCIM、离职熔断与 SIEM 导出，绝不按人头加价。',
+          'Slack 为了让你接 SAML 单点登录，会强迫全员升级到 $15/人/月 的 Business+（100 人一年 $18,000）；Mattermost 也按人数收取企业版授权。OarChat 在 Cloud Business（$948/年一口价）包含全员 SAML 2.0 / OIDC SSO、SCIM、离职熔断与 SIEM 导出，绝不按人数加价。',
       },
       {
         question: '管理员能从 OarChat 后台偷看员工的私聊消息吗？',
@@ -847,12 +847,12 @@ export const GUIDE_ALTERNATIVES_PAGE: Record<Locale, GuidePageData> = {
     eyebrow: '2026 客观选型指南 · 按真实痛点对号入座',
     h1: '2026 年 7 款最好用的 Slack 替代品与团队沟通软件（客观实测横评）',
     verdict:
-      '2026 年选 Slack 替代品，关键看你的团队最痛的是哪一点：如果你想保留 Slack 般顺手的频道协作，同时摆脱 1.2 GB 电脑卡顿、90 天记录消失和按人头收费，首选 OarChat（~55 MB Pure Rust 原生、AGPLv3 开源自建 $0 或德国/欧盟一口价托管云 $288/年不限成员）。重度依赖旧版运维 Playbooks 选 Mattermost；超大型开源社区爱邮件式强制主题选 Zulip；全渠道在线客服选 Rocket.Chat；政府联邦端到端加密选 Element；纯低价闭源云小团队可看 Pumble；已在跑 Nextcloud 全家桶可选 Nextcloud Talk。',
+      '2026 年选 Slack 替代品，关键看你的团队最痛的是哪一点：如果你想保留 Slack 般顺手的频道协作，同时摆脱 1.2 GB 电脑卡顿、90 天记录消失和按人数收费，首选 OarChat（~55 MB Pure Rust 原生、AGPLv3 开源自建 $0 或德国/欧盟一口价托管云 $288/年不限成员）。重度依赖旧版运维 Playbooks 选 Mattermost；超大型开源社区爱邮件式强制主题选 Zulip；全渠道在线客服选 Rocket.Chat；政府联邦端到端加密选 Element；纯低价闭源云小团队可看 Pumble；已在跑 Nextcloud 全家桶可选 Nextcloud Talk。',
     scenarios: [
       {
-        pain: '「Slack 免费版 90 天历史看不见，升级按人头太贵了」',
+        pain: '「Slack 免费版 90 天历史看不见，升级按人数收费太贵了」',
         pick: 'OarChat 或 Pumble',
-        why: '两者都永久保留历史记录；OarChat 更进一步彻底取消按人头收费（AGPLv3 $0 / 托管云 Team $288/年不限人数）。',
+        why: '两者都永久保留历史记录；OarChat 更进一步彻底取消按人数收费（AGPLv3 $0 / 托管云 Team $288/年不限人数）。',
       },
       {
         pain: '「Slack 把我 MacBook 搞得又卡又烫，想要真正流畅的桌面客户端」',
@@ -890,7 +890,7 @@ export const GUIDE_ALTERNATIVES_PAGE: Record<Locale, GuidePageData> = {
         selfHost: '2 容器（单 Rust 二进制 + PostgreSQL 16 · 5 分钟）',
         pros: [
           '六端真原生编译（~55 MB 内存、0ms 本地离线切频道与全文检索）',
-          '全档位无限成员与永久历史，Business 档一口价含 SSO/SCIM（零人头税）',
+          '全档位无限成员与永久历史，Business 档一口价含 SSO/SCIM（不按人数加价）',
           '德国/欧盟云 + R2 欧盟存储；自建永久免费赠 1,500 次/月、可选 $9/月扩容至 50 万次/月 ID-Only 推送中继',
         ],
         cons: [
@@ -903,7 +903,7 @@ export const GUIDE_ALTERNATIVES_PAGE: Record<Locale, GuidePageData> = {
         rank: '02',
         name: 'Mattermost',
         bestFor: '中大型研发/安全合规企业，已深度使用事件响应 Playbooks 与传统 AD/LDAP',
-        pricing: '免费社区版 · 商业企业版按人头月付',
+        pricing: '免费社区版 · 商业企业版按人数月付',
         desktopRam: '约 680 MB（Electron 网页套壳）',
         selfHost: 'Go 服务端 + PostgreSQL / MySQL',
         pros: [
@@ -911,7 +911,7 @@ export const GUIDE_ALTERNATIVES_PAGE: Record<Locale, GuidePageData> = {
           '支持 Slack 导入工具，手机端成熟度高',
         ],
         cons: [
-          'SAML 单点登录与关键合规能力锁在昂贵的按人头企业档',
+          'SAML 单点登录与关键合规能力锁在昂贵的按人数计费企业档',
           '桌面客户端仍为 Electron 套壳（~680 MB），离线能力弱',
         ],
         href: '/compare/mattermost/',
@@ -937,7 +937,7 @@ export const GUIDE_ALTERNATIVES_PAGE: Record<Locale, GuidePageData> = {
         rank: '04',
         name: 'Rocket.Chat',
         bestFor: '需要把 WhatsApp / 短信 / 网站在线客服汇总到一个工作台的客服型企业',
-        pricing: '社区版有活跃人数与推送上限 · Pro/企业版按人头计费',
+        pricing: '社区版有活跃人数与推送上限 · Pro/企业版按人数计费',
         desktopRam: '约 740 MB（Electron 网页套壳）',
         selfHost: 'Node.js / Meteor + MongoDB 副本集',
         pros: [
@@ -978,8 +978,8 @@ export const GUIDE_ALTERNATIVES_PAGE: Record<Locale, GuidePageData> = {
           '非技术小微团队上手简单',
         ],
         cons: [
-          '闭源且不支持自建或欧盟主权托管，付费档依然按人头叠加收费',
-          '单点登录与合规保留需买更贵的按人头套餐',
+          '闭源且不支持自建或欧盟主权托管，付费档依然按人数叠加收费',
+          '单点登录与合规保留需买更贵的按人数计费套餐',
         ],
       },
       {

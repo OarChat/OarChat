@@ -105,7 +105,7 @@ export const PRICING_DATA: Record<Locale, PricingData> = {
     kicker: 'Simple Flat Pricing · Never Pay Per Seat',
     heading: 'Unlimited members & history on every tier. Self-host for $0 or pick flat EU Cloud.',
     subtitle:
-      'Four crystal-clear tiers with zero headcount tax and zero expiry lockouts: AGPLv3 Self-Hosted ($0 forever), permanent Cloud Free ($0/mo with 5 GB EU R2 storage), or flat Germany/EU Cloud Team ($24/mo billed annually) & Cloud Business ($79/mo billed annually).',
+      'Four crystal-clear tiers with zero per-seat tax and zero expiry lockouts: AGPLv3 Self-Hosted ($0 forever), permanent Cloud Free ($0/mo with 5 GB EU R2 storage), or flat Germany/EU Cloud Team ($24/mo billed annually) & Cloud Business ($79/mo billed annually).',
     funnelTitle: 'Three Frictionless Ways to Start for $0 — No Credit Card, No Expiry Freeze',
     funnelSteps: [
       {
@@ -441,10 +441,10 @@ export const PRICING_DATA: Record<Locale, PricingData> = {
     pageTitle: 'OarChat 定价 — 自建 $0 · 云免费 5 GB · 一口价',
     pageDescription:
       'AGPLv3 开源自建永久 $0，Cloud Free 5 GB 永久免费，Team $24/月（$288/年），Business $79/月，全档位无限成员。',
-    kicker: '极简四档一口价 · 永不按人头收费',
+    kicker: '极简四档一口价 · 永不按人数收费',
     heading: '全档位无限成员与永久历史。$0 免费自建，或直接开启永久免费云工作区。',
     subtitle:
-      '告别到期冻结焦虑与按人头增长税：开源自托管（AGPLv3）永久 $0，官方 Cloud Free 永久 $0（含 5 GB 欧盟 R2 空间），成长型团队升级德国/欧盟托管云一口价 Team $24/月（年付 $288）或 Business $79/月（年付 $948）。',
+      '告别到期冻结焦虑与按人数涨价：开源自托管（AGPLv3）永久 $0，官方 Cloud Free 永久 $0（含 5 GB 欧盟 R2 空间），成长型团队升级德国/欧盟托管云一口价 Team $24/月（年付 $288）或 Business $79/月（年付 $948）。',
     funnelTitle: '三种零门槛 $0 起步方式 — 免绑卡、不到期冻结',
     funnelSteps: [
       {
@@ -478,7 +478,7 @@ export const PRICING_DATA: Record<Locale, PricingData> = {
     foundingCta: '锁定 $199/年 名额',
     billingAnnual: '年付 · 立省 20%',
     billingMonthly: '月付',
-    unlimitedRibbon: '全档位无限成员、无限频道、永久历史全文检索 —— 永不按人头收费',
+    unlimitedRibbon: '全档位无限成员、无限频道、永久历史全文检索 —— 永不按人数收费',
     tiers: [
       {
         id: 'self-hosted',
@@ -615,7 +615,7 @@ export const PRICING_DATA: Record<Locale, PricingData> = {
         ],
         features: [
           '含 Cloud Team 全部能力 + 500 GB R2 欧盟区存储（单文件 500 MB）',
-          '全员 SAML 2.0 / OIDC 单点登录与 SCIM 自动同步（零人头税）',
+          '全员 SAML 2.0 / OIDC 单点登录与 SCIM 自动同步（不按人数加价）',
           '无限多频道外部访客 + 访客页去除 OarChat 品牌署名',
           '离职一键全令牌熔断（秒级吊销全端会话与访问凭证）',
           '安全合规审计日志、SIEM 导出与优先邮件技术支持',
@@ -650,7 +650,7 @@ export const PRICING_DATA: Record<Locale, PricingData> = {
         price: '+$20',
         unit: '/月（立省 20%）',
         description:
-          '专为设计、硬件研发与高附件沉淀团队打造的大容量包（等同 5 份 100 GB 直降 20%），全员共享不按人头加价。',
+          '专为设计、硬件研发与高附件沉淀团队打造的大容量包（等同 5 份 100 GB 直降 20%），全员共享不按人数加价。',
         bullets: [
           '一次性扩容 +500 GB 欧盟区 R2 存储，较单包立省 20%',
           '工作区内无限成员与外部访客统一共享额度',
@@ -688,7 +688,7 @@ export const PRICING_DATA: Record<Locale, PricingData> = {
     matrixKicker: '全行业横向对比 · 一目了然',
     matrixTitle: '主流团队聊天软件全景对比：OarChat vs Slack 等四大方案',
     matrixSubtitle:
-      '从电脑内存占用、切频道流畅度、一口价 vs 按人头年费、单点登录政策到部署难度，一表看清真实差距。',
+      '从电脑内存占用、切频道流畅度、一口价 vs 按人数年费、单点登录政策到部署难度，一表看清真实差距。',
     matrixRows: [
       {
         category: 'speed',
@@ -713,7 +713,7 @@ export const PRICING_DATA: Record<Locale, PricingData> = {
         dimension: '收费模式与免费历史留存',
         oarchat: { value: '$0 免费 · 云一口价', note: '全档位无限成员与永久历史' },
         slack: { value: '$8.75–$15/人/月', note: '免费版仅保留 90 天历史', tone: 'warn' },
-        mattermost: { value: '$10+/人/月起', note: 'Pro 与企业版按人头收费', tone: 'warn' },
+        mattermost: { value: '$10+/人/月起', note: 'Pro 与企业版按人数收费', tone: 'warn' },
         zulip: { value: '$6.67–$8/人/月', note: '托管云按活跃成员计费', tone: 'muted' },
         rocketchat: { value: '$7+/人/月', note: '社区版限制活跃人数上限', tone: 'warn' },
       },
@@ -729,9 +729,9 @@ export const PRICING_DATA: Record<Locale, PricingData> = {
       {
         category: 'cost',
         dimension: '企业单点登录（OIDC / SAML）',
-        oarchat: { value: '零按人头 SSO 税', note: 'Cloud Business $948/年一口价全员覆盖' },
+        oarchat: { value: '不按人数收 SSO 税', note: 'Cloud Business $948/年一口价全员覆盖' },
         slack: { value: '锁在 $15 档', note: '被迫全员升级 Business+', tone: 'warn' },
-        mattermost: { value: '锁在企业版', note: '按人头商业授权计费', tone: 'warn' },
+        mattermost: { value: '锁在企业版', note: '按人数商业授权计费', tone: 'warn' },
         zulip: { value: '付费增值', note: '需付费云或企业增值模块', tone: 'muted' },
         rocketchat: { value: '锁在付费版', note: 'Pro / 企业版按席位收费', tone: 'warn' },
       },
@@ -740,7 +740,7 @@ export const PRICING_DATA: Record<Locale, PricingData> = {
         dimension: '自建部署复杂度',
         oarchat: { value: '2 个容器 · $0', note: '单 Rust 二进制 + PG 16 · AGPLv3' },
         slack: { value: '不支持自建', note: '仅限官方闭源云服务', tone: 'warn' },
-        mattermost: { value: 'Go + PG', note: '按人头商业授权分层', tone: 'muted' },
+        mattermost: { value: 'Go + PG', note: '按人数商业授权分层', tone: 'muted' },
         zulip: { value: '6 套后台组件', note: 'Python · PG · RabbitMQ', tone: 'muted' },
         rocketchat: { value: 'Node / Meteor', note: '依赖 MongoDB 副本集', tone: 'muted' },
       },
@@ -749,7 +749,7 @@ export const PRICING_DATA: Record<Locale, PricingData> = {
         dimension: '自建版手机锁屏推送',
         oarchat: { value: '1,500 条/月免费', note: '可选 $9/月扩容至 50 万条 · ID-Only' },
         slack: { value: '仅限云端', note: '无私有部署选项', tone: 'muted' },
-        mattermost: { value: '免费中继限速', note: '高并发需购按人头许可', tone: 'muted' },
+        mattermost: { value: '免费中继限速', note: '高并发需按人数购许可', tone: 'muted' },
         zulip: { value: '免费额度上限', note: '超额需订阅推送服务', tone: 'muted' },
         rocketchat: { value: '社区版限条数', note: '按月限制免费推送额度', tone: 'muted' },
       },
@@ -766,7 +766,7 @@ export const PRICING_DATA: Record<Locale, PricingData> = {
     honestChooseOarChatTitle: '什么时候 OarChat 是毋庸置疑的首选',
     honestChooseOarChat: [
       '全公司（产品、设计、运营、研发）都想要一款像 Slack 一样顺手、但完全不卡电脑（~55 MB）的安静聊天工具。',
-      '团队规模在 15–500+ 人，拒绝每年为聊天软件和企业单点登录支付数万元人头税，也受够了 90 天历史记录过期。',
+      '团队规模在 15–500+ 人，拒绝每年为聊天软件和企业单点登录按人数支付数万元高额年费，也受够了 90 天历史记录过期。',
       '希望兼得零锁定自由：既可永久免费自建（AGPLv3 $0）或用 Cloud Free（5 GB 永不冻结），也可一键升级德国/欧盟一口价托管云（Team $288/年 · Business $948/年）。',
     ],
     honestChooseOthersTitle: '坦诚的边界：什么时候继续用其他工具更合适',
