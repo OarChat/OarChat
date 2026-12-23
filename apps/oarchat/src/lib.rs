@@ -476,7 +476,7 @@ fn sync_desktop_application_menu(
                 .on_select(move || {
                     if store.auth_stage.get_untracked() == AuthStage::Authenticated {
                         show_and_focus_window(&about_win);
-                        store.open_settings_section_direct(SettingsSection::Advanced);
+                        store.open_settings_section_direct(SettingsSection::About);
                     }
                 }),
         ]);
@@ -1035,8 +1035,10 @@ fn wire_live_runtime(
             sync_app_badge(next);
             #[cfg(any(target_os = "windows", target_os = "linux"))]
             {
-                let mut attrs = nsh_core::desktop::WindowAttributes::default();
-                attrs.title = Some(format_desktop_window_title(next, true));
+                let attrs = nsh_core::desktop::WindowAttributes {
+                    title: Some(format_desktop_window_title(next, true)),
+                    ..Default::default()
+                };
                 title_win.set(attrs);
             }
         }
