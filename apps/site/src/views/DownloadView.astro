@@ -3,9 +3,11 @@ import BaseLayout from '../layouts/BaseLayout.astro';
 import DualEditorialArt from '../components/DualEditorialArt.astro';
 import {
   DOWNLOAD_DATA,
+  LATEST_DOWNLOAD_BASE,
   LATEST_RELEASE_DATE,
   LATEST_RELEASE_PAGE,
   LATEST_TAG,
+  LATEST_VERSION,
   RELEASE_ASSETS,
   UPDATER_PUBLIC_KEY,
 } from '../data/downloads';
@@ -273,6 +275,17 @@ const mastheadRest = data.masthead.startsWith(LATEST_TAG)
                 <span class="dl-arch-status" data-dl-status="windows-arm64" hidden={RELEASE_ASSETS['windows-arm64'].published}>{data.nextReleaseLabel}</span>
                 <span class="dl-arch-arrow" data-dl-arrow="windows-arm64" hidden={!RELEASE_ASSETS['windows-arm64'].published} aria-hidden="true">↓</span>
               </span>
+            </a>
+
+            <a
+              href={`${LATEST_DOWNLOAD_BASE}/OarChat-${LATEST_VERSION}-windows-x86_64.zip`}
+              class="dl-foot-link"
+              data-dl-asset="windows-x64-portable"
+              data-track-event="download_click"
+              data-track-label="page-windows-x64-portable"
+            >
+              <span>{data.windowsPortableLink}</span>
+              <span aria-hidden="true">↓</span>
             </a>
           </div>
 
@@ -936,8 +949,9 @@ const mastheadRest = data.masthead.startsWith(LATEST_TAG)
       'macos-arm64': [/macos-arm64\.dmg$/i, /macos-aarch64\.dmg$/i, /macos-aarch64\.tar\.gz$/i],
       'macos-x64': [/macos-x86_64\.dmg$/i, /macos-x86_64\.tar\.gz$/i],
       'macos-universal': [/macos-universal\.dmg$/i, /macos-universal\.tar\.gz$/i],
-      'windows-x64': [/windows-x86_64\.msi$/i, /windows-x86_64\.exe$/i, /windows-x86_64\.zip$/i],
-      'windows-arm64': [/windows-(aarch64|arm64)\.msi$/i, /windows-(aarch64|arm64)\.exe$/i, /windows-(aarch64|arm64)\.zip$/i],
+      'windows-x64': [/windows-x86_64(-setup)?\.exe$/i, /windows-x86_64\.msi$/i, /windows-x86_64\.zip$/i],
+      'windows-arm64': [/windows-(aarch64|arm64)(-setup)?\.exe$/i, /windows-(aarch64|arm64)\.msi$/i, /windows-(aarch64|arm64)\.zip$/i],
+      'windows-x64-portable': [/windows-x86_64\.zip$/i],
       'linux-x64': [/linux-x86_64\.AppImage$/i, /linux-x86_64\.tar\.gz$/i],
       'linux-arm64': [/linux-(aarch64|arm64)\.AppImage$/i, /linux-(aarch64|arm64)\.tar\.gz$/i],
       'android-apk': [/android.*\.apk$/i],

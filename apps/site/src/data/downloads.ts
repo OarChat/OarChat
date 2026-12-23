@@ -171,6 +171,7 @@ export interface DownloadPageContent {
   windowsX64Sub: string;
   windowsArmLabel: string;
   windowsArmSub: string;
+  windowsPortableLink: string;
   windowsTipSummary: string;
   windowsTipBody: string;
   linuxTitle: string;
@@ -252,14 +253,15 @@ export const DOWNLOAD_DATA: Record<Locale, DownloadPageContent> = {
       'Open the downloaded package and move OarChat into Applications. Built-in Ed25519-signed updates keep the app current automatically.',
     windowsTitle: 'Windows',
     windowsMeta: 'Windows 10 & 11 · Direct2D',
-    windowsNote: 'Win32 & Direct2D native with zero Chromium.',
+    windowsNote: 'Win32 & Direct2D native with zero-UAC installer.',
     windowsX64Label: 'Windows (x64)',
     windowsX64Sub: '',
     windowsArmLabel: 'Windows (ARM64)',
     windowsArmSub: '',
-    windowsTipSummary: 'Install notes',
+    windowsPortableLink: 'Portable archive (.zip · x64)',
+    windowsTipSummary: 'Install notes & silent CLI',
     windowsTipBody:
-      'Extract to a permanent folder and run OarChat.exe. Future updates install automatically in place.',
+      'Run the .exe installer to install per-user with zero admin prompt, register oarchat:// links & Start Menu shortcuts, and enable automatic 8 MB delta updates (IT silent flag: /VERYSILENT /NORESTART). If Windows SmartScreen appears before Authenticode reputation builds, choose “More info” → “Run anyway”.',
     linuxTitle: 'Linux',
     linuxMeta: 'GTK 4 · Wayland & X11',
     linuxNote: 'GTK 4 native for Wayland, X11, and libsecret.',
@@ -301,7 +303,7 @@ export const DOWNLOAD_DATA: Record<Locale, DownloadPageContent> = {
         osVersion: 'Windows 10 (1903+) / Windows 11 (x86_64 & ARM64)',
         nativeBackend: 'Win32 + Direct2D',
         idleRam: '~58 MB',
-        packageFormat: '.zip (auto-updating)',
+        packageFormat: '.exe setup / .zip portable',
       },
       {
         platform: 'Linux',
@@ -405,14 +407,15 @@ export const DOWNLOAD_DATA: Record<Locale, DownloadPageContent> = {
       '打开下载的安装包并将 OarChat 移入「应用程序」即可使用，后续版本会在应用内自动验证签名更新。',
     windowsTitle: 'Windows',
     windowsMeta: 'Windows 10 / 11 · Direct2D',
-    windowsNote: '原生 Win32 与 Direct2D 渲染，零浏览器内核。',
+    windowsNote: '原生 Win32 与 Direct2D 渲染，免管理员一键安装。',
     windowsX64Label: 'Windows (x64)',
     windowsX64Sub: '',
     windowsArmLabel: 'Windows (ARM64)',
     windowsArmSub: '',
-    windowsTipSummary: '安装说明',
+    windowsPortableLink: '绿色便携版（.zip · x64）',
+    windowsTipSummary: '安装说明与静默部署',
     windowsTipBody:
-      '解压至固定目录并运行 OarChat.exe 即可使用，后续版本支持应用内自动更新。',
+      '双击 .exe 安装程序即可免管理员弹窗安装至当前用户目录，自动创建开始菜单、注册 oarchat:// 协议与 8 MB 增量静默更新（企业 IT 静默参数：/VERYSILENT /NORESTART）。若首次运行出现 SmartScreen 提示，点击「更多信息 → 仍要运行」即可。',
     linuxTitle: 'Linux',
     linuxMeta: 'GTK 4 · Wayland & X11',
     linuxNote: '原生 GTK 4 集成，支持 Wayland 与 X11。',
@@ -454,7 +457,7 @@ export const DOWNLOAD_DATA: Record<Locale, DownloadPageContent> = {
         osVersion: 'Windows 10 (1903+) / Windows 11（x86_64 & ARM64）',
         nativeBackend: 'Win32 + Direct2D',
         idleRam: '~58 MB',
-        packageFormat: '.zip（便携 / 自动更新）',
+        packageFormat: '.exe 安装程序 / .zip 便携版',
       },
       {
         platform: 'Linux',

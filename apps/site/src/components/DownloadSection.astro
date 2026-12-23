@@ -328,8 +328,8 @@ const downloadPageHref = localizePath('/download/', locale);
     var ASSET_MATCHERS = {
       'macos-arm64': [/macos-arm64\.dmg$/i, /macos-aarch64\.dmg$/i, /macos-aarch64\.tar\.gz$/i],
       'macos-x64': [/macos-x86_64\.dmg$/i, /macos-x86_64\.tar\.gz$/i],
-      'windows-x64': [/windows-x86_64\.msi$/i, /windows-x86_64\.exe$/i, /windows-x86_64\.zip$/i],
-      'windows-arm64': [/windows-(aarch64|arm64)\.msi$/i, /windows-(aarch64|arm64)\.exe$/i, /windows-(aarch64|arm64)\.zip$/i],
+      'windows-x64': [/windows-x86_64(-setup)?\.exe$/i, /windows-x86_64\.msi$/i, /windows-x86_64\.zip$/i],
+      'windows-arm64': [/windows-(aarch64|arm64)(-setup)?\.exe$/i, /windows-(aarch64|arm64)\.msi$/i, /windows-(aarch64|arm64)\.zip$/i],
       'linux-x64': [/linux-x86_64\.AppImage$/i, /linux-x86_64\.tar\.gz$/i],
       'linux-arm64': [/linux-(aarch64|arm64)\.AppImage$/i, /linux-(aarch64|arm64)\.tar\.gz$/i],
       'android-apk': [/android.*\.apk$/i],
