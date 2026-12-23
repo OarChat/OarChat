@@ -1,7 +1,8 @@
 import type { APIRoute } from 'astro';
 import { HOME_DATA } from '../data/home';
+import { LATEST_TAG } from '../data/downloads';
 import { PRICING_DATA } from '../data/pricing';
-import { GITHUB_URL, SITE_LAST_MODIFIED, SITE_URL, SUPPORT_EMAIL } from '../lib/site';
+import { APP_URL, GITHUB_URL, SITE_LAST_MODIFIED, SITE_URL, SUPPORT_EMAIL } from '../lib/site';
 
 /**
  * Concise Home Page Markdown Twin (`/index.md`)
@@ -46,6 +47,10 @@ Security specification: ${origin}/security.md
 \`\`\`bash
 ${home.quickstartCode}
 \`\`\`
+
+## Native Clients (${LATEST_TAG}) & Pure Rust Web App
+- **Instant Web Client (Zero Install)**: ${APP_URL}
+- **Native Downloads (macOS .dmg arm64/x64/Universal · Windows x64/ARM64 · Linux x64/ARM64 · Android APK · iOS)**: ${origin}/download/ (Markdown: ${origin}/download.md)
 
 ## Machine & Agent Discovery Endpoints
 - API Catalog (RFC 9727): ${origin}/.well-known/api-catalog

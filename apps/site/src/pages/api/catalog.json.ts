@@ -59,6 +59,7 @@ export const GET: APIRoute = ({ site }) => {
       assets: {
         macosAppleSilicon: RELEASE_ASSETS['macos-arm64'].url,
         macosIntel: RELEASE_ASSETS['macos-x64'].url,
+        macosUniversal: RELEASE_ASSETS['macos-universal'].url,
         windowsX64: RELEASE_ASSETS['windows-x64'].url,
         windowsArm64: RELEASE_ASSETS['windows-arm64'].url,
         linuxX64: RELEASE_ASSETS['linux-x64'].url,

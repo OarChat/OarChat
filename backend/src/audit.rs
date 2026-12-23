@@ -99,7 +99,13 @@ fwd! {
                 h.insert("x-real-ip", v);
             }
         } else {
-            let resolved = resolve_trusted_client_ip(h, trusted_cidrs);
+            let has_forwarded =
+                h.contains_key("x-forwarded-for") || h.contains_key("x-real-ip");
+            let resolved = if has_forwarded {
+                resolve_trusted_client_ip(h, trusted_cidrs)
+            } else {
+                peer
+            };
             h.remove("x-forwarded-for");
             h.remove("x-real-ip");
             if let Some(ip) = resolved && let Ok(v) = HeaderValue::from_str(&ip.to_string()) {
@@ -645,6 +651,20 @@ mod tests {
             &trusted_cidrs,
         );
         assert_eq!(client_ip(&trusted_real_ip), None);
+
+        // Direct connection from a trusted loopback/bridge peer without forwarding headers
+        // (e.g., SSH-tunneled Ops Console traffic via Docker bridge) keeps peer IP.
+        let mut direct_from_trusted_peer = HeaderMap::new();
+        sanitize_forwarded_headers_with_trusted_proxies(
+            &mut direct_from_trusted_peer,
+            Some(proxy_peer),
+            true,
+            &trusted_cidrs,
+        );
+        assert_eq!(
+            client_ip(&direct_from_trusted_peer).as_deref(),
+            Some("10.0.0.2")
+        );
     }
 
     #[test]

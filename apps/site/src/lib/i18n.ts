@@ -43,6 +43,7 @@ export const UI_COPY: Record<
         terms: string;
         dpa: string;
         securityTxt: string;
+        cookieSettings: string;
         buyersGuide: string;
         docs: string;
         changelog: string;
@@ -106,6 +107,7 @@ export const UI_COPY: Record<
         terms: 'Terms of Service',
         dpa: 'GDPR DPA & Subprocessors',
         securityTxt: 'Security Policy (security.txt)',
+        cookieSettings: 'Cookie Settings',
         buyersGuide: '2026 Slack Alternatives',
         docs: 'Self-Hosting & Docs',
         changelog: 'Changelog',
@@ -168,6 +170,7 @@ export const UI_COPY: Record<
         terms: '服务条款',
         dpa: 'GDPR DPA 与子处理商',
         securityTxt: '漏洞披露（security.txt）',
+        cookieSettings: 'Cookie 偏好设置',
         buyersGuide: '2026 Slack 替代选型指南',
         docs: '私有部署与文档',
         changelog: '更新日志',

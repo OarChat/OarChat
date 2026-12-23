@@ -454,7 +454,7 @@ if (!fs.existsSync(middlewarePath)) {
     }),
     env: { ASSETS: mockAssets },
     next: async () =>
-      new Response('<!doctype html><html></html>', {
+      new Response('<!doctype html><html lang="en" data-consent-mode="opt-in"></html>', {
         status: 200,
         headers: { 'Content-Type': 'text/html; charset=utf-8' },
       }),
@@ -464,9 +464,83 @@ if (!fs.existsSync(middlewarePath)) {
     htmlRes.status !== 200 ||
     !htmlRes.headers.get('Content-Type')?.includes('text/html') ||
     htmlRes.headers.get('Vary') !== 'Accept' ||
+    htmlRes.headers.get('X-OarChat-Consent-Mode') !== 'opt-in' ||
+    !htmlRes.headers.get('Cache-Control')?.includes('private') ||
     !htmlRes.headers.get('Link')?.includes('rel="alternate"; type="text/markdown"')
   ) {
-    errors.push('middleware onRequest(Accept: text/html) failed passthrough/Link assertions');
+    errors.push('middleware onRequest(Accept: text/html, missing geo) failed fail-closed opt-in/Link assertions');
+  }
+
+  // Regional consent mode matrix assertions (strict opt-in vs default-collect opt-out)
+  const mustOptIn = [
+    { label: 'Germany (EU)', cf: { country: 'DE', isEUCountry: '1' } },
+    { label: 'Norway (EEA)', cf: { country: 'NO' } },
+    { label: 'United Kingdom', cf: { country: 'GB' } },
+    { label: 'Switzerland', cf: { country: 'CH' } },
+    { label: 'Canada Quebec (Law 25)', cf: { country: 'CA', regionCode: 'QC' } },
+    { label: 'Canada unknown province (fail-closed)', cf: { country: 'CA' } },
+    { label: 'China (PIPL)', cf: { country: 'CN' } },
+    { label: 'South Korea (PIPA)', cf: { country: 'KR' } },
+    { label: 'Brazil (LGPD)', cf: { country: 'BR' } },
+    { label: 'India (DPDP)', cf: { country: 'IN' } },
+    { label: 'Tor exit (T1)', cf: { country: 'T1' } },
+    { label: 'Unknown (XX)', cf: { country: 'XX' } },
+    { label: 'Missing cf', cf: undefined },
+  ];
+  for (const tc of mustOptIn) {
+    if (mw.resolveConsentMode(tc.cf) !== 'opt-in') {
+      errors.push(`middleware resolveConsentMode(${tc.label}) must fail-safe to opt-in`);
+    }
+  }
+  const mustOptOut = [
+    { label: 'United States', cf: { country: 'US', regionCode: 'CA' } },
+    { label: 'Singapore', cf: { country: 'SG' } },
+    { label: 'Japan', cf: { country: 'JP' } },
+    { label: 'Hong Kong', cf: { country: 'HK' } },
+    { label: 'Taiwan', cf: { country: 'TW' } },
+    { label: 'Australia', cf: { country: 'AU' } },
+    { label: 'New Zealand', cf: { country: 'NZ' } },
+    { label: 'Canada Ontario', cf: { country: 'CA', regionCode: 'ON' } },
+  ];
+  for (const tc of mustOptOut) {
+    if (mw.resolveConsentMode(tc.cf) !== 'opt-out') {
+      errors.push(`middleware resolveConsentMode(${tc.label}) expected opt-out`);
+    }
+  }
+
+  // Verify middleware rewrites data-consent-mode="opt-out" for US visitors and preserves opt-in for EU visitors
+  const usReq = new Request('https://oarchat.com/', {
+    headers: { Accept: 'text/html,application/xhtml+xml', 'CF-IPCountry': 'US' },
+  });
+  const usRes = await mw.onRequest({
+    request: usReq,
+    env: { ASSETS: mockAssets },
+    next: async () =>
+      new Response('<!doctype html><html lang="en" data-consent-mode="opt-in"></html>', {
+        status: 200,
+        headers: { 'Content-Type': 'text/html; charset=utf-8' },
+      }),
+  });
+  const usBody = await usRes.text();
+  if (usRes.headers.get('X-OarChat-Consent-Mode') !== 'opt-out' || !usBody.includes('data-consent-mode="opt-out"')) {
+    errors.push('middleware onRequest(US) failed to inject data-consent-mode="opt-out"');
+  }
+
+  const deReq = new Request('https://oarchat.com/', {
+    headers: { Accept: 'text/html,application/xhtml+xml', 'CF-IPCountry': 'DE' },
+  });
+  const deRes = await mw.onRequest({
+    request: deReq,
+    env: { ASSETS: mockAssets },
+    next: async () =>
+      new Response('<!doctype html><html lang="en" data-consent-mode="opt-in"></html>', {
+        status: 200,
+        headers: { 'Content-Type': 'text/html; charset=utf-8' },
+      }),
+  });
+  const deBody = await deRes.text();
+  if (deRes.headers.get('X-OarChat-Consent-Mode') !== 'opt-in' || !deBody.includes('data-consent-mode="opt-in"')) {
+    errors.push('middleware onRequest(DE) must preserve data-consent-mode="opt-in"');
   }
 }
 
@@ -789,6 +863,180 @@ for (const [label, html] of [['EN', homeEnHtml], ['ZH', homeZhHtml]]) {
   const androidVer = doc.querySelector('[data-dl-platform-ver="android"]')?.textContent;
   if (badge !== 'v1.0.3' || androidVer !== 'v1.0.3') {
     errors.push(`DownloadSection unified v1.0.3 expected single v1.0.3 badge & android card (badge=${badge}, android=${androidVer})`);
+  }
+}
+
+// 8. IndexNow verification key file & GA4 Consent Mode v2 privacy gate
+{
+  const indexNowKey = 'f66add886a22d33030605495ce3e8f79';
+  const keyFile = path.join(distDir, `${indexNowKey}.txt`);
+  if (!fs.existsSync(keyFile) || fs.readFileSync(keyFile, 'utf8').trim() !== indexNowKey) {
+    errors.push(`Missing or mismatched IndexNow verification key file: ${indexNowKey}.txt`);
+  }
+
+  // Static HTML must NEVER directly embed a third-party gtag/js script tag before opt-in consent
+  if (homeEnHtml.includes('src="https://www.googletagmanager.com/gtag/js')) {
+    errors.push('Static HTML must not load googletagmanager.com/gtag/js prior to explicit user consent');
+  }
+
+  const gaEnv = (process.env.PUBLIC_GA_MEASUREMENT_ID || '').trim();
+  if (gaEnv) {
+    for (const [label, html] of [['EN', homeEnHtml], ['ZH', homeZhHtml]]) {
+      if (!html.includes('data-consent-mode="opt-in"')) {
+        errors.push(`Home (${label}) missing fail-closed data-consent-mode="opt-in" attribute on <html>`);
+      }
+      if (!html.includes("ad_storage: 'denied'") || !html.includes("ad_personalization: 'denied'")) {
+        errors.push(`Home (${label}) missing Google Consent Mode v2 ad-denied bootstrap`);
+      }
+      if (!html.includes('id="oarchat-consent-banner"') || !html.includes('id="oarchat-consent-modal"')) {
+        errors.push(`Home (${label}) missing Quiet Precision ConsentBanner or Preferences modal`);
+      }
+      if (!html.includes('data-open-consent-prefs')) {
+        errors.push(`Home (${label}) missing footer Cookie Settings trigger (GDPR Art. 7(3))`);
+      }
+      if (!html.includes(gaEnv)) {
+        errors.push(`Home (${label}) missing configured PUBLIC_GA_MEASUREMENT_ID (${gaEnv})`);
+      }
+    }
+    const verifyHtml = fs.readFileSync(path.join(distDir, 'verify/index.html'), 'utf8');
+    if (
+      verifyHtml.includes('id="oarchat-consent-banner"') ||
+      verifyHtml.includes(gaEnv) ||
+      verifyHtml.includes('data-consent-mode=')
+    ) {
+      errors.push('noindex auth page (/verify/) must not render GA4, consent mode, or cookie consent banner');
+    }
+
+    // Runtime behavioral verification of regional ConsentBanner.astro (EU opt-in vs US opt-out vs GPC vs opt-out revocation)
+    const consentScript = extractDownloadInlineScript(homeEnHtml, 'oarchat-consent-banner');
+    const bootstrapScript = extractDownloadInlineScript(homeEnHtml, 'wait_for_update: 500');
+    if (!consentScript || !bootstrapScript) {
+      errors.push('Missing Consent Mode v2 bootstrap or ConsentBanner inline script in Home EN');
+    } else {
+      const runConsentScenario = ({ mode, gpc = false, saved = null, initialCookies = '' }) => {
+        const doc = makeMockDomFromHtml(homeEnHtml);
+        const appendedScripts = [];
+        const cookieWrites = [];
+        const listeners = new Map();
+        const storage = new Map();
+        if (saved !== null) storage.set('oarchat-consent-v1', JSON.stringify(saved));
+
+        const wrapEl = (el) => {
+          if (!el || el.__wrapped) return el;
+          el.__wrapped = true;
+          el.addEventListener = (ev, fn) => {
+            const key = `${el.id || el.tag}:${ev}`;
+            listeners.set(key, fn);
+          };
+          el.focus = () => {};
+          return el;
+        };
+        const origGetById = doc.getElementById.bind(doc);
+        doc.getElementById = (id) => wrapEl(origGetById(id));
+        const origQsa = doc.querySelectorAll.bind(doc);
+        doc.querySelectorAll = (sel) => origQsa(sel).map(wrapEl);
+        doc.documentElement = {
+          getAttribute: (k) => (k === 'data-consent-mode' ? mode : null),
+        };
+        doc.head = {
+          appendChild: (node) => {
+            appendedScripts.push(node);
+          },
+        };
+        doc.createElement = (tag) => ({
+          tag,
+          attrs: {},
+          setAttribute(k, v) {
+            this.attrs[k] = v;
+          },
+        });
+        doc.addEventListener = () => {};
+        Object.defineProperty(doc, 'cookie', {
+          get: () => initialCookies,
+          set: (v) => cookieWrites.push(String(v)),
+        });
+
+        const win = {
+          location: { hostname: 'oarchat.com' },
+        };
+        const sandbox = {
+          window: win,
+          document: doc,
+          navigator: { globalPrivacyControl: gpc },
+          localStorage: {
+            getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+            setItem: (k, v) => storage.set(k, String(v)),
+          },
+          encodeURIComponent,
+          Date,
+          JSON,
+          Boolean,
+        };
+        vm.runInNewContext(bootstrapScript, sandbox);
+        vm.runInNewContext(consentScript, sandbox);
+        return { doc, win, appendedScripts, cookieWrites, storage, listeners };
+      };
+
+      // A) Opt-in region (EU/UK/CH/CN/etc.): banner visible, 0 gtag/js scripts, analytics_storage default denied
+      const eu = runConsentScenario({ mode: 'opt-in' });
+      const euBanner = eu.doc.getElementById('oarchat-consent-banner');
+      const euDefaultCall = eu.win.dataLayer.find((args) => args[0] === 'consent' && args[1] === 'default');
+      if (
+        eu.appendedScripts.length !== 0 ||
+        euBanner.hidden !== false ||
+        eu.win.oarchatConsent.hasAnalytics() !== false ||
+        euDefaultCall?.[2]?.analytics_storage !== 'denied'
+      ) {
+        errors.push('Consent runtime (opt-in): must block GA4, default denied, and show banner on first visit');
+      }
+
+      // B) Opt-out region (US/SG/JP/etc.): banner hidden, gtag/js auto-loaded, analytics_storage default granted, ad_* denied
+      const us = runConsentScenario({ mode: 'opt-out', initialCookies: '_ga=GA1.1.123; _ga_ZM0MVN4M8J=GS1.1' });
+      const usBanner = us.doc.getElementById('oarchat-consent-banner');
+      const usDefaultCall = us.win.dataLayer.find((args) => args[0] === 'consent' && args[1] === 'default');
+      if (
+        us.appendedScripts.length !== 1 ||
+        !us.appendedScripts[0].src.includes(gaEnv) ||
+        usBanner.hidden !== true ||
+        us.win.oarchatConsent.hasAnalytics() !== true ||
+        usDefaultCall?.[2]?.analytics_storage !== 'granted' ||
+        usDefaultCall?.[2]?.ad_storage !== 'denied' ||
+        us.storage.has('oarchat-consent-v1')
+      ) {
+        errors.push('Consent runtime (opt-out): must auto-load GA4 silently without persisting implicit localStorage');
+      }
+      // Revoking default-on analytics in opt-out region must clear _ga cookies & persist opt-out
+      us.win.oarchatConsent.set(false);
+      if (
+        us.win.oarchatConsent.hasAnalytics() !== false ||
+        !us.cookieWrites.some((c) => c.startsWith('_ga=; Max-Age=0')) ||
+        !us.cookieWrites.some((c) => c.startsWith('_ga_ZM0MVN4M8J=; Max-Age=0'))
+      ) {
+        errors.push('Consent runtime (opt-out revocation): opting out from default-on must clear _ga* cookies');
+      }
+
+      // C) Opt-out region WITH Global Privacy Control (GPC): must respect GPC, block GA4, keep banner hidden
+      const gpcRun = runConsentScenario({ mode: 'opt-out', gpc: true });
+      const gpcBanner = gpcRun.doc.getElementById('oarchat-consent-banner');
+      const gpcDefaultCall = gpcRun.win.dataLayer.find((args) => args[0] === 'consent' && args[1] === 'default');
+      if (
+        gpcRun.appendedScripts.length !== 0 ||
+        gpcBanner.hidden !== true ||
+        gpcRun.win.oarchatConsent.hasAnalytics() !== false ||
+        gpcDefaultCall?.[2]?.analytics_storage !== 'denied'
+      ) {
+        errors.push('Consent runtime (opt-out + GPC): must block GA4 silently when navigator.globalPrivacyControl is true');
+      }
+
+      // D) Opt-out region with previously saved explicit opt-out: stays blocked across reloads
+      const optedOut = runConsentScenario({
+        mode: 'opt-out',
+        saved: { v: 1, analytics: false, ts: Date.now() },
+      });
+      if (optedOut.appendedScripts.length !== 0 || optedOut.win.oarchatConsent.hasAnalytics() !== false) {
+        errors.push('Consent runtime (opt-out returning opt-out user): must stay blocked on reload');
+      }
+    }
   }
 }
 
