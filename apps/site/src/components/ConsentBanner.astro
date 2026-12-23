@@ -21,14 +21,14 @@ const copy = isZh
       customize: '偏好设置',
       modalTitle: 'Cookie 与分析偏好设置',
       modalLead:
-        '默认关闭所有非必要 Cookie，零跨站广告追踪与个性化画像。您可随时调整下方开关。',
+        '全球零跨站广告追踪与广告个性化画像。在需事前同意地区（EEA、英国、瑞士等）默认关闭分析；您随时可在此调整开关。',
       essentialTitle: '必要与安全功能',
       essentialBadge: '始终开启',
       essentialDesc:
         '用于保存您的深浅色主题、隐私偏好选择，以及 Cloudflare 无 Cookie 边缘安全与核心网页性能指标。',
       analyticsTitle: '产品分析（Google Analytics 4）',
       analyticsDesc:
-        '仅在您同意后加载 GA4（启用 Google Consent Mode v2，关闭广告与个性化信号），用于统计页面访问、AI 搜索引荐与客户端下载转化。',
+        '使用 Google Analytics 4 与 Consent Mode v2（开启 IP 匿名化，始终关闭广告存储与个性化信号）统计访问、AI 搜索引荐与下载转化。您可随时开启或关闭。',
       save: '保存偏好',
       closeLabel: '关闭偏好设置窗口',
     }
@@ -42,14 +42,14 @@ const copy = isZh
       customize: 'Preferences',
       modalTitle: 'Cookie & analytics preferences',
       modalLead:
-        'Non-essential cookies stay off by default with zero ad personalization or cross-site tracking. Update your choice anytime.',
+        'Zero cross-site ad tracking or ad personalization anywhere. In opt-in regions (EEA, UK, Switzerland, etc.) analytics stay off until you consent; update your choice anytime.',
       essentialTitle: 'Essential & security',
       essentialBadge: 'Always active',
       essentialDesc:
         'Stores your light/dark theme, your consent choice, and cookieless Cloudflare edge security and Core Web Vitals.',
       analyticsTitle: 'Product analytics (Google Analytics 4)',
       analyticsDesc:
-        'Loaded only after opt-in via Google Consent Mode v2 (ad storage and ad personalization remain denied) to measure page views, AI search referrals, and download conversions.',
+        'Uses Google Analytics 4 with Google Consent Mode v2 (IP anonymization enabled; ad storage and ad personalization always denied) to measure visits, AI referrals, and downloads. Opt in or opt out anytime.',
       save: 'Save preferences',
       closeLabel: 'Close cookie preferences',
     };
@@ -165,7 +165,16 @@ const copy = isZh
   (function () {
     var STORAGE_KEY = 'oarchat-consent-v1';
     var CONSENT_TTL_MS = 180 * 24 * 60 * 60 * 1000; // 180 days per GDPR renewal practice
+    var CONSENT_MODE =
+      document.documentElement.getAttribute('data-consent-mode') === 'opt-out'
+        ? 'opt-out'
+        : 'opt-in';
+    var IS_OPT_OUT_REGION = CONSENT_MODE === 'opt-out';
     var gaLoaded = false;
+
+    function isGpcEnabled() {
+      return navigator.globalPrivacyControl === true;
+    }
 
     function readSavedConsent() {
       try {
@@ -180,6 +189,12 @@ const copy = isZh
       } catch (_) {
         return null;
       }
+    }
+
+    function effectiveAnalytics() {
+      var saved = readSavedConsent();
+      if (saved) return Boolean(saved.analytics);
+      return IS_OPT_OUT_REGION && !isGpcEnabled();
     }
 
     function writeSavedConsent(analytics) {
@@ -291,8 +306,7 @@ const copy = isZh
 
     function openModal(trigger) {
       lastTrigger = trigger || document.activeElement;
-      var saved = readSavedConsent();
-      syncToggle(saved ? saved.analytics : false);
+      syncToggle(effectiveAnalytics());
       hideBanner();
       if (modal) {
         modal.hidden = false;
@@ -306,7 +320,7 @@ const copy = isZh
         modal.classList.remove('is-open');
         modal.hidden = true;
       }
-      if (!readSavedConsent() && !navigator.globalPrivacyControl) {
+      if (!IS_OPT_OUT_REGION && !readSavedConsent() && !isGpcEnabled()) {
         showBanner();
       }
       if (lastTrigger && typeof lastTrigger.focus === 'function') {
@@ -315,8 +329,7 @@ const copy = isZh
     }
 
     function commitChoice(analytics) {
-      var prev = readSavedConsent();
-      var wasGranted = Boolean(prev && prev.analytics);
+      var wasGranted = effectiveAnalytics() || gaLoaded;
       writeSavedConsent(analytics);
       applyConsent(analytics, wasGranted && !analytics);
       hideBanner();
@@ -327,11 +340,9 @@ const copy = isZh
     }
 
     window.oarchatConsent = {
+      mode: CONSENT_MODE,
       get: readSavedConsent,
-      hasAnalytics: function () {
-        var c = readSavedConsent();
-        return Boolean(c && c.analytics);
-      },
+      hasAnalytics: effectiveAnalytics,
       set: commitChoice,
       openPreferences: openModal,
     };
@@ -387,16 +398,21 @@ const copy = isZh
     });
 
     // Initial decision on boot:
-    // 1) Returning visitor -> silently enforce saved preference
-    // 2) Global Privacy Control (GPC) enabled -> silently respect Essential-only
-    // 3) First visit -> show calm floating banner without blocking content
+    // 1) Returning visitor with saved choice -> enforce saved preference silently
+    // 2) Global Privacy Control (GPC) enabled -> silently respect Essential-only everywhere
+    // 3) Opt-out region (US, JP, SG, HK, TW, AU, NZ, CA outside QC, etc.) -> load GA4 by default without banner
+    // 4) Opt-in region (EEA, UK, CH, CA-QC, CN, KR, BR, IN, etc. or unknown fail-closed) -> block GA4 and show banner
     var initial = readSavedConsent();
     if (initial) {
       syncToggle(initial.analytics);
       if (initial.analytics) applyConsent(true, false);
-    } else if (navigator.globalPrivacyControl === true) {
+    } else if (isGpcEnabled()) {
       syncToggle(false);
+    } else if (IS_OPT_OUT_REGION) {
+      syncToggle(true);
+      applyConsent(true, false);
     } else {
+      syncToggle(false);
       showBanner();
     }
   })();

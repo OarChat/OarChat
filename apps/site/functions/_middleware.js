@@ -1,16 +1,13 @@
 /**
- * Cloudflare Pages Functions Middleware — AgentReady Markdown Content Negotiation
- *
- * When an AI agent requests any public HTML route with `Accept: text/markdown`
- * (and without prioritizing `text/html`), this edge middleware serves the exact
- * pre-rendered static `.md` twin from Astro's static build output along with:
- *   - Content-Type: text/markdown; charset=utf-8
- *   - Vary: Accept
- *   - x-markdown-tokens: <estimated LLM token count>
- *   - Content-Signal: ai-train=yes, search=yes, ai-input=yes
- *   - RFC 8288 Link discovery headers
- *
- * Human browsers (`Accept: text/html`) pass through directly to static HTML.
+ * Cloudflare Pages Functions Middleware:
+ *   1. AgentReady Markdown Content Negotiation (`Accept: text/markdown` -> static `.md` twin)
+ *   2. Regional Privacy Consent Mode (`data-consent-mode="opt-in" | "opt-out"`)
+ *      - Strict opt-in jurisdictions (EEA, UK, Switzerland, Quebec, China, South Korea, Brazil,
+ *        India, South Africa, Thailand, Turkey, Vietnam, Indonesia, Saudi Arabia, plus unknown/Tor
+ *        fail-closed) receive `opt-in`: GA4 stays blocked until explicit banner acceptance.
+ *      - Opt-out jurisdictions (US, Japan, Singapore, Hong Kong, Taiwan, Australia, New Zealand,
+ *        Canada outside Quebec, etc.) receive `opt-out`: GA4 (with IP anonymization and zero ad
+ *        signals) runs by default unless GPC is enabled or the visitor opts out in footer settings.
  */
 
 const NOINDEX_PREFIXES = [
@@ -27,6 +24,64 @@ const NOINDEX_PREFIXES = [
   '/zh/magic-link',
   '/zh/sso',
 ];
+
+// Countries requiring prior opt-in consent before loading GA4 analytics cookies.
+// Unknown / missing country codes and Tor (`T1`) / anonymous (`XX`) always fail closed to `opt-in`.
+export const STRICT_OPT_IN_COUNTRIES = new Set([
+  // EU 27
+  'AT', 'BE', 'BG', 'HR', 'CY', 'CZ', 'DK', 'EE', 'FI', 'FR', 'DE', 'GR', 'HU',
+  'IE', 'IT', 'LV', 'LT', 'LU', 'MT', 'NL', 'PL', 'PT', 'RO', 'SK', 'SI', 'ES', 'SE',
+  // EEA / EFTA + Switzerland
+  'IS', 'LI', 'NO', 'CH',
+  // UK, Gibraltar & Crown Dependencies (UK GDPR / PECR)
+  'GB', 'GI', 'GG', 'JE', 'IM',
+  // European microstates closely aligned with EEA/EU GDPR
+  'AD', 'MC', 'SM', 'VA',
+  // Non-EU strict opt-in / prior-consent privacy frameworks
+  'CN', // China (PIPL)
+  'KR', // South Korea (PIPA)
+  'BR', // Brazil (LGPD)
+  'IN', // India (DPDP Act)
+  'ZA', // South Africa (POPIA)
+  'TH', // Thailand (PDPA)
+  'TR', // Turkey (KVKK)
+  'VN', // Vietnam (Decree 13 PDPD)
+  'ID', // Indonesia (PDP Law)
+  'SA', // Saudi Arabia (PDPL)
+]);
+
+const ISO_COUNTRY_RE = /^[A-Z]{2}$/;
+
+/**
+ * Resolve whether a visitor requires prior opt-in consent (`opt-in`) or may default-collect
+ * analytics with notice + GPC + footer opt-out (`opt-out`).
+ * Always fails closed to `opt-in` when geo metadata is missing, unknown (`XX`), or Tor (`T1`).
+ */
+export function resolveConsentMode(cf, headers) {
+  if (cf && String(cf.isEUCountry) === '1') {
+    return 'opt-in';
+  }
+  const rawCountry =
+    (cf && typeof cf.country === 'string' && cf.country) ||
+    (headers && typeof headers.get === 'function' && headers.get('CF-IPCountry')) ||
+    '';
+  const country = rawCountry.trim().toUpperCase();
+
+  if (!ISO_COUNTRY_RE.test(country) || country === 'XX' || country === 'T1') {
+    return 'opt-in';
+  }
+  if (STRICT_OPT_IN_COUNTRIES.has(country)) {
+    return 'opt-in';
+  }
+  // Canada: federal PIPEDA is opt-out for standard analytics, but Quebec Law 25 requires opt-in.
+  if (country === 'CA') {
+    const region = (cf && typeof cf.regionCode === 'string' ? cf.regionCode : '').trim().toUpperCase();
+    if (!region || region === 'QC') {
+      return 'opt-in';
+    }
+  }
+  return 'opt-out';
+}
 
 const ROUTE_TO_MARKDOWN = new Map([
   ['/', '/index.md'],
@@ -139,5 +194,37 @@ export async function onRequest(context) {
   if (!updated.headers.has('Link')) {
     updated.headers.set('Link', `${DISCOVERY_LINK_HEADER}, <${mdPath}>; rel="alternate"; type="text/markdown"`);
   }
+
+  const contentType = (updated.headers.get('Content-Type') || '').toLowerCase();
+  if (response.status === 200 && contentType.includes('text/html')) {
+    const consentMode = resolveConsentMode(request.cf, request.headers);
+    updated.headers.set('X-OarChat-Consent-Mode', consentMode);
+    updated.headers.set('Cache-Control', 'private, max-age=0, must-revalidate');
+
+    if (consentMode === 'opt-out' && method === 'GET') {
+      if (typeof HTMLRewriter !== 'undefined') {
+        return new HTMLRewriter()
+          .on('html', {
+            element(el) {
+              el.setAttribute('data-consent-mode', 'opt-out');
+            },
+          })
+          .transform(updated);
+      }
+      // Fallback for non-Workers test harnesses (e.g. Node.js verify-seo.mjs)
+      const html = await updated.text();
+      const patched = html.replace(/<html\b([^>]*)>/i, (_match, attrs) =>
+        /\bdata-consent-mode=/i.test(attrs)
+          ? `<html${attrs.replace(/\bdata-consent-mode="[^"]*"/i, 'data-consent-mode="opt-out"')}>`
+          : `<html${attrs} data-consent-mode="opt-out">`,
+      );
+      updated.headers.delete('Content-Length');
+      return new Response(patched, {
+        status: updated.status,
+        headers: updated.headers,
+      });
+    }
+  }
+
   return updated;
 }

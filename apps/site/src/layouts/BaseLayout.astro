@@ -158,7 +158,7 @@ const isCurrent = (targetBase: string) => {
 ---
 
 <!doctype html>
-<html lang={localeMeta.htmlLang}>
+<html lang={localeMeta.htmlLang} data-consent-mode={noindex ? undefined : 'opt-in'}>
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
@@ -275,22 +275,43 @@ const isCurrent = (targetBase: string) => {
     {
       !noindex && gaMeasurementId && (
         <script is:inline>
-          // Google Consent Mode v2 default-denied bootstrap (zero network requests before opt-in)
-          window.dataLayer = window.dataLayer || [];
-          window.gtag =
-            window.gtag ||
-            function () {
-              window.dataLayer.push(arguments);
-            };
-          window.gtag('consent', 'default', {
-            analytics_storage: 'denied',
-            ad_storage: 'denied',
-            ad_user_data: 'denied',
-            ad_personalization: 'denied',
-            functionality_storage: 'granted',
-            security_storage: 'granted',
-            wait_for_update: 500,
-          });
+          // Google Consent Mode v2 regional bootstrap (fail-closed opt-in; default analytics in opt-out regions unless GPC or opted out)
+          (function () {
+            window.dataLayer = window.dataLayer || [];
+            window.gtag =
+              window.gtag ||
+              function () {
+                window.dataLayer.push(arguments);
+              };
+            var mode = document.documentElement.getAttribute('data-consent-mode') || 'opt-in';
+            var gpc = navigator.globalPrivacyControl === true;
+            var savedAnalytics = null;
+            try {
+              var raw = localStorage.getItem('oarchat-consent-v1');
+              if (raw) {
+                var parsed = JSON.parse(raw);
+                if (
+                  parsed &&
+                  parsed.v === 1 &&
+                  typeof parsed.analytics === 'boolean' &&
+                  (typeof parsed.ts !== 'number' || Date.now() - parsed.ts <= 180 * 24 * 60 * 60 * 1000)
+                ) {
+                  savedAnalytics = parsed.analytics;
+                }
+              }
+            } catch (_) {}
+            var defaultGrant =
+              savedAnalytics === true || (savedAnalytics === null && mode === 'opt-out' && !gpc);
+            window.gtag('consent', 'default', {
+              analytics_storage: defaultGrant ? 'granted' : 'denied',
+              ad_storage: 'denied',
+              ad_user_data: 'denied',
+              ad_personalization: 'denied',
+              functionality_storage: 'granted',
+              security_storage: 'granted',
+              wait_for_update: 500,
+            });
+          })();
         </script>
       )
     }
