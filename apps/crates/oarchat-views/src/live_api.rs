@@ -6754,6 +6754,10 @@ compact_items! {
         });
     }
     pub fn live_logout(store: ClientStore) {
+        if store.local_demo_active.get_untracked() {
+            store.exit_local_demo();
+            return;
+        }
         let (token, refresh, base_url, is_live) = (
             store.access_token.get_untracked(),
             store.refresh_token.get_untracked(),

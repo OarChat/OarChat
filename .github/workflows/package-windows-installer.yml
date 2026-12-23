@@ -1,0 +1,152 @@
+name: Package Windows Installer (.exe)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing GitHub Release tag (e.g. v1.0.2)'
+        required: true
+        type: string
+      attach_to_release:
+        description: 'Upload generated -setup.exe installers to the existing GitHub Release'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-windows-installer-${{ github.event.inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  build-installer:
+    name: Build Windows Setup (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: x86_64
+            os: windows-latest
+            win_arch: x86_64
+          - label: aarch64
+            os: windows-11-arm
+            win_arch: aarch64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Download release Windows archive (${{ matrix.win_arch }})
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.tag }}
+          WIN_ARCH: ${{ matrix.win_arch }}
+        run: |
+          $ver = $env:TAG.TrimStart('v')
+          $dlDir = Join-Path $env:RUNNER_TEMP 'win-zip'
+          $stageDir = Join-Path $env:RUNNER_TEMP 'win-extract'
+          New-Item -ItemType Directory -Force -Path $dlDir, $stageDir | Out-Null
+          $zipName = "OarChat-$ver-windows-$($env:WIN_ARCH).zip"
+          gh release download $env:TAG --repo $env:GITHUB_REPOSITORY --pattern $zipName --dir $dlDir
+          $zipPath = Join-Path $dlDir $zipName
+          if (-not (Test-Path $zipPath)) {
+            throw "Release $($env:TAG) does not contain $zipName"
+          }
+          Expand-Archive -Path $zipPath -DestinationPath $stageDir -Force
+          Get-ChildItem -Path (Join-Path $stageDir 'OarChat')
+
+      - name: Compile Quiet Precision Windows .exe installer (${{ matrix.win_arch }})
+        shell: pwsh
+        env:
+          TAG: ${{ github.event.inputs.tag }}
+          WIN_ARCH: ${{ matrix.win_arch }}
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          $ver = $env:TAG.TrimStart('v')
+          $appDir = Join-Path $env:RUNNER_TEMP 'win-extract\OarChat'
+          $exeDir = Join-Path $env:RUNNER_TEMP 'win-exe'
+          New-Item -ItemType Directory -Force -Path $exeDir | Out-Null
+          $exeOut = Join-Path $exeDir "OarChat-$ver-windows-$($env:WIN_ARCH)-setup.exe"
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/package_windows_exe.ps1 `
+            -AppDir $appDir `
+            -OutFile $exeOut `
+            -Version $ver `
+            -Arch $env:WIN_ARCH
+
+      - name: Smoke-test silent install & uninstall (${{ matrix.win_arch }})
+        shell: pwsh
+        env:
+          TAG: ${{ github.event.inputs.tag }}
+          WIN_ARCH: ${{ matrix.win_arch }}
+        run: |
+          $ver = $env:TAG.TrimStart('v')
+          $exePath = Join-Path $env:RUNNER_TEMP "win-exe\OarChat-$ver-windows-$($env:WIN_ARCH)-setup.exe"
+          $installDir = Join-Path $env:RUNNER_TEMP "oarchat-smoke-$($env:WIN_ARCH)"
+
+          Write-Host "Running silent install into $installDir ..."
+          $p = Start-Process -FilePath $exePath -ArgumentList "/VERYSILENT /CURRENTUSER /SUPPRESSMSGBOXES /NORESTART /DIR=`"$installDir`"" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Silent install failed with exit code $($p.ExitCode)" }
+
+          # Verify {app}\app\ isolation invariant (zero unins000.* inside {app}\app\)
+          foreach ($f in @('app\OarChat.exe', 'app\nsh\app.json', 'app\nsh\assets\nsh-updater.json', 'unins000.exe')) {
+            $full = Join-Path $installDir $f
+            if (-not (Test-Path $full)) { throw "Expected installed file missing: $full" }
+          }
+          $polluted = Get-ChildItem -Path (Join-Path $installDir 'app') -Filter 'unins*' -ErrorAction SilentlyContinue
+          if ($polluted) { throw "Delta isolation violated: found unins* inside {app}\app" }
+
+          # Verify oarchat:// protocol registration under HKCU
+          $protoCmd = (Get-ItemProperty -Path 'HKCU:\Software\Classes\oarchat\shell\open\command' -ErrorAction Stop).'(default)'
+          if ($protoCmd -notlike "*OarChat.exe*") { throw "Unexpected oarchat:// command: $protoCmd" }
+          Write-Host "Verified oarchat:// protocol registration: $protoCmd"
+
+          # Verify clean silent uninstall removes {app}\app and protocol key
+          $unins = Join-Path $installDir 'unins000.exe'
+          $u = Start-Process -FilePath $unins -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait -PassThru
+          if ($u.ExitCode -ne 0) { throw "Silent uninstall failed with exit code $($u.ExitCode)" }
+          Start-Sleep -Seconds 2
+          if (Test-Path (Join-Path $installDir 'app\OarChat.exe')) { throw "OarChat.exe remained after uninstall" }
+          if (Test-Path 'HKCU:\Software\Classes\oarchat') { throw "oarchat:// registry key remained after uninstall" }
+          Write-Host "Silent install, {app}\app isolation, oarchat:// protocol, and clean uninstall PASSED."
+
+      - name: Upload Windows .exe installer artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-setup-${{ matrix.win_arch }}
+          path: ${{ runner.temp }}/win-exe/OarChat-*-setup.exe
+          if-no-files-found: error
+
+  attach-release:
+    name: Attach Windows .exe Installers to Release
+    needs: build-installer
+    if: ${{ inputs.attach_to_release }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download built Windows .exe installers
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: windows-setup-*
+          path: dist/win-exe
+          merge-multiple: true
+
+      - name: Upload -setup.exe installers to existing GitHub Release (preserves signed latest.json)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+          ls -lh dist/win-exe/
+          gh release upload "${TAG}" dist/win-exe/OarChat-*-setup.exe \
+            --repo "${GITHUB_REPOSITORY}" \
+            --clobber

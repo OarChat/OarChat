@@ -4478,6 +4478,9 @@ compact_items! {
         });
     }
     pub fn load_local_draft(store: ClientStore, channel_id: Uuid) {
+        if store.local_demo_active.get_untracked() {
+            return;
+        }
         let uid = store.current_user_id.get_untracked();
         if uid.is_none() && !store.is_live_connected_untracked() { return; }
         let req_seq = next_cache_op_seq();

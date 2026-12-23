@@ -866,6 +866,51 @@ for (const [label, html] of [['EN', homeEnHtml], ['ZH', homeZhHtml]]) {
   }
 }
 
+// 7b. Windows native -setup.exe takes priority over updater .zip while portable .zip link stays .zip
+{
+  const winSetupRelease = [
+    {
+      tag_name: 'v1.0.3',
+      draft: false,
+      prerelease: false,
+      published_at: '2026-12-28T00:00:00Z',
+      assets: [
+        { name: 'OarChat-1.0.3-windows-x86_64.zip', browser_download_url: 'https://github.com/OarChat/OarChat/releases/download/v1.0.3/OarChat-1.0.3-windows-x86_64.zip', size: 40300000 },
+        { name: 'OarChat-1.0.3-windows-x86_64-setup.exe', browser_download_url: 'https://github.com/OarChat/OarChat/releases/download/v1.0.3/OarChat-1.0.3-windows-x86_64-setup.exe', size: 28200000 },
+        { name: 'OarChat-1.0.3-windows-aarch64.zip', browser_download_url: 'https://github.com/OarChat/OarChat/releases/download/v1.0.3/OarChat-1.0.3-windows-aarch64.zip', size: 38700000 },
+        { name: 'OarChat-1.0.3-windows-aarch64-setup.exe', browser_download_url: 'https://github.com/OarChat/OarChat/releases/download/v1.0.3/OarChat-1.0.3-windows-aarch64-setup.exe', size: 27100000 },
+      ],
+    },
+  ];
+  const dlDoc = await runDownloadScript(dlEnHtml, 'oarchat-gh-releases-v3', {
+    ua: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+    platform: 'Win32',
+    fetchPayload: winSetupRelease,
+  });
+  const heroHref = dlDoc.getElementById('dl-hero-primary-btn')?.getAttribute('href') || '';
+  const x64Href = dlDoc.querySelector('[data-dl-asset="windows-x64"]')?.getAttribute('href') || '';
+  const armHref = dlDoc.querySelector('[data-dl-asset="windows-arm64"]')?.getAttribute('href') || '';
+  const portableHref = dlDoc.querySelector('[data-dl-asset="windows-x64-portable"]')?.getAttribute('href') || '';
+  if (!heroHref.endsWith('OarChat-1.0.3-windows-x86_64-setup.exe') || !x64Href.endsWith('OarChat-1.0.3-windows-x86_64-setup.exe')) {
+    errors.push(`DownloadView Windows x64 must prefer -setup.exe over .zip (hero=${heroHref}, x64=${x64Href})`);
+  }
+  if (!armHref.endsWith('OarChat-1.0.3-windows-aarch64-setup.exe')) {
+    errors.push(`DownloadView Windows ARM64 must prefer -setup.exe over .zip (arm64=${armHref})`);
+  }
+  if (!portableHref.endsWith('OarChat-1.0.3-windows-x86_64.zip')) {
+    errors.push(`DownloadView Windows portable link must keep .zip (portable=${portableHref})`);
+  }
+  const homeDoc = await runDownloadScript(homeEnHtml, 'oarchat-gh-releases-v3', {
+    ua: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+    platform: 'Win32',
+    fetchPayload: winSetupRelease,
+  });
+  const homeWinHref = homeDoc.querySelector('[data-dl-asset="windows-x64"]')?.getAttribute('href') || '';
+  if (!homeWinHref.endsWith('OarChat-1.0.3-windows-x86_64-setup.exe')) {
+    errors.push(`DownloadSection Windows x64 must prefer -setup.exe over .zip (got=${homeWinHref})`);
+  }
+}
+
 // 8. IndexNow verification key file & GA4 Consent Mode v2 privacy gate
 {
   const indexNowKey = 'f66add886a22d33030605495ce3e8f79';
