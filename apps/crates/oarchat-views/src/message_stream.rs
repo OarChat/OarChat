@@ -42,12 +42,394 @@ struct MessageRowSnap {
     reply_to: Option<MessageQuoteItem>,
     body: String,
     attachments: Vec<crate::state::AttachmentItem>,
+    created_at_minute: i64,
     time_str: String,
     date_label: Option<String>,
     unread_divider: bool,
     collapsed_sender: bool,
     layout: (bool, bool, i32, MessageDensity),
     locale: oarchat_i18n::Locale,
+}
+
+#[derive(Clone)]
+struct MessageRowSnapRef(Arc<MessageRowSnap>);
+
+impl PartialEq for MessageRowSnapRef {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct RowLiveMeta {
+    stable_key: Uuid,
+    id: Uuid,
+    edited: bool,
+    pinned: bool,
+    saved: bool,
+    pending_outbox: bool,
+    can_quote: bool,
+    reply_count: u32,
+    sender_title: Option<String>,
+    sender_avatar_url: Option<String>,
+    reactions: Vec<crate::state::ReactionItem>,
+}
+
+#[derive(Clone)]
+struct RowLiveMetaRef(Arc<RowLiveMeta>);
+
+impl PartialEq for RowLiveMetaRef {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+    }
+}
+
+#[derive(Default)]
+struct StreamHoverState {
+    scrolling: bool,
+    scroll_gen: u64,
+    timer_running: bool,
+    last_scroll_y: Option<f32>,
+    consecutive_scrolls: u8,
+    active_row: Option<(Uuid, Signal<bool>, Signal<bool>)>,
+    pending_row: Option<(Uuid, Signal<bool>, Signal<bool>)>,
+    bar_dwell_gen: u64,
+    active_item: Option<(Uuid, Signal<bool>)>,
+    pending_item: Option<(Uuid, Signal<bool>)>,
+    active_card: Option<Signal<bool>>,
+    pending_card: Option<Signal<bool>>,
+    on_scroll_start: Option<Rc<dyn Fn()>>,
+    on_settle: Option<Rc<dyn Fn()>>,
+}
+
+/// Scroll-gated O(1) hover controller for the desktop message stream.
+///
+/// While idle (`!scrolling`), hover enters activate synchronously in 0ms so
+/// desktop pointer interactions and headless geometry tests see immediate hover
+/// bars. During active scroll bursts, hover bar mount/unmount thrashing is
+/// suppressed and (on `wasm32`) row pointer-events are transiently paused until
+/// scroll settles, eliminating `mousePoint()` forced layout storms.
+#[derive(Clone, Copy)]
+pub(crate) struct StreamHoverGate {
+    owner: nsh_core::prelude::Owner,
+    state: Stored<StreamHoverState>,
+    suppress_pointer: Signal<bool>,
+}
+
+impl StreamHoverGate {
+    pub(crate) fn new(owner: nsh_core::prelude::Owner) -> Self {
+        Self {
+            owner,
+            state: stored(StreamHoverState::default()),
+            suppress_pointer: signal(false),
+        }
+    }
+
+    pub(crate) fn set_on_settle(self, cb: Rc<dyn Fn()>) {
+        let _ = self.state.try_with(|st| {
+            st.on_settle = Some(cb);
+        });
+    }
+
+    pub(crate) fn set_on_scroll_start(self, cb: Rc<dyn Fn()>) {
+        let _ = self.state.try_with(|st| {
+            st.on_scroll_start = Some(cb);
+        });
+    }
+
+    #[inline]
+    pub(crate) fn is_scrolling(self) -> bool {
+        self.state.try_with(|st| st.scrolling).unwrap_or(false)
+    }
+
+    #[inline]
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) fn suppress_pointer_active(self) -> bool {
+        self.suppress_pointer.get()
+    }
+
+    pub(crate) fn reset_for_channel(self) {
+        let _ = self.state.try_with(|st| {
+            st.scrolling = false;
+            st.scroll_gen = st.scroll_gen.wrapping_add(1);
+            st.bar_dwell_gen = st.bar_dwell_gen.wrapping_add(1);
+            st.last_scroll_y = None;
+            st.consecutive_scrolls = 0;
+            if let Some((_, sig, bar_sig)) = st.active_row.take() {
+                sig.try_set(false);
+                bar_sig.try_set(false);
+            }
+            st.pending_row = None;
+            if let Some((_, sig)) = st.active_item.take() {
+                sig.try_set(false);
+            }
+            st.pending_item = None;
+            if let Some(sig) = st.active_card.take() {
+                sig.try_set(false);
+            }
+            st.pending_card = None;
+        });
+        if self.suppress_pointer.get_untracked() {
+            self.suppress_pointer.try_set(false);
+        }
+    }
+
+    pub(crate) fn on_scroll_offset(self, y: f32) {
+        let (should_arm, scroll_cb) = self
+            .state
+            .try_with(|st| {
+                let prev = st.last_scroll_y;
+                st.last_scroll_y = Some(y);
+                let Some(py) = prev else {
+                    return (false, None);
+                };
+                if (y - py).abs() <= 0.5 {
+                    return (false, None);
+                }
+                let entered_scroll = !st.scrolling;
+                st.scrolling = true;
+                st.scroll_gen = st.scroll_gen.wrapping_add(1);
+                st.bar_dwell_gen = st.bar_dwell_gen.wrapping_add(1);
+                st.consecutive_scrolls = st.consecutive_scrolls.saturating_add(1);
+                if let Some((_, sig, bar_sig)) = st.active_row.take() {
+                    sig.try_set(false);
+                    bar_sig.try_set(false);
+                }
+                if let Some((_, sig)) = st.active_item.take() {
+                    sig.try_set(false);
+                }
+                if let Some(sig) = st.active_card.take() {
+                    sig.try_set(false);
+                }
+                #[cfg(target_arch = "wasm32")]
+                if !self.suppress_pointer.get_untracked() {
+                    self.suppress_pointer.try_set(true);
+                }
+                let cb = entered_scroll.then(|| st.on_scroll_start.clone()).flatten();
+                if st.timer_running {
+                    (false, cb)
+                } else {
+                    st.timer_running = true;
+                    (true, cb)
+                }
+            })
+            .unwrap_or((false, None));
+        if let Some(cb) = scroll_cb {
+            cb();
+        }
+        if should_arm {
+            self.spawn_settle_loop();
+        }
+    }
+
+    fn finish_settle_inner(self) {
+        let on_settle = self
+            .state
+            .try_with(|st| {
+                st.scrolling = false;
+                st.consecutive_scrolls = 0;
+                if let Some((id, sig, bar_sig)) = st.pending_row.take() {
+                    let _ = sig.try_set(true);
+                    let _ = bar_sig.try_set(true);
+                    st.active_row = Some((id, sig, bar_sig));
+                }
+                if let Some((id, sig)) = st.pending_item.take() {
+                    let _ = sig.try_set(true);
+                    st.active_item = Some((id, sig));
+                }
+                if let Some(sig) = st.pending_card.take() {
+                    let _ = sig.try_set(true);
+                    st.active_card = Some(sig);
+                }
+                st.on_settle.clone()
+            })
+            .flatten();
+        if self.suppress_pointer.get_untracked() {
+            self.suppress_pointer.try_set(false);
+        }
+        if let Some(cb) = on_settle {
+            cb();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn on_scroll_end(self) {
+        let was_active = self
+            .state
+            .try_with(|st| st.scrolling || st.consecutive_scrolls > 0)
+            .unwrap_or(false);
+        if was_active || self.suppress_pointer.get_untracked() {
+            self.finish_settle_inner();
+        }
+    }
+
+    fn spawn_settle_loop(self) {
+        self.owner.run(|| {
+            drop(nsh_core::prelude::spawn(async move {
+                loop {
+                    let Some(gen_before) = self.state.try_with(|st| st.scroll_gen) else {
+                        return;
+                    };
+                    nsh_core::prelude::timer(std::time::Duration::from_millis(200)).await;
+                    let settled = self.state.try_with(|st| {
+                        if st.scroll_gen != gen_before {
+                            false
+                        } else {
+                            st.timer_running = false;
+                            true
+                        }
+                    });
+                    match settled {
+                        Some(true) => {
+                            self.finish_settle_inner();
+                            return;
+                        }
+                        Some(false) => continue,
+                        None => return,
+                    }
+                }
+            }));
+        });
+    }
+
+    pub(crate) fn enter_row_with_bar(self, id: Uuid, sig: Signal<bool>, bar_sig: Signal<bool>) {
+        #[allow(unused_variables)]
+        let dwell_gen = self
+            .state
+            .try_with(|st| {
+                if st.scrolling {
+                    st.pending_row = Some((id, sig, bar_sig));
+                    return None;
+                }
+                st.pending_row = None;
+                st.bar_dwell_gen = st.bar_dwell_gen.wrapping_add(1);
+                let my_gen = st.bar_dwell_gen;
+                if let Some((prev_id, prev_sig, prev_bar)) = st.active_row.take()
+                    && prev_id != id
+                {
+                    prev_sig.try_set(false);
+                    prev_bar.try_set(false);
+                }
+                let _ = sig.try_set(true);
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let _ = bar_sig.try_set(true);
+                }
+                st.active_row = Some((id, sig, bar_sig));
+                Some(my_gen)
+            })
+            .flatten();
+        #[cfg(target_arch = "wasm32")]
+        if let Some(my_gen) = dwell_gen {
+            self.owner.run(|| {
+                drop(nsh_core::prelude::spawn(async move {
+                    nsh_core::prelude::timer(std::time::Duration::from_millis(45)).await;
+                    let should_show = self
+                        .state
+                        .try_with(|st| {
+                            !st.scrolling
+                                && st.bar_dwell_gen == my_gen
+                                && st.active_row.as_ref().is_some_and(|(aid, _, _)| *aid == id)
+                        })
+                        .unwrap_or(false);
+                    if should_show {
+                        let _ = bar_sig.try_set(true);
+                    }
+                }));
+            });
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enter_row(self, id: Uuid, sig: Signal<bool>) {
+        self.enter_row_with_bar(id, sig, sig);
+    }
+
+    pub(crate) fn leave_row_with_bar(self, id: Uuid, sig: Signal<bool>, bar_sig: Signal<bool>) {
+        let _ = self.state.try_with(|st| {
+            if st
+                .pending_row
+                .as_ref()
+                .is_some_and(|(pid, _, _)| *pid == id)
+            {
+                st.pending_row = None;
+            }
+            if st.active_row.as_ref().is_some_and(|(aid, _, _)| *aid == id) {
+                st.active_row = None;
+                st.bar_dwell_gen = st.bar_dwell_gen.wrapping_add(1);
+            }
+        });
+        let _ = sig.try_set(false);
+        let _ = bar_sig.try_set(false);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn leave_row(self, id: Uuid, sig: Signal<bool>) {
+        self.leave_row_with_bar(id, sig, sig);
+    }
+
+    pub(crate) fn enter_item(self, id: Uuid, sig: Signal<bool>) {
+        let _ = self.state.try_with(|st| {
+            if st.scrolling {
+                st.pending_item = Some((id, sig));
+                return;
+            }
+            st.pending_item = None;
+            if let Some((prev_id, prev_sig)) = st.active_item.take()
+                && prev_id != id
+            {
+                prev_sig.try_set(false);
+            }
+            let _ = sig.try_set(true);
+            st.active_item = Some((id, sig));
+        });
+    }
+
+    pub(crate) fn leave_item(self, id: Uuid, sig: Signal<bool>) {
+        let _ = self.state.try_with(|st| {
+            if st.pending_item.as_ref().is_some_and(|(pid, _)| *pid == id) {
+                st.pending_item = None;
+            }
+            if st.active_item.as_ref().is_some_and(|(aid, _)| *aid == id) {
+                st.active_item = None;
+            }
+        });
+        let _ = sig.try_set(false);
+    }
+
+    pub(crate) fn enter_card(self, sig: Signal<bool>) {
+        let _ = self.state.try_with(|st| {
+            if st.scrolling {
+                st.pending_card = Some(sig);
+                return;
+            }
+            st.pending_card = None;
+            if let Some(prev_sig) = st.active_card.take() {
+                prev_sig.try_set(false);
+            }
+            let _ = sig.try_set(true);
+            st.active_card = Some(sig);
+        });
+    }
+
+    pub(crate) fn leave_card(self, sig: Signal<bool>) {
+        let _ = self.state.try_with(|st| {
+            st.pending_card = None;
+            st.active_card = None;
+        });
+        let _ = sig.try_set(false);
+    }
+}
+
+#[inline]
+pub(crate) fn body_may_contain_url(body: &str) -> bool {
+    body.contains("://")
+        || body
+            .as_bytes()
+            .windows(4)
+            .any(|w| w.eq_ignore_ascii_case(b"www."))
 }
 
 fn extract_meeting_card_from_text(body: &str) -> Option<oarchat_protocol::models::MeetingCardDto> {
@@ -111,127 +493,147 @@ fn extract_meeting_card_from_text(body: &str) -> Option<oarchat_protocol::models
     None
 }
 
-pub(crate) fn render_meeting_card(
+fn render_meeting_card_view(
+    store: ClientStore,
+    stable_key: Uuid,
+    card: &oarchat_protocol::models::MeetingCardDto,
+    touch: bool,
+) -> View {
+    if !card.url.starts_with("https://") {
+        return view();
+    }
+    let prov_key = match card.provider.as_str() {
+        "google_meet" => "meetingCardProviderGoogleMeet",
+        "zoom" => "meetingCardProviderZoom",
+        "teams" => "meetingCardProviderTeams",
+        "jitsi" => "meetingCardProviderJitsi",
+        _ => "meetingCardProviderCustom",
+    };
+    let host = card.host_name.clone().unwrap_or_default();
+    let url_open = card.url.clone();
+    let join_h = if touch { 44.0 } else { 32.0 };
+    let join_btn = ui_pressable(&format!("meeting-card-join-{stable_key}"), move || {
+        let u = url_open.clone();
+        spawn(async move {
+            let _ = open_url(u).await;
+        });
+    })
+    .h(px(join_h))
+    .px(px(12.0))
+    .rounded(px(R::SM))
+    .bg(P::surface())
+    .border_1()
+    .border_color(P::selection_border())
+    .hover(|s| s.bg(P::subtle()))
+    .flex_row()
+    .items_center()
+    .gap(px(6.0))
+    .child(tide_icon(I::ExternalLink, 13.0, P::accent()))
+    .child(
+        ui_txt(
+            store.t("meetingCardJoinBtn"),
+            T::CAPTION,
+            FontWeight::SEMIBOLD,
+            P::accent(),
+        )
+        .line_height(px(18.0)),
+    );
+
+    let badge = view()
+        .px(px(8.0))
+        .py(px(2.0))
+        .rounded(px(R::FULL))
+        .bg(P::accent_soft())
+        .child(
+            ui_txt(
+                store.t(prov_key),
+                T::MICRO,
+                FontWeight::SEMIBOLD,
+                P::accent(),
+            )
+            .line_height(px(15.0)),
+        );
+    let icon_box = view()
+        .w(px(36.0))
+        .h(px(36.0))
+        .rounded(px(R::SM))
+        .bg(P::subtle())
+        .border_1()
+        .border_color(P::line())
+        .items_center()
+        .justify_center()
+        .child(tide_icon(I::Video, 17.0, P::ink2()));
+    let info = ui_col(3.0)
+        .flex_1()
+        .min_w(px(0.0))
+        .child(ui_row(8.0).items_center().child(badge))
+        .child(
+            ui_txt(card.title.clone(), 14.5, FontWeight::SEMIBOLD, P::ink())
+                .line_height(px(21.0))
+                .truncate(),
+        )
+        .child(
+            text(host)
+                .text_size(px(T::CAPTION))
+                .line_height(px(17.0))
+                .text_color(P::ink3())
+                .truncate(),
+        );
+
+    view()
+        .test_id(&format!("meeting-card-{stable_key}"))
+        .mt(px(6.0))
+        .max_w(px(460.0))
+        .w_full()
+        .p(px(12.0))
+        .rounded(px(R::MD))
+        .bg(P::surface())
+        .border_1()
+        .border_color(P::line())
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(
+            ui_row(12.0)
+                .flex_1()
+                .min_w(px(180.0))
+                .items_center()
+                .child(icon_box)
+                .child(info),
+        )
+        .child(join_btn)
+}
+
+pub(crate) fn render_meeting_card_el(
     store: ClientStore,
     stable_key: Uuid,
     body: &str,
     touch: bool,
-) -> View {
-    let body_owned = body.to_string();
-    view().w_full().child(dynamic(move || {
-        let card = store
-            .meeting_cards
-            .with(|m| m.get(&stable_key).cloned())
-            .or_else(|| extract_meeting_card_from_text(&body_owned));
-        let Some(card) = card else {
-            return view();
-        };
-        if !card.url.starts_with("https://") {
-            return view();
-        }
-        let prov_key = match card.provider.as_str() {
-            "google_meet" => "meetingCardProviderGoogleMeet",
-            "zoom" => "meetingCardProviderZoom",
-            "teams" => "meetingCardProviderTeams",
-            "jitsi" => "meetingCardProviderJitsi",
-            _ => "meetingCardProviderCustom",
-        };
-        let host = card.host_name.clone().unwrap_or_default();
-        let url_open = card.url.clone();
-        let join_h = if touch { 44.0 } else { 32.0 };
-        let join_btn = ui_pressable(&format!("meeting-card-join-{stable_key}"), move || {
-            let u = url_open.clone();
-            spawn(async move {
-                let _ = open_url(u).await;
-            });
-        })
-        .h(px(join_h))
-        .px(px(12.0))
-        .rounded(px(R::SM))
-        .bg(P::surface())
-        .border_1()
-        .border_color(P::selection_border())
-        .hover(|s| s.bg(P::subtle()))
-        .flex_row()
-        .items_center()
-        .gap(px(6.0))
-        .child(tide_icon(I::ExternalLink, 13.0, P::accent()))
-        .child(
-            ui_txt(
-                store.t("meetingCardJoinBtn"),
-                T::CAPTION,
-                FontWeight::SEMIBOLD,
-                P::accent(),
-            )
-            .line_height(px(18.0)),
-        );
-
-        let badge = view()
-            .px(px(8.0))
-            .py(px(2.0))
-            .rounded(px(R::FULL))
-            .bg(P::accent_soft())
-            .child(
-                ui_txt(
-                    store.t(prov_key),
-                    T::MICRO,
-                    FontWeight::SEMIBOLD,
-                    P::accent(),
-                )
-                .line_height(px(15.0)),
-            );
-        let icon_box = view()
-            .w(px(36.0))
-            .h(px(36.0))
-            .rounded(px(R::SM))
-            .bg(P::subtle())
-            .border_1()
-            .border_color(P::line())
-            .items_center()
-            .justify_center()
-            .child(tide_icon(I::Video, 17.0, P::ink2()));
-        let info = ui_col(3.0)
-            .flex_1()
-            .min_w(px(0.0))
-            .child(ui_row(8.0).items_center().child(badge))
-            .child(
-                ui_txt(card.title.clone(), 14.5, FontWeight::SEMIBOLD, P::ink())
-                    .line_height(px(21.0))
-                    .truncate(),
-            )
-            .child(
-                text(host)
-                    .text_size(px(T::CAPTION))
-                    .line_height(px(17.0))
-                    .text_color(P::ink3())
-                    .truncate(),
-            );
-
-        view()
-            .test_id(&format!("meeting-card-{stable_key}"))
-            .mt(px(6.0))
-            .max_w(px(460.0))
-            .w_full()
-            .p(px(12.0))
-            .rounded(px(R::MD))
-            .bg(P::surface())
-            .border_1()
-            .border_color(P::line())
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(px(12.0))
-            .child(
-                ui_row(12.0)
-                    .flex_1()
-                    .min_w(px(180.0))
-                    .items_center()
-                    .child(icon_box)
-                    .child(info),
-            )
-            .child(join_btn)
-    }))
+) -> impl IntoElement {
+    let text_card = extract_meeting_card_from_text(body);
+    let has_text_card = text_card.is_some();
+    when(
+        move || {
+            has_text_card
+                || (store.has_any_meeting_cards_memo.get()
+                    && store.meeting_cards.with(|m| m.contains_key(&stable_key)))
+        },
+        move || {
+            let fallback = text_card.clone();
+            dynamic(move || {
+                let card = store
+                    .meeting_cards
+                    .with(|m| m.get(&stable_key).cloned())
+                    .or_else(|| fallback.clone());
+                match card {
+                    Some(ref c) => render_meeting_card_view(store, stable_key, c, touch),
+                    None => view(),
+                }
+            })
+        },
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -714,7 +1116,9 @@ ms_fns! {
                 let mut out = Vec::with_capacity(8);
                 for (k, b) in unparsed {
                     out.push((k, build_cached_md(&b)));
-                    if perf.as_ref().map_or(4.0, |p| p.now() - t0) >= 3.5 {
+                    // Keep incremental parse slices <= 1.5ms so 240Hz (4.167ms)
+                    // frames retain >= 2.6ms headroom for layout, composite, and paint.
+                    if perf.as_ref().map_or(2.0, |p| p.now() - t0) >= 1.5 {
                         let urls: Vec<String> = if unfurl_links {
                             out.iter().flat_map(|(_, e)| e.preview_urls.iter().cloned()).collect()
                         } else {
@@ -754,47 +1158,91 @@ ms_fns! {
         }
     };
     pub(crate) fn bind_debounced_draft_prewarm(store: ClientStore, draft: Signal<String>) => {
-        let req_gen: Stored<u64> = stored(0);
+        let owner = nsh_core::prelude::Owner::current();
+        let state: Stored<(u64, bool)> = stored((0, false));
         effect(move || {
-            let text = draft.get();
-            let my_gen = req_gen.with(|g| {
-                *g = g.wrapping_add(1);
-                *g
+            let non_empty_in_bounds = draft.with(|text| {
+                let trimmed = text.trim();
+                !trimmed.is_empty() && text.len() <= 16 * 1024
             });
-            if text.trim().is_empty() || text.len() > 16 * 1024 {
-                return;
-            }
-            drop(nsh_core::prelude::spawn(async move {
-                nsh_core::prelude::timer(std::time::Duration::from_millis(200)).await;
-                if req_gen.try_with(|g| *g == my_gen) == Some(true) {
-                    prewarm_markdown_draft(store, &text);
+            let should_spawn = state.with(|(seq, running)| {
+                *seq = seq.wrapping_add(1);
+                if non_empty_in_bounds && !*running {
+                    *running = true;
+                    true
+                } else {
+                    false
                 }
-            }));
+            });
+            if should_spawn {
+                owner.run(|| {
+                    drop(nsh_core::prelude::spawn(async move {
+                        loop {
+                            let Some(my_seq) = state.try_with(|(seq, _)| *seq) else {
+                                return;
+                            };
+                            nsh_core::prelude::timer(std::time::Duration::from_millis(220)).await;
+                            let settled = state.try_with(|(cur, running)| {
+                                if *cur != my_seq {
+                                    false
+                                } else {
+                                    *running = false;
+                                    true
+                                }
+                            });
+                            match settled {
+                                Some(true) => {
+                                    let text = draft.get_untracked();
+                                    prewarm_markdown_draft(store, &text);
+                                    return;
+                                }
+                                Some(false) => continue,
+                                None => return,
+                            }
+                        }
+                    }));
+                });
+            }
         });
     };
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn render_parsed_message_body_ext(
+    fn render_cached_markdown_entry(
+        store: ClientStore, msg_id: Uuid, body: &str, entry: &CachedMarkdownEntry,
+        body_size: f32, body_lh: f32, text_scale: f32, has_at: bool,
+        can_toggle_tasks: bool, allow_select: bool, hover_gate: Option<StreamHoverGate>,
+    ) -> View => {
+        if let Some(ref j) = entry.content.jumbo_emoji {
+            let pt = j.resolve_font_size(body_size, text_scale);
+            let t = text(body.to_string()).text_size(px(pt)).line_height(px(pt * 1.25));
+            view().w_full().py(px(2.0)).child(if allow_select { t } else { t.select_none() })
+        } else {
+            render_markdown_blocks_ext_with_gate(
+                store, msg_id, &entry.content.blocks, body_size, body_lh, has_at,
+                Some(body), can_toggle_tasks, allow_select, hover_gate,
+            )
+        }
+    };
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_parsed_message_body_ext_with_gate(
         store: ClientStore, msg_id: Uuid, body: String, body_size: f32, body_lh: f32, text_scale: f32,
-        can_toggle_tasks: bool, allow_select: bool,
+        can_toggle_tasks: bool, allow_select: bool, hover_gate: Option<StreamHoverGate>,
     ) -> View => {
         let (key, has_at) = (ClientStore::markdown_content_key(&body), body.contains('@'));
-        if !store.parsed_markdown_cache.contains_key(&key) {
-            schedule_markdown_parse(store, vec![(key, body.clone())]);
+        // Fast path: immutable `body` already parsed -> render directly with zero
+        // `WatcherMap` signal registration, zero `computed`, zero `dynamic`, and zero extra wrapper div.
+        if let Some(entry) = store.parsed_markdown_cache.get_untracked(&key) {
+            return render_cached_markdown_entry(
+                store, msg_id, &body, &entry, body_size, body_lh, text_scale, has_at,
+                can_toggle_tasks, allow_select, hover_gate,
+            );
         }
+        schedule_markdown_parse(store, vec![(key, body.clone())]);
         let pm = computed(move || store.parsed_markdown_cache.watch(key));
         view().w_full().child(dynamic(move || match pm.get() {
-            Some(entry) => {
-                if let Some(ref j) = entry.content.jumbo_emoji {
-                    let pt = j.resolve_font_size(body_size, text_scale);
-                    let t = text(body.clone()).text_size(px(pt)).line_height(px(pt * 1.25));
-                    view().py(px(2.0)).child(if allow_select { t } else { t.select_none() })
-                } else {
-                    render_markdown_blocks_ext(
-                        store, msg_id, &entry.content.blocks, body_size, body_lh, has_at,
-                        Some(body.as_str()), can_toggle_tasks, allow_select,
-                    )
-                }
-            }
+            Some(entry) => render_cached_markdown_entry(
+                store, msg_id, &body, &entry, body_size, body_lh, text_scale, has_at,
+                can_toggle_tasks, allow_select, hover_gate,
+            ),
             None => {
                 let t = text(body.clone()).text_size(px(body_size)).line_height(px(body_lh)).text_color(P::ink());
                 view().child(if allow_select { t.select_text() } else { t.select_none() })
@@ -828,12 +1276,10 @@ ms_fns! {
             else { store.tr("nshQuotedMessageFallback") };
         let (q_sid, q_sn, q_sn2) = (quote.sender_id, sender.clone(), sender.clone());
         let q_av = computed(move || {
-            let (uid, mav) = store.member_index_memo.with(|idx| {
-                idx.resolve(q_sid, &q_sn)
-                    .map_or((None, None), |m| (Some(m.id), m.avatar_url.clone()))
-            });
-            let is_me = q_sid.is_some() && q_sid == store.current_user_id.get();
-            let raw = mav.or_else(|| is_me.then(|| store.current_user_avatar_url.get()).flatten());
+            let uid = store
+                .member_index_memo
+                .with(|idx| idx.resolve(q_sid, &q_sn).map(|m| m.id));
+            let raw = store.resolve_user_avatar_ref(q_sid, &q_sn, None);
             let on = uid.or(q_sid).map(|u| store.watch_user_online(u));
             (store.resolved_avatar_shared(raw.as_deref()), on)
         });
@@ -1073,6 +1519,7 @@ ms_fns! {
         // Resolve initial scroll target synchronously before frame 1 so Mobile push &
         // Desktop mount land directly at the bottom or last-read/unread position with zero jump.
         let stream_owner = nsh_core::prelude::Owner::current();
+        let hover_gate = StreamHoverGate::new(stream_owner);
         let mount_cid = store.active_channel_id.get_untracked();
         let mount_target = store
             .active_channel_messages_memo
@@ -1089,6 +1536,24 @@ ms_fns! {
         );
         let follow_state: Stored<ChatBottomFollowState> =
             stored(ChatBottomFollowState::new(mount_cid, mount_non_bottom));
+        hover_gate.set_on_settle(Rc::new(move || {
+            let cid = store.active_channel_id.get_untracked();
+            if cid.is_nil() {
+                return;
+            }
+            let sticking = follow_state
+                .try_with(|st| st.stick_active && st.scope == cid)
+                .unwrap_or(false);
+            if !sticking
+                && positioned_open.try_with(|p| *p)
+                    == Some(Some((cid, store.channel_open_seq.get_untracked())))
+                && store.show_scroll_to_bottom.get_untracked()
+                && let Some(Some((tc, mid))) = last_top_visible_msg.try_with(|v| *v)
+                && tc == cid
+            {
+                store.save_channel_scroll_anchor(cid, Some(mid));
+            }
+        }));
 
         effect(move || {
             let (cid, open_seq, msgs) = (
@@ -1096,12 +1561,22 @@ ms_fns! {
                 store.channel_open_seq.get(),
                 store.active_channel_messages_memo.get(),
             );
+            // Flush any deferred scroll anchor for the channel we are leaving before resetting.
+            if let Some((prev_cid, prev_mid)) = last_top_visible_msg.get()
+                && prev_cid != cid
+                && !prev_cid.is_nil()
+                && store.show_scroll_to_bottom.get_untracked()
+            {
+                store.save_channel_scroll_anchor(prev_cid, Some(prev_mid));
+            }
             if cid.is_nil() {
+                hover_gate.reset_for_channel();
                 follow_state.with(|st| st.reset_for_scope(Uuid::nil(), false));
                 return;
             }
             if msgs.is_empty() {
                 if positioned_open.get().is_some_and(|(pc, po)| pc != cid || po != open_seq) {
+                    hover_gate.reset_for_channel();
                     follow_state.with(|st| st.reset_for_scope(cid, false));
                 }
                 return;
@@ -1111,6 +1586,7 @@ ms_fns! {
             }
             positioned_open.replace(Some((cid, open_seq)));
             last_top_visible_msg.replace(None);
+            hover_gate.reset_for_channel();
             let target = resolve_initial_scroll_target(store, cid, &msgs);
             let non_bottom = !matches!(target, InitialScrollTarget::Bottom);
             follow_state.with(|st| st.reset_for_scope(cid, non_bottom));
@@ -1148,7 +1624,7 @@ ms_fns! {
             } else {
                 prev_anchor.replace(None);
             }
-            let (mut unparsed, mut urls, mut media, mut ths) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let (mut unparsed, mut urls, mut media, mut ths, mut av_fids) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
             sched_keys.with(|(sc, slp, slive, set)| {
                 if *sc != cid { (*sc, *slp, *slive) = (cid, lp_on, live); set.clear(); }
                 else if *slp != lp_on || *slive != live {
@@ -1157,6 +1633,26 @@ ms_fns! {
                     if became_ready { set.clear(); }
                 }
                 for m in &msgs[msgs.len().saturating_sub(80)..] {
+                    // Always inspect attachments and sender avatars independently of body text
+                    // deduplication; otherwise photo-only messages (all with `body == ""`) or
+                    // repeated captions skip every attachment after the first one.
+                    if live {
+                        if let Some(av_fid) = crate::state::parse_avatar_file_id(
+                            store
+                                .resolve_user_avatar_ref_untracked(
+                                    m.sender_id,
+                                    &m.sender_name,
+                                    m.sender_avatar_url.as_deref(),
+                                )
+                                .as_deref(),
+                        ) {
+                            av_fids.push(av_fid);
+                        }
+                        for att in &m.attachments {
+                            if att.mime.starts_with("image/") { media.push((att.id, "thumbnail", att.mime.clone())); }
+                            if let Some(ref th) = att.thumbhash && !th.is_empty() { ths.push((att.id, th.clone())); }
+                        }
+                    }
                     let k = ClientStore::markdown_content_key(&m.body);
                     if !set.insert(k) { continue; }
                     if let Some(cached) = store.parsed_markdown_cache.get_untracked(&k) {
@@ -1166,16 +1662,11 @@ ms_fns! {
                     } else {
                         unparsed.push((k, m.body.clone()));
                     }
-                    if live {
-                        for att in &m.attachments {
-                            if att.mime.starts_with("image/") { media.push((att.id, "thumbnail", att.mime.clone())); }
-                            if let Some(ref th) = att.thumbhash && !th.is_empty() { ths.push((att.id, th.clone())); }
-                        }
-                    }
                 }
             });
             schedule_markdown_parse_and_unfurl(store, unparsed, live && lp_on);
             for u in urls { crate::live_api_ext::unfurl_link(store, u); }
+            for av_fid in av_fids { crate::live_api::resolve_avatar_media_url(store, av_fid); }
             for (id, var, mime) in media { crate::live_api::resolve_file_media_url(store, id, var, &mime); }
             for (id, th) in ths { crate::live_api::decode_thumbhash_async(store, id, th); }
         });
@@ -1257,16 +1748,88 @@ ms_fns! {
         let mut vfeed = list(
             move || store.active_channel_messages_memo.with(|v| v.len()),
             move |pos| {
-                let cmid = computed(move || store.active_channel_messages_memo.with(|v| v.get(pos.index()).map(|m| m.id)));
+                let cached_live: Stored<Option<RowLiveMetaRef>> = stored(None);
+                let slot_live = computed(move || {
+                    let idx = pos.index();
+                    store.active_channel_messages_memo.with(|items| {
+                        let Some(msg) = items.get(idx) else {
+                            cached_live.replace(None);
+                            return None;
+                        };
+                        let sk = msg.stable_key();
+                        let can_quote = !msg.pending_outbox && msg.parent_id.is_none();
+                        if let Some(hit) = cached_live.with(|prev_opt| {
+                            let prev = prev_opt.as_ref()?;
+                            let p = &prev.0;
+                            (p.stable_key == sk
+                                && p.id == msg.id
+                                && p.edited == msg.edited
+                                && p.pinned == msg.pinned
+                                && p.saved == msg.saved
+                                && p.pending_outbox == msg.pending_outbox
+                                && p.can_quote == can_quote
+                                && p.reply_count == msg.reply_count
+                                && p.sender_title == msg.sender_title
+                                && p.sender_avatar_url == msg.sender_avatar_url
+                                && p.reactions == msg.reactions)
+                                .then(|| prev.clone())
+                        }) {
+                            return Some(hit);
+                        }
+                        let next = RowLiveMetaRef(Arc::new(RowLiveMeta {
+                            stable_key: sk,
+                            id: msg.id,
+                            edited: msg.edited,
+                            pinned: msg.pinned,
+                            saved: msg.saved,
+                            pending_outbox: msg.pending_outbox,
+                            can_quote,
+                            reply_count: msg.reply_count,
+                            sender_title: msg.sender_title.clone(),
+                            sender_avatar_url: msg.sender_avatar_url.clone(),
+                            reactions: msg.reactions.clone(),
+                        }));
+                        cached_live.replace(Some(next.clone()));
+                        Some(next)
+                    })
+                });
+                let cmid = computed(move || slot_live.with(|r| r.as_ref().map(|x| x.0.id)));
                 let emid = computed(move || cmid.get().filter(|&id| store.inline_editing_message_id.get() == Some(id)));
+                let cached_snap: Stored<Option<MessageRowSnapRef>> = stored(None);
                 let snap = computed(move || {
                     let (idx, layout, fu, loc) = (pos.index(), row_lkey.get(), store.first_unread_message_id.get(), store.locale.get());
                     store.active_channel_messages_memo.with(|items| {
-                        let msg = items.get(idx)?;
+                        let Some(msg) = items.get(idx) else {
+                            cached_snap.replace(None);
+                            return None;
+                        };
+                        let sk = msg.stable_key();
+                        let created_at_minute = msg.created_at.timestamp().div_euclid(60);
                         let (date_d, unr_d) = (idx == 0 || items[idx - 1].date_group != msg.date_group, fu == Some(msg.id));
                         let col_s = is_grouped_with_prev(store, items, idx, fu);
-                        Some(MessageRowSnap {
-                            stable_key: msg.stable_key(),
+                        if let Some(hit) = cached_snap.with(|prev_opt| {
+                            let prev = prev_opt.as_ref()?;
+                            let p = &prev.0;
+                            (p.stable_key == sk
+                                && p.channel_id == msg.channel_id
+                                && p.sender_id == msg.sender_id
+                                && p.is_webhook == msg.is_webhook
+                                && p.created_at_minute == created_at_minute
+                                && p.date_label.is_some() == date_d
+                                && p.unread_divider == unr_d
+                                && p.collapsed_sender == col_s
+                                && p.layout == layout
+                                && p.locale == loc
+                                && p.sender_name == msg.sender_name
+                                && p.body == msg.body
+                                && p.reply_to == msg.reply_to
+                                && p.attachments == msg.attachments)
+                                .then(|| prev.clone())
+                        }) {
+                            return Some(hit);
+                        }
+                        let next = MessageRowSnapRef(Arc::new(MessageRowSnap {
+                            stable_key: sk,
                             channel_id: msg.channel_id,
                             sender_id: msg.sender_id,
                             sender_name: msg.sender_name.clone(),
@@ -1274,13 +1837,16 @@ ms_fns! {
                             reply_to: msg.reply_to.clone(),
                             body: msg.body.clone(),
                             attachments: msg.attachments.clone(),
+                            created_at_minute,
                             time_str: oarchat_i18n::formatters::format_chat_time(msg.created_at),
                             date_label: date_d.then(|| store.format_date_group(msg.created_at)),
                             unread_divider: unr_d,
                             collapsed_sender: col_s,
                             layout,
                             locale: loc,
-                        })
+                        }));
+                        cached_snap.replace(Some(next.clone()));
+                        Some(next)
                     })
                 });
                 let bottom_gap = computed(move || {
@@ -1297,11 +1863,15 @@ ms_fns! {
                 });
                 view().w_full().pb(move || px(bottom_gap.get())).flex_col()
                     .child(when(move || emid.get().is_none(), move || dynamic(move || {
-                        let Some(srow) = snap.get() else { return view(); };
+                        let Some(srow_ref) = snap.get() else { return view(); };
+                        let srow = &srow_ref.0;
+                        if srow.date_label.is_none() && !srow.unread_divider {
+                            return message_row(store, srow, cmid, slot_live, hover_gate);
+                        }
                         let mut c = view().w_full().flex_col();
                         if let Some(ref dl) = srow.date_label { c = c.child(date_divider(dl)); }
                         if srow.unread_divider { c = c.child(unread_divider(store)); }
-                        c.child(message_row(store, srow, cmid, pos))
+                        c.child(message_row(store, srow, cmid, slot_live, hover_gate))
                     })))
                     .child(when(move || emid.get().is_some(), move || {
                         let Some(mid) = emid.get_untracked() else { return view(); };
@@ -1333,6 +1903,7 @@ ms_fns! {
                 last_top_visible_msg.replace(Some((cid, mid)));
                 let sticking = follow_state.with(|st| st.stick_active && st.scope == cid);
                 if !sticking
+                    && !hover_gate.is_scrolling()
                     && positioned_open.get() == Some((cid, store.channel_open_seq.get_untracked()))
                     && store.show_scroll_to_bottom.get_untracked()
                 {
@@ -1341,13 +1912,24 @@ ms_fns! {
             }
         })
         .on_prefetch(move |range: &std::ops::RangeInclusive<usize>| {
-            let (live, mut unparsed, mut pf) = (store.is_live_connected_untracked(), Vec::new(), Vec::new());
+            let (live, mut unparsed, mut pf, mut avs) = (store.is_live_connected_untracked(), Vec::new(), Vec::new(), Vec::new());
             store.active_channel_messages_memo.with_untracked(|items| {
                 for idx in range.clone() {
                     if let Some(m) = items.get(idx) {
                         let k = ClientStore::markdown_content_key(&m.body);
-                        if !store.parsed_markdown_cache.contains_key(&k) { unparsed.push((k, m.body.clone())); }
+                        if !store.parsed_markdown_cache.contains_key_untracked(&k) { unparsed.push((k, m.body.clone())); }
                         if live {
+                            if let Some(av_fid) = crate::state::parse_avatar_file_id(
+                                store
+                                    .resolve_user_avatar_ref_untracked(
+                                        m.sender_id,
+                                        &m.sender_name,
+                                        m.sender_avatar_url.as_deref(),
+                                    )
+                                    .as_deref(),
+                            ) {
+                                avs.push(av_fid);
+                            }
                             for a in &m.attachments {
                                 if a.mime.starts_with("image/") { pf.push((a.id, "thumbnail", a.mime.clone(), a.thumbhash.clone())); }
                             }
@@ -1356,6 +1938,7 @@ ms_fns! {
                 }
             });
             schedule_markdown_parse(store, unparsed);
+            for av_fid in avs { crate::live_api::resolve_avatar_media_url(store, av_fid); }
             for (id, var, mime, th) in pf {
                 crate::live_api::resolve_file_media_url(store, id, var, &mime);
                 if let Some(th) = th && !th.is_empty() { crate::live_api::decode_thumbhash_async(store, id, th); }
@@ -1372,6 +1955,14 @@ ms_fns! {
             if follow_state.with(|st| st.on_scroll_end(cid)) {
                 list_ref.scroll_to_end(false);
             }
+            if !cid.is_nil()
+                && positioned_open.get() == Some((cid, store.channel_open_seq.get_untracked()))
+                && store.show_scroll_to_bottom.get_untracked()
+                && let Some((tc, mid)) = last_top_visible_msg.get()
+                && tc == cid
+            {
+                store.save_channel_scroll_anchor(cid, Some(mid));
+            }
         })
         .on_content_size_change(move |sz: &Size<Points>| {
             let cid = store.active_channel_id.get_untracked();
@@ -1380,20 +1971,25 @@ ms_fns! {
             }
         })
         .on_scroll(move |ev: &ScrollEvent| {
+            hover_gate.on_scroll_offset(ev.offset.y.0);
             let cid = store.active_channel_id.get_untracked();
             let settled = positioned_open.get() == Some((cid, store.channel_open_seq.get_untracked()));
             let (dist, suppress_up_ui) = follow_state.with(|st| st.on_scroll(cid, ev));
             let up = dist > 180.0;
             if !suppress_up_ui {
-                if store.show_scroll_to_bottom.get_untracked() != up { store.show_scroll_to_bottom.set(up); }
+                let prev_up = store.show_scroll_to_bottom.get_untracked();
+                if prev_up != up { store.show_scroll_to_bottom.set(up); }
                 if settled && !cid.is_nil() {
                     if up {
-                        if let Some((tc, mid)) = last_top_visible_msg.get()
+                        if (!prev_up || !hover_gate.is_scrolling())
+                            && let Some((tc, mid)) = last_top_visible_msg.get()
                             && tc == cid
                         {
                             store.save_channel_scroll_anchor(cid, Some(mid));
                         }
-                    } else if dist <= 120.0 {
+                    } else if dist <= 120.0
+                        && store.channel_scroll_anchors.with_untracked(|m| m.contains_key(&cid))
+                    {
                         store.save_channel_scroll_anchor(cid, None);
                     }
                 }
@@ -1401,7 +1997,9 @@ ms_fns! {
                 if store.show_scroll_to_bottom.get_untracked() {
                     store.show_scroll_to_bottom.set(false);
                 }
-                store.save_channel_scroll_anchor(cid, None);
+                if store.channel_scroll_anchors.with_untracked(|m| m.contains_key(&cid)) {
+                    store.save_channel_scroll_anchor(cid, None);
+                }
             }
             if dist <= 48.0 && store.unread_below_count.get_untracked() > 0 { store.unread_below_count.set(0); }
             if settled
@@ -1513,7 +2111,8 @@ ms_fns! {
         );
         let vf = store.viewport_flags_memo.get_untracked();
         let (ssz, touch) = (T::scaled([T::CHAT_SENDER_DESKTOP, T::CHAT_SENDER_MOBILE][p.is_touch as usize], p.text_scale), vf.is_touch_or_compact);
-        let (t_str, asz, av) = (oarchat_i18n::formatters::format_chat_time(msg.created_at), [32.0, 20.0][compact as usize], store.resolved_avatar_shared(msg.sender_avatar_url.as_deref()));
+        let live_edit_av = store.resolve_user_avatar_ref_untracked(msg.sender_id, &msg.sender_name, msg.sender_avatar_url.as_deref());
+        let (t_str, asz, av) = (oarchat_i18n::formatters::format_chat_time(msg.created_at), [32.0, 20.0][compact as usize], store.resolved_avatar_shared(live_edit_av.as_deref()));
         let ed_handle = crate::composer_editor::CompactEditorHandle::new();
         let ed = view().w_full().px(px(10.0)).py(px(6.0)).rounded(px(R::SM)).bg(P::surface())
             .border_1().border_color(P::line()).transition().focus_within(|s| s.border_color(P::accent()))
@@ -1527,6 +2126,7 @@ ms_fns! {
                 touch,
                 [38.0, 44.0][touch as usize],
                 180.0,
+                None,
                 Rc::new(move || {
                     store.inline_edit_composing.set(false);
                     store.commit_inline_edit();
@@ -1568,33 +2168,36 @@ ms_fns! {
     fn hover_icon_btn(id: &str, ic: I, tip: &'static str, s: ClientStore, cb: impl Fn() + 'static) -> View => {
         ui_pressable(id, cb).w(px(26.0)).h(px(26.0)).rounded(px(R::XS))
             .hover(|st| st.bg(row_hover_wash())).active(|st| st.opacity(1.0).bg(icon_btn_press_wash()))
-            .tooltip(oarchat_tooltip(move || SharedString::from(s.tr(tip))))
+            .tooltip(oarchat_tooltip(SharedString::from(s.t(tip))))
             .items_center().justify_center().child(tide_icon(ic, 14.0, P::ink2()))
     };
     fn hover_text_btn(id: &str, ic: I, lbl_key: &'static str, tip_key: &'static str, s: ClientStore, cb: impl Fn() + 'static) -> View => {
         ui_pressable(id, cb).h(px(24.0)).px(px(7.5)).rounded(px(6.0)).bg(P::subtle())
             .hover(|st| st.bg(icon_btn_press_wash())).active(|st| st.opacity(0.86))
-            .tooltip(oarchat_tooltip(move || SharedString::from(s.tr(tip_key))))
+            .tooltip(oarchat_tooltip(SharedString::from(s.t(tip_key))))
             .flex_row().items_center().gap(px(4.0))
             .child(tide_icon(ic, 14.0, P::ink()))
             .child(ui_txt(s.t(lbl_key), 12.0, FontWeight::SEMIBOLD, P::ink()).line_height(px(14.0)))
     };
-    fn render_reactions_bar(s: ClientStore, stable_key: Uuid, cmid: Memo<Option<Uuid>>, pos: Position, touch: bool) -> View => {
+    fn render_reactions_bar_live(
+        s: ClientStore,
+        stable_key: Uuid,
+        cmid: Memo<Option<Uuid>>,
+        slot_live: Memo<Option<RowLiveMetaRef>>,
+        touch: bool,
+    ) -> impl IntoElement => {
         let rx_memo = computed(move || {
-            let idx = pos.index();
-            let cur_mid = cmid.get().unwrap_or(stable_key);
-            let rxs = s.active_channel_messages_memo.with(|items| {
-                items.get(idx).filter(|m| m.stable_key() == stable_key)
-                    .or_else(|| items.iter().find(|m| m.stable_key() == stable_key || m.id == cur_mid))
-                    .map(|m| m.reactions.clone()).unwrap_or_default()
-            });
-            (cur_mid, rxs)
+            slot_live.with(|r| {
+                r.as_ref()
+                    .filter(|x| x.0.stable_key == stable_key)
+                    .map_or((stable_key, Vec::new()), |x| (x.0.id, x.0.reactions.clone()))
+            })
         });
-        view().w_full().child(dynamic(move || {
+        dynamic(move || {
             let (mid, rxs) = rx_memo.get();
             if rxs.is_empty() { return view().key("rx-empty"); }
             let ch = [26.0, 30.0][touch as usize];
-            let row = rxs.into_iter().fold(ui_row(6.0).key("rx-bar").flex_wrap().mt(px([6.0, 2.0][touch as usize])), |r, rx| {
+            let row = rxs.into_iter().fold(ui_row(6.0).key("rx-bar").w_full().flex_wrap().mt(px([6.0, 2.0][touch as usize])), |r, rx| {
                 let (em, ec, mine, cnt) = (rx.emoji.clone(), rx.emoji, rx.mine, rx.count);
                 let tid = format!("rx-{mid}-{em}");
                 let on_click = move || {
@@ -1629,31 +2232,33 @@ ms_fns! {
                     .flex_row().items_center().gap(px(2.0))
                     .child(tide_icon(I::Smile, 13.0, P::ink3())).child(tide_icon(I::Plus, 10.0, P::ink3()));
                 row.child(ui_pressable(&add_tid, add_cb).min_w(px(44.0)).min_h(px(44.0)).items_center().justify_center()
-                    .tooltip(oarchat_tooltip(move || SharedString::from(s.tr("addReactionTooltip")))).child(chip))
+                    .tooltip(oarchat_tooltip(SharedString::from(s.t("addReactionTooltip")))).child(chip))
             } else {
                 row.child(ui_pressable(&add_tid, add_cb).h(px(ch)).px(px(8.0)).rounded(px(R::FULL)).bg(P::subtle()).border_1().border_color(P::line())
                     .hover(|st| st.bg(P::paper2()).border_color(P::line_strong()))
-                    .tooltip(oarchat_tooltip(move || SharedString::from(s.tr("addReactionTooltip"))))
+                    .tooltip(oarchat_tooltip(SharedString::from(s.t("addReactionTooltip"))))
                     .flex_row().items_center().gap(px(2.0))
                     .child(tide_icon(I::Smile, 13.0, P::ink3())).child(tide_icon(I::Plus, 10.0, P::ink3())))
             }
-        }))
+        })
     };
-    fn render_sender_meta_row(s: ClientStore, row: &MessageRowSnap, cmid: Memo<Option<Uuid>>, pos: Position, ssz: f32) -> View => {
+    fn render_sender_meta_row(
+        s: ClientStore,
+        row: &MessageRowSnap,
+        slot_live: Memo<Option<RowLiveMetaRef>>,
+        ssz: f32,
+    ) -> impl IntoElement => {
         let (stable_key, sid, sname, webhook, time_str) = (row.stable_key, row.sender_id, row.sender_name.clone(), row.is_webhook, row.time_str.clone());
         let sn_m = sname.clone();
-        let flags = computed(move || {
-            let idx = pos.index();
-            let cur_mid = cmid.get().unwrap_or(stable_key);
-            let (ed, pin, sav, pend, st_opt) = s.active_channel_messages_memo.with(|items| {
-                items.get(idx).filter(|m| m.stable_key() == stable_key)
-                    .or_else(|| items.iter().find(|m| m.stable_key() == stable_key || m.id == cur_mid))
-                    .map_or((false, false, false, false, None), |m| (m.edited, m.pinned, m.saved, m.pending_outbox, m.sender_title.clone()))
-            });
-            (cur_mid, ed, pin, sav || s.saved_ids.with(|set| set.contains(&cur_mid)), pend, st_opt)
-        });
         let mstate = computed(move || {
-            let (cur_mid, ed, pin, sav, pend, st_m) = flags.get();
+            let (cur_mid, ed, pin, sav_m, pend, st_m) = slot_live.with(|r| {
+                r.as_ref()
+                    .filter(|x| x.0.stable_key == stable_key)
+                    .map_or((stable_key, false, false, false, false, None), |x| {
+                        (x.0.id, x.0.edited, x.0.pinned, x.0.saved, x.0.pending_outbox, x.0.sender_title.clone())
+                    })
+            });
+            let sav = sav_m || s.saved_ids.with(|set| set.contains(&cur_mid));
             if webhook { return (cur_mid, None, None, None, ed, pin, sav, pend); }
             let (unset, is_me) = (s.t("settingsAccountTitleUnset"), sid.is_some() && sid == s.current_user_id.get());
             let mm = s.member_index_memo.with(|idx| idx.resolve(sid, &sn_m).map(|m| {
@@ -1671,16 +2276,16 @@ ms_fns! {
                 .or_else(|| is_me.then(|| s.active_user_status().map(|(e, t, _)| (e, t))).flatten());
             (cur_mid, m_uid, r_title, r_stat, ed, pin, sav, pend)
         });
-        view().w_full().child(dynamic(move || {
+        dynamic(move || {
             let (mid, m_uid, r_title, r_stat, ed, pin, sav, pend) = mstate.get();
             let cn = sname.clone();
-            let mut nbtn = ui_row(0.0).test_id(&format!("msg-sender-name-{mid}"))
-                .child(ui_txt(sname.clone(), ssz, FontWeight::SEMIBOLD, P::ink()));
+            let mut nbtn = ui_txt(sname.clone(), ssz, FontWeight::SEMIBOLD, P::ink())
+                .test_id(&format!("msg-sender-name-{mid}"));
             if !webhook && m_uid.is_some() {
                 nbtn = nbtn.role(AccessibilityRole::Button).cursor_pointer().hover(|st| st.opacity(0.75))
                     .on_press(move |_: &()| s.open_member_profile(sid, &cn));
             }
-            let mut row = ui_row(6.0).flex_wrap().child(nbtn);
+            let mut row = ui_row(6.0).w_full().flex_wrap().child(nbtn);
             if webhook {
                 row = row.child(ui_row(3.0).test_id(&format!("msg-bot-badge-{mid}")).px(px(5.0)).py(px(1.5)).rounded(px(4.0))
                     .bg(P::accent_soft()).border_1().border_color(P::accent_border())
@@ -1695,9 +2300,15 @@ ms_fns! {
             if sav { row = row.child(tide_icon(I::Saved, 11.5, P::accent())); }
             if pend { row = row.child(text(s.t("nshPendingOutbox")).text_size(px(T::MICRO)).text_color(P::amber_text())); }
             row
-        }))
+        })
     };
-    fn message_row(store: ClientStore, msg: MessageRowSnap, cmid: Memo<Option<Uuid>>, pos: Position) -> View => {
+    fn message_row(
+        store: ClientStore,
+        msg: &MessageRowSnap,
+        cmid: Memo<Option<Uuid>>,
+        slot_live: Memo<Option<RowLiveMetaRef>>,
+        hover_gate: StreamHoverGate,
+    ) -> View => {
         let p = store.viewport.get_untracked();
         let (stable_key, collapsed_sender, compact) = (
             msg.stable_key,
@@ -1710,7 +2321,6 @@ ms_fns! {
         let (bsz, blh, touch) = (p.chat_body_size(), p.chat_line_height_px(), vf.is_touch_or_compact);
         let ssz = T::scaled([T::CHAT_SENDER_DESKTOP, T::CHAT_SENDER_MOBILE][p.is_touch as usize], p.text_scale);
         let time_str = msg.time_str.clone();
-        let quote_v = msg.reply_to.as_ref().map_or_else(view, |q| render_quoted_message_preview(store, msg.channel_id, q, touch));
 
         let mdk = ClientStore::markdown_content_key(&msg.body);
         let p_urls_init = store
@@ -1724,14 +2334,18 @@ ms_fns! {
             _ => false,
         };
         let allow_inline_select = !p.is_touch;
-        let body_inner = if msg.body.trim().is_empty() {
-            view()
+        let has_body = !msg.body.trim().is_empty();
+        let body_inner = if !has_body {
+            None
         } else if let Some(ref p_urls) = p_urls_init {
-            if has_no_atts && crate::link_preview::is_standalone_single_url_message(&msg.body, p_urls) {
+            Some(if has_no_atts && crate::link_preview::is_standalone_single_url_message(&msg.body, p_urls) {
                 crate::link_preview::render_compact_message_link_pill(store, p_urls[0].clone(), touch)
             } else {
-                render_parsed_message_body_ext(store, stable_key, msg.body.clone(), bsz, blh, p.text_scale, can_toggle_tasks, allow_inline_select)
-            }
+                render_parsed_message_body_ext_with_gate(
+                    store, stable_key, msg.body.clone(), bsz, blh, p.text_scale,
+                    can_toggle_tasks, allow_inline_select, Some(hover_gate),
+                )
+            })
         } else {
             let body_c = msg.body.clone();
             let body_u = msg.body.clone();
@@ -1744,11 +2358,11 @@ ms_fns! {
                     .then(|| entry.preview_urls[0].clone())
             });
             schedule_markdown_parse(store, vec![(mdk, body_c.clone())]);
-            view().w_full().child(dynamic(move || {
+            Some(view().w_full().child(dynamic(move || {
                 if let Some(url) = standalone_url.get() {
                     crate::link_preview::render_compact_message_link_pill(store, url, touch)
                 } else {
-                    render_parsed_message_body_ext(
+                    render_parsed_message_body_ext_with_gate(
                         store,
                         stable_key,
                         body_c.clone(),
@@ -1757,85 +2371,110 @@ ms_fns! {
                         p.text_scale,
                         can_toggle_tasks,
                         allow_inline_select,
+                        Some(hover_gate),
                     )
                 }
-            }))
-        };
-        let body_v = if allow_inline_select {
-            let row_owner = nsh_core::prelude::Owner::current();
-            let sel_excerpt = signal(String::new());
-            let chip_pressed: Stored<bool> = stored(false);
-            let clear_gen: Stored<u64> = stored(0);
-            let excerpt_chip = when(move || sel_excerpt.with(|t| !t.trim().is_empty()), move || {
-                ui_row(0.0).pt(px(4.0)).child(
-                    ui_pressable("msg-selection-quote-chip", move || {
-                        chip_pressed.replace(false);
-                        let t = sel_excerpt.get_untracked();
-                        if !t.trim().is_empty() {
-                            sel_excerpt.set(String::new());
-                            store.quote_excerpt_into_composer(&t);
-                            store.show_toast(store.tr("toastQuotedExcerpt"), OpsToastTone::Success);
-                        }
-                    }).on_press_down(move |_: &PressEvent| { chip_pressed.replace(true); })
-                      .on_press_up(move |_: &PressEvent| { chip_pressed.replace(false); })
-                      .min_h(px(26.0)).px(px(9.0)).rounded(px(R::SM))
-                      .bg(P::surface()).border_1().border_color(P::accent_border()).shadow_sm()
-                      .hover(|st| st.bg(P::accent_soft())).flex_row().items_center().gap(px(5.0))
-                      .child(tide_icon(I::Reply, 12.5, P::accent()))
-                      .child(ui_txt(store.t("freeCopyQuoteSelection"), T::MICRO, FontWeight::SEMIBOLD, P::accent()))
-                )
-            });
-            view().w_full().flex_col()
-                .child(
-                    view().w_full().selectable(true)
-                        .selection_menu(move || {
-                            vec![MenuItem::new(store.tr("freeCopyQuoteSelection")).on_select(move || {
-                                let t = sel_excerpt.get_untracked();
-                                if !t.trim().is_empty() {
-                                    sel_excerpt.set(String::new());
-                                    store.quote_excerpt_into_composer(&t);
-                                    store.show_toast(store.tr("toastQuotedExcerpt"), OpsToastTone::Success);
-                                }
-                            })]
-                        })
-                        .on_text_selection_change(move |ev: &TextSelectionEvent| {
-                            let t = ev.text.trim().to_string();
-                            let g = clear_gen.with(|c| { *c = c.wrapping_add(1); *c });
-                            if !t.is_empty() {
-                                if sel_excerpt.with_untracked(|cur| cur != &t) { sel_excerpt.set(t); }
-                            } else if !chip_pressed.get() {
-                                // Defer clearing briefly so clicking the external quote chip completes
-                                // `on_press` even though `mouseDown` clears native text selection first.
-                                row_owner.run(|| {
-                                    drop(nsh_core::prelude::spawn(async move {
-                                        nsh_core::prelude::timer(std::time::Duration::from_millis(160)).await;
-                                        if clear_gen.try_with(|c| *c == g) == Some(true)
-                                            && chip_pressed.try_with(|p| !*p) == Some(true)
-                                        {
-                                            sel_excerpt.try_set(String::new());
-                                        }
-                                    }));
-                                });
-                            }
-                        })
-                        .child(body_inner),
-                )
-                .child(excerpt_chip)
-        } else {
-            // Mobile touch standard (WeChat / Lark / Slack / Telegram): disable competing inline
-            // text selection inside chat stream so long-press cleanly opens MessageActionSheet,
-            // and offer dedicated FreeCopyDialog for partial text selection & quoting.
-            view().w_full().select_none().child(body_inner)
+            })))
         };
 
-        let rx_v = render_reactions_bar(store, stable_key, cmid, pos, touch);
-        let lp_v = if let Some(p_urls) = p_urls_init {
-            let standalone = has_no_atts
-                && crate::link_preview::is_standalone_single_url_message(&msg.body, &p_urls);
-            crate::link_preview::render_message_link_previews_for_urls_ext(
-                store, stable_key, p_urls, touch, standalone,
-            )
-        } else {
+        let mut col = ui_col(2.0).flex_1().min_w(px(0.0));
+        if !collapsed_sender {
+            col = col.child(render_sender_meta_row(store, msg, slot_live, ssz));
+        }
+        if let Some(ref q) = msg.reply_to {
+            col = col.child(render_quoted_message_preview(store, msg.channel_id, q, touch));
+        }
+        if let Some(body_inner) = body_inner {
+            if allow_inline_select {
+                let row_owner = nsh_core::prelude::Owner::current();
+                let sel_excerpt = signal(String::new());
+                let chip_pressed: Stored<bool> = stored(false);
+                let clear_gen: Stored<u64> = stored(0);
+                let excerpt_chip = when(move || sel_excerpt.with(|t| !t.trim().is_empty()), move || {
+                    ui_row(0.0).pt(px(2.0)).child(
+                        ui_pressable("msg-selection-quote-chip", move || {
+                            chip_pressed.replace(false);
+                            let t = sel_excerpt.get_untracked();
+                            if !t.trim().is_empty() {
+                                sel_excerpt.set(String::new());
+                                store.quote_excerpt_into_composer(&t);
+                                store.show_toast(store.tr("toastQuotedExcerpt"), OpsToastTone::Success);
+                            }
+                        }).on_press_down(move |_: &PressEvent| { chip_pressed.replace(true); })
+                          .on_press_up(move |_: &PressEvent| { chip_pressed.replace(false); })
+                          .min_h(px(26.0)).px(px(9.0)).rounded(px(R::SM))
+                          .bg(P::surface()).border_1().border_color(P::accent_border()).shadow_sm()
+                          .hover(|st| st.bg(P::accent_soft())).flex_row().items_center().gap(px(5.0))
+                          .child(tide_icon(I::Reply, 12.5, P::accent()))
+                          .child(ui_txt(store.t("freeCopyQuoteSelection"), T::MICRO, FontWeight::SEMIBOLD, P::accent()))
+                    )
+                });
+                col = col
+                    .child(
+                        body_inner
+                            .w_full()
+                            .selectable(true)
+                            .selection_menu(move || {
+                                vec![MenuItem::new(store.tr("freeCopyQuoteSelection")).on_select(move || {
+                                    let t = sel_excerpt.get_untracked();
+                                    if !t.trim().is_empty() {
+                                        sel_excerpt.set(String::new());
+                                        store.quote_excerpt_into_composer(&t);
+                                        store.show_toast(store.tr("toastQuotedExcerpt"), OpsToastTone::Success);
+                                    }
+                                })]
+                            })
+                            .on_text_selection_change(move |ev: &TextSelectionEvent| {
+                                let t = ev.text.trim().to_string();
+                                let g = clear_gen.with(|c| { *c = c.wrapping_add(1); *c });
+                                if !t.is_empty() {
+                                    if sel_excerpt.with_untracked(|cur| cur != &t) { sel_excerpt.set(t); }
+                                } else if !chip_pressed.get() {
+                                    // Defer clearing briefly so clicking the external quote chip completes
+                                    // `on_press` even though `mouseDown` clears native text selection first.
+                                    row_owner.run(|| {
+                                        drop(nsh_core::prelude::spawn(async move {
+                                            nsh_core::prelude::timer(std::time::Duration::from_millis(160)).await;
+                                            if clear_gen.try_with(|c| *c == g) == Some(true)
+                                                && chip_pressed.try_with(|p| !*p) == Some(true)
+                                            {
+                                                sel_excerpt.try_set(String::new());
+                                            }
+                                        }));
+                                    });
+                                }
+                            }),
+                    )
+                    .child(excerpt_chip);
+            } else {
+                // Mobile touch standard (WeChat / Lark / Slack / Telegram): disable competing inline
+                // text selection inside chat stream so long-press cleanly opens MessageActionSheet,
+                // and offer dedicated FreeCopyDialog for partial text selection & quoting.
+                col = col.child(body_inner.select_none());
+            }
+        }
+        col = col.child(render_meeting_card_el(store, stable_key, &msg.body, touch));
+        if !msg.attachments.is_empty() {
+            col = col.child(crate::attachments::render_message_attachments_with_origin(
+                store,
+                &msg.attachments,
+                touch,
+                Some(crate::state::PreviewOrigin {
+                    channel_id: msg.channel_id,
+                    message_id: cur_id(),
+                    parent_id: None,
+                }),
+            ));
+        }
+        if let Some(p_urls) = p_urls_init {
+            if !p_urls.is_empty() {
+                let standalone = has_no_atts
+                    && crate::link_preview::is_standalone_single_url_message(&msg.body, &p_urls);
+                col = col.child(crate::link_preview::render_message_link_previews_for_urls_ext(
+                    store, stable_key, p_urls, touch, standalone,
+                ));
+            }
+        } else if body_may_contain_url(&msg.body) {
             let body_lp = msg.body.clone();
             let lp_memo = computed(move || {
                 let entry = store.parsed_markdown_cache.watch(mdk)?;
@@ -1847,81 +2486,88 @@ ms_fns! {
                     && crate::link_preview::is_standalone_single_url_message(&body_lp, &urls);
                 Some((urls, standalone))
             });
-            view().w_full().child(dynamic(move || {
-                let Some((urls, standalone)) = lp_memo.get() else {
-                    return view();
-                };
-                crate::link_preview::render_message_link_previews_for_urls_ext(
-                    store, stable_key, urls, touch, standalone,
-                )
-            }))
-        };
-        let rc_memo = computed(move || {
-            let idx = pos.index();
-            let cur_mid = cmid.get().unwrap_or(stable_key);
-            let cnt = store.active_channel_messages_memo.with(|items| {
-                items.get(idx).filter(|m| m.stable_key() == stable_key)
-                    .or_else(|| items.iter().find(|m| m.stable_key() == stable_key || m.id == cur_mid))
-                    .map_or(0, |m| m.reply_count)
-            });
-            (cur_mid, cnt)
-        });
-        let thread_pill = view().w_full().child(dynamic(move || {
-            let (mid, c) = rc_memo.get();
-            if c == 0 { return view(); }
-            let tid = format!("thread-open-{mid}");
-            let pill = if touch {
-                let inner = view().h(px(34.0)).px(px(10.0)).rounded(px(R::SM)).bg(P::subtle()).border_1().border_color(P::line())
-                    .flex_row().items_center().gap(px(6.0))
-                    .child(tide_icon(I::Threads, 13.0, P::accent()))
-                    .child(ui_txt(store.tr_plural("replyCount", c as i64, &[]), T::CAPTION, FontWeight::SEMIBOLD, P::accent()))
-                    .child(text(store.t("nshThreadExpandHint")).text_size(px(T::CAPTION)).text_color(P::ink3()));
-                ui_pressable(&tid, move || store.open_thread(cur_id())).min_h(px(44.0)).items_center().child(inner)
-            } else {
-                ui_pressable(&tid, move || store.open_thread(cur_id()))
-                    .h(px(28.0)).px(px(10.0)).rounded(px(R::SM)).bg(P::subtle()).border_1().border_color(P::line())
-                    .hover(|s| s.bg(P::surface()).border_color(P::line_strong())).flex_row().items_center().gap(px(6.0))
-                    .child(tide_icon(I::Threads, 13.0, P::accent()))
-                    .child(ui_txt(store.tr_plural("replyCount", c as i64, &[]), T::CAPTION, FontWeight::SEMIBOLD, P::accent()))
-                    .child(text(store.t("nshThreadExpandHint")).text_size(px(T::CAPTION)).text_color(P::ink3()))
-            };
-            ui_row(0.0).mt(px([6.0, 2.0][touch as usize])).child(pill)
-        }));
-        let att_v = crate::attachments::render_message_attachments_with_origin(
-            store,
-            &msg.attachments,
-            touch,
-            Some(crate::state::PreviewOrigin {
-                channel_id: msg.channel_id,
-                message_id: cur_id(),
-                parent_id: None,
-            }),
-        );
-        let meet_v = render_meeting_card(store, stable_key, &msg.body, touch);
+            col = col.child(when(
+                move || lp_memo.with(Option::is_some),
+                move || {
+                    dynamic(move || {
+                        let Some((urls, standalone)) = lp_memo.get() else {
+                            return view();
+                        };
+                        crate::link_preview::render_message_link_previews_for_urls_ext(
+                            store, stable_key, urls, touch, standalone,
+                        )
+                    })
+                },
+            ));
+        }
+        col = col
+            .child(when(
+                move || {
+                    slot_live.with(|r| {
+                        r.as_ref()
+                            .is_some_and(|x| x.0.stable_key == stable_key && !x.0.reactions.is_empty())
+                    })
+                },
+                move || render_reactions_bar_live(store, stable_key, cmid, slot_live, touch),
+            ))
+            .child(when(
+                move || {
+                    slot_live.with(|r| {
+                        r.as_ref()
+                            .is_some_and(|x| x.0.stable_key == stable_key && x.0.reply_count > 0)
+                    })
+                },
+                move || {
+                    let rc_memo = computed(move || {
+                        slot_live.with(|r| {
+                            r.as_ref()
+                                .filter(|x| x.0.stable_key == stable_key)
+                                .map_or((stable_key, 0), |x| (x.0.id, x.0.reply_count))
+                        })
+                    });
+                    dynamic(move || {
+                        let (mid, c) = rc_memo.get();
+                        if c == 0 { return view(); }
+                        let tid = format!("thread-open-{mid}");
+                        let pill = if touch {
+                            let inner = view().h(px(34.0)).px(px(10.0)).rounded(px(R::SM)).bg(P::subtle()).border_1().border_color(P::line())
+                                .flex_row().items_center().gap(px(6.0))
+                                .child(tide_icon(I::Threads, 13.0, P::accent()))
+                                .child(ui_txt(store.tr_plural("replyCount", c as i64, &[]), T::CAPTION, FontWeight::SEMIBOLD, P::accent()))
+                                .child(text(store.t("nshThreadExpandHint")).text_size(px(T::CAPTION)).text_color(P::ink3()));
+                            ui_pressable(&tid, move || store.open_thread(cur_id())).min_h(px(44.0)).items_center().child(inner)
+                        } else {
+                            ui_pressable(&tid, move || store.open_thread(cur_id()))
+                                .h(px(28.0)).px(px(10.0)).rounded(px(R::SM)).bg(P::subtle()).border_1().border_color(P::line())
+                                .hover(|s| s.bg(P::surface()).border_color(P::line_strong())).flex_row().items_center().gap(px(6.0))
+                                .child(tide_icon(I::Threads, 13.0, P::accent()))
+                                .child(ui_txt(store.tr_plural("replyCount", c as i64, &[]), T::CAPTION, FontWeight::SEMIBOLD, P::accent()))
+                                .child(text(store.t("nshThreadExpandHint")).text_size(px(T::CAPTION)).text_color(P::ink3()))
+                        };
+                        ui_row(0.0).w_full().mt(px([6.0, 2.0][touch as usize])).child(pill)
+                    })
+                },
+            ));
 
         let hov = signal(false);
+        let hov_bar = signal(false);
         let ctx_open = computed(move || {
             let mid = cmid.get().unwrap_or(stable_key);
             store.context_menu_message_id.get() == Some(mid)
         });
-        let hi = computed(move || {
+        let row_bg_kind = computed(move || {
             let mid = cmid.get().unwrap_or(stable_key);
-            store.highlighted_message_id.get() == Some(mid)
+            if store.highlighted_message_id.get() == Some(mid) {
+                3u8
+            } else if store.multi_select_ids.with(|s| s.contains(&mid)) {
+                2u8
+            } else if !p.is_touch && (hov.get() || ctx_open.get()) {
+                1u8
+            } else {
+                0u8
+            }
         });
-        let sel = computed(move || {
-            let mid = cmid.get().unwrap_or(stable_key);
-            store.multi_select_ids.with(|s| s.contains(&mid))
-        });
-        let is_pending = computed(move || {
-            let idx = pos.index();
-            let mid = cmid.get().unwrap_or(stable_key);
-            store.active_channel_messages_memo.with(|items| {
-                items.get(idx).filter(|m| m.stable_key() == stable_key)
-                    .or_else(|| items.iter().find(|m| m.stable_key() == stable_key || m.id == mid))
-                    .is_some_and(|m| m.pending_outbox)
-            })
-        });
-        let act_hov = computed(move || !p.is_touch && (hov.get() || ctx_open.get()));
+        let show_hover_bar = computed(move || !p.is_touch && (hov_bar.get() || ctx_open.get()));
 
         let compact_hover_bar = vf.is_compact_shell;
         let row_px = [8.0_f32, 6.0][compact_hover_bar as usize];
@@ -1929,76 +2575,60 @@ ms_fns! {
         let row_min_h = if collapsed_sender || compact { 24.0_f32 } else { 40.0 };
         let hover_right = row_px + 4.0;
 
-        let hover_bar = when(move || act_hov.get(), move || {
-            let can_quote_m = computed(move || {
-                let idx = pos.index();
-                let mid = cmid.get().unwrap_or(stable_key);
-                let ok = store.active_channel_messages_memo.with(|items| {
-                    items.get(idx).filter(|m| m.stable_key() == stable_key)
-                        .or_else(|| items.iter().find(|m| m.stable_key() == stable_key || m.id == mid))
-                        .is_some_and(|m| !m.pending_outbox && m.parent_id.is_none())
-                });
-                (mid, ok)
-            });
-            let mid_now = cur_id();
-            let server_actions_left = when(move || !is_pending.get(), move || {
-                if compact_hover_bar {
-                    ui_row(2.0)
-                        .child(hover_emoji_btn(store, stable_key, cmid, "👍"))
-                        .child(hover_icon_btn("hover-emoji-picker", I::Smile, "addReactionTooltip", store, move || open_emoji_for_msg(store, cur_id())))
-                        .child(view().w(px(1.0)).h(px(15.0)).mx(px(3.0)).bg(P::line()))
-                } else {
-                    ui_row(2.0)
-                        .child(hover_emoji_btn(store, stable_key, cmid, "👍"))
-                        .child(hover_emoji_btn(store, stable_key, cmid, "❤️"))
-                        .child(hover_emoji_btn(store, stable_key, cmid, "👀"))
-                        .child(hover_icon_btn("hover-emoji-picker", I::Smile, "addReactionTooltip", store, move || open_emoji_for_msg(store, cur_id())))
-                        .child(view().w(px(1.0)).h(px(15.0)).mx(px(3.0)).bg(P::line()))
-                }
-            });
-            let server_actions_right = when(move || !is_pending.get(), move || {
-                let thread_btn = if compact_hover_bar {
-                    hover_icon_btn(&format!("hover-thread-{mid_now}"), I::Threads, "replyInThread", store, move || store.open_thread(cur_id()))
-                } else {
-                    hover_text_btn(&format!("hover-thread-{mid_now}"), I::Threads, "railThreads", "replyInThread", store, move || store.open_thread(cur_id()))
-                };
-                ui_row(2.0)
-                    .child(thread_btn)
-                    .child(hover_icon_btn("hover-later", I::Bookmark, "nshCtxLater", store, move || store.toggle_later(cur_id())))
-            });
-            let bar = ui_row(2.0).test_id(&format!("hover-bar-{mid_now}"))
-                .h(px(30.0)).px(px(5.0)).rounded(px(9.0)).bg(P::active_pill()).border_1().border_color(P::line_strong()).shadow_sm()
-                .child(server_actions_left)
-                .child(dynamic(move || {
-                    let (qmid, can_quote) = can_quote_m.get();
-                    if !can_quote { return view(); }
-                    let on_quote = move || {
-                        let target_id = cur_id();
-                        if let Some(m) = store.messages.with_untracked(|all| all.iter().find(|m| m.id == target_id || m.stable_key() == stable_key).cloned()) {
-                            let _ = store.set_reply_target(&m);
-                        }
-                    };
+        let hover_bar = when(move || show_hover_bar.get(), move || {
+            let build_bar_row = move |mid_now: Uuid, pending: bool, can_quote: bool| {
+                let mut b = ui_row(2.0).test_id(&format!("hover-bar-{mid_now}"))
+                    .h(px(30.0)).px(px(5.0)).rounded(px(9.0)).bg(P::active_pill()).border_1().border_color(P::line_strong()).shadow_sm();
+                if !pending {
                     if compact_hover_bar {
-                        hover_icon_btn(
-                            &format!("quote-reply-{qmid}"),
-                            I::Reply,
-                            "quoteReplyInChannelTooltip",
-                            store,
-                            on_quote,
-                        )
+                        b = b
+                            .child(hover_emoji_btn(store, stable_key, cmid, "👍"))
+                            .child(hover_icon_btn("hover-emoji-picker", I::Smile, "addReactionTooltip", store, move || open_emoji_for_msg(store, cur_id())))
+                            .child(view().w(px(1.0)).h(px(15.0)).mx(px(3.0)).bg(P::line()));
                     } else {
-                        hover_text_btn(
-                            &format!("quote-reply-{qmid}"),
-                            I::Reply,
-                            "quoteActionLabel",
-                            "quoteReplyInChannelTooltip",
-                            store,
-                            on_quote,
-                        )
+                        b = b
+                            .child(hover_emoji_btn(store, stable_key, cmid, "👍"))
+                            .child(hover_emoji_btn(store, stable_key, cmid, "❤️"))
+                            .child(hover_emoji_btn(store, stable_key, cmid, "👀"))
+                            .child(hover_icon_btn("hover-emoji-picker", I::Smile, "addReactionTooltip", store, move || open_emoji_for_msg(store, cur_id())))
+                            .child(view().w(px(1.0)).h(px(15.0)).mx(px(3.0)).bg(P::line()));
                     }
-                }))
-                .child(server_actions_right)
-                .child(hover_icon_btn("hover-more", I::MoreHoriz, "mediaMoreActions", store, move || {
+                    if can_quote {
+                        let on_quote = move || {
+                            let target_id = cur_id();
+                            if let Some(m) = store.messages.with_untracked(|all| all.iter().find(|m| m.id == target_id || m.stable_key() == stable_key).cloned()) {
+                                let _ = store.set_reply_target(&m);
+                            }
+                        };
+                        b = b.child(if compact_hover_bar {
+                            hover_icon_btn(
+                                &format!("quote-reply-{mid_now}"),
+                                I::Reply,
+                                "quoteReplyInChannelTooltip",
+                                store,
+                                on_quote,
+                            )
+                        } else {
+                            hover_text_btn(
+                                &format!("quote-reply-{mid_now}"),
+                                I::Reply,
+                                "quoteActionLabel",
+                                "quoteReplyInChannelTooltip",
+                                store,
+                                on_quote,
+                            )
+                        });
+                    }
+                    let thread_btn = if compact_hover_bar {
+                        hover_icon_btn(&format!("hover-thread-{mid_now}"), I::Threads, "replyInThread", store, move || store.open_thread(cur_id()))
+                    } else {
+                        hover_text_btn(&format!("hover-thread-{mid_now}"), I::Threads, "railThreads", "replyInThread", store, move || store.open_thread(cur_id()))
+                    };
+                    b = b
+                        .child(thread_btn)
+                        .child(hover_icon_btn("hover-later", I::Bookmark, "nshCtxLater", store, move || store.toggle_later(cur_id())));
+                }
+                b.child(hover_icon_btn("hover-more", I::MoreHoriz, "mediaMoreActions", store, move || {
                     let mid = cur_id();
                     let next = if store.context_menu_message_id.get() == Some(mid) {
                         store.hover_menu_open.set(false);
@@ -2009,8 +2639,35 @@ ms_fns! {
                         Some(mid)
                     };
                     store.context_menu_message_id.set(next);
-                }));
-            let bar = enter_hover_bar(bar, p.reduce_motion);
+                }))
+            };
+            let (init_mid, init_pending, init_can_quote) = slot_live.with_untracked(|r| {
+                r.as_ref()
+                    .filter(|x| x.0.stable_key == stable_key)
+                    .map_or((stable_key, false, true), |x| {
+                        (x.0.id, x.0.pending_outbox, x.0.can_quote)
+                    })
+            });
+            let bar_view = if !init_pending {
+                // Fast path: 99.9% of messages are already server-confirmed -> flat view
+                // with zero reactive `computed` / `dynamic` wrapper overhead.
+                build_bar_row(init_mid, false, init_can_quote)
+            } else {
+                let bar_state = computed(move || {
+                    slot_live.with(|r| {
+                        r.as_ref()
+                            .filter(|x| x.0.stable_key == stable_key)
+                            .map_or((stable_key, false, true), |x| {
+                                (x.0.id, x.0.pending_outbox, x.0.can_quote)
+                            })
+                    })
+                });
+                view().child(dynamic(move || {
+                    let (mid_now, pending, can_quote) = bar_state.get();
+                    build_bar_row(mid_now, pending, can_quote)
+                }))
+            };
+            let bar = enter_hover_bar(bar_view, p.reduce_motion);
             if collapsed_sender {
                 view().absolute().top(px(0.0)).bottom(px(0.0)).right(px(hover_right))
                     .items_center().justify_center().child(bar)
@@ -2020,48 +2677,62 @@ ms_fns! {
         });
 
         let asz = [32.0, 20.0][compact as usize];
-        let meta_row = if collapsed_sender { view() } else { render_sender_meta_row(store, &msg, cmid, pos, ssz) };
-        let gutter = if collapsed_sender {
+        let gutter: AnyElement = if collapsed_sender {
             view().w(px(asz)).h(px(22.0)).flex_shrink_0().items_center().justify_center()
-                .child(when(move || act_hov.get(), move || {
+                .child(when(move || !p.is_touch && (hov.get() || ctx_open.get()), move || {
                     text(time_str.clone()).test_id(&format!("collapsed-time-{}", cur_id())).text_size(px(10.0)).tabular_nums().text_color(P::ink4())
-                }))
+                })).into_element()
         } else if msg.is_webhook {
-            view().flex_shrink_0().child(
-                view().w(px(asz)).h(px(asz)).rounded(px(R::MD)).bg(P::accent_soft()).border_1().border_color(P::accent_border())
-                    .items_center().justify_center().child(tide_icon(I::Bot, [17.0, 12.0][compact as usize], P::accent())),
-            )
+            view().flex_shrink_0().w(px(asz)).h(px(asz)).rounded(px(R::MD)).bg(P::accent_soft()).border_1().border_color(P::accent_border())
+                .items_center().justify_center().child(tide_icon(I::Bot, [17.0, 12.0][compact as usize], P::accent())).into_element()
         } else {
             let (asid, anm, anm2) = (msg.sender_id, msg.sender_name.clone(), msg.sender_name.clone());
+            let av_retried = stored(None::<Uuid>);
             let av_st = computed(move || {
-                let idx = pos.index();
-                let aurl = store.active_channel_messages_memo.with(|items| {
-                    items.get(idx).filter(|m| m.stable_key() == stable_key)
-                        .and_then(|m| m.sender_avatar_url.clone())
+                let aurl = slot_live.with(|r| {
+                    r.as_ref()
+                        .filter(|x| x.0.stable_key == stable_key)
+                        .and_then(|x| x.0.sender_avatar_url.clone())
                 });
-                let (uid, mav) = store.member_index_memo.with(|idx| {
-                    idx.resolve(asid, &anm).map_or((None, None), |m| (Some(m.id), m.avatar_url.clone()))
-                });
-                let is_me = asid.is_some() && asid == store.current_user_id.get();
-                let me_av = is_me.then(|| store.current_user_avatar_url.get()).flatten();
+                let uid = store
+                    .member_index_memo
+                    .with(|idx| idx.resolve(asid, &anm).map(|m| m.id));
+                let raw_av = store.resolve_user_avatar_ref(asid, &anm, aurl.as_deref());
+                let raw_fid = crate::state::parse_avatar_file_id(raw_av.as_deref());
                 let on = uid.or(asid).is_some_and(|u| store.watch_user_online(u));
-                (uid.is_some(), on, store.resolved_avatar_shared(aurl.as_deref().or(mav.as_deref()).or(me_av.as_deref())))
+                (uid.is_some(), on, raw_fid, store.resolved_avatar_shared(raw_av.as_deref()))
             });
-            view().flex_shrink_0().child(dynamic(move || {
-                let (has_m, on, rav) = av_st.get();
-                let av = tide_avatar_shared(&anm2, rav.as_ref(), asz, false, Some(on));
+            dynamic(move || {
+                let (has_m, on, raw_fid, rav) = av_st.get();
+                let on_err: Option<std::rc::Rc<dyn Fn()>> = raw_fid.map(|fid| {
+                    std::rc::Rc::new(move || {
+                        let already = av_retried.with(|r| {
+                            let same = *r == Some(fid);
+                            *r = Some(fid);
+                            same
+                        });
+                        if !already {
+                            store.evict_resolved_avatar_url(fid);
+                            crate::live_api::resolve_avatar_media_url_priority(store, fid, true);
+                        }
+                    }) as std::rc::Rc<dyn Fn()>
+                });
+                let av = oarchat_ui::tide_avatar_shared_recoverable(&anm2, rav.as_ref(), asz, false, Some(on), on_err);
                 if has_m {
                     let cn = anm2.clone();
-                    ui_pressable(&format!("msg-avatar-{}", cur_id()), move || store.open_member_profile(asid, &cn)).hover(|s| s.opacity(0.86)).child(av)
+                    ui_pressable(&format!("msg-avatar-{}", cur_id()), move || store.open_member_profile(asid, &cn))
+                        .flex_shrink_0()
+                        .hover(|s| s.opacity(0.86))
+                        .child(av)
                 } else {
-                    av
+                    av.flex_shrink_0()
                 }
-            }))
+            }).into_element()
         };
 
         let row_anchor = element_ref();
         let row_ctx_ov = when(
-            move || store.context_menu_message_id.get() == Some(cur_id()),
+            move || ctx_open.get(),
             move || {
                 let mid = cur_id();
                 let Some(m) = store
@@ -2073,24 +2744,37 @@ ms_fns! {
                 message_context_menu_overlay(store, &row_anchor, m).into_element()
             },
         );
-        let row_view = view().element_ref(&row_anchor).test_id(&format!("msg-row-{initial_mid}")).relative().w_full().min_h(px(row_min_h))
+        let row_rm = p.reduce_motion;
+        #[allow(unused_mut)]
+        let mut row_view = view().element_ref(&row_anchor).test_id(&format!("msg-row-{initial_mid}")).relative().w_full().min_h(px(row_min_h))
             .px(px(row_px)).py(px(row_py)).rounded(px(R::SM))
             .transition_colors()
-            .duration(move || M::duration(if hi.get() { M::HIGHLIGHT_MS } else { M::MICRO_MS }, store.viewport.get().reduce_motion))
+            .duration(M::duration(M::MICRO_MS, row_rm))
             .ease_out()
-            .bg(move || {
-                if hi.get() { P::amber_soft() } else if sel.get() { P::accent_soft() }
-                else if act_hov.get() { P::subtle() } else { P::transparent() }
+            .bg(move || match row_bg_kind.get() {
+                3 => P::amber_soft(),
+                2 => P::accent_soft(),
+                1 => P::subtle(),
+                _ => P::transparent(),
             })
             .flex_row().items_start().gap(px([11.0, 9.0][touch as usize]))
-            .on_mouse_enter(move |_: &MouseEvent| { if !store.viewport.with_untracked(|v| v.is_touch) { hov.set(true); } })
-            .on_mouse_leave(move |_: &MouseEvent| hov.set(false))
+            .on_mouse_enter(move |_: &MouseEvent| {
+                if !store.viewport.with_untracked(|v| v.is_touch) {
+                    hover_gate.enter_row_with_bar(stable_key, hov, hov_bar);
+                }
+            })
+            .on_mouse_leave(move |_: &MouseEvent| hover_gate.leave_row_with_bar(stable_key, hov, hov_bar))
             .on_context_menu(move |_: &ContextMenuEvent| {
                 store.hover_menu_open.set(true);
                 store.context_menu_message_id.set(Some(cur_id()));
             })
             .on_aux_click(move |ev: &AuxClickEvent| {
-                if ev.button == nsh_core::AuxClickButton::Middle && !is_pending.get_untracked() {
+                let pending = slot_live.with_untracked(|r| {
+                    r.as_ref()
+                        .filter(|x| x.0.stable_key == stable_key)
+                        .is_some_and(|x| x.0.pending_outbox)
+                });
+                if ev.button == nsh_core::AuxClickButton::Middle && !pending {
                     store.open_thread(cur_id());
                 }
             })
@@ -2101,9 +2785,19 @@ ms_fns! {
                 }
             })
             .child(gutter)
-            .child(ui_col(2.0).flex_1().min_w(px(0.0)).child(meta_row).child(quote_v).child(body_v).child(meet_v).child(att_v).child(lp_v).child(rx_v).child(thread_pill))
+            .child(col)
             .child(hover_bar)
             .child(row_ctx_ov);
+        #[cfg(target_arch = "wasm32")]
+        {
+            row_view = row_view.pointer_events(move || {
+                if hover_gate.suppress_pointer_active() {
+                    PointerEvents::None
+                } else {
+                    PointerEvents::Auto
+                }
+            });
+        }
         if p.is_touch {
             let swipe_x = animated_value(0.0);
             let swipe_pos: Stored<f32> = stored(0.0);
@@ -2606,6 +3300,13 @@ ms_fns! {
         s: ClientStore, msg_id: Uuid, nodes: &[InlineNode], st: InlineStyle,
         ctx: &MentionContext, spoiler_counter: &mut usize,
     ) -> View => {
+        if let [InlineNode::Text(plain)] = nodes
+            && !plain.contains('@')
+        {
+            let span = apply_inline_style(text(plain.clone()), st, false);
+            let span = if st.selectable { span.select_text() } else { span.select_none() };
+            return view().w_full().min_w(px(0.0)).child(span);
+        }
         let mut r = text("").text_size(px(st.font_size)).line_height(px(st.line_height))
             .text_color([P::ink(), P::ink2()][st.muted as usize]);
         r = if st.selectable { r.select_text() } else { r.select_none() };
@@ -2688,32 +3389,30 @@ ms_fns! {
         store: ClientStore, msg_id: Uuid, blocks: &[MarkdownBlock], body_size: f32, body_lh: f32,
         has_at: bool, raw_body: Option<&str>, can_toggle_tasks: bool, allow_select: bool,
     ) -> View => {
-        let ctx = if has_at { MentionContext::from_store(store) } else { MentionContext::empty() };
-        let mut ctrs = BlockCounters::new(allow_select);
-        render_blocks_inner(store, msg_id, blocks, body_size, body_lh, false, 0, 0, &ctx, raw_body, can_toggle_tasks, &mut ctrs)
+        render_markdown_blocks_ext_with_gate(
+            store, msg_id, blocks, body_size, body_lh, has_at, raw_body, can_toggle_tasks, allow_select, None,
+        )
     };
     #[allow(clippy::too_many_arguments)]
-    fn render_blocks_inner(
-        s: ClientStore, mid: Uuid, blocks: &[MarkdownBlock], bsz: f32, blh: f32,
-        muted: bool, list_depth: usize, nest_depth: usize, ctx: &MentionContext, raw_body: Option<&str>,
-        can_toggle_tasks: bool, ctrs: &mut BlockCounters,
+    fn render_markdown_blocks_ext_with_gate(
+        store: ClientStore, msg_id: Uuid, blocks: &[MarkdownBlock], body_size: f32, body_lh: f32,
+        has_at: bool, raw_body: Option<&str>, can_toggle_tasks: bool, allow_select: bool,
+        hover_gate: Option<StreamHoverGate>,
     ) -> View => {
-        if nest_depth >= MAX_RENDER_DEPTH {
-            let plain = flatten_blocks_plain_iter(blocks);
-            if plain.is_empty() {
-                return view();
-            }
-            let mut t = text(plain)
-                .text_size(px(bsz))
-                .line_height(px(blh))
-                .text_color([P::ink(), P::ink2()][muted as usize]);
-            t = if ctrs.allow_select { t.select_text() } else { t.select_none() };
-            return view().w_full().min_w(px(0.0)).child(t);
-        }
-        blocks.iter().fold(ui_col(6.0), |col, blk| match blk {
-            MarkdownBlock::Paragraph(inl) => col.child(render_inline_para(
+        let ctx = if has_at { MentionContext::from_store(store) } else { MentionContext::empty() };
+        let mut ctrs = BlockCounters::new(allow_select);
+        render_blocks_inner(store, msg_id, blocks, body_size, body_lh, false, 0, 0, &ctx, raw_body, can_toggle_tasks, &mut ctrs, hover_gate)
+    };
+    #[allow(clippy::too_many_arguments)]
+    fn render_single_block_inner(
+        s: ClientStore, mid: Uuid, blk: &MarkdownBlock, bsz: f32, blh: f32,
+        muted: bool, list_depth: usize, nest_depth: usize, ctx: &MentionContext, raw_body: Option<&str>,
+        can_toggle_tasks: bool, ctrs: &mut BlockCounters, hover_gate: Option<StreamHoverGate>,
+    ) -> View => {
+        match blk {
+            MarkdownBlock::Paragraph(inl) => render_inline_para(
                 s, mid, inl, InlineStyle { font_size: bsz, line_height: blh, bold: false, italic: false, strike: false, muted, selectable: ctrs.allow_select }, ctx, &mut ctrs.spoilers,
-            )),
+            ),
             MarkdownBlock::Heading { level, inlines } => {
                 let (sz, mult, pt, pb, hm) = match level {
                     1 => (bsz + 5.5, 1.34, 6.0, 4.0, false),
@@ -2724,14 +3423,14 @@ ms_fns! {
                     _ => (bsz, 1.45, 2.0, 0.0, true),
                 };
                 let st = InlineStyle { font_size: sz, line_height: (sz * mult).round(), bold: true, italic: false, strike: false, muted: muted || hm, selectable: ctrs.allow_select };
-                col.child(view().w_full().pt(px(pt)).pb(px(pb)).child(render_inline_para(s, mid, inlines, st, ctx, &mut ctrs.spoilers)))
+                view().w_full().pt(px(pt)).pb(px(pb)).child(render_inline_para(s, mid, inlines, st, ctx, &mut ctrs.spoilers))
             }
-            MarkdownBlock::BlockQuote(inner) => col.child(
+            MarkdownBlock::BlockQuote(inner) => {
                 view().w_full().rounded(px(8.0)).bg(P::subtle()).overflow_hidden().flex_row().items_stretch()
                     .child(view().w(px(2.5)).flex_shrink_0().bg(P::quote_accent_bar()))
                     .child(view().flex_1().min_w(px(0.0)).pl(px(12.0)).pr(px(13.0)).py(px(7.0))
-                        .child(render_blocks_inner(s, mid, inner, bsz, blh, true, list_depth, nest_depth + 1, ctx, raw_body, can_toggle_tasks, ctrs))),
-            ),
+                        .child(render_blocks_inner(s, mid, inner, bsz, blh, true, list_depth, nest_depth + 1, ctx, raw_body, can_toggle_tasks, ctrs, hover_gate)))
+            }
             MarkdownBlock::Callout { kind, title, blocks: inner } => {
                 let (slug, bg, bdr, bar, fg, ic) = match kind {
                     CalloutKind::Note => ("note", P::accent_soft(), P::accent_border(), P::accent(), P::accent(), I::Info),
@@ -2744,14 +3443,12 @@ ms_fns! {
                 let hdr = ui_row(6.0).child(tide_icon(ic, 14.0, fg)).child(ui_txt(title_str, (bsz - 0.5).max(13.0), FontWeight::SEMIBOLD, fg));
                 let mut content = ui_col(4.0).flex_1().min_w(px(0.0)).pl(px(12.0)).pr(px(13.0)).py(px(9.0)).child(hdr);
                 if !inner.is_empty() {
-                    content = content.child(render_blocks_inner(s, mid, inner, bsz, blh, muted, list_depth, nest_depth + 1, ctx, raw_body, can_toggle_tasks, ctrs));
+                    content = content.child(render_blocks_inner(s, mid, inner, bsz, blh, muted, list_depth, nest_depth + 1, ctx, raw_body, can_toggle_tasks, ctrs, hover_gate));
                 }
-                col.child(
-                    view().test_id(&format!("md-callout-{slug}")).w_full().rounded(px(R::MD)).bg(bg)
-                        .border_1().border_color(bdr).overflow_hidden().flex_row().items_stretch()
-                        .child(view().w(px(3.0)).flex_shrink_0().bg(bar))
-                        .child(content),
-                )
+                view().test_id(&format!("md-callout-{slug}")).w_full().rounded(px(R::MD)).bg(bg)
+                    .border_1().border_color(bdr).overflow_hidden().flex_row().items_stretch()
+                    .child(view().w(px(3.0)).flex_shrink_0().bg(bar))
+                    .child(content)
             }
             MarkdownBlock::Details { summary, blocks: inner } => {
                 let det_idx = ctrs.details;
@@ -2760,6 +3457,7 @@ ms_fns! {
                 let (k1, k2) = (det_key.clone(), det_key);
                 let expanded = computed(move || s.details_expanded_ids.with(|set| set.contains(&k1)));
                 let touch = s.viewport_flags_memo.get_untracked().is_touch_or_compact;
+                let rm = s.viewport.get_untracked().reduce_motion;
                 let lbl = if summary.trim().is_empty() { s.tr("detailsDefaultSummary") } else { summary.clone() };
                 let inner_blocks = inner.clone();
                 let inner_ctx = ctx.clone();
@@ -2778,7 +3476,7 @@ ms_fns! {
                           .flex_shrink_0()
                           .rotate(move || deg(if expanded.get() { 90.0 } else { 0.0 }))
                           .transition_transform()
-                          .duration(move || M::duration(M::CONTROL_MS, s.viewport.get().reduce_motion))
+                          .duration(M::duration(M::CONTROL_MS, rm))
                           .ease_bezier(M::EASE_OUT_CUBIC[0], M::EASE_OUT_CUBIC[1], M::EASE_OUT_CUBIC[2], M::EASE_OUT_CUBIC[3])
                           .child(tide_icon(I::ChevronRight, 14.0, P::ink3())),
                   )
@@ -2788,20 +3486,18 @@ ms_fns! {
                     let panel = view().w_full().p(px(12.0)).bg(P::surface()).border_t_1().border_color(P::line())
                         .child(render_blocks_inner(
                             s, mid, &inner_blocks, bsz, blh, muted, list_depth, nest_depth + 1, &inner_ctx,
-                            inner_raw.as_deref(), can_toggle_tasks, &mut c,
+                            inner_raw.as_deref(), can_toggle_tasks, &mut c, hover_gate,
                         ));
-                    enter_surface_fade(panel, s.viewport.get_untracked().reduce_motion)
+                    enter_surface_fade(panel, rm)
                 });
-                col.child(
-                    view().test_id(&format!("md-details-{mid}-{det_idx}")).w_full().rounded(px(R::MD))
-                        .bg(P::subtle()).border_1().border_color(P::line()).overflow_hidden().flex_col()
-                        .child(hdr).child(body_panel),
-                )
+                view().test_id(&format!("md-details-{mid}-{det_idx}")).w_full().rounded(px(R::MD))
+                    .bg(P::subtle()).border_1().border_color(P::line()).overflow_hidden().flex_col()
+                    .child(hdr).child(body_panel)
             }
             MarkdownBlock::MathBlock(tex) => {
                 let m_idx = ctrs.math;
                 ctrs.math += 1;
-                col.child(render_math_block_card(s, mid, m_idx, tex.clone(), bsz, ctrs.allow_select))
+                render_math_block_card(s, mid, m_idx, tex.clone(), bsz, ctrs.allow_select, hover_gate)
             }
             MarkdownBlock::List { ordered_start, items } => {
                 let touch = s.viewport_flags_memo.get_untracked().is_touch_or_compact;
@@ -2839,7 +3535,7 @@ ms_fns! {
                                 }
                             }).flex_shrink_0().w(px(hit_sz)).h(px(hit_sz)).rounded(px(R::XS))
                               .hover(|st| st.bg(P::accent_soft()))
-                              .tooltip(oarchat_tooltip(move || SharedString::from(s.tr("taskChecklistToggleHint"))))
+                              .tooltip(oarchat_tooltip(SharedString::from(s.t("taskChecklistToggleHint"))))
                               .items_center().justify_center().child(box_v)
                         } else {
                             view().flex_shrink_0().pt(px(((blh - b_sz) * 0.5).max(2.0))).pr(px(2.0)).child(box_v)
@@ -2850,20 +3546,51 @@ ms_fns! {
                             .child(text(b).text_size(px(bsz)).line_height(px(blh)).tabular_nums().select_none().text_color(P::ink3()))
                     };
                     lc = lc.child(view().w_full().flex_row().items_start().gap(px(6.0)).child(lead)
-                        .child(view().flex_1().min_w(px(0.0)).child(render_blocks_inner(s, mid, &item.blocks, bsz, blh, item_muted, list_depth + 1, nest_depth + 1, ctx, raw_body, can_toggle_tasks, ctrs))));
+                        .child(view().flex_1().min_w(px(0.0)).child(render_blocks_inner(s, mid, &item.blocks, bsz, blh, item_muted, list_depth + 1, nest_depth + 1, ctx, raw_body, can_toggle_tasks, ctrs, hover_gate))));
                 }
-                col.child(lc)
+                lc
             }
-            MarkdownBlock::Table(td) => col.child(render_table_inner(s, mid, td, bsz, blh, true, ctx, &mut ctrs.spoilers, ctrs.allow_select)),
-            MarkdownBlock::ThematicBreak => col.child(ui_divider()),
+            MarkdownBlock::Table(td) => render_table_inner(s, mid, td, bsz, blh, true, ctx, &mut ctrs.spoilers, ctrs.allow_select),
+            MarkdownBlock::ThematicBreak => ui_divider(),
             MarkdownBlock::CodeCard { language, code, show_line_numbers, .. } => {
                 let card_idx = ctrs.code_cards;
                 ctrs.code_cards += 1;
-                col.child(render_code_card(s, mid, card_idx, language.clone(), code.clone(), *show_line_numbers, ctrs.allow_select))
+                render_code_card(s, mid, card_idx, language.clone(), code.clone(), *show_line_numbers, ctrs.allow_select, hover_gate)
             }
+        }
+    };
+    #[allow(clippy::too_many_arguments)]
+    fn render_blocks_inner(
+        s: ClientStore, mid: Uuid, blocks: &[MarkdownBlock], bsz: f32, blh: f32,
+        muted: bool, list_depth: usize, nest_depth: usize, ctx: &MentionContext, raw_body: Option<&str>,
+        can_toggle_tasks: bool, ctrs: &mut BlockCounters, hover_gate: Option<StreamHoverGate>,
+    ) -> View => {
+        if nest_depth >= MAX_RENDER_DEPTH {
+            let plain = flatten_blocks_plain_iter(blocks);
+            if plain.is_empty() {
+                return view();
+            }
+            let mut t = text(plain)
+                .text_size(px(bsz))
+                .line_height(px(blh))
+                .text_color([P::ink(), P::ink2()][muted as usize]);
+            t = if ctrs.allow_select { t.select_text() } else { t.select_none() };
+            return view().w_full().min_w(px(0.0)).child(t);
+        }
+        if let [single] = blocks {
+            return render_single_block_inner(
+                s, mid, single, bsz, blh, muted, list_depth, nest_depth, ctx, raw_body,
+                can_toggle_tasks, ctrs, hover_gate,
+            );
+        }
+        blocks.iter().fold(ui_col(6.0), |col, blk| {
+            col.child(render_single_block_inner(
+                s, mid, blk, bsz, blh, muted, list_depth, nest_depth, ctx, raw_body,
+                can_toggle_tasks, ctrs, hover_gate,
+            ))
         })
     };
-    fn render_math_block_card(s: ClientStore, mid: Uuid, m_idx: usize, tex: String, bsz: f32, allow_select: bool) -> View => {
+    fn render_math_block_card(s: ClientStore, mid: Uuid, m_idx: usize, tex: String, bsz: f32, allow_select: bool, hover_gate: Option<StreamHoverGate>) -> View => {
         let formatted = oarchat_markdown::format_latex_display(&tex);
         let tc = s.viewport_flags_memo.get_untracked().is_touch_or_compact;
         let hov = signal(false);
@@ -2875,15 +3602,21 @@ ms_fns! {
           .px(px(6.0)).rounded(px(R::XS)).bg(P::surface()).border_1().border_color(P::line())
           .hover(|st| st.bg(P::well()).border_color(P::line_strong()))
           .opacity(move || if tc || hov.get() { 1.0_f32 } else { 0.0_f32 })
-          .tooltip(oarchat_tooltip(move || SharedString::from(s.tr("mathCopyLatex"))))
+          .tooltip(oarchat_tooltip(SharedString::from(s.t("mathCopyLatex"))))
           .items_center().justify_center().child(tide_icon(I::Copy, 12.0, P::ink2()));
         let formula = text(formatted).italic().text_size(px(bsz + 2.0)).line_height(px((bsz + 2.0) * 1.45))
             .text_color(P::ink());
         let formula = if allow_select { formula.select_text() } else { formula.select_none() };
         view().test_id(&format!("md-math-block-{mid}-{m_idx}")).relative().w_full().rounded(px(R::MD))
             .bg(P::subtle()).border_1().border_color(P::line()).overflow_hidden()
-            .on_mouse_enter(move |_: &MouseEvent| { if !tc { hov.set(true); } })
-            .on_mouse_leave(move |_: &MouseEvent| hov.set(false))
+            .on_mouse_enter(move |_: &MouseEvent| {
+                if !tc {
+                    if let Some(g) = hover_gate { g.enter_card(hov); } else { hov.set(true); }
+                }
+            })
+            .on_mouse_leave(move |_: &MouseEvent| {
+                if let Some(g) = hover_gate { g.leave_card(hov); } else { hov.set(false); }
+            })
             .child(scroll().horizontal().bounces(false).w_full().child(
                 view().min_w(relative(1.0)).px(px(18.0)).py(px(12.0)).items_center().justify_center().child(formula)
             ))
@@ -2938,7 +3671,8 @@ ms_fns! {
             view().w_full().child(scroll().horizontal().bounces(false).w_full().child(padded))
         }
     };
-    fn render_code_card(s: ClientStore, mid: Uuid, bi: usize, lang_opt: Option<String>, code: String, show_ln: bool, allow_select: bool) -> View => {
+    #[allow(clippy::too_many_arguments)]
+    fn render_code_card(s: ClientStore, mid: Uuid, bi: usize, lang_opt: Option<String>, code: String, show_ln: bool, allow_select: bool, hover_gate: Option<StreamHoverGate>) -> View => {
         const COLLAPSE_THRESHOLD: usize = 18;
         const COLLAPSE_VISIBLE: usize = 14;
         let bk = format!("{mid}:{bi}");
@@ -2990,6 +3724,7 @@ ms_fns! {
             }
         });
         let tc = s.viewport_flags_memo.get_untracked().is_touch_or_compact;
+        let rm = s.viewport.get_untracked().reduce_motion;
         let (hh, bh, bpx) = ([30.0, 40.0][tc as usize], [22.0, 32.0][tc as usize], [7.0, 10.0][tc as usize]);
         let wrap_btn = ui_pressable(&format!("code-wrap-{mid}-{bi}"), move || {
             s.trigger_haptic(nsh_core::Haptic::Selection);
@@ -3030,13 +3765,19 @@ ms_fns! {
             .child(ui_row(6.0).transition()
                 .opacity(move || if tc || hov.get() || wrapped.get() || copied.get() { 1.0_f32 } else { 0.0_f32 })
                 .transition_opacity()
-                .duration(move || M::duration(M::HOVER_BAR_MS, s.viewport.get().reduce_motion))
+                .duration(M::duration(M::HOVER_BAR_MS, rm))
                 .ease_out()
                 .child(wrap_btn).child(copy_btn));
         let mut card = view().test_id(&format!("code-card-{mid}-{bi}")).w_full().rounded(px(10.0)).bg(P::code_surface())
             .border_1().border_color(P::line_strong()).overflow_hidden().flex_col()
-            .on_mouse_enter(move |_: &MouseEvent| { if !tc { hov.set(true); } })
-            .on_mouse_leave(move |_: &MouseEvent| hov.set(false))
+            .on_mouse_enter(move |_: &MouseEvent| {
+                if !tc {
+                    if let Some(g) = hover_gate { g.enter_card(hov); } else { hov.set(true); }
+                }
+            })
+            .on_mouse_leave(move |_: &MouseEvent| {
+                if let Some(g) = hover_gate { g.leave_card(hov); } else { hov.set(false); }
+            })
             .child(hdr).child(body);
         if collapsible {
             let expand_bar = ui_pressable(&format!("code-expand-{mid}-{bi}"), move || {
@@ -3050,7 +3791,7 @@ ms_fns! {
                       .flex_shrink_0()
                       .rotate(move || deg(if expanded.get() { 180.0 } else { 0.0 }))
                       .transition_transform()
-                      .duration(move || M::duration(M::CONTROL_MS, s.viewport.get().reduce_motion))
+                      .duration(M::duration(M::CONTROL_MS, rm))
                       .ease_bezier(M::EASE_OUT_CUBIC[0], M::EASE_OUT_CUBIC[1], M::EASE_OUT_CUBIC[2], M::EASE_OUT_CUBIC[3])
                       .child(tide_icon(I::ChevronDown, 13.0, P::accent())),
               )
@@ -3063,22 +3804,32 @@ ms_fns! {
         card
     };
     pub(crate) fn oarchat_code_text_view_styles() -> TextViewStyles => {
-        let ps = |r: StyleRefinement| Some(PartStyle::from(Style::from(r)));
-        TextViewStyles {
-            root: ps(StyleRefinement::default().w_full()),
-            code_block: ps(StyleRefinement::default().w_full().border(px(0.0)).border_none().rounded(px(0.0)).bg(P::transparent()).text_size(px(13.0)).line_height(px(19.5))),
-            code_block_code: ps(StyleRefinement::default().font_family(TideFontFamilies::MONO).text_size(px(13.0)).line_height(px(19.5)).text_color(P::ink()).px(px(12.0)).py(px(9.0))),
-            ..TextViewStyles::default()
+        thread_local! {
+            static STYLES: TextViewStyles = {
+                let ps = |r: StyleRefinement| Some(PartStyle::from(Style::from(r)));
+                TextViewStyles {
+                    root: ps(StyleRefinement::default().w_full()),
+                    code_block: ps(StyleRefinement::default().w_full().border(px(0.0)).border_none().rounded(px(0.0)).bg(P::transparent()).text_size(px(13.0)).line_height(px(19.5))),
+                    code_block_code: ps(StyleRefinement::default().font_family(TideFontFamilies::MONO).text_size(px(13.0)).line_height(px(19.5)).text_color(P::ink()).px(px(12.0)).py(px(9.0))),
+                    ..TextViewStyles::default()
+                }
+            };
         }
+        STYLES.with(Clone::clone)
     };
     fn pinned_code_text_view_styles() -> TextViewStyles => {
-        let ps = |r: StyleRefinement| Some(PartStyle::from(Style::from(r)));
-        TextViewStyles {
-            root: ps(StyleRefinement::default().w_full()),
-            code_block: ps(StyleRefinement::default().w_full().border(px(0.0)).border_none().rounded(px(0.0)).bg(P::transparent()).text_size(px(11.5)).line_height(px(17.0))),
-            code_block_code: ps(StyleRefinement::default().font_family(TideFontFamilies::MONO).text_size(px(11.5)).line_height(px(17.0)).text_color(P::ink()).px(px(10.0)).py(px(7.0))),
-            ..TextViewStyles::default()
+        thread_local! {
+            static STYLES: TextViewStyles = {
+                let ps = |r: StyleRefinement| Some(PartStyle::from(Style::from(r)));
+                TextViewStyles {
+                    root: ps(StyleRefinement::default().w_full()),
+                    code_block: ps(StyleRefinement::default().w_full().border(px(0.0)).border_none().rounded(px(0.0)).bg(P::transparent()).text_size(px(11.5)).line_height(px(17.0))),
+                    code_block_code: ps(StyleRefinement::default().font_family(TideFontFamilies::MONO).text_size(px(11.5)).line_height(px(17.0)).text_color(P::ink()).px(px(10.0)).py(px(7.0))),
+                    ..TextViewStyles::default()
+                }
+            };
         }
+        STYLES.with(Clone::clone)
     };
     fn push_pinned_mention_spans(mut p: Text, s: &str, st: InlineStyle, ctx: &MentionContext) -> Text => {
         if !s.contains('@') {

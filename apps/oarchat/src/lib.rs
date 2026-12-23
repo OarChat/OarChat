@@ -181,10 +181,10 @@ fn platform_window_attributes() -> nsh_core::desktop::WindowAttributes {
 }
 
 fn toast_center_insets(store: ClientStore) -> (f32, f32, f32, f32) {
-    let p = store.viewport.get();
     let fg = store.fold_geometry.get();
     let vf = store.viewport_flags_memo.get();
     if fg.is_book() {
+        let p = store.viewport.get();
         let (l, r, _) = fg.modal_horizontal_insets(&p, 0.0);
         let c = p.chrome;
         return (
@@ -195,6 +195,7 @@ fn toast_center_insets(store: ClientStore) -> (f32, f32, f32, f32) {
         );
     }
     if vf.is_compact_shell || vf.is_pad_shell {
+        let p = store.viewport.get();
         let (mh, c) = ((p.width * 0.25).max(0.0), p.chrome);
         return (
             c.safe_left.clamp(0.0, mh),
@@ -331,25 +332,35 @@ fn handle_deep_link(store: ClientStore, parsed: Link) -> bool {
         Link::OAuthCallback {
             code,
             state,
-            server_origin,
+            server_origin: _,
         } => {
-            // Validate OAuth callback state against the locally initiated PKCE flow
-            // BEFORE allowing any deep-link origin switch (M10).
+            // Hydrate persisted PKCE first so OS app suspension during external/in-app
+            // browser login never loses the matching state UUID.
+            oarchat_views::live_api_ext::hydrate_pending_auth_flows_from_session(store);
+            // Validate OAuth callback state against the locally initiated PKCE flow.
+            // Never call `apply_origin` here: switching API origins wipes `pending_oauth_pkce`,
+            // and a matching state UUID already proves the current `api_base_url` issued it.
             let state_matches = store.pending_oauth_pkce.with_untracked(|p| {
                 p.as_ref()
                     .is_some_and(|(_, expected, _)| expected == state.trim())
             });
-            if !state_matches {
-                oarchat_views::live_api_ext::complete_oauth_callback(store, code, state);
-                return false;
+            if state_matches {
+                store.show_toast(
+                    store.tr("nshAuthOauthRecognized"),
+                    oarchat_theme::OpsToastTone::Info,
+                );
             }
-            let switched = apply_origin(store, server_origin);
-            store.show_toast(
-                store.tr("nshAuthOauthRecognized"),
-                oarchat_theme::OpsToastTone::Info,
-            );
             oarchat_views::live_api_ext::complete_oauth_callback(store, code, state);
-            switched
+            false
+        }
+        Link::OAuthError {
+            error,
+            state,
+            server_origin: _,
+        } => {
+            oarchat_views::live_api_ext::hydrate_pending_auth_flows_from_session(store);
+            oarchat_views::live_api_ext::handle_oauth_error(store, error, state);
+            false
         }
         Link::MagicLink {
             token,
@@ -362,20 +373,18 @@ fn handle_deep_link(store: ClientStore, parsed: Link) -> bool {
         Link::SsoCallback {
             code,
             state,
-            server_origin,
+            server_origin: _,
         } => {
+            oarchat_views::live_api_ext::hydrate_pending_auth_flows_from_session(store);
             let has_pending = store.pending_sso_verifier.with_untracked(Option::is_some);
-            if !has_pending {
-                oarchat_views::live_api_ext::complete_sso_callback(store, code, state);
-                return false;
+            if has_pending {
+                store.show_toast(
+                    store.tr("nshAuthSsoRecognized"),
+                    oarchat_theme::OpsToastTone::Info,
+                );
             }
-            let switched = apply_origin(store, server_origin);
-            store.show_toast(
-                store.tr("nshAuthSsoRecognized"),
-                oarchat_theme::OpsToastTone::Info,
-            );
             oarchat_views::live_api_ext::complete_sso_callback(store, code, state);
-            switched
+            false
         }
         Link::Register {
             plan,
@@ -439,6 +448,10 @@ fn handle_deep_link(store: ClientStore, parsed: Link) -> bool {
 }
 
 fn wire_live_runtime(store: ClientStore) {
+    #[cfg(target_os = "android")]
+    spawn(async move {
+        let _ = run_on_main_thread(oarchat_nshm::enable_high_refresh_rate_display).await;
+    });
     oarchat_views::wire_system_locale_sync(store);
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     effect(move || {
@@ -469,39 +482,52 @@ fn wire_live_runtime(store: ClientStore) {
             sync_app_badge(next);
         }
     });
+    oarchat_views::live_api_ext::hydrate_pending_auth_flows_from_session(store);
     #[cfg(target_arch = "wasm32")]
     {
-        oarchat_views::live_api_ext::hydrate_pending_auth_flows_from_session(store);
-        if let Some(win) = web_sys::window()
-            && let Ok(href) = win.location().href()
-            && let Some(parsed) = parse_incoming_deep_link(&href)
-        {
-            if let (Ok(hist), Ok(pathname)) = (win.history(), win.location().pathname()) {
-                let clean = if pathname.is_empty() {
-                    "/"
-                } else {
-                    pathname.as_str()
-                };
-                let _ = hist.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(clean));
-            }
-            // If cold-start landed directly on an authentication exchange / reset deep link
-            // while an unauthenticated `POST /v1/auth/web-refresh` is in flight, cancel the
-            // speculative restore so its late 401/200 cannot race or wipe the deep-link flow.
-            if matches!(
-                parsed,
-                Link::MagicLink { .. }
-                    | Link::OAuthCallback { .. }
-                    | Link::SsoCallback { .. }
-                    | Link::ResetPassword { .. }
-            ) {
-                store.cancel_inflight_boot_restore_for_auth_deep_link();
-            }
-            if handle_deep_link(store, parsed)
-                && store.live_mode.get_untracked()
-                && store.auth_stage.get_untracked() != AuthStage::Authenticated
+        fn dispatch_web_location_deep_link(store: ClientStore) {
+            if let Some(win) = web_sys::window()
+                && let Ok(href) = win.location().href()
+                && let Some(parsed) = parse_incoming_deep_link(&href)
             {
-                oarchat_views::live_api_ext::fetch_auth_providers(store);
+                if let (Ok(hist), Ok(pathname)) = (win.history(), win.location().pathname()) {
+                    let clean = if pathname.is_empty() {
+                        "/"
+                    } else {
+                        pathname.as_str()
+                    };
+                    let _ =
+                        hist.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(clean));
+                }
+                // If cold-start landed directly on an authentication exchange / error / reset
+                // deep link while an unauthenticated `POST /v1/auth/web-refresh` is in flight,
+                // cancel the speculative restore so its late 401/200 cannot race or wipe the flow.
+                if matches!(
+                    parsed,
+                    Link::MagicLink { .. }
+                        | Link::OAuthCallback { .. }
+                        | Link::OAuthError { .. }
+                        | Link::SsoCallback { .. }
+                        | Link::ResetPassword { .. }
+                ) {
+                    store.cancel_inflight_boot_restore_for_auth_deep_link();
+                }
+                if handle_deep_link(store, parsed)
+                    && store.live_mode.get_untracked()
+                    && store.auth_stage.get_untracked() != AuthStage::Authenticated
+                {
+                    oarchat_views::live_api_ext::fetch_auth_providers(store);
+                }
             }
+        }
+        dispatch_web_location_deep_link(store);
+        if let Some(win) = web_sys::window() {
+            use wasm_bindgen::JsCast;
+            let cb = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(move || {
+                dispatch_web_location_deep_link(store);
+            });
+            let _ = win.add_event_listener_with_callback("hashchange", cb.as_ref().unchecked_ref());
+            cb.forget();
         }
     }
     spawn(async move {
@@ -975,6 +1001,12 @@ pub fn oarchat_root_with_scenario(scenario: Option<&str>) -> View {
             {
                 oarchat_views::live_api_ext::mark_thread_read(store, pid);
             }
+        } else if !is_active && was_active {
+            if store.auth_stage.get_untracked() == AuthStage::Authenticated {
+                store.persist_boot_snapshot();
+            }
+            oarchat_views::local_cache::flush_pending_credential_save_if_needed();
+            oarchat_views::local_cache::checkpoint_wal_background();
         }
     });
     if scenario.is_none() {
@@ -1019,7 +1051,7 @@ pub fn oarchat_root_with_scenario(scenario: Option<&str>) -> View {
         signal(vp.chrome.controls_side == WindowControlsSide::Trailing),
     );
     effect(move || {
-        let vp = store.viewport.get();
+        let chrome = store.viewport_chrome_memo.get();
         let vf = store.viewport_flags_memo.get();
         let next_compact = vf.is_compact_shell;
         let was_compact = compact_shell.get_untracked();
@@ -1041,7 +1073,7 @@ pub fn oarchat_root_with_scenario(scenario: Option<&str>) -> View {
         set_if(compact_shell, next_compact);
         set_if(
             trailing_controls,
-            vp.chrome.controls_side == WindowControlsSide::Trailing,
+            chrome.controls_side == WindowControlsSide::Trailing,
         );
     });
 
@@ -2731,6 +2763,46 @@ mod tests {
             )));
             assert!(!apply_origin(store, Some(origin_a.into())));
             assert!(store.pending_oauth_pkce.with_untracked(Option::is_some));
+
+            // Cross-host OAuthCallback (e.g. Universal Link from `origin_b` while API is
+            // `origin_a`) MUST NOT call `apply_origin` or wipe `pending_oauth_pkce`!
+            store.api_base_url.set(origin_a.into());
+            store.pending_oauth_pkce.set(Some((
+                "google".into(),
+                "00000000-0000-4000-8000-000000057a7f".into(),
+                "verifier-keep".into(),
+            )));
+            let switched = handle_deep_link(
+                store,
+                Link::OAuthCallback {
+                    code: "0123456789abcdef0123456789abcdef".into(),
+                    state: "00000000-0000-4000-8000-000000057a7f".into(),
+                    server_origin: Some(origin_b.into()),
+                },
+            );
+            assert!(!switched);
+            assert_eq!(
+                store.api_base_url.get_untracked(),
+                origin_a,
+                "OAuthCallback must exchange against the initiating API origin"
+            );
+            assert!(
+                store.pending_oauth_pkce.with_untracked(Option::is_some),
+                "OAuthCallback must not wipe pending_oauth_pkce before exchange"
+            );
+
+            // OAuthError deep link clears matching PKCE and returns cleanly to SignIn.
+            store.auth_stage.set(AuthStage::Register);
+            assert!(!handle_deep_link(
+                store,
+                Link::OAuthError {
+                    error: "access_denied".into(),
+                    state: Some("00000000-0000-4000-8000-000000057a7f".into()),
+                    server_origin: Some(origin_b.into()),
+                },
+            ));
+            assert_eq!(store.auth_stage.get_untracked(), AuthStage::SignIn);
+            assert!(store.pending_oauth_pkce.with_untracked(Option::is_none));
 
             view().child(text("round3-deeplink-ok"))
         }
@@ -4679,6 +4751,10 @@ mod tests {
         assert!(
             manifest_raw.contains("\"statusBar\": true"),
             "apps/oarchat/nsh.json must grant capabilities.statusBar = true"
+        );
+        assert!(
+            manifest_raw.contains("\"${dataDir}\"") && manifest_raw.contains("\"${cacheDir}\""),
+            "apps/oarchat/nsh.json must grant capabilities.fs.read for persistent media cache"
         );
         // 2. Verify canonical monospace font family matches bundled IBMPlexMono TTF header
         assert_eq!(oarchat_theme::TideFontFamilies::MONO, "IBM Plex Mono");

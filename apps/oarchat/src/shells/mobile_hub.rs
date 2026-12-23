@@ -209,7 +209,7 @@ fn render_tab_btn(store: ClientStore, (id, tab, icon, key, badge_fn): TabSpec) -
     st!(ui_pressable(id, on_tap); relative, flex_1, min_w(px(0.0)), h(px(DOCK_ITEM_HEIGHT)),
         px(px(2.0)), rounded(px(DOCK_LENS_RADIUS)),
         hover(move |s| s.bg(move || {
-            if is_active.get() || store.viewport.get().is_touch {
+            if is_active.get() || store.viewport_flags_memo.get().is_touch {
                 P::transparent()
             } else {
                 hover_tint
@@ -372,14 +372,14 @@ fn render_floating_dock(store: ClientStore, reduce_motion_memo: Memo<bool>) -> V
         pointer_events(PointerEvents::BoxNone),
         items_center,
         pl(move || {
-            let vp = store.viewport.get();
-            px(if vp.width < 360.0 { 12.0 } else { 16.0 } + vp.chrome.safe_left)
+            let compact = store.viewport_flags_memo.get().is_mobile_compact_avatars;
+            px(if compact { 12.0 } else { 16.0 } + store.viewport_chrome_memo.get().safe_left)
         }),
         pr(move || {
-            let vp = store.viewport.get();
-            px(if vp.width < 360.0 { 12.0 } else { 16.0 } + vp.chrome.safe_right)
+            let compact = store.viewport_flags_memo.get().is_mobile_compact_avatars;
+            px(if compact { 12.0 } else { 16.0 } + store.viewport_chrome_memo.get().safe_right)
         }),
-        pb(move || px(store.viewport.get().chrome.safe_bottom.max(10.0))),
+        pb(move || px(store.viewport_chrome_memo.get().safe_bottom.max(10.0))),
         child(capsule))
 }
 
@@ -659,10 +659,10 @@ fn render_duo_outer_vertical_bar(
             .flex_col()
             .items_center()
             .gap(px(10.0))
-            .pt(move || px(store.viewport.get().chrome.safe_top.max(46.0)))
+            .pt(move || px(store.viewport_chrome_memo.get().safe_top.max(46.0)))
             .pb(move || {
                 let kb = keyboard_height().0.max(0.0);
-                let sb = store.viewport.get().chrome.safe_bottom.max(16.0);
+                let sb = store.viewport_chrome_memo.get().safe_bottom.max(16.0);
                 px(kb.max(sb))
             })
             .child(nav_circle)
@@ -684,7 +684,7 @@ fn render_duo_outer_vertical_bar(
 
 pub fn mobile_hub_shell(store: ClientStore) -> View {
     wire_settings_hydration(store);
-    let reduce_motion_memo = computed(move || store.viewport.get().reduce_motion);
+    let reduce_motion_memo = store.reduce_motion_memo;
     let routes = computed(move || {
         let mut r = Vec::with_capacity(6);
         r.push(MobileRoute::Hub);
@@ -840,12 +840,12 @@ pub fn mobile_hub_shell(store: ClientStore) -> View {
 
     let desktop_bar = when(
         move || {
-            let vp = store.viewport.get();
-            !vp.is_touch && vp.chrome.controls_side == WindowControlsSide::Trailing
+            !store.viewport_flags_memo.get().is_touch
+                && store.viewport_chrome_memo.get().controls_side == WindowControlsSide::Trailing
         },
         move || {
             st!(view(); test_id("narrow-desktop-titlebar"), w_full, flex_shrink_0,
-                h(move || px(store.viewport.get().chrome.titlebar_height.max(32.0))),
+                h(move || px(store.viewport_chrome_memo.get().titlebar_height.max(32.0))),
                 bg(P::canvas()), window_drag(true))
         },
     );

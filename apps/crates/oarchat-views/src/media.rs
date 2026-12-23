@@ -438,12 +438,24 @@ pub fn detect_mime_from_magic_bytes(bytes: &[u8]) -> Option<&'static str> {
             b"mif1" | b"msf1" | b"heif" => Some("image/heif"),
             b"avif" | b"avis" => Some("image/avif"),
             b"qt  " => Some("video/quicktime"),
-            b"M4A " => Some("audio/mp4"),
-            b"isom" | b"iso2" | b"mp41" | b"mp42" | b"M4V " | b"avc1" | b"3gp4" | b"3gp5" => {
-                Some("video/mp4")
-            }
+            b"M4A " | b"M4B " => Some("audio/mp4"),
+            b"3g2a" | b"3g2b" | b"3g2c" => Some("video/3gpp2"),
+            b"isom" | b"iso2" | b"iso5" | b"iso6" | b"mp41" | b"mp42" | b"mp71" | b"M4V "
+            | b"M4VH" | b"M4VP" | b"f4v " | b"avc1" | b"hev1" | b"hvc1" | b"dash" | b"msdh"
+            | b"msix" | b"3gp4" | b"3gp5" | b"3gp6" => Some("video/mp4"),
             _ => None,
         };
+    }
+    if bytes.len() >= 4 && bytes.starts_with(b"FLV\x01") {
+        return Some("video/x-flv");
+    }
+    if bytes.len() >= 16
+        && bytes.starts_with(&[
+            0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62,
+            0xCE, 0x6C,
+        ])
+    {
+        return Some("video/x-ms-wmv");
     }
     if bytes.len() >= 4 && bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
         let head = &bytes[..bytes.len().min(64)];
@@ -500,6 +512,9 @@ pub fn mime_for_extension(ext_raw: &str) -> Option<&'static str> {
         "mpg" | "mpeg" => Some("video/mpeg"),
         "flv" => Some("video/x-flv"),
         "3gp" => Some("video/3gpp"),
+        "3g2" => Some("video/3gpp2"),
+        "mts" | "m2ts" => Some("video/mp2t"),
+        "ogv" => Some("video/ogg"),
         "mp3" => Some("audio/mpeg"),
         "wav" => Some("audio/wav"),
         "m4a" | "m4r" => Some("audio/mp4"),
@@ -570,6 +585,13 @@ pub fn extension_for_mime(mime: &str) -> Option<&'static str> {
         "video/webm" => Some("webm"),
         "video/x-matroska" => Some("mkv"),
         "video/x-msvideo" => Some("avi"),
+        "video/x-ms-wmv" => Some("wmv"),
+        "video/mpeg" => Some("mpg"),
+        "video/x-flv" => Some("flv"),
+        "video/3gpp" => Some("3gp"),
+        "video/3gpp2" => Some("3g2"),
+        "video/mp2t" => Some("mts"),
+        "video/ogg" => Some("ogv"),
         "audio/mpeg" => Some("mp3"),
         "audio/wav" => Some("wav"),
         "audio/mp4" => Some("m4a"),
@@ -585,17 +607,33 @@ pub fn extension_for_mime(mime: &str) -> Option<&'static str> {
     }
 }
 
+fn is_valid_upload_mime(mime: &str) -> bool {
+    let tok = |p: &str| {
+        !p.is_empty()
+            && p.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&b))
+    };
+    mime.len() <= 128
+        && mime
+            .split_once('/')
+            .is_some_and(|(k, s)| !s.contains('/') && tok(k) && tok(s))
+}
+
 pub fn normalize_upload_mime(declared: &str, filename: &str, bytes: &[u8]) -> String {
-    let decl = declared
+    let decl_raw = declared
         .split(';')
         .next()
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    let decl = if decl == "image/jpg" {
-        "image/jpeg".to_string()
-    } else {
-        decl
+    let decl = match decl_raw.as_str() {
+        "image/jpg" | "image/pjpeg" => "image/jpeg".to_string(),
+        "video/x-m4v" => "video/mp4".to_string(),
+        "audio/x-m4a" => "audio/mp4".to_string(),
+        "audio/x-wav" => "audio/wav".to_string(),
+        "audio/mp3" => "audio/mpeg".to_string(),
+        "application/x-zip-compressed" => "application/zip".to_string(),
+        _ => decl_raw,
     };
     let ext = filename
         .rsplit_once('.')
@@ -612,10 +650,18 @@ pub fn normalize_upload_mime(declared: &str, filename: &str, bytes: &[u8]) -> St
     {
         return ext_m.to_string();
     }
+    // Preserve `.ogv` video extension when OggS magic header is detected.
+    if sniffed == Some("audio/ogg") && by_ext == Some("video/ogg") {
+        return "video/ogg".to_string();
+    }
     if let Some(m) = sniffed {
         return m.to_string();
     }
-    if !decl.is_empty() && decl != "application/octet-stream" {
+    if !decl.is_empty()
+        && decl != "application/octet-stream"
+        && decl != "binary/octet-stream"
+        && is_valid_upload_mime(&decl)
+    {
         return decl;
     }
     if let Some(m) = by_ext {
@@ -1665,6 +1711,23 @@ mod tests {
             detect_mime_from_magic_bytes(b"\x00\x00\x00\x14ftypqt  "),
             Some("video/quicktime")
         );
+        for (hdr, expected) in [
+            (&b"\x00\x00\x00\x18ftypiso5"[..], "video/mp4"),
+            (&b"\x00\x00\x00\x18ftyphvc1"[..], "video/mp4"),
+            (&b"\x00\x00\x00\x18ftyphev1"[..], "video/mp4"),
+            (&b"\x00\x00\x00\x18ftyp3gp6"[..], "video/mp4"),
+            (&b"\x00\x00\x00\x18ftyp3g2a"[..], "video/3gpp2"),
+            (&b"FLV\x01\x05\x00\x00\x00\x09"[..], "video/x-flv"),
+            (
+                &[
+                    0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00,
+                    0x62, 0xCE, 0x6C,
+                ][..],
+                "video/x-ms-wmv",
+            ),
+        ] {
+            assert_eq!(detect_mime_from_magic_bytes(hdr), Some(expected));
+        }
         assert_eq!(
             detect_mime_from_magic_bytes(b"%PDF-1.7\n"),
             Some("application/pdf")
@@ -1672,6 +1735,38 @@ mod tests {
         assert_eq!(
             normalize_upload_mime("application/octet-stream", "clip.mp4", b""),
             "video/mp4"
+        );
+        assert_eq!(
+            normalize_upload_mime("binary/octet-stream", "cam.mts", b""),
+            "video/mp2t"
+        );
+        assert_eq!(
+            normalize_upload_mime("application/octet-stream", "app.ts", b""),
+            "text/typescript"
+        );
+        assert_eq!(
+            normalize_upload_mime("video/x-m4v", "movie.m4v", b""),
+            "video/mp4"
+        );
+        assert_eq!(
+            normalize_upload_mime("image/pjpeg", "photo.jpg", b""),
+            "image/jpeg"
+        );
+        assert_eq!(
+            normalize_upload_mime("audio/x-m4a", "voice.m4a", b""),
+            "audio/mp4"
+        );
+        assert_eq!(
+            normalize_upload_mime("application/octet-stream", "clip.ogv", b"OggS\x00\x02"),
+            "video/ogg"
+        );
+        assert_eq!(
+            normalize_upload_mime("invalid mime\r\n", "clip.webm", b""),
+            "video/webm"
+        );
+        assert_eq!(
+            normalize_upload_mime("not-a-mime", "unknown.xyz", b""),
+            "application/octet-stream"
         );
         assert_eq!(
             normalize_upload_mime("", "deck.mov", b""),

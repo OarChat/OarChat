@@ -144,7 +144,7 @@ where
 }
 
 #[cfg(any(target_os = "ios", target_os = "macos"))]
-mod apple_helpers {
+pub(crate) mod apple_helpers {
     use objc2::{
         msg_send,
         rc::Retained,
@@ -153,7 +153,7 @@ mod apple_helpers {
     use std::ffi::CString;
     use std::path::Path;
 
-    pub(super) unsafe fn nsstring_from_str(s: &str) -> Option<Retained<AnyObject>> {
+    pub(crate) unsafe fn nsstring_from_str(s: &str) -> Option<Retained<AnyObject>> {
         let cls = AnyClass::get(c"NSString")?;
         let cstr = CString::new(s).ok()?;
         unsafe { msg_send![cls, stringWithUTF8String: cstr.as_ptr()] }
@@ -173,7 +173,7 @@ mod apple_helpers {
 }
 
 #[cfg(target_os = "ios")]
-mod ios_impl {
+pub(crate) mod ios_impl {
     use super::{NativeShareResult, apple_helpers};
     use block2::RcBlock;
     use objc2::{
@@ -189,7 +189,7 @@ mod ios_impl {
     #[link(name = "Photos", kind = "framework")]
     unsafe extern "C" {}
 
-    unsafe fn top_presented_vc() -> Option<Retained<AnyObject>> {
+    pub(crate) unsafe fn active_window() -> Option<Retained<AnyObject>> {
         let app_cls = AnyClass::get(c"UIApplication")?;
         let app: Option<Retained<AnyObject>> = unsafe { msg_send![app_cls, sharedApplication] };
         let app = app?;
@@ -243,7 +243,11 @@ mod ios_impl {
                 }
             }
         }
-        let win = chosen_win.or_else(|| unsafe { msg_send![&*app, keyWindow] })?;
+        chosen_win.or_else(|| unsafe { msg_send![&*app, keyWindow] })
+    }
+
+    pub(crate) unsafe fn top_presented_vc() -> Option<Retained<AnyObject>> {
+        let win = unsafe { active_window() }?;
         let root: Option<Retained<AnyObject>> = unsafe { msg_send![&*win, rootViewController] };
         let mut top = root?;
         for _ in 0..16 {

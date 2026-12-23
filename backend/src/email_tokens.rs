@@ -469,8 +469,8 @@ afwd! {
     pub async fn token_user(p: &Pool, tok: &str, kind: &str) -> Res<Uuid> => peek_tok_uid(p, tok, &[kind]).await;
     pub async fn validate_reset_token(p: &Pool, tok: &str) -> Res<Uuid> => peek_tok_uid(p, &extract_raw_or_url_token(tok), &["reset", "recovery"]).await;
     pub async fn find_user_by_email(p: &Pool, email: &str) -> Res<Option<UserDto>> => Ok((qas_opt!(p, FIND_USER_SQL, email.trim())? as Option<UserRow>).map(row_user));
-    async fn lock_mu_id(tx: &mut Tx<'_>, uid: Uuid) -> Res<Option<MailUser>> => Ok(qas_opt!(&mut **tx, sqlx::AssertSqlSafe(format!("{MAIL_USER_SQL} WHERE u.id = $1 AND u.deactivated_at IS NULL FOR NO KEY UPDATE")), uid)?);
-    async fn lock_mu_em(tx: &mut Tx<'_>, em: &str) -> Res<Option<MailUser>> => Ok(qas_opt!(&mut **tx, sqlx::AssertSqlSafe(format!("{MAIL_USER_SQL} WHERE lower(u.email) = lower($1) AND u.deactivated_at IS NULL FOR NO KEY UPDATE")), em.trim())?);
+    async fn lock_mu_id(tx: &mut Tx<'_>, uid: Uuid) -> Res<Option<MailUser>> => Ok(qas_opt!(&mut **tx, sqlx::AssertSqlSafe(format!("{MAIL_USER_SQL} WHERE u.id = $1 AND u.deactivated_at IS NULL AND u.platform_deactivated_at IS NULL FOR NO KEY UPDATE")), uid)?);
+    async fn lock_mu_em(tx: &mut Tx<'_>, em: &str) -> Res<Option<MailUser>> => Ok(qas_opt!(&mut **tx, sqlx::AssertSqlSafe(format!("{MAIL_USER_SQL} WHERE lower(u.email) = lower($1) AND u.deactivated_at IS NULL AND u.platform_deactivated_at IS NULL FOR NO KEY UPDATE")), em.trim())?);
     #[doc(hidden)]
     pub async fn insert_password_change_otp_for_test(p: &Pool, uid: Uuid, code: &str) -> Res<Uuid> => { let norm = validate_otp_format(code)?; let (em_l, ev): (String, i32) = qas!(p, "SELECT lower(email), email_version FROM users WHERE id = $1", uid)?; let tid = Uuid::new_v4(); qexec!(p, "INSERT INTO email_tokens (id, user_id, kind, token_hash, expires_at, target_email, email_version, attempts) VALUES ($1, $2, 'password_change', $3, now() + interval '10 minutes', $4, $5, 0)", tid, uid, hash_otp(tid, uid, &norm), &em_l, ev)?; Ok(tid) };
     pub async fn reset_password(p: &Pool, tok: &str, pw: &str) -> Res<Uuid> => { let c = qsc_opt!(p, "SELECT config_public FROM platform_settings WHERE domain = 'auth'")?.and_then(|v: Value| serde_json::from_value::<AuthDomainConfig>(v).ok()); let (mc, bw) = c.map_or((8, false), |x| (x.min_password_chars, x.block_weak_passwords)); reset_password_with_policy(p, tok, pw, mc, bw).await };
@@ -659,13 +659,7 @@ afwd! {
         )
         .await;
         tx.commit().await?;
-        // Unify all register OTP rejection codes/messages so callers cannot distinguish
-        // already-registered emails (no OTP row) from unregistered emails with wrong/expired OTPs.
-        match res {
-            Ok(id) => Ok(id),
-            Err(ApiError::BadRequest { .. }) => Err(bad(E_OTP_INV)),
-            Err(other) => Err(other),
-        }
+        res
     };
     pub async fn consume_register_otp_in_tx(tx: &mut Tx<'_>, tid: Uuid, e: &str, raw: &str) -> Res => {
         let (code, em) = (validate_otp_format(raw)?, e.trim().to_ascii_lowercase());
@@ -676,12 +670,7 @@ afwd! {
             &em
         )?
         .ok_or_else(|| bad(E_OTP_INV))?;
-        if let Err(err) = consume_otp_check(used, exp, true, &hash_register_otp(tid, &em, &code), &sh) {
-            return match err {
-                ApiError::BadRequest { .. } => Err(bad(E_OTP_INV)),
-                other => Err(other),
-            };
-        }
+        consume_otp_check(used, exp, true, &hash_register_otp(tid, &em, &code), &sh)?;
         qexec!(&mut **tx, "UPDATE registration_email_otps SET used_at = now() WHERE id = $1", tid)?;
         Ok(())
     };
@@ -741,6 +730,68 @@ async fn lock_tok(tx: &mut Tx<'_>, tok: &str, kinds: &[&str]) -> Res<LockedTok> 
         em,
         ev,
     })
+}
+
+pub async fn preflight_password_reset_send(p: &Pool, raw_email: &str) -> Res<String> {
+    let norm = crate::auth::normalize_lookup_email(raw_email)
+        .ok_or_else(|| ApiError::bad_request("invalid_email", "请输入有效邮箱"))?;
+    let mut tx = p.begin().await?;
+    type ResetPreflightRow = (Uuid, String, String, bool, bool, bool);
+    let sql = "SELECT u.id, lower(u.email) AS email_lower, u.password_hash, u.email_verified,
+                      (u.deactivated_at IS NOT NULL OR u.platform_deactivated_at IS NOT NULL) AS deactivated,
+                      (u.email_reset_blocked OR (
+                          u.email_version = 1
+                          AND u.password_hash = '!oauth'
+                          AND EXISTS (SELECT 1 FROM oauth_identities oi WHERE oi.user_id = u.id AND oi.provider = 'github')
+                          AND NOT EXISTS (SELECT 1 FROM oauth_identities oi WHERE oi.user_id = u.id AND oi.provider = 'google')
+                      )) AS effective_email_reset_blocked
+               FROM users u
+               WHERE lower(u.email) = lower($1)";
+    let Some((uid, email_lower, password_hash, email_verified, deactivated, reset_blocked)): Option<
+        ResetPreflightRow,
+    > = qas_opt!(&mut *tx, sql, &norm)?
+    else {
+        return Err(ApiError::bad_request(
+            "email_not_registered",
+            "该邮箱尚未注册，请先创建账户",
+        ));
+    };
+    if deactivated {
+        return Err(ApiError::bad_request(
+            "account_deactivated",
+            "该账号已被管理员停用",
+        ));
+    }
+    if reset_blocked {
+        return ebad(E_REC_REQ);
+    }
+    if password_hash == "!oauth" && !email_verified {
+        return Err(ApiError::bad_request(
+            "oauth_email_not_verified",
+            "该第三方账号邮箱尚未验证，请先通过第三方登录并验证邮箱",
+        ));
+    }
+    if crate::sso::is_local_password_blocked_for_user_in_tx(
+        &mut tx,
+        uid,
+        &email_lower,
+        &password_hash,
+    )
+    .await?
+    {
+        return Err(ApiError::forbidden(
+            "sso_enforced",
+            "该企业账号受企业 SSO 策略保护，无法通过密码找回设置本地密码",
+        ));
+    }
+    let last_reset: OptDT = qsc_opt!(
+        &mut *tx,
+        "SELECT created_at FROM email_tokens WHERE user_id = $1 AND kind = 'reset' ORDER BY created_at DESC LIMIT 1",
+        uid
+    )?;
+    check_cooldown(last_reset, PASSWORD_RESET_COOLDOWN_SECONDS)?;
+    tx.commit().await?;
+    Ok(norm)
 }
 
 pub async fn request_password_reset(p: &Pool, m: &dyn Mailer, b: &str, e: &str) -> Res {
@@ -845,6 +896,19 @@ pub async fn request_password_change_code(
     req!(u.password_hash != "!oauth", E_PWD_UNSET);
     req!(!u.blocked_no_rec(), E_REC_REQ);
     req!(u.email_verified, E_UNVER);
+    if crate::sso::is_local_password_blocked_for_user_in_tx(
+        &mut tx,
+        u.id,
+        &u.email_lower,
+        &u.password_hash,
+    )
+    .await?
+    {
+        return Err(ApiError::forbidden(
+            "sso_enforced",
+            "该企业账号受企业 SSO 策略保护，无法修改本地密码",
+        ));
+    }
     let sel = "SELECT created_at FROM email_tokens WHERE user_id = $1 AND kind = 'password_change' ORDER BY created_at DESC LIMIT 1";
     check_cooldown(
         qsc_opt!(&mut *tx, sel, u_id)?,

@@ -98,9 +98,10 @@ ep_fns! {
         }))
     };
     fn render_emoji_row(
-        s: ClientStore, entries: &[&'static EmojiEntry], cols: usize, mob: bool,
-        pad: f32, hov: Signal<Option<&'static EmojiEntry>>, pfx: &'static str,
+        s: ClientStore, entries: &[&'static EmojiEntry], grid_geom: (usize, f32), mob: bool,
+        hov: Signal<Option<&'static EmojiEntry>>, hover_gate: crate::message_stream::StreamHoverGate, pfx: &'static str,
     ) -> View => {
+        let (cols, pad) = grid_geom;
         let (ch, gs) = ([38.0, 44.0][mob as usize], [22.0, 26.0][mob as usize]);
         let mut row = ui_row(2.0).w_full().px(px(pad)).pb(px(2.0));
         for &e in entries {
@@ -112,14 +113,30 @@ ep_fns! {
             }).flex_1().min_w(px(0.0)).h(px(ch)).rounded(px(7.0))
               .bg(P::transparent()).hover(|st| st.bg(P::subtle())).items_center().justify_center().child(gt);
             if !mob {
-                c = c.on_mouse_enter(move |_: &MouseEvent| hov.set(Some(e)))
-                    .on_mouse_leave(move |_: &MouseEvent| {
-                        if hov.get_untracked().is_some_and(|x| x.glyph == e.glyph) { hov.set(None); }
-                    });
+                c = c.on_mouse_enter(move |_: &MouseEvent| {
+                    if !hover_gate.is_scrolling() {
+                        hov.set(Some(e));
+                    }
+                })
+                .on_mouse_leave(move |_: &MouseEvent| {
+                    if hov.get_untracked().is_some_and(|x| x.glyph == e.glyph) { hov.set(None); }
+                });
             }
             row = row.child(c);
         }
-        (entries.len()..cols).fold(row, |r, _| r.child(view().flex_1().min_w(px(0.0)).h(px(ch))))
+        #[allow(unused_mut)]
+        let mut out = (entries.len()..cols).fold(row, |r, _| r.child(view().flex_1().min_w(px(0.0)).h(px(ch))));
+        #[cfg(target_arch = "wasm32")]
+        if !mob {
+            out = out.pointer_events(move || {
+                if hover_gate.suppress_pointer_active() {
+                    PointerEvents::None
+                } else {
+                    PointerEvents::Auto
+                }
+            });
+        }
+        out
     };
     fn render_search_bar(s: ClientStore, m: usize) -> View => {
         let i = input().test_id("emoji-search-input").flex_1().min_w(px(0.0)).h(px([30.0, 40.0][m]))
@@ -207,6 +224,14 @@ ep_fns! {
     };
     fn render_emoji_picker_interior(s: ClientStore, p: ViewportProfile, mob: bool) -> View => {
         let (m, hov, open) = (mob as usize, signal(None), signal(false));
+        let hover_gate = crate::message_stream::StreamHoverGate::new(nsh_core::prelude::Owner::current());
+        if !mob {
+            hover_gate.set_on_scroll_start(std::rc::Rc::new(move || {
+                if hov.with_untracked(Option::is_some) {
+                    hov.try_set(None);
+                }
+            }));
+        }
         let (cols, pad) = (if mob && p.width < 400.0 { 7 } else { 8 }, [8.0, 10.0][m]);
         let gm = build_grid_memo(s, cols);
         let ht = ui_txt(move || {
@@ -235,7 +260,7 @@ ep_fns! {
                     view().w_full().child(dynamic(move || match rm.get() {
                         Some(GridRow::Hdr(k)) => view().key("emoji-hdr").w_full().px(px(pad + 3.0)).pt(px(10.0)).pb(px(5.0))
                             .child(ui_txt(move || s.t(k), 11.5, FontWeight::SEMIBOLD, P::ink3())),
-                        Some(GridRow::Row(px, e)) => render_emoji_row(s, &e, cols, mob, pad, hov, px).key("emoji-row"),
+                        Some(GridRow::Row(px, e)) => render_emoji_row(s, &e, (cols, pad), mob, hov, hover_gate, px).key("emoji-row"),
                         None => view().key("emoji-none"),
                     }))
                 },
@@ -243,7 +268,9 @@ ep_fns! {
                 Some(GridRow::Hdr(k)) => format!("hdr:{k}"),
                 Some(GridRow::Row(p, e)) => format!("{p}:{}", e.first().map_or("", |x| x.glyph.as_str())),
                 None => i.to_string(),
-            })).bounces(false).keyboard_dismiss_mode(KeyboardDismissMode::OnDrag).size_full().into_element()
+            })).bounces(false).keyboard_dismiss_mode(KeyboardDismissMode::OnDrag).on_scroll(move |ev: &ScrollEvent| {
+                hover_gate.on_scroll_offset(ev.offset.y.0);
+            }).size_full().into_element()
         }));
         let body = fill_box().flex_col().child(hdr).child(mtray).child(gv);
         let col = view().w_full().h_full().flex_col().child(render_search_bar(s, m))
@@ -361,7 +388,7 @@ pub fn mobile_emoji_picker_sheet(store: ClientStore, profile: ViewportProfile) -
     view()
         .absolute()
         .inset_0()
-        .pt(move || px(store.viewport.get().chrome.safe_top + 12.0))
+        .pt(move || px(store.viewport_chrome_memo.get().safe_top + 12.0))
         .pb(move || px(keyboard_height().0.max(0.0)))
         .flex_col()
         .justify_end()

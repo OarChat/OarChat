@@ -4876,7 +4876,7 @@ summary:focus-visible {
   line-height: 1.64;
 }
 
-/* Zero-Headcount Dual-Track Pricing & 3-Layer Free Funnel Architecture */
+/* Flat-Rate Dual-Track Pricing & 3-Layer Free Funnel Architecture */
 .pricing-funnel-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

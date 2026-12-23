@@ -37,6 +37,9 @@ fn encode_b64(input: &[u8]) -> String {
 }
 
 pub const MAX_SAFE_RASTER_DATA_URI_LEN: usize = 256 * 1024;
+/// Trusted avatar `data:image/*;base64,...` ceiling (4 MiB base64 ≈ 3 MiB raw PNG/JPEG/WebP),
+/// covering cropped 512×512 PNG photo avatars and the backend 2 MiB default avatar upload limit.
+pub const MAX_AVATAR_DATA_URI_LEN: usize = 4 * 1024 * 1024;
 
 pub fn detect_safe_raster_image_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
@@ -92,7 +95,7 @@ pub fn is_safe_raster_data_uri_with_limit(raw: &str, max_len: usize) -> bool {
     };
     let expected_mime = match prefix.to_ascii_lowercase().as_str() {
         "data:image/png;base64" => "image/png",
-        "data:image/jpeg;base64" => "image/jpeg",
+        "data:image/jpeg;base64" | "data:image/jpg;base64" => "image/jpeg",
         "data:image/webp;base64" => "image/webp",
         "data:image/gif;base64" => "image/gif",
         _ => return false,
@@ -127,7 +130,7 @@ av_fns! {
         lower.starts_with("https://")
             || lower.starts_with("http://")
             || lower.starts_with("blob:")
-            || is_safe_raster_data_uri(s)
+            || is_safe_raster_data_uri_with_limit(s, MAX_AVATAR_DATA_URI_LEN)
     };
     pub fn resolve_avatar_src(avatar_url: Option<&str>, _name: &str) -> Option<SharedString> => {
         let r = avatar_url?.trim();
@@ -149,9 +152,10 @@ av_fns! {
         let s: String = name.split_whitespace().take(2).filter_map(|p| p.chars().next()).flat_map(char::to_uppercase).collect();
         if s.is_empty() { "?".into() } else { s }
     };
-    pub fn tide_avatar(n: &str, u: Option<&str>, sz: f32, c: bool, on: Option<bool>) -> View => avatar_inner_styled(n, resolve_avatar_src(u, n), sz, c, on, false, P::surface());
-    pub fn tide_avatar_shared(n: &str, u: Option<&SharedString>, sz: f32, c: bool, on: Option<bool>) -> View => avatar_inner_styled(n, resolve_avatar_shared_src(u), sz, c, on, false, P::surface());
-    pub fn tide_avatar_status(n: &str, u: Option<&SharedString>, sz: f32, c: bool, on: Option<bool>, focus_active: bool, ring_color: AdaptiveColor) -> View => avatar_inner_styled(n, resolve_avatar_shared_src(u), sz, c, on, focus_active, ring_color);
+    pub fn tide_avatar(n: &str, u: Option<&str>, sz: f32, c: bool, on: Option<bool>) -> View => avatar_inner_styled(n, resolve_avatar_src(u, n), sz, c, on, false, P::surface(), None);
+    pub fn tide_avatar_shared(n: &str, u: Option<&SharedString>, sz: f32, c: bool, on: Option<bool>) -> View => avatar_inner_styled(n, resolve_avatar_shared_src(u), sz, c, on, false, P::surface(), None);
+    pub fn tide_avatar_shared_recoverable(n: &str, u: Option<&SharedString>, sz: f32, c: bool, on: Option<bool>, on_err: Option<std::rc::Rc<dyn Fn()>>) -> View => avatar_inner_styled(n, resolve_avatar_shared_src(u), sz, c, on, false, P::surface(), on_err);
+    pub fn tide_avatar_status(n: &str, u: Option<&SharedString>, sz: f32, c: bool, on: Option<bool>, focus_active: bool, ring_color: AdaptiveColor) -> View => avatar_inner_styled(n, resolve_avatar_shared_src(u), sz, c, on, focus_active, ring_color, None);
 }
 
 pub fn preset_avatar_svg_view(preset: &PresetAvatar, sz: f32) -> View {
@@ -163,6 +167,7 @@ pub fn preset_avatar_svg_view(preset: &PresetAvatar, sz: f32) -> View {
         .child(svg(src).w(px(sz)).h(px(sz)))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn avatar_inner_styled(
     n: &str,
     src: Option<SharedString>,
@@ -171,6 +176,7 @@ fn avatar_inner_styled(
     on: Option<bool>,
     focus_active: bool,
     ring_color: AdaptiveColor,
+    on_err: Option<std::rc::Rc<dyn Fn()>>,
 ) -> View {
     let rad = if circ {
         R::FULL
@@ -186,6 +192,11 @@ fn avatar_inner_styled(
         (P::amber_soft(), P::amber_text()),
         (P::purple_soft(), P::purple()),
     ][(h % 4) as usize];
+    let init_sz = if sz < 22.0 {
+        (sz * 0.36).clamp(6.0, 10.0)
+    } else {
+        (sz * 0.38).clamp(10.0, 22.0)
+    };
     let b = view().w(px(sz)).h(px(sz)).rounded(px(rad));
     let b = b.bg(bg).border_1().border_color(P::line());
     let core = if let Some(src) = src {
@@ -197,15 +208,38 @@ fn avatar_inner_styled(
             b.overflow_hidden()
                 .child(preset_avatar_svg_view(preset, sz))
         } else {
-            b.overflow_hidden()
-                .child(image(src).w(px(sz)).h(px(sz)).object_fit(ResizeMode::Cover))
+            let load_failed = signal(false);
+            let fallback_init = initials(n);
+            b.overflow_hidden().child(dynamic(move || {
+                if load_failed.get() {
+                    view()
+                        .size_full()
+                        .items_center()
+                        .justify_center()
+                        .child(ui_txt(
+                            fallback_init.clone(),
+                            init_sz,
+                            FontWeight::SEMIBOLD,
+                            fg,
+                        ))
+                } else {
+                    let err_cb = on_err.clone();
+                    view().size_full().child(
+                        image(src.clone())
+                            .w(px(sz))
+                            .h(px(sz))
+                            .object_fit(ResizeMode::Cover)
+                            .on_error(move |_: &str| {
+                                load_failed.set(true);
+                                if let Some(ref cb) = err_cb {
+                                    cb();
+                                }
+                            }),
+                    )
+                }
+            }))
         }
     } else {
-        let init_sz = if sz < 22.0 {
-            (sz * 0.36).clamp(6.0, 10.0)
-        } else {
-            (sz * 0.38).clamp(10.0, 22.0)
-        };
         let lbl = ui_txt(initials(n), init_sz, FontWeight::SEMIBOLD, fg);
         b.items_center().justify_center().child(lbl)
     };
@@ -281,4 +315,36 @@ pub fn mobile_avatar_stack(
     v.items_center()
         .justify_center()
         .child(stack_avatars(m, 2, 24.0, -8.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn avatar_accepts_large_photo_png_data_uri_above_256kb_and_rejects_svg_or_oversized() {
+        // Real 512x512 photo PNG avatars are commonly 350–700 KiB raw (~470–930 KiB base64),
+        // well above the 256 KiB untrusted link-preview cap.
+        let mut fake_png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        fake_png.resize(360 * 1024, 0x42);
+        let large_uri = format!("data:image/png;base64,{}", encode_b64(&fake_png));
+        assert!(large_uri.len() > MAX_SAFE_RASTER_DATA_URI_LEN);
+        assert!(large_uri.len() < MAX_AVATAR_DATA_URI_LEN);
+
+        // Untrusted link-preview helper keeps strict 256 KiB cap.
+        assert!(!is_safe_raster_data_uri(&large_uri));
+        // Avatar URL resolver accepts large valid raster PNG/JPEG/WebP data URIs up to 4 MiB.
+        assert!(resolve_avatar_src(Some(&large_uri), "Alice").is_some());
+        let shared = SharedString::from(large_uri);
+        assert!(resolve_avatar_shared_src(Some(&shared)).is_some());
+
+        // SVG data URIs and >4 MiB payloads remain strictly blocked.
+        let svg_uri = "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=";
+        assert!(resolve_avatar_src(Some(svg_uri), "Alice").is_none());
+        let mut huge_png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        huge_png.resize(3_200 * 1024, 0x11);
+        let huge_uri = format!("data:image/png;base64,{}", encode_b64(&huge_png));
+        assert!(huge_uri.len() > MAX_AVATAR_DATA_URI_LEN);
+        assert!(resolve_avatar_src(Some(&huge_uri), "Alice").is_none());
+    }
 }

@@ -43,7 +43,7 @@ ureq = { version = "~3.5.2", features = ["platform-verifier", "socks-proxy"] }
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = "0.3"
 wasm-bindgen = "0.2"
-web-sys = { version = "0.3", features = ["Blob", "BlobPropertyBag", "CanvasRenderingContext2d", "CloseEvent", "Document", "Element", "ErrorEvent", "Event", "File", "FilePropertyBag", "History", "HtmlAnchorElement", "HtmlCanvasElement", "HtmlElement", "HtmlImageElement", "ImageBitmap", "Location", "MessageEvent", "Navigator", "Performance", "Storage", "Url", "WebSocket", "Window"] }
+web-sys = { version = "0.3", features = ["Blob", "BlobPropertyBag", "Cache", "CacheStorage", "CanvasRenderingContext2d", "CloseEvent", "Document", "DomStringList", "Element", "ErrorEvent", "Event", "File", "FilePropertyBag", "Headers", "History", "HtmlAnchorElement", "HtmlCanvasElement", "HtmlElement", "HtmlImageElement", "IdbDatabase", "IdbFactory", "IdbObjectStore", "IdbOpenDbRequest", "IdbRequest", "IdbTransaction", "IdbTransactionMode", "ImageBitmap", "Location", "MessageEvent", "Navigator", "Performance", "Request", "Response", "ResponseInit", "Storage", "Url", "WebSocket", "Window"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 nsh-engine = { version = "=0.10.1", default-features = false }

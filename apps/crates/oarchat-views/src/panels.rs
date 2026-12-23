@@ -184,6 +184,7 @@ fn watch_resolved_url(s: S, fid: UId) -> Option<SS> {
     fid.and_then(|id| {
         s.resolved_file_urls
             .watch((id, MV::Original))
+            .or_else(|| s.resolved_avatar_urls.watch(id))
             .or_else(|| s.resolved_file_urls.watch((id, MV::Thumbnail)))
     })
 }
@@ -230,10 +231,10 @@ fn inspector_hdr(s: S, left: View, right: View) -> View {
             .test_id("right-inspector-header")
             .flex_shrink_0()
             .w_full()
-            .h(move || px(K_MOBILE_TOP_BAR_HEIGHT + s.viewport.get().chrome.safe_top))
-            .pt(move || px(s.viewport.get().chrome.safe_top))
-            .pl(move || px(4.0 + s.viewport.get().chrome.safe_left))
-            .pr(move || px(6.0 + s.viewport.get().chrome.safe_right))
+            .h(move || px(K_MOBILE_TOP_BAR_HEIGHT + s.viewport_chrome_memo.get().safe_top))
+            .pt(move || px(s.viewport_chrome_memo.get().safe_top))
+            .pl(move || px(4.0 + s.viewport_chrome_memo.get().safe_left))
+            .pr(move || px(6.0 + s.viewport_chrome_memo.get().safe_right))
             .bg(P::surface())
             .overflow_hidden()
             .border_b_1()
@@ -259,7 +260,7 @@ fn inspector_ft(s: S, body: View) -> View {
         .pt(px(12.0))
         .pl(move || {
             let sl = if compact {
-                s.viewport.get().chrome.safe_left
+                s.viewport_chrome_memo.get().safe_left
             } else {
                 0.0
             };
@@ -267,7 +268,7 @@ fn inspector_ft(s: S, body: View) -> View {
         })
         .pr(move || {
             let sr = if compact {
-                s.viewport.get().chrome.safe_right
+                s.viewport_chrome_memo.get().safe_right
             } else {
                 0.0
             };
@@ -276,7 +277,7 @@ fn inspector_ft(s: S, body: View) -> View {
     let u0 = u0.pb(move || {
         if compact {
             let kb = keyboard_height().0.max(0.0);
-            let sb = s.viewport.get().chrome.safe_bottom.max(0.0);
+            let sb = s.viewport_chrome_memo.get().safe_bottom.max(0.0);
             px(if kb > 0.0 { kb + 8.0 } else { 12.0 + sb })
         } else {
             px(12.0)
@@ -714,7 +715,7 @@ pub fn right_inspector_panel(s: ClientStore) -> View {
                 }
             })
             .window_drag(true);
-        u0.h(move || px(s.viewport.get().chrome.titlebar_height.max(32.0)))
+        u0.h(move || px(s.viewport_chrome_memo.get().titlebar_height.max(32.0)))
     };
     let sp = when(q1, q0);
     let prev_rp: Stored<RP> = stored(s.right_panel.get_untracked());
@@ -790,18 +791,41 @@ struct ThreadCardSnap {
     reply_to: Option<crate::state::MessageQuoteItem>,
     body: String,
     attachments: Vec<AttachmentItem>,
+    created_at_minute: i64,
     time_str: String,
+}
+#[derive(Clone)]
+struct ThreadCardSnapRef(Arc<ThreadCardSnap>);
+impl PartialEq for ThreadCardSnapRef {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+    }
 }
 #[derive(Clone, PartialEq)]
 enum ThreadRowSnap {
-    Root(ThreadCardSnap),
+    Root(ThreadCardSnapRef),
     Divider(usize),
     LoadingSkeleton,
-    Reply(ThreadCardSnap),
+    Reply(ThreadCardSnapRef),
 }
 impl ThreadCardSnap {
-    fn from_msg(m: &Msg) -> Self {
-        Self {
+    #[inline]
+    fn matches_msg(&self, m: &Msg) -> bool {
+        self.stable_key == m.stable_key()
+            && self.channel_id == m.channel_id
+            && self.sender_id == m.sender_id
+            && self.is_webhook == m.is_webhook
+            && self.created_at_minute == m.created_at.timestamp().div_euclid(60)
+            && self.sender_name == m.sender_name
+            && self.sender_avatar_url == m.sender_avatar_url
+            && self.sender_title == m.sender_title
+            && self.body == m.body
+            && self.reply_to == m.reply_to
+            && self.attachments == m.attachments
+    }
+    fn from_msg(m: &Msg) -> ThreadCardSnapRef {
+        ThreadCardSnapRef(Arc::new(Self {
             stable_key: m.stable_key(),
             channel_id: m.channel_id,
             sender_id: m.sender_id,
@@ -812,16 +836,19 @@ impl ThreadCardSnap {
             reply_to: m.reply_to.clone(),
             body: m.body.clone(),
             attachments: m.attachments.clone(),
+            created_at_minute: m.created_at.timestamp().div_euclid(60),
             time_str: oarchat_i18n::formatters::format_chat_time(m.created_at),
-        }
+        }))
     }
 }
 fn render_thread_msg_card(
     s: S,
-    m: ThreadCardSnap,
+    m: ThreadCardSnapRef,
     cmid: Memo<Option<Uuid>>,
     is_root: bool,
+    hover_gate: ms::StreamHoverGate,
 ) -> View {
+    let m = m.0.as_ref();
     let vp = s.viewport.get_untracked();
     let q0 = [T::BODY_DESKTOP, T::BODY_MOBILE][vp.is_touch as usize];
     let b_sz = T::scaled(q0, vp.text_scale);
@@ -832,26 +859,21 @@ fn render_thread_msg_card(
     let (sid, sname, webhook) = (m.sender_id, m.sender_name.clone(), m.is_webhook);
     let (sn_av, sn_hdr) = (sname.clone(), sname.clone());
     let av_sz = [28.0, 30.0][is_root as usize];
-    let av_el = if webhook {
+    let av_el: AnyElement = if webhook {
         let z0 = ico(Ic::Bot, 15.0, P::accent());
         let b = boxed(R::SM, P::accent_soft(), P::accent_border()).flex_shrink_0();
-        b.wh(av_sz, av_sz).center().child(z0)
+        b.wh(av_sz, av_sz).center().child(z0).into_element()
     } else {
         let fallback_av = m.sender_avatar_url.clone();
         let av_st = computed(move || {
-            let (uid, mav) = s.member_index_memo.with(|idx| {
-                idx.resolve(sid, &sn_av)
-                    .map_or((None, None), |mm| (Some(mm.id), mm.avatar_url.clone()))
-            });
-            let is_me = sid.is_some() && sid == s.current_user_id.get();
-            let raw = fallback_av
-                .clone()
-                .or(mav)
-                .or_else(|| is_me.then(|| s.current_user_avatar_url.get()).flatten());
+            let uid = s
+                .member_index_memo
+                .with(|idx| idx.resolve(sid, &sn_av).map(|mm| mm.id));
+            let raw = s.resolve_user_avatar_ref(sid, &sn_av, fallback_av.as_deref());
             (uid, raw)
         });
         let cn1 = sname.clone();
-        view().flex_shrink_0().child(dynamic(move || {
+        dynamic(move || {
             let (m_uid, raw_av) = av_st.get();
             let inner = reactive_avatar(s, &cn1, raw_av.as_deref(), av_sz, false, m_uid);
             if m_uid.is_some() {
@@ -866,7 +888,8 @@ fn render_thread_msg_card(
             } else {
                 s0(inner)
             }
-        }))
+        })
+        .into_element()
     };
     let time_s = m.time_str.clone();
     let fallback_title = m.sender_title.clone();
@@ -917,15 +940,15 @@ fn render_thread_msg_card(
         (m_uid, r_ttl, r_st)
     });
     let cn2 = sname;
-    let hrow = view().w_full().child(dynamic(move || {
+    let hrow = dynamic(move || {
         let (m_uid, r_ttl, r_st) = hdr_st.get();
-        let mut nm_b = view().child(ui_txt(cn2.clone(), T::SUBHEAD, SB, P::ink()));
+        let mut nm_b = ui_txt(cn2.clone(), T::SUBHEAD, SB, P::ink());
         if !webhook && m_uid.is_some() {
             let cn = cn2.clone();
             nm_b = nm_b.role(BTN).cursor_pointer().hover(|st| st.opacity(0.75));
             nm_b = nm_b.on_press(move |_: &()| s.open_member_profile(sid, &cn));
         }
-        let (buid, mut row) = (m_uid.or(sid), ui_row(5.0).flex_wrap().child(nm_b));
+        let (buid, mut row) = (m_uid.or(sid), ui_row(5.0).w_full().flex_wrap().child(nm_b));
         if webhook {
             let bt = boxed(4.0, P::accent_soft(), P::accent_border()).pad_xy(4.5, 1.0);
             let u3 =
@@ -934,9 +957,6 @@ fn render_thread_msg_card(
         }
         append_sender_badges(row, buid, &r_ttl, &r_st)
             .child(txt(time_s.clone(), T::MICRO, P::ink3()).tabular_nums())
-    }));
-    let q_el = m.reply_to.as_ref().map_or_else(view, |q| {
-        ms::render_quoted_message_preview(s, m.channel_id, q, true)
     });
     let mdk = ClientStore::markdown_content_key(&m.body);
     let cached_urls = s
@@ -951,22 +971,25 @@ fn render_thread_msg_card(
     };
     let allow_inline_select = !touch;
     let body_inner = if m.body.trim().is_empty() {
-        view()
+        None
     } else if let Some(ref urls) = cached_urls {
-        if has_no_atts && lp::is_standalone_single_url_message(&m.body, urls) {
-            lp::render_compact_message_link_pill(s, urls[0].clone(), touch)
-        } else {
-            ms::render_parsed_message_body_ext(
-                s,
-                stable_key,
-                m.body.clone(),
-                b_sz,
-                b_lh,
-                vp.text_scale,
-                can_toggle_tasks,
-                allow_inline_select,
-            )
-        }
+        Some(
+            if has_no_atts && lp::is_standalone_single_url_message(&m.body, urls) {
+                lp::render_compact_message_link_pill(s, urls[0].clone(), touch)
+            } else {
+                ms::render_parsed_message_body_ext_with_gate(
+                    s,
+                    stable_key,
+                    m.body.clone(),
+                    b_sz,
+                    b_lh,
+                    vp.text_scale,
+                    can_toggle_tasks,
+                    allow_inline_select,
+                    Some(hover_gate),
+                )
+            },
+        )
     } else {
         let body_c = m.body.clone();
         let body_u = m.body.clone();
@@ -979,11 +1002,11 @@ fn render_thread_msg_card(
                 .then(|| entry.preview_urls[0].clone())
         });
         ms::schedule_markdown_parse(s, vec![(mdk, body_c.clone())]);
-        view().w_full().child(dynamic(move || {
+        Some(view().w_full().child(dynamic(move || {
             if let Some(url) = standalone_url.get() {
                 lp::render_compact_message_link_pill(s, url, touch)
             } else {
-                ms::render_parsed_message_body_ext(
+                ms::render_parsed_message_body_ext_with_gate(
                     s,
                     stable_key,
                     body_c.clone(),
@@ -992,120 +1015,133 @@ fn render_thread_msg_card(
                     vp.text_scale,
                     can_toggle_tasks,
                     allow_inline_select,
+                    Some(hover_gate),
                 )
             }
-        }))
+        })))
     };
-    let body_el = if allow_inline_select {
-        let sel_excerpt = signal(String::new());
-        let chip_pressed: Stored<bool> = stored(false);
-        let clear_gen: Stored<u64> = stored(0);
-        let row_owner = nsh_core::prelude::Owner::current();
-        let excerpt_chip = when(
-            move || sel_excerpt.with(|t| !t.trim().is_empty()),
-            move || {
-                ui_row(0.0).pt(px(4.0)).child(
-                    ui_pressable("msg-selection-quote-chip", move || {
-                        chip_pressed.replace(false);
-                        let t = sel_excerpt.get_untracked();
-                        if !t.trim().is_empty() {
-                            sel_excerpt.set(String::new());
-                            s.quote_excerpt_into_thread_composer(&t);
-                            s.show_toast(s.tr("toastQuotedExcerpt"), Ot::Success);
-                        }
-                    })
-                    .on_press_down(move |_: &PressEvent| {
-                        chip_pressed.replace(true);
-                    })
-                    .on_press_up(move |_: &PressEvent| {
-                        chip_pressed.replace(false);
-                    })
-                    .min_h(px(26.0))
-                    .px(px(9.0))
-                    .rounded(px(R::SM))
-                    .bg(P::surface())
-                    .border_1()
-                    .border_color(P::accent_border())
-                    .shadow_sm()
-                    .hover(|st| st.bg(P::accent_soft()))
-                    .flex_row()
-                    .items_center()
-                    .gap(px(5.0))
-                    .child(ico(Ic::Reply, 12.5, P::accent()))
-                    .child(ui_txt(
-                        s.t("freeCopyQuoteSelection"),
-                        T::MICRO,
-                        SB,
-                        P::accent(),
-                    )),
-                )
-            },
-        );
-        view()
-            .w_full()
-            .flex_col()
-            .child(
-                view()
-                    .w_full()
-                    .selectable(true)
-                    .selection_menu(move || {
-                        vec![
-                            MenuItem::new(s.tr("freeCopyQuoteSelection")).on_select(move || {
-                                let t = sel_excerpt.get_untracked();
-                                if !t.trim().is_empty() {
-                                    sel_excerpt.set(String::new());
-                                    s.quote_excerpt_into_thread_composer(&t);
-                                    s.show_toast(s.tr("toastQuotedExcerpt"), Ot::Success);
-                                }
-                            }),
-                        ]
-                    })
-                    .on_text_selection_change(move |ev: &TextSelectionEvent| {
-                        let t = ev.text.trim().to_string();
-                        let g = clear_gen.with(|c| {
-                            *c = c.wrapping_add(1);
-                            *c
-                        });
-                        if !t.is_empty() {
-                            if sel_excerpt.with_untracked(|cur| cur != &t) {
-                                sel_excerpt.set(t);
+    let mut col = grow_col(3.0).child(hrow);
+    if let Some(ref q) = m.reply_to {
+        col = col.child(ms::render_quoted_message_preview(s, m.channel_id, q, true));
+    }
+    if let Some(body_inner) = body_inner {
+        if allow_inline_select {
+            let sel_excerpt = signal(String::new());
+            let chip_pressed: Stored<bool> = stored(false);
+            let clear_gen: Stored<u64> = stored(0);
+            let row_owner = nsh_core::prelude::Owner::current();
+            let excerpt_chip = when(
+                move || sel_excerpt.with(|t| !t.trim().is_empty()),
+                move || {
+                    ui_row(0.0).pt(px(4.0)).child(
+                        ui_pressable("msg-selection-quote-chip", move || {
+                            chip_pressed.replace(false);
+                            let t = sel_excerpt.get_untracked();
+                            if !t.trim().is_empty() {
+                                sel_excerpt.set(String::new());
+                                s.quote_excerpt_into_thread_composer(&t);
+                                s.show_toast(s.tr("toastQuotedExcerpt"), Ot::Success);
                             }
-                        } else if !chip_pressed.get() {
-                            row_owner.run(|| {
-                                drop(nsh_core::prelude::spawn(async move {
-                                    nsh_core::prelude::timer(std::time::Duration::from_millis(160))
-                                        .await;
-                                    if clear_gen.try_with(|c| *c == g) == Some(true)
-                                        && chip_pressed.try_with(|p| !*p) == Some(true)
-                                    {
-                                        sel_excerpt.try_set(String::new());
+                        })
+                        .on_press_down(move |_: &PressEvent| {
+                            chip_pressed.replace(true);
+                        })
+                        .on_press_up(move |_: &PressEvent| {
+                            chip_pressed.replace(false);
+                        })
+                        .min_h(px(26.0))
+                        .px(px(9.0))
+                        .rounded(px(R::SM))
+                        .bg(P::surface())
+                        .border_1()
+                        .border_color(P::accent_border())
+                        .shadow_sm()
+                        .hover(|st| st.bg(P::accent_soft()))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(ico(Ic::Reply, 12.5, P::accent()))
+                        .child(ui_txt(
+                            s.t("freeCopyQuoteSelection"),
+                            T::MICRO,
+                            SB,
+                            P::accent(),
+                        )),
+                    )
+                },
+            );
+            col = col
+                .child(
+                    body_inner
+                        .w_full()
+                        .selectable(true)
+                        .selection_menu(move || {
+                            vec![MenuItem::new(s.tr("freeCopyQuoteSelection")).on_select(
+                                move || {
+                                    let t = sel_excerpt.get_untracked();
+                                    if !t.trim().is_empty() {
+                                        sel_excerpt.set(String::new());
+                                        s.quote_excerpt_into_thread_composer(&t);
+                                        s.show_toast(s.tr("toastQuotedExcerpt"), Ot::Success);
                                     }
-                                }));
+                                },
+                            )]
+                        })
+                        .on_text_selection_change(move |ev: &TextSelectionEvent| {
+                            let t = ev.text.trim().to_string();
+                            let g = clear_gen.with(|c| {
+                                *c = c.wrapping_add(1);
+                                *c
                             });
-                        }
-                    })
-                    .child(body_inner),
-            )
-            .child(excerpt_chip)
-    } else {
-        view().w_full().select_none().child(body_inner)
-    };
-    let att_el = att::render_message_attachments_with_origin(
-        s,
-        &m.attachments,
-        touch,
-        Some(crate::state::PreviewOrigin {
-            channel_id: m.channel_id,
-            message_id: stable_key,
-            parent_id: (!is_root)
-                .then(|| s.active_thread_root_id.get_untracked())
-                .flatten(),
-        }),
-    );
-    let lnk_el = if let Some(urls) = cached_urls {
-        let solo_url = has_no_atts && lp::is_standalone_single_url_message(&m.body, &urls);
-        lp::render_message_link_previews_for_urls_ext(s, stable_key, urls, touch, solo_url)
-    } else {
+                            if !t.is_empty() {
+                                if sel_excerpt.with_untracked(|cur| cur != &t) {
+                                    sel_excerpt.set(t);
+                                }
+                            } else if !chip_pressed.get() {
+                                row_owner.run(|| {
+                                    drop(nsh_core::prelude::spawn(async move {
+                                        nsh_core::prelude::timer(std::time::Duration::from_millis(
+                                            160,
+                                        ))
+                                        .await;
+                                        if clear_gen.try_with(|c| *c == g) == Some(true)
+                                            && chip_pressed.try_with(|p| !*p) == Some(true)
+                                        {
+                                            sel_excerpt.try_set(String::new());
+                                        }
+                                    }));
+                                });
+                            }
+                        }),
+                )
+                .child(excerpt_chip);
+        } else {
+            col = col.child(body_inner.select_none());
+        }
+    }
+    col = col.child(ms::render_meeting_card_el(s, stable_key, &m.body, touch));
+    if !m.attachments.is_empty() {
+        col = col.child(att::render_message_attachments_with_origin(
+            s,
+            &m.attachments,
+            touch,
+            Some(crate::state::PreviewOrigin {
+                channel_id: m.channel_id,
+                message_id: stable_key,
+                parent_id: (!is_root)
+                    .then(|| s.active_thread_root_id.get_untracked())
+                    .flatten(),
+            }),
+        ));
+    }
+    if let Some(urls) = cached_urls {
+        if !urls.is_empty() {
+            let solo_url = has_no_atts && lp::is_standalone_single_url_message(&m.body, &urls);
+            col = col.child(lp::render_message_link_previews_for_urls_ext(
+                s, stable_key, urls, touch, solo_url,
+            ));
+        }
+    } else if ms::body_may_contain_url(&m.body) {
         let body_lp = m.body.clone();
         let lp_memo = computed(move || {
             let entry = s.parsed_markdown_cache.watch(mdk)?;
@@ -1116,17 +1152,20 @@ fn render_thread_msg_card(
             let solo_url = has_no_atts && lp::is_standalone_single_url_message(&body_lp, &urls);
             Some((urls, solo_url))
         });
-        view().w_full().child(dynamic(move || {
-            let Some((urls, solo_url)) = lp_memo.get() else {
-                return view();
-            };
-            lp::render_message_link_previews_for_urls_ext(s, stable_key, urls, touch, solo_url)
-        }))
-    };
-    let meet_el = crate::message_stream::render_meeting_card(s, stable_key, &m.body, touch);
-    let col = grow_col(3.0)
-        .c3(hrow, q_el, body_el)
-        .c3(meet_el, att_el, lnk_el);
+        col = col.child(when(
+            move || lp_memo.with(Option::is_some),
+            move || {
+                dynamic(move || {
+                    let Some((urls, solo_url)) = lp_memo.get() else {
+                        return view();
+                    };
+                    lp::render_message_link_previews_for_urls_ext(
+                        s, stable_key, urls, touch, solo_url,
+                    )
+                })
+            },
+        ));
+    }
     let mut c = view()
         .test_id(&format!("thread-msg-row-{initial_mid}"))
         .flex_row()
@@ -1157,8 +1196,22 @@ fn render_thread_msg_card(
     } else {
         c = c.px(px(6.0)).py(px(4.0));
     }
-    let u4 = view().w_full().px(px(14.0));
-    let u4 = u4.pt(px([0.0, 14.0][is_root as usize])).pb(px(12.0));
+    #[allow(unused_mut)]
+    let mut u4 = view()
+        .w_full()
+        .px(px(14.0))
+        .pt(px([0.0, 14.0][is_root as usize]))
+        .pb(px(12.0));
+    #[cfg(target_arch = "wasm32")]
+    {
+        u4 = u4.pointer_events(move || {
+            if hover_gate.suppress_pointer_active() {
+                PointerEvents::None
+            } else {
+                PointerEvents::Auto
+            }
+        });
+    }
     u4.child(c)
 }
 fn apply_thread_format(s: S, mode: oarchat_markdown::MarkdownMode) {
@@ -1173,19 +1226,6 @@ fn apply_thread_block(s: S, kind: cmp_mod::ComposerBlockKind) {
     let end = cur.encode_utf16().count();
     let next = cmp_mod::apply_block_format(&cur, (end, end), kind);
     s.thread_reply_draft.set(next);
-}
-
-fn insert_thread_mention_trigger(s: S) {
-    let cur = s.thread_reply_draft.get_untracked();
-    let sp = cur
-        .chars()
-        .next_back()
-        .is_some_and(|c| !c.is_whitespace() && !matches!(c, '(' | '[' | ',' | '\u{FF0C}'));
-    s.thread_reply_draft.set(if sp {
-        format!("{cur} @")
-    } else {
-        format!("{cur}@")
-    });
 }
 
 fn thread_fmt_icon(m: oarchat_markdown::MarkdownMode) -> Ic {
@@ -1249,6 +1289,7 @@ fn thread_reply_composer(s: S) -> View {
                 touch,
                 [28.0, 34.0][touch as usize],
                 140.0,
+                Some(ComposerScope::Thread),
                 std::rc::Rc::new(move || {
                     comp.set(false);
                     let _ = s.send_thread_reply();
@@ -1382,9 +1423,17 @@ fn thread_reply_composer(s: S) -> View {
             .child(mk_mchip(
                 "thread-mention-btn",
                 "@",
-                Box::new(|| false),
+                Box::new(move || {
+                    s.overlay.get() == Some(AO::MentionPicker) && s.mention_picker_for_thread.get()
+                }),
                 "mentionMember",
-                Box::new(move || insert_thread_mention_trigger(s)),
+                Box::new(move || {
+                    if s.overlay.get_untracked() == Some(AO::MentionPicker) {
+                        s.dismiss_mention_picker();
+                    } else {
+                        crate::mention_picker::open_mobile_mention_sheet(s, true, String::new());
+                    }
+                }),
             ))
             .child(mk_mbtn(
                 "thread-emoji-btn",
@@ -1484,6 +1533,65 @@ fn thread_reply_composer(s: S) -> View {
         },
     );
 
+    let thread_mention_sel = linked_signal(move || {
+        let _ = s.mention_picker_query.get();
+        0usize
+    });
+    let thread_mention_pop = when(
+        move || s.thread_mention_manual_open.get(),
+        move || {
+            let pick_cb = std::rc::Rc::new(move |ch: &cmp_mod::MentionChoice| {
+                crate::mention_picker::apply_mention_choices_to_target(
+                    s,
+                    std::slice::from_ref(ch),
+                    true,
+                );
+                batch(|| {
+                    s.thread_mention_manual_open.set(false);
+                    s.mention_picker_query.set(String::new());
+                    s.mention_picker_online_only.set(false);
+                });
+            });
+            let dismiss_cb = std::rc::Rc::new(move || {
+                batch(|| {
+                    s.thread_mention_manual_open.set(false);
+                    s.mention_picker_query.set(String::new());
+                    s.mention_picker_online_only.set(false);
+                });
+            });
+            overlay()
+                .anchor(&box_ref)
+                .placement(Placement::Top)
+                .align(Align::Start)
+                .offset(Points(8.0))
+                .margin(Points(8.0))
+                .on_press_outside(move |_: &Point<Points>| {
+                    batch(|| {
+                        s.thread_mention_manual_open.set(false);
+                        s.mention_picker_query.set(String::new());
+                        s.mention_picker_online_only.set(false);
+                    });
+                })
+                .on_cancel(move |_: &()| {
+                    batch(|| {
+                        s.thread_mention_manual_open.set(false);
+                        s.mention_picker_query.set(String::new());
+                        s.mention_picker_online_only.set(false);
+                    });
+                })
+                .child(crate::mention_picker::desktop_mention_popover_surface(
+                    s,
+                    profile,
+                    crate::mention_picker::DesktopMentionIds::COMPACT,
+                    s.mention_picker_query,
+                    s.mention_picker_online_only,
+                    thread_mention_sel,
+                    pick_cb,
+                    dismiss_cb,
+                ))
+        },
+    );
+
     let emoji_pop = when(
         move || s.thread_emoji_open.get(),
         move || {
@@ -1565,8 +1673,16 @@ fn thread_reply_composer(s: S) -> View {
             "thread-mention-btn",
             Ic::At,
             "mentionMember",
-            Box::new(|| false),
-            Box::new(move || insert_thread_mention_trigger(s)),
+            Box::new(move || s.thread_mention_manual_open.get()),
+            Box::new(move || {
+                s.thread_emoji_open.set(false);
+                let next = !s.thread_mention_manual_open.get_untracked();
+                batch(|| {
+                    s.mention_picker_query.set(String::new());
+                    s.mention_picker_online_only.set(false);
+                    s.thread_mention_manual_open.set(next);
+                });
+            }),
         ))
         .child(mk_dbtn(
             "thread-emoji-btn",
@@ -1574,6 +1690,7 @@ fn thread_reply_composer(s: S) -> View {
             "emoji",
             Box::new(move || s.thread_emoji_open.get()),
             Box::new(move || {
+                s.thread_mention_manual_open.set(false);
                 let next = !s.thread_emoji_open.get();
                 if next {
                     s.emoji_target_message_id.set(None);
@@ -1621,7 +1738,14 @@ fn thread_reply_composer(s: S) -> View {
         .child(tray)
         .child(input_row);
 
-    inspector_ft(s, view().w_full().child(emoji_pop).child(card))
+    inspector_ft(
+        s,
+        view()
+            .w_full()
+            .child(thread_mention_pop)
+            .child(emoji_pop)
+            .child(card),
+    )
 }
 pub(crate) fn embedded_thread_detail_panel(s: ClientStore) -> View {
     thread_panel_inner(s, true)
@@ -1643,7 +1767,7 @@ fn thread_follow_toggle(s: S, compact: bool, embedded: bool) -> View {
     let ic_sz = if touch { 14.0 } else { 13.0 };
     let font_sz = if touch { 12.5 } else { 11.5 };
     let line_h = if touch { 15.0 } else { 14.0 };
-    let dur = move || TM::duration(TM::SURFACE_MS, s.viewport.get().reduce_motion);
+    let dur = move || TM::duration(TM::SURFACE_MS, s.reduce_motion_memo.get());
 
     let on_tap = move || {
         if touch {
@@ -2022,6 +2146,7 @@ fn thread_panel_inner(s: S, embedded: bool) -> View {
             }
         }
     });
+    let hover_gate = ms::StreamHoverGate::new(thread_owner);
     let feed = list(
         move || rows_m.with(|r| r.len()),
         move |pos| {
@@ -2031,17 +2156,48 @@ fn thread_panel_inner(s: S, embedded: bool) -> View {
                     _ => None,
                 })
             });
+            let cached_snap: Stored<Option<ThreadRowSnap>> = stored(None);
             let rm = computed(move || {
                 rows_m.with(|r| match r.get(pos.index()) {
-                    Some(TR::Root(m)) => Some(ThreadRowSnap::Root(ThreadCardSnap::from_msg(m))),
-                    Some(TR::Divider(cnt)) => Some(ThreadRowSnap::Divider(*cnt)),
-                    Some(TR::LoadingSkeleton) => Some(ThreadRowSnap::LoadingSkeleton),
-                    Some(TR::Reply(m)) => Some(ThreadRowSnap::Reply(ThreadCardSnap::from_msg(m))),
-                    None => None,
+                    Some(TR::Root(m)) => cached_snap.with(|slot| {
+                        if let Some(ThreadRowSnap::Root(prev)) = slot
+                            && prev.0.matches_msg(m)
+                        {
+                            return Some(ThreadRowSnap::Root(prev.clone()));
+                        }
+                        let next = ThreadRowSnap::Root(ThreadCardSnap::from_msg(m));
+                        *slot = Some(next.clone());
+                        Some(next)
+                    }),
+                    Some(TR::Divider(cnt)) => {
+                        let next = ThreadRowSnap::Divider(*cnt);
+                        cached_snap.replace(Some(next.clone()));
+                        Some(next)
+                    }
+                    Some(TR::LoadingSkeleton) => {
+                        cached_snap.replace(Some(ThreadRowSnap::LoadingSkeleton));
+                        Some(ThreadRowSnap::LoadingSkeleton)
+                    }
+                    Some(TR::Reply(m)) => cached_snap.with(|slot| {
+                        if let Some(ThreadRowSnap::Reply(prev)) = slot
+                            && prev.0.matches_msg(m)
+                        {
+                            return Some(ThreadRowSnap::Reply(prev.clone()));
+                        }
+                        let next = ThreadRowSnap::Reply(ThreadCardSnap::from_msg(m));
+                        *slot = Some(next.clone());
+                        Some(next)
+                    }),
+                    None => {
+                        cached_snap.replace(None);
+                        None
+                    }
                 })
             });
             let z3 = dynamic(move || match rm.get() {
-                Some(ThreadRowSnap::Root(r)) => render_thread_msg_card(s, r, cmid, true),
+                Some(ThreadRowSnap::Root(r)) => {
+                    render_thread_msg_card(s, r, cmid, true, hover_gate)
+                }
                 Some(ThreadRowSnap::Divider(cnt)) => {
                     let d = ui_row(8.0).w_full().px(px(14.0)).pb(px(12.0));
                     let z0 = ui_txt(
@@ -2110,7 +2266,9 @@ fn thread_panel_inner(s: S, embedded: bool) -> View {
                         .child(sk_row(84.0, 0.74, Some(0.55)));
                     skeleton_pulse(col, rm_flag)
                 }
-                Some(ThreadRowSnap::Reply(rep)) => render_thread_msg_card(s, rep, cmid, false),
+                Some(ThreadRowSnap::Reply(rep)) => {
+                    render_thread_msg_card(s, rep, cmid, false, hover_gate)
+                }
                 None => view(),
             });
             view().w_full().child(z3)
@@ -2151,6 +2309,7 @@ fn thread_panel_inner(s: S, embedded: bool) -> View {
             }
         })
         .on_scroll(move |ev: &ScrollEvent| {
+            hover_gate.on_scroll_offset(ev.offset.y.0);
             let rid = s
                 .active_thread_root_id
                 .get_untracked()
@@ -2431,7 +2590,7 @@ fn members_panel(s: S) -> View {
         .py(px(12.0))
         .pl(move || {
             let sl = if compact {
-                s.viewport.get().chrome.safe_left
+                s.viewport_chrome_memo.get().safe_left
             } else {
                 0.0
             };
@@ -2439,7 +2598,7 @@ fn members_panel(s: S) -> View {
         })
         .pr(move || {
             let sr = if compact {
-                s.viewport.get().chrome.safe_right
+                s.viewport_chrome_memo.get().safe_right
             } else {
                 0.0
             };
@@ -2485,14 +2644,14 @@ fn members_panel(s: S) -> View {
         .w_full()
         .pl(move || {
             if compact {
-                px(s.viewport.get().chrome.safe_left)
+                px(s.viewport_chrome_memo.get().safe_left)
             } else {
                 px(0.0)
             }
         })
         .pr(move || {
             if compact {
-                px(s.viewport.get().chrome.safe_right)
+                px(s.viewport_chrome_memo.get().safe_right)
             } else {
                 px(0.0)
             }
@@ -3768,7 +3927,7 @@ fn channel_settings_panel(s: S) -> View {
             .px(px(14.0))
             .pb(move || {
                 let kb = keyboard_height().0.max(0.0);
-                let sb = s.viewport.get().chrome.safe_bottom.max(0.0);
+                let sb = s.viewport_chrome_memo.get().safe_bottom.max(0.0);
                 px(kb + sb + 24.0)
             })
             .c3(
@@ -3798,14 +3957,14 @@ fn channel_settings_panel(s: S) -> View {
         })
         .pl(move || {
             if s.viewport_flags_memo.get().is_compact_shell {
-                px(s.viewport.get().chrome.safe_left)
+                px(s.viewport_chrome_memo.get().safe_left)
             } else {
                 px(0.0)
             }
         })
         .pr(move || {
             if s.viewport_flags_memo.get().is_compact_shell {
-                px(s.viewport.get().chrome.safe_right)
+                px(s.viewport_chrome_memo.get().safe_right)
             } else {
                 px(0.0)
             }
@@ -3849,8 +4008,8 @@ fn simple_panel_shell_raw(s: S, ic: Ic, ttl: K, body: View) -> View {
             .flex_1()
             .min_h(px(0.0))
             .w_full()
-            .pl(move || px(s.viewport.get().chrome.safe_left))
-            .pr(move || px(s.viewport.get().chrome.safe_right))
+            .pl(move || px(s.viewport_chrome_memo.get().safe_left))
+            .pr(move || px(s.viewport_chrome_memo.get().safe_right))
             .child(body)
     } else {
         body
@@ -4426,16 +4585,16 @@ fn channel_settings_dialog_view(s: S, cid: Uuid, p: VP) -> View {
     };
     let card = enter_dialog(card, p.reduce_motion);
     let u4 = bd
-        .pl(move || px(12.0 + s.viewport.get().chrome.safe_left))
-        .pr(move || px(12.0 + s.viewport.get().chrome.safe_right))
-        .pt(move || px(s.viewport.get().chrome.dialog_top_inset(16.0)));
+        .pl(move || px(12.0 + s.viewport_chrome_memo.get().safe_left))
+        .pr(move || px(12.0 + s.viewport_chrome_memo.get().safe_right))
+        .pt(move || px(s.viewport_chrome_memo.get().dialog_top_inset(16.0)));
     let u4 = u4
         .pb(move || {
             let kb = keyboard_height().0.max(0.0);
             if kb > 0.0 {
                 px(12.0 + kb)
             } else if compact {
-                let sb = s.viewport.get().chrome.safe_bottom.max(0.0);
+                let sb = s.viewport_chrome_memo.get().safe_bottom.max(0.0);
                 px(16.0 + sb)
             } else {
                 px(16.0)
@@ -4870,6 +5029,44 @@ fn activate_palette_entry(s: S, entry: PE) {
         }
     }
 }
+fn focused_preview_snippet(content: &str, query: &str) -> String {
+    let qc: Vec<char> = query.trim().chars().flat_map(char::to_lowercase).collect();
+    if qc.is_empty() || content.is_empty() {
+        return content.to_string();
+    }
+    let mut low = Vec::with_capacity(content.len());
+    let mut bs = Vec::with_capacity(content.len());
+    for (idx, ch) in content.char_indices() {
+        for l in ch.to_lowercase() {
+            low.push(l);
+            bs.push(idx);
+        }
+    }
+    let ql = qc.len();
+    if ql > low.len() {
+        return content.to_string();
+    }
+    let Some(match_pos) = (0..=low.len() - ql).find(|&i| low[i..i + ql] == qc[..]) else {
+        return content.to_string();
+    };
+    let match_byte = bs[match_pos];
+    let prefix_chars = content[..match_byte].chars().count();
+    if prefix_chars <= 36 {
+        return content.to_string();
+    }
+    let start_char = prefix_chars.saturating_sub(18);
+    let mut start_byte = content.char_indices().nth(start_char).map_or(0, |(b, _)| b);
+    // Avoid splitting an ASCII word at the leading ellipsis when a space is nearby.
+    if let Some(rel_sp) = content[start_byte..match_byte]
+        .char_indices()
+        .take(8)
+        .find(|&(_, c)| c.is_whitespace())
+        .map(|(b, c)| b + c.len_utf8())
+    {
+        start_byte += rel_sp;
+    }
+    format!("\u{2026}{}", content[start_byte..].trim_start())
+}
 fn highlighted_text(content: &str, query: &str, sz: f32, fw: FW, col: Col, single: bool) -> Text {
     let root = ui_txt("", sz, fw, col);
     let mut root = if single {
@@ -5014,7 +5211,17 @@ enum PaletteFeedItem {
     Header(String),
     Row(usize, Box<PE>),
 }
-fn pal_feed_item(s: S, mob: bool, hints: bool, total: usize, qtxt: &str, item: &PF) -> View {
+#[allow(clippy::too_many_arguments)]
+fn pal_feed_item(
+    s: S,
+    mob: bool,
+    hints: bool,
+    total: usize,
+    qtxt: &str,
+    now: chrono::DateTime<chrono::Utc>,
+    loc: oarchat_i18n::Locale,
+    item: &PF,
+) -> View {
     let (idx, entry) = match item {
         PF::Header(h) => {
             let u1 = ui_txt(h.clone(), 11.0, SB, P::ink3());
@@ -5022,9 +5229,34 @@ fn pal_feed_item(s: S, mob: bool, hints: bool, total: usize, qtxt: &str, item: &
         }
         PF::Row(idx, e) => (*idx, e.as_ref()),
     };
-    let (e_press, is_sc) = (entry.clone(), matches!(entry, PE::ChannelScope { .. }));
+    let (e_press, is_sc, is_msg) = (
+        entry.clone(),
+        matches!(entry, PE::ChannelScope { .. }),
+        matches!(entry, PE::Message { .. }),
+    );
     let q0 = move || hints && s.command_selected_index.get().min(total.saturating_sub(1)) == idx;
     let sel_m = computed(q0);
+    let make_sel_badge = move |for_msg: bool| {
+        when(
+            move || sel_m.get(),
+            move || {
+                let z7 = ico(Ic::CornerDownLeft, 11.0, P::ink3());
+                let k = ["paletteLocateAction", "paletteFilterAction"][is_sc as usize];
+                let z8 = ui_txt(s.t(k), 11.0, MED, P::ink3());
+                let u2 = boxed(5.0, P::surface(), P::line_strong()).flex_shrink_0();
+                let u2 = if for_msg {
+                    u2
+                } else {
+                    u2.ml(px(8.0)).mt(px(2.0))
+                };
+                u2.pad_xy(6.0, 2.5)
+                    .flex_row()
+                    .items_center()
+                    .gap(px(3.0))
+                    .c2(z7, z8)
+            },
+        )
+    };
     let tid = match entry {
         PE::Settings => "cmd-settings".to_string(),
         PE::CheckForUpdates => "cmd-check-updates".to_string(),
@@ -5039,12 +5271,11 @@ fn pal_feed_item(s: S, mob: bool, hints: bool, total: usize, qtxt: &str, item: &
         PE::CheckForUpdates => icon_tile(28.0, 7.0, Ic::ArrowUp, 15.0, P::accent(), true),
         PE::OpenAboutUpdates => icon_tile(28.0, 7.0, Ic::Info, 15.0, P::ink2(), false),
         PE::Message { msg, .. } => {
-            let av = msg.sender_avatar_url.clone().or_else(|| {
-                msg.sender_id.and_then(|id| {
-                    s.member_index_memo
-                        .with_untracked(|ix| ix.by_id(id).and_then(|m| m.avatar_url.clone()))
-                })
-            });
+            let av = s.resolve_user_avatar_ref_untracked(
+                msg.sender_id,
+                &msg.sender_name,
+                msg.sender_avatar_url.as_deref(),
+            );
             let lbl = [msg.sender_name.as_str(), "O"][msg.sender_name.is_empty() as usize];
             view().child(reactive_avatar(s, lbl, av.as_deref(), 28.0, false, None))
         }
@@ -5110,12 +5341,67 @@ fn pal_feed_item(s: S, mob: bool, hints: bool, total: usize, qtxt: &str, item: &
         } => {
             let q1 = ["paletteInChannel", "paletteInDirect"][*is_direct as usize];
             let il = s.tr_args(q1, &[("name", channel_name.as_str())]);
-            let z1 = ui_txt(msg.sender_name.clone(), 12.0, SB, P::ink()).truncate();
-            let z2 = txt(il, 11.0, P::ink3()).truncate();
-            let top = ui_row(6.0).w_full().c2(z1, z2);
-            let z3 = highlighted_text(preview_text, qtxt, 13.0, NRM, P::ink2(), false);
-            let prv = view().w_full().max_h(px(40.0)).overflow_hidden().child(z3);
-            grow_col(2.5).c2(top, prv)
+            let sender_cap = if mob { 104.0 } else { 180.0 };
+            let sender_v = view()
+                .flex_shrink_0()
+                .max_w(px(sender_cap))
+                .overflow_hidden()
+                .child(ui_txt(msg.sender_name.clone(), 12.0, SB, P::ink()).truncate());
+            let chan_v = view()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .child(txt(il, 11.0, P::ink3()).truncate());
+            let mut meta_left = ui_row(6.0)
+                .flex_1()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .c2(sender_v, chan_v);
+            if msg.parent_id.is_some() {
+                meta_left = meta_left.child(
+                    view()
+                        .flex_shrink_0()
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(P::accent_soft())
+                        .child(ui_txt(
+                            s.t("mentionsThreadReplyTag"),
+                            10.0,
+                            MED,
+                            P::accent(),
+                        )),
+                );
+            }
+            let time_lbl =
+                oarchat_i18n::formatters::format_search_timestamp(loc, msg.created_at, now, mob);
+            let time_tid = format!("cmd-msg-time-{}", msg.id);
+            let time_txt = txt(time_lbl, 11.0, P::ink3())
+                .test_id(&time_tid)
+                .tabular_nums()
+                .flex_shrink_0();
+            let time_v = if hints {
+                let full_dt = oarchat_i18n::formatters::format_local_datetime(loc, msg.created_at);
+                view()
+                    .flex_shrink_0()
+                    .tooltip(oarchat_tooltip(SS::from(full_dt)))
+                    .child(time_txt)
+            } else {
+                view().flex_shrink_0().child(time_txt)
+            };
+            let top = ui_row(8.0).w_full().justify_between().c2(meta_left, time_v);
+            let snippet = focused_preview_snippet(preview_text, qtxt);
+            let z3 = highlighted_text(&snippet, qtxt, 13.0, NRM, P::ink2(), false);
+            let prv = view()
+                .flex_1()
+                .min_w(px(0.0))
+                .max_h(px(40.0))
+                .overflow_hidden()
+                .child(z3);
+            let bottom = ui_row(8.0)
+                .w_full()
+                .items_center()
+                .c2(prv, make_sel_badge(true));
+            grow_col(3.0).c2(top, bottom)
         }
         PE::Channel(c) | PE::ChannelScope { channel: c, .. } => {
             let sub = non_empty_or(&c.topic, s.t("channelFallback"));
@@ -5132,16 +5418,6 @@ fn pal_feed_item(s: S, mob: bool, hints: bool, total: usize, qtxt: &str, item: &
             grow_row(7.0).min_h(px(28.0)).c2(u3, u4)
         }
     };
-    let q3 = move || sel_m.get();
-    let q2 = move || {
-        let z7 = ico(Ic::CornerDownLeft, 11.0, P::ink3());
-        let k = ["paletteLocateAction", "paletteFilterAction"][is_sc as usize];
-        let z8 = ui_txt(s.t(k), 11.0, MED, P::ink3());
-        let u2 = boxed(5.0, P::surface(), P::line_strong()).ml(px(8.0));
-        let u2 = u2.mt(px(2.0)).pad_xy(6.0, 2.5).flex_row().items_center();
-        u2.gap(px(3.0)).c2(z7, z8)
-    };
-    let badge = when(q3, q2);
     let card = ui_pressable(&tid, move || {
         s.command_selected_index.set(idx);
         activate_palette_entry(s, e_press.clone());
@@ -5154,7 +5430,11 @@ fn pal_feed_item(s: S, mob: bool, hints: bool, total: usize, qtxt: &str, item: &
     let card = card.bg(move || [P::transparent(), P::subtle()][sel_m.get() as usize]);
     let card =
         card.border_color(move || [P::transparent(), P::line_strong()][sel_m.get() as usize]);
-    let z9 = card.c3(ic_box, mid, badge);
+    let z9 = if is_msg {
+        card.c2(ic_box, mid)
+    } else {
+        card.c3(ic_box, mid, make_sel_badge(false))
+    };
     view().w_full().pad_xy(8.0, 1.0).child(z9)
 }
 fn pal_results_inner(s: S, mob: bool, hints: bool, data: &PaletteData, entries: &[PE]) -> View {
@@ -5256,6 +5536,7 @@ fn pal_results_inner(s: S, mob: bool, hints: bool, data: &PaletteData, entries: 
         }
         feed.push(PF::Row(idx, Box::new(e.clone())));
     }
+    let (now, loc) = (chrono::Utc::now(), s.locale.get());
     let (qt, mob_box) = (p.text.clone(), || view().flex_1().min_h(px(0.0)).w_full());
     if feed.len() > 16 {
         let arc = Arc::new(feed);
@@ -5263,11 +5544,12 @@ fn pal_results_inner(s: S, mob: bool, hints: bool, data: &PaletteData, entries: 
         let virt = list(cnt, move |pos: Position| {
             let (rows, q) = (ir.clone(), qt.clone());
             dynamic(move || {
-                rows.get(pos.index())
-                    .map_or_else(view, |it| pal_feed_item(s, mob, hints, total, &q, it))
+                rows.get(pos.index()).map_or_else(view, |it| {
+                    pal_feed_item(s, mob, hints, total, &q, now, loc, it)
+                })
             })
         });
-        let virt = virt.estimated_item_size(px(54.0)).bounces(false);
+        let virt = virt.estimated_item_size(px(56.0)).bounces(false);
         let virt = virt.key_at(move |i: usize| match ik.get(i) {
             Some(PF::Header(h)) => format!("hdr:{h}"),
             Some(PF::Row(ix, e)) => match e.as_ref() {
@@ -5294,7 +5576,7 @@ fn pal_results_inner(s: S, mob: bool, hints: bool, data: &PaletteData, entries: 
         let col = feed
             .iter()
             .fold(view().w_full().flex_col().py(px(6.0)), |c, it| {
-                c.child(pal_feed_item(s, mob, hints, total, &qt, it))
+                c.child(pal_feed_item(s, mob, hints, total, &qt, now, loc, it))
             });
         if mob {
             mob_box().child(
@@ -5662,20 +5944,22 @@ fn render_command_palette_inner(s: S, mob: bool, data_m: Pm, vis_m: Vm) -> View 
     if mob {
         let zc = abs0().test_id("command-palette-dialog").bg(P::surface());
         let zc = zc.pt(move || {
-            let vp = s.viewport.get();
-            px(if vp.chrome.titlebar_height > 0.0 && !vp.is_touch {
-                vp.chrome.titlebar_height
-            } else {
-                vp.chrome.safe_top
-            })
+            let chrome = s.viewport_chrome_memo.get();
+            px(
+                if chrome.titlebar_height > 0.0 && !s.viewport_flags_memo.get().is_touch {
+                    chrome.titlebar_height
+                } else {
+                    chrome.safe_top
+                },
+            )
         });
         let uc = zc.pb(move || {
             let kb = keyboard_height().0.max(0.0);
-            let sb = s.viewport.get().chrome.safe_bottom.max(0.0);
+            let sb = s.viewport_chrome_memo.get().safe_bottom.max(0.0);
             px(kb.max(sb))
         });
-        let uc = uc.pl(move || px(s.viewport.get().chrome.safe_left));
-        let uc = uc.pr(move || px(s.viewport.get().chrome.safe_right));
+        let uc = uc.pl(move || px(s.viewport_chrome_memo.get().safe_left));
+        let uc = uc.pr(move || px(s.viewport_chrome_memo.get().safe_right));
         uc.flex_col().child(pcol.flex_1().min_h(px(0.0)))
     } else {
         let vp_now = s.viewport.get_untracked();
@@ -5994,7 +6278,7 @@ fn overlay_mobile_plus_tray(s: S, scope: ComposerScope) -> View {
     let sh = sh.rounded_t(px(24.0)).bg(P::surface()).border_t_1();
     let sh = sh.border_color(P::line_strong()).shadow_lg().px(px(16.0));
     let sh = sh.pt(px(10.0));
-    let sh = sh.pb(move || px(16.0 + s.viewport.get().chrome.safe_bottom));
+    let sh = sh.pb(move || px(16.0 + s.viewport_chrome_memo.get().safe_bottom));
     let sh = sh.c4(hdl, title_row, top_r, u4).child(fmt_r);
     let q8 = view().w_full().max_w(px(520.0)).on_press(|_: &()| {});
     let q8 = q8.child(sh);
@@ -6041,7 +6325,7 @@ fn overlay_mobile_quick_actions(s: S) -> View {
     let sh = sh.c4(ttl, ui_divider(), r0, div());
     let sh = sh.c4(r1, div(), r2, div()).child(r3);
     let wrap = view().w_full().max_w(px(520.0)).px(px(12.0));
-    let wrap = wrap.pb(move || px(12.0 + s.viewport.get().chrome.safe_bottom));
+    let wrap = wrap.pb(move || px(12.0 + s.viewport_chrome_memo.get().safe_bottom));
     let wrap = wrap.on_press(|_: &()| {}).child(sh);
     mobile_sheet_backdrop(s, "mobile-quick-actions-backdrop", wrap)
 }
@@ -6315,7 +6599,7 @@ fn overlay_message_actions(cx: Cx, mid: Uuid) -> View {
         spec,
         p,
         move || {
-            let c = s.viewport.get().chrome;
+            let c = s.viewport_chrome_memo.get();
             (c.safe_left, c.safe_right, c.safe_bottom)
         },
         move || s.overlay.set(None),
@@ -6558,7 +6842,7 @@ fn media_obsidian_bottom_sheet_overlay(
         spec,
         p,
         move || {
-            let c = s.viewport.get().chrome;
+            let c = s.viewport_chrome_memo.get();
             (c.safe_left, c.safe_right, c.safe_bottom)
         },
         on_cancel,
@@ -7026,9 +7310,81 @@ fn overlay_image_lightbox(
         })
     };
 
+    let lb_img_err = signal(false);
+    let lb_retried_id: Stored<Option<Uuid>> = stored(None);
+    let ci_reset_err = cur_item.clone();
+    effect(move || {
+        let (cfid, _, mm, _, _, _, _, _) = ci_reset_err();
+        lb_img_err.set(false);
+        if let Some(id) = cfid
+            && s.is_live_connected_untracked()
+            && s.resolved_file_urls
+                .get_untracked(&(id, MV::Original))
+                .is_none()
+        {
+            let eff_mime = if mm.trim().is_empty() {
+                "image/png"
+            } else {
+                mm.as_str()
+            };
+            live_api::resolve_file_media_url_priority(s, id, "original", eff_mime, true);
+        }
+    });
+
     let has_msrc = computed(move || msrc.with(Option::is_some));
+    let ci_err = cur_item_untracked.clone();
+    let ci_retry = cur_item_untracked.clone();
     let media_stage = dynamic(move || {
-        if has_msrc.get() {
+        if lb_img_err.get() {
+            let ci_r = ci_retry.clone();
+            let retry_btn = ui_pressable("lightbox-retry-btn", move || {
+                lb_img_err.set(false);
+                lb_retried_id.replace(None);
+                let (cfid, _, mm, _, _, _, _, _) = ci_r();
+                if let Some(id) = cfid {
+                    s.evict_resolved_file_url(id, None);
+                    let eff_mime = if mm.trim().is_empty() {
+                        "image/png"
+                    } else {
+                        mm.as_str()
+                    };
+                    live_api::resolve_file_media_url_priority(s, id, "original", eff_mime, true);
+                }
+            })
+            .mt(px(4.0))
+            .px(px(14.0))
+            .py(px(7.0))
+            .rounded(px(R::FULL))
+            .bg(P::lightbox_chrome_bg())
+            .hover(|st| st.bg(P::lightbox_chrome_hover()))
+            .border_1()
+            .border_color(P::lightbox_border())
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(ico(Ic::RefreshCw, 13.0, P::lightbox_ink()))
+            .child(ui_txt(s.t("mediaTapToRetry"), 12.5, MED, P::lightbox_ink()));
+            view()
+                .key("lb-error")
+                .w(px([360.0, 260.0][is_mobile as usize]))
+                .h(px([240.0, 180.0][is_mobile as usize]))
+                .rounded(px(R::LG))
+                .bg(P::video_error_card_bg())
+                .border_1()
+                .border_color(P::lightbox_border())
+                .flex_col()
+                .gap(px(10.0))
+                .center()
+                .child(ico(Ic::Image, 28.0, P::lightbox_ink_muted()))
+                .child(txt(
+                    s.t("mediaOriginalFailedRetry"),
+                    T::SUBHEAD,
+                    P::lightbox_ink_muted(),
+                ))
+                .child(retry_btn)
+                .into_element()
+        } else if has_msrc.get() {
+            let ci_e = ci_err.clone();
             view()
                 .key("lb-img")
                 .w_full()
@@ -7043,6 +7399,31 @@ fn overlay_image_lightbox(
                             let (w, h) = (sz.width.0 as f32, sz.height.0 as f32);
                             if w > 1.0 && h > 1.0 {
                                 loaded_dims.set(Some((w, h)));
+                            }
+                        })
+                        .on_error(move |_: &str| {
+                            let (cfid, _, mm, _, _, _, _, _) = ci_e();
+                            if let Some(id) = cfid {
+                                let already = lb_retried_id.with(|r| {
+                                    let same = *r == Some(id);
+                                    *r = Some(id);
+                                    same
+                                });
+                                s.evict_resolved_file_url(id, None);
+                                if !already && s.is_live_connected_untracked() {
+                                    let eff_mime = if mm.trim().is_empty() {
+                                        "image/png"
+                                    } else {
+                                        mm.as_str()
+                                    };
+                                    live_api::resolve_file_media_url_priority(
+                                        s, id, "original", eff_mime, true,
+                                    );
+                                } else {
+                                    lb_img_err.set(true);
+                                }
+                            } else {
+                                lb_img_err.set(true);
                             }
                         }),
                 )
@@ -7320,7 +7701,7 @@ fn overlay_image_lightbox(
                         .absolute()
                         .left(px(16.0))
                         .right(px(16.0))
-                        .bottom(move || px(14.0 + s.viewport.get().chrome.safe_bottom))
+                        .bottom(move || px(14.0 + s.viewport_chrome_memo.get().safe_bottom))
                         .center()
                         .pointer_events(PointerEvents::BoxNone)
                         .child(row)
@@ -7337,7 +7718,7 @@ fn overlay_image_lightbox(
                     .absolute()
                     .left(px(16.0))
                     .right(px(16.0))
-                    .bottom(move || px(54.0 + s.viewport.get().chrome.safe_bottom))
+                    .bottom(move || px(54.0 + s.viewport_chrome_memo.get().safe_bottom))
                     .center()
                     .pointer_events(PointerEvents::None)
                     .child(
@@ -8061,7 +8442,7 @@ fn overlay_image_lightbox(
         .absolute()
         .left(px(16.0))
         .right(px(16.0))
-        .bottom(move || px(16.0 + s.viewport.get().chrome.safe_bottom))
+        .bottom(move || px(16.0 + s.viewport_chrome_memo.get().safe_bottom))
         .flex_col()
         .items_center()
         .pointer_events(PointerEvents::BoxNone)
@@ -8483,21 +8864,21 @@ fn file_preview_ov(
         .min_h(px([48.0, 52.0][full_bleed_mobile as usize]))
         .pl(move || {
             px(if full_bleed_mobile {
-                12.0 + s.viewport.get().chrome.safe_left
+                12.0 + s.viewport_chrome_memo.get().safe_left
             } else {
                 16.0
             })
         })
         .pr(move || {
             px(if full_bleed_mobile {
-                6.0 + s.viewport.get().chrome.safe_right
+                6.0 + s.viewport_chrome_memo.get().safe_right
             } else {
                 16.0
             })
         })
         .pt(move || {
             px(if full_bleed_mobile {
-                6.0 + s.viewport.get().chrome.safe_top
+                6.0 + s.viewport_chrome_memo.get().safe_top
             } else {
                 10.0
             })
@@ -9266,7 +9647,7 @@ fn file_preview_ov(
                 .pt(px(6.0))
                 .pb(move || {
                     px(if full_bleed_mobile {
-                        6.0 + s.viewport.get().chrome.safe_bottom
+                        6.0 + s.viewport_chrome_memo.get().safe_bottom
                     } else {
                         6.0
                     })
@@ -9698,7 +10079,7 @@ fn overlay_video_player(
             .test_id("video-preview-stage")
             .w_full()
             .h_full()
-            .pb(move || px(s.viewport.get().chrome.safe_bottom))
+            .pb(move || px(s.viewport_chrome_memo.get().safe_bottom))
             .center()
             .on_press(move |_: &()| {
                 if !s.video_mobile_sheet_open.get_untracked() {
@@ -9740,8 +10121,8 @@ fn overlay_video_player(
                     .absolute()
                     .top(px(0.0))
                     .left(px(0.0))
-                    .pt(move || px(s.viewport.get().chrome.safe_top + 10.0))
-                    .pl(move || px(s.viewport.get().chrome.safe_left + 12.0))
+                    .pt(move || px(s.viewport_chrome_memo.get().safe_top + 10.0))
+                    .pl(move || px(s.viewport_chrome_memo.get().safe_left + 12.0))
                     .child(preview_circle_btn(
                         "video-close",
                         Ic::Close,
@@ -9978,7 +10359,7 @@ fn overlay_video_player(
         .absolute()
         .left(px(16.0))
         .right(px(16.0))
-        .bottom(move || px(18.0 + s.viewport.get().chrome.safe_bottom))
+        .bottom(move || px(18.0 + s.viewport_chrome_memo.get().safe_bottom))
         .center()
         .child(dock);
 
@@ -10697,7 +11078,7 @@ fn overlay_link_action_sheet(
         spec,
         cx.p,
         move || {
-            let c = s.viewport.get().chrome;
+            let c = s.viewport_chrome_memo.get();
             (c.safe_left, c.safe_right, c.safe_bottom)
         },
         move || s.overlay.set(None),
@@ -10931,7 +11312,7 @@ fn overlay_channel_context_menu(cx: Cx, cid: Uuid) -> View {
             spec,
             p,
             move || {
-                let c = s.viewport.get().chrome;
+                let c = s.viewport_chrome_memo.get();
                 (c.safe_left, c.safe_right, c.safe_bottom)
             },
             move || s.overlay.set(None),
@@ -11271,22 +11652,22 @@ fn my_workspace_role(s: S) -> String {
 /// and Dark Fullscreen Media Overlays.
 pub fn active_overlay_layer(s: ClientStore) -> AnyElement {
     let lkey = computed(move || {
-        let p = s.viewport.get();
+        let vf = s.viewport_flags_memo.get();
+        let chrome = s.viewport_chrome_memo.get();
         let is_media = s
             .overlay
             .with(|ov| matches!(ov, Some(AO::ImageLightbox { .. } | AO::VideoPlayer { .. })));
-        let q3 = (p.text_scale * 100.0).round() as i32;
-        let q6 = p.chrome.controls_side;
+        let q3 = vf.text_scale_pct;
+        let q6 = chrome.controls_side;
         if is_media {
             // Keep ImageLightbox & VideoPlayer mounted across phone rotation & safe-area
             // updates so video playback never restarts from 0:00 and zoom stays intact.
-            return (false, false, p.is_touch, q3, q6, 0, 0, 0, false);
+            return (false, false, vf.is_touch, q3, q6, 0, 0, 0, false);
         }
-        let vf = s.viewport_flags_memo.get();
         let q5 = vf.is_compact_overlay;
-        let q2 = p.chrome.titlebar_height.round() as i32;
-        let q1 = p.chrome.top_leading_inset.round() as i32;
-        let q4 = p.chrome.safe_top.round() as i32;
+        let q2 = chrome.titlebar_height.round() as i32;
+        let q1 = chrome.top_leading_inset.round() as i32;
+        let q4 = chrome.safe_top.round() as i32;
         let short_h = window().height.0 > 0.0 && window().height.0 <= 500.0;
         (
             vf.is_compact_shell,
@@ -11397,6 +11778,7 @@ fn render_active_overlay(cx: Cx, ov: AO) -> View {
             collapse_key,
             collapsed,
         } => overlay_link_action_sheet(cx, url, collapse_key, collapsed),
+        AO::MentionPicker => crate::mention_picker::mobile_mention_picker_sheet(s, p),
         AO::EmojiPicker
             if {
                 let vf = s.viewport_flags_memo.get_untracked();
@@ -11764,15 +12146,106 @@ fn render_active_overlay(cx: Cx, ov: AO) -> View {
             let (q11, qw) = ("dialog-forgot-password", "forgot-token-input");
             let i0 = cx.inp("forgot-email-input", s.auth_email, "nshAuthWorkEmail");
             let qv = move || ext::send_password_reset_code(s, s.auth_email.get());
-            let b0 = cx.btn("forgot-send-btn", "nshSendResetCode", V::Secondary, qv);
+            let b0 = view().w_full().child(dynamic(move || {
+                let sending = s.forgot_reset_sending.get();
+                let busy = s.forgot_reset_busy.get();
+                let cd = s.forgot_reset_cooldown_secs.get();
+                let lbl = if sending {
+                    s.tr("nshAuthSendingCode")
+                } else if cd > 0 {
+                    s.tr_args("nshAuthResendCountdown", &[("seconds", &cd.to_string())])
+                } else {
+                    s.tr("nshSendResetCode")
+                };
+                oarchat_ui::oarchat_action_button(
+                    "forgot-send-btn",
+                    None,
+                    lbl,
+                    V::Secondary,
+                    p,
+                    !sending && !busy && cd == 0,
+                    true,
+                    false,
+                    qv,
+                )
+            }));
+            let fb = dynamic(move || {
+                s.forgot_reset_feedback
+                    .get()
+                    .map_or_else(view, |(msg, is_err)| {
+                        let go_reg = when(
+                            move || s.forgot_reset_go_register.get(),
+                            move || {
+                                let b = ui_pressable("forgot-go-register-btn", move || {
+                                    s.close_overlay();
+                                    batch(|| {
+                                        s.auth_status_banner.set(None);
+                                        s.auth_status_banner_is_error.set(false);
+                                        s.auth_status_banner_go_signin.set(false);
+                                        s.auth_register_step.set(1);
+                                        s.auth_stage.set(crate::state::AuthStage::Register);
+                                    });
+                                });
+                                b.flex_shrink_0()
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(R::XS))
+                                    .bg(P::surface())
+                                    .border_1()
+                                    .border_color(P::line_strong())
+                                    .hover(|st| st.bg(P::subtle()))
+                                    .active(|st| st.opacity(0.76))
+                                    .items_center()
+                                    .justify_center()
+                                    .child(ui_txt(
+                                        s.t("nshAuthGoRegisterNow"),
+                                        T::CAPTION,
+                                        SB,
+                                        P::accent(),
+                                    ))
+                            },
+                        );
+                        let row = ui_row(8.0)
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                text(msg)
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_size(px(T::CAPTION))
+                                    .line_height(px(18.0))
+                                    .text_color(if is_err { P::red() } else { P::green() }),
+                            )
+                            .child(go_reg);
+                        view()
+                            .test_id("forgot-reset-feedback")
+                            .w_full()
+                            .px(px(12.0))
+                            .py(px(9.0))
+                            .rounded(px(R::MD))
+                            .bg(if is_err {
+                                P::red_soft()
+                            } else {
+                                P::green_soft()
+                            })
+                            .border_1()
+                            .border_color(if is_err {
+                                P::danger_border()
+                            } else {
+                                P::line()
+                            })
+                            .child(row)
+                    })
+            });
             let i1 = cx.inp(qw, s.auth_reset_token, "nshResetTokenHint");
             let i2 = cx.pw("forgot-new-pw-input", s.password_new_input, "nshNewPwHint");
-            let b = ui_col(10.0).c4(i0, b0, i1, i2);
+            let b = ui_col(10.0).c4(i0, b0, fb, i1).child(i2);
             let q10 = ("forgot-cancel", "cancel", V::Secondary);
             let qx = move || {
-                s.auth_reset_token.set(String::new());
-                s.password_new_input.set(String::new());
-                s.overlay.set(None);
+                if !s.forgot_reset_busy.get_untracked() && !s.forgot_reset_sending.get_untracked() {
+                    s.close_overlay();
+                }
             };
             let qz = ("forgot-submit", "resetPassword", V::Primary);
             let qy = move || {
@@ -13045,20 +13518,24 @@ fn invite_workspace_dialog(s: S, p: VP) -> View {
         p.reduce_motion,
     );
     let uu = abs0().test_id("dialog-invite-workspace-backdrop");
-    let uu = uu.pt(move || px(s.viewport.get().chrome.dialog_top_inset([20.0, 12.0][c])));
+    let uu = uu.pt(move || {
+        px(s.viewport_chrome_memo
+            .get()
+            .dialog_top_inset([20.0, 12.0][c]))
+    });
     let uu = uu.pb(move || {
         let kb = keyboard_height().0.max(0.0);
         if kb > 0.0 {
             px(12.0 + kb)
         } else if compact {
-            let sb = s.viewport.get().chrome.safe_bottom.max(0.0);
+            let sb = s.viewport_chrome_memo.get().safe_bottom.max(0.0);
             px(16.0 + sb)
         } else {
             px(24.0)
         }
     });
-    uu.pl(move || px([20.0, 12.0][c] + s.viewport.get().chrome.safe_left))
-        .pr(move || px([20.0, 12.0][c] + s.viewport.get().chrome.safe_right))
+    uu.pl(move || px([20.0, 12.0][c] + s.viewport_chrome_memo.get().safe_left))
+        .pr(move || px([20.0, 12.0][c] + s.viewport_chrome_memo.get().safe_right))
         .center()
         .c2(scrim, card)
 }

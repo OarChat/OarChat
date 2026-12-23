@@ -418,7 +418,7 @@ pub(crate) fn overlay_thread_action_sheet(store: ClientStore, root_id: Uuid) -> 
         spec,
         vp,
         move || {
-            let c = store.viewport.get().chrome;
+            let c = store.viewport_chrome_memo.get();
             (c.safe_left, c.safe_right, c.safe_bottom)
         },
         close,
@@ -814,11 +814,7 @@ fn participant_avatar_stack(
     let total_w = size + (count.saturating_sub(1) as f32) * step;
     let mut stack = view().relative().flex_shrink_0().w(px(total_w)).h(px(size));
     for (i, (uid_opt, name)) in entries.into_iter().take(3).enumerate() {
-        let av_url = uid_opt.and_then(|uid| {
-            store
-                .member_index_memo
-                .with_untracked(|idx| idx.by_id(uid).and_then(|m| m.avatar_url.clone()))
-        });
+        let av_url = store.resolve_user_avatar_ref_untracked(uid_opt, &name, None);
         let ring = center_v(
             view()
                 .absolute()
@@ -1294,7 +1290,7 @@ fn grouped_thread_list(
         .pt(px(if mobile { 2.0 } else { 6.0 }))
         .pb(move || {
             px(if mobile && keyboard_height().0 <= 0.5 {
-                56.0 + store.viewport.get().chrome.safe_bottom.max(10.0) + 18.0
+                56.0 + store.viewport_chrome_memo.get().safe_bottom.max(10.0) + 18.0
             } else {
                 16.0
             })
@@ -1554,10 +1550,10 @@ pub fn desktop_threads_view(store: ClientStore) -> View {
             .child(left)
             .child(right);
         if compact {
-            bar.h(move || px(K_MOBILE_TOP_BAR_HEIGHT + store.viewport.get().chrome.safe_top))
-                .pt(move || px(store.viewport.get().chrome.safe_top))
-                .pl(move || px(4.0 + store.viewport.get().chrome.safe_left))
-                .pr(move || px(6.0 + store.viewport.get().chrome.safe_right))
+            bar.h(move || px(K_MOBILE_TOP_BAR_HEIGHT + store.viewport_chrome_memo.get().safe_top))
+                .pt(move || px(store.viewport_chrome_memo.get().safe_top))
+                .pl(move || px(4.0 + store.viewport_chrome_memo.get().safe_left))
+                .pr(move || px(6.0 + store.viewport_chrome_memo.get().safe_right))
         } else {
             bar.h(px(52.0)).pl(px(16.0)).pr(px(12.0)).window_drag(true)
         }
@@ -1835,10 +1831,10 @@ pub fn mobile_threads_tab_view(store: ClientStore) -> View {
         view()
             .test_id("mobile-threads-header")
             .w_full()
-            .pl(move || px(16.0 + store.viewport.get().chrome.safe_left))
-            .pr(move || px(16.0 + store.viewport.get().chrome.safe_right))
+            .pl(move || px(16.0 + store.viewport_chrome_memo.get().safe_left))
+            .pr(move || px(16.0 + store.viewport_chrome_memo.get().safe_right))
             .pt(move || {
-                let t = store.viewport.get().chrome.safe_top;
+                let t = store.viewport_chrome_memo.get().safe_top;
                 px(if t > 0.0 { t + 6.0 } else { 16.0 })
             })
             .pb(px(10.0))
@@ -1858,8 +1854,8 @@ pub fn mobile_threads_tab_view(store: ClientStore) -> View {
         move || {
             view()
                 .w_full()
-                .pl(move || px(16.0 + store.viewport.get().chrome.safe_left))
-                .pr(move || px(16.0 + store.viewport.get().chrome.safe_right))
+                .pl(move || px(16.0 + store.viewport_chrome_memo.get().safe_left))
+                .pr(move || px(16.0 + store.viewport_chrome_memo.get().safe_right))
                 .pb(px(10.0))
                 .child(build_threads_search_box(store, committed_query, true))
         },
@@ -1874,8 +1870,8 @@ pub fn mobile_threads_tab_view(store: ClientStore) -> View {
         let unread_cnt = all.iter().filter(|t| t.unread_reply_count > 0).count();
         view()
             .w_full()
-            .pl(move || px(16.0 + store.viewport.get().chrome.safe_left))
-            .pr(move || px(16.0 + store.viewport.get().chrome.safe_right))
+            .pl(move || px(16.0 + store.viewport_chrome_memo.get().safe_left))
+            .pr(move || px(16.0 + store.viewport_chrome_memo.get().safe_right))
             .pb(px(8.0))
             .child(filter_segmented_control(store, unread_cnt, true))
     });
@@ -1904,8 +1900,8 @@ pub fn mobile_threads_tab_view(store: ClientStore) -> View {
         .flex_1()
         .min_h(px(0.0))
         .w_full()
-        .pl(move || px(store.viewport.get().chrome.safe_left))
-        .pr(move || px(store.viewport.get().chrome.safe_right))
+        .pl(move || px(store.viewport_chrome_memo.get().safe_left))
+        .pr(move || px(store.viewport_chrome_memo.get().safe_right))
         .child(dynamic(move || {
             let _loc = store.locale.get();
             let vp = store.viewport.get();

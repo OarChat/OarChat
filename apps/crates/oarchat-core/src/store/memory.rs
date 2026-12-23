@@ -192,6 +192,21 @@ impl LocalStore for MemoryLocalStore {
         Ok(out)
     }
 
+    fn list_thread_replies(&self, parent_id: Uuid, lim: usize) -> CoreResult<Vec<MessageDto>> {
+        let mut out: Vec<_> = self
+            .r()?
+            .messages
+            .values()
+            .filter(|m| m.parent_id == Some(parent_id))
+            .cloned()
+            .collect();
+        out.sort_by_key(|m| m.seq);
+        if out.len() > lim {
+            out = out.split_off(out.len() - lim);
+        }
+        Ok(out)
+    }
+
     fn search_local_messages(&self, q: &str, lim: usize) -> CoreResult<Vec<MessageDto>> {
         let q = q.trim().to_ascii_lowercase();
         if q.is_empty() {

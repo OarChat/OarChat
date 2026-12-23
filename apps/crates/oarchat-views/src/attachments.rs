@@ -127,7 +127,8 @@ const DESIGN_VECTOR_EXTS: &[&str] = &[
     "drawio",
 ];
 const VID_EXTS: &[&str] = &[
-    "mp4", "mov", "m4v", "webm", "mkv", "avi", "wmv", "mpg", "mpeg", "flv", "3gp", "m3u8",
+    "mp4", "mov", "m4v", "webm", "mkv", "avi", "wmv", "mpg", "mpeg", "flv", "3gp", "3g2", "mts",
+    "m2ts", "ogv", "m3u8",
 ];
 const AUD_EXTS: &[&str] = &[
     "mp3", "wav", "wma", "m4a", "m4r", "aac", "flac", "ogg", "oga", "opus", "aiff", "aif", "amr",
@@ -547,6 +548,11 @@ att_fns! {
         } else {
             (None, h_pt, ResizeMode::Cover, false)
         };
+        let att_mime = att.mime.clone();
+        let att_mime_err = att.mime.clone();
+        let att_mime_retry = att.mime.clone();
+        let img_failed = signal(false);
+        let auto_retried = stored(false);
         // Strict quality hierarchy: Original (when already cached in RAM) > Retina Thumbnail > ThumbHash.
         // Never downgrade Original -> Thumbnail, and keep the native `Image` node mounted across
         // source upgrades (`ThumbHash -> Thumbnail -> Original`) by binding `ImageSrc` reactively
@@ -554,22 +560,86 @@ att_fns! {
         // an `overflow_hidden()` `Cover` tile so closing the fullscreen `Contain` Lightbox never
         // animates a clipped frame jump.
         let m_src = computed(move || {
-            s.resolved_file_urls
+            let resolved = s
+                .resolved_file_urls
                 .watch((fid, MediaVariant::Original))
-                .or_else(|| s.resolved_file_urls.watch((fid, MediaVariant::Thumbnail)))
+                .or_else(|| s.resolved_file_urls.watch((fid, MediaVariant::Thumbnail)));
+            if resolved.is_none() && s.is_live_connected_untracked() {
+                crate::live_api::resolve_file_media_url(s, fid, "thumbnail", &att_mime);
+            }
+            resolved
                 .map(ImageSrc::from)
                 .or_else(|| s.thumbhash_srcs.watch(fid))
         });
         let has_src = computed(move || m_src.with(Option::is_some));
         let surf = dynamic(move || {
             let rm = s.viewport.get_untracked().reduce_motion;
-            if has_src.get() {
+            if img_failed.get() {
+                let retry_mime = att_mime_retry.clone();
+                ui_pressable(&format!("att-img-retry-{fid}"), move || {
+                    img_failed.set(false);
+                    auto_retried.replace(false);
+                    s.evict_resolved_file_url(fid, None);
+                    crate::live_api::resolve_file_media_url_priority(
+                        s,
+                        fid,
+                        "original",
+                        &retry_mime,
+                        true,
+                    );
+                })
+                .key("att-img-error")
+                .w_full()
+                .h(px(tile_h))
+                .px(px(10.0))
+                .bg(P::paper2())
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(6.0))
+                .child(tide_icon(I::RefreshCw, 20.0, P::ink3()))
+                .child(
+                    ui_txt(s.t("mediaImageFailedRetry"), 11.5, FontWeight::MEDIUM, P::ink3())
+                        .truncate(),
+                )
+            } else if has_src.get() {
+                let err_mime = att_mime_err.clone();
                 let loaded = view().key("att-img-loaded").test_id(&format!("att-img-surface-{fid}")).w_full().h(px(tile_h))
                     .child(
                         image(move || m_src.get().unwrap_or_else(|| ImageSrc::from("")))
                             .w_full()
                             .h(px(tile_h))
-                            .object_fit(fit_mode),
+                            .object_fit(fit_mode)
+                            .on_error(move |_: &str| {
+                                // Only escalate on real resolved URL errors (never transient empty strings).
+                                let has_resolved = s
+                                    .resolved_file_urls
+                                    .get_untracked(&(fid, MediaVariant::Original))
+                                    .is_some()
+                                    || s.resolved_file_urls
+                                        .get_untracked(&(fid, MediaVariant::Thumbnail))
+                                        .is_some();
+                                if !has_resolved {
+                                    return;
+                                }
+                                let already = auto_retried.with(|r| {
+                                    let prev = *r;
+                                    *r = true;
+                                    prev
+                                });
+                                s.evict_resolved_file_url(fid, None);
+                                if !already && s.is_live_connected_untracked() {
+                                    crate::live_api::resolve_file_media_url_priority(
+                                        s,
+                                        fid,
+                                        "original",
+                                        &err_mime,
+                                        true,
+                                    );
+                                } else {
+                                    img_failed.set(true);
+                                }
+                            }),
                     );
                 enter_surface_fade(loaded, rm)
             } else {
@@ -1920,7 +1990,7 @@ pub fn render_composer_send_button(
             on_send();
         }
     };
-    let dur = move || M::duration(M::CONTROL_MS, s.viewport.get().reduce_motion);
+    let dur = move || M::duration(M::CONTROL_MS, s.reduce_motion_memo.get());
     if is_mobile {
         let circle = view()
             .w(px(36.0))

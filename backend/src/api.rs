@@ -47,7 +47,7 @@ use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, MatchedPath, Path,
 use axum::http::header::{
     ACCEPT, ACCEPT_RANGES, AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH,
     CONTENT_RANGE, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, ETAG, HOST, IF_MODIFIED_SINCE,
-    IF_NONE_MATCH, LOCATION, ORIGIN, RANGE, REFERRER_POLICY, SET_COOKIE,
+    IF_NONE_MATCH, LOCATION, ORIGIN, RANGE, REFERER, REFERRER_POLICY, SET_COOKIE,
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
@@ -387,22 +387,77 @@ fn is_allowed_cors_origin(
     !deployed && is_loopback_origin_host(&host)
 }
 
+fn format_canonical_origin(scheme: &str, host: &str, port: u16) -> String {
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let host_part = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    if port == default_port {
+        format!("{scheme}://{host_part}")
+    } else {
+        format!("{scheme}://{host_part}:{port}")
+    }
+}
+
+fn env_cors_allowlists() -> (Vec<(String, String, u16)>, Vec<String>) {
+    let extra_origins = std::env::var("CORS_ALLOWED_ORIGINS")
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(parse_strict_origin_key)
+        .collect();
+    let extra_hosts = std::env::var("ALLOWED_APP_BASE_HOSTS")
+        .unwrap_or_default()
+        .split(',')
+        .map(crate::net_guard::normalize_host)
+        .filter(|h| !h.is_empty())
+        .collect();
+    (extra_origins, extra_hosts)
+}
+
+fn resolve_trusted_web_return_origin(state: &AppState, headers: &HeaderMap) -> Option<String> {
+    let (extra_origins, extra_hosts) = env_cors_allowlists();
+    let check_candidate = |raw: &str| -> Option<String> {
+        let (scheme, host, port) = extract_url_origin_key(raw)?;
+        let canonical = format_canonical_origin(&scheme, &host, port);
+        is_allowed_cors_origin(state, &extra_origins, &extra_hosts, &canonical).then_some(canonical)
+    };
+    if let Some(origin) = headers.get(ORIGIN).and_then(|v| v.to_str().ok()) {
+        return check_candidate(origin);
+    }
+    if let Some(referer) = headers.get(REFERER).and_then(|v| v.to_str().ok()) {
+        return check_candidate(referer);
+    }
+    if let Some(host) = headers
+        .get(HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|h| !h.is_empty() && !h.contains('/') && !h.contains('@'))
+    {
+        let proto = headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|raw| raw.split(',').next())
+            .map(str::trim)
+            .filter(|p| p.eq_ignore_ascii_case("https") || p.eq_ignore_ascii_case("http"))
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| {
+                if state.is_deployed_env() {
+                    "https".into()
+                } else {
+                    "http".into()
+                }
+            });
+        return check_candidate(&format!("{proto}://{host}"));
+    }
+    None
+}
+
 fn build_cors_layer(state: AppState) -> tower_http::cors::CorsLayer {
-    let extra_origins: Arc<Vec<(String, String, u16)>> = Arc::new(
-        std::env::var("CORS_ALLOWED_ORIGINS")
-            .unwrap_or_default()
-            .split(',')
-            .filter_map(parse_strict_origin_key)
-            .collect(),
-    );
-    let extra_hosts: Arc<Vec<String>> = Arc::new(
-        std::env::var("ALLOWED_APP_BASE_HOSTS")
-            .unwrap_or_default()
-            .split(',')
-            .map(crate::net_guard::normalize_host)
-            .filter(|h| !h.is_empty())
-            .collect(),
-    );
+    let (raw_origins, raw_hosts) = env_cors_allowlists();
+    let extra_origins: Arc<Vec<(String, String, u16)>> = Arc::new(raw_origins);
+    let extra_hosts: Arc<Vec<String>> = Arc::new(raw_hosts);
     tower_http::cors::CorsLayer::new()
         .allow_origin(tower_http::cors::AllowOrigin::predicate(
             move |origin: &HeaderValue, _req| {
@@ -914,39 +969,14 @@ raw_ep! { send_register_code(state, headers; Json(body): Json<RegisterCodeSendRe
     let snap = state.runtime.load();
     enforce_rate(&state, "register-code-ip", &ip, snap.ratelimit.register_per_ip_min.max(5), 60).await?;
     let (email, _) = validate_registration_email_and_invite(&state, &snap, &body.email, body.invite_code.as_deref(), true).await?;
-    // Enforce identical 60-second per-email cooldown on a dedicated scope BEFORE branching on account
-    // existence so registered and unregistered emails cannot be distinguished via rate-limit or wording (L11).
-    enforce_rate(&state, "register-code-email-cooldown", &email, 1, 60)
-        .await
-        .map_err(|_| bad_req("verification_code_cooldown", "验证码发送过于频繁，请稍后再试"))?;
-    // Fail identically for ALL emails if outbound mail transport is unconfigured, BEFORE
-    // checking whether the address already has an account (prevents account-existence oracle).
+    if db::find_user_by_email(&state.db, &email).await?.is_some() {
+        return Err(ApiError::conflict("email_taken", "该邮箱已注册，请直接登录"));
+    }
     let mailer = dynamic_mailer(&state);
     if !crate::email_tokens::Mailer::is_ready(&mailer) {
-        return Err(bad_req("email_delivery_failed", "邮件发送服务暂不可用，请稍后重试"));
+        return Err(bad_req("mail_delivery_failed", "邮件发送服务暂不可用，请稍后重试"));
     }
-    if db::find_user_by_email(&state.db, &email).await?.is_some() {
-        return Ok(Json(RegisterCodeSendResponse {
-            ok: true,
-            email,
-            expires_in_seconds: 600,
-            cooldown_seconds: 60,
-        }));
-    }
-    let pending = match email_tokens::create_register_code_pending(&state.db, &mailer, &email).await {
-        Ok(p) => p,
-        Err(ApiError::BadRequest { code: "verification_code_cooldown", .. }) => {
-            return Err(bad_req("verification_code_cooldown", "验证码发送过于频繁，请稍后再试"));
-        }
-        Err(err) => return Err(err),
-    };
-    let res = pending.result.clone();
-    // Deliver asynchronously so registered vs. unregistered emails cannot be distinguished via
-    // external SMTP/Resend round-trip latency or transient delivery errors (L11).
-    let pool = state.db.clone();
-    tokio::spawn(async move {
-        let _ = email_tokens::deliver_pending_register_code(&pool, &mailer, pending).await;
-    });
+    let res = email_tokens::request_register_code(&state.db, &mailer, &email).await?;
     audit_log!(&state, &headers, None, None, "auth.register_code_sent", "email", &res.email, json!({ "expires_in_seconds": res.expires_in_seconds }));
     Ok(Json(RegisterCodeSendResponse { ok: true, email: res.email, expires_in_seconds: res.expires_in_seconds, cooldown_seconds: res.cooldown_seconds }))
 } }
@@ -963,6 +993,9 @@ raw_ep! { register(state, headers; Json(body): Json<RegisterRequest>) -> (Status
     let snap = state.runtime.load();
     enforce_rate(&state, "register", &ip, snap.ratelimit.register_per_ip_min, 60).await?;
     let (email, invite_code) = validate_registration_email_and_invite(&state, &snap, &body.email, body.invite_code.as_deref(), false).await?;
+    if db::find_user_by_email(&state.db, &email).await?.is_some() {
+        return Err(ApiError::conflict("email_taken", "该邮箱已注册，请直接登录"));
+    }
     if body.display_name.chars().any(char::is_control) {
         return Err(bad_req("display_name_invalid", "显示名不能包含控制字符或换行"));
     }
@@ -981,19 +1014,10 @@ raw_ep! { register(state, headers; Json(body): Json<RegisterRequest>) -> (Status
     let audit_ip = audit::client_ip(&headers);
     let password_hash = hash_password_for_state(&state, &body.password).await?;
 
-    let map_dup_opaque = |err: ApiError| match err {
-        ApiError::Conflict { code: "email_taken", .. } => {
-            bad_req("verification_code_invalid", "验证码无效或已过期，请重新获取")
-        }
-        other => other,
-    };
-
     let (user, workspaces) = if let Some(code) = invite_code {
         let mut tx = state.db.begin().await?;
         email_tokens::consume_register_otp_in_tx(&mut tx, otp_id, &email, raw_code).await?;
-        let user = db::insert_user_in_tx(&mut tx, &email, &password_hash, &display_name, true)
-            .await
-            .map_err(map_dup_opaque)?;
+        let user = db::insert_user_in_tx(&mut tx, &email, &password_hash, &display_name, true).await?;
         let outcome = invites::accept_or_defer_in_tx_with_plans(&mut tx, code, user.id, &snap.plans).await?;
         tx.commit().await?;
         match outcome {
@@ -1011,9 +1035,7 @@ raw_ep! { register(state, headers; Json(body): Json<RegisterRequest>) -> (Status
     } else {
         let mut tx = state.db.begin().await?;
         email_tokens::consume_register_otp_in_tx(&mut tx, otp_id, &email, raw_code).await?;
-        let user = db::insert_user_in_tx(&mut tx, &email, &password_hash, &display_name, true)
-            .await
-            .map_err(map_dup_opaque)?;
+        let user = db::insert_user_in_tx(&mut tx, &email, &password_hash, &display_name, true).await?;
         let ws = db::create_default_workspace_with_channel_in_tx(&mut tx, &user, &snap.auth.default_channel_name).await?;
         tx.commit().await?;
         (user, vec![ws])
@@ -1410,13 +1432,14 @@ raw_ep! { send_password_reset(state, headers; Json(body): Json<PasswordResetSend
     }
     let snap = state.runtime.load();
     enforce_rate(&state, "password_reset_send", &request_ip(&headers), snap.ratelimit.reset_mail_per_ip_min, 60).await?;
-    if let Some(norm_email) = crate::auth::normalize_lookup_email(&body.email) {
-        // Per-recipient rate limit; silently return 200 OK on limit so unknown emails aren't enumerated.
-        if enforce_rate(&state, "password_reset_recipient", &norm_email, 2, 300).await.is_err() {
-            return ok_json();
-        }
-    }
-    email_tokens::enqueue_password_reset_with_limit(&state.db, effective_app_base_raw(&state, &snap), &body.email, snap.mail.max_pending_jobs).await?;
+    let norm_email = email_tokens::preflight_password_reset_send(&state.db, &body.email).await?;
+    enforce_rate(&state, "password_reset_cooldown", &norm_email, 1, 60)
+        .await
+        .map_err(|_| bad_req("verification_code_cooldown", "重置邮件发送过于频繁，请 60 秒后再试"))?;
+    enforce_rate(&state, "password_reset_recipient", &norm_email, 3, 300)
+        .await
+        .map_err(|_| bad_req("verification_code_cooldown", "重置邮件发送过于频繁，请稍后再试"))?;
+    email_tokens::enqueue_password_reset_with_limit(&state.db, effective_app_base_raw(&state, &snap), &norm_email, snap.mail.max_pending_jobs).await?;
     ok_json()
 } }
 
@@ -1594,6 +1617,23 @@ raw_ep! { change_password(state, headers; Json(body): Json<ChangePasswordRequest
     }
     if !user_state.email_verified {
         return Err(bad_req("email_not_verified", "请先验证你的邮箱后再修改密码"));
+    }
+    {
+        let mut sso_tx = state.db.begin().await?;
+        let sso_blocked = crate::sso::is_local_password_blocked_for_user_in_tx(
+            &mut sso_tx,
+            user_id,
+            &user_state.email_lower,
+            &user_state.password_hash,
+        )
+        .await?;
+        sso_tx.commit().await?;
+        if sso_blocked {
+            return Err(ApiError::forbidden(
+                "sso_enforced",
+                "该企业账号受企业 SSO 策略保护，无法修改本地密码",
+            ));
+        }
     }
     let normalized_code = email_tokens::validate_otp_format(&body.verification_code)?;
     if !verify_password_for_state(&state, &body.current_password, &user_state.password_hash).await? {
@@ -2042,7 +2082,8 @@ user_ep! { complete_file_upload(state, user_id, headers; Path(file_id): Path<Uui
         let actual_base = actual_ct.split(';').next().unwrap_or("").trim();
         if crate::storage::is_active_web_content(actual_base, None)
             || (!actual_base.eq_ignore_ascii_case(&expected_ct)
-                && !actual_base.eq_ignore_ascii_case("application/octet-stream"))
+                && !actual_base.eq_ignore_ascii_case("application/octet-stream")
+                && !actual_base.eq_ignore_ascii_case("binary/octet-stream"))
         {
             let _ = storage.delete(&file.object_key).await;
             return Err(bad_req("invalid_upload_metadata", "上传对象的 Content-Type 与预签名信息不一致"));
@@ -4229,6 +4270,8 @@ fn is_fail_closed_rate_scope(scope: &str) -> bool {
             | "register-code-ip"
             | "register-code-email"
             | "password_reset_send"
+            | "password_reset_cooldown"
+            | "password_reset_recipient"
             | "password_reset_confirm"
             | "password-change-code"
             | "password-change"
@@ -4505,7 +4548,8 @@ async fn auth_providers(State(state): St) -> Json<AuthProvidersResponse> {
 raw_ep! { oauth_authorize(state, headers; Path(provider): Path<String>, Query(query): Query<OAuthAuthorizeQuery>) -> ([(axum::http::header::HeaderName, &'static str); 1], Json<crate::models::OAuthAuthorizeResponse>) {
     let ip = request_ip(&headers);
     enforce_rate(&state, "oauth_authorize", &ip, 20, 60).await?;
-    Ok(([(CACHE_CONTROL, "no-store")], Json(oauth::begin_login_for_ip(&state, &provider, query, Some(&ip)).await?)))
+    let return_origin = resolve_trusted_web_return_origin(&state, &headers);
+    Ok(([(CACHE_CONTROL, "no-store")], Json(oauth::begin_login_for_request(&state, &provider, query, Some(&ip), return_origin.as_deref()).await?)))
 } }
 
 raw_ep! { oauth_exchange(state, headers; Path(provider): Path<String>, Json(body): Json<OAuthExchangeRequest>) -> ([(axum::http::header::HeaderName, &'static str); 1], Json<AuthResponse>) {
@@ -4527,11 +4571,24 @@ raw_ep! { oauth_exchange(state, headers; Path(provider): Path<String>, Json(body
     Ok(([(CACHE_CONTROL, "no-store")], Json(auth_resp)))
 } }
 
-fn oauth_web_redirect(state: &AppState, provider: &str, id: Uuid, query_param: &str) -> ApiResult<Response> {
+fn oauth_web_redirect(
+    state: &AppState,
+    return_origin: Option<&str>,
+    provider: &str,
+    id: Uuid,
+    query_param: &str,
+) -> ApiResult<Response> {
     let snap = state.runtime.load();
-    let app_base = effective_app_base_url(state, &snap);
-    let location = format!("{app_base}/#/oauth?{query_param}&state={id}&provider={}", provider.trim().to_ascii_lowercase());
-    let loc_val = HeaderValue::from_str(&location).map_err(|e| internal_err(anyhow::anyhow!("invalid redirect location: {e}")))?;
+    let app_base = return_origin
+        .map(|s| s.trim().trim_end_matches('/'))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| effective_app_base_url(state, &snap));
+    let location = format!(
+        "{app_base}/#/oauth?{query_param}&state={id}&provider={}",
+        provider.trim().to_ascii_lowercase()
+    );
+    let loc_val = HeaderValue::from_str(&location)
+        .map_err(|e| internal_err(anyhow::anyhow!("invalid redirect location: {e}")))?;
     Ok((StatusCode::SEE_OTHER, [
         (LOCATION, loc_val), (CACHE_CONTROL, HeaderValue::from_static("no-store")),
         (REFERRER_POLICY, HeaderValue::from_static("no-referrer")),
@@ -4539,29 +4596,50 @@ fn oauth_web_redirect(state: &AppState, provider: &str, id: Uuid, query_param: &
     ]).into_response())
 }
 
+fn oauth_mobile_redirect(deep_link: &str) -> ApiResult<Response> {
+    let loc_val = HeaderValue::from_str(deep_link)
+        .map_err(|e| internal_err(anyhow::anyhow!("invalid mobile redirect location: {e}")))?;
+    Ok((StatusCode::SEE_OTHER, [
+        (LOCATION, loc_val), (CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        (REFERRER_POLICY, HeaderValue::from_static("no-referrer")),
+        (CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'")),
+    ]).into_response())
+}
+
 raw_ep! { oauth_callback(state, headers; Path(provider): Path<String>, Query(query): Query<OAuthCallbackQuery>) -> Response {
     enforce_rate(&state, "oauth_callback", &request_ip(&headers), 20, 60).await?;
     let csp = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'";
     if query.error.is_some() {
-        let cancelled_kind = match query.state {
+        let cancelled = match query.state {
             Some(id) => oauth::cancel_attempt(&state, &provider, id).await?,
             None => None,
         };
-        if cancelled_kind.as_deref() == Some("web")
-            && let Some(id) = query.state
-        {
-            return oauth_web_redirect(&state, &provider, id, "error=oauth_exchange_failed");
+        if let (Some((kind, ret_origin)), Some(id)) = (cancelled, query.state) {
+            if kind == "web" {
+                return oauth_web_redirect(&state, ret_origin.as_deref(), &provider, id, "error=oauth_exchange_failed");
+            }
+            if kind == "mobile" {
+                return oauth_mobile_redirect(&format!("oarchat://oauth#error=oauth_exchange_failed&state={id}"));
+            }
         }
         let html = r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>OarChat sign-in cancelled</title></head><body style="font-family:system-ui,sans-serif;max-width:520px;margin:72px auto;padding:0 20px;line-height:1.6"><h1>Sign-in was cancelled</h1><p>Google authorization was cancelled or denied. You can close this tab and try again in OarChat.</p><p lang="zh-CN">第三方登录已取消或未授权，请关闭此页面并返回 OarChat 重试。</p></body></html>"#;
         return Ok(html_security_response(StatusCode::BAD_REQUEST, csp, html));
     }
     let code = query.code.as_deref().ok_or_else(|| bad_req("oauth_exchange_failed", "缺少授权码"))?;
     let id = query.state.ok_or_else(|| bad_req("oauth_state_invalid", "缺少登录状态参数"))?;
-    let (handoff, client_kind) = oauth::authorize_handoff(&state, &provider, id, code).await?;
+    let (handoff, client_kind, ret_origin) = oauth::authorize_handoff(&state, &provider, id, code).await?;
     if client_kind == "web" {
-        return oauth_web_redirect(&state, &provider, id, &format!("handoff={handoff}"));
+        return oauth_web_redirect(&state, ret_origin.as_deref(), &provider, id, &format!("handoff={handoff}"));
     }
     let deep_link = format!("oarchat://oauth#handoff={handoff}&state={id}");
+    if client_kind == "mobile" {
+        return oauth_mobile_redirect(&deep_link);
+    }
+    let auto_refresh_meta = if client_kind == "native" {
+        format!(r#"<meta http-equiv="refresh" content="0;url={deep_link}">"#)
+    } else {
+        String::new()
+    };
     let confirmation_display = if client_kind == "native" {
         deep_link.as_str()
     } else {
@@ -4575,7 +4653,7 @@ raw_ep! { oauth_callback(state, headers; Path(provider): Path<String>, Query(que
         String::new()
     };
     let html = format!(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>OarChat sign-in</title></head>
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex,nofollow">{auto_refresh_meta}<title>OarChat sign-in</title></head>
 <body style="font-family:-apple-system,BlinkMacSystemFont,'SF Pro Text','PingFang SC',sans-serif;background:#F2F1ED;color:#141413;margin:0;padding:48px 20px;line-height:1.6">
 <div style="max-width:520px;margin:0 auto;background:#FFFFFF;border:1px solid rgba(20,20,19,0.085);border-radius:14px;padding:32px;box-shadow:0 6px 24px -8px rgba(15,15,14,0.08)">
 <div style="display:flex;align-items:center;gap:10px;margin-bottom:14px">{LOGO_BADGE_HTML}<h1 style="margin:0;font-size:20px;letter-spacing:-0.02em">Finish signing in to OarChat</h1></div>
@@ -4934,20 +5012,19 @@ async fn request_guest_magic_link(
         ));
     }
     enforce_rate(&st, "magic_link_request_ip", &request_ip(&headers), 15, 300).await?;
-    let norm_em = body.email.trim().to_ascii_lowercase();
-    if !norm_em.is_empty()
-        && enforce_rate(&st, "magic_link_request_email", &norm_em, 3, 300)
-            .await
-            .is_err()
-    {
-        // Silently return 200 OK to prevent email enumeration while enforcing inbox rate limit.
-        return Ok(Json(json!({ "ok": true })));
-    }
+    let norm_em =
+        normalize_email(&body.email).ok_or_else(|| bad_req("invalid_email", "请输入有效邮箱"))?;
+    enforce_rate(&st, "magic_link_request_email", &norm_em, 3, 300)
+        .await
+        .map_err(|_| {
+            bad_req(
+                "verification_code_cooldown",
+                "免密链接发送过于频繁，请稍后再试",
+            )
+        })?;
     let snap = st.runtime.load();
     let app_base = effective_app_base_raw(&st, &snap);
-    let queued = guests::request_guest_magic_link(&st, &body, app_base)
-        .await
-        .unwrap_or(false);
+    let queued = guests::request_guest_magic_link(&st, &body, app_base).await?;
     if queued {
         let mailer = dynamic_mailer(&st);
         let mail_ready = crate::email_tokens::Mailer::is_ready(&mailer);
@@ -5185,11 +5262,16 @@ fn render_sso_callback_response(
             attempt_id,
             handoff_code,
             client_kind,
+            return_origin,
             ..
         } => {
             if client_kind == "web" {
                 let snap = st.runtime.load();
-                let app_base = effective_app_base_url(st, &snap);
+                let app_base = return_origin
+                    .as_deref()
+                    .map(|s| s.trim().trim_end_matches('/'))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| effective_app_base_url(st, &snap));
                 let location =
                     format!("{app_base}/#/sso?handoff={handoff_code}&state={attempt_id}");
                 let loc_val = HeaderValue::from_str(&location).map_err(|e| {
@@ -5207,8 +5289,16 @@ fn render_sso_callback_response(
                     .into_response());
             }
             let deep_link = format!("oarchat://sso#handoff={handoff_code}&state={attempt_id}");
+            if client_kind == "mobile" {
+                return oauth_mobile_redirect(&deep_link);
+            }
+            let auto_refresh_meta = if client_kind == "native" {
+                format!(r#"<meta http-equiv="refresh" content="0;url={deep_link}">"#)
+            } else {
+                String::new()
+            };
             let html = format!(
-                r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>OarChat Enterprise SSO</title></head>
+                r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex,nofollow">{auto_refresh_meta}<title>OarChat Enterprise SSO</title></head>
 <body style="font-family:-apple-system,BlinkMacSystemFont,'SF Pro Text','PingFang SC',sans-serif;background:#F2F1ED;color:#141413;margin:0;padding:48px 20px;line-height:1.6">
 <div style="max-width:520px;margin:0 auto;background:#FFFFFF;border:1px solid rgba(20,20,19,0.085);border-radius:14px;padding:32px;box-shadow:0 6px 24px -8px rgba(15,15,14,0.08)">
 <div style="display:flex;align-items:center;gap:10px;margin-bottom:14px">{LOGO_BADGE_HTML}<h1 style="margin:0;font-size:20px;letter-spacing:-0.02em">Finish Enterprise SSO sign-in</h1></div>
@@ -5277,11 +5367,13 @@ async fn sso_oidc_authorize(
     Query(q): Query<SsoAuthorizeQuery>,
 ) -> ApiResult<Response> {
     enforce_rate(&st, "sso_authorize", &request_ip(&headers), 30, 60).await?;
-    let (redirect_url, attempt_id, _, _) = sso::start_oidc_authorize(
+    let return_origin = resolve_trusted_web_return_origin(&st, &headers);
+    let (redirect_url, attempt_id, _, _) = sso::start_oidc_authorize_with_origin(
         &st,
         &ws_slug,
         q.handoff_challenge.as_deref(),
         q.client_kind.as_deref(),
+        return_origin.as_deref(),
     )
     .await?;
     let mut resp = StatusCode::FOUND.into_response();
@@ -5342,11 +5434,13 @@ async fn sso_saml_login(
     Query(q): Query<SsoAuthorizeQuery>,
 ) -> ApiResult<Response> {
     enforce_rate(&st, "sso_saml_login", &request_ip(&headers), 30, 60).await?;
-    let (redirect_url, attempt_id, req_id, _) = sso::start_saml_login(
+    let return_origin = resolve_trusted_web_return_origin(&st, &headers);
+    let (redirect_url, attempt_id, req_id, _) = sso::start_saml_login_with_origin(
         &st,
         &ws_slug,
         q.handoff_challenge.as_deref(),
         q.client_kind.as_deref(),
+        return_origin.as_deref(),
     )
     .await?;
     let mut resp = StatusCode::FOUND.into_response();

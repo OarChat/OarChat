@@ -20,7 +20,6 @@ type Res<T = ()> = ApiResult<T>;
 macro_rules! qexec { ($e:expr, $s:expr $(, $a:expr)*) => { sqlx::query($s)$(.bind($a))*.execute($e).await }; }
 macro_rules! qas_opt { ($e:expr, $s:expr $(, $a:expr)*) => { sqlx::query_as($s)$(.bind($a))*.fetch_optional($e).await }; }
 macro_rules! qsc { ($e:expr, $s:expr $(, $a:expr)*) => { sqlx::query_scalar($s)$(.bind($a))*.fetch_one($e).await }; }
-macro_rules! qsc_opt { ($e:expr, $s:expr $(, $a:expr)*) => { sqlx::query_scalar($s)$(.bind($a))*.fetch_optional($e).await }; }
 macro_rules! req {
     ($ok:expr, $e:expr) => {
         if !($ok) {
@@ -116,7 +115,7 @@ struct ProviderEmail {
     authoritative: bool,
 }
 
-const CANCEL_SQL: &str = "DELETE FROM oauth_login_attempts WHERE id = $1 AND provider = $2 AND expires_at > now() AND NOT callback_started RETURNING client_kind";
+const CANCEL_SQL: &str = "DELETE FROM oauth_login_attempts WHERE id = $1 AND provider = $2 AND expires_at > now() AND NOT callback_started RETURNING client_kind, return_origin";
 
 fwd! {
     fn valid_s256(v: &str) -> bool => v.len() == 43 && v.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
@@ -129,7 +128,7 @@ fwd! {
     pub(crate) fn extract_google_identity(p: &Value) -> Res<ExternalIdentity> => { let uid = jstr(p, "sub").ok_or_else(|| exch_err("缺少 Google 账号标识"))?.to_string(); let ver = p.get("email_verified").and_then(Value::as_bool) == Some(true); let email = ver.then(|| jstr(p, "email")).flatten().and_then(normalize_email_str).map(|address| { let authoritative = address.ends_with("@gmail.com") || address.ends_with("@googlemail.com") || jstr(p, "hd").is_some(); ProviderEmail { address, authoritative } }); let fb = email.as_ref().and_then(|e| e.address.split_once('@')).map_or("Member", |(l, _)| l); let cleaned: String = jstr(p, "name").unwrap_or(fb).chars().filter(|c| !c.is_control()).collect::<String>().trim().chars().take(40).collect(); let display_name = if cleaned.is_empty() { let fb_clean: String = fb.chars().filter(|c| !c.is_control()).collect::<String>().trim().chars().take(40).collect(); if fb_clean.is_empty() { "Member".to_string() } else { fb_clean } } else { cleaned }; Ok(ExternalIdentity { provider: "google".into(), provider_user_id: uid, email, display_name }) };
 }
 afwd! {
-    pub(crate) async fn cancel_attempt(s: &AppState, prov: &str, id: Uuid) -> Res<Option<String>> => Ok(qsc_opt!(&s.db, CANCEL_SQL, id, prov.trim().to_ascii_lowercase())?);
+    pub(crate) async fn cancel_attempt(s: &AppState, prov: &str, id: Uuid) -> Res<Option<(String, Option<String>)>> => Ok(qas_opt!(&s.db, CANCEL_SQL, id, prov.trim().to_ascii_lowercase())?);
     async fn json_ok(rb: reqwest::RequestBuilder, fm: &'static str, pm: &'static str) -> Res<Value> => { let r = rb.header("Accept", "application/json").send().await.map_err(|_| exch_err(fm))?; req!(r.status().is_success(), exch_err(fm)); r.json().await.map_err(|_| exch_err(pm)) };
 }
 
@@ -156,11 +155,22 @@ pub(crate) async fn begin_login(
     begin_login_for_ip(s, prov, q, None).await
 }
 
+#[allow(dead_code)]
 pub(crate) async fn begin_login_for_ip(
     s: &AppState,
     prov: &str,
     q: OAuthAuthorizeQuery,
     client_ip: Option<&str>,
+) -> Res<OAuthAuthorizeResponse> {
+    begin_login_for_request(s, prov, q, client_ip, None).await
+}
+
+pub(crate) async fn begin_login_for_request(
+    s: &AppState,
+    prov: &str,
+    q: OAuthAuthorizeQuery,
+    client_ip: Option<&str>,
+    return_origin: Option<&str>,
 ) -> Res<OAuthAuthorizeResponse> {
     let (key, snap) = (prov.trim().to_ascii_lowercase(), s.runtime.load());
     let cfg = snap
@@ -182,9 +192,15 @@ pub(crate) async fn begin_login_for_ip(
     {
         None | Some("manual") => "manual",
         Some("native") => "native",
+        Some("mobile") => "mobile",
         Some("web") => "web",
         Some(_) => return Err(inv_state()),
     };
+    let stored_return_origin = (kind == "web")
+        .then_some(return_origin)
+        .flatten()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
     req!(
         q.redirect_uri.as_deref().is_none_or(|v| v == redir) && valid_s256(&q.handoff_challenge),
         inv_state()
@@ -302,9 +318,19 @@ pub(crate) async fn begin_login_for_ip(
         qexec!(&mut *tx, evict_sql, source_ip, excess)?;
     }
 
-    let ins = "INSERT INTO oauth_login_attempts (id, provider, invite_code, redirect_uri, client_challenge, client_kind, provider_verifier, client_ip) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)";
+    let ins = "INSERT INTO oauth_login_attempts (id, provider, invite_code, redirect_uri, client_challenge, client_kind, provider_verifier, client_ip, return_origin) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)";
     qexec!(
-        &mut *tx, ins, id, &key, inv, &redir, ch, kind, ver, source_ip
+        &mut *tx,
+        ins,
+        id,
+        &key,
+        inv,
+        &redir,
+        ch,
+        kind,
+        ver,
+        source_ip,
+        stored_return_origin
     )?;
     tx.commit().await?;
     Ok(OAuthAuthorizeResponse {
@@ -314,7 +340,7 @@ pub(crate) async fn begin_login_for_ip(
 }
 
 afwd! {
-    pub(crate) async fn authorize_handoff(s: &AppState, prov: &str, id: Uuid, code: &str) -> Res<(String, String)> => { let key = prov.trim().to_ascii_lowercase(); let (redir, ver, kind): (String, String, String) = qas_opt!(&s.db, "UPDATE oauth_login_attempts SET callback_started = true WHERE id = $1 AND provider = $2 AND expires_at > now() AND NOT callback_started RETURNING redirect_uri, provider_verifier, client_kind", id, &key)?.ok_or_else(inv_state)?; let ident = exchange_oauth_code(&s.http, &s.runtime.load().resolved_oauth, &key, code, &redir, &ver).await?; let ho = Uuid::new_v4().simple().to_string(); req!(qexec!(&s.db, "UPDATE oauth_login_attempts SET handoff_hash = $2, identity = $3, provider_verifier = NULL WHERE id = $1 AND expires_at > now()", id, token_sha256(&ho), Json(&ident))?.rows_affected() > 0, inv_state()); Ok((ho, kind)) };
+    pub(crate) async fn authorize_handoff(s: &AppState, prov: &str, id: Uuid, code: &str) -> Res<(String, String, Option<String>)> => { let key = prov.trim().to_ascii_lowercase(); let (redir, ver, kind, ret_origin): (String, String, String, Option<String>) = qas_opt!(&s.db, "UPDATE oauth_login_attempts SET callback_started = true WHERE id = $1 AND provider = $2 AND expires_at > now() AND NOT callback_started RETURNING redirect_uri, provider_verifier, client_kind, return_origin", id, &key)?.ok_or_else(inv_state)?; let ident = exchange_oauth_code(&s.http, &s.runtime.load().resolved_oauth, &key, code, &redir, &ver).await?; let ho = Uuid::new_v4().simple().to_string(); req!(qexec!(&s.db, "UPDATE oauth_login_attempts SET handoff_hash = $2, identity = $3, provider_verifier = NULL WHERE id = $1 AND expires_at > now()", id, token_sha256(&ho), Json(&ident))?.rows_affected() > 0, inv_state()); Ok((ho, kind, ret_origin)) };
 }
 
 pub(crate) async fn redeem_handoff(
@@ -582,7 +608,14 @@ async fn authenticate_external_identity_in_tx(
             // GitHub-only accounts, even if historically verified, since
             // workspace email addresses can be reassigned to a different person).
             if !user.email_verified || email_reset_blocked || !email.authoritative {
-                return Err(ApiError::conflict("email_taken", "这个邮箱已经注册"));
+                let msg = if email_reset_blocked {
+                    "该邮箱关联的原账号存在安全恢复限制，请先使用邮箱和密码登录并完成恢复验证，或联系管理员处理"
+                } else if !user.email_verified {
+                    "该邮箱已有尚未验证邮箱的密码账号，为防止账号被接管，请先使用原密码登录并验证邮箱，之后即可一键使用 Google 登录"
+                } else {
+                    "该邮箱已存在本地账号，请先使用邮箱和密码登录"
+                };
+                return Err(ApiError::conflict("email_taken", msg));
             }
             (user, true)
         } else {
@@ -709,7 +742,10 @@ async fn authenticate_external_identity_in_tx(
             || locked_auth.email_reset_blocked
             || locked_auth.email_lower != pending_lower
         {
-            return Err(ApiError::conflict("email_taken", "这个邮箱已经注册"));
+            return Err(ApiError::conflict(
+                "email_taken",
+                "该邮箱关联的本地账号状态已变更或尚未验证，请先使用邮箱和密码登录",
+            ));
         }
     }
     let token_version = locked_auth.token_version;

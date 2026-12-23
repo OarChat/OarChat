@@ -47,6 +47,7 @@ sql_consts!(
     S_INS_FTS: "INSERT INTO messages_fts(rowid,body_text) VALUES(?1,?2)";
     S_DEL_MSG: "DELETE FROM messages WHERE rowid=?1";
     S_LS_MSG: "SELECT payload_json FROM (SELECT seq,payload_json FROM messages WHERE channel_id=?1 AND parent_id IS NULL ORDER BY seq DESC LIMIT ?2) ORDER BY seq ASC";
+    S_LS_REPLIES: "SELECT payload_json FROM (SELECT seq,payload_json FROM messages WHERE parent_id=?1 ORDER BY seq DESC LIMIT ?2) ORDER BY seq ASC";
     S_SRCH: "SELECT m.payload_json FROM (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?1 ORDER BY rowid DESC LIMIT ?2) f JOIN messages m ON m.rowid=f.rowid ORDER BY m.seq DESC LIMIT ?3";
     S_PRUNE: "SELECT rowid, id FROM messages WHERE channel_id=?1 AND parent_id IS NULL ORDER BY seq DESC LIMIT -1 OFFSET ?2";
     S_PRUNE_REPLIES: "SELECT rowid FROM messages WHERE channel_id=?1 AND parent_id=?2";
@@ -276,6 +277,16 @@ impl LocalStore for SqliteLocalStore {
         };
         fn list_channels(&self, ws: Uuid) -> CoreResult<Vec<ChannelDto>> => self.q_json(S_LS_CH, params![ws.to_string()]);
         fn list_channel_messages(&self, ch: Uuid, lim: usize) -> CoreResult<Vec<MessageDto>> => self.q_json(S_LS_MSG, params![ch.to_string(), lim as i64]);
+        fn list_thread_replies(&self, parent_id: Uuid, lim: usize) -> CoreResult<Vec<MessageDto>> => self.q_json(S_LS_REPLIES, params![parent_id.to_string(), lim as i64]);
+        fn checkpoint_wal(&self, truncate: bool) -> CoreResult<()> => {
+            let c = self.lock()?;
+            let sql = if truncate {
+                "PRAGMA wal_checkpoint(TRUNCATE);"
+            } else {
+                "PRAGMA wal_checkpoint(PASSIVE);"
+            };
+            c.execute_batch(sql).map_err(se)
+        };
         fn enqueue_outbox(&self, e: &OutboxEntry) -> CoreResult<()> => self.enqueue_outbox_batch(std::slice::from_ref(e));
         fn enqueue_outbox_batch(&self, es: &[OutboxEntry]) -> CoreResult<()> => self.batch4(es, S_UP_OB, |e| Ok((e.client_msg_id.to_string(), e.channel_id.to_string(), e.created_at.to_rfc3339(), to_json(e)?)));
         fn list_outbox(&self) -> CoreResult<Vec<OutboxEntry>> => self.q_json(S_LS_OB, []);
@@ -1200,5 +1211,68 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn sqlite_checkpoint_wal_and_list_thread_replies_survive_reopen() {
+        let dir = std::env::temp_dir().join(format!("oarchat-sqlite-wal-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("oarchat_nsh.sqlite");
+        let ch = Uuid::new_v4();
+        let root_id = Uuid::new_v4();
+        let r1 = Uuid::new_v4();
+        let r2 = Uuid::new_v4();
+        let now = Utc::now();
+        let mk = |id: Uuid, parent_id: Option<Uuid>, seq: i64, text: &str| MessageDto {
+            id,
+            channel_id: ch,
+            parent_id,
+            sender_id: Uuid::new_v4(),
+            sender_name: "Alice".into(),
+            webhook: false,
+            seq,
+            body: serde_json::json!({ "text": text }),
+            client_msg_id: Uuid::new_v4(),
+            created_at: now,
+            edited_at: None,
+            reactions: Vec::new(),
+            mentions: Vec::new(),
+            reply_count: 0,
+            rank: None,
+            pinned: false,
+            saved: false,
+        };
+        {
+            let store = SqliteLocalStore::open(&db_path).expect("open file sqlite");
+            store
+                .upsert_messages(&[
+                    mk(root_id, None, 10, "root message"),
+                    mk(r2, Some(root_id), 12, "second reply"),
+                    mk(r1, Some(root_id), 11, "first reply"),
+                ])
+                .unwrap();
+            store
+                .set_preference("oarchat.members.test", "[1,2]")
+                .unwrap();
+            store.checkpoint_wal(false).expect("passive WAL checkpoint");
+            store.checkpoint_wal(true).expect("truncate WAL checkpoint");
+        }
+        // Reopen DB (simulating post-update app relaunch) and verify zero data loss.
+        let reopened = SqliteLocalStore::open(&db_path).expect("reopen sqlite after restart");
+        let roots = reopened.list_channel_messages(ch, 20).unwrap();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].id, root_id);
+        let replies = reopened.list_thread_replies(root_id, 20).unwrap();
+        assert_eq!(replies.len(), 2);
+        assert_eq!(
+            replies[0].id, r1,
+            "thread replies must be sorted ascending by seq"
+        );
+        assert_eq!(replies[1].id, r2);
+        assert_eq!(
+            reopened.get_preference("oarchat.members.test").unwrap(),
+            Some("[1,2]".into())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

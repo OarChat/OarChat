@@ -8,8 +8,11 @@ use chrono::Utc;
 use nsh_core::prelude::batch;
 use oarchat_core::{CredentialStore, LocalDraftRecord, OutboxEntry};
 use oarchat_i18n::api_error_text::api_error_text;
+use oarchat_protocol::WorkspaceBillingDto;
 use oarchat_protocol::models::{
-    AttachmentRequest, ChannelCategoryDto, ChannelDto, DraftDto, MessageDto, SendMessageRequest,
+    AttachmentRequest, ChannelCategoryDto, ChannelDto, DraftDto, FileDto, LaterItemDto, MentionDto,
+    MessageDto, PinnedMessageDto, SavedItemDto, SendMessageRequest, ThreadSummaryDto,
+    WorkspaceMemberDto,
 };
 use oarchat_theme::OpsToastTone;
 use serde::{Deserialize, Serialize};
@@ -744,8 +747,21 @@ cfg_items! {
             owner_user_id: Option<Uuid>,
             owner_origin: Option<String>,
             workspace_channels: std::collections::HashMap<Uuid, Vec<ChannelItem>>,
+            workspace_channel_dtos: std::collections::HashMap<Uuid, Vec<ChannelDto>>,
             workspace_categories: std::collections::HashMap<Uuid, Vec<ChannelCategoryDto>>,
+            workspace_members: std::collections::HashMap<Uuid, Vec<WorkspaceMemberDto>>,
+            workspace_threads: std::collections::HashMap<Uuid, Vec<ThreadSummaryDto>>,
+            workspace_mentions: std::collections::HashMap<Uuid, Vec<MentionDto>>,
+            workspace_saved: std::collections::HashMap<Uuid, Vec<SavedItemDto>>,
+            workspace_later: std::collections::HashMap<Uuid, Vec<LaterItemDto>>,
+            workspace_files: std::collections::HashMap<Uuid, Vec<FileDto>>,
+            workspace_billing: std::collections::HashMap<Uuid, WorkspaceBillingDto>,
+            channel_pinned: std::collections::HashMap<Uuid, Vec<PinnedMessageDto>>,
+            user_prefs_json: Option<serde_json::Value>,
             channels: std::collections::HashMap<Uuid, Vec<ChatMessageItem>>,
+            channel_dtos: std::collections::HashMap<Uuid, Vec<MessageDto>>,
+            thread_replies: std::collections::HashMap<Uuid, Vec<ChatMessageItem>>,
+            thread_lru: std::collections::VecDeque<Uuid>,
             deleted_message_ids: std::collections::HashSet<Uuid>,
             channel_lru: std::collections::VecDeque<Uuid>,
             outbox: Vec<OutboxEntry>,
@@ -816,8 +832,36 @@ cfg_items! {
                     }
                 }
             }
+            fn insert_thread_replies(&mut self, root_id: Uuid, channel_id: Uuid, items: Vec<ChatMessageItem>, seq: u64) {
+                if !channel_id.is_nil() && self.write_superseded(channel_id, seq) {
+                    return;
+                }
+                if !channel_id.is_nil() {
+                    self.mark_live(channel_id, seq);
+                }
+                self.thread_lru.retain(|&id| id != root_id);
+                self.thread_lru.push_back(root_id);
+                let filtered: Vec<ChatMessageItem> = items
+                    .into_iter()
+                    .filter(|m| {
+                        !m.pending_outbox
+                            && !self.deleted_message_ids.contains(&m.id)
+                            && !self.deleted_message_ids.contains(&root_id)
+                    })
+                    .collect();
+                self.thread_replies.insert(root_id, filtered);
+                while self.thread_replies.len() > 16 {
+                    let Some(oldest) = self.thread_lru.pop_front() else { break };
+                    self.thread_replies.remove(&oldest);
+                }
+            }
             fn delete_message(&mut self, message_id: Uuid) {
                 self.deleted_message_ids.insert(message_id);
+                self.thread_replies.remove(&message_id);
+                self.thread_lru.retain(|&id| id != message_id);
+                for replies in self.thread_replies.values_mut() {
+                    replies.retain(|m| m.id != message_id && m.parent_id != Some(message_id));
+                }
                 for msgs in self.channels.values_mut() {
                     for m in msgs.iter() {
                         if m.parent_id == Some(message_id) {
@@ -827,13 +871,37 @@ cfg_items! {
                     msgs.retain(|m| m.id != message_id && m.parent_id != Some(message_id));
                 }
             }
+            fn upsert_channel_dtos(&mut self, channel_id: Uuid, mut dtos: Vec<MessageDto>, seq: u64) -> Option<Vec<MessageDto>> {
+                if self.write_superseded(channel_id, seq) {
+                    return None;
+                }
+                dtos.retain(|d| {
+                    d.parent_id.is_none()
+                        && !self.deleted_message_ids.contains(&d.id)
+                });
+                let entry = self.channel_dtos.entry(channel_id).or_default();
+                let incoming_ids: HashSet<Uuid> = dtos.iter().map(|d| d.id).collect();
+                entry.retain(|d| !incoming_ids.contains(&d.id) && !self.deleted_message_ids.contains(&d.id));
+                entry.extend(dtos);
+                entry.sort_by_key(|d| (d.seq, d.created_at));
+                if entry.len() > 80 {
+                    let drop_n = entry.len() - 80;
+                    entry.drain(0..drop_n);
+                }
+                Some(entry.clone())
+            }
             fn clear_channel_messages_up_to(&mut self, channel_id: Uuid, max_seq: i64) {
                 if let Some(list) = self.channels.get_mut(&channel_id) {
                     list.retain(|m| m.pending_outbox || m.seq > max_seq);
                 }
+                if let Some(list) = self.channel_dtos.get_mut(&channel_id) {
+                    list.retain(|m| m.seq > max_seq);
+                }
             }
             fn purge_channel_entries(&mut self, channel_id: Uuid) {
                 self.channels.remove(&channel_id);
+                self.channel_dtos.remove(&channel_id);
+                self.channel_pinned.remove(&channel_id);
                 self.channel_lru.retain(|&id| id != channel_id);
                 self.drafts.remove(&channel_id);
                 self.outbox.retain(|e| e.channel_id != channel_id);
@@ -880,8 +948,402 @@ cfg_items! {
                 user_ok && origin_ok
             }
         }
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        struct WebIdbOwner {
+            user_id: Uuid,
+            origin: String,
+        }
+        const WEB_IDB_NAME: &str = "oarchat_cache_v1";
+        const WEB_IDB_STORE: &str = "kv";
+        const WEB_IDB_OWNER_KEY: &str = "owner";
+
+        struct PendingIdbPut {
+            sgen: u64,
+            uid: Uuid,
+            origin: String,
+            serialize: Box<dyn FnOnce() -> Option<String>>,
+        }
+
         thread_local! {
             static WEB_CACHE: std::cell::RefCell<WebSessionCache> = std::cell::RefCell::new(WebSessionCache::default());
+            static WEB_OWNER_PAIR: std::cell::RefCell<Option<(Uuid, String)>> = const { std::cell::RefCell::new(None) };
+            static WEB_IDB_DB: std::cell::RefCell<Option<web_sys::IdbDatabase>> = const { std::cell::RefCell::new(None) };
+            static WEB_IDB_OWNER: std::cell::RefCell<Option<WebIdbOwner>> = const { std::cell::RefCell::new(None) };
+            static WEB_IDB_OWNER_GATE: std::cell::RefCell<Option<Vec<std::task::Waker>>> = const { std::cell::RefCell::new(None) };
+            static WEB_IDB_PENDING_PUTS: std::cell::RefCell<std::collections::HashMap<String, PendingIdbPut>> = std::cell::RefCell::new(std::collections::HashMap::new());
+            static WEB_IDB_FLUSH_STATE: std::cell::Cell<(u64, bool)> = const { std::cell::Cell::new((0, false)) };
+        }
+
+        async fn idb_await_request(req: web_sys::IdbRequest) -> Option<wasm_bindgen::JsValue> {
+            use std::cell::RefCell;
+            use std::future::Future;
+            use std::pin::Pin;
+            use std::rc::Rc;
+            use std::task::{Context, Poll, Waker};
+            use wasm_bindgen::closure::Closure;
+
+            type ReqCbs = (Closure<dyn FnMut(web_sys::Event)>, Closure<dyn FnMut(web_sys::Event)>);
+            struct State {
+                done: Option<Option<wasm_bindgen::JsValue>>,
+                waker: Option<Waker>,
+                cbs: Option<ReqCbs>,
+                req: web_sys::IdbRequest,
+            }
+            struct ReqFut(Rc<RefCell<State>>);
+            impl Future for ReqFut {
+                type Output = Option<wasm_bindgen::JsValue>;
+                fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+                    let mut st = self.0.borrow_mut();
+                    if let Some(res) = st.done.take() {
+                        st.req.set_onsuccess(None);
+                        st.req.set_onerror(None);
+                        st.cbs = None;
+                        Poll::Ready(res)
+                    } else {
+                        st.waker = Some(cx.waker().clone());
+                        Poll::Pending
+                    }
+                }
+            }
+            impl Drop for ReqFut {
+                fn drop(&mut self) {
+                    let mut st = self.0.borrow_mut();
+                    st.req.set_onsuccess(None);
+                    st.req.set_onerror(None);
+                    st.cbs = None;
+                }
+            }
+
+            let state = Rc::new(RefCell::new(State {
+                done: None,
+                waker: None,
+                cbs: None,
+                req: req.clone(),
+            }));
+            let st_ok = Rc::clone(&state);
+            let req_ok = req.clone();
+            let on_ok = Closure::<dyn FnMut(web_sys::Event)>::new(move |_ev: web_sys::Event| {
+                let val = req_ok.result().ok();
+                let mut st = st_ok.borrow_mut();
+                st.done = Some(val);
+                if let Some(w) = st.waker.take() {
+                    w.wake();
+                }
+            });
+            let st_err = Rc::clone(&state);
+            let on_err = Closure::<dyn FnMut(web_sys::Event)>::new(move |_ev: web_sys::Event| {
+                let mut st = st_err.borrow_mut();
+                st.done = Some(None);
+                if let Some(w) = st.waker.take() {
+                    w.wake();
+                }
+            });
+            use wasm_bindgen::JsCast as _;
+            req.set_onsuccess(Some(on_ok.as_ref().unchecked_ref()));
+            req.set_onerror(Some(on_err.as_ref().unchecked_ref()));
+            state.borrow_mut().cbs = Some((on_ok, on_err));
+            ReqFut(state).await
+        }
+
+        async fn idb_open() -> Option<web_sys::IdbDatabase> {
+            use wasm_bindgen::JsCast as _;
+            use wasm_bindgen::closure::Closure;
+            if let Some(db) = WEB_IDB_DB.with(|cell| cell.borrow().clone()) {
+                return Some(db);
+            }
+            let win = web_sys::window()?;
+            let factory = win.indexed_db().ok().flatten()?;
+            let open_req = factory.open_with_u32(WEB_IDB_NAME, 1).ok()?;
+            let open_upg = open_req.clone();
+            let on_upgrade = Closure::<dyn FnMut(web_sys::Event)>::new(move |_ev: web_sys::Event| {
+                if let Ok(val) = open_upg.result()
+                    && let Ok(db) = val.dyn_into::<web_sys::IdbDatabase>()
+                    && !db.object_store_names().contains(WEB_IDB_STORE)
+                {
+                    let _ = db.create_object_store(WEB_IDB_STORE);
+                }
+            });
+            open_req.set_onupgradeneeded(Some(on_upgrade.as_ref().unchecked_ref()));
+            let req_base: web_sys::IdbRequest = open_req.clone().unchecked_into();
+            let res = idb_await_request(req_base).await;
+            open_req.set_onupgradeneeded(None);
+            drop(on_upgrade);
+            let db: web_sys::IdbDatabase = res?.dyn_into().ok()?;
+            WEB_IDB_DB.with(|cell| *cell.borrow_mut() = Some(db.clone()));
+            Some(db)
+        }
+
+        async fn idb_get_str(key: &str) -> Option<String> {
+            let db = idb_open().await?;
+            let tx = db
+                .transaction_with_str_and_mode(WEB_IDB_STORE, web_sys::IdbTransactionMode::Readonly)
+                .ok()?;
+            let store = tx.object_store(WEB_IDB_STORE).ok()?;
+            let req = store.get(&wasm_bindgen::JsValue::from_str(key)).ok()?;
+            let val = idb_await_request(req).await?;
+            val.as_string()
+        }
+
+        async fn idb_put_str(key: &str, value: &str) {
+            let Some(db) = idb_open().await else { return };
+            let Ok(tx) = db.transaction_with_str_and_mode(
+                WEB_IDB_STORE,
+                web_sys::IdbTransactionMode::Readwrite,
+            ) else {
+                return;
+            };
+            let Ok(store) = tx.object_store(WEB_IDB_STORE) else { return };
+            if let Ok(req) = store.put_with_key(
+                &wasm_bindgen::JsValue::from_str(value),
+                &wasm_bindgen::JsValue::from_str(key),
+            ) {
+                let _ = idb_await_request(req).await;
+            }
+        }
+
+        async fn idb_delete(key: &str) {
+            let Some(db) = idb_open().await else { return };
+            let Ok(tx) = db.transaction_with_str_and_mode(
+                WEB_IDB_STORE,
+                web_sys::IdbTransactionMode::Readwrite,
+            ) else {
+                return;
+            };
+            let Ok(store) = tx.object_store(WEB_IDB_STORE) else { return };
+            if let Ok(req) = store.delete(&wasm_bindgen::JsValue::from_str(key)) {
+                let _ = idb_await_request(req).await;
+            }
+        }
+
+        async fn idb_put_batch(entries: &[(String, String)]) {
+            if entries.is_empty() {
+                return;
+            }
+            let Some(db) = idb_open().await else { return };
+            let Ok(tx) = db.transaction_with_str_and_mode(
+                WEB_IDB_STORE,
+                web_sys::IdbTransactionMode::Readwrite,
+            ) else {
+                return;
+            };
+            let Ok(store) = tx.object_store(WEB_IDB_STORE) else { return };
+            let mut last_req = None;
+            for (k, v) in entries {
+                if let Ok(req) = store.put_with_key(
+                    &wasm_bindgen::JsValue::from_str(v),
+                    &wasm_bindgen::JsValue::from_str(k),
+                ) {
+                    last_req = Some(req);
+                }
+            }
+            if let Some(req) = last_req {
+                let _ = idb_await_request(req).await;
+            }
+        }
+
+        async fn idb_clear_all() {
+            WEB_IDB_PENDING_PUTS.with(|cell| cell.borrow_mut().clear());
+            WEB_IDB_OWNER.with(|cell| *cell.borrow_mut() = None);
+            let Some(db) = idb_open().await else { return };
+            let Ok(tx) = db.transaction_with_str_and_mode(
+                WEB_IDB_STORE,
+                web_sys::IdbTransactionMode::Readwrite,
+            ) else {
+                return;
+            };
+            let Ok(store) = tx.object_store(WEB_IDB_STORE) else { return };
+            if let Ok(req) = store.clear() {
+                let _ = idb_await_request(req).await;
+            }
+        }
+
+        async fn acquire_idb_owner_gate() -> OwnerGateGuard {
+            use std::future::Future;
+            use std::pin::Pin;
+            use std::task::{Context, Poll};
+
+            struct GateFut;
+            impl Future for GateFut {
+                type Output = OwnerGateGuard;
+                fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+                    WEB_IDB_OWNER_GATE.with(|cell| {
+                        let mut slot = cell.borrow_mut();
+                        if let Some(wakers) = slot.as_mut() {
+                            wakers.push(cx.waker().clone());
+                            Poll::Pending
+                        } else {
+                            *slot = Some(Vec::new());
+                            Poll::Ready(OwnerGateGuard)
+                        }
+                    })
+                }
+            }
+            GateFut.await
+        }
+        struct OwnerGateGuard;
+        impl Drop for OwnerGateGuard {
+            fn drop(&mut self) {
+                let wakers = WEB_IDB_OWNER_GATE
+                    .with(|cell| cell.borrow_mut().take())
+                    .unwrap_or_default();
+                for w in wakers {
+                    w.wake();
+                }
+            }
+        }
+
+        async fn idb_ensure_owner(uid: Uuid, origin: &str, write: bool) -> bool {
+            let norm = crate::state::normalize_api_origin(origin);
+            if uid.is_nil() || norm.is_empty() {
+                return false;
+            }
+            let expected = WebIdbOwner {
+                user_id: uid,
+                origin: norm,
+            };
+            if WEB_IDB_OWNER.with(|cell| cell.borrow().as_ref() == Some(&expected)) {
+                return true;
+            }
+            let _gate = acquire_idb_owner_gate().await;
+            if WEB_IDB_OWNER.with(|cell| cell.borrow().as_ref() == Some(&expected)) {
+                return true;
+            }
+            if let Some(raw) = idb_get_str(WEB_IDB_OWNER_KEY).await {
+                if let Ok(stored) = serde_json::from_str::<WebIdbOwner>(&raw)
+                    && stored.user_id == expected.user_id
+                    && crate::state::normalize_api_origin(&stored.origin) == expected.origin
+                {
+                    WEB_IDB_OWNER.with(|cell| *cell.borrow_mut() = Some(expected));
+                    return true;
+                }
+                idb_clear_all().await;
+                crate::live_api_ext::web_media_cache_purge().await;
+            } else if !write {
+                return false;
+            } else {
+                idb_clear_all().await;
+            }
+            if !write {
+                return false;
+            }
+            if let Ok(json) = serde_json::to_string(&expected) {
+                idb_put_str(WEB_IDB_OWNER_KEY, &json).await;
+                WEB_IDB_OWNER.with(|cell| *cell.borrow_mut() = Some(expected));
+                return true;
+            }
+            false
+        }
+
+        fn web_idb_spawn_put_json<T: Serialize + 'static>(key: String, val: T) {
+            let sgen = current_session_generation();
+            let owner = WEB_OWNER_PAIR.with(|cell| cell.borrow().clone());
+            let Some((uid, origin)) = owner else { return };
+            WEB_IDB_PENDING_PUTS.with(|cell| {
+                cell.borrow_mut().insert(
+                    key,
+                    PendingIdbPut {
+                        sgen,
+                        uid,
+                        origin,
+                        serialize: Box::new(move || serde_json::to_string(&val).ok()),
+                    },
+                );
+            });
+            let should_spawn = WEB_IDB_FLUSH_STATE.with(|c| {
+                let (seq, running) = c.get();
+                c.set((seq.wrapping_add(1), true));
+                !running
+            });
+            if should_spawn {
+                spawn_app(async move {
+                    loop {
+                        let my_seq = WEB_IDB_FLUSH_STATE.with(|c| c.get().0);
+                        nsh_core::prelude::timer(std::time::Duration::from_millis(250)).await;
+                        let batch = WEB_IDB_PENDING_PUTS.with(|cell| {
+                            let mut map = cell.borrow_mut();
+                            if map.is_empty() {
+                                Vec::new()
+                            } else {
+                                map.drain().collect::<Vec<_>>()
+                            }
+                        });
+                        if !batch.is_empty() {
+                            let cur_sgen = current_session_generation();
+                            let mut ready: Vec<(String, String)> = Vec::with_capacity(batch.len());
+                            let mut owner_ok: Option<(Uuid, String)> = None;
+                            for (k, pending) in batch {
+                                if pending.sgen != cur_sgen {
+                                    continue;
+                                }
+                                let ok = if owner_ok.as_ref().is_some_and(|(u, o)| *u == pending.uid && *o == pending.origin) {
+                                    true
+                                } else if idb_ensure_owner(pending.uid, &pending.origin, true).await
+                                    && current_session_generation() == cur_sgen
+                                {
+                                    owner_ok = Some((pending.uid, pending.origin));
+                                    true
+                                } else {
+                                    false
+                                };
+                                if ok && let Some(json) = (pending.serialize)() {
+                                    ready.push((k, json));
+                                }
+                            }
+                            if !ready.is_empty() && current_session_generation() == cur_sgen {
+                                idb_put_batch(&ready).await;
+                            }
+                        }
+                        let should_exit = WEB_IDB_FLUSH_STATE.with(|c| {
+                            let (cur, _) = c.get();
+                            let empty = WEB_IDB_PENDING_PUTS.with(|p| p.borrow().is_empty());
+                            if cur == my_seq && empty {
+                                c.set((cur, false));
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                        if should_exit {
+                            return;
+                        }
+                    }
+                });
+            }
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        pub(crate) async fn web_idb_measure_bytes() -> u64 {
+            let Some(db) = idb_open().await else { return 0 };
+            let Ok(tx) = db.transaction_with_str_and_mode(
+                WEB_IDB_STORE,
+                web_sys::IdbTransactionMode::Readonly,
+            ) else {
+                return 0;
+            };
+            let Ok(store) = tx.object_store(WEB_IDB_STORE) else { return 0 };
+            let Ok(req) = store.get_all() else { return 0 };
+            let Some(val) = idb_await_request(req).await else { return 0 };
+            let arr = js_sys::Array::from(&val);
+            let mut total: u64 = 0;
+            for item in arr.iter() {
+                if let Some(s) = item.as_string() {
+                    total = total.saturating_add(s.len() as u64);
+                }
+            }
+            total
+        }
+
+        fn web_idb_spawn_delete(key: String) {
+            WEB_IDB_PENDING_PUTS.with(|cell| {
+                cell.borrow_mut().remove(&key);
+            });
+            let sgen = current_session_generation();
+            spawn_app(async move {
+                if current_session_generation() != sgen {
+                    return;
+                }
+                idb_delete(&key).await;
+            });
         }
     }
 }
@@ -1036,6 +1498,9 @@ pub fn bind_cache_owner_for_origin(user_id: Uuid, api_base_url: &str) {
                 };
                 next_origin
             };
+            if let Some(ref orig) = effective_origin {
+                crate::live_api_ext::sync_media_cache_owner_async(user_id, orig.clone());
+            }
             spawn_app(async move {
                 let _ = nsh_core::prelude::blocking(move || {
                     let mut io = lock_unpoisoned(&LOCAL_DB_IO_LOCK);
@@ -1053,6 +1518,7 @@ pub fn bind_cache_owner_for_origin(user_id: Uuid, api_base_url: &str) {
             });
         },
         web => {
+            let mut effective_origin = origin_opt.clone();
             WEB_CACHE.with(|cell| {
                 let mut c = cell.borrow_mut();
                 let user_mismatch = c.owner_user_id.is_some() && c.owner_user_id != Some(user_id);
@@ -1066,7 +1532,19 @@ pub fn bind_cache_owner_for_origin(user_id: Uuid, api_base_url: &str) {
                 if origin_opt.is_some() {
                     c.owner_origin = origin_opt;
                 }
+                if effective_origin.is_none() {
+                    effective_origin = c.owner_origin.clone();
+                }
             });
+            if let Some(orig) = effective_origin {
+                WEB_OWNER_PAIR.with(|cell| *cell.borrow_mut() = Some((user_id, orig.clone())));
+                let sgen = current_session_generation();
+                spawn_app(async move {
+                    if current_session_generation() == sgen {
+                        let _ = idb_ensure_owner(user_id, &orig, true).await;
+                    }
+                });
+            }
         }
     }
 }
@@ -1097,12 +1575,22 @@ pub async fn clear_message_cache_async() -> Result<(), String> {
         },
         web => {
             let _ = sgen;
-            WEB_CACHE.with(|cell| {
+            let owner = WEB_CACHE.with(|cell| {
                 let mut c = cell.borrow_mut();
                 c.channels.clear();
+                c.channel_dtos.clear();
                 c.channel_lru.clear();
+                c.thread_replies.clear();
+                c.thread_lru.clear();
+                c.channel_pinned.clear();
+                c.workspace_files.clear();
                 c.link_previews.clear();
+                c.owner_user_id.zip(c.owner_origin.clone())
             });
+            idb_clear_all().await;
+            if let Some((uid, orig)) = owner {
+                let _ = idb_ensure_owner(uid, &orig, true).await;
+            }
             Ok(())
         }
     }
@@ -1128,8 +1616,16 @@ pub fn clear_all_local_data() {
         web => {
             let _ = sgen;
             WEB_CACHE.with(|cell| *cell.borrow_mut() = WebSessionCache::default());
+            WEB_IDB_PENDING_PUTS.with(|cell| cell.borrow_mut().clear());
+            WEB_OWNER_PAIR.with(|cell| *cell.borrow_mut() = None);
+            WEB_IDB_OWNER.with(|cell| *cell.borrow_mut() = None);
             nsh_core::storage::Storage::remove_item("oarchat.session.v1");
             nsh_core::storage::Storage::remove_item("oarchat.outbox.v1");
+            spawn_app(async move {
+                let _gate = acquire_idb_owner_gate().await;
+                idb_clear_all().await;
+                crate::live_api_ext::web_media_cache_purge().await;
+            });
         }
     }
 }
@@ -1201,8 +1697,16 @@ fn cache_workspace_channels_with_policy_at(
             }
             if next.is_empty() {
                 c.workspace_channels.remove(&workspace_id);
+                c.workspace_channel_dtos.remove(&workspace_id);
+                web_idb_spawn_delete(format!("ws_channels:{workspace_id}"));
             } else {
                 c.workspace_channels.insert(workspace_id, next);
+                let live_dtos: Vec<ChannelDto> = dtos
+                    .into_iter()
+                    .filter(|d| d.workspace_id == workspace_id && !c.write_superseded(d.id, seq))
+                    .collect();
+                c.workspace_channel_dtos.insert(workspace_id, live_dtos.clone());
+                web_idb_spawn_put_json(format!("ws_channels:{workspace_id}"), live_dtos);
             }
         }
     }
@@ -1250,8 +1754,10 @@ pub fn cache_workspace_categories_at(
             }
             if dtos.is_empty() {
                 c.workspace_categories.remove(&workspace_id);
+                web_idb_spawn_delete(format!("ws_cats:{workspace_id}"));
             } else {
-                c.workspace_categories.insert(workspace_id, dtos);
+                c.workspace_categories.insert(workspace_id, dtos.clone());
+                web_idb_spawn_put_json(format!("ws_cats:{workspace_id}"), dtos);
             }
         }
     }
@@ -1290,9 +1796,17 @@ pub fn purge_channel_from_cached_categories_at(workspace_id: Uuid, channel_id: U
             {
                 return;
             }
-            for cats in c.workspace_categories.values_mut() {
+            for (ws_id, cats) in c.workspace_categories.iter_mut() {
+                let mut changed = false;
                 for cat in cats.iter_mut() {
+                    let before = cat.channel_ids.len();
                     cat.channel_ids.retain(|id| *id != channel_id);
+                    if cat.channel_ids.len() != before {
+                        changed = true;
+                    }
+                }
+                if changed {
+                    web_idb_spawn_put_json(format!("ws_cats:{ws_id}"), cats.clone());
                 }
             }
         }
@@ -1316,6 +1830,7 @@ pub fn clear_workspace_cached_categories_at(workspace_id: Uuid, seq: u64) {
                 return;
             }
             c.workspace_categories.remove(&workspace_id);
+            web_idb_spawn_delete(format!("ws_cats:{workspace_id}"));
         }
     }
 }
@@ -1374,6 +1889,7 @@ pub fn hydrate_cached_workspace_channels(store: ClientStore, workspace_id: Uuid)
                 store.known_workspace_channels.with(|m| {
                     m.entry(workspace_id).or_default().extend(cached.iter().map(|c| c.id));
                 });
+                crate::live_api::prefetch_channels_avatars(store, &cached);
                 batch(|| {
                     if !cached_cats.is_empty() && store.channel_categories.with_untracked(Vec::is_empty) {
                         store.apply_channel_categories_local(cached_cats.clone());
@@ -1407,6 +1923,951 @@ pub fn hydrate_cached_workspace_channels(store: ClientStore, workspace_id: Uuid)
             }
         }
     }
+    #[cfg(target_arch = "wasm32")]
+    if store.channels.with_untracked(Vec::is_empty)
+        && let Some(me_uid) = uid
+    {
+        let sgen = current_session_generation();
+        let origin = crate::state::normalize_api_origin(&store.api_base_url.get_untracked());
+        spawn_app(async move {
+            if !idb_ensure_owner(me_uid, &origin, false).await {
+                return;
+            }
+            let dtos: Vec<ChannelDto> = idb_get_str(&format!("ws_channels:{workspace_id}"))
+                .await
+                .and_then(|r| serde_json::from_str(&r).ok())
+                .unwrap_or_default();
+            let cats: Vec<ChannelCategoryDto> = idb_get_str(&format!("ws_cats:{workspace_id}"))
+                .await
+                .and_then(|r| serde_json::from_str(&r).ok())
+                .unwrap_or_default();
+            if dtos.is_empty()
+                || current_session_generation() != sgen
+                || store.current_user_id.get_untracked() != Some(me_uid)
+                || store.active_workspace_id.get_untracked() != workspace_id
+                || !store.channels.with_untracked(Vec::is_empty)
+                || store.is_workspace_revoked_since(workspace_id, req_seq)
+                || store
+                    .workspace_channels_sync_seq
+                    .with(|m| m.get(&workspace_id).copied().unwrap_or(0) > req_seq)
+            {
+                return;
+            }
+            let cached: Vec<ChannelItem> = dtos
+                .iter()
+                .filter(|d| {
+                    store
+                        .channel_purge_seq
+                        .with(|m| m.get(&d.id).copied().unwrap_or(0) <= req_seq)
+                })
+                .map(|d| channel_from_dto(d, Some(me_uid)))
+                .collect();
+            if cached.is_empty() {
+                return;
+            }
+            WEB_CACHE.with(|cell| {
+                let mut c = cell.borrow_mut();
+                c.workspace_channels.insert(workspace_id, cached.clone());
+                c.workspace_channel_dtos.insert(workspace_id, dtos);
+                if !cats.is_empty() {
+                    c.workspace_categories.insert(workspace_id, cats.clone());
+                }
+            });
+            let cached_ids: HashSet<Uuid> = cached.iter().map(|c| c.id).collect();
+            let cached_cats = store.filter_unpurged_categories_at(cats, req_seq, Some(&cached_ids));
+            let cur_active = store.active_channel_id.get_untracked();
+            let remembered = store
+                .last_active_channels
+                .with(|m| m.get(&workspace_id).copied());
+            let picked_ch = (!cur_active.is_nil() && cached.iter().any(|c| c.id == cur_active))
+                .then_some(cur_active)
+                .or_else(|| remembered.filter(|cid| cached.iter().any(|c| c.id == *cid)))
+                .or_else(|| {
+                    cached
+                        .iter()
+                        .find(|c| c.is_default)
+                        .or_else(|| cached.first())
+                        .map(|c| c.id)
+                });
+            store.known_workspace_channels.with(|m| {
+                m.entry(workspace_id)
+                    .or_default()
+                    .extend(cached.iter().map(|c| c.id));
+            });
+            crate::live_api::prefetch_channels_avatars(store, &cached);
+            batch(|| {
+                if !cached_cats.is_empty() && store.channel_categories.with_untracked(Vec::is_empty)
+                {
+                    store.apply_channel_categories_local(cached_cats);
+                }
+                store.channels.set(cached);
+                if let Some(cid) = picked_ch
+                    && store.active_channel_id.get_untracked() != cid
+                {
+                    store.active_channel_id.set(cid);
+                }
+            });
+            if let Some(cid) = picked_ch {
+                hydrate_cached_channel_messages(store, cid);
+                load_local_draft(store, cid);
+            }
+        });
+    }
+}
+pub fn cache_workspace_members(workspace_id: Uuid, mut dtos: Vec<WorkspaceMemberDto>) {
+    if workspace_id.is_nil() {
+        return;
+    }
+    if dtos.len() > 500 {
+        dtos.truncate(500);
+    }
+    cache_write! {
+        owner: None,
+        native |db| {
+            let key = format!("oarchat.members.{workspace_id}");
+            if let Ok(json) = serde_json::to_string(&dtos) {
+                let _ = db.set_preference(&key, &json);
+            }
+        },
+        web |c| {
+            if dtos.is_empty() {
+                c.workspace_members.remove(&workspace_id);
+                web_idb_spawn_delete(format!("ws_members:{workspace_id}"));
+            } else {
+                c.workspace_members.insert(workspace_id, dtos.clone());
+                web_idb_spawn_put_json(format!("ws_members:{workspace_id}"), dtos);
+            }
+        }
+    }
+}
+pub fn update_cached_workspace_member_profile(
+    workspace_id: Uuid,
+    user_id: Uuid,
+    display_name: String,
+    avatar_file_id: Option<Uuid>,
+    title: Option<String>,
+) {
+    if workspace_id.is_nil() {
+        return;
+    }
+    cache_write! {
+        owner: None,
+        native |db| {
+            let key = format!("oarchat.members.{workspace_id}");
+            if let Ok(Some(raw)) = db.get_preference(&key)
+                && let Ok(mut dtos) = serde_json::from_str::<Vec<WorkspaceMemberDto>>(&raw)
+                && let Some(m) = dtos.iter_mut().find(|m| m.user_id == user_id)
+            {
+                m.display_name = display_name;
+                m.avatar_file_id = avatar_file_id;
+                m.title = title;
+                if let Ok(json) = serde_json::to_string(&dtos) {
+                    let _ = db.set_preference(&key, &json);
+                }
+            }
+        },
+        web |c| {
+            if let Some(dtos) = c.workspace_members.get_mut(&workspace_id)
+                && let Some(m) = dtos.iter_mut().find(|m| m.user_id == user_id)
+            {
+                m.display_name = display_name;
+                m.avatar_file_id = avatar_file_id;
+                m.title = title;
+                let snap = dtos.clone();
+                web_idb_spawn_put_json(format!("ws_members:{workspace_id}"), snap);
+            }
+        }
+    }
+}
+pub fn hydrate_cached_workspace_members(store: ClientStore, workspace_id: Uuid) {
+    if workspace_id.is_nil() || !store.members.with_untracked(Vec::is_empty) {
+        return;
+    }
+    let uid = store.current_user_id.get_untracked();
+    let locale = store.locale.get_untracked();
+    let req_seq = next_cache_op_seq();
+    cache_read! {
+        store: store,
+        uid: uid,
+        native |db, _g| {
+            let key = format!("oarchat.members.{workspace_id}");
+            db.get_preference(&key)
+                .ok()
+                .flatten()
+                .and_then(|raw| serde_json::from_str::<Vec<WorkspaceMemberDto>>(&raw).ok())
+                .unwrap_or_default()
+        },
+        web |c| {
+            c.workspace_members.get(&workspace_id).cloned().unwrap_or_default()
+        },
+        then |dtos| {
+            if dtos.is_empty()
+                || store.current_user_id.get_untracked() != uid
+                || store.active_workspace_id.get_untracked() != workspace_id
+                || store.is_workspace_revoked_since(workspace_id, req_seq)
+                || !store.members.with_untracked(Vec::is_empty)
+            {
+                return;
+            }
+            let members: Vec<crate::state::MemberItem> = dtos
+                .into_iter()
+                .map(|m| {
+                    let dt = m.last_seen.unwrap_or(m.joined_at);
+                    let (status_emoji, status_text, status_expires_at) =
+                        crate::state::parse_member_status_json(m.status.as_ref());
+                    crate::state::MemberItem {
+                        id: m.user_id,
+                        display_name: m.display_name,
+                        email: String::new(),
+                        role: m.role,
+                        title: m.title.unwrap_or_default(),
+                        status_emoji,
+                        status_text,
+                        status_expires_at,
+                        avatar_url: m.avatar_file_id.map(|fid| format!("file:{fid}")),
+                        online: Some(m.user_id) == uid,
+                        last_active: oarchat_i18n::formatters::format_local_short_datetime(locale, dt),
+                        last_active_at: Some(dt),
+                        deactivated: m.deactivated,
+                    }
+                })
+                .collect();
+            crate::live_api::prefetch_members_avatars(store, &members);
+            store.sync_members_with_presence(members);
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    if store.members.with_untracked(Vec::is_empty)
+        && let Some(me_uid) = uid
+    {
+        let sgen = current_session_generation();
+        let origin = crate::state::normalize_api_origin(&store.api_base_url.get_untracked());
+        spawn_app(async move {
+            if !idb_ensure_owner(me_uid, &origin, false).await {
+                return;
+            }
+            let Some(raw) = idb_get_str(&format!("ws_members:{workspace_id}")).await else {
+                return;
+            };
+            let Ok(dtos) = serde_json::from_str::<Vec<WorkspaceMemberDto>>(&raw) else {
+                return;
+            };
+            if dtos.is_empty()
+                || current_session_generation() != sgen
+                || store.current_user_id.get_untracked() != Some(me_uid)
+                || store.active_workspace_id.get_untracked() != workspace_id
+                || store.is_workspace_revoked_since(workspace_id, req_seq)
+                || !store.members.with_untracked(Vec::is_empty)
+            {
+                return;
+            }
+            WEB_CACHE.with(|cell| {
+                cell.borrow_mut()
+                    .workspace_members
+                    .insert(workspace_id, dtos.clone());
+            });
+            let members: Vec<crate::state::MemberItem> = dtos
+                .into_iter()
+                .map(|m| {
+                    let dt = m.last_seen.unwrap_or(m.joined_at);
+                    let (status_emoji, status_text, status_expires_at) =
+                        crate::state::parse_member_status_json(m.status.as_ref());
+                    crate::state::MemberItem {
+                        id: m.user_id,
+                        display_name: m.display_name,
+                        email: String::new(),
+                        role: m.role,
+                        title: m.title.unwrap_or_default(),
+                        status_emoji,
+                        status_text,
+                        status_expires_at,
+                        avatar_url: m.avatar_file_id.map(|fid| format!("file:{fid}")),
+                        online: m.user_id == me_uid,
+                        last_active: oarchat_i18n::formatters::format_local_short_datetime(
+                            locale, dt,
+                        ),
+                        last_active_at: Some(dt),
+                        deactivated: m.deactivated,
+                    }
+                })
+                .collect();
+            crate::live_api::prefetch_members_avatars(store, &members);
+            store.sync_members_with_presence(members);
+        });
+    }
+}
+pub fn cache_workspace_threads(workspace_id: Uuid, mut dtos: Vec<ThreadSummaryDto>) {
+    if workspace_id.is_nil() {
+        return;
+    }
+    if dtos.len() > 60 {
+        dtos.truncate(60);
+    }
+    cache_write! {
+        owner: None,
+        native |db| {
+            let key = format!("oarchat.threads.{workspace_id}");
+            if let Ok(json) = serde_json::to_string(&dtos) {
+                let _ = db.set_preference(&key, &json);
+            }
+        },
+        web |c| {
+            c.workspace_threads.insert(workspace_id, dtos.clone());
+            web_idb_spawn_put_json(format!("ws_threads:{workspace_id}"), dtos);
+        }
+    }
+}
+pub fn cache_workspace_mentions(workspace_id: Uuid, mut dtos: Vec<MentionDto>) {
+    if workspace_id.is_nil() {
+        return;
+    }
+    if dtos.len() > 60 {
+        dtos.truncate(60);
+    }
+    cache_write! {
+        owner: None,
+        native |db| {
+            let key = format!("oarchat.mentions.{workspace_id}");
+            if let Ok(json) = serde_json::to_string(&dtos) {
+                let _ = db.set_preference(&key, &json);
+            }
+        },
+        web |c| {
+            c.workspace_mentions.insert(workspace_id, dtos.clone());
+            web_idb_spawn_put_json(format!("ws_mentions:{workspace_id}"), dtos);
+        }
+    }
+}
+pub fn cache_workspace_saved(workspace_id: Uuid, mut dtos: Vec<SavedItemDto>) {
+    if workspace_id.is_nil() {
+        return;
+    }
+    if dtos.len() > 60 {
+        dtos.truncate(60);
+    }
+    cache_write! {
+        owner: None,
+        native |db| {
+            let key = format!("oarchat.saved.{workspace_id}");
+            if let Ok(json) = serde_json::to_string(&dtos) {
+                let _ = db.set_preference(&key, &json);
+            }
+        },
+        web |c| {
+            c.workspace_saved.insert(workspace_id, dtos.clone());
+            web_idb_spawn_put_json(format!("ws_saved:{workspace_id}"), dtos);
+        }
+    }
+}
+pub fn cache_workspace_later(workspace_id: Uuid, mut dtos: Vec<LaterItemDto>) {
+    if workspace_id.is_nil() {
+        return;
+    }
+    if dtos.len() > 60 {
+        dtos.truncate(60);
+    }
+    cache_write! {
+        owner: None,
+        native |db| {
+            let key = format!("oarchat.later.{workspace_id}");
+            if let Ok(json) = serde_json::to_string(&dtos) {
+                let _ = db.set_preference(&key, &json);
+            }
+        },
+        web |c| {
+            c.workspace_later.insert(workspace_id, dtos.clone());
+            web_idb_spawn_put_json(format!("ws_later:{workspace_id}"), dtos);
+        }
+    }
+}
+pub fn cache_user_preferences_json(data: serde_json::Value) {
+    cache_write! {
+        owner: None,
+        native |db| {
+            if let Ok(json) = serde_json::to_string(&data) {
+                let _ = db.set_preference("oarchat.user_prefs.v1", &json);
+            }
+        },
+        web |c| {
+            c.user_prefs_json = Some(data.clone());
+            web_idb_spawn_put_json("user_prefs_v1".to_string(), data);
+        }
+    }
+}
+pub fn hydrate_cached_user_preferences(store: ClientStore) {
+    let uid = store.current_user_id.get_untracked();
+    if uid.is_none() {
+        return;
+    }
+    cache_read! {
+        store: store,
+        uid: uid,
+        native |db, _g| {
+            db.get_preference("oarchat.user_prefs.v1")
+                .ok()
+                .flatten()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        },
+        web |c| {
+            c.user_prefs_json.clone()
+        },
+        then |prefs_opt| {
+            if let Some(val) = prefs_opt
+                && store.current_user_id.get_untracked() == uid
+            {
+                crate::live_api_ext::apply_fetched_prefs(store, &val);
+            }
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    if let Some(me_uid) = uid {
+        let sgen = current_session_generation();
+        let origin = crate::state::normalize_api_origin(&store.api_base_url.get_untracked());
+        spawn_app(async move {
+            if !idb_ensure_owner(me_uid, &origin, false).await {
+                return;
+            }
+            let Some(raw) = idb_get_str("user_prefs_v1").await else {
+                return;
+            };
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                return;
+            };
+            if current_session_generation() != sgen
+                || store.current_user_id.get_untracked() != Some(me_uid)
+            {
+                return;
+            }
+            WEB_CACHE.with(|cell| {
+                cell.borrow_mut().user_prefs_json = Some(val.clone());
+            });
+            crate::live_api_ext::apply_fetched_prefs(store, &val);
+        });
+    }
+}
+pub fn cache_workspace_files(workspace_id: Uuid, mut dtos: Vec<FileDto>) {
+    if workspace_id.is_nil() {
+        return;
+    }
+    if dtos.len() > 50 {
+        dtos.truncate(50);
+    }
+    cache_write! {
+        owner: None,
+        native |db| {
+            let key = format!("oarchat.files.{workspace_id}");
+            if let Ok(json) = serde_json::to_string(&dtos) {
+                let _ = db.set_preference(&key, &json);
+            }
+        },
+        web |c| {
+            c.workspace_files.insert(workspace_id, dtos.clone());
+            web_idb_spawn_put_json(format!("ws_files:{workspace_id}"), dtos);
+        }
+    }
+}
+pub fn cache_workspace_billing(workspace_id: Uuid, dto: WorkspaceBillingDto) {
+    if workspace_id.is_nil() {
+        return;
+    }
+    cache_write! {
+        owner: None,
+        native |db| {
+            let key = format!("oarchat.billing.{workspace_id}");
+            if let Ok(json) = serde_json::to_string(&dto) {
+                let _ = db.set_preference(&key, &json);
+            }
+        },
+        web |c| {
+            c.workspace_billing.insert(workspace_id, dto.clone());
+            web_idb_spawn_put_json(format!("ws_billing:{workspace_id}"), dto);
+        }
+    }
+}
+pub fn cache_channel_pinned(channel_id: Uuid, mut dtos: Vec<PinnedMessageDto>) {
+    if channel_id.is_nil() {
+        return;
+    }
+    if dtos.len() > 50 {
+        dtos.truncate(50);
+    }
+    cache_write! {
+        owner: None,
+        native |db| {
+            let key = format!("oarchat.pinned.{channel_id}");
+            if let Ok(json) = serde_json::to_string(&dtos) {
+                let _ = db.set_preference(&key, &json);
+            }
+        },
+        web |c| {
+            c.channel_pinned.insert(channel_id, dtos.clone());
+            web_idb_spawn_put_json(format!("ch_pinned:{channel_id}"), dtos);
+        }
+    }
+}
+pub fn hydrate_cached_channel_pinned(store: ClientStore, channel_id: Uuid) {
+    if channel_id.is_nil() {
+        return;
+    }
+    let uid = store.current_user_id.get_untracked();
+    let locale = store.locale.get_untracked();
+    let req_seq = next_cache_op_seq();
+    cache_read! {
+        store: store,
+        uid: uid,
+        native |db, _g| {
+            db.get_preference(&format!("oarchat.pinned.{channel_id}"))
+                .ok()
+                .flatten()
+                .and_then(|raw| serde_json::from_str::<Vec<PinnedMessageDto>>(&raw).ok())
+                .unwrap_or_default()
+        },
+        web |c| {
+            c.channel_pinned.get(&channel_id).cloned().unwrap_or_default()
+        },
+        then |dtos| {
+            if dtos.is_empty()
+                || store.current_user_id.get_untracked() != uid
+                || store.active_channel_id.get_untracked() != channel_id
+                || !store.pinned_items.with_untracked(|v| v.iter().all(|m| m.channel_id != channel_id))
+                || store.channel_purge_seq.with(|m| m.get(&channel_id).copied().unwrap_or(0) > req_seq)
+            {
+                return;
+            }
+            batch(|| {
+                crate::live_api_ext::apply_pinned_dtos_at(store, channel_id, dtos, locale, Utc::now(), req_seq);
+                store.pinned_loading.set(false);
+            });
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    if let Some(me_uid) = uid
+        && store
+            .pinned_items
+            .with_untracked(|v| v.iter().all(|m| m.channel_id != channel_id))
+    {
+        let sgen = current_session_generation();
+        let origin = crate::state::normalize_api_origin(&store.api_base_url.get_untracked());
+        spawn_app(async move {
+            if !idb_ensure_owner(me_uid, &origin, false).await {
+                return;
+            }
+            let Some(raw) = idb_get_str(&format!("ch_pinned:{channel_id}")).await else {
+                return;
+            };
+            let Ok(dtos) = serde_json::from_str::<Vec<PinnedMessageDto>>(&raw) else {
+                return;
+            };
+            if dtos.is_empty()
+                || current_session_generation() != sgen
+                || store.current_user_id.get_untracked() != Some(me_uid)
+                || store.active_channel_id.get_untracked() != channel_id
+                || store
+                    .channel_purge_seq
+                    .with(|m| m.get(&channel_id).copied().unwrap_or(0) > req_seq)
+            {
+                return;
+            }
+            WEB_CACHE.with(|cell| {
+                cell.borrow_mut()
+                    .channel_pinned
+                    .insert(channel_id, dtos.clone());
+            });
+            batch(|| {
+                crate::live_api_ext::apply_pinned_dtos_at(
+                    store,
+                    channel_id,
+                    dtos,
+                    locale,
+                    Utc::now(),
+                    req_seq,
+                );
+                store.pinned_loading.set(false);
+            });
+        });
+    }
+}
+pub fn hydrate_cached_workspace_rail_snapshots(store: ClientStore, workspace_id: Uuid) {
+    if workspace_id.is_nil() {
+        return;
+    }
+    let uid = store.current_user_id.get_untracked();
+    let locale = store.locale.get_untracked();
+    let req_seq = next_cache_op_seq();
+    cache_read! {
+        store: store,
+        uid: uid,
+        native |db, _g| {
+            let threads: Vec<ThreadSummaryDto> = db
+                .get_preference(&format!("oarchat.threads.{workspace_id}"))
+                .ok()
+                .flatten()
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_default();
+            let mentions: Vec<MentionDto> = db
+                .get_preference(&format!("oarchat.mentions.{workspace_id}"))
+                .ok()
+                .flatten()
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_default();
+            let saved: Vec<SavedItemDto> = db
+                .get_preference(&format!("oarchat.saved.{workspace_id}"))
+                .ok()
+                .flatten()
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_default();
+            let later: Vec<LaterItemDto> = db
+                .get_preference(&format!("oarchat.later.{workspace_id}"))
+                .ok()
+                .flatten()
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_default();
+            let files: Vec<FileDto> = db
+                .get_preference(&format!("oarchat.files.{workspace_id}"))
+                .ok()
+                .flatten()
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_default();
+            let billing: Option<WorkspaceBillingDto> = db
+                .get_preference(&format!("oarchat.billing.{workspace_id}"))
+                .ok()
+                .flatten()
+                .and_then(|raw| serde_json::from_str(&raw).ok());
+            (threads, mentions, saved, later, files, billing)
+        },
+        web |c| {
+            (
+                c.workspace_threads.get(&workspace_id).cloned().unwrap_or_default(),
+                c.workspace_mentions.get(&workspace_id).cloned().unwrap_or_default(),
+                c.workspace_saved.get(&workspace_id).cloned().unwrap_or_default(),
+                c.workspace_later.get(&workspace_id).cloned().unwrap_or_default(),
+                c.workspace_files.get(&workspace_id).cloned().unwrap_or_default(),
+                c.workspace_billing.get(&workspace_id).cloned(),
+            )
+        },
+        then |tuple| {
+            let (threads, mentions, saved, later, files, billing) = tuple;
+            if store.current_user_id.get_untracked() != uid
+                || store.active_workspace_id.get_untracked() != workspace_id
+                || store.is_workspace_revoked_since(workspace_id, req_seq)
+            {
+                return;
+            }
+            let now = Utc::now();
+            batch(|| {
+                if !threads.is_empty() && store.threads_list.with_untracked(Vec::is_empty) {
+                    crate::live_api::apply_thread_summary_dtos(store, threads, locale, now);
+                }
+                if !mentions.is_empty() && store.mentions_list.with_untracked(Vec::is_empty) {
+                    crate::live_api::apply_mention_dtos(store, mentions, locale, now);
+                }
+                if !saved.is_empty() && store.saved_items.with_untracked(Vec::is_empty) {
+                    crate::live_api::apply_saved_dtos(store, saved, locale, now);
+                }
+                if !later.is_empty() && store.later_items.with_untracked(Vec::is_empty) {
+                    crate::live_api::apply_later_dtos(store, later, locale, now);
+                }
+                if !files.is_empty() && store.workspace_files.with_untracked(Vec::is_empty) {
+                    crate::live_api::apply_file_dtos(store, files, false);
+                }
+                if let Some(b) = billing && store.workspace_billing.with_untracked(Option::is_none) {
+                    crate::live_api::apply_billing_dto(store, b, locale);
+                }
+            });
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    if let Some(me_uid) = uid
+        && (store.threads_list.with_untracked(Vec::is_empty)
+            || store.mentions_list.with_untracked(Vec::is_empty)
+            || store.saved_items.with_untracked(Vec::is_empty)
+            || store.later_items.with_untracked(Vec::is_empty)
+            || store.workspace_files.with_untracked(Vec::is_empty)
+            || store.workspace_billing.with_untracked(Option::is_none))
+    {
+        let sgen = current_session_generation();
+        let origin = crate::state::normalize_api_origin(&store.api_base_url.get_untracked());
+        spawn_app(async move {
+            if !idb_ensure_owner(me_uid, &origin, false).await {
+                return;
+            }
+            let threads: Vec<ThreadSummaryDto> = idb_get_str(&format!("ws_threads:{workspace_id}"))
+                .await
+                .and_then(|r| serde_json::from_str(&r).ok())
+                .unwrap_or_default();
+            let mentions: Vec<MentionDto> = idb_get_str(&format!("ws_mentions:{workspace_id}"))
+                .await
+                .and_then(|r| serde_json::from_str(&r).ok())
+                .unwrap_or_default();
+            let saved: Vec<SavedItemDto> = idb_get_str(&format!("ws_saved:{workspace_id}"))
+                .await
+                .and_then(|r| serde_json::from_str(&r).ok())
+                .unwrap_or_default();
+            let later: Vec<LaterItemDto> = idb_get_str(&format!("ws_later:{workspace_id}"))
+                .await
+                .and_then(|r| serde_json::from_str(&r).ok())
+                .unwrap_or_default();
+            let files: Vec<FileDto> = idb_get_str(&format!("ws_files:{workspace_id}"))
+                .await
+                .and_then(|r| serde_json::from_str(&r).ok())
+                .unwrap_or_default();
+            let billing: Option<WorkspaceBillingDto> =
+                idb_get_str(&format!("ws_billing:{workspace_id}"))
+                    .await
+                    .and_then(|r| serde_json::from_str(&r).ok());
+            if current_session_generation() != sgen
+                || store.current_user_id.get_untracked() != Some(me_uid)
+                || store.active_workspace_id.get_untracked() != workspace_id
+                || store.is_workspace_revoked_since(workspace_id, req_seq)
+            {
+                return;
+            }
+            WEB_CACHE.with(|cell| {
+                let mut c = cell.borrow_mut();
+                if !threads.is_empty() {
+                    c.workspace_threads.insert(workspace_id, threads.clone());
+                }
+                if !mentions.is_empty() {
+                    c.workspace_mentions.insert(workspace_id, mentions.clone());
+                }
+                if !saved.is_empty() {
+                    c.workspace_saved.insert(workspace_id, saved.clone());
+                }
+                if !later.is_empty() {
+                    c.workspace_later.insert(workspace_id, later.clone());
+                }
+                if !files.is_empty() {
+                    c.workspace_files.insert(workspace_id, files.clone());
+                }
+                if let Some(ref b) = billing {
+                    c.workspace_billing.insert(workspace_id, b.clone());
+                }
+            });
+            let now = Utc::now();
+            batch(|| {
+                if !threads.is_empty() && store.threads_list.with_untracked(Vec::is_empty) {
+                    crate::live_api::apply_thread_summary_dtos(store, threads, locale, now);
+                }
+                if !mentions.is_empty() && store.mentions_list.with_untracked(Vec::is_empty) {
+                    crate::live_api::apply_mention_dtos(store, mentions, locale, now);
+                }
+                if !saved.is_empty() && store.saved_items.with_untracked(Vec::is_empty) {
+                    crate::live_api::apply_saved_dtos(store, saved, locale, now);
+                }
+                if !later.is_empty() && store.later_items.with_untracked(Vec::is_empty) {
+                    crate::live_api::apply_later_dtos(store, later, locale, now);
+                }
+                if !files.is_empty() && store.workspace_files.with_untracked(Vec::is_empty) {
+                    crate::live_api::apply_file_dtos(store, files, false);
+                }
+                if let Some(b) = billing
+                    && store.workspace_billing.with_untracked(Option::is_none)
+                {
+                    crate::live_api::apply_billing_dto(store, b, locale);
+                }
+            });
+        });
+    }
+}
+pub fn cache_thread_replies_dtos_and_items_at(
+    root_id: Uuid,
+    channel_id: Uuid,
+    #[allow(unused_variables)] dtos: Vec<MessageDto>,
+    #[allow(unused_variables)] mapped: &[ChatMessageItem],
+    seq: u64,
+) {
+    if root_id.is_nil() {
+        return;
+    }
+    let sgen = current_session_generation();
+    dual_target! {
+        native => {
+            if !dtos.is_empty() {
+                spawn_native_write_io(sgen, None, move |db, io| {
+                    if !channel_id.is_nil() && is_channel_write_superseded(io, channel_id, seq) {
+                        return;
+                    }
+                    if !channel_id.is_nil() {
+                        mark_channel_live(io, channel_id, seq);
+                    }
+                    let _ = db.upsert_messages(&dtos);
+                });
+            }
+        },
+        web => {
+            if sgen == current_session_generation() && !mapped.is_empty() {
+                let clean = mapped[mapped.len().saturating_sub(120)..]
+                    .iter()
+                    .filter(|m| !m.pending_outbox)
+                    .cloned()
+                    .collect();
+                WEB_CACHE.with(|cell| {
+                    cell.borrow_mut().insert_thread_replies(root_id, channel_id, clean, seq);
+                });
+                if !dtos.is_empty() {
+                    let capped = dtos[dtos.len().saturating_sub(120)..].to_vec();
+                    web_idb_spawn_put_json(format!("thread_replies:{root_id}"), capped);
+                }
+            }
+        }
+    }
+}
+pub fn hydrate_cached_thread_replies(store: ClientStore, root_id: Uuid, channel_id: Uuid) {
+    if root_id.is_nil() {
+        return;
+    }
+    let uid = store.current_user_id.get_untracked();
+    let req_seq = next_cache_op_seq();
+    #[allow(unused_variables)]
+    let locale = store.locale.get_untracked();
+    cache_read! {
+        store: store,
+        uid: uid,
+        native |db, guard| {
+            let tombstones: HashSet<Uuid> = db
+                .list_deleted_message_ids()
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            if tombstones.contains(&root_id) {
+                drop(guard);
+                return Vec::new();
+            }
+            let dtos: Vec<MessageDto> = db
+                .list_thread_replies(root_id, 120)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|m| !tombstones.contains(&m.id))
+                .collect();
+            drop(guard);
+            let now = Utc::now();
+            dtos.iter().map(|d| message_from_dto_at(d, locale, now)).collect::<Vec<_>>()
+        },
+        web |c| {
+            if c.deleted_message_ids.contains(&root_id) {
+                Vec::new()
+            } else {
+                c.thread_replies
+                    .get(&root_id)
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|m| !c.deleted_message_ids.contains(&m.id))
+                    .collect()
+            }
+        },
+        then |replies| {
+            if replies.is_empty()
+                || store.current_user_id.get_untracked() != uid
+                || store.active_thread_root_id.get_untracked() != Some(root_id)
+                || (!channel_id.is_nil()
+                    && store.channel_purge_seq.with(|m| m.get(&channel_id).copied().unwrap_or(0) > req_seq))
+            {
+                return;
+            }
+            crate::live_api::prefetch_messages_media(store, &replies);
+            store.messages.update(|existing| {
+                let has_confirmed = existing
+                    .iter()
+                    .any(|m| m.parent_id == Some(root_id) && !m.pending_outbox);
+                if has_confirmed {
+                    return;
+                }
+                let mut seen: HashSet<Uuid> = existing.iter().map(|m| m.id).collect();
+                let mut added = false;
+                for item in replies {
+                    if store.recently_deleted_message_ids.with(|d| {
+                        d.contains(&item.id) || item.parent_id.is_some_and(|p| d.contains(&p))
+                    }) {
+                        continue;
+                    }
+                    if seen.insert(item.id) {
+                        existing.push(item);
+                        added = true;
+                    }
+                }
+                if added {
+                    sort_msgs(existing);
+                }
+            });
+            if store.thread_replies_loading_root.get_untracked() == Some(root_id) {
+                store.thread_replies_loading_root.set(None);
+            }
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    if let Some(me_uid) = uid
+        && !store.messages.with_untracked(|ms| {
+            ms.iter()
+                .any(|m| m.parent_id == Some(root_id) && !m.pending_outbox)
+        })
+    {
+        let sgen = current_session_generation();
+        let origin = crate::state::normalize_api_origin(&store.api_base_url.get_untracked());
+        spawn_app(async move {
+            if !idb_ensure_owner(me_uid, &origin, false).await {
+                return;
+            }
+            let Some(raw) = idb_get_str(&format!("thread_replies:{root_id}")).await else {
+                return;
+            };
+            let Ok(dtos) = serde_json::from_str::<Vec<MessageDto>>(&raw) else {
+                return;
+            };
+            if dtos.is_empty()
+                || current_session_generation() != sgen
+                || store.current_user_id.get_untracked() != Some(me_uid)
+                || store.active_thread_root_id.get_untracked() != Some(root_id)
+                || (!channel_id.is_nil()
+                    && store
+                        .channel_purge_seq
+                        .with(|m| m.get(&channel_id).copied().unwrap_or(0) > req_seq))
+            {
+                return;
+            }
+            let now = Utc::now();
+            let replies: Vec<ChatMessageItem> = dtos
+                .iter()
+                .map(|d| message_from_dto_at(d, locale, now))
+                .collect();
+            WEB_CACHE.with(|cell| {
+                cell.borrow_mut().insert_thread_replies(
+                    root_id,
+                    channel_id,
+                    replies.clone(),
+                    req_seq,
+                );
+            });
+            crate::live_api::prefetch_messages_media(store, &replies);
+            store.messages.update(|existing| {
+                if existing
+                    .iter()
+                    .any(|m| m.parent_id == Some(root_id) && !m.pending_outbox)
+                {
+                    return;
+                }
+                let mut seen: HashSet<Uuid> = existing.iter().map(|m| m.id).collect();
+                let mut added = false;
+                for item in replies {
+                    if store.recently_deleted_message_ids.with(|d| {
+                        d.contains(&item.id) || item.parent_id.is_some_and(|p| d.contains(&p))
+                    }) {
+                        continue;
+                    }
+                    if seen.insert(item.id) {
+                        existing.push(item);
+                        added = true;
+                    }
+                }
+                if added {
+                    sort_msgs(existing);
+                }
+            });
+            if store.thread_replies_loading_root.get_untracked() == Some(root_id) {
+                store.thread_replies_loading_root.set(None);
+            }
+        });
+    }
 }
 pub fn record_channel_rejoin_at(channel_id: Uuid, seq: u64) {
     if channel_id.is_nil() {
@@ -1439,7 +2900,12 @@ pub fn purge_cached_channel_at(channel_id: Uuid, seq: u64) {
     cache_write! {
         owner: None,
         native |db, io| { let _ = apply_native_channel_purge(io, db, channel_id, seq); },
-        web |c| { c.purge_channel(channel_id, seq); }
+        web |c| {
+            c.purge_channel(channel_id, seq);
+            web_idb_spawn_delete(format!("ch_msgs:{channel_id}"));
+            web_idb_spawn_delete(format!("ch_pinned:{channel_id}"));
+            web_idb_spawn_delete(format!("draft:{channel_id}"));
+        }
     }
 }
 pub fn purge_cached_channel(channel_id: Uuid) {
@@ -1452,7 +2918,14 @@ pub fn clear_cached_channel_messages_up_to(channel_id: Uuid, max_seq: i64) {
     cache_write! {
         owner: None,
         native |db, _io| { let _ = db.clear_channel_messages_up_to(channel_id, max_seq); },
-        web |c| { c.clear_channel_messages_up_to(channel_id, max_seq); }
+        web |c| {
+            c.clear_channel_messages_up_to(channel_id, max_seq);
+            if let Some(remaining) = c.channel_dtos.get(&channel_id).cloned() {
+                web_idb_spawn_put_json(format!("ch_msgs:{channel_id}"), remaining);
+            } else {
+                web_idb_spawn_delete(format!("ch_msgs:{channel_id}"));
+            }
+        }
     }
 }
 pub fn cache_channel_messages_dtos_and_items_at(
@@ -1471,7 +2944,18 @@ pub fn cache_channel_messages_dtos_and_items_at(
         web => {
             if sgen == current_session_generation() && !mapped.is_empty() {
                 let clean = mapped[mapped.len().saturating_sub(80)..].iter().filter(|m| !m.pending_outbox).cloned().collect();
-                WEB_CACHE.with(|cell| cell.borrow_mut().insert_channel_messages(channel_id, clean, seq));
+                let merged_dtos = WEB_CACHE.with(|cell| {
+                    let mut c = cell.borrow_mut();
+                    c.insert_channel_messages(channel_id, clean, seq);
+                    if !dtos.is_empty() {
+                        c.upsert_channel_dtos(channel_id, dtos, seq)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(to_store) = merged_dtos {
+                    web_idb_spawn_put_json(format!("ch_msgs:{channel_id}"), to_store);
+                }
             }
         }
     }
@@ -1489,10 +2973,14 @@ pub fn upsert_confirmed_message_in_cache(
         },
         web => {
             if sgen == current_session_generation() {
-                WEB_CACHE.with(|cell| {
-                    cell.borrow_mut()
-                        .upsert_confirmed_message_if_cached(channel_id, confirmed, seq);
+                let merged_dtos = WEB_CACHE.with(|cell| {
+                    let mut c = cell.borrow_mut();
+                    c.upsert_confirmed_message_if_cached(channel_id, confirmed, seq);
+                    c.upsert_channel_dtos(channel_id, vec![dto], seq)
                 });
+                if let Some(to_store) = merged_dtos {
+                    web_idb_spawn_put_json(format!("ch_msgs:{channel_id}"), to_store);
+                }
             }
         }
     }
@@ -1575,6 +3063,8 @@ compact_items! {
     pub(crate) fn apply_hydrated_messages(store: ClientStore, channel_id: Uuid, cached_items: Vec<ChatMessageItem>, pending_entries: Vec<OutboxEntry>) {
         if cached_items.is_empty() && pending_entries.is_empty() { return; }
         let now = Utc::now();
+        let mut to_prefetch: Vec<ChatMessageItem> = Vec::new();
+        let mut hydrated_confirmed = false;
         store.messages.update(|existing| {
             let has_confirmed = existing.iter().any(|m| m.channel_id == channel_id && m.parent_id.is_none() && !m.pending_outbox);
             let mut seen: HashSet<Uuid> = HashSet::with_capacity(existing.len().saturating_mul(2));
@@ -1601,20 +3091,29 @@ compact_items! {
                         if let Some(ck) = item.client_key {
                             seen.insert(ck);
                         }
+                        to_prefetch.push(item.clone());
                         existing.push(item);
                         added = true;
+                        hydrated_confirmed = true;
                     }
                 }
             }
             for e in pending_entries {
                 if seen.insert(e.client_msg_id) {
                     let item = outbox_to_item(store, e, now, existing);
+                    to_prefetch.push(item.clone());
                     existing.push(item);
                     added = true;
                 }
             }
             if added { sort_msgs(existing); }
         });
+        if hydrated_confirmed && store.active_channel_id.get_untracked() == channel_id {
+            store.history_loading.set(false);
+        }
+        if !to_prefetch.is_empty() {
+            crate::live_api::prefetch_messages_media(store, &to_prefetch);
+        }
     }
     pub fn hydrate_deleted_tombstones(store: ClientStore) {
         let uid = store.current_user_id.get_untracked();
@@ -1638,6 +3137,36 @@ compact_items! {
                     });
                 }
             }
+        }
+        #[cfg(target_arch = "wasm32")]
+        if let Some(me_uid) = uid {
+            let sgen = current_session_generation();
+            let origin = crate::state::normalize_api_origin(&store.api_base_url.get_untracked());
+            spawn_app(async move {
+                if !idb_ensure_owner(me_uid, &origin, false).await {
+                    return;
+                }
+                let Some(raw) = idb_get_str("deleted_tombstones").await else {
+                    return;
+                };
+                let Ok(ids) = serde_json::from_str::<Vec<Uuid>>(&raw) else {
+                    return;
+                };
+                if ids.is_empty()
+                    || current_session_generation() != sgen
+                    || store.current_user_id.get_untracked() != Some(me_uid)
+                {
+                    return;
+                }
+                WEB_CACHE.with(|cell| {
+                    cell.borrow_mut().deleted_message_ids.extend(ids.iter().copied());
+                });
+                store.recently_deleted_message_ids.with(|set| {
+                    for id in ids {
+                        set.insert(id);
+                    }
+                });
+            });
         }
     }
     pub fn hydrate_cached_channel_messages(store: ClientStore, channel_id: Uuid) {
@@ -1702,6 +3231,71 @@ compact_items! {
                     apply_hydrated_messages(store, channel_id, triple.0, triple.1);
                 }
             }
+        }
+        #[cfg(target_arch = "wasm32")]
+        if let Some(me_uid) = uid
+            && !store.messages.with_untracked(|ms| {
+                ms.iter().any(|m| {
+                    m.channel_id == channel_id && m.parent_id.is_none() && !m.pending_outbox
+                })
+            })
+        {
+            let sgen = current_session_generation();
+            let origin = crate::state::normalize_api_origin(&store.api_base_url.get_untracked());
+            spawn_app(async move {
+                if !idb_ensure_owner(me_uid, &origin, false).await {
+                    return;
+                }
+                let tombstones: HashSet<Uuid> = idb_get_str("deleted_tombstones")
+                    .await
+                    .and_then(|r| serde_json::from_str::<Vec<Uuid>>(&r).ok())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect();
+                let Some(raw) = idb_get_str(&format!("ch_msgs:{channel_id}")).await else {
+                    return;
+                };
+                let Ok(mut dtos) = serde_json::from_str::<Vec<MessageDto>>(&raw) else {
+                    return;
+                };
+                if !tombstones.is_empty() {
+                    dtos.retain(|m| {
+                        !tombstones.contains(&m.id)
+                            && !m.parent_id.is_some_and(|p| tombstones.contains(&p))
+                    });
+                    WEB_CACHE.with(|cell| {
+                        cell.borrow_mut()
+                            .deleted_message_ids
+                            .extend(tombstones.iter().copied());
+                    });
+                    store.recently_deleted_message_ids.with(|set| {
+                        for id in &tombstones {
+                            set.insert(*id);
+                        }
+                    });
+                }
+                if dtos.is_empty()
+                    || current_session_generation() != sgen
+                    || store.current_user_id.get_untracked() != Some(me_uid)
+                    || store.active_channel_id.get_untracked() != channel_id
+                    || store
+                        .channel_purge_seq
+                        .with(|m| m.get(&channel_id).copied().unwrap_or(0) > req_seq)
+                {
+                    return;
+                }
+                let now = Utc::now();
+                let items: Vec<ChatMessageItem> = dtos
+                    .iter()
+                    .map(|d| message_from_dto_at(d, locale, now))
+                    .collect();
+                WEB_CACHE.with(|cell| {
+                    let mut c = cell.borrow_mut();
+                    c.insert_channel_messages(channel_id, items.clone(), req_seq);
+                    let _ = c.upsert_channel_dtos(channel_id, dtos, req_seq);
+                });
+                apply_hydrated_messages(store, channel_id, items, Vec::new());
+            });
         }
     }
     #[allow(clippy::too_many_arguments)]
@@ -1982,7 +3576,23 @@ compact_items! {
         cache_write! {
             owner: None,
             native |db, _io| { let _ = db.delete_message(message_id); },
-            web |c| { c.delete_message(message_id); }
+            web |c| {
+                c.delete_message(message_id);
+                let mut affected_chs = Vec::new();
+                for (cid, dtos) in c.channel_dtos.iter_mut() {
+                    let before = dtos.len();
+                    dtos.retain(|d| d.id != message_id && d.parent_id != Some(message_id));
+                    if dtos.len() != before {
+                        affected_chs.push((*cid, dtos.clone()));
+                    }
+                }
+                for (cid, dtos) in affected_chs {
+                    web_idb_spawn_put_json(format!("ch_msgs:{cid}"), dtos);
+                }
+                web_idb_spawn_delete(format!("thread_replies:{message_id}"));
+                let tombstones: Vec<Uuid> = c.deleted_message_ids.iter().copied().collect();
+                web_idb_spawn_put_json("deleted_tombstones".to_string(), tombstones);
+            }
         }
     }
     pub fn persist_link_preview_metadata(mut rec: PersistedLinkPreviewRecord) {
@@ -2011,6 +3621,7 @@ compact_items! {
             },
             web |c| {
                 upsert_persisted_link_preview_vec(&mut c.link_previews, rec, now_ts);
+                web_idb_spawn_put_json("link_previews".to_string(), c.link_previews.clone());
             }
         }
     }
@@ -2088,6 +3699,80 @@ compact_items! {
                 });
             }
         }
+        #[cfg(target_arch = "wasm32")]
+        if let Some(me_uid) = uid {
+            let sgen = current_session_generation();
+            let origin = crate::state::normalize_api_origin(&store.api_base_url.get_untracked());
+            spawn_app(async move {
+                if !idb_ensure_owner(me_uid, &origin, false).await {
+                    return;
+                }
+                let Some(raw) = idb_get_str("link_previews").await else {
+                    return;
+                };
+                let min_ts = now_ts - LINK_PREVIEW_DISK_TTL_SECS;
+                let records: Vec<PersistedLinkPreviewRecord> =
+                    serde_json::from_str::<Vec<PersistedLinkPreviewRecord>>(&raw)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|r| !r.url.is_empty() && r.cached_at_ts >= min_ts)
+                        .collect();
+                if records.is_empty()
+                    || current_session_generation() != sgen
+                    || store.current_user_id.get_untracked() != Some(me_uid)
+                    || store.current_cache_generation() != cgen
+                {
+                    return;
+                }
+                WEB_CACHE.with(|cell| {
+                    let mut c = cell.borrow_mut();
+                    for rec in &records {
+                        upsert_persisted_link_preview_vec(&mut c.link_previews, rec.clone(), now_ts);
+                    }
+                });
+                batch(|| {
+                    for rec in records {
+                        if store.link_previews.contains_key_untracked(&rec.url) {
+                            continue;
+                        }
+                        let mut external_img: Option<String> = None;
+                        let mut has_relative_img = false;
+                        if let Some(ref raw_img) = rec.remote_image_path {
+                            if raw_img.starts_with('/') && !raw_img.starts_with("//") {
+                                has_relative_img = true;
+                                store.link_preview_remote_images.with(|m| {
+                                    m.insert(rec.url.clone(), raw_img.clone());
+                                });
+                            } else if crate::live_api_ext::is_safe_raster_data_uri(raw_img) {
+                                external_img = Some(raw_img.clone());
+                            }
+                        }
+                        if rec.title.trim().is_empty()
+                            && rec.description.trim().is_empty()
+                            && external_img.is_none()
+                            && !has_relative_img
+                        {
+                            continue;
+                        }
+                        let backing = external_img.as_ref().map_or(0, String::len);
+                        store.insert_link_preview_with_bytes(
+                            LinkPreviewItem {
+                                url: rec.url,
+                                title: rec.title,
+                                description: rec.description,
+                                site_name: rec.site_name,
+                                host: rec.host,
+                                provider: rec.provider,
+                                image_url: external_img,
+                                image_width: None,
+                                image_height: None,
+                            },
+                            backing,
+                        );
+                    }
+                });
+            });
+        }
     }
     pub fn persist_local_draft(channel_id: Uuid, text: String, mentions: Vec<DraftMention>) {
         let seq = next_cache_op_seq();
@@ -2105,9 +3790,13 @@ compact_items! {
                             if r.owner_user_id.is_none() {
                                 r.owner_user_id = c.owner_user_id;
                             }
+                            web_idb_spawn_put_json(format!("draft:{channel_id}"), r.clone());
                             c.drafts.insert(channel_id, r);
                         }
-                        None => { c.drafts.remove(&channel_id); }
+                        None => {
+                            c.drafts.remove(&channel_id);
+                            web_idb_spawn_delete(format!("draft:{channel_id}"));
+                        }
                     }
                 }
             }
@@ -2150,6 +3839,37 @@ compact_items! {
                     apply_hydrated_draft(store, channel_id, draft, true);
                 }
             }
+        }
+        #[cfg(target_arch = "wasm32")]
+        if let Some(me_uid) = uid
+            && store.composer_draft.with_untracked(String::is_empty)
+        {
+            let sgen = current_session_generation();
+            let origin = crate::state::normalize_api_origin(&store.api_base_url.get_untracked());
+            spawn_app(async move {
+                if !idb_ensure_owner(me_uid, &origin, false).await {
+                    return;
+                }
+                let Some(raw) = idb_get_str(&format!("draft:{channel_id}")).await else {
+                    return;
+                };
+                let Ok(draft) = serde_json::from_str::<LocalDraftRecord>(&raw) else {
+                    return;
+                };
+                if draft.owner_user_id != Some(me_uid)
+                    || current_session_generation() != sgen
+                    || store.active_channel_id.get_untracked() != channel_id
+                    || store
+                        .channel_purge_seq
+                        .with(|m| m.get(&channel_id).copied().unwrap_or(0) > req_seq)
+                {
+                    return;
+                }
+                WEB_CACHE.with(|cell| {
+                    cell.borrow_mut().drafts.insert(channel_id, draft.clone());
+                });
+                apply_hydrated_draft(store, channel_id, draft, true);
+            });
         }
     }
     pub fn seed_remote_drafts_if_absent_at(store: ClientStore, drafts: Vec<DraftDto>, seq: u64) {
@@ -2344,6 +4064,54 @@ compact_items! {
                 }
             }
         });
+    }
+    pub fn checkpoint_wal_background() {
+        dual_target! {
+            native => {
+                if cfg!(test) {
+                    return;
+                }
+                spawn_app(async move {
+                    let _ = nsh_core::prelude::blocking(|| {
+                        let _io = lock_unpoisoned(&LOCAL_DB_IO_LOCK);
+                        if let Some(db) = native_store() {
+                            let _ = db.checkpoint_wal(false);
+                        }
+                    })
+                    .await;
+                });
+            },
+            web => {}
+        }
+    }
+    /// Flushes any dirty credentials to the OS Keychain and checkpoints SQLite WAL
+    /// (`PRAGMA wal_checkpoint(TRUNCATE)`) before an in-place auto-update restart so
+    /// zero cached state, drafts, or outbox entries can be lost across relaunch.
+    pub async fn flush_for_app_restart_async() {
+        dual_target! {
+            native => {
+                let sgen = current_session_generation();
+                let _ = nsh_core::prelude::blocking(move || {
+                    {
+                        let mut st = lock_unpoisoned(&CREDENTIAL_IO_LOCK);
+                        if let Some((dirty_gen, creds)) = st.dirty_creds.clone()
+                            && dirty_gen == sgen
+                            && current_session_generation() == sgen
+                            && oarchat_nshm::global_credential_store().save(&creds).is_ok()
+                        {
+                            st.dirty_creds = None;
+                            persist_unsynced_cred_marker(false);
+                        }
+                    }
+                    let _io = lock_unpoisoned(&LOCAL_DB_IO_LOCK);
+                    if let Some(db) = native_store() {
+                        let _ = db.checkpoint_wal(true);
+                    }
+                })
+                .await;
+            },
+            web => {}
+        }
     }
     pub fn flush_pending_credential_save_if_needed() {
         dual_target! {
@@ -3722,5 +5490,154 @@ mod tests {
         assert_eq!(all.len(), 51);
         assert_eq!(all.first().map(|m| m.seq), Some(1));
         assert_eq!(all.last().map(|m| m.seq), Some(51));
+    }
+
+    #[test]
+    fn workspace_members_rail_snapshots_and_replies_survive_reopen_and_wipe_on_owner_switch() {
+        let dir = std::env::temp_dir().join(format!("oarchat-update-cache-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("oarchat_nsh.sqlite");
+        let ws = Uuid::from_u128(0xAA01);
+        let ch = Uuid::from_u128(0xAA02);
+        let root_id = Uuid::from_u128(0xAA03);
+        let reply_id = Uuid::from_u128(0xAA04);
+        let user_a = Uuid::from_u128(0xAA10);
+        let user_b = Uuid::from_u128(0xAA20);
+        let origin = "https://api.example.test";
+
+        {
+            let db = SqliteLocalStore::open(&db_path).expect("open sqlite");
+            let mut io = fresh_io_state();
+            assert!(prepare_session_io_with_origin(
+                &mut io,
+                &db,
+                1,
+                Some(user_a),
+                Some(origin),
+                true,
+                || 1,
+                || 0,
+                || DesiredCacheBinding {
+                    sgen: 1,
+                    owner: Some(user_a),
+                    origin: Some(origin.into()),
+                },
+            ));
+            let mem = WorkspaceMemberDto {
+                user_id: user_a,
+                display_name: "Alice".into(),
+                avatar_file_id: Some(Uuid::from_u128(0xF001)),
+                role: "owner".into(),
+                joined_at: Utc::now(),
+                last_seen: Some(Utc::now()),
+                title: Some("Design".into()),
+                status: None,
+                deactivated: false,
+                profile_version: 1,
+            };
+            db.set_preference(
+                &format!("oarchat.members.{ws}"),
+                &serde_json::to_string(&vec![mem]).unwrap(),
+            )
+            .unwrap();
+            db.set_preference(&format!("oarchat.threads.{ws}"), "[]")
+                .unwrap();
+            db.upsert_messages(&[
+                MessageDto {
+                    id: root_id,
+                    channel_id: ch,
+                    parent_id: None,
+                    sender_id: user_a,
+                    sender_name: "Alice".into(),
+                    webhook: false,
+                    seq: 1,
+                    body: json!({ "text": "parent" }),
+                    client_msg_id: root_id,
+                    created_at: Utc::now(),
+                    edited_at: None,
+                    reactions: Vec::new(),
+                    mentions: Vec::new(),
+                    reply_count: 1,
+                    rank: None,
+                    pinned: false,
+                    saved: false,
+                },
+                MessageDto {
+                    id: reply_id,
+                    channel_id: ch,
+                    parent_id: Some(root_id),
+                    sender_id: user_a,
+                    sender_name: "Alice".into(),
+                    webhook: false,
+                    seq: 2,
+                    body: json!({ "text": "cached reply" }),
+                    client_msg_id: reply_id,
+                    created_at: Utc::now(),
+                    edited_at: None,
+                    reactions: Vec::new(),
+                    mentions: Vec::new(),
+                    reply_count: 0,
+                    rank: None,
+                    pinned: false,
+                    saved: false,
+                },
+            ])
+            .unwrap();
+            db.checkpoint_wal(true).expect("checkpoint before restart");
+        }
+
+        // Simulated post-update launch for SAME user + SAME origin: everything survives!
+        let db2 = SqliteLocalStore::open(&db_path).expect("reopen sqlite");
+        let mut io2 = fresh_io_state();
+        assert!(prepare_session_io_with_origin(
+            &mut io2,
+            &db2,
+            2,
+            Some(user_a),
+            Some(origin),
+            false,
+            || 2,
+            || 0,
+            || DesiredCacheBinding {
+                sgen: 2,
+                owner: Some(user_a),
+                origin: Some(origin.into()),
+            },
+        ));
+        assert!(
+            db2.get_preference(&format!("oarchat.members.{ws}"))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(db2.list_thread_replies(root_id, 10).unwrap().len(), 1);
+
+        // Switching to a DIFFERENT user must fail-closed reset members, rail snapshots, and replies!
+        assert!(prepare_session_io_with_origin(
+            &mut io2,
+            &db2,
+            3,
+            Some(user_b),
+            Some(origin),
+            true,
+            || 3,
+            || 0,
+            || DesiredCacheBinding {
+                sgen: 3,
+                owner: Some(user_b),
+                origin: Some(origin.into()),
+            },
+        ));
+        assert!(
+            db2.get_preference(&format!("oarchat.members.{ws}"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            db2.get_preference(&format!("oarchat.threads.{ws}"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(db2.list_thread_replies(root_id, 10).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

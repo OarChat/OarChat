@@ -129,7 +129,7 @@ export function buildCoreGraph(locale: Locale, origin = SITE_URL) {
           : [
               '100% Pure Rust + longbridge/nsh 六端原生客户端（桌面仅占约 55 MB 内存，覆盖 macOS/Windows/Linux/iOS/Android/Web）',
               'SQLite WAL + FTS5 本地优先存储，0ms 切频道、草稿同步与离线发送队列',
-              '极简四档一口价：全档位无限成员与永久历史，永不按人头收费',
+              '极简四档一口价：全档位无限成员与永久历史，永不按人数收费',
               '德国/欧盟官方托管云（Cloud Free 5 GB 永久免费不冻结、Team $288/年、Business $948/年）',
               '2 容器 AGPLv3 开源自建永久 $0（Rust + PostgreSQL 16），含每月 1,500 条免费 ID-Only 推送中继与可选 $9/月扩容包',
               '一键导入 Slack ZIP、Business 一口价 SAML/OIDC SSO + SCIM + 离职熔断及随时一键全量导出',

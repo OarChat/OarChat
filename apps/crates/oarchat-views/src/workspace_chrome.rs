@@ -289,13 +289,8 @@ fn mobile_circle_btn(id: &str, ic: I, isz: f32, cb: impl Fn() + 'static) -> View
 }
 
 fn collect_regular_sections(store: ClientStore) -> Vec<CatStub> {
-    let map_ch = |c: ChannelItem| ChStub {
-        id: c.id,
-        name: c.name,
-        kind: c.kind,
-    };
     store
-        .resolved_regular_channel_sections()
+        .resolved_regular_channel_stubs()
         .into_iter()
         .map(|(cat, chs)| CatStub {
             id: cat.id,
@@ -303,7 +298,10 @@ fn collect_regular_sections(store: ClientStore) -> Vec<CatStub> {
             collapsed: cat.collapsed,
             is_default_channels: cat.is_default_channels(),
             is_custom: cat.is_custom(),
-            channels: chs.into_iter().map(map_ch).collect(),
+            channels: chs
+                .into_iter()
+                .map(|(id, name, kind)| ChStub { id, name, kind })
+                .collect(),
         })
         .collect()
 }
@@ -341,7 +339,7 @@ fn mobile_sheet_overlay(
     let sh = sh.rounded_t(px(24.0)).bg(bg).border_t_1();
     let sh = sh.border_color(P::line()).shadow_lg().px(px(pads.0));
     let sh = sh.pt(px(10.0)).flex_col().on_press(|_: &()| {});
-    let sh = sh.pb(move || px(16.0 + store.viewport.get().chrome.safe_bottom));
+    let sh = sh.pb(move || px(16.0 + store.viewport_chrome_memo.get().safe_bottom));
     let sh = enter_modal_sheet(sh.child(grab_r).child(body), rm);
 
     let scrim_bg = fade_backdrop(
@@ -1234,60 +1232,76 @@ fn render_sidebar_dm_row(
     let (nm, nm_m, nm_av) = (dm.name.clone(), dm.name.clone(), dm.name.clone());
     let (sel, u_cnt, emph) = ch_sel_unread(store, cid);
     let peer_memo = computed(move || {
-        let now = chrono::Utc::now();
         let me_id = store.current_user_id.get();
         let me_name = store.current_user_name.get();
-        let ch_opt = store
-            .channels
-            .with(|chs| chs.iter().find(|c| c.id == cid).cloned());
-        let muted = ch_opt
-            .as_ref()
-            .is_some_and(|c| c.notify_level == "none" || c.notify_level == "muted");
-        let single_part = ch_opt.as_ref().and_then(|c| {
-            let others: Vec<_> = c
-                .participants
-                .iter()
-                .filter(|p| !is_self_user(me_id, &me_name, p.id, &p.display_name))
-                .collect();
-            (others.len() == 1).then(|| others[0].clone())
+        let (muted, single_part) = store.channels.with(|chs| {
+            let Some(c) = chs.iter().find(|c| c.id == cid) else {
+                return (false, None);
+            };
+            let muted = c.notify_level == "none" || c.notify_level == "muted";
+            let mut single = None;
+            let mut count = 0usize;
+            for p in &c.participants {
+                if !is_self_user(me_id, &me_name, p.id, &p.display_name) {
+                    count += 1;
+                    if count == 1 {
+                        single = Some((
+                            p.id,
+                            p.avatar_url.clone(),
+                            p.status_emoji.clone(),
+                            p.status_expires_at,
+                        ));
+                    } else {
+                        single = None;
+                        break;
+                    }
+                }
+            }
+            (muted, single)
         });
+        let single_id = single_part.as_ref().map(|(id, _, _, _)| *id);
         let mem = store.member_index_memo.with(|ix| {
-            single_part
-                .as_ref()
-                .and_then(|p| ix.by_id(p.id).cloned())
-                .or_else(|| ix.by_name(&nm_m).cloned())
+            single_id
+                .and_then(|id| ix.by_id(id))
+                .or_else(|| ix.by_name(&nm_m))
+                .map(|m| {
+                    (
+                        m.id,
+                        m.avatar_url.clone(),
+                        m.status_emoji.clone(),
+                        m.status_expires_at,
+                    )
+                })
         });
-        let uid = mem
-            .as_ref()
-            .map(|m| m.id)
-            .or_else(|| single_part.as_ref().map(|p| p.id));
+        let uid = mem.as_ref().map(|m| m.0).or(single_id);
         let raw_av = mem
             .as_ref()
-            .and_then(|m| m.avatar_url.clone())
-            .or_else(|| single_part.as_ref().and_then(|p| p.avatar_url.clone()));
+            .and_then(|m| m.1.clone())
+            .or_else(|| single_part.as_ref().and_then(|p| p.1.clone()));
+        let pick_emoji = |emoji: Option<&str>, expires: Option<chrono::DateTime<chrono::Utc>>| {
+            let trimmed = emoji.map(str::trim).filter(|s| !s.is_empty())?;
+            let alive = expires.is_none_or(|exp| exp > chrono::Utc::now());
+            alive.then(|| trimmed.to_owned())
+        };
         let active_emoji = mem
             .as_ref()
-            .and_then(|m| {
-                let alive = m.status_expires_at.is_none_or(|exp| exp > now);
-                alive
-                    .then(|| m.status_emoji.as_deref().map(str::trim))
-                    .flatten()
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned)
-            })
+            .and_then(|m| pick_emoji(m.2.as_deref(), m.3))
             .or_else(|| {
-                single_part.as_ref().and_then(|p| {
-                    let alive = p.status_expires_at.is_none_or(|exp| exp > now);
-                    alive
-                        .then(|| p.status_emoji.as_deref().map(str::trim))
-                        .flatten()
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned)
-                })
+                single_part
+                    .as_ref()
+                    .and_then(|p| pick_emoji(p.2.as_deref(), p.3))
             });
         (uid, raw_av, active_emoji, muted)
     });
-    let has_draft = computed(move || store.channel_draft_preview(cid).is_some());
+    let has_draft = computed(move || {
+        if store.active_channel_id.get() == cid {
+            store.composer_draft.with(|d| !d.trim().is_empty())
+        } else {
+            store
+                .channel_drafts
+                .with(|m| m.get(&cid).is_some_and(|d| !d.text.trim().is_empty()))
+        }
+    });
     let (i_uid, i_raw, _, _) = peer_memo.get_untracked();
     let i_av = store
         .resolved_avatar_shared_untracked(i_raw.as_deref())
@@ -1476,13 +1490,11 @@ fn workspace_channel_sidebar_inner(store: ClientStore, mode: SidebarMode) -> Vie
         let is_touch = store.viewport_flags_memo.get().is_touch;
         let compact = store.density.get() == MD::Compact;
         let sections = collect_regular_sections(store);
-        let (direct_cat_id, dms_full) = store.resolved_dm_section();
-        let map_ch = |c: ChannelItem| ChStub {
-            id: c.id,
-            name: c.name,
-            kind: c.kind,
-        };
-        let dms = dms_full.into_iter().map(map_ch).collect();
+        let (direct_cat_id, dms_stubs) = store.resolved_dm_stubs();
+        let dms = dms_stubs
+            .into_iter()
+            .map(|(id, name, kind)| ChStub { id, name, kind })
+            .collect();
         let by_cat = store.channel_categories.with(|cs| {
             cs.iter()
                 .find(|c| c.kind == "direct")
@@ -1808,12 +1820,34 @@ fn workspace_channel_sidebar_inner(store: ClientStore, mode: SidebarMode) -> Vie
             .h_full()
             .pt(px(layout.header_top_inset))
             .flex_col(),
-        SidebarMode::Docked => view()
-            .test_id("desktop-channel-sidebar")
-            .w(move || px(SidebarChromeLayout::resolve(&store.viewport.get()).channel_width))
-            .h_full()
-            .pt(px(layout.header_top_inset))
-            .flex_col(),
+        SidebarMode::Docked => {
+            let ch_w = computed(move || {
+                let c = store.viewport_chrome_memo.get();
+                let vf = store.viewport_flags_memo.get();
+                if c.controls_side == WindowControlsSide::Leading {
+                    SidebarChromeLayout::CHANNEL_INNER_WIDTH
+                        + 2.0
+                        + SidebarChromeLayout::CHANNEL_RIGHT_PAD
+                } else if vf.is_touch {
+                    let inner_w = if store.viewport.get().width < 960.0 {
+                        204.0
+                    } else {
+                        SidebarChromeLayout::PAD_CHANNEL_INNER_WIDTH
+                    };
+                    inner_w + 6.0 + SidebarChromeLayout::CHANNEL_RIGHT_PAD
+                } else {
+                    SidebarChromeLayout::CHANNEL_INNER_WIDTH
+                        + 6.0
+                        + SidebarChromeLayout::CHANNEL_RIGHT_PAD
+                }
+            });
+            view()
+                .test_id("desktop-channel-sidebar")
+                .w(move || px(ch_w.get()))
+                .h_full()
+                .pt(px(layout.header_top_inset))
+                .flex_col()
+        }
     };
     root.child(top_hdr)
         .child(sc.child(body))
@@ -1823,7 +1857,7 @@ fn workspace_channel_sidebar_inner(store: ClientStore, mode: SidebarMode) -> Vie
         .child(footer)
 }
 
-fn render_island_left_inner(store: ClientStore) -> View {
+fn render_island_left_inner(store: ClientStore, show_topic_memo: Memo<bool>) -> View {
     let meta = store.active_channel_meta_memo.get().unwrap_or_default();
     let (is_dm, is_priv) = (meta.kind == "dm", meta.kind == "private");
     let cid = meta.id;
@@ -1844,19 +1878,7 @@ fn render_island_left_inner(store: ClientStore) -> View {
         meta.name
     };
     let topic = meta.topic;
-    let vp_now = store.viewport.get();
-    let vf_now = store.viewport_flags_memo.get();
-    let right_docked_open = store.right_panel.get() != RP::None && !vf_now.right_panel_as_overlay;
-    let sidebar_docked_open = !vf_now.sidebar_as_drawer && !store.sidebar_collapsed_desktop.get();
-    let approx_main_w = vp_now.width
-        - SidebarChromeLayout::resolve(&vp_now).rail_width
-        - if sidebar_docked_open {
-            SidebarChromeLayout::resolve(&vp_now).channel_width
-        } else {
-            0.0
-        }
-        - if right_docked_open { 356.0 } else { 0.0 };
-    let has_topic = !topic.trim().is_empty() && !is_dm && approx_main_w >= 620.0;
+    let has_topic = !topic.trim().is_empty() && !is_dm && show_topic_memo.get();
     let dm_peer = if is_group_dm {
         None
     } else {
@@ -2067,9 +2089,29 @@ fn render_sidebar_toggle_btn(store: ClientStore) -> impl IntoElement {
 }
 
 fn render_island_left_cluster(store: ClientStore) -> View {
+    let show_topic_memo = computed(move || {
+        let vp_now = store.viewport.get();
+        let vf_now = store.viewport_flags_memo.get();
+        let right_docked_open =
+            store.right_panel.get() != RP::None && !vf_now.right_panel_as_overlay;
+        let sidebar_docked_open =
+            !vf_now.sidebar_as_drawer && !store.sidebar_collapsed_desktop.get();
+        let scl = SidebarChromeLayout::resolve(&vp_now);
+        let approx_main_w = vp_now.width
+            - scl.rail_width
+            - if sidebar_docked_open {
+                scl.channel_width
+            } else {
+                0.0
+            }
+            - if right_docked_open { 356.0 } else { 0.0 };
+        approx_main_w >= 620.0
+    });
     flex_min0(ui_row(4.0))
         .child(render_sidebar_toggle_btn(store))
-        .child(flex_min0(view()).child(dynamic(move || render_island_left_inner(store))))
+        .child(flex_min0(view()).child(dynamic(move || {
+            render_island_left_inner(store, show_topic_memo)
+        })))
 }
 
 fn render_island_more_pop(
@@ -2529,9 +2571,9 @@ fn mobile_floating_dock_clearance(store: ClientStore) -> f32 {
     {
         // iPhone Duo outer display places the 4-Tab Bar vertically along the side edge,
         // freeing the full vertical height at the bottom.
-        store.viewport.get().chrome.safe_bottom.max(12.0) + 12.0
+        store.viewport_chrome_memo.get().safe_bottom.max(12.0) + 12.0
     } else {
-        56.0 + store.viewport.get().chrome.safe_bottom.max(10.0) + 18.0
+        56.0 + store.viewport_chrome_memo.get().safe_bottom.max(10.0) + 18.0
     }
 }
 
@@ -2630,10 +2672,10 @@ pub fn mobile_home_hub_view(store: ClientStore) -> View {
 
     let body_top = ui_col(14.0)
         .w_full()
-        .pl(move || px(16.0 + store.viewport.get().chrome.safe_left))
-        .pr(move || px(16.0 + store.viewport.get().chrome.safe_right))
+        .pl(move || px(16.0 + store.viewport_chrome_memo.get().safe_left))
+        .pr(move || px(16.0 + store.viewport_chrome_memo.get().safe_right))
         .pt(move || {
-            let t = store.viewport.get().chrome.safe_top;
+            let t = store.viewport_chrome_memo.get().safe_top;
             px(if t > 0.0 { t + 6.0 } else { 16.0 })
         })
         .pb(px(12.0))
@@ -2641,8 +2683,8 @@ pub fn mobile_home_hub_view(store: ClientStore) -> View {
     let lifecycle = crate::billing_view::workspace_lifecycle_banner(store);
     let body = ui_col(14.0)
         .w_full()
-        .pl(move || px(16.0 + store.viewport.get().chrome.safe_left))
-        .pr(move || px(16.0 + store.viewport.get().chrome.safe_right))
+        .pl(move || px(16.0 + store.viewport_chrome_memo.get().safe_left))
+        .pr(move || px(16.0 + store.viewport_chrome_memo.get().safe_right))
         .pt(px(2.0))
         .pb(move || px(mobile_floating_dock_clearance(store)))
         .child(quick)
@@ -3088,10 +3130,9 @@ fn mobile_channel_chat_inner(store: ClientStore, embed_inspector: bool) -> View 
         .flex_shrink_0()
         .w_full();
     let top_bar = top_bar
-        .h(move || px(K_MOBILE_TOP_BAR_HEIGHT + store.viewport.get().chrome.safe_top))
-        .pt(move || px(store.viewport.get().chrome.safe_top))
+        .h(move || px(K_MOBILE_TOP_BAR_HEIGHT + store.viewport_chrome_memo.get().safe_top))
+        .pt(move || px(store.viewport_chrome_memo.get().safe_top))
         .pl(move || {
-            let vp = store.viewport.get();
             let base = if store.viewport_flags_memo.get().duo_vertical_bar
                 != oarchat_ui::VerticalBarSide::None
             {
@@ -3099,9 +3140,9 @@ fn mobile_channel_chat_inner(store: ClientStore, embed_inspector: bool) -> View 
             } else {
                 4.0
             };
-            px(base + vp.chrome.safe_left)
+            px(base + store.viewport_chrome_memo.get().safe_left)
         })
-        .pr(move || px(6.0 + store.viewport.get().chrome.safe_right));
+        .pr(move || px(6.0 + store.viewport_chrome_memo.get().safe_right));
     let top_bar = top_bar.overflow_hidden().bg(P::surface()).border_b_1();
     let top_bar = top_bar.border_color(P::line()).justify_between();
     let top_bar = top_bar.child(t_left).child(t_right);
@@ -3124,8 +3165,8 @@ fn mobile_channel_chat_inner(store: ClientStore, embed_inspector: bool) -> View 
             .flex_shrink_0()
             .w_full()
             .min_h(px(44.0))
-            .pl(move || px(14.0 + store.viewport.get().chrome.safe_left))
-            .pr(move || px(14.0 + store.viewport.get().chrome.safe_right))
+            .pl(move || px(14.0 + store.viewport_chrome_memo.get().safe_left))
+            .pr(move || px(14.0 + store.viewport_chrome_memo.get().safe_right))
             .py(px(4.0));
         let b = b.bg(P::subtle()).border_b_1().border_color(P::line());
         let b = with_row_press_feedback(b, store);
@@ -3146,8 +3187,8 @@ fn mobile_channel_chat_inner(store: ClientStore, embed_inspector: bool) -> View 
         .flex_1()
         .min_h(px(0.0))
         .w_full()
-        .pl(move || px(store.viewport.get().chrome.safe_left))
-        .pr(move || px(store.viewport.get().chrome.safe_right))
+        .pl(move || px(store.viewport_chrome_memo.get().safe_left))
+        .pr(move || px(store.viewport_chrome_memo.get().safe_right))
         .flex_col()
         .child(message_stream(store))
         .child(message_composer(store));
@@ -3754,7 +3795,7 @@ pub fn mobile_dms_list_view(store: ClientStore) -> View {
             *p = seg_idx;
             changed
         });
-        let reduce_motion = store.viewport.get().reduce_motion;
+        let reduce_motion = store.reduce_motion_memo.get();
         let sum = store.unread_summary_memo.get();
         let thumb = view()
             .test_id("mobile-messages-segment-thumb")
@@ -3809,8 +3850,8 @@ pub fn mobile_dms_list_view(store: ClientStore) -> View {
         view()
             .test_id("mobile-messages-segmented-control")
             .w_full()
-            .pl(move || px(16.0 + store.viewport.get().chrome.safe_left))
-            .pr(move || px(16.0 + store.viewport.get().chrome.safe_right))
+            .pl(move || px(16.0 + store.viewport_chrome_memo.get().safe_left))
+            .pr(move || px(16.0 + store.viewport_chrome_memo.get().safe_right))
             .pb(px(8.0))
             .child(
                 view()
@@ -3950,8 +3991,8 @@ pub fn mobile_dms_list_view(store: ClientStore) -> View {
             ui_row(8.0)
                 .test_id("mobile-messages-filter-row")
                 .w_full()
-                .pl(move || px(16.0 + store.viewport.get().chrome.safe_left))
-                .pr(move || px(14.0 + store.viewport.get().chrome.safe_right))
+                .pl(move || px(16.0 + store.viewport_chrome_memo.get().safe_left))
+                .pr(move || px(14.0 + store.viewport_chrome_memo.get().safe_right))
                 .pb(px(4.0))
                 .justify_between()
                 .child(ui_row(6.0).child(all_chip).child(unread_chip))
@@ -4006,8 +4047,8 @@ pub fn mobile_dms_list_view(store: ClientStore) -> View {
                 .flatten();
             let stack = ui_col(0.0)
                 .w_full()
-                .pl(move || px(16.0 + store.viewport.get().chrome.safe_left))
-                .pr(move || px(16.0 + store.viewport.get().chrome.safe_right))
+                .pl(move || px(16.0 + store.viewport_chrome_memo.get().safe_left))
+                .pr(move || px(16.0 + store.viewport_chrome_memo.get().safe_right))
                 .pt(px(2.0))
                 .pb(move || px(mobile_floating_dock_clearance(store)))
                 .child(card)
@@ -4031,10 +4072,10 @@ pub fn mobile_dms_list_view(store: ClientStore) -> View {
 
     let top = view()
         .w_full()
-        .pl(move || px(16.0 + store.viewport.get().chrome.safe_left))
-        .pr(move || px(16.0 + store.viewport.get().chrome.safe_right))
+        .pl(move || px(16.0 + store.viewport_chrome_memo.get().safe_left))
+        .pr(move || px(16.0 + store.viewport_chrome_memo.get().safe_right))
         .pt(move || {
-            let t = store.viewport.get().chrome.safe_top;
+            let t = store.viewport_chrome_memo.get().safe_top;
             px(if t > 0.0 { t + 6.0 } else { 16.0 })
         })
         .pb(px(8.0))
@@ -4243,7 +4284,7 @@ pub fn mobile_profile_tab_view(store: ClientStore) -> View {
         let header_row = ui_row(8.0)
             .w_full()
             .min_h(move || {
-                px(if store.viewport.get().chrome.safe_top > 0.0 {
+                px(if store.viewport_chrome_memo.get().safe_top > 0.0 {
                     K_MOBILE_TOP_BAR_HEIGHT
                 } else {
                     34.0
@@ -4253,10 +4294,10 @@ pub fn mobile_profile_tab_view(store: ClientStore) -> View {
         let header = view()
             .test_id("mobile-profile-header")
             .w_full()
-            .pl(move || px(16.0 + store.viewport.get().chrome.safe_left))
-            .pr(move || px(16.0 + store.viewport.get().chrome.safe_right))
+            .pl(move || px(16.0 + store.viewport_chrome_memo.get().safe_left))
+            .pr(move || px(16.0 + store.viewport_chrome_memo.get().safe_right))
             .pt(move || {
-                let t = store.viewport.get().chrome.safe_top;
+                let t = store.viewport_chrome_memo.get().safe_top;
                 px(if t > 0.0 { t + 6.0 } else { 12.0 })
             })
             .pb(px(6.0))
@@ -4402,7 +4443,7 @@ pub fn mobile_profile_tab_view(store: ClientStore) -> View {
                 store.tr("settingsNotificationsFocusPause1h")
             })
         };
-        let sw_dur = move || M::duration(M::CONTROL_MS, store.viewport.get().reduce_motion);
+        let sw_dur = move || M::duration(M::CONTROL_MS, store.reduce_motion_memo.get());
         let focus_icon_badge = center_v(
             view()
                 .flex_shrink_0()
@@ -4568,8 +4609,8 @@ pub fn mobile_profile_tab_view(store: ClientStore) -> View {
 
         let list = ui_col(12.0)
             .w_full()
-            .pl(move || px(16.0 + store.viewport.get().chrome.safe_left))
-            .pr(move || px(16.0 + store.viewport.get().chrome.safe_right))
+            .pl(move || px(16.0 + store.viewport_chrome_memo.get().safe_left))
+            .pr(move || px(16.0 + store.viewport_chrome_memo.get().safe_right))
             .pt(px(4.0))
             .pb(move || px(mobile_floating_dock_clearance(store)))
             .child(profile_card)
@@ -4678,7 +4719,7 @@ pub fn overlay_mobile_focus_sheet(store: ClientStore) -> View {
         spec,
         vp,
         move || {
-            let c = store.viewport.get().chrome;
+            let c = store.viewport_chrome_memo.get();
             (c.safe_left, c.safe_right, c.safe_bottom)
         },
         close,

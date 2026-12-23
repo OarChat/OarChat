@@ -447,7 +447,7 @@ pub(crate) fn overlay_later_action_sheet(store: ClientStore, message_id: Uuid) -
         spec,
         vp,
         move || {
-            let c = store.viewport.get().chrome;
+            let c = store.viewport_chrome_memo.get();
             (c.safe_left, c.safe_right, c.safe_bottom)
         },
         close,
@@ -554,10 +554,10 @@ pub fn later_pane_view(store: ClientStore) -> View {
             .child(left)
             .child(right);
         if compact {
-            bar.h(move || px(K_MOBILE_TOP_BAR_HEIGHT + store.viewport.get().chrome.safe_top))
-                .pt(move || px(store.viewport.get().chrome.safe_top))
-                .pl(move || px(4.0 + store.viewport.get().chrome.safe_left))
-                .pr(move || px(6.0 + store.viewport.get().chrome.safe_right))
+            bar.h(move || px(K_MOBILE_TOP_BAR_HEIGHT + store.viewport_chrome_memo.get().safe_top))
+                .pt(move || px(store.viewport_chrome_memo.get().safe_top))
+                .pl(move || px(4.0 + store.viewport_chrome_memo.get().safe_left))
+                .pr(move || px(6.0 + store.viewport_chrome_memo.get().safe_right))
         } else {
             bar.h(px(52.0)).px(px(20.0)).window_drag(true)
         }
@@ -596,10 +596,10 @@ pub fn later_pane_view(store: ClientStore) -> View {
                 let mut stack = ui_col(10.0)
                     .test_id("later-mobile-list")
                     .w_full()
-                    .pl(move || px(16.0 + store.viewport.get().chrome.safe_left))
-                    .pr(move || px(16.0 + store.viewport.get().chrome.safe_right))
+                    .pl(move || px(16.0 + store.viewport_chrome_memo.get().safe_left))
+                    .pr(move || px(16.0 + store.viewport_chrome_memo.get().safe_right))
                     .pt(px(12.0))
-                    .pb(move || px(16.0 + store.viewport.get().chrome.safe_bottom));
+                    .pb(move || px(16.0 + store.viewport_chrome_memo.get().safe_bottom));
                 for item in items.iter() {
                     stack = stack.child(render_mobile_later_card(store, item.clone(), now));
                 }

@@ -14,10 +14,10 @@ pub mod viewport_profile;
 pub mod zoomable_viewport;
 
 pub use avatar::{
-    MAX_SAFE_RASTER_DATA_URI_LEN, avatar_stack_pill, bundled_avatar_uri,
+    MAX_AVATAR_DATA_URI_LEN, MAX_SAFE_RASTER_DATA_URI_LEN, avatar_stack_pill, bundled_avatar_uri,
     detect_safe_raster_image_mime, is_safe_raster_data_uri, is_safe_raster_data_uri_with_limit,
     mobile_avatar_stack, preset_avatar_svg_view, resolve_avatar_shared_src, resolve_avatar_src,
-    tide_avatar, tide_avatar_shared, tide_avatar_status,
+    tide_avatar, tide_avatar_shared, tide_avatar_shared_recoverable, tide_avatar_status,
 };
 pub use chrome::{ChromeBrightness, windows_caption_buttons};
 pub use color::{TideAdaptivePalette, adaptive, to_nsh_color};

@@ -1,6 +1,10 @@
 //! Pure Rust NSH Native Module (`oarchat-nshm`) consolidating platform glue.
 
+pub mod auth_session;
+pub mod media_picker;
 pub mod share;
+pub use auth_session::{NativeAuthSessionResult, start_in_app_auth_session};
+pub use media_picker::{NativePickedMedia, pick_native_media};
 pub use share::{
     NativeShareResult, copy_local_image_to_clipboard, export_document_to_user,
     save_media_to_photos, share_local_file,
@@ -68,6 +72,209 @@ pub struct ApnsDeviceRegistration {
     pub sandbox: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DisplayRefreshMode {
+    pub mode_id: i32,
+    pub physical_width: i32,
+    pub physical_height: i32,
+    pub refresh_rate: f32,
+}
+
+/// Picks the highest refresh-rate display mode (e.g. 120Hz / 144Hz / 165Hz / 240Hz)
+/// that preserves the display's current physical resolution `(cur_w, cur_h)` and
+/// strictly improves on `cur_hz` by > 0.5Hz.
+pub fn select_highest_refresh_mode(
+    cur_w: i32,
+    cur_h: i32,
+    cur_hz: f32,
+    modes: &[DisplayRefreshMode],
+) -> Option<DisplayRefreshMode> {
+    if cur_w <= 0 || cur_h <= 0 || !cur_hz.is_finite() {
+        return None;
+    }
+    let mut best: Option<DisplayRefreshMode> = None;
+    for &m in modes {
+        if m.physical_width != cur_w
+            || m.physical_height != cur_h
+            || !m.refresh_rate.is_finite()
+            || m.refresh_rate <= cur_hz + 0.5
+        {
+            continue;
+        }
+        if best.is_none_or(|b| m.refresh_rate > b.refresh_rate + 0.01) {
+            best = Some(m);
+        }
+    }
+    best
+}
+
+/// Requests the highest native display refresh rate supported by the host screen
+/// (up to 120Hz ProMotion / 144Hz / 165Hz / 240Hz) without changing resolution.
+///
+/// - **Android**: selects the highest same-resolution `Display.Mode` on the active
+///   `Activity`'s `Window` (`preferredDisplayModeId` + `preferredRefreshRate`) so
+///   OEM ROMs do not throttle the app to 60Hz. Must be called inside
+///   `nsh_core::prelude::run_on_main_thread`.
+/// - **macOS / iOS**: NSH's `CADisplayLink` already requests `maximumFramesPerSecond`
+///   (with `CADisableMinimumFrameDurationOnPhone = true` in `nsh.json` for iOS).
+/// - **Web / Windows / Linux**: native VSync / `requestAnimationFrame` follows the
+///   display's configured refresh rate automatically.
+pub fn enable_high_refresh_rate_display() -> Option<f32> {
+    #[cfg(target_os = "android")]
+    {
+        android_display::request_highest_refresh_rate()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        None
+    }
+}
+
+#[cfg(target_os = "android")]
+mod android_display {
+    use super::{DisplayRefreshMode, select_highest_refresh_mode};
+    use jni::JNIEnv;
+    use jni::objects::{JObject, JObjectArray, JValue};
+
+    pub(super) fn request_highest_refresh_rate() -> Option<f32> {
+        let ctx = ndk_context::android_context();
+        if ctx.vm().is_null() {
+            return None;
+        }
+        // SAFETY: `nsh-platform-android` initializes `ndk_context` with a valid JavaVM.
+        let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }.ok()?;
+        let mut env = vm.attach_current_thread().ok()?;
+        let res = apply_on_presenting_activity(&mut env);
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+            return None;
+        }
+        res.ok().flatten()
+    }
+
+    fn apply_on_presenting_activity(env: &mut JNIEnv<'_>) -> jni::errors::Result<Option<f32>> {
+        let Some(activity_ref) = nsh::presenting_activity(env)? else {
+            return Ok(None);
+        };
+        let activity = activity_ref.as_obj();
+        let window = env
+            .call_method(activity, "getWindow", "()Landroid/view/Window;", &[])?
+            .l()?;
+        if window.is_null() {
+            return Ok(None);
+        }
+        let sdk_int = env
+            .get_static_field("android/os/Build$VERSION", "SDK_INT", "I")?
+            .i()?;
+        let display = if sdk_int >= 30 {
+            env.call_method(activity, "getDisplay", "()Landroid/view/Display;", &[])?
+                .l()?
+        } else {
+            let wm = env
+                .call_method(
+                    activity,
+                    "getWindowManager",
+                    "()Landroid/view/WindowManager;",
+                    &[],
+                )?
+                .l()?;
+            if wm.is_null() {
+                return Ok(None);
+            }
+            env.call_method(&wm, "getDefaultDisplay", "()Landroid/view/Display;", &[])?
+                .l()?
+        };
+        if display.is_null() {
+            return Ok(None);
+        }
+        let cur_mode = env
+            .call_method(&display, "getMode", "()Landroid/view/Display$Mode;", &[])?
+            .l()?;
+        if cur_mode.is_null() {
+            return Ok(None);
+        }
+        let cur_w = env
+            .call_method(&cur_mode, "getPhysicalWidth", "()I", &[])?
+            .i()?;
+        let cur_h = env
+            .call_method(&cur_mode, "getPhysicalHeight", "()I", &[])?
+            .i()?;
+        let cur_hz = env
+            .call_method(&cur_mode, "getRefreshRate", "()F", &[])?
+            .f()?;
+
+        let modes_obj = env
+            .call_method(
+                &display,
+                "getSupportedModes",
+                "()[Landroid/view/Display$Mode;",
+                &[],
+            )?
+            .l()?;
+        if modes_obj.is_null() {
+            return Ok(None);
+        }
+        let modes_arr = JObjectArray::from(modes_obj);
+        let len = env.get_array_length(&modes_arr)?;
+        let mut parsed = Vec::with_capacity(len.max(0) as usize);
+        for i in 0..len {
+            let item: JObject<'_> = env.get_object_array_element(&modes_arr, i)?;
+            if item.is_null() {
+                continue;
+            }
+            let mode_id = env.call_method(&item, "getModeId", "()I", &[])?.i()?;
+            let physical_width = env
+                .call_method(&item, "getPhysicalWidth", "()I", &[])?
+                .i()?;
+            let physical_height = env
+                .call_method(&item, "getPhysicalHeight", "()I", &[])?
+                .i()?;
+            let refresh_rate = env.call_method(&item, "getRefreshRate", "()F", &[])?.f()?;
+            parsed.push(DisplayRefreshMode {
+                mode_id,
+                physical_width,
+                physical_height,
+                refresh_rate,
+            });
+            let _ = env.delete_local_ref(item);
+        }
+
+        let Some(best) = select_highest_refresh_mode(cur_w, cur_h, cur_hz, &parsed) else {
+            return Ok(Some(cur_hz));
+        };
+        let attrs = env
+            .call_method(
+                &window,
+                "getAttributes",
+                "()Landroid/view/WindowManager$LayoutParams;",
+                &[],
+            )?
+            .l()?;
+        if attrs.is_null() {
+            return Ok(None);
+        }
+        env.set_field(
+            &attrs,
+            "preferredDisplayModeId",
+            "I",
+            JValue::Int(best.mode_id),
+        )?;
+        env.set_field(
+            &attrs,
+            "preferredRefreshRate",
+            "F",
+            JValue::Float(best.refresh_rate),
+        )?;
+        env.call_method(
+            &window,
+            "setAttributes",
+            "(Landroid/view/WindowManager$LayoutParams;)V",
+            &[JValue::Object(&attrs)],
+        )?;
+        Ok(Some(best.refresh_rate))
+    }
+}
+
 pub const fn platform_window_chrome_insets() -> WindowChromeInsets {
     #[cfg(target_os = "macos")]
     return WindowChromeInsets::macos_windowed(69.0);
@@ -93,6 +300,73 @@ pub const fn active_video_backend() -> VideoPlaybackBackend {
 #[cfg(not(target_arch = "wasm32"))]
 fn non_empty_env(k: &str) -> Option<String> {
     st!(std::env::var(k).ok(); map(|v| v.trim().to_string()), filter(|v| !v.is_empty()))
+}
+
+/// Marks a persistent cache directory/file excluded from iCloud / Time Machine
+/// backups on Apple platforms (App Store Guideline 2.23) while keeping it
+/// inside `Application Support` so OS app updates and storage sweeps do not
+/// wipe cached media. No-op on non-Apple platforms.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn exclude_path_from_backup(path: &std::path::Path) {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        use objc2::msg_send;
+        use objc2::rc::Retained;
+        use objc2::runtime::{AnyClass, AnyObject, Bool};
+        use std::ffi::CString;
+
+        let Some(path_str) = path.to_str() else {
+            return;
+        };
+        let Ok(c_path) = CString::new(path_str) else {
+            return;
+        };
+        unsafe {
+            let (Some(ns_str_cls), Some(ns_url_cls), Some(ns_num_cls)) = (
+                AnyClass::get(c"NSString"),
+                AnyClass::get(c"NSURL"),
+                AnyClass::get(c"NSNumber"),
+            ) else {
+                return;
+            };
+            let ns_path: Option<Retained<AnyObject>> =
+                msg_send![ns_str_cls, stringWithUTF8String: c_path.as_ptr()];
+            let Some(ns_path) = ns_path else {
+                return;
+            };
+            let url: Option<Retained<AnyObject>> = msg_send![
+                ns_url_cls,
+                fileURLWithPath: &*ns_path,
+                isDirectory: Bool::new(path.is_dir())
+            ];
+            let Some(url) = url else {
+                return;
+            };
+            let yes_num: Option<Retained<AnyObject>> =
+                msg_send![ns_num_cls, numberWithBool: Bool::YES];
+            let Some(yes_num) = yes_num else {
+                return;
+            };
+            let key_str: Option<Retained<AnyObject>> = msg_send![
+                ns_str_cls,
+                stringWithUTF8String: c"NSURLIsExcludedFromBackupKey".as_ptr()
+            ];
+            let Some(key_str) = key_str else {
+                return;
+            };
+            let mut err: *mut AnyObject = std::ptr::null_mut();
+            let _: Bool = msg_send![
+                &*url,
+                setResourceValue: &*yes_num,
+                forKey: &*key_str,
+                error: &mut err
+            ];
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    {
+        let _ = path;
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1898,6 +2172,45 @@ mod tests {
         assert!(!active_video_backend().display_name().is_empty());
     }
 
+    #[test]
+    fn select_highest_refresh_mode_picks_240hz_same_resolution_only() {
+        let modes = [
+            DisplayRefreshMode {
+                mode_id: 1,
+                physical_width: 1080,
+                physical_height: 2400,
+                refresh_rate: 60.0,
+            },
+            DisplayRefreshMode {
+                mode_id: 2,
+                physical_width: 1080,
+                physical_height: 2400,
+                refresh_rate: 120.0,
+            },
+            DisplayRefreshMode {
+                mode_id: 3,
+                physical_width: 1080,
+                physical_height: 2400,
+                refresh_rate: 240.0,
+            },
+            // Higher refresh at different resolution must be ignored to avoid scaling artifacts.
+            DisplayRefreshMode {
+                mode_id: 4,
+                physical_width: 720,
+                physical_height: 1600,
+                refresh_rate: 360.0,
+            },
+        ];
+        let chosen = select_highest_refresh_mode(1080, 2400, 60.0, &modes)
+            .expect("must pick 240Hz mode at matching resolution");
+        assert_eq!(chosen.mode_id, 3);
+        assert_eq!(chosen.refresh_rate, 240.0);
+        assert!(
+            select_highest_refresh_mode(1080, 2400, 240.0, &modes).is_none(),
+            "already at highest refresh rate returns None"
+        );
+    }
+
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     #[test]
     fn apple_keychain_services_are_unique_and_denial_codes_short_circuit() {
@@ -1908,5 +2221,50 @@ mod tests {
         assert!(PlatformCredentialStore::is_keychain_access_denied(-25293));
         assert!(PlatformCredentialStore::is_keychain_access_denied(-25308));
         assert!(!PlatformCredentialStore::is_keychain_access_denied(-25300));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn exclude_path_from_backup_sets_apple_backup_exclusion_flag() {
+        use objc2::msg_send;
+        use objc2::rc::Retained;
+        use objc2::runtime::{AnyClass, AnyObject, Bool};
+        use std::ffi::CString;
+
+        let dir =
+            std::env::temp_dir().join(format!("oarchat-backup-excl-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp cache dir");
+        exclude_path_from_backup(&dir);
+
+        let c_path = CString::new(dir.to_str().expect("utf8 path")).expect("cstring");
+        let excluded = unsafe {
+            let ns_str_cls = AnyClass::get(c"NSString").expect("NSString");
+            let ns_url_cls = AnyClass::get(c"NSURL").expect("NSURL");
+            let ns_path: Retained<AnyObject> =
+                msg_send![ns_str_cls, stringWithUTF8String: c_path.as_ptr()];
+            let url: Retained<AnyObject> =
+                msg_send![ns_url_cls, fileURLWithPath: &*ns_path, isDirectory: Bool::YES];
+            let key_str: Retained<AnyObject> = msg_send![
+                ns_str_cls,
+                stringWithUTF8String: c"NSURLIsExcludedFromBackupKey".as_ptr()
+            ];
+            let mut val: *mut AnyObject = std::ptr::null_mut();
+            let mut err: *mut AnyObject = std::ptr::null_mut();
+            let ok: Bool = msg_send![
+                &*url,
+                getResourceValue: &mut val,
+                forKey: &*key_str,
+                error: &mut err
+            ];
+            assert!(ok.as_bool(), "getResourceValue must succeed");
+            assert!(!val.is_null(), "backup exclusion value must be non-null");
+            let b: Bool = msg_send![val, boolValue];
+            b.as_bool()
+        };
+        assert!(
+            excluded,
+            "exclude_path_from_backup must set NSURLIsExcludedFromBackupKey = YES"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

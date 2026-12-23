@@ -1203,7 +1203,7 @@ pub fn overlay_custom_status(s: ClientStore, p: ViewportProfile) -> View {
                     .pt(px(8.0))
                     .pb(move || {
                         let kb = keyboard_height().0.max(0.0);
-                        let sb = s.viewport.get().chrome.safe_bottom.max(0.0);
+                        let sb = s.viewport_chrome_memo.get().safe_bottom.max(0.0);
                         px(if kb > 0.0 { 10.0 } else { 14.0 + sb })
                     })
                     .child(view().flex_1().min_w(px(0.0)).child(cancel_b))
@@ -1266,9 +1266,9 @@ pub fn overlay_custom_status(s: ClientStore, p: ViewportProfile) -> View {
         return view()
             .absolute()
             .inset_0()
-            .pt(move || px(s.viewport.get().chrome.safe_top))
-            .pl(move || px(s.viewport.get().chrome.safe_left))
-            .pr(move || px(s.viewport.get().chrome.safe_right))
+            .pt(move || px(s.viewport_chrome_memo.get().safe_top))
+            .pl(move || px(s.viewport_chrome_memo.get().safe_left))
+            .pr(move || px(s.viewport_chrome_memo.get().safe_right))
             .pb(move || px(keyboard_height().0.max(0.0)))
             .flex_col()
             .justify_end()
@@ -1387,8 +1387,9 @@ pub fn overlay_custom_status(s: ClientStore, p: ViewportProfile) -> View {
 // ============================================================================
 
 fn pick_custom_avatar_photo(s: ClientStore) {
+    let pick_fut = pick_images(nsh_core::picker::PickRequest::default());
     live_api::spawn_app(async move {
-        let picked = pick_images(nsh_core::picker::PickRequest::default()).await;
+        let picked = pick_fut.await;
         let Some(img) = picked.into_iter().next() else {
             return;
         };
@@ -2203,7 +2204,7 @@ pub fn overlay_avatar_action_sheet(s: ClientStore, p: ViewportProfile) -> View {
         spec,
         p,
         move || {
-            let c = s.viewport.get().chrome;
+            let c = s.viewport_chrome_memo.get();
             (c.safe_left, c.safe_right, c.safe_bottom)
         },
         close,

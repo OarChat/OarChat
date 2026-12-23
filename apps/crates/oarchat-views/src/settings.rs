@@ -493,9 +493,8 @@ fn render_desktop_settings(store: ClientStore) -> View {
     let nav_drag = view()
         .w_full()
         .h(move || {
-            let vp = store.viewport.get();
-            px(if vp.is_touch {
-                vp.chrome.safe_top.max(12.0)
+            px(if store.viewport_flags_memo.get().is_touch {
+                store.viewport_chrome_memo.get().safe_top.max(12.0)
             } else {
                 34.0
             })
@@ -508,9 +507,8 @@ fn render_desktop_settings(store: ClientStore) -> View {
         .w_full()
         .px(px(12.0))
         .pb(move || {
-            let vp = store.viewport.get();
-            px(if vp.is_touch {
-                16.0 + vp.chrome.safe_bottom
+            px(if store.viewport_flags_memo.get().is_touch {
+                16.0 + store.viewport_chrome_memo.get().safe_bottom
             } else {
                 16.0
             })
@@ -519,28 +517,26 @@ fn render_desktop_settings(store: ClientStore) -> View {
         .child(back)
         .child(nav_sc)
         .child(foot);
+    let left_nav_w = computed(move || {
+        let fg = store.fold_geometry.get();
+        if let oarchat_ui::FoldPosture::BookVertical { hinge_left, .. } = fg.posture {
+            return (hinge_left - store.viewport_chrome_memo.get().safe_left - 6.0).max(204.0);
+        }
+        let w = store.viewport.get().width;
+        if w < 760.0 {
+            204.0
+        } else if w < 960.0 {
+            216.0
+        } else {
+            228.0
+        }
+    });
     let left_nav = view()
-        .w(move || {
-            let vp = store.viewport.get();
-            if let oarchat_ui::FoldPosture::BookVertical { hinge_left, .. } =
-                store.fold_geometry.get().posture
-            {
-                return px((hinge_left - vp.chrome.safe_left - 6.0).max(204.0));
-            }
-            let w = vp.width;
-            px(if w < 760.0 {
-                204.0
-            } else if w < 960.0 {
-                216.0
-            } else {
-                228.0
-            })
-        })
+        .w(move || px(left_nav_w.get()))
         .h_full()
         .pl(move || {
-            let vp = store.viewport.get();
-            px(if vp.is_touch {
-                vp.chrome.safe_left
+            px(if store.viewport_flags_memo.get().is_touch {
+                store.viewport_chrome_memo.get().safe_left
             } else {
                 0.0
             })
@@ -554,7 +550,7 @@ fn render_desktop_settings(store: ClientStore) -> View {
 
     let prev_sec: Stored<Option<S>> = stored(None);
     let content = dynamic(move || {
-        let vp = store.viewport.get();
+        let vp = store.viewport.get_untracked();
         let vf = store.viewport_flags_memo.get();
         let sec = effective_settings_section(
             store.settings_section.get(),
@@ -703,17 +699,17 @@ fn render_desktop_settings(store: ClientStore) -> View {
             view()
                 .test_id("settings-window-titlebar")
                 .w_full()
-                .h(move || px(store.viewport.get().chrome.titlebar_height.max(32.0)))
+                .h(move || px(store.viewport_chrome_memo.get().titlebar_height.max(32.0)))
                 .flex_shrink_0()
                 .window_drag(true)
         },
     );
     let leading_drag = when(
         move || {
-            let vp = store.viewport.get();
-            !vp.is_touch
-                && vp.chrome.controls_side != oarchat_ui::WindowControlsSide::Trailing
-                && vp.chrome.titlebar_height > 0.0
+            let chrome = store.viewport_chrome_memo.get();
+            !store.viewport_flags_memo.get().is_touch
+                && chrome.controls_side != oarchat_ui::WindowControlsSide::Trailing
+                && chrome.titlebar_height > 0.0
         },
         move || {
             view()
@@ -721,62 +717,64 @@ fn render_desktop_settings(store: ClientStore) -> View {
                 .top(px(0.0))
                 .left_0()
                 .right(px(120.0))
-                .h(move || px(store.viewport.get().chrome.titlebar_height))
+                .h(move || px(store.viewport_chrome_memo.get().titlebar_height))
                 .window_drag(true)
         },
     );
     let esc_wrap = view()
         .absolute()
         .top(move || {
-            let vp = store.viewport.get();
-            px(if store.viewport_flags_memo.get().win_trailing_controls {
+            let vf = store.viewport_flags_memo.get();
+            px(if vf.win_trailing_controls {
                 8.0
-            } else if vp.is_touch {
-                vp.chrome.safe_top + 14.0
+            } else if vf.is_touch {
+                store.viewport_chrome_memo.get().safe_top + 14.0
             } else {
                 18.0
             })
         })
         .right(move || {
-            let vp = store.viewport.get();
             let occ = store.fold_geometry.get().top_right_occlusion_inset;
             px(24.0
                 + occ
-                + if vp.is_touch {
-                    vp.chrome.safe_right
+                + if store.viewport_flags_memo.get().is_touch {
+                    store.viewport_chrome_memo.get().safe_right
                 } else {
                     0.0
                 })
         })
         .child(esc);
 
+    let pad_px = computed(move || {
+        let w = store.viewport.get().width;
+        if w < 840.0 {
+            24.0
+        } else if w < 1024.0 {
+            32.0
+        } else {
+            48.0
+        }
+    });
     let pad = view()
         .w_full()
-        .px(move || {
-            let w = store.viewport.get().width;
-            px(if w < 840.0 {
-                24.0
-            } else if w < 1024.0 {
-                32.0
-            } else {
-                48.0
-            })
-        })
+        .px(move || px(pad_px.get()))
         .pt(move || {
-            let vp = store.viewport.get();
-            px(if store.viewport_flags_memo.get().win_trailing_controls {
+            let vf = store.viewport_flags_memo.get();
+            px(if vf.win_trailing_controls {
                 12.0
-            } else if vp.is_touch {
-                vp.chrome.safe_top + 24.0
+            } else if vf.is_touch {
+                store.viewport_chrome_memo.get().safe_top + 24.0
             } else {
                 36.0
             })
         })
         .pb(move || {
-            let vp = store.viewport.get();
             px(48.0
-                + if vp.is_touch {
-                    keyboard_height().0.max(0.0).max(vp.chrome.safe_bottom)
+                + if store.viewport_flags_memo.get().is_touch {
+                    keyboard_height()
+                        .0
+                        .max(0.0)
+                        .max(store.viewport_chrome_memo.get().safe_bottom)
                 } else {
                     0.0
                 })
@@ -801,9 +799,8 @@ fn render_desktop_settings(store: ClientStore) -> View {
         .min_w(px(0.0))
         .h_full()
         .pr(move || {
-            let vp = store.viewport.get();
-            px(if vp.is_touch {
-                vp.chrome.safe_right
+            px(if store.viewport_flags_memo.get().is_touch {
+                store.viewport_chrome_memo.get().safe_right
             } else {
                 0.0
             })
@@ -857,10 +854,10 @@ fn mobile_top_bar(
         .test_id("settings-mobile-top-bar")
         .flex_shrink_0()
         .w_full()
-        .h(move || px(K_MOBILE_TOP_BAR_HEIGHT + store.viewport.get().chrome.safe_top))
-        .pt(move || px(store.viewport.get().chrome.safe_top))
-        .pl(move || px(4.0 + store.viewport.get().chrome.safe_left))
-        .pr(move || px(6.0 + store.viewport.get().chrome.safe_right))
+        .h(move || px(K_MOBILE_TOP_BAR_HEIGHT + store.viewport_chrome_memo.get().safe_top))
+        .pt(move || px(store.viewport_chrome_memo.get().safe_top))
+        .pl(move || px(4.0 + store.viewport_chrome_memo.get().safe_left))
+        .pr(move || px(6.0 + store.viewport_chrome_memo.get().safe_right))
         .overflow_hidden()
         .bg(P::surface())
         .border_b_1()
@@ -938,9 +935,9 @@ fn render_mobile_index(store: ClientStore, vp: ViewportProfile) -> View {
     let mut list = ui_col(18.0)
         .w_full()
         .pt(px(16.0))
-        .pl(move || px(16.0 + store.viewport.get().chrome.safe_left))
-        .pr(move || px(16.0 + store.viewport.get().chrome.safe_right))
-        .pb(move || px(24.0 + store.viewport.get().chrome.safe_bottom))
+        .pl(move || px(16.0 + store.viewport_chrome_memo.get().safe_left))
+        .pr(move || px(16.0 + store.viewport_chrome_memo.get().safe_right))
+        .pb(move || px(24.0 + store.viewport_chrome_memo.get().safe_bottom))
         .child(settings_section_inset(
             &store.tr("settingsGroupPersonal"),
             p_rows,
@@ -961,7 +958,7 @@ fn render_mobile_detail(store: ClientStore) -> View {
     let detail_hdr = dynamic(move || {
         let sec = effective_settings_section(
             store.settings_section.get(),
-            store.viewport.get().is_touch,
+            store.viewport_flags_memo.get().is_touch,
             store.is_mobile_store_billing_hidden(),
         );
         let (tk, _) = section_heading(sec, true);
@@ -990,7 +987,7 @@ fn render_mobile_detail(store: ClientStore) -> View {
     let detail_body = dynamic(move || {
         let sec = effective_settings_section(
             store.settings_section.get(),
-            store.viewport.get().is_touch,
+            store.viewport_flags_memo.get().is_touch,
             store.is_mobile_store_billing_hidden(),
         );
         let (_, sk) = section_heading(sec, true);
@@ -1005,11 +1002,11 @@ fn render_mobile_detail(store: ClientStore) -> View {
     let wrap = view()
         .w_full()
         .pt(px(16.0))
-        .pl(move || px(16.0 + store.viewport.get().chrome.safe_left))
-        .pr(move || px(16.0 + store.viewport.get().chrome.safe_right))
+        .pl(move || px(16.0 + store.viewport_chrome_memo.get().safe_left))
+        .pr(move || px(16.0 + store.viewport_chrome_memo.get().safe_right))
         .pb(move || {
             let kb = keyboard_height().0.max(0.0);
-            let sb = store.viewport.get().chrome.safe_bottom.max(0.0);
+            let sb = store.viewport_chrome_memo.get().safe_bottom.max(0.0);
             px(if kb > 0.0 { 16.0 } else { 24.0 + sb })
         });
     let sc = scroll()
@@ -3225,7 +3222,7 @@ pub(crate) fn overlay_quiet_hour_picker(
         spec,
         vp,
         move || {
-            let c = store.viewport.get().chrome;
+            let c = store.viewport_chrome_memo.get();
             (c.safe_left, c.safe_right, c.safe_bottom)
         },
         close,
@@ -3334,7 +3331,7 @@ pub(crate) fn overlay_channel_notify_level_sheet(
         spec,
         vp,
         move || {
-            let c = store.viewport.get().chrome;
+            let c = store.viewport_chrome_memo.get();
             (c.safe_left, c.safe_right, c.safe_bottom)
         },
         close,
@@ -5375,6 +5372,23 @@ fn shortcuts_section(store: ClientStore) -> View {
         .child(fmt_card)
 }
 
+fn format_local_cache_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    if bytes == 0 {
+        "0 B".to_string()
+    } else if bytes < 1024 {
+        format!("{bytes} B")
+    } else if (bytes as f64) < MB {
+        format!("{:.1} KB", (bytes as f64) / KB)
+    } else if (bytes as f64) < GB {
+        format!("{:.1} MB", (bytes as f64) / MB)
+    } else {
+        format!("{:.2} GB", (bytes as f64) / GB)
+    }
+}
+
 fn about_section(store: ClientStore) -> View {
     let vp = store.viewport.get();
     let vf = store.viewport_flags_memo.get();
@@ -5524,19 +5538,84 @@ fn about_section(store: ClientStore) -> View {
         }),
     );
 
-    let r_clear = data_action_row(
-        "about-clear-cache-row",
-        "settingsAdvancedClearCacheTitle",
-        "settingsAdvancedClearCacheBody",
-        "about-clear-cache-btn",
-        "settingsAdvancedClearCacheAction",
-        BVar::DangerSoft,
-        !clearing,
-        Box::new(move || {
-            store.trigger_haptic(nsh_core::Haptic::Selection);
-            store.overlay.set(Some(Ov::ConfirmClearCache));
-        }),
-    );
+    let cache_bytes = store.local_cache_size_bytes.get();
+    let cache_size_label = cache_bytes.map(format_local_cache_bytes);
+    let r_clear = {
+        let btn_vp = if touch {
+            ViewportProfile {
+                is_touch: true,
+                ..vp
+            }
+        } else {
+            vp
+        };
+        let btn = oarchat_action_button(
+            "about-clear-cache-btn",
+            None,
+            store.t("settingsAdvancedClearCacheAction"),
+            BVar::DangerSoft,
+            btn_vp,
+            !clearing,
+            compact,
+            false,
+            Box::new(move || {
+                store.trigger_haptic(nsh_core::Haptic::Selection);
+                store.overlay.set(Some(Ov::ConfirmClearCache));
+            }),
+        );
+        if compact {
+            let mut title_row = ui_row(8.0).w_full().items_center().child(
+                tm(
+                    store.tr("settingsAdvancedClearCacheTitle"),
+                    title_sz,
+                    P::ink(),
+                )
+                .line_height(px(22.0))
+                .flex_1(),
+            );
+            if let Some(sz) = cache_size_label {
+                title_row = title_row.child(
+                    tm(sz, 12.0, P::ink3())
+                        .test_id("about-cache-size-label")
+                        .tabular_nums(),
+                );
+            }
+            ui_col(12.0)
+                .test_id("about-clear-cache-row")
+                .w_full()
+                .px(px(16.0))
+                .py(px(14.0))
+                .child(
+                    ui_col(2.0).w_full().child(title_row).child(
+                        tc(
+                            store.tr("settingsAdvancedClearCacheBody"),
+                            desc_sz,
+                            P::ink3(),
+                        )
+                        .line_height(px(desc_lh)),
+                    ),
+                )
+                .child(btn)
+        } else {
+            let mut trailing = ui_row(10.0).items_center();
+            if let Some(sz) = cache_size_label {
+                trailing = trailing.child(
+                    tm(sz, 12.5, P::ink3())
+                        .test_id("about-cache-size-label")
+                        .tabular_nums(),
+                );
+            }
+            trailing = trailing.child(btn);
+            notif_settings_row(
+                "about-clear-cache-row",
+                store.tr("settingsAdvancedClearCacheTitle"),
+                Some(store.tr("settingsAdvancedClearCacheBody")),
+                trailing,
+                narrow_row,
+                None,
+            )
+        }
+    };
 
     let data_card = notif_group_card(
         Some(store.t("settingsAdvancedDataTitle")),

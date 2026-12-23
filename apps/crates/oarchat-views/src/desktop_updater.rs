@@ -1390,7 +1390,9 @@ mod engine {
         store
             .desktop_update_state
             .set(DesktopUpdateState::Installing(info.clone()));
+        store.persist_boot_snapshot();
         spawn_updater_task(async move {
+            crate::local_cache::flush_for_app_restart_async().await;
             if let Err(err) = prompt.install_and_restart().await {
                 store.desktop_update_state.set(DesktopUpdateState::Failed {
                     info: Some(info),
@@ -1492,6 +1494,8 @@ pub fn install_and_restart_update(store: ClientStore) {
 
 /// Keeps the staged update for quit-time installation and closes the modal.
 pub fn defer_install_on_quit(store: ClientStore) {
+    store.persist_boot_snapshot();
+    crate::local_cache::checkpoint_wal_background();
     store.close_overlay();
     store.show_toast(store.tr("updaterToastInstallOnQuit"), OpsToastTone::Info);
 }
@@ -2568,7 +2572,7 @@ pub fn desktop_updater_settings_card(store: ClientStore, narrow_row: bool, compa
         return view();
     }
     view().w_full().child(dynamic(move || {
-        let vp = store.viewport.get();
+        let vp = store.viewport.get_untracked();
         let _loc = store.locale.get();
         let st = store.desktop_update_state.get();
         let cur_ver = store.desktop_app_version.get();

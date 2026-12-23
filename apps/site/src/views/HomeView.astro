@@ -38,7 +38,7 @@ const [heroLine1, heroLine2] = data.heroTitle.split('\n');
 const securityHref = localizePath('/security/', locale);
 
 const heroShortSub = isZh
-  ? '熟悉的频道、话题串与永久历史，没有 90 天限制、卡顿或按人头账单。支持永久免费云端版或 AGPLv3 开源自建。'
+  ? '熟悉的频道、话题串与永久历史，没有 90 天限制、卡顿或按人数账单。支持永久免费云端版或 AGPLv3 开源自建。'
   : 'Familiar channels, threads, and permanent searchable history—no 90-day cutoff, no Electron bloat, and $0/seat forever.';
 
 const readingIndex = isZh
@@ -176,7 +176,7 @@ const jsonLd = wrapJsonLdGraph([
         <div class="editorial-hero-copy">
           <div class="editorial-masthead">
             <span class="editorial-masthead-dot" aria-hidden="true"></span>
-            <span>{isZh ? 'AGPLv3 开源 · 六端纯原生 · 永不按人头收费' : 'AGPLv3 Open Source · 6 Native Targets · $0/Seat'}</span>
+            <span>{isZh ? 'AGPLv3 开源 · 六端纯原生 · 永不按人数收费' : 'AGPLv3 Open Source · 6 Native Targets · $0/Seat'}</span>
           </div>
 
           <h1 class="hero-title">
@@ -305,7 +305,7 @@ const jsonLd = wrapJsonLdGraph([
         <p class="editorial-lead">
           {
             isZh
-              ? '拖动团队人数并勾选 SSO，对比按人头账单与 OarChat 一口价。'
+              ? '拖动团队人数并勾选 SSO，对比按人数账单与 OarChat 一口价。'
               : 'Slide your team size and toggle SSO to compare per-seat bills against OarChat’s flat pricing.'
           }
         </p>

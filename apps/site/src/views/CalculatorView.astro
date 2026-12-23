@@ -28,11 +28,11 @@ const title = isZh
   ? '2026 Slack 收费拆解与成本计算器 — 一口价测算'
   : 'Slack Pricing (2026) & Cost Calculator — Escape Seat Taxes';
 const description = isZh
-  ? '2026 Slack 全档位真实价格与 SSO 税拆解：输入人数实时测算从 Slack 免费 90 天限制/按人头年费切换到无限成员 OarChat 每年能省多少钱。'
+  ? '2026 Slack 全档位真实价格与 SSO 税拆解：输入人数实时测算从 Slack 免费 90 天限制/按人数年费切换到无限成员 OarChat 每年能省多少钱。'
   : 'How much does Slack cost in 2026? Compare Free (90-day limit), Slack Pro pricing ($7.25–$8.75) & Business+ SSO tax vs flat OarChat.';
 
 const verdict = isZh
-  ? '2026 年 Slack 真实收费拆解：免费版仅显示最近 90 天聊天与文件；Slack Pro 按人头收 $7.25/人/月（年付）或 $8.75/人/月（月付）且不含 SAML 单点登录；只要开启 Okta / Google / 微软 SAML SSO，就必须全员升级 $12.50–$15/人/月 的 Business+。对比之下，OarChat 永不按人头收费（开源自托管 AGPLv3 $0、Cloud Free 5 GB $0 永久免费、Cloud Team $288/年、Cloud Business $948/年含全员 SSO/SCIM），30–100 人团队每年通常立省 88%–96%。'
+  ? '2026 年 Slack 真实收费拆解：免费版仅显示最近 90 天聊天与文件；Slack Pro 按人数收 $7.25/人/月（年付）或 $8.75/人/月（月付）且不含 SAML 单点登录；只要开启 Okta / Google / 微软 SAML SSO，就必须全员升级 $12.50–$15/人/月 的 Business+。对比之下，OarChat 永不按人数收费（开源自托管 AGPLv3 $0、Cloud Free 5 GB $0 永久免费、Cloud Team $288/年、Cloud Business $948/年含全员 SSO/SCIM），30–100 人团队每年通常立省 88%–96%。'
   : 'Slack 2026 pricing summary: Slack Free hides messages and files older than 90 days. Slack Pro pricing starts at $7.25/user/mo billed annually ($8.75 monthly) and excludes SAML SSO. Requiring Okta, Google, or Microsoft SAML SSO forces every seat onto Business+ at $12.50–$15/user/mo ($7,500–$18,000/yr for 50–100 people). OarChat charges $0/seat: $0 AGPLv3 Self-Hosted, permanent $0 Cloud Free (5 GB), $288/yr Cloud Team, or $948/yr Cloud Business with unlimited SSO/SCIM.';
 
 const slackTiers = isZh
@@ -114,12 +114,12 @@ const calcFaqs: FaqItem[] = isZh
       {
         question: '什么是 Slack 的「SSO 税」，100 人团队每年要多付多少钱？',
         answer:
-          'Slack Pro 不支持 SAML 单点登录。只要公司需要接入 Okta、Google Workspace 或微软 Entra ID SAML SSO，就必须将全员强制升级至 Business+。100 人团队因此年费飙升至 $15,000–$18,000，而 OarChat Cloud Business 一口价仅 $948/年，零按人头加价。',
+          'Slack Pro 不支持 SAML 单点登录。只要公司需要接入 Okta、Google Workspace 或微软 Entra ID SAML SSO，就必须将全员强制升级至 Business+。100 人团队因此年费飙升至 $15,000–$18,000，而 OarChat Cloud Business 一口价仅 $948/年，不按人数加价。',
       },
       {
         question: 'OarChat 托管云不限成员人数，邀请外部客户和外包也会收费吗？',
         answer:
-          '不会。Cloud Team 含无限单频道 Magic Link 外部访客，Cloud Business 含无限多频道外部访客与去品牌署名访客页，均不收取任何按人头席位费。',
+          '不会。Cloud Team 含无限单频道 Magic Link 外部访客，Cloud Business 含无限多频道外部访客与去品牌署名访客页，均不按人数收取任何席位费。',
       },
       {
         question: '选择 AGPLv3 开源私有部署的实际服务器硬件成本大概是多少？',
@@ -146,7 +146,7 @@ const calcFaqs: FaqItem[] = isZh
       {
         question: 'Can we invite clients, agencies, and freelancers to OarChat without paying per person?',
         answer:
-          'Yes. Cloud Team includes unlimited single-channel Magic Link external guests and Cloud Business includes unlimited multi-channel guests with an unbranded portal—your flat fee never scales with headcount.',
+          'Yes. Cloud Team includes unlimited single-channel Magic Link external guests and Cloud Business includes unlimited multi-channel guests with an unbranded portal—your flat fee never scales with team size.',
       },
       {
         question: 'What is the real infrastructure cost to self-host OarChat under AGPLv3?',

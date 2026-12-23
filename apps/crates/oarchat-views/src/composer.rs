@@ -6,7 +6,6 @@ use crate::state::{
     ActiveOverlay, AttachmentItem, ClientStore, ComposerEditorAction, ComposerScope, DraftMention,
     MAX_ATTACHMENTS_PER_MSG, MAX_UPLOAD_BYTES,
 };
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
 use nsh_core::file_dialog::FileFilter;
 use nsh_core::{
     element::{LinkedSignal, input, linked_signal},
@@ -37,6 +36,13 @@ pub enum ComposerBlockKind {
     Meet,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PastedAttachmentInput<'a> {
+    pub name: &'a str,
+    pub mime: &'a str,
+    pub data: &'a [u8],
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PendingSourcePaste {
     pub start_u16: usize,
@@ -44,8 +50,8 @@ pub(crate) struct PendingSourcePaste {
     pub replacement: String,
 }
 
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) enum MentionChoice {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MentionChoice {
     BroadcastAll {
         label: String,
         subtitle: String,
@@ -163,10 +169,9 @@ const SLASH_MODES: [SlashSpec; 10] = [
     },
 ];
 
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
 const MEDIA_PICK_EXTS: &[&str] = &[
-    "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "bmp", "mp4", "mov", "m4v", "webm", "mkv",
-    "avi", "3gp",
+    "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "avif", "bmp", "mp4", "mov", "m4v",
+    "webm", "mkv", "avi", "wmv", "mpg", "mpeg", "flv", "3gp", "3g2", "mts", "m2ts", "ogv",
 ];
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -634,6 +639,74 @@ comp_fns! {
             _ => Cand::Empty { name: f.name },
         }).collect()
     };
+    #[cfg(target_os = "ios")]
+    fn native_media_to_candidates(items: Vec<oarchat_nshm::NativePickedMedia>) -> Vec<crate::live_api_ext::PendingUploadCandidate> => {
+        use crate::live_api_ext::PendingUploadCandidate as Cand;
+        items.into_iter().map(|item| match item {
+            oarchat_nshm::NativePickedMedia::TooLarge { name, .. } => Cand::TooLarge {
+                name,
+                limit_bytes: MAX_UPLOAD_BYTES,
+            },
+            oarchat_nshm::NativePickedMedia::Read { name, mime, bytes } => {
+                if bytes.is_empty() {
+                    Cand::Empty { name }
+                } else if bytes.len() as u64 > MAX_UPLOAD_BYTES {
+                    Cand::TooLarge { name, limit_bytes: MAX_UPLOAD_BYTES }
+                } else {
+                    Cand::Valid { name, mime, bytes }
+                }
+            }
+        }).collect()
+    };
+    pub(crate) fn pasted_files_to_candidates(files: &[PastedAttachmentInput<'_>]) -> Vec<crate::live_api_ext::PendingUploadCandidate> => {
+        use crate::live_api_ext::PendingUploadCandidate as Cand;
+        files.iter().map(|f| {
+            let mime = crate::media::normalize_upload_mime(f.mime, f.name, f.data);
+            let name = if f.name.trim().is_empty() {
+                let ext = crate::media::extension_for_mime(&mime).unwrap_or("bin");
+                format!("paste.{ext}")
+            } else {
+                f.name.to_string()
+            };
+            if f.data.is_empty() {
+                Cand::Empty { name }
+            } else if f.data.len() as u64 > MAX_UPLOAD_BYTES {
+                Cand::TooLarge { name, limit_bytes: MAX_UPLOAD_BYTES }
+            } else {
+                Cand::Valid { name, mime, bytes: f.data.to_vec() }
+            }
+        }).collect()
+    };
+    pub(crate) fn handle_pasted_attachments_for_scope(
+        store: ClientStore,
+        scope: ComposerScope,
+        files: &[PastedAttachmentInput<'_>],
+        uris: &[String],
+        has_too_large: bool,
+    ) => {
+        if has_too_large {
+            let lim = crate::billing_view::format_upload_limit_label(MAX_UPLOAD_BYTES as i64);
+            store.show_toast(store.tr_args("fileTooLarge", &[("limit", &lim)]), OpsToastTone::Warning);
+        }
+        if files.is_empty() && uris.is_empty() {
+            return;
+        }
+        if !store.is_live_connected_untracked() {
+            store.show_toast(store.tr("toastCannotUploadOffline"), OpsToastTone::Warning);
+            return;
+        }
+        let Some(target) = crate::live_api_ext::AttachmentUploadTarget::capture_for_scope(store, scope) else { return };
+        if !files.is_empty() {
+            let cands = pasted_files_to_candidates(files);
+            crate::live_api_ext::ingest_composer_upload_candidates(store, target, cands);
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if !uris.is_empty() {
+            let pairs: Vec<(String, String)> = uris.iter().map(|u| (u.clone(), String::new())).collect();
+            request_confirm_local_file_uris(store, scope, &pairs);
+        }
+    };
     pub fn trigger_composer_pick_files_for_scope(store: ClientStore, scope: ComposerScope) => {
         if !store.is_live_connected_untracked() {
             store.show_toast(store.tr("toastCannotUploadOffline"), OpsToastTone::Warning);
@@ -646,10 +719,12 @@ comp_fns! {
             return;
         }
         let Some(target) = crate::live_api_ext::AttachmentUploadTarget::capture_for_scope(store, scope) else { return };
+        // Dispatch pick synchronously inside the click handler so browser user activation is preserved.
+        let req = nsh_core::picker::FilePickRequest::new(true, remaining as u32)
+            .max_size(MAX_UPLOAD_BYTES);
+        let pick_fut = nsh_core::prelude::pick_files(req);
         crate::live_api::spawn_app(async move {
-            let req = nsh_core::picker::FilePickRequest::new(true, remaining as u32)
-                .max_size(MAX_UPLOAD_BYTES);
-            let picked = nsh_core::prelude::pick_files(req).await;
+            let picked = pick_fut.await;
             if !target.matches_store(store) || picked.is_empty() { return; }
             crate::live_api_ext::ingest_composer_upload_candidates(store, target, picked_files_to_candidates(picked));
         });
@@ -667,22 +742,49 @@ comp_fns! {
         }
         let Some(target) = crate::live_api_ext::AttachmentUploadTarget::capture_for_scope(store, scope) else { return };
         let filter_label = store.tr("photosAndVideos");
-        crate::live_api::spawn_app(async move {
-            #[cfg(any(target_os = "ios", target_os = "android"))]
-            let picked = {
-                let _ = filter_label;
-                nsh_core::prelude::pick_images(nsh_core::picker::PickRequest::new(true, remaining as u32)).await
-            };
-            #[cfg(not(any(target_os = "ios", target_os = "android")))]
-            let picked = {
-                let req = nsh_core::picker::FilePickRequest::new(true, remaining as u32)
-                    .max_size(MAX_UPLOAD_BYTES)
-                    .filter(FileFilter::new(filter_label, MEDIA_PICK_EXTS.iter().copied()));
-                nsh_core::prelude::pick_files(req).await
-            };
-            if !target.matches_store(store) || picked.is_empty() { return; }
-            crate::live_api_ext::ingest_composer_upload_candidates(store, target, picked_files_to_candidates(picked));
-        });
+        #[cfg(target_os = "ios")]
+        {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            oarchat_nshm::pick_native_media(remaining as u32, MAX_UPLOAD_BYTES, move |res| {
+                let _ = tx.send(res);
+            });
+            crate::live_api::spawn_app(async move {
+                match rx.await.ok().flatten() {
+                    Some(native_items) => {
+                        if !target.matches_store(store) || native_items.is_empty() { return; }
+                        crate::live_api_ext::ingest_composer_upload_candidates(
+                            store,
+                            target,
+                            native_media_to_candidates(native_items),
+                        );
+                    }
+                    None => {
+                        if !target.matches_store(store) { return; }
+                        let req = nsh_core::picker::FilePickRequest::new(true, remaining as u32)
+                            .max_size(MAX_UPLOAD_BYTES)
+                            .filter(FileFilter::new(filter_label, MEDIA_PICK_EXTS.iter().copied()));
+                        let picked = nsh_core::prelude::pick_files(req).await;
+                        if !target.matches_store(store) || picked.is_empty() { return; }
+                        crate::live_api_ext::ingest_composer_upload_candidates(store, target, picked_files_to_candidates(picked));
+                    }
+                }
+            });
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            // Dispatch pick synchronously inside the click handler (preserves Web user activation,
+            // and on Android uses `ACTION_OPEN_DOCUMENT` with image + video filters instead of
+            // `pick_images` which hides videos).
+            let req = nsh_core::picker::FilePickRequest::new(true, remaining as u32)
+                .max_size(MAX_UPLOAD_BYTES)
+                .filter(FileFilter::new(filter_label, MEDIA_PICK_EXTS.iter().copied()));
+            let pick_fut = nsh_core::prelude::pick_files(req);
+            crate::live_api::spawn_app(async move {
+                let picked = pick_fut.await;
+                if !target.matches_store(store) || picked.is_empty() { return; }
+                crate::live_api_ext::ingest_composer_upload_candidates(store, target, picked_files_to_candidates(picked));
+            });
+        }
     };
     pub fn trigger_composer_pick_files(store: ClientStore) => {
         trigger_composer_pick_files_for_scope(store, ComposerScope::Main);
@@ -691,33 +793,28 @@ comp_fns! {
         trigger_composer_pick_media_for_scope(store, ComposerScope::Main);
     };
     pub(crate) fn collect_mention_choices(store: ClientStore, query: &str) -> Vec<MentionChoice> => {
-        let (mut out, ql) = (Vec::with_capacity(7), query.to_lowercase());
-        let is_dm = store.active_channel_meta_memo.with(|c| c.as_ref().is_some_and(|ch| ch.kind == "dm" || ch.kind == "direct"));
-        if !is_dm {
-            let (lbl, sub) = (store.tr("mentionAllLabel"), store.tr("mentionAllSubtitle"));
-            if ql.is_empty() || ["all", "everyone", "channel"].iter().any(|a| a.contains(&ql)) || lbl.to_lowercase().contains(&ql) {
-                out.push(MentionChoice::BroadcastAll { label: lbl, subtitle: sub });
-            }
+        crate::mention_picker::collect_mention_results(store, query, false).choices_only()
+    };
+    pub(crate) fn apply_mention_choices(store: ClientStore, choices: &[MentionChoice]) => {
+        if choices.is_empty() { return; }
+        if choices.len() == 1 {
+            apply_mention_choice(store, &choices[0]);
+            return;
         }
-        let mut mm: Vec<(bool, String, crate::state::MemberItem)> = store.members.with(|list| {
-            store.online_user_ids.with_untracked(|on| {
-                list.iter().filter(|m| !m.deactivated).filter_map(|m| {
-                    let nl = m.display_name.to_lowercase();
-                    (ql.is_empty() || nl.contains(&ql) || m.title.to_lowercase().contains(&ql) || m.email.to_lowercase().contains(&ql))
-                        .then(|| (on.contains(&m.id), nl, m.clone()))
-                }).collect()
+        store.trigger_haptic(nsh_core::Haptic::Selection);
+        let items: Vec<(String, Option<(Uuid, String)>)> = choices
+            .iter()
+            .map(|ch| match ch {
+                MentionChoice::BroadcastAll { label, .. } => (label.clone(), None),
+                MentionChoice::Member { id, display_name, .. } => (display_name.clone(), Some((*id, display_name.clone()))),
             })
-        });
-        let cmp = |a: &(bool, String, crate::state::MemberItem), b: &(bool, String, crate::state::MemberItem)| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1));
-        if mm.len() > 6 { mm.select_nth_unstable_by(6, cmp); mm.truncate(6); }
-        mm.sort_by(cmp);
-        for (_, _, m) in mm {
-            let status_label = m.active_status().map(|(em, tx)| {
-                if !em.is_empty() && !tx.is_empty() { format!("{em} {tx}") } else if !em.is_empty() { em } else { tx }
-            });
-            out.push(MentionChoice::Member { id: m.id, display_name: m.display_name, title: m.title, status_label, avatar_url: m.avatar_url });
+            .collect();
+        if store.dispatch_composer_editor_action(ComposerEditorAction::ApplyMentions(items)) {
+            return;
         }
-        out
+        for ch in choices {
+            apply_mention_choice(store, ch);
+        }
     };
     pub(crate) fn apply_mention_choice(store: ClientStore, choice: &MentionChoice) => {
         store.trigger_haptic(nsh_core::Haptic::Selection);
@@ -728,21 +825,31 @@ comp_fns! {
         if store.dispatch_composer_editor_action(ComposerEditorAction::ApplyMention { label, member }) { return; }
         let cur = store.composer_draft.get_untracked();
         let sel = store.composer_selection.get_untracked();
-        let Some((at, caret_b, _)) = active_mention_query_at_caret(&cur, sel) else { return; };
-        let (pfx, after) = (&cur[..at], &cur[caret_b..]);
-        let needs_sp = !after.starts_with(' ');
-        let pfx_u16 = pfx.encode_utf16().count();
-        let old_caret_u16 = cur[..caret_b].encode_utf16().count();
         let raw_token = match choice {
             MentionChoice::BroadcastAll { label, .. } => format!("@{}", escape_markdown_mention_label(label)),
             MentionChoice::Member { display_name, .. } => format!("@{}", escape_markdown_mention_label(display_name)),
         };
-        let inserted = if needs_sp { format!("{raw_token} ") } else { raw_token.clone() };
+        let (rep_start_b, rep_end_b, leading_sp) = if let Some((at, caret_b, _)) = active_mention_query_at_caret(&cur, sel) {
+            (at, caret_b, false)
+        } else {
+            let (s_u16, e_u16) = (sel.0.min(sel.1), sel.0.max(sel.1));
+            let sb = utf16_to_byte_offset(&cur, s_u16).min(cur.len());
+            let eb = utf16_to_byte_offset(&cur, e_u16).min(cur.len());
+            let sp = cur[..sb].chars().next_back().is_some_and(|c| !c.is_whitespace() && !matches!(c, '(' | '[' | ',' | '\u{FF0C}'));
+            (sb, eb, sp)
+        };
+        let (pfx, after) = (&cur[..rep_start_b], &cur[rep_end_b..]);
+        let needs_sp = !after.starts_with(' ');
+        let pfx_u16 = pfx.encode_utf16().count();
+        let old_end_u16 = cur[..rep_end_b].encode_utf16().count();
+        let lead = if leading_sp { " " } else { "" };
+        let inserted = if needs_sp { format!("{lead}{raw_token} ") } else { format!("{lead}{raw_token}") };
         let ins_u16 = inserted.encode_utf16().count();
+        let token_start_u16 = pfx_u16 + usize::from(leading_sp);
         let new_caret = pfx_u16 + ins_u16 + usize::from(!needs_sp);
-        let delta = ins_u16 as isize - (old_caret_u16 - pfx_u16) as isize;
+        let delta = ins_u16 as isize - (old_end_u16 - pfx_u16) as isize;
         let next = format!("{pfx}{inserted}{after}");
-        shift_draft_mentions(store, pfx_u16, old_caret_u16, delta);
+        shift_draft_mentions(store, pfx_u16, old_end_u16, delta);
         store.draft_dirty.replace(true);
         batch(|| {
             store.composer_draft.set(next);
@@ -753,7 +860,7 @@ comp_fns! {
                     ms.push(DraftMention {
                         user_id: *id,
                         display_name: display_name.clone(),
-                        start: Utf16Offset(pfx_u16 as u32),
+                        start: Utf16Offset(token_start_u16 as u32),
                         length: Utf16Offset(l16),
                     });
                     ms.sort_by_key(|m| m.start.0);
@@ -1387,10 +1494,10 @@ comp_fns! {
                         let q = store.composer_draft.with_untracked(|d| source_slash_query_at_caret(d, sel).map(|(_, _, q)| q).unwrap_or_default());
                         let ch = filter_slash_modes(store, &q);
                         if !ch.is_empty() { slash_sel.set(wrap_idx(slash_sel.get_untracked(), ch.len(), 1)); }
-                    } else if ment_open.get_untracked()
-                        && let Some((_, _, q)) = store.composer_draft.with_untracked(|d| active_mention_query_at_caret(d, sel))
-                    {
-                        let ch = collect_mention_choices(store, &q);
+                    } else if ment_open.get_untracked() {
+                        let q = store.mention_picker_query.get_untracked();
+                        let online_only = store.mention_picker_online_only.get_untracked();
+                        let ch = crate::mention_picker::collect_mention_results(store, &q, online_only).choices_only();
                         if !ch.is_empty() { ment_sel.set(wrap_idx(ment_sel.get_untracked(), ch.len(), 1)); }
                     }
                 });
@@ -1400,10 +1507,10 @@ comp_fns! {
                         let q = store.composer_draft.with_untracked(|d| source_slash_query_at_caret(d, sel).map(|(_, _, q)| q).unwrap_or_default());
                         let ch = filter_slash_modes(store, &q);
                         if !ch.is_empty() { slash_sel.set(wrap_idx(slash_sel.get_untracked(), ch.len(), -1)); }
-                    } else if ment_open.get_untracked()
-                        && let Some((_, _, q)) = store.composer_draft.with_untracked(|d| active_mention_query_at_caret(d, sel))
-                    {
-                        let ch = collect_mention_choices(store, &q);
+                    } else if ment_open.get_untracked() {
+                        let q = store.mention_picker_query.get_untracked();
+                        let online_only = store.mention_picker_online_only.get_untracked();
+                        let ch = crate::mention_picker::collect_mention_results(store, &q, online_only).choices_only();
                         if !ch.is_empty() { ment_sel.set(wrap_idx(ment_sel.get_untracked(), ch.len(), -1)); }
                     }
                 });
@@ -1419,14 +1526,17 @@ comp_fns! {
                             slash_open.set(false);
                             apply_source_slash_block(store, k);
                         }
-                    } else if ment_open.get_untracked()
-                        && let Some((_, _, q)) = store.composer_draft.with_untracked(|d| active_mention_query_at_caret(d, sel))
-                    {
-                        let ch = collect_mention_choices(store, &q);
+                    } else if ment_open.get_untracked() {
+                        let q = store.mention_picker_query.get_untracked();
+                        let online_only = store.mention_picker_online_only.get_untracked();
+                        let ch = crate::mention_picker::collect_mention_results(store, &q, online_only).choices_only();
                         if !ch.is_empty() {
                             let idx = ment_sel.get_untracked().min(ch.len() - 1);
                             ment_sel.set(0);
                             ment_dis.set(None);
+                            store.composer_mention_manual_open.set(false);
+                            store.mention_picker_query.set(String::new());
+                            store.mention_picker_online_only.set(false);
                             apply_mention_choice(store, &ch[idx]);
                         }
                     }
@@ -1494,6 +1604,9 @@ comp_fns! {
                         if let Some((ap, _, _)) = store.composer_draft.with_untracked(|d| active_mention_query_at_caret(d, sel)) {
                             ment_dis.set(Some(ap));
                         }
+                        store.composer_mention_manual_open.set(false);
+                        store.mention_picker_query.set(String::new());
+                        store.mention_picker_online_only.set(false);
                         store.mark_escape_consumed();
                     } else if store.composer_emoji_open.get_untracked() {
                         store.composer_emoji_open.set(false);
@@ -1567,37 +1680,22 @@ comp_fns! {
                 if !is_empty { crate::live_api::send_typing_throttled(store); }
             })
             .on_paste(move |ev: &PasteEvent| {
-                if !ev.too_large.is_empty() {
-                    let lim = crate::billing_view::format_upload_limit_label(crate::state::MAX_UPLOAD_BYTES as i64);
-                    store.show_toast(store.tr_args("fileTooLarge", &[("limit", &lim)]), OpsToastTone::Warning);
-                }
-                if !ev.files.is_empty() || !ev.uris.is_empty() {
-                    if !store.is_live_connected_untracked() {
-                        store.show_toast(store.tr("toastCannotUploadOffline"), OpsToastTone::Warning);
-                    } else if let Some(target) = crate::live_api_ext::AttachmentUploadTarget::capture(store) {
-                        if !ev.files.is_empty() {
-                            use crate::live_api_ext::PendingUploadCandidate as Cand;
-                            let cands: Vec<Cand> = ev.files.iter().map(|f| {
-                                let name = if f.name.trim().is_empty() { "pasted.bin".to_string() } else { f.name.clone() };
-                                if f.data.is_empty() {
-                                    Cand::Empty { name }
-                                } else if f.data.len() as u64 > MAX_UPLOAD_BYTES {
-                                    Cand::TooLarge { name, limit_bytes: MAX_UPLOAD_BYTES }
-                                } else {
-                                    let mime = crate::media::normalize_upload_mime(&f.mime, &name, &f.data);
-                                    Cand::Valid { name, mime, bytes: f.data.clone() }
-                                }
-                            }).collect();
-                            crate::live_api_ext::ingest_composer_upload_candidates(store, target, cands);
-                        } else {
-                            #[cfg(not(target_arch = "wasm32"))]
-                            if !ev.uris.is_empty() {
-                                let pairs: Vec<(String, String)> = ev.uris.iter().map(|u| (u.clone(), String::new())).collect();
-                                request_confirm_local_file_uris(store, ComposerScope::Main, &pairs);
-                            }
-                        }
-                    }
-                }
+                let pasted: Vec<PastedAttachmentInput<'_>> = ev
+                    .files
+                    .iter()
+                    .map(|f| PastedAttachmentInput {
+                        name: &f.name,
+                        mime: &f.mime,
+                        data: &f.data,
+                    })
+                    .collect();
+                handle_pasted_attachments_for_scope(
+                    store,
+                    ComposerScope::Main,
+                    &pasted,
+                    &ev.uris,
+                    !ev.too_large.is_empty(),
+                );
                 let sel = store.composer_selection.get_untracked();
                 let cur = store.composer_draft.get_untracked();
                 if let Some(url_paste) = prepare_source_url_wrap_paste(&cur, sel, &ev.text) {
@@ -1692,56 +1790,75 @@ comp_fns! {
     });
     #[allow(clippy::too_many_arguments)]
     fn render_mention_popup(
-        s: ClientStore, anchor: ElementRef, p: ViewportProfile, compact: bool, touch: bool,
-        open: Signal<bool>, memo: Memo<Option<(String, Arc<Vec<MentionChoice>>)>>,
+        s: ClientStore, anchor: ElementRef, p: ViewportProfile, compact: bool,
+        open: Signal<bool>, inline_memo: Memo<Option<(usize, String)>>,
         sel_idx: LinkedSignal<usize>, dis_at: Signal<Option<usize>>,
     ) -> impl IntoElement => when(move || open.get(), move || {
+        let dismiss = move || {
+            if let Some((ap, _)) = inline_memo.get_untracked() {
+                dis_at.set(Some(ap));
+            }
+            batch(|| {
+                s.composer_mention_manual_open.set(false);
+                s.mention_picker_query.set(String::new());
+                s.mention_picker_online_only.set(false);
+            });
+        };
+        if compact {
+            let strip_memo = computed(move || {
+                let (_, q) = inline_memo.get()?;
+                let res = crate::mention_picker::collect_mention_results(s, &q, false);
+                (!res.is_empty()).then_some((q, res))
+            });
+            let pick_cb = std::rc::Rc::new(move |ch: &MentionChoice| {
+                sel_idx.set(0);
+                dis_at.set(None);
+                s.composer_mention_manual_open.set(false);
+                s.mention_picker_query.set(String::new());
+                s.mention_picker_online_only.set(false);
+                apply_mention_choice(s, ch);
+            });
+            let expand_cb = std::rc::Rc::new(move |q: String| {
+                dis_at.set(None);
+                crate::mention_picker::open_mobile_mention_sheet(s, false, q);
+            });
+            return overlay().anchor(&anchor).placement(Placement::Top).align(Align::Start).offset(Points(6.0)).margin(Points(8.0))
+                .on_press_outside(move |_: &Point<Points>| dismiss())
+                .on_cancel(move |_: &()| dismiss())
+                .child(crate::mention_picker::mobile_inline_mention_strip(
+                    s,
+                    p,
+                    crate::mention_picker::DesktopMentionIds::MAIN,
+                    strip_memo,
+                    false,
+                    pick_cb,
+                    expand_cb,
+                ));
+        }
+        let pick_cb = std::rc::Rc::new(move |ch: &MentionChoice| {
+            sel_idx.set(0);
+            dis_at.set(None);
+            batch(|| {
+                s.composer_mention_manual_open.set(false);
+                s.mention_picker_query.set(String::new());
+                s.mention_picker_online_only.set(false);
+            });
+            apply_mention_choice(s, ch);
+        });
+        let dismiss_cb = std::rc::Rc::new(dismiss);
         overlay().anchor(&anchor).placement(Placement::Top).align(Align::Start).offset(Points(6.0)).margin(Points(8.0))
-            .child(enter_popover(view().child(dynamic(move || {
-                let Some((_, choices)) = memo.get() else { return view(); };
-                if choices.is_empty() { return view(); }
-                let (tot, mw) = (choices.len(), if compact { (p.width - 24.0).clamp(240.0, 340.0) } else { 280.0 });
-                let menu = ui_col(2.0).test_id("composer-mention-popup").w(px(mw)).p(px(6.0)).rounded(px(11.0))
-                    .bg(P::menu_surface()).border_1().border_color(P::menu_border()).shadow_lg();
-                choices.iter().cloned().enumerate().fold(menu, |col, (idx, ch)| {
-                    let cc = ch.clone();
-                    let row_shell = |tid: &str, lead: View, body: View| {
-                        ui_pressable(tid, move || {
-                            sel_idx.set(0);
-                            dis_at.set(None);
-                            apply_mention_choice(s, &cc);
-                        }).w_full().min_h(px([38.0, 44.0][touch as usize])).px(px(8.0)).py(px(5.0)).rounded(px(7.0))
-                          .bg(move || [P::transparent(), P::subtle()][(sel_idx.get().min(tot.saturating_sub(1)) == idx) as usize])
-                          .hover(|st| st.bg(P::subtle())).flex_row().items_center().gap(px(9.0))
-                          .on_mouse_enter(move |_: &MouseEvent| { if sel_idx.get_untracked() != idx { sel_idx.set(idx); } })
-                          .child(lead).child(body)
-                    };
-                    match ch {
-                        MentionChoice::BroadcastAll { label, subtitle } => {
-                            let lead = view().flex_shrink_0().w(px(26.0)).h(px(26.0)).rounded(px(R::SM))
-                                .bg(P::accent_soft()).border_1().border_color(P::accent_border())
-                                .items_center().justify_center().child(tide_icon(I::At, 13.5, P::accent()));
-                            let body = view().flex_1().min_w(px(0.0)).flex_col()
-                                .child(ui_txt(format!("@{label}"), 13.0, FontWeight::SEMIBOLD, P::accent()).truncate())
-                                .child(text(subtitle).truncate().text_size(px(11.0)).text_color(P::ink3()));
-                            col.child(row_shell("mention-pick-all", lead, body))
-                        }
-                        MentionChoice::Member { id, display_name, title, status_label, avatar_url } => {
-                            let mut nr = ui_row(5.0).child(ui_txt(display_name.clone(), 13.0, FontWeight::SEMIBOLD, P::ink()).truncate());
-                            if !title.trim().is_empty() {
-                                nr = nr.child(view().flex_shrink_0().max_w(px(110.0)).px(px(5.0)).py(px(1.0)).rounded(px(4.0)).bg(P::subtle())
-                                    .child(ui_txt(title, 10.0, FontWeight::MEDIUM, P::ink3()).truncate()));
-                            }
-                            let mut tc = ui_col(1.5).flex_1().min_w(px(0.0)).child(nr);
-                            if let Some(st) = status_label {
-                                tc = tc.child(text(st).truncate().text_size(px(11.0)).text_color(P::ink3()));
-                            }
-                            let av = view().flex_shrink_0().child(crate::state::reactive_avatar(s, &display_name, avatar_url.as_deref(), 26.0, false, Some(id)));
-                            col.child(row_shell(&format!("mention-pick-{id}"), av, tc))
-                        }
-                    }
-                })
-            })), p.reduce_motion))
+            .on_press_outside(move |_: &Point<Points>| dismiss())
+            .on_cancel(move |_: &()| dismiss())
+            .child(crate::mention_picker::desktop_mention_popover_surface(
+                s,
+                p,
+                crate::mention_picker::DesktopMentionIds::MAIN,
+                s.mention_picker_query,
+                s.mention_picker_online_only,
+                sel_idx,
+                pick_cb,
+                dismiss_cb,
+            ))
     });
     fn render_preview_canvas(s: ClientStore, compact: bool, body_sz: f32, body_lh: f32) -> View => {
         #[cfg(target_arch = "wasm32")]
@@ -1967,24 +2084,34 @@ comp_fns! {
                 }
             }
             ComposerPluginEvent::MentionMove(d) => {
-                if let Some((_, q)) = ph.active_mention_at_caret() {
-                    let ch = collect_mention_choices(store, &q);
-                    if !ch.is_empty() { ment_sel.set(wrap_idx(ment_sel.get(), ch.len(), d)); }
-                }
+                let q = store.mention_picker_query.get_untracked();
+                let online_only = store.mention_picker_online_only.get_untracked();
+                let ch = crate::mention_picker::collect_mention_results(store, &q, online_only).choices_only();
+                if !ch.is_empty() { ment_sel.set(wrap_idx(ment_sel.get(), ch.len(), d)); }
             }
             ComposerPluginEvent::MentionDismiss => {
                 if let Some((ap, _)) = ph.active_mention_at_caret() { ment_dis.set(Some(ap)); }
+                batch(|| {
+                    store.composer_mention_manual_open.set(false);
+                    store.mention_picker_query.set(String::new());
+                    store.mention_picker_online_only.set(false);
+                });
                 store.mark_escape_consumed();
             }
             ComposerPluginEvent::MentionConfirm => {
-                if let Some((_, q)) = ph.active_mention_at_caret() {
-                    let ch = collect_mention_choices(store, &q);
-                    if !ch.is_empty() {
-                        let idx = ment_sel.get().min(ch.len() - 1);
-                        ment_sel.set(0);
-                        ment_dis.set(None);
-                        apply_mention_choice(store, &ch[idx]);
-                    }
+                let q = store.mention_picker_query.get_untracked();
+                let online_only = store.mention_picker_online_only.get_untracked();
+                let ch = crate::mention_picker::collect_mention_results(store, &q, online_only).choices_only();
+                if !ch.is_empty() {
+                    let idx = ment_sel.get().min(ch.len() - 1);
+                    ment_sel.set(0);
+                    ment_dis.set(None);
+                    batch(|| {
+                        store.composer_mention_manual_open.set(false);
+                        store.mention_picker_query.set(String::new());
+                        store.mention_picker_online_only.set(false);
+                    });
+                    apply_mention_choice(store, &ch[idx]);
                 }
             }
             ComposerPluginEvent::TogglePreview => store.composer_preview_mode.set(!store.composer_preview_mode.get()),
@@ -2046,7 +2173,7 @@ comp_fns! {
             slash_open.set(open);
         });
         let mh = rh.clone();
-        let ment_memo: Memo<Option<(String, Arc<Vec<MentionChoice>>)>> = computed(move || {
+        let inline_ment_memo: Memo<Option<(usize, String)>> = computed(move || {
             if !composer_surface_active.get() {
                 return None;
             }
@@ -2058,13 +2185,41 @@ comp_fns! {
                 mh.active_mention_at_caret()?
             };
             if ment_dis.get() == Some(ap) { return None; }
-            let ch = collect_mention_choices(store, &q);
-            (!ch.is_empty()).then(|| (q, Arc::new(ch)))
+            Some((ap, q))
         });
         let ment_open = signal(false);
         effect(move || {
-            let (open, q) = ment_memo.get().map_or((false, String::new()), |(q, _)| (true, q));
-            if ment_q.get_untracked() != q { ment_q.set(q); }
+            let active_surf = composer_surface_active.get();
+            let manual = !compact && store.composer_mention_manual_open.get();
+            let inline = inline_ment_memo.get();
+            if !active_surf {
+                if ment_open.get_untracked() {
+                    ment_open.set(false);
+                }
+                return;
+            }
+            if let Some((_, ref iq)) = inline {
+                if store.mention_picker_query.get_untracked() != *iq {
+                    store.mention_picker_query.set(iq.clone());
+                }
+                if ment_q.get_untracked() != *iq {
+                    ment_q.set(iq.clone());
+                }
+            } else if !manual {
+                if !store.mention_picker_query.with_untracked(String::is_empty) {
+                    store.mention_picker_query.set(String::new());
+                }
+                if store.mention_picker_online_only.get_untracked() {
+                    store.mention_picker_online_only.set(false);
+                }
+            }
+            let open = if manual {
+                true
+            } else if let Some((_, ref iq)) = inline {
+                !crate::mention_picker::collect_mention_results(store, iq, false).is_empty()
+            } else {
+                false
+            };
             ment_open.set(open);
         });
         effect(move || {
@@ -2101,7 +2256,7 @@ comp_fns! {
         let tbl_bar = composer_table_context_bar(store, rh.clone(), compact);
         let tray = render_attachment_tray(store, compact, touch);
         let slash_pop = render_slash_popup(store, rh.clone(), box_ref, profile, compact, touch, slash_open, slash_manual, slash_q, slash_sel, slash_dis);
-        let ment_pop = render_mention_popup(store, box_ref, profile, compact, touch, ment_open, ment_memo, ment_sel, ment_dis);
+        let ment_pop = render_mention_popup(store, box_ref, profile, compact, ment_open, inline_ment_memo, ment_sel, ment_dis);
         let plus_pop = render_desktop_plus_popover(store, box_ref, profile, compact, composer_surface_active);
         let emoji_pop = when(move || !compact && store.composer_emoji_open.get() && composer_surface_active.get(), move || {
             overlay().anchor(&box_ref).placement(Placement::Top).align(Align::Start).offset(Points(8.0)).margin(Points(12.0))
@@ -2168,9 +2323,19 @@ comp_fns! {
                 .child(mobile_thumb_text_chip("composer-format-btn", "Aa", move || store.formatting_bar_open.get(),
                     move || SharedString::from(store.tr(if store.formatting_bar_open.get() { "hideFormatting" } else { "showFormatting" })),
                     move || store.formatting_bar_open.set(!store.formatting_bar_open.get())))
-                .child(mobile_thumb_text_chip("composer-mention-btn", "@", move || ment_open.get(),
+                .child(mobile_thumb_text_chip("composer-mention-btn", "@", move || {
+                    ment_open.get() || store.overlay.get() == Some(ActiveOverlay::MentionPicker)
+                },
                     move || SharedString::from(store.tr("mentionMember")),
-                    move || { ment_dis.set(None); insert_mention_trigger(store); }))
+                    move || {
+                        ment_dis.set(None);
+                        if store.overlay.get_untracked() == Some(ActiveOverlay::MentionPicker) {
+                            store.dismiss_mention_picker();
+                        } else {
+                            let init_q = inline_ment_memo.get_untracked().map(|(_, q)| q).unwrap_or_default();
+                            crate::mention_picker::open_mobile_mention_sheet(store, false, init_q);
+                        }
+                    }))
                 .child(mobile_thumb_icon_btn("composer-emoji-btn", I::Smile, 18.0, "emoji", store, move || {
                     store.emoji_target_message_id.set(None);
                     store.emoji_picker_for_thread.set(false);
@@ -2196,6 +2361,7 @@ comp_fns! {
                     .child(tide_icon(I::Plus, 17.0, move || [P::ink2(), P::accent()][store.composer_plus_menu_open.get() as usize]));
                 ui_pressable("composer-attach-btn", move || {
                     store.composer_emoji_open.set(false);
+                    store.composer_mention_manual_open.set(false);
                     slash_manual.set(false);
                     slash_open.set(false);
                     store.composer_plus_menu_open.set(!store.composer_plus_menu_open.get_untracked());
@@ -2211,6 +2377,7 @@ comp_fns! {
             } else {
                 ui_pressable("composer-attach-btn", move || {
                     store.composer_emoji_open.set(false);
+                    store.composer_mention_manual_open.set(false);
                     slash_manual.set(false);
                     slash_open.set(false);
                     store.composer_plus_menu_open.set(!store.composer_plus_menu_open.get_untracked());
@@ -2232,6 +2399,7 @@ comp_fns! {
             let slash_btn = ui_pressable("composer-slash-btn", move || {
                 store.composer_emoji_open.set(false);
                 store.composer_plus_menu_open.set(false);
+                store.composer_mention_manual_open.set(false);
                 if slash_open.get_untracked() {
                     slash_manual.set(false);
                     slash_open.set(false);
@@ -2269,11 +2437,28 @@ comp_fns! {
                     store.composer_plus_menu_open.set(false);
                     slash_manual.set(false);
                     slash_open.set(false);
-                    ment_dis.set(None);
-                    insert_mention_trigger(store);
+                    if ment_open.get_untracked() {
+                        if let Some((ap, _)) = inline_ment_memo.get_untracked() {
+                            ment_dis.set(Some(ap));
+                        }
+                        batch(|| {
+                            store.composer_mention_manual_open.set(false);
+                            store.mention_picker_query.set(String::new());
+                            store.mention_picker_online_only.set(false);
+                        });
+                    } else {
+                        ment_dis.set(None);
+                        ment_sel.set(0);
+                        batch(|| {
+                            store.mention_picker_query.set(String::new());
+                            store.mention_picker_online_only.set(false);
+                            store.composer_mention_manual_open.set(true);
+                        });
+                    }
                 }))
                 .child(desktop_icon_btn("composer-emoji-btn", I::Smile, "emoji", store, move || store.composer_emoji_open.get(), move || {
                     store.composer_plus_menu_open.set(false);
+                    store.composer_mention_manual_open.set(false);
                     slash_manual.set(false);
                     slash_open.set(false);
                     let next = !store.composer_emoji_open.get();
@@ -2314,7 +2499,7 @@ comp_fns! {
             view().test_id("mobile-composer-container").flex_shrink_0().w_full().bg(P::surface()).border_t_1().border_color(P::line()).px(px(12.0)).pt(px(8.0))
                 .pb(move || {
                     let kb = keyboard_height().0.max(0.0);
-                    let sb = store.viewport.get().chrome.safe_bottom.max(0.0);
+                    let sb = store.viewport_chrome_memo.get().safe_bottom.max(0.0);
                     px(if kb > 0.0 { kb + 8.0 } else { 10.0 + sb })
                 }).flex_col()
                 .child(slash_pop).child(ment_pop).child(banner).child(large_paste_banner).child(tray)

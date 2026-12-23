@@ -211,12 +211,23 @@ fn render_flat_island_row(
                 shadow(drawer_shadows(store)),
                 child(workspace_channel_sidebar_drawer(store))
             );
+            let rail_w_memo = computed(move || {
+                let c = store.viewport_chrome_memo.get();
+                let is_touch = store.viewport_flags_memo.get().is_touch;
+                if c.controls_side == oarchat_ui::WindowControlsSide::Leading {
+                    SidebarChromeLayout::MACOS_CENTERED_RAIL_WIDTH
+                } else if is_touch {
+                    SidebarChromeLayout::PAD_TOUCH_RAIL_WIDTH
+                } else {
+                    SidebarChromeLayout::BASE_ICON_RAIL_WIDTH
+                }
+            });
             st!(
                 view();
                 absolute,
                 top(px(0.0)),
                 bottom(px(0.0)),
-                left(move || px(SidebarChromeLayout::resolve(&store.viewport.get()).rail_width)),
+                left(move || px(rail_w_memo.get())),
                 right(px(0.0)),
                 py(px(8.0)),
                 pl(px(4.0)),
@@ -613,25 +624,33 @@ pub fn desktop_island_shell(store: ClientStore) -> View {
         bg(P::canvas()),
         flex_col,
         pt(move || {
-            let vp = store.viewport.get();
-            px(if vp.is_touch { vp.chrome.safe_top } else { 0.0 })
+            if store.viewport_flags_memo.get().is_touch {
+                px(store.viewport_chrome_memo.get().safe_top)
+            } else {
+                px(0.0)
+            }
         }),
         pb(move || {
-            let vp = store.viewport.get();
-            if vp.is_touch {
+            if store.viewport_flags_memo.get().is_touch {
                 let kb = keyboard_height().0.max(0.0);
-                px(kb.max(vp.chrome.safe_bottom))
+                px(kb.max(store.viewport_chrome_memo.get().safe_bottom))
             } else {
                 px(0.0)
             }
         }),
         pl(move || {
-            let vp = store.viewport.get();
-            px(if vp.is_touch { vp.chrome.safe_left } else { 0.0 })
+            if store.viewport_flags_memo.get().is_touch {
+                px(store.viewport_chrome_memo.get().safe_left)
+            } else {
+                px(0.0)
+            }
         }),
         pr(move || {
-            let vp = store.viewport.get();
-            px(if vp.is_touch { vp.chrome.safe_right } else { 0.0 })
+            if store.viewport_flags_memo.get().is_touch {
+                px(store.viewport_chrome_memo.get().safe_right)
+            } else {
+                px(0.0)
+            }
         }),
         child(posture_body),
         child(workspace_menu_overlay(store))

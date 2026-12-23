@@ -75,3 +75,93 @@ def_fmts!(
     format_local_short_datetime: "%-m/%-d %H:%M", "%b %-d %H:%M";
     format_local_date: "%Y年%-m月%-d日", "%b %-d, %Y";
 );
+
+/// Context-aware timestamp formatter for global search / command palette message hits.
+///
+/// Designed for mixed-date history lists so every hit immediately conveys both date and time
+/// in `tabular-nums`:
+/// - Today: `今天 13:42` / `Today 13:42`
+/// - Yesterday: `昨天 19:20` / `Yesterday 19:20`
+/// - Same calendar year: `12月18日 16:04` (desktop zh-CN) / `12/18 16:04` (mobile zh-CN) / `Dec 18 16:04` (en)
+/// - Prior year: `2025-12-18 16:04` (desktop zh-CN) / `2025-12-18` (mobile zh-CN) / `Dec 18, 2025 16:04` (desktop en) / `Dec 18, 2025` (mobile en)
+pub fn format_search_timestamp(
+    loc: Locale,
+    dt: DateTime<Utc>,
+    now: DateTime<Utc>,
+    compact: bool,
+) -> String {
+    let local_dt = dt.with_timezone(&Local);
+    let local_now = now.with_timezone(&Local);
+    let diff = (local_now.date_naive() - local_dt.date_naive()).num_days();
+    let same_year = local_dt.year() == local_now.year();
+    let hhmm = format_chat_time(dt);
+    match (loc, diff, same_year, compact) {
+        (Locale::ZhCn, 0, _, _) => format!("今天 {hhmm}"),
+        (Locale::ZhCn, 1, _, _) => format!("昨天 {hhmm}"),
+        (Locale::ZhCn, _, true, false) => {
+            format!("{}月{}日 {hhmm}", local_dt.month(), local_dt.day())
+        }
+        (Locale::ZhCn, _, true, true) => {
+            format!("{}/{} {hhmm}", local_dt.month(), local_dt.day())
+        }
+        (Locale::ZhCn, _, false, false) => local_dt.format("%Y-%m-%d %H:%M").to_string(),
+        (Locale::ZhCn, _, false, true) => local_dt.format("%Y-%m-%d").to_string(),
+        (Locale::En, 0, _, _) => format!("Today {hhmm}"),
+        (Locale::En, 1, _, _) => format!("Yesterday {hhmm}"),
+        (Locale::En, _, true, _) => local_dt.format("%b %-d %H:%M").to_string(),
+        (Locale::En, _, false, false) => local_dt.format("%b %-d, %Y %H:%M").to_string(),
+        (Locale::En, _, false, true) => local_dt.format("%b %-d, %Y").to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration;
+
+    #[test]
+    fn formats_search_timestamps_for_today_yesterday_same_year_and_prior_year() {
+        let now = Utc::now();
+        let today_zh = format_search_timestamp(Locale::ZhCn, now, now, false);
+        let today_en = format_search_timestamp(Locale::En, now, now, false);
+        assert!(today_zh.starts_with("今天 "), "got {today_zh}");
+        assert!(today_en.starts_with("Today "), "got {today_en}");
+
+        let yest = now - Duration::days(1);
+        let yest_zh = format_search_timestamp(Locale::ZhCn, yest, now, false);
+        let yest_en = format_search_timestamp(Locale::En, yest, now, false);
+        assert!(yest_zh.starts_with("昨天 "), "got {yest_zh}");
+        assert!(yest_en.starts_with("Yesterday "), "got {yest_en}");
+
+        // Prior year (400 days ago is guaranteed prior year regardless of current calendar date)
+        let old = now - Duration::days(400);
+        let old_year = old.with_timezone(&Local).year().to_string();
+        let old_zh_desk = format_search_timestamp(Locale::ZhCn, old, now, false);
+        let old_zh_mob = format_search_timestamp(Locale::ZhCn, old, now, true);
+        let old_en_desk = format_search_timestamp(Locale::En, old, now, false);
+        let old_en_mob = format_search_timestamp(Locale::En, old, now, true);
+        assert!(
+            old_zh_desk.starts_with(&old_year) && old_zh_desk.contains(':'),
+            "got {old_zh_desk}"
+        );
+        assert!(
+            old_zh_mob.starts_with(&old_year) && !old_zh_mob.contains(':'),
+            "got {old_zh_mob}"
+        );
+        assert!(
+            old_en_desk.contains(&old_year) && old_en_desk.contains(':'),
+            "got {old_en_desk}"
+        );
+        assert!(
+            old_en_mob.contains(&old_year) && !old_en_mob.contains(':'),
+            "got {old_en_mob}"
+        );
+        // Zero CJK in English outputs
+        for s in [today_en, yest_en, old_en_desk, old_en_mob] {
+            assert!(
+                !s.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+                "English search timestamp leaked CJK: {s}"
+            );
+        }
+    }
+}

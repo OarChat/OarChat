@@ -1415,9 +1415,9 @@ pub async fn channel_notification_preferences(
         .collect();
     if !direct_ids.is_empty() {
         let mut by_ch: HashMap<Uuid, Vec<ChannelParticipantDto>> = HashMap::new();
-        for r in q_all! { pool, "SELECT cm.channel_id, u.id, u.display_name, u.title, u.profile_version FROM channel_members cm JOIN users u ON u.id = cm.user_id WHERE cm.channel_id = ANY($1) ORDER BY u.display_name ASC", &direct_ids }?
+        for r in q_all! { pool, "SELECT cm.channel_id, u.id, u.display_name, u.avatar_file_id, u.title, u.profile_version FROM channel_members cm JOIN users u ON u.id = cm.user_id WHERE cm.channel_id = ANY($1) ORDER BY u.display_name ASC", &direct_ids }?
         {
-            by_ch.entry(r.get("channel_id")).or_default().push(from_row! { r => ChannelParticipantDto { id, display_name, title, profile_version; online = false, avatar_file_id = None, status = None } });
+            by_ch.entry(r.get("channel_id")).or_default().push(from_row! { r => ChannelParticipantDto { id, display_name, avatar_file_id, title, profile_version; online = false, status = None } });
         }
         for p in &mut prefs {
             if let Some(list) = by_ch.remove(&p.channel_id) {
@@ -2011,7 +2011,7 @@ async_fns! {
     pub fn user_credentials_and_email_for_change(pool: &PgPool, user_id: Uuid) -> ApiResult<Option<UserChangePasswordState>>
         => async { Ok(q_opt! { pool, "SELECT token_version, password_hash, email_verified, lower(email) AS email_lower, email_version FROM users WHERE id = $1 AND deactivated_at IS NULL", user_id }?.map(|r| from_row! { r => UserChangePasswordState { token_version, password_hash, email_verified, email_lower, email_version } })) };
     pub fn find_user_email_status(pool: &PgPool, user_id: Uuid) -> ApiResult<Option<UserEmailStatus>>
-        => async { Ok(q_opt! { pool, sqlx::AssertSqlSafe(format!("SELECT u.email, lower(u.email) AS email_lower, u.email_verified, (u.email_reset_blocked OR (u.email_version = 1 AND {LEGACY_GITHUB_ONLY_COND})) AS effective_email_reset_blocked, lower(u.recovery_email) AS recovery_email_lower FROM users u WHERE u.id = $1 AND u.deactivated_at IS NULL")), user_id }?.map(|r| from_row! { r => UserEmailStatus { email, email_lower, email_verified, email_reset_blocked: "effective_email_reset_blocked", recovery_email_lower } })) };
+        => async { Ok(q_opt! { pool, sqlx::AssertSqlSafe(format!("SELECT u.email, lower(u.email) AS email_lower, u.email_verified, (u.email_reset_blocked OR (u.email_version = 1 AND {LEGACY_GITHUB_ONLY_COND})) AS effective_email_reset_blocked, lower(u.recovery_email) AS recovery_email_lower FROM users u WHERE u.id = $1 AND u.deactivated_at IS NULL AND u.platform_deactivated_at IS NULL")), user_id }?.map(|r| from_row! { r => UserEmailStatus { email, email_lower, email_verified, email_reset_blocked: "effective_email_reset_blocked", recovery_email_lower } })) };
     #[allow(dead_code)]
     pub(crate) fn lock_active_user_credentials<'a>(tx: &mut Transaction<'a, Postgres>, user_id: Uuid) -> ApiResult<(i32, String)>
         => async { let st = lock_active_user_auth_state(tx, user_id).await?; Ok((st.token_version, st.password_hash)) };

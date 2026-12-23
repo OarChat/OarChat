@@ -1198,15 +1198,13 @@ pub async fn redeem_magic_link(
 }
 
 /// Allows an existing external guest to request a fresh 15-minute Magic Link.
-/// Always succeeds silently without leaking whether the email belongs to an active guest.
+/// Rejects invalid emails, non-guest emails, or disabled plans with actionable errors.
 pub async fn request_guest_magic_link(
     st: &AppState,
     req: &RequestMagicLinkRequest,
     app_base_url: &str,
 ) -> ApiResult<bool> {
-    let Ok(email) = normalize_email(&req.email) else {
-        return Ok(false);
-    };
+    let email = normalize_email(&req.email)?;
     let slug = req
         .workspace_slug
         .as_deref()
@@ -1235,7 +1233,10 @@ pub async fn request_guest_magic_link(
     .await?;
 
     let Some(row) = row else {
-        return Ok(false);
+        return Err(ApiError::bad_request(
+            "magic_link_guest_not_found",
+            "未找到该邮箱对应的有效外部访客邀请，请联系工作区管理员",
+        ));
     };
     let workspace_id: Uuid = row.get("workspace_id");
     let user_id: Uuid = row.get("user_id");
@@ -1247,7 +1248,10 @@ pub async fn request_guest_magic_link(
     let caps =
         ee::effective_workspace_capabilities_for_snap(&st.db, workspace_id, &snap, None).await?;
     if !caps.single_channel_guests {
-        return Ok(false);
+        return Err(ApiError::forbidden(
+            "guest_plan_required",
+            "外部访客免密登录需要 Cloud Team / Self-Hosted Pro 或更高方案",
+        ));
     }
 
     let mut tx = st.db.begin().await?;
@@ -1261,7 +1265,10 @@ pub async fn request_guest_magic_link(
     .fetch_all(&mut *tx)
     .await?;
     if ch_rows.is_empty() {
-        return Ok(false);
+        return Err(ApiError::bad_request(
+            "magic_link_guest_not_found",
+            "该访客账号暂无授权访问频道，请联系工作区管理员",
+        ));
     }
     let ch_ids: Vec<Uuid> = ch_rows.iter().map(|r| r.get("id")).collect();
     let ch_names: Vec<String> = ch_rows.iter().map(|r| r.get("name")).collect();
@@ -1301,8 +1308,14 @@ pub async fn request_guest_magic_link(
         max_pending,
     )
     .await?;
+    if !queued {
+        return Err(ApiError::bad_request(
+            "mail_queue_full",
+            "邮件投递队列暂时已满，请稍后重试",
+        ));
+    }
     tx.commit().await?;
-    Ok(queued)
+    Ok(true)
 }
 
 /// Returns true iff `viewer_id` is allowed to see workspace-level metadata (presence / profile)

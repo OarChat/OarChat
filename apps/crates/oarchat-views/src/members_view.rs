@@ -2619,7 +2619,7 @@ pub(crate) fn overlay_member_action_sheet(
             spec,
             vp,
             move || {
-                let c = store.viewport.get().chrome;
+                let c = store.viewport_chrome_memo.get();
                 (c.safe_left, c.safe_right, c.safe_bottom)
             },
             close,

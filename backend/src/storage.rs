@@ -665,7 +665,10 @@ storage_impl!(S3Storage {
         if r.status() == StatusCode::NOT_FOUND { Ok(false) } else { ensure_ok(r, "HEAD").map(|_| true) }
     };
     async fn head_object(&self, k: &str) -> Res<Option<HeadObjectInfo>> => {
-        let r = self.send(Method::HEAD, k, &[("x-amz-checksum-mode", "ENABLED")]).await?;
+        let mut r = self.send(Method::HEAD, k, &[("x-amz-checksum-mode", "ENABLED")]).await?;
+        if matches!(r.status(), StatusCode::BAD_REQUEST | StatusCode::NOT_IMPLEMENTED) {
+            r = self.send(Method::HEAD, k, &[]).await?;
+        }
         if r.status() == StatusCode::NOT_FOUND { return Ok(None); }
         let r = ensure_ok(r, "HEAD")?;
         let hdr = |n: &str| r.headers().get(n).and_then(|v| v.to_str().ok()).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
@@ -1359,5 +1362,62 @@ mod tests {
             S3Storage::from_config_for_env(mk_cfg("https://r2.example.com"), "production").is_ok(),
             "production active S3 builder accepts valid https public host"
         );
+    }
+
+    #[tokio::test]
+    async fn s3_head_object_retries_without_checksum_mode_on_400_and_501() {
+        for reject_status in [StatusCode::BAD_REQUEST, StatusCode::NOT_IMPLEMENTED] {
+            let head_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let attempts_c = head_attempts.clone();
+            let app = Router::new().route(
+                "/{bucket}/{key}",
+                axum::routing::head(move |headers: HeaderMap| {
+                    let attempts_c = attempts_c.clone();
+                    async move {
+                        attempts_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if headers.contains_key("x-amz-checksum-mode") {
+                            return reject_status.into_response();
+                        }
+                        (
+                            StatusCode::OK,
+                            [
+                                (axum::http::header::CONTENT_LENGTH, "12345"),
+                                (axum::http::header::CONTENT_TYPE, "binary/octet-stream"),
+                                (axum::http::header::ETAG, "\"etag-fallback\""),
+                            ],
+                        )
+                            .into_response()
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            let s3 = S3Storage::from_config(S3Config {
+                endpoint: format!("http://{addr}"),
+                bucket: "test-bucket".into(),
+                region: "us-east-1".into(),
+                access_key_id: "test-key".into(),
+                secret_access_key: "test-secret".into(),
+            })
+            .unwrap();
+
+            let info = s3
+                .head_object("video-clip-mp4")
+                .await
+                .expect("head_object should retry without x-amz-checksum-mode")
+                .expect("object should exist");
+            assert_eq!(info.size, 12345);
+            assert_eq!(info.content_type.as_deref(), Some("binary/octet-stream"));
+            assert_eq!(info.etag.as_deref(), Some("\"etag-fallback\""));
+            assert_eq!(
+                head_attempts.load(std::sync::atomic::Ordering::SeqCst),
+                2,
+                "should retry once without x-amz-checksum-mode for status {reject_status}"
+            );
+            server.abort();
+        }
     }
 }

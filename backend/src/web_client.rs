@@ -11,8 +11,8 @@ use std::sync::Arc;
 
 const WEB_SOURCE_FINGERPRINT_KEY: &str = "__source_fingerprint__";
 
-const WEB_CLIENT_CSP_PROD: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' blob: data: https:; media-src 'self' blob: https:; font-src 'self' data:; connect-src 'self' wss: https:; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'";
-const WEB_CLIENT_CSP_DEV: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' blob: data: http: https:; media-src 'self' blob: http: https:; font-src 'self' data:; connect-src 'self' ws: wss: http: https:; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'";
+const WEB_CLIENT_CSP_PROD: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' blob: data: https:; media-src 'self' blob: data: https:; font-src 'self' data:; connect-src 'self' wss: https:; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'";
+const WEB_CLIENT_CSP_DEV: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' blob: data: http: https:; media-src 'self' blob: data: http: https:; font-src 'self' data:; connect-src 'self' ws: wss: http: https:; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'";
 
 #[derive(Debug, Clone)]
 struct ValidatedAsset {
@@ -395,6 +395,7 @@ mod tests {
             .unwrap();
         assert!(csp.contains("script-src 'self' 'wasm-unsafe-eval'"));
         assert!(csp.contains("connect-src 'self' wss: https:"));
+        assert!(csp.contains("media-src 'self' blob: data: https:"));
         assert_eq!(
             idx.headers().get("x-robots-tag").unwrap(),
             "noindex, nofollow"

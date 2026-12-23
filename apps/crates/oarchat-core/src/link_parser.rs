@@ -19,6 +19,11 @@ pub enum ParsedOarChatLink {
         state: String,
         server_origin: Option<String>,
     },
+    OAuthError {
+        error: String,
+        state: Option<String>,
+        server_origin: Option<String>,
+    },
     MagicLink {
         token: String,
         server_origin: Option<String>,
@@ -157,10 +162,21 @@ fn parse_route(rest: &str, origin: Option<String>, unwrap: bool) -> Option<Parse
                 })
         }
         "oauth" => {
-            let (code, state) = (get("handoff").or_else(|| get("code"))?, get("state")?);
-            (safe_par(&code) && safe_par(&state)).then_some(ParsedOarChatLink::OAuthCallback {
-                code,
-                state,
+            if let (Some(code), Some(state)) =
+                (get("handoff").or_else(|| get("code")), get("state"))
+            {
+                return (safe_par(&code) && safe_par(&state)).then_some(
+                    ParsedOarChatLink::OAuthCallback {
+                        code,
+                        state,
+                        server_origin,
+                    },
+                );
+            }
+            let error = get("error")?;
+            safe_par(&error).then_some(ParsedOarChatLink::OAuthError {
+                error,
+                state: get("state").filter(|s| safe_par(s)),
                 server_origin,
             })
         }
@@ -474,6 +490,36 @@ mod tests {
                 checkout: None,
                 server_origin: Some("https://app.oarchat.com".into()),
             })
+        );
+        assert_eq!(
+            parse_oarchat_link(
+                "https://app.oarchat.com/#/oauth?error=oauth_exchange_failed&state=01950000-0000-7000-8000-000000000001&provider=google"
+            ),
+            Some(ParsedOarChatLink::OAuthError {
+                error: "oauth_exchange_failed".into(),
+                state: Some("01950000-0000-7000-8000-000000000001".into()),
+                server_origin: Some("https://app.oarchat.com".into()),
+            })
+        );
+        assert_eq!(
+            parse_oarchat_link("oarchat://oauth#error=access_denied&state=state_42"),
+            Some(ParsedOarChatLink::OAuthError {
+                error: "access_denied".into(),
+                state: Some("state_42".into()),
+                server_origin: None,
+            })
+        );
+        assert_eq!(
+            parse_oarchat_link("/#/oauth?error=oauth_exchange_failed"),
+            Some(ParsedOarChatLink::OAuthError {
+                error: "oauth_exchange_failed".into(),
+                state: None,
+                server_origin: None,
+            })
+        );
+        assert_eq!(
+            parse_oarchat_link("oarchat://oauth#error=../../bad&state=state_42"),
+            None
         );
     }
 }

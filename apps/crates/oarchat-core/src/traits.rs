@@ -95,6 +95,12 @@ pub trait LocalStore {
         Ok(!self.list_outbox()?.is_empty())
     }
     fn list_channel_messages(&self, channel_id: Uuid, limit: usize) -> CoreResult<Vec<MessageDto>>;
+    fn list_thread_replies(&self, _parent_id: Uuid, _limit: usize) -> CoreResult<Vec<MessageDto>> {
+        Ok(Vec::new())
+    }
+    fn checkpoint_wal(&self, _truncate: bool) -> CoreResult<()> {
+        Ok(())
+    }
     fn search_local_messages(&self, query: &str, limit: usize) -> CoreResult<Vec<MessageDto>>;
     fn prune_channel_messages(&self, _ch: Uuid, _keep: usize) -> CoreResult<usize> {
         Ok(0)

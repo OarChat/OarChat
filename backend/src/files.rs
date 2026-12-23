@@ -29,7 +29,7 @@ pub const DEFAULT_THUMBNAIL_MAX_DIM: u32 = 960;
 pub(crate) const THUMBNAIL_CLEANUP_INTENT_DELAY: StdDuration = StdDuration::from_secs(120);
 
 const FILE_COLS: &str = "id, workspace_id, uploader_id, object_key, name, mime, size, checksum, uploaded_at, presign_expires_at, upload_started_at, upload_lease, storage_backend, storage_endpoint, storage_bucket";
-const MIME_SPECS: &str = "image/png:png|image/jpeg:jpg,jpeg|image/gif:gif|image/webp:webp|image/bmp:bmp|image/tiff:tif,tiff|image/heic:heic|image/heif:heif|image/avif:avif|image/svg+xml:svg|image/x-icon:ico|image/vnd.adobe.photoshop:psd|application/postscript:ai,eps|audio/mpeg:mp3|audio/wav:wav|audio/mp4:m4a,m4r|audio/aac:aac|audio/ogg:ogg,oga,opus|audio/flac:flac|audio/x-ms-wma:wma|audio/aiff:aiff,aif|audio/amr:amr|video/mp4:mp4,m4v|video/quicktime:mov|video/webm:webm|video/x-matroska:mkv|video/x-msvideo:avi|video/x-ms-wmv:wmv|video/mpeg:mpg,mpeg|video/x-flv:flv|video/3gpp:3gp|application/pdf:pdf|application/rtf:rtf|application/epub+zip:epub|application/msword:doc|application/vnd.openxmlformats-officedocument.wordprocessingml.document:docx|application/vnd.ms-excel:xls|application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:xlsx|application/vnd.ms-powerpoint:ppt|application/vnd.openxmlformats-officedocument.presentationml.presentation:pptx|application/vnd.oasis.opendocument.text:odt|application/vnd.oasis.opendocument.spreadsheet:ods|application/vnd.oasis.opendocument.presentation:odp|application/vnd.apple.pages:pages|application/vnd.apple.numbers:numbers|application/vnd.apple.keynote:key|application/vnd.ms-works:wps|text/plain:txt,log,diff,patch,ini,cfg,conf,env,properties,dart,rs,go,py,java,kt,kts,swift,m,mm,c,cc,cpp,h,hpp,cs,rb,php,lua,r,scala,zig,nim,ex,exs,erl,hs,pl,vue,svelte,astro,graphql,gql,proto,prisma,tf,hcl,nix,gradle,cmake|text/markdown:md,markdown,mkd,mkdown|text/csv:csv|text/tab-separated-values:tsv|text/html:html,htm,xhtml|text/css:css,scss,sass,less|application/xml:xml,xsl,plist,rss|application/json:json,jsonc,json5,jsonl,ndjson|application/yaml:yaml,yml|application/toml:toml|text/javascript:js,jsx,mjs,cjs|text/typescript:ts,tsx|application/sql:sql|application/x-sh:sh,bash,zsh,fish,ps1|application/zip:zip|application/gzip:gz,tgz|application/x-tar:tar|application/x-7z-compressed:7z|application/vnd.rar:rar|application/x-bzip2:bz2|application/x-xz:xz|application/zstd:zst|application/x-apple-diskimage:dmg|application/vnd.android.package-archive:apk|font/ttf:ttf|font/otf:otf|font/woff:woff|font/woff2:woff2";
+const MIME_SPECS: &str = "image/png:png|image/jpeg:jpg,jpeg|image/gif:gif|image/webp:webp|image/bmp:bmp|image/tiff:tif,tiff|image/heic:heic|image/heif:heif|image/avif:avif|image/svg+xml:svg|image/x-icon:ico|image/vnd.adobe.photoshop:psd|application/postscript:ai,eps|audio/mpeg:mp3|audio/wav:wav|audio/mp4:m4a,m4r|audio/aac:aac|audio/ogg:ogg,oga,opus|audio/flac:flac|audio/x-ms-wma:wma|audio/aiff:aiff,aif|audio/amr:amr|video/mp4:mp4,m4v|video/quicktime:mov|video/webm:webm|video/x-matroska:mkv|video/x-msvideo:avi|video/x-ms-wmv:wmv|video/mpeg:mpg,mpeg|video/x-flv:flv|video/3gpp:3gp|video/3gpp2:3g2|video/mp2t:mts,m2ts|video/ogg:ogv|application/vnd.apple.mpegurl:m3u8|application/pdf:pdf|application/rtf:rtf|application/epub+zip:epub|application/msword:doc|application/vnd.openxmlformats-officedocument.wordprocessingml.document:docx|application/vnd.ms-excel:xls|application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:xlsx|application/vnd.ms-powerpoint:ppt|application/vnd.openxmlformats-officedocument.presentationml.presentation:pptx|application/vnd.oasis.opendocument.text:odt|application/vnd.oasis.opendocument.spreadsheet:ods|application/vnd.oasis.opendocument.presentation:odp|application/vnd.apple.pages:pages|application/vnd.apple.numbers:numbers|application/vnd.apple.keynote:key|application/vnd.ms-works:wps|text/plain:txt,log,diff,patch,ini,cfg,conf,env,properties,dart,rs,go,py,java,kt,kts,swift,m,mm,c,cc,cpp,h,hpp,cs,rb,php,lua,r,scala,zig,nim,ex,exs,erl,hs,pl,vue,svelte,astro,graphql,gql,proto,prisma,tf,hcl,nix,gradle,cmake|text/markdown:md,markdown,mkd,mkdown|text/csv:csv|text/tab-separated-values:tsv|text/html:html,htm,xhtml|text/css:css,scss,sass,less|application/xml:xml,xsl,plist,rss|application/json:json,jsonc,json5,jsonl,ndjson|application/yaml:yaml,yml|application/toml:toml|text/javascript:js,jsx,mjs,cjs|text/typescript:ts,tsx|application/sql:sql|application/x-sh:sh,bash,zsh,fish,ps1|application/zip:zip|application/gzip:gz,tgz|application/x-tar:tar|application/x-7z-compressed:7z|application/vnd.rar:rar|application/x-bzip2:bz2|application/x-xz:xz|application/zstd:zst|application/x-apple-diskimage:dmg|application/vnd.android.package-archive:apk|font/ttf:ttf|font/otf:otf|font/woff:woff|font/woff2:woff2";
 const SQL_RECONCILE: &str = "SELECT id, object_key, checksum, storage_backend, storage_endpoint, storage_bucket FROM files WHERE uploaded_at IS NULL AND upload_started_at IS NULL AND needs_upload_reconcile = true AND checksum <> '' ORDER BY created_at ASC";
 const SQL_DEF_WS: &str = "SELECT m.workspace_id FROM memberships m JOIN workspaces w ON w.id = m.workspace_id WHERE m.user_id = $1 AND m.deactivated_at IS NULL AND w.suspended_at IS NULL ORDER BY m.joined_at ASC LIMIT 1";
 const SQL_WS_MEM: &str = "SELECT 1 FROM memberships m JOIN workspaces w ON w.id = m.workspace_id WHERE m.workspace_id = $1 AND m.user_id = $2 AND m.deactivated_at IS NULL AND w.suspended_at IS NULL";
@@ -201,7 +201,7 @@ fns! {
         err_if! { raw.chars().any(char::is_control) => bad_err("file_type_unsupported", "不支持的文件类型"); }
         let base = raw.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
         match base.as_str() {
-            "" | "application/octet-stream" => Ok(infer_mime_from_filename(fname).into()),
+            "" | "application/octet-stream" | "binary/octet-stream" => Ok(infer_mime_from_filename(fname).into()),
             _ if is_valid_mime(&base) => Ok(base),
             _ => Err(bad_err("file_type_unsupported", "不支持的文件类型")),
         }
@@ -658,6 +658,35 @@ mod tests {
         assert_eq!(
             normalize_mime("application/octet-stream", "custom.unknownext").unwrap(),
             "application/octet-stream"
+        );
+        // Binary octet-stream from S3/COS/older browsers infers from filename; video formats & TypeScript stay distinct.
+        assert_eq!(
+            normalize_mime("binary/octet-stream", "clip.mp4").unwrap(),
+            "video/mp4"
+        );
+        assert_eq!(
+            normalize_mime("binary/octet-stream", "recording.mov").unwrap(),
+            "video/quicktime"
+        );
+        assert_eq!(
+            normalize_mime("binary/octet-stream", "capture.3g2").unwrap(),
+            "video/3gpp2"
+        );
+        assert_eq!(
+            normalize_mime("binary/octet-stream", "camcorder.mts").unwrap(),
+            "video/mp2t"
+        );
+        assert_eq!(
+            normalize_mime("binary/octet-stream", "bluray.m2ts").unwrap(),
+            "video/mp2t"
+        );
+        assert_eq!(
+            normalize_mime("binary/octet-stream", "clip.ogv").unwrap(),
+            "video/ogg"
+        );
+        assert_eq!(
+            normalize_mime("application/octet-stream", "app.ts").unwrap(),
+            "text/typescript"
         );
         // Extension blocking normalizes optional leading dot and does not false-positive on suffix substrings.
         let blocked = vec!["exe".to_string(), ".bat".to_string()];

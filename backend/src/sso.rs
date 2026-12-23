@@ -122,6 +122,7 @@ pub enum SsoCallbackOutcome {
         handoff_code: String,
         client_kind: String,
         workspace_slug: String,
+        return_origin: Option<String>,
     },
     DirectAuth(AuthResponse),
 }
@@ -955,10 +956,12 @@ fn normalize_handoff_params<'a>(
     ) {
         (true, Some("web")) => "web",
         (true, Some("native")) => "native",
+        (true, Some("mobile")) => "mobile",
         (true, None | Some("manual")) => "manual",
         (false, None | Some("api")) => "api",
         (false, Some("web")) => "web",
         (false, Some("native")) => "native",
+        (false, Some("mobile")) => "mobile",
         (false, Some("manual")) => "manual",
         _ => {
             return Err(ApiError::bad_request(
@@ -970,13 +973,29 @@ fn normalize_handoff_params<'a>(
     Ok((challenge, kind))
 }
 
+#[allow(dead_code)]
 pub async fn start_oidc_authorize(
     st: &AppState,
     ws_slug: &str,
     handoff_challenge: Option<&str>,
     client_kind: Option<&str>,
 ) -> ApiResult<(String, Uuid, String, String)> {
+    start_oidc_authorize_with_origin(st, ws_slug, handoff_challenge, client_kind, None).await
+}
+
+pub async fn start_oidc_authorize_with_origin(
+    st: &AppState,
+    ws_slug: &str,
+    handoff_challenge: Option<&str>,
+    client_kind: Option<&str>,
+    return_origin: Option<&str>,
+) -> ApiResult<(String, Uuid, String, String)> {
     let (challenge, kind) = normalize_handoff_params(handoff_challenge, client_kind)?;
+    let stored_return_origin = (kind == "web")
+        .then_some(return_origin)
+        .flatten()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let cfg = load_enabled_sso_workspace(st, ws_slug, "oidc").await?;
     let attempt_id = Uuid::new_v4();
     let state_token = rand_urlsafe(24);
@@ -989,8 +1008,8 @@ pub async fn start_oidc_authorize(
     sqlx::query(
         "INSERT INTO sso_auth_attempts
             (id, workspace_id, protocol, state_token, nonce, pkce_verifier, redirect_uri,
-             client_challenge, client_kind, expires_at)
-         VALUES ($1, $2, 'oidc', $3, $4, $5, $6, $7, $8, now() + interval '10 minutes')",
+             client_challenge, client_kind, return_origin, expires_at)
+         VALUES ($1, $2, 'oidc', $3, $4, $5, $6, $7, $8, $9, now() + interval '10 minutes')",
     )
     .bind(attempt_id)
     .bind(cfg.workspace_id)
@@ -1000,6 +1019,7 @@ pub async fn start_oidc_authorize(
     .bind(&callback_url)
     .bind(challenge)
     .bind(kind)
+    .bind(stored_return_origin)
     .execute(&st.db)
     .await?;
 
@@ -1071,7 +1091,7 @@ pub async fn complete_oidc_callback(
     let mut tx = st.db.begin().await?;
     let attempt = sqlx::query(
         "SELECT id, nonce, pkce_verifier, redirect_uri, client_challenge, client_kind,
-                expires_at, consumed_at
+                return_origin, expires_at, consumed_at
          FROM sso_auth_attempts
          WHERE workspace_id = $1 AND protocol = 'oidc' AND state_token = $2
          FOR UPDATE",
@@ -1098,6 +1118,7 @@ pub async fn complete_oidc_callback(
     let redirect_uri: String = attempt.get("redirect_uri");
     let client_challenge: Option<String> = attempt.get("client_challenge");
     let client_kind: String = attempt.get("client_kind");
+    let return_origin: Option<String> = attempt.get("return_origin");
 
     sqlx::query("UPDATE sso_auth_attempts SET consumed_at = now() WHERE id = $1")
         .bind(attempt_id)
@@ -1319,6 +1340,7 @@ pub async fn complete_oidc_callback(
             &cfg,
             attempt_id,
             &client_kind,
+            return_origin,
             &email,
             display_name.as_deref(),
         )
@@ -1374,13 +1396,29 @@ pub async fn saml_sp_metadata_xml(st: &AppState, ws_slug: &str) -> ApiResult<Str
     ))
 }
 
+#[allow(dead_code)]
 pub async fn start_saml_login(
     st: &AppState,
     ws_slug: &str,
     handoff_challenge: Option<&str>,
     client_kind: Option<&str>,
 ) -> ApiResult<(String, Uuid, String, String)> {
+    start_saml_login_with_origin(st, ws_slug, handoff_challenge, client_kind, None).await
+}
+
+pub async fn start_saml_login_with_origin(
+    st: &AppState,
+    ws_slug: &str,
+    handoff_challenge: Option<&str>,
+    client_kind: Option<&str>,
+    return_origin: Option<&str>,
+) -> ApiResult<(String, Uuid, String, String)> {
     let (challenge, kind) = normalize_handoff_params(handoff_challenge, client_kind)?;
+    let stored_return_origin = (kind == "web")
+        .then_some(return_origin)
+        .flatten()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let cfg = load_enabled_sso_workspace(st, ws_slug, "saml").await?;
     let attempt_id = Uuid::new_v4();
     let request_id = format!("_oar_{}", Uuid::new_v4().simple());
@@ -1396,8 +1434,8 @@ pub async fn start_saml_login(
     sqlx::query(
         "INSERT INTO sso_auth_attempts
             (id, workspace_id, protocol, state_token, saml_request_id, redirect_uri,
-             client_challenge, client_kind, expires_at)
-         VALUES ($1, $2, 'saml', $3, $4, $5, $6, $7, now() + interval '10 minutes')",
+             client_challenge, client_kind, return_origin, expires_at)
+         VALUES ($1, $2, 'saml', $3, $4, $5, $6, $7, $8, now() + interval '10 minutes')",
     )
     .bind(attempt_id)
     .bind(cfg.workspace_id)
@@ -1406,6 +1444,7 @@ pub async fn start_saml_login(
     .bind(&acs_url)
     .bind(challenge)
     .bind(kind)
+    .bind(stored_return_origin)
     .execute(&st.db)
     .await?;
 
@@ -1491,7 +1530,7 @@ pub async fn complete_saml_acs(
         )
     })?;
     let attempt = sqlx::query(
-        "SELECT id, state_token, client_challenge, client_kind, expires_at, consumed_at
+        "SELECT id, state_token, client_challenge, client_kind, return_origin, expires_at, consumed_at
          FROM sso_auth_attempts
          WHERE workspace_id = $1 AND protocol = 'saml' AND saml_request_id = $2
          FOR UPDATE",
@@ -1520,6 +1559,7 @@ pub async fn complete_saml_acs(
     let expected_state: String = attempt.get("state_token");
     let client_challenge: Option<String> = attempt.get("client_challenge");
     let client_kind: String = attempt.get("client_kind");
+    let return_origin: Option<String> = attempt.get("return_origin");
 
     // Verify RelayState against the originating AuthnRequest's CSRF state_token.
     // Mandatory whenever browser PKCE handoff is active, in deployed env, or whenever RelayState is supplied.
@@ -1575,6 +1615,7 @@ pub async fn complete_saml_acs(
             &cfg,
             attempt_id,
             &client_kind,
+            return_origin,
             &verified.email,
             verified.display_name.as_deref(),
         )
@@ -1599,6 +1640,7 @@ async fn issue_sso_handoff(
     cfg: &LoadedSsoWorkspace,
     attempt_id: Uuid,
     client_kind: &str,
+    return_origin: Option<String>,
     email_raw: &str,
     display_name_opt: Option<&str>,
 ) -> ApiResult<SsoCallbackOutcome> {
@@ -1637,6 +1679,7 @@ async fn issue_sso_handoff(
         handoff_code,
         client_kind: client_kind.to_string(),
         workspace_slug: cfg.slug.clone(),
+        return_origin,
     })
 }
 

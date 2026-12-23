@@ -35,8 +35,7 @@ use oarchat_markdown::{ALL_FORMATTING_MODES, MarkdownMode};
 use oarchat_protocol::Utf16Offset;
 use oarchat_theme::{OpsToastTone, TideFontFamilies, TideRadius as R};
 use oarchat_ui::{
-    TideAdaptivePalette as P, TideIcon as I, oarchat_tooltip, tide_icon, ui_col, ui_pressable,
-    ui_row, ui_txt,
+    TideAdaptivePalette as P, TideIcon as I, oarchat_tooltip, tide_icon, ui_pressable, ui_row,
 };
 use serde_json::{Value, json};
 use std::{
@@ -284,6 +283,15 @@ impl PluginSpec for OarChatComposerPlugin {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ComposerCaretSnap {
+    pub in_code_block: bool,
+    pub in_table: bool,
+    pub show_bubble: bool,
+    pub slash_query: Option<(usize, usize, String)>,
+    pub mention_query: Option<(usize, String)>,
+}
+
 #[derive(Clone)]
 pub struct ComposerRichHandle {
     pub editor_id: u64,
@@ -293,6 +301,12 @@ pub struct ComposerRichHandle {
     pub bridge: Arc<ComposerPluginBridge>,
     pub rev: Signal<u64>,
     pub last_synced_md: Signal<String>,
+    pub caret_snap: Memo<ComposerCaretSnap>,
+    pub in_code_block_memo: Memo<bool>,
+    pub in_table_memo: Memo<bool>,
+    pub show_bubble_memo: Memo<bool>,
+    pub slash_query_memo: Memo<Option<(usize, usize, String)>>,
+    pub mention_query_memo: Memo<Option<(usize, String)>>,
 }
 
 ce_fns! {
@@ -321,19 +335,46 @@ ce_fns! {
             }
             let session = EditorSession::new(EditorState::create(cfg).expect("initial composer EditorState must be valid"), NodeViews::new());
             let init_md = serialize_doc_to_markdown(session.state().doc());
-            Self { editor_id, session, commands, schema, bridge, rev: signal(0u64), last_synced_md: signal(init_md) }
+            let rev = signal(0u64);
+            let snap_sess = session.clone();
+            let caret_snap = computed(move || {
+                let _ = rev.get();
+                compute_caret_snap(&snap_sess.state())
+            });
+            let in_code_block_memo = computed(move || caret_snap.with(|s| s.in_code_block));
+            let in_table_memo = computed(move || caret_snap.with(|s| s.in_table));
+            let show_bubble_memo = computed(move || caret_snap.with(|s| s.show_bubble));
+            let slash_query_memo = computed(move || caret_snap.with(|s| s.slash_query.clone()));
+            let mention_query_memo = computed(move || caret_snap.with(|s| s.mention_query.clone()));
+            Self {
+                editor_id,
+                session,
+                commands,
+                schema,
+                bridge,
+                rev,
+                last_synced_md: signal(init_md),
+                caret_snap,
+                in_code_block_memo,
+                in_table_memo,
+                show_bubble_memo,
+                slash_query_memo,
+                mention_query_memo,
+            }
         };
         pub fn bump_rev(&self) => self.rev.set(self.rev.get_untracked().wrapping_add(1));
         pub fn to_markdown(&self) -> String => serialize_doc_to_markdown(self.session.state().doc());
         pub fn sync_to_store(&self, store: ClientStore) -> String => {
             let (md, sel) = (self.to_markdown(), self.selected_plain_text());
-            let prev = store.composer_draft.get_untracked();
+            let changed = store.composer_draft.with_untracked(|prev| prev != &md);
             batch(|| {
                 self.last_synced_md.set(md.clone());
-                if prev != md {
+                if changed {
                     if !store.composer_mentions.with_untracked(Vec::is_empty) {
-                        store.composer_mentions.update(|ms| {
-                            crate::composer::reconcile_draft_mentions_for_edit(&prev, &md, ms);
+                        store.composer_draft.with_untracked(|prev| {
+                            store.composer_mentions.update(|ms| {
+                                crate::composer::reconcile_draft_mentions_for_edit(prev, &md, ms);
+                            });
                         });
                     }
                     store.draft_dirty.replace(true);
@@ -393,41 +434,15 @@ ce_fns! {
             let _ = self.rev.get();
             self.mode_active_raw(mode)
         };
-        pub fn is_caret_in_code_block(&self) -> bool => {
-            let _ = self.rev.get();
-            is_in_node_type(&self.session.state(), "codeBlock")
-        };
-        fn caret_block_before(&self) -> Option<(usize, usize, String)> => {
-            let st = self.session.state();
-            let sel = st.selection();
-            if !sel.empty() || is_in_node_type(&st, "codeBlock") { return None; }
-            let head = sel.head();
-            let rp = st.doc().resolve(head).ok()?;
-            if !rp.parent().is_textblock() || rp.parent().ty().spec().code { return None; }
-            let bs = rp.start(rp.depth);
-            Some((bs, head, st.doc().text_between(bs, head, Some("\n"), Some("\u{FFFC}"))))
-        };
+        pub fn is_caret_in_code_block(&self) -> bool => self.in_code_block_memo.get();
         pub fn active_slash_query_at_caret(&self) -> Option<(usize, usize, String)> => {
-            let _ = self.rev.get();
-            let (bs, head, before) = self.caret_block_before()?;
-            let lsb = before.rfind('\u{FFFC}').map_or(0, |i| i + '\u{FFFC}'.len_utf8());
-            let q = before[lsb..].strip_prefix('/')?;
-            if q.contains('/') || q.chars().any(char::is_whitespace) || q.chars().count() > 24 { return None; }
-            Some((bs + before[..lsb].encode_utf16().count(), head, q.to_lowercase()))
+            self.slash_query_memo.get()
         };
         pub fn active_mention_at_caret(&self) -> Option<(usize, String)> => {
-            let _ = self.rev.get();
-            let (bs, _, before) = self.caret_block_before()?;
-            let (at_b, q) = active_mention_query(&before)?;
-            Some((bs + before[..at_b].encode_utf16().count(), q))
+            self.mention_query_memo.get()
         };
         pub fn should_show_bubble_menu(&self, is_compact: bool) -> bool => {
-            let _ = self.rev.get();
-            if is_compact { return false; }
-            let st = self.session.state();
-            let sel = st.selection();
-            !sel.empty() && !is_in_node_type(&st, "codeBlock")
-                && !st.doc().text_between(sel.from(), sel.to(), Some("\n"), None).trim().is_empty()
+            if is_compact { false } else { self.show_bubble_memo.get() }
         };
         pub fn apply_mode(&self, mode: MarkdownMode, store: ClientStore) => {
             if mode == MarkdownMode::Link {
@@ -451,10 +466,7 @@ ce_fns! {
             self.session.focus();
             self.sync_to_store(store);
         };
-        pub fn is_in_code_block(&self) -> bool => {
-            let _ = self.rev.get();
-            is_in_node_type(&self.session.state(), "codeBlock")
-        };
+        pub fn is_in_code_block(&self) -> bool => self.in_code_block_memo.get();
         pub fn active_code_block_language(&self) -> Option<String> => {
             let _ = self.rev.get();
             let st = self.session.state();
@@ -523,10 +535,7 @@ ce_fns! {
             }
             false
         };
-        pub fn is_in_table(&self) -> bool => {
-            let _ = self.rev.get();
-            is_in_node_type(&self.session.state(), "table")
-        };
+        pub fn is_in_table(&self) -> bool => self.in_table_memo.get();
         pub fn run_table_command(&self, cmd: &str, store: ClientStore) => {
             if self.run_named(cmd, json!({})) {
                 self.session.focus();
@@ -553,11 +562,16 @@ ce_fns! {
             let Ok(rp) = st.doc().resolve(head) else { return; };
             if !rp.parent().is_textblock() { return; }
             let before = st.doc().text_between(rp.start(rp.depth), head, Some("\n"), Some("\u{FFFC}"));
-            let Some((at_b, _)) = active_mention_query(&before) else { return; };
-            let rep_from = head.saturating_sub(before[at_b..].encode_utf16().count());
             let clean_label = crate::composer::sanitize_wysiwyg_mention_label(label);
             let mut tr = st.tr();
-            tr.insert_text(&format!("@{clean_label} "), Some(rep_from), Some(head));
+            if let Some((at_b, _)) = active_mention_query(&before) {
+                let rep_from = head.saturating_sub(before[at_b..].encode_utf16().count());
+                tr.insert_text(&format!("@{clean_label} "), Some(rep_from), Some(head));
+            } else {
+                let needs_sp = before.chars().next_back().is_some_and(|c| !c.is_whitespace() && !matches!(c, '(' | '[' | ',' | '\u{FF0C}'));
+                let text = if needs_sp { format!(" @{clean_label} ") } else { format!("@{clean_label} ") };
+                tr.insert_text(&text, Some(st.selection().from()), Some(head));
+            }
             tr.scroll_into_view();
             let _ = self.session.dispatch(tr);
             self.session.focus();
@@ -692,12 +706,17 @@ ce_fns! {
             let Ok(rp) = st.doc().resolve(head) else { return; };
             if !rp.parent().is_textblock() { return; }
             let before = st.doc().text_between(rp.start(rp.depth), head, Some("\n"), Some("\u{FFFC}"));
-            let Some((at_b, _)) = active_mention_query(&before) else { return; };
-            let rep_from = head.saturating_sub(before[at_b..].encode_utf16().count());
             let clean_label = crate::composer::sanitize_wysiwyg_mention_label(label);
             let ins = format!("@{clean_label}");
             let mut tr = st.tr();
-            tr.insert_text(&format!("{ins} "), Some(rep_from), Some(head));
+            if let Some((at_b, _)) = active_mention_query(&before) {
+                let rep_from = head.saturating_sub(before[at_b..].encode_utf16().count());
+                tr.insert_text(&format!("{ins} "), Some(rep_from), Some(head));
+            } else {
+                let needs_sp = before.chars().next_back().is_some_and(|c| !c.is_whitespace() && !matches!(c, '(' | '[' | ',' | '\u{FF0C}'));
+                let text = if needs_sp { format!(" {ins} ") } else { format!("{ins} ") };
+                tr.insert_text(&text, Some(st.selection().from()), Some(head));
+            }
             tr.scroll_into_view();
             let _ = self.session.dispatch(tr);
             self.session.focus();
@@ -773,6 +792,11 @@ ce_fns! {
             ComposerEditorAction::InsertBlock(k) => self.apply_block(k, store),
             ComposerEditorAction::InsertMentionTrigger => self.insert_mention_trigger(store),
             ComposerEditorAction::ApplyMention { label, member } => self.apply_mention(&label, member, store),
+            ComposerEditorAction::ApplyMentions(items) => {
+                for (label, member) in items {
+                    self.apply_mention(&label, member, store);
+                }
+            }
             ComposerEditorAction::InsertMemberMention { user_id, display_name, focus } => self.insert_member_mention(user_id, &display_name, focus, store),
         };
     }
@@ -859,6 +883,70 @@ ce_fns! {
         fn is_in_node_type(state: &EditorState, type_name: &str) -> bool => {
             let from = state.selection().resolved_from();
             (1..=from.depth).rev().any(|d| from.node(d).ty().name() == type_name)
+        };
+        fn compute_caret_snap(st: &EditorState) -> ComposerCaretSnap => {
+            let sel = st.selection();
+            let from_rp = sel.resolved_from();
+            let mut in_code_block = false;
+            let mut in_table = false;
+            for d in (1..=from_rp.depth).rev() {
+                match from_rp.node(d).ty().name() {
+                    "codeBlock" => in_code_block = true,
+                    "table" => in_table = true,
+                    _ => {}
+                }
+            }
+            let show_bubble = !sel.empty()
+                && !in_code_block
+                && !st.doc().text_between(sel.from(), sel.to(), Some("\n"), None).trim().is_empty();
+            let (mut slash_query, mut mention_query) = (None, None);
+            if sel.empty() && !in_code_block {
+                let head = sel.head();
+                if let Ok(rp) = st.doc().resolve(head) {
+                    let parent = rp.parent();
+                    if parent.is_textblock() && !parent.ty().spec().code {
+                        // Zero-allocation fast path: skip `doc.text_between` completely when the
+                        // active textblock contains neither `/` nor `@`.
+                        let mut has_slash = false;
+                        let mut has_at = false;
+                        for i in 0..parent.child_count() {
+                            if let Some(t) = parent.child(i).text() {
+                                if !has_slash && t.contains('/') { has_slash = true; }
+                                if !has_at && t.contains('@') { has_at = true; }
+                                if has_slash && has_at { break; }
+                            }
+                        }
+                        if has_slash || has_at {
+                            let bs = rp.start(rp.depth);
+                            let before = st.doc().text_between(bs, head, Some("\n"), Some("\u{FFFC}"));
+                            if has_slash {
+                                let lsb = before.rfind('\u{FFFC}').map_or(0, |i| i + '\u{FFFC}'.len_utf8());
+                                if let Some(q) = before[lsb..].strip_prefix('/')
+                                    && !q.contains('/')
+                                    && !q.chars().any(char::is_whitespace)
+                                    && q.chars().count() <= 24
+                                {
+                                    slash_query = Some((
+                                        bs + before[..lsb].encode_utf16().count(),
+                                        head,
+                                        q.to_lowercase(),
+                                    ));
+                                }
+                            }
+                            if has_at && let Some((at_b, q)) = active_mention_query(&before) {
+                                mention_query = Some((bs + before[..at_b].encode_utf16().count(), q));
+                            }
+                        }
+                    }
+                }
+            }
+            ComposerCaretSnap {
+                in_code_block,
+                in_table,
+                show_bubble,
+                slash_query,
+                mention_query,
+            }
         };
         fn is_mention_stop(c: char) -> bool => {
             c.is_whitespace() || matches!(c, ',' | '.' | ':' | ';' | '!' | '?' | ')' | ']' | '\u{FF0C}' | '\u{3002}' | '\u{3001}')
@@ -1165,7 +1253,10 @@ ce_fns! {
                 bs.slash_menu_open.store(slash_menu_open.get(), Ordering::Relaxed);
                 bs.emoji_open.store(store.composer_emoji_open.get(), Ordering::Relaxed);
                 bs.has_edit_or_quote.store(store.editing_message_id.get().is_some() || store.active_reply_target().is_some(), Ordering::Relaxed);
-                let mo = mh.active_mention_at_caret().is_some_and(|(p, _)| mention_dismissed_at.get() != Some(p));
+                let mo = store.composer_mention_manual_open.get()
+                    || mh
+                        .active_mention_at_caret()
+                        .is_some_and(|(p, _)| mention_dismissed_at.get() != Some(p));
                 bs.mention_menu_open.store(mo, Ordering::Relaxed);
             });
             let (bm, bh) = (handle.bridge.clone(), handle.clone());
@@ -1512,58 +1603,72 @@ ce_fns! {
             on_pick: Rc<dyn Fn(&MentionChoice)>,
         ) -> impl IntoElement => when(move || open.get(), move || {
             let pick_outer = on_pick.clone();
+            let profile = store.viewport.get_untracked();
+            if compact {
+                let q_memo = computed(move || {
+                    let (q, _) = memo.get()?;
+                    let res = crate::mention_picker::collect_mention_results(store, &q, false);
+                    (!res.is_empty()).then_some((q, res))
+                });
+                let pick_m = Rc::new(move |ch: &MentionChoice| {
+                    sel_idx.set(0);
+                    dis_at.set(None);
+                    store.trigger_haptic(nsh_core::Haptic::Selection);
+                    pick_outer(ch);
+                });
+                let expand_m = Rc::new(move |q: String| {
+                    dis_at.set(None);
+                    open.set(false);
+                    crate::mention_picker::open_mobile_mention_sheet(store, true, q);
+                });
+                return overlay().anchor(&anchor).placement(Placement::Top).align(Align::Start).offset(Points(6.0)).margin(Points(8.0))
+                    .child(crate::mention_picker::mobile_inline_mention_strip(
+                        store,
+                        profile,
+                        crate::mention_picker::DesktopMentionIds::COMPACT,
+                        q_memo,
+                        true,
+                        pick_m,
+                        expand_m,
+                    ));
+            }
+            let local_q = signal(memo.with_untracked(|m| m.as_ref().map(|(q, _)| q.clone()).unwrap_or_default()));
+            let local_online = signal(false);
+            effect(move || {
+                if let Some((q, _)) = memo.get()
+                    && local_q.get_untracked() != q
+                {
+                    local_q.set(q);
+                }
+            });
+            let pick_d = Rc::new(move |ch: &MentionChoice| {
+                sel_idx.set(0);
+                dis_at.set(None);
+                store.trigger_haptic(nsh_core::Haptic::Selection);
+                pick_outer(ch);
+            });
+            let dismiss_d = Rc::new(move || {
+                open.set(false);
+            });
             overlay().anchor(&anchor).placement(Placement::Top).align(Align::Start).offset(Points(6.0)).margin(Points(8.0))
-                .child(dynamic(move || {
-                    let Some((_, choices)) = memo.get() else { return view(); };
-                    if choices.is_empty() { return view(); }
-                    let (tot, mw) = (choices.len(), if compact { 256.0 } else { 264.0 });
-                    let menu = ui_col(2.0).test_id("compact-mention-popup").w(px(mw)).p(px(6.0)).rounded(px(11.0))
-                        .bg(P::menu_surface()).border_1().border_color(P::menu_border()).shadow_lg();
-                    choices.iter().cloned().enumerate().fold(menu, |col, (idx, ch)| {
-                        let (cc, pick_cb) = (ch.clone(), pick_outer.clone());
-                        let row_shell = |tid: &str, lead: View, body: View| {
-                            ui_pressable(tid, move || {
-                                sel_idx.set(0);
-                                dis_at.set(None);
-                                store.trigger_haptic(nsh_core::Haptic::Selection);
-                                pick_cb(&cc);
-                            }).w_full().min_h(px([36.0, 44.0][compact as usize])).px(px(8.0)).py(px(5.0)).rounded(px(7.0))
-                              .bg(move || [P::transparent(), P::subtle()][(sel_idx.get().min(tot.saturating_sub(1)) == idx) as usize])
-                              .hover(|st| st.bg(P::subtle())).flex_row().items_center().gap(px(8.0))
-                              .on_mouse_enter(move |_: &MouseEvent| { if sel_idx.get_untracked() != idx { sel_idx.set(idx); } })
-                              .child(lead).child(body)
-                        };
-                        match ch {
-                            MentionChoice::BroadcastAll { label, subtitle } => {
-                                let lead = view().flex_shrink_0().w(px(24.0)).h(px(24.0)).rounded(px(R::SM))
-                                    .bg(P::accent_soft()).border_1().border_color(P::accent_border())
-                                    .items_center().justify_center().child(tide_icon(I::At, 13.0, P::accent()));
-                                let body = ui_col(1.0).flex_1().min_w(px(0.0))
-                                    .child(ui_txt(format!("@{label}"), 12.5, FontWeight::SEMIBOLD, P::accent()).truncate())
-                                    .child(text(subtitle).truncate().text_size(px(11.0)).text_color(P::ink3()));
-                                col.child(row_shell("compact-mention-pick-all", lead, body))
-                            }
-                            MentionChoice::Member { id, display_name, title, status_label, avatar_url } => {
-                                let mut nr = ui_row(5.0).child(ui_txt(display_name.clone(), 12.5, FontWeight::SEMIBOLD, P::ink()).truncate());
-                                if !title.trim().is_empty() {
-                                    nr = nr.child(view().flex_shrink_0().max_w(px(96.0)).px(px(5.0)).py(px(1.0)).rounded(px(4.0)).bg(P::subtle())
-                                        .child(ui_txt(title, 10.0, FontWeight::MEDIUM, P::ink3()).truncate()));
-                                }
-                                let mut tc = ui_col(1.0).flex_1().min_w(px(0.0)).child(nr);
-                                if let Some(st) = status_label {
-                                    tc = tc.child(text(st).truncate().text_size(px(11.0)).text_color(P::ink3()));
-                                }
-                                let av = view().flex_shrink_0().child(crate::state::reactive_avatar(store, &display_name, avatar_url.as_deref(), 24.0, false, Some(id)));
-                                col.child(row_shell(&format!("compact-mention-pick-{id}"), av, tc))
-                            }
-                        }
-                    })
-                }))
+                .on_press_outside(move |_: &Point<Points>| open.set(false))
+                .on_cancel(move |_: &()| open.set(false))
+                .child(crate::mention_picker::desktop_mention_popover_surface(
+                    store,
+                    profile,
+                    crate::mention_picker::DesktopMentionIds::COMPACT,
+                    local_q,
+                    local_online,
+                    sel_idx,
+                    pick_d,
+                    dismiss_d,
+                ))
         });
         #[allow(clippy::too_many_arguments)]
         pub fn compact_markdown_editor(
             store: ClientStore, test_id: &'static str, handle: CompactEditorHandle, draft: Signal<String>, composing: Signal<bool>,
             placeholder: String, compact: bool, min_h: f32, max_h: f32,
+            paste_scope: Option<crate::state::ComposerScope>,
             on_submit: Rc<dyn Fn()>, on_escape: Option<Rc<dyn Fn()>>,
         ) -> View => {
             let ph_rich = placeholder.clone();
@@ -1781,7 +1886,24 @@ ce_fns! {
                             }
                         })
                         .on_paste(move |ev: &PasteEvent| {
-                            if !ev.too_large.is_empty() {
+                            if let Some(scope) = paste_scope {
+                                let pasted: Vec<crate::composer::PastedAttachmentInput<'_>> = ev
+                                    .files
+                                    .iter()
+                                    .map(|f| crate::composer::PastedAttachmentInput {
+                                        name: &f.name,
+                                        mime: &f.mime,
+                                        data: &f.data,
+                                    })
+                                    .collect();
+                                crate::composer::handle_pasted_attachments_for_scope(
+                                    store,
+                                    scope,
+                                    &pasted,
+                                    &ev.uris,
+                                    !ev.too_large.is_empty(),
+                                );
+                            } else if !ev.too_large.is_empty() {
                                 let lim = crate::billing_view::format_upload_limit_label(crate::state::MAX_UPLOAD_BYTES as i64);
                                 store.show_toast(store.tr_args("fileTooLarge", &[("limit", &lim)]), OpsToastTone::Warning);
                             }
@@ -1908,7 +2030,24 @@ ce_fns! {
                         }
                     })
                     .on_paste_files(move |ev: &RichEditorPastedFiles| {
-                        if !ev.too_large.is_empty() {
+                        if let Some(scope) = paste_scope {
+                            let pasted: Vec<crate::composer::PastedAttachmentInput<'_>> = ev
+                                .files
+                                .iter()
+                                .map(|f| crate::composer::PastedAttachmentInput {
+                                    name: &f.name,
+                                    mime: &f.mime,
+                                    data: &f.data,
+                                })
+                                .collect();
+                            crate::composer::handle_pasted_attachments_for_scope(
+                                store,
+                                scope,
+                                &pasted,
+                                &ev.uris,
+                                !ev.too_large.is_empty(),
+                            );
+                        } else if !ev.too_large.is_empty() {
                             let lim = crate::billing_view::format_upload_limit_label(crate::state::MAX_UPLOAD_BYTES as i64);
                             store.show_toast(store.tr_args("fileTooLarge", &[("limit", &lim)]), OpsToastTone::Warning);
                         }
@@ -1917,42 +2056,22 @@ ce_fns! {
             }))
         };
         fn handle_pasted_files(store: ClientStore, ev: &RichEditorPastedFiles) => {
-            use crate::live_api_ext::{AttachmentUploadTarget, PendingUploadCandidate};
-            if !ev.too_large.is_empty() {
-                let lim = crate::billing_view::format_upload_limit_label(crate::state::MAX_UPLOAD_BYTES as i64);
-                store.show_toast(store.tr_args("fileTooLarge", &[("limit", &lim)]), OpsToastTone::Warning);
-            }
-            if ev.files.is_empty() && ev.uris.is_empty() { return; }
-            if !store.is_live_connected_untracked() {
-                store.show_toast(store.tr("toastCannotUploadOffline"), OpsToastTone::Warning);
-                return;
-            }
-            let Some(target) = AttachmentUploadTarget::capture(store) else { return };
-            if !ev.files.is_empty() {
-                let cands: Vec<_> = ev.files.iter().map(|f| {
-                    let name = if f.name.trim().is_empty() {
-                        let mime = crate::media::normalize_upload_mime(&f.mime, "", &f.data);
-                        let ext = crate::media::extension_for_mime(&mime).unwrap_or("bin");
-                        format!("paste.{ext}")
-                    } else {
-                        f.name.clone()
-                    };
-                    if f.data.is_empty() {
-                        PendingUploadCandidate::Empty { name }
-                    } else if f.data.len() as u64 > crate::state::MAX_UPLOAD_BYTES {
-                        PendingUploadCandidate::TooLarge { name, limit_bytes: crate::state::MAX_UPLOAD_BYTES }
-                    } else {
-                        PendingUploadCandidate::Valid { name, mime: f.mime.clone(), bytes: f.data.clone() }
-                    }
-                }).collect();
-                crate::live_api_ext::ingest_composer_upload_candidates(store, target, cands);
-                return;
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            if !ev.uris.is_empty() {
-                let pairs: Vec<(String, String)> = ev.uris.iter().map(|u| (u.clone(), String::new())).collect();
-                crate::composer::request_confirm_local_file_uris(store, crate::state::ComposerScope::Main, &pairs);
-            }
+            let pasted: Vec<crate::composer::PastedAttachmentInput<'_>> = ev
+                .files
+                .iter()
+                .map(|f| crate::composer::PastedAttachmentInput {
+                    name: &f.name,
+                    mime: &f.mime,
+                    data: &f.data,
+                })
+                .collect();
+            crate::composer::handle_pasted_attachments_for_scope(
+                store,
+                crate::state::ComposerScope::Main,
+                &pasted,
+                &ev.uris,
+                !ev.too_large.is_empty(),
+            );
         };
     }
 }

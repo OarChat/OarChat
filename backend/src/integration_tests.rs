@@ -6324,6 +6324,208 @@ async fn v1_closure_memory_mode_webhooks_directory_group_dm_deactivation_and_oau
         "unexpected cancel redirect: {cancel_loc}"
     );
 
+    // 4c-mobile. Mobile in-app auth flow (`ASWebAuthenticationSession` / Chrome Custom Tabs):
+    // `client_kind=mobile` -> `/callback` returns 303 See Other to `oarchat://oauth#handoff=...&state=...`
+    // and cancelled mobile login returns 303 See Other to `oarchat://oauth#error=oauth_exchange_failed&state=...`.
+    let verifier_mobile = "mobile-pkce-verifier-rfc7636-chars-0123456789._~-ios-android";
+    let challenge_mobile = pkce_s256(verifier_mobile);
+    let mobile_authz: serde_json::Value = http
+        .get(format!(
+            "http://{addr}/v1/auth/oauth/google/authorize?handoff_challenge={challenge_mobile}&client_kind=mobile"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mobile_state = mobile_authz["state"].as_str().unwrap().to_string();
+    let mobile_url = reqwest::Url::parse(mobile_authz["authorize_url"].as_str().unwrap()).unwrap();
+    *expected_provider_challenge.lock().unwrap() = mobile_url
+        .query_pairs()
+        .find(|(k, _)| k == "code_challenge")
+        .map(|(_, v)| v.into_owned());
+    let mobile_cb = no_redirect_http
+        .get(format!(
+            "http://{addr}/v1/auth/oauth/google/callback?code=google-auth-code-123&state={mobile_state}"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mobile_cb.status(), 303);
+    let mobile_loc = mobile_cb
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .expect("mobile callback must include oarchat:// Location header");
+    assert!(
+        mobile_loc.starts_with("oarchat://oauth#handoff=")
+            && mobile_loc.ends_with(&format!("&state={mobile_state}")),
+        "unexpected mobile callback Location: {mobile_loc}"
+    );
+    let mobile_handoff = mobile_loc
+        .strip_prefix("oarchat://oauth#handoff=")
+        .unwrap()
+        .split('&')
+        .next()
+        .unwrap()
+        .to_string();
+    let mobile_exchange = http
+        .post(format!("http://{addr}/v1/auth/oauth/google/exchange"))
+        .json(&json!({
+            "code": mobile_handoff,
+            "state": mobile_state,
+            "verifier": verifier_mobile,
+            "platform": "ios",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mobile_exchange.status(), 200);
+
+    let mobile_cancel_authz: serde_json::Value = http
+        .get(format!(
+            "http://{addr}/v1/auth/oauth/google/authorize?handoff_challenge={challenge_mobile}&client_kind=mobile"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mobile_cancel_state = mobile_cancel_authz["state"].as_str().unwrap().to_string();
+    let mobile_cancel_cb = no_redirect_http
+        .get(format!(
+            "http://{addr}/v1/auth/oauth/google/callback?error=access_denied&state={mobile_cancel_state}"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mobile_cancel_cb.status(), 303);
+    assert_eq!(
+        mobile_cancel_cb
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok()),
+        Some(
+            format!("oarchat://oauth#error=oauth_exchange_failed&state={mobile_cancel_state}")
+                .as_str()
+        )
+    );
+
+    // 4c-native. Desktop `client_kind=native` callback auto-triggers `oarchat://` via CSP-safe meta refresh (zero JS).
+    let verifier_native = "native-pkce-verifier-rfc7636-chars-0123456789._~-desktop";
+    let challenge_native = pkce_s256(verifier_native);
+    let native_authz: serde_json::Value = http
+        .get(format!(
+            "http://{addr}/v1/auth/oauth/google/authorize?handoff_challenge={challenge_native}&client_kind=native"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let native_state = native_authz["state"].as_str().unwrap().to_string();
+    let native_url = reqwest::Url::parse(native_authz["authorize_url"].as_str().unwrap()).unwrap();
+    *expected_provider_challenge.lock().unwrap() = native_url
+        .query_pairs()
+        .find(|(k, _)| k == "code_challenge")
+        .map(|(_, v)| v.into_owned());
+    let native_cb_resp = no_redirect_http
+        .get(format!(
+            "http://{addr}/v1/auth/oauth/google/callback?code=google-auth-code-123&state={native_state}"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(native_cb_resp.status(), 200);
+    let native_cb_html = native_cb_resp.text().await.unwrap();
+    assert!(
+        native_cb_html
+            .contains(r#"<meta http-equiv="refresh" content="0;url=oarchat://oauth#handoff="#),
+        "native callback must include CSP-safe meta refresh to oarchat://: {native_cb_html}"
+    );
+    assert!(
+        !native_cb_html.contains("<script"),
+        "native callback HTML must not contain inline scripts"
+    );
+
+    // 4c-return-origin. Web flow preserves trusted Origin (e.g. localhost vs 127.0.0.1) and
+    // rejects untrusted attacker Origins without open redirect.
+    let verifier_ret = "return-origin-pkce-verifier-rfc7636-0123456789._~-trusted";
+    let challenge_ret = pkce_s256(verifier_ret);
+    let trusted_authz: serde_json::Value = http
+        .get(format!(
+            "http://{addr}/v1/auth/oauth/google/authorize?handoff_challenge={challenge_ret}&client_kind=web"
+        ))
+        .header("origin", "http://localhost:5173")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let trusted_state = trusted_authz["state"].as_str().unwrap().to_string();
+    let trusted_url =
+        reqwest::Url::parse(trusted_authz["authorize_url"].as_str().unwrap()).unwrap();
+    *expected_provider_challenge.lock().unwrap() = trusted_url
+        .query_pairs()
+        .find(|(k, _)| k == "code_challenge")
+        .map(|(_, v)| v.into_owned());
+    let trusted_cb = no_redirect_http
+        .get(format!(
+            "http://{addr}/v1/auth/oauth/google/callback?code=google-auth-code-123&state={trusted_state}"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(trusted_cb.status(), 303);
+    let trusted_loc = trusted_cb
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .unwrap();
+    assert!(
+        trusted_loc.starts_with("http://localhost:5173/#/oauth?handoff="),
+        "trusted Web return_origin must be preserved: {trusted_loc}"
+    );
+
+    let evil_authz: serde_json::Value = http
+        .get(format!(
+            "http://{addr}/v1/auth/oauth/google/authorize?handoff_challenge={challenge_ret}&client_kind=web"
+        ))
+        .header("origin", "https://evil.attacker.example")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let evil_state = evil_authz["state"].as_str().unwrap().to_string();
+    let evil_url = reqwest::Url::parse(evil_authz["authorize_url"].as_str().unwrap()).unwrap();
+    *expected_provider_challenge.lock().unwrap() = evil_url
+        .query_pairs()
+        .find(|(k, _)| k == "code_challenge")
+        .map(|(_, v)| v.into_owned());
+    let evil_cb = no_redirect_http
+        .get(format!(
+            "http://{addr}/v1/auth/oauth/google/callback?code=google-auth-code-123&state={evil_state}"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(evil_cb.status(), 303);
+    let evil_loc = evil_cb
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .unwrap();
+    assert!(
+        evil_loc.starts_with(&format!("http://{addr}/#/oauth?handoff=")),
+        "untrusted Origin must NEVER be used as OAuth redirect target: {evil_loc}"
+    );
+
     // 4d. 5 failed redeem attempts invalidate the OAuth attempt permanently.
     let verifier_lockout = "lockout-pkce-verifier-rfc7636-chars-0123456789._~-999999";
     let challenge_lockout = pkce_s256(verifier_lockout);
@@ -23795,4 +23997,698 @@ async fn cleared_dm_suppresses_ws_message_updated_for_cleared_root_and_old_threa
 
     server.abort();
     let _ = std::fs::remove_dir_all(&tmp_store_dir);
+}
+
+#[tokio::test]
+async fn auth_duplicate_registration_password_reset_and_magic_link_feedback() {
+    use tokio::net::TcpListener;
+
+    let test_db = crate::test_db::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let fx = setup(&pool, true).await;
+
+    let secret = "5d9fad840274762a0719b0d6974f16e50580234e0ea064759c4cc34d1ea1ec4f".to_string();
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let (hub, _) = tokio::sync::broadcast::channel(64);
+    let temp = tempfile::tempdir().unwrap();
+    let storage: std::sync::Arc<dyn crate::storage::Storage> =
+        std::sync::Arc::new(crate::storage::LocalStorage::new(temp.path().to_path_buf()));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = crate::state::AppState::with_optional_redis(
+        pool.clone(),
+        None,
+        secret,
+        hub,
+        storage,
+        format!("http://{addr}"),
+        false,
+        crate::oauth::OAuthConfig::default(),
+        shutdown_rx,
+    );
+    // Raise IP rate limits for this multi-scenario test while preserving per-email cooldown checks.
+    {
+        let mut snap = (**state.runtime.load()).clone();
+        snap.ratelimit.register_per_ip_min = 60;
+        snap.ratelimit.reset_mail_per_ip_min = 60;
+        state.runtime.store(std::sync::Arc::new(snap));
+    }
+    let app = crate::api::router(state.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await;
+    });
+    let http = reqwest::Client::new();
+
+    // 1. Register a legitimate user first via /v1/auth/register/code + /v1/auth/register.
+    let send_new = http
+        .post(format!("http://{addr}/v1/auth/register/code"))
+        .json(&json!({ "email": "already-reg@example.com" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(send_new.status(), 200);
+
+    // Immediate resend on unregistered email hits 60s cooldown cleanly.
+    let resend_too_fast = http
+        .post(format!("http://{addr}/v1/auth/register/code"))
+        .json(&json!({ "email": "already-reg@example.com" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resend_too_fast.status(), 400);
+    assert_eq!(
+        resend_too_fast.json::<serde_json::Value>().await.unwrap()["code"],
+        "verification_code_cooldown"
+    );
+
+    // Seed a known OTP and complete registration.
+    let otp =
+        crate::email_tokens::seed_register_otp_for_test(&pool, "already-reg@example.com").await;
+    let reg_ok = http
+        .post(format!("http://{addr}/v1/auth/register"))
+        .json(&json!({
+            "email": "already-reg@example.com",
+            "password": "StrongPassword123!",
+            "display_name": "Already Registered",
+            "verification_code": otp,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg_ok.status(), 201);
+
+    // 2. Requesting a register code for an already-registered email (case-insensitive)
+    //    MUST return 409 Conflict (`email_taken`) and NOT insert any OTP row or trigger fake cooldown.
+    sqlx::query(
+        "DELETE FROM registration_email_otps WHERE email_lower = 'already-reg@example.com'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    for attempt in 1..=2 {
+        let dup_code = http
+            .post(format!("http://{addr}/v1/auth/register/code"))
+            .json(&json!({ "email": "Already-Reg@Example.COM" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            dup_code.status(),
+            409,
+            "attempt {attempt}: already-registered email must return 409 Conflict"
+        );
+        let body: serde_json::Value = dup_code.json().await.unwrap();
+        assert_eq!(body["code"], "email_taken");
+    }
+    let otp_rows_after_dup: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM registration_email_otps WHERE email_lower = 'already-reg@example.com'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(otp_rows_after_dup, 0);
+
+    // 3. Submitting /v1/auth/register for an already-registered email (even with a pre-existing OTP)
+    //    MUST return 409 Conflict (`email_taken`), never `verification_code_invalid`.
+    let race_otp =
+        crate::email_tokens::seed_register_otp_for_test(&pool, "already-reg@example.com").await;
+    let dup_reg = http
+        .post(format!("http://{addr}/v1/auth/register"))
+        .json(&json!({
+            "email": "already-reg@example.com",
+            "password": "AnotherPassword123!",
+            "display_name": "Duplicate Attempt",
+            "verification_code": race_otp,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup_reg.status(), 409);
+    assert_eq!(
+        dup_reg.json::<serde_json::Value>().await.unwrap()["code"],
+        "email_taken"
+    );
+
+    // 4. Register OTP distinguishes wrong code vs max-attempts burned vs expired code.
+    let _fresh_otp =
+        crate::email_tokens::seed_register_otp_for_test(&pool, "otp-check@example.com").await;
+    for attempt in 1..=4 {
+        let bad_resp = http
+            .post(format!("http://{addr}/v1/auth/register"))
+            .json(&json!({
+                "email": "otp-check@example.com",
+                "password": "StrongPassword123!",
+                "display_name": "Otp Check",
+                "verification_code": "000000",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), 400);
+        let body: serde_json::Value = bad_resp.json().await.unwrap();
+        assert_eq!(
+            body["code"], "verification_code_invalid",
+            "attempt {attempt} expected verification_code_invalid"
+        );
+    }
+    let burned_resp = http
+        .post(format!("http://{addr}/v1/auth/register"))
+        .json(&json!({
+            "email": "otp-check@example.com",
+            "password": "StrongPassword123!",
+            "display_name": "Otp Check",
+            "verification_code": "000000",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(burned_resp.status(), 400);
+    assert_eq!(
+        burned_resp.json::<serde_json::Value>().await.unwrap()["code"],
+        "verification_code_expired"
+    );
+
+    let expired_otp =
+        crate::email_tokens::seed_register_otp_for_test(&pool, "otp-expired@example.com").await;
+    sqlx::query(
+        "UPDATE registration_email_otps SET expires_at = now() - interval '1 minute' WHERE email_lower = 'otp-expired@example.com'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let exp_resp = http
+        .post(format!("http://{addr}/v1/auth/register"))
+        .json(&json!({
+            "email": "otp-expired@example.com",
+            "password": "StrongPassword123!",
+            "display_name": "Otp Expired",
+            "verification_code": expired_otp,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exp_resp.status(), 400);
+    assert_eq!(
+        exp_resp.json::<serde_json::Value>().await.unwrap()["code"],
+        "verification_code_expired"
+    );
+
+    // 5. Password reset send rejects invalid, unregistered, deactivated, unverified-OAuth,
+    //    recovery-blocked emails and rapid resend instead of silently returning 200 OK.
+    let reset_bad_email = http
+        .post(format!("http://{addr}/v1/auth/password/reset/send"))
+        .json(&json!({ "email": "not-an-email" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reset_bad_email.status(), 400);
+    assert_eq!(
+        reset_bad_email.json::<serde_json::Value>().await.unwrap()["code"],
+        "invalid_email"
+    );
+
+    let reset_unreg = http
+        .post(format!("http://{addr}/v1/auth/password/reset/send"))
+        .json(&json!({ "email": "never-registered@example.com" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reset_unreg.status(), 400);
+    assert_eq!(
+        reset_unreg.json::<serde_json::Value>().await.unwrap()["code"],
+        "email_not_registered"
+    );
+
+    // Deactivated account
+    let mut tx = pool.begin().await.unwrap();
+    let deact_u = db::insert_user_in_tx(
+        &mut tx,
+        "deact-reset@example.com",
+        &crate::auth::hash_password("Pass123456!").unwrap(),
+        "Deact User",
+        true,
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE users SET deactivated_at = now() WHERE id = $1")
+        .bind(deact_u.id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    // Unverified OAuth-only account
+    let _unver_oauth = db::insert_user_in_tx(
+        &mut tx,
+        "unver-oauth@example.com",
+        "!oauth",
+        "Unver OAuth",
+        false,
+    )
+    .await
+    .unwrap();
+    // Recovery-blocked account
+    let blk_u = db::insert_user_in_tx(
+        &mut tx,
+        "blocked-reset@example.com",
+        &crate::auth::hash_password("Pass123456!").unwrap(),
+        "Blocked User",
+        true,
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE users SET email_reset_blocked = true WHERE id = $1")
+        .bind(blk_u.id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    // Deactivated email also cannot re-register!
+    let deact_reg_code = http
+        .post(format!("http://{addr}/v1/auth/register/code"))
+        .json(&json!({ "email": "deact-reset@example.com" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deact_reg_code.status(), 409);
+    assert_eq!(
+        deact_reg_code.json::<serde_json::Value>().await.unwrap()["code"],
+        "email_taken"
+    );
+
+    for (em, expected_code) in [
+        ("deact-reset@example.com", "account_deactivated"),
+        ("unver-oauth@example.com", "oauth_email_not_verified"),
+        ("blocked-reset@example.com", "recovery_email_required"),
+    ] {
+        let r = http
+            .post(format!("http://{addr}/v1/auth/password/reset/send"))
+            .json(&json!({ "email": em }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400, "reset send for {em}");
+        assert_eq!(
+            r.json::<serde_json::Value>().await.unwrap()["code"],
+            expected_code,
+            "reset send code for {em}"
+        );
+    }
+
+    // Active registered account succeeds once, then immediate resend hits 60s cooldown.
+    let reset_ok = http
+        .post(format!("http://{addr}/v1/auth/password/reset/send"))
+        .json(&json!({ "email": "already-reg@example.com" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reset_ok.status(), 200);
+    let reset_cd = http
+        .post(format!("http://{addr}/v1/auth/password/reset/send"))
+        .json(&json!({ "email": "already-reg@example.com" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reset_cd.status(), 400);
+    assert_eq!(
+        reset_cd.json::<serde_json::Value>().await.unwrap()["code"],
+        "verification_code_cooldown"
+    );
+
+    // 6. Magic link request rejects invalid email and non-guest emails explicitly.
+    let ml_bad = http
+        .post(format!("http://{addr}/v1/auth/magic-link/request"))
+        .json(&json!({ "email": "bad-email" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ml_bad.status(), 400);
+    assert_eq!(
+        ml_bad.json::<serde_json::Value>().await.unwrap()["code"],
+        "invalid_email"
+    );
+
+    let ml_unknown = http
+        .post(format!("http://{addr}/v1/auth/magic-link/request"))
+        .json(&json!({ "email": format!("{}@test.local", fx.user1) }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ml_unknown.status(), 400);
+    assert_eq!(
+        ml_unknown.json::<serde_json::Value>().await.unwrap()["code"],
+        "magic_link_guest_not_found"
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn s3_direct_upload_fallback_and_multi_format_photo_video_file_uploads_succeed() {
+    use axum::{
+        Router,
+        body::Bytes,
+        extract::{Path as AxPath, State},
+        http::{HeaderMap, StatusCode},
+        response::IntoResponse,
+        routing::put,
+    };
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    // Mock S3-compatible object store that simulates COS/OSS quirks:
+    // - Rejects `x-amz-checksum-mode: ENABLED` on HEAD with 501 Not Implemented
+    // - Returns `Content-Type: binary/octet-stream` on HEAD
+    type ObjMap = Arc<Mutex<HashMap<String, Vec<u8>>>>;
+    let s3_store: ObjMap = Arc::new(Mutex::new(HashMap::new()));
+    let s3_app = Router::new()
+        .route(
+            "/{bucket}/{key}",
+            put(
+                |State(map): State<ObjMap>,
+                 AxPath((bucket, key)): AxPath<(String, String)>,
+                 body: Bytes| async move {
+                    map.lock()
+                        .await
+                        .insert(format!("{bucket}/{key}"), body.to_vec());
+                    StatusCode::OK
+                },
+            )
+            .get(
+                |State(map): State<ObjMap>, AxPath((bucket, key)): AxPath<(String, String)>| async move {
+                    match map.lock().await.get(&format!("{bucket}/{key}")).cloned() {
+                        Some(b) => (StatusCode::OK, b).into_response(),
+                        None => StatusCode::NOT_FOUND.into_response(),
+                    }
+                },
+            )
+            .head(
+                |State(map): State<ObjMap>,
+                 AxPath((bucket, key)): AxPath<(String, String)>,
+                 headers: HeaderMap| async move {
+                    if headers.contains_key("x-amz-checksum-mode") {
+                        return StatusCode::NOT_IMPLEMENTED.into_response();
+                    }
+                    match map.lock().await.get(&format!("{bucket}/{key}")) {
+                        Some(b) => (
+                            StatusCode::OK,
+                            [
+                                (axum::http::header::CONTENT_LENGTH, b.len().to_string()),
+                                (
+                                    axum::http::header::CONTENT_TYPE,
+                                    "binary/octet-stream".to_string(),
+                                ),
+                                (axum::http::header::ETAG, "\"mock-etag\"".to_string()),
+                            ],
+                        )
+                            .into_response(),
+                        None => StatusCode::NOT_FOUND.into_response(),
+                    }
+                },
+            )
+            .delete(
+                |State(map): State<ObjMap>, AxPath((bucket, key)): AxPath<(String, String)>| async move {
+                    map.lock().await.remove(&format!("{bucket}/{key}"));
+                    StatusCode::NO_CONTENT
+                },
+            ),
+        )
+        .with_state(s3_store.clone());
+
+    let s3_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let s3_addr = s3_listener.local_addr().unwrap();
+    let s3_server = tokio::spawn(async move {
+        axum::serve(s3_listener, s3_app).await.unwrap();
+    });
+
+    let _test_db = crate::test_db::TestDb::new().await;
+    let pool = _test_db.pool.clone();
+    let fx = setup(&pool, true).await;
+    let storage: Arc<dyn crate::storage::Storage> = Arc::new(
+        crate::storage::S3Storage::from_config(crate::storage::S3Config {
+            endpoint: format!("http://{s3_addr}"),
+            bucket: "oarchat-test".into(),
+            region: "us-east-1".into(),
+            access_key_id: "test-key".into(),
+            secret_access_key: "test-secret".into(),
+        })
+        .unwrap(),
+    );
+    let (hub, _) = tokio::sync::broadcast::channel(32);
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let secret = "upload-fallback-test-secret-32chars!".to_string();
+    let state = crate::state::AppState::with_optional_redis(
+        pool.clone(),
+        None,
+        secret.clone(),
+        hub,
+        storage.clone(),
+        "http://127.0.0.1:8091".to_string(),
+        false,
+        crate::oauth::OAuthConfig::default(),
+        shutdown_rx,
+    );
+    let mut cfg = (**state.runtime.load()).clone();
+    cfg.storage.backend = "s3".into();
+    cfg.storage.endpoint = format!("http://{s3_addr}");
+    cfg.storage.bucket = "oarchat-test".into();
+    cfg.active_storage = Some(storage);
+    state.runtime.store(Arc::new(cfg));
+    let app = crate::api::router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let token = crate::auth::issue_token(&secret, fx.user1, 0).unwrap();
+    let http = reqwest::Client::new();
+
+    // 1. Simulate Web CORS failure on S3 direct upload: presign issues `direct_upload_url` +
+    //    `direct_upload_lease`, client skips direct PUT and falls back to `PUT /v1/files/{id}/content`
+    //    with a >300 KiB video payload (proving /content bypasses outer 256 KiB DefaultBodyLimit).
+    let mut large_mp4 = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2mp41".to_vec();
+    large_mp4.resize(320 * 1024, 0x5A);
+    let large_sha = files::checksum_hex(&large_mp4);
+    let p_video: serde_json::Value = http
+        .post(format!("http://{addr}/v1/files/presign"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "workspace_id": fx.workspace,
+            "name": "demo-clip.mp4",
+            "mime": "video/mp4",
+            "size": large_mp4.len() as i64,
+            "checksum": large_sha,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        p_video["direct_upload_url"].as_str().is_some(),
+        "S3 backend should return direct_upload_url"
+    );
+    assert!(
+        p_video["direct_upload_lease"].as_str().is_some(),
+        "S3 backend should return direct_upload_lease"
+    );
+    let video_id = p_video["file_id"].as_str().unwrap().to_string();
+
+    // Fallback PUT /v1/files/{id}/content supersedes the unused direct-upload lease cleanly.
+    let fb_put = http
+        .put(format!("http://{addr}/v1/files/{video_id}/content"))
+        .bearer_auth(&token)
+        .header("content-type", "video/mp4")
+        .body(large_mp4.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fb_put.status(), 200);
+    let fb_json: serde_json::Value = fb_put.json().await.unwrap();
+    assert_eq!(fb_json["ok"], true);
+    assert_eq!(fb_json["size"], large_mp4.len() as i64);
+    assert_eq!(fb_json["checksum"], large_sha);
+
+    // 2. Direct upload + /complete on S3 provider returning 501 on x-amz-checksum-mode +
+    //    `Content-Type: binary/octet-stream` must succeed cleanly.
+    let png_bytes = tiny_test_png_bytes();
+    let png_sha = files::checksum_hex(&png_bytes);
+    let p_png: serde_json::Value = http
+        .post(format!("http://{addr}/v1/files/presign"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "workspace_id": fx.workspace,
+            "name": "photo.png",
+            "mime": "image/png",
+            "size": png_bytes.len() as i64,
+            "checksum": png_sha,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let png_id = p_png["file_id"].as_str().unwrap().to_string();
+    let direct_url = p_png["direct_upload_url"].as_str().unwrap();
+    let direct_lease = p_png["direct_upload_lease"].as_str().unwrap();
+    let direct_put = http
+        .put(direct_url)
+        .header("content-type", "image/png")
+        .body(png_bytes.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(direct_put.status(), 200);
+    let complete_resp = http
+        .post(format!("http://{addr}/v1/files/{png_id}/complete"))
+        .bearer_auth(&token)
+        .json(&json!({ "lease": direct_lease }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(complete_resp.status(), 200);
+
+    // 3. Upload diverse formats (MOV, 3G2, MTS, PDF, binary/octet-stream, extensionless) via fallback
+    //    and attach all of them to a channel message, then download and verify exact bytes.
+    let mut attached_ids = vec![
+        (
+            video_id.clone(),
+            "demo-clip.mp4",
+            "video/mp4",
+            large_mp4.len() as i64,
+        ),
+        (
+            png_id.clone(),
+            "photo.png",
+            "image/png",
+            png_bytes.len() as i64,
+        ),
+    ];
+    for (fname, mime, expected_mime, payload) in [
+        (
+            "clip.mov",
+            "video/quicktime",
+            "video/quicktime",
+            b"\x00\x00\x00\x14ftypqt  movdata".to_vec(),
+        ),
+        (
+            "mobile.3g2",
+            "binary/octet-stream",
+            "video/3gpp2",
+            b"\x00\x00\x00\x14ftyp3g2a3g2data".to_vec(),
+        ),
+        (
+            "cam.mts",
+            "binary/octet-stream",
+            "video/mp2t",
+            vec![0x47u8; 376],
+        ),
+        (
+            "spec.pdf",
+            "application/pdf",
+            "application/pdf",
+            b"%PDF-1.7\nhello".to_vec(),
+        ),
+        (
+            "README",
+            "binary/octet-stream",
+            "application/octet-stream",
+            b"plain bytes".to_vec(),
+        ),
+    ] {
+        let sha = files::checksum_hex(&payload);
+        let p: serde_json::Value = http
+            .post(format!("http://{addr}/v1/files/presign"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "workspace_id": fx.workspace,
+                "name": fname,
+                "mime": mime,
+                "size": payload.len() as i64,
+                "checksum": sha,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let fid = p["file_id"].as_str().unwrap().to_string();
+        let put_r = http
+            .put(format!("http://{addr}/v1/files/{fid}/content"))
+            .bearer_auth(&token)
+            .header("content-type", expected_mime)
+            .body(payload.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put_r.status(), 200, "fallback upload failed for {fname}");
+        attached_ids.push((fid, fname, expected_mime, payload.len() as i64));
+    }
+
+    let attachments_json: Vec<serde_json::Value> = attached_ids
+        .iter()
+        .map(|(fid, name, mime, size)| {
+            json!({
+                "file_id": fid,
+                "name": name,
+                "mime": mime,
+                "size": size,
+            })
+        })
+        .collect();
+    let msg_resp = http
+        .post(format!("http://{addr}/v1/channels/{}/messages", fx.channel))
+        .bearer_auth(&token)
+        .json(&json!({
+            "client_msg_id": Uuid::new_v4(),
+            "text": "photos, videos, and files",
+            "attachments": attachments_json,
+        }))
+        .send()
+        .await
+        .unwrap();
+    let msg_status = msg_resp.status();
+    let msg_body: serde_json::Value = msg_resp.json().await.unwrap();
+    assert!(
+        msg_status.is_success(),
+        "expected 2xx message send, got {msg_status}: {msg_body}"
+    );
+    assert_eq!(
+        msg_body["body"]["attachments"]
+            .as_array()
+            .or_else(|| msg_body["message"]["body"]["attachments"].as_array())
+            .map(Vec::len),
+        Some(attached_ids.len()),
+        "unexpected message response payload: {msg_body}"
+    );
+
+    // Download the >300 KiB fallback-uploaded video back via `/v1/files/{id}` and confirm byte-for-byte integrity.
+    let dl_video = http
+        .get(format!("http://{addr}/v1/files/{video_id}"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl_video.status(), 200);
+    assert_eq!(
+        dl_video.bytes().await.unwrap().as_ref(),
+        large_mp4.as_slice()
+    );
+
+    server.abort();
+    s3_server.abort();
 }

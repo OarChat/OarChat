@@ -245,16 +245,42 @@ compact_items! {
             get_headers.push(("Range".into(), format!("bytes=0-{range_end}")));
         }
         // Always disable redirects on direct/external fetches as well as authenticated fetches (M4, L32).
-        let r = fetch(HttpRequest {
+        let r = match fetch(HttpRequest {
             method: "GET".into(),
-            url,
+            url: url.clone(),
             headers: get_headers,
             body: HttpBody::Empty,
             follow_redirects: false,
             cache,
         })
         .await
-        .map_err(|_| 0u16)?;
+        {
+            Ok(resp) => resp,
+            Err(_) => {
+                // On Web (`wasm32`), `Range` is not a CORS-safelisted request header and can
+                // trigger an `OPTIONS` preflight blocked by S3/R2/COS bucket CORS policies.
+                // Retry once as a CORS-simple `GET` without `Range` and still enforce `max_bytes`.
+                #[cfg(target_arch = "wasm32")]
+                if !has_bearer && max_bytes > 0 {
+                    fetch(HttpRequest {
+                        method: "GET".into(),
+                        url,
+                        headers: Vec::new(),
+                        body: HttpBody::Empty,
+                        follow_redirects: false,
+                        cache,
+                    })
+                    .await
+                    .map_err(|_| 0u16)?
+                } else {
+                    return Err(0u16);
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    return Err(0u16);
+                }
+            }
+        };
         if r.status() == 416
             && r.header("content-range")
                 .is_some_and(|cr| cr.trim().ends_with("/0"))
@@ -296,6 +322,49 @@ compact_items! {
         )
         .await
         .ok()
+    }
+    /// Bounded authenticated binary fetch with single-flight 401 token refresh & retry
+    /// so rotating access tokens never fail or poison image/avatar loads.
+    pub(crate) async fn fetch_authed_bytes_bounded_with_refresh(
+        store: ClientStore,
+        base_url: &str,
+        url: String,
+        cache: HttpCache,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, u16> {
+        let sgen = current_session_generation();
+        let expected_origin = crate::state::normalize_api_origin(base_url);
+        let sent = store.access_token.get_untracked();
+        let res = fetch_authed_bytes_bounded_with_status(
+            base_url,
+            url.clone(),
+            sent.clone(),
+            cache,
+            max_bytes,
+            false,
+        )
+        .await;
+        if res != Err(401) {
+            return res;
+        }
+        let Some(fresh) = resolve_401_token(store, sgen, &expected_origin, &sent).await else {
+            return Err(401);
+        };
+        if current_session_generation() != sgen
+            || crate::state::normalize_api_origin(&store.api_base_url.get_untracked())
+                != expected_origin
+        {
+            return Err(401);
+        }
+        fetch_authed_bytes_bounded_with_status(
+            base_url,
+            url,
+            Some(fresh),
+            cache,
+            max_bytes,
+            false,
+        )
+        .await
     }
     /// Fetch authenticated binary payload with automatic single-flight 401 token refresh and typed error decoding (M9, #25).
     async fn fetch_authed_bytes_with_refresh_res(
@@ -713,12 +782,103 @@ compact_items! {
             }
         });
     }
+    fn oauth_client_kind() -> &'static str {
+        #[cfg(target_arch = "wasm32")]
+        {
+            "web"
+        }
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        {
+            "mobile"
+        }
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        {
+            "native"
+        }
+    }
+
+    pub(crate) fn apply_oauth_exchange_error(store: ClientStore, err: &ApiClientError) {
+        let locale = store.locale.get_untracked();
+        let msg = if err.code == "email_taken" {
+            store.tr("errOAuthEmailLinkRequiresPassword")
+        } else {
+            err.localized(locale)
+        };
+        batch(|| {
+            store.pending_oauth_pkce.set(None);
+            store.auth_loading.set(false);
+            store.auth_status_banner.set(Some(msg.clone()));
+            store.auth_status_banner_is_error.set(true);
+            store.auth_status_banner_go_signin.set(false);
+            if matches!(
+                store.auth_stage.get_untracked(),
+                AuthStage::Register | AuthStage::Restoring
+            ) {
+                store.auth_register_step.set(1);
+                store.auth_register_code.set(String::new());
+                store.auth_stage.set(AuthStage::SignIn);
+            }
+        });
+        clear_session_oauth_pkce();
+        store.show_toast(msg, OpsToastTone::Error);
+    }
+
+    pub fn handle_oauth_error(store: ClientStore, error_code: String, state_opt: Option<String>) {
+        let should_clear = state_opt.as_deref().map(str::trim).is_none_or(|incoming| {
+            incoming.is_empty()
+                || store
+                    .pending_oauth_pkce
+                    .with_untracked(|p| p.as_ref().is_none_or(|(_, s, _)| s == incoming))
+        });
+        let code = error_code.trim().to_ascii_lowercase();
+        let is_cancel = matches!(code.as_str(), "access_denied" | "cancelled" | "canceled");
+        let err_msg = (!is_cancel).then(|| {
+            let localized = oarchat_i18n::api_error_text::api_error_text(
+                store.locale.get_untracked(),
+                &code,
+                None,
+            );
+            if localized.trim().is_empty() || localized == code {
+                store.tr("toastOAuthFailed")
+            } else {
+                localized
+            }
+        });
+        batch(|| {
+            if should_clear {
+                store.pending_oauth_pkce.set(None);
+            }
+            store.auth_loading.set(false);
+            if matches!(
+                store.auth_stage.get_untracked(),
+                AuthStage::Register | AuthStage::Restoring
+            ) {
+                store.auth_register_step.set(1);
+                store.auth_register_code.set(String::new());
+                store.auth_stage.set(AuthStage::SignIn);
+            }
+            if let Some(ref msg) = err_msg {
+                store.auth_status_banner.set(Some(msg.clone()));
+                store.auth_status_banner_is_error.set(true);
+                store.auth_status_banner_go_signin.set(false);
+            }
+        });
+        if should_clear {
+            clear_session_oauth_pkce();
+        }
+        if let Some(msg) = err_msg {
+            store.show_toast(msg, OpsToastTone::Error);
+        } else {
+            store.toast_info("toastOAuthCancelled");
+        }
+    }
+
     pub fn start_oauth_login(store: ClientStore, provider: String) {
         if store.auth_loading.get() { return; }
         let base_url = store.api_base_url.get();
         let verifier = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-        let kind = if cfg!(target_arch = "wasm32") { "web" } else { "native" };
+        let kind = oauth_client_kind();
         let invite_code = {
             let raw = store.join_invite_code_input.get();
             let t = raw.trim();
@@ -727,7 +887,12 @@ compact_items! {
                 _ => t.to_string(),
             })
         };
-        store.auth_loading.set(true);
+        batch(|| {
+            store.auth_status_banner.set(None);
+            store.auth_status_banner_is_error.set(false);
+            store.auth_status_banner_go_signin.set(false);
+            store.auth_loading.set(true);
+        });
         spawn_app(async move {
             let mut path = format!("/v1/auth/oauth/{}/authorize?handoff_challenge={challenge}&client_kind={kind}", url_encode(&provider));
             if let Some(c) = invite_code { path.push_str(&format!("&invite_code={}", url_encode(&c))); }
@@ -735,16 +900,18 @@ compact_items! {
                 Ok(resp) => {
                     if !is_allowed_oauth_authorize_url(&provider, &resp.authorize_url, &base_url) {
                         store.pending_oauth_pkce.set(None);
+                        clear_session_oauth_pkce();
                         store.auth_loading.set(false);
                         store.toast_err("toastOAuthFailed");
                         return;
                     }
                     store.pending_oauth_pkce.set(Some((provider.clone(), resp.state.to_string(), verifier.clone())));
                     persist_session_oauth_pkce(&provider, &resp.state.to_string(), &verifier);
-                    store.auth_loading.set(false);
-                    navigate_for_external_auth(resp.authorize_url.trim().to_string()).await;
+                    launch_external_auth_session(store, resp.authorize_url.trim().to_string(), false).await;
                 }
-                Err(e) => { store.auth_loading.set(false); toast_err(store, &e); }
+                Err(e) => {
+                    apply_oauth_exchange_error(store, &e);
+                }
             }
         });
     }
@@ -758,19 +925,39 @@ compact_items! {
             Uuid::parse_str(trimmed_state),
             pkce_slot.and_then(|(p, s, v)| (s == trimmed_state).then_some((p, v))),
         ) else {
-            store.pending_oauth_pkce.set(None);
+            let msg = store.tr("toastOAuthFailed");
+            batch(|| {
+                store.pending_oauth_pkce.set(None);
+                store.auth_loading.set(false);
+                store.auth_status_banner.set(Some(msg.clone()));
+                store.auth_status_banner_is_error.set(true);
+                store.auth_status_banner_go_signin.set(false);
+                if matches!(
+                    store.auth_stage.get_untracked(),
+                    AuthStage::Register | AuthStage::Restoring
+                ) {
+                    store.auth_register_step.set(1);
+                    store.auth_stage.set(AuthStage::SignIn);
+                }
+            });
             clear_session_oauth_pkce();
-            return store.toast_err("toastOAuthFailed");
+            store.show_toast(msg, OpsToastTone::Error);
+            return;
         };
         clear_session_oauth_pkce();
         let base_url = store.api_base_url.get();
-        store.auth_loading.set(true);
+        batch(|| {
+            store.auth_status_banner.set(None);
+            store.auth_status_banner_is_error.set(false);
+            store.auth_status_banner_go_signin.set(false);
+            store.auth_loading.set(true);
+        });
         store.toast_info("toastOAuthCompleting");
         spawn_app(async move {
             let req = OAuthExchangeRequest {
                 code, state: state_uuid, verifier,
-                device_name: Some("OarChat Pure Rust".into()),
-                platform: Some(if cfg!(target_arch = "wasm32") { "web" } else { "desktop" }.into()),
+                device_name: Some(client_device_name()),
+                platform: Some(client_platform_tag().into()),
             };
             let path = format!("/v1/auth/oauth/{}/exchange", url_encode(&provider));
             match api_request_typed::<AuthResponse>(&base_url, "POST", &path, None, to_val(&req)).await {
@@ -782,7 +969,9 @@ compact_items! {
                     hydrate_active_workspace(store);
                     start_live_websocket(store);
                 }
-                Err(e) => { store.auth_loading.set(false); toast_err(store, &e); }
+                Err(e) => {
+                    apply_oauth_exchange_error(store, &e);
+                }
             }
         });
     }
@@ -1013,11 +1202,68 @@ compact_items! {
         });
     }
     pub fn send_password_reset_code(store: ClientStore, email: String) {
-        let (base_url, req) = (store.api_base_url.get(), PasswordResetSendRequest { email: email.trim().to_string() });
+        if store.forgot_reset_sending.get_untracked()
+            || store.forgot_reset_busy.get_untracked()
+            || store.forgot_reset_cooldown_secs.get_untracked() > 0
+        {
+            return;
+        }
+        let trimmed = email.trim().to_string();
+        if trimmed.is_empty() {
+            let msg = store.tr("nshAuthNeedEmail");
+            batch(|| {
+                store.forgot_reset_feedback.set(Some((msg.clone(), true)));
+                store.forgot_reset_go_register.set(false);
+            });
+            store.show_toast(msg, OpsToastTone::Warning);
+            return;
+        }
+        if !crate::live_api::is_valid_lookup_email(&trimmed) {
+            let msg = store.tr("nshAuthNeedValidEmail");
+            batch(|| {
+                store.forgot_reset_feedback.set(Some((msg.clone(), true)));
+                store.forgot_reset_go_register.set(false);
+            });
+            store.show_toast(msg, OpsToastTone::Warning);
+            return;
+        }
+        if !store.live_mode.get_untracked() {
+            let msg = store.tr("nshAuthResetOfflineHint");
+            batch(|| {
+                store.forgot_reset_feedback.set(Some((msg.clone(), false)));
+                store.forgot_reset_go_register.set(false);
+            });
+            store.show_toast(msg, OpsToastTone::Info);
+            return;
+        }
+        let (base_url, req) = (store.api_base_url.get_untracked(), PasswordResetSendRequest { email: trimmed });
+        batch(|| {
+            store.forgot_reset_sending.set(true);
+            store.forgot_reset_feedback.set(None);
+            store.forgot_reset_go_register.set(false);
+        });
         spawn_app(async move {
             match api_request(&base_url, "POST", "/v1/auth/password/reset/send", None, to_val(&req)).await {
-                Ok(_) => store.toast_ok("toastPasswordResetCodeSent"),
-                Err(e) => toast_err(store, &e),
+                Ok(_) => {
+                    let msg = store.tr("toastPasswordResetCodeSent");
+                    batch(|| {
+                        store.forgot_reset_sending.set(false);
+                        store.forgot_reset_feedback.set(Some((msg.clone(), false)));
+                        store.forgot_reset_go_register.set(false);
+                    });
+                    start_countdown(store.forgot_reset_cooldown_secs, store.forgot_reset_cooldown_gen, 60);
+                    store.show_toast(msg, OpsToastTone::Success);
+                }
+                Err(e) => {
+                    let not_registered = e.code == "email_not_registered";
+                    let msg = e.localized(store.locale.get_untracked());
+                    batch(|| {
+                        store.forgot_reset_sending.set(false);
+                        store.forgot_reset_feedback.set(Some((msg.clone(), true)));
+                        store.forgot_reset_go_register.set(not_registered);
+                    });
+                    store.show_toast(msg, OpsToastTone::Error);
+                }
             }
         });
     }
@@ -1026,26 +1272,72 @@ compact_items! {
         submitted_token: &str,
         submitted_new_password: &str,
     ) {
-        if store.auth_reset_token.get_untracked() == submitted_token {
-            store.auth_reset_token.set(String::new());
-        }
-        if store.password_new_input.get_untracked() == submitted_new_password
-            && !store.overlay.with_untracked(|ov| matches!(ov, Some(ActiveOverlay::ChangePassword)))
-        {
-            store.password_new_input.set(String::new());
-        }
+        batch(|| {
+            store.forgot_reset_busy.set(false);
+            store.forgot_reset_feedback.set(None);
+            store.forgot_reset_go_register.set(false);
+            if store.auth_reset_token.get_untracked() == submitted_token {
+                store.auth_reset_token.set(String::new());
+            }
+            if store.password_new_input.get_untracked() == submitted_new_password
+                && !store.overlay.with_untracked(|ov| matches!(ov, Some(ActiveOverlay::ChangePassword)))
+            {
+                store.password_new_input.set(String::new());
+            }
+        });
         store.close_overlay_if(|ov| matches!(ov, ActiveOverlay::ForgotPassword));
         store.auth_stage.set(AuthStage::SignIn);
         store.toast_ok("toastPasswordResetSuccess");
     }
     pub fn confirm_password_reset(store: ClientStore, token: String, new_password: String) {
-        let submitted_token = token.clone();
+        if store.forgot_reset_busy.get_untracked() {
+            return;
+        }
+        let normalized_token = normalize_email_action_token(&token);
+        if normalized_token.is_empty() {
+            let msg = store.tr("nshAuthResetTokenRequired");
+            batch(|| {
+                store.forgot_reset_feedback.set(Some((msg.clone(), true)));
+                store.forgot_reset_go_register.set(false);
+            });
+            store.show_toast(msg, OpsToastTone::Warning);
+            return;
+        }
+        if new_password.chars().count() < 8 {
+            let msg = store.tr("nshAuthPasswordTooShort");
+            batch(|| {
+                store.forgot_reset_feedback.set(Some((msg.clone(), true)));
+                store.forgot_reset_go_register.set(false);
+            });
+            store.show_toast(msg, OpsToastTone::Warning);
+            return;
+        }
+        if !store.live_mode.get_untracked() {
+            let msg = store.tr("nshAuthResetOfflineHint");
+            store.forgot_reset_feedback.set(Some((msg.clone(), false)));
+            store.show_toast(msg, OpsToastTone::Info);
+            return;
+        }
+        let submitted_token = token;
         let submitted_new_password = new_password.clone();
-        let (base_url, req) = (store.api_base_url.get(), PasswordResetRequest { token: token.trim().to_string(), password: new_password });
+        let (base_url, req) = (store.api_base_url.get_untracked(), PasswordResetRequest { token: normalized_token, password: new_password });
+        batch(|| {
+            store.forgot_reset_busy.set(true);
+            store.forgot_reset_feedback.set(None);
+            store.forgot_reset_go_register.set(false);
+        });
         spawn_app(async move {
             match api_request(&base_url, "POST", "/v1/auth/password/reset", None, to_val(&req)).await {
                 Ok(_) => apply_confirmed_password_reset(store, &submitted_token, &submitted_new_password),
-                Err(e) => toast_err(store, &e),
+                Err(e) => {
+                    let msg = e.localized(store.locale.get_untracked());
+                    batch(|| {
+                        store.forgot_reset_busy.set(false);
+                        store.forgot_reset_feedback.set(Some((msg.clone(), true)));
+                        store.forgot_reset_go_register.set(false);
+                    });
+                    store.show_toast(msg, OpsToastTone::Error);
+                }
             }
         });
     }
@@ -1793,7 +2085,10 @@ compact_items! {
             ).await;
             if current_session_generation() != sgen || store.current_user_id.get_untracked() != me_id { return; }
             batch(|| {
-                if let Ok(resp) = pref_res { apply_fetched_prefs(store, &resp.data); }
+                if let Ok(resp) = pref_res {
+                    crate::local_cache::cache_user_preferences_json(resp.data.clone());
+                    apply_fetched_prefs(store, &resp.data);
+                }
                 if let Some(prefs) = ch_prefs_opt
                     && store.active_workspace_id.get_untracked() == ws_id
                     && !store.is_workspace_revoked_since(ws_id, req_seq)
@@ -2718,6 +3013,9 @@ compact_items! {
         });
         let list_upd = store.pinned_items.with_untracked(|cur| *cur != pinned_list);
         let meta_upd = store.pinned_meta.with_untracked(|cur| *cur != meta);
+        if list_upd {
+            crate::live_api::prefetch_messages_media(store, &pinned_list);
+        }
         batch(|| {
             if list_upd {
                 store.pinned_items.set(pinned_list.clone());
@@ -2788,6 +3086,7 @@ compact_items! {
             current_session_generation(),
             crate::local_cache::next_cache_op_seq(),
         );
+        crate::local_cache::hydrate_cached_channel_pinned(store, channel_id);
         let has_local = store
             .pinned_items
             .with_untracked(|items| items.iter().any(|m| m.channel_id == channel_id))
@@ -2812,6 +3111,7 @@ compact_items! {
             }
             match res {
                 Ok(dtos) => {
+                    crate::local_cache::cache_channel_pinned(channel_id, dtos.clone());
                     let (locale, now) = (store.locale.get_untracked(), Utc::now());
                     batch(|| {
                         apply_pinned_dtos_at(store, channel_id, dtos, locale, now, req_seq);
@@ -3902,6 +4202,18 @@ compact_items! {
         spawn_unfurl_worker(store, raw_url, sgen, wgen, cgen);
     }
 
+    pub(crate) fn unfurl_img_cache_key(remote_path: &str) -> String {
+        use sha2::{Digest as _, Sha256};
+        let digest = Sha256::digest(remote_path.as_bytes());
+        let mut hex = String::with_capacity(66);
+        hex.push_str("u_");
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        hex
+    }
+
     async fn fetch_and_decode_unfurl_image(
         store: ClientStore,
         base_url: &str,
@@ -3917,6 +4229,70 @@ compact_items! {
         };
         if !remote_path.starts_with('/') || remote_path.starts_with("//") {
             return UnfurlImageFetchOutcome::PermanentMiss;
+        }
+        let cache_key = unfurl_img_cache_key(remote_path);
+        let owner_uid = store.current_user_id.get_untracked();
+        let norm_origin = crate::state::normalize_api_origin(base_url);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(uid) = owner_uid
+            && !norm_origin.is_empty()
+        {
+            let engine_data_dir = capture_engine_data_dir();
+            let key_c = cache_key.clone();
+            let orig_c = norm_origin.clone();
+            if let Ok(Some((uri, img_bytes, probed))) = nsh_core::prelude::blocking(move || {
+                read_img_media_cache_with_root(
+                    engine_data_dir.as_deref(),
+                    uid,
+                    &orig_c,
+                    &key_c,
+                    "image/jpeg",
+                    true,
+                )
+            })
+            .await
+            {
+                if !valid() {
+                    return UnfurlImageFetchOutcome::TransientError;
+                }
+                return UnfurlImageFetchOutcome::Decoded(uri, probed, img_bytes);
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        if let Some(uid) = owner_uid
+            && !norm_origin.is_empty()
+            && let Some((bytes, cached_mime)) =
+                web_media_cache_read(uid, &norm_origin, &cache_key).await
+        {
+            if !valid() {
+                return UnfurlImageFetchOutcome::TransientError;
+            }
+            if !bytes.is_empty() && bytes.len() <= 2 * 1024 * 1024 {
+                let eff_mime = detect_safe_raster_image_mime(&bytes)
+                    .or_else(|| {
+                        cached_mime
+                            .as_deref()
+                            .filter(|m| m.starts_with("image/"))
+                            .and_then(|_| detect_safe_raster_image_mime(&bytes))
+                    });
+                if let Some(img_mime) = eff_mime {
+                    let img_bytes = bytes.len();
+                    let dims = crate::link_preview::probe_image_dimensions(&bytes);
+                    let u = match bytes_to_blob_object_url(img_mime, &bytes) {
+                        Some(blob) => Some(blob),
+                        None => Some(
+                            crate::media::bytes_to_data_uri_budgeted_wasm(img_mime, &bytes).await,
+                        ),
+                    };
+                    if let Some(uri) = u {
+                        if !valid() {
+                            crate::state::revoke_blob_url_if_needed(&uri);
+                            return UnfurlImageFetchOutcome::TransientError;
+                        }
+                        return UnfurlImageFetchOutcome::Decoded(uri, dims, img_bytes);
+                    }
+                }
+            }
         }
         let Some(bearer) = store.access_token.get_untracked() else {
             return UnfurlImageFetchOutcome::TransientError;
@@ -3951,15 +4327,36 @@ compact_items! {
         };
         let img_bytes = bytes.len();
         #[cfg(not(target_arch = "wasm32"))]
-        let (uri, probed) = nsh_core::prelude::blocking(move || {
-            let dims = crate::link_preview::probe_image_dimensions(&bytes);
-            let data_uri = crate::media::bytes_to_data_uri(img_mime, &bytes);
-            (data_uri, dims)
-        })
-        .await
-        .map_or((None, None), |(u, d)| (Some(u), d));
+        let (uri, probed) = {
+            let engine_data_dir = capture_engine_data_dir();
+            let key_c = cache_key.clone();
+            let orig_c = norm_origin.clone();
+            nsh_core::prelude::blocking(move || {
+                if let Some(uid) = owner_uid
+                    && !orig_c.is_empty()
+                {
+                    let _ = write_img_media_cache_with_root(
+                        engine_data_dir.as_deref(),
+                        uid,
+                        &orig_c,
+                        &key_c,
+                        &bytes,
+                    );
+                }
+                let dims = crate::link_preview::probe_image_dimensions(&bytes);
+                let data_uri = crate::media::bytes_to_data_uri(img_mime, &bytes);
+                (data_uri, dims)
+            })
+            .await
+            .map_or((None, None), |(u, d)| (Some(u), d))
+        };
         #[cfg(target_arch = "wasm32")]
         let (uri, probed) = {
+            if let Some(uid) = owner_uid
+                && !norm_origin.is_empty()
+            {
+                web_media_cache_write(uid, &norm_origin, &cache_key, img_mime, &bytes).await;
+            }
             let dims = crate::link_preview::probe_image_dimensions(&bytes);
             let u = match bytes_to_blob_object_url(img_mime, &bytes) {
                 Some(blob) => Some(blob),
@@ -4728,6 +5125,252 @@ compact_items! {
         });
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum DirectUploadOriginStatus {
+        Unknown,
+        Verified,
+        Failed(chrono::DateTime<Utc>),
+    }
+
+    const DIRECT_UPLOAD_FAILURE_TTL_SECS: i64 = 600;
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    const WASM_DIRECT_PROBE_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+    thread_local! {
+        static DIRECT_UPLOAD_ORIGIN_CACHE: RefCell<HashMap<(String, String, u16), DirectUploadOriginStatus>> =
+            RefCell::new(HashMap::new());
+    }
+
+    pub(crate) fn direct_upload_origin_key(url: &str) -> Option<(String, String, u16)> {
+        parse_scheme_host_port(url)
+    }
+
+    pub(crate) fn direct_upload_origin_status(
+        url: &str,
+        now: chrono::DateTime<Utc>,
+    ) -> DirectUploadOriginStatus {
+        let Some(key) = direct_upload_origin_key(url) else {
+            return DirectUploadOriginStatus::Unknown;
+        };
+        DIRECT_UPLOAD_ORIGIN_CACHE.with(|cache| match cache.borrow().get(&key).copied() {
+            Some(DirectUploadOriginStatus::Failed(at))
+                if (now - at).num_seconds() >= DIRECT_UPLOAD_FAILURE_TTL_SECS =>
+            {
+                DirectUploadOriginStatus::Unknown
+            }
+            Some(st) => st,
+            None => DirectUploadOriginStatus::Unknown,
+        })
+    }
+
+    fn note_direct_upload_origin(url: &str, status: DirectUploadOriginStatus) {
+        if let Some(key) = direct_upload_origin_key(url) {
+            DIRECT_UPLOAD_ORIGIN_CACHE.with(|cache| {
+                cache.borrow_mut().insert(key, status);
+            });
+        }
+    }
+
+    /// Decides whether to attempt direct-to-object-storage PUT for a presigned upload.
+    ///
+    /// - On `wasm32`, cross-origin S3/R2/COS PUT triggers a CORS preflight for custom
+    ///   `x-amz-checksum-sha256` headers. If a bucket has not configured CORS (default on
+    ///   self-hosted R2/COS/MinIO), probing a small/medium file (`<= 32 MiB`) seamlessly falls
+    ///   back to `/v1/files/{id}/content` and caches `Failed` for the session; large `> 32 MiB`
+    ///   files on unverified cross-origin buckets skip straight to same-origin fallback to avoid
+    ///   duplicating huge buffers in WASM linear memory.
+    /// - On native platforms (`ureq` streaming from `Arc<Vec<u8>>`), zero-copy fallback works
+    ///   for any file size up to 500 MiB, so direct PUT is attempted unless recently marked
+    ///   `Failed` for that storage origin.
+    pub(crate) fn should_attempt_direct_upload(
+        is_wasm: bool,
+        is_same_origin: bool,
+        status: DirectUploadOriginStatus,
+        byte_len: usize,
+    ) -> bool {
+        if matches!(status, DirectUploadOriginStatus::Failed(_)) {
+            return false;
+        }
+        if !is_wasm || is_same_origin {
+            return true;
+        }
+        match status {
+            DirectUploadOriginStatus::Verified => true,
+            DirectUploadOriginStatus::Unknown => byte_len <= WASM_DIRECT_PROBE_MAX_BYTES,
+            DirectUploadOriginStatus::Failed(_) => false,
+        }
+    }
+
+    pub(crate) fn should_fallback_after_direct_complete_error(err: &ApiClientError) -> bool {
+        err.status == 0
+            || err.status >= 500
+            || matches!(
+                err.code.as_str(),
+                "upload_incomplete" | "invalid_upload_metadata" | "network_error"
+            )
+    }
+
+    pub(crate) fn parse_upload_error_response(status: u16, body_text: &str) -> ApiClientError {
+        let parsed = serde_json::from_str::<Value>(body_text).ok();
+        let default_code = match status {
+            401 => "unauthorized",
+            403 => "forbidden",
+            404 => "not_found",
+            409 => "conflict",
+            413 => "file_too_large",
+            429 => "rate_limited",
+            503 => "upload_spool_full",
+            _ => "upload_incomplete",
+        };
+        let code = parsed
+            .as_ref()
+            .and_then(|v| v.get("code").or_else(|| v.get("error")).and_then(Value::as_str))
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(default_code)
+            .to_string();
+        let message = parsed
+            .as_ref()
+            .and_then(|v| v.get("message").and_then(Value::as_str))
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if parsed.is_some() {
+                    String::new()
+                } else {
+                    body_text.trim().chars().take(240).collect()
+                }
+            });
+        ApiClientError { status, code, message }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    struct ArcUploadReader {
+        data: std::sync::Arc<Vec<u8>>,
+        pos: usize,
+        expected_sgen: u64,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl std::io::Read for ArcUploadReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if current_session_generation() != self.expected_sgen {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "session_changed",
+                ));
+            }
+            if self.pos >= self.data.len() {
+                return Ok(0);
+            }
+            let remaining = self.data.len() - self.pos;
+            let n = remaining.min(buf.len()).min(64 * 1024);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    /// Streams a PUT upload directly from native Rust memory (`Arc<Vec<u8>>`) in 64 KiB chunks
+    /// via `ureq`, eliminating Android Java-heap OOM on large videos, macOS/iOS 60s `NSURLSession`
+    /// request timeouts, and duplicate memory copies when falling back from direct object storage
+    /// to `/v1/files/{id}/content`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn upload_bytes_streaming_native(
+        url: &str,
+        headers: &[(String, String)],
+        data: std::sync::Arc<Vec<u8>>,
+        allow_redirects: bool,
+        base_url: &str,
+        expected_sgen: u64,
+    ) -> Result<(u16, String), ApiClientError> {
+        let total_len = data.len() as u64;
+        // Backend `/content` spools and forwards to S3 before replying 200; scale response wait
+        // proportionally with payload size so large 100-500 MB videos never time out prematurely.
+        let recv_wait_secs = 120u64.saturating_add(total_len / (128 * 1024)).clamp(120, 1800);
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                    .build(),
+            )
+            .timeout_resolve(Some(Duration::from_secs(15)))
+            .timeout_connect(Some(Duration::from_secs(20)))
+            .timeout_send_request(Some(Duration::from_secs(20)))
+            .timeout_per_write(Some(Duration::from_secs(30)))
+            .timeout_recv_response(Some(Duration::from_secs(recv_wait_secs)))
+            .timeout_per_read(Some(Duration::from_secs(30)))
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .max_redirects_will_error(false)
+            .build()
+            .into();
+
+        let mut cur_url = url.to_string();
+        for _ in 0..=5 {
+            if current_session_generation() != expected_sgen {
+                return Err(ApiClientError {
+                    status: 0,
+                    code: "session_changed".into(),
+                    message: String::new(),
+                });
+            }
+            let mut req = agent.put(&cur_url);
+            let mut has_cl = false;
+            for (k, v) in headers {
+                if k.eq_ignore_ascii_case("content-length") {
+                    has_cl = true;
+                }
+                req = req.header(k.as_str(), v.as_str());
+            }
+            if !has_cl {
+                req = req.header("Content-Length", &total_len.to_string());
+            }
+            let reader = ArcUploadReader {
+                data: data.clone(),
+                pos: 0,
+                expected_sgen,
+            };
+            let mut r = req
+                .send(ureq::SendBody::from_owned_reader(reader))
+                .map_err(|e| ApiClientError {
+                    status: 0,
+                    code: if current_session_generation() != expected_sgen {
+                        "session_changed".into()
+                    } else {
+                        "network_error".into()
+                    },
+                    message: e.to_string(),
+                })?;
+            let st = r.status().as_u16();
+            if allow_redirects && matches!(st, 301 | 302 | 303 | 307 | 308) {
+                let Some(loc) = r
+                    .headers()
+                    .get("location")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.trim().to_string())
+                else {
+                    let txt = r.body_mut().read_to_string().unwrap_or_default();
+                    return Ok((st, txt));
+                };
+                if !is_allowed_external_url(&loc, base_url) {
+                    return Err(ApiClientError {
+                        status: 0,
+                        code: "untrusted_redirect".into(),
+                        message: String::new(),
+                    });
+                }
+                cur_url = loc;
+                continue;
+            }
+            let txt = r.body_mut().read_to_string().unwrap_or_default();
+            return Ok((st, txt));
+        }
+        Err(ApiClientError {
+            status: 0,
+            code: "network_error".into(),
+            message: "too many upload redirects".into(),
+        })
+    }
+
     async fn execute_3step_file_upload(
         store: ClientStore,
         filename: String,
@@ -4757,11 +5400,12 @@ compact_items! {
         let sgen = current_session_generation();
         on_phase(Phase::Preparing);
         let (size, base_url) = (bytes.len() as i64, store.api_base_url.get_untracked());
+        let expected_origin = crate::state::normalize_api_origin(&base_url);
         #[cfg(not(target_arch = "wasm32"))]
         let (bytes, checksum, dims) = match nsh_core::prelude::blocking(move || {
             let sum = crate::media::sha256_hex(&bytes);
             let d = crate::media::probe_image_dimensions(&bytes);
-            (bytes, sum, d)
+            (std::sync::Arc::new(bytes), sum, d)
         }).await {
             Ok(v) => v,
             Err(_) => return UploadStepOutcome::Failed(ApiClientError { status: 0, code: "upload_hash_failed".into(), message: String::new() }),
@@ -4797,88 +5441,286 @@ compact_items! {
         if !still_valid() { return UploadStepOutcome::AbortedStale; }
         let fid = presign.file_id;
         on_presigned(fid);
+        let fallback_url = resolve_backend_url(&base_url, presign.upload_url);
         let allowed_direct_url = presign
             .direct_upload_url
             .filter(|_| presign.direct_upload_lease.is_some())
             .map(|u| u.trim().to_string())
             .filter(|u| is_allowed_external_url(u, &base_url));
-        let is_direct = allowed_direct_url.is_some();
-        let target_url = allowed_direct_url
-            .unwrap_or_else(|| resolve_backend_url(&base_url, presign.upload_url));
-        if !is_direct && !is_same_api_origin(&base_url, &target_url) {
-            return UploadStepOutcome::Failed(ApiClientError { status: 0, code: "untrusted_origin".into(), message: String::new() });
-        }
-        let mut headers: Vec<(String, String)> = if is_direct {
-            presign.direct_upload_headers.unwrap_or_default().into_iter().collect()
-        } else {
-            Vec::new()
-        };
-        if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) { headers.push(("Content-Type".into(), mime)); }
-        if !is_direct {
-            let Some(tok) = store.access_token.get_untracked() else { return UploadStepOutcome::AbortedStale; };
-            headers.push(("Authorization".into(), format!("Bearer {tok}")));
-        }
-        let put_resp = match fetch(HttpRequest {
-            method: "PUT".into(), url: target_url, headers, body: HttpBody::Bytes(bytes), follow_redirects: is_direct, cache: HttpCache::NoStore,
-        }).await {
-            Ok(r) => r,
-            Err(e) => {
+        let now = Utc::now();
+        let direct_candidate = allowed_direct_url.filter(|u| {
+            let same_origin = is_same_api_origin(&base_url, u);
+            let status = direct_upload_origin_status(u, now);
+            should_attempt_direct_upload(cfg!(target_arch = "wasm32"), same_origin, status, bytes.len())
+        });
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let (Some(direct_url), Some(lease)) = (direct_candidate, presign.direct_upload_lease) {
+                let mut headers: Vec<(String, String)> = presign
+                    .direct_upload_headers
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect();
+                if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
+                    headers.push(("Content-Type".into(), mime.clone()));
+                }
+                let direct_u = direct_url.clone();
+                let base_c = base_url.clone();
+                let data_c = bytes.clone();
+                let direct_res = nsh_core::prelude::blocking(move || {
+                    upload_bytes_streaming_native(&direct_u, &headers, data_c, true, &base_c, sgen)
+                })
+                .await
+                .unwrap_or_else(|_| Err(ApiClientError { status: 0, code: "network_error".into(), message: String::new() }));
                 if !still_valid() {
-                    if !is_direct {
-                        schedule_orphan_file_delete(store, fid, sgen);
-                    }
                     return UploadStepOutcome::AbortedStale;
                 }
-                return UploadStepOutcome::Failed(ApiClientError { status: 0, code: "network_error".into(), message: e.to_string() });
-            }
-        };
-        let (put_status, put_text) = (put_resp.status(), put_resp.text());
-        if !(200..300).contains(&put_status) {
-            return if still_valid() {
-                UploadStepOutcome::Failed(ApiClientError { status: put_status, code: "upload_incomplete".into(), message: put_text })
-            } else {
-                UploadStepOutcome::AbortedStale
-            };
-        }
-        if is_direct && let Some(lease) = presign.direct_upload_lease {
-            if !still_valid() { return UploadStepOutcome::AbortedStale; }
-            on_phase(Phase::Finalizing);
-            let req = CompleteFileUploadRequest { lease, width: dims.map(|(w, _)| w), height: dims.map(|(_, h)| h) };
-            return match authed_request_typed::<CompleteFileUploadResponse>(store, "POST", &format!("/v1/files/{fid}/complete"), to_val(&req)).await {
-                Ok(done) if still_valid() => UploadStepOutcome::Completed(fid, done.thumbhash, dims),
-                Ok(_) => {
-                    schedule_orphan_file_delete(store, fid, sgen);
-                    UploadStepOutcome::AbortedStale
-                }
-                Err(e) => {
-                    if !still_valid() {
-                        if e.is_retryable() {
-                            schedule_orphan_file_delete(store, fid, sgen);
+                match direct_res {
+                    Ok((st, _)) if (200..300).contains(&st) => {
+                        on_phase(Phase::Finalizing);
+                        let req = CompleteFileUploadRequest { lease, width: dims.map(|(w, _)| w), height: dims.map(|(_, h)| h) };
+                        match authed_request_typed::<CompleteFileUploadResponse>(store, "POST", &format!("/v1/files/{fid}/complete"), to_val(&req)).await {
+                            Ok(done) if still_valid() => {
+                                note_direct_upload_origin(&direct_url, DirectUploadOriginStatus::Verified);
+                                return UploadStepOutcome::Completed(fid, done.thumbhash, dims);
+                            }
+                            Ok(_) => {
+                                schedule_orphan_file_delete(store, fid, sgen);
+                                return UploadStepOutcome::AbortedStale;
+                            }
+                            Err(e) if !still_valid() => {
+                                if e.is_retryable() {
+                                    schedule_orphan_file_delete(store, fid, sgen);
+                                }
+                                return UploadStepOutcome::AbortedStale;
+                            }
+                            Err(e) if should_fallback_after_direct_complete_error(&e) => {
+                                note_direct_upload_origin(&direct_url, DirectUploadOriginStatus::Failed(Utc::now()));
+                                on_phase(Phase::Uploading);
+                            }
+                            Err(e) => return UploadStepOutcome::Failed(e),
                         }
-                        UploadStepOutcome::AbortedStale
-                    } else {
-                        UploadStepOutcome::Failed(e)
+                    }
+                    _ => {
+                        // Direct S3/R2/COS PUT failed (network, TLS, CORS/proxy, or provider checksum
+                        // incompatibility): cache failure for this origin and seamlessly fall back
+                        // to same-origin `/v1/files/{id}/content` using the same `Arc<Vec<u8>>`.
+                        note_direct_upload_origin(&direct_url, DirectUploadOriginStatus::Failed(Utc::now()));
+                    }
+                }
+            }
+
+            if !is_same_api_origin(&base_url, &fallback_url) {
+                return UploadStepOutcome::Failed(ApiClientError { status: 0, code: "untrusted_origin".into(), message: String::new() });
+            }
+            let Some(mut active_tok) = store.access_token.get_untracked() else { return UploadStepOutcome::AbortedStale; };
+            let mut attempt = 0u8;
+            let (put_status, put_text) = loop {
+                let headers = vec![
+                    ("Content-Type".into(), mime.clone()),
+                    ("Authorization".into(), format!("Bearer {active_tok}")),
+                ];
+                let fb_u = fallback_url.clone();
+                let base_c = base_url.clone();
+                let data_c = bytes.clone();
+                let res = nsh_core::prelude::blocking(move || {
+                    upload_bytes_streaming_native(&fb_u, &headers, data_c, false, &base_c, sgen)
+                })
+                .await
+                .unwrap_or_else(|_| Err(ApiClientError { status: 0, code: "network_error".into(), message: String::new() }));
+                match res {
+                    Ok((401, _)) if attempt == 0 && still_valid() => {
+                        attempt = 1;
+                        let Some(fresh) = resolve_401_token(store, sgen, &expected_origin, &Some(active_tok)).await else {
+                            return if still_valid() {
+                                UploadStepOutcome::Failed(ApiClientError { status: 401, code: "unauthorized".into(), message: String::new() })
+                            } else {
+                                UploadStepOutcome::AbortedStale
+                            };
+                        };
+                        if !still_valid() {
+                            return UploadStepOutcome::AbortedStale;
+                        }
+                        active_tok = fresh;
+                    }
+                    Ok(v) => break v,
+                    Err(e) => {
+                        if !still_valid() {
+                            schedule_orphan_file_delete(store, fid, sgen);
+                            return UploadStepOutcome::AbortedStale;
+                        }
+                        return UploadStepOutcome::Failed(e);
                     }
                 }
             };
+            if !(200..300).contains(&put_status) {
+                return if still_valid() {
+                    UploadStepOutcome::Failed(parse_upload_error_response(put_status, &put_text))
+                } else {
+                    UploadStepOutcome::AbortedStale
+                };
+            }
+            if !still_valid() {
+                schedule_orphan_file_delete(store, fid, sgen);
+                return UploadStepOutcome::AbortedStale;
+            }
+            on_phase(Phase::Finalizing);
+            let thumbhash = if put_text.is_empty() { None } else {
+                nsh_core::prelude::blocking(move || serde_json::from_str::<CompleteFileUploadResponse>(&put_text).ok().and_then(|c| c.thumbhash)).await.ok().flatten()
+            };
+            if !still_valid() {
+                schedule_orphan_file_delete(store, fid, sgen);
+                return UploadStepOutcome::AbortedStale;
+            }
+            UploadStepOutcome::Completed(fid, thumbhash, dims)
         }
-        // Non-direct PUT succeeded with 2xx: backend already committed the uploaded file.
-        if !still_valid() {
-            schedule_orphan_file_delete(store, fid, sgen);
-            return UploadStepOutcome::AbortedStale;
-        }
-        on_phase(Phase::Finalizing);
-        #[cfg(not(target_arch = "wasm32"))]
-        let thumbhash = if put_text.is_empty() { None } else {
-            nsh_core::prelude::blocking(move || serde_json::from_str::<CompleteFileUploadResponse>(&put_text).ok().and_then(|c| c.thumbhash)).await.ok().flatten()
-        };
+
         #[cfg(target_arch = "wasm32")]
-        let thumbhash = serde_json::from_str::<CompleteFileUploadResponse>(&put_text).ok().and_then(|c| c.thumbhash);
-        if !still_valid() {
-            schedule_orphan_file_delete(store, fid, sgen);
-            return UploadStepOutcome::AbortedStale;
+        {
+            let mut remaining_bytes: Option<Vec<u8>> = Some(bytes);
+            if let (Some(direct_url), Some(lease)) = (direct_candidate, presign.direct_upload_lease) {
+                let mut headers: Vec<(String, String)> = presign
+                    .direct_upload_headers
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect();
+                if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
+                    headers.push(("Content-Type".into(), mime.clone()));
+                }
+                let direct_body = {
+                    let b = remaining_bytes.as_ref().unwrap();
+                    if b.len() <= WASM_DIRECT_PROBE_MAX_BYTES {
+                        b.clone()
+                    } else {
+                        remaining_bytes.take().unwrap()
+                    }
+                };
+                let direct_res = fetch(HttpRequest {
+                    method: "PUT".into(),
+                    url: direct_url.clone(),
+                    headers,
+                    body: HttpBody::Bytes(direct_body),
+                    follow_redirects: true,
+                    cache: HttpCache::NoStore,
+                })
+                .await;
+                if !still_valid() {
+                    return UploadStepOutcome::AbortedStale;
+                }
+                let direct_err = match direct_res {
+                    Ok(r) if (200..300).contains(&r.status()) => {
+                        on_phase(Phase::Finalizing);
+                        let req = CompleteFileUploadRequest { lease, width: dims.map(|(w, _)| w), height: dims.map(|(_, h)| h) };
+                        match authed_request_typed::<CompleteFileUploadResponse>(store, "POST", &format!("/v1/files/{fid}/complete"), to_val(&req)).await {
+                            Ok(done) if still_valid() => {
+                                note_direct_upload_origin(&direct_url, DirectUploadOriginStatus::Verified);
+                                return UploadStepOutcome::Completed(fid, done.thumbhash, dims);
+                            }
+                            Ok(_) => {
+                                schedule_orphan_file_delete(store, fid, sgen);
+                                return UploadStepOutcome::AbortedStale;
+                            }
+                            Err(e) if !still_valid() => {
+                                if e.is_retryable() {
+                                    schedule_orphan_file_delete(store, fid, sgen);
+                                }
+                                return UploadStepOutcome::AbortedStale;
+                            }
+                            Err(e) if should_fallback_after_direct_complete_error(&e) => {
+                                note_direct_upload_origin(&direct_url, DirectUploadOriginStatus::Failed(Utc::now()));
+                                on_phase(Phase::Uploading);
+                                Some(e)
+                            }
+                            Err(e) => return UploadStepOutcome::Failed(e),
+                        }
+                    }
+                    Ok(r) => {
+                        note_direct_upload_origin(&direct_url, DirectUploadOriginStatus::Failed(Utc::now()));
+                        Some(parse_upload_error_response(r.status(), &r.text()))
+                    }
+                    Err(e) => {
+                        note_direct_upload_origin(&direct_url, DirectUploadOriginStatus::Failed(Utc::now()));
+                        Some(ApiClientError { status: 0, code: "network_error".into(), message: e.to_string() })
+                    }
+                };
+                if remaining_bytes.is_none() {
+                    return UploadStepOutcome::Failed(direct_err.unwrap_or(ApiClientError {
+                        status: 0,
+                        code: "network_error".into(),
+                        message: String::new(),
+                    }));
+                }
+            }
+
+            let Some(upload_bytes) = remaining_bytes.take() else {
+                return UploadStepOutcome::Failed(ApiClientError { status: 0, code: "upload_incomplete".into(), message: String::new() });
+            };
+            if !is_same_api_origin(&base_url, &fallback_url) {
+                return UploadStepOutcome::Failed(ApiClientError { status: 0, code: "untrusted_origin".into(), message: String::new() });
+            }
+            let Some(mut active_tok) = store.access_token.get_untracked() else { return UploadStepOutcome::AbortedStale; };
+            let mut retry_copy = (upload_bytes.len() <= WASM_DIRECT_PROBE_MAX_BYTES).then(|| upload_bytes.clone());
+            let mut cur_body = Some(upload_bytes);
+            let (put_status, put_text) = loop {
+                let body = cur_body.take().unwrap_or_default();
+                let headers = vec![
+                    ("Content-Type".into(), mime.clone()),
+                    ("Authorization".into(), format!("Bearer {active_tok}")),
+                ];
+                match fetch(HttpRequest {
+                    method: "PUT".into(),
+                    url: fallback_url.clone(),
+                    headers,
+                    body: HttpBody::Bytes(body),
+                    follow_redirects: false,
+                    cache: HttpCache::NoStore,
+                })
+                .await
+                {
+                    Ok(r) if r.status() == 401 && retry_copy.is_some() && still_valid() => {
+                        let Some(fresh) = resolve_401_token(store, sgen, &expected_origin, &Some(active_tok)).await else {
+                            return if still_valid() {
+                                UploadStepOutcome::Failed(ApiClientError { status: 401, code: "unauthorized".into(), message: String::new() })
+                            } else {
+                                UploadStepOutcome::AbortedStale
+                            };
+                        };
+                        if !still_valid() {
+                            return UploadStepOutcome::AbortedStale;
+                        }
+                        active_tok = fresh;
+                        cur_body = retry_copy.take();
+                    }
+                    Ok(r) => break (r.status(), r.text()),
+                    Err(e) => {
+                        if !still_valid() {
+                            schedule_orphan_file_delete(store, fid, sgen);
+                            return UploadStepOutcome::AbortedStale;
+                        }
+                        return UploadStepOutcome::Failed(ApiClientError { status: 0, code: "network_error".into(), message: e.to_string() });
+                    }
+                }
+            };
+            if !(200..300).contains(&put_status) {
+                return if still_valid() {
+                    UploadStepOutcome::Failed(parse_upload_error_response(put_status, &put_text))
+                } else {
+                    UploadStepOutcome::AbortedStale
+                };
+            }
+            if !still_valid() {
+                schedule_orphan_file_delete(store, fid, sgen);
+                return UploadStepOutcome::AbortedStale;
+            }
+            on_phase(Phase::Finalizing);
+            let thumbhash = serde_json::from_str::<CompleteFileUploadResponse>(&put_text).ok().and_then(|c| c.thumbhash);
+            if !still_valid() {
+                schedule_orphan_file_delete(store, fid, sgen);
+                return UploadStepOutcome::AbortedStale;
+            }
+            UploadStepOutcome::Completed(fid, thumbhash, dims)
         }
-        UploadStepOutcome::Completed(fid, thumbhash, dims)
     }
 
     fn normalize_upload_filename_and_mime(raw_name: String, raw_mime: String, bytes: &[u8]) -> (String, String) {
@@ -4980,6 +5822,14 @@ compact_items! {
                         return;
                     }
                     if let Some(ref th) = thumbhash { crate::live_api::decode_thumbhash_async(store, fid, th.clone()); }
+                    if let Some(ref uploaded_bytes) = retry_buf {
+                        seed_uploaded_media_cache_async(
+                            store,
+                            fid,
+                            mime.clone(),
+                            std::sync::Arc::clone(uploaded_bytes),
+                        );
+                    }
                     if let Some((uri, len, variant)) = preview_pair {
                         store.insert_resolved_file_url_with_bytes(fid, variant, uri, len);
                     } else if crate::attachments::is_raster_image_attachment(&filename, &mime) {
@@ -5283,6 +6133,40 @@ compact_items! {
             }
         });
     }
+    async fn persist_uploaded_avatar_bytes(
+        store: ClientStore,
+        file_id: Uuid,
+        mime: &str,
+        bytes: Vec<u8>,
+    ) {
+        let Some(owner_uid) = store.current_user_id.get_untracked() else {
+            return;
+        };
+        let norm_origin = crate::state::normalize_api_origin(&store.api_base_url.get_untracked());
+        if norm_origin.is_empty() || bytes.is_empty() {
+            return;
+        }
+        let cache_key = file_img_cache_key(file_id, "thumbnail");
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = mime;
+            let engine_data_dir = capture_engine_data_dir();
+            let _ = nsh_core::prelude::blocking(move || {
+                let _ = write_img_media_cache_with_root(
+                    engine_data_dir.as_deref(),
+                    owner_uid,
+                    &norm_origin,
+                    &cache_key,
+                    &bytes,
+                );
+            })
+            .await;
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            web_media_cache_write(owner_uid, &norm_origin, &cache_key, mime, &bytes).await;
+        }
+    }
     pub fn apply_preset_avatar(store: ClientStore, preset_id: String) {
         let Some(preset) = oarchat_theme::preset_avatar_by_id(&preset_id) else { return };
         if store.avatar_picker_busy.get_untracked() { return; }
@@ -5333,6 +6217,7 @@ compact_items! {
                 if let Some((ref uri, _, _)) = preview { crate::state::revoke_blob_url_if_needed(uri.as_str()); }
                 return;
             }
+            let png_for_cache = png_bytes.clone();
             match execute_3step_file_upload(store, file_name, "image/png".into(), png_bytes, target_ws_id, Some("avatar".into()), avatar_valid).await {
                 UploadStepOutcome::Completed(fid, _, _) => {
                     if !avatar_valid() {
@@ -5340,7 +6225,11 @@ compact_items! {
                         if let Some((ref uri, _, _)) = preview { crate::state::revoke_blob_url_if_needed(uri.as_str()); }
                         return;
                     }
-                    if let Some((uri, len, variant)) = preview { store.insert_resolved_file_url_with_bytes(fid, variant, uri, len); }
+                    if let Some((uri, len, variant)) = preview {
+                        store.insert_resolved_avatar_url_with_bytes(fid, uri.clone(), len);
+                        store.insert_resolved_file_url_with_bytes(fid, variant, uri, len);
+                    }
+                    persist_uploaded_avatar_bytes(store, fid, "image/png", png_for_cache).await;
                     let prev_preset = store.current_avatar_preset.get_untracked();
                     let prev_preset_fid = store.current_avatar_preset_file_id.get_untracked();
                     batch(|| {
@@ -5433,6 +6322,7 @@ compact_items! {
                 if let Some((ref uri, _, _)) = preview { crate::state::revoke_blob_url_if_needed(uri.as_str()); }
                 return;
             }
+            let bytes_for_cache = final_bytes.clone();
             match execute_3step_file_upload(store, upload_name, final_mime, final_bytes, target_ws_id, Some("avatar".into()), avatar_valid).await {
                 UploadStepOutcome::Completed(fid, _, _) => {
                     if !avatar_valid() {
@@ -5440,7 +6330,11 @@ compact_items! {
                         if let Some((ref uri, _, _)) = preview { crate::state::revoke_blob_url_if_needed(uri.as_str()); }
                         return;
                     }
-                    if let Some((uri, len, variant)) = preview { store.insert_resolved_file_url_with_bytes(fid, variant, uri, len); }
+                    if let Some((uri, len, variant)) = preview {
+                        store.insert_resolved_avatar_url_with_bytes(fid, uri.clone(), len);
+                        store.insert_resolved_file_url_with_bytes(fid, variant, uri, len);
+                    }
+                    persist_uploaded_avatar_bytes(store, fid, "image/png", bytes_for_cache).await;
                     let patch = PatchMeRequest { display_name: None, avatar_file_id: Some(Some(fid)), title: None };
                     match authed_request_typed::<UserEnvelopeResponse>(store, "PATCH", "/v1/me", to_val(&patch)).await {
                         Ok(resp) if avatar_valid() => {
@@ -5518,23 +6412,58 @@ compact_items! {
         spawn_app(async move {
             let Ok(resp) = authed_request_typed::<FileDownloadUrlResponse>(store, "GET", &format!("/v1/files/{file_id}/download-url?variant=original"), None).await else { return };
             if !still_valid() { return; }
-            let (url, bearer) = match resp
+            let mut body_bytes = if let Some(trimmed) = resp
                 .direct_url
                 .map(|d| d.trim().to_string())
                 .filter(|d| is_allowed_external_url(d, &base_url))
             {
-                Some(trimmed) => (trimmed, None),
-                None => (resolve_backend_url(&base_url, resp.fallback_url), store.access_token.get()),
+                fetch_authed_bytes_bounded(
+                    &base_url,
+                    trimmed,
+                    None,
+                    HttpCache::NoStore,
+                    2 * 1024 * 1024,
+                    true,
+                )
+                .await
+            } else {
+                None
             };
-            if let Some(body_bytes) = fetch_authed_bytes_bounded(
-                &base_url,
-                url,
-                bearer,
-                HttpCache::NoStore,
-                2 * 1024 * 1024,
-                true,
-            )
-            .await
+            if body_bytes.is_none() && still_valid() {
+                let fb_url = resolve_backend_url(&base_url, resp.fallback_url);
+                let sent_tok = store.access_token.get_untracked();
+                match fetch_authed_bytes_bounded_with_status(
+                    &base_url,
+                    fb_url.clone(),
+                    sent_tok.clone(),
+                    HttpCache::NoStore,
+                    2 * 1024 * 1024,
+                    true,
+                )
+                .await
+                {
+                    Ok(b) => body_bytes = Some(b),
+                    Err(401) if still_valid() => {
+                        let expected_origin = crate::state::normalize_api_origin(&base_url);
+                        if let Some(fresh) =
+                            resolve_401_token(store, sgen, &expected_origin, &sent_tok).await
+                            && still_valid()
+                        {
+                            body_bytes = fetch_authed_bytes_bounded(
+                                &base_url,
+                                fb_url,
+                                Some(fresh),
+                                HttpCache::NoStore,
+                                2 * 1024 * 1024,
+                                true,
+                            )
+                            .await;
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+            if let Some(body_bytes) = body_bytes
                 && still_valid()
             {
                 const MAX_PREVIEW_BYTES: usize = 256 * 1024;
@@ -5764,54 +6693,556 @@ compact_items! {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn private_user_cache_root(
-        engine_data_dir: Option<&std::path::Path>,
-    ) -> Result<std::path::PathBuf, String> {
-        let base = if cfg!(target_os = "android") {
-            engine_data_dir
-                .map(std::path::Path::to_path_buf)
-                .or_else(|| LAST_ENGINE_DATA_DIR.lock().ok().and_then(|g| g.clone()))
-                .or_else(oarchat_nshm::platform_app_data_dir)
-                .ok_or_else(|| "missing android app data dir".to_string())?
-        } else if cfg!(any(target_os = "macos", target_os = "ios")) {
-            std::env::var("HOME")
+    const IMG_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
+    #[cfg(not(target_arch = "wasm32"))]
+    const IMG_CACHE_TRIM_TARGET_BYTES: u64 = 192 * 1024 * 1024;
+    #[cfg(not(target_arch = "wasm32"))]
+    const IMG_CACHE_MAX_FILES: usize = 2000;
+    #[cfg(not(target_arch = "wasm32"))]
+    const IMG_CACHE_MAX_ENTRY_BYTES: usize = 16 * 1024 * 1024;
+    #[cfg(not(target_arch = "wasm32"))]
+    const AV_CACHE_MAX_FILES: usize = 64;
+    #[cfg(not(target_arch = "wasm32"))]
+    const AV_CACHE_MAX_BYTES: u64 = 512 * 1024 * 1024;
+    #[cfg(not(target_arch = "wasm32"))]
+    const LRU_TOUCH_AFTER_SECS: u64 = 10 * 60;
+    #[cfg(not(target_arch = "wasm32"))]
+    static IMG_CACHE_WRITE_COUNT: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    #[cfg(not(target_arch = "wasm32"))]
+    static MEDIA_CACHE_OWNER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+    struct MediaCacheOwnerRecord {
+        user_id: Uuid,
+        origin: String,
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), not(test)))]
+    fn legacy_volatile_cache_roots() -> Vec<std::path::PathBuf> {
+        let mut out = Vec::new();
+        if cfg!(any(target_os = "macos", target_os = "ios")) {
+            if let Some(h) = std::env::var("HOME")
                 .ok()
                 .filter(|h| !h.trim().is_empty())
-                .map(|h| {
-                    let bid = if cfg!(target_os = "macos") {
-                        oarchat_nshm::LegacyUpgradeIdentifiers::MACOS_BUNDLE_ID
-                    } else {
-                        oarchat_nshm::LegacyUpgradeIdentifiers::IOS_BUNDLE_ID
-                    };
+            {
+                let bid = if cfg!(target_os = "macos") {
+                    oarchat_nshm::LegacyUpgradeIdentifiers::MACOS_BUNDLE_ID
+                } else {
+                    oarchat_nshm::LegacyUpgradeIdentifiers::IOS_BUNDLE_ID
+                };
+                out.push(
                     std::path::PathBuf::from(h)
                         .join("Library")
                         .join("Caches")
-                        .join(bid)
-                })
-                .or_else(|| oarchat_nshm::platform_app_data_dir().map(|d| d.join("cache")))
-                .ok_or_else(|| "missing apple cache dir".to_string())?
+                        .join(bid),
+                );
+            }
         } else if cfg!(target_os = "windows") {
-            oarchat_nshm::platform_app_data_dir()
-                .map(|d| d.join("cache"))
-                .ok_or_else(|| "missing windows app data dir".to_string())?
-        } else {
-            // Linux / BSD: strictly per-user cache under XDG_CACHE_HOME / $HOME/.cache / app data dir
-            // (never world-shared /tmp with default umask 022).
-            std::env::var("XDG_CACHE_HOME")
+            if let Some(d) = oarchat_nshm::platform_app_data_dir() {
+                out.push(d.join("cache"));
+            }
+        } else if !cfg!(target_os = "android") {
+            if let Some(d) = std::env::var("XDG_CACHE_HOME")
                 .ok()
                 .filter(|d| !d.trim().is_empty())
-                .map(|d| std::path::PathBuf::from(d).join("oarchat"))
-                .or_else(|| {
-                    std::env::var("HOME")
-                        .ok()
-                        .filter(|h| !h.trim().is_empty())
-                        .map(|h| std::path::PathBuf::from(h).join(".cache").join("oarchat"))
-                })
-                .or_else(|| oarchat_nshm::platform_app_data_dir().map(|d| d.join("cache")))
-                .ok_or_else(|| "missing user cache dir".to_string())?
-        };
+            {
+                out.push(std::path::PathBuf::from(d).join("oarchat"));
+            }
+            if let Some(h) = std::env::var("HOME")
+                .ok()
+                .filter(|h| !h.trim().is_empty())
+            {
+                let p = std::path::PathBuf::from(h).join(".cache").join("oarchat");
+                if !out.contains(&p) {
+                    out.push(p);
+                }
+            }
+        }
+        out
+    }
+
+    /// Resolves the persistent, OS-update-safe user-private media cache root inside
+    /// `${dataDir}/media-cache` (with `platform_app_data_dir()/media-cache` fallback)
+    /// and marks it excluded from Apple cloud/Time Machine backups so OS app updates
+    /// never wipe cached avatars, photos, thumbnails, or audio/video files.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn private_user_cache_root(
+        engine_data_dir: Option<&std::path::Path>,
+    ) -> Result<std::path::PathBuf, String> {
+        let data_root = engine_data_dir
+            .map(std::path::Path::to_path_buf)
+            .or_else(|| LAST_ENGINE_DATA_DIR.lock().ok().and_then(|g| g.clone()))
+            .or_else(oarchat_nshm::platform_app_data_dir)
+            .ok_or_else(|| "missing persistent app data dir".to_string())?;
+        let base = data_root.join("media-cache");
         ensure_private_dir(&base)?;
+        oarchat_nshm::exclude_path_from_backup(&base);
         Ok(base)
+    }
+
+    pub(crate) fn file_img_cache_key(file_id: Uuid, variant: &str) -> String {
+        let safe_var: String = variant
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .take(24)
+            .collect();
+        let var = if safe_var.is_empty() {
+            "original"
+        } else {
+            safe_var.as_str()
+        };
+        format!("f_{file_id}_{var}")
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    const WEB_MEDIA_CACHE_NAME: &str = "oarchat-media-v1";
+    #[cfg(target_arch = "wasm32")]
+    const WEB_MEDIA_CACHE_MAX_ENTRY_BYTES: usize = 16 * 1024 * 1024;
+
+    #[cfg(target_arch = "wasm32")]
+    fn web_media_cache_url(owner_uid: Uuid, origin: &str, cache_key: &str) -> Option<String> {
+        use sha2::{Digest as _, Sha256};
+        let norm_origin = crate::state::normalize_api_origin(origin);
+        if owner_uid.is_nil() || norm_origin.is_empty() || cache_key.is_empty() {
+            return None;
+        }
+        let digest = Sha256::digest(format!("{owner_uid}|{norm_origin}").as_bytes());
+        let mut owner_hex = String::with_capacity(32);
+        for b in &digest[..16] {
+            use std::fmt::Write as _;
+            let _ = write!(&mut owner_hex, "{b:02x}");
+        }
+        Some(format!("/__oarchat_media_cache__/{owner_hex}/{cache_key}"))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    async fn web_open_media_cache() -> Option<web_sys::Cache> {
+        use wasm_bindgen::JsCast as _;
+        let win = web_sys::window()?;
+        let caches = win.caches().ok()?;
+        let val = crate::media::await_js_promise(caches.open(WEB_MEDIA_CACHE_NAME))
+            .await
+            .ok()?;
+        val.dyn_into::<web_sys::Cache>().ok()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) async fn web_media_cache_read(
+        owner_uid: Uuid,
+        origin: &str,
+        cache_key: &str,
+    ) -> Option<(Vec<u8>, Option<String>)> {
+        use wasm_bindgen::JsCast as _;
+        let url = web_media_cache_url(owner_uid, origin, cache_key)?;
+        let cache = web_open_media_cache().await?;
+        let val = crate::media::await_js_promise(cache.match_with_str(&url))
+            .await
+            .ok()?;
+        if val.is_undefined() || val.is_null() {
+            return None;
+        }
+        let resp: web_sys::Response = val.dyn_into().ok()?;
+        let mime = resp.headers().get("content-type").ok().flatten();
+        let ab_promise = resp.array_buffer().ok()?;
+        let ab = crate::media::await_js_promise(ab_promise).await.ok()?;
+        let u8arr = js_sys::Uint8Array::new(&ab);
+        let len = u8arr.byte_length() as usize;
+        if len == 0 || len > WEB_MEDIA_CACHE_MAX_ENTRY_BYTES {
+            return None;
+        }
+        let mut out = vec![0u8; len];
+        u8arr.copy_to(&mut out);
+        Some((out, mime))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) async fn web_media_cache_write(
+        owner_uid: Uuid,
+        origin: &str,
+        cache_key: &str,
+        mime: &str,
+        bytes: &[u8],
+    ) {
+        if bytes.is_empty() || bytes.len() > WEB_MEDIA_CACHE_MAX_ENTRY_BYTES {
+            return;
+        }
+        let Some(url) = web_media_cache_url(owner_uid, origin, cache_key) else {
+            return;
+        };
+        let Some(cache) = web_open_media_cache().await else {
+            return;
+        };
+        let Ok(headers) = web_sys::Headers::new() else {
+            return;
+        };
+        let _ = headers.set("Content-Type", mime);
+        let _ = headers.set("Cache-Control", "private, max-age=2592000, immutable");
+        let init = web_sys::ResponseInit::new();
+        init.set_status(200);
+        init.set_headers(&headers);
+        let mut owned = bytes.to_vec();
+        let Ok(resp) = web_sys::Response::new_with_opt_u8_array_and_init(Some(&mut owned), &init)
+        else {
+            return;
+        };
+        let _ = crate::media::await_js_promise(cache.put_with_str(&url, &resp)).await;
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) async fn web_media_cache_purge() {
+        let Some(win) = web_sys::window() else {
+            return;
+        };
+        let Ok(caches) = win.caches() else {
+            return;
+        };
+        let _ = crate::media::await_js_promise(caches.delete(WEB_MEDIA_CACHE_NAME)).await;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn is_safe_cache_key(key: &str) -> bool {
+        !key.is_empty()
+            && key.len() <= 96
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn touch_mtime_if_stale(path: &std::path::Path) {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return;
+        };
+        let stale = meta
+            .modified()
+            .ok()
+            .and_then(|m| std::time::SystemTime::now().duration_since(m).ok())
+            .is_none_or(|age| age.as_secs() >= LRU_TOUCH_AFTER_SECS);
+        if stale
+            && let Ok(f) = std::fs::OpenOptions::new().write(true).open(path)
+        {
+            let _ = f.set_modified(std::time::SystemTime::now());
+        }
+    }
+
+    /// Fail-closed multi-account / multi-origin ownership guard for disk media caches.
+    /// Purges all cached media in `root` whenever `owner.json` is missing/corrupt on write
+    /// or belongs to a different `(user_id, origin)`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn ensure_media_cache_owner_in(
+        root: &std::path::Path,
+        user_id: Uuid,
+        origin: &str,
+        create_if_missing: bool,
+    ) -> bool {
+        let norm_origin = crate::state::normalize_api_origin(origin);
+        if user_id.is_nil() || norm_origin.is_empty() {
+            return false;
+        }
+        let _guard = MEDIA_CACHE_OWNER_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let owner_path = root.join("owner.json");
+        if let Ok(meta) = std::fs::symlink_metadata(&owner_path) {
+            if meta.file_type().is_symlink() {
+                let _ = purge_private_media_caches_in_dir(root);
+                return false;
+            }
+            if let Ok(raw) = std::fs::read_to_string(&owner_path)
+                && let Ok(rec) = serde_json::from_str::<MediaCacheOwnerRecord>(&raw)
+                && rec.user_id == user_id
+                && crate::state::normalize_api_origin(&rec.origin) == norm_origin
+            {
+                return true;
+            }
+            // Different user/origin or corrupt stamp: purge fail-closed before proceeding.
+            let _ = purge_private_media_caches_in_dir(root);
+        } else if create_if_missing {
+            // Unowned pre-existing cache directories must be purged before stamping a new owner.
+            for sub in [
+                "img-cache",
+                "img-cache-inflight",
+                "av-cache",
+                "av-cache-inflight",
+            ] {
+                let d = root.join(sub);
+                if d.exists() {
+                    let _ = std::fs::remove_dir_all(&d);
+                }
+            }
+        } else {
+            return false;
+        }
+        if !create_if_missing {
+            return false;
+        }
+        if ensure_private_dir(root).is_err() {
+            return false;
+        }
+        let rec = MediaCacheOwnerRecord {
+            user_id,
+            origin: norm_origin,
+        };
+        let Ok(bytes) = serde_json::to_vec(&rec) else {
+            return false;
+        };
+        let tmp = root.join(format!("owner-{}.tmp", Uuid::new_v4()));
+        if write_private_file_bytes(&tmp, &bytes).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return false;
+        }
+        if std::fs::rename(&tmp, &owner_path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return false;
+        }
+        true
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn prune_img_cache_dir_with_limits(
+        dir: &std::path::Path,
+        keep_path: &std::path::Path,
+        max_files: usize,
+        max_bytes: u64,
+        trim_target_bytes: u64,
+    ) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut total_bytes: u64 = 0;
+        let mut total_count: usize = 0;
+        let mut evictable: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = Vec::new();
+        for e in entries.flatten() {
+            let p = e.path();
+            let Ok(meta) = e.metadata() else { continue };
+            if !meta.is_file() {
+                continue;
+            }
+            let len = meta.len();
+            total_bytes = total_bytes.saturating_add(len);
+            total_count = total_count.saturating_add(1);
+            if p != keep_path {
+                let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                evictable.push((mtime, len, p));
+            }
+        }
+        if total_count <= max_files && total_bytes <= max_bytes {
+            return;
+        }
+        evictable.sort_by_key(|(t, _, _)| *t);
+        let byte_goal = if total_bytes > max_bytes {
+            trim_target_bytes.min(max_bytes)
+        } else {
+            max_bytes
+        };
+        for (_, len, old) in evictable {
+            if total_count <= max_files && total_bytes <= byte_goal {
+                break;
+            }
+            if std::fs::remove_file(&old).is_ok() {
+                total_count = total_count.saturating_sub(1);
+                total_bytes = total_bytes.saturating_sub(len);
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) type CachedImageRead = (String, usize, Option<(u32, u32)>);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn read_img_media_cache_in(
+        root: &std::path::Path,
+        owner_uid: Uuid,
+        origin: &str,
+        cache_key: &str,
+        fallback_mime: &str,
+        probe_dims: bool,
+    ) -> Option<CachedImageRead> {
+        if !is_safe_cache_key(cache_key)
+            || !ensure_media_cache_owner_in(root, owner_uid, origin, false)
+        {
+            return None;
+        }
+        let path = root.join("img-cache").join(format!("{cache_key}.cache"));
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return None;
+        }
+        let file_len = meta.len() as usize;
+        if file_len == 0 || file_len > IMG_CACHE_MAX_ENTRY_BYTES {
+            let _ = std::fs::remove_file(&path);
+            return None;
+        }
+        let bytes = std::fs::read(&path).ok()?;
+        if bytes.is_empty() || bytes.len() > IMG_CACHE_MAX_ENTRY_BYTES {
+            return None;
+        }
+        let mime = crate::media::detect_mime_from_magic_bytes(&bytes)
+            .or_else(|| {
+                fallback_mime
+                    .to_ascii_lowercase()
+                    .starts_with("image/")
+                    .then_some(fallback_mime)
+            })
+            .unwrap_or("image/png");
+        touch_mtime_if_stale(&path);
+        let dims = probe_dims
+            .then(|| crate::link_preview::probe_image_dimensions(&bytes))
+            .flatten();
+        let data_uri = crate::media::bytes_to_data_uri(mime, &bytes);
+        Some((data_uri, bytes.len(), dims))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn read_img_media_cache_with_root(
+        engine_data_dir: Option<&std::path::Path>,
+        owner_uid: Uuid,
+        origin: &str,
+        cache_key: &str,
+        fallback_mime: &str,
+        probe_dims: bool,
+    ) -> Option<CachedImageRead> {
+        let root = private_user_cache_root(engine_data_dir).ok()?;
+        read_img_media_cache_in(&root, owner_uid, origin, cache_key, fallback_mime, probe_dims)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn write_img_media_cache_in_with_limits(
+        root: &std::path::Path,
+        owner_uid: Uuid,
+        origin: &str,
+        cache_key: &str,
+        bytes: &[u8],
+        max_files: usize,
+        max_bytes: u64,
+        trim_target_bytes: u64,
+    ) -> Result<(), String> {
+        if bytes.is_empty() || bytes.len() > IMG_CACHE_MAX_ENTRY_BYTES {
+            return Err("image cache entry out of bounds".into());
+        }
+        if !is_safe_cache_key(cache_key) {
+            return Err("invalid image cache key".into());
+        }
+        if !ensure_media_cache_owner_in(root, owner_uid, origin, true) {
+            return Err("invalid media cache owner".into());
+        }
+        let img_dir = root.join("img-cache");
+        let inflight_dir = root.join("img-cache-inflight");
+        ensure_private_dir(&img_dir)?;
+        ensure_private_dir(&inflight_dir)?;
+        let final_path = img_dir.join(format!("{cache_key}.cache"));
+        if let Ok(meta) = std::fs::symlink_metadata(&final_path)
+            && meta.file_type().is_symlink()
+        {
+            return Err("refusing symlinked image cache file".into());
+        }
+        let part_path = inflight_dir.join(format!("{cache_key}-{}.part", Uuid::new_v4()));
+        write_private_file_bytes(&part_path, bytes)?;
+        if let Err(e) = std::fs::rename(&part_path, &final_path) {
+            let _ = std::fs::remove_file(&part_path);
+            return Err(e.to_string());
+        }
+        let n = IMG_CACHE_WRITE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n.is_multiple_of(16)
+            || bytes.len() >= 512 * 1024
+            || max_files < IMG_CACHE_MAX_FILES
+            || max_bytes < IMG_CACHE_MAX_BYTES
+        {
+            prune_img_cache_dir_with_limits(
+                &img_dir,
+                &final_path,
+                max_files,
+                max_bytes,
+                trim_target_bytes,
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn write_img_media_cache_with_root(
+        engine_data_dir: Option<&std::path::Path>,
+        owner_uid: Uuid,
+        origin: &str,
+        cache_key: &str,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        let root = private_user_cache_root(engine_data_dir)?;
+        write_img_media_cache_in_with_limits(
+            &root,
+            owner_uid,
+            origin,
+            cache_key,
+            bytes,
+            IMG_CACHE_MAX_FILES,
+            IMG_CACHE_MAX_BYTES,
+            IMG_CACHE_TRIM_TARGET_BYTES,
+        )
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn lookup_av_media_cache_file_in(
+        root: &std::path::Path,
+        owner_uid: Uuid,
+        origin: &str,
+        file_id: Uuid,
+        mime: &str,
+    ) -> Option<String> {
+        if !ensure_media_cache_owner_in(root, owner_uid, origin, false) {
+            return None;
+        }
+        let av_dir = root.join("av-cache");
+        if !av_dir.is_dir() {
+            return None;
+        }
+        let preferred = infer_ext_from_mime(mime);
+        const FALLBACK_AV_EXTS: &[&str] = &[
+            "mp4", "mov", "webm", "m4v", "mkv", "avi", "m4a", "mp3", "ogg", "opus", "wav", "flac",
+            "aac",
+        ];
+        for ext in preferred.into_iter().chain(FALLBACK_AV_EXTS.iter().copied()) {
+            let p = av_dir.join(format!("{file_id}.{ext}"));
+            if let Ok(meta) = std::fs::symlink_metadata(&p)
+                && !meta.file_type().is_symlink()
+                && meta.is_file()
+                && meta.len() > 0
+            {
+                touch_mtime_if_stale(&p);
+                return Some(path_to_file_url(&p));
+            }
+        }
+        None
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn lookup_av_media_cache_file_with_root(
+        engine_data_dir: Option<&std::path::Path>,
+        owner_uid: Uuid,
+        origin: &str,
+        file_id: Uuid,
+        mime: &str,
+    ) -> Option<String> {
+        let root = private_user_cache_root(engine_data_dir).ok()?;
+        lookup_av_media_cache_file_in(&root, owner_uid, origin, file_id, mime)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn sync_media_cache_owner_async(user_id: Uuid, origin: String) {
+        if cfg!(test) || user_id.is_nil() || origin.is_empty() {
+            return;
+        }
+        let engine_data_dir = capture_engine_data_dir();
+        spawn_app(async move {
+            let _ = nsh_core::prelude::blocking(move || {
+                if let Ok(root) = private_user_cache_root(engine_data_dir.as_deref()) {
+                    let _ = ensure_media_cache_owner_in(&root, user_id, &origin, true);
+                }
+            })
+            .await;
+        });
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -5968,7 +7399,14 @@ compact_items! {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn purge_private_media_caches_in_dir(root: &std::path::Path) -> Result<(), String> {
         let mut first_err: Option<String> = None;
-        for sub in ["av-cache", "av-cache-inflight", "share", "share-inflight"] {
+        for sub in [
+            "img-cache",
+            "img-cache-inflight",
+            "av-cache",
+            "av-cache-inflight",
+            "share",
+            "share-inflight",
+        ] {
             let d = root.join(sub);
             if d.exists()
                 && let Err(e) = std::fs::remove_dir_all(&d)
@@ -5977,30 +7415,254 @@ compact_items! {
                 first_err = Some(e.to_string());
             }
         }
+        let owner_file = root.join("owner.json");
+        if owner_file.exists()
+            && let Err(e) = std::fs::remove_file(&owner_file)
+            && first_err.is_none()
+        {
+            first_err = Some(e.to_string());
+        }
         match first_err {
             Some(e) => Err(e),
             None => Ok(()),
         }
     }
 
+    /// Seeds the persistent local media cache (`img-cache` / `av-cache` on native, Browser
+    /// Cache API `oarchat-media-v1` on Web) immediately after an attachment upload completes so
+    /// even the very first reload or app update after sending hits 100% locally with 0 downloads.
+    fn seed_uploaded_media_cache_async(
+        store: ClientStore,
+        file_id: Uuid,
+        mime: String,
+        bytes: std::sync::Arc<Vec<u8>>,
+    ) {
+        if bytes.is_empty() {
+            return;
+        }
+        let Some(owner_uid) = store.current_user_id.get_untracked() else {
+            return;
+        };
+        let norm_origin = crate::state::normalize_api_origin(&store.api_base_url.get_untracked());
+        if norm_origin.is_empty() {
+            return;
+        }
+        let eff_mime = crate::media::detect_mime_from_magic_bytes(&bytes)
+            .map(str::to_string)
+            .unwrap_or(mime);
+        let lower = eff_mime.to_ascii_lowercase();
+        let is_img = lower.starts_with("image/") && !lower.contains("svg");
+        let is_av = lower.starts_with("video/") || lower.starts_with("audio/");
+        if !is_img && !is_av {
+            return;
+        }
+        let sgen = current_session_generation();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if cfg!(test) {
+                return;
+            }
+            let engine_data_dir = capture_engine_data_dir();
+            spawn_app(async move {
+                if current_session_generation() != sgen {
+                    return;
+                }
+                let _ = nsh_core::prelude::blocking(move || {
+                    if is_img && bytes.len() <= IMG_CACHE_MAX_ENTRY_BYTES {
+                        let orig_key = file_img_cache_key(file_id, "original");
+                        let _ = write_img_media_cache_with_root(
+                            engine_data_dir.as_deref(),
+                            owner_uid,
+                            &norm_origin,
+                            &orig_key,
+                            &bytes,
+                        );
+                        if bytes.len() <= 4 * 1024 * 1024 {
+                            let thumb_key = file_img_cache_key(file_id, "thumbnail");
+                            let _ = write_img_media_cache_with_root(
+                                engine_data_dir.as_deref(),
+                                owner_uid,
+                                &norm_origin,
+                                &thumb_key,
+                                &bytes,
+                            );
+                        }
+                    } else if is_av {
+                        let _ = write_av_media_cache_file_with_root(
+                            engine_data_dir.as_deref(),
+                            owner_uid,
+                            &norm_origin,
+                            file_id,
+                            &eff_mime,
+                            &bytes,
+                        );
+                    }
+                })
+                .await;
+            });
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            if is_img && bytes.len() <= WEB_MEDIA_CACHE_MAX_ENTRY_BYTES {
+                spawn_app(async move {
+                    if current_session_generation() != sgen {
+                        return;
+                    }
+                    let orig_key = file_img_cache_key(file_id, "original");
+                    web_media_cache_write(owner_uid, &norm_origin, &orig_key, &eff_mime, &bytes)
+                        .await;
+                    if bytes.len() <= 4 * 1024 * 1024 {
+                        let thumb_key = file_img_cache_key(file_id, "thumbnail");
+                        web_media_cache_write(
+                            owner_uid,
+                            &norm_origin,
+                            &thumb_key,
+                            &eff_mime,
+                            &bytes,
+                        )
+                        .await;
+                    }
+                });
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn measure_dir_bytes(dir: &std::path::Path) -> u64 {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return 0;
+        };
+        let mut total: u64 = 0;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                total = total.saturating_add(measure_dir_bytes(&path));
+            } else if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+        total
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    async fn web_media_cache_measure_bytes() -> u64 {
+        use wasm_bindgen::JsCast as _;
+        let Some(cache) = web_open_media_cache().await else {
+            return 0;
+        };
+        let Ok(keys_val) = crate::media::await_js_promise(cache.keys()).await else {
+            return 0;
+        };
+        let arr = js_sys::Array::from(&keys_val);
+        let mut total: u64 = 0;
+        for req_val in arr.iter().take(512) {
+            let Ok(req) = req_val.dyn_into::<web_sys::Request>() else {
+                continue;
+            };
+            let Ok(resp_val) = crate::media::await_js_promise(cache.match_with_request(&req)).await
+            else {
+                continue;
+            };
+            let Ok(resp) = resp_val.dyn_into::<web_sys::Response>() else {
+                continue;
+            };
+            if let Ok(ab_p) = resp.array_buffer()
+                && let Ok(ab) = crate::media::await_js_promise(ab_p).await
+            {
+                total = total.saturating_add(js_sys::Uint8Array::new(&ab).byte_length() as u64);
+            }
+        }
+        total
+    }
+
+    /// Asynchronously measures the app's persistent local cache footprint (SQLite + disk
+    /// `img-cache`/`av-cache` on native; IndexedDB + `oarchat-media-v1` Cache API on Web)
+    /// off the UI thread so `Settings → About → Data & Cache` can display an accurate size.
+    pub fn refresh_local_cache_size(store: ClientStore) {
+        let sgen = current_session_generation();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if cfg!(test) {
+                return;
+            }
+            let engine_data_dir = capture_engine_data_dir();
+            spawn_app(async move {
+                let bytes = nsh_core::prelude::blocking(move || {
+                    let mut total: u64 = 0;
+                    if let Ok(root) = private_user_cache_root(engine_data_dir.as_deref()) {
+                        for sub in ["img-cache", "av-cache", "share"] {
+                            total = total.saturating_add(measure_dir_bytes(&root.join(sub)));
+                        }
+                    }
+                    if let Some(app_dir) = oarchat_nshm::platform_app_data_dir() {
+                        for fname in [
+                            "oarchat_nsh.sqlite",
+                            "oarchat_nsh.sqlite-wal",
+                            "oarchat_nsh.sqlite-shm",
+                        ] {
+                            if let Ok(m) = std::fs::metadata(app_dir.join(fname)) {
+                                total = total.saturating_add(m.len());
+                            }
+                        }
+                    }
+                    total
+                })
+                .await
+                .unwrap_or(0);
+                if current_session_generation() == sgen {
+                    store.local_cache_size_bytes.set(Some(bytes));
+                }
+            });
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            spawn_app(async move {
+                let media_b = web_media_cache_measure_bytes().await;
+                let idb_b = crate::local_cache::web_idb_measure_bytes().await;
+                if current_session_generation() == sgen {
+                    store
+                        .local_cache_size_bytes
+                        .set(Some(media_b.saturating_add(idb_b)));
+                }
+            });
+        }
+    }
+
     /// Asynchronously reclaims all user-private cached media & handoff staging files
-    /// (including `av-cache` and in-flight partial files). Must receive `engine_data_dir`
-    /// captured on the Engine thread.
+    /// (including `img-cache`, `av-cache`, and in-flight partial files). Must receive
+    /// `engine_data_dir` captured on the Engine thread.
     pub(crate) async fn purge_private_media_caches_async(
         engine_data_dir: Option<std::path::PathBuf>,
     ) -> Result<(), String> {
         #[cfg(all(not(target_arch = "wasm32"), not(test)))]
         {
             nsh_core::prelude::blocking(move || -> Result<(), String> {
-                match private_user_cache_root(engine_data_dir.as_deref()) {
+                let res = match private_user_cache_root(engine_data_dir.as_deref()) {
                     Ok(root) => purge_private_media_caches_in_dir(&root),
                     Err(_) => Ok(()),
+                };
+                // Also sweep legacy volatile cache dirs left behind by pre-upgrade installs.
+                for legacy in legacy_volatile_cache_roots() {
+                    let _ = purge_private_media_caches_in_dir(&legacy);
                 }
+                res
             })
             .await
             .map_err(|_| "media cache cleanup task failed".to_string())?
         }
-        #[cfg(any(target_arch = "wasm32", test))]
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = engine_data_dir;
+            web_media_cache_purge().await;
+            Ok(())
+        }
+        #[cfg(all(not(target_arch = "wasm32"), test))]
         {
             let _ = engine_data_dir;
             Ok(())
@@ -6015,6 +7677,12 @@ compact_items! {
             let engine_data_dir = capture_engine_data_dir();
             spawn_app(async move {
                 let _ = purge_private_media_caches_async(engine_data_dir).await;
+            });
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            spawn_app(async move {
+                web_media_cache_purge().await;
             });
         }
     }
@@ -6065,30 +7733,48 @@ compact_items! {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn prune_av_cache_dir(dir: &std::path::Path, keep_path: &std::path::Path) -> Vec<Uuid> {
+    fn prune_av_cache_dir_with_limits(
+        dir: &std::path::Path,
+        keep_path: &std::path::Path,
+        max_other_files: usize,
+        max_total_bytes: u64,
+    ) -> Vec<Uuid> {
         let mut evicted_ids = Vec::new();
         if let Ok(entries) = std::fs::read_dir(dir) {
-            let mut items: Vec<(std::time::SystemTime, std::path::PathBuf)> = entries
+            let mut total_bytes: u64 = std::fs::metadata(keep_path).map(|m| m.len()).unwrap_or(0);
+            let mut items: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = entries
                 .flatten()
                 .filter_map(|e| {
                     let p = e.path();
                     if p == keep_path {
                         return None;
                     }
-                    let mtime = e.metadata().ok()?.modified().ok()?;
-                    Some((mtime, p))
+                    let meta = e.metadata().ok()?;
+                    if !meta.is_file() {
+                        return None;
+                    }
+                    let len = meta.len();
+                    total_bytes = total_bytes.saturating_add(len);
+                    let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                    Some((mtime, len, p))
                 })
                 .collect();
-            if items.len() > 15 {
-                items.sort_by_key(|(t, _)| *t);
-                let excess = items.len() - 15;
-                for (_, old) in items.into_iter().take(excess) {
+            if items.len() > max_other_files || total_bytes > max_total_bytes {
+                items.sort_by_key(|(t, _, _)| *t);
+                let mut remaining = items.len();
+                for (_, len, old) in items {
+                    if remaining <= max_other_files && total_bytes <= max_total_bytes {
+                        break;
+                    }
                     if let Some(stem) = old.file_stem().and_then(|s| s.to_str())
                         && let Ok(old_id) = Uuid::parse_str(stem)
                     {
                         evicted_ids.push(old_id);
                     }
-                    let _ = std::fs::remove_file(old);
+                    if std::fs::remove_file(old).is_ok() {
+                        remaining = remaining.saturating_sub(1);
+                        total_bytes = total_bytes.saturating_sub(len);
+                    }
                 }
             }
         }
@@ -6096,11 +7782,13 @@ compact_items! {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn write_av_media_cache_file_in(
+    pub(crate) fn write_av_media_cache_file_in_with_limits(
         dir: &std::path::Path,
         file_id: Uuid,
         mime: &str,
         bytes: &[u8],
+        max_other_files: usize,
+        max_total_bytes: u64,
     ) -> Option<(String, Vec<Uuid>)> {
         ensure_private_dir(dir).ok()?;
         let ext = infer_ext_from_mime(mime).unwrap_or("mp4");
@@ -6111,22 +7799,47 @@ compact_items! {
                 .map(|m| m.file_type().is_symlink())
                 .unwrap_or(true)
         {
+            touch_mtime_if_stale(&path);
             return Some((path_to_file_url(&path), Vec::new()));
         }
         write_private_file_bytes(&path, bytes).ok()?;
-        let evicted_ids = prune_av_cache_dir(dir, &path);
+        let evicted_ids =
+            prune_av_cache_dir_with_limits(dir, &path, max_other_files, max_total_bytes);
         Some((path_to_file_url(&path), evicted_ids))
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn write_av_media_cache_file_in(
+        dir: &std::path::Path,
+        file_id: Uuid,
+        mime: &str,
+        bytes: &[u8],
+    ) -> Option<(String, Vec<Uuid>)> {
+        write_av_media_cache_file_in_with_limits(dir, file_id, mime, bytes, 15, AV_CACHE_MAX_BYTES)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn write_av_media_cache_file_with_root(
         engine_data_dir: Option<&std::path::Path>,
+        owner_uid: Uuid,
+        origin: &str,
         file_id: Uuid,
         mime: &str,
         bytes: &[u8],
     ) -> Option<(String, Vec<Uuid>)> {
-        let dir = private_user_cache_dir("av-cache", engine_data_dir).ok()?;
-        write_av_media_cache_file_in(&dir, file_id, mime, bytes)
+        let root = private_user_cache_root(engine_data_dir).ok()?;
+        if !ensure_media_cache_owner_in(&root, owner_uid, origin, true) {
+            return None;
+        }
+        let dir = root.join("av-cache");
+        write_av_media_cache_file_in_with_limits(
+            &dir,
+            file_id,
+            mime,
+            bytes,
+            AV_CACHE_MAX_FILES,
+            AV_CACHE_MAX_BYTES,
+        )
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -6280,27 +7993,36 @@ compact_items! {
         Ok((status, head_512, total_written))
     }
 
-    /// Streams an authenticated backend audio/video attachment directly into the bounded
-    /// user-private disk `av-cache` in 64 KiB chunks (up to `MAX_UPLOAD_BYTES` = 500 MiB),
-    /// enabling inline playback of > 64 MiB videos on local-storage deployments without
+    /// Streams a presigned `direct_url` (or authenticated backend `fallback_url`) audio/video
+    /// attachment directly into the bounded, owner-scoped persistent disk `av-cache` in 64 KiB
+    /// chunks (up to `MAX_UPLOAD_BYTES` = 500 MiB), surviving restarts and app updates without
     /// buffering full media bodies in RAM.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) async fn stream_av_media_to_cache_file(
         store: ClientStore,
         file_id: Uuid,
+        direct_url: Option<String>,
         fallback_url: String,
         fallback_mime: String,
         expected_sgen: u64,
     ) -> Option<(String, Vec<Uuid>)> {
         let base_url = store.api_base_url.get_untracked();
         let expected_origin = crate::state::normalize_api_origin(&base_url);
-        if !is_same_api_origin(&expected_origin, &fallback_url) {
+        let owner_uid = store.current_user_id.get_untracked()?;
+        if expected_origin.is_empty() || !is_same_api_origin(&expected_origin, &fallback_url) {
             return None;
         }
         let engine_data_dir = capture_engine_data_dir();
+        let orig_owner = expected_origin.clone();
         let (av_dir, inflight_dir) = nsh_core::prelude::blocking(move || {
-            let av = private_user_cache_dir("av-cache", engine_data_dir.as_deref()).ok()?;
-            let inf = private_user_cache_dir("av-cache-inflight", engine_data_dir.as_deref()).ok()?;
+            let root = private_user_cache_root(engine_data_dir.as_deref()).ok()?;
+            if !ensure_media_cache_owner_in(&root, owner_uid, &orig_owner, true) {
+                return None;
+            }
+            let av = root.join("av-cache");
+            let inf = root.join("av-cache-inflight");
+            ensure_private_dir(&av).ok()?;
+            ensure_private_dir(&inf).ok()?;
             Some((av, inf))
         })
         .await
@@ -6309,62 +8031,87 @@ compact_items! {
 
         let part_path = inflight_dir.join(format!("{file_id}-{}.part", Uuid::new_v4()));
         let max_bytes = crate::state::MAX_UPLOAD_BYTES;
-        let sent_tok = store.access_token.get_untracked();
-        let p_c1 = part_path.clone();
-        let u_c1 = fallback_url.clone();
-        let b_c1 = base_url.clone();
-        let t_c1 = sent_tok.clone();
-        let first = nsh_core::prelude::blocking(move || {
-            stream_http_to_private_file(
-                &u_c1,
-                t_c1.as_deref(),
-                false,
-                &b_c1,
-                expected_sgen,
-                &p_c1,
-                max_bytes,
-            )
-        })
-        .await
-        .ok()?
-        .ok()?;
-
-        let (head_512, total) = if first.0 == 401 {
-            let _ = std::fs::remove_file(&part_path);
-            let fresh =
-                resolve_401_token(store, expected_sgen, &expected_origin, &sent_tok).await?;
-            if current_session_generation() != expected_sgen
-                || crate::state::normalize_api_origin(&store.api_base_url.get_untracked())
-                    != expected_origin
+        let mut streamed: Option<(Vec<u8>, u64)> = None;
+        if let Some(trimmed) = direct_url
+            .map(|d| d.trim().to_string())
+            .filter(|d| is_allowed_external_url(d, &base_url))
+        {
+            let p_c = part_path.clone();
+            let b_c = base_url.clone();
+            if let Ok(Ok((st, head, total))) = nsh_core::prelude::blocking(move || {
+                stream_http_to_private_file(&trimmed, None, true, &b_c, expected_sgen, &p_c, max_bytes)
+            })
+            .await
             {
-                return None;
+                if (200..300).contains(&st) && total > 0 {
+                    streamed = Some((head, total));
+                } else {
+                    let _ = std::fs::remove_file(&part_path);
+                }
+            } else {
+                let _ = std::fs::remove_file(&part_path);
             }
-            let p_c2 = part_path.clone();
-            let b_c2 = base_url.clone();
-            let second = nsh_core::prelude::blocking(move || {
+        }
+        let (head_512, total) = if let Some(ok) = streamed {
+            ok
+        } else {
+            let sent_tok = store.access_token.get_untracked();
+            let p_c1 = part_path.clone();
+            let u_c1 = fallback_url.clone();
+            let b_c1 = base_url.clone();
+            let t_c1 = sent_tok.clone();
+            let first = nsh_core::prelude::blocking(move || {
                 stream_http_to_private_file(
-                    &fallback_url,
-                    Some(&fresh),
+                    &u_c1,
+                    t_c1.as_deref(),
                     false,
-                    &b_c2,
+                    &b_c1,
                     expected_sgen,
-                    &p_c2,
+                    &p_c1,
                     max_bytes,
                 )
             })
             .await
             .ok()?
             .ok()?;
-            if !(200..300).contains(&second.0) || second.2 == 0 {
+
+            if first.0 == 401 {
+                let _ = std::fs::remove_file(&part_path);
+                let fresh =
+                    resolve_401_token(store, expected_sgen, &expected_origin, &sent_tok).await?;
+                if current_session_generation() != expected_sgen
+                    || crate::state::normalize_api_origin(&store.api_base_url.get_untracked())
+                        != expected_origin
+                {
+                    return None;
+                }
+                let p_c2 = part_path.clone();
+                let b_c2 = base_url.clone();
+                let second = nsh_core::prelude::blocking(move || {
+                    stream_http_to_private_file(
+                        &fallback_url,
+                        Some(&fresh),
+                        false,
+                        &b_c2,
+                        expected_sgen,
+                        &p_c2,
+                        max_bytes,
+                    )
+                })
+                .await
+                .ok()?
+                .ok()?;
+                if !(200..300).contains(&second.0) || second.2 == 0 {
+                    let _ = std::fs::remove_file(&part_path);
+                    return None;
+                }
+                (second.1, second.2)
+            } else if !(200..300).contains(&first.0) || first.2 == 0 {
                 let _ = std::fs::remove_file(&part_path);
                 return None;
+            } else {
+                (first.1, first.2)
             }
-            (second.1, second.2)
-        } else if !(200..300).contains(&first.0) || first.2 == 0 {
-            let _ = std::fs::remove_file(&part_path);
-            return None;
-        } else {
-            (first.1, first.2)
         };
 
         if total == 0 || current_session_generation() != expected_sgen {
@@ -6394,7 +8141,12 @@ compact_items! {
                 let _ =
                     std::fs::set_permissions(&final_path, std::fs::Permissions::from_mode(0o600));
             }
-            let evicted = prune_av_cache_dir(&av_dir, &final_path);
+            let evicted = prune_av_cache_dir_with_limits(
+                &av_dir,
+                &final_path,
+                AV_CACHE_MAX_FILES,
+                AV_CACHE_MAX_BYTES,
+            );
             Some((path_to_file_url(&final_path), evicted))
         })
         .await
@@ -9910,11 +11662,11 @@ compact_items! {
         let sgen = current_session_generation();
         let upload_seq = store.import_wizard_upload_seq.get_untracked().wrapping_add(1);
         store.import_wizard_upload_seq.set(upload_seq);
+        let pick_fut = nsh_core::prelude::pick_files(
+            nsh_core::picker::FilePickRequest::new(false, 1).max_size(128 * 1024 * 1024),
+        );
         spawn_app(async move {
-            let picked = nsh_core::prelude::pick_files(
-                nsh_core::picker::FilePickRequest::new(false, 1).max_size(128 * 1024 * 1024),
-            )
-            .await;
+            let picked = pick_fut.await;
             if current_session_generation() != sgen
                 || store.active_workspace_id.get_untracked() != ws_id
                 || store.import_wizard_upload_seq.get_untracked() != upload_seq
@@ -10758,9 +12510,20 @@ compact_items! {
     }
 
     pub fn request_magic_link(store: ClientStore, email: String, workspace_slug: String) {
+        if store.magic_link_busy.get_untracked() {
+            return;
+        }
         let em = email.trim().to_string();
         let slug = workspace_slug.trim().to_string();
-        if em.is_empty() || slug.is_empty() || !store.live_mode.get_untracked() {
+        if !crate::live_api::is_valid_strict_email(&em) {
+            store.toast_warn("nshAuthNeedValidEmail");
+            return;
+        }
+        if slug.is_empty() {
+            return;
+        }
+        if !store.live_mode.get_untracked() {
+            store.toast_info("nshAuthResetOfflineHint");
             return;
         }
         let base_url = store.api_base_url.get_untracked();
@@ -10768,16 +12531,18 @@ compact_items! {
             email: em,
             workspace_slug: Some(slug),
         };
+        store.magic_link_busy.set(true);
         spawn_app(async move {
-            match api_request_typed::<Value>(
+            let res = api_request_typed::<Value>(
                 &base_url,
                 "POST",
                 "/v1/auth/magic-link/request",
                 None,
                 to_val(&req),
             )
-            .await
-            {
+            .await;
+            store.magic_link_busy.set(false);
+            match res {
                 Ok(_) => store.toast_ok("settingsGuestResentToast"),
                 Err(err) => {
                     store.show_toast(
@@ -11174,63 +12939,122 @@ compact_items! {
         });
     }
 
+    const AUTH_PKCE_STORAGE_KEY: &str = "oarchat.oauth.pkce";
+    const AUTH_SSO_STORAGE_KEY: &str = "oarchat.sso.verifier";
+    const AUTH_PKCE_TTL_MS: i64 = 10 * 60 * 1000;
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct PersistedOAuthPkce {
+        provider: String,
+        state: String,
+        verifier: String,
+        expires_at_ms: i64,
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct PersistedSsoVerifier {
+        verifier: String,
+        expires_at_ms: i64,
+    }
+
     #[cfg(target_arch = "wasm32")]
     fn web_session_storage() -> Option<web_sys::Storage> {
         web_sys::window().and_then(|w| w.session_storage().ok().flatten())
     }
 
-    fn persist_session_oauth_pkce(_provider: &str, _state: &str, _verifier: &str) {
+    fn write_ephemeral_auth_item(key: &str, value: &str) {
         #[cfg(target_arch = "wasm32")]
-        if let Some(ss) = web_session_storage()
-            && let Ok(raw) = serde_json::to_string(&(_provider, _state, _verifier))
-        {
-            let _ = ss.set_item("oarchat.oauth.pkce", &raw);
-        }
-    }
-
-    fn load_session_oauth_pkce() -> Option<(String, String, String)> {
-        #[cfg(target_arch = "wasm32")]
-        {
-            let ss = web_session_storage()?;
-            let raw = ss.get_item("oarchat.oauth.pkce").ok().flatten()?;
-            serde_json::from_str(&raw).ok()
+        if let Some(ss) = web_session_storage() {
+            let _ = ss.set_item(key, value);
         }
         #[cfg(not(target_arch = "wasm32"))]
-        None
-    }
-
-    fn clear_session_oauth_pkce() {
-        #[cfg(target_arch = "wasm32")]
-        if let Some(ss) = web_session_storage() {
-            let _ = ss.remove_item("oarchat.oauth.pkce");
+        {
+            let _ = nsh_core::storage::Storage::set_item(key, value);
         }
     }
 
-    fn persist_session_sso_verifier(_verifier: &str) {
-        #[cfg(target_arch = "wasm32")]
-        if let Some(ss) = web_session_storage() {
-            let _ = ss.set_item("oarchat.sso.verifier", _verifier);
-        }
-    }
-
-    fn load_session_sso_verifier() -> Option<String> {
+    fn read_ephemeral_auth_item(key: &str) -> Option<String> {
         #[cfg(target_arch = "wasm32")]
         {
-            let ss = web_session_storage()?;
-            ss.get_item("oarchat.sso.verifier")
-                .ok()
-                .flatten()
-                .filter(|v| !v.trim().is_empty())
+            web_session_storage()?.get_item(key).ok().flatten()
         }
         #[cfg(not(target_arch = "wasm32"))]
-        None
+        {
+            nsh_core::storage::Storage::get_item(key)
+        }
     }
 
-    fn clear_session_sso_verifier() {
+    fn remove_ephemeral_auth_item(key: &str) {
         #[cfg(target_arch = "wasm32")]
         if let Some(ss) = web_session_storage() {
-            let _ = ss.remove_item("oarchat.sso.verifier");
+            let _ = ss.remove_item(key);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            nsh_core::storage::Storage::remove_item(key);
+        }
+    }
+
+    pub(crate) fn persist_session_oauth_pkce(provider: &str, state: &str, verifier: &str) {
+        let payload = PersistedOAuthPkce {
+            provider: provider.to_string(),
+            state: state.to_string(),
+            verifier: verifier.to_string(),
+            expires_at_ms: chrono::Utc::now().timestamp_millis() + AUTH_PKCE_TTL_MS,
+        };
+        if let Ok(raw) = serde_json::to_string(&payload) {
+            write_ephemeral_auth_item(AUTH_PKCE_STORAGE_KEY, &raw);
+        }
+    }
+
+    pub(crate) fn load_session_oauth_pkce() -> Option<(String, String, String)> {
+        let raw = read_ephemeral_auth_item(AUTH_PKCE_STORAGE_KEY)?;
+        if let Ok(p) = serde_json::from_str::<PersistedOAuthPkce>(&raw) {
+            if p.expires_at_ms <= chrono::Utc::now().timestamp_millis()
+                || p.provider.trim().is_empty()
+                || p.state.trim().is_empty()
+                || p.verifier.trim().is_empty()
+            {
+                remove_ephemeral_auth_item(AUTH_PKCE_STORAGE_KEY);
+                return None;
+            }
+            return Some((p.provider, p.state, p.verifier));
+        }
+        // Backwards compatibility with legacy 3-tuple sessionStorage entries.
+        serde_json::from_str::<(String, String, String)>(&raw).ok()
+    }
+
+    pub(crate) fn clear_session_oauth_pkce() {
+        remove_ephemeral_auth_item(AUTH_PKCE_STORAGE_KEY);
+    }
+
+    pub(crate) fn persist_session_sso_verifier(verifier: &str) {
+        let payload = PersistedSsoVerifier {
+            verifier: verifier.to_string(),
+            expires_at_ms: chrono::Utc::now().timestamp_millis() + AUTH_PKCE_TTL_MS,
+        };
+        if let Ok(raw) = serde_json::to_string(&payload) {
+            write_ephemeral_auth_item(AUTH_SSO_STORAGE_KEY, &raw);
+        }
+    }
+
+    pub(crate) fn load_session_sso_verifier() -> Option<String> {
+        let raw = read_ephemeral_auth_item(AUTH_SSO_STORAGE_KEY)?;
+        if let Ok(p) = serde_json::from_str::<PersistedSsoVerifier>(&raw) {
+            if p.expires_at_ms <= chrono::Utc::now().timestamp_millis()
+                || p.verifier.trim().is_empty()
+            {
+                remove_ephemeral_auth_item(AUTH_SSO_STORAGE_KEY);
+                return None;
+            }
+            return Some(p.verifier);
+        }
+        let trimmed = raw.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    }
+
+    pub(crate) fn clear_session_sso_verifier() {
+        remove_ephemeral_auth_item(AUTH_SSO_STORAGE_KEY);
     }
 
     pub fn persist_session_post_auth_action(
@@ -11307,7 +13131,7 @@ compact_items! {
     /// On Web (`wasm32`), perform a same-tab navigation (`window.location.assign`) so
     /// `window.sessionStorage` (`oarchat.oauth.pkce` / `oarchat.sso.verifier`) survives the
     /// IdP round-trip and Safari/Firefox do not block async `_blank` popups. On native desktop
-    /// and mobile targets, open the system browser via `nsh_core::open_url`.
+    /// and fallback mobile targets, open the system browser via `nsh_core::open_url`.
     async fn navigate_for_external_auth(url: String) {
         #[cfg(target_arch = "wasm32")]
         {
@@ -11320,6 +13144,101 @@ compact_items! {
         let _ = open_url(url).await;
     }
 
+    /// Launches OAuth / Enterprise SSO using the platform's best-practice authentication
+    /// presentation:
+    /// - **iOS**: in-app `ASWebAuthenticationSession` (shares Safari session, delivers callback directly).
+    /// - **Android**: in-app Chrome Custom Tabs inside the host Activity task.
+    /// - **Desktop**: default system browser (auto-returns via `<meta http-equiv="refresh">` to `oarchat://`).
+    /// - **Web**: same-tab `window.location.assign` (returns to validated `return_origin`).
+    async fn launch_external_auth_session(store: ClientStore, url: String, is_sso: bool) {
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        {
+            let is_dark = match store.theme.get_untracked() {
+                ThemePreference::Dark => true,
+                ThemePreference::Light => false,
+                ThemePreference::System => nsh_core::prelude::dark(),
+            };
+            let toolbar_argb = if is_dark {
+                oarchat_theme::TidePalette::dark().surface().to_argb()
+            } else {
+                oarchat_theme::TidePalette::light().subtle().to_argb()
+            };
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            oarchat_nshm::start_in_app_auth_session(
+                url.clone(),
+                "oarchat".to_string(),
+                is_dark,
+                toolbar_argb,
+                move |res| {
+                    let _ = tx.send(res);
+                },
+            );
+            match rx.await {
+                Ok(oarchat_nshm::NativeAuthSessionResult::CallbackUrl(cb_url)) => {
+                    store.auth_loading.set(false);
+                    match oarchat_core::parse_oarchat_link(&cb_url) {
+                        Some(oarchat_core::ParsedOarChatLink::OAuthCallback {
+                            code, state, ..
+                        }) => {
+                            complete_oauth_callback(store, code, state);
+                        }
+                        Some(oarchat_core::ParsedOarChatLink::OAuthError {
+                            error, state, ..
+                        }) => {
+                            handle_oauth_error(store, error, state);
+                        }
+                        Some(oarchat_core::ParsedOarChatLink::SsoCallback {
+                            code, state, ..
+                        }) => {
+                            complete_sso_callback(store, code, state);
+                        }
+                        _ => {
+                            if is_sso {
+                                store.pending_sso_verifier.set(None);
+                                clear_session_sso_verifier();
+                                store.toast_err("toastSsoFailed");
+                            } else {
+                                store.pending_oauth_pkce.set(None);
+                                clear_session_oauth_pkce();
+                                store.toast_err("toastOAuthFailed");
+                            }
+                        }
+                    }
+                    return;
+                }
+                Ok(oarchat_nshm::NativeAuthSessionResult::Cancelled) => {
+                    batch(|| {
+                        if is_sso {
+                            store.pending_sso_verifier.set(None);
+                        } else {
+                            store.pending_oauth_pkce.set(None);
+                        }
+                        store.auth_loading.set(false);
+                    });
+                    if is_sso {
+                        clear_session_sso_verifier();
+                    } else {
+                        clear_session_oauth_pkce();
+                        store.toast_info("toastOAuthCancelled");
+                    }
+                    return;
+                }
+                Ok(oarchat_nshm::NativeAuthSessionResult::LaunchedInApp) => {
+                    store.auth_loading.set(false);
+                    return;
+                }
+                Ok(
+                    oarchat_nshm::NativeAuthSessionResult::Unavailable
+                    | oarchat_nshm::NativeAuthSessionResult::Failed(_),
+                )
+                | Err(_) => {}
+            }
+        }
+        let _ = is_sso;
+        store.auth_loading.set(false);
+        navigate_for_external_auth(url).await;
+    }
+
     pub fn start_enterprise_sso_login(store: ClientStore, authorize_url: String) {
         let trimmed = authorize_url.trim();
         if trimmed.is_empty() {
@@ -11327,13 +13246,19 @@ compact_items! {
         }
         let verifier = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-        let kind = if cfg!(target_arch = "wasm32") { "web" } else { "native" };
+        let kind = oauth_client_kind();
         persist_session_sso_verifier(&verifier);
-        store.pending_sso_verifier.set(Some(verifier));
+        batch(|| {
+            store.auth_status_banner.set(None);
+            store.auth_status_banner_is_error.set(false);
+            store.auth_status_banner_go_signin.set(false);
+            store.pending_sso_verifier.set(Some(verifier));
+            store.auth_loading.set(true);
+        });
         let sep = if trimmed.contains('?') { '&' } else { '?' };
         let launch_url = format!("{trimmed}{sep}handoff_challenge={challenge}&client_kind={kind}");
         spawn_app(async move {
-            navigate_for_external_auth(launch_url).await;
+            launch_external_auth_session(store, launch_url, true).await;
         });
     }
 
@@ -11345,9 +13270,17 @@ compact_items! {
             .or_else(load_session_sso_verifier);
         let (Ok(state_uuid), Some(verifier)) = (Uuid::parse_str(trimmed_state), verifier_opt)
         else {
-            store.pending_sso_verifier.set(None);
+            let msg = store.tr("toastSsoFailed");
+            batch(|| {
+                store.pending_sso_verifier.set(None);
+                store.auth_loading.set(false);
+                store.auth_status_banner.set(Some(msg.clone()));
+                store.auth_status_banner_is_error.set(true);
+                store.auth_status_banner_go_signin.set(false);
+            });
             clear_session_sso_verifier();
-            return store.toast_err("toastSsoFailed");
+            store.show_toast(msg, OpsToastTone::Error);
+            return;
         };
         clear_session_sso_verifier();
         let base_url = store.api_base_url.get_untracked();
@@ -11358,8 +13291,8 @@ compact_items! {
                 code,
                 state: state_uuid,
                 verifier,
-                device_name: Some("OarChat Pure Rust".into()),
-                platform: Some(if cfg!(target_arch = "wasm32") { "web" } else { "desktop" }.into()),
+                device_name: Some(client_device_name()),
+                platform: Some(client_platform_tag().into()),
             };
             match api_request_typed::<AuthResponse>(
                 &base_url,
@@ -11379,10 +13312,16 @@ compact_items! {
                     start_live_websocket(store);
                 }
                 Err(e) => {
-                    store.pending_sso_verifier.set(None);
+                    let msg = e.localized(store.locale.get_untracked());
+                    batch(|| {
+                        store.pending_sso_verifier.set(None);
+                        store.auth_loading.set(false);
+                        store.auth_status_banner.set(Some(msg.clone()));
+                        store.auth_status_banner_is_error.set(true);
+                        store.auth_status_banner_go_signin.set(false);
+                    });
                     clear_session_sso_verifier();
-                    store.auth_loading.set(false);
-                    toast_err(store, &e);
+                    store.show_toast(msg, OpsToastTone::Error);
                 }
             }
         });

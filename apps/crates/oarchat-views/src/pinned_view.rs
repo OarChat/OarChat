@@ -405,7 +405,7 @@ fn empty_pinned_state(store: ClientStore, compact: bool) -> View {
             .pl(move || {
                 px(24.0
                     + if compact {
-                        store.viewport.get().chrome.safe_left
+                        store.viewport_chrome_memo.get().safe_left
                     } else {
                         0.0
                     })
@@ -413,7 +413,7 @@ fn empty_pinned_state(store: ClientStore, compact: bool) -> View {
             .pr(move || {
                 px(24.0
                     + if compact {
-                        store.viewport.get().chrome.safe_right
+                        store.viewport_chrome_memo.get().safe_right
                     } else {
                         0.0
                     })
@@ -422,7 +422,7 @@ fn empty_pinned_state(store: ClientStore, compact: bool) -> View {
             .pb(move || {
                 px(44.0
                     + if compact {
-                        store.viewport.get().chrome.safe_bottom
+                        store.viewport_chrome_memo.get().safe_bottom
                     } else {
                         0.0
                     })
@@ -712,6 +712,7 @@ fn render_desktop_pinned_card(
     open_ctx: Signal<Option<Uuid>>,
     ctx_anim: PopoverAnimGuard<Uuid>,
     text_scale: f32,
+    hover_gate: crate::message_stream::StreamHoverGate,
 ) -> View {
     let (mid, cid) = (msg.id, msg.channel_id);
     let hovered = signal(false);
@@ -815,13 +816,14 @@ fn render_desktop_pinned_card(
             }
         })
         .transition_opacity()
-        .duration(move || M::duration(M::HOVER_BAR_MS, store.viewport.get().reduce_motion))
+        .duration(move || M::duration(M::HOVER_BAR_MS, store.reduce_motion_memo.get()))
         .ease_out()
         .child(jump_btn)
         .child(unpin_btn)
         .child(more_btn);
 
-    view()
+    #[allow(unused_mut)]
+    let mut card = view()
         .test_id(&format!("pinned-card-{mid}"))
         .relative()
         .w_full()
@@ -836,11 +838,22 @@ fn render_desktop_pinned_card(
             }
         })
         .overflow_hidden()
-        .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
-        .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
+        .on_mouse_enter(move |_: &MouseEvent| hover_gate.enter_item(mid, hovered))
+        .on_mouse_leave(move |_: &MouseEvent| hover_gate.leave_item(mid, hovered))
         .child(open_area)
         .child(hover_bar)
-        .child(ctx_pop)
+        .child(ctx_pop);
+    #[cfg(target_arch = "wasm32")]
+    {
+        card = card.pointer_events(move || {
+            if hover_gate.suppress_pointer_active() && open_ctx.get() != Some(mid) {
+                nsh_core::PointerEvents::None
+            } else {
+                nsh_core::PointerEvents::Auto
+            }
+        });
+    }
+    card
 }
 
 fn render_mobile_pinned_card(store: ClientStore, msg: ChatMessageItem, text_scale: f32) -> View {
@@ -983,7 +996,7 @@ pub(crate) fn overlay_pinned_action_sheet(store: ClientStore, message_id: Uuid) 
         spec,
         vp,
         move || {
-            let c = store.viewport.get().chrome;
+            let c = store.viewport_chrome_memo.get();
             (c.safe_left, c.safe_right, c.safe_bottom)
         },
         close,
@@ -1144,10 +1157,10 @@ pub fn pinned_pane_view(store: ClientStore) -> View {
             .child(left)
             .child(right);
         if compact {
-            bar.h(move || px(K_MOBILE_TOP_BAR_HEIGHT + store.viewport.get().chrome.safe_top))
-                .pt(move || px(store.viewport.get().chrome.safe_top))
-                .pl(move || px(4.0 + store.viewport.get().chrome.safe_left))
-                .pr(move || px(6.0 + store.viewport.get().chrome.safe_right))
+            bar.h(move || px(K_MOBILE_TOP_BAR_HEIGHT + store.viewport_chrome_memo.get().safe_top))
+                .pt(move || px(store.viewport_chrome_memo.get().safe_top))
+                .pl(move || px(4.0 + store.viewport_chrome_memo.get().safe_left))
+                .pr(move || px(6.0 + store.viewport_chrome_memo.get().safe_right))
         } else {
             bar.h(px(52.0)).px(px(14.0)).window_drag(true)
         }
@@ -1176,9 +1189,9 @@ pub fn pinned_pane_view(store: ClientStore) -> View {
                 let wrapped = if compact {
                     view()
                         .w_full()
-                        .pl(move || px(14.0 + store.viewport.get().chrome.safe_left))
-                        .pr(move || px(14.0 + store.viewport.get().chrome.safe_right))
-                        .pb(move || px(store.viewport.get().chrome.safe_bottom))
+                        .pl(move || px(14.0 + store.viewport_chrome_memo.get().safe_left))
+                        .pr(move || px(14.0 + store.viewport_chrome_memo.get().safe_right))
+                        .pb(move || px(store.viewport_chrome_memo.get().safe_bottom))
                         .child(skel)
                 } else {
                     view().w_full().px(px(12.0)).child(skel)
@@ -1209,12 +1222,12 @@ pub fn pinned_pane_view(store: ClientStore) -> View {
                             let is_last = i + 1 == total;
                             view()
                                 .w_full()
-                                .pl(move || px(14.0 + store.viewport.get().chrome.safe_left))
-                                .pr(move || px(14.0 + store.viewport.get().chrome.safe_right))
+                                .pl(move || px(14.0 + store.viewport_chrome_memo.get().safe_left))
+                                .pr(move || px(14.0 + store.viewport_chrome_memo.get().safe_right))
                                 .pt(px(if is_first { 12.0 } else { 0.0 }))
                                 .pb(move || {
                                     px(if is_last {
-                                        20.0 + store.viewport.get().chrome.safe_bottom
+                                        20.0 + store.viewport_chrome_memo.get().safe_bottom
                                     } else {
                                         10.0
                                     })
@@ -1236,10 +1249,10 @@ pub fn pinned_pane_view(store: ClientStore) -> View {
                 let mut stack = ui_col(10.0)
                     .test_id("pinned-mobile-list")
                     .w_full()
-                    .pl(move || px(14.0 + store.viewport.get().chrome.safe_left))
-                    .pr(move || px(14.0 + store.viewport.get().chrome.safe_right))
+                    .pl(move || px(14.0 + store.viewport_chrome_memo.get().safe_left))
+                    .pr(move || px(14.0 + store.viewport_chrome_memo.get().safe_right))
                     .pt(px(12.0))
-                    .pb(move || px(20.0 + store.viewport.get().chrome.safe_bottom));
+                    .pb(move || px(20.0 + store.viewport_chrome_memo.get().safe_bottom));
                 for item in items.iter() {
                     stack = stack.child(render_mobile_pinned_card(store, item.clone(), text_scale));
                 }
@@ -1250,6 +1263,8 @@ pub fn pinned_pane_view(store: ClientStore) -> View {
                     .child(stack)
                     .into_element();
             }
+            let hover_gate =
+                crate::message_stream::StreamHoverGate::new(nsh_core::prelude::Owner::current());
             if items.len() > 24 {
                 let items_c = items.clone();
                 let items_k = items.clone();
@@ -1265,13 +1280,16 @@ pub fn pinned_pane_view(store: ClientStore) -> View {
                             .pt(px(if is_first { 12.0 } else { 0.0 }))
                             .pb(px(if is_last { 18.0 } else { 10.0 }))
                             .child(render_desktop_pinned_card(
-                                store, m, open_ctx, ctx_anim, text_scale,
+                                store, m, open_ctx, ctx_anim, text_scale, hover_gate,
                             ))
                     })
                 })
                 .key_at(move |i| items_k.get(i).map_or_else(Uuid::nil, |m| m.id))
                 .estimated_item_size(px(116.0))
                 .bounces(false)
+                .on_scroll(move |ev: &ScrollEvent| {
+                    hover_gate.on_scroll_offset(ev.offset.y.0);
+                })
                 .size_full();
                 view()
                     .test_id("pinned-desktop-list")
@@ -1292,11 +1310,15 @@ pub fn pinned_pane_view(store: ClientStore) -> View {
                         open_ctx,
                         ctx_anim,
                         text_scale,
+                        hover_gate,
                     ));
                 }
                 scroll()
                     .size_full()
                     .bounces(false)
+                    .on_scroll(move |ev: &ScrollEvent| {
+                        hover_gate.on_scroll_offset(ev.offset.y.0);
+                    })
                     .child(stack)
                     .into_element()
             }

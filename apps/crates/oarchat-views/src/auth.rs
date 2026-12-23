@@ -118,6 +118,13 @@ fn email_field(ctx: AuthCtx, lbl_k: &'static str, sub: impl Fn() + 'static) -> V
         if st.sso_discover_result.with_untracked(Option::is_some) {
             st.sso_discover_result.set(None);
         }
+        if st.auth_status_banner_is_error.get_untracked() {
+            batch(|| {
+                st.auth_status_banner.set(None);
+                st.auth_status_banner_is_error.set(false);
+                st.auth_status_banner_go_signin.set(false);
+            });
+        }
     });
     let r = ui_row(8.0).w_full().h(px(ctx.fh)).px(px(13.0));
     let r = r.rounded(px(ctx.fr)).bg(P::surface()).border_1();
@@ -236,12 +243,74 @@ fn status_banner(st: ClientStore) -> impl IntoElement {
     when(
         move || st.auth_status_banner.get().is_some(),
         move || {
+            let is_err = move || st.auth_status_banner_is_error.get();
             let t = text(move || st.auth_status_banner.get().unwrap_or_default());
             let t = t.text_size(px(T::CAPTION)).line_height(px(18.0));
-            let t = t.text_color(P::accent());
-            let b = view().mt(px(14.0)).w_full().px(px(12.0)).py(px(9.0));
-            let b = b.rounded(px(R::MD)).bg(P::accent_soft()).border_1();
-            b.border_color(P::accent_border()).child(t)
+            let t = t
+                .flex_1()
+                .min_w(px(0.0))
+                .text_color(move || if is_err() { P::red() } else { P::accent() });
+            let go_signin = when(
+                move || {
+                    st.auth_status_banner_go_signin.get()
+                        && st.auth_stage.get() == AuthStage::Register
+                },
+                move || {
+                    let b = ui_pressable("auth-banner-go-signin", move || {
+                        batch(|| {
+                            st.auth_status_banner.set(None);
+                            st.auth_status_banner_is_error.set(false);
+                            st.auth_status_banner_go_signin.set(false);
+                            st.auth_register_step.set(1);
+                            st.auth_register_code.set(String::new());
+                            st.auth_stage.set(AuthStage::SignIn);
+                        });
+                    });
+                    let b = b
+                        .flex_shrink_0()
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(px(R::XS))
+                        .bg(P::surface())
+                        .border_1()
+                        .border_color(P::line_strong())
+                        .hover(|s| s.bg(P::subtle()))
+                        .active(|s| s.opacity(0.76))
+                        .items_center()
+                        .justify_center();
+                    b.child(tsb(st.t("nshAuthGoSignInNow"), T::CAPTION, P::accent()))
+                },
+            );
+            let row = ui_row(8.0)
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(t)
+                .child(go_signin);
+            let b = view()
+                .test_id("auth-status-banner")
+                .mt(px(14.0))
+                .w_full()
+                .px(px(12.0))
+                .py(px(9.0));
+            let b = b
+                .rounded(px(R::MD))
+                .bg(move || {
+                    if is_err() {
+                        P::red_soft()
+                    } else {
+                        P::accent_soft()
+                    }
+                })
+                .border_1()
+                .border_color(move || {
+                    if is_err() {
+                        P::danger_border()
+                    } else {
+                        P::accent_border()
+                    }
+                });
+            b.child(row)
         },
     )
 }
@@ -251,7 +320,13 @@ fn handoff_drawer(ctx: AuthCtx) -> impl IntoElement {
     when(
         move || show.get() || !st.auth_handoff_input.get().is_empty(),
         move || {
-            let set_b = move |s: String| st.auth_status_banner.set(Some(s));
+            let set_b = move |s: String| {
+                batch(|| {
+                    st.auth_status_banner.set(Some(s));
+                    st.auth_status_banner_is_error.set(false);
+                    st.auth_status_banner_go_signin.set(false);
+                });
+            };
             let parse_cb = move || match parse_oarchat_link(&st.auth_handoff_input.get()) {
                 Some(ParsedOarChatLink::Invite { code, .. }) => {
                     st.auth_handoff_input.set(String::new());
@@ -277,6 +352,10 @@ fn handoff_drawer(ctx: AuthCtx) -> impl IntoElement {
                     st.auth_handoff_input.set(String::new());
                     set_b(st.t("nshAuthOauthRecognized").to_string());
                     crate::live_api_ext::complete_oauth_callback(st, code, state);
+                }
+                Some(ParsedOarChatLink::OAuthError { error, state, .. }) => {
+                    st.auth_handoff_input.set(String::new());
+                    crate::live_api_ext::handle_oauth_error(st, error, state);
                 }
                 Some(ParsedOarChatLink::MagicLink { token, .. }) => {
                     st.auth_handoff_input.set(String::new());
@@ -546,7 +625,18 @@ fn oauth_auth_shell(ctx: AuthCtx, step1: bool, form: View) -> View {
     let g = g.hover(|s| s.bg(row_hover_wash()).border_color(P::ink4()));
     let g = g.active(|s| s.opacity(1.0).bg(row_press_wash())).flex_row();
     let g = g.items_center().justify_center().gap(px(10.0));
-    let g_lbl = tm(st.t("nshAuthGoogleContinue"), ctx.bsz, P::ink());
+    let g_lbl = tm(
+        move || {
+            let oauth_busy = st.auth_loading.get() && st.pending_oauth_pkce.with(Option::is_some);
+            st.t(if oauth_busy {
+                "nshAuthGoogleConnecting"
+            } else {
+                "nshAuthGoogleContinue"
+            })
+        },
+        ctx.bsz,
+        P::ink(),
+    );
     let g = g.child(google_brand_mark(18.0)).child(g_lbl);
 
     let ln = || view().flex_1().h(px(1.0)).bg(P::line());
@@ -556,11 +646,17 @@ fn oauth_auth_shell(ctx: AuthCtx, step1: bool, form: View) -> View {
     let div = div.child(ln()).child(or_t).child(ln());
 
     let sw_b = ui_pressable("auth-mode-switch", move || {
-        st.auth_status_banner.set(None);
-        if dst == AuthStage::Register {
-            st.auth_register_step.set(1);
-        }
-        st.auth_stage.set(dst);
+        batch(|| {
+            st.auth_status_banner.set(None);
+            st.auth_status_banner_is_error.set(false);
+            st.auth_status_banner_go_signin.set(false);
+            if dst == AuthStage::Register {
+                st.auth_register_step.set(1);
+            } else {
+                st.auth_register_code.set(String::new());
+            }
+            st.auth_stage.set(dst);
+        });
     });
     let mh = [24.0, 44.0][ctx.touch as usize];
     let sw_b = sw_b.px(px(6.0)).py(px(4.0)).min_h(px(mh));
@@ -726,6 +822,8 @@ fn do_sign_in(st: ClientStore) {
     let (em, pw) = (st.auth_email.get(), st.auth_password.get());
     if em.trim().is_empty() {
         toast(st, "nshAuthNeedEmail", OpsToastTone::Warning);
+    } else if !live_api::is_valid_lookup_email(em.trim()) {
+        toast(st, "nshAuthNeedValidEmail", OpsToastTone::Warning);
     } else if st.live_mode.get() {
         if pw.is_empty() {
             toast(st, "nshAuthNeedPassword", OpsToastTone::Warning);
@@ -819,8 +917,12 @@ fn render_reg_step2(ctx: AuthCtx) -> View {
 
     let back = ui_pressable("auth-register-back", move || {
         st.pop_mobile_screen(move || {
-            st.auth_status_banner.set(None);
-            st.auth_register_step.set(1);
+            batch(|| {
+                st.auth_status_banner.set(None);
+                st.auth_status_banner_is_error.set(false);
+                st.auth_status_banner_go_signin.set(false);
+                st.auth_register_step.set(1);
+            });
         });
     });
     let bh = [28.0, 44.0][ctx.touch as usize];
@@ -1041,7 +1143,7 @@ pub fn auth_screen(store: ClientStore) -> View {
         let stg = view().w_full().max_w(px(416.0)).flex_col().items_center();
         let stg = stg.child(card.child(auth_body)).child(mk_floor());
         let drag = when(
-            move || !store.viewport.get().is_touch,
+            move || !store.viewport_flags_memo.get().is_touch,
             move || {
                 view()
                     .test_id("auth-window-drag-strip")
@@ -1049,7 +1151,7 @@ pub fn auth_screen(store: ClientStore) -> View {
                     .top(px(0.0))
                     .left_0()
                     .right_0()
-                    .h(move || px(store.viewport.get().chrome.titlebar_height.max(32.0)))
+                    .h(move || px(store.viewport_chrome_memo.get().titlebar_height.max(32.0)))
                     .window_drag(true)
             },
         );
@@ -1057,32 +1159,36 @@ pub fn auth_screen(store: ClientStore) -> View {
             .w_full()
             .min_h(relative(1.0))
             .pl(move || {
-                let vp = store.viewport.get();
                 px(24.0
-                    + if vp.is_touch {
-                        vp.chrome.safe_left
+                    + if store.viewport_flags_memo.get().is_touch {
+                        store.viewport_chrome_memo.get().safe_left
                     } else {
                         0.0
                     })
             })
             .pr(move || {
-                let vp = store.viewport.get();
                 px(24.0
-                    + if vp.is_touch {
-                        vp.chrome.safe_right
+                    + if store.viewport_flags_memo.get().is_touch {
+                        store.viewport_chrome_memo.get().safe_right
                     } else {
                         0.0
                     })
             })
             .pt(move || {
-                let vp = store.viewport.get();
-                px(44.0 + if vp.is_touch { vp.chrome.safe_top } else { 0.0 })
+                px(44.0
+                    + if store.viewport_flags_memo.get().is_touch {
+                        store.viewport_chrome_memo.get().safe_top
+                    } else {
+                        0.0
+                    })
             })
             .pb(move || {
-                let vp = store.viewport.get();
                 px(32.0
-                    + if vp.is_touch {
-                        keyboard_height().0.max(0.0).max(vp.chrome.safe_bottom)
+                    + if store.viewport_flags_memo.get().is_touch {
+                        keyboard_height()
+                            .0
+                            .max(0.0)
+                            .max(store.viewport_chrome_memo.get().safe_bottom)
                     } else {
                         0.0
                     })
@@ -1106,7 +1212,7 @@ pub fn auth_screen(store: ClientStore) -> View {
             }
         });
         let anim = move || {
-            if store.viewport.get().reduce_motion {
+            if store.reduce_motion_memo.get() {
                 nsh_core::ScreenAnimation::None
             } else {
                 nsh_core::ScreenAnimation::Default
@@ -1133,12 +1239,12 @@ pub fn auth_screen(store: ClientStore) -> View {
                 let stg = stg.flex_col().child(page_body).child(mk_floor());
                 let inn = view()
                     .w_full()
-                    .pl(move || px(pad + store.viewport.get().chrome.safe_left))
-                    .pr(move || px(pad + store.viewport.get().chrome.safe_right))
-                    .pt(move || px(62.0 + store.viewport.get().chrome.full_bleed_top_inset()))
+                    .pl(move || px(pad + store.viewport_chrome_memo.get().safe_left))
+                    .pr(move || px(pad + store.viewport_chrome_memo.get().safe_right))
+                    .pt(move || px(62.0 + store.viewport_chrome_memo.get().full_bleed_top_inset()))
                     .pb(move || {
                         let kb = keyboard_height().0.max(0.0);
-                        let sb = store.viewport.get().chrome.safe_bottom.max(0.0);
+                        let sb = store.viewport_chrome_memo.get().safe_bottom.max(0.0);
                         px(if kb > 0.0 { 16.0 } else { 28.0 + sb })
                     })
                     .items_center();
@@ -1168,8 +1274,12 @@ pub fn auth_screen(store: ClientStore) -> View {
                         .pop_on_swipe(can_pop)
                         .pop_on_back(can_pop)
                         .on_dismiss(move |_: &()| {
-                            store.auth_status_banner.set(None);
-                            store.auth_register_step.set(1);
+                            batch(|| {
+                                store.auth_status_banner.set(None);
+                                store.auth_status_banner_is_error.set(false);
+                                store.auth_status_banner_go_signin.set(false);
+                                store.auth_register_step.set(1);
+                            });
                         });
                 }
                 pg
@@ -1177,8 +1287,8 @@ pub fn auth_screen(store: ClientStore) -> View {
         ));
         let compact_drag = when(
             move || {
-                let vp = store.viewport.get();
-                !vp.is_touch && vp.chrome.titlebar_height > 0.0
+                !store.viewport_flags_memo.get().is_touch
+                    && store.viewport_chrome_memo.get().titlebar_height > 0.0
             },
             move || {
                 view()
@@ -1187,7 +1297,7 @@ pub fn auth_screen(store: ClientStore) -> View {
                     .top(px(0.0))
                     .left_0()
                     .right_0()
-                    .h(move || px(store.viewport.get().chrome.titlebar_height.max(32.0)))
+                    .h(move || px(store.viewport_chrome_memo.get().titlebar_height.max(32.0)))
                     .window_drag(true)
             },
         );

@@ -28,24 +28,28 @@ use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 
+pub(crate) type ChannelStubTuple = (Uuid, String, String);
+
 macro_rules! pub_consts {
     ($($name:ident : $ty:ty = $val:expr;)*) => { $(pub const $name: $ty = $val;)* };
 }
 pub_consts! {
     MAX_RESOLVED_FILE_URL_CACHE: usize = 128;
     MAX_RESOLVED_FILE_URL_BYTES: usize = 32 * 1024 * 1024;
+    MAX_RESOLVED_AVATAR_URL_CACHE: usize = 256;
+    MAX_RESOLVED_AVATAR_URL_BYTES: usize = 24 * 1024 * 1024;
     MAX_THUMBHASH_URI_CACHE: usize = 256;
     MAX_THUMBHASH_BYTES: usize = 4 * 1024 * 1024;
     MAX_PARSED_MARKDOWN_CACHE: usize = 512;
     MAX_LINK_PREVIEW_CACHE: usize = 256;
     MAX_LINK_PREVIEW_BYTES: usize = 16 * 1024 * 1024;
     MAX_UNFURL_NEGATIVE_CACHE: usize = 512;
-    MAX_MEDIA_NEGATIVE_CACHE: usize = 256;
+    MAX_MEDIA_NEGATIVE_CACHE: usize = 512;
     MAX_CACHED_CHANNELS_IN_RAM: usize = 6;
     MAX_MESSAGES_PER_CHANNEL_IN_RAM: usize = 400;
     MAX_AUDIT_LOGS_IN_RAM: usize = 1_000;
     MAX_EPHEMERAL_UI_SET: usize = 512;
-    MAX_MEDIA_FETCH_QUEUE: usize = 128;
+    MAX_MEDIA_FETCH_QUEUE: usize = 512;
     MAX_UNFURL_QUEUE: usize = 128;
     MAX_THUMBHASH_QUEUE: usize = 256;
     MAX_ATTACHMENTS_PER_MSG: usize = 10;
@@ -187,6 +191,7 @@ define_types! {
             InsertBlock(crate::composer::ComposerBlockKind),
             InsertMentionTrigger,
             ApplyMention { label: String, member: Option<(Uuid, String)> },
+            ApplyMentions(Vec<(String, Option<(Uuid, String)>)>),
             InsertMemberMention { user_id: Uuid, display_name: String, focus: bool },
         }
         ActiveOverlay {
@@ -242,7 +247,7 @@ define_types! {
             VerifyEmail, ChangePassword, ForgotPassword,
             ManageSessions, InviteQrCode { code: String, url: String }, EditProfileName, EditProfileTitle,
             ChannelWebhooks, CreateWorkspace, JoinWorkspace, InsertLink,
-            ExpandedTable(oarchat_markdown::TableData), MobileQuickActions, MobileComposerPlusTray, MobileThreadPlusTray,
+            ExpandedTable(oarchat_markdown::TableData), MobileQuickActions, MobileComposerPlusTray, MobileThreadPlusTray, MentionPicker,
             ChannelSettings(Uuid), CreateCategory,
             RenameCategory { category_id: Uuid, name: String },
             ConfirmDeleteCategory { category_id: Uuid, name: String },
@@ -285,7 +290,7 @@ define_types! {
         }
     }
     @clone_structs {
-        MediaFetchJob { file_id: Uuid, variant: MediaVariant, mime: String, high_priority: bool, session_gen: u64, workspace_gen: u64, cache_gen: u64 }
+        MediaFetchJob { file_id: Uuid, variant: MediaVariant, mime: String, high_priority: bool, is_avatar: bool, session_gen: u64, workspace_gen: u64, cache_gen: u64 }
         CachedMarkdownEntry { content: Arc<oarchat_markdown::ParsedMessageContent>, preview_urls: Arc<Vec<String>> }
         PinSyncState {
             channel_id: Uuid,
@@ -1200,11 +1205,15 @@ compact_items! {
         channels_sig: Signal<Vec<ChannelItem>>, active_channel_id_sig: Signal<Uuid>,
         messages_sig: Signal<Vec<ChatMessageItem>>, online_user_ids_sig: Signal<HashSet<Uuid>>,
         members_sig: Signal<Vec<MemberItem>>, current_user_name_sig: Signal<String>,
+        meeting_cards_sig: Signal<HashMap<Uuid, oarchat_protocol::models::MeetingCardDto>>,
         initial_md_cache: ByteBoundedLru<(u64, u64), CachedMarkdownEntry>,
         active_channel_messages_memo: Memo<Arc<Vec<ChatMessageItem>>>, member_index_memo: Memo<Arc<MemberIndex>>,
         mention_names_memo: Memo<Arc<MentionNameIndex>>, active_channel_meta_memo: Memo<Option<ActiveChannelMeta>>,
         channel_unread_map_memo: Memo<Arc<HashMap<Uuid, (u32, u32)>>>, unread_summary_memo: Memo<UnreadSummary>,
         viewport_flags_memo: Memo<ViewportFlags>,
+        viewport_chrome_memo: Memo<oarchat_ui::WindowChromeInsets>,
+        reduce_motion_memo: Memo<bool>,
+        has_any_meeting_cards_memo: Memo<bool>,
     }
 }
 
@@ -1440,7 +1449,6 @@ define_client_store! {
         vapid_push_enabled: bool, vapid_public_key: Option<String>,
         unifiedpush_endpoint_input: String, unifiedpush_saved_endpoint: Option<String>,
         unifiedpush_busy: bool,
-        meeting_cards: HashMap<Uuid, oarchat_protocol::models::MeetingCardDto>,
         workspace_guests: Vec<oarchat_protocol::models::WorkspaceGuestDto>,
         guests_loading: bool,
         guest_invite_email: String,
@@ -1482,6 +1490,7 @@ define_client_store! {
         sso_discover_result: Option<oarchat_protocol::models::SsoDiscoverResponse>,
         client_tos_url: Option<String>, client_privacy_url: Option<String>,
         advanced_resyncing: bool, advanced_clearing_cache: bool,
+        local_cache_size_bytes: Option<u64>,
         mentions_unread_only: bool, mentions_loading: bool, mentions_fetch_seq: u64,
         mentions_channel_filter: Option<Uuid>, mobile_dms_unread_only: bool,
         channel_drafts: HashMap<Uuid, ChannelDraftPreview>,
@@ -1513,6 +1522,9 @@ define_client_store! {
         insert_link_text: String, insert_link_url: String, emoji_search_query: String, emoji_category: usize,
         emoji_target_message_id: Option<Uuid>, emoji_skin_tone: String, composer_preview_mode: bool,
         composer_emoji_open: bool, composer_plus_menu_open: bool, composer_editor_mounted: bool,
+        mention_picker_query: String, mention_picker_online_only: bool, mention_picker_for_thread: bool,
+        mention_picker_multi_select: bool, mention_picker_selected_ids: Vec<String>,
+        composer_mention_manual_open: bool, thread_mention_manual_open: bool,
         composer_editor_action: Option<(u64, ComposerEditorAction)>, composer_editor_action_seq: u64,
         composer_selected_text: String, join_invite_code_input: String, maintenance_banner: Option<String>,
         history_loading: bool, first_unread_message_id: Option<Uuid>, unread_below_count: u32,
@@ -1542,6 +1554,10 @@ define_client_store! {
         auth_show_password_confirm: bool, auth_display_name: String, auth_register_code: String,
         auth_register_sending_code: bool, auth_register_cooldown_secs: u32, auth_register_cooldown_gen: u64,
         auth_reset_token: String, auth_handoff_input: String, auth_status_banner: Option<String>,
+        auth_status_banner_is_error: bool, auth_status_banner_go_signin: bool,
+        forgot_reset_sending: bool, forgot_reset_busy: bool,
+        forgot_reset_cooldown_secs: u32, forgot_reset_cooldown_gen: u64,
+        forgot_reset_feedback: Option<(String, bool)>, forgot_reset_go_register: bool,
         pending_unauth_auth_stage: Option<AuthStage>,
         pending_post_auth_action: Option<PendingPostAuthAction>,
         channel_categories: Vec<ChannelCategoryItem>, channel_directory: Vec<ChannelItem>,
@@ -1638,7 +1654,10 @@ define_client_store! {
         pub dm_consent_gen: u64, pub dm_consent_inflight: bool,
         pub dm_consent_desired: Option<bool>, pub dm_consent_confirmed: Option<bool>,
         pub file_url_inflight: HashSet<(Uuid, MediaVariant)>, pub media_active_count: usize,
-        pub media_queue: VecDeque<MediaFetchJob>, pub thumbhash_inflight: HashSet<Uuid>,
+        pub media_queue: VecDeque<MediaFetchJob>,
+        pub pending_live_media_resolutions: HashMap<(Uuid, MediaVariant), (String, bool)>,
+        pub direct_url_expiries: HashMap<(Uuid, MediaVariant), DateTime<Utc>>,
+        pub thumbhash_inflight: HashSet<Uuid>,
         pub thumbhash_queue: VecDeque<(Uuid, String, u64, u64, u64)>, pub thumbhash_drain_scheduled: bool,
         pub unfurl_active_count: usize, pub unfurl_queue: VecDeque<(String, u64, u64, u64)>,
         pub link_preview_remote_images: HashMap<String, String>,
@@ -1674,7 +1693,8 @@ define_client_store! {
         pub workspace_generation: Stored<u64> = stored(1),
         pub cache_generation: Stored<u64> = stored(1),
         pub resolved_file_urls: PerKeyLru<(Uuid, MediaVariant), SharedString> = PerKeyLru::new(MAX_RESOLVED_FILE_URL_CACHE, MAX_RESOLVED_FILE_URL_BYTES),
-        pub file_url_negative_cache: Stored<FifoSet<(Uuid, MediaVariant)>> = stored(FifoSet::new(MAX_MEDIA_NEGATIVE_CACHE)),
+        pub resolved_avatar_urls: PerKeyLru<Uuid, SharedString> = PerKeyLru::new(MAX_RESOLVED_AVATAR_URL_CACHE, MAX_RESOLVED_AVATAR_URL_BYTES),
+        pub file_url_negative_cache: Stored<TtlKeySet<(Uuid, MediaVariant)>> = stored(TtlKeySet::new(MAX_MEDIA_NEGATIVE_CACHE)),
         pub thumbhash_srcs: PerKeyLru<Uuid, ImageSrc> = PerKeyLru::new(MAX_THUMBHASH_URI_CACHE, MAX_THUMBHASH_BYTES),
         pub thumbhash_negative_cache: Stored<FifoSet<Uuid>> = stored(FifoSet::new(MAX_MEDIA_NEGATIVE_CACHE)),
         pub saved_items: Signal<Vec<ChatMessageItem>> = signal(c.seed.saved_items),
@@ -1694,6 +1714,10 @@ define_client_store! {
         pub channel_unread_map_memo: Memo<Arc<HashMap<Uuid, (u32, u32)>>> = c.channel_unread_map_memo,
         pub unread_summary_memo: Memo<UnreadSummary> = c.unread_summary_memo,
         pub viewport_flags_memo: Memo<ViewportFlags> = c.viewport_flags_memo,
+        pub viewport_chrome_memo: Memo<oarchat_ui::WindowChromeInsets> = c.viewport_chrome_memo,
+        pub reduce_motion_memo: Memo<bool> = c.reduce_motion_memo,
+        pub meeting_cards: Signal<HashMap<Uuid, oarchat_protocol::models::MeetingCardDto>> = c.meeting_cards_sig,
+        pub has_any_meeting_cards_memo: Memo<bool> = c.has_any_meeting_cards_memo,
         pub auth_stage: Signal<AuthStage> = signal(c.initial_auth),
         pub rail_view: Signal<RailView> = signal(RailView::Home),
         pub mobile_tab: Signal<MobileTab> = signal(MobileTab::Home),
@@ -2226,13 +2250,101 @@ impl_store_inlines! {
     pub fn toggle_link_preview_collapsed(self, key: String) { Self::toggle_bounded_set(self.collapsed_link_previews, key); }
     pub fn insert_resolved_file_url_with_bytes(self, file_id: Uuid, variant: MediaVariant, url: SharedString, backing_bytes: usize) { let est = backing_bytes.max(url.len()).max(64); self.resolved_file_urls.insert_with_evict((file_id, variant), url, est, |old| revoke_blob_url_if_needed(old.as_str())); }
     pub fn insert_resolved_file_url(self, file_id: Uuid, variant: MediaVariant, url: SharedString) { let est = url.len().max(64); self.insert_resolved_file_url_with_bytes(file_id, variant, url, est); }
+    pub fn insert_resolved_avatar_url_with_bytes(self, file_id: Uuid, url: SharedString, backing_bytes: usize) { let est = backing_bytes.max(url.len()).max(64); self.resolved_avatar_urls.insert_with_evict(file_id, url, est, |old| revoke_blob_url_if_needed(old.as_str())); }
+    pub fn evict_resolved_file_url(self, file_id: Uuid, variant: Option<MediaVariant>) {
+        self.resolved_file_urls.retain_with(
+            |(fid, v), _| *fid != file_id || variant.is_some_and(|tv| *v != tv),
+            |u| revoke_blob_url_if_needed(u.as_str()),
+        );
+        self.direct_url_expiries.with(|m| {
+            m.retain(|(fid, v), _| *fid != file_id || variant.is_some_and(|tv| *v != tv));
+        });
+    }
+    pub fn evict_resolved_avatar_url(self, file_id: Uuid) {
+        self.resolved_avatar_urls.retain_with(
+            |fid, _| *fid != file_id,
+            |u| revoke_blob_url_if_needed(u.as_str()),
+        );
+        self.evict_resolved_file_url(file_id, None);
+        self.file_url_negative_cache.with(|c| {
+            c.remove(&(file_id, MediaVariant::Thumbnail));
+            c.remove(&(file_id, MediaVariant::Original));
+        });
+    }
+    pub fn clear_media_negative_cache(self) {
+        self.file_url_negative_cache.with(TtlKeySet::clear);
+    }
     pub fn insert_thumbhash_src(self, file_id: Uuid, src: ImageSrc) { self.thumbhash_srcs.insert(file_id, src, 4096); }
     pub fn insert_thumbhash_batch(self, entries: Vec<(Uuid, ImageSrc)>) { self.thumbhash_srcs.insert_batch(entries.into_iter().map(|(id, s)| (id, s, 4096)).collect()); }
     pub fn insert_parsed_markdown_batch(self, entries: Vec<((u64, u64), CachedMarkdownEntry)>) { self.parsed_markdown_cache.insert_batch(entries.into_iter().map(|(k, v)| (k, v, 1)).collect()); }
     pub fn insert_link_preview(self, preview: LinkPreviewItem) { self.insert_link_preview_with_bytes(preview, 0); }
-    pub fn resolved_avatar_shared(self, raw: Option<&str>) -> Option<SharedString> { let src = raw?; parse_avatar_file_id(Some(src)).map_or_else(|| Some(SharedString::from(src.to_string())), |fid| self.resolved_file_urls.watch((fid, MediaVariant::Original)).or_else(|| self.resolved_file_urls.watch((fid, MediaVariant::Thumbnail)))) }
-    pub fn resolved_avatar_shared_untracked(self, raw: Option<&str>) -> Option<SharedString> { let src = raw?; parse_avatar_file_id(Some(src)).map_or_else(|| Some(SharedString::from(src.to_string())), |fid| self.resolved_file_urls.get_untracked(&(fid, MediaVariant::Original)).or_else(|| self.resolved_file_urls.get_untracked(&(fid, MediaVariant::Thumbnail)))) }
+    pub fn resolved_avatar_shared(self, raw: Option<&str>) -> Option<SharedString> {
+        let src = raw?;
+        parse_avatar_file_id(Some(src)).map_or_else(
+            || Some(SharedString::from(src.to_string())),
+            |fid| {
+                let hit = self
+                    .resolved_avatar_urls
+                    .watch(fid)
+                    .or_else(|| self.resolved_file_urls.watch((fid, MediaVariant::Original)))
+                    .or_else(|| self.resolved_file_urls.watch((fid, MediaVariant::Thumbnail)));
+                if hit.is_none() {
+                    live_api::resolve_avatar_media_url(self, fid);
+                }
+                hit
+            },
+        )
+    }
+    pub fn resolved_avatar_shared_untracked(self, raw: Option<&str>) -> Option<SharedString> {
+        let src = raw?;
+        parse_avatar_file_id(Some(src)).map_or_else(
+            || Some(SharedString::from(src.to_string())),
+            |fid| {
+                self.resolved_avatar_urls
+                    .get_untracked(&fid)
+                    .or_else(|| self.resolved_file_urls.get_untracked(&(fid, MediaVariant::Original)))
+                    .or_else(|| self.resolved_file_urls.get_untracked(&(fid, MediaVariant::Thumbnail)))
+            },
+        )
+    }
     pub fn resolved_avatar_url(self, raw: Option<&str>) -> Option<String> { self.resolved_avatar_shared(raw).map(|s| s.to_string()) }
+    // Authoritative live avatar lookup for a message sender: live self/member profile
+    // always supersedes stale `msg.sender_avatar_url` snapshots (including avatar removal),
+    // falling back to the message snapshot only when the sender is not in the workspace roster.
+    pub fn resolve_user_avatar_ref(
+        self,
+        sender_id: Option<Uuid>,
+        sender_name: &str,
+        fallback_msg_avatar: Option<&str>,
+    ) -> Option<String> {
+        if sender_id.is_some() && sender_id == self.current_user_id.get() {
+            return self.current_user_avatar_url.get();
+        }
+        if let Some(live_member_av) = self
+            .member_index_memo
+            .with(|idx| idx.resolve(sender_id, sender_name).map(|m| m.avatar_url.clone()))
+        {
+            return live_member_av;
+        }
+        fallback_msg_avatar.map(str::to_string)
+    }
+    pub fn resolve_user_avatar_ref_untracked(
+        self,
+        sender_id: Option<Uuid>,
+        sender_name: &str,
+        fallback_msg_avatar: Option<&str>,
+    ) -> Option<String> {
+        if sender_id.is_some() && sender_id == self.current_user_id.get_untracked() {
+            return self.current_user_avatar_url.get_untracked();
+        }
+        if let Some(live_member_av) = self
+            .member_index_memo
+            .with_untracked(|idx| idx.resolve(sender_id, sender_name).map(|m| m.avatar_url.clone()))
+        {
+            return live_member_av;
+        }
+        fallback_msg_avatar.map(str::to_string)
+    }
     pub fn set_locale_preference(self, pref: LocalePreference) {
         self.apply_locale_preference_local(pref);
         if self.is_live_connected_untracked() {
@@ -2294,6 +2406,7 @@ impl_store_inlines! {
             if switched_root {
                 set_defaults!(
                     self.thread_reply_draft, self.thread_emoji_open, self.emoji_picker_for_thread,
+                    self.thread_mention_manual_open,
                 );
             }
             if switched_root || !was_open_in_drawer {
@@ -2311,6 +2424,7 @@ impl_store_inlines! {
             self.set_right_panel_adaptive(RightPanel::Thread);
             set_defaults!(self.context_menu_message_id, self.hover_menu_open);
         });
+        crate::local_cache::hydrate_cached_thread_replies(self, root_id, ch_id);
         crate::live_api_ext::mark_thread_read(self, root_id);
         if self.is_live_connected_untracked() {
             live_api::fetch_thread_replies(self, root_id, ch_id);
@@ -2328,6 +2442,7 @@ impl_store_inlines! {
             if switched_root {
                 set_defaults!(
                     self.thread_reply_draft, self.thread_emoji_open, self.emoji_picker_for_thread,
+                    self.thread_mention_manual_open,
                     self.thread_show_scroll_to_bottom, self.thread_unread_below_count,
                     self.thread_scroll_to_message_request, self.thread_scroll_to_bottom_animate,
                 );
@@ -2342,6 +2457,7 @@ impl_store_inlines! {
             }
             set_defaults!(self.context_menu_message_id, self.hover_menu_open);
         });
+        crate::local_cache::hydrate_cached_thread_replies(self, root_id, ch_id);
         crate::live_api_ext::mark_thread_read(self, root_id);
         if self.is_live_connected_untracked() {
             live_api::fetch_thread_replies(self, root_id, ch_id);
@@ -2524,6 +2640,9 @@ impl_store_inlines! {
             self.mobile_settings_detail_open.set(true);
             self.settings_open.set(true);
         });
+        if section == SettingsSection::About {
+            crate::live_api_ext::refresh_local_cache_size(self);
+        }
     }
     // Atomically closes Settings (both Index and Detail) in a single batch so
     // `UINavigationController` performs at most one pop transition.
@@ -2803,14 +2922,24 @@ impl_store_inlines! {
                     .retain_with(|(fid, _), _| *fid == keep_fid, |u| {
                         revoke_blob_url_if_needed(u.as_str())
                     });
+                self.resolved_avatar_urls
+                    .retain_with(|fid, _| *fid == keep_fid, |u| {
+                        revoke_blob_url_if_needed(u.as_str())
+                    });
+                self.direct_url_expiries
+                    .with(|m| m.retain(|(fid, _), _| *fid == keep_fid));
             } else {
                 self.resolved_file_urls
                     .clear_with(|u| revoke_blob_url_if_needed(u.as_str()));
+                self.resolved_avatar_urls
+                    .clear_with(|u| revoke_blob_url_if_needed(u.as_str()));
+                self.direct_url_expiries.with(HashMap::clear);
             }
             self.file_url_inflight.with(HashSet::clear);
-            self.file_url_negative_cache.with(FifoSet::clear);
+            self.file_url_negative_cache.with(TtlKeySet::clear);
             self.media_active_count.replace(0);
             self.media_queue.with(VecDeque::clear);
+            self.pending_live_media_resolutions.with(HashMap::clear);
             self.thumbhash_srcs.clear();
             self.thumbhash_inflight.with(HashSet::clear);
             self.thumbhash_negative_cache.with(FifoSet::clear);
@@ -2867,7 +2996,10 @@ impl_store_inlines! {
             }
         }
         match res {
-            Ok(()) => self.toast_ok("settingsAdvancedClearCacheDone"),
+            Ok(()) => {
+                self.local_cache_size_bytes.set(Some(0));
+                self.toast_ok("settingsAdvancedClearCacheDone");
+            }
             Err(_) => self.toast_err("settingsAdvancedClearCacheFailed"),
         }
     }
@@ -3022,7 +3154,7 @@ compact_items! {
             .saturating_add(1)
     }
     #[inline]
-    fn parse_avatar_file_id(raw: Option<&str>) -> Option<Uuid> {
+    pub(crate) fn parse_avatar_file_id(raw: Option<&str>) -> Option<Uuid> {
         raw.and_then(|s| s.strip_prefix("file:")).and_then(|id| Uuid::parse_str(id.trim()).ok())
     }
     pub const MAX_WORKSPACE_NAME_LEN: usize = 60;
@@ -3399,10 +3531,36 @@ compact_items! {
             let online_user_ids_sig = signal(seed.members.iter().filter(|m| m.online).map(|m| m.id).collect());
             let (channels_sig, messages_sig, members_sig) = (signal(seed.channels.clone()), signal(seed.messages.clone()), signal(seed.members.clone()));
             let current_user_name_sig = signal(boot_user_name);
+            let meeting_cards_sig = signal(HashMap::new());
 
+            let prev_active_msgs: Stored<(Uuid, Arc<Vec<ChatMessageItem>>)> =
+                stored((Uuid::nil(), Arc::new(Vec::new())));
             let active_channel_messages_memo = computed(move || {
                 let cid = active_channel_id_sig.get();
-                messages_sig.with(|all| Arc::new(all.iter().filter(|m| m.channel_id == cid && m.parent_id.is_none()).cloned().collect::<Vec<_>>()))
+                messages_sig.with(|all| {
+                    if let Some(hit) = prev_active_msgs.with(|(prev_cid, prev_arc)| {
+                        if *prev_cid == cid
+                            && all
+                                .iter()
+                                .filter(|m| m.channel_id == cid && m.parent_id.is_none())
+                                .eq(prev_arc.iter())
+                        {
+                            Some(Arc::clone(prev_arc))
+                        } else {
+                            None
+                        }
+                    }) {
+                        return hit;
+                    }
+                    let next = Arc::new(
+                        all.iter()
+                            .filter(|m| m.channel_id == cid && m.parent_id.is_none())
+                            .cloned()
+                            .collect::<Vec<_>>(),
+                    );
+                    prev_active_msgs.replace((cid, Arc::clone(&next)));
+                    next
+                })
             });
             let member_index_memo = computed(move || members_sig.with(|l| Arc::new(MemberIndex::from_members(l))));
             let mention_names_memo = computed(move || {
@@ -3435,15 +3593,19 @@ compact_items! {
                 let fg = fold_geometry_sig.get();
                 viewport_sig.with(|p| ViewportFlags::from_profile_and_fold(p, h, fg))
             });
+            let viewport_chrome_memo = computed(move || viewport_sig.with(|p| p.chrome));
+            let reduce_motion_memo = computed(move || viewport_sig.with(|p| p.reduce_motion));
+            let has_any_meeting_cards_memo = computed(move || meeting_cards_sig.with(|m| !m.is_empty()));
 
             Self::from_init(StoreInit {
                 live_mode, base_url, initial_locale_pref, initial_locale, initial_theme, initial_density, initial_auth,
                 initial_settings_open: matches!(scenario, Some("settings_light")),
                 initial_mobile_chat: matches!(scenario, Some("mobile_chat_dark")),
                 seed, viewport_sig, viewport_height_sig, fold_geometry_sig, focus_mode_sig, thread_unread_counts_sig, overlay_sig, channels_sig,
-                active_channel_id_sig, messages_sig, online_user_ids_sig, members_sig, current_user_name_sig,
+                active_channel_id_sig, messages_sig, online_user_ids_sig, members_sig, current_user_name_sig, meeting_cards_sig,
                 initial_md_cache, active_channel_messages_memo, member_index_memo, mention_names_memo,
                 active_channel_meta_memo, channel_unread_map_memo, unread_summary_memo, viewport_flags_memo,
+                viewport_chrome_memo, reduce_motion_memo, has_any_meeting_cards_memo,
             })
         }
         /// Hydrates a local `BootSnapshot` + `WorkspaceSidebarSnapshot` ONLY after
@@ -3644,11 +3806,30 @@ compact_items! {
                 self.composer_large_paste.set(None);
             });
         }
+        pub fn dismiss_mention_picker(self) {
+            batch(|| {
+                set_defaults!(
+                    self.mention_picker_query,
+                    self.mention_picker_online_only,
+                    self.mention_picker_for_thread,
+                    self.mention_picker_multi_select,
+                    self.mention_picker_selected_ids,
+                    self.composer_mention_manual_open,
+                    self.thread_mention_manual_open,
+                );
+                if self.overlay.get_untracked() == Some(ActiveOverlay::MentionPicker) {
+                    self.close_overlay();
+                }
+            });
+        }
         pub fn request_cancel_active_overlay(self) -> bool {
             let Some(ov) = self.overlay.get_untracked() else {
                 return false;
             };
             match ov {
+                ActiveOverlay::MentionPicker => {
+                    self.dismiss_mention_picker();
+                }
                 ActiveOverlay::EmojiPicker => {
                     if self.emoji_picker_for_status.get_untracked() {
                         batch(|| {
@@ -3716,7 +3897,9 @@ compact_items! {
                     }
                 }
                 ActiveOverlay::ForgotPassword => {
-                    self.close_overlay();
+                    if !self.forgot_reset_busy.get_untracked() && !self.forgot_reset_sending.get_untracked() {
+                        self.close_overlay();
+                    }
                 }
                 ActiveOverlay::ConfirmClearCache => {
                     if !self.advanced_clearing_cache.get_untracked() {
@@ -3820,6 +4003,10 @@ compact_items! {
                         self.auth_reset_token.set(String::new());
                         self.password_new_input.set(String::new());
                         self.auth_password.set(String::new());
+                        self.forgot_reset_feedback.set(None);
+                        self.forgot_reset_go_register.set(false);
+                        self.forgot_reset_sending.set(false);
+                        self.forgot_reset_busy.set(false);
                     }
                     _ => {}
                 }
@@ -4164,13 +4351,18 @@ compact_items! {
             self.bump_cache_generation();
             if let Some(keep_fid) = preserve_own_avatar {
                 self.resolved_file_urls.retain_with(|(fid, _), _| *fid == keep_fid, |u| revoke_blob_url_if_needed(u.as_str()));
+                self.resolved_avatar_urls.retain_with(|fid, _| *fid == keep_fid, |u| revoke_blob_url_if_needed(u.as_str()));
+                self.direct_url_expiries.with(|m| m.retain(|(fid, _), _| *fid == keep_fid));
             } else {
                 self.resolved_file_urls.clear_with(|u| revoke_blob_url_if_needed(u.as_str()));
+                self.resolved_avatar_urls.clear_with(|u| revoke_blob_url_if_needed(u.as_str()));
+                self.direct_url_expiries.with(HashMap::clear);
             }
             self.file_url_inflight.with(HashSet::clear);
-            self.file_url_negative_cache.with(FifoSet::clear);
+            self.file_url_negative_cache.with(TtlKeySet::clear);
             self.media_active_count.replace(0);
             self.media_queue.with(VecDeque::clear);
+            self.pending_live_media_resolutions.with(HashMap::clear);
             self.thumbhash_srcs.clear();
             self.thumbhash_inflight.with(HashSet::clear);
             self.thumbhash_negative_cache.with(FifoSet::clear);
@@ -4263,12 +4455,18 @@ compact_items! {
             }
         }
         fn wipe_user_scoped_memory(self) {
-            self.wipe_user_scoped_memory_inner(false);
+            self.wipe_user_scoped_memory_inner(false, false);
         }
-        fn wipe_user_scoped_memory_inner(self, preserve_deep_link_auth: bool) {
+        fn wipe_user_scoped_memory_inner(
+            self,
+            preserve_deep_link_auth: bool,
+            preserve_disk_media_cache: bool,
+        ) {
             self.release_upload_item_previews(ComposerScope::Main, false);
             self.release_upload_item_previews(ComposerScope::Thread, false);
-            crate::live_api_ext::purge_private_media_caches();
+            if !preserve_disk_media_cache {
+                crate::live_api_ext::purge_private_media_caches();
+            }
             batch(|| {
                 self.active_workspace_id.set(Uuid::nil());
                 self.clear_sensitive_auth_inputs_inner(preserve_deep_link_auth);
@@ -4297,10 +4495,14 @@ compact_items! {
                     self.active_sessions, self.uploading_files, self.upload_items,
                     self.thread_pending_attachments, self.thread_upload_items,
                     self.thread_formatting_bar_open, self.thread_emoji_open, self.emoji_picker_for_thread,
+                    self.mention_picker_query, self.mention_picker_online_only, self.mention_picker_for_thread,
+                    self.mention_picker_multi_select, self.mention_picker_selected_ids,
+                    self.composer_mention_manual_open, self.thread_mention_manual_open,
                     self.settings_open, self.mobile_settings_detail_open, self.mobile_settings_direct_detail,
                     self.markdown_source_mode, self.quiet_hours, self.focus_mode,
                     self.emoji_skin_tone, self.formatting_bar_open,
                     self.privacy_export_dm_consent, self.personal_export_jobs, self.export_consent,
+                    self.local_cache_size_bytes,
                 );
                 self.recent_emojis.set(default_recent_emojis());
                 self.density.set(MessageDensity::Cozy);
@@ -4366,31 +4568,12 @@ compact_items! {
                 self.current_user_name.set(user.display_name.clone());
                 self.current_user_email.set(user.email.clone());
                 self.current_user_email_verified.set(user.email_verified);
-                let next_title = user.title.clone().unwrap_or_default();
-                self.current_user_title.set(next_title.clone());
-                let next_av = user.avatar_file_id.map(|fid| format!("file:{fid}"));
-                update_vec_item(self.members, |m| m.id == user.id, |m| {
-                    m.display_name = user.display_name.clone();
-                    m.title = next_title.clone();
-                    m.avatar_url = next_av.clone();
-                });
-                if let Some(fid) = user.avatar_file_id {
-                    live_api::resolve_file_media_url(self, fid, "thumbnail", "image/png");
-                    let next_ref = format!("file:{fid}");
-                    let keep_preset = self.current_avatar_preset_file_id.get_untracked() == Some(fid)
-                        || self
-                            .current_user_avatar_url
-                            .with_untracked(|cur| cur.as_deref() == Some(next_ref.as_str()));
-                    if !keep_preset {
-                        self.current_avatar_preset.set(None);
-                        self.current_avatar_preset_file_id.set(None);
-                    }
-                    self.current_user_avatar_url.set(Some(next_ref));
-                } else {
-                    self.current_avatar_preset.set(None);
-                    self.current_avatar_preset_file_id.set(None);
-                    self.current_user_avatar_url.set(None);
-                }
+                self.apply_user_profile_update(
+                    user.id,
+                    user.display_name.clone(),
+                    user.avatar_file_id,
+                    user.title.clone(),
+                );
             });
         }
         /// Full cross-account / cross-origin isolation wipe reused by manual login,
@@ -4457,10 +4640,37 @@ compact_items! {
                 self.clear_sensitive_auth_inputs();
                 let list: Vec<WorkspaceItem> = data.workspaces.into_iter().map(|w| WorkspaceItem::new_member(w.id, w.name, w.slug)).collect();
                 let cur_ws = self.active_workspace_id.get_untracked();
-                let target_ws = list.iter().find(|w| w.id == cur_ws).or_else(|| list.first()).cloned();
+                let matching_snap = (!needs_wipe && cur_ws.is_nil())
+                    .then(load_boot_snapshot)
+                    .flatten()
+                    .filter(|snap| {
+                        snap.user_id == user_id
+                            && !cur_origin.is_empty()
+                            && normalize_api_origin(&snap.api_base_url) == cur_origin
+                    });
+                if let Some(ref snap) = matching_snap
+                    && self.last_active_channels.with(|m| m.is_empty())
+                    && !snap.active_channel_ids.is_empty()
+                {
+                    self.last_active_channels.replace(snap.active_channel_ids.clone());
+                }
+                let remembered_ws = matching_snap
+                    .as_ref()
+                    .map(|s| s.active_workspace_id)
+                    .filter(|id| !id.is_nil());
+                let target_ws = list
+                    .iter()
+                    .find(|w| w.id == cur_ws)
+                    .or_else(|| remembered_ws.and_then(|rid| list.iter().find(|w| w.id == rid)))
+                    .or_else(|| list.first())
+                    .cloned();
                 if let Some(ws) = target_ws {
                     if ws.id != cur_ws {
-                        self.active_channel_id.set(Uuid::nil());
+                        let restored_ch = matching_snap
+                            .as_ref()
+                            .and_then(|s| s.active_channel_ids.get(&ws.id).copied())
+                            .unwrap_or_default();
+                        self.active_channel_id.set(restored_ch);
                     }
                     self.active_workspace_id.set(ws.id);
                     self.rename_workspace_input.set(ws.name);
@@ -4557,7 +4767,7 @@ compact_items! {
                 if !preserve_deep_link_auth {
                     self.set_pending_post_auth_action(None);
                 }
-                self.wipe_user_scoped_memory_inner(preserve_deep_link_auth);
+                self.wipe_user_scoped_memory_inner(preserve_deep_link_auth, false);
             });
         }
         pub fn clear_persisted_session(self) {
@@ -4691,7 +4901,7 @@ compact_items! {
                 crate::local_cache::clear_unsynced_credential_write_marker();
                 nsh_core::storage::Storage::remove_item("oarchat.session.v1");
                 clear_all_boot_snapshots();
-                self.wipe_user_scoped_memory();
+                self.wipe_user_scoped_memory_inner(false, true);
                 self.auth_stage.set(AuthStage::SignIn);
             });
             next_gen
@@ -5244,8 +5454,8 @@ compact_items! {
             let (sender_name, sender_id, body_preview, msg_id, msg_seq, msg_created_at, atts) = (msg.sender_name.clone(), msg.sender_id, msg.body.clone(), msg.id, msg.seq, msg.created_at, msg.attachments.clone());
             if keep_in_ram {
                 self.reconcile_confirmed_message(client_id, msg, parent_reply_count);
+                live_api::prefetch_attachments_media(self, &atts);
             }
-            if is_active_ch { live_api::prefetch_attachments_media(self, &atts); }
             let next_att_kind = Self::channel_attachment_kind(&atts);
             let next_att_cnt = atts.len() as u32;
             let should_update_ch = found_ch
@@ -5484,33 +5694,155 @@ compact_items! {
                 if let Some(s) = snap { self.sync_message_updated_in_secondary_lists(&s); }
             }
         }
-        fn ws_on_profile_updated(self, user_id: Uuid, display_name: String, avatar_file_id: Option<Uuid>, title: Option<String>) {
+        pub(crate) fn apply_user_profile_update(
+            self,
+            user_id: Uuid,
+            display_name: String,
+            avatar_file_id: Option<Uuid>,
+            title: Option<String>,
+        ) {
             let avatar_ref = avatar_file_id.map(|fid| format!("file:{fid}"));
-            let next_title = title.unwrap_or_default();
-            if self.current_user_id.get_untracked() == Some(user_id) {
-                if let Some(fid) = avatar_file_id {
-                    live_api::resolve_file_media_url(self, fid, "thumbnail", "image/png");
-                    let keep_preset = self.current_avatar_preset_file_id.get_untracked() == Some(fid)
-                        || self
-                            .current_user_avatar_url
-                            .with_untracked(|cur| cur.as_deref() == avatar_ref.as_deref());
-                    if !keep_preset {
+            let next_title = title.clone().unwrap_or_default();
+            let next_title_opt = (!next_title.trim().is_empty()).then(|| next_title.clone());
+            let is_me = self.current_user_id.get_untracked() == Some(user_id);
+
+            let prev_fid = if is_me {
+                self.current_user_avatar_url
+                    .with_untracked(|cur| parse_avatar_file_id(cur.as_deref()))
+            } else {
+                self.members.with_untracked(|ms| {
+                    ms.iter()
+                        .find(|m| m.id == user_id)
+                        .and_then(|m| parse_avatar_file_id(m.avatar_url.as_deref()))
+                })
+            };
+            if let Some(old_fid) = prev_fid
+                && Some(old_fid) != avatar_file_id
+            {
+                self.evict_resolved_avatar_url(old_fid);
+            }
+
+            // Always fetch the updated avatar for ANY user (self or teammate) with high priority,
+            // clearing any prior negative-cache entry so avatar swaps appear immediately.
+            if let Some(new_fid) = avatar_file_id {
+                self.file_url_negative_cache.with(|c| {
+                    c.remove(&(new_fid, MediaVariant::Thumbnail));
+                    c.remove(&(new_fid, MediaVariant::Original));
+                });
+                live_api::resolve_avatar_media_url_priority(self, new_fid, true);
+            }
+
+            batch(|| {
+                if is_me {
+                    if let Some(fid) = avatar_file_id {
+                        let keep_preset = self.current_avatar_preset_file_id.get_untracked() == Some(fid)
+                            || self
+                                .current_user_avatar_url
+                                .with_untracked(|cur| cur.as_deref() == avatar_ref.as_deref());
+                        if !keep_preset {
+                            self.current_avatar_preset.set(None);
+                            self.current_avatar_preset_file_id.set(None);
+                        }
+                    } else {
                         self.current_avatar_preset.set(None);
                         self.current_avatar_preset_file_id.set(None);
                     }
-                } else {
-                    self.current_avatar_preset.set(None);
-                    self.current_avatar_preset_file_id.set(None);
+                    self.current_user_name.set(display_name.clone());
+                    self.current_user_title.set(next_title.clone());
+                    self.current_user_avatar_url.set(avatar_ref.clone());
                 }
-                self.current_user_name.set(display_name.clone());
-                self.current_user_title.set(next_title.clone());
-                self.current_user_avatar_url.set(avatar_ref.clone());
-            }
-            update_vec_item(self.members, |m| m.id == user_id, |m| {
-                m.display_name = display_name.clone();
-                m.title = next_title.clone();
-                m.avatar_url = avatar_ref.clone();
+
+                update_vec_item(self.members, |m| m.id == user_id, |m| {
+                    m.display_name = display_name.clone();
+                    m.title = next_title.clone();
+                    m.avatar_url = avatar_ref.clone();
+                });
+
+                let me_uid = self.current_user_id.get_untracked();
+                self.channels.update(|chs| {
+                    for ch in chs.iter_mut() {
+                        let mut touched = false;
+                        for p in &mut ch.participants {
+                            if p.id == user_id {
+                                p.display_name = display_name.clone();
+                                p.title = next_title_opt.clone();
+                                p.avatar_url = avatar_ref.clone();
+                                touched = true;
+                            }
+                        }
+                        if touched && ch.kind == "dm" && !ch.is_group_direct() && me_uid != Some(user_id) {
+                            let others: Vec<&str> = ch
+                                .participants
+                                .iter()
+                                .filter(|p| me_uid != Some(p.id))
+                                .map(|p| p.display_name.as_str())
+                                .collect();
+                            if !others.is_empty() {
+                                ch.name = others.join(", ");
+                            }
+                        }
+                        if let Some(ref mut lp) = ch.last_message_preview
+                            && lp.sender_id == Some(user_id)
+                        {
+                            lp.sender_name = display_name.clone();
+                        }
+                    }
+                });
+
+                for sig in [
+                    self.messages,
+                    self.saved_items,
+                    self.later_items,
+                    self.pinned_items,
+                    self.mentions_list,
+                    self.threads_list,
+                    self.search_results,
+                ] {
+                    let has_any = sig.with_untracked(|list| {
+                        list.iter()
+                            .any(|m| !m.is_webhook && m.sender_id == Some(user_id))
+                    });
+                    if has_any {
+                        sig.update(|list| {
+                            for m in list.iter_mut() {
+                                if !m.is_webhook && m.sender_id == Some(user_id) {
+                                    m.sender_name = display_name.clone();
+                                    m.sender_title = next_title_opt.clone();
+                                    m.sender_avatar_url = avatar_ref.clone();
+                                }
+                            }
+                        });
+                    }
+                }
+
+                let has_files = self
+                    .workspace_files
+                    .with_untracked(|fs| fs.iter().any(|f| f.uploader_id == Some(user_id)));
+                if has_files {
+                    self.workspace_files.update(|fs| {
+                        for f in fs.iter_mut() {
+                            if f.uploader_id == Some(user_id) {
+                                f.uploader = display_name.clone();
+                                f.uploader_avatar_url = avatar_ref.clone();
+                            }
+                        }
+                    });
+                }
             });
+
+            let ws_id = self.active_workspace_id.get_untracked();
+            if !ws_id.is_nil() {
+                crate::local_cache::update_cached_workspace_member_profile(
+                    ws_id,
+                    user_id,
+                    display_name,
+                    avatar_file_id,
+                    next_title_opt,
+                );
+            }
+        }
+        fn ws_on_profile_updated(self, user_id: Uuid, display_name: String, avatar_file_id: Option<Uuid>, title: Option<String>) {
+            self.apply_user_profile_update(user_id, display_name, avatar_file_id, title);
         }
         pub fn apply_ws_events_batch(self, events: Vec<WsServerEvent>) {
             if events.is_empty() { return; }
@@ -5779,6 +6111,9 @@ compact_items! {
                 }
                 if prev_cid != channel_id {
                     crate::local_cache::load_local_draft(self, channel_id);
+                    #[cfg(target_arch = "wasm32")]
+                    self.persist_boot_snapshot_debounced();
+                    #[cfg(not(target_arch = "wasm32"))]
                     self.persist_boot_snapshot();
                 }
                 self.right_panel.set(RightPanel::None);
@@ -5789,6 +6124,9 @@ compact_items! {
                     self.emoji_picker_for_thread, self.context_menu_message_id, self.hovered_message_id,
                     self.hover_menu_open, self.channel_notify_menu_open, self.workspace_menu_open,
                     self.composer_preview_mode, self.composer_emoji_open, self.composer_plus_menu_open, self.composer_drag_hover, self.typing_indicator,
+                    self.mention_picker_query, self.mention_picker_online_only, self.mention_picker_for_thread,
+                    self.mention_picker_multi_select, self.mention_picker_selected_ids,
+                    self.composer_mention_manual_open, self.thread_mention_manual_open,
                     self.show_scroll_to_bottom, self.unread_below_count, self.scroll_to_bottom_animate,
                     self.thread_show_scroll_to_bottom, self.thread_unread_below_count,
                     self.thread_scroll_to_message_request, self.thread_scroll_to_bottom_animate,
@@ -6226,7 +6564,7 @@ compact_items! {
                     });
                 });
                 self.sync_channel_draft_preview(ch_id, "", now);
-                set_defaults!(self.composer_draft, self.composer_mentions, self.composer_selection, self.composer_preview_mode, self.composer_emoji_open, self.composer_plus_menu_open, self.composer_drag_hover, self.pending_attachments, self.upload_items, self.composer_large_paste);
+                set_defaults!(self.composer_draft, self.composer_mentions, self.composer_selection, self.composer_preview_mode, self.composer_emoji_open, self.composer_plus_menu_open, self.composer_drag_hover, self.pending_attachments, self.upload_items, self.composer_large_paste, self.composer_mention_manual_open, self.mention_picker_query, self.mention_picker_online_only, self.mention_picker_multi_select, self.mention_picker_selected_ids);
                 self.unread_below_count.set(0);
                 self.first_unread_message_id.set(None);
                 self.show_scroll_to_bottom.set(false);
@@ -6354,6 +6692,9 @@ compact_items! {
                 set_defaults!(
                     self.thread_reply_draft, self.thread_pending_attachments,
                     self.thread_upload_items, self.thread_emoji_open, self.emoji_picker_for_thread,
+                    self.thread_mention_manual_open, self.mention_picker_query,
+                    self.mention_picker_online_only, self.mention_picker_multi_select,
+                    self.mention_picker_selected_ids,
                     self.thread_show_scroll_to_bottom, self.thread_unread_below_count,
                     self.thread_scroll_to_message_request,
                 );
@@ -6672,6 +7013,7 @@ compact_items! {
                     | ActiveOverlay::ConfirmRevokeWebhook { .. }
                     | ActiveOverlay::InsertLink
                     | ActiveOverlay::EmojiPicker
+                    | ActiveOverlay::MentionPicker
                     | ActiveOverlay::MobileComposerPlusTray
                     | ActiveOverlay::MobileThreadPlusTray
                     | ActiveOverlay::FreeCopyDialog { .. }
@@ -6766,6 +7108,9 @@ compact_items! {
                     self.thread_show_scroll_to_bottom, self.thread_unread_below_count,
                     self.thread_scroll_to_message_request, self.thread_scroll_to_bottom_animate,
                     self.composer_preview_mode, self.composer_emoji_open, self.composer_plus_menu_open, self.composer_drag_hover,
+                    self.mention_picker_query, self.mention_picker_online_only, self.mention_picker_for_thread,
+                    self.mention_picker_multi_select, self.mention_picker_selected_ids,
+                    self.composer_mention_manual_open, self.thread_mention_manual_open,
                     self.file_preview_content, self.channel_webhooks,
                 );
                 self.reset_composer_ephemeral();
@@ -6924,6 +7269,8 @@ compact_items! {
                         |(fid, _), _| !removed_file_ids.contains(fid),
                         |u| revoke_blob_url_if_needed(u.as_str()),
                     );
+                    self.direct_url_expiries
+                        .with(|m| m.retain(|(fid, _), _| !removed_file_ids.contains(fid)));
                     self.thumbhash_srcs
                         .retain_with(|fid, _| !removed_file_ids.contains(fid), |_| {});
                     self.file_url_inflight
@@ -7311,6 +7658,52 @@ compact_items! {
                 }
             });
             self.persist_boot_snapshot();
+        }
+        pub(crate) fn resolved_regular_channel_stubs(self) -> Vec<(ChannelCategoryItem, Vec<ChannelStubTuple>)> {
+            let (raw_cats, collapsed_ids, channels_expanded) = (self.channel_categories.get(), self.collapsed_category_ids.get(), self.channels_expanded.get());
+            let (mut ch_map, reg_order) = self.channels.with(|all| {
+                let (mut map, mut order) = (HashMap::with_capacity(all.len()), Vec::with_capacity(all.len()));
+                for c in all.iter().filter(|c| c.kind != "dm") {
+                    order.push(c.id);
+                    map.insert(c.id, (c.id, c.name.clone(), c.kind.clone()));
+                }
+                (map, order)
+            });
+            let mut sections: Vec<ChannelCategoryItem> = raw_cats.into_iter().filter(|c| c.kind != "direct").collect();
+            if !sections.iter().any(|c| c.kind == "channels") {
+                sections.push(ChannelCategoryItem {
+                    id: LOCAL_DEFAULT_CHANNELS_CATEGORY_ID, name: "Channels".into(), kind: "channels".into(),
+                    name_is_default: true, channel_ids: Vec::new(), collapsed: !channels_expanded,
+                });
+            }
+            let mut resolved = Vec::with_capacity(sections.len());
+            for mut cat in sections {
+                let (mut items, mut ids) = (Vec::with_capacity(cat.channel_ids.len()), Vec::with_capacity(cat.channel_ids.len()));
+                for &cid in &cat.channel_ids { if let Some(ch) = ch_map.remove(&cid) { ids.push(cid); items.push(ch); } }
+                cat.collapsed = if cat.id == LOCAL_DEFAULT_CHANNELS_CATEGORY_ID { !channels_expanded } else { cat.collapsed || collapsed_ids.contains(&cat.id) };
+                cat.channel_ids = ids;
+                resolved.push((cat, items));
+            }
+            if let Some((def_cat, def_items)) = resolved.iter_mut().find(|(c, _)| c.kind == "channels") {
+                for cid in reg_order { if let Some(ch) = ch_map.remove(&cid) { def_cat.channel_ids.push(cid); def_items.push(ch); } }
+            }
+            resolved
+        }
+        pub(crate) fn resolved_dm_stubs(self) -> (Uuid, Vec<ChannelStubTuple>) {
+            let (direct_id, direct_ids) = self.channel_categories.with(|cats| {
+                cats.iter().find(|c| c.kind == "direct").map_or_else(|| (LOCAL_DEFAULT_DIRECT_CATEGORY_ID, Vec::new()), |c| (c.id, c.channel_ids.clone()))
+            });
+            let (mut dm_map, dm_order) = self.channels.with(|all| {
+                let (mut map, mut order) = (HashMap::new(), Vec::new());
+                for c in all.iter().filter(|c| c.kind == "dm") {
+                    order.push(c.id);
+                    map.insert(c.id, (c.id, c.name.clone(), c.kind.clone()));
+                }
+                (map, order)
+            });
+            let mut ordered = Vec::with_capacity(dm_order.len());
+            for cid in direct_ids.into_iter().chain(dm_order) { if let Some(dm) = dm_map.remove(&cid) { ordered.push(dm); } }
+            (direct_id, ordered)
         }
         pub fn resolved_regular_channel_sections(self) -> Vec<(ChannelCategoryItem, Vec<ChannelItem>)> {
             let (raw_cats, collapsed_ids, channels_expanded) = (self.channel_categories.get(), self.collapsed_category_ids.get(), self.channels_expanded.get());
@@ -8122,6 +8515,12 @@ compact_items! {
                 |(fid, _), _| *fid != file_id,
                 |u| revoke_blob_url_if_needed(u.as_str()),
             );
+            self.resolved_avatar_urls.retain_with(
+                |fid, _| *fid != file_id,
+                |u| revoke_blob_url_if_needed(u.as_str()),
+            );
+            self.direct_url_expiries
+                .with(|m| m.retain(|(fid, _), _| *fid != file_id));
             self.thumbhash_srcs.retain_with(|fid, _| *fid != file_id, |_| {});
         }
     }
@@ -9275,7 +9674,45 @@ compact_items! {
                 crate::local_cache::cache_workspace_categories(ws_id, dtos);
             }
         }
-        pub(crate) fn persist_boot_snapshot(self) {
+        #[cfg(target_arch = "wasm32")]
+        pub(crate) fn persist_boot_snapshot_debounced(self) {
+            thread_local! {
+                static BOOT_SNAP_DEBOUNCE: std::cell::Cell<(u64, bool)> = const { std::cell::Cell::new((0, false)) };
+            }
+            let should_spawn = BOOT_SNAP_DEBOUNCE.with(|c| {
+                let (seq, running) = c.get();
+                let next_seq = seq.wrapping_add(1);
+                if running {
+                    c.set((next_seq, true));
+                    false
+                } else {
+                    c.set((next_seq, true));
+                    true
+                }
+            });
+            if should_spawn {
+                crate::live_api::spawn_app(async move {
+                    loop {
+                        let my_seq = BOOT_SNAP_DEBOUNCE.with(|c| c.get().0);
+                        nsh_core::prelude::timer(std::time::Duration::from_millis(250)).await;
+                        let done = BOOT_SNAP_DEBOUNCE.with(|c| {
+                            let (cur, _) = c.get();
+                            if cur != my_seq {
+                                false
+                            } else {
+                                c.set((cur, false));
+                                true
+                            }
+                        });
+                        if done {
+                            self.persist_boot_snapshot();
+                            return;
+                        }
+                    }
+                });
+            }
+        }
+        pub fn persist_boot_snapshot(self) {
             if !self.live_mode.get_untracked() {
                 return;
             }
@@ -9352,13 +9789,32 @@ compact_items! {
         if file_id.is_none() && presence_user_id.is_none() { return oarchat_ui::tide_avatar(name, raw_avatar_url, size, circle, None); }
         let name_owned = name.to_string();
         let fallback = file_id.is_none().then(|| raw_avatar_url.map(|s| SharedString::from(s.to_string()))).flatten();
+        let retried = stored(false);
         view().w(px(size)).h(px(size)).flex_shrink_0().child(dynamic(move || {
             let url = match file_id {
-                Some(fid) => store.resolved_file_urls.watch((fid, MediaVariant::Original)).or_else(|| store.resolved_file_urls.watch((fid, MediaVariant::Thumbnail))),
+                Some(fid) => {
+                    let hit = store
+                        .resolved_avatar_urls
+                        .watch(fid)
+                        .or_else(|| store.resolved_file_urls.watch((fid, MediaVariant::Original)))
+                        .or_else(|| store.resolved_file_urls.watch((fid, MediaVariant::Thumbnail)));
+                    if hit.is_none() {
+                        live_api::resolve_avatar_media_url(store, fid);
+                    }
+                    hit
+                }
                 None => fallback.clone(),
             };
             let online = presence_user_id.map(|uid| store.watch_user_online(uid));
-            oarchat_ui::tide_avatar_shared(&name_owned, url.as_ref(), size, circle, online)
+            let on_err: Option<std::rc::Rc<dyn Fn()>> = file_id.map(|fid| {
+                std::rc::Rc::new(move || {
+                    if !retried.with(|r| { let prev = *r; *r = true; prev }) {
+                        store.evict_resolved_avatar_url(fid);
+                        live_api::resolve_avatar_media_url_priority(store, fid, true);
+                    }
+                }) as std::rc::Rc<dyn Fn()>
+            });
+            oarchat_ui::tide_avatar_shared_recoverable(&name_owned, url.as_ref(), size, circle, online, on_err)
         }))
     }
 }

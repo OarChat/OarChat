@@ -1,6 +1,7 @@
 //! Cross-platform strongly-typed live REST and real-time WebSocket client.
 use crate::live_api_ext::{
-    authed_request, authed_request_typed, created_invite_to_item, fetch_authed_bytes_bounded,
+    authed_request, authed_request_typed, created_invite_to_item,
+    fetch_authed_bytes_bounded_with_refresh, fetch_authed_bytes_bounded_with_status,
     is_allowed_external_url, make_offline_invite, resolve_backend_url, spawn_authed_ok,
     spawn_authed_quiet, spawn_authed_typed_ok, to_val, toast_err,
 };
@@ -282,6 +283,60 @@ compact_items! {
             ..ChannelItem::new_basic(dto.id, name, dto.topic.clone(), kind)
         }
     }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reconciled_channel_messages_unchanged(
+        existing: &[ChatMessageItem],
+        channel_id: Uuid,
+        fetched_sorted: &[ChatMessageItem],
+        fetched_ids: &HashSet<Uuid>,
+        client_ids: &HashSet<Uuid>,
+        cleared_floor: i64,
+        fetched_min_seq: i64,
+        preserve_older_tail: bool,
+        recently_deleted: &crate::state::FifoSet<Uuid>,
+    ) -> bool {
+        let mut matched = 0usize;
+        for m in existing {
+            if recently_deleted.contains(&m.id)
+                || m.parent_id.is_some_and(|p| recently_deleted.contains(&p))
+                || m.client_key.is_some_and(|ck| recently_deleted.contains(&ck))
+            {
+                return false;
+            }
+            if m.channel_id != channel_id {
+                if fetched_ids.contains(&m.id) {
+                    return false;
+                }
+                continue;
+            }
+            if m.parent_id.is_some() {
+                if fetched_ids.contains(&m.id) {
+                    return false;
+                }
+                continue;
+            }
+            if m.pending_outbox {
+                if client_ids.contains(&m.id) || fetched_ids.contains(&m.id) {
+                    return false;
+                }
+                continue;
+            }
+            if preserve_older_tail && m.seq > cleared_floor && m.seq < fetched_min_seq {
+                if fetched_ids.contains(&m.id) {
+                    return false;
+                }
+                continue;
+            }
+            let Some(expected) = fetched_sorted.get(matched) else {
+                return false;
+            };
+            if m != expected {
+                return false;
+            }
+            matched += 1;
+        }
+        matched == fetched_sorted.len()
+    }
     fn sort_channel_messages(msgs: &mut [ChatMessageItem]) {
         msgs.sort_by_key(|m| (m.channel_id, if m.pending_outbox { i64::MAX } else { m.seq }, m.created_at));
     }
@@ -336,8 +391,44 @@ compact_items! {
             if att.mime.starts_with("image/") { resolve_file_media_url(store, att.id, "thumbnail", &att.mime); }
         }
     }
-    fn prefetch_messages_media(store: ClientStore, msgs: &[ChatMessageItem]) {
-        for m in msgs { prefetch_attachments_media(store, &m.attachments); }
+    pub(crate) fn prefetch_messages_media(store: ClientStore, msgs: &[ChatMessageItem]) {
+        for m in msgs {
+            if let Some(fid) = crate::state::parse_avatar_file_id(m.sender_avatar_url.as_deref()) {
+                resolve_avatar_media_url(store, fid);
+            }
+            prefetch_attachments_media(store, &m.attachments);
+        }
+    }
+    pub(crate) fn prefetch_members_avatars(store: ClientStore, members: &[MemberItem]) {
+        for m in members.iter().take(256) {
+            if let Some(fid) = crate::state::parse_avatar_file_id(m.avatar_url.as_deref()) {
+                resolve_avatar_media_url(store, fid);
+            }
+        }
+    }
+    pub(crate) fn prefetch_channels_avatars(store: ClientStore, channels: &[ChannelItem]) {
+        for ch in channels.iter().take(128) {
+            for p in ch.participants.iter().take(8) {
+                if let Some(fid) = crate::state::parse_avatar_file_id(p.avatar_url.as_deref()) {
+                    resolve_avatar_media_url(store, fid);
+                }
+            }
+        }
+    }
+    pub(crate) fn replay_pending_live_media_resolutions(store: ClientStore) {
+        if !store.is_live_connected_untracked() {
+            return;
+        }
+        let pending: Vec<(Uuid, MediaVariant, String, bool)> = store
+            .pending_live_media_resolutions
+            .with(|m| {
+                m.drain()
+                    .map(|((fid, var), (mime, is_av))| (fid, var, mime, is_av))
+                    .collect()
+            });
+        for (fid, var, mime, is_avatar) in pending {
+            resolve_media_url_inner(store, fid, var, &mime, is_avatar, is_avatar);
+        }
     }
     pub(crate) async fn map_messages_off_engine(dtos: Vec<MessageDto>, locale: Locale, sort_by_seq: bool) -> (Vec<MessageDto>, Vec<ChatMessageItem>) {
         if dtos.is_empty() { return (dtos, Vec::new()); }
@@ -462,31 +553,87 @@ compact_items! {
         });
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum MediaFetchOutcome {
+        Loaded,
+        Cancelled,
+        TransientFailure,
+        PermanentFailure,
+    }
+
+    pub fn resolve_avatar_media_url(store: ClientStore, file_id: Uuid) {
+        resolve_media_url_inner(store, file_id, MediaVariant::Thumbnail, "image/png", false, true);
+    }
+    pub fn resolve_avatar_media_url_priority(store: ClientStore, file_id: Uuid, high_priority: bool) {
+        resolve_media_url_inner(
+            store,
+            file_id,
+            MediaVariant::Thumbnail,
+            "image/png",
+            high_priority,
+            true,
+        );
+    }
     pub fn resolve_file_media_url(store: ClientStore, file_id: Uuid, variant: &str, mime: &str) {
         resolve_file_media_url_priority(store, file_id, variant, mime, false);
     }
     pub fn resolve_file_media_url_priority(store: ClientStore, file_id: Uuid, variant: &str, mime: &str, high_priority: bool) {
-        if !store.is_live_connected_untracked() { return; }
         let variant_enum = MediaVariant::from_str_lossy(variant);
+        resolve_media_url_inner(store, file_id, variant_enum, mime, high_priority, false);
+    }
+    fn resolve_media_url_inner(
+        store: ClientStore,
+        file_id: Uuid,
+        variant_enum: MediaVariant,
+        mime: &str,
+        high_priority: bool,
+        is_avatar: bool,
+    ) {
+        let can_try_local_or_live = store.is_live_connected_untracked()
+            || (store.live_mode.get_untracked()
+                && store.current_user_id.get_untracked().is_some()
+                && store.auth_stage.get_untracked() == AuthStage::Authenticated);
+        if !can_try_local_or_live {
+            return;
+        }
         let key = (file_id, variant_enum);
-        // Evict stale disk `file://` URLs whose backing file was pruned from the bounded AV cache.
+        let now = Utc::now();
+        // Evict expired presigned `http(s)://` URLs and stale disk `file://` URLs whose
+        // backing file was pruned from the bounded AV cache.
         for check_key in [key, (file_id, MediaVariant::Original)] {
+            let expired_direct = store
+                .direct_url_expiries
+                .with(|m| m.get(&check_key).is_some_and(|exp| *exp <= now));
+            if expired_direct {
+                store.evict_resolved_file_url(check_key.0, Some(check_key.1));
+                continue;
+            }
             if let Some(existing) = store.resolved_file_urls.get_untracked(&check_key)
                 && existing.starts_with("file://")
                 && !crate::live_api_ext::file_url_exists_on_disk(existing.as_str())
             {
-                store.resolved_file_urls.retain_with(
-                    |k, _| *k != check_key,
-                    |u| crate::state::revoke_blob_url_if_needed(u.as_str()),
-                );
+                store.evict_resolved_file_url(check_key.0, Some(check_key.1));
             }
         }
-        if store.resolved_file_urls.contains_key_untracked(&key)
-            || (variant_enum == MediaVariant::Thumbnail
-                && store
-                    .resolved_file_urls
-                    .contains_key_untracked(&(file_id, MediaVariant::Original)))
-            || store.file_url_negative_cache.with(|c| c.contains(&key))
+        if high_priority {
+            // Explicit user-driven fetches (lightbox open, retry tap, profile avatar swap)
+            // always bypass prior negative backoff.
+            store.file_url_negative_cache.with(|c| {
+                c.remove(&key);
+            });
+        }
+        let already_cached = if is_avatar {
+            store.resolved_avatar_urls.contains_key_untracked(&file_id)
+                || store.resolved_file_urls.contains_key_untracked(&key)
+        } else {
+            store.resolved_file_urls.contains_key_untracked(&key)
+                || (variant_enum == MediaVariant::Thumbnail
+                    && store
+                        .resolved_file_urls
+                        .contains_key_untracked(&(file_id, MediaVariant::Original)))
+        };
+        if already_cached
+            || store.file_url_negative_cache.with(|c| c.is_active(&key, now))
             || !store.file_url_inflight.with(|s| s.insert(key))
         {
             return;
@@ -494,12 +641,18 @@ compact_items! {
         let job = MediaFetchJob {
             file_id, variant: variant_enum, mime: mime.to_string(),
             session_gen: current_session_generation(), workspace_gen: store.workspace_generation.with(|g| *g),
-            cache_gen: store.current_cache_generation(), high_priority,
+            cache_gen: store.current_cache_generation(), high_priority, is_avatar,
         };
-        if !store.media_active_count.with(|cnt| (*cnt < 4).then(|| *cnt += 1).is_some()) {
+        if !store.media_active_count.with(|cnt| (*cnt < 6).then(|| *cnt += 1).is_some()) {
             let evicted = store.media_queue.with(|q| {
-                let dropped = (q.len() >= 128).then(|| q.pop_back().map(|j| (j.file_id, j.variant))).flatten();
-                if high_priority { q.push_front(job); } else { q.push_back(job); }
+                let dropped = (q.len() >= crate::state::MAX_MEDIA_FETCH_QUEUE)
+                    .then(|| q.pop_back().map(|j| (j.file_id, j.variant)))
+                    .flatten();
+                if high_priority || is_avatar {
+                    q.push_front(job);
+                } else {
+                    q.push_back(job);
+                }
                 dropped
             });
             if let Some(ek) = evicted { store.file_url_inflight.with(|s| { s.remove(&ek); }); }
@@ -507,7 +660,7 @@ compact_items! {
         }
         spawn_media_fetch_worker(store, job);
     }
-    async fn process_media_fetch_job(store: ClientStore, job: MediaFetchJob) -> Option<bool> {
+    async fn process_media_fetch_job(store: ClientStore, job: MediaFetchJob) -> MediaFetchOutcome {
         let key = (job.file_id, job.variant);
         let valid = || {
             current_session_generation() == job.session_gen
@@ -517,153 +670,404 @@ compact_items! {
                 // inflight set when the file's channel is revoked (L5).
                 && store.file_url_inflight.with(|s| s.contains(&key))
         };
-        if !valid() { return None; }
-        let path = format!("/v1/files/{}/download-url?variant={}", job.file_id, job.variant.as_str());
-        if let Ok(resp) = authed_request_typed::<FileDownloadUrlResponse>(store, "GET", &path, None).await && valid() {
-            let base = store.api_base_url.get_untracked();
-            if let Some(direct) = resp
-                .direct_url
-                .map(|d| d.trim().to_string())
-                .filter(|d| is_allowed_external_url(d, &base))
-            {
-                let len = direct.len();
-                store.insert_resolved_file_url_with_bytes(job.file_id, job.variant, SharedString::from(direct), len);
-                return Some(true);
-            }
-            let is_av_media = job.mime.to_ascii_lowercase().starts_with("video/")
-                || job.mime.to_ascii_lowercase().starts_with("audio/");
-            // On native targets, stream audio/video attachments directly to the user-private
-            // disk cache in 64 KiB chunks (up to MAX_UPLOAD_BYTES = 500 MiB) so >64 MiB videos
-            // play inline smoothly without buffering full media bodies in RAM.
-            #[cfg(not(target_arch = "wasm32"))]
-            if is_av_media {
-                let fb_url = resolve_backend_url(&base, resp.fallback_url);
-                if let Some((u, evicted_av_ids)) =
-                    crate::live_api_ext::stream_av_media_to_cache_file(
-                        store,
-                        job.file_id,
-                        fb_url,
-                        job.mime,
-                        job.session_gen,
-                    )
-                    .await
-                {
-                    if !evicted_av_ids.is_empty() {
-                        store.resolved_file_urls.retain_with(
-                            |(fid, _), _| !evicted_av_ids.contains(fid),
-                            |old| crate::state::revoke_blob_url_if_needed(old.as_str()),
-                        );
-                    }
-                    if valid() {
-                        let accounted = u.len();
-                        store.insert_resolved_file_url_with_bytes(
-                            job.file_id,
-                            job.variant,
-                            SharedString::from(u),
-                            accounted,
-                        );
-                        return Some(true);
-                    }
-                }
-                return Some(false);
-            }
-            let fetch_cap = if is_av_media {
-                64 * 1024 * 1024
+        if !valid() { return MediaFetchOutcome::Cancelled; }
+        let store_resolved = |u: SharedString, accounted: usize| {
+            if job.is_avatar {
+                store.insert_resolved_avatar_url_with_bytes(job.file_id, u, accounted);
             } else {
-                16 * 1024 * 1024
-            };
-            if let Some(token) = store.access_token.get_untracked()
-                && let Some(bytes) = fetch_authed_bytes_bounded(
-                    &base,
-                    resolve_backend_url(&base, resp.fallback_url),
-                    Some(token),
-                    HttpCache::Default,
-                    fetch_cap,
-                    false,
-                )
+                store.insert_resolved_file_url_with_bytes(job.file_id, job.variant, u, accounted);
+            }
+        };
+        let is_av_media = job.mime.to_ascii_lowercase().starts_with("video/")
+            || job.mime.to_ascii_lowercase().starts_with("audio/");
+        let owner_uid = store.current_user_id.get_untracked();
+        let base_url = store.api_base_url.get_untracked();
+        let norm_origin = crate::state::normalize_api_origin(&base_url);
+
+        // Stage 1: Content-addressed persistent local cache lookup keyed by `(file_id, variant)`
+        // (independent of rotating S3/R2/COS presigned URL signatures). Works offline and during
+        // verified local boot before `/v1/me` completes.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(uid) = owner_uid
+            && !norm_origin.is_empty()
+        {
+            let engine_data_dir = crate::live_api_ext::capture_engine_data_dir();
+            if is_av_media {
+                let orig_c = norm_origin.clone();
+                let mime_c = job.mime.clone();
+                let fid = job.file_id;
+                if let Ok(Some(file_url)) = nsh_core::prelude::blocking(move || {
+                    crate::live_api_ext::lookup_av_media_cache_file_with_root(
+                        engine_data_dir.as_deref(),
+                        uid,
+                        &orig_c,
+                        fid,
+                        &mime_c,
+                    )
+                })
                 .await
-                && valid()
-                && !bytes.is_empty()
-                && bytes.len() <= fetch_cap
+                {
+                    if valid() {
+                        let accounted = file_url.len();
+                        store_resolved(SharedString::from(file_url), accounted);
+                        return MediaFetchOutcome::Loaded;
+                    }
+                    return MediaFetchOutcome::Cancelled;
+                }
+            } else {
+                let cache_key =
+                    crate::live_api_ext::file_img_cache_key(job.file_id, job.variant.as_str());
+                let orig_c = norm_origin.clone();
+                let mime_c = job.mime.clone();
+                if let Ok(Some((data_uri, byte_len, _))) = nsh_core::prelude::blocking(move || {
+                    crate::live_api_ext::read_img_media_cache_with_root(
+                        engine_data_dir.as_deref(),
+                        uid,
+                        &orig_c,
+                        &cache_key,
+                        &mime_c,
+                        false,
+                    )
+                })
+                .await
+                {
+                    if valid() {
+                        let accounted = data_uri.len().max(byte_len);
+                        store_resolved(SharedString::from(data_uri), accounted);
+                        return MediaFetchOutcome::Loaded;
+                    }
+                    return MediaFetchOutcome::Cancelled;
+                }
+            }
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        if let Some(uid) = owner_uid
+            && !norm_origin.is_empty()
+        {
+            let cache_key =
+                crate::live_api_ext::file_img_cache_key(job.file_id, job.variant.as_str());
+            if let Some((bytes, cached_mime)) =
+                crate::live_api_ext::web_media_cache_read(uid, &norm_origin, &cache_key).await
             {
+                if !valid() {
+                    return MediaFetchOutcome::Cancelled;
+                }
+                if !bytes.is_empty() {
                     let byte_len = bytes.len();
                     let eff_mime = crate::media::detect_mime_from_magic_bytes(&bytes)
                         .map(str::to_string)
+                        .or(cached_mime)
                         .unwrap_or_else(|| {
                             if job.variant == MediaVariant::Thumbnail {
                                 "image/webp".into()
                             } else {
-                                job.mime
+                                job.mime.clone()
                             }
                         });
-                    let eff_is_av = is_av_media
-                        || eff_mime.to_ascii_lowercase().starts_with("video/")
-                        || eff_mime.to_ascii_lowercase().starts_with("audio/");
-                    #[cfg(not(target_arch = "wasm32"))]
-                    let (uri, evicted_av_ids) = if eff_is_av {
-                        // Native AVPlayer (iOS/macOS) and MediaPlayer/ExoPlayer (Android) cannot
-                        // play `data:video/*;base64,...` URIs; persist to a bounded user-private
-                        // disk cache and serve a percent-encoded `file://` URL instead.
-                        let fid = job.file_id;
-                        let mime_for_ext = eff_mime.clone();
-                        let engine_data_dir = crate::live_api_ext::capture_engine_data_dir();
-                        match nsh_core::prelude::blocking(move || {
-                            crate::live_api_ext::write_av_media_cache_file_with_root(
-                                engine_data_dir.as_deref(),
-                                fid,
-                                &mime_for_ext,
-                                &bytes,
-                            )
-                        })
-                        .await
-                        .ok()
-                        .flatten()
-                        {
-                            Some((u, ev)) => (Some(u), ev),
-                            None => (None, Vec::new()),
-                        }
-                    } else {
-                        (
-                            nsh_core::prelude::blocking(move || crate::media::bytes_to_data_uri(&eff_mime, &bytes)).await.ok(),
-                            Vec::new(),
-                        )
+                    let uri = match bytes_to_blob_object_url(&eff_mime, &bytes) {
+                        Some(blob) => Some(blob),
+                        None => Some(
+                            crate::media::bytes_to_data_uri_budgeted_wasm(&eff_mime, &bytes).await,
+                        ),
                     };
-                    #[cfg(target_arch = "wasm32")]
-                    let (uri, evicted_av_ids): (Option<String>, Vec<Uuid>) = if valid() {
-                        let _ = eff_is_av;
-                        let u = match bytes_to_blob_object_url(&eff_mime, &bytes) {
-                            Some(blob) => Some(blob),
-                            None => Some(
-                                crate::media::bytes_to_data_uri_budgeted_wasm(&eff_mime, &bytes).await,
-                            ),
-                        };
-                        (u, Vec::new())
-                    } else {
-                        (None, Vec::new())
-                    };
-                    if !evicted_av_ids.is_empty() {
-                        store.resolved_file_urls.retain_with(
-                            |(fid, _), _| !evicted_av_ids.contains(fid),
-                            |old| crate::state::revoke_blob_url_if_needed(old.as_str()),
-                        );
-                    }
-                    if valid() && let Some(u) = uri {
-                        // Only disk-backed `file://` URLs use string length for RAM cache accounting;
-                        // in-memory `blob:` and `data:` URLs MUST account for the full media bytes.
-                        let accounted = if u.starts_with("file://") {
-                            u.len()
-                        } else {
-                            u.len().max(byte_len)
-                        };
-                        store.insert_resolved_file_url_with_bytes(job.file_id, job.variant, SharedString::from(u), accounted);
-                        return Some(true);
+                    if valid()
+                        && let Some(u) = uri
+                    {
+                        let accounted = u.len().max(byte_len);
+                        store_resolved(SharedString::from(u), accounted);
+                        return MediaFetchOutcome::Loaded;
                     } else if let Some(ref stale) = uri {
                         crate::state::revoke_blob_url_if_needed(stale);
-                        return None;
+                        return MediaFetchOutcome::Cancelled;
                     }
+                }
+                // Corrupt/empty cached entry: fall through to Stage 2 network fetch instead of aborting.
             }
         }
-        valid().then_some(false)
+
+        // Stage 2: Network fetch strictly requires verified live session.
+        if !store.is_live_connected_untracked() {
+            if valid() {
+                store.pending_live_media_resolutions.with(|m| {
+                    if m.len() < crate::state::MAX_MEDIA_FETCH_QUEUE {
+                        m.insert(key, (job.mime.clone(), job.is_avatar));
+                    }
+                });
+            }
+            return MediaFetchOutcome::Cancelled;
+        }
+        let path = format!("/v1/files/{}/download-url?variant={}", job.file_id, job.variant.as_str());
+        let resp = match authed_request_typed::<FileDownloadUrlResponse>(store, "GET", &path, None).await {
+            Ok(r) if valid() => r,
+            Ok(_) => return MediaFetchOutcome::Cancelled,
+            Err(err) => {
+                if !valid() {
+                    return MediaFetchOutcome::Cancelled;
+                }
+                return if matches!(err.status, 403 | 404 | 410) {
+                    MediaFetchOutcome::PermanentFailure
+                } else {
+                    MediaFetchOutcome::TransientFailure
+                };
+            }
+        };
+        let base = store.api_base_url.get_untracked();
+        let direct_opt = resp
+            .direct_url
+            .map(|d| d.trim().to_string())
+            .filter(|d| is_allowed_external_url(d, &base));
+        let direct_exp = resp
+            .expires_at
+            .map(|e| e - chrono::Duration::seconds(60))
+            .unwrap_or_else(|| Utc::now() + chrono::Duration::minutes(25));
+        // On native targets, stream audio/video attachments (both presigned S3 direct URLs
+        // and local backend fallback URLs) directly to the bounded owner-scoped persistent
+        // disk `av-cache` in 64 KiB chunks so playback survives restarts and app updates.
+        #[cfg(not(target_arch = "wasm32"))]
+        if is_av_media {
+            let fb_url = resolve_backend_url(&base, resp.fallback_url);
+            if let Some((u, evicted_av_ids)) =
+                crate::live_api_ext::stream_av_media_to_cache_file(
+                    store,
+                    job.file_id,
+                    direct_opt.clone(),
+                    fb_url,
+                    job.mime,
+                    job.session_gen,
+                )
+                .await
+            {
+                if !evicted_av_ids.is_empty() {
+                    store.resolved_file_urls.retain_with(
+                        |(fid, _), _| !evicted_av_ids.contains(fid),
+                        |old| crate::state::revoke_blob_url_if_needed(old.as_str()),
+                    );
+                }
+                if valid() {
+                    let accounted = u.len();
+                    store_resolved(SharedString::from(u), accounted);
+                    return MediaFetchOutcome::Loaded;
+                }
+                return MediaFetchOutcome::Cancelled;
+            }
+            if let Some(direct) = direct_opt
+                && valid()
+            {
+                let len = direct.len();
+                store.direct_url_expiries.with(|m| {
+                    m.insert(key, direct_exp);
+                });
+                store_resolved(SharedString::from(direct), len);
+                return MediaFetchOutcome::Loaded;
+            }
+            return if valid() {
+                MediaFetchOutcome::TransientFailure
+            } else {
+                MediaFetchOutcome::Cancelled
+            };
+        }
+        let fetch_cap = if is_av_media {
+            64 * 1024 * 1024
+        } else {
+            16 * 1024 * 1024
+        };
+        let mut fetched_bytes: Option<Vec<u8>> = None;
+        let mut last_err_status: u16 = 0;
+        if let Some(ref direct) = direct_opt {
+            match fetch_authed_bytes_bounded_with_status(
+                &base,
+                direct.clone(),
+                None,
+                HttpCache::Default,
+                fetch_cap,
+                false,
+            )
+            .await
+            {
+                Ok(b) if !b.is_empty() && b.len() <= fetch_cap => fetched_bytes = Some(b),
+                Ok(_) => {}
+                Err(st) => last_err_status = st,
+            }
+        }
+        if fetched_bytes.is_none() && valid() {
+            match fetch_authed_bytes_bounded_with_refresh(
+                store,
+                &base,
+                resolve_backend_url(&base, resp.fallback_url),
+                HttpCache::Default,
+                fetch_cap,
+            )
+            .await
+            {
+                Ok(b) if !b.is_empty() && b.len() <= fetch_cap => fetched_bytes = Some(b),
+                Ok(_) => {}
+                Err(st) => last_err_status = st,
+            }
+        }
+        // If thumbnail generation/fetch failed with a non-permission error, automatically fall
+        // back to the original file endpoint so images and avatars never stay permanently blank.
+        if fetched_bytes.is_none()
+            && valid()
+            && job.variant == MediaVariant::Thumbnail
+            && !matches!(last_err_status, 403 | 404 | 410 | 413)
+        {
+            let orig_url = resolve_backend_url(&base, format!("/v1/files/{}", job.file_id));
+            match fetch_authed_bytes_bounded_with_refresh(
+                store,
+                &base,
+                orig_url,
+                HttpCache::Default,
+                fetch_cap,
+            )
+            .await
+            {
+                Ok(b) if !b.is_empty() && b.len() <= fetch_cap => fetched_bytes = Some(b),
+                Ok(_) => {}
+                Err(st) => last_err_status = st,
+            }
+        }
+        if let Some(bytes) = fetched_bytes
+            && valid()
+        {
+                let byte_len = bytes.len();
+                let eff_mime = crate::media::detect_mime_from_magic_bytes(&bytes)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        if job.variant == MediaVariant::Thumbnail {
+                            "image/webp".into()
+                        } else {
+                            job.mime
+                        }
+                    });
+                let eff_is_av = is_av_media
+                    || eff_mime.to_ascii_lowercase().starts_with("video/")
+                    || eff_mime.to_ascii_lowercase().starts_with("audio/");
+                #[cfg(not(target_arch = "wasm32"))]
+                let (uri, evicted_av_ids) = if eff_is_av {
+                    // Native AVPlayer (iOS/macOS) and MediaPlayer/ExoPlayer (Android) cannot
+                    // play `data:video/*;base64,...` URIs; persist to a bounded user-private
+                    // disk cache and serve a percent-encoded `file://` URL instead.
+                    let fid = job.file_id;
+                    let mime_for_ext = eff_mime.clone();
+                    let engine_data_dir = crate::live_api_ext::capture_engine_data_dir();
+                    let orig_c = norm_origin.clone();
+                    match owner_uid {
+                        Some(uid) if !orig_c.is_empty() => {
+                            match nsh_core::prelude::blocking(move || {
+                                crate::live_api_ext::write_av_media_cache_file_with_root(
+                                    engine_data_dir.as_deref(),
+                                    uid,
+                                    &orig_c,
+                                    fid,
+                                    &mime_for_ext,
+                                    &bytes,
+                                )
+                            })
+                            .await
+                            .ok()
+                            .flatten()
+                            {
+                                Some((u, ev)) => (Some(u), ev),
+                                None => (None, Vec::new()),
+                            }
+                        }
+                        _ => (None, Vec::new()),
+                    }
+                } else {
+                    let cache_key = crate::live_api_ext::file_img_cache_key(
+                        job.file_id,
+                        job.variant.as_str(),
+                    );
+                    let engine_data_dir = crate::live_api_ext::capture_engine_data_dir();
+                    let orig_c = norm_origin.clone();
+                    (
+                        nsh_core::prelude::blocking(move || {
+                            if let Some(uid) = owner_uid
+                                && !orig_c.is_empty()
+                            {
+                                let _ = crate::live_api_ext::write_img_media_cache_with_root(
+                                    engine_data_dir.as_deref(),
+                                    uid,
+                                    &orig_c,
+                                    &cache_key,
+                                    &bytes,
+                                );
+                            }
+                            crate::media::bytes_to_data_uri(&eff_mime, &bytes)
+                        })
+                        .await
+                        .ok(),
+                        Vec::new(),
+                    )
+                };
+                #[cfg(target_arch = "wasm32")]
+                let (uri, evicted_av_ids): (Option<String>, Vec<Uuid>) = if valid() {
+                    let _ = eff_is_av;
+                    if let Some(uid) = owner_uid
+                        && !norm_origin.is_empty()
+                    {
+                        let cache_key = crate::live_api_ext::file_img_cache_key(
+                            job.file_id,
+                            job.variant.as_str(),
+                        );
+                        crate::live_api_ext::web_media_cache_write(
+                            uid,
+                            &norm_origin,
+                            &cache_key,
+                            &eff_mime,
+                            &bytes,
+                        )
+                        .await;
+                    }
+                    let u = match bytes_to_blob_object_url(&eff_mime, &bytes) {
+                        Some(blob) => Some(blob),
+                        None => Some(
+                            crate::media::bytes_to_data_uri_budgeted_wasm(&eff_mime, &bytes).await,
+                        ),
+                    };
+                    (u, Vec::new())
+                } else {
+                    (None, Vec::new())
+                };
+                if !evicted_av_ids.is_empty() {
+                    store.resolved_file_urls.retain_with(
+                        |(fid, _), _| !evicted_av_ids.contains(fid),
+                        |old| crate::state::revoke_blob_url_if_needed(old.as_str()),
+                    );
+                }
+                if valid() && let Some(u) = uri {
+                    // Only disk-backed `file://` URLs use string length for RAM cache accounting;
+                    // in-memory `blob:` and `data:` URLs MUST account for the full media bytes.
+                    let accounted = if u.starts_with("file://") {
+                        u.len()
+                    } else {
+                        u.len().max(byte_len)
+                    };
+                    store_resolved(SharedString::from(u), accounted);
+                    return MediaFetchOutcome::Loaded;
+                } else if let Some(ref stale) = uri {
+                    crate::state::revoke_blob_url_if_needed(stale);
+                    return MediaFetchOutcome::Cancelled;
+                }
+        } else if let Some(direct) = direct_opt
+            && valid()
+        {
+            // Oversized original (>16 MiB image or >64 MiB Web video) falls back to direct URL.
+            let len = direct.len();
+            store.direct_url_expiries.with(|m| {
+                m.insert(key, direct_exp);
+            });
+            store_resolved(SharedString::from(direct), len);
+            return MediaFetchOutcome::Loaded;
+        }
+        if !valid() {
+            MediaFetchOutcome::Cancelled
+        } else if matches!(last_err_status, 403 | 404 | 410) {
+            MediaFetchOutcome::PermanentFailure
+        } else {
+            MediaFetchOutcome::TransientFailure
+        }
     }
     fn spawn_media_fetch_worker(store: ClientStore, initial_job: MediaFetchJob) {
         let (worker_sgen, worker_wgen, worker_cgen) = (initial_job.session_gen, initial_job.workspace_gen, initial_job.cache_gen);
@@ -672,8 +1076,20 @@ compact_items! {
             while let Some(job) = current {
                 let key = (job.file_id, job.variant);
                 let res = process_media_fetch_job(store, job).await;
-                if res == Some(false) { store.file_url_negative_cache.with(|c| c.insert(key)); }
-                // Always release the key (also on `None`), so a cancelled or stale job
+                match res {
+                    MediaFetchOutcome::TransientFailure => {
+                        store
+                            .file_url_negative_cache
+                            .with(|c| c.insert_ttl(key, 8, Utc::now()));
+                    }
+                    MediaFetchOutcome::PermanentFailure => {
+                        store
+                            .file_url_negative_cache
+                            .with(|c| c.insert_ttl(key, 120, Utc::now()));
+                    }
+                    MediaFetchOutcome::Loaded | MediaFetchOutcome::Cancelled => {}
+                }
+                // Always release the key (also on `Cancelled`), so a cancelled or stale job
                 // can never leave it stuck in the inflight set.
                 store.file_url_inflight.with(|s| { s.remove(&key); });
                 if current_session_generation() != worker_sgen
@@ -719,37 +1135,76 @@ compact_items! {
             }
         });
     }
+    pub(crate) fn is_valid_lookup_email(raw: &str) -> bool {
+        let a = raw.trim();
+        if a.is_empty() || a.len() > 254 || a.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return false;
+        }
+        let Some((local, domain)) = a.split_once('@') else {
+            return false;
+        };
+        !local.is_empty() && local.len() <= 64 && !domain.is_empty() && !domain.contains('@')
+    }
+    pub(crate) fn is_valid_strict_email(raw: &str) -> bool {
+        if !is_valid_lookup_email(raw) {
+            return false;
+        }
+        let Some((_, domain)) = raw.trim().split_once('@') else {
+            return false;
+        };
+        domain.contains('.') && !domain.split('.').any(str::is_empty)
+    }
     pub fn send_register_email_code(store: ClientStore, email: String) {
         if store.auth_register_sending_code.get() || store.auth_loading.get() { return; }
         let trimmed = email.trim().to_string();
-        if trimmed.is_empty() || !trimmed.contains('@') || !trimmed.contains('.') {
+        if !is_valid_strict_email(&trimmed) {
             return store.toast_warn("nshAuthNeedValidEmail");
         }
         if !store.live_mode.get() {
-            store.auth_email.set(trimmed);
-            store.auth_status_banner.set(None);
-            store.auth_register_step.set(2);
+            batch(|| {
+                store.auth_email.set(trimmed);
+                store.auth_register_code.set(String::new());
+                store.auth_status_banner.set(None);
+                store.auth_status_banner_is_error.set(false);
+                store.auth_status_banner_go_signin.set(false);
+                store.auth_register_step.set(2);
+            });
             start_register_code_countdown(store, 60);
             return store.toast_info("nshAuthRegCodeOfflineHint");
         }
         let (base_url, inv) = (store.api_base_url.get(), store.join_invite_code_input.get());
         let invite_code = (!inv.trim().is_empty()).then(|| inv.trim().to_string());
-        store.auth_register_sending_code.set(true);
-        store.auth_status_banner.set(None);
+        batch(|| {
+            store.auth_register_sending_code.set(true);
+            store.auth_status_banner.set(None);
+            store.auth_status_banner_is_error.set(false);
+            store.auth_status_banner_go_signin.set(false);
+        });
         let dto = RegisterCodeSendRequest { email: trimmed, invite_code };
         spawn_app(async move {
             match api_request_typed::<RegisterCodeSendResponse>(&base_url, "POST", "/v1/auth/register/code", None, to_val(&dto)).await {
                 Ok(resp) => {
-                    store.auth_register_sending_code.set(false);
-                    store.auth_email.set(resp.email.clone());
-                    store.auth_register_step.set(2);
+                    batch(|| {
+                        store.auth_register_sending_code.set(false);
+                        store.auth_email.set(resp.email.clone());
+                        store.auth_register_code.set(String::new());
+                        store.auth_status_banner.set(None);
+                        store.auth_status_banner_is_error.set(false);
+                        store.auth_status_banner_go_signin.set(false);
+                        store.auth_register_step.set(2);
+                    });
                     start_register_code_countdown(store, u32::try_from(resp.cooldown_seconds.clamp(1, 300)).unwrap_or(60));
                     store.show_toast(store.tr_args("nshAuthRegCodeSentToast", &[("email", &resp.email)]), OpsToastTone::Success);
                 }
                 Err(err) => {
+                    let is_taken = err.code == "email_taken";
                     let msg = err.localized(store.locale.get());
-                    store.auth_register_sending_code.set(false);
-                    store.auth_status_banner.set(Some(msg.clone()));
+                    batch(|| {
+                        store.auth_register_sending_code.set(false);
+                        store.auth_status_banner.set(Some(msg.clone()));
+                        store.auth_status_banner_is_error.set(true);
+                        store.auth_status_banner_go_signin.set(is_taken);
+                    });
                     store.show_toast(msg, OpsToastTone::Error);
                 }
             }
@@ -764,8 +1219,12 @@ compact_items! {
         let invite_code = (!inv.trim().is_empty()).then(|| inv.trim().to_string());
         let platform = current_platform_tag().to_string();
         let device_name = Some(format!("OarChat Pure Rust ({platform})"));
-        store.auth_loading.set(true);
-        store.auth_status_banner.set(None);
+        batch(|| {
+            store.auth_loading.set(true);
+            store.auth_status_banner.set(None);
+            store.auth_status_banner_is_error.set(false);
+            store.auth_status_banner_go_signin.set(false);
+        });
         spawn_app(async move {
             let (path, payload) = if is_register {
                 let name = display_name.trim();
@@ -782,10 +1241,15 @@ compact_items! {
             };
             match api_request_typed::<AuthResponse>(&base_url, "POST", path, None, payload).await {
                 Ok(auth) => {
-                    store.auth_register_step.set(1);
-                    store.auth_register_code.set(String::new());
-                    store.auth_password.set(String::new());
-                    store.auth_password_confirm.set(String::new());
+                    batch(|| {
+                        store.auth_register_step.set(1);
+                        store.auth_register_code.set(String::new());
+                        store.auth_password.set(String::new());
+                        store.auth_password_confirm.set(String::new());
+                        store.auth_status_banner.set(None);
+                        store.auth_status_banner_is_error.set(false);
+                        store.auth_status_banner_go_signin.set(false);
+                    });
                     start_register_code_countdown(store, 0);
                     store.apply_auth_response(auth);
                     store.auth_loading.set(false);
@@ -793,9 +1257,14 @@ compact_items! {
                     start_live_websocket(store);
                 }
                 Err(err) => {
+                    let is_taken = is_register && err.code == "email_taken";
                     let msg = err.localized(store.locale.get());
-                    store.auth_loading.set(false);
-                    store.auth_status_banner.set(Some(msg.clone()));
+                    batch(|| {
+                        store.auth_loading.set(false);
+                        store.auth_status_banner.set(Some(msg.clone()));
+                        store.auth_status_banner_is_error.set(true);
+                        store.auth_status_banner_go_signin.set(is_taken);
+                    });
                     store.show_toast(msg, OpsToastTone::Error);
                 }
             }
@@ -813,8 +1282,12 @@ compact_items! {
         let base_url = store.api_base_url.get_untracked();
         let platform = current_platform_tag().to_string();
         let device_name = Some(format!("OarChat Pure Rust ({platform})"));
-        store.auth_loading.set(true);
-        store.auth_status_banner.set(None);
+        batch(|| {
+            store.auth_loading.set(true);
+            store.auth_status_banner.set(None);
+            store.auth_status_banner_is_error.set(false);
+            store.auth_status_banner_go_signin.set(false);
+        });
         spawn_app(async move {
             let dto = oarchat_protocol::models::DemoLoginRequest {
                 device_name,
@@ -837,8 +1310,12 @@ compact_items! {
                 }
                 Err(err) => {
                     let msg = err.localized(store.locale.get());
-                    store.auth_loading.set(false);
-                    store.auth_status_banner.set(Some(msg.clone()));
+                    batch(|| {
+                        store.auth_loading.set(false);
+                        store.auth_status_banner.set(Some(msg.clone()));
+                        store.auth_status_banner_is_error.set(true);
+                        store.auth_status_banner_go_signin.set(false);
+                    });
                     store.show_toast(msg, OpsToastTone::Error);
                 }
             }
@@ -1072,7 +1549,21 @@ compact_items! {
             {
                 let ws_id = store.active_workspace_id.get_untracked();
                 let ch_id = store.active_channel_id.get_untracked();
-                if !store.channels.with_untracked(Vec::is_empty) && !ch_id.is_nil() {
+                if let Some(av_fid) = crate::state::parse_avatar_file_id(
+                    store.current_user_avatar_url.get_untracked().as_deref(),
+                ) {
+                    resolve_avatar_media_url(store, av_fid);
+                }
+                if !ws_id.is_nil() {
+                    crate::local_cache::hydrate_cached_user_preferences(store);
+                    crate::local_cache::hydrate_cached_workspace_members(store, ws_id);
+                    crate::local_cache::hydrate_cached_workspace_rail_snapshots(store, ws_id);
+                }
+                let boot_chs = store.channels.get_untracked();
+                if !boot_chs.is_empty() {
+                    prefetch_channels_avatars(store, &boot_chs);
+                }
+                if !boot_chs.is_empty() && !ch_id.is_nil() {
                     crate::local_cache::hydrate_cached_channel_messages(store, ch_id);
                     crate::local_cache::load_local_draft(store, ch_id);
                 } else if !ws_id.is_nil() {
@@ -1169,16 +1660,97 @@ compact_items! {
             if apply_ws {
                 store.mark_workspaces_list_sync(effective_req_seq);
                 let prev_ws = store.active_workspace_id.get_untracked();
+                let matching_snap = (!switched && prev_ws.is_nil())
+                    .then(crate::state::load_boot_snapshot)
+                    .flatten()
+                    .filter(|snap| {
+                        snap.user_id == me_resp.user.id
+                            && !cur_origin.is_empty()
+                            && crate::state::normalize_api_origin(&snap.api_base_url) == cur_origin
+                    });
+                if let Some(ref snap) = matching_snap
+                    && store.last_active_channels.with(|m| m.is_empty())
+                    && !snap.active_channel_ids.is_empty()
+                {
+                    store.last_active_channels.replace(snap.active_channel_ids.clone());
+                }
+                let remembered_ws = matching_snap
+                    .as_ref()
+                    .map(|s| s.active_workspace_id)
+                    .filter(|id| !id.is_nil());
                 let next_ws = (!prev_ws.is_nil() && list.iter().any(|w| w.id == prev_ws))
                     .then(|| list.iter().find(|w| w.id == prev_ws).cloned())
                     .flatten()
+                    .or_else(|| {
+                        remembered_ws
+                            .and_then(|rid| list.iter().find(|w| w.id == rid).cloned())
+                    })
                     .or_else(|| list.first().cloned());
                 match next_ws {
                     Some(ws) => {
                         if ws.id != prev_ws {
                             store.clear_active_workspace_view_state();
-                            store.active_channel_id.set(Uuid::nil());
+                            let restored_ch = matching_snap
+                                .as_ref()
+                                .and_then(|s| s.active_channel_ids.get(&ws.id).copied())
+                                .unwrap_or_default();
+                            store.active_channel_id.set(restored_ch);
                             store.active_workspace_id.set(ws.id);
+                            // On Web (and same-account native re-auth where local boot snapshot
+                            // did not run pre-auth), hydrate the persisted sidebar snapshot
+                            // immediately so channels and categories paint on this exact frame
+                            // without waiting for `/v1/workspaces/{id}/channels`.
+                            if let Some(ws_snap) = crate::state::load_workspace_sidebar_snapshot(
+                                me_resp.user.id,
+                                ws.id,
+                                &store.api_base_url.get_untracked(),
+                            ) && store.channels.with_untracked(Vec::is_empty)
+                                && !ws_snap.channels.is_empty()
+                            {
+                                let compact_notify = crate::state::load_workspace_notify_levels(
+                                    me_resp.user.id,
+                                    ws.id,
+                                    &store.api_base_url.get_untracked(),
+                                );
+                                let chs: Vec<ChannelItem> = ws_snap
+                                    .channels
+                                    .iter()
+                                    .map(|dto| {
+                                        let mut item = channel_from_dto(dto, Some(me_resp.user.id));
+                                        if let Some(lv) = compact_notify
+                                            .as_ref()
+                                            .and_then(|m| m.get(&item.id))
+                                            .or_else(|| ws_snap.notify_levels.get(&item.id))
+                                        {
+                                            item.notify_level = lv.clone();
+                                        }
+                                        item
+                                    })
+                                    .collect();
+                                let picked = (!restored_ch.is_nil()
+                                    && chs.iter().any(|c| c.id == restored_ch))
+                                    .then_some(restored_ch)
+                                    .or_else(|| {
+                                        chs.iter()
+                                            .find(|c| c.is_default)
+                                            .or_else(|| chs.first())
+                                            .map(|c| c.id)
+                                    })
+                                    .unwrap_or_default();
+                                if !ws_snap.categories.is_empty()
+                                    && store.channel_categories.with_untracked(Vec::is_empty)
+                                {
+                                    store.apply_channel_categories_local(ws_snap.categories);
+                                }
+                                store.known_workspace_channels.with(|m| {
+                                    m.insert(ws.id, chs.iter().map(|c| c.id).collect());
+                                });
+                                prefetch_channels_avatars(store, &chs);
+                                store.channels.set(chs);
+                                if !picked.is_nil() {
+                                    store.active_channel_id.set(picked);
+                                }
+                            }
                         }
                         store.sync_rename_workspace_input_if_idle(ws.name);
                     }
@@ -1199,6 +1771,7 @@ compact_items! {
                 store.auth_stage.set(AuthStage::Authenticated);
             }
         });
+        replay_pending_live_media_resolutions(store);
         store.persist_boot_snapshot();
         Some((next_sgen, apply_ws, switched))
     }
@@ -2098,6 +2671,7 @@ compact_items! {
             if let Some(cats) = prefetched_categories {
                 store.apply_channel_categories_local(cats);
             }
+            prefetch_channels_avatars(store, &channels);
             if store.channels.with_untracked(|cur| *cur != channels) {
                 store.channels.set(channels);
             }
@@ -2149,6 +2723,119 @@ compact_items! {
         }
     }
 
+    pub(crate) fn refresh_workspace_members_and_presence(store: ClientStore, ws_id: Uuid) {
+        if !store.is_live_connected_untracked() || ws_id.is_nil() {
+            return;
+        }
+        let (me_id, sgen, locale) = (
+            store.current_user_id.get_untracked(),
+            current_session_generation(),
+            store.locale.get_untracked(),
+        );
+        let is_cur = move || {
+            current_session_generation() == sgen
+                && store.active_workspace_id.get_untracked() == ws_id
+                && store.current_user_id.get_untracked() == me_id
+        };
+        spawn_app(async move {
+            let (pres_res, mem_res) = join2(
+                authed_request_typed::<Vec<PresenceDto>>(
+                    store,
+                    "GET",
+                    &format!("/v1/workspaces/{ws_id}/presence"),
+                    None,
+                ),
+                authed_request_typed::<Vec<WorkspaceMemberDto>>(
+                    store,
+                    "GET",
+                    &format!("/v1/workspaces/{ws_id}/members"),
+                    None,
+                ),
+            )
+            .await;
+            if !is_cur() {
+                return;
+            }
+            let mut online: HashSet<Uuid> = pres_res
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|p| p.status.eq_ignore_ascii_case("online"))
+                .map(|p| p.user_id)
+                .collect();
+            online.extend(me_id);
+            if let Ok(mem_dtos) = mem_res {
+                crate::local_cache::cache_workspace_members(ws_id, mem_dtos.clone());
+                let prev_profiles: HashMap<Uuid, (String, String, Option<String>)> = store
+                    .members
+                    .with_untracked(|ms| {
+                        ms.iter()
+                            .map(|m| (m.id, (m.display_name.clone(), m.title.clone(), m.avatar_url.clone())))
+                            .collect()
+                    });
+                let mut my_role = None;
+                let mut changed_profiles: Vec<(Uuid, String, Option<Uuid>, Option<String>)> = Vec::new();
+                let members: Vec<MemberItem> = mem_dtos
+                    .into_iter()
+                    .map(|m| {
+                        if Some(m.user_id) == me_id {
+                            my_role = Some(m.role.clone());
+                        }
+                        let dt = m.last_seen.unwrap_or(m.joined_at);
+                        let (status_emoji, status_text, status_expires_at) =
+                            crate::state::parse_member_status_json(m.status.as_ref());
+                        let next_av = m.avatar_file_id.map(|fid| format!("file:{fid}"));
+                        let next_title = m.title.clone().unwrap_or_default();
+                        if let Some((old_name, old_title, old_av)) = prev_profiles.get(&m.user_id)
+                            && (old_name != &m.display_name
+                                || old_title != &next_title
+                                || old_av != &next_av)
+                        {
+                            changed_profiles.push((
+                                m.user_id,
+                                m.display_name.clone(),
+                                m.avatar_file_id,
+                                m.title.clone(),
+                            ));
+                        }
+                        MemberItem {
+                            id: m.user_id,
+                            display_name: m.display_name,
+                            email: String::new(),
+                            role: m.role,
+                            title: next_title,
+                            status_emoji,
+                            status_text,
+                            status_expires_at,
+                            avatar_url: next_av,
+                            online: online.contains(&m.user_id),
+                            last_active: format_local_short_datetime(locale, dt),
+                            last_active_at: Some(dt),
+                            deactivated: m.deactivated,
+                        }
+                    })
+                    .collect();
+                prefetch_members_avatars(store, &members);
+                let count = members.len() as u32;
+                batch(|| {
+                    update_vec_item(
+                        store.workspaces,
+                        |w| w.id == ws_id,
+                        |w| {
+                            w.member_count = count;
+                            if let Some(ref r) = my_role {
+                                w.role = r.clone();
+                            }
+                        },
+                    );
+                    store.sync_members_with_presence(members);
+                    for (uid, name, av_fid, title) in changed_profiles {
+                        store.apply_user_profile_update(uid, name, av_fid, title);
+                    }
+                });
+            }
+        });
+    }
+
     pub fn hydrate_active_workspace(store: ClientStore) {
         if !store.active_workspace_id.get_untracked().is_nil() {
             store.workspace_hydration_count.with(|c| *c = c.wrapping_add(1));
@@ -2160,11 +2847,20 @@ compact_items! {
         );
         let is_cur = move || current_session_generation() == sgen && store.active_workspace_id.get_untracked() == ws_id && store.current_user_id.get_untracked() == me_id;
         if ws_id.is_nil() {
+            crate::local_cache::hydrate_cached_user_preferences(store);
             crate::live_api_ext::fetch_preferences(store);
             fetch_active_sessions(store);
             return;
         }
+        crate::local_cache::hydrate_cached_user_preferences(store);
         crate::local_cache::hydrate_cached_workspace_channels(store, ws_id);
+        let pre_ch = store.active_channel_id.get_untracked();
+        if !pre_ch.is_nil() {
+            crate::local_cache::hydrate_cached_channel_messages(store, pre_ch);
+            crate::local_cache::load_local_draft(store, pre_ch);
+        }
+        crate::local_cache::hydrate_cached_workspace_members(store, ws_id);
+        crate::local_cache::hydrate_cached_workspace_rail_snapshots(store, ws_id);
         crate::local_cache::hydrate_cached_link_previews(store);
         crate::live_api_ext::fetch_preferences(store);
         let req_seq = crate::local_cache::next_cache_op_seq();
@@ -2213,38 +2909,7 @@ compact_items! {
                 }
             }
         });
-        spawn_app(async move {
-            let (pres_res, mem_res) = join2(
-                authed_request_typed::<Vec<PresenceDto>>(store, "GET", &format!("/v1/workspaces/{ws_id}/presence"), None),
-                authed_request_typed::<Vec<WorkspaceMemberDto>>(store, "GET", &format!("/v1/workspaces/{ws_id}/members"), None),
-            ).await;
-            if !is_cur() { return; }
-            let mut online: HashSet<Uuid> = pres_res.unwrap_or_default().into_iter().filter(|p| p.status.eq_ignore_ascii_case("online")).map(|p| p.user_id).collect();
-            online.extend(me_id);
-            if let Ok(mem_dtos) = mem_res {
-                let mut my_role = None;
-                let members: Vec<MemberItem> = mem_dtos.into_iter().map(|m| {
-                    if Some(m.user_id) == me_id { my_role = Some(m.role.clone()); }
-                    let dt = m.last_seen.unwrap_or(m.joined_at);
-                    let (status_emoji, status_text, status_expires_at) = crate::state::parse_member_status_json(m.status.as_ref());
-                    MemberItem {
-                        id: m.user_id, display_name: m.display_name, email: String::new(), role: m.role,
-                        title: m.title.unwrap_or_default(), status_emoji, status_text, status_expires_at,
-                        avatar_url: m.avatar_file_id.map(|fid| format!("file:{fid}")),
-                        online: online.contains(&m.user_id), last_active: format_local_short_datetime(locale, dt),
-                        last_active_at: Some(dt), deactivated: m.deactivated,
-                    }
-                }).collect();
-                let count = members.len() as u32;
-                batch(|| {
-                    update_vec_item(store.workspaces, |w| w.id == ws_id, |w| {
-                        w.member_count = count;
-                        if let Some(ref r) = my_role { w.role = r.clone(); }
-                    });
-                    store.sync_members_with_presence(members);
-                });
-            }
-        });
+        refresh_workspace_members_and_presence(store, ws_id);
         let init_mentions_seq = store.mentions_fetch_seq.get_untracked();
         spawn_app(async move {
             let fetch_unfiltered_mentions = !store.mentions_unread_only.get_untracked();
@@ -2264,9 +2929,11 @@ compact_items! {
                 && !store.mentions_unread_only.get_untracked();
             batch(|| {
                 if let Ok(dtos) = threads_res {
+                    crate::local_cache::cache_workspace_threads(ws_id, dtos.clone());
                     apply_thread_summary_dtos(store, dtos, locale, now);
                 }
                 if allow_mentions && let Some(Ok(dtos)) = mentions_res {
+                    crate::local_cache::cache_workspace_mentions(ws_id, dtos.clone());
                     apply_mention_dtos(store, dtos, locale, now);
                 }
             });
@@ -2280,9 +2947,11 @@ compact_items! {
             let now = Utc::now();
             batch(|| {
                 if let Ok(dtos) = later_res {
+                    crate::local_cache::cache_workspace_later(ws_id, dtos.clone());
                     apply_later_dtos(store, dtos, locale, now);
                 }
                 if let Ok(dtos) = saved_res {
+                    crate::local_cache::cache_workspace_saved(ws_id, dtos.clone());
                     apply_saved_dtos(store, dtos, locale, now);
                 }
             });
@@ -2314,16 +2983,20 @@ compact_items! {
             let allow_files = files_unfiltered_unchanged();
             batch(|| {
                 if allow_files && let Some(Ok(dtos)) = files_res {
+                    crate::local_cache::cache_workspace_files(ws_id, dtos.clone());
                     apply_file_dtos(store, dtos, false);
                 }
-                if let Ok(dto) = billing_res { apply_billing_dto(store, dto, locale); }
+                if let Ok(dto) = billing_res {
+                    crate::local_cache::cache_workspace_billing(ws_id, dto.clone());
+                    apply_billing_dto(store, dto, locale);
+                }
             });
             if is_admin { fetch_workspace_invites(store); fetch_audit_logs(store); }
             fetch_active_sessions(store);
         });
     }
 
-    fn apply_billing_dto(store: ClientStore, dto: WorkspaceBillingDto, locale: Locale) {
+    pub(crate) fn apply_billing_dto(store: ClientStore, dto: WorkspaceBillingDto, locale: Locale) {
         let plan_tier = dto.raw_plan_tier.trim().to_ascii_lowercase();
         let plan_tier = if plan_tier.is_empty() {
             dto.plan_tier.trim().to_ascii_lowercase()
@@ -2403,7 +3076,10 @@ compact_items! {
                 return;
             }
             match res {
-                Ok(dto) => apply_billing_dto(store, dto, locale),
+                Ok(dto) => {
+                    crate::local_cache::cache_workspace_billing(ws_id, dto.clone());
+                    apply_billing_dto(store, dto, locale);
+                }
                 Err(err) => {
                     let msg = err.localized(store.locale.get_untracked());
                     batch(|| {
@@ -2583,6 +3259,7 @@ compact_items! {
             }
             SettingsSection::About => {
                 crate::live_api_ext::fetch_client_config(store);
+                crate::live_api_ext::refresh_local_cache_size(store);
             }
             SettingsSection::Members => {
                 if is_ws_admin
@@ -2741,6 +3418,23 @@ compact_items! {
         store.purge_channel_state(channel_id);
         true
     }
+    pub(crate) fn plan_channel_fetch_limit(cached_count: usize, cached_max_seq: i64, channel_last_seq: i64) -> (usize, bool) {
+        if cached_count == 0 {
+            return (80, true);
+        }
+        // Stale-while-revalidate: never flash a loading spinner over already-hydrated messages.
+        // Choose a compact tail window when the local cache is already up-to-date or within a
+        // small delta so edits, reactions, deletions, and new messages reconcile cleanly with
+        // minimal payload, preserving older cached history below the fetched tail window.
+        let limit = if channel_last_seq > 0 && cached_max_seq >= channel_last_seq {
+            30
+        } else if cached_max_seq > 0 && channel_last_seq > cached_max_seq && (channel_last_seq - cached_max_seq) <= 30 {
+            40
+        } else {
+            80
+        };
+        (limit, false)
+    }
     pub fn fetch_channel_messages(store: ClientStore, channel_id: Uuid, prev_read_seq_for_divider: Option<i64>) {
         if !store.is_live_connected() { return; }
         let (sgen, me_id, ws_id, req_seq, initial_send_seq) = (
@@ -2750,10 +3444,28 @@ compact_items! {
             crate::local_cache::next_cache_op_seq(),
             store.channel_send_seq.get_untracked(),
         );
-        store.history_loading.set(true);
+        let (cached_count, cached_max_seq) = store.messages.with_untracked(|ms| {
+            let mut cnt = 0usize;
+            let mut max_seq = 0i64;
+            for m in ms {
+                if m.channel_id == channel_id && m.parent_id.is_none() && !m.pending_outbox {
+                    cnt += 1;
+                    max_seq = max_seq.max(m.seq);
+                }
+            }
+            (cnt, max_seq)
+        });
+        let channel_last_seq = store.channels.with_untracked(|chs| {
+            chs.iter().find(|c| c.id == channel_id).map_or(0, |c| c.last_seq)
+        });
+        let (fetch_limit, show_spinner) =
+            plan_channel_fetch_limit(cached_count, cached_max_seq, channel_last_seq);
+        if show_spinner {
+            store.history_loading.set(true);
+        }
         spawn_app(async move {
             let locale = store.locale.get();
-            match authed_request_typed::<MessagePageDto>(store, "GET", &format!("/v1/channels/{channel_id}/messages?limit=80"), None).await {
+            match authed_request_typed::<MessagePageDto>(store, "GET", &format!("/v1/channels/{channel_id}/messages?limit={fetch_limit}"), None).await {
                 Ok(page) => {
                     let valid = || {
                         current_session_generation() == sgen
@@ -2777,13 +3489,45 @@ compact_items! {
                     let dto_clients: HashMap<Uuid, Uuid> = raw_dtos.iter().map(|m| (m.id, m.client_msg_id)).collect();
                     let client_ids: HashSet<Uuid> = raw_dtos.iter().map(|m| m.client_msg_id).collect();
                     let fetched_ids: HashSet<Uuid> = fetched.iter().map(|m| m.id).collect();
+                    let fetched_min_seq = fetched.iter().map(|m| m.seq).min().unwrap_or(0);
                     let max_seq = fetched.iter().map(|m| m.seq).max().unwrap_or(0);
+                    let preserve_older_tail = fetch_limit < 80 && !fetched.is_empty() && fetched_min_seq > 0;
                     hydrate_meeting_cards_from_dtos(store, &raw_dtos);
                     prefetch_messages_media(store, &fetched);
-                    crate::local_cache::cache_channel_messages_dtos_and_items_at(channel_id, raw_dtos, &fetched, req_seq);
                     let prev_read = store.channels.with_untracked(|chs| chs.iter().find(|c| c.id == channel_id).map_or(0, |c| c.last_read_seq));
+                    store.messages.with_untracked(|existing| {
+                        preserve_client_keys(existing, &mut fetched, &dto_clients);
+                    });
+                    // Filter newly fetched messages against recently deleted IDs (L4) before
+                    // comparing with in-memory state so deleted messages/replies never resurrect.
+                    fetched.retain(|m| {
+                        !store.recently_deleted_message_ids.with(|d| {
+                            d.contains(&m.id)
+                                || m.parent_id.is_some_and(|p| d.contains(&p))
+                                || m.client_key.is_some_and(|ck| d.contains(&ck))
+                        })
+                    });
+                    sort_channel_messages(&mut fetched);
+                    let msgs_unchanged = store.messages.with_untracked(|existing| {
+                        store.recently_deleted_message_ids.with(|deleted| {
+                            reconciled_channel_messages_unchanged(
+                                existing,
+                                channel_id,
+                                &fetched,
+                                &fetched_ids,
+                                &client_ids,
+                                cleared_floor,
+                                fetched_min_seq,
+                                preserve_older_tail,
+                                deleted,
+                            )
+                        })
+                    });
+                    crate::local_cache::cache_channel_messages_dtos_and_items_at(channel_id, raw_dtos, &fetched, req_seq);
                     batch(|| {
-                        store.has_more_history.set(has_more);
+                        if !preserve_older_tail || !has_more {
+                            store.has_more_history.set(has_more);
+                        }
                         if let Some(prev_seq) = prev_read_seq_for_divider
                             && store.channel_send_seq.get_untracked() == initial_send_seq
                         {
@@ -2797,31 +3541,24 @@ compact_items! {
                                 store.channel_open_seq.set(store.channel_open_seq.get_untracked().wrapping_add(1));
                             }
                         }
-                        store.messages.update(|existing| {
-                            preserve_client_keys(existing, &mut fetched, &dto_clients);
-                            // Filter both newly fetched messages and retained replies against
-                            // recently deleted IDs (L4) so deleted messages/replies never resurrect.
-                            fetched.retain(|m| {
-                                !store.recently_deleted_message_ids.with(|d| {
-                                    d.contains(&m.id)
-                                        || m.parent_id.is_some_and(|p| d.contains(&p))
-                                        || m.client_key.is_some_and(|ck| d.contains(&ck))
-                                })
+                        if !msgs_unchanged {
+                            store.messages.update(|existing| {
+                                existing.retain(|m| {
+                                    !fetched_ids.contains(&m.id)
+                                        && !store.recently_deleted_message_ids.with(|d| {
+                                            d.contains(&m.id)
+                                                || m.parent_id.is_some_and(|p| d.contains(&p))
+                                                || m.client_key.is_some_and(|ck| d.contains(&ck))
+                                        })
+                                        && (m.channel_id != channel_id
+                                            || m.parent_id.is_some()
+                                            || (m.pending_outbox && !client_ids.contains(&m.id))
+                                            || (preserve_older_tail && m.seq > cleared_floor && m.seq < fetched_min_seq))
+                                });
+                                existing.extend(fetched);
+                                sort_channel_messages(existing);
                             });
-                            existing.retain(|m| {
-                                !fetched_ids.contains(&m.id)
-                                    && !store.recently_deleted_message_ids.with(|d| {
-                                        d.contains(&m.id)
-                                            || m.parent_id.is_some_and(|p| d.contains(&p))
-                                            || m.client_key.is_some_and(|ck| d.contains(&ck))
-                                    })
-                                    && (m.channel_id != channel_id
-                                        || m.parent_id.is_some()
-                                        || (m.pending_outbox && !client_ids.contains(&m.id)))
-                            });
-                            existing.extend(fetched);
-                            sort_channel_messages(existing);
-                        });
+                        }
                         store.retain_recent_channels_in_memory(channel_id);
                         store.history_loading.set(false);
                     });
@@ -3060,7 +3797,12 @@ compact_items! {
     }
     pub fn fetch_thread_replies(store: ClientStore, root_id: Uuid, channel_id: Uuid) {
         if !store.is_live_connected() { return; }
-        store.thread_replies_loading_root.set(Some(root_id));
+        let has_cached_replies = store.messages.with_untracked(|ms| {
+            ms.iter().any(|m| m.parent_id == Some(root_id) && !m.pending_outbox)
+        });
+        if !has_cached_replies {
+            store.thread_replies_loading_root.set(Some(root_id));
+        }
         let (sgen, me_id, ws_id, locale, req_seq, initial_open_seq, initial_send_seq) = (
             current_session_generation(),
             store.current_user_id.get_untracked(),
@@ -3107,6 +3849,13 @@ compact_items! {
             let reply_ids: HashSet<Uuid> = raw_dtos.iter().map(|m| m.id).collect();
             hydrate_meeting_cards_from_dtos(store, &raw_dtos);
             prefetch_messages_media(store, &replies);
+            crate::local_cache::cache_thread_replies_dtos_and_items_at(
+                root_id,
+                eff_ch,
+                raw_dtos,
+                &replies,
+                req_seq,
+            );
             batch(|| {
                 store.messages.update(|all| {
                     preserve_client_keys(all, &mut replies, &dto_clients);
@@ -3654,6 +4403,7 @@ compact_items! {
             );
             items.push(msg);
         }
+        prefetch_messages_media(store, &items);
         batch(|| {
             store.saved_ids.set(ids);
             store.saved_meta.set(meta);
@@ -3861,6 +4611,7 @@ compact_items! {
                 .then_with(|| a.id.cmp(&b.id))
         });
 
+        prefetch_messages_media(store, &list);
         let active_rid = store.active_thread_root_id.get_untracked();
         batch(|| {
             store.thread_unread_counts.set(unread);
@@ -3954,6 +4705,7 @@ compact_items! {
             );
             items.push(msg);
         }
+        prefetch_messages_media(store, &items);
         batch(|| {
             store.later_ids.set(ids);
             store.later_meta.set(meta);
@@ -4503,10 +5255,12 @@ compact_items! {
             let res = authed_request_typed::<SearchResponse>(store, "GET", &path, None).await;
             if !still_active() { return; }
             let locale = store.locale.get();
-            store.search_results.set(match res {
+            let hits: Vec<ChatMessageItem> = match res {
                 Ok(r) => r.messages.iter().map(|m| message_from_dto(m, locale)).collect(),
                 Err(_) => Vec::new(),
-            });
+            };
+            prefetch_messages_media(store, &hits);
+            store.search_results.set(hits);
             store.command_search_loading.set(false);
         });
     }
@@ -4543,6 +5297,7 @@ compact_items! {
             );
             items.push(msg);
         }
+        prefetch_messages_media(store, &items);
         batch(|| {
             store.mentions_meta.set(meta);
             store.mentions_list.set(items);
@@ -5266,6 +6021,14 @@ compact_items! {
         });
         crate::local_cache::flush_pending_credential_save_if_needed();
         if *connected_once {
+            // Clear transient media failures from before reconnect so any images/avatars
+            // that failed during network drop recover immediately, and re-sync workspace
+            // members so teammate avatar/profile changes made while offline are picked up.
+            store.clear_media_negative_cache();
+            let ws_id = store.active_workspace_id.get_untracked();
+            if !ws_id.is_nil() {
+                refresh_workspace_members_and_presence(store, ws_id);
+            }
             let active_ch = store.active_channel_id.get_untracked();
             // Evict inactive cached channels from RAM so switching back re-fetches fresh state
             // instead of showing stale pre-disconnect message gaps or missed edits/deletions.

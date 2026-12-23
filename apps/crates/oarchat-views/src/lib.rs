@@ -18,6 +18,7 @@ pub mod live_api_ext;
 pub mod local_cache;
 pub mod media;
 pub mod members_view;
+pub mod mention_picker;
 pub mod mentions_view;
 pub mod message_stream;
 pub mod panels;
@@ -115,7 +116,7 @@ pub(crate) fn with_row_press_feedback(
     let pbg = row_press_wash();
     v.hover(move |s| {
         s.bg(move || {
-            if store.viewport.get().is_touch {
+            if store.viewport_flags_memo.get().is_touch {
                 oarchat_ui::TideAdaptivePalette::transparent()
             } else {
                 hbg
@@ -167,7 +168,7 @@ pub(crate) fn with_icon_btn_feedback_store(
     let pbg = icon_btn_press_wash();
     v.hover(move |s| {
         s.bg(move || {
-            if store.viewport.get().is_touch {
+            if store.viewport_flags_memo.get().is_touch {
                 oarchat_ui::TideAdaptivePalette::transparent()
             } else {
                 hbg
@@ -35354,5 +35355,1878 @@ mod tests {
         let mut app = Headless::start(cfg).expect("start BootAndMeetingHarness");
         app.wait_for("text:result=true:true:true:true")
             .expect("boot 401 preservation, logout wipe, and meeting_cards sync must all pass");
+    }
+
+    #[test]
+    fn auth_duplicate_email_banner_and_forgot_password_validation_flows() {
+        assert!(crate::live_api::is_valid_strict_email("user@example.com"));
+        assert!(!crate::live_api::is_valid_strict_email("ops@internal"));
+        assert!(crate::live_api::is_valid_lookup_email("ops@internal"));
+        assert!(!crate::live_api::is_valid_strict_email("a.b@c"));
+        assert!(!crate::live_api::is_valid_strict_email(
+            "bad email@example.com"
+        ));
+        assert!(!crate::live_api::is_valid_lookup_email("not-an-email"));
+
+        #[component]
+        fn AuthDuplicateAndResetFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("auth_light"));
+            store.auth_stage.set(AuthStage::Register);
+            store.auth_email.set("existing@oarchat.com".into());
+            store
+                .auth_status_banner
+                .set(Some(store.tr("errEmailTaken")));
+            store.auth_status_banner_is_error.set(true);
+            store.auth_status_banner_go_signin.set(true);
+            view()
+                .size_full()
+                .child(crate::auth::auth_screen(store))
+                .child(crate::panels::active_overlay_layer(store))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<AuthDuplicateAndResetFixture>());
+        cfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut app = Headless::start(cfg).expect("start AuthDuplicateAndResetFixture");
+
+        // Duplicate registration banner shows error + one-click sign-in CTA
+        app.wait_for("id:auth-status-banner")
+            .expect("duplicate email error banner visible");
+        app.wait_for("该邮箱已注册，请直接登录")
+            .expect("clear already-registered error message visible");
+        app.wait_for("id:auth-banner-go-signin")
+            .expect("one-click go-to-sign-in CTA visible");
+
+        // Clicking one-click sign-in switches to SignIn while preserving the typed email
+        app.press("id:auth-banner-go-signin")
+            .expect("click go-to-sign-in CTA");
+        app.wait_for("登录 OarChat")
+            .expect("switched cleanly to SignIn stage");
+
+        // Opening ForgotPassword and clicking send with empty email shows inline validation error
+        app.clear("id:auth-email-input").expect("clear email input");
+        app.press("id:auth-forgot-link")
+            .expect("open ForgotPassword dialog");
+        app.wait_for("id:dialog-forgot-password")
+            .expect("ForgotPassword dialog rendered");
+        app.press("id:forgot-send-btn")
+            .expect("click send reset code with empty email");
+        app.wait_for("id:forgot-reset-feedback")
+            .expect("inline validation error banner rendered for empty email");
+        app.wait_for("请输入工作邮箱")
+            .expect("empty email validation feedback shown");
+
+        // Submitting empty reset token shows inline validation error
+        app.press("id:forgot-submit")
+            .expect("click reset password with empty token");
+        app.wait_for("请输入邮件中的重置令牌或粘贴重置链接")
+            .expect("empty reset token validation feedback shown");
+
+        // Typing an invalid email shows invalid email validation error
+        app.type_text("id:forgot-email-input", "bad-email")
+            .expect("type malformed email");
+        app.press("id:forgot-send-btn")
+            .expect("click send reset code with malformed email");
+        app.wait_for("请输入有效的邮箱地址")
+            .expect("malformed email validation feedback shown");
+
+        // Offline demo mode with a valid email displays explicit offline hint instead of fake success
+        app.clear("id:forgot-email-input")
+            .expect("clear malformed email");
+        app.type_text("id:forgot-email-input", "newuser@oarchat.com")
+            .expect("type valid email");
+        app.press("id:forgot-send-btn")
+            .expect("click send reset code in offline mode");
+        app.wait_for("离线演示模式：无法发送真实邮件，请连接在线服务后重试")
+            .expect("offline reset hint displayed instead of fake success");
+
+        app.press("id:forgot-cancel")
+            .expect("cancel ForgotPassword dialog");
+        app.settle();
+        assert!(
+            !app.screen()
+                .matches("id:dialog-forgot-password")
+                .unwrap_or(false),
+            "ForgotPassword dialog should close cleanly"
+        );
+
+        // Unregistered-email feedback in ForgotPassword offers one-click switch to Register
+        #[component]
+        fn ForgotUnregisteredFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("auth_light"));
+            store.auth_stage.set(AuthStage::SignIn);
+            store.auth_email.set("unregistered@oarchat.com".into());
+            store.overlay.set(Some(ActiveOverlay::ForgotPassword));
+            store
+                .forgot_reset_feedback
+                .set(Some((store.tr("errEmailNotRegistered"), true)));
+            store.forgot_reset_go_register.set(true);
+            view()
+                .size_full()
+                .child(crate::auth::auth_screen(store))
+                .child(crate::panels::active_overlay_layer(store))
+        }
+        let mut reg_cfg = EngineConfig::new(windowed_root::<ForgotUnregisteredFixture>());
+        reg_cfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut reg_app = Headless::start(reg_cfg).expect("start ForgotUnregisteredFixture");
+        reg_app
+            .wait_for("该邮箱尚未注册，请先创建账户")
+            .expect("unregistered email feedback visible");
+        reg_app
+            .press("id:forgot-go-register-btn")
+            .expect("click one-click go-to-register CTA");
+        reg_app
+            .wait_for("创建 OarChat 账户")
+            .expect("switched cleanly to Register Step 1");
+    }
+
+    #[test]
+    fn direct_upload_fallback_policy_streaming_put_and_paste_attachments() {
+        use crate::live_api::ApiClientError;
+        use crate::live_api_ext::{
+            DirectUploadOriginStatus, PendingUploadCandidate, parse_upload_error_response,
+            should_attempt_direct_upload, should_fallback_after_direct_complete_error,
+            upload_bytes_streaming_native,
+        };
+        use crate::state::ComposerScope;
+        use std::io::{Read as _, Write as _};
+        use std::sync::Arc;
+
+        let now = chrono::Utc::now();
+
+        // 1. Direct-upload decision matrix across Web (wasm32) and Native
+        assert!(should_attempt_direct_upload(
+            true,
+            false,
+            DirectUploadOriginStatus::Unknown,
+            1024
+        ));
+        assert!(!should_attempt_direct_upload(
+            true,
+            false,
+            DirectUploadOriginStatus::Unknown,
+            40 * 1024 * 1024
+        ));
+        assert!(should_attempt_direct_upload(
+            true,
+            false,
+            DirectUploadOriginStatus::Verified,
+            40 * 1024 * 1024
+        ));
+        assert!(!should_attempt_direct_upload(
+            true,
+            false,
+            DirectUploadOriginStatus::Failed(now),
+            1024
+        ));
+        assert!(should_attempt_direct_upload(
+            true,
+            true,
+            DirectUploadOriginStatus::Unknown,
+            100 * 1024 * 1024
+        ));
+        assert!(should_attempt_direct_upload(
+            false,
+            false,
+            DirectUploadOriginStatus::Unknown,
+            200 * 1024 * 1024
+        ));
+        assert!(!should_attempt_direct_upload(
+            false,
+            false,
+            DirectUploadOriginStatus::Failed(now),
+            1024
+        ));
+
+        // 2. Direct /complete fallback triggers only on transport/server/incomplete/metadata errors
+        assert!(should_fallback_after_direct_complete_error(
+            &ApiClientError {
+                status: 400,
+                code: "upload_incomplete".into(),
+                message: String::new(),
+            }
+        ));
+        assert!(should_fallback_after_direct_complete_error(
+            &ApiClientError {
+                status: 400,
+                code: "invalid_upload_metadata".into(),
+                message: String::new(),
+            }
+        ));
+        assert!(should_fallback_after_direct_complete_error(
+            &ApiClientError {
+                status: 502,
+                code: "bad_gateway".into(),
+                message: String::new(),
+            }
+        ));
+        assert!(!should_fallback_after_direct_complete_error(
+            &ApiClientError {
+                status: 403,
+                code: "forbidden".into(),
+                message: String::new(),
+            }
+        ));
+
+        // 3. Upload error response parser preserves structured backend JSON codes & HTTP defaults
+        let parsed_json = parse_upload_error_response(
+            400,
+            r#"{"code":"storage_quota_exceeded","message":"空间不足"}"#,
+        );
+        assert_eq!(parsed_json.status, 400);
+        assert_eq!(parsed_json.code, "storage_quota_exceeded");
+        assert_eq!(parsed_json.message, "空间不足");
+        let parsed_413 = parse_upload_error_response(413, "Payload Too Large");
+        assert_eq!(parsed_413.code, "file_too_large");
+        let parsed_503 = parse_upload_error_response(503, "");
+        assert_eq!(parsed_503.code, "upload_spool_full");
+
+        // 4. Native streaming PUT sends exact Content-Length, headers, and full payload bytes
+        let payload: Vec<u8> = (0..(150 * 1024)).map(|i| (i % 251) as u8).collect();
+        let expected_len = payload.len();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind local tcp");
+        let addr = listener.local_addr().unwrap();
+        let server_handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 8192];
+            let header_end = loop {
+                let n = stream.read(&mut tmp).expect("read header");
+                assert!(n > 0, "unexpected EOF before headers");
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let head_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+            let mut body = buf[header_end..].to_vec();
+            while body.len() < expected_len {
+                let n = stream.read(&mut tmp).expect("read body");
+                assert!(n > 0, "unexpected EOF reading body");
+                body.extend_from_slice(&tmp[..n]);
+            }
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
+            stream.write_all(resp.as_bytes()).expect("write resp");
+            (head_str, body)
+        });
+
+        let sgen = crate::local_cache::current_session_generation();
+        let (st, resp_body) = upload_bytes_streaming_native(
+            &format!("http://{addr}/v1/files/test/content"),
+            &[
+                ("Content-Type".into(), "video/mp4".into()),
+                ("Authorization".into(), "Bearer tok123".into()),
+            ],
+            Arc::new(payload.clone()),
+            false,
+            &format!("http://{addr}"),
+            sgen,
+        )
+        .expect("streaming PUT should succeed");
+        assert_eq!(st, 200);
+        assert_eq!(resp_body, r#"{"ok":true}"#);
+        let (req_head, recv_body) = server_handle.join().expect("server thread");
+        let req_head_lower = req_head.to_ascii_lowercase();
+        assert!(
+            req_head_lower.contains(&format!("content-length: {expected_len}")),
+            "missing exact Content-Length header: {req_head}"
+        );
+        assert!(req_head_lower.contains("content-type: video/mp4"));
+        assert!(req_head_lower.contains("authorization: bearer tok123"));
+        assert_eq!(recv_body, payload);
+
+        // 5. Pasted files with empty names infer `paste.{ext}` instead of `pasted.bin`
+        let pasted = [
+            crate::composer::PastedAttachmentInput {
+                name: "",
+                mime: "application/octet-stream",
+                data: &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00],
+            },
+            crate::composer::PastedAttachmentInput {
+                name: "   ",
+                mime: "",
+                data: b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00",
+            },
+            crate::composer::PastedAttachmentInput {
+                name: "empty.txt",
+                mime: "text/plain",
+                data: &[],
+            },
+        ];
+        let cands = crate::composer::pasted_files_to_candidates(&pasted);
+        assert_eq!(cands.len(), 3);
+        match &cands[0] {
+            PendingUploadCandidate::Valid { name, mime, bytes } => {
+                assert_eq!(name, "paste.png");
+                assert_eq!(mime, "image/png");
+                assert_eq!(bytes.len(), 9);
+            }
+            other => panic!("expected Valid PNG paste candidate, got {other:?}"),
+        }
+        match &cands[1] {
+            PendingUploadCandidate::Valid { name, mime, .. } => {
+                assert_eq!(name, "paste.mp4");
+                assert_eq!(mime, "video/mp4");
+            }
+            other => panic!("expected Valid MP4 paste candidate, got {other:?}"),
+        }
+        assert!(matches!(&cands[2], PendingUploadCandidate::Empty { name } if name == "empty.txt"));
+
+        // 6. Thread paste handler routes pasted files through upload guard (offline toast check)
+        #[component]
+        fn ThreadPasteGuardFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("workspace_light"));
+            let trigger = move || {
+                crate::composer::handle_pasted_attachments_for_scope(
+                    store,
+                    ComposerScope::Thread,
+                    &[crate::composer::PastedAttachmentInput {
+                        name: "clip.mp4",
+                        mime: "video/mp4",
+                        data: b"\x00\x00\x00\x18ftypisom",
+                    }],
+                    &[],
+                    false,
+                );
+            };
+            view()
+                .size_full()
+                .child(
+                    view()
+                        .test_id("trigger-thread-paste")
+                        .role(AccessibilityRole::Button)
+                        .w(px(24.0))
+                        .h(px(24.0))
+                        .on_press(move |_: &()| trigger()),
+                )
+                .child(text(move || {
+                    store
+                        .toast
+                        .get()
+                        .map(|t| format!("toast:{}", t.0))
+                        .unwrap_or_else(|| "toast:none".into())
+                }))
+        }
+        let mut cfg = EngineConfig::new(windowed_root::<ThreadPasteGuardFixture>());
+        cfg.viewport = Size::new(Points(800.0), Points(600.0));
+        let mut app = Headless::start(cfg).expect("start ThreadPasteGuardFixture");
+        app.wait_for("text:toast:none").unwrap();
+        app.press("id:trigger-thread-paste").unwrap();
+        app.wait_for("text:toast:离线模式下无法上传附件，请先登录服务器")
+            .expect("Thread paste handler must invoke attachment upload pipeline");
+    }
+
+    #[test]
+    fn app_update_persistent_media_cache_hit_lru_owner_isolation_and_purge() {
+        let root = std::env::temp_dir().join(format!(
+            "oarchat-persistent-media-cache-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let user_a = uuid::Uuid::new_v4();
+        let user_b = uuid::Uuid::new_v4();
+        let origin_a = "https://api.example.test";
+        let origin_b = "https://other.example.test";
+        let fid1 = uuid::Uuid::new_v4();
+        let fid2 = uuid::Uuid::new_v4();
+        let fid3 = uuid::Uuid::new_v4();
+
+        // Valid 1x1 PNG header + bytes so magic-byte detection + dimension probing work end-to-end.
+        let png_bytes: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x03, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+
+        // 1. Write content-addressed thumbnail keyed by `(file_id, variant)` (not expiring S3 URL)
+        let key1 = crate::live_api_ext::file_img_cache_key(fid1, "thumbnail");
+        crate::live_api_ext::write_img_media_cache_in_with_limits(
+            &root,
+            user_a,
+            origin_a,
+            &key1,
+            png_bytes,
+            10,
+            1024 * 1024,
+            512 * 1024,
+        )
+        .expect("write persistent image cache entry");
+
+        // 2. Read hit for same user + same origin across simulated app restart/update
+        let (uri, sz, dims) = crate::live_api_ext::read_img_media_cache_in(
+            &root,
+            user_a,
+            origin_a,
+            &key1,
+            "application/octet-stream",
+            true,
+        )
+        .expect("persistent img-cache must hit across restart");
+        assert!(uri.starts_with("data:image/png;base64,"));
+        assert_eq!(sz, png_bytes.len());
+        assert_eq!(dims, Some((2, 3)));
+
+        // 3. Link-preview image cache key roundtrip
+        let unfurl_key = crate::live_api_ext::unfurl_img_cache_key("/v1/links/image?h=abc123");
+        crate::live_api_ext::write_img_media_cache_in_with_limits(
+            &root,
+            user_a,
+            origin_a,
+            &unfurl_key,
+            png_bytes,
+            10,
+            1024 * 1024,
+            512 * 1024,
+        )
+        .expect("write unfurl image cache");
+        assert!(
+            crate::live_api_ext::read_img_media_cache_in(
+                &root,
+                user_a,
+                origin_a,
+                &unfurl_key,
+                "image/jpeg",
+                true
+            )
+            .is_some(),
+            "unfurl image must hit persistent disk cache"
+        );
+
+        // 4. Persistent AV cache lookup hits BEFORE network for matching owner
+        let av_dir = root.join("av-cache");
+        let (av_url, _) = crate::live_api_ext::write_av_media_cache_file_in(
+            &av_dir,
+            fid1,
+            "video/mp4",
+            b"\x00\x00\x00\x18ftypmp42",
+        )
+        .expect("write av cache");
+        let hit_av = crate::live_api_ext::lookup_av_media_cache_file_in(
+            &root,
+            user_a,
+            origin_a,
+            fid1,
+            "video/mp4",
+        );
+        assert_eq!(
+            hit_av.as_deref(),
+            Some(av_url.as_str()),
+            "av-cache must hit on disk before hitting network"
+        );
+
+        // 5. LRU eviction enforces max_files cap cleanly
+        let key2 = crate::live_api_ext::file_img_cache_key(fid2, "thumbnail");
+        let key3 = crate::live_api_ext::file_img_cache_key(fid3, "thumbnail");
+        crate::live_api_ext::write_img_media_cache_in_with_limits(
+            &root,
+            user_a,
+            origin_a,
+            &key2,
+            png_bytes,
+            2,
+            1024 * 1024,
+            512 * 1024,
+        )
+        .unwrap();
+        crate::live_api_ext::write_img_media_cache_in_with_limits(
+            &root,
+            user_a,
+            origin_a,
+            &key3,
+            png_bytes,
+            2,
+            1024 * 1024,
+            512 * 1024,
+        )
+        .unwrap();
+        let remaining = std::fs::read_dir(root.join("img-cache"))
+            .unwrap()
+            .flatten()
+            .count();
+        assert!(
+            remaining <= 2,
+            "img-cache LRU prune must enforce max_files cap, got {remaining}"
+        );
+
+        // 6. Fail-closed owner & origin isolation: wrong origin or wrong user returns None and purges
+        assert!(
+            crate::live_api_ext::read_img_media_cache_in(
+                &root,
+                user_a,
+                origin_b,
+                &key3,
+                "image/png",
+                false
+            )
+            .is_none(),
+            "different server origin must fail-closed miss and purge cache"
+        );
+        assert!(
+            !root.join("img-cache").exists() && !root.join("av-cache").exists(),
+            "owner/origin mismatch must purge stale cached media immediately"
+        );
+
+        // Re-populate for user_a, then switch to user_b
+        crate::live_api_ext::write_img_media_cache_in_with_limits(
+            &root,
+            user_a,
+            origin_a,
+            &key1,
+            png_bytes,
+            10,
+            1024 * 1024,
+            512 * 1024,
+        )
+        .unwrap();
+        assert!(
+            crate::live_api_ext::read_img_media_cache_in(
+                &root,
+                user_b,
+                origin_a,
+                &key1,
+                "image/png",
+                false
+            )
+            .is_none(),
+            "different account must never read prior account's cached media"
+        );
+
+        // 7. Explicit purge removes all subdirs AND owner.json
+        crate::live_api_ext::write_img_media_cache_in_with_limits(
+            &root,
+            user_b,
+            origin_a,
+            &key1,
+            png_bytes,
+            10,
+            1024 * 1024,
+            512 * 1024,
+        )
+        .unwrap();
+        assert_eq!(
+            crate::live_api_ext::measure_dir_bytes(&root.join("img-cache")),
+            png_bytes.len() as u64,
+            "measure_dir_bytes must accurately sum cached media bytes"
+        );
+        assert!(root.join("owner.json").is_file());
+        crate::live_api_ext::purge_private_media_caches_in_dir(&root)
+            .expect("explicit purge succeeds");
+        assert!(!root.join("img-cache").exists());
+        assert!(!root.join("owner.json").exists());
+        assert_eq!(crate::live_api_ext::measure_dir_bytes(&root), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn app_update_stale_while_revalidate_delta_sync_and_same_account_reauth_continuity() {
+        use crate::live_api::plan_channel_fetch_limit;
+
+        // 1. Stale-while-revalidate fetch planning:
+        //    - Empty channel cache -> full 80-message fetch with spinner
+        //    - Cached & up-to-date -> lightweight 30-message quiet tail sync (NO spinner)
+        //    - Cached & small delta (<=30) -> compact 40-message quiet tail sync (NO spinner)
+        //    - Cached & large gap (>30) -> 80-message background fetch (NO spinner over cached view)
+        assert_eq!(plan_channel_fetch_limit(0, 0, 50), (80, true));
+        assert_eq!(plan_channel_fetch_limit(40, 120, 120), (30, false));
+        assert_eq!(plan_channel_fetch_limit(40, 100, 118), (40, false));
+        assert_eq!(plan_channel_fetch_limit(40, 100, 220), (80, false));
+
+        // 2. Same-account re-auth (`apply_auth_response`) & Web/cold `/v1/me` restore
+        //    must remember active workspace & channel from matching BootSnapshot instead
+        //    of resetting back to workspace #0.
+        #[component]
+        fn UpdateContinuityFixture() -> impl IntoElement {
+            use crate::state::{
+                clear_all_boot_snapshots, clear_boot_signed_out, save_workspace_sidebar_snapshot,
+            };
+            use chrono::Utc;
+            use oarchat_protocol::models::{AuthResponse, ChannelDto, UserDto, WorkspaceDto};
+            use uuid::Uuid;
+
+            clear_all_boot_snapshots();
+            clear_boot_signed_out();
+
+            let uid = Uuid::new_v4();
+            let ws1 = Uuid::new_v4();
+            let ws2 = Uuid::new_v4();
+            let ch_ws2_a = Uuid::new_v4();
+            let ch_ws2_b = Uuid::new_v4();
+            let origin = "https://api.continuity.test";
+
+            // Seed prior session state on ws2 / ch_ws2_b and persist BootSnapshot + SidebarSnapshot.
+            let prev = ClientStore::build_base(None, true);
+            prev.api_base_url.set(origin.to_string());
+            prev.current_user_id.set(Some(uid));
+            prev.current_user_name.set("Lin".into());
+            prev.workspaces.set(vec![
+                WorkspaceItem::new_member(ws1, "First".into(), "first".into()),
+                WorkspaceItem::new_member(ws2, "Design".into(), "design".into()),
+            ]);
+            prev.active_workspace_id.set(ws2);
+            prev.channels.set(vec![
+                ChannelItem::new_basic(ch_ws2_a, "general", "", "public"),
+                ChannelItem::new_basic(ch_ws2_b, "updates", "", "public"),
+            ]);
+            prev.active_channel_id.set(ch_ws2_b);
+            prev.auth_stage.set(AuthStage::Authenticated);
+            prev.persist_boot_snapshot();
+            save_workspace_sidebar_snapshot(
+                uid,
+                ws2,
+                origin,
+                Some(vec![
+                    ChannelDto {
+                        id: ch_ws2_a,
+                        workspace_id: ws2,
+                        name: "general".into(),
+                        kind: "public".into(),
+                        topic: String::new(),
+                        is_default: true,
+                        created_by: Some(uid),
+                        unread_count: 0,
+                        unread_mention_count: 0,
+                        pinned_count: 0,
+                        last_seq: 10,
+                        last_read_seq: 10,
+                        last_message_at: None,
+                        last_message_preview: None,
+                        can_manage: true,
+                        participants: Vec::new(),
+                        cleared_before_seq: 0,
+                        is_group_dm: false,
+                    },
+                    ChannelDto {
+                        id: ch_ws2_b,
+                        workspace_id: ws2,
+                        name: "updates".into(),
+                        kind: "public".into(),
+                        topic: String::new(),
+                        is_default: false,
+                        created_by: Some(uid),
+                        unread_count: 0,
+                        unread_mention_count: 0,
+                        pinned_count: 0,
+                        last_seq: 42,
+                        last_read_seq: 42,
+                        last_message_at: None,
+                        last_message_preview: None,
+                        can_manage: true,
+                        participants: Vec::new(),
+                        cleared_before_seq: 0,
+                        is_group_dm: false,
+                    },
+                ]),
+                None,
+                None,
+            );
+
+            // A) Cold `/v1/me` restore (like Web reload after bundle update) restores ws2 + ch_ws2_b + channels!
+            let web_reloaded = ClientStore::build_base(None, true);
+            web_reloaded.api_base_url.set(origin.to_string());
+            let sgen = crate::local_cache::current_session_generation();
+            let req_seq = crate::local_cache::next_cache_op_seq();
+            let me = crate::live_api::MeEnvelopeResponse {
+                user: UserDto {
+                    id: uid,
+                    email: "lin@example.com".into(),
+                    email_verified: true,
+                    display_name: "Lin".into(),
+                    avatar_file_id: None,
+                    title: None,
+                    profile_version: 1,
+                },
+                workspaces: vec![
+                    WorkspaceDto {
+                        id: ws1,
+                        name: "First".into(),
+                        slug: "first".into(),
+                        version: 1,
+                    },
+                    WorkspaceDto {
+                        id: ws2,
+                        name: "Design".into(),
+                        slug: "design".into(),
+                        version: 1,
+                    },
+                ],
+            };
+            let _ = crate::live_api::apply_restored_me_envelope_for_origin(
+                web_reloaded,
+                sgen,
+                origin,
+                req_seq,
+                me.clone(),
+            )
+            .expect("me restore succeeds");
+            assert_eq!(
+                web_reloaded.active_workspace_id.get_untracked(),
+                ws2,
+                "cold /v1/me restore must remember ws2 from BootSnapshot instead of jumping to ws1"
+            );
+            assert_eq!(
+                web_reloaded.active_channel_id.get_untracked(),
+                ch_ws2_b,
+                "cold /v1/me restore must remember ch_ws2_b from BootSnapshot"
+            );
+            assert_eq!(
+                web_reloaded.channels.with_untracked(Vec::len),
+                2,
+                "cold /v1/me restore must pre-hydrate channels from WorkspaceSidebarSnapshot"
+            );
+
+            // B) Hydrating cached messages dismisses `history_loading` immediately (zero spinner over cache).
+            web_reloaded.history_loading.set(true);
+            let cached_msg = ChatMessageItem::new_base(
+                Uuid::new_v4(),
+                ch_ws2_b,
+                Some(uid),
+                "Lin",
+                "persisted across update",
+                Utc::now(),
+                "Today",
+            );
+            crate::local_cache::apply_hydrated_messages(
+                web_reloaded,
+                ch_ws2_b,
+                vec![cached_msg],
+                Vec::new(),
+            );
+            assert!(
+                !web_reloaded.history_loading.get_untracked(),
+                "hydrating cached channel messages must dismiss history_loading spinner immediately"
+            );
+
+            // C) Same-account manual re-auth (`apply_auth_response`) also remembers ws2 + ch_ws2_b!
+            let reauth_store = ClientStore::build_base(None, true);
+            reauth_store.api_base_url.set(origin.to_string());
+            reauth_store.apply_auth_response(AuthResponse {
+                token: "tok_reauth".into(),
+                refresh_token: "rt_reauth".into(),
+                session_id: Uuid::new_v4(),
+                expires_at: Utc::now() + chrono::Duration::hours(1),
+                refresh_expires_at: Utc::now() + chrono::Duration::days(30),
+                user: me.user,
+                workspaces: me.workspaces,
+            });
+            assert_eq!(
+                reauth_store.active_workspace_id.get_untracked(),
+                ws2,
+                "same-account re-auth must restore remembered active workspace from BootSnapshot"
+            );
+            assert_eq!(
+                reauth_store.active_channel_id.get_untracked(),
+                ch_ws2_b,
+                "same-account re-auth must restore remembered active channel from BootSnapshot"
+            );
+
+            clear_all_boot_snapshots();
+            clear_boot_signed_out();
+            view().child(text("update-continuity-ok"))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<UpdateContinuityFixture>());
+        cfg.viewport = Size::new(Points(400.0), Points(200.0));
+        let mut app = Headless::start(cfg).expect("start UpdateContinuityFixture");
+        app.wait_for("text:update-continuity-ok")
+            .expect("update continuity invariants passed");
+    }
+
+    #[test]
+    fn web_perf_reactive_isolation_and_scroll_hover_gate() {
+        use chrono::Utc;
+        use std::collections::HashSet;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use uuid::Uuid;
+
+        #[component]
+        fn PerfFixture() -> impl IntoElement {
+            let store = ClientStore::build_base(None, false);
+            let ch_a = store.active_channel_id.get_untracked();
+            let ch_b = store
+                .channels
+                .with_untracked(|chs| chs.iter().find(|c| c.id != ch_a).map(|c| c.id))
+                .expect("second channel exists");
+
+            // 1. `active_channel_messages_memo` must return pointer-identical Arc on unrelated updates.
+            let snap_before = store.active_channel_messages_memo.get_untracked();
+            let bg_msg = ChatMessageItem::new_base(
+                Uuid::new_v4(),
+                ch_b,
+                None,
+                "Other",
+                "background channel msg",
+                Utc::now(),
+                "Today",
+            );
+            store.messages.update(|all| all.push(bg_msg));
+            let snap_after_bg = store.active_channel_messages_memo.get_untracked();
+            assert!(
+                Arc::ptr_eq(&snap_before, &snap_after_bg),
+                "background-channel append must not re-allocate active_channel_messages_memo"
+            );
+            let root_id = snap_before.first().expect("seed message").id;
+            let mut reply_msg = ChatMessageItem::new_base(
+                Uuid::new_v4(),
+                ch_a,
+                None,
+                "Other",
+                "thread reply",
+                Utc::now(),
+                "Today",
+            );
+            reply_msg.parent_id = Some(root_id);
+            store.messages.update(|all| all.push(reply_msg));
+            let snap_after_reply = store.active_channel_messages_memo.get_untracked();
+            assert!(
+                Arc::ptr_eq(&snap_before, &snap_after_reply),
+                "thread reply append must not re-allocate active_channel_messages_memo"
+            );
+
+            // 2. `StreamHoverGate`: 0ms idle hover, suppressed during scroll, restored on scroll end.
+            let owner = nsh_core::prelude::Owner::current();
+            let gate = crate::message_stream::StreamHoverGate::new(owner);
+            let (row_a_id, row_b_id) = (Uuid::new_v4(), Uuid::new_v4());
+            let (hov_a, hov_b) = (signal(false), signal(false));
+            gate.enter_row(row_a_id, hov_a);
+            assert!(
+                hov_a.get_untracked(),
+                "idle hover must activate synchronously"
+            );
+            // First sample establishes baseline scroll y; second sample starts scroll burst.
+            gate.on_scroll_offset(100.0);
+            gate.on_scroll_offset(220.0);
+            assert!(
+                gate.is_scrolling(),
+                "delta scroll must activate scroll gate"
+            );
+            assert!(
+                !hov_a.get_untracked(),
+                "scroll start must clear previously active hover row"
+            );
+            gate.enter_row(row_b_id, hov_b);
+            assert!(
+                !hov_b.get_untracked(),
+                "hover enter during active scroll must be deferred"
+            );
+            gate.on_scroll_end();
+            assert!(
+                !gate.is_scrolling(),
+                "on_scroll_end must clear scrolling state"
+            );
+            assert!(
+                hov_b.get_untracked(),
+                "pending hover row must activate once scroll settles"
+            );
+            gate.leave_row(row_b_id, hov_b);
+            assert!(!hov_b.get_untracked());
+
+            // 3. `reconciled_channel_messages_unchanged` detects identical vs mutated channel slices.
+            let existing: Vec<ChatMessageItem> = store
+                .active_channel_messages_memo
+                .with_untracked(|v| v.as_ref().clone());
+            let mut fetched = existing.clone();
+            let fetched_ids: HashSet<Uuid> = fetched.iter().map(|m| m.id).collect();
+            let client_ids: HashSet<Uuid> = HashSet::new();
+            let deleted = crate::state::FifoSet::new(16);
+            assert!(
+                crate::live_api::reconciled_channel_messages_unchanged(
+                    &existing,
+                    ch_a,
+                    &fetched,
+                    &fetched_ids,
+                    &client_ids,
+                    0,
+                    fetched.first().map_or(0, |m| m.seq),
+                    false,
+                    &deleted,
+                ),
+                "identical fetched slice must skip redundant messages.update"
+            );
+            fetched[0].body.push_str(" (edited)");
+            assert!(
+                !crate::live_api::reconciled_channel_messages_unchanged(
+                    &existing,
+                    ch_a,
+                    &fetched,
+                    &fetched_ids,
+                    &client_ids,
+                    0,
+                    fetched.first().map_or(0, |m| m.seq),
+                    false,
+                    &deleted,
+                ),
+                "edited fetched message must trigger messages.update"
+            );
+
+            // 4. `ComposerRichHandle` caret memos stay silent across plain typing, flip for `/` and `@`.
+            let rh = crate::composer_editor::ComposerRichHandle::new("hello", false, true);
+            let code_runs = Arc::new(AtomicUsize::new(0));
+            let code_runs_obs = Arc::clone(&code_runs);
+            let rh_obs = rh.clone();
+            let code_obs = computed(move || {
+                let v = rh_obs.is_caret_in_code_block();
+                code_runs_obs.fetch_add(1, Ordering::Relaxed);
+                v
+            });
+            assert!(!code_obs.get());
+            assert_eq!(code_runs.load(Ordering::Relaxed), 1);
+            for ch in [" ", "w", "o", "r", "l", "d"] {
+                let st = rh.session.state();
+                let end = st.selection().head();
+                let mut tr = st.tr();
+                tr.insert_text(ch, Some(end), Some(end));
+                let _ = rh.session.dispatch(tr);
+                rh.bump_rev();
+                assert_eq!(rh.active_slash_query_at_caret(), None);
+                assert_eq!(rh.active_mention_at_caret(), None);
+                assert!(!code_obs.get());
+            }
+            assert_eq!(
+                code_runs.load(Ordering::Relaxed),
+                1,
+                "plain typing must never invalidate code-block status memo"
+            );
+            // Typing `@Al` must surface mention query while keeping code_block_memo untouched.
+            let st = rh.session.state();
+            let end = st.selection().head();
+            let mut tr = st.tr();
+            tr.insert_text(" @Al", Some(end), Some(end));
+            let _ = rh.session.dispatch(tr);
+            rh.bump_rev();
+            assert_eq!(
+                rh.active_mention_at_caret().map(|(_, q)| q),
+                Some("al".to_string())
+            );
+            assert!(!code_obs.get());
+            assert_eq!(
+                code_runs.load(Ordering::Relaxed),
+                1,
+                "typing a mention must not invalidate code-block status memo"
+            );
+            // Entering a code block must invalidate code_block_memo exactly once.
+            assert!(rh.run_named("setCodeBlock", serde_json::json!({})));
+            rh.bump_rev();
+            assert!(code_obs.get());
+            assert_eq!(
+                code_runs.load(Ordering::Relaxed),
+                2,
+                "entering codeBlock must notify code-block status memo"
+            );
+
+            view().child(text("web-perf-isolation-ok"))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<PerfFixture>());
+        cfg.viewport = Size::new(Points(400.0), Points(200.0));
+        let mut app = Headless::start(cfg).expect("start PerfFixture");
+        app.wait_for("text:web-perf-isolation-ok")
+            .expect("web perf reactive isolation invariants passed");
+    }
+
+    #[test]
+    fn high_refresh_240hz_reactive_isolation_invariants() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use uuid::Uuid;
+
+        #[component]
+        fn RefreshIsolationFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_zh"));
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 1280.0,
+                is_touch: false,
+                text_scale: 1.0,
+                reduce_motion: false,
+                chrome: oarchat_ui::WindowChromeInsets::macos_windowed(69.0),
+            });
+
+            // 1. Desktop window resize sweeps inside Expanded must NOT invalidate
+            //    `viewport_chrome_memo`, `reduce_motion_memo`, or `viewport_flags_memo`.
+            let chrome_runs = Arc::new(AtomicUsize::new(0));
+            let motion_runs = Arc::new(AtomicUsize::new(0));
+            let flags_runs = Arc::new(AtomicUsize::new(0));
+            let (c_obs_cnt, m_obs_cnt, f_obs_cnt) = (
+                Arc::clone(&chrome_runs),
+                Arc::clone(&motion_runs),
+                Arc::clone(&flags_runs),
+            );
+            let chrome_obs = computed(move || {
+                c_obs_cnt.fetch_add(1, Ordering::Relaxed);
+                store.viewport_chrome_memo.get()
+            });
+            let motion_obs = computed(move || {
+                m_obs_cnt.fetch_add(1, Ordering::Relaxed);
+                store.reduce_motion_memo.get()
+            });
+            let flags_obs = computed(move || {
+                f_obs_cnt.fetch_add(1, Ordering::Relaxed);
+                store.viewport_flags_memo.get()
+            });
+
+            let _ = (chrome_obs.get(), motion_obs.get(), flags_obs.get());
+            assert_eq!(chrome_runs.load(Ordering::Relaxed), 1);
+            assert_eq!(motion_runs.load(Ordering::Relaxed), 1);
+            assert_eq!(flags_runs.load(Ordering::Relaxed), 1);
+
+            for w in [1279.0_f32, 1260.0, 1240.0, 1220.0, 1200.0, 1190.0, 1185.0] {
+                store.viewport.update(|vp| vp.width = w);
+                let _ = (chrome_obs.get(), motion_obs.get(), flags_obs.get());
+            }
+            assert_eq!(
+                chrome_runs.load(Ordering::Relaxed),
+                1,
+                "desktop width resize must never invalidate viewport_chrome_memo"
+            );
+            assert_eq!(
+                motion_runs.load(Ordering::Relaxed),
+                1,
+                "desktop width resize must never invalidate reduce_motion_memo"
+            );
+            assert_eq!(
+                flags_runs.load(Ordering::Relaxed),
+                1,
+                "desktop width resize within >=1180px must never invalidate viewport_flags_memo"
+            );
+
+            // Updating chrome safe_top notifies chrome memo only.
+            store.viewport.update(|vp| vp.chrome.safe_top = 44.0);
+            assert_eq!(chrome_obs.get().safe_top, 44.0);
+            assert!(!motion_obs.get());
+            assert_eq!(chrome_runs.load(Ordering::Relaxed), 2);
+            assert_eq!(motion_runs.load(Ordering::Relaxed), 1);
+
+            // Updating reduce_motion notifies reduce_motion_memo only.
+            store.viewport.update(|vp| vp.reduce_motion = true);
+            assert!(motion_obs.get());
+            assert_eq!(motion_runs.load(Ordering::Relaxed), 2);
+            assert_eq!(chrome_runs.load(Ordering::Relaxed), 2);
+
+            // 2. `has_any_meeting_cards_memo` isolates 99.9% of message rows from
+            //    probing the `meeting_cards` HashMap until a card actually exists.
+            let meet_runs = Arc::new(AtomicUsize::new(0));
+            let meet_cnt = Arc::clone(&meet_runs);
+            let meet_obs = computed(move || {
+                meet_cnt.fetch_add(1, Ordering::Relaxed);
+                store.has_any_meeting_cards_memo.get()
+            });
+            assert!(!meet_obs.get());
+            assert_eq!(meet_runs.load(Ordering::Relaxed), 1);
+
+            let mk_card = || oarchat_protocol::models::MeetingCardDto {
+                url: "https://meet.google.com/abc-defg-hij".into(),
+                title: "Design Sync".into(),
+                provider: "google_meet".into(),
+                host_name: Some("Alice".into()),
+            };
+            store.meeting_cards.update(|m| {
+                m.insert(Uuid::new_v4(), mk_card());
+            });
+            assert!(meet_obs.get());
+            assert_eq!(meet_runs.load(Ordering::Relaxed), 2);
+
+            // Adding a second meeting card keeps `has_any_meeting_cards_memo == true` with 0 runs.
+            store.meeting_cards.update(|m| {
+                m.insert(Uuid::new_v4(), mk_card());
+            });
+            assert!(meet_obs.get());
+            assert_eq!(meet_runs.load(Ordering::Relaxed), 2);
+
+            store.meeting_cards.update(|m| m.clear());
+            assert!(!meet_obs.get());
+            assert_eq!(meet_runs.load(Ordering::Relaxed), 3);
+
+            // 3. `StreamHoverGate` secondary-list `enter_item`/`leave_item` + `on_scroll_start`.
+            let gate =
+                crate::message_stream::StreamHoverGate::new(nsh_core::prelude::Owner::current());
+            let scroll_starts = Arc::new(AtomicUsize::new(0));
+            let ss_cnt = Arc::clone(&scroll_starts);
+            gate.set_on_scroll_start(std::rc::Rc::new(move || {
+                ss_cnt.fetch_add(1, Ordering::Relaxed);
+            }));
+            let (id_a, id_b) = (Uuid::new_v4(), Uuid::new_v4());
+            let (hov_a, hov_b) = (signal(false), signal(false));
+            gate.enter_item(id_a, hov_a);
+            assert!(hov_a.get_untracked());
+            gate.on_scroll_offset(0.0);
+            gate.on_scroll_offset(80.0);
+            assert!(gate.is_scrolling());
+            assert!(!hov_a.get_untracked(), "scroll start clears active item");
+            assert_eq!(
+                scroll_starts.load(Ordering::Relaxed),
+                1,
+                "on_scroll_start fires once per scroll burst"
+            );
+            gate.on_scroll_offset(160.0);
+            assert_eq!(
+                scroll_starts.load(Ordering::Relaxed),
+                1,
+                "subsequent scroll steps do not re-fire on_scroll_start"
+            );
+            gate.enter_item(id_b, hov_b);
+            assert!(!hov_b.get_untracked(), "hover deferred during scroll");
+            gate.on_scroll_end();
+            assert!(hov_b.get_untracked(), "pending item activates on settle");
+            gate.leave_item(id_b, hov_b);
+            assert!(!hov_b.get_untracked());
+
+            view().child(text("refresh-240hz-isolation-ok"))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<RefreshIsolationFixture>());
+        cfg.viewport = Size::new(Points(400.0), Points(200.0));
+        let mut app = Headless::start(cfg).expect("start RefreshIsolationFixture");
+        app.wait_for("text:refresh-240hz-isolation-ok")
+            .expect("240Hz reactive isolation invariants passed");
+    }
+
+    #[test]
+    fn oauth_error_handling_native_pkce_persistence_and_email_taken_ux() {
+        #[component]
+        fn OAuthFlowUxFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("auth_light"));
+            store.auth_stage.set(AuthStage::Register);
+            store.auth_register_step.set(2);
+            store.pending_oauth_pkce.set(Some((
+                "google".into(),
+                "00000000-0000-4000-8000-00000000aa01".into(),
+                "verifier-test-123".into(),
+            )));
+            store.auth_loading.set(true);
+
+            // 1. Native PKCE & SSO persistence survives process suspension with TTL
+            crate::live_api_ext::persist_session_oauth_pkce(
+                "google",
+                "00000000-0000-4000-8000-00000000aa01",
+                "verifier-test-123",
+            );
+            assert_eq!(
+                crate::live_api_ext::load_session_oauth_pkce(),
+                Some((
+                    "google".into(),
+                    "00000000-0000-4000-8000-00000000aa01".into(),
+                    "verifier-test-123".into(),
+                ))
+            );
+            crate::live_api_ext::persist_session_sso_verifier("sso-verifier-456");
+            assert_eq!(
+                crate::live_api_ext::load_session_sso_verifier(),
+                Some("sso-verifier-456".into())
+            );
+            crate::live_api_ext::clear_session_sso_verifier();
+            assert_eq!(crate::live_api_ext::load_session_sso_verifier(), None);
+
+            // 2. `email_taken` during Google OAuth NEVER shows registration error `该邮箱已注册，请直接登录`;
+            //    it switches Register -> SignIn and renders clear actionable guidance in auth_status_banner.
+            let taken_err = crate::live_api::ApiClientError {
+                status: 409,
+                code: "email_taken".into(),
+                message: "raw".into(),
+            };
+            crate::live_api_ext::apply_oauth_exchange_error(store, &taken_err);
+            assert_eq!(store.auth_stage.get_untracked(), AuthStage::SignIn);
+            assert_eq!(store.auth_register_step.get_untracked(), 1);
+            assert!(!store.auth_loading.get_untracked());
+            assert!(store.pending_oauth_pkce.with_untracked(Option::is_none));
+            assert_eq!(crate::live_api_ext::load_session_oauth_pkce(), None);
+            assert!(store.auth_status_banner_is_error.get_untracked());
+            let banner = store
+                .auth_status_banner
+                .get_untracked()
+                .expect("OAuth email_taken banner must be set");
+            assert_eq!(banner, store.tr("errOAuthEmailLinkRequiresPassword"));
+            assert_ne!(banner, store.tr("errEmailTaken"));
+
+            // 3. Cancelled OAuth callback (`access_denied`) exits Register cleanly with info toast
+            store.auth_stage.set(AuthStage::Register);
+            store.auth_status_banner.set(None);
+            store.auth_status_banner_is_error.set(false);
+            store.pending_oauth_pkce.set(Some((
+                "google".into(),
+                "00000000-0000-4000-8000-00000000aa02".into(),
+                "verifier-cancel".into(),
+            )));
+            crate::live_api_ext::handle_oauth_error(
+                store,
+                "access_denied".into(),
+                Some("00000000-0000-4000-8000-00000000aa02".into()),
+            );
+            assert_eq!(store.auth_stage.get_untracked(), AuthStage::SignIn);
+            assert!(store.pending_oauth_pkce.with_untracked(Option::is_none));
+            assert!(store.auth_status_banner.get_untracked().is_none());
+
+            // 4. Exchange-failed OAuth callback sets inline error banner and exits Restoring
+            store.auth_stage.set(AuthStage::Restoring);
+            crate::live_api_ext::handle_oauth_error(store, "oauth_exchange_failed".into(), None);
+            assert_eq!(store.auth_stage.get_untracked(), AuthStage::SignIn);
+            assert!(store.auth_status_banner_is_error.get_untracked());
+            assert!(store.auth_status_banner.get_untracked().is_some());
+
+            // Re-apply email_taken banner so headless UI asserts it renders visibly on SignIn screen
+            crate::live_api_ext::apply_oauth_exchange_error(store, &taken_err);
+            view().size_full().child(crate::auth::auth_screen(store))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<OAuthFlowUxFixture>());
+        cfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut app = Headless::start(cfg).expect("start OAuthFlowUxFixture");
+        app.wait_for("id:auth-status-banner")
+            .expect("OAuth actionable error banner rendered on SignIn screen");
+        app.wait_for("登录 OarChat")
+            .expect("SignIn screen shown instead of Register");
+    }
+
+    #[test]
+    fn searchable_mention_picker_desktop_pinyin_filter_and_mobile_multiselect() {
+        #[component]
+        fn DesktopMentionSearchFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            store.viewport.set(ViewportProfile {
+                width: 1280.0,
+                is_touch: false,
+                ..ViewportProfile::default()
+            });
+            // Seed 8 Chinese + English members (> previous 6-person cap) with mixed online status
+            let extra_names = [
+                ("果同", "产品设计", "guotong@acme.io", true),
+                ("许雄峰", "客户端架构", "xxfboy@gmail.com", true),
+                ("君名", "前端工程", "junming@acme.io", false),
+                ("肖振", "后端架构", "xiaozhen@acme.io", true),
+                ("周明", "iOS 工程师", "zhouming@acme.io", true),
+                ("叶清", "Android 工程师", "yeqing@acme.io", false),
+                ("唐宁", "增长运营", "tangning@acme.io", true),
+            ];
+            let mut online = store.online_user_ids.get_untracked();
+            store.members.update(|list| {
+                for (name, title, email, is_on) in extra_names {
+                    let id = uuid::Uuid::new_v4();
+                    if is_on {
+                        online.insert(id);
+                    }
+                    list.push(crate::state::MemberItem {
+                        id,
+                        display_name: name.into(),
+                        email: email.into(),
+                        role: "member".into(),
+                        title: title.into(),
+                        online: is_on,
+                        last_active: String::new(),
+                        last_active_at: None,
+                        status_emoji: None,
+                        status_text: None,
+                        status_expires_at: None,
+                        avatar_url: None,
+                        deactivated: false,
+                    });
+                }
+            });
+            store.replace_online_users(online);
+            view()
+                .relative()
+                .size_full()
+                .child(
+                    view()
+                        .size_full()
+                        .flex_col()
+                        .child(crate::message_stream::message_stream(store))
+                        .child(crate::composer::message_composer(store)),
+                )
+                .child(crate::panels::active_overlay_layer(store))
+        }
+
+        let mut dcfg = EngineConfig::new(windowed_root::<DesktopMentionSearchFixture>());
+        dcfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut dapp = Headless::start(dcfg).expect("start DesktopMentionSearchFixture");
+        dapp.wait_for("id:composer-mention-btn")
+            .expect("desktop composer @ button mounted");
+
+        // 1. Desktop `@` button opens searchable popover with >6 members (no 6-person truncation)
+        dapp.press("id:composer-mention-btn")
+            .expect("open desktop searchable mention popover");
+        dapp.wait_for("id:composer-mention-popup")
+            .expect("desktop mention popover rendered");
+        dapp.wait_for("id:mention-search-input")
+            .expect("embedded search input rendered inside desktop popover");
+        dapp.wait_for("id:mention-pick-all")
+            .expect("@all broadcast option rendered");
+
+        // 2. Pinyin initials search ("xxf" -> 许雄峰) filters cleanly and shows pinyin hint
+        dapp.type_text("id:mention-search-input", "xxf")
+            .expect("type pinyin initials xxf");
+        dapp.wait_for("许雄峰")
+            .expect("pinyin initials matched 许雄峰");
+        dapp.wait_for("拼音 · xuxiongfeng")
+            .expect("pinyin match subtitle rendered");
+
+        // 3. No-match query shows serene empty state + working clear button
+        dapp.clear("id:mention-search-input")
+            .expect("clear pinyin query");
+        dapp.type_text("id:mention-search-input", "zzzznotfound")
+            .expect("type unmatched query");
+        dapp.wait_for("id:mention-empty-reset")
+            .expect("empty state reset CTA visible");
+        dapp.press("id:mention-empty-reset")
+            .expect("clear empty search");
+        dapp.wait_for("id:mention-pick-all")
+            .expect("full roster restored after clearing search");
+
+        // 4. Online filter hides offline members and broadcast row
+        dapp.press("id:mention-filter-online")
+            .expect("switch to online-only filter");
+        dapp.settle();
+        assert!(
+            dapp.screen()
+                .layout("id:mention-pick-all")
+                .unwrap()
+                .is_none(),
+            "online-only filter hides @all broadcast row"
+        );
+        dapp.press("id:mention-filter-all")
+            .expect("switch back to all filter");
+        dapp.wait_for("id:mention-pick-all")
+            .expect("@all visible again in all filter");
+
+        // 5. Selecting via Enter inside search input inserts mention and closes popover
+        dapp.type_text("id:mention-search-input", "gt")
+            .expect("type pinyin initials gt for 果同");
+        dapp.wait_for("果同").expect("gt matched 果同");
+        dapp.press_key("Enter")
+            .expect("confirm first match via Enter in search box");
+        dapp.settle();
+        assert!(
+            dapp.screen()
+                .layout("id:composer-mention-popup")
+                .unwrap()
+                .is_none(),
+            "Enter confirmation closes desktop mention popover"
+        );
+        dapp.press("id:composer-send-btn")
+            .expect("send message containing @果同");
+        dapp.wait_for("@果同")
+            .expect("sent message with @果同 rendered in stream");
+
+        // 6. Mobile (390x844): tapping `@` opens touch-native searchable bottom sheet + multi-select!
+        #[component]
+        fn MobileMentionSheetFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            store.viewport.set(ViewportProfile {
+                width: 390.0,
+                is_touch: true,
+                ..ViewportProfile::default()
+            });
+            store.mobile_chat_open.set(true);
+            let xxf_id = uuid::Uuid::from_u128(0x0000_0000_0000_0000_0000_1111_2222_3333);
+            let mut online = store.online_user_ids.get_untracked();
+            online.insert(xxf_id);
+            store.members.update(|list| {
+                list.push(crate::state::MemberItem {
+                    id: xxf_id,
+                    display_name: "许雄峰".into(),
+                    email: "xxfboy@gmail.com".into(),
+                    role: "member".into(),
+                    title: "客户端架构".into(),
+                    online: true,
+                    last_active: String::new(),
+                    last_active_at: None,
+                    status_emoji: None,
+                    status_text: None,
+                    status_expires_at: None,
+                    avatar_url: None,
+                    deactivated: false,
+                });
+            });
+            store.replace_online_users(online);
+            view()
+                .relative()
+                .size_full()
+                .child(
+                    view()
+                        .size_full()
+                        .flex_col()
+                        .child(crate::message_stream::message_stream(store))
+                        .child(crate::composer::message_composer(store)),
+                )
+                .child(crate::panels::active_overlay_layer(store))
+        }
+
+        let mut mcfg = EngineConfig::new(windowed_root::<MobileMentionSheetFixture>());
+        mcfg.viewport = Size::new(Points(390.0), Points(844.0));
+        let mut mapp = Headless::start(mcfg).expect("start MobileMentionSheetFixture");
+        mapp.wait_for("id:composer-mention-btn")
+            .expect("mobile composer @ button mounted");
+
+        mapp.press("id:composer-mention-btn")
+            .expect("tap mobile @ button");
+        mapp.wait_for("id:composer-mention-popup")
+            .expect("mobile searchable mention sheet rendered");
+        mapp.wait_for("id:mention-search-input")
+            .expect("mobile 44pt search capsule rendered");
+        mapp.wait_for("id:mention-multi-toggle")
+            .expect("mobile multi-select toggle rendered");
+
+        // Enable multi-select, select @所有人 + 许雄峰 (found via pinyin `xxf`), insert both at once!
+        mapp.press("id:mention-multi-toggle")
+            .expect("enable mobile multi-select mode");
+        mapp.wait_for("id:mention-insert-multi-btn")
+            .expect("sticky bottom insert CTA rendered in multi-select mode");
+        mapp.press("id:mention-pick-all")
+            .expect("check @所有人 in multi-select");
+        mapp.type_text("id:mention-search-input", "xxf")
+            .expect("search 许雄峰 by pinyin initials xxf on mobile");
+        mapp.wait_for("许雄峰")
+            .expect("xxf matched 许雄峰 on mobile");
+        mapp.press("id:mention-pick-00000000-0000-0000-0000-111122223333")
+            .expect("check 许雄峰 in multi-select");
+        mapp.press("id:mention-insert-multi-btn")
+            .expect("insert selected mentions");
+        mapp.settle();
+        assert!(
+            mapp.screen()
+                .layout("id:composer-mention-popup")
+                .unwrap()
+                .is_none(),
+            "inserting multi-select closes mobile sheet"
+        );
+        mapp.press("id:composer-send-btn")
+            .expect("send mobile message");
+        mapp.wait_for("@所有人")
+            .expect("mobile multi-select @所有人 landed in message stream");
+        mapp.wait_for("@许雄峰")
+            .expect("mobile multi-select @许雄峰 landed in message stream");
+    }
+
+    #[test]
+    fn search_palette_message_timestamps_aligned_bilingual_and_snippet_centered() {
+        let m1_id = uuid::Uuid::from_u128(0x0000_0000_0000_0000_0000_aaaa_bbbb_0001);
+        let m2_id = uuid::Uuid::from_u128(0x0000_0000_0000_0000_0000_aaaa_bbbb_0002);
+        let m3_id = uuid::Uuid::from_u128(0x0000_0000_0000_0000_0000_aaaa_bbbb_0003);
+
+        fn seed_search_messages(store: ClientStore) {
+            let m1_id = uuid::Uuid::from_u128(0x0000_0000_0000_0000_0000_aaaa_bbbb_0001);
+            let m2_id = uuid::Uuid::from_u128(0x0000_0000_0000_0000_0000_aaaa_bbbb_0002);
+            let m3_id = uuid::Uuid::from_u128(0x0000_0000_0000_0000_0000_aaaa_bbbb_0003);
+            let ch_id = store.active_channel_id.get_untracked();
+            let now = chrono::Utc::now();
+            let mut m1 = crate::state::ChatMessageItem::new_base(
+                m1_id,
+                ch_id,
+                None,
+                "许雄峰",
+                "如果未来要支持多语言（英/欧、简中、繁中、日文、韩文、俄语、阿拉伯语、泰语等），请直接参考 OarChat-1.0.0-6-macos.dmg 的字体加载策略。",
+                now - chrono::Duration::minutes(10),
+                "今天",
+            );
+            m1.seq = 901;
+            let mut m2 = crate::state::ChatMessageItem::new_base(
+                m2_id,
+                ch_id,
+                None,
+                "许雄峰",
+                "MACOS 新版本测试包已上传",
+                now - chrono::Duration::days(1),
+                "昨天",
+            );
+            m2.seq = 902;
+            let mut m3 = crate::state::ChatMessageItem::new_base(
+                m3_id,
+                ch_id,
+                None,
+                "许雄峰",
+                "OarChat-1.0.0-1-macos.dmg 历史归档包",
+                now - chrono::Duration::days(400),
+                "历史",
+            );
+            m3.seq = 903;
+            m3.parent_id = Some(m2_id);
+            store.messages.update(|ms| {
+                ms.push(m1);
+                ms.push(m2);
+                ms.push(m3);
+            });
+        }
+
+        #[component]
+        fn DesktopSearchTimeFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            store.viewport.set(ViewportProfile {
+                width: 1280.0,
+                is_touch: false,
+                ..ViewportProfile::default()
+            });
+            seed_search_messages(store);
+            store.command_palette_open.set(true);
+            let switch_en = view()
+                .test_id("search-time-switch-en")
+                .absolute()
+                .top(px(4.0))
+                .left(px(4.0))
+                .w(px(28.0))
+                .h(px(28.0))
+                .role(AccessibilityRole::Button)
+                .on_press(move |_: &()| store.set_locale(oarchat_i18n::Locale::En));
+            view()
+                .relative()
+                .size_full()
+                .child(crate::panels::command_palette_overlay(store))
+                .child(switch_en)
+        }
+
+        let mut dcfg = EngineConfig::new(windowed_root::<DesktopSearchTimeFixture>());
+        dcfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut dapp = Headless::start(dcfg).expect("start DesktopSearchTimeFixture");
+        dapp.wait_for("id:cmd-palette-input")
+            .expect("desktop command palette input mounted");
+        dapp.type_text("id:cmd-palette-input", "macos")
+            .expect("type macos query");
+
+        let t1_id = format!("id:cmd-msg-time-{m1_id}");
+        let t2_id = format!("id:cmd-msg-time-{m2_id}");
+        let t3_id = format!("id:cmd-msg-time-{m3_id}");
+        dapp.wait_for(&t1_id)
+            .expect("today message timestamp shown");
+        dapp.wait_for(&t2_id)
+            .expect("yesterday message timestamp shown");
+        dapp.wait_for(&t3_id)
+            .expect("prior-year message timestamp shown");
+        dapp.wait_for("话题回复")
+            .expect("thread reply tag shown on thread search hit");
+
+        let texts = dapp.screen().texts();
+        assert!(
+            texts.iter().any(|t| t.starts_with("今天 ")),
+            "expected Today zh-CN timestamp in {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.starts_with("昨天 ")),
+            "expected Yesterday zh-CN timestamp in {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.starts_with('\u{2026}')),
+            "expected long-message snippet centered with leading ellipsis in {texts:?}"
+        );
+
+        // Verify zero horizontal shift on the right-aligned timestamp rail between selected (row 0)
+        // and unselected rows (row 1, row 2), both before and after pressing ArrowDown.
+        let right_edge = |app: &Headless, tid: &str| -> f32 {
+            let b = app
+                .screen()
+                .layout(tid)
+                .unwrap()
+                .unwrap_or_else(|| panic!("missing layout for {tid}"))
+                .bounds;
+            b.origin.x.0 + b.size.width.0
+        };
+        let r1_before = right_edge(&dapp, &t1_id);
+        let r2_before = right_edge(&dapp, &t2_id);
+        let r3_before = right_edge(&dapp, &t3_id);
+        assert!(
+            (r1_before - r2_before).abs() <= 1.0 && (r2_before - r3_before).abs() <= 1.0,
+            "desktop search timestamps must align on a single vertical rail: r1={r1_before:.1}, r2={r2_before:.1}, r3={r3_before:.1}"
+        );
+
+        dapp.press_key("ArrowDown")
+            .expect("move selection to second row");
+        dapp.settle();
+        let r1_after = right_edge(&dapp, &t1_id);
+        let r2_after = right_edge(&dapp, &t2_id);
+        assert!(
+            (r1_after - r1_before).abs() <= 1.0 && (r2_after - r2_before).abs() <= 1.0,
+            "moving keyboard selection must never shift search timestamps: before=({r1_before:.1},{r2_before:.1}) after=({r1_after:.1},{r2_after:.1})"
+        );
+
+        // Switch locale to English and confirm bilingual timestamps + thread badge update reactively
+        dapp.press("id:search-time-switch-en")
+            .expect("switch locale to English");
+        dapp.wait_for("Thread reply")
+            .expect("English thread reply tag rendered");
+        let en_texts = dapp.screen().texts();
+        assert!(
+            en_texts.iter().any(|t| t.starts_with("Today ")),
+            "expected English Today timestamp in {en_texts:?}"
+        );
+        assert!(
+            en_texts.iter().any(|t| t.starts_with("Yesterday ")),
+            "expected English Yesterday timestamp in {en_texts:?}"
+        );
+
+        // Compact Mobile (320x640, touch): timestamps stay inside 320pt width with zero overflow
+        #[component]
+        fn CompactMobileSearchTimeFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            store.viewport.set(ViewportProfile {
+                width: 320.0,
+                is_touch: true,
+                text_scale: 1.3,
+                ..ViewportProfile::default()
+            });
+            seed_search_messages(store);
+            store.command_palette_open.set(true);
+            view()
+                .relative()
+                .size_full()
+                .child(crate::panels::command_palette_overlay(store))
+        }
+
+        let mut mcfg = EngineConfig::new(windowed_root::<CompactMobileSearchTimeFixture>());
+        mcfg.viewport = Size::new(Points(320.0), Points(640.0));
+        let mut mapp = Headless::start(mcfg).expect("start CompactMobileSearchTimeFixture");
+        mapp.wait_for("id:cmd-palette-input")
+            .expect("mobile search input mounted");
+        mapp.type_text("id:cmd-palette-input", "macos")
+            .expect("type macos on compact 320px mobile");
+        for tid in [&t1_id, &t2_id, &t3_id] {
+            mapp.wait_for(tid)
+                .unwrap_or_else(|e| panic!("mobile timestamp {tid} missing: {e}"));
+            let b = mapp.screen().layout(tid).unwrap().unwrap().bounds;
+            assert!(
+                b.origin.x.0 >= 0.0 && b.origin.x.0 + b.size.width.0 <= 320.5,
+                "compact 320px mobile timestamp {tid} overflowed: x={} w={}",
+                b.origin.x.0,
+                b.size.width.0
+            );
+        }
+    }
+
+    #[test]
+    fn avatar_profile_update_propagates_across_messages_channels_cache_and_survives_lightbox_eviction()
+     {
+        let img1_id = uuid::Uuid::from_u128(0x0000_0000_0000_0000_0000_cccc_dddd_0001);
+        let img2_id = uuid::Uuid::from_u128(0x0000_0000_0000_0000_0000_cccc_dddd_0002);
+        let img3_id = uuid::Uuid::from_u128(0x0000_0000_0000_0000_0000_cccc_dddd_0003);
+        let old_av_fid = uuid::Uuid::from_u128(0x0000_0000_0000_0000_0000_eeee_ffff_0001);
+        let new_av_fid = uuid::Uuid::from_u128(0x0000_0000_0000_0000_0000_eeee_ffff_0002);
+        let tiny_png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+        #[component]
+        fn AvatarAndPhotoOnlyFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            let img1_id = uuid::Uuid::from_u128(0x0000_0000_0000_0000_0000_cccc_dddd_0001);
+            let img2_id = uuid::Uuid::from_u128(0x0000_0000_0000_0000_0000_cccc_dddd_0002);
+            let img3_id = uuid::Uuid::from_u128(0x0000_0000_0000_0000_0000_cccc_dddd_0003);
+            let old_av_fid = uuid::Uuid::from_u128(0x0000_0000_0000_0000_0000_eeee_ffff_0001);
+            let new_av_fid = uuid::Uuid::from_u128(0x0000_0000_0000_0000_0000_eeee_ffff_0002);
+            let tiny_png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+            // 1. Seed a teammate (not current_user) with `old_av_fid` across members, channels,
+            // messages, search_results, mentions_list, threads_list, and workspace_files.
+            let lin_id = store
+                .members
+                .with_untracked(|ms| ms.iter().find(|m| m.display_name == "林一").unwrap().id);
+            let old_ref = format!("file:{old_av_fid}");
+            let new_ref = format!("file:{new_av_fid}");
+            store.insert_resolved_avatar_url_with_bytes(
+                old_av_fid,
+                SharedString::from(tiny_png),
+                128,
+            );
+            store.members.update(|ms| {
+                if let Some(m) = ms.iter_mut().find(|m| m.id == lin_id) {
+                    m.avatar_url = Some(old_ref.clone());
+                }
+            });
+            store.channels.update(|chs| {
+                for ch in chs.iter_mut() {
+                    ch.participants.push(crate::state::ChannelParticipantItem {
+                        id: lin_id,
+                        display_name: "林一".into(),
+                        online: true,
+                        avatar_url: Some(old_ref.clone()),
+                        title: Some("设计负责人".into()),
+                        status_emoji: None,
+                        status_text: None,
+                        status_expires_at: None,
+                    });
+                }
+            });
+            let ch_id = store.active_channel_id.get_untracked();
+            let now = chrono::Utc::now();
+            let seed_msg = |id: uuid::Uuid, seq: i64, att_id: uuid::Uuid| {
+                let mut m = crate::state::ChatMessageItem::new_base(
+                    id,
+                    ch_id,
+                    Some(lin_id),
+                    "林一",
+                    "", // Photo-only message with empty body!
+                    now - chrono::Duration::minutes(seq),
+                    "今天",
+                );
+                m.seq = seq;
+                m.sender_avatar_url = Some(old_ref.clone());
+                m.attachments.push(crate::state::AttachmentItem {
+                    id: att_id,
+                    name: format!("photo-{seq}.png"),
+                    mime: "image/png".into(),
+                    size_bytes: 2048,
+                    thumbhash: None,
+                    width: Some(800),
+                    height: Some(600),
+                });
+                m
+            };
+            let p1 = seed_msg(uuid::Uuid::new_v4(), 951, img1_id);
+            let p2 = seed_msg(uuid::Uuid::new_v4(), 952, img2_id);
+            let p3 = seed_msg(uuid::Uuid::new_v4(), 953, img3_id);
+            store.messages.update(|all| {
+                all.push(p1.clone());
+                all.push(p2.clone());
+                all.push(p3.clone());
+            });
+            store.search_results.set(vec![p1.clone()]);
+            store.mentions_list.set(vec![p2.clone()]);
+            store.threads_list.set(vec![p3.clone()]);
+            store.workspace_files.update(|fs| {
+                for f in fs.iter_mut() {
+                    if f.uploader_id == Some(lin_id) {
+                        f.uploader_avatar_url = Some(old_ref.clone());
+                    }
+                }
+            });
+
+            // 2. Flood `resolved_file_urls` with 5 x 12 MiB Lightbox Originals (> 32 MiB cap)
+            // and verify dedicated `resolved_avatar_urls` is NEVER evicted by Lightbox originals!
+            for _ in 0..5 {
+                let big_id = uuid::Uuid::new_v4();
+                store.insert_resolved_file_url_with_bytes(
+                    big_id,
+                    crate::state::MediaVariant::Original,
+                    SharedString::from(tiny_png),
+                    12 * 1024 * 1024,
+                );
+            }
+            assert!(
+                store
+                    .resolved_avatar_urls
+                    .contains_key_untracked(&old_av_fid),
+                "avatar cache must stay isolated from 32 MiB Lightbox Original evictions"
+            );
+
+            // 3. Deliver teammate `WsServerEvent::UserProfileUpdated` with a brand-new avatar.
+            store.apply_ws_event(
+                oarchat_protocol::models::WsServerEvent::UserProfileUpdated {
+                    workspace_id: None,
+                    target_user_id: None,
+                    user_id: lin_id,
+                    display_name: "林一·新头像".into(),
+                    avatar_file_id: Some(new_av_fid),
+                    title: Some("首席设计".into()),
+                    profile_version: 2,
+                },
+            );
+            assert!(
+                !store
+                    .resolved_avatar_urls
+                    .contains_key_untracked(&old_av_fid),
+                "superseded old avatar must be evicted when teammate changes avatar"
+            );
+            assert_eq!(
+                store.resolve_user_avatar_ref_untracked(
+                    Some(lin_id),
+                    "林一",
+                    Some(old_ref.as_str()),
+                ),
+                Some(new_ref.clone()),
+                "live member avatar must supersede stale message sender_avatar_url"
+            );
+            assert!(
+                store.channels.with_untracked(|chs| chs.iter().all(|c| {
+                    c.participants.iter().filter(|p| p.id == lin_id).all(|p| {
+                        p.avatar_url.as_deref() == Some(new_ref.as_str())
+                            && p.display_name == "林一·新头像"
+                    })
+                })),
+                "channel participants must update avatar and display_name on profile update"
+            );
+            for sig in [
+                store.messages,
+                store.search_results,
+                store.mentions_list,
+                store.threads_list,
+            ] {
+                assert!(
+                    sig.with_untracked(|ms| ms
+                        .iter()
+                        .filter(|m| m.sender_id == Some(lin_id))
+                        .all(|m| m.sender_avatar_url.as_deref() == Some(new_ref.as_str())
+                            && m.sender_name == "林一·新头像")),
+                    "all message lists must propagate teammate avatar and display_name update"
+                );
+            }
+            assert!(
+                store.workspace_files.with_untracked(|fs| fs
+                    .iter()
+                    .filter(|f| f.uploader_id == Some(lin_id))
+                    .all(
+                        |f| f.uploader_avatar_url.as_deref() == Some(new_ref.as_str())
+                            && f.uploader == "林一·新头像"
+                    )),
+                "workspace_files uploader avatar must update on profile update"
+            );
+
+            // 4. Teammate removes their avatar (`avatar_file_id: None`): stale message snapshot
+            // must NEVER resurrect the deleted avatar!
+            store.apply_ws_event(
+                oarchat_protocol::models::WsServerEvent::UserProfileUpdated {
+                    workspace_id: None,
+                    target_user_id: None,
+                    user_id: lin_id,
+                    display_name: "林一·新头像".into(),
+                    avatar_file_id: None,
+                    title: Some("首席设计".into()),
+                    profile_version: 3,
+                },
+            );
+            assert_eq!(
+                store.resolve_user_avatar_ref_untracked(
+                    Some(lin_id),
+                    "林一·新头像",
+                    Some(old_ref.as_str()),
+                ),
+                None,
+                "removed teammate avatar must not fall back to stale message snapshot"
+            );
+
+            // 5. TTL negative cache expires transient errors cleanly instead of permanent poisoning.
+            let neg_key = (img1_id, crate::state::MediaVariant::Thumbnail);
+            store
+                .file_url_negative_cache
+                .with(|c| c.insert_ttl(neg_key, 8, now));
+            assert!(
+                store
+                    .file_url_negative_cache
+                    .with(|c| c.is_active(&neg_key, now + chrono::Duration::seconds(3)))
+            );
+            assert!(
+                !store
+                    .file_url_negative_cache
+                    .with(|c| c.is_active(&neg_key, now + chrono::Duration::seconds(10)))
+            );
+
+            // 6. Populate all 3 photo-only messages' thumbnails and render stream to confirm all 3
+            // image surfaces mount cleanly despite identical empty message bodies (`""`).
+            for id in [img1_id, img2_id, img3_id] {
+                store.insert_resolved_file_url_with_bytes(
+                    id,
+                    crate::state::MediaVariant::Thumbnail,
+                    SharedString::from(tiny_png),
+                    128,
+                );
+            }
+
+            view()
+                .size_full()
+                .flex_col()
+                .child(crate::message_stream::message_stream(store))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<AvatarAndPhotoOnlyFixture>());
+        cfg.viewport = Size::new(Points(1024.0), Points(900.0));
+        let mut app = Headless::start(cfg).expect("start AvatarAndPhotoOnlyFixture");
+        for id in [img1_id, img2_id, img3_id] {
+            app.wait_for(&format!("id:att-img-surface-{id}"))
+                .unwrap_or_else(|e| panic!("photo-only message tile {id} failed to mount: {e}"));
+        }
+        let _ = (old_av_fid, new_av_fid, tiny_png);
     }
 }
