@@ -9727,9 +9727,12 @@ compact_items! {
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         {
             let _ = mime;
-            let dialog = nsh_core::file_dialog::SaveDialog::new().file_name(safe_name.clone());
             let (target_path, used_native_dialog) =
-                match nsh_core::prelude::pick_save_path(dialog).await {
+                match nsh_core::prelude::file_dialog()
+                    .file_name(safe_name.clone())
+                    .save_file()
+                    .await
+                {
                     Ok(Some(chosen)) => (chosen, true),
                     Ok(None) => {
                         spawn_remove_staged_handoff_file(staged_path);
@@ -12219,8 +12222,11 @@ compact_items! {
         {
             let _ = mime;
             let safe_name = sanitize_download_filename(&filename, fallback_id);
-            let dialog = nsh_core::file_dialog::SaveDialog::new().file_name(safe_name.clone());
-            let (target_path, used_native_dialog) = match nsh_core::prelude::pick_save_path(dialog).await {
+            let (target_path, used_native_dialog) = match nsh_core::prelude::file_dialog()
+                .file_name(safe_name.clone())
+                .save_file()
+                .await
+            {
                 Ok(Some(chosen)) => (chosen, true),
                 Ok(None) => return false, // User canceled save dialog cleanly (#2).
                 Err(_) => (

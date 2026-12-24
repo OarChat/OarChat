@@ -262,7 +262,7 @@ flowchart LR
 
 <br />
 
-- **工具链**：Rust `1.97+`（edition 2024，[`rust-toolchain.toml`](rust-toolchain.toml) 固定为 **`1.99.1`** + `wasm32-unknown-unknown`）、`longbridge/nsh` CLI `v0.10.1`（`curl -fsSL https://nsh.dev/install.sh | sh`）、Node.js `20+`（仅构建 `apps/site/` 需要）。
+- **工具链**：Rust `1.97+`（edition 2024，[`rust-toolchain.toml`](rust-toolchain.toml) 固定为 **`1.99.1`** + `wasm32-unknown-unknown`）、`longbridge/nsh` CLI `v0.11.0`（`curl -fsSL https://nsh.dev/install.sh | sh`）、Node.js `20+`（仅构建 `apps/site/` 需要）。
 - **平台 SDK**：Xcode（macOS 14+ / iOS 15+）、Android NDK（API 26+）、Windows 10 1903+ MSVC、Linux GTK 4.14+ 与 `libsecret-1`。
 
 ```bash

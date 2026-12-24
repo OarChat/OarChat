@@ -1,4 +1,4 @@
-# Tested baseline: rustc 1.99.1 (pinned for reproducible supply-chain builds) + longbridge/nsh CLI 0.10.1 (`NSH_CLI_VERSION=0.10.1`)
+# Tested baseline: rustc 1.99.1 (pinned for reproducible supply-chain builds) + longbridge/nsh CLI 0.11.0 (`NSH_CLI_VERSION=0.11.0`)
 [toolchain]
 channel = "1.99.1"
 targets = ["wasm32-unknown-unknown"]

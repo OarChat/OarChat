@@ -3507,11 +3507,13 @@ pub fn render_staff_admins(state: OpsConsoleState) -> View {
                     "按动作、工单号、操作员或变更说明检索…",
                 ))
                 .child(cat_seg);
+            let audit_sort: Signal<Option<nsh_base::DataTableSort>> = signal(None);
             let table_v = dynamic(move || {
                 let logs = state.audit_logs.get();
                 let cat = state.audit_category_filter.get();
                 let q = state.audit_search_query.get().trim().to_lowercase();
-                let matched: Vec<&OpsAuditLogItem> = logs
+                let cur_sort = audit_sort.get();
+                let mut matched: Vec<OpsAuditLogItem> = logs
                     .iter()
                     .filter(|e| matches_audit_category(&cat, &e.action))
                     .filter(|e| {
@@ -3526,31 +3528,194 @@ pub fn render_staff_admins(state: OpsConsoleState) -> View {
                             .iter()
                             .any(|s| s.to_lowercase().contains(&q))
                     })
+                    .cloned()
                     .collect();
-                let total = matched.len();
-                let filtered: Vec<&OpsAuditLogItem> = matched.into_iter().take(60).collect();
-                let shown = filtered.len();
-                let mut tbl = ops_table(&[
-                    ("动作 / 工单", 230.0),
-                    ("操作员 / IP", 165.0),
-                    ("目标 / 变更说明", 0.0),
-                    ("时间", 160.0),
-                ]);
-                if filtered.is_empty() {
-                    tbl = tbl.child(ops_empty_state(
+                if let Some(ref s) = cur_sort {
+                    let desc = matches!(s.direction, nsh_base::DataTableSortDirection::Descending);
+                    matched.sort_by(|a, b| {
+                        let ord = match s.key.as_str() {
+                            "action" => a.action.cmp(&b.action),
+                            "operator" => a.operator_email.cmp(&b.operator_email),
+                            _ => a.created_at.cmp(&b.created_at),
+                        };
+                        if desc { ord.reverse() } else { ord }
+                    });
+                }
+                if matched.is_empty() {
+                    return ops_table(&[
+                        ("动作 / 工单", 240.0),
+                        ("操作员 / IP", 180.0),
+                        ("目标 / 变更说明", 0.0),
+                        ("时间", 160.0),
+                    ])
+                    .child(ops_empty_state(
                         TideIcon::FileText,
                         "暂无匹配的审计日志",
                         "尝试清空检索关键词或切换动作分类。",
                     ));
-                } else {
-                    for e in filtered {
-                        tbl = tbl.child(render_audit_row(state, e));
-                    }
-                    if total > shown {
-                        tbl = tbl.child(table_truncation_footer(shown, total));
-                    }
                 }
-                tbl
+
+                let row_count = matched.len();
+                let rows_data = nsh_base::DataTableRows::new(row_count)
+                    .texts(
+                        "action",
+                        matched
+                            .iter()
+                            .map(|e| format!("{} [{}]", e.action, e.ticket_id)),
+                    )
+                    .texts(
+                        "operator",
+                        matched.iter().map(|e| {
+                            format!(
+                                "{} · {}",
+                                e.operator_email,
+                                e.peer_ip.as_deref().unwrap_or("-")
+                            )
+                        }),
+                    )
+                    .texts(
+                        "detail",
+                        matched
+                            .iter()
+                            .map(|e| format!("{} — {}", e.target_id, e.reason)),
+                    )
+                    .texts("time", matched.iter().map(|e| short_ts(&e.created_at)));
+
+                let action_renderer =
+                    nsh_core::element::Renderer::new(move |cell: &nsh_base::DataTableCell| {
+                        let txt_str = cell.text.as_str();
+                        let (fg, bg, bc) = if txt_str.starts_with("workspace.")
+                            || txt_str.starts_with("ratelimit.")
+                            || txt_str.starts_with("storage.")
+                        {
+                            (P::amber_text(), P::amber_soft(), P::amber_border())
+                        } else if txt_str.starts_with("user.")
+                            || txt_str.starts_with("admin_operator.")
+                        {
+                            (P::red_text(), P::red_soft(), P::danger_border())
+                        } else {
+                            (P::accent(), P::accent_soft(), P::accent_border())
+                        };
+                        view()
+                            .w_full()
+                            .h_full()
+                            .px(px(10.0))
+                            .flex_row()
+                            .items_center()
+                            .overflow_hidden()
+                            .child(
+                                view()
+                                    .max_w_full()
+                                    .px(px(7.0))
+                                    .py(px(2.5))
+                                    .rounded(px(R::XS))
+                                    .bg(bg)
+                                    .border_1()
+                                    .border_color(bc)
+                                    .overflow_hidden()
+                                    .child(
+                                        mono(cell.text.clone(), T::MICRO, fg)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .truncate(),
+                                    ),
+                            )
+                    });
+
+                let mut col_action = nsh_base::DataTableColumn::default();
+                col_action.key = SharedString::from("action");
+                col_action.title = Some(SharedString::from("动作 / 工单"));
+                col_action.width = Some(px(250.0));
+                col_action.min_width = Some(px(180.0));
+                col_action.sortable = true;
+                col_action.render_cell = Some(action_renderer);
+
+                let mut col_op = nsh_base::DataTableColumn::default();
+                col_op.key = SharedString::from("operator");
+                col_op.title = Some(SharedString::from("操作员 / IP"));
+                col_op.width = Some(px(200.0));
+                col_op.min_width = Some(px(140.0));
+                col_op.sortable = true;
+
+                let mut col_detail = nsh_base::DataTableColumn::default();
+                col_detail.key = SharedString::from("detail");
+                col_detail.title = Some(SharedString::from("目标 / 变更说明"));
+                col_detail.width = Some(px(260.0));
+                col_detail.min_width = Some(px(180.0));
+                col_detail.grow = Some(1.0);
+
+                let mut col_time = nsh_base::DataTableColumn::default();
+                col_time.key = SharedString::from("time");
+                col_time.title = Some(SharedString::from("时间"));
+                col_time.width = Some(px(160.0));
+                col_time.min_width = Some(px(130.0));
+                col_time.sortable = true;
+
+                let ps = |r: nsh_core::element::StyleRefinement| {
+                    Some(nsh_base::text_view::PartStyle::from(
+                        nsh_core::element::Style::from(r),
+                    ))
+                };
+                let sr = nsh_core::element::StyleRefinement::default;
+                let mut dt_styles = nsh_base::DataTableStyles::default();
+                dt_styles.root = ps(sr()
+                    .bg(P::surface())
+                    .rounded(px(R::MD))
+                    .border_1()
+                    .border_color(P::line()));
+                dt_styles.header = ps(sr().bg(P::paper2()).border_b_1().border_color(P::line()));
+                dt_styles.header_cell = ps(sr()
+                    .px(px(10.0))
+                    .text_size(px(T::MICRO))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(P::ink3()));
+                dt_styles.row = ps(sr().bg(P::surface()).border_b_1().border_color(P::line()));
+                dt_styles.row_odd = ps(sr().bg(P::subtle()));
+                dt_styles.row_hover = ps(sr().bg(P::accent_soft()));
+                dt_styles.row_selected = ps(sr().bg(P::accent_soft()));
+                dt_styles.cell = ps(sr()
+                    .px(px(10.0))
+                    .text_size(px(T::MICRO))
+                    .text_color(P::ink()));
+
+                let items_rc = std::rc::Rc::new(matched);
+                let items_press = items_rc.clone();
+                let items_act = items_rc;
+                let table_h = (36.0 + (row_count.clamp(1, 12) as f32) * 42.0).clamp(150.0, 540.0);
+
+                view().w_full().child(
+                    nsh_base::data_table()
+                        .test_id("ops-audit-data-table")
+                        .w_full()
+                        .h(px(table_h))
+                        .columns(vec![col_action, col_op, col_detail, col_time])
+                        .data(rows_data)
+                        .row_height(px(42.0))
+                        .header_height(Some(px(36.0)))
+                        .font_size(px(T::MICRO))
+                        .stripe(true)
+                        .bounces(false)
+                        .column_selectable(false)
+                        .movable_columns(false)
+                        .sort(cur_sort)
+                        .styles(dt_styles)
+                        .on_sort_change(move |next: &Option<nsh_base::DataTableSort>| {
+                            audit_sort.set(next.clone());
+                        })
+                        .on_row_press(move |ev: &nsh_base::DataTablePress| {
+                            if let Some(item) = items_press.get(ev.row as usize) {
+                                state
+                                    .active_drawer
+                                    .set(Some(OpsDrawer::AuditItem(Box::new(item.clone()))));
+                            }
+                        })
+                        .on_row_activate(move |row: &u32| {
+                            if let Some(item) = items_act.get(*row as usize) {
+                                state
+                                    .active_drawer
+                                    .set(Some(OpsDrawer::AuditItem(Box::new(item.clone()))));
+                            }
+                        }),
+                )
             });
             ui_col(12.0).child(toolbar).child(table_v)
         }

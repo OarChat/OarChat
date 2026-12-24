@@ -294,6 +294,7 @@ struct DesktopMenuSnapshot {
     settings_open: bool,
     focus_active: bool,
     has_unread: bool,
+    custom_shortcuts: oarchat_views::state::CustomShortcuts,
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -339,15 +340,16 @@ fn sync_desktop_application_menu(
     let show_win = win.clone();
     let authed_item = |k: &str, sc: &str, f: fn(ClientStore)| {
         let w = show_win.clone();
-        MI::new(store.tr(k))
-            .shortcut(sc)
-            .disabled(!authed)
-            .on_select(move || {
-                if store.auth_stage.get_untracked() == AuthStage::Authenticated {
-                    show_and_focus_window(&w);
-                    f(store);
-                }
-            })
+        let mut item = MI::new(store.tr(k));
+        if nsh_core::desktop::Shortcut::parse(sc, cfg!(target_os = "macos")).is_ok() {
+            item = item.shortcut(sc);
+        }
+        item.disabled(!authed).on_select(move || {
+            if store.auth_stage.get_untracked() == AuthStage::Authenticated {
+                show_and_focus_window(&w);
+                f(store);
+            }
+        })
     };
     let rail_item = |k: &str, sc: &str, target: RailView| {
         let w = show_win.clone();
@@ -373,16 +375,32 @@ fn sync_desktop_application_menu(
     };
     let roles = |rs: &[MR]| rs.iter().copied().map(MI::role).collect::<Vec<_>>();
 
+    use oarchat_views::state::CustomShortcutSlot as Slot;
+    let os = nsh_core::prelude::os();
+    let apple = nsh_core::prelude::apple_keys();
+    let sc_new_ch = snap
+        .custom_shortcuts
+        .effective_binding(Slot::NewChannel, os, apple);
+    let sc_quick = snap
+        .custom_shortcuts
+        .effective_binding(Slot::QuickSwitcher, os, apple);
+    let sc_settings = snap
+        .custom_shortcuts
+        .effective_binding(Slot::OpenSettings, os, apple);
+    let sc_sidebar = snap
+        .custom_shortcuts
+        .effective_binding(Slot::ToggleSidebar, os, apple);
+
     #[allow(unused_mut)]
     let mut file = vec![
-        authed_item("newChannel", "mod+n", handle_shortcut_cmd_n),
+        authed_item("newChannel", &sc_new_ch, handle_shortcut_cmd_n),
         authed_item("newDirectMessage", "mod+shift+n", |s| {
             if s.overlay.with_untracked(Option::is_none) {
                 s.overlay.set(Some(AO::StartDirectMessage));
             }
         }),
         MI::separator(),
-        authed_item("menuSearchPalette", "mod+k", handle_shortcut_cmd_k),
+        authed_item("menuSearchPalette", &sc_quick, handle_shortcut_cmd_k),
         MI::new(store.tr("menuMarkAllRead"))
             .disabled(!authed || !has_unread)
             .on_select(move || {
@@ -399,7 +417,7 @@ fn sync_desktop_application_menu(
         let upd_win = win.clone();
         file.extend([
             MI::separator(),
-            authed_item("settings", "mod+,", handle_shortcut_cmd_comma),
+            authed_item("settings", &sc_settings, handle_shortcut_cmd_comma),
             MI::new(snap.updater_label.clone()).on_select(move || {
                 show_and_focus_window(&upd_win);
                 oarchat_views::desktop_updater::handle_desktop_updater_menu_select(store);
@@ -415,7 +433,7 @@ fn sync_desktop_application_menu(
 
     let toggle_focus_win = win.clone();
     let view_menu = vec![
-        authed_item("sidebarToggleTooltip", "mod+\\", |s| {
+        authed_item("sidebarToggleTooltip", &sc_sidebar, |s| {
             if s.rail_view.get_untracked() == RailView::Notebook {
                 let next = !s.notebook.focus_mode.get_untracked();
                 s.notebook.focus_mode.set(next);
@@ -507,7 +525,7 @@ fn sync_desktop_application_menu(
                 oarchat_views::desktop_updater::handle_desktop_updater_menu_select(store);
             }),
             MI::separator(),
-            authed_item("settings", "mod+,", handle_shortcut_cmd_comma),
+            authed_item("settings", &sc_settings, handle_shortcut_cmd_comma),
             MI::separator(),
         ];
         app.extend(roles(&[MR::Hide, MR::HideOthers, MR::ShowAll]));
@@ -1057,6 +1075,7 @@ fn wire_live_runtime(
             let settings_open = store.settings_open.get();
             let focus_active = store.focus_mode.with(|f| f.active);
             let has_unread = authenticated && store.desktop_badge_count() > 0;
+            let custom_shortcuts = store.custom_shortcuts.get();
             DesktopMenuSnapshot {
                 locale,
                 authenticated,
@@ -1065,6 +1084,7 @@ fn wire_live_runtime(
                 settings_open,
                 focus_active,
                 has_unread,
+                custom_shortcuts,
             }
         });
         let menu_win = main_win.clone();
@@ -1125,6 +1145,27 @@ fn wire_live_runtime(
     let last_badge: Stored<Option<u32>> = stored(None);
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     let title_win = main_win.clone();
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let capture_win = main_win.clone();
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        // NSH 0.11 privacy window (macOS & Windows): reactively hide window from screenshots,
+        // recordings, and screen sharing whenever recovery keys, vault security dialogs, locked
+        // notes, or the user's Privacy Screen Capture Protection toggle is active.
+        let last_capture: Stored<Option<bool>> = stored(None);
+        effect(move || {
+            let allow_capture = !store.is_screen_capture_blocked();
+            if last_capture.with(|slot| {
+                (*slot != Some(allow_capture))
+                    .then(|| *slot = Some(allow_capture))
+                    .is_some()
+            }) {
+                let mut attrs = nsh_core::desktop::WindowAttributes::default();
+                attrs.capture = Some(allow_capture);
+                capture_win.set(attrs);
+            }
+        });
+    }
     effect(move || {
         let next = if store.auth_stage.get() == AuthStage::Authenticated {
             store.desktop_badge_count()
@@ -1482,36 +1523,74 @@ fn handle_modal_back_press(store: ClientStore, compact_shell: bool) -> bool {
 }
 
 fn bind_global_shortcuts(store: ClientStore) {
-    let sc = [
-        (
-            ["cmd+k", "ctrl+k"],
-            handle_shortcut_cmd_k as fn(ClientStore),
-        ),
-        (["cmd+\\", "ctrl+\\"], |s| {
+    // Re-bind customizable global shortcuts reactively whenever the user records
+    // new bindings via NSH 0.11 `ShortcutInput` in Settings -> Keyboard Shortcuts.
+    // `on_key` registers an `on_cleanup` on the current `effect` owner, tearing down
+    // previous bindings cleanly before installing updated ones.
+    effect(move || {
+        use oarchat_views::state::CustomShortcutSlot as Slot;
+        let custom = store.custom_shortcuts.get();
+        let os = nsh_core::prelude::os();
+        let apple = nsh_core::prelude::apple_keys();
+        let toggle_sidebar = |s: ClientStore| {
             if s.rail_view.get_untracked() == RailView::Notebook {
                 let next = !s.notebook.focus_mode.get_untracked();
                 s.notebook.focus_mode.set(next);
             } else {
                 s.toggle_channel_sidebar();
             }
-        }),
-        (["cmd+,", "ctrl+,"], handle_shortcut_cmd_comma),
-        (["cmd+n", "ctrl+n"], handle_shortcut_cmd_n),
-        (["cmd+u", "ctrl+u"], |s| {
-            if can_trigger_composer_upload_shortcut(s) {
-                s.composer_plus_menu_open.set(false);
-                oarchat_views::trigger_composer_pick_files(s);
+        };
+        let specs: [(Slot, fn(ClientStore)); 4] = [
+            (Slot::QuickSwitcher, handle_shortcut_cmd_k),
+            (Slot::ToggleSidebar, toggle_sidebar),
+            (Slot::OpenSettings, handle_shortcut_cmd_comma),
+            (Slot::NewChannel, handle_shortcut_cmd_n),
+        ];
+        let mut bound = std::collections::HashSet::<nsh_core::keymap::Keystroke>::new();
+        let mut fallback_slots: Vec<(Slot, fn(ClientStore))> = Vec::new();
+        // Pass 1: Bind every slot's validated primary platform-native keystroke first so
+        // default portable slots (`mod+k` -> `cmd+k` on macOS) never steal explicit
+        // secondary-modifier customizations (e.g. `ctrl+k` on macOS) or Cocoa kill-line.
+        for (slot, f) in specs {
+            let primary = custom.effective_binding(slot, os, apple);
+            if let Ok(parsed) = nsh_core::keymap::Keystroke::parse_with(&primary, apple)
+                && parsed.reserved(os).is_none()
+                && bound.insert(parsed)
+            {
+                on_key(&primary, move |_: &str| {
+                    if store.auth_stage.get() == AuthStage::Authenticated {
+                        f(store)
+                    }
+                });
+            } else {
+                fallback_slots.push((slot, f));
             }
-        }),
-    ];
-    for (keys, f) in sc {
-        for k in keys {
-            on_key(k, move |_: &str| {
-                if store.auth_stage.get() == AuthStage::Authenticated {
-                    f(store)
-                }
-            });
         }
+        // Pass 2: If persisted data duplicated a keystroke across two slots, fall back to
+        // the unclaimed slot's default binding only if no other slot already claimed it.
+        for (slot, f) in fallback_slots {
+            let fallback = slot.default_binding();
+            if let Ok(parsed) = nsh_core::keymap::Keystroke::parse_with(fallback, apple)
+                && parsed.reserved(os).is_none()
+                && bound.insert(parsed)
+            {
+                on_key(fallback, move |_: &str| {
+                    if store.auth_stage.get() == AuthStage::Authenticated {
+                        f(store)
+                    }
+                });
+            }
+        }
+    });
+    for k in ["cmd+u", "ctrl+u"] {
+        on_key(k, move |_: &str| {
+            if store.auth_stage.get() == AuthStage::Authenticated
+                && can_trigger_composer_upload_shortcut(store)
+            {
+                store.composer_plus_menu_open.set(false);
+                oarchat_views::trigger_composer_pick_files(store);
+            }
+        });
     }
     on_key_with(
         "Escape",
@@ -5616,7 +5695,7 @@ mod tests {
             let mut cfg = EngineConfig::new(windowed_root::<DesktopAppFixture>());
             cfg.environment.os = os;
             cfg.viewport = Size::new(Points(1280.0), Points(800.0));
-            let mut app = Headless::start(cfg).expect("start desktop NSH 0.10.1 fixture");
+            let mut app = Headless::start(cfg).expect("start desktop NSH 0.11.0 fixture");
 
             app.wait_for(code_sel).expect(
                 "seeded Rust code block must render via TextView off-thread syntax highlighter",
@@ -5677,7 +5756,7 @@ mod tests {
             let mut mcfg = EngineConfig::new(windowed_root::<MobileHubFixture>());
             mcfg.environment.os = os;
             mcfg.viewport = Size::new(Points(w), Points(h));
-            let mut mapp = Headless::start(mcfg).expect("start mobile NSH 0.10.1 fixture");
+            let mut mapp = Headless::start(mcfg).expect("start mobile NSH 0.11.0 fixture");
             mapp.wait_for("id:mobile-ch-产品设计")
                 .expect("mobile hub visible");
             mapp.press("id:mobile-ch-产品设计")
@@ -5703,6 +5782,7 @@ mod tests {
     fn keyboard_shortcuts_global_and_insert_link_execution() {
         let mut cfg = EngineConfig::new(windowed_root::<DesktopAppFixture>());
         cfg.environment.os = nsh_core::platform::Os::MacOs;
+        cfg.environment.idiom = nsh_core::platform::Idiom::Desktop;
         cfg.viewport = Size::new(Points(1280.0), Points(860.0));
         let mut app = Headless::start(cfg).expect("start DesktopAppFixture for shortcut tests");
         app.wait_for("Acme Studio").expect("workspace ready");
@@ -5749,6 +5829,99 @@ mod tests {
             .expect("dismiss Insert Link dialog via Escape");
         app.wait_for_gone("id:dialog-insert-link", std::time::Duration::from_secs(2))
             .expect("Escape dismissed Insert Link dialog");
+
+        // 5. End-to-end live ShortcutInput rebinding (Linux desktop env so Headless delivers
+        //    raw KeyDown to focused views): click Quick Switcher ShortcutInput, record Ctrl+P,
+        //    close Settings, verify Ctrl+P opens Command Palette while old Ctrl+K no longer triggers it.
+        let mut lcfg = EngineConfig::new(windowed_root::<DesktopAppFixture>());
+        lcfg.environment.os = nsh_core::platform::Os::Linux;
+        lcfg.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        lcfg.viewport = Size::new(Points(1280.0), Points(860.0));
+        let mut lapp =
+            Headless::start(lcfg).expect("start Linux DesktopAppFixture for live ShortcutInput");
+        lapp.wait_for("Acme Studio").expect("Linux workspace ready");
+        lapp.press_key("ctrl+,")
+            .expect("open settings to rebind shortcut");
+        lapp.wait_for("id:settings-nav-Shortcuts")
+            .expect("Shortcuts nav item visible");
+        lapp.press("id:settings-nav-Shortcuts")
+            .expect("navigate to Keyboard Shortcuts");
+        lapp.wait_for("id:shortcut-recorder-quick-switcher")
+            .expect("Quick Switcher ShortcutInput mounted");
+        lapp.press("id:shortcut-recorder-quick-switcher")
+            .expect("focus Quick Switcher ShortcutInput");
+        lapp.press_key("ctrl+p")
+            .expect("record Ctrl+P in ShortcutInput");
+        lapp.wait_for("Ctrl+P")
+            .expect("ShortcutInput displays newly recorded Ctrl+P");
+        lapp.press_key("Escape").expect("blur ShortcutInput");
+        lapp.press_key("Escape")
+            .expect("close Settings after recording shortcut");
+        lapp.wait_for_gone("id:settings-scaffold", std::time::Duration::from_secs(2))
+            .expect("Settings closed");
+        lapp.press_key("ctrl+k")
+            .expect("old Ctrl+K keystroke after rebind");
+        assert!(
+            lapp.screen()
+                .layout("id:cmd-palette-input")
+                .unwrap()
+                .is_none(),
+            "old Ctrl+K binding must be torn down after rebinding Quick Switcher to Ctrl+P"
+        );
+        lapp.press_key("ctrl+p").expect("press newly bound Ctrl+P");
+        lapp.wait_for("id:cmd-palette-input")
+            .expect("custom Ctrl+P binding opened Command Palette live!");
+        lapp.press_key("Escape").expect("dismiss Command Palette");
+
+        // 6. macOS cross-slot non-hijacking: when QuickSwitcher stays on default `mod+k` (`Cmd+K`)
+        //    and NewChannel is rebound to `ctrl+k` (`Ctrl+K`), `Cmd+K` must still open Quick Switcher
+        //    while `Ctrl+K` opens CreateChannel (never stolen by QuickSwitcher).
+        #[component]
+        fn MacCtrlKFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 1280.0,
+                is_touch: false,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: oarchat_ui::WindowChromeInsets::default(),
+            });
+            store.set_custom_shortcut(
+                oarchat_views::state::CustomShortcutSlot::NewChannel,
+                "ctrl+k",
+            );
+            bind_global_shortcuts(store);
+            view()
+                .size_full()
+                .child(text("mac-ctrlk-ready"))
+                .child(when(
+                    move || store.command_palette_open.get(),
+                    move || command_palette_overlay(store),
+                ))
+                .child(active_overlay_layer(store))
+        }
+        let mut mcfg = EngineConfig::new(windowed_root::<MacCtrlKFixture>());
+        mcfg.environment.os = nsh_core::platform::Os::MacOs;
+        mcfg.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        mcfg.viewport = Size::new(Points(1280.0), Points(860.0));
+        let mut mapp = Headless::start(mcfg).expect("start MacCtrlKFixture");
+        mapp.wait_for("text:mac-ctrlk-ready")
+            .expect("MacCtrlKFixture ready");
+        mapp.press_key("ctrl+k")
+            .expect("press ctrl+k rebound to NewChannel on macOS");
+        mapp.wait_for("id:dialog-create-channel")
+            .expect("ctrl+k on macOS must open CreateChannel, not be hijacked by QuickSwitcher");
+        mapp.press_key("Escape")
+            .expect("dismiss CreateChannel dialog");
+        mapp.wait_for_gone(
+            "id:dialog-create-channel",
+            std::time::Duration::from_secs(2),
+        )
+        .expect("CreateChannel dialog closed");
+        mapp.press_key("cmd+k")
+            .expect("press cmd+k still bound to QuickSwitcher on macOS");
+        mapp.wait_for("id:cmd-palette-input")
+            .expect("cmd+k on macOS must still open QuickSwitcher");
     }
 
     #[test]
@@ -10759,12 +10932,18 @@ mod tests {
                 settings_open: false,
                 focus_active: false,
                 has_unread: false,
+                custom_shortcuts: oarchat_views::state::CustomShortcuts::default(),
             };
             sync_desktop_application_menu(store, &win, &unauth_menu);
 
+            let custom_sc = oarchat_views::state::CustomShortcuts {
+                quick_switcher: "mod+p".to_string(),
+                ..Default::default()
+            };
             let authed_menu = DesktopMenuSnapshot {
                 authenticated: true,
                 has_unread: true,
+                custom_shortcuts: custom_sc,
                 ..unauth_menu.clone()
             };
             sync_desktop_application_menu(store, &win, &authed_menu);

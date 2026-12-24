@@ -6,8 +6,8 @@ all-features = false
 
 [advisories]
 ignore = [
-    { id = "RUSTSEC-2026-0543", reason = "chrono is required transitively by sqlx 0.9 and nsh-base 0.10; no security vulnerability" },
-    { id = "RUSTSEC-2025-0141", reason = "bincode 1.3.3 is required transitively by syntect -> nsh-base 0.10; no security vulnerability" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono is required transitively by sqlx 0.9 and nsh-base 0.11; no security vulnerability" },
+    { id = "RUSTSEC-2025-0141", reason = "bincode 1.3.3 is required transitively by syntect -> nsh-base 0.11; no security vulnerability" },
 ]
 
 [licenses]

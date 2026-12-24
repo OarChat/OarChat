@@ -16,7 +16,7 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
-  NSH_VERSION: '0.10.1'
+  NSH_VERSION: '0.11.0'
   RUST_TOOLCHAIN: '1.99.1'
   GITLEAKS_VERSION: '8.30.1'
   CARGO_TERM_COLOR: always

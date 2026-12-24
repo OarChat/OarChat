@@ -452,9 +452,9 @@ mod dialogs;
 mod mobile_shell;
 mod vault_gate;
 
-#[cfg(test)]
-pub(crate) use blocks::format_readonly_code_fence;
 use blocks::*;
+#[cfg(test)]
+pub(crate) use blocks::{editor_position_to_utf16_offset, format_readonly_code_fence};
 pub use channel_panel::channel_notebook_panel;
 pub(crate) use channel_panel::render_notebook_card_el;
 use desktop_shell::*;

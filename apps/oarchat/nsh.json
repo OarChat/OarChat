@@ -13,7 +13,6 @@
     "publicKey": "Bg/waAazy9NHwqmRPPS+1FzWGhjzyh9vie9WnFJdA1Q="
   },
   "ios": {
-    "id": "com.oarchat.app",
     "infoPlist": {
       "CADisableMinimumFrameDurationOnPhone": true,
       "NSFaceIDUsageDescription": "OarChat uses Face ID to quickly unlock your end-to-end encrypted Notebook.",
@@ -36,7 +35,6 @@
     }
   },
   "android": {
-    "id": "com.omachat.omachat_app",
     "minSdk": 26,
     "permissions": [
       "android.permission.REQUEST_INSTALL_PACKAGES"
@@ -63,6 +61,7 @@
     "clipboard": true,
     "picker": true,
     "notifications": true,
+    "mediaSession": true,
     "openUrl": true,
     "process": {
       "env": ["OARCHAT_API_BASE_URL", "OARCHAT_API_CN_BASE_URL"]

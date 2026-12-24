@@ -2066,7 +2066,7 @@ ce_fns! {
                         store, box_ref, compact, ment_open, inline_memo, local_q, local_online, ment_sel, ment_dis,
                         Rc::new(move |ch| apply_compact_mention_raw(draft, local_sel, has_native_sel, ch)),
                     );
-                    let inp = input().test_id(test_id).element_ref(&iref).multiline(true)
+                    let inp = input().test_id(test_id).element_ref(&iref).multiline(true).auto_correct(false)
                         .w_full().min_h(px(min_h)).max_h(px(max_h)).py(px(4.0))
                         .bg(P::transparent()).font_family(TideFontFamilies::MONO)
                         .text_size(px((bsz - 1.0).max(13.0))).line_height(px(blh)).text_color(P::ink())
@@ -2633,6 +2633,7 @@ mod tests {
             "https://x.com/survivors492814/status/2135183356396732534?a=eKh-P6qCWRQ7HTPsNJE&s=46",
             "https://mp.weixin.qq.com/s?__biz=MzA123&mid=2650&idx=1&sn=abc_def&chksm=99",
             "https://www.bilibili.com/video/BV1xx411c7mD/?spm_id_from=333.1007&vd_source=abc_123",
+            "Contact alice@oarchat.com or visit www.oarchat.com/docs?a=1&b=2 ",
         ] {
             let p_node = schema
                 .node(
@@ -2834,5 +2835,44 @@ mod tests {
         let mut app = nsh_testing::Headless::start(cfg).expect("start U8ReversedSelectionFixture");
         app.wait_for("text:u8-reversed-sel-ok")
             .expect("U8 reversed selection mention assertions passed");
+    }
+
+    #[test]
+    fn nsh_0_11_markdown_format_roundtrips_underscore_email_and_inequality_prose() {
+        #[component]
+        fn EmailRoundTripFixture() -> impl IntoElement {
+            // Insert plain text (no link mark) so NSH 0.11 `MarkdownFormat` emits its
+            // autolink-separator escapes (`john\_doe\@oarchat.com`, `alice\@oarchat.com`),
+            // then verify `to_markdown()` restores the exact plain email addresses.
+            let h1 = ComposerRichHandle::new("", false, true);
+            {
+                let mut tr = h1.session.state().tr();
+                tr.insert_text("Mail john_doe@oarchat.com today", None, None);
+                let _ = h1.session.dispatch(tr);
+            }
+            assert_eq!(h1.to_markdown(), "Mail john_doe@oarchat.com today");
+
+            let h2 = ComposerRichHandle::new("", false, true);
+            {
+                let mut tr = h2.session.state().tr();
+                tr.insert_text("if x<y then email alice@oarchat.com and z>0", None, None);
+                let _ = h2.session.dispatch(tr);
+            }
+            assert_eq!(
+                h2.to_markdown(),
+                r"if x\<y then email alice@oarchat.com and z>0"
+            );
+            view().child(text("email-rt-ok"))
+        }
+
+        let mut cfg =
+            nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<EmailRoundTripFixture>());
+        cfg.viewport = nsh_core::geometry::Size::new(
+            nsh_core::geometry::Points(400.0),
+            nsh_core::geometry::Points(200.0),
+        );
+        let mut app = nsh_testing::Headless::start(cfg).expect("start EmailRoundTripFixture");
+        app.wait_for("text:email-rt-ok")
+            .expect("NSH 0.11 MarkdownFormat email round-trip assertions passed");
     }
 }

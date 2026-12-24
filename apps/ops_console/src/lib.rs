@@ -5565,6 +5565,26 @@ mod tests {
         .expect("audit filtered");
         app.wait_for("workspace.suspended [OPS-2]")
             .expect("workspace audit visible");
+        // Verify clicking a row in the virtualized `nsh_base::DataTable` opens the Audit Detail Drawer
+        let ops_dt = app
+            .screen()
+            .layout("id:ops-audit-data-table")
+            .expect("query ops audit DataTable")
+            .expect("ops audit DataTable layout")
+            .bounds;
+        assert!(
+            ops_dt.size.width.0 > 400.0 && ops_dt.size.height.0 >= 150.0,
+            "ops audit DataTable must have real non-collapsed bounds, got {ops_dt:?}"
+        );
+        app.press("text:workspace.suspended [OPS-2]")
+            .expect("click filtered row in ops audit DataTable");
+        app.wait_for("不可变审计日志详情")
+            .expect("Audit Detail Drawer opened for clicked DataTable row");
+        app.wait_for("OPS-2")
+            .expect("Audit Detail Drawer displays clicked ticket OPS-2");
+        app.press("text:关闭").expect("close Audit Detail Drawer");
+        app.wait_for_gone("不可变审计日志详情", std::time::Duration::from_secs(2))
+            .expect("Audit Detail Drawer dismissed");
 
         // O10: search_bar inside vertical ui_col (config rail) keeps non-collapsed 34pt height
         app.press("id:ops-nav-config").expect("open config");

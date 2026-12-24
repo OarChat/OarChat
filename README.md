@@ -262,7 +262,7 @@ flowchart LR
 
 <br />
 
-- **Toolchain**: Rust `1.97+` (edition 2024; [`rust-toolchain.toml`](rust-toolchain.toml) pins **`1.99.1`** + `wasm32-unknown-unknown`), `longbridge/nsh` CLI `v0.10.1` (`curl -fsSL https://nsh.dev/install.sh | sh`), Node.js `20+` (for `apps/site/` only).
+- **Toolchain**: Rust `1.97+` (edition 2024; [`rust-toolchain.toml`](rust-toolchain.toml) pins **`1.99.1`** + `wasm32-unknown-unknown`), `longbridge/nsh` CLI `v0.11.0` (`curl -fsSL https://nsh.dev/install.sh | sh`), Node.js `20+` (for `apps/site/` only).
 - **Platform SDKs**: Xcode (macOS 14+ / iOS 15+), Android NDK (API 26+), Windows 10 1903+ MSVC, Linux GTK 4.14+ & `libsecret-1`.
 
 ```bash

@@ -747,6 +747,7 @@ pub(super) fn render_markdown_source_canvas(
     let mut ed_inp = input()
         .test_id("nb-md-source-input")
         .multiline(true)
+        .auto_correct(false)
         .scrollbar(ScrollbarSetting::Hidden)
         .submit_behavior(SubmitBehavior::Newline)
         .value(move || nb.md_source_draft.get())
@@ -1128,6 +1129,38 @@ pub(super) fn attach_block_focus(
     inp: Input,
 ) -> Input {
     attach_block_focus_with_ref(store, note_id, block_id, is_mobile, element_ref(), inp)
+}
+
+/// Converts an `nsh_base::EditorPosition` (0-indexed line, UTF-16 code-unit column)
+/// into a flat UTF-16 code-unit offset from the beginning of `text`, matching
+/// `NotebookClientState::record_selection` and `editor_ops::resolve_field_selection`.
+pub(crate) fn editor_position_to_utf16_offset(text: &str, pos: nsh_base::EditorPosition) -> u32 {
+    let mut offset: u32 = 0;
+    let mut line_idx: u32 = 0;
+    let mut rest = text;
+    loop {
+        let (line_with_nl, next_rest) = match rest.find('\n') {
+            Some(nl) => (&rest[..=nl], Some(&rest[nl + 1..])),
+            None => (rest, None),
+        };
+        if line_idx == pos.line {
+            let line_body = line_with_nl
+                .strip_suffix('\n')
+                .unwrap_or(line_with_nl)
+                .strip_suffix('\r')
+                .unwrap_or_else(|| line_with_nl.strip_suffix('\n').unwrap_or(line_with_nl));
+            let line_u16: u32 = line_body.encode_utf16().count() as u32;
+            return offset.saturating_add(pos.column.min(line_u16));
+        }
+        offset = offset.saturating_add(line_with_nl.encode_utf16().count() as u32);
+        match next_rest {
+            Some(tail) => {
+                rest = tail;
+                line_idx = line_idx.saturating_add(1);
+            }
+            None => return offset,
+        }
+    }
 }
 
 /// Safely wraps a read-only `NoteBlock::Code` block in a CommonMark code fence
@@ -1942,11 +1975,9 @@ pub(super) fn render_note_block_inner(
             let bid = id.clone();
             let bid_foc_l = id.clone();
             let bid_sub_l = id.clone();
-            let bid_bs = id.clone();
             let lang_sig = signal(lang.clone());
             let code_sig = signal(code.clone());
             let lang_comp = signal(false);
-            let code_comp = signal(false);
             let lang_el = {
                 let bid_cl = bid.clone();
                 let bid_cl_chg = bid.clone();
@@ -1954,6 +1985,7 @@ pub(super) fn render_note_block_inner(
                 let mut l_inp = input()
                     .test_id(&format!("nb-code-lang-{bid}"))
                     .element_ref(&lang_ref)
+                    .auto_correct(false)
                     .cursor(Cursor::Text)
                     .submit_behavior(SubmitBehavior::Submit)
                     .value(move || lang_sig.get())
@@ -1999,50 +2031,196 @@ pub(super) fn render_note_block_inner(
                 l_inp.into_element()
             };
             let bid_code_chg = bid.clone();
-            let body_el = attach_block_focus(
-                store,
-                note_id,
-                id,
-                is_mobile,
-                input()
-                    .test_id(&format!("nb-code-txt-{bid}"))
-                    .multiline(true)
-                    .scrollbar(ScrollbarSetting::Hidden)
-                    .submit_behavior(SubmitBehavior::Newline)
-                    .value(move || code_sig.get())
-                    .placeholder(store.tr("notebookCodeBodyPlaceholder"))
-                    .w_full()
-                    .min_h(px(56.0))
-                    .text_size(px(T::CAPTION))
-                    .line_height(px(20.0))
-                    .font_family(oarchat_theme::TideFontFamilies::MONO)
-                    .text_color(P::ink())
-                    .bg(P::transparent())
-                    .on_composition_change(move |c: &Composition| code_comp.set(c.composing))
-                    .on_change(move |val: &str| {
-                        let s = val.to_string();
-                        code_sig.set(s.clone());
-                        nb.notes.update(|all| {
-                            if let Some(n) = all.iter_mut().find(|n| n.id == note_id)
-                                && let Some(NoteBlock::Code { code, .. }) =
-                                    n.payload.blocks.iter_mut().find(|b| b.id() == bid_code_chg)
-                            {
-                                *code = s;
-                                n.updated_at = chrono::Utc::now();
-                            }
-                        });
-                        notebook_api::schedule_note_save(store, note_id);
+            let bid_code_foc = bid.clone();
+            let bid_code_req = bid.clone();
+            let bid_code_ctx = bid.clone();
+            let bid_code_sel = bid.clone();
+            let bid_code_sync = bid.clone();
+            let bid_code_bs = bid.clone();
+            let ed_ref = component_ref::<nsh_base::Editor>();
+            let code_focused = signal(false);
+            let want_auto_focus = nb.take_pending_focus_block(&bid);
+            let mount_seq = nb
+                .focus_block_req
+                .with_untracked(|req| req.as_ref().map_or(0, |(_, s)| *s));
+            let last_seen = std::rc::Rc::new(std::cell::Cell::new(mount_seq));
+            let last_seen_c = std::rc::Rc::clone(&last_seen);
+            effect(move || {
+                let hit = nb.focus_block_req.with(|req| {
+                    req.as_ref().is_some_and(|(id, seq)| {
+                        if *seq != last_seen_c.get() && id == &bid_code_req {
+                            last_seen_c.set(*seq);
+                            true
+                        } else {
+                            false
+                        }
                     })
-                    .on_key_press(move |key: &str| {
-                        if !code_comp.get_untracked()
-                            && key == "Backspace"
-                            && code_sig.with_untracked(String::is_empty)
-                        {
+                });
+                if hit && let Some(api) = ed_ref.api::<nsh_base::EditorApi>() {
+                    api.focus();
+                    api.run(nsh_base::EditorCommand::MoveDocumentEnd);
+                }
+            });
+            // Keep controlled `Editor` synchronized when `nb.notes` is updated externally
+            // (e.g. remote sync or undo/redo) without bumping `struct_rev`.
+            effect(move || {
+                let external = nb.notes.with(|all| {
+                    all.iter().find(|n| n.id == note_id).and_then(|n| {
+                        n.payload.blocks.iter().find_map(|b| match b {
+                            NoteBlock::Code { id, code, .. } if id == &bid_code_sync => {
+                                code_sig.with_untracked(|cur| (cur != code).then(|| code.clone()))
+                            }
+                            _ => None,
+                        })
+                    })
+                });
+                if let Some(next_code) = external {
+                    code_sig.set(next_code);
+                }
+            });
+            // Restore empty-block Backspace -> convert to Paragraph while focused and empty.
+            effect(move || {
+                if !code_focused.get() || !code_sig.with(String::is_empty) {
+                    return;
+                }
+                let bid_bs = bid_code_bs.clone();
+                on_key_with(
+                    "backspace",
+                    KeyOptions {
+                        when: nsh_core::keymap::When::Always,
+                        over_focused: nsh_core::keymap::OverFocused::Always,
+                        ..Default::default()
+                    },
+                    move |_: &str| {
+                        let empty_now = code_sig.with_untracked(String::is_empty)
+                            && ed_ref
+                                .api::<nsh_base::EditorApi>()
+                                .is_none_or(|api| api.value().is_empty());
+                        if empty_now {
                             notebook_api::handle_empty_block_backspace(store, note_id, &bid_bs);
                         }
-                    }),
-            )
-            .into_element();
+                    },
+                );
+            });
+            if want_auto_focus {
+                nsh_core::element::after_answer(move || {
+                    if let Some(api) = ed_ref.api::<nsh_base::EditorApi>() {
+                        api.focus();
+                        api.run(nsh_base::EditorCommand::MoveDocumentEnd);
+                    }
+                });
+            }
+            let ps = |r: nsh_core::element::StyleRefinement| {
+                Some(nsh_base::text_view::PartStyle::from(
+                    nsh_core::element::Style::from(r),
+                ))
+            };
+            let sr = nsh_core::element::StyleRefinement::default;
+            let mut ed_styles = nsh_base::EditorStyles::default();
+            ed_styles.gutter = ps(sr().bg(P::code_surface()).pr(px(6.0)));
+            ed_styles.line_number = ps(sr().text_color(P::ink4()));
+            ed_styles.active_line_number = ps(sr().text_color(P::ink2()));
+            ed_styles.fold_marker = ps(sr().text_color(P::ink4()));
+            ed_styles.content = ps(sr().bg(P::code_surface()));
+            ed_styles.active_line = ps(sr().bg(P::subtle()));
+            ed_styles.selection = ps(sr().bg(P::accent_soft()));
+            ed_styles.caret = ps(sr().bg(P::accent()));
+            ed_styles.placeholder = ps(sr().text_color(P::ink4()));
+            ed_styles.indent_guide = ps(sr().bg(P::line()));
+
+            let mut code_ed = nsh_base::editor()
+                .test_id(&format!("nb-code-txt-{bid}"))
+                .component_ref(&ed_ref)
+                .value(move || Some(SharedString::from(code_sig.get())))
+                .language(move || {
+                    let l = lang_sig.get();
+                    let t = l.trim();
+                    (!t.is_empty()).then(|| SharedString::from(t.to_string()))
+                })
+                .placeholder(Some(SharedString::from(
+                    store.tr("notebookCodeBodyPlaceholder"),
+                )))
+                .auto_focus(want_auto_focus)
+                .line_numbers(!is_mobile)
+                .soft_wrap(is_mobile)
+                .folding(!is_mobile)
+                .auto_close(true)
+                .auto_indent(true)
+                .active_line(true)
+                .indent_guides(true)
+                .scroll_beyond_last_line(nsh_base::EditorScrollBeyond::None)
+                .font_family(Some(SharedString::from(
+                    oarchat_theme::TideFontFamilies::MONO,
+                )))
+                .font_size(px(T::CAPTION))
+                .line_height(px(20.0))
+                .min_rows(Some(3))
+                .max_rows(Some(22))
+                .styles(ed_styles)
+                .w_full()
+                .on_focus(move |_: &()| {
+                    code_focused.set(true);
+                    nb.active_block_id.set(Some(bid_code_foc.clone()));
+                })
+                .on_blur(move |_: &()| {
+                    code_focused.set(false);
+                })
+                .on_selection_change(move |sels: &Vec<nsh_base::EditorSelection>| {
+                    let Some(primary) = sels.last() else {
+                        return;
+                    };
+                    let text = ed_ref
+                        .api::<nsh_base::EditorApi>()
+                        .map(|api| api.value())
+                        .unwrap_or_else(|| code_sig.get_untracked());
+                    let a = editor_position_to_utf16_offset(&text, primary.anchor);
+                    let h = editor_position_to_utf16_offset(&text, primary.head);
+                    let (start, end) = if a <= h { (a, h) } else { (h, a) };
+                    nb.record_selection(&bid_code_sel, start, end);
+                    if is_mobile {
+                        if end > start {
+                            nb.mobile_selection.set(Some(NotebookMobileSelectionState {
+                                note_id,
+                                block_id: bid_code_sel.clone(),
+                                start,
+                                end,
+                            }));
+                        } else {
+                            nb.mobile_selection.update(|cur| {
+                                if cur.as_ref().is_some_and(|c| c.block_id == bid_code_sel) {
+                                    *cur = None;
+                                }
+                            });
+                        }
+                    }
+                })
+                .on_change(move |val: &SharedString| {
+                    let s = val.to_string();
+                    code_sig.set(s.clone());
+                    nb.notes.update(|all| {
+                        if let Some(n) = all.iter_mut().find(|n| n.id == note_id)
+                            && let Some(NoteBlock::Code { code, .. }) =
+                                n.payload.blocks.iter_mut().find(|b| b.id() == bid_code_chg)
+                        {
+                            *code = s;
+                            n.updated_at = chrono::Utc::now();
+                        }
+                    });
+                    notebook_api::schedule_note_save(store, note_id);
+                });
+            if !store.viewport.get_untracked().is_touch {
+                code_ed = code_ed.on_context_menu(move |ev: &nsh_base::EditorContextMenuEvent| {
+                    nb_ctx::open_block_context_menu(
+                        store,
+                        note_id,
+                        &bid_code_ctx,
+                        ev.x.0,
+                        ev.y.0,
+                        false,
+                    );
+                });
+            }
+            let body_el = code_ed.into_element();
             let copy_hov = signal(false);
             let mut copy_btn = ui_pressable(&format!("nb-copy-code-{b_idx}"), move || {
                 copy_notebook_text(store, code_sig.get_untracked(), "toastCopiedClipboard");

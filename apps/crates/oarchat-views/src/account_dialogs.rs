@@ -82,7 +82,9 @@ fn icon_text_field_with_ref(
             on_change_extra(v);
         });
     if masked {
-        inp = inp.on_submit(move |_: &str| on_submit());
+        inp = inp
+            .auto_correct(false)
+            .on_submit(move |_: &str| on_submit());
     } else {
         let iref = input_ref.unwrap_or_else(element_ref);
         let composing = signal(false);

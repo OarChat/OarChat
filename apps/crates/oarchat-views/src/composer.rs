@@ -1840,7 +1840,7 @@ comp_fns! {
             },
         );
 
-        let ed = input().test_id("composer-source-input").element_ref(&iref).multiline(true)
+        let ed = input().test_id("composer-source-input").element_ref(&iref).multiline(true).auto_correct(false)
             .w_full().min_h(px([44.0, 34.0][is_compact as usize])).max_h(px([220.0, 148.0][is_compact as usize]))
             .bg(P::transparent()).font_family(TideFontFamilies::MONO)
             .text_size(px((body_size - 0.5).max(13.0))).line_height(px(body_lh)).text_color(P::ink())

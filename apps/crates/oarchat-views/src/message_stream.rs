@@ -3,7 +3,9 @@ use crate::state::{
     MessageQuoteItem, ReactionPickerAnchor, ThemePreference,
 };
 use crate::{icon_btn_press_wash, row_hover_wash};
-use nsh_base::text_view::{Block, CodeBlock, Document, PartStyle, TextViewStyles, text_view};
+use nsh_base::text_view::{
+    Block, CodeBlock, Document, Inline as TvInline, PartStyle, TextViewStyles, text_view,
+};
 use nsh_core::{
     element::{ElementRef, Style, StyleRefinement},
     geometry::relative,
@@ -5053,12 +5055,19 @@ ms_fns! {
                     p = p.child(pill);
                 }
                 InlineNode::Math(tex) => {
-                    let formatted = oarchat_markdown::format_latex_display(tex);
                     let raw_tip = tex.clone();
+                    let sz = (st.font_size * 0.96).max(12.0);
+                    let tv = text_view()
+                        .document(Some(Document::new(vec![Block::Paragraph {
+                            content: vec![TvInline::Math { tex: tex.clone() }],
+                            align: Default::default(),
+                        }])))
+                        .styles(oarchat_inline_math_text_view_styles(sz))
+                        .selectable(false);
                     let pill = view().test_id("md-inline-math").px(px(5.0)).py(px(0.5)).rounded(px(4.0))
                         .bg(P::subtle()).border_1().border_color(P::line())
                         .tooltip(oarchat_tooltip(move || SharedString::from(raw_tip.clone())))
-                        .child(text(formatted).italic().text_size(px((st.font_size * 0.96).max(12.0))).text_color(P::ink()));
+                        .child(tv);
                     p = p.child(pill);
                 }
                 InlineNode::Spoiler(inlines) => {
@@ -5556,10 +5565,9 @@ ms_fns! {
         })
     };
     fn render_math_block_card(s: ClientStore, mid: Uuid, m_idx: usize, tex: String, bsz: f32, allow_select: bool, hover_gate: Option<StreamHoverGate>) -> View => {
-        let formatted = oarchat_markdown::format_latex_display(&tex);
         let tc = s.viewport_flags_memo.get_untracked().is_touch_or_compact;
         let hov = signal(false);
-        let raw_cp = tex;
+        let raw_cp = tex.clone();
         let copy_btn = ui_pressable(&format!("md-math-copy-{mid}-{m_idx}"), move || {
             copy_with_toast(s, raw_cp.clone(), s.tr("toastCopiedLatex"));
         }).absolute().top(px(6.0)).right(px(6.0)).select_none()
@@ -5576,9 +5584,10 @@ ms_fns! {
           })
           .tooltip(oarchat_tooltip(SharedString::from(s.t("mathCopyLatex"))))
           .items_center().justify_center().child(tide_icon(I::Copy, 12.0, P::ink2()));
-        let formula = text(formatted).italic().text_size(px(bsz + 2.0)).line_height(px((bsz + 2.0) * 1.45))
-            .text_color(P::ink());
-        let formula = if allow_select { formula.select_text() } else { formula.select_none() };
+        let formula = text_view()
+            .document(Some(Document::new(vec![Block::Math { tex }])))
+            .styles(oarchat_math_block_text_view_styles(bsz + 2.0))
+            .selectable(allow_select);
         view().test_id(&format!("md-math-block-{mid}-{m_idx}")).relative().w_full().rounded(px(R::MD))
             .bg(P::subtle()).border_1().border_color(P::line()).overflow_hidden()
             .on_mouse_enter(move |_: &MouseEvent| {
@@ -5797,6 +5806,23 @@ ms_fns! {
         }
         STYLES.with(Clone::clone)
     };
+    fn oarchat_math_block_text_view_styles(sz: f32) -> TextViewStyles => {
+        let ps = |r: StyleRefinement| Some(PartStyle::from(Style::from(r)));
+        TextViewStyles {
+            root: ps(StyleRefinement::default().w_full().items_center().justify_center()),
+            math_block: ps(StyleRefinement::default().text_size(px(sz)).line_height(px(sz * 1.45)).text_color(P::ink()).bg(P::transparent()).p(px(0.0))),
+            ..TextViewStyles::default()
+        }
+    };
+    fn oarchat_inline_math_text_view_styles(sz: f32) -> TextViewStyles => {
+        let ps = |r: StyleRefinement| Some(PartStyle::from(Style::from(r)));
+        TextViewStyles {
+            root: ps(StyleRefinement::default().bg(P::transparent()).p(px(0.0))),
+            paragraph: ps(StyleRefinement::default().text_size(px(sz)).line_height(px(sz * 1.35)).text_color(P::ink()).p(px(0.0)).m(px(0.0))),
+            math: ps(StyleRefinement::default().text_size(px(sz)).text_color(P::ink()).bg(P::transparent()).p(px(0.0))),
+            ..TextViewStyles::default()
+        }
+    };
     fn pinned_code_text_view_styles() -> TextViewStyles => {
         thread_local! {
             static STYLES: TextViewStyles = {
@@ -5877,11 +5903,19 @@ ms_fns! {
                     p = p.child(pill);
                 }
                 InlineNode::Math(tex) => {
-                    let formatted = oarchat_markdown::format_latex_display(tex);
+                    let sz = (st.font_size * 0.94).max(11.5);
+                    let tv = text_view()
+                        .document(Some(Document::new(vec![Block::Paragraph {
+                            content: vec![TvInline::Math { tex: tex.clone() }],
+                            align: Default::default(),
+                        }])))
+                        .styles(oarchat_inline_math_text_view_styles(sz))
+                        .selectable(false);
                     let pill = view()
                         .px(px(4.5)).py(px(0.5)).rounded(px(4.0))
                         .bg(P::subtle()).border_1().border_color(P::line())
-                        .child(text(formatted).italic().text_size(px((st.font_size * 0.94).max(11.5))).text_color(P::ink()));
+                        .pointer_events(nsh_core::PointerEvents::None)
+                        .child(tv);
                     p = p.child(pill);
                 }
                 InlineNode::Spoiler(_) => {
@@ -6083,11 +6117,16 @@ ms_fns! {
                         rendered_blocks += 1;
                     }
                     MarkdownBlock::MathBlock(tex) => {
-                        let formatted = oarchat_markdown::format_latex_display(tex);
+                        let tv = text_view()
+                            .document(Some(Document::new(vec![Block::Math { tex: tex.clone() }])))
+                            .styles(oarchat_math_block_text_view_styles(body_size))
+                            .selectable(false);
                         col = col.child(
                             view().w_full().px(px(10.0)).py(px(6.0)).rounded(px(6.0))
                                 .bg(P::subtle()).border_1().border_color(P::line())
-                                .child(text(formatted).italic().text_size(px(body_size)).line_height(px(body_lh)).text_color(P::ink()).truncate()),
+                                .overflow_hidden()
+                                .pointer_events(nsh_core::PointerEvents::None)
+                                .child(tv),
                         );
                         rendered_blocks += 1;
                     }

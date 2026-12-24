@@ -1049,7 +1049,7 @@
   "nshRenameWsHint": "Enter a new workspace name",
   "nshRenameWsTitle": "Rename workspace",
   "nshRenderEngine": "Rendering engine",
-  "nshRenderEngineDesc": "100% Pure Rust longbridge/nsh v0.10.1 (Zero JS / Zero Flutter)",
+  "nshRenderEngineDesc": "100% Pure Rust longbridge/nsh v0.11.0 (Zero JS / Zero Flutter)",
   "nshRepliesArrow": "{count} replies →",
   "nshReplyCountLabel": "{count} replies",
   "nshResendVerifyCode": "Send / resend code",
@@ -3087,5 +3087,18 @@
   "notebookMdToolbarTable": "Table",
   "notebookSecurityUncopiedCloseBody": "This recovery code is only shown once. If you close now without saving it, you will not be able to view it again.",
   "notebookSecurityUncopiedCloseConfirm": "Close Anyway",
-  "notebookSecurityUncopiedCloseTitle": "Recovery code not copied"
+  "notebookSecurityUncopiedCloseTitle": "Recovery code not copied",
+  "settingsPrivacyScreenCaptureTitle": "Screen capture protection",
+  "settingsPrivacyScreenCaptureBody": "Hide the OarChat window from screenshots, recordings, and screen sharing (macOS & Windows). Notebook recovery keys and locked notes are always protected automatically.",
+  "settingsKeyboardCustomHint": "Click any shortcut pill to record a new key combination. Press Backspace to reset to default.",
+  "settingsKeyboardNewChannel": "Create channel",
+  "settingsKeyboardResetDefaults": "Reset defaults",
+  "settingsKeyboardRecordPlaceholder": "Press keys…",
+  "auditViewTimeline": "Timeline",
+  "auditViewTable": "Table",
+  "auditColTime": "Time",
+  "auditColActor": "Actor",
+  "auditColAction": "Action",
+  "auditColTarget": "Target",
+  "auditColIp": "IP"
 }
