@@ -1,11 +1,13 @@
 # OarChat V1.0 Self-Hosted Stack (2 containers: single Rust binary + PostgreSQL 16)
-# Production quick start (place behind a TLS reverse proxy such as Caddy/Nginx):
+# Fast start using the official multi-arch prebuilt image (linux/amd64 + linux/arm64):
 #   export JWT_SECRET=$(openssl rand -hex 32)
 #   export POSTGRES_PASSWORD=$(openssl rand -hex 24)  # URL-safe chars only (interpolated into DATABASE_URL)
 #   export APP_BASE_URL=https://chat.example.com
 #   export RESEND_API_KEY=re_xxxxxxxxx
 #   export MAIL_FROM="OarChat <noreply@mail.example.com>"
-#   docker compose up -d
+#   docker compose pull && docker compose up -d --no-build
+# Build from local source instead:
+#   docker compose up -d --build
 # Local development override (no TLS / no mail webhook required):
 #   APP_ENV=development APP_BASE_URL=http://127.0.0.1:8091 docker compose up -d
 # Save JWT_SECRET and POSTGRES_PASSWORD in your deployment environment (or .env, gitignored) for subsequent runs.
@@ -33,7 +35,10 @@ services:
 
   # Preserved from the pre-rebrand stack so `docker compose up -d` replaces the
   # existing container in place without port 8091 conflicts.
+  # Pulls the official multi-arch GHCR image by default (`docker compose pull && docker compose up -d --no-build`),
+  # while keeping `build:` so `docker compose up -d --build` compiles locally from source anytime.
   omachat:
+    image: ${OARCHAT_IMAGE:-ghcr.io/oarchat/oarchat:latest}
     build:
       context: .
       dockerfile: backend/Dockerfile

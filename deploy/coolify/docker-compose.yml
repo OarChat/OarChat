@@ -1,13 +1,15 @@
 # documentation: https://oarchat.com/docs/
-# slogan: 55 MB Pure Rust open-source Slack alternative — unlimited members, $0/seat, PostgreSQL 16 + Zero-Peek Ops Console.
-# category: communication
+# slogan: Open-source Slack alternative in Rust — unlimited members, $0/seat self-hosted, PostgreSQL 16 + Zero-Peek Ops Console.
+# category: messaging
 # tags: chat, slack, team-chat, rust, messaging, self-hosted, agplv3
 # port: 8091
 
 # Coolify One-Click Docker Compose Template for OarChat (AGPLv3 · $0 Forever)
+# Pulls the official multi-arch GHCR image (linux/amd64 + linux/arm64) in seconds with zero Rust compilation.
 #
 # How to deploy in Coolify (zero manual secrets required):
 #   1. New Resource -> Public Repository -> https://github.com/OarChat/OarChat
+#      (or paste this file directly via New Resource -> Docker Compose Empty)
 #   2. Build Pack: Docker Compose
 #   3. Docker Compose Location: /deploy/coolify/docker-compose.yml
 #   4. Assign an HTTPS domain (e.g. https://chat.example.com) in Coolify once ready.
@@ -23,9 +25,7 @@
 
 services:
   oarchat:
-    build:
-      context: ../..
-      dockerfile: backend/Dockerfile
+    image: ghcr.io/oarchat/oarchat:${OARCHAT_TAG:-latest}
     restart: unless-stopped
     depends_on:
       postgres:

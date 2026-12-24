@@ -34,6 +34,14 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     && ( [ ! -d backend/assets/web_client_dist ] || cp -R backend/assets/web_client_dist/. /usr/local/share/oarchat/web_client_dist/ )
 
 FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS runtime
+LABEL org.opencontainers.image.title="OarChat Server" \
+      org.opencontainers.image.description="Open-source Rust/Axum team chat server (AGPLv3, flat pricing / $0 self-hosted)" \
+      org.opencontainers.image.url="https://oarchat.com" \
+      org.opencontainers.image.documentation="https://oarchat.com/docs/" \
+      org.opencontainers.image.source="https://github.com/OarChat/OarChat" \
+      org.opencontainers.image.licenses="AGPL-3.0-only" \
+      org.opencontainers.image.vendor="OarChat"
+
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \

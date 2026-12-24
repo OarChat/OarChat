@@ -20,6 +20,12 @@ set -eu
 
 REPO_URL="${OARCHAT_REPO_URL:-https://github.com/OarChat/OarChat.git}"
 REPO_BRANCH="${OARCHAT_BRANCH:-main}"
+OARCHAT_IMAGE_EXPLICIT=0
+if [ -n "${OARCHAT_IMAGE:-}" ]; then
+  OARCHAT_IMAGE_EXPLICIT=1
+fi
+OARCHAT_IMAGE="${OARCHAT_IMAGE:-ghcr.io/oarchat/oarchat:latest}"
+BUILD_FROM_SOURCE="${OARCHAT_BUILD_FROM_SOURCE:-0}"
 INSTALL_DIR="${OARCHAT_DIR:-}"
 MODE="${OARCHAT_MODE:-}"
 DOMAIN="${OARCHAT_DOMAIN:-}"
@@ -81,6 +87,8 @@ Options:
   --admin-email <email>     Optional initial Ops Console owner email to bootstrap
   --admin-password <pass>   Optional initial Ops Console owner password (min 12 chars)
   --branch <name>           Git branch to clone (default: main)
+  --image <ref>             Prebuilt container image to pull (default: ghcr.io/oarchat/oarchat:latest)
+  --build-from-source       Build backend/Dockerfile locally instead of pulling the prebuilt GHCR image
   --skip-clone              Use existing repository inside --dir without git clone/pull
   --non-interactive         Fail instead of prompting if required values are missing
   --dry-run                 Generate .env / Caddyfile / override compose & validate config without starting containers
@@ -100,6 +108,8 @@ while [ $# -gt 0 ]; do
     --admin-password)   [ $# -ge 2 ] || die "--admin-password requires a value"; ADMIN_PASSWORD="$2"; shift 2 ;;
     --admin-name)       [ $# -ge 2 ] || die "--admin-name requires a value"; ADMIN_NAME="$2"; shift 2 ;;
     --branch)           [ $# -ge 2 ] || die "--branch requires a value"; REPO_BRANCH="$2"; shift 2 ;;
+    --image)            [ $# -ge 2 ] || die "--image requires a value"; OARCHAT_IMAGE="$2"; OARCHAT_IMAGE_EXPLICIT=1; shift 2 ;;
+    --build-from-source) BUILD_FROM_SOURCE=1; shift ;;
     --skip-clone)       SKIP_CLONE=1; shift ;;
     --non-interactive)  NON_INTERACTIVE=1; shift ;;
     --dry-run)          DRY_RUN=1; shift ;;
@@ -195,6 +205,22 @@ validate_domain() {
     *.*) return 0 ;;
     *)   return 1 ;;
   esac
+}
+
+validate_image_ref() {
+  _img="$1"
+  if [ -z "$_img" ]; then
+    return 1
+  fi
+  if [ "$(printf '%s\n' "$_img" | wc -l | tr -d '[:space:]')" != "1" ]; then
+    return 1
+  fi
+  case "$_img" in
+    *[!A-Za-z0-9._:@/-]*|-*)
+      return 1
+      ;;
+  esac
+  return 0
 }
 
 is_placeholder_secret() {
@@ -342,6 +368,12 @@ EXISTING_PG_PW="$(read_existing_env "$ENV_FILE" "POSTGRES_PASSWORD")"
 EXISTING_JWT="$(read_existing_env "$ENV_FILE" "JWT_SECRET")"
 EXISTING_RESEND="$(read_existing_env "$ENV_FILE" "RESEND_API_KEY")"
 EXISTING_MAIL_FROM="$(read_existing_env "$ENV_FILE" "MAIL_FROM")"
+EXISTING_IMAGE="$(read_existing_env "$ENV_FILE" "OARCHAT_IMAGE")"
+
+if [ "$OARCHAT_IMAGE_EXPLICIT" = "0" ] && [ -n "$EXISTING_IMAGE" ]; then
+  OARCHAT_IMAGE="$EXISTING_IMAGE"
+fi
+validate_image_ref "$OARCHAT_IMAGE" || die "Invalid --image reference: '$OARCHAT_IMAGE' (allowed characters: A-Z a-z 0-9 . _ : @ / -)"
 
 if is_placeholder_secret "$EXISTING_PG_PW"; then
   EXISTING_PG_PW=""
@@ -394,6 +426,7 @@ cat > "$ENV_FILE" <<EOF
 APP_ENV=$APP_ENV
 OARCHAT_SELF_HOSTED=true
 DB_MANAGED_CONFIG=true
+OARCHAT_IMAGE=$OARCHAT_IMAGE
 
 POSTGRES_USER=omachat
 POSTGRES_PASSWORD=$POSTGRES_PASSWORD
@@ -498,8 +531,19 @@ if [ "$DRY_RUN" = "1" ]; then
   exit 0
 fi
 
-info "Building and starting OarChat containers (first Rust build takes ~2-4 minutes)..."
-docker compose up -d --build
+if [ "$BUILD_FROM_SOURCE" = "1" ]; then
+  info "Building and starting OarChat containers from source (first Rust build takes ~2-4 minutes)..."
+  docker compose up -d --build
+else
+  info "Pulling prebuilt multi-arch OarChat image ($OARCHAT_IMAGE)..."
+  if docker compose pull omachat; then
+    ok "Prebuilt image pulled — starting OarChat without local Rust compilation."
+    docker compose up -d --no-build
+  else
+    warn "Prebuilt image pull failed for $OARCHAT_IMAGE; falling back to local source build (~2-4 minutes)..."
+    docker compose up -d --build
+  fi
+fi
 
 info "Waiting for OarChat readiness probe (/readyz)..."
 _ready=0
@@ -557,6 +601,7 @@ fi
 
 printf '%sUseful commands:%s\n' "$C_BOLD" "$C_RESET"
 printf '  Logs    : cd %s && docker compose logs -f\n' "$INSTALL_DIR"
-printf '  Upgrade : cd %s && git pull && docker compose up -d --build\n' "$INSTALL_DIR"
+printf '  Upgrade : cd %s && docker compose pull && docker compose up -d --no-build\n' "$INSTALL_DIR"
+printf '  Build   : cd %s && git pull && docker compose up -d --build  (source-build alternative)\n' "$INSTALL_DIR"
 printf '  Backup  : cd %s && docker compose exec -T postgres pg_dump -U omachat omachat > backup.sql\n' "$INSTALL_DIR"
 printf '  Docs    : https://oarchat.com/docs/\n\n'
