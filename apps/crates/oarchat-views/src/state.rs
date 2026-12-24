@@ -123,6 +123,7 @@ pub struct ComposerUploadItem {
     pub name: String,
     pub mime: String,
     pub size_bytes: u64,
+    pub uploaded_bytes: u64,
     pub phase: ComposerUploadPhase,
     pub progress_pct: Option<u8>,
     pub preview_uri: Option<SharedString>,
@@ -147,6 +148,7 @@ impl PartialEq for ComposerUploadItem {
             && self.name == other.name
             && self.mime == other.mime
             && self.size_bytes == other.size_bytes
+            && self.uploaded_bytes == other.uploaded_bytes
             && self.phase == other.phase
             && self.progress_pct == other.progress_pct
             && self.preview_uri == other.preview_uri
@@ -156,6 +158,40 @@ impl PartialEq for ComposerUploadItem {
 }
 
 impl Eq for ComposerUploadItem {}
+
+/// Per-channel or per-thread stashed composer attachment & active-upload draft
+/// preserved across channel/thread switches so background uploads continue smoothly.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChannelAttachmentDraft {
+    pub channel_id: Uuid,
+    pub pending_attachments: Vec<AttachmentItem>,
+    pub upload_items: Vec<ComposerUploadItem>,
+    pub uploading_files: Vec<(Uuid, String)>,
+}
+
+impl ChannelAttachmentDraft {
+    pub fn is_empty(&self) -> bool {
+        self.pending_attachments.is_empty()
+            && self.upload_items.is_empty()
+            && self.uploading_files.is_empty()
+    }
+}
+
+/// Compact summary rendered in desktop sidebar & mobile channel/DM rows for
+/// background uploads or staged attachments.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ChannelAttachmentBadgeSummary {
+    pub active_uploads: usize,
+    pub avg_progress_pct: u8,
+    pub ready_count: usize,
+    pub failed_count: usize,
+}
+
+impl ChannelAttachmentBadgeSummary {
+    pub fn is_empty(self) -> bool {
+        self.active_uploads == 0 && self.ready_count == 0 && self.failed_count == 0
+    }
+}
 pub fn is_local_placeholder_category_id(id: Uuid) -> bool {
     id == LOCAL_DEFAULT_CHANNELS_CATEGORY_ID || id == LOCAL_DEFAULT_DIRECT_CATEGORY_ID
 }
@@ -208,6 +244,7 @@ define_types! {
         PendingPostAuthAction {
             CreateWorkspace,
             OpenBilling { checkout: Option<String> },
+            VerifyEmail { token: String },
         }
         OrphanFileDeleteStatus { Pending, Retrying, Failed }
         ComposerEditorAction {
@@ -434,11 +471,12 @@ define_types! {
             participant_names: Vec<String>,
         }
         MessageQuoteItem { message_id: Uuid, sender_id: Option<Uuid>, sender_name: String, text: String, attachment_count: u32 }
+        MessageEditSnapshot { body: String, edited: bool, edited_at: Option<DateTime<Utc>> }
         ChatMessageItem {
             id: Uuid, client_key: Option<Uuid>, seq: i64, channel_id: Uuid, parent_id: Option<Uuid>, sender_id: Option<Uuid>,
             sender_name: String, sender_title: Option<String>, sender_avatar_url: Option<String>,
             is_webhook: bool, reply_to: Option<MessageQuoteItem>, body: String, created_at: DateTime<Utc>,
-            date_group: String, edited: bool, pinned: bool, saved: bool, pending_outbox: bool,
+            date_group: String, edited: bool, edited_at: Option<DateTime<Utc>>, pinned: bool, saved: bool, pending_outbox: bool,
             reply_count: u32, reactions: Vec<ReactionItem>, attachments: Vec<AttachmentItem>,
         }
         MemberItem {
@@ -592,6 +630,20 @@ pub struct DesktopUnreadConversation {
     pub mention_count: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InstallBlockedReason {
+    #[default]
+    None,
+    /// Running from a read-only disk image (`/Volumes/...`) or macOS App Translocation.
+    ReadOnlyVolume,
+    /// Installation directory is not writable by the current user (e.g. non-admin `/Applications` or `/usr`).
+    PermissionDenied,
+    /// Unpackaged development run or missing pinned Ed25519 signing key.
+    UnsignedOrDev,
+    /// iOS App Store update (redirect to App Store listing per Apple platform guidelines).
+    MobileAppStore,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DesktopUpdateInfo {
     pub version: String,
@@ -604,6 +656,7 @@ pub struct DesktopUpdateInfo {
     pub is_delta: bool,
     pub download_size: Option<u64>,
     pub platform_label: String,
+    pub blocked_reason: InstallBlockedReason,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -1132,7 +1185,7 @@ compact_items! {
             Self {
                 id, client_key: None, seq: 0, channel_id, parent_id: None, sender_id, sender_name: sender_name.into(), sender_title: None,
                 sender_avatar_url: None, is_webhook: false, reply_to: None, body: body.into(), created_at, date_group: date_group.into(),
-                edited: false, pinned: false, saved: false, pending_outbox: false, reply_count: 0, reactions: Vec::new(), attachments: Vec::new(),
+                edited: false, edited_at: None, pinned: false, saved: false, pending_outbox: false, reply_count: 0, reactions: Vec::new(), attachments: Vec::new(),
             }
         }
         #[inline]
@@ -1604,7 +1657,7 @@ define_client_store! {
         composer_editor_action: Option<(u64, ComposerEditorAction)>, composer_editor_action_seq: u64,
         composer_selected_text: String, join_invite_code_input: String, maintenance_banner: Option<String>,
         history_loading: bool, history_load_error: bool, history_more_confirmed: bool,
-        first_unread_message_id: Option<Uuid>, unread_below_count: u32,
+        first_unread_message_id: Option<Uuid>, pending_unread_read_seq: Option<(Uuid, i64)>, unread_below_count: u32,
         composer_selection: (usize, usize), composer_drag_hover: bool,
         avatar_crop_bytes: Option<(String, String, Vec<u8>)>, avatar_crop_dims: Option<(u32, u32)>, avatar_crop_preview_uri: Option<SharedString>,
         avatar_crop_pan_x: f32, avatar_crop_pan_y: f32, avatar_crop_rotation_turns: i32,
@@ -1630,11 +1683,13 @@ define_client_store! {
         auth_email: String, auth_password: String, auth_password_confirm: String, auth_show_password: bool,
         auth_show_password_confirm: bool, auth_display_name: String, auth_register_code: String,
         auth_register_sending_code: bool, auth_register_cooldown_secs: u32, auth_register_cooldown_gen: u64,
-        auth_reset_token: String, auth_handoff_input: String, auth_status_banner: Option<String>,
+        auth_reset_token: String, auth_status_banner: Option<String>,
         auth_status_banner_is_error: bool, auth_status_banner_go_signin: bool,
         forgot_reset_sending: bool, forgot_reset_busy: bool,
         forgot_reset_cooldown_secs: u32, forgot_reset_cooldown_gen: u64,
+        forgot_reset_cooldown_email: String, forgot_reset_req_seq: u64,
         forgot_reset_feedback: Option<(String, bool)>, forgot_reset_go_register: bool,
+        forgot_reset_confirm_pw: String, forgot_reset_show_pw: bool, forgot_reset_show_confirm: bool,
         pending_unauth_auth_stage: Option<AuthStage>,
         pending_post_auth_action: Option<PendingPostAuthAction>,
         channel_categories: Vec<ChannelCategoryItem>, channel_directory: Vec<ChannelItem>,
@@ -1645,6 +1700,8 @@ define_client_store! {
         composer_draft: String, composer_composing: bool, composer_popup_open: bool, composer_mentions: Vec<DraftMention>,
         formatting_bar_open: bool, pending_attachments: Vec<AttachmentItem>, uploading_files: Vec<(Uuid, String)>,
         upload_items: Vec<ComposerUploadItem>,
+        channel_attachment_drafts: HashMap<Uuid, ChannelAttachmentDraft>,
+        thread_attachment_drafts: HashMap<Uuid, ChannelAttachmentDraft>,
         thread_reply_draft: String, thread_composing: bool, thread_pending_attachments: Vec<AttachmentItem>,
         thread_upload_items: Vec<ComposerUploadItem>, thread_formatting_bar_open: bool,
         thread_emoji_open: bool, emoji_picker_for_thread: bool,
@@ -1656,7 +1713,7 @@ define_client_store! {
         current_user_status_expires_at: Option<DateTime<Utc>>,
         pending_email_verify_refresh: bool, reopen_change_password_after_verify: bool,
         email_verify_cooldown_secs: u32, email_verify_cooldown_gen: u64,
-        email_verify_busy: bool, email_verify_feedback: Option<(String, bool)>,
+        email_verify_busy: bool, email_verify_req_seq: u64, email_verify_feedback: Option<(String, bool)>,
         new_channel_name: String, new_channel_topic: String, new_channel_private: bool,
         new_channel_category_id: Option<Uuid>, invite_email_input: String, invite_email_chips: Vec<String>,
         invite_email_note_input: String, invite_email_banner: Option<(String, bool)>,
@@ -1687,6 +1744,7 @@ define_client_store! {
         desktop_update_beta_available: bool,
         desktop_update_signed_configured: bool,
         desktop_update_check_seq: u64,
+        desktop_update_last_checked_at: Option<DateTime<Utc>>,
         session_restore_retry_actions_visible: bool,
     }
     sig_true {
@@ -1729,7 +1787,7 @@ define_client_store! {
         pub jump_context_req_seq: u64,
         pub message_edit_seq: u64,
         pub message_edit_versions: HashMap<Uuid, u64>,
-        pub message_edit_confirmed_base: HashMap<Uuid, (u64, String, bool, bool)>,
+        pub message_edit_confirmed_base: HashMap<Uuid, (u64, MessageEditSnapshot, bool)>,
         pub message_edit_last_confirmed_ver: HashMap<Uuid, u64>,
         pub channel_read_sync: HashMap<Uuid, ChannelReadSyncState>,
         pub pin_mut_seq: u64, pub pin_sync: HashMap<Uuid, PinSyncState>,
@@ -1738,6 +1796,7 @@ define_client_store! {
         pub orphan_file_delete_queue: VecDeque<Uuid>,
         pub orphan_file_delete_draining: bool,
         pub active_upload_remote_files: HashMap<Uuid, (Uuid, u64)>,
+        pub active_upload_cancels: HashMap<Uuid, std::sync::Arc<std::sync::atomic::AtomicBool>>,
         pub dm_consent_gen: u64, pub dm_consent_inflight: bool, pub dm_consent_inflight_sgen: Option<u64>,
         pub dm_consent_desired: Option<bool>, pub dm_consent_confirmed: Option<bool>,
         pub file_url_inflight: HashSet<(Uuid, MediaVariant)>, pub media_active_count: usize,
@@ -1834,6 +1893,7 @@ define_client_store! {
         pub command_category: Signal<SearchCategory> = signal(SearchCategory::All),
         pub overlay: Signal<Option<ActiveOverlay>> = c.overlay_sig,
         pub auth_register_step: Signal<u8> = signal(1),
+        pub forgot_reset_step: Signal<u8> = signal(1),
         pub workspaces: Signal<Vec<WorkspaceItem>> = signal(c.seed.workspaces),
         pub active_workspace_id: Signal<Uuid> = signal(c.seed.ws_id),
         pub channels: Signal<Vec<ChannelItem>> = c.channels_sig,
@@ -2758,9 +2818,32 @@ impl_store_inlines! {
     }
     pub fn active_channel(self) -> Option<ChannelItem> { let id = self.active_channel_id.get(); self.channels.with(|chs| chs.iter().find(|c| c.id == id).cloned()) }
     pub fn active_workspace(self) -> Option<WorkspaceItem> { let id = self.active_workspace_id.get(); self.workspaces.with(|ws| ws.iter().find(|w| w.id == id).cloned()) }
+    pub(crate) fn register_upload_cancel_flag(
+        self,
+        upload_id: Uuid,
+    ) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.active_upload_cancels.with(|m| {
+            m.insert(upload_id, std::sync::Arc::clone(&flag));
+        });
+        flag
+    }
+    pub(crate) fn trigger_upload_cancel(self, upload_id: Uuid) {
+        if let Some(flag) = self.active_upload_cancels.with(|m| m.remove(&upload_id)) {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        crate::live_api_ext::abort_web_upload_if_active(upload_id);
+    }
+    pub(crate) fn clear_upload_cancel_flag(self, upload_id: Uuid) {
+        self.active_upload_cancels.with(|m| {
+            m.remove(&upload_id);
+        });
+        crate::live_api_ext::clear_web_upload_handle(upload_id);
+    }
     fn release_upload_item_previews(self, scope: ComposerScope, cancel_remote_orphans: bool) {
         let items = self.upload_items_signal(scope).get_untracked();
         for item in items {
+            self.trigger_upload_cancel(item.id);
             if let Some(ref uri) = item.preview_uri {
                 revoke_blob_url_if_needed(uri.as_str());
             }
@@ -2769,6 +2852,524 @@ impl_store_inlines! {
             {
                 crate::live_api_ext::schedule_orphan_file_delete(self, fid, sgen);
             }
+        }
+        if scope == ComposerScope::Main {
+            let legacy_ids: Vec<Uuid> = self.uploading_files.with_untracked(|u| u.iter().map(|(id, _)| *id).collect());
+            for id in legacy_ids {
+                self.trigger_upload_cancel(id);
+            }
+        }
+    }
+    fn release_draft_previews_and_orphans(self, draft: ChannelAttachmentDraft, cancel_remote_orphans: bool) {
+        if cancel_remote_orphans && self.is_live_connected_untracked() && !draft.pending_attachments.is_empty() {
+            let sgen = crate::local_cache::current_session_generation();
+            for att in draft.pending_attachments {
+                crate::live_api_ext::schedule_orphan_file_delete(self, att.id, sgen);
+            }
+        }
+        for item in draft.upload_items {
+            self.trigger_upload_cancel(item.id);
+            if let Some(ref uri) = item.preview_uri {
+                revoke_blob_url_if_needed(uri.as_str());
+            }
+            if cancel_remote_orphans
+                && let Some((fid, sgen)) = self.active_upload_remote_files.with(|m| m.remove(&item.id))
+            {
+                crate::live_api_ext::schedule_orphan_file_delete(self, fid, sgen);
+            }
+        }
+        for (id, _) in draft.uploading_files {
+            self.trigger_upload_cancel(id);
+            if cancel_remote_orphans
+                && let Some((fid, sgen)) = self.active_upload_remote_files.with(|m| m.remove(&id))
+            {
+                crate::live_api_ext::schedule_orphan_file_delete(self, fid, sgen);
+            }
+        }
+    }
+    pub(crate) fn stash_active_channel_attachments(self, channel_id: Uuid) {
+        let pending = self.pending_attachments.get_untracked();
+        let uploads = self.upload_items.get_untracked();
+        let legacy = self.uploading_files.get_untracked();
+        let draft = ChannelAttachmentDraft {
+            channel_id,
+            pending_attachments: pending,
+            upload_items: uploads,
+            uploading_files: legacy,
+        };
+        batch(|| {
+            if !self.pending_attachments.with_untracked(Vec::is_empty) {
+                self.pending_attachments.set(Vec::new());
+            }
+            if !self.upload_items.with_untracked(Vec::is_empty) {
+                self.upload_items.set(Vec::new());
+            }
+            if !self.uploading_files.with_untracked(Vec::is_empty) {
+                self.uploading_files.set(Vec::new());
+            }
+            if !channel_id.is_nil() {
+                if draft.is_empty() {
+                    if self.channel_attachment_drafts.with_untracked(|m| m.contains_key(&channel_id)) {
+                        self.channel_attachment_drafts.update(|m| { m.remove(&channel_id); });
+                    }
+                } else {
+                    self.channel_attachment_drafts.update(|m| { m.insert(channel_id, draft); });
+                }
+            } else if !draft.is_empty() {
+                self.release_draft_previews_and_orphans(draft, true);
+            }
+        });
+    }
+    pub(crate) fn restore_channel_attachments(self, channel_id: Uuid) {
+        let mut restored = None;
+        if !channel_id.is_nil()
+            && self.channel_attachment_drafts.with_untracked(|m| m.contains_key(&channel_id))
+        {
+            self.channel_attachment_drafts.update(|m| {
+                restored = m.remove(&channel_id);
+            });
+        }
+        let draft = restored.unwrap_or_default();
+        batch(|| {
+            self.pending_attachments.set(draft.pending_attachments);
+            self.upload_items.set(draft.upload_items);
+            self.uploading_files.set(draft.uploading_files);
+        });
+    }
+    pub(crate) fn stash_active_thread_attachments(self, root_id: Option<Uuid>) {
+        let pending = self.thread_pending_attachments.get_untracked();
+        let uploads = self.thread_upload_items.get_untracked();
+        let ch_id = root_id
+            .and_then(|rid| {
+                self.messages
+                    .with_untracked(|all| all.iter().find(|m| m.id == rid).map(|m| m.channel_id))
+                    .or_else(|| {
+                        self.threads_list
+                            .with_untracked(|tl| tl.iter().find(|m| m.id == rid).map(|m| m.channel_id))
+                    })
+            })
+            .unwrap_or_else(|| self.active_channel_id.get_untracked());
+        let draft = ChannelAttachmentDraft {
+            channel_id: ch_id,
+            pending_attachments: pending,
+            upload_items: uploads,
+            uploading_files: Vec::new(),
+        };
+        batch(|| {
+            if !self.thread_pending_attachments.with_untracked(Vec::is_empty) {
+                self.thread_pending_attachments.set(Vec::new());
+            }
+            if !self.thread_upload_items.with_untracked(Vec::is_empty) {
+                self.thread_upload_items.set(Vec::new());
+            }
+            if let Some(rid) = root_id.filter(|id| !id.is_nil()) {
+                if draft.is_empty() {
+                    if self.thread_attachment_drafts.with_untracked(|m| m.contains_key(&rid)) {
+                        self.thread_attachment_drafts.update(|m| { m.remove(&rid); });
+                    }
+                } else {
+                    self.thread_attachment_drafts.update(|m| { m.insert(rid, draft); });
+                }
+            } else if !draft.is_empty() {
+                self.release_draft_previews_and_orphans(draft, true);
+            }
+        });
+    }
+    pub(crate) fn restore_thread_attachments(self, root_id: Uuid) {
+        let mut restored = None;
+        if !root_id.is_nil()
+            && self.thread_attachment_drafts.with_untracked(|m| m.contains_key(&root_id))
+        {
+            self.thread_attachment_drafts.update(|m| {
+                restored = m.remove(&root_id);
+            });
+        }
+        let draft = restored.unwrap_or_default();
+        batch(|| {
+            self.thread_pending_attachments.set(draft.pending_attachments);
+            self.thread_upload_items.set(draft.upload_items);
+        });
+    }
+    pub(crate) fn discard_stashed_channel_attachments(self, channel_id: Uuid) {
+        let mut removed = Vec::new();
+        if self.channel_attachment_drafts.with_untracked(|m| m.contains_key(&channel_id)) {
+            self.channel_attachment_drafts.update(|m| {
+                if let Some(d) = m.remove(&channel_id) {
+                    removed.push(d);
+                }
+            });
+        }
+        if self
+            .thread_attachment_drafts
+            .with_untracked(|m| m.values().any(|d| d.channel_id == channel_id))
+        {
+            self.thread_attachment_drafts.update(|m| {
+                let stale_roots: Vec<Uuid> = m
+                    .iter()
+                    .filter(|(_, d)| d.channel_id == channel_id)
+                    .map(|(rid, _)| *rid)
+                    .collect();
+                for rid in stale_roots {
+                    if let Some(d) = m.remove(&rid) {
+                        removed.push(d);
+                    }
+                }
+            });
+        }
+        for draft in removed {
+            self.release_draft_previews_and_orphans(draft, true);
+        }
+    }
+    pub(crate) fn discard_stashed_thread_attachments_for_channel_or_roots(
+        self,
+        channel_id: Option<Uuid>,
+        root_ids: &HashSet<Uuid>,
+    ) {
+        if channel_id.is_none() && root_ids.is_empty() {
+            return;
+        }
+        let mut removed = Vec::new();
+        let has_match = self.thread_attachment_drafts.with_untracked(|m| {
+            m.iter().any(|(rid, d)| {
+                root_ids.contains(rid) || channel_id.is_some_and(|cid| d.channel_id == cid)
+            })
+        });
+        if has_match {
+            self.thread_attachment_drafts.update(|m| {
+                let keys: Vec<Uuid> = m
+                    .iter()
+                    .filter(|(rid, d)| {
+                        root_ids.contains(rid)
+                            || channel_id.is_some_and(|cid| d.channel_id == cid)
+                    })
+                    .map(|(rid, _)| *rid)
+                    .collect();
+                for id in keys {
+                    if let Some(d) = m.remove(&id) {
+                        removed.push(d);
+                    }
+                }
+            });
+        }
+        for draft in removed {
+            self.release_draft_previews_and_orphans(draft, true);
+        }
+    }
+    pub(crate) fn discard_stashed_thread_attachments_for_roots(self, root_ids: &HashSet<Uuid>) {
+        self.discard_stashed_thread_attachments_for_channel_or_roots(None, root_ids);
+    }
+    pub(crate) fn discard_all_stashed_attachment_drafts(self, cancel_remote_orphans: bool) {
+        let mut drafts = Vec::new();
+        if !self.channel_attachment_drafts.with_untracked(HashMap::is_empty) {
+            self.channel_attachment_drafts.update(|m| {
+                drafts.extend(m.drain().map(|(_, d)| d));
+            });
+        }
+        if !self.thread_attachment_drafts.with_untracked(HashMap::is_empty) {
+            self.thread_attachment_drafts.update(|m| {
+                drafts.extend(m.drain().map(|(_, d)| d));
+            });
+        }
+        for draft in drafts {
+            self.release_draft_previews_and_orphans(draft, cancel_remote_orphans);
+        }
+        let remaining_flags: Vec<_> = self.active_upload_cancels.with(|m| m.drain().map(|(_, f)| f).collect());
+        for flag in remaining_flags {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        crate::live_api_ext::abort_all_web_uploads();
+    }
+    pub(crate) fn is_upload_target_displayed_untracked(
+        self,
+        scope: ComposerScope,
+        channel_id: Uuid,
+        thread_root_id: Option<Uuid>,
+    ) -> bool {
+        match scope {
+            ComposerScope::Main => self.active_channel_id.get_untracked() == channel_id,
+            ComposerScope::Thread => self.active_thread_root_id.get_untracked() == thread_root_id,
+        }
+    }
+    pub(crate) fn has_active_upload_for_target(
+        self,
+        scope: ComposerScope,
+        channel_id: Uuid,
+        thread_root_id: Option<Uuid>,
+        upload_id: Uuid,
+    ) -> bool {
+        if self.is_upload_target_displayed_untracked(scope, channel_id, thread_root_id) {
+            return self
+                .upload_items_signal(scope)
+                .with_untracked(|list| list.iter().any(|u| u.id == upload_id && u.is_active()));
+        }
+        match scope {
+            ComposerScope::Main => self.channel_attachment_drafts.with_untracked(|m| {
+                m.get(&channel_id)
+                    .is_some_and(|d| d.upload_items.iter().any(|u| u.id == upload_id && u.is_active()))
+            }),
+            ComposerScope::Thread => thread_root_id.is_some_and(|rid| {
+                self.thread_attachment_drafts.with_untracked(|m| {
+                    m.get(&rid)
+                        .is_some_and(|d| d.upload_items.iter().any(|u| u.id == upload_id && u.is_active()))
+                })
+            }),
+        }
+    }
+    pub(crate) fn update_upload_item_for_target(
+        self,
+        scope: ComposerScope,
+        channel_id: Uuid,
+        thread_root_id: Option<Uuid>,
+        upload_id: Uuid,
+        f: impl FnOnce(&mut ComposerUploadItem),
+    ) -> bool {
+        if self.is_upload_target_displayed_untracked(scope, channel_id, thread_root_id) {
+            let sig = self.upload_items_signal(scope);
+            let mut updated = false;
+            if sig.with_untracked(|list| list.iter().any(|u| u.id == upload_id)) {
+                sig.update(|list| {
+                    if let Some(item) = list.iter_mut().find(|u| u.id == upload_id) {
+                        f(item);
+                        updated = true;
+                    }
+                });
+            }
+            return updated;
+        }
+        match scope {
+            ComposerScope::Main => {
+                let mut updated = false;
+                if self.channel_attachment_drafts.with_untracked(|m| {
+                    m.get(&channel_id)
+                        .is_some_and(|d| d.upload_items.iter().any(|u| u.id == upload_id))
+                }) {
+                    self.channel_attachment_drafts.update(|m| {
+                        if let Some(draft) = m.get_mut(&channel_id)
+                            && let Some(item) = draft.upload_items.iter_mut().find(|u| u.id == upload_id)
+                        {
+                            f(item);
+                            updated = true;
+                        }
+                    });
+                }
+                updated
+            }
+            ComposerScope::Thread => {
+                let Some(rid) = thread_root_id else { return false };
+                let mut updated = false;
+                if self.thread_attachment_drafts.with_untracked(|m| {
+                    m.get(&rid)
+                        .is_some_and(|d| d.upload_items.iter().any(|u| u.id == upload_id))
+                }) {
+                    self.thread_attachment_drafts.update(|m| {
+                        if let Some(draft) = m.get_mut(&rid)
+                            && let Some(item) = draft.upload_items.iter_mut().find(|u| u.id == upload_id)
+                        {
+                            f(item);
+                            updated = true;
+                        }
+                    });
+                }
+                updated
+            }
+        }
+    }
+    pub(crate) fn complete_upload_for_target(
+        self,
+        scope: ComposerScope,
+        channel_id: Uuid,
+        thread_root_id: Option<Uuid>,
+        upload_id: Uuid,
+        att: AttachmentItem,
+    ) -> bool {
+        if !self.has_active_upload_for_target(scope, channel_id, thread_root_id, upload_id) {
+            return false;
+        }
+        if self.is_upload_target_displayed_untracked(scope, channel_id, thread_root_id) {
+            let items_sig = self.upload_items_signal(scope);
+            let pending_sig = self.pending_attachments_signal(scope);
+            batch(|| {
+                retain_vec_if(items_sig, |u| u.id != upload_id);
+                if scope == ComposerScope::Main {
+                    retain_vec_if(self.uploading_files, |(id, _)| *id != upload_id);
+                }
+                pending_sig.update(|l| l.push(att));
+            });
+            return true;
+        }
+        match scope {
+            ComposerScope::Main => {
+                let mut completed = false;
+                self.channel_attachment_drafts.update(|m| {
+                    if let Some(draft) = m.get_mut(&channel_id)
+                        && draft.upload_items.iter().any(|u| u.id == upload_id && u.is_active())
+                    {
+                        draft.upload_items.retain(|u| u.id != upload_id);
+                        draft.uploading_files.retain(|(id, _)| *id != upload_id);
+                        draft.pending_attachments.push(att);
+                        completed = true;
+                    }
+                });
+                completed
+            }
+            ComposerScope::Thread => {
+                let Some(rid) = thread_root_id else { return false };
+                let mut completed = false;
+                self.thread_attachment_drafts.update(|m| {
+                    if let Some(draft) = m.get_mut(&rid)
+                        && draft.upload_items.iter().any(|u| u.id == upload_id && u.is_active())
+                    {
+                        draft.upload_items.retain(|u| u.id != upload_id);
+                        draft.pending_attachments.push(att);
+                        completed = true;
+                    }
+                });
+                completed
+            }
+        }
+    }
+    pub(crate) fn fail_upload_for_target(
+        self,
+        scope: ComposerScope,
+        channel_id: Uuid,
+        thread_root_id: Option<Uuid>,
+        upload_id: Uuid,
+        err_msg: String,
+        retry_buf: Option<std::sync::Arc<Vec<u8>>>,
+    ) -> bool {
+        if self.is_upload_target_displayed_untracked(scope, channel_id, thread_root_id) {
+            let items_sig = self.upload_items_signal(scope);
+            let mut failed = false;
+            batch(|| {
+                if scope == ComposerScope::Main {
+                    retain_vec_if(self.uploading_files, |(id, _)| *id != upload_id);
+                }
+                if items_sig.with_untracked(|list| list.iter().any(|u| u.id == upload_id)) {
+                    items_sig.update(|list| {
+                        if let Some(item) = list.iter_mut().find(|u| u.id == upload_id) {
+                            item.phase = ComposerUploadPhase::Failed;
+                            item.progress_pct = None;
+                            item.uploaded_bytes = 0;
+                            item.error_text = Some(err_msg);
+                            item.retry_bytes = retry_buf;
+                            failed = true;
+                        }
+                    });
+                }
+            });
+            return failed;
+        }
+        match scope {
+            ComposerScope::Main => {
+                let mut failed = false;
+                self.channel_attachment_drafts.update(|m| {
+                    if let Some(draft) = m.get_mut(&channel_id) {
+                        draft.uploading_files.retain(|(id, _)| *id != upload_id);
+                        if let Some(item) = draft.upload_items.iter_mut().find(|u| u.id == upload_id) {
+                            item.phase = ComposerUploadPhase::Failed;
+                            item.progress_pct = None;
+                            item.uploaded_bytes = 0;
+                            item.error_text = Some(err_msg);
+                            item.retry_bytes = retry_buf;
+                            failed = true;
+                        }
+                    }
+                });
+                failed
+            }
+            ComposerScope::Thread => {
+                let Some(rid) = thread_root_id else { return false };
+                let mut failed = false;
+                self.thread_attachment_drafts.update(|m| {
+                    if let Some(draft) = m.get_mut(&rid)
+                        && let Some(item) = draft.upload_items.iter_mut().find(|u| u.id == upload_id)
+                    {
+                        item.phase = ComposerUploadPhase::Failed;
+                        item.progress_pct = None;
+                        item.uploaded_bytes = 0;
+                        item.error_text = Some(err_msg);
+                        item.retry_bytes = retry_buf;
+                        failed = true;
+                    }
+                });
+                failed
+            }
+        }
+    }
+    pub(crate) fn remove_legacy_uploading_file_for_target(self, channel_id: Uuid, upload_id: Uuid) {
+        if self.active_channel_id.get_untracked() == channel_id {
+            retain_vec_if(self.uploading_files, |(id, _)| *id != upload_id);
+        } else if self.channel_attachment_drafts.with_untracked(|m| {
+            m.get(&channel_id)
+                .is_some_and(|d| d.uploading_files.iter().any(|(id, _)| *id == upload_id))
+        }) {
+            self.channel_attachment_drafts.update(|m| {
+                if let Some(draft) = m.get_mut(&channel_id) {
+                    draft.uploading_files.retain(|(id, _)| *id != upload_id);
+                }
+            });
+        }
+    }
+    pub fn channel_attachment_badge_summary(self, channel_id: Uuid) -> ChannelAttachmentBadgeSummary {
+        let summarize = |pending: &[AttachmentItem], uploads: &[ComposerUploadItem], legacy: &[(Uuid, String)]| {
+            let mut active_uploads = 0usize;
+            let mut weighted_num: u128 = 0;
+            let mut weighted_den: u128 = 0;
+            let mut plain_sum = 0u64;
+            let mut legacy_extra = 0usize;
+            let mut failed_count = 0usize;
+            for u in uploads {
+                if u.is_active() {
+                    active_uploads += 1;
+                    let p = u.progress_pct.unwrap_or(match u.phase {
+                        ComposerUploadPhase::Queued => 0,
+                        ComposerUploadPhase::Preparing => 4,
+                        ComposerUploadPhase::Uploading => 5,
+                        ComposerUploadPhase::Finalizing => 96,
+                        ComposerUploadPhase::Failed => 0,
+                    });
+                    plain_sum += u64::from(p);
+                    if u.size_bytes > 0 {
+                        weighted_num += u128::from(u.size_bytes) * u128::from(p);
+                        weighted_den += u128::from(u.size_bytes);
+                    }
+                } else {
+                    failed_count += 1;
+                }
+            }
+            for (lid, _) in legacy {
+                if !uploads.iter().any(|u| u.id == *lid) {
+                    active_uploads += 1;
+                    legacy_extra += 1;
+                    plain_sum += 5;
+                }
+            }
+            let avg_progress_pct = if active_uploads == 0 {
+                0
+            } else if weighted_den > 0 && legacy_extra == 0 {
+                ((weighted_num / weighted_den) as u8).min(99)
+            } else {
+                (plain_sum / active_uploads as u64).min(99) as u8
+            };
+            ChannelAttachmentBadgeSummary {
+                active_uploads,
+                avg_progress_pct,
+                ready_count: pending.len(),
+                failed_count,
+            }
+        };
+        if self.active_channel_id.get() == channel_id {
+            self.pending_attachments.with(|p| {
+                self.upload_items.with(|u| {
+                    self.uploading_files.with(|l| summarize(p, u, l))
+                })
+            })
+        } else {
+            self.channel_attachment_drafts.with(|m| {
+                m.get(&channel_id)
+                    .map(|d| summarize(&d.pending_attachments, &d.upload_items, &d.uploading_files))
+                    .unwrap_or_default()
+            })
         }
     }
     pub(crate) fn discard_composer_attachments_and_uploads(self, scope: ComposerScope) {
@@ -2793,12 +3394,12 @@ impl_store_inlines! {
             .or_else(|| self.threads_list.with_untracked(|tl| tl.iter().find(|m| m.id == root_id).map(|m| m.channel_id)))
             .unwrap_or_else(|| self.active_channel_id.get_untracked());
         let was_open_in_drawer = self.right_panel.get_untracked() == RightPanel::Thread;
-        let switched_root = self.active_thread_root_id.get_untracked() != Some(root_id);
-        if switched_root {
-            self.discard_composer_attachments_and_uploads(ComposerScope::Thread);
-        }
+        let prev_root = self.active_thread_root_id.get_untracked();
+        let switched_root = prev_root != Some(root_id);
         batch(|| {
             if switched_root {
+                self.stash_active_thread_attachments(prev_root);
+                self.restore_thread_attachments(root_id);
                 set_defaults!(
                     self.thread_reply_draft, self.thread_emoji_open, self.emoji_picker_for_thread,
                     self.thread_mention_manual_open,
@@ -2830,12 +3431,12 @@ impl_store_inlines! {
         let ch_id = self.messages.with_untracked(|all| all.iter().find(|m| m.id == root_id).map(|m| m.channel_id))
             .or_else(|| self.threads_list.with_untracked(|tl| tl.iter().find(|m| m.id == root_id).map(|m| m.channel_id)))
             .unwrap_or_else(|| self.active_channel_id.get_untracked());
-        let switched_root = self.active_thread_root_id.get_untracked() != Some(root_id);
-        if switched_root {
-            self.discard_composer_attachments_and_uploads(ComposerScope::Thread);
-        }
+        let prev_root = self.active_thread_root_id.get_untracked();
+        let switched_root = prev_root != Some(root_id);
         batch(|| {
             if switched_root {
+                self.stash_active_thread_attachments(prev_root);
+                self.restore_thread_attachments(root_id);
                 set_defaults!(
                     self.thread_reply_draft, self.thread_emoji_open, self.emoji_picker_for_thread,
                     self.thread_mention_manual_open,
@@ -4930,8 +5531,15 @@ compact_items! {
                         self.emoji_search_query.set(String::new());
                     }
                     Some(ActiveOverlay::ForgotPassword) => {
+                        self.forgot_reset_req_seq.set(
+                            self.forgot_reset_req_seq.get_untracked().wrapping_add(1),
+                        );
                         self.auth_reset_token.set(String::new());
                         self.password_new_input.set(String::new());
+                        self.forgot_reset_confirm_pw.set(String::new());
+                        self.forgot_reset_show_pw.set(false);
+                        self.forgot_reset_show_confirm.set(false);
+                        self.forgot_reset_step.set(1);
                         self.auth_password.set(String::new());
                         self.forgot_reset_feedback.set(None);
                         self.forgot_reset_go_register.set(false);
@@ -5266,8 +5874,7 @@ compact_items! {
         pub fn apply_locale_local(self, locale: Locale) {
             self.apply_locale_preference_local(LocalePreference::from(locale));
         }
-        fn reset_composer_ephemeral(self) {
-            self.discard_composer_attachments_and_uploads(ComposerScope::Main);
+        fn reset_composer_ephemeral_preserving_attachments(self) {
             set_defaults!(
                 self.composer_draft, self.composer_mentions, self.composer_selection, self.composer_composing,
                 self.composer_large_paste, self.editing_message_id, self.editing_original_body, self.stashed_pre_edit_draft,
@@ -5275,6 +5882,10 @@ compact_items! {
                 self.highlighted_message_id, self.scroll_to_message_request, self.jump_context_loading,
             );
             if !self.multi_select_ids.with_untracked(HashSet::is_empty) { self.multi_select_ids.set(HashSet::new()); }
+        }
+        fn reset_composer_ephemeral(self) {
+            self.discard_composer_attachments_and_uploads(ComposerScope::Main);
+            self.reset_composer_ephemeral_preserving_attachments();
         }
         fn reset_command_palette(self, open: bool) {
             self.search_seq.set(self.search_seq.get_untracked().wrapping_add(1));
@@ -5318,7 +5929,7 @@ compact_items! {
                 self.saved_meta, self.saved_loading,
                 self.later_items, self.later_meta, self.later_loading, self.billing_summary, self.workspace_billing,
                 self.billing_loading, self.billing_error, self.billing_busy_action,
-                self.history_loading, self.history_load_error, self.history_more_confirmed,
+                self.history_loading, self.history_load_error, self.history_more_confirmed, self.pending_unread_read_seq,
                 self.billing_user_selected_yearly, self.workspace_files, self.workspace_invites,
                 self.files_loading, self.files_loading_more, self.files_has_more, self.files_load_error,
                 self.files_cursor_created_at, self.files_cursor_id,
@@ -5414,6 +6025,7 @@ compact_items! {
             self.latest_channel_nav_seq.replace(0);
             self.draft_dirty.replace(false);
             self.known_nonempty_draft_channels.with(HashSet::clear);
+            self.discard_all_stashed_attachment_drafts(true);
             self.clear_active_channel_ephemeral_state(None);
             self.close_workspace_scoped_overlay();
         }
@@ -5433,14 +6045,36 @@ compact_items! {
                 );
             }
             set_defaults!(
-                self.auth_password, self.auth_handoff_input,
+                self.auth_password,
                 self.password_current_input, self.password_new_input,
                 self.password_confirm_input, self.password_code_input,
+                self.forgot_reset_confirm_pw, self.forgot_reset_show_pw, self.forgot_reset_show_confirm,
                 self.import_slack_token_input, self.import_passphrase_input,
                 self.new_export_passphrase_input, self.sso_oidc_client_secret,
                 self.scim_last_created_token, self.integration_secret_input,
                 self.integration_created_url,
             );
+            if !preserve_deep_link_auth {
+                self.forgot_reset_step.set(1);
+                set_defaults!(
+                    self.forgot_reset_sending,
+                    self.forgot_reset_busy,
+                    self.forgot_reset_feedback,
+                    self.forgot_reset_go_register,
+                    self.forgot_reset_cooldown_secs,
+                    self.forgot_reset_cooldown_email,
+                );
+                self.forgot_reset_cooldown_gen.set(
+                    self.forgot_reset_cooldown_gen.get_untracked().wrapping_add(1),
+                );
+                self.forgot_reset_req_seq.set(
+                    self.forgot_reset_req_seq.get_untracked().wrapping_add(1),
+                );
+                self.email_verify_busy.set(false);
+                self.email_verify_req_seq.set(
+                    self.email_verify_req_seq.get_untracked().wrapping_add(1),
+                );
+            }
         }
         fn clear_sensitive_auth_inputs(self) {
             self.clear_sensitive_auth_inputs_inner(false);
@@ -5518,6 +6152,7 @@ compact_items! {
         ) {
             self.release_upload_item_previews(ComposerScope::Main, false);
             self.release_upload_item_previews(ComposerScope::Thread, false);
+            self.discard_all_stashed_attachment_drafts(false);
             if touch_disk_caches && purge_disk_media_cache {
                 crate::live_api_ext::purge_private_media_caches();
             }
@@ -5534,17 +6169,37 @@ compact_items! {
                     self.clear_sensitive_auth_inputs_inner(preserve_deep_link_auth);
                 } else {
                     set_defaults!(
-                        self.auth_password, self.auth_handoff_input,
+                        self.auth_password,
                         self.password_current_input, self.password_new_input,
                         self.password_confirm_input, self.password_code_input,
+                        self.forgot_reset_confirm_pw, self.forgot_reset_show_pw, self.forgot_reset_show_confirm,
                         self.import_slack_token_input, self.import_passphrase_input,
                         self.new_export_passphrase_input, self.sso_oidc_client_secret,
                         self.scim_last_created_token, self.integration_secret_input,
                         self.integration_created_url,
                     );
                 }
+                self.forgot_reset_cooldown_gen.set(
+                    self.forgot_reset_cooldown_gen.get_untracked().wrapping_add(1),
+                );
+                self.forgot_reset_req_seq.set(
+                    self.forgot_reset_req_seq.get_untracked().wrapping_add(1),
+                );
+                self.email_verify_busy.set(false);
+                self.email_verify_req_seq.set(
+                    self.email_verify_req_seq.get_untracked().wrapping_add(1),
+                );
+                self.email_verify_cooldown_gen.set(
+                    self.email_verify_cooldown_gen.get_untracked().wrapping_add(1),
+                );
+                self.email_verify_req_seq.set(
+                    self.email_verify_req_seq.get_untracked().wrapping_add(1),
+                );
                 set_defaults!(
                     self.auth_loading, self.auth_register_sending_code, self.magic_link_busy,
+                    self.forgot_reset_sending, self.forgot_reset_busy,
+                    self.forgot_reset_feedback, self.forgot_reset_go_register,
+                    self.forgot_reset_cooldown_secs, self.forgot_reset_cooldown_email,
                     self.current_user_name, self.current_user_email, self.current_user_email_verified,
                     self.current_user_title, self.current_user_status, self.current_user_status_emoji,
                     self.current_user_status_text, self.current_user_status_expires_at,
@@ -5831,6 +6486,18 @@ compact_items! {
                     self.open_settings_section_direct(SettingsSection::Billing);
                     if self.live_mode.get_untracked() {
                         live_api::fetch_workspace_billing(self);
+                    }
+                }
+                PendingPostAuthAction::VerifyEmail { token } => {
+                    if !self.current_user_email_verified.get_untracked() {
+                        self.close_overlay();
+                        batch(|| {
+                            self.pending_email_verify_refresh.set(false);
+                            self.reopen_change_password_after_verify.set(false);
+                            self.email_verify_feedback.set(None);
+                            self.verify_code_input.set(token);
+                            self.overlay.set(Some(ActiveOverlay::VerifyEmail));
+                        });
                     }
                 }
             }
@@ -6308,9 +6975,11 @@ compact_items! {
                 self.reply_targets.update(|m| m.retain(|_, q| !removed_ids.contains(&q.message_id)));
             }
             if self.active_thread_root_id.get_untracked() == Some(message_id) {
+                self.discard_composer_attachments_and_uploads(ComposerScope::Thread);
                 self.active_thread_root_id.set(None);
                 if self.right_panel.get_untracked() == RightPanel::Thread { self.right_panel.set(RightPanel::None); }
             }
+            self.discard_stashed_thread_attachments_for_roots(&removed_ids);
             if close_deleted_overlays {
                 for sig in [self.context_menu_message_id, self.hovered_message_id] {
                     if sig.get_untracked().is_some_and(|id| removed_ids.contains(&id)) { sig.set(None); self.hover_menu_open.set(false); }
@@ -6449,6 +7118,9 @@ compact_items! {
                     if prev.edited && !next.edited {
                         next.body = prev.body.clone();
                         next.edited = true;
+                        next.edited_at = prev.edited_at;
+                    } else if next.edited && next.edited_at.is_none() {
+                        next.edited_at = prev.edited_at;
                     }
                     next.pinned = prev.pinned || next.pinned;
                     next.reply_count = next.reply_count.max(prev.reply_count);
@@ -7022,14 +7694,16 @@ compact_items! {
             if has_inflight_local_edit {
                 // Record the server-observed body into `message_edit_confirmed_base` as a fallback
                 // rollback baseline while no HTTP confirmation in this batch has superseded it.
-                let server_body = updated.body.clone();
-                let server_edited = updated.edited;
+                let server_snap = MessageEditSnapshot {
+                    body: updated.body.clone(),
+                    edited: updated.edited,
+                    edited_at: updated.edited_at,
+                };
                 self.message_edit_confirmed_base.with(|m| {
                     if let Some(entry) = m.get_mut(&updated.id)
-                        && !entry.3
+                        && !entry.2
                     {
-                        entry.1 = server_body;
-                        entry.2 = server_edited;
+                        entry.1 = server_snap;
                     }
                 });
             }
@@ -7043,6 +7717,7 @@ compact_items! {
                             // in flight so an earlier edit's WS echo never flickers or overwrites it.
                             updated.body = slot.body.clone();
                             updated.edited = slot.edited;
+                            updated.edited_at = slot.edited_at;
                         }
                         if updated.reply_to.is_none() {
                             updated.reply_to = slot.reply_to.clone();
@@ -7060,10 +7735,11 @@ compact_items! {
                     }
                 });
             } else if has_inflight_local_edit
-                && let Some(cur_body) = self.find_message_body_untracked(updated.id)
+                && let Some(cur_snap) = self.find_message_edit_snapshot_untracked(updated.id)
             {
-                updated.body = cur_body;
-                updated.edited = true;
+                updated.body = cur_snap.body;
+                updated.edited = cur_snap.edited;
+                updated.edited_at = cur_snap.edited_at;
             }
             self.sync_message_updated_in_secondary_lists(&updated);
             let ws_pin_seq = crate::local_cache::next_cache_op_seq();
@@ -7639,15 +8315,19 @@ compact_items! {
                 self.latest_channel_nav_seq.with(|latest| *latest = (*latest).max(nav_seq));
             }
             let prev_cid = self.active_channel_id.get_untracked();
-            let (mut prev_read_seq, mut had_unread, mut ch_last_seq, mut ch_pinned, mut ch_found) = (i64::MAX, false, 0i64, 0u32, false);
+            let (mut prev_read_seq, mut had_unread, mut ch_last_seq, mut ch_cleared, mut ch_pinned, mut ch_found) = (i64::MAX, false, 0i64, 0i64, 0u32, false);
             batch(|| {
                 if prev_cid != channel_id {
                     self.invalidate_jump_context_requests();
                     self.flush_prev_channel_draft(prev_cid, true);
-                    self.reset_composer_ephemeral();
+                    self.stash_active_channel_attachments(prev_cid);
+                    self.reset_composer_ephemeral_preserving_attachments();
                 } else if !for_jump {
                     self.invalidate_jump_context_requests();
                 }
+                // Stash active thread attachments BEFORE mutating `active_channel_id` so the
+                // fallback `channel_id` attributes the thread to `prev_cid` when its root is not in RAM.
+                self.stash_active_thread_attachments(self.active_thread_root_id.get_untracked());
                 self.rail_view.set(RailView::Home);
                 self.active_channel_id.set(channel_id);
                 if self.channel_has_newer_gap.get_untracked() != Some(channel_id) {
@@ -7658,6 +8338,7 @@ compact_items! {
                     self.last_active_channels.with(|m| { m.insert(cur_ws, channel_id); });
                 }
                 if prev_cid != channel_id {
+                    self.restore_channel_attachments(channel_id);
                     crate::local_cache::load_local_draft(self, channel_id);
                     #[cfg(target_arch = "wasm32")]
                     self.persist_boot_snapshot_debounced();
@@ -7666,7 +8347,6 @@ compact_items! {
                 }
                 self.right_panel.set(RightPanel::None);
                 self.pad_sidebar_drawer_open.set(false);
-                self.discard_composer_attachments_and_uploads(ComposerScope::Thread);
                 set_defaults!(
                     self.active_thread_root_id, self.thread_reply_draft, self.thread_emoji_open,
                     self.thread_editing_message_id, self.thread_editing_original_body, self.stashed_thread_pre_edit_draft,
@@ -7682,7 +8362,7 @@ compact_items! {
                     self.thread_scroll_to_message_request, self.thread_scroll_to_bottom_animate,
                 );
                 if self.channels.with_untracked(|list| list.iter().find(|c| c.id == channel_id).is_some_and(|ch| {
-                    ch_found = true; ch_last_seq = ch.last_seq; ch_pinned = ch.pinned_count;
+                    ch_found = true; ch_last_seq = ch.last_seq; ch_cleared = ch.cleared_before_seq; ch_pinned = ch.pinned_count;
                     if ch.unread_count > 0 && ch.last_read_seq < ch.last_seq { prev_read_seq = ch.last_read_seq; had_unread = true; }
                     ch.unread_count > 0 || ch.mention_count > 0 || ch.last_read_seq != ch.last_seq
                 })) {
@@ -7695,7 +8375,22 @@ compact_items! {
                     all.iter().filter(|m| m.channel_id == channel_id && m.parent_id.is_none() && m.seq > prev_read_seq).min_by_key(|m| m.seq).map(|m| m.id)
                 }));
                 let first_unread_id = first_unread.flatten();
+                let has_ram_msgs = self.messages.with_untracked(|ms| {
+                    ms.iter().any(|m| {
+                        m.channel_id == channel_id && m.parent_id.is_none() && !m.pending_outbox
+                    })
+                });
                 self.first_unread_message_id.set(first_unread_id);
+                self.pending_unread_read_seq.set(
+                    (!for_jump && had_unread && first_unread_id.is_none())
+                        .then_some((channel_id, prev_read_seq)),
+                );
+                if self.is_live_connected_untracked() && !channel_id.is_nil() {
+                    let known_empty = ch_found
+                        && (ch_last_seq == 0 || ch_cleared >= ch_last_seq)
+                        && ch_pinned == 0;
+                    self.history_loading.set(!known_empty && !has_ram_msgs);
+                }
                 if had_unread || for_jump {
                     self.channel_scroll_anchors.update(|m| {
                         m.remove(&channel_id);
@@ -7755,17 +8450,40 @@ compact_items! {
                 }
             }
         }
+        fn find_message_edit_snapshot_untracked(self, msg_id: Uuid) -> Option<MessageEditSnapshot> {
+            let from_sig = |sig: Signal<Vec<ChatMessageItem>>| {
+                sig.with_untracked(|list| {
+                    list.iter().find(|m| m.id == msg_id).map(|m| MessageEditSnapshot {
+                        body: m.body.clone(),
+                        edited: m.edited,
+                        edited_at: m.edited_at,
+                    })
+                })
+            };
+            from_sig(self.messages)
+                .or_else(|| from_sig(self.threads_list))
+                .or_else(|| from_sig(self.saved_items))
+                .or_else(|| from_sig(self.later_items))
+                .or_else(|| from_sig(self.mentions_list))
+                .or_else(|| from_sig(self.pinned_items))
+        }
         fn apply_local_message_edit(self, msg_id: Uuid, body: String) {
             if self.is_live_restoring_untracked() {
                 self.toast_warn("errOfflineCached");
                 return;
             }
-            let mut prev_state: Option<(String, bool)> = None;
+            let optimistic_edited_at = Some(Utc::now());
+            let mut prev_state: Option<MessageEditSnapshot> = None;
             let mut snap = None;
             update_vec_item(self.messages, |m| m.id == msg_id, |m| {
-                prev_state = Some((m.body.clone(), m.edited));
+                prev_state = Some(MessageEditSnapshot {
+                    body: m.body.clone(),
+                    edited: m.edited,
+                    edited_at: m.edited_at,
+                });
                 m.body = body.clone();
                 m.edited = true;
+                m.edited_at = optimistic_edited_at;
                 snap = Some(m.clone());
             });
             if let Some(s) = snap {
@@ -7780,10 +8498,15 @@ compact_items! {
                 ] {
                     update_vec_item(sig, |m| m.id == msg_id, |m| {
                         if prev_state.is_none() {
-                            prev_state = Some((m.body.clone(), m.edited));
+                            prev_state = Some(MessageEditSnapshot {
+                                body: m.body.clone(),
+                                edited: m.edited,
+                                edited_at: m.edited_at,
+                            });
                         }
                         m.body = body.clone();
                         m.edited = true;
+                        m.edited_at = optimistic_edited_at;
                     });
                 }
             }
@@ -7795,7 +8518,7 @@ compact_items! {
         pub(crate) fn begin_message_edit_version(
             self,
             msg_id: Uuid,
-            prev_state: Option<(String, bool)>,
+            prev_state: Option<MessageEditSnapshot>,
         ) -> u64 {
             // Store-wide monotonic sequence eliminates ABA reuse if a message's entry is
             // cleaned up after an edit completes and a stale older edit arrives later.
@@ -7803,14 +8526,14 @@ compact_items! {
                 *seq = seq.wrapping_add(1).max(1);
                 *seq
             });
-            if let Some((prev_body, prev_edited)) = prev_state {
+            if let Some(prev_snap) = prev_state {
                 // Anchor the new batch's baseline floor at `next_ver - 1` so any stale edit
                 // response from a previously completed batch (`ver < next_ver`) cannot regress
                 // or overwrite this batch's confirmed rollback baseline.
                 let baseline_floor = next_ver.saturating_sub(1);
                 self.message_edit_confirmed_base.with(|m| {
                     m.entry(msg_id)
-                        .or_insert((baseline_floor, prev_body, prev_edited, false));
+                        .or_insert((baseline_floor, prev_snap, false));
                 });
             }
             self.message_edit_versions.with(|m| {
@@ -7824,7 +8547,13 @@ compact_items! {
             edit_ver: u64,
             confirmed_body: String,
             confirmed_edited: bool,
+            confirmed_edited_at: Option<DateTime<Utc>>,
         ) -> bool {
+            let confirmed_snap = MessageEditSnapshot {
+                body: confirmed_body,
+                edited: confirmed_edited,
+                edited_at: confirmed_edited_at,
+            };
             let latest = self
                 .message_edit_versions
                 .with(|m| m.get(&msg_id).copied());
@@ -7839,10 +8568,10 @@ compact_items! {
                 self.message_edit_versions.with(|m| {
                     m.remove(&msg_id);
                 });
-                if self.find_message_body_untracked(msg_id).as_deref()
-                    != Some(confirmed_body.as_str())
+                if self.find_message_edit_snapshot_untracked(msg_id).as_ref()
+                    != Some(&confirmed_snap)
                 {
-                    self.rollback_local_message_edit(msg_id, confirmed_body, confirmed_edited);
+                    self.rollback_local_message_edit(msg_id, confirmed_snap);
                 }
                 return true;
             }
@@ -7854,7 +8583,7 @@ compact_items! {
                     if let Some(entry) = m.get_mut(&msg_id)
                         && entry.0 < edit_ver
                     {
-                        *entry = (edit_ver, confirmed_body, confirmed_edited, true);
+                        *entry = (edit_ver, confirmed_snap, true);
                         return true;
                     }
                     false
@@ -7879,10 +8608,10 @@ compact_items! {
                     self.message_edit_last_confirmed_ver.with(|m| {
                         m.insert(msg_id, edit_ver);
                     });
-                    if self.find_message_body_untracked(msg_id).as_deref()
-                        != Some(confirmed_body.as_str())
+                    if self.find_message_edit_snapshot_untracked(msg_id).as_ref()
+                        != Some(&confirmed_snap)
                     {
-                        self.rollback_local_message_edit(msg_id, confirmed_body, confirmed_edited);
+                        self.rollback_local_message_edit(msg_id, confirmed_snap);
                     }
                     return true;
                 }
@@ -7893,7 +8622,7 @@ compact_items! {
             self,
             msg_id: Uuid,
             edit_ver: u64,
-            fallback_prev: Option<(String, bool)>,
+            fallback_prev: Option<MessageEditSnapshot>,
         ) -> bool {
             let is_latest = self
                 .message_edit_versions
@@ -7906,19 +8635,20 @@ compact_items! {
             });
             let base = self
                 .message_edit_confirmed_base
-                .with(|m| m.remove(&msg_id).map(|(_, body, edited, _)| (body, edited)))
+                .with(|m| m.remove(&msg_id).map(|(_, snap, _)| snap))
                 .or(fallback_prev);
-            if let Some((prev_body, prev_edited)) = base {
-                self.rollback_local_message_edit(msg_id, prev_body, prev_edited);
+            if let Some(prev) = base {
+                self.rollback_local_message_edit(msg_id, prev);
             }
             true
         }
-        pub(crate) fn rollback_local_message_edit(self, msg_id: Uuid, prev_body: String, prev_edited: bool) {
-            crate::message_stream::prewarm_markdown_draft(self, &prev_body);
+        pub(crate) fn rollback_local_message_edit(self, msg_id: Uuid, prev: MessageEditSnapshot) {
+            crate::message_stream::prewarm_markdown_draft(self, &prev.body);
             let mut snap = None;
             update_vec_item(self.messages, |m| m.id == msg_id, |m| {
-                m.body = prev_body.clone();
-                m.edited = prev_edited;
+                m.body = prev.body.clone();
+                m.edited = prev.edited;
+                m.edited_at = prev.edited_at;
                 snap = Some(m.clone());
             });
             if let Some(s) = snap {
@@ -7932,8 +8662,9 @@ compact_items! {
                     self.pinned_items,
                 ] {
                     update_vec_item(sig, |m| m.id == msg_id, |m| {
-                        m.body = prev_body.clone();
-                        m.edited = prev_edited;
+                        m.body = prev.body.clone();
+                        m.edited = prev.edited;
+                        m.edited_at = prev.edited_at;
                     });
                 }
             }
@@ -8329,6 +9060,7 @@ compact_items! {
                 set_defaults!(self.composer_draft, self.composer_mentions, self.composer_selection, self.composer_preview_mode, self.composer_emoji_open, self.composer_plus_menu_open, self.composer_drag_hover, self.pending_attachments, self.upload_items, self.composer_large_paste, self.composer_mention_manual_open, self.mention_picker_query, self.mention_picker_online_only, self.mention_picker_multi_select, self.mention_picker_selected_ids);
                 self.unread_below_count.set(0);
                 self.first_unread_message_id.set(None);
+                self.pending_unread_read_seq.set(None);
                 self.show_scroll_to_bottom.set(false);
                 self.scroll_to_message_request.set(None);
                 self.jump_context_loading.set(None);
@@ -8928,7 +9660,7 @@ compact_items! {
                     self.emoji_picker_for_thread, self.emoji_target_message_id, self.reaction_picker_anchor,
                     self.channel_notify_menu_open,
                     self.hovered_message_id, self.hover_menu_open, self.context_menu_message_id, self.image_context_menu_key, self.link_context_menu_key,
-                    self.typing_indicator, self.first_unread_message_id, self.unread_below_count,
+                    self.typing_indicator, self.first_unread_message_id, self.pending_unread_read_seq, self.unread_below_count,
                     self.show_scroll_to_bottom, self.scroll_to_bottom_animate,
                     self.thread_show_scroll_to_bottom, self.thread_unread_below_count,
                     self.thread_scroll_to_message_request, self.thread_scroll_to_bottom_animate,
@@ -9146,6 +9878,26 @@ compact_items! {
                 if self.channel_drafts.with_untracked(|m| m.contains_key(&channel_id)) {
                     self.channel_drafts.update(|m| { m.remove(&channel_id); });
                 }
+                self.discard_stashed_channel_attachments(channel_id);
+                self.discard_stashed_thread_attachments_for_channel_or_roots(
+                    Some(channel_id),
+                    &removed_ids,
+                );
+                // Even when `channel_id` is not `active_channel_id` (e.g. replying in RailView::Threads
+                // or a side thread drawer for another channel), discard active thread uploads & close
+                // the thread panel if the active thread root belonged to this purged channel.
+                if self
+                    .active_thread_root_id
+                    .get_untracked()
+                    .is_some_and(|rid| removed_ids.contains(&rid))
+                {
+                    self.discard_composer_attachments_and_uploads(ComposerScope::Thread);
+                    self.active_thread_root_id.set(None);
+                    if self.right_panel.get_untracked() == RightPanel::Thread {
+                        self.right_panel.set(RightPanel::None);
+                        self.pad_sidebar_drawer_open.set(false);
+                    }
+                }
                 retain_vec_if(self.workspace_files, |f| f.channel_id != Some(channel_id));
                 if self.files_channel_filter.get_untracked() == Some(channel_id) {
                     self.files_channel_filter.set(None);
@@ -9248,6 +10000,7 @@ compact_items! {
                     );
                 }
                 let is_active_ch = self.active_channel_id.get_untracked() == channel_id;
+                self.discard_stashed_channel_attachments(channel_id);
                 if is_active_ch {
                     if self.editing_message_id.get_untracked().is_some() {
                         self.cancel_editing_in_composer();
@@ -9405,12 +10158,14 @@ compact_items! {
                             || f.message_id.is_none_or(|mid| !removed_ids.contains(&mid))
                     });
                     if self.active_thread_root_id.get_untracked().is_some_and(|rid| removed_ids.contains(&rid)) {
+                        self.discard_composer_attachments_and_uploads(ComposerScope::Thread);
                         self.active_thread_root_id.set(None);
                         if self.right_panel.get_untracked() == RightPanel::Thread {
                             self.right_panel.set(RightPanel::None);
                 self.pad_sidebar_drawer_open.set(false);
                         }
                     }
+                    self.discard_stashed_thread_attachments_for_roots(&removed_ids);
                     if self.reply_targets.with_untracked(|m| m.get(&channel_id).is_some_and(|q| removed_ids.contains(&q.message_id))) {
                         self.reply_targets.update(|m| { m.remove(&channel_id); });
                     }
@@ -9437,6 +10192,7 @@ compact_items! {
                 self.show_scroll_to_bottom.set(false);
                 self.unread_below_count.set(0);
                 self.first_unread_message_id.set(None);
+                self.pending_unread_read_seq.set(None);
                 self.scroll_to_message_request.set(None);
                 self.scroll_to_bottom_animate.set(false);
                 self.channel_open_seq
@@ -9928,6 +10684,7 @@ compact_items! {
                 } else {
                     self.rail_view.set(RailView::Home);
                     self.first_unread_message_id.set(None);
+                    self.pending_unread_read_seq.set(None);
                     self.channel_scroll_anchors.update(|m| {
                         m.remove(&channel_id);
                     });
@@ -9937,6 +10694,7 @@ compact_items! {
                         && self.right_panel.get_untracked() != RightPanel::None
                         && is_compact
                     {
+                        self.stash_active_thread_attachments(self.active_thread_root_id.get_untracked());
                         self.right_panel.set(RightPanel::None);
                         self.pad_sidebar_drawer_open.set(false);
                         self.active_thread_root_id.set(None);
@@ -11901,6 +12659,7 @@ mod tests {
             name: "draft.png".into(),
             mime: "image/png".into(),
             size_bytes: 128,
+            uploaded_bytes: 64,
             phase: ComposerUploadPhase::Uploading,
             progress_pct: Some(50),
             preview_uri: None,
@@ -12032,10 +12791,19 @@ mod tests {
         );
 
         // V11 Part A: WS echo while req2 is in flight updates fallback rollback baseline.
-        let v1_ws = store
-            .begin_message_edit_version(edit_msg_id, Some(("edited-while-uploading".into(), true)));
+        let edit_snap =
+            |body: &str, edited: bool, edited_at: Option<DateTime<Utc>>| MessageEditSnapshot {
+                body: body.into(),
+                edited,
+                edited_at,
+            };
+        let v1_ws = store.begin_message_edit_version(
+            edit_msg_id,
+            Some(edit_snap("edited-while-uploading", true, Some(now))),
+        );
         store.edit_message_body(edit_msg_id, "req1-body".into());
-        let v2_ws = store.begin_message_edit_version(edit_msg_id, Some(("req1-body".into(), true)));
+        let v2_ws = store
+            .begin_message_edit_version(edit_msg_id, Some(edit_snap("req1-body", true, Some(now))));
         store.edit_message_body(edit_msg_id, "req2-body".into());
         store.apply_ws_event(WsServerEvent::MessageUpdated {
             channel_id: ch_id,
@@ -12067,7 +12835,7 @@ mod tests {
         assert!(store.rollback_local_message_edit_if_latest(
             edit_msg_id,
             v2_ws,
-            Some(("edited-while-uploading".into(), true)),
+            Some(edit_snap("edited-while-uploading", true, Some(now))),
         ));
         assert_eq!(
             store.find_message_body_untracked(edit_msg_id).as_deref(),
@@ -12077,22 +12845,31 @@ mod tests {
         let _ = v1_ws;
 
         // V11 Part B: req2 rolls back BEFORE req1 HTTP 200 arrives -> late req1 HTTP 200 aligns body.
-        let r1 =
-            store.begin_message_edit_version(edit_msg_id, Some(("req1-ws-committed".into(), true)));
+        let r1 = store.begin_message_edit_version(
+            edit_msg_id,
+            Some(edit_snap("req1-ws-committed", true, Some(now))),
+        );
         store.edit_message_body(edit_msg_id, "late-r1".into());
-        let r2 = store.begin_message_edit_version(edit_msg_id, Some(("late-r1".into(), true)));
+        let r2 = store
+            .begin_message_edit_version(edit_msg_id, Some(edit_snap("late-r1", true, Some(now))));
         store.edit_message_body(edit_msg_id, "failing-r2".into());
         assert!(store.rollback_local_message_edit_if_latest(
             edit_msg_id,
             r2,
-            Some(("req1-ws-committed".into(), true)),
+            Some(edit_snap("req1-ws-committed", true, Some(now))),
         ));
         assert_eq!(
             store.find_message_body_untracked(edit_msg_id).as_deref(),
             Some("req1-ws-committed")
         );
         assert!(
-            store.confirm_message_edit_version(edit_msg_id, r1, "late-r1-committed".into(), true),
+            store.confirm_message_edit_version(
+                edit_msg_id,
+                r1,
+                "late-r1-committed".into(),
+                true,
+                Some(now),
+            ),
             "V11: late req1 HTTP 200 after req2 rollback must align body to server-committed text"
         );
         assert_eq!(
@@ -12104,7 +12881,8 @@ mod tests {
                 edit_msg_id,
                 v1_ws,
                 "ancient-superseded".into(),
-                true
+                true,
+                Some(now),
             ),
             "V11: superseded edit version strictly older than last_confirmed must still be rejected"
         );
@@ -12187,6 +12965,9 @@ mod tests {
 
     #[test]
     fn r2_3_auth_busy_flags_reset_on_origin_switch_wipe_and_auth_response() {
+        let _guard = crate::tests::GLOBAL_SESSION_STORAGE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut cfg = EngineConfig::new(windowed_root::<R2AuthBusyResetFixture>());
         cfg.viewport = Size::new(Points(400.0), Points(200.0));
         let mut app = Headless::start(cfg).expect("start R2AuthBusyResetFixture");

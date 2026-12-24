@@ -7,12 +7,12 @@ use crate::attachments as att;
 use crate::live_api;
 use crate::live_api_ext;
 use crate::message_stream::{
-    render_pinned_markdown_preview, render_sender_title_badge, schedule_markdown_parse,
+    format_edited_tooltip, render_compact_edited_tag, render_pinned_markdown_preview,
+    render_sender_title_badge, schedule_markdown_parse,
 };
 use crate::pinned_view::{render_att_thumb, resolve_pinned_sender_title};
 use crate::state::{
-    ActiveOverlay as Ov, ChatMessageItem, ClientStore, RailView as RV, RightPanel as RP,
-    reactive_user_avatar,
+    ActiveOverlay as Ov, ChatMessageItem, ClientStore, RailView as RV, reactive_user_avatar,
 };
 use crate::{
     with_icon_btn_feedback, with_icon_btn_feedback_store, with_row_press_feedback,
@@ -1116,16 +1116,30 @@ fn render_desktop_mention_row(
         );
     }
 
+    let time_el = tc(time_s, 12.0, P::ink3())
+        .line_height(px(16.0))
+        .tabular_nums()
+        .flex_shrink_0();
+    let ctx_right: View = if msg.edited {
+        let is_touch = store.viewport.get_untracked().is_touch;
+        ui_row(6.0)
+            .flex_shrink_0()
+            .child(render_compact_edited_tag(
+                store,
+                &format!("mention-edited-{mid}"),
+                msg.edited_at,
+                text_scale,
+                is_touch,
+            ))
+            .child(time_el)
+    } else {
+        view().flex_shrink_0().child(time_el)
+    };
     let ctx_row = ui_row(8.0)
         .w_full()
         .justify_between()
         .child(ctx_left)
-        .child(
-            tc(time_s, 12.0, P::ink3())
-                .line_height(px(16.0))
-                .tabular_nums()
-                .flex_shrink_0(),
-        );
+        .child(ctx_right);
 
     let av = render_sender_avatar(store, &msg, &sender, av_url.as_deref(), 36.0);
     let mut sender_line = ui_row(6.0).w_full().overflow_hidden().child(
@@ -1444,7 +1458,8 @@ fn render_mobile_mention_card(
         );
 
     let av = render_sender_avatar(store, &msg, &sender, av_url.as_deref(), 34.0);
-    let mut sender_line = ui_row(6.0).w_full().overflow_hidden().child(
+    let is_touch = store.viewport.get_untracked().is_touch;
+    let mut sender_line = ui_row(6.0).w_full().min_w(px(0.0)).flex_wrap().child(
         tsb(sender, T::scaled(14.5, text_scale), P::ink())
             .line_height(px(T::scaled_line_height(19.0, text_scale)))
             .min_w(px(0.0))
@@ -1453,6 +1468,15 @@ fn render_mobile_mention_card(
     if let Some(ref st) = sender_title {
         sender_line =
             sender_line.child(render_sender_title_badge(msg.sender_id, Some(st.as_str())));
+    }
+    if msg.edited {
+        sender_line = sender_line.child(render_compact_edited_tag(
+            store,
+            &format!("mention-edited-{mid}"),
+            msg.edited_at,
+            text_scale,
+            is_touch,
+        ));
     }
 
     let mut text_col = ui_col(3.0).flex_1().min_w(px(0.0)).child(sender_line);
@@ -1618,7 +1642,7 @@ pub(crate) fn overlay_mention_action_sheet(store: ClientStore, message_id: Uuid)
     ];
 
     let av = render_sender_avatar(store, &msg, &sender, av_url.as_deref(), 36.0);
-    let spec = BottomSheetSpec::new("mention-action-sheet")
+    let mut spec = BottomSheetSpec::new("mention-action-sheet")
         .header(SheetHeader::with_thumb(
             av,
             ctx_title,
@@ -1628,6 +1652,9 @@ pub(crate) fn overlay_mention_action_sheet(store: ClientStore, message_id: Uuid)
         ))
         .group(rows)
         .group(copy_rows);
+    if msg.edited {
+        spec = spec.footnote(format_edited_tooltip(store, msg.edited_at));
+    }
 
     oarchat_bottom_sheet_overlay(
         Some("mention-action-sheet-backdrop"),
@@ -1790,9 +1817,6 @@ pub fn desktop_mentions_view(store: ClientStore) -> View {
             .tooltip(oarchat_tooltip(store.t("close")))
             .child(tide_icon(I::Close, 16.0, P::ink3()));
             right = right.child(close_btn);
-        }
-        if vf.win_trailing_controls && store.right_panel.get() == RP::None {
-            right = right.child(view().w(px(138.0)).h(px(32.0)));
         }
 
         let bar = ui_row(if compact { 4.0 } else { 8.0 })

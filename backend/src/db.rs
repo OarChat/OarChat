@@ -1519,7 +1519,7 @@ async fn change_password_inner(
         .await?;
     }
     let next_tv: i32 = sc_one! { &mut *tx, "UPDATE users SET password_hash = $2, token_version = token_version + 1 WHERE id = $1 RETURNING token_version", user_id, new_hash }?;
-    q_exec! { &mut *tx, "UPDATE email_tokens SET used_at = now() WHERE user_id = $1 AND kind IN ('reset', 'recovery', 'password_change') AND used_at IS NULL", user_id }?;
+    q_exec! { &mut *tx, "UPDATE email_tokens SET used_at = now() WHERE user_id = $1 AND kind IN ('reset', 'reset_otp', 'recovery', 'password_change') AND used_at IS NULL", user_id }?;
     q_exec! { &mut *tx, "DELETE FROM oauth_identities WHERE user_id = $1", user_id }?;
     crate::auth::revoke_all_user_sessions_in_tx(&mut tx, user_id).await?;
     let issued = crate::auth::create_session_in_tx(
@@ -1581,7 +1581,7 @@ pub(crate) async fn set_recovery_email_in_tx(
     bad_if! { cur.email_lower == cand_lower && cur.recovery_email_lower.as_deref() != Some(cand_lower.as_str()) => ("recovery_email_unchanged", "请指定与当前邮箱不同的新恢复邮箱"); }
     let r = q_one! { &mut **tx, sqlx::AssertSqlSafe(format!("UPDATE users SET email = $2, email_verified = false, email_reset_blocked = true, recovery_email = $2, email_version = email_version + 1 WHERE id = $1 RETURNING {USER_COLS}, lower(email) AS email_lower, email_version, email_reset_blocked, lower(recovery_email) AS recovery_email_lower")), user_id, &cand_lower }
         .map_err(|e| map_constraint_conflict(e, "users_email_lower_idx", "email_taken", "这个邮箱已经注册"))?;
-    q_exec! { &mut **tx, "UPDATE email_tokens SET used_at = now() WHERE user_id = $1 AND kind IN ('verify', 'reset', 'recovery') AND used_at IS NULL", user_id }?;
+    q_exec! { &mut **tx, "UPDATE email_tokens SET used_at = now() WHERE user_id = $1 AND kind IN ('verify', 'verify_otp', 'reset', 'reset_otp', 'recovery', 'password_change') AND used_at IS NULL", user_id }?;
     q_exec! { &mut **tx, "DELETE FROM oauth_identities WHERE user_id = $1", user_id }?;
     let (email_lower, email_version) =
         row_tuple! { r => "email_lower": String, "email_version": i32 };

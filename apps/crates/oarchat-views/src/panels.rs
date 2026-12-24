@@ -35,6 +35,7 @@ use oarchat_ui::{
     skeleton_pulse, tide_icon as ico, ui_card, ui_col, ui_divider, ui_pressable, ui_row, ui_txt,
 };
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 use uuid::Uuid;
 type K = &'static str;
@@ -343,9 +344,6 @@ struct Cx {
 impl Cx {
     fn inp(self, id: &str, sig: impl TextSignal, hk: K) -> Input {
         oarchat_input(id, sig, self.s.t(hk), self.p, false)
-    }
-    fn pw(self, id: &str, sig: impl TextSignal, hk: K) -> Input {
-        oarchat_input(id, sig, self.s.t(hk), self.p, true)
     }
     fn btn(self, id: &str, lk: K, v: V, cb: impl Act) -> View {
         oarchat_button(id, self.s.t(lk), v, self.p, cb)
@@ -713,24 +711,6 @@ fn empty_rail_state(ic: Ic, ttl: K, sub: K) -> View {
 /// Docked 320pt Right Inspector Island (`panel_thread.png`, `panel_members.png`,
 /// Pinned, Files, Channel Settings).
 pub fn right_inspector_panel(s: ClientStore) -> View {
-    let q1 = move || {
-        s.viewport_flags_memo.get().win_trailing_controls && s.right_panel.get() != RP::None
-    };
-    let q0 = move || {
-        let u0 = view()
-            .test_id("right-panel-win-caption-spacer")
-            .w_full()
-            .bg(move || {
-                if s.right_panel.get() == RP::Pinned {
-                    P::sheet_bg()
-                } else {
-                    P::surface()
-                }
-            })
-            .window_drag(true);
-        u0.h(move || px(s.viewport_chrome_memo.get().titlebar_height.max(32.0)))
-    };
-    let sp = when(q1, q0);
     let prev_rp: Stored<RP> = stored(s.right_panel.get_untracked());
     let inner = dynamic(move || {
         let cur = s.right_panel.get();
@@ -757,7 +737,7 @@ pub fn right_inspector_panel(s: ClientStore) -> View {
         }
     });
     let z1 = view().flex_1().w_full().min_h(px(0.0)).child(inner);
-    view().size_full().flex_col().c2(sp, z1)
+    view().size_full().flex_col().child(z1)
 }
 #[derive(Clone, PartialEq, Eq)]
 enum ThreadFeedRow {
@@ -807,10 +787,13 @@ struct ThreadCardSnap {
     reply_to: Option<crate::state::MessageQuoteItem>,
     body: String,
     edited: bool,
+    edited_at: Option<chrono::DateTime<chrono::Utc>>,
+    editing_now: bool,
     pending_outbox: bool,
     attachments: Vec<AttachmentItem>,
     created_at_minute: i64,
     time_str: String,
+    locale: oarchat_i18n::Locale,
 }
 #[derive(Clone)]
 struct ThreadCardSnapRef(Arc<ThreadCardSnap>);
@@ -829,7 +812,7 @@ enum ThreadRowSnap {
 }
 impl ThreadCardSnap {
     #[inline]
-    fn matches_msg(&self, m: &Msg) -> bool {
+    fn matches_msg(&self, m: &Msg, editing_now: bool, locale: oarchat_i18n::Locale) -> bool {
         self.stable_key == m.stable_key()
             && self.channel_id == m.channel_id
             && self.sender_id == m.sender_id
@@ -840,11 +823,14 @@ impl ThreadCardSnap {
             && self.sender_title == m.sender_title
             && self.body == m.body
             && self.edited == m.edited
+            && self.edited_at == m.edited_at
+            && self.editing_now == editing_now
             && self.pending_outbox == m.pending_outbox
             && self.reply_to == m.reply_to
             && self.attachments == m.attachments
+            && self.locale == locale
     }
-    fn from_msg(m: &Msg) -> ThreadCardSnapRef {
+    fn from_msg(m: &Msg, editing_now: bool, locale: oarchat_i18n::Locale) -> ThreadCardSnapRef {
         ThreadCardSnapRef(Arc::new(Self {
             stable_key: m.stable_key(),
             channel_id: m.channel_id,
@@ -856,10 +842,13 @@ impl ThreadCardSnap {
             reply_to: m.reply_to.clone(),
             body: m.body.clone(),
             edited: m.edited,
+            edited_at: m.edited_at,
+            editing_now,
             pending_outbox: m.pending_outbox,
             attachments: m.attachments.clone(),
             created_at_minute: m.created_at.timestamp().div_euclid(60),
             time_str: oarchat_i18n::formatters::format_chat_time(m.created_at),
+            locale,
         }))
     }
 }
@@ -961,7 +950,6 @@ fn render_thread_msg_card(
         });
         (m_uid, r_ttl, r_st)
     });
-    let edited_flag = m.edited;
     let is_pending = m.pending_outbox;
     let cn2 = sname;
     let hrow = dynamic(move || {
@@ -987,23 +975,49 @@ fn render_thread_msg_card(
             .child(txt(time_s.clone(), T::MICRO, P::ink3()).tabular_nums());
         if editing_now {
             row = row.child(ms::render_editing_status_badge(s));
-        } else if edited_flag {
-            row = row.child(txt(s.t("nshEditedSuffix"), T::MICRO, P::ink3()));
         }
         row
     });
     let mdk = ClientStore::markdown_content_key(&m.body);
-    let cached_urls = s
-        .parsed_markdown_cache
-        .get_untracked(&mdk)
+    let cached_entry_init = s.parsed_markdown_cache.get_untracked(&mdk);
+    let cached_urls = cached_entry_init
+        .as_ref()
         .map(|e| (*e.preview_urls).clone());
     let has_no_atts = m.attachments.is_empty();
+    let has_body = !m.body.trim().is_empty();
     let can_toggle_tasks = match (s.current_user_id.get_untracked(), sid) {
         (Some(me), Some(u)) => me == u,
         (None, None) => m.sender_name == s.current_user_name.get_untracked(),
         _ => false,
     };
     let allow_inline_select = !touch;
+    let show_edited = m.edited && !m.editing_now;
+    let edited_at = m.edited_at;
+    let vp_text_scale = vp.text_scale;
+    let inline_edited_fn: Option<Rc<dyn Fn() -> View>> = show_edited.then(|| {
+        Rc::new(move || {
+            ms::render_edited_indicator(s, initial_mid, edited_at, vp_text_scale, touch, true)
+        }) as Rc<dyn Fn() -> View>
+    });
+    let under_edited = if !show_edited {
+        ms::UnderEditedMode::None
+    } else if !has_body {
+        ms::UnderEditedMode::Always
+    } else if let Some(ref entry) = cached_entry_init {
+        if ms::entry_supports_inline_edited(entry, &m.body, has_no_atts) {
+            ms::UnderEditedMode::None
+        } else {
+            ms::UnderEditedMode::Always
+        }
+    } else {
+        let body_ue = m.body.clone();
+        let ue_memo = computed(move || {
+            s.parsed_markdown_cache
+                .watch(mdk)
+                .is_some_and(|e| !ms::entry_supports_inline_edited(&e, &body_ue, has_no_atts))
+        });
+        ms::UnderEditedMode::Reactive(ue_memo)
+    };
     let mut col = grow_col(3.0).child(hrow);
     if let Some(ref q) = m.reply_to {
         col = col.child(ms::render_quoted_message_preview(s, m.channel_id, q, true));
@@ -1014,12 +1028,11 @@ fn render_thread_msg_card(
     });
     let m_body_for_render = m.body.clone();
     let cached_urls_for_body = cached_urls.clone();
-    let vp_text_scale = vp.text_scale;
     col = col
         .child(when(
             move || !inline_editing_this.get(),
             move || {
-                let body_inner = if m_body_for_render.trim().is_empty() {
+                let body_inner = if !has_body {
                     None
                 } else if let Some(ref urls) = cached_urls_for_body {
                     Some(
@@ -1028,7 +1041,7 @@ fn render_thread_msg_card(
                         {
                             lp::render_compact_message_link_pill(s, urls[0].clone(), touch)
                         } else {
-                            ms::render_parsed_message_body_ext_with_gate(
+                            ms::render_parsed_message_body_with_suffix(
                                 s,
                                 stable_key,
                                 m_body_for_render.clone(),
@@ -1038,12 +1051,15 @@ fn render_thread_msg_card(
                                 can_toggle_tasks,
                                 allow_inline_select,
                                 Some(hover_gate),
+                                has_no_atts,
+                                inline_edited_fn.clone(),
                             )
                         },
                     )
                 } else {
                     let body_c = m_body_for_render.clone();
                     let body_u = m_body_for_render.clone();
+                    let sfx_fn = inline_edited_fn.clone();
                     let standalone_url = computed(move || {
                         if !has_no_atts {
                             return None;
@@ -1057,7 +1073,7 @@ fn render_thread_msg_card(
                         if let Some(url) = standalone_url.get() {
                             lp::render_compact_message_link_pill(s, url, touch)
                         } else {
-                            ms::render_parsed_message_body_ext_with_gate(
+                            ms::render_parsed_message_body_with_suffix(
                                 s,
                                 stable_key,
                                 body_c.clone(),
@@ -1067,6 +1083,8 @@ fn render_thread_msg_card(
                                 can_toggle_tasks,
                                 allow_inline_select,
                                 Some(hover_gate),
+                                has_no_atts,
+                                sfx_fn.clone(),
                             )
                         }
                     })))
@@ -1137,6 +1155,42 @@ fn render_thread_msg_card(
                 })
             },
         ));
+    }
+    match under_edited {
+        ms::UnderEditedMode::None => {}
+        ms::UnderEditedMode::Always => {
+            col = col.child(
+                ui_row(6.0)
+                    .w_full()
+                    .pt(px(2.0))
+                    .child(ms::render_edited_indicator(
+                        s,
+                        initial_mid,
+                        edited_at,
+                        vp_text_scale,
+                        touch,
+                        false,
+                    )),
+            );
+        }
+        ms::UnderEditedMode::Reactive(ue_memo) => {
+            col = col.child(when(
+                move || ue_memo.get(),
+                move || {
+                    ui_row(6.0)
+                        .w_full()
+                        .pt(px(2.0))
+                        .child(ms::render_edited_indicator(
+                            s,
+                            initial_mid,
+                            edited_at,
+                            vp_text_scale,
+                            touch,
+                            false,
+                        ))
+                },
+            ));
+        }
     }
     let card_anchor = element_ref();
     let hov = signal(false);
@@ -1391,7 +1445,9 @@ fn thread_reply_composer(s: S) -> View {
             text_ready || s.thread_pending_attachments.with(|a| !a.is_empty())
         }
     });
-    let up_memo = computed(move || s.has_active_uploads(ComposerScope::Thread));
+    let up_memo = computed(move || {
+        s.thread_editing_message_id.get().is_none() && s.has_active_uploads(ComposerScope::Thread)
+    });
     let has_c = move || has_c_memo.get();
     let is_up = move || up_memo.get();
 
@@ -1520,13 +1576,8 @@ fn thread_reply_composer(s: S) -> View {
         }
     });
 
-    let tray = dynamic(move || {
-        let _loc = s.locale.get();
-        if s.thread_editing_message_id.get().is_some() {
-            return view();
-        }
-        att::render_composer_attachment_tray(s, ComposerScope::Thread, true, touch, !touch, true)
-    });
+    let tray =
+        att::render_composer_attachment_tray(s, ComposerScope::Thread, true, touch, !touch, true);
 
     if touch {
         let fmt_strip = when(
@@ -2164,13 +2215,7 @@ fn thread_panel_inner(s: S, embedded: bool) -> View {
             MED,
             P::ink2(),
         ));
-        let win_sp = when(
-            move || {
-                s.viewport_flags_memo.get().win_trailing_controls && s.right_panel.get() == RP::None
-            },
-            move || view().wh(138.0, 32.0),
-        );
-        let actions = ui_row(6.0).flex_shrink_0().c2(jump_b, fb).child(win_sp);
+        let actions = ui_row(6.0).flex_shrink_0().c2(jump_b, fb);
         ui_row(8.0)
             .test_id("threads-detail-header")
             .w_full()
@@ -2509,36 +2554,52 @@ fn thread_panel_inner(s: S, embedded: bool) -> View {
             });
             let cached_snap: Stored<Option<ThreadRowSnap>> = stored(None);
             let rm = computed(move || {
+                let loc = s.locale.get();
                 rows_m.with(|r| match r.get(pos.index()) {
-                    Some(TR::Root(m)) => cached_snap.with(|slot| {
-                        if let Some(ThreadRowSnap::Root(prev)) = slot
-                            && prev.0.matches_msg(m)
-                        {
-                            return Some(ThreadRowSnap::Root(prev.clone()));
-                        }
-                        let next = ThreadRowSnap::Root(ThreadCardSnap::from_msg(m));
-                        *slot = Some(next.clone());
-                        Some(next)
-                    }),
+                    Some(TR::Root(m)) => {
+                        let editing_now = m.edited
+                            && (s.thread_editing_message_id.get() == Some(m.id)
+                                || (s.inline_edit_in_thread.get()
+                                    && s.inline_editing_message_id.get() == Some(m.id)));
+                        cached_snap.with(|slot| {
+                            if let Some(ThreadRowSnap::Root(prev)) = slot
+                                && prev.0.matches_msg(m, editing_now, loc)
+                            {
+                                return Some(ThreadRowSnap::Root(prev.clone()));
+                            }
+                            let next =
+                                ThreadRowSnap::Root(ThreadCardSnap::from_msg(m, editing_now, loc));
+                            *slot = Some(next.clone());
+                            Some(next)
+                        })
+                    }
                     Some(TR::Divider(cnt)) => {
                         let next = ThreadRowSnap::Divider(*cnt);
                         cached_snap.replace(Some(next.clone()));
                         Some(next)
                     }
                     Some(TR::LoadingSkeleton) => {
-                        cached_snap.replace(Some(ThreadRowSnap::LoadingSkeleton));
-                        Some(ThreadRowSnap::LoadingSkeleton)
-                    }
-                    Some(TR::Reply(m)) => cached_snap.with(|slot| {
-                        if let Some(ThreadRowSnap::Reply(prev)) = slot
-                            && prev.0.matches_msg(m)
-                        {
-                            return Some(ThreadRowSnap::Reply(prev.clone()));
-                        }
-                        let next = ThreadRowSnap::Reply(ThreadCardSnap::from_msg(m));
-                        *slot = Some(next.clone());
+                        let next = ThreadRowSnap::LoadingSkeleton;
+                        cached_snap.replace(Some(next.clone()));
                         Some(next)
-                    }),
+                    }
+                    Some(TR::Reply(m)) => {
+                        let editing_now = m.edited
+                            && (s.thread_editing_message_id.get() == Some(m.id)
+                                || (s.inline_edit_in_thread.get()
+                                    && s.inline_editing_message_id.get() == Some(m.id)));
+                        cached_snap.with(|slot| {
+                            if let Some(ThreadRowSnap::Reply(prev)) = slot
+                                && prev.0.matches_msg(m, editing_now, loc)
+                            {
+                                return Some(ThreadRowSnap::Reply(prev.clone()));
+                            }
+                            let next =
+                                ThreadRowSnap::Reply(ThreadCardSnap::from_msg(m, editing_now, loc));
+                            *slot = Some(next.clone());
+                            Some(next)
+                        })
+                    }
                     None => {
                         cached_snap.replace(None);
                         None
@@ -2702,8 +2763,6 @@ fn thread_panel_inner(s: S, embedded: bool) -> View {
     let thread_btm_pill = when(
         move || s.thread_unread_below_count.get() > 0 || s.thread_show_scroll_to_bottom.get(),
         move || {
-            let has_u = move || s.thread_unread_below_count.get() > 0;
-            let touch = s.viewport_flags_memo.get_untracked().is_touch_or_compact;
             let on_jump_btm = move || {
                 batch(|| {
                     s.thread_unread_below_count.set(0);
@@ -2717,63 +2776,13 @@ fn thread_panel_inner(s: S, embedded: bool) -> View {
                     );
                 });
             };
-            let pill_label = ui_txt(
-                move || {
-                    let n = s.thread_unread_below_count.get();
-                    if n > 0 {
-                        format!("{} ↓", s.tr_plural("threadsNewReplies", n as i64, &[]))
-                    } else {
-                        s.tr("scrollToBottom")
-                    }
-                },
-                T::CAPTION,
-                SB,
-                P::ink(),
+            ms::render_scroll_to_bottom_fab(
+                s,
+                "thread-scroll-to-bottom-pill",
+                ms::ScrollToBottomScope::Thread,
+                s.thread_unread_below_count,
+                on_jump_btm,
             )
-            .text_color(move || [P::ink(), P::accent()][has_u() as usize]);
-            let pill = if touch {
-                let capsule = view()
-                    .h(px(32.0))
-                    .px(px(12.0))
-                    .rounded(px(R::FULL))
-                    .bg(move || [P::surface(), P::accent_soft()][has_u() as usize])
-                    .border_1()
-                    .border_color(move || [P::line_strong(), P::accent_border()][has_u() as usize])
-                    .shadow_sm()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(pill_label);
-                ui_pressable("thread-scroll-to-bottom-pill", on_jump_btm)
-                    .absolute()
-                    .bottom(px(8.0))
-                    .right(px(14.0))
-                    .min_w(px(44.0))
-                    .min_h(px(44.0))
-                    .items_center()
-                    .justify_center()
-                    .child(capsule)
-            } else {
-                ui_pressable("thread-scroll-to-bottom-pill", on_jump_btm)
-                    .absolute()
-                    .bottom(px(12.0))
-                    .right(px(14.0))
-                    .h(px(32.0))
-                    .px(px(12.0))
-                    .rounded(px(R::FULL))
-                    .bg(move || [P::surface(), P::accent_soft()][has_u() as usize])
-                    .border_1()
-                    .border_color(move || [P::line_strong(), P::accent_border()][has_u() as usize])
-                    .hover(move |st| {
-                        st.bg(move || [P::subtle(), P::accent_soft_hover()][has_u() as usize])
-                    })
-                    .shadow_sm()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(pill_label)
-            };
-            oarchat_ui::enter_floating_pill(pill, s.viewport.get_untracked().reduce_motion)
         },
     );
     let feed_wrap = view()
@@ -5763,7 +5772,25 @@ fn pal_feed_item(
             } else {
                 view().flex_shrink_0().child(time_txt)
             };
-            let top = ui_row(8.0).w_full().justify_between().c2(meta_left, time_v);
+            let meta_right = if msg.edited {
+                let ts = s.viewport.get_untracked().text_scale;
+                ui_row(6.0)
+                    .flex_shrink_0()
+                    .child(ms::render_compact_edited_tag(
+                        s,
+                        &format!("cmd-msg-edited-{}", msg.id),
+                        msg.edited_at,
+                        ts,
+                        mob,
+                    ))
+                    .child(time_v)
+            } else {
+                time_v
+            };
+            let top = ui_row(8.0)
+                .w_full()
+                .justify_between()
+                .c2(meta_left, meta_right);
             let snippet = focused_preview_snippet(preview_text, qtxt);
             let z3 = highlighted_text(&snippet, qtxt, 13.0, NRM, P::ink2(), false);
             let prv = view()
@@ -6830,6 +6857,8 @@ fn overlay_message_actions(cx: Cx, mid: Uuid) -> View {
         .as_ref()
         .map(|m| m.reactions.clone())
         .unwrap_or_default();
+    let is_edited = tgt.as_ref().is_some_and(|m| m.edited);
+    let edited_at = tgt.as_ref().and_then(|m| m.edited_at);
     let q_msg = tgt.clone();
     let eb = tgt.map(|m| m.body).unwrap_or_default();
     let has_text = !eb.trim().is_empty();
@@ -7077,6 +7106,10 @@ fn overlay_message_actions(cx: Cx, mid: Uuid) -> View {
                 s.overlay.set(Some(AO::ConfirmDeleteMessage(mid)));
             },
         )]);
+    }
+
+    if is_edited {
+        spec = spec.footnote(ms::format_edited_tooltip(s, edited_at));
     }
 
     oarchat_bottom_sheet_overlay(
@@ -11281,17 +11314,23 @@ fn overlay_forward_attachment(
                         .w(px(19.0))
                         .h(px(19.0))
                         .rounded(px(R::FULL))
-                        .border_1()
+                        .border(move || {
+                            px(if selected_ids.with(|ids| ids.contains(&cid)) {
+                                1.5
+                            } else {
+                                1.0
+                            })
+                        })
                         .border_color(move || {
                             if selected_ids.with(|ids| ids.contains(&cid)) {
-                                P::brand_surface()
+                                P::selection_border()
                             } else {
                                 P::line_strong()
                             }
                         })
                         .bg(move || {
                             if selected_ids.with(|ids| ids.contains(&cid)) {
-                                P::brand_surface()
+                                P::surface()
                             } else {
                                 P::transparent()
                             }
@@ -11299,7 +11338,7 @@ fn overlay_forward_attachment(
                         .center()
                         .child(when(
                             move || selected_ids.with(|ids| ids.contains(&cid)),
-                            move || ico(Ic::Check, 12.0, P::on_brand()),
+                            move || ico(Ic::Check, 12.0, P::accent()),
                         )),
                 );
                 if *has_div {
@@ -11320,13 +11359,15 @@ fn overlay_forward_attachment(
         .overflow_hidden()
         .child(targets_list);
 
+    let note_ref = element_ref();
     let note_input = oarchat_input(
         "forward-attachment-note",
         note,
         &s.tr("mediaForwardNotePlaceholder"),
         p,
         false,
-    );
+    )
+    .element_ref(&note_ref);
 
     let body = ui_col(10.0)
         .w_full()
@@ -11337,6 +11378,7 @@ fn overlay_forward_attachment(
 
     let (nm_s, mm_s, th_s) = (name, mime, thumbhash);
     let submit_cb = move || {
+        note_ref.commit_composition();
         let targets = selected_ids.get_untracked();
         if targets.is_empty() {
             return;
@@ -11363,26 +11405,26 @@ fn overlay_forward_attachment(
         p,
         close_cb,
     );
-    let send_btn = oarchat_button(
-        "forward-attachment-submit",
-        move || {
-            let n = selected_ids.with(Vec::len);
-            if n > 1 {
-                SS::from(format!("{} ({n})", s.tr("mediaForwardSendAction")))
-            } else {
-                SS::from(s.tr("mediaForwardSendAction"))
-            }
-        },
-        V::Primary,
-        p,
-        submit_cb,
-    )
-    .opacity(move || {
-        if selected_ids.with(Vec::is_empty) {
-            0.45_f32
+    let submit_cb = std::rc::Rc::new(submit_cb);
+    let send_btn = dynamic(move || {
+        let n = selected_ids.with(Vec::len);
+        let label = if n > 1 {
+            SS::from(format!("{} ({n})", s.tr("mediaForwardSendAction")))
         } else {
-            1.0_f32
-        }
+            SS::from(s.tr("mediaForwardSendAction"))
+        };
+        let cb = std::rc::Rc::clone(&submit_cb);
+        oarchat_ui::oarchat_action_button(
+            "forward-attachment-submit",
+            None,
+            label,
+            V::Primary,
+            p,
+            n > 0,
+            touch,
+            false,
+            move || cb(),
+        )
     });
 
     let footer = if touch {
@@ -12851,126 +12893,7 @@ fn render_active_overlay(cx: Cx, ov: AO) -> View {
         AO::ChannelDirectory => overlay_channel_directory(cx),
         AO::VerifyEmail => acct::overlay_verify_email(s, p),
         AO::ChangePassword => acct::overlay_change_password(s, p),
-        AO::ForgotPassword => {
-            let (q11, qw) = ("dialog-forgot-password", "forgot-token-input");
-            let i0 = cx.inp("forgot-email-input", s.auth_email, "nshAuthWorkEmail");
-            let qv = move || ext::send_password_reset_code(s, s.auth_email.get());
-            let b0 = view().w_full().child(dynamic(move || {
-                let sending = s.forgot_reset_sending.get();
-                let busy = s.forgot_reset_busy.get();
-                let cd = s.forgot_reset_cooldown_secs.get();
-                let lbl = if sending {
-                    s.tr("nshAuthSendingCode")
-                } else if cd > 0 {
-                    s.tr_args("nshAuthResendCountdown", &[("seconds", &cd.to_string())])
-                } else {
-                    s.tr("nshSendResetCode")
-                };
-                oarchat_ui::oarchat_action_button(
-                    "forgot-send-btn",
-                    None,
-                    lbl,
-                    V::Secondary,
-                    p,
-                    !sending && !busy && cd == 0,
-                    true,
-                    false,
-                    qv,
-                )
-            }));
-            let fb = dynamic(move || {
-                s.forgot_reset_feedback
-                    .get()
-                    .map_or_else(view, |(msg, is_err)| {
-                        let go_reg = when(
-                            move || s.forgot_reset_go_register.get(),
-                            move || {
-                                let b = ui_pressable("forgot-go-register-btn", move || {
-                                    s.close_overlay();
-                                    batch(|| {
-                                        s.auth_status_banner.set(None);
-                                        s.auth_status_banner_is_error.set(false);
-                                        s.auth_status_banner_go_signin.set(false);
-                                        s.auth_register_step.set(1);
-                                        s.auth_stage.set(crate::state::AuthStage::Register);
-                                    });
-                                });
-                                b.flex_shrink_0()
-                                    .px(px(8.0))
-                                    .py(px(4.0))
-                                    .rounded(px(R::XS))
-                                    .bg(P::surface())
-                                    .border_1()
-                                    .border_color(P::line_strong())
-                                    .hover(|st| st.bg(P::subtle()))
-                                    .active(|st| st.opacity(0.76))
-                                    .items_center()
-                                    .justify_center()
-                                    .child(ui_txt(
-                                        s.t("nshAuthGoRegisterNow"),
-                                        T::CAPTION,
-                                        SB,
-                                        P::accent(),
-                                    ))
-                            },
-                        );
-                        let row = ui_row(8.0)
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                text(msg)
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .text_size(px(T::CAPTION))
-                                    .line_height(px(18.0))
-                                    .text_color(if is_err { P::red() } else { P::green() }),
-                            )
-                            .child(go_reg);
-                        view()
-                            .test_id("forgot-reset-feedback")
-                            .w_full()
-                            .px(px(12.0))
-                            .py(px(9.0))
-                            .rounded(px(R::MD))
-                            .bg(if is_err {
-                                P::red_soft()
-                            } else {
-                                P::green_soft()
-                            })
-                            .border_1()
-                            .border_color(if is_err {
-                                P::danger_border()
-                            } else {
-                                P::line()
-                            })
-                            .child(row)
-                    })
-            });
-            let i1 = cx.inp(qw, s.auth_reset_token, "nshResetTokenHint");
-            let i2 = cx.pw("forgot-new-pw-input", s.password_new_input, "nshNewPwHint");
-            let b = ui_col(10.0).c4(i0, b0, fb, i1).child(i2);
-            let q10 = ("forgot-cancel", "cancel", V::Secondary);
-            let qx = move || {
-                if !s.forgot_reset_busy.get_untracked() && !s.forgot_reset_sending.get_untracked() {
-                    s.close_overlay();
-                }
-            };
-            let qz = ("forgot-submit", "resetPassword", V::Primary);
-            let qy = move || {
-                ext::confirm_password_reset(s, s.auth_reset_token.get(), s.password_new_input.get())
-            };
-            let ft = cx.pair_cb(q10, qx, qz, qy);
-            cx.dlg_guarded(
-                q11,
-                "nshResetPwTitle",
-                "nshResetPwSub",
-                move || !s.forgot_reset_busy.get() && !s.forgot_reset_sending.get(),
-                qx,
-                b,
-                ft,
-            )
-        }
+        AO::ForgotPassword => acct::overlay_forgot_password(s, p),
         AO::ManageSessions => acct::overlay_manage_sessions(s, p),
         AO::InviteQrCode { code, url } => overlay_invite_qr(cx, code, url),
         AO::EditProfileName => acct::overlay_edit_profile_name(s, p),

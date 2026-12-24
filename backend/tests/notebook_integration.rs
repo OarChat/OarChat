@@ -1,5 +1,5 @@
 //! End-to-end PostgreSQL integration tests for OarChat End-to-End Encrypted
-//! Notebook (`0074_notebook_e2ee.sql`, `0075_notebook_folders.sql`, REST API, zero-knowledge isolation,
+//! Notebook (`0075_notebook_e2ee.sql`, `0076_notebook_folders.sql`, `0077_notebook_hardening.sql`, REST API, zero-knowledge isolation,
 //! encrypted blob SHA-256 verification, ID-only chat card, and storage GC outbox).
 
 use arc_swap::ArcSwap;

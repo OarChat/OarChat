@@ -2644,6 +2644,7 @@ pub fn share_note_and_send_card(
                 created_at: now,
                 date_group: String::new(),
                 edited: false,
+                edited_at: None,
                 pinned: false,
                 saved: false,
                 pending_outbox: false,

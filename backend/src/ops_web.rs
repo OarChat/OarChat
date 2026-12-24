@@ -5,7 +5,7 @@ use crate::auth::{
 };
 use crate::dynamic_config::{
     ALL_DOMAINS, NOTIFY_CHANNEL, build_masked_map, generate_random_hex, render_mail_template,
-    validate_domain_config,
+    validate_domain_config_with_prev,
 };
 use crate::email_tokens;
 use crate::error::{ApiError, ApiResult};
@@ -1347,7 +1347,13 @@ ops_ep! { update_domain_config(st, auth, PUT, Some("cfg"); Path(domain): Path<St
             }
         }
     }
-    let validated_public = validate_domain_config(&domain, &incoming_public, &merged_secrets, &st.app_env)?;
+    let validated_public = validate_domain_config_with_prev(
+        &domain,
+        &incoming_public,
+        Some(&prev_public),
+        &merged_secrets,
+        &st.app_env,
+    )?;
     if domain == "release" {
         crate::dynamic_config::validate_release_app_base_hosts(&validated_public, &st.allowed_app_base_hosts(), &st.app_env)?;
     }
@@ -1445,7 +1451,13 @@ ops_ep! { rollback_domain_config(st, auth, POST, Some("cfg"); Path(domain): Path
     if domain == "auth" {
         target_secrets.entry("active_jwt_secret".to_string()).or_insert_with(|| Value::String(st.runtime.load().active_jwt_secret.clone()));
     }
-    restored_public = validate_domain_config(&domain, &restored_public, &target_secrets, &st.app_env)?;
+    restored_public = validate_domain_config_with_prev(
+        &domain,
+        &restored_public,
+        Some(&restored_public),
+        &target_secrets,
+        &st.app_env,
+    )?;
     if domain == "release" {
         crate::dynamic_config::validate_release_app_base_hosts(&restored_public, &st.allowed_app_base_hosts(), &st.app_env)?;
     }
@@ -1485,16 +1497,14 @@ ops_ep! { test_send_mail(st, auth, POST, Some("cfg"); Json(body): Json<TestSendM
             (subj_with(&format!("[测试示例] {}", snap.mail.password_change_subject_zh)), crate::mail_templates::render_password_change_otp(op_name, &to, "482916", ttl, text))
         }
         "verify" => {
-            let ttl = snap.mail.verify_ttl_hours.clamp(1, 168);
-            let link = format!("{sample_base}/#/verify?token=sample_preview_only");
-            let text = email_tokens::format_mail_body(&snap.mail.verify_body_zh, op_name, &link, ttl, "ttl_hours");
-            (subj_with(&format!("[测试示例] {}", snap.mail.verify_subject_zh)), crate::mail_templates::render_verify_email(op_name, &to, &link, ttl, text))
+            let ttl = snap.mail.verify_ttl_minutes.clamp(3, 60);
+            let text = email_tokens::format_mail_otp_body_compat(&snap.mail.verify_body_zh, op_name, "830619", ttl, false);
+            (subj_with(&format!("[测试示例] {}", snap.mail.verify_subject_zh)), crate::mail_templates::render_verify_email_otp(op_name, &to, "830619", ttl, text))
         }
         "password_reset" => {
-            let ttl = snap.mail.reset_ttl_minutes.clamp(5, 1440);
-            let link = format!("{sample_base}/#/reset?token=sample_preview_only");
-            let text = email_tokens::format_mail_body(&snap.mail.reset_body_zh, op_name, &link, ttl, "ttl_minutes");
-            (subj_with(&format!("[测试示例] {}", snap.mail.reset_subject_zh)), crate::mail_templates::render_password_reset(&to, &link, ttl, text))
+            let ttl = snap.mail.reset_ttl_minutes.clamp(5, email_tokens::PASSWORD_RESET_OTP_MAX_TTL_MINUTES);
+            let text = email_tokens::format_mail_otp_body_compat(&snap.mail.reset_body_zh, op_name, "591428", ttl, true);
+            (subj_with(&format!("[测试示例] {}", snap.mail.reset_subject_zh)), crate::mail_templates::render_password_reset_otp(&to, "591428", ttl, text))
         }
         "workspace_invite" => {
             let link = format!("{sample_base}/#/invite/K8P29X4M");

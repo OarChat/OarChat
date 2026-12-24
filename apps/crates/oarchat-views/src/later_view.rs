@@ -8,14 +8,13 @@ use crate::mentions_view::{
     copy_clip, format_relative_day, format_triage_channel_label, render_sender_avatar,
     resolve_sender_display, triage_loading_skeleton_with_id, triage_message_preview,
 };
-use crate::state::{
-    ActiveOverlay as Ov, ChatMessageItem, ClientStore, RailView as RV, RightPanel as RP,
-};
+use crate::message_stream::{format_edited_tooltip, render_compact_edited_tag};
+use crate::state::{ActiveOverlay as Ov, ChatMessageItem, ClientStore, RailView as RV};
 use crate::{with_icon_btn_feedback, with_icon_btn_feedback_store, with_row_press_feedback};
 use chrono::{DateTime, Utc};
 use nsh_core::element::ElementRef;
 use nsh_core::prelude::*;
-use oarchat_theme::TideRadius as R;
+use oarchat_theme::{TideRadius as R, TideTypography as T};
 use oarchat_ui::{
     BottomSheetSpec, ContextMenuGroup, ContextMenuRow, ContextMenuSpec, K_MOBILE_TOP_BAR_HEIGHT,
     PopoverAnimGuard, SheetRow, TideAdaptivePalette as P, TideIcon as I,
@@ -190,6 +189,12 @@ fn render_later_item_content(
         if compact { 32.0 } else { 28.0 },
     );
 
+    let vp = store.viewport.get_untracked();
+    let ts = vp.text_scale;
+    let sender_sz = T::scaled(12.0, ts);
+    let sender_lh = T::scaled_line_height(16.0, ts);
+    let meta_sz = T::scaled(11.0, ts);
+    let meta_lh = T::scaled_line_height(15.0, ts);
     let mut left_hdr = view()
         .flex_1()
         .min_w(px(0.0))
@@ -198,30 +203,43 @@ fn render_later_item_content(
         .gap(px(6.0))
         .overflow_hidden()
         .child(
-            tb(sender, 12.0, P::ink())
-                .line_height(px(16.0))
+            tb(sender, sender_sz, P::ink())
+                .line_height(px(sender_lh))
                 .min_w(px(0.0))
                 .truncate(),
         );
     if !ch_label.is_empty() {
         left_hdr = left_hdr.child(
-            tc(ch_label, 11.0, P::accent())
-                .line_height(px(15.0))
+            tc(ch_label, meta_sz, P::accent())
+                .line_height(px(meta_lh))
                 .min_w(px(0.0))
                 .truncate(),
         );
     }
 
+    let time_el = tc(time_s, meta_sz, P::ink4())
+        .line_height(px(meta_lh))
+        .tabular_nums()
+        .flex_shrink_0();
+    let right_hdr: View = if msg.edited {
+        ui_row(5.0)
+            .flex_shrink_0()
+            .child(render_compact_edited_tag(
+                store,
+                &format!("later-edited-{}", msg.id),
+                msg.edited_at,
+                ts,
+                vp.is_touch,
+            ))
+            .child(time_el)
+    } else {
+        view().flex_shrink_0().child(time_el)
+    };
     let hdr_row = ui_row(8.0)
         .w_full()
         .justify_between()
         .child(left_hdr)
-        .child(
-            tc(time_s, 11.0, P::ink4())
-                .line_height(px(15.0))
-                .tabular_nums()
-                .flex_shrink_0(),
-        );
+        .child(right_hdr);
 
     let body_sz: f32 = if compact { 13.0 } else { 12.0 };
     let body_lh: f32 = body_sz * 1.55;
@@ -398,10 +416,12 @@ pub(crate) fn overlay_later_action_sheet(store: ClientStore, message_id: Uuid) -
         return view();
     };
     let cid = msg.channel_id;
+    let is_edited = msg.edited;
+    let edited_at = msg.edited_at;
     let copy_val = msg.body.clone();
     let free_val = msg.body;
 
-    let spec = BottomSheetSpec::new("later-action-sheet")
+    let mut spec = BottomSheetSpec::new("later-action-sheet")
         .group(vec![
             SheetRow::action(
                 "later-sheet-copy-text",
@@ -446,6 +466,9 @@ pub(crate) fn overlay_later_action_sheet(store: ClientStore, message_id: Uuid) -
                 store.remove_later(message_id);
             },
         )]);
+    if is_edited {
+        spec = spec.footnote(format_edited_tooltip(store, edited_at));
+    }
 
     oarchat_bottom_sheet_overlay(
         Some("later-action-sheet-backdrop"),
@@ -543,9 +566,6 @@ pub fn later_pane_view(store: ClientStore) -> View {
             .tooltip(oarchat_tooltip(store.t("close")))
             .child(tide_icon(I::Close, 16.0, P::ink3()));
             right = right.child(close_btn);
-        }
-        if vf.win_trailing_controls && store.right_panel.get() == RP::None {
-            right = right.child(view().w(px(138.0)).h(px(32.0)));
         }
 
         let bar = ui_row(if compact { 4.0 } else { 8.0 })

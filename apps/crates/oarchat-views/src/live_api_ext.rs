@@ -1269,6 +1269,9 @@ compact_items! {
     fn finish_email_verified_transition(store: ClientStore, submitted_code: Option<&str>) {
         let reopen_pw = store.reopen_change_password_after_verify.get_untracked();
         batch(|| {
+            store.email_verify_req_seq.set(
+                store.email_verify_req_seq.get_untracked().wrapping_add(1),
+            );
             store.current_user_email_verified.set(true);
             store.pending_email_verify_refresh.set(false);
             store.email_verify_busy.set(false);
@@ -1291,28 +1294,41 @@ compact_items! {
         if store.email_verify_busy.get_untracked() || store.email_verify_cooldown_secs.get_untracked() > 0 {
             return;
         }
-        if !store.is_live_connected_untracked() {
+        if !store.live_mode.get_untracked() {
             store.email_verify_feedback.set(Some((store.tr("emailVerificationSent"), false)));
             start_countdown(store.email_verify_cooldown_secs, store.email_verify_cooldown_gen, 60);
             return;
         }
+        if !store.is_live_connected_untracked() {
+            store.email_verify_feedback.set(Some((store.tr("nshVerifySignInRequired"), true)));
+            return;
+        }
         let (me_id, sgen) = (store.current_user_id.get_untracked(), current_session_generation());
+        let req_seq = store.email_verify_req_seq.get_untracked().wrapping_add(1);
         batch(|| {
+            store.email_verify_req_seq.set(req_seq);
             store.email_verify_busy.set(true);
             store.email_verify_feedback.set(None);
         });
         spawn_app(async move {
             match authed_request(store, "POST", "/v1/auth/email/verify/send", Some(json!({}))).await {
-                Ok(val) if current_session_generation() == sgen && store.current_user_id.get_untracked() == me_id => {
+                Ok(val)
+                    if store.email_verify_req_seq.get_untracked() == req_seq
+                        && current_session_generation() == sgen
+                        && store.current_user_id.get_untracked() == me_id =>
+                {
                     let already = val.get("already_verified").and_then(Value::as_bool).unwrap_or(false);
                     if already {
                         if let Ok(me) = authed_request_typed::<MeEnvelopeResponse>(store, "GET", "/v1/me", None).await
+                            && store.email_verify_req_seq.get_untracked() == req_seq
                             && current_session_generation() == sgen
                         {
                             store.apply_user_dto(&me.user);
                         }
-                        finish_email_verified_transition(store, None);
-                        crate::live_api::refresh_workspaces_and_hydrate(store, None);
+                        if store.email_verify_req_seq.get_untracked() == req_seq {
+                            finish_email_verified_transition(store, None);
+                            crate::live_api::refresh_workspaces_and_hydrate(store, None);
+                        }
                     } else {
                         batch(|| {
                             store.email_verify_busy.set(false);
@@ -1321,7 +1337,11 @@ compact_items! {
                         start_countdown(store.email_verify_cooldown_secs, store.email_verify_cooldown_gen, 60);
                     }
                 }
-                Err(e) if current_session_generation() == sgen && store.current_user_id.get_untracked() == me_id => {
+                Err(e)
+                    if store.email_verify_req_seq.get_untracked() == req_seq
+                        && current_session_generation() == sgen
+                        && store.current_user_id.get_untracked() == me_id =>
+                {
                     batch(|| {
                         store.email_verify_busy.set(false);
                         store.email_verify_feedback.set(Some((e.localized(store.locale.get_untracked()), true)));
@@ -1336,23 +1356,101 @@ compact_items! {
         if store.is_live_connected() { crate::live_api::refresh_workspaces_and_hydrate(store, None); }
     }
     pub fn confirm_email_verify(store: ClientStore, code: String) {
+        if store.email_verify_busy.get_untracked() { return; }
         let token = normalize_email_action_token(&code);
-        if token.is_empty() || store.email_verify_busy.get_untracked() { return; }
+        let is_legacy_link = crate::auth::is_long_recovery_link_token(&token);
+        let clean_otp: String = token.chars().filter(char::is_ascii_digit).collect();
+        if !is_legacy_link && clean_otp.len() != 6 {
+            store.email_verify_feedback.set(Some((store.tr("nshAuthNeedCode"), true)));
+            return;
+        }
+        let wire_token = if is_legacy_link { token } else { clean_otp };
         let submitted_code = code;
-        if !store.is_live_connected_untracked() {
+        if !store.live_mode.get_untracked() {
             apply_confirmed_email_verify(store, &submitted_code);
             return;
         }
+        if !store.is_live_connected_untracked() {
+            if !is_legacy_link {
+                store.email_verify_feedback.set(Some((store.tr("nshVerifySignInRequired"), true)));
+                return;
+            }
+            let sgen = current_session_generation();
+            let base_url = store.api_base_url.get_untracked();
+            let req_seq = store.email_verify_req_seq.get_untracked().wrapping_add(1);
+            batch(|| {
+                store.email_verify_req_seq.set(req_seq);
+                store.email_verify_busy.set(true);
+                store.email_verify_feedback.set(None);
+            });
+            spawn_app(async move {
+                let res = api_request(
+                    &base_url,
+                    "POST",
+                    "/v1/auth/email/verify",
+                    None,
+                    to_val(&EmailVerifyRequest { token: wire_token }),
+                )
+                .await;
+                if store.email_verify_req_seq.get_untracked() != req_seq {
+                    return;
+                }
+                if current_session_generation() != sgen || store.api_base_url.get_untracked() != base_url {
+                    store.email_verify_busy.set(false);
+                    return;
+                }
+                match res {
+                    Ok(_) => {
+                        batch(|| {
+                            store.email_verify_busy.set(false);
+                            store.pending_email_verify_refresh.set(false);
+                            store.reopen_change_password_after_verify.set(false);
+                            store.email_verify_feedback.set(None);
+                            if store.verify_code_input.get_untracked() == submitted_code {
+                                store.verify_code_input.set(String::new());
+                            }
+                        });
+                        store.close_overlay_if(|ov| matches!(ov, ActiveOverlay::VerifyEmail));
+                        store.toast_ok("toastEmailVerified");
+                    }
+                    Err(e) => {
+                        batch(|| {
+                            store.email_verify_busy.set(false);
+                            store.pending_email_verify_refresh.set(false);
+                            store.email_verify_feedback.set(Some((e.localized(store.locale.get_untracked()), true)));
+                        });
+                    }
+                }
+            });
+            return;
+        }
         let (me_id, sgen) = (store.current_user_id.get_untracked(), current_session_generation());
+        let req_seq = store.email_verify_req_seq.get_untracked().wrapping_add(1);
         batch(|| {
+            store.email_verify_req_seq.set(req_seq);
             store.email_verify_busy.set(true);
             store.email_verify_feedback.set(None);
         });
         spawn_app(async move {
-            match authed_request(store, "POST", "/v1/auth/email/verify", to_val(&EmailVerifyRequest { token })).await {
-                Ok(_) if current_session_generation() == sgen && store.current_user_id.get_untracked() == me_id => {
+            match authed_request(
+                store,
+                "POST",
+                "/v1/auth/email/verify",
+                to_val(&EmailVerifyRequest { token: wire_token }),
+            )
+            .await
+            {
+                Ok(_)
+                    if store.email_verify_req_seq.get_untracked() == req_seq
+                        && current_session_generation() == sgen
+                        && store.current_user_id.get_untracked() == me_id =>
+                {
                     match authed_request_typed::<MeEnvelopeResponse>(store, "GET", "/v1/me", None).await {
-                        Ok(me) if current_session_generation() == sgen && store.current_user_id.get_untracked() == me_id => {
+                        Ok(me)
+                            if store.email_verify_req_seq.get_untracked() == req_seq
+                                && current_session_generation() == sgen
+                                && store.current_user_id.get_untracked() == me_id =>
+                        {
                             store.apply_user_dto(&me.user);
                             if me.user.email_verified {
                                 apply_confirmed_email_verify(store, &submitted_code);
@@ -1364,7 +1462,11 @@ compact_items! {
                                 });
                             }
                         }
-                        Err(_) if current_session_generation() == sgen && store.current_user_id.get_untracked() == me_id => {
+                        Err(_)
+                            if store.email_verify_req_seq.get_untracked() == req_seq
+                                && current_session_generation() == sgen
+                                && store.current_user_id.get_untracked() == me_id =>
+                        {
                             batch(|| {
                                 store.email_verify_busy.set(false);
                                 store.pending_email_verify_refresh.set(true);
@@ -1374,7 +1476,11 @@ compact_items! {
                         _ => {}
                     }
                 }
-                Err(e) if current_session_generation() == sgen && store.current_user_id.get_untracked() == me_id => {
+                Err(e)
+                    if store.email_verify_req_seq.get_untracked() == req_seq
+                        && current_session_generation() == sgen
+                        && store.current_user_id.get_untracked() == me_id =>
+                {
                     batch(|| {
                         store.email_verify_busy.set(false);
                         store.pending_email_verify_refresh.set(false);
@@ -1387,15 +1493,27 @@ compact_items! {
     }
     pub fn refresh_current_user_email_status(store: ClientStore) {
         if store.email_verify_busy.get_untracked() { return; }
-        if !store.is_live_connected_untracked() {
+        if !store.live_mode.get_untracked() {
             finish_email_verified_transition(store, None);
             return;
         }
+        if !store.is_live_connected_untracked() {
+            store.email_verify_feedback.set(Some((store.tr("nshVerifySignInRequired"), true)));
+            return;
+        }
         let (me_id, sgen) = (store.current_user_id.get_untracked(), current_session_generation());
-        store.email_verify_busy.set(true);
+        let req_seq = store.email_verify_req_seq.get_untracked().wrapping_add(1);
+        batch(|| {
+            store.email_verify_req_seq.set(req_seq);
+            store.email_verify_busy.set(true);
+        });
         spawn_app(async move {
             match authed_request_typed::<MeEnvelopeResponse>(store, "GET", "/v1/me", None).await {
-                Ok(me) if current_session_generation() == sgen && store.current_user_id.get_untracked() == me_id => {
+                Ok(me)
+                    if store.email_verify_req_seq.get_untracked() == req_seq
+                        && current_session_generation() == sgen
+                        && store.current_user_id.get_untracked() == me_id =>
+                {
                     store.apply_user_dto(&me.user);
                     if me.user.email_verified {
                         finish_email_verified_transition(store, None);
@@ -1408,7 +1526,11 @@ compact_items! {
                         });
                     }
                 }
-                Err(e) if current_session_generation() == sgen && store.current_user_id.get_untracked() == me_id => {
+                Err(e)
+                    if store.email_verify_req_seq.get_untracked() == req_seq
+                        && current_session_generation() == sgen
+                        && store.current_user_id.get_untracked() == me_id =>
+                {
                     let msg = e.localized(store.locale.get_untracked());
                     batch(|| {
                         store.email_verify_busy.set(false);
@@ -1424,13 +1546,17 @@ compact_items! {
         });
     }
     pub fn send_password_reset_code(store: ClientStore, email: String) {
+        let trimmed = email.trim().to_string();
+        let trimmed_lower = trimmed.to_ascii_lowercase();
+        let cd_em = store.forgot_reset_cooldown_email.get_untracked();
+        let cd_blocks = store.forgot_reset_cooldown_secs.get_untracked() > 0
+            && (cd_em.is_empty() || cd_em == trimmed_lower);
         if store.forgot_reset_sending.get_untracked()
             || store.forgot_reset_busy.get_untracked()
-            || store.forgot_reset_cooldown_secs.get_untracked() > 0
+            || cd_blocks
         {
             return;
         }
-        let trimmed = email.trim().to_string();
         if trimmed.is_empty() {
             let msg = store.tr("nshAuthNeedEmail");
             batch(|| {
@@ -1452,26 +1578,47 @@ compact_items! {
         if !store.live_mode.get_untracked() {
             let msg = store.tr("nshAuthResetOfflineHint");
             batch(|| {
+                store.auth_reset_token.set(String::new());
+                store.forgot_reset_cooldown_email.set(trimmed_lower);
                 store.forgot_reset_feedback.set(Some((msg.clone(), false)));
                 store.forgot_reset_go_register.set(false);
+                store.forgot_reset_step.set(2);
             });
+            start_countdown(store.forgot_reset_cooldown_secs, store.forgot_reset_cooldown_gen, 60);
             store.show_toast(msg, OpsToastTone::Info);
             return;
         }
+        let sgen = current_session_generation();
+        let req_seq = store.forgot_reset_req_seq.get_untracked().wrapping_add(1);
         let (base_url, req) = (store.api_base_url.get_untracked(), PasswordResetSendRequest { email: trimmed });
         batch(|| {
+            store.forgot_reset_req_seq.set(req_seq);
             store.forgot_reset_sending.set(true);
             store.forgot_reset_feedback.set(None);
             store.forgot_reset_go_register.set(false);
         });
         spawn_app(async move {
-            match api_request(&base_url, "POST", "/v1/auth/password/reset/send", None, to_val(&req)).await {
+            let res = api_request(&base_url, "POST", "/v1/auth/password/reset/send", None, to_val(&req)).await;
+            if store.forgot_reset_req_seq.get_untracked() != req_seq {
+                return;
+            }
+            if current_session_generation() != sgen
+                || store.api_base_url.get_untracked() != base_url
+                || store.auth_stage.get_untracked() == AuthStage::Authenticated
+            {
+                store.forgot_reset_sending.set(false);
+                return;
+            }
+            match res {
                 Ok(_) => {
                     let msg = store.tr("toastPasswordResetCodeSent");
                     batch(|| {
                         store.forgot_reset_sending.set(false);
+                        store.auth_reset_token.set(String::new());
+                        store.forgot_reset_cooldown_email.set(trimmed_lower);
                         store.forgot_reset_feedback.set(Some((msg.clone(), false)));
                         store.forgot_reset_go_register.set(false);
+                        store.forgot_reset_step.set(2);
                     });
                     start_countdown(store.forgot_reset_cooldown_secs, store.forgot_reset_cooldown_gen, 60);
                     store.show_toast(msg, OpsToastTone::Success);
@@ -1495,9 +1642,22 @@ compact_items! {
         submitted_new_password: &str,
     ) {
         batch(|| {
+            store.forgot_reset_req_seq.set(
+                store.forgot_reset_req_seq.get_untracked().wrapping_add(1),
+            );
+            store.forgot_reset_sending.set(false);
             store.forgot_reset_busy.set(false);
             store.forgot_reset_feedback.set(None);
             store.forgot_reset_go_register.set(false);
+            store.forgot_reset_step.set(1);
+            store.forgot_reset_cooldown_gen.set(
+                store.forgot_reset_cooldown_gen.get_untracked().wrapping_add(1),
+            );
+            store.forgot_reset_cooldown_secs.set(0);
+            store.forgot_reset_cooldown_email.set(String::new());
+            store.forgot_reset_confirm_pw.set(String::new());
+            store.forgot_reset_show_pw.set(false);
+            store.forgot_reset_show_confirm.set(false);
             if store.auth_reset_token.get_untracked() == submitted_token {
                 store.auth_reset_token.set(String::new());
             }
@@ -1511,20 +1671,42 @@ compact_items! {
         store.auth_stage.set(AuthStage::SignIn);
         store.toast_ok("toastPasswordResetSuccess");
     }
-    pub fn confirm_password_reset(store: ClientStore, token: String, new_password: String) {
-        if store.forgot_reset_busy.get_untracked() {
+    pub fn confirm_password_reset(
+        store: ClientStore,
+        token: String,
+        new_password: String,
+        confirm_password: String,
+    ) {
+        if store.forgot_reset_busy.get_untracked() || store.forgot_reset_sending.get_untracked() {
             return;
         }
         let normalized_token = normalize_email_action_token(&token);
-        if normalized_token.is_empty() {
-            let msg = store.tr("nshAuthResetTokenRequired");
-            batch(|| {
-                store.forgot_reset_feedback.set(Some((msg.clone(), true)));
-                store.forgot_reset_go_register.set(false);
-            });
-            store.show_toast(msg, OpsToastTone::Warning);
-            return;
-        }
+        let is_recovery_link = crate::auth::is_long_recovery_link_token(&normalized_token);
+        let email_for_otp = if is_recovery_link {
+            None
+        } else {
+            let em = store.auth_email.get_untracked().trim().to_string();
+            let digits: String = normalized_token.chars().filter(char::is_ascii_digit).collect();
+            if digits.len() != 6 {
+                let msg = store.tr("nshAuthNeedCode");
+                batch(|| {
+                    store.forgot_reset_feedback.set(Some((msg.clone(), true)));
+                    store.forgot_reset_go_register.set(false);
+                });
+                store.show_toast(msg, OpsToastTone::Warning);
+                return;
+            }
+            if em.is_empty() || !crate::live_api::is_valid_lookup_email(&em) {
+                let msg = store.tr("nshAuthNeedValidEmail");
+                batch(|| {
+                    store.forgot_reset_feedback.set(Some((msg.clone(), true)));
+                    store.forgot_reset_go_register.set(false);
+                });
+                store.show_toast(msg, OpsToastTone::Warning);
+                return;
+            }
+            Some((em, digits))
+        };
         if new_password.chars().count() < 8 {
             let msg = store.tr("nshAuthPasswordTooShort");
             batch(|| {
@@ -1534,22 +1716,63 @@ compact_items! {
             store.show_toast(msg, OpsToastTone::Warning);
             return;
         }
-        if !store.live_mode.get_untracked() {
-            let msg = store.tr("nshAuthResetOfflineHint");
-            store.forgot_reset_feedback.set(Some((msg.clone(), false)));
-            store.show_toast(msg, OpsToastTone::Info);
+        if confirm_password.is_empty() {
+            let msg = store.tr("nshAuthNeedConfirmPassword");
+            batch(|| {
+                store.forgot_reset_feedback.set(Some((msg.clone(), true)));
+                store.forgot_reset_go_register.set(false);
+            });
+            store.show_toast(msg, OpsToastTone::Warning);
             return;
         }
+        if new_password != confirm_password {
+            let msg = store.tr("nshAuthPwdMatchMismatch");
+            batch(|| {
+                store.forgot_reset_feedback.set(Some((msg.clone(), true)));
+                store.forgot_reset_go_register.set(false);
+            });
+            store.show_toast(msg, OpsToastTone::Warning);
+            return;
+        }
+        if !store.live_mode.get_untracked() {
+            apply_confirmed_password_reset(store, &token, &new_password);
+            return;
+        }
+        let sgen = current_session_generation();
+        let req_seq = store.forgot_reset_req_seq.get_untracked().wrapping_add(1);
         let submitted_token = token;
         let submitted_new_password = new_password.clone();
-        let (base_url, req) = (store.api_base_url.get_untracked(), PasswordResetRequest { token: normalized_token, password: new_password });
+        let (wire_token, wire_email) = match email_for_otp {
+            Some((em, digits)) => (digits, Some(em)),
+            None => (normalized_token, None),
+        };
+        let (base_url, req) = (
+            store.api_base_url.get_untracked(),
+            PasswordResetRequest {
+                token: wire_token,
+                password: new_password,
+                email: wire_email,
+            },
+        );
         batch(|| {
+            store.forgot_reset_req_seq.set(req_seq);
             store.forgot_reset_busy.set(true);
             store.forgot_reset_feedback.set(None);
             store.forgot_reset_go_register.set(false);
         });
         spawn_app(async move {
-            match api_request(&base_url, "POST", "/v1/auth/password/reset", None, to_val(&req)).await {
+            let res = api_request(&base_url, "POST", "/v1/auth/password/reset", None, to_val(&req)).await;
+            if store.forgot_reset_req_seq.get_untracked() != req_seq {
+                return;
+            }
+            if current_session_generation() != sgen
+                || store.api_base_url.get_untracked() != base_url
+                || store.auth_stage.get_untracked() == AuthStage::Authenticated
+            {
+                store.forgot_reset_busy.set(false);
+                return;
+            }
+            match res {
                 Ok(_) => apply_confirmed_password_reset(store, &submitted_token, &submitted_new_password),
                 Err(e) => {
                     let msg = e.localized(store.locale.get_untracked());
@@ -5172,10 +5395,26 @@ compact_items! {
             }
             let user_id = store.current_user_id.get_untracked()?;
             let workspace_id = store.active_workspace_id.get_untracked();
-            let channel_id = store.active_channel_id.get_untracked();
             let thread_root_id = match scope {
                 crate::state::ComposerScope::Main => None,
                 crate::state::ComposerScope::Thread => Some(store.active_thread_root_id.get_untracked()?),
+            };
+            let channel_id = match thread_root_id {
+                Some(rid) => store
+                    .messages
+                    .with_untracked(|all| all.iter().find(|m| m.id == rid).map(|m| m.channel_id))
+                    .or_else(|| {
+                        store
+                            .threads_list
+                            .with_untracked(|tl| tl.iter().find(|m| m.id == rid).map(|m| m.channel_id))
+                    })
+                    .or_else(|| {
+                        store
+                            .thread_attachment_drafts
+                            .with_untracked(|m| m.get(&rid).map(|d| d.channel_id))
+                    })
+                    .unwrap_or_else(|| store.active_channel_id.get_untracked()),
+                None => store.active_channel_id.get_untracked(),
             };
             if workspace_id.is_nil() || (scope == crate::state::ComposerScope::Main && channel_id.is_nil()) {
                 return None;
@@ -5190,16 +5429,85 @@ compact_items! {
             })
         }
         pub fn matches_store(self, store: ClientStore) -> bool {
-            if !store.is_live_connected_untracked()
-                || current_session_generation() != self.session_gen
-                || store.current_user_id.get_untracked() != Some(self.user_id)
-                || store.active_workspace_id.get_untracked() != self.workspace_id
-            {
+            if !self.matches_workspace_session(store) {
                 return false;
             }
             match self.scope {
                 crate::state::ComposerScope::Main => store.active_channel_id.get_untracked() == self.channel_id,
                 crate::state::ComposerScope::Thread => store.active_thread_root_id.get_untracked() == self.thread_root_id,
+            }
+        }
+        /// Returns `true` while the upload still belongs to the active user/session/workspace
+        /// and its target channel has not been purged, allowing in-flight uploads to continue
+        /// smoothly in the background when the user switches channels or threads.
+        pub fn matches_workspace_session(self, store: ClientStore) -> bool {
+            store.is_live_connected_untracked()
+                && current_session_generation() == self.session_gen
+                && store.current_user_id.get_untracked() == Some(self.user_id)
+                && store.active_workspace_id.get_untracked() == self.workspace_id
+                && !store.is_channel_currently_purged(self.channel_id)
+        }
+    }
+
+    /// Maps upload lifecycle phase + real transferred bytes into a monotonic 0..=96% value
+    /// (`0%` queued, `4%` local hash/prepare, `5%..=92%` real wire stream, `96%` server finalize).
+    pub(crate) fn compute_upload_progress_pct(
+        phase: crate::state::ComposerUploadPhase,
+        uploaded_bytes: u64,
+        total_bytes: u64,
+    ) -> Option<u8> {
+        use crate::state::ComposerUploadPhase as Phase;
+        match phase {
+            Phase::Queued => Some(0),
+            Phase::Preparing => Some(4),
+            Phase::Uploading => {
+                if total_bytes == 0 {
+                    Some(5)
+                } else {
+                    let clamped = uploaded_bytes.min(total_bytes);
+                    let wire = ((clamped as u128 * 87) / total_bytes as u128) as u8;
+                    Some(5u8.saturating_add(wire).min(92))
+                }
+            }
+            Phase::Finalizing => Some(96),
+            Phase::Failed => None,
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    thread_local! {
+        static WEB_ACTIVE_UPLOAD_XHRS: std::cell::RefCell<HashMap<Uuid, web_sys::XmlHttpRequest>> =
+            std::cell::RefCell::new(HashMap::new());
+    }
+
+    pub(crate) fn abort_web_upload_if_active(upload_id: Uuid) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            if let Some(xhr) = WEB_ACTIVE_UPLOAD_XHRS.with(|m| m.borrow_mut().remove(&upload_id)) {
+                let _ = xhr.abort();
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = upload_id;
+    }
+
+    pub(crate) fn clear_web_upload_handle(upload_id: Uuid) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            WEB_ACTIVE_UPLOAD_XHRS.with(|m| {
+                m.borrow_mut().remove(&upload_id);
+            });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = upload_id;
+    }
+
+    pub(crate) fn abort_all_web_uploads() {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let xhrs: Vec<_> = WEB_ACTIVE_UPLOAD_XHRS.with(|m| m.borrow_mut().drain().map(|(_, x)| x).collect());
+            for xhr in xhrs {
+                let _ = xhr.abort();
             }
         }
     }
@@ -5562,11 +5870,20 @@ compact_items! {
         data: std::sync::Arc<Vec<u8>>,
         pos: usize,
         expected_sgen: u64,
+        bytes_sent: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     impl std::io::Read for ArcUploadReader {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            use std::sync::atomic::Ordering;
+            if self.cancelled.load(Ordering::Relaxed) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "upload_cancelled",
+                ));
+            }
             if current_session_generation() != self.expected_sgen {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::Interrupted,
@@ -5580,6 +5897,7 @@ compact_items! {
             let n = remaining.min(buf.len()).min(64 * 1024);
             buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
             self.pos += n;
+            self.bytes_sent.store(self.pos as u64, Ordering::Relaxed);
             Ok(n)
         }
     }
@@ -5588,7 +5906,7 @@ compact_items! {
     /// via `ureq`, eliminating Android Java-heap OOM on large videos, macOS/iOS 60s `NSURLSession`
     /// request timeouts, and duplicate memory copies when falling back from direct object storage
     /// to `/v1/files/{id}/content`.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), test))]
     pub(crate) fn upload_bytes_streaming_native(
         url: &str,
         headers: &[(String, String)],
@@ -5597,6 +5915,31 @@ compact_items! {
         base_url: &str,
         expected_sgen: u64,
     ) -> Result<(u16, String), ApiClientError> {
+        upload_bytes_streaming_native_with_progress(
+            url,
+            headers,
+            data,
+            allow_redirects,
+            base_url,
+            expected_sgen,
+            std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn upload_bytes_streaming_native_with_progress(
+        url: &str,
+        headers: &[(String, String)],
+        data: std::sync::Arc<Vec<u8>>,
+        allow_redirects: bool,
+        base_url: &str,
+        expected_sgen: u64,
+        bytes_sent: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<(u16, String), ApiClientError> {
+        use std::sync::atomic::Ordering;
         let total_len = data.len() as u64;
         // Backend `/content` spools and forwards to S3 before replying 200; scale response wait
         // proportionally with payload size so large 100-500 MB videos never time out prematurely.
@@ -5621,6 +5964,13 @@ compact_items! {
 
         let mut cur_url = url.to_string();
         for _ in 0..=5 {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err(ApiClientError {
+                    status: 0,
+                    code: "upload_cancelled".into(),
+                    message: String::new(),
+                });
+            }
             if current_session_generation() != expected_sgen {
                 return Err(ApiClientError {
                     status: 0,
@@ -5628,6 +5978,7 @@ compact_items! {
                     message: String::new(),
                 });
             }
+            bytes_sent.store(0, Ordering::Relaxed);
             let mut req = agent.put(&cur_url);
             let mut has_cl = false;
             for (k, v) in headers {
@@ -5643,12 +5994,16 @@ compact_items! {
                 data: data.clone(),
                 pos: 0,
                 expected_sgen,
+                bytes_sent: std::sync::Arc::clone(&bytes_sent),
+                cancelled: std::sync::Arc::clone(&cancelled),
             };
             let mut r = req
                 .send(ureq::SendBody::from_owned_reader(reader))
                 .map_err(|e| ApiClientError {
                     status: 0,
-                    code: if current_session_generation() != expected_sgen {
+                    code: if cancelled.load(Ordering::Relaxed) {
+                        "upload_cancelled".into()
+                    } else if current_session_generation() != expected_sgen {
                         "session_changed".into()
                     } else {
                         "network_error".into()
@@ -5686,6 +6041,350 @@ compact_items! {
         })
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    async fn run_native_upload_with_progress(
+        url: String,
+        headers: Vec<(String, String)>,
+        data: std::sync::Arc<Vec<u8>>,
+        allow_redirects: bool,
+        base_url: String,
+        expected_sgen: u64,
+        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        on_progress: std::rc::Rc<dyn Fn(u64, u64)>,
+    ) -> Result<(u16, String), ApiClientError> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicU64, Ordering},
+        };
+        let total = data.len() as u64;
+        let bytes_sent = Arc::new(AtomicU64::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+        let poll_bytes = Arc::clone(&bytes_sent);
+        let poll_done = Arc::clone(&done);
+        let poll_cancelled = Arc::clone(&cancelled);
+        let poll_cb = std::rc::Rc::clone(&on_progress);
+        spawn_app(async move {
+            let mut last_sent = 0u64;
+            while !poll_done.load(Ordering::Acquire) && !poll_cancelled.load(Ordering::Relaxed) {
+                timer(Duration::from_millis(80)).await;
+                if poll_done.load(Ordering::Acquire) || poll_cancelled.load(Ordering::Relaxed) {
+                    break;
+                }
+                let sent = poll_bytes.load(Ordering::Relaxed).min(total);
+                if sent != last_sent {
+                    last_sent = sent;
+                    poll_cb(sent, total);
+                }
+            }
+        });
+        let worker_bytes = Arc::clone(&bytes_sent);
+        let worker_cancelled = Arc::clone(&cancelled);
+        let res = nsh_core::prelude::blocking(move || {
+            upload_bytes_streaming_native_with_progress(
+                &url,
+                &headers,
+                data,
+                allow_redirects,
+                &base_url,
+                expected_sgen,
+                worker_bytes,
+                worker_cancelled,
+            )
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(ApiClientError {
+                status: 0,
+                code: "network_error".into(),
+                message: String::new(),
+            })
+        });
+        done.store(true, Ordering::Release);
+        if res.is_ok() && !cancelled.load(Ordering::Relaxed) {
+            let final_sent = bytes_sent.load(Ordering::Relaxed).min(total);
+            if final_sent > 0 {
+                on_progress(final_sent, total);
+            }
+        }
+        res
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    async fn upload_bytes_xhr_web(
+        url: &str,
+        headers: &[(String, String)],
+        mime: &str,
+        bytes: &[u8],
+        upload_id: Option<Uuid>,
+        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        on_progress: std::rc::Rc<dyn Fn(u64, u64)>,
+    ) -> Result<(u16, String), ApiClientError> {
+        use std::cell::RefCell;
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::rc::Rc;
+        use std::sync::atomic::Ordering;
+        use std::task::{Context, Poll, Waker};
+        use wasm_bindgen::JsCast;
+        use wasm_bindgen::closure::Closure;
+
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(ApiClientError {
+                status: 0,
+                code: "upload_cancelled".into(),
+                message: String::new(),
+            });
+        }
+
+        let total_bytes = bytes.len() as u64;
+        let xhr = web_sys::XmlHttpRequest::new().map_err(|_| ApiClientError {
+            status: 0,
+            code: "network_error".into(),
+            message: "xhr_init_failed".into(),
+        })?;
+        xhr.open_with_async("PUT", url, true).map_err(|_| ApiClientError {
+            status: 0,
+            code: "network_error".into(),
+            message: "xhr_open_failed".into(),
+        })?;
+        // Scale timeout with file size (matching native 120s..1800s) so large videos do not abort prematurely.
+        let timeout_secs = 120u64.saturating_add(total_bytes / (128 * 1024)).clamp(120, 1800);
+        xhr.set_timeout((timeout_secs * 1000) as u32);
+        for (k, v) in headers {
+            if k.eq_ignore_ascii_case("content-length") || k.eq_ignore_ascii_case("host") {
+                continue;
+            }
+            let _ = xhr.set_request_header(k, v);
+        }
+
+        // Copy into Blob in <= 2 MiB cooperative chunks (respecting <= 4ms frame budget on wasm32)
+        // instead of a single synchronous multi-hundred-MiB `Uint8Array::from(bytes)` stall.
+        let parts = js_sys::Array::new();
+        let perf_blob = web_sys::window().and_then(|w| w.performance());
+        let mut t_slice = perf_blob.as_ref().map_or(0.0, |p| p.now());
+        for chunk in bytes.chunks(2 * 1024 * 1024) {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err(ApiClientError {
+                    status: 0,
+                    code: "upload_cancelled".into(),
+                    message: String::new(),
+                });
+            }
+            let arr = js_sys::Uint8Array::from(chunk);
+            parts.push(&arr);
+            if let Some(ref p) = perf_blob
+                && p.now() - t_slice >= 3.5
+            {
+                nsh_core::prelude::next_frame().await;
+                if cancelled.load(Ordering::Relaxed) {
+                    return Err(ApiClientError {
+                        status: 0,
+                        code: "upload_cancelled".into(),
+                        message: String::new(),
+                    });
+                }
+                t_slice = p.now();
+            }
+        }
+        let bag = web_sys::BlobPropertyBag::new();
+        bag.set_type(mime);
+        let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &bag).map_err(
+            |_| ApiClientError {
+                status: 0,
+                code: "network_error".into(),
+                message: "blob_create_failed".into(),
+            },
+        )?;
+
+        struct XhrState {
+            result: Option<Result<(u16, String), ApiClientError>>,
+            pending_progress: Option<(u64, u64)>,
+            waker: Option<Waker>,
+        }
+        struct XhrFuture {
+            state: Rc<RefCell<XhrState>>,
+            on_progress: std::rc::Rc<dyn Fn(u64, u64)>,
+        }
+        impl Future for XhrFuture {
+            type Output = Result<(u16, String), ApiClientError>;
+            fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+                // Drain queued progress INSIDE `poll()` (which runs inside `Runtime::enter()`),
+                // so NSH Signal reads/writes never run directly in raw browser DOM callbacks.
+                let pending_prog = self.state.borrow_mut().pending_progress.take();
+                if let Some((sent, total)) = pending_prog {
+                    (self.on_progress)(sent, total);
+                }
+                let mut st = self.state.borrow_mut();
+                if let Some(res) = st.result.take() {
+                    Poll::Ready(res)
+                } else {
+                    st.waker = Some(cx.waker().clone());
+                    Poll::Pending
+                }
+            }
+        }
+        struct XhrCleanup {
+            xhr: web_sys::XmlHttpRequest,
+            state: Rc<RefCell<XhrState>>,
+            upload_id: Option<Uuid>,
+            _on_progress: Option<Closure<dyn FnMut(web_sys::ProgressEvent)>>,
+            _on_load: Closure<dyn FnMut()>,
+            _on_error: Closure<dyn FnMut()>,
+            _on_abort: Closure<dyn FnMut()>,
+            _on_timeout: Closure<dyn FnMut()>,
+        }
+        impl Drop for XhrCleanup {
+            fn drop(&mut self) {
+                self.xhr.set_onload(None);
+                self.xhr.set_onerror(None);
+                self.xhr.set_onabort(None);
+                self.xhr.set_ontimeout(None);
+                if let Ok(up) = self.xhr.upload() {
+                    up.set_onprogress(None);
+                }
+                if self.state.borrow().result.is_none() && self.xhr.ready_state() != 4 {
+                    let _ = self.xhr.abort();
+                }
+                if let Some(uid) = self.upload_id {
+                    WEB_ACTIVE_UPLOAD_XHRS.with(|m| {
+                        let mut map = m.borrow_mut();
+                        if map.get(&uid).is_some_and(|cur| cur == &self.xhr) {
+                            map.remove(&uid);
+                        }
+                    });
+                }
+            }
+        }
+
+        let state = Rc::new(RefCell::new(XhrState {
+            result: None,
+            pending_progress: None,
+            waker: None,
+        }));
+        let finish = |st_rc: &Rc<RefCell<XhrState>>, res: Result<(u16, String), ApiClientError>| {
+            let mut st = st_rc.borrow_mut();
+            if st.result.is_none() {
+                st.result = Some(res);
+                if let Some(w) = st.waker.take() {
+                    w.wake();
+                }
+            }
+        };
+
+        let on_progress_closure = xhr.upload().ok().map(|up| {
+            let perf = web_sys::window().and_then(|w| w.performance());
+            let mut last_ts = -1000.0_f64;
+            let mut last_loaded = 0u64;
+            let xhr_p = xhr.clone();
+            let cancel_p = std::sync::Arc::clone(&cancelled);
+            let st_p = Rc::clone(&state);
+            let cl = Closure::<dyn FnMut(web_sys::ProgressEvent)>::new(move |ev: web_sys::ProgressEvent| {
+                if cancel_p.load(Ordering::Relaxed) {
+                    let _ = xhr_p.abort();
+                    return;
+                }
+                let loaded = ev.loaded().max(0.0) as u64;
+                let total = if ev.length_computable() && ev.total() > 0.0 {
+                    ev.total() as u64
+                } else {
+                    total_bytes
+                };
+                let now_ms = perf.as_ref().map_or(last_ts + 100.0, |p| p.now());
+                if loaded >= total || now_ms - last_ts >= 60.0 || loaded.saturating_sub(last_loaded) >= 128 * 1024 {
+                    last_ts = now_ms;
+                    last_loaded = loaded;
+                    let mut st = st_p.borrow_mut();
+                    st.pending_progress = Some((loaded.min(total), total));
+                    if let Some(w) = st.waker.take() {
+                        w.wake();
+                    }
+                }
+            });
+            up.set_onprogress(Some(cl.as_ref().unchecked_ref()));
+            cl
+        });
+
+        let st_load = Rc::clone(&state);
+        let xhr_load = xhr.clone();
+        let on_load = Closure::<dyn FnMut()>::new(move || {
+            let status = xhr_load.status().unwrap_or(0);
+            let text = xhr_load.response_text().ok().flatten().unwrap_or_default();
+            finish(&st_load, Ok((status, text)));
+        });
+        xhr.set_onload(Some(on_load.as_ref().unchecked_ref()));
+
+        let st_err = Rc::clone(&state);
+        let cancel_err = std::sync::Arc::clone(&cancelled);
+        let on_error = Closure::<dyn FnMut()>::new(move || {
+            let code = if cancel_err.load(Ordering::Relaxed) {
+                "upload_cancelled"
+            } else {
+                "network_error"
+            };
+            finish(
+                &st_err,
+                Err(ApiClientError {
+                    status: 0,
+                    code: code.into(),
+                    message: String::new(),
+                }),
+            );
+        });
+        xhr.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+
+        let st_abort = Rc::clone(&state);
+        let on_abort = Closure::<dyn FnMut()>::new(move || {
+            finish(
+                &st_abort,
+                Err(ApiClientError {
+                    status: 0,
+                    code: "upload_cancelled".into(),
+                    message: String::new(),
+                }),
+            );
+        });
+        xhr.set_onabort(Some(on_abort.as_ref().unchecked_ref()));
+
+        let st_timeout = Rc::clone(&state);
+        let on_timeout = Closure::<dyn FnMut()>::new(move || {
+            finish(
+                &st_timeout,
+                Err(ApiClientError {
+                    status: 0,
+                    code: "upload_timeout".into(),
+                    message: "xhr_timeout".into(),
+                }),
+            );
+        });
+        xhr.set_ontimeout(Some(on_timeout.as_ref().unchecked_ref()));
+
+        if let Some(uid) = upload_id {
+            WEB_ACTIVE_UPLOAD_XHRS.with(|m| {
+                m.borrow_mut().insert(uid, xhr.clone());
+            });
+        }
+        let _cleanup = XhrCleanup {
+            xhr: xhr.clone(),
+            state: Rc::clone(&state),
+            upload_id,
+            _on_progress: on_progress_closure,
+            _on_load: on_load,
+            _on_error: on_error,
+            _on_abort: on_abort,
+            _on_timeout: on_timeout,
+        };
+
+        if xhr.send_with_opt_blob(Some(&blob)).is_err() {
+            return Err(ApiClientError {
+                status: 0,
+                code: "network_error".into(),
+                message: "xhr_send_failed".into(),
+            });
+        }
+        XhrFuture { state, on_progress }.await
+    }
+
     async fn execute_3step_file_upload(
         store: ClientStore,
         filename: String,
@@ -5695,7 +6394,21 @@ compact_items! {
         purpose: Option<String>,
         still_valid: impl Fn() -> bool,
     ) -> UploadStepOutcome {
-        execute_3step_file_upload_with_phase(store, filename, mime, bytes, workspace_id, purpose, still_valid, |_| {}, |_| {}).await
+        execute_3step_file_upload_with_phase(
+            store,
+            filename,
+            mime,
+            std::sync::Arc::new(bytes),
+            workspace_id,
+            purpose,
+            None,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            still_valid,
+            |_| {},
+            std::rc::Rc::new(|_, _| {}),
+            |_| {},
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5703,16 +6416,22 @@ compact_items! {
         store: ClientStore,
         filename: String,
         mime: String,
-        bytes: Vec<u8>,
+        bytes: std::sync::Arc<Vec<u8>>,
         workspace_id: Option<Uuid>,
         purpose: Option<String>,
+        upload_id: Option<Uuid>,
+        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
         still_valid: impl Fn() -> bool,
         on_phase: impl Fn(crate::state::ComposerUploadPhase),
+        on_progress: std::rc::Rc<dyn Fn(u64, u64)>,
         on_presigned: impl Fn(Uuid),
     ) -> UploadStepOutcome {
         use crate::state::ComposerUploadPhase as Phase;
-        if !still_valid() { return UploadStepOutcome::AbortedStale; }
+        use std::sync::atomic::Ordering;
+        let is_alive = || !cancelled.load(Ordering::Relaxed) && still_valid();
+        if !is_alive() { return UploadStepOutcome::AbortedStale; }
         let sgen = current_session_generation();
+        let total_u64 = bytes.len() as u64;
         on_phase(Phase::Preparing);
         let (size, base_url) = (bytes.len() as i64, store.api_base_url.get_untracked());
         let expected_origin = crate::state::normalize_api_origin(&base_url);
@@ -5720,7 +6439,7 @@ compact_items! {
         let (bytes, checksum, dims) = match nsh_core::prelude::blocking(move || {
             let sum = crate::media::sha256_hex(&bytes);
             let d = crate::media::probe_image_dimensions(&bytes);
-            (std::sync::Arc::new(bytes), sum, d)
+            (bytes, sum, d)
         }).await {
             Ok(v) => v,
             Err(_) => return UploadStepOutcome::Failed(ApiClientError { status: 0, code: "upload_hash_failed".into(), message: String::new() }),
@@ -5735,7 +6454,7 @@ compact_items! {
                 hasher.update(chunk);
                 if let Some(ref p) = perf && p.now() - t0 >= 3.5 {
                     nsh_core::prelude::next_frame().await;
-                    if !still_valid() { return UploadStepOutcome::AbortedStale; }
+                    if !is_alive() { return UploadStepOutcome::AbortedStale; }
                     t0 = p.now();
                 }
             }
@@ -5744,18 +6463,24 @@ compact_items! {
             for b in hasher.finalize() { hex.push(HEX[(b >> 4) as usize] as char); hex.push(HEX[(b & 0x0F) as usize] as char); }
             (bytes, hex, dims)
         };
-        if !still_valid() { return UploadStepOutcome::AbortedStale; }
-        on_phase(Phase::Uploading);
+        if !is_alive() { return UploadStepOutcome::AbortedStale; }
         let presign = match authed_request_typed::<PresignFileResponse>(store, "POST", "/v1/files/presign", to_val(&PresignFileRequest {
             name: filename, mime: mime.clone(), size, workspace_id,
             checksum: (!checksum.is_empty()).then_some(checksum), purpose,
         })).await {
             Ok(p) => p,
-            Err(e) => return if still_valid() { UploadStepOutcome::Failed(e) } else { UploadStepOutcome::AbortedStale },
+            Err(e) => return if is_alive() { UploadStepOutcome::Failed(e) } else { UploadStepOutcome::AbortedStale },
         };
-        if !still_valid() { return UploadStepOutcome::AbortedStale; }
+        if !is_alive() {
+            if current_session_generation() == sgen {
+                schedule_orphan_file_delete(store, presign.file_id, sgen);
+            }
+            return UploadStepOutcome::AbortedStale;
+        }
         let fid = presign.file_id;
         on_presigned(fid);
+        on_phase(Phase::Uploading);
+        on_progress(0, total_u64);
         let fallback_url = resolve_backend_url(&base_url, presign.upload_url);
         let allowed_direct_url = presign
             .direct_upload_url
@@ -5771,6 +6496,7 @@ compact_items! {
 
         #[cfg(not(target_arch = "wasm32"))]
         {
+            let _ = upload_id;
             if let (Some(direct_url), Some(lease)) = (direct_candidate, presign.direct_upload_lease) {
                 let mut headers: Vec<(String, String)> = presign
                     .direct_upload_headers
@@ -5780,23 +6506,30 @@ compact_items! {
                 if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
                     headers.push(("Content-Type".into(), mime.clone()));
                 }
-                let direct_u = direct_url.clone();
-                let base_c = base_url.clone();
-                let data_c = bytes.clone();
-                let direct_res = nsh_core::prelude::blocking(move || {
-                    upload_bytes_streaming_native(&direct_u, &headers, data_c, true, &base_c, sgen)
-                })
-                .await
-                .unwrap_or_else(|_| Err(ApiClientError { status: 0, code: "network_error".into(), message: String::new() }));
-                if !still_valid() {
+                let direct_res = run_native_upload_with_progress(
+                    direct_url.clone(),
+                    headers,
+                    bytes.clone(),
+                    true,
+                    base_url.clone(),
+                    sgen,
+                    std::sync::Arc::clone(&cancelled),
+                    std::rc::Rc::clone(&on_progress),
+                )
+                .await;
+                if !is_alive() {
+                    if current_session_generation() == sgen {
+                        schedule_orphan_file_delete(store, fid, sgen);
+                    }
                     return UploadStepOutcome::AbortedStale;
                 }
                 match direct_res {
                     Ok((st, _)) if (200..300).contains(&st) => {
+                        on_progress(total_u64, total_u64);
                         on_phase(Phase::Finalizing);
                         let req = CompleteFileUploadRequest { lease, width: dims.map(|(w, _)| w), height: dims.map(|(_, h)| h) };
                         match authed_request_typed::<CompleteFileUploadResponse>(store, "POST", &format!("/v1/files/{fid}/complete"), to_val(&req)).await {
-                            Ok(done) if still_valid() => {
+                            Ok(done) if is_alive() => {
                                 note_direct_upload_origin(&direct_url, DirectUploadOriginStatus::Verified);
                                 return UploadStepOutcome::Completed(fid, done.thumbhash, dims);
                             }
@@ -5804,7 +6537,7 @@ compact_items! {
                                 schedule_orphan_file_delete(store, fid, sgen);
                                 return UploadStepOutcome::AbortedStale;
                             }
-                            Err(e) if !still_valid() => {
+                            Err(e) if !is_alive() => {
                                 if e.is_retryable() {
                                     schedule_orphan_file_delete(store, fid, sgen);
                                 }
@@ -5813,6 +6546,7 @@ compact_items! {
                             Err(e) if should_fallback_after_direct_complete_error(&e) => {
                                 note_direct_upload_origin(&direct_url, DirectUploadOriginStatus::Failed(Utc::now()));
                                 on_phase(Phase::Uploading);
+                                on_progress(0, total_u64);
                             }
                             Err(e) => return UploadStepOutcome::Failed(e),
                         }
@@ -5822,6 +6556,7 @@ compact_items! {
                         // incompatibility): cache failure for this origin and seamlessly fall back
                         // to same-origin `/v1/files/{id}/content` using the same `Arc<Vec<u8>>`.
                         note_direct_upload_origin(&direct_url, DirectUploadOriginStatus::Failed(Utc::now()));
+                        on_progress(0, total_u64);
                     }
                 }
             }
@@ -5836,32 +6571,36 @@ compact_items! {
                     ("Content-Type".into(), mime.clone()),
                     ("Authorization".into(), format!("Bearer {active_tok}")),
                 ];
-                let fb_u = fallback_url.clone();
-                let base_c = base_url.clone();
-                let data_c = bytes.clone();
-                let res = nsh_core::prelude::blocking(move || {
-                    upload_bytes_streaming_native(&fb_u, &headers, data_c, false, &base_c, sgen)
-                })
-                .await
-                .unwrap_or_else(|_| Err(ApiClientError { status: 0, code: "network_error".into(), message: String::new() }));
+                let res = run_native_upload_with_progress(
+                    fallback_url.clone(),
+                    headers,
+                    bytes.clone(),
+                    false,
+                    base_url.clone(),
+                    sgen,
+                    std::sync::Arc::clone(&cancelled),
+                    std::rc::Rc::clone(&on_progress),
+                )
+                .await;
                 match res {
-                    Ok((401, _)) if attempt == 0 && still_valid() => {
+                    Ok((401, _)) if attempt == 0 && is_alive() => {
                         attempt = 1;
                         let Some(fresh) = resolve_401_token(store, sgen, &expected_origin, &Some(active_tok)).await else {
-                            return if still_valid() {
+                            return if is_alive() {
                                 UploadStepOutcome::Failed(ApiClientError { status: 401, code: "unauthorized".into(), message: String::new() })
                             } else {
                                 UploadStepOutcome::AbortedStale
                             };
                         };
-                        if !still_valid() {
+                        if !is_alive() {
                             return UploadStepOutcome::AbortedStale;
                         }
                         active_tok = fresh;
+                        on_progress(0, total_u64);
                     }
                     Ok(v) => break v,
                     Err(e) => {
-                        if !still_valid() {
+                        if !is_alive() {
                             schedule_orphan_file_delete(store, fid, sgen);
                             return UploadStepOutcome::AbortedStale;
                         }
@@ -5870,21 +6609,22 @@ compact_items! {
                 }
             };
             if !(200..300).contains(&put_status) {
-                return if still_valid() {
+                return if is_alive() {
                     UploadStepOutcome::Failed(parse_upload_error_response(put_status, &put_text))
                 } else {
                     UploadStepOutcome::AbortedStale
                 };
             }
-            if !still_valid() {
+            if !is_alive() {
                 schedule_orphan_file_delete(store, fid, sgen);
                 return UploadStepOutcome::AbortedStale;
             }
+            on_progress(total_u64, total_u64);
             on_phase(Phase::Finalizing);
             let thumbhash = if put_text.is_empty() { None } else {
                 nsh_core::prelude::blocking(move || serde_json::from_str::<CompleteFileUploadResponse>(&put_text).ok().and_then(|c| c.thumbhash)).await.ok().flatten()
             };
-            if !still_valid() {
+            if !is_alive() {
                 schedule_orphan_file_delete(store, fid, sgen);
                 return UploadStepOutcome::AbortedStale;
             }
@@ -5893,7 +6633,6 @@ compact_items! {
 
         #[cfg(target_arch = "wasm32")]
         {
-            let mut remaining_bytes: Option<Vec<u8>> = Some(bytes);
             if let (Some(direct_url), Some(lease)) = (direct_candidate, presign.direct_upload_lease) {
                 let mut headers: Vec<(String, String)> = presign
                     .direct_upload_headers
@@ -5903,32 +6642,29 @@ compact_items! {
                 if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
                     headers.push(("Content-Type".into(), mime.clone()));
                 }
-                let direct_body = {
-                    let b = remaining_bytes.as_ref().unwrap();
-                    if b.len() <= WASM_DIRECT_PROBE_MAX_BYTES {
-                        b.clone()
-                    } else {
-                        remaining_bytes.take().unwrap()
-                    }
-                };
-                let direct_res = fetch(HttpRequest {
-                    method: "PUT".into(),
-                    url: direct_url.clone(),
-                    headers,
-                    body: HttpBody::Bytes(direct_body),
-                    follow_redirects: true,
-                    cache: HttpCache::NoStore,
-                })
+                let direct_res = upload_bytes_xhr_web(
+                    &direct_url,
+                    &headers,
+                    &mime,
+                    &bytes,
+                    upload_id,
+                    std::sync::Arc::clone(&cancelled),
+                    std::rc::Rc::clone(&on_progress),
+                )
                 .await;
-                if !still_valid() {
+                if !is_alive() {
+                    if current_session_generation() == sgen {
+                        schedule_orphan_file_delete(store, fid, sgen);
+                    }
                     return UploadStepOutcome::AbortedStale;
                 }
-                let direct_err = match direct_res {
-                    Ok(r) if (200..300).contains(&r.status()) => {
+                match direct_res {
+                    Ok((st, _)) if (200..300).contains(&st) => {
+                        on_progress(total_u64, total_u64);
                         on_phase(Phase::Finalizing);
                         let req = CompleteFileUploadRequest { lease, width: dims.map(|(w, _)| w), height: dims.map(|(_, h)| h) };
                         match authed_request_typed::<CompleteFileUploadResponse>(store, "POST", &format!("/v1/files/{fid}/complete"), to_val(&req)).await {
-                            Ok(done) if still_valid() => {
+                            Ok(done) if is_alive() => {
                                 note_direct_upload_origin(&direct_url, DirectUploadOriginStatus::Verified);
                                 return UploadStepOutcome::Completed(fid, done.thumbhash, dims);
                             }
@@ -5936,7 +6672,7 @@ compact_items! {
                                 schedule_orphan_file_delete(store, fid, sgen);
                                 return UploadStepOutcome::AbortedStale;
                             }
-                            Err(e) if !still_valid() => {
+                            Err(e) if !is_alive() => {
                                 if e.is_retryable() {
                                     schedule_orphan_file_delete(store, fid, sgen);
                                 }
@@ -5945,92 +6681,79 @@ compact_items! {
                             Err(e) if should_fallback_after_direct_complete_error(&e) => {
                                 note_direct_upload_origin(&direct_url, DirectUploadOriginStatus::Failed(Utc::now()));
                                 on_phase(Phase::Uploading);
-                                Some(e)
+                                on_progress(0, total_u64);
                             }
                             Err(e) => return UploadStepOutcome::Failed(e),
                         }
                     }
-                    Ok(r) => {
+                    Ok(_) | Err(_) => {
                         note_direct_upload_origin(&direct_url, DirectUploadOriginStatus::Failed(Utc::now()));
-                        Some(parse_upload_error_response(r.status(), &r.text()))
+                        on_progress(0, total_u64);
                     }
-                    Err(e) => {
-                        note_direct_upload_origin(&direct_url, DirectUploadOriginStatus::Failed(Utc::now()));
-                        Some(ApiClientError { status: 0, code: "network_error".into(), message: e.to_string() })
-                    }
-                };
-                if remaining_bytes.is_none() {
-                    return UploadStepOutcome::Failed(direct_err.unwrap_or(ApiClientError {
-                        status: 0,
-                        code: "network_error".into(),
-                        message: String::new(),
-                    }));
                 }
             }
 
-            let Some(upload_bytes) = remaining_bytes.take() else {
-                return UploadStepOutcome::Failed(ApiClientError { status: 0, code: "upload_incomplete".into(), message: String::new() });
-            };
             if !is_same_api_origin(&base_url, &fallback_url) {
                 return UploadStepOutcome::Failed(ApiClientError { status: 0, code: "untrusted_origin".into(), message: String::new() });
             }
             let Some(mut active_tok) = store.access_token.get_untracked() else { return UploadStepOutcome::AbortedStale; };
-            let mut retry_copy = (upload_bytes.len() <= WASM_DIRECT_PROBE_MAX_BYTES).then(|| upload_bytes.clone());
-            let mut cur_body = Some(upload_bytes);
+            let mut attempt = 0u8;
             let (put_status, put_text) = loop {
-                let body = cur_body.take().unwrap_or_default();
                 let headers = vec![
                     ("Content-Type".into(), mime.clone()),
                     ("Authorization".into(), format!("Bearer {active_tok}")),
                 ];
-                match fetch(HttpRequest {
-                    method: "PUT".into(),
-                    url: fallback_url.clone(),
-                    headers,
-                    body: HttpBody::Bytes(body),
-                    follow_redirects: false,
-                    cache: HttpCache::NoStore,
-                })
+                match upload_bytes_xhr_web(
+                    &fallback_url,
+                    &headers,
+                    &mime,
+                    &bytes,
+                    upload_id,
+                    std::sync::Arc::clone(&cancelled),
+                    std::rc::Rc::clone(&on_progress),
+                )
                 .await
                 {
-                    Ok(r) if r.status() == 401 && retry_copy.is_some() && still_valid() => {
+                    Ok((401, _)) if attempt == 0 && is_alive() => {
+                        attempt = 1;
                         let Some(fresh) = resolve_401_token(store, sgen, &expected_origin, &Some(active_tok)).await else {
-                            return if still_valid() {
+                            return if is_alive() {
                                 UploadStepOutcome::Failed(ApiClientError { status: 401, code: "unauthorized".into(), message: String::new() })
                             } else {
                                 UploadStepOutcome::AbortedStale
                             };
                         };
-                        if !still_valid() {
+                        if !is_alive() {
                             return UploadStepOutcome::AbortedStale;
                         }
                         active_tok = fresh;
-                        cur_body = retry_copy.take();
+                        on_progress(0, total_u64);
                     }
-                    Ok(r) => break (r.status(), r.text()),
+                    Ok(v) => break v,
                     Err(e) => {
-                        if !still_valid() {
+                        if !is_alive() {
                             schedule_orphan_file_delete(store, fid, sgen);
                             return UploadStepOutcome::AbortedStale;
                         }
-                        return UploadStepOutcome::Failed(ApiClientError { status: 0, code: "network_error".into(), message: e.to_string() });
+                        return UploadStepOutcome::Failed(e);
                     }
                 }
             };
             if !(200..300).contains(&put_status) {
-                return if still_valid() {
+                return if is_alive() {
                     UploadStepOutcome::Failed(parse_upload_error_response(put_status, &put_text))
                 } else {
                     UploadStepOutcome::AbortedStale
                 };
             }
-            if !still_valid() {
+            if !is_alive() {
                 schedule_orphan_file_delete(store, fid, sgen);
                 return UploadStepOutcome::AbortedStale;
             }
+            on_progress(total_u64, total_u64);
             on_phase(Phase::Finalizing);
             let thumbhash = serde_json::from_str::<CompleteFileUploadResponse>(&put_text).ok().and_then(|c| c.thumbhash);
-            if !still_valid() {
+            if !is_alive() {
                 schedule_orphan_file_delete(store, fid, sgen);
                 return UploadStepOutcome::AbortedStale;
             }
@@ -6058,18 +6781,56 @@ compact_items! {
         upload_id: Uuid,
         filename: String,
         mime: String,
-        bytes: Vec<u8>,
+        bytes: std::sync::Arc<Vec<u8>>,
         existing_preview: Option<SharedString>,
     ) {
         use crate::state::{ComposerScope, ComposerUploadPhase as Phase};
+        use std::sync::atomic::Ordering;
         let scope = target.scope;
         let size = bytes.len() as u64;
-        let retry_buf: Option<std::sync::Arc<Vec<u8>>> = (bytes.len() <= 64 * 1024 * 1024)
-            .then(|| std::sync::Arc::new(bytes.clone()));
-        let items_sig = store.upload_items_signal(scope);
+        let retry_buf: Option<std::sync::Arc<Vec<u8>>> =
+            (bytes.len() <= 64 * 1024 * 1024).then(|| std::sync::Arc::clone(&bytes));
+        let cancel_flag = store.register_upload_cancel_flag(upload_id);
+        let cancel_chk = std::sync::Arc::clone(&cancel_flag);
         let is_still_active = move || {
-            target.matches_store(store)
-                && items_sig.with_untracked(|list| list.iter().any(|u| u.id == upload_id && u.is_active()))
+            !cancel_chk.load(Ordering::Relaxed)
+                && target.matches_workspace_session(store)
+                && store.has_active_upload_for_target(
+                    scope,
+                    target.channel_id,
+                    target.thread_root_id,
+                    upload_id,
+                )
+        };
+        let progress_cb: std::rc::Rc<dyn Fn(u64, u64)> = {
+            let chk = is_still_active.clone();
+            std::rc::Rc::new(move |sent: u64, total: u64| {
+                if !chk() {
+                    return;
+                }
+                let effective_total = if total > 0 { total } else { size };
+                let clamped_sent = sent.min(effective_total);
+                let next_pct = compute_upload_progress_pct(Phase::Uploading, clamped_sent, effective_total);
+                store.update_upload_item_for_target(
+                    scope,
+                    target.channel_id,
+                    target.thread_root_id,
+                    upload_id,
+                    |item| {
+                        if item.phase != Phase::Uploading {
+                            return;
+                        }
+                        let pct_changed = item.progress_pct != next_pct;
+                        let bytes_step = clamped_sent < item.uploaded_bytes
+                            || clamped_sent.saturating_sub(item.uploaded_bytes) >= 128 * 1024
+                            || clamped_sent >= effective_total;
+                        if pct_changed || bytes_step {
+                            item.uploaded_bytes = clamped_sent;
+                            item.progress_pct = next_pct;
+                        }
+                    },
+                );
+            })
         };
         spawn_app(async move {
             let preview_pair = if let Some(prev) = existing_preview {
@@ -6086,13 +6847,18 @@ compact_items! {
                 None
             };
             if let Some((ref uri, _, _)) = preview_pair && is_still_active() {
-                items_sig.update(|list| {
-                    if let Some(item) = list.iter_mut().find(|u| u.id == upload_id) {
+                store.update_upload_item_for_target(
+                    scope,
+                    target.channel_id,
+                    target.thread_root_id,
+                    upload_id,
+                    |item| {
                         item.preview_uri = Some(uri.clone());
-                    }
-                });
+                    },
+                );
             }
             let outcome = if is_still_active() {
+                let phase_chk = is_still_active.clone();
                 execute_3step_file_upload_with_phase(
                     store,
                     filename.clone(),
@@ -6100,38 +6866,89 @@ compact_items! {
                     bytes,
                     Some(target.workspace_id),
                     None,
-                    is_still_active,
+                    Some(upload_id),
+                    std::sync::Arc::clone(&cancel_flag),
+                    is_still_active.clone(),
                     move |phase| {
-                        if is_still_active() {
-                            items_sig.update(|list| {
-                                if let Some(item) = list.iter_mut().find(|u| u.id == upload_id) {
+                        if phase_chk() {
+                            store.update_upload_item_for_target(
+                                scope,
+                                target.channel_id,
+                                target.thread_root_id,
+                                upload_id,
+                                |item| {
                                     item.phase = phase;
-                                    item.progress_pct = match phase {
-                                        Phase::Queued | Phase::Preparing => None,
-                                        Phase::Uploading => Some(45),
-                                        Phase::Finalizing => Some(95),
-                                        Phase::Failed => None,
-                                    };
-                                }
-                            });
+                                    match phase {
+                                        Phase::Queued | Phase::Preparing => {
+                                            item.uploaded_bytes = 0;
+                                        }
+                                        Phase::Uploading => {
+                                            if item.uploaded_bytes > size {
+                                                item.uploaded_bytes = 0;
+                                            }
+                                        }
+                                        Phase::Finalizing => {
+                                            item.uploaded_bytes = size;
+                                        }
+                                        Phase::Failed => {
+                                            item.uploaded_bytes = 0;
+                                        }
+                                    }
+                                    item.progress_pct = compute_upload_progress_pct(
+                                        phase,
+                                        item.uploaded_bytes,
+                                        size,
+                                    );
+                                },
+                            );
                         }
                     },
+                    progress_cb,
                     move |fid| {
-                        store.active_upload_remote_files.with(|m| {
-                            m.insert(upload_id, (fid, target.session_gen));
+                        let replaced = store.active_upload_remote_files.with(|m| {
+                            m.insert(upload_id, (fid, target.session_gen))
                         });
+                        if let Some((prev_fid, prev_sgen)) = replaced
+                            && prev_fid != fid
+                        {
+                            schedule_orphan_file_delete(store, prev_fid, prev_sgen);
+                        }
                     },
                 ).await
             } else {
                 UploadStepOutcome::AbortedStale
             };
+            store.clear_upload_cancel_flag(upload_id);
             if scope == ComposerScope::Main && current_session_generation() == target.session_gen {
-                retain_vec_if(store.uploading_files, |(id, _)| *id != upload_id);
+                store.remove_legacy_uploading_file_for_target(target.channel_id, upload_id);
             }
             match outcome {
                 UploadStepOutcome::Completed(fid, thumbhash, dims) => {
                     store.active_upload_remote_files.with(|m| { m.remove(&upload_id); });
                     if !is_still_active() {
+                        schedule_orphan_file_delete(store, fid, target.session_gen);
+                        if let Some((ref uri, _, _)) = preview_pair { crate::state::revoke_blob_url_if_needed(uri.as_str()); }
+                        return;
+                    }
+                    let (width, height) = dims
+                        .and_then(|(w, h)| (w > 0 && h > 0).then_some((Some(w as u32), Some(h as u32))))
+                        .unwrap_or((None, None));
+                    let completed = store.complete_upload_for_target(
+                        scope,
+                        target.channel_id,
+                        target.thread_root_id,
+                        upload_id,
+                        AttachmentItem {
+                            id: fid,
+                            name: filename.clone(),
+                            mime: mime.clone(),
+                            size_bytes: size,
+                            thumbhash: thumbhash.clone(),
+                            width,
+                            height,
+                        },
+                    );
+                    if !completed {
                         schedule_orphan_file_delete(store, fid, target.session_gen);
                         if let Some((ref uri, _, _)) = preview_pair { crate::state::revoke_blob_url_if_needed(uri.as_str()); }
                         return;
@@ -6150,15 +6967,6 @@ compact_items! {
                     } else if crate::attachments::is_raster_image_attachment(&filename, &mime) {
                         resolve_file_media_url(store, fid, "thumbnail", &mime);
                     }
-                    let (width, height) = dims
-                        .and_then(|(w, h)| (w > 0 && h > 0).then_some((Some(w as u32), Some(h as u32))))
-                        .unwrap_or((None, None));
-                    batch(|| {
-                        retain_vec_if(items_sig, |u| u.id != upload_id);
-                        store.pending_attachments_signal(scope).update(|l| {
-                            l.push(AttachmentItem { id: fid, name: filename, mime, size_bytes: size, thumbhash, width, height });
-                        });
-                    });
                 }
                 UploadStepOutcome::AbortedStale => {
                     store.active_upload_remote_files.with(|m| { m.remove(&upload_id); });
@@ -6170,15 +6978,16 @@ compact_items! {
                         &e.code,
                         (!e.message.is_empty()).then_some(e.message.as_str()),
                     );
-                    if is_still_active() {
-                        items_sig.update(|list| {
-                            if let Some(item) = list.iter_mut().find(|u| u.id == upload_id) {
-                                item.phase = Phase::Failed;
-                                item.progress_pct = None;
-                                item.error_text = Some(err_msg.clone());
-                                item.retry_bytes = retry_buf;
-                            }
-                        });
+                    if is_still_active()
+                        && store.fail_upload_for_target(
+                            scope,
+                            target.channel_id,
+                            target.thread_root_id,
+                            upload_id,
+                            err_msg.clone(),
+                            retry_buf,
+                        )
+                    {
                         store.show_toast(err_msg, oarchat_theme::OpsToastTone::Error);
                     } else {
                         if let Some((fid, sgen)) = store.active_upload_remote_files.with(|m| m.remove(&upload_id)) {
@@ -6288,18 +7097,28 @@ compact_items! {
                     name: filename.clone(),
                     mime: mime.clone(),
                     size_bytes: size,
+                    uploaded_bytes: 0,
                     phase: ComposerUploadPhase::Queued,
-                    progress_pct: None,
+                    progress_pct: Some(0),
                     preview_uri: None,
                     error_text: None,
                     retry_bytes: None,
                 });
             });
         });
-        spawn_composer_upload_task(store, target, upload_id, filename, mime, bytes, None);
+        spawn_composer_upload_task(
+            store,
+            target,
+            upload_id,
+            filename,
+            mime,
+            std::sync::Arc::new(bytes),
+            None,
+        );
     }
 
     pub fn cancel_composer_upload_item(store: ClientStore, scope: crate::state::ComposerScope, upload_id: Uuid) {
+        store.trigger_upload_cancel(upload_id);
         let items_sig = store.upload_items_signal(scope);
         let preview = items_sig.with_untracked(|list| {
             list.iter().find(|u| u.id == upload_id).and_then(|u| u.preview_uri.clone())
@@ -6344,6 +7163,10 @@ compact_items! {
             );
             return;
         }
+        let prev_remote = store.active_upload_remote_files.with(|m| m.remove(&upload_id));
+        if let Some((old_fid, old_sgen)) = prev_remote {
+            schedule_orphan_file_delete(store, old_fid, old_sgen);
+        }
         batch(|| {
             if scope == ComposerScope::Main {
                 store.uploading_files.update(|u| {
@@ -6355,19 +7178,20 @@ compact_items! {
             items_sig.update(|list| {
                 if let Some(item) = list.iter_mut().find(|u| u.id == upload_id) {
                     item.phase = ComposerUploadPhase::Queued;
-                    item.progress_pct = None;
+                    item.uploaded_bytes = 0;
+                    item.progress_pct = Some(0);
                     item.error_text = None;
                     item.retry_bytes = None;
                 }
             });
         });
-        spawn_composer_upload_task(store, target, upload_id, name, mime, (*arc_bytes).clone(), preview);
+        spawn_composer_upload_task(store, target, upload_id, name, mime, arc_bytes, preview);
     }
 
     pub fn retry_all_failed_uploads(store: ClientStore, scope: crate::state::ComposerScope) {
         let failed_ids: Vec<Uuid> = store.upload_items_signal(scope).with_untracked(|list| {
             list.iter()
-                .filter(|u| u.phase == crate::state::ComposerUploadPhase::Failed)
+                .filter(|u| u.phase == crate::state::ComposerUploadPhase::Failed && u.retry_bytes.is_some())
                 .map(|u| u.id)
                 .collect()
         });
@@ -8471,14 +9295,15 @@ compact_items! {
         .ok()
         .flatten()?;
 
-        let part_path = inflight_dir.join(format!("{file_id}-{}.part", Uuid::new_v4()));
+        let make_part_path = || inflight_dir.join(format!("{file_id}-{}.part", Uuid::new_v4()));
         let max_bytes = crate::state::MAX_UPLOAD_BYTES;
-        let mut streamed: Option<(Vec<u8>, u64)> = None;
+        let mut streamed: Option<(Vec<u8>, u64, std::path::PathBuf)> = None;
         if let Some(trimmed) = direct_url
             .map(|d| d.trim().to_string())
             .filter(|d| is_allowed_external_url(d, &base_url))
         {
-            let p_c = part_path.clone();
+            let direct_part = make_part_path();
+            let p_c = direct_part.clone();
             let b_c = base_url.clone();
             if let Ok(Ok((st, head, total))) = nsh_core::prelude::blocking(move || {
                 stream_http_to_private_file(&trimmed, None, true, &b_c, expected_sgen, &p_c, max_bytes)
@@ -8486,23 +9311,24 @@ compact_items! {
             .await
             {
                 if (200..300).contains(&st) && total > 0 {
-                    streamed = Some((head, total));
+                    streamed = Some((head, total, direct_part));
                 } else {
-                    let _ = std::fs::remove_file(&part_path);
+                    spawn_remove_staged_handoff_file(direct_part);
                 }
             } else {
-                let _ = std::fs::remove_file(&part_path);
+                spawn_remove_staged_handoff_file(direct_part);
             }
         }
-        let (head_512, total) = if let Some(ok) = streamed {
+        let (head_512, total, part_path) = if let Some(ok) = streamed {
             ok
         } else {
             let sent_tok = store.access_token.get_untracked();
-            let p_c1 = part_path.clone();
+            let fb_part1 = make_part_path();
+            let p_c1 = fb_part1.clone();
             let u_c1 = fallback_url.clone();
             let b_c1 = base_url.clone();
             let t_c1 = sent_tok.clone();
-            let first = nsh_core::prelude::blocking(move || {
+            let first = match nsh_core::prelude::blocking(move || {
                 stream_http_to_private_file(
                     &u_c1,
                     t_c1.as_deref(),
@@ -8514,11 +9340,16 @@ compact_items! {
                 )
             })
             .await
-            .ok()?
-            .ok()?;
+            {
+                Ok(Ok(v)) => v,
+                _ => {
+                    spawn_remove_staged_handoff_file(fb_part1);
+                    return None;
+                }
+            };
 
             if first.0 == 401 {
-                let _ = std::fs::remove_file(&part_path);
+                spawn_remove_staged_handoff_file(fb_part1);
                 let fresh =
                     resolve_401_token(store, expected_sgen, &expected_origin, &sent_tok).await?;
                 if current_session_generation() != expected_sgen
@@ -8527,9 +9358,10 @@ compact_items! {
                 {
                     return None;
                 }
-                let p_c2 = part_path.clone();
+                let fb_part2 = make_part_path();
+                let p_c2 = fb_part2.clone();
                 let b_c2 = base_url.clone();
-                let second = nsh_core::prelude::blocking(move || {
+                let second = match nsh_core::prelude::blocking(move || {
                     stream_http_to_private_file(
                         &fallback_url,
                         Some(&fresh),
@@ -8541,23 +9373,28 @@ compact_items! {
                     )
                 })
                 .await
-                .ok()?
-                .ok()?;
+                {
+                    Ok(Ok(v)) => v,
+                    _ => {
+                        spawn_remove_staged_handoff_file(fb_part2);
+                        return None;
+                    }
+                };
                 if !(200..300).contains(&second.0) || second.2 == 0 {
-                    let _ = std::fs::remove_file(&part_path);
+                    spawn_remove_staged_handoff_file(fb_part2);
                     return None;
                 }
-                (second.1, second.2)
+                (second.1, second.2, fb_part2)
             } else if !(200..300).contains(&first.0) || first.2 == 0 {
-                let _ = std::fs::remove_file(&part_path);
+                spawn_remove_staged_handoff_file(fb_part1);
                 return None;
             } else {
-                (first.1, first.2)
+                (first.1, first.2, fb_part1)
             }
         };
 
         if total == 0 || current_session_generation() != expected_sgen {
-            let _ = std::fs::remove_file(&part_path);
+            spawn_remove_staged_handoff_file(part_path);
             return None;
         }
         let eff_mime = crate::media::detect_mime_from_magic_bytes(&head_512)
@@ -8649,17 +9486,19 @@ compact_items! {
         })?;
         // Keep in-progress `.part` files inside a dedicated `share-inflight` directory so
         // `prune_handoff_dir(&staging_dir, ...)` during parallel downloads can never delete
-        // another download's live `.part` file.
-        let part_path = inflight_dir.join(format!("{file_id}-{}.part", Uuid::new_v4()));
+        // another download's live `.part` file. Use a fresh unique path per attempt so async
+        // cleanup of a failed attempt can never unlink the next attempt's active `.part`.
+        let make_part_path = || inflight_dir.join(format!("{file_id}-{}.part", Uuid::new_v4()));
         let max_bytes = crate::state::MAX_UPLOAD_BYTES;
 
-        let mut downloaded: Option<(Vec<u8>, u64)> = None;
+        let mut downloaded: Option<(Vec<u8>, u64, std::path::PathBuf)> = None;
         if let Some(trimmed) = resp
             .direct_url
             .map(|d| d.trim().to_string())
             .filter(|d| is_allowed_external_url(d, &base_url))
         {
-            let p_clone = part_path.clone();
+            let direct_part = make_part_path();
+            let p_clone = direct_part.clone();
             let base_c = base_url.clone();
             let res = nsh_core::prelude::blocking(move || {
                 stream_http_to_private_file(
@@ -8675,14 +9514,14 @@ compact_items! {
             .await;
             match res {
                 Ok(Ok((st, head, total))) if (200..300).contains(&st) && total > 0 => {
-                    downloaded = Some((head, total));
+                    downloaded = Some((head, total, direct_part));
                 }
                 Ok(Err(e)) if e.code == "session_changed" => {
-                    let _ = std::fs::remove_file(&part_path);
+                    spawn_remove_staged_handoff_file(direct_part);
                     return Err(e);
                 }
                 _ => {
-                    let _ = std::fs::remove_file(&part_path);
+                    spawn_remove_staged_handoff_file(direct_part);
                 }
             }
         }
@@ -8697,11 +9536,12 @@ compact_items! {
                 });
             }
             let sent_tok = store.access_token.get_untracked();
-            let p_clone = part_path.clone();
+            let fb_part1 = make_part_path();
+            let p_clone = fb_part1.clone();
             let u_clone = fb_url.clone();
             let base_c = base_url.clone();
             let tok_c = sent_tok.clone();
-            let first = nsh_core::prelude::blocking(move || {
+            let first = match nsh_core::prelude::blocking(move || {
                 stream_http_to_private_file(
                     &u_clone,
                     tok_c.as_deref(),
@@ -8713,13 +9553,23 @@ compact_items! {
                 )
             })
             .await
-            .map_err(|_| ApiClientError {
-                status: 0,
-                code: "network_error".into(),
-                message: String::new(),
-            })??;
+            {
+                Ok(Ok(v)) => v,
+                Ok(Err(e)) => {
+                    spawn_remove_staged_handoff_file(fb_part1);
+                    return Err(e);
+                }
+                Err(_) => {
+                    spawn_remove_staged_handoff_file(fb_part1);
+                    return Err(ApiClientError {
+                        status: 0,
+                        code: "network_error".into(),
+                        message: String::new(),
+                    });
+                }
+            };
             if first.0 == 401 {
-                let _ = std::fs::remove_file(&part_path);
+                spawn_remove_staged_handoff_file(fb_part1);
                 let Some(fresh) =
                     resolve_401_token(store, expected_sgen, &expected_origin, &sent_tok).await
                 else {
@@ -8739,9 +9589,10 @@ compact_items! {
                         message: String::new(),
                     });
                 }
-                let p_clone2 = part_path.clone();
+                let fb_part2 = make_part_path();
+                let p_clone2 = fb_part2.clone();
                 let base_c2 = base_url.clone();
-                let second = nsh_core::prelude::blocking(move || {
+                let second = match nsh_core::prelude::blocking(move || {
                     stream_http_to_private_file(
                         &fb_url,
                         Some(&fresh),
@@ -8753,13 +9604,23 @@ compact_items! {
                     )
                 })
                 .await
-                .map_err(|_| ApiClientError {
-                    status: 0,
-                    code: "network_error".into(),
-                    message: String::new(),
-                })??;
+                {
+                    Ok(Ok(v)) => v,
+                    Ok(Err(e)) => {
+                        spawn_remove_staged_handoff_file(fb_part2);
+                        return Err(e);
+                    }
+                    Err(_) => {
+                        spawn_remove_staged_handoff_file(fb_part2);
+                        return Err(ApiClientError {
+                            status: 0,
+                            code: "network_error".into(),
+                            message: String::new(),
+                        });
+                    }
+                };
                 if !(200..300).contains(&second.0) || second.2 == 0 {
-                    let _ = std::fs::remove_file(&part_path);
+                    spawn_remove_staged_handoff_file(fb_part2);
                     return Err(ApiClientError {
                         status: second.0,
                         code: if second.0 == 403 {
@@ -8773,9 +9634,9 @@ compact_items! {
                         message: String::new(),
                     });
                 }
-                downloaded = Some((second.1, second.2));
+                downloaded = Some((second.1, second.2, fb_part2));
             } else if !(200..300).contains(&first.0) || first.2 == 0 {
-                let _ = std::fs::remove_file(&part_path);
+                spawn_remove_staged_handoff_file(fb_part1);
                 return Err(ApiClientError {
                     status: first.0,
                     code: if first.0 == 403 {
@@ -8789,17 +9650,17 @@ compact_items! {
                     message: String::new(),
                 });
             } else {
-                downloaded = Some((first.1, first.2));
+                downloaded = Some((first.1, first.2, fb_part1));
             }
         }
 
-        let (head_512, total) = downloaded.ok_or_else(|| ApiClientError {
+        let (head_512, total, part_path) = downloaded.ok_or_else(|| ApiClientError {
             status: 0,
             code: "download_empty".into(),
             message: String::new(),
         })?;
         if total == 0 || !is_same_live_session(store, expected_sgen, expected_uid) {
-            let _ = std::fs::remove_file(&part_path);
+            spawn_remove_staged_handoff_file(part_path);
             return Err(ApiClientError {
                 status: 0,
                 code: "session_changed".into(),
@@ -8960,6 +9821,37 @@ compact_items! {
     }
 
     #[cfg(target_arch = "wasm32")]
+    const MAX_WASM_IN_MEMORY_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+    #[cfg(target_arch = "wasm32")]
+    fn trigger_web_direct_url_download(url: &str, filename: &str) -> bool {
+        use wasm_bindgen::JsCast;
+        let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+            return false;
+        };
+        let Ok(el) = doc.create_element("a") else {
+            return false;
+        };
+        let Ok(a) = el.dyn_into::<web_sys::HtmlAnchorElement>() else {
+            return false;
+        };
+        a.set_href(url);
+        a.set_download(filename);
+        // Cross-origin presigned object-storage URLs ignore `download`; opening in `_blank`
+        // prevents inline PDFs/MP4s from navigating away and destroying the active SPA session.
+        a.set_target("_blank");
+        a.set_rel("noopener noreferrer");
+        if let Some(body) = doc.body() {
+            let _ = body.append_child(&a);
+            a.click();
+            let _ = body.remove_child(&a);
+        } else {
+            a.click();
+        }
+        true
+    }
+
+    #[cfg(target_arch = "wasm32")]
     async fn fetch_original_file_bytes_wasm(
         store: ClientStore,
         file_id: Uuid,
@@ -8967,7 +9859,7 @@ compact_items! {
         fallback_mime: Option<String>,
     ) -> Result<(String, String, Vec<u8>), ApiClientError> {
         let base_url = store.api_base_url.get_untracked();
-        let (known_name, known_mime, _, _, _, _) = store.resolve_known_file_meta(
+        let (known_name, known_mime, known_size, _, _, _) = store.resolve_known_file_meta(
             file_id,
             fallback_name.as_deref(),
             fallback_mime.as_deref(),
@@ -8979,14 +9871,49 @@ compact_items! {
             None,
         )
         .await?;
-        let bytes = if let Some(trimmed) = resp
+        let direct_allowed = resp
             .direct_url
             .map(|d| d.trim().to_string())
-            .filter(|d| is_allowed_external_url(d, &base_url))
+            .filter(|d| is_allowed_external_url(d, &base_url));
+        if known_size > MAX_WASM_IN_MEMORY_FILE_BYTES {
+            return Err(ApiClientError {
+                status: 0,
+                code: "web_file_too_large".into(),
+                message: direct_allowed.unwrap_or_default(),
+            });
+        }
+        // When metadata size is unknown (`0`), probe `Content-Length` via HEAD on the direct
+        // URL before reading a potentially multi-hundred-MiB payload into WASM memory.
+        if known_size == 0
+            && let Some(ref trimmed) = direct_allowed
+            && let Ok(head_r) = fetch(HttpRequest {
+                method: "HEAD".into(),
+                url: trimmed.clone(),
+                headers: Vec::new(),
+                body: HttpBody::Empty,
+                follow_redirects: true,
+                cache: HttpCache::NoStore,
+            })
+            .await
+            && (200..300).contains(&head_r.status())
+            && head_r
+                .head
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, v)| v.trim().parse::<u64>().ok())
+                .is_some_and(|cl| cl > MAX_WASM_IN_MEMORY_FILE_BYTES)
         {
+            return Err(ApiClientError {
+                status: 0,
+                code: "web_file_too_large".into(),
+                message: trimmed.clone(),
+            });
+        }
+        let bytes = if let Some(ref trimmed) = direct_allowed {
             match fetch(HttpRequest {
                 method: "GET".into(),
-                url: trimmed,
+                url: trimmed.clone(),
                 headers: Vec::new(),
                 body: HttpBody::Empty,
                 follow_redirects: true,
@@ -9019,6 +9946,13 @@ compact_items! {
                 status: 0,
                 code: "download_empty".into(),
                 message: String::new(),
+            });
+        }
+        if bytes.len() as u64 > MAX_WASM_IN_MEMORY_FILE_BYTES {
+            return Err(ApiClientError {
+                status: 0,
+                code: "web_file_too_large".into(),
+                message: direct_allowed.unwrap_or_default(),
             });
         }
         let eff_mime = crate::media::detect_mime_from_magic_bytes(&bytes)
@@ -9282,12 +10216,26 @@ compact_items! {
                 let (eff_name, eff_mime, bytes) = match fetch_original_file_bytes_wasm(
                     store,
                     file_id,
-                    Some(known_name),
+                    Some(known_name.clone()),
                     Some(known_mime),
                 )
                 .await
                 {
                     Ok(v) => v,
+                    Err(e) if e.code == "web_file_too_large" => {
+                        clear_dl();
+                        if is_same_live_session(store, sgen, expected_uid) {
+                            if !e.message.is_empty()
+                                && trigger_web_direct_url_download(&e.message, &known_name)
+                            {
+                                let msg = store.tr_args("downloaded", &[("name", &known_name)]);
+                                store.show_toast(msg, OpsToastTone::Success);
+                            } else {
+                                store.toast_warn("toastWebFileTooLargeForMemory");
+                            }
+                        }
+                        return;
+                    }
                     Err(e) => {
                         clear_dl();
                         if is_same_live_session(store, sgen, expected_uid) {
@@ -9362,7 +10310,7 @@ compact_items! {
                 .map(|win| win.navigator())
                 .and_then(|nav| js_sys::Reflect::get(nav.as_ref(), &JsValue::from_str("share")).ok())
                 .is_some_and(|v| v.is_function());
-            if !has_web_share {
+            if !has_web_share || known_size > MAX_WASM_IN_MEMORY_FILE_BYTES {
                 open_forward(known_name, known_mime);
                 return;
             }
@@ -9388,6 +10336,13 @@ compact_items! {
                 .await
                 {
                     Ok(v) => v,
+                    Err(e) if e.code == "web_file_too_large" => {
+                        clear_dl();
+                        if is_same_live_session(store, sgen, expected_uid) {
+                            open_forward(known_name, known_mime);
+                        }
+                        return;
+                    }
                     Err(e) => {
                         clear_dl();
                         if is_same_live_session(store, sgen, expected_uid) {
@@ -9781,12 +10736,41 @@ compact_items! {
                 let (eff_name, eff_mime, bytes) = match fetch_original_file_bytes_wasm(
                     store,
                     file_id,
-                    Some(known_name),
+                    Some(known_name.clone()),
                     Some(known_mime),
                 )
                 .await
                 {
                     Ok(v) => v,
+                    Err(e) if e.code == "web_file_too_large" => {
+                        clear_dl();
+                        if !is_same_live_session(store, sgen, expected_uid) {
+                            close_preopened(preopened_tab);
+                            return;
+                        }
+                        if !e.message.is_empty() {
+                            let reused = if let Some(tab) = preopened_tab {
+                                if tab.location().set_href(&e.message).is_ok() {
+                                    true
+                                } else {
+                                    let _ = tab.close();
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                            if reused || trigger_web_direct_url_download(&e.message, &known_name) {
+                                let msg = store.tr_args("downloaded", &[("name", &known_name)]);
+                                store.show_toast(msg, OpsToastTone::Success);
+                            } else {
+                                store.toast_warn("toastWebFileTooLargeForMemory");
+                            }
+                        } else {
+                            close_preopened(preopened_tab);
+                            store.toast_warn("toastWebFileTooLargeForMemory");
+                        }
+                        return;
+                    }
                     Err(e) => {
                         close_preopened(preopened_tab);
                         clear_dl();
@@ -10477,6 +11461,7 @@ compact_items! {
                         chrono::Local::now(),
                     ),
                     edited: false,
+                    edited_at: None,
                     pinned: false,
                     saved: false,
                     pending_outbox: false,
@@ -10618,6 +11603,7 @@ compact_items! {
                                     chrono::Local::now(),
                                 ),
                                 edited: false,
+                                edited_at: None,
                                 pinned: false,
                                 saved: false,
                                 pending_outbox: true,
@@ -13855,7 +14841,8 @@ compact_items! {
                     };
                     let _ = ss.set_item("oarchat.post_auth.action", &val);
                 }
-                None => {
+                Some(crate::state::PendingPostAuthAction::VerifyEmail { .. }) | None => {
+                    // Never persist email verification OTP tokens into browser sessionStorage.
                     let _ = ss.remove_item("oarchat.post_auth.action");
                 }
             }

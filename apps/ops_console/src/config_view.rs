@@ -73,7 +73,7 @@ cfg_domains! {
         str(unsaved_mail_from, "cfg-mail-from", "发件人地址", "OarChat <noreply@oarchat.com>", "mail_from", false),
         str(mail_resend_url_input, "cfg-mail-resend", "Resend API Endpoint", "https://api.resend.com/emails", "resend_api_url", false),
         str(mail_webhook_url_input, "cfg-mail-webhook-url", "Webhook 发信地址", "https://hooks.example.com/oarchat-mail", "webhook_url", false),
-        int(i64, mail_verify_ttl_input, "cfg-mail-verify-ttl", "验证链接有效期（小时）", "24", "verify_ttl_hours", 1, "验证链接有效期 (verify_ttl_hours)"),
+        int(i64, mail_verify_ttl_input, "cfg-mail-verify-ttl", "邮箱验证码有效期（分钟，3–60）", "15", "verify_ttl_minutes", 3, "邮箱验证码有效期 (verify_ttl_minutes)"),
         probe_to(mail_probe_to_input, "cfg-mail-probe-to", "探测测试收件人（不落库）", "owner@oarchat.com"),
         secret(secret_resend_api_key, "cfg-secret-resend", "Resend API Key", "re_...", "resend_api_key"),
     ];
@@ -382,7 +382,11 @@ fn patch_domain(
             CfgOp::Str(k, _, f) => drop(obj.insert(k.into(), json!(f(s).get().trim()))),
             CfgOp::Bool(k, f) => drop(obj.insert(k.into(), json!(f(s).get()))),
             CfgOp::I64(k, m, e, f) => {
-                drop(obj.insert(k.into(), json!(req_int::<i64>(e, &f(s).get(), m)?)))
+                let v = req_int::<i64>(e, &f(s).get(), m)?;
+                if k == "verify_ttl_minutes" && v > 60 {
+                    return Err(format!("{e} 不能大于 60"));
+                }
+                obj.insert(k.into(), json!(v));
             }
             CfgOp::U64(k, m, e, f) => {
                 drop(obj.insert(k.into(), json!(req_int::<u64>(e, &f(s).get(), m)?)))
@@ -575,11 +579,11 @@ fn render_domain_sections(s: OpsConsoleState, dom: &str) -> View {
                     false,
                 ),
                 labeled_field(
-                    "验证链接有效期（小时）",
-                    "verify_ttl_hours",
+                    "邮箱验证码有效期（分钟，3–60）",
+                    "verify_ttl_minutes",
                     "cfg-mail-verify-ttl",
                     s.mail_verify_ttl_input,
-                    "24",
+                    "15",
                     true,
                     false,
                     false,

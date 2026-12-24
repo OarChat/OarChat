@@ -228,7 +228,7 @@ compact_items! {
         }));
         ChatMessageItem {
             seq: dto.seq, parent_id: dto.parent_id, is_webhook: dto.webhook, reply_to,
-            edited: dto.edited_at.is_some(), pinned: dto.pinned, saved: dto.saved,
+            edited: dto.edited_at.is_some(), edited_at: dto.edited_at, pinned: dto.pinned, saved: dto.saved,
             reply_count: dto.reply_count.max(0) as u32, reactions, attachments,
             ..ChatMessageItem::new_base(
                 dto.id, dto.channel_id, (!dto.sender_id.is_nil()).then_some(dto.sender_id),
@@ -2883,6 +2883,7 @@ compact_items! {
             }
             if store.active_channel_id.get_untracked() != active_id {
                 store.active_channel_id.set(active_id);
+                store.restore_channel_attachments(active_id);
             }
         });
         store.persist_boot_snapshot();
@@ -3681,12 +3682,20 @@ compact_items! {
             }
             (cnt, max_seq)
         });
-        let channel_last_seq = store.channels.with_untracked(|chs| {
-            chs.iter().find(|c| c.id == channel_id).map_or(0, |c| c.last_seq)
+        let channel_seq_meta = store.channels.with_untracked(|chs| {
+            chs.iter()
+                .find(|c| c.id == channel_id)
+                .map(|c| (c.last_seq, c.cleared_before_seq))
         });
+        let (channel_last_seq, known_cleared) = match channel_seq_meta {
+            Some((last_seq, cleared_before)) => {
+                (last_seq, last_seq == 0 || cleared_before >= last_seq)
+            }
+            None => (0, false),
+        };
         let (fetch_limit, show_spinner) =
             plan_channel_fetch_limit(cached_count, cached_max_seq, channel_last_seq);
-        if show_spinner {
+        if show_spinner && !known_cleared {
             store.history_loading.set(true);
         }
         spawn_app(async move {
@@ -3778,6 +3787,13 @@ compact_items! {
                         }
                         store.history_more_confirmed.set(true);
                         store.history_load_error.set(false);
+                        if store
+                            .pending_unread_read_seq
+                            .get_untracked()
+                            .is_some_and(|(cid, _)| cid == channel_id)
+                        {
+                            store.pending_unread_read_seq.set(None);
+                        }
                         if let Some(prev_seq) = prev_read_seq_for_divider
                             && store.channel_send_seq.get_untracked() == initial_send_seq
                             && !jump_active
@@ -3786,7 +3802,10 @@ compact_items! {
                             let new_unread = fetched.iter().find(|m| m.seq > prev_seq).map(|m| m.id);
                             let changed = store.first_unread_message_id.get_untracked() != new_unread;
                             store.first_unread_message_id.set(new_unread);
-                            if changed && new_unread.is_some() {
+                            if changed
+                                && new_unread.is_some()
+                                && !store.show_scroll_to_bottom.get_untracked()
+                            {
                                 store.channel_scroll_anchors.update(|m| {
                                     m.remove(&channel_id);
                                 });
@@ -4806,7 +4825,7 @@ compact_items! {
         store: ClientStore,
         msg_id: Uuid,
         new_text: String,
-        rollback: Option<(String, bool)>,
+        rollback: Option<crate::state::MessageEditSnapshot>,
         edit_ver: u64,
     ) {
         if !store.is_live_connected_untracked() {
@@ -4848,6 +4867,7 @@ compact_items! {
                             edit_ver,
                             confirmed_body,
                             dto.edited_at.is_some(),
+                            dto.edited_at,
                         )
                     {
                         let ch_id = dto.channel_id;

@@ -7,7 +7,8 @@ use oarchat_theme::{TideFontFamilies, TideMotion as M, TideRadius as R};
 use oarchat_ui::{
     ContextMenuGroup, ContextMenuRow, ContextMenuSpec, TideAdaptivePalette as P, TideIcon as I,
     ViewportProfile, enter_surface_fade, oarchat_confirm_dialog, oarchat_context_menu_card,
-    oarchat_tooltip, skeleton_pulse, tide_icon, ui_col, ui_divider, ui_pressable, ui_row, ui_txt,
+    oarchat_progress_ring, oarchat_tooltip, skeleton_pulse, tide_icon, ui_col, ui_divider,
+    ui_pressable, ui_row, ui_txt,
 };
 use uuid::Uuid;
 
@@ -1358,8 +1359,15 @@ fn tray_inline_retry_btn(
     id: &str,
     s: ClientStore,
     touch: bool,
+    can_retry: bool,
     on_press: impl Fn() + 'static,
 ) -> View {
+    let icon = if can_retry { I::RefreshCw } else { I::Upload };
+    let tip_key = if can_retry {
+        "uploadRetryTooltip"
+    } else {
+        "uploadReselectTooltip"
+    };
     if touch {
         let dot = view()
             .w(px(28.0))
@@ -1370,16 +1378,14 @@ fn tray_inline_retry_btn(
             .border_color(P::danger_border())
             .items_center()
             .justify_center()
-            .child(tide_icon(I::RefreshCw, 14.0, P::red()));
+            .child(tide_icon(icon, 14.0, P::red()));
         return ui_pressable(id, on_press)
             .flex_shrink_0()
             .w(px(44.0))
             .h(px(44.0))
             .items_center()
             .justify_center()
-            .tooltip(oarchat_tooltip(move || {
-                SharedString::from(s.tr("uploadRetryTooltip"))
-            }))
+            .tooltip(oarchat_tooltip(move || SharedString::from(s.tr(tip_key))))
             .child(dot);
     }
     let hov = signal(false);
@@ -1395,10 +1401,8 @@ fn tray_inline_retry_btn(
         .on_mouse_leave(move |_: &MouseEvent| hov.set(false))
         .items_center()
         .justify_center()
-        .tooltip(oarchat_tooltip(move || {
-            SharedString::from(s.tr("uploadRetryTooltip"))
-        }))
-        .child(tide_icon(I::RefreshCw, 12.5, move || {
+        .tooltip(oarchat_tooltip(move || SharedString::from(s.tr(tip_key))))
+        .child(tide_icon(icon, 12.5, move || {
             [P::red(), P::on_brand()][hov.get() as usize]
         }))
 }
@@ -1500,6 +1504,204 @@ fn staged_media_micro_pill(label: String) -> View {
         )
 }
 
+/// Formats uploaded vs total bytes using a shared unit (`16.8 / 34.5 MB`, `210 / 420 KB`)
+/// so live upload progress text stays compact and never jumps units mid-transfer.
+pub(crate) fn format_upload_bytes_progress(uploaded: u64, total: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let u = uploaded.min(total);
+    if total >= 1024 * 1024 * 1024 {
+        format!("{:.2} / {:.2} GB", u as f64 / GB, total as f64 / GB)
+    } else if total >= 1024 * 1024 {
+        format!("{:.1} / {:.1} MB", u as f64 / MB, total as f64 / MB)
+    } else if total >= 1024 {
+        let u_kb = (u as f64 / KB).round() as u64;
+        let t_kb = ((total as f64 / KB).round() as u64).max(1);
+        format!("{u_kb} / {t_kb} KB")
+    } else {
+        format!("{u} / {total} B")
+    }
+}
+
+fn staged_video_emblem(compact: bool, touch: bool) -> View {
+    let (ew, eh, er) = if touch {
+        (44.0, 44.0, 9.0)
+    } else if compact {
+        (34.0, 34.0, 7.0)
+    } else {
+        (42.0, 42.0, 8.5)
+    };
+    view()
+        .flex_shrink_0()
+        .w(px(ew))
+        .h(px(eh))
+        .rounded(px(er))
+        .bg(P::video_poster_bg())
+        .border_1()
+        .border_color(P::lightbox_border())
+        .items_center()
+        .justify_center()
+        .pl(px(1.5))
+        .child(tide_icon(
+            I::Play,
+            if compact { 13.0 } else { 15.0 },
+            P::lightbox_ink(),
+        ))
+}
+
+fn live_upload_progress_memo(
+    s: ClientStore,
+    scope: ComposerScope,
+    uid: Uuid,
+    initial_phase: ComposerUploadPhase,
+    initial_uploaded: u64,
+    initial_pct: Option<u8>,
+) -> Memo<(u64, Option<u8>)> {
+    computed(move || {
+        s.upload_items_signal(scope).with(|list| {
+            list.iter()
+                .find(|u| u.id == uid)
+                .map(|u| (u.uploaded_bytes, u.progress_pct))
+                .unwrap_or_else(|| {
+                    (
+                        initial_uploaded,
+                        initial_pct.or(match initial_phase {
+                            ComposerUploadPhase::Queued => Some(0),
+                            ComposerUploadPhase::Preparing => Some(4),
+                            ComposerUploadPhase::Uploading => Some(5),
+                            ComposerUploadPhase::Finalizing => Some(96),
+                            ComposerUploadPhase::Failed => None,
+                        }),
+                    )
+                })
+        })
+    })
+}
+
+fn display_pct_for_phase(phase: ComposerUploadPhase, pct_opt: Option<u8>) -> Option<u8> {
+    match phase {
+        ComposerUploadPhase::Queued => Some(0),
+        ComposerUploadPhase::Preparing => Some(pct_opt.unwrap_or(4)),
+        ComposerUploadPhase::Uploading => Some(pct_opt.unwrap_or(5)),
+        ComposerUploadPhase::Finalizing => Some(pct_opt.unwrap_or(96)),
+        ComposerUploadPhase::Failed => None,
+    }
+}
+
+fn upload_card_emblem(
+    is_vid: bool,
+    badge: &FileBadgeStyle,
+    pct_memo: Memo<Option<u8>>,
+    is_queued: bool,
+    is_failed: bool,
+    compact: bool,
+    touch: bool,
+) -> View {
+    if is_failed {
+        return staged_file_emblem(badge, compact, touch, true);
+    }
+    let (ew, eh, er) = if touch {
+        (44.0, 44.0, 9.0)
+    } else if compact {
+        (34.0, 34.0, 7.0)
+    } else {
+        (42.0, 42.0, 8.5)
+    };
+    let ring_sz = if compact { 26.0 } else { 30.0 };
+    let (bg, border, ring_fg, track_fg, txt_fg) = if is_vid {
+        (
+            P::video_poster_bg(),
+            P::lightbox_border(),
+            P::lightbox_ink(),
+            P::lightbox_border(),
+            P::lightbox_ink(),
+        )
+    } else {
+        (
+            badge.bg,
+            badge.border,
+            P::accent(),
+            P::line_strong(),
+            P::accent(),
+        )
+    };
+    let center = if is_queued {
+        tide_icon(I::Clock, if compact { 14.0 } else { 15.5 }, txt_fg)
+    } else {
+        view()
+            .relative()
+            .w(px(ring_sz))
+            .h(px(ring_sz))
+            .items_center()
+            .justify_center()
+            .child(dynamic(move || {
+                let pct = pct_memo.get().unwrap_or(5);
+                oarchat_progress_ring(pct, ring_sz, ring_fg, track_fg)
+            }))
+            .child(
+                view()
+                    .absolute()
+                    .inset_0()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        text(move || format!("{}%", pct_memo.get().unwrap_or(5)))
+                            .text_size(px(if compact { 8.0 } else { 8.5 }))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(txt_fg)
+                            .tabular_nums()
+                            .line_height(px(10.0)),
+                    ),
+            )
+    };
+    view()
+        .flex_shrink_0()
+        .w(px(ew))
+        .h(px(eh))
+        .rounded(px(er))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .items_center()
+        .justify_center()
+        .child(center)
+}
+
+fn compute_active_uploads_avg_pct(items: &[ComposerUploadItem], legacy_extra: usize) -> Option<u8> {
+    let mut weighted_num: u128 = 0;
+    let mut weighted_den: u128 = 0;
+    let mut plain_sum: u64 = 0;
+    let mut plain_cnt: u64 = 0;
+    for item in items.iter().filter(|u| u.is_active()) {
+        let pct = item.progress_pct.unwrap_or(match item.phase {
+            ComposerUploadPhase::Queued => 0,
+            ComposerUploadPhase::Preparing => 4,
+            ComposerUploadPhase::Uploading => 5,
+            ComposerUploadPhase::Finalizing => 96,
+            ComposerUploadPhase::Failed => 0,
+        });
+        plain_sum += u64::from(pct);
+        plain_cnt += 1;
+        if item.size_bytes > 0 {
+            weighted_num += u128::from(item.size_bytes) * u128::from(pct);
+            weighted_den += u128::from(item.size_bytes);
+        }
+    }
+    if legacy_extra > 0 {
+        plain_sum += 5 * legacy_extra as u64;
+        plain_cnt += legacy_extra as u64;
+    }
+    if plain_cnt == 0 {
+        return None;
+    }
+    if weighted_den > 0 && legacy_extra == 0 {
+        Some(((weighted_num / weighted_den) as u8).min(99))
+    } else {
+        Some(((plain_sum / plain_cnt) as u8).min(99))
+    }
+}
+
 fn render_staged_attachment_tile(
     s: ClientStore,
     scope: ComposerScope,
@@ -1534,37 +1736,18 @@ fn render_staged_attachment_tile(
     };
     let pad_over = if touch { 8.0 } else { 6.0 };
 
-    if is_img || is_vid {
-        let tile_w = if is_vid {
-            if touch {
-                88.0
-            } else if compact {
-                66.0
-            } else {
-                82.0
-            }
-        } else {
-            card_h
-        };
+    if is_img {
+        let tile_w = card_h;
         let att_preview = att.clone();
         let m_src = computed(move || {
-            (!is_vid)
-                .then(|| s.resolved_file_urls.watch((id, MediaVariant::Original)))
-                .flatten()
+            s.resolved_file_urls
+                .watch((id, MediaVariant::Original))
                 .or_else(|| s.resolved_file_urls.watch((id, MediaVariant::Thumbnail)))
                 .map(ImageSrc::from)
                 .or_else(|| s.thumbhash_srcs.watch(id))
         });
-        let bg_fallback = if is_vid {
-            P::video_poster_bg()
-        } else {
-            badge.bg
-        };
-        let fg_fallback = if is_vid {
-            P::lightbox_ink_muted()
-        } else {
-            badge.fg
-        };
+        let bg_fallback = badge.bg;
+        let fg_fallback = badge.fg;
         let has_src = computed(move || m_src.with(Option::is_some));
         let thumb = dynamic(move || {
             if has_src.get() {
@@ -1580,12 +1763,10 @@ fn render_staged_attachment_tile(
                     .h(px(card_h))
                     .bg(bg_fallback)
                     .items_center()
-                    .justify_center();
-                if !is_vid {
-                    ph = ph.child(tide_icon(I::Image, 20.0, fg_fallback));
-                    if s.is_live_connected_untracked() {
-                        ph = skeleton_pulse(ph, s.viewport.get_untracked().reduce_motion);
-                    }
+                    .justify_center()
+                    .child(tide_icon(I::Image, 20.0, fg_fallback));
+                if s.is_live_connected_untracked() {
+                    ph = skeleton_pulse(ph, s.viewport.get_untracked().reduce_motion);
                 }
                 ph
             }
@@ -1621,56 +1802,26 @@ fn render_staged_attachment_tile(
         }))
         .child(thumb);
 
-        if is_vid {
-            let play_sz = if compact { 22.0 } else { 26.0 };
-            let play_circle = view()
-                .w(px(play_sz))
-                .h(px(play_sz))
-                .rounded(px(R::FULL))
-                .bg(P::media_play_circle_bg())
-                .border_1()
-                .border_color(P::media_play_circle_border())
-                .items_center()
-                .justify_center()
-                .pl(px(1.5))
-                .child(tide_icon(
-                    I::Play,
-                    if compact { 10.0 } else { 11.5 },
-                    P::lightbox_ink(),
-                ));
-            tile = tile
-                .child(
+        let ext_low = file_extension_lower(&att.name);
+        if ext_low == "gif" {
+            tile = tile.child(staged_media_micro_pill("GIF".into()));
+        } else if att.is_long_image() {
+            tile = tile.child(staged_media_micro_pill(s.tr("mediaLongImageBadge")));
+        }
+        if !touch {
+            tile = tile.child(when(
+                move || hov.get(),
+                move || {
                     view()
                         .absolute()
                         .inset_0()
                         .pointer_events(PointerEvents::None)
+                        .bg(P::avatar_hover_scrim())
                         .items_center()
                         .justify_center()
-                        .child(play_circle),
-                )
-                .child(staged_media_micro_pill(badge.short_label.clone()));
-        } else {
-            let ext_low = file_extension_lower(&att.name);
-            if ext_low == "gif" {
-                tile = tile.child(staged_media_micro_pill("GIF".into()));
-            } else if att.is_long_image() {
-                tile = tile.child(staged_media_micro_pill(s.tr("mediaLongImageBadge")));
-            }
-            if !touch {
-                tile = tile.child(when(
-                    move || hov.get(),
-                    move || {
-                        view()
-                            .absolute()
-                            .inset_0()
-                            .pointer_events(PointerEvents::None)
-                            .bg(P::avatar_hover_scrim())
-                            .items_center()
-                            .justify_center()
-                            .child(tide_icon(I::Eye, 16.0, P::lightbox_ink()))
-                    },
-                ));
-            }
+                        .child(tide_icon(I::Eye, 16.0, P::lightbox_ink()))
+                },
+            ));
         }
 
         let rm_btn = tray_corner_remove_btn(
@@ -1707,16 +1858,16 @@ fn render_staged_attachment_tile(
     let max_w = if touch {
         if single_item { 264.0 } else { 228.0 }
     } else if compact {
-        204.0
+        208.0
     } else {
-        236.0
+        244.0
     };
     let min_w = if touch {
-        188.0
-    } else if compact {
-        164.0
-    } else {
         192.0
+    } else if compact {
+        168.0
+    } else {
+        196.0
     };
     let card_surface = if embedded { P::surface() } else { P::subtle() };
     let ext = file_extension_lower(&att.name);
@@ -1730,7 +1881,11 @@ fn render_staged_attachment_tile(
         (false, true) => format_file_size(att.size_bytes),
         (false, false) => String::new(),
     };
-    let emblem = staged_file_emblem(&badge, compact, touch, false);
+    let emblem = if is_vid {
+        staged_video_emblem(compact, touch)
+    } else {
+        staged_file_emblem(&badge, compact, touch, false)
+    };
     let mut info = ui_col(2.5)
         .flex_1()
         .min_w(px(0.0))
@@ -1841,6 +1996,7 @@ fn render_upload_item_tile(
 ) -> View {
     let uid = item.id;
     let is_failed = item.phase == ComposerUploadPhase::Failed;
+    let can_retry = item.retry_bytes.is_some();
     let is_queued = item.phase == ComposerUploadPhase::Queued;
     let is_img = item.is_image_upload();
     let is_vid = !is_img && is_video_attachment(&item.name, &item.mime);
@@ -1865,32 +2021,15 @@ fn render_upload_item_tile(
         10.0
     };
     let pad_over = if touch { 8.0 } else { 6.0 };
-    let progress_bar = match item.phase {
-        ComposerUploadPhase::Preparing => Some(0.16_f32),
-        ComposerUploadPhase::Uploading => {
-            Some(f32::from(item.progress_pct.unwrap_or(45)).clamp(10.0, 95.0) / 100.0)
-        }
-        ComposerUploadPhase::Finalizing => Some(0.95_f32),
-        _ => None,
-    };
+    let phase = item.phase;
+    let total_bytes = item.size_bytes;
+    let live_prog =
+        live_upload_progress_memo(s, scope, uid, phase, item.uploaded_bytes, item.progress_pct);
+    let pct_memo = computed(move || display_pct_for_phase(phase, live_prog.get().1));
 
-    if is_img || is_vid {
-        let tile_w = if is_vid {
-            if touch {
-                88.0
-            } else if compact {
-                66.0
-            } else {
-                82.0
-            }
-        } else {
-            card_h
-        };
-        let bg_base = if is_vid {
-            P::video_poster_bg()
-        } else {
-            badge.bg
-        };
+    if is_img {
+        let tile_w = card_h;
+        let bg_base = badge.bg;
         let bg_layer = if let Some(ref uri) = item.preview_uri {
             view().w(px(tile_w)).h(px(card_h)).child(
                 image(uri.clone())
@@ -1911,34 +2050,56 @@ fn render_upload_item_tile(
             })
             .items_center()
             .justify_center();
+        let ring_sz = if compact { 30.0 } else { 36.0 };
         let center_el = if is_failed {
             ui_col(2.0)
                 .items_center()
                 .justify_center()
-                .child(tide_icon(I::RefreshCw, 15.0, P::red()))
+                .child(tide_icon(
+                    if can_retry { I::RefreshCw } else { I::Upload },
+                    15.0,
+                    P::red(),
+                ))
                 .child(ui_txt(
-                    s.tr("composerUploadRetryShort"),
+                    s.tr(if can_retry {
+                        "composerUploadRetryShort"
+                    } else {
+                        "composerUploadReselectShort"
+                    }),
                     10.0,
                     FontWeight::BOLD,
                     P::red(),
                 ))
                 .into_element()
         } else if is_queued {
-            tide_icon(I::Clock, 15.0, P::lightbox_ink()).into_element()
-        } else if let Some(pct) = item.progress_pct {
+            tide_icon(I::Clock, 16.0, P::lightbox_ink()).into_element()
+        } else {
             view()
-                .px(px(6.0))
-                .py(px(2.5))
-                .rounded(px(R::FULL))
-                .bg(P::media_badge_bg())
+                .relative()
+                .w(px(ring_sz))
+                .h(px(ring_sz))
+                .items_center()
+                .justify_center()
+                .child(dynamic(move || {
+                    let pct = pct_memo.get().unwrap_or(5);
+                    oarchat_progress_ring(pct, ring_sz, P::lightbox_ink(), P::lightbox_border())
+                }))
                 .child(
-                    ui_txt(format!("{pct}%"), 10.5, FontWeight::BOLD, P::lightbox_ink())
-                        .tabular_nums()
-                        .line_height(px(12.0)),
+                    view()
+                        .absolute()
+                        .inset_0()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            text(move || format!("{}%", pct_memo.get().unwrap_or(5)))
+                                .text_size(px(if compact { 8.5 } else { 9.5 }))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(P::lightbox_ink())
+                                .tabular_nums()
+                                .line_height(px(11.0)),
+                        ),
                 )
                 .into_element()
-        } else {
-            tide_icon(I::Upload, 15.0, P::lightbox_ink()).into_element()
         };
 
         let mut tile = view()
@@ -1956,7 +2117,7 @@ fn render_upload_item_tile(
             .overflow_hidden()
             .child(bg_layer)
             .child(scrim.child(center_el));
-        if let Some(frac) = progress_bar {
+        if !is_failed {
             tile = tile.child(
                 view()
                     .absolute()
@@ -1965,12 +2126,37 @@ fn render_upload_item_tile(
                     .bottom(px(0.0))
                     .h(px(2.5))
                     .bg(P::lightbox_border())
-                    .child(view().h(px(2.5)).w(relative(frac)).bg(P::accent())),
+                    .child(
+                        view()
+                            .h(px(2.5))
+                            .w(move || {
+                                let p = pct_memo.get().unwrap_or(0);
+                                let frac = if p == 0 {
+                                    0.0
+                                } else {
+                                    f32::from(p).clamp(2.0, 100.0) / 100.0
+                                };
+                                relative(frac)
+                            })
+                            .bg(P::accent()),
+                    ),
             );
         }
         if is_failed {
             tile = ui_pressable(&format!("composer-retry-upload-{uid}"), move || {
-                crate::live_api_ext::retry_composer_upload_item(s, scope, uid);
+                if can_retry {
+                    crate::live_api_ext::retry_composer_upload_item(s, scope, uid);
+                } else {
+                    crate::live_api_ext::cancel_composer_upload_item(s, scope, uid);
+                    if touch {
+                        s.overlay.set(Some(match scope {
+                            ComposerScope::Main => ActiveOverlay::MobileComposerPlusTray,
+                            ComposerScope::Thread => ActiveOverlay::MobileThreadPlusTray,
+                        }));
+                    } else {
+                        crate::composer::trigger_composer_pick_files_for_scope(s, scope);
+                    }
+                }
             })
             .child(tile);
         }
@@ -2012,19 +2198,19 @@ fn render_upload_item_tile(
         } else if is_failed {
             248.0
         } else {
-            228.0
+            236.0
         }
     } else if compact {
-        208.0
+        214.0
     } else {
-        240.0
+        248.0
     };
     let min_w = if touch {
-        if is_failed { 204.0 } else { 188.0 }
+        if is_failed { 204.0 } else { 196.0 }
     } else if compact {
-        164.0
+        172.0
     } else {
-        192.0
+        200.0
     };
     let card_surface = if is_failed {
         P::red_soft()
@@ -2033,40 +2219,47 @@ fn render_upload_item_tile(
     } else {
         P::subtle()
     };
-    let size_part = (item.size_bytes > 0).then(|| format_file_size(item.size_bytes));
-    let status_text = match item.phase {
-        ComposerUploadPhase::Failed => item
-            .error_text
-            .clone()
-            .unwrap_or_else(|| s.tr("uploadFailedTapRetry")),
-        ComposerUploadPhase::Queued => match size_part {
+    let size_part = (total_bytes > 0).then(|| format_file_size(total_bytes));
+    let err_override = item.error_text.clone();
+    let status_text_fn = move || match phase {
+        ComposerUploadPhase::Failed => err_override.clone().unwrap_or_else(|| {
+            if can_retry {
+                s.tr("uploadFailedTapRetry")
+            } else {
+                s.tr("uploadSelectFailed")
+            }
+        }),
+        ComposerUploadPhase::Queued => match size_part.as_deref() {
             Some(sz) => format!("{} · {sz}", s.tr("uploadQueued")),
             None => s.tr("uploadQueued"),
         },
-        ComposerUploadPhase::Preparing => match size_part {
+        ComposerUploadPhase::Preparing => match size_part.as_deref() {
             Some(sz) => format!("{} · {sz}", s.tr("uploadPreparing")),
             None => s.tr("uploadPreparing"),
         },
-        ComposerUploadPhase::Finalizing => match size_part {
-            Some(sz) if !compact => format!("{} · {sz}", s.tr("uploadFinalizing")),
+        ComposerUploadPhase::Finalizing => match size_part.as_deref() {
+            Some(sz) if !compact || touch => format!("{} · {sz}", s.tr("uploadFinalizing")),
             _ => s.tr("uploadFinalizing"),
         },
         ComposerUploadPhase::Uploading => {
-            if let Some(pct) = item.progress_pct {
+            let (uploaded, raw_pct) = live_prog.get();
+            let pct = display_pct_for_phase(phase, raw_pct).unwrap_or(5);
+            if total_bytes > 0 && (!compact || touch) {
+                let bytes_lbl = format_upload_bytes_progress(uploaded, total_bytes);
+                format!("{bytes_lbl} · {pct}%")
+            } else {
                 let base = s.tr_args("uploadUploadingPercent", &[("percent", &pct.to_string())]);
-                match size_part {
-                    Some(sz) if !compact => format!("{base} · {sz}"),
+                match size_part.as_deref() {
+                    Some(sz) if !compact || touch => format!("{base} · {sz}"),
                     _ => base,
                 }
-            } else if let Some(sz) = size_part {
-                format!("{} · {sz}", s.tr("uploading"))
-            } else {
-                s.tr("uploading")
             }
         }
     };
 
-    let emblem = staged_file_emblem(&badge, compact, touch, is_failed);
+    let emblem = upload_card_emblem(
+        is_vid, &badge, pct_memo, is_queued, is_failed, compact, touch,
+    );
     let info = ui_col(2.5)
         .flex_1()
         .min_w(px(0.0))
@@ -2081,18 +2274,16 @@ fn render_upload_item_tile(
             },
         ))
         .child(
-            ui_txt(
-                status_text,
-                if touch { 11.5 } else { 11.0 },
-                if is_failed {
+            text(status_text_fn)
+                .text_size(px(if touch { 11.5 } else { 11.0 }))
+                .font_weight(if is_failed {
                     FontWeight::MEDIUM
                 } else {
                     FontWeight::NORMAL
-                },
-                if is_failed { P::red() } else { P::ink3() },
-            )
-            .truncate()
-            .tabular_nums(),
+                })
+                .text_color(if is_failed { P::red() } else { P::ink3() })
+                .truncate()
+                .tabular_nums(),
         );
 
     let mut inner_row = ui_row(if compact { 8.0 } else { 10.0 })
@@ -2111,7 +2302,22 @@ fn render_upload_item_tile(
             &format!("composer-retry-upload-{uid}"),
             s,
             touch,
-            move || crate::live_api_ext::retry_composer_upload_item(s, scope, uid),
+            can_retry,
+            move || {
+                if can_retry {
+                    crate::live_api_ext::retry_composer_upload_item(s, scope, uid);
+                } else {
+                    crate::live_api_ext::cancel_composer_upload_item(s, scope, uid);
+                    if touch {
+                        s.overlay.set(Some(match scope {
+                            ComposerScope::Main => ActiveOverlay::MobileComposerPlusTray,
+                            ComposerScope::Thread => ActiveOverlay::MobileThreadPlusTray,
+                        }));
+                    } else {
+                        crate::composer::trigger_composer_pick_files_for_scope(s, scope);
+                    }
+                }
+            },
         ));
     }
     if !touch {
@@ -2138,7 +2344,7 @@ fn render_upload_item_tile(
         })
         .overflow_hidden()
         .child(inner_row);
-    if let Some(frac) = progress_bar {
+    if !is_failed {
         card = card.child(
             view()
                 .absolute()
@@ -2147,7 +2353,20 @@ fn render_upload_item_tile(
                 .bottom(px(0.0))
                 .h(px(2.5))
                 .bg(P::line())
-                .child(view().h(px(2.5)).w(relative(frac)).bg(P::accent())),
+                .child(
+                    view()
+                        .h(px(2.5))
+                        .w(move || {
+                            let p = pct_memo.get().unwrap_or(0);
+                            let frac = if p == 0 {
+                                0.0
+                            } else {
+                                f32::from(p).clamp(2.0, 100.0) / 100.0
+                            };
+                            relative(frac)
+                        })
+                        .bg(P::accent()),
+                ),
         );
     }
 
@@ -2210,14 +2429,14 @@ fn render_add_more_tail_tile(
     let mut inner = ui_col(2.5).items_center().justify_center().child(tide_icon(
         I::Plus,
         if compact { 15.0 } else { 16.5 },
-        move || [P::ink3(), P::accent()][hov.get() as usize],
+        move || [P::ink2(), P::ink()][hov.get() as usize],
     ));
     if !compact {
         inner = inner.child(
             text(s.t("composerAddMoreShort"))
                 .text_size(px(10.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || [P::ink3(), P::accent()][hov.get() as usize]),
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || [P::ink3(), P::ink2()][hov.get() as usize]),
         );
     }
     let btn = ui_pressable("composer-add-more-att", move || {
@@ -2234,10 +2453,9 @@ fn render_add_more_tail_tile(
     .w(px(card_h))
     .h(px(card_h))
     .rounded(px(radius))
-    .border(px(1.5))
-    .border_dashed()
-    .border_color(move || [P::line_strong(), P::accent()][hov.get() as usize])
-    .bg(move || [P::transparent(), P::accent_soft()][hov.get() as usize])
+    .border_1()
+    .border_color(move || [P::line_strong(), P::ink4()][hov.get() as usize])
+    .bg(move || [P::subtle(), P::well()][hov.get() as usize])
     .on_mouse_enter(move |_: &MouseEvent| {
         if !touch {
             hov.set(true);
@@ -2258,47 +2476,73 @@ fn render_add_more_tail_tile(
         .child(btn)
 }
 
-/// Calm uploading status label rendered in the desktop composer toolbar while
-/// attachments are uploading (matching Flutter `ComposerUploadStatusBadge`).
-pub fn render_composer_upload_status_badge(s: ClientStore, scope: ComposerScope) -> View {
-    let items = s.upload_items_signal(scope).get();
-    let legacy_extra = if scope == ComposerScope::Main {
-        s.uploading_files.with(|u| {
-            u.iter()
-                .filter(|(id, _)| !items.iter().any(|x| x.id == *id))
-                .count()
+fn active_upload_status_memo(
+    s: ClientStore,
+    scope: ComposerScope,
+) -> Memo<(usize, bool, Option<u8>)> {
+    computed(move || {
+        s.upload_items_signal(scope).with(|items| {
+            let legacy_extra = if scope == ComposerScope::Main {
+                s.uploading_files.with(|u| {
+                    u.iter()
+                        .filter(|(id, _)| !items.iter().any(|x| x.id == *id))
+                        .count()
+                })
+            } else {
+                0
+            };
+            let active_count = items.iter().filter(|i| i.is_active()).count() + legacy_extra;
+            let all_finalizing = active_count > 0
+                && legacy_extra == 0
+                && items
+                    .iter()
+                    .filter(|i| i.is_active())
+                    .all(|i| i.phase == ComposerUploadPhase::Finalizing);
+            let avg_pct = compute_active_uploads_avg_pct(items, legacy_extra);
+            (active_count, all_finalizing, avg_pct)
         })
-    } else {
-        0
-    };
-    let active: Vec<_> = items.iter().filter(|i| i.is_active()).collect();
-    let active_count = active.len() + legacy_extra;
-    let all_finalizing = !active.is_empty()
-        && legacy_extra == 0
-        && active
-            .iter()
-            .all(|i| i.phase == ComposerUploadPhase::Finalizing);
-    let label = if all_finalizing {
-        s.tr("composerUploadingFinalizing")
-    } else if active_count > 0 {
-        s.tr_plural("composerUploadingSimple", active_count as i64, &[])
-    } else {
-        s.tr("uploading")
-    };
-    ui_row(6.0)
+    })
+}
+
+/// Calm neutral inline upload status rendered in the desktop composer toolbar
+/// while attachments are uploading (Quiet Precision v5.0: zero blue pill border,
+/// reserving `brand_surface` exclusively for the ready Send CTA).
+/// Uses fine-grained memos so byte progress ticks never tear down the parent toolbar.
+pub fn render_composer_upload_status_badge(s: ClientStore, scope: ComposerScope) -> View {
+    let st = active_upload_status_memo(s, scope);
+    let pct_only = computed(move || st.get().2.unwrap_or(5));
+    ui_row(5.5)
         .test_id("composer-upload-status")
         .flex_shrink_0()
-        .px(px(9.0))
-        .py(px(3.0))
-        .rounded(px(R::FULL))
-        .bg(P::accent_soft())
-        .border_1()
-        .border_color(P::accent_border())
-        .child(tide_icon(I::Upload, 12.5, P::accent()))
+        .items_center()
+        .child(dynamic(move || {
+            oarchat_progress_ring(pct_only.get(), 13.0, P::accent(), P::line_strong())
+        }))
         .child(
-            ui_txt(label, 11.5, FontWeight::MEDIUM, P::accent())
-                .tabular_nums()
-                .truncate(),
+            text(move || {
+                let _loc = s.locale.get();
+                let (active_count, all_finalizing, avg_pct) = st.get();
+                if all_finalizing {
+                    s.tr("composerUploadingFinalizing")
+                } else if active_count > 0 {
+                    if let Some(pct) = avg_pct {
+                        s.tr_plural(
+                            "composerUploadingSummary",
+                            active_count as i64,
+                            &[("percent", &pct.to_string())],
+                        )
+                    } else {
+                        s.tr_plural("composerUploadingSimple", active_count as i64, &[])
+                    }
+                } else {
+                    s.tr("uploading")
+                }
+            })
+            .text_size(px(12.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(P::ink3())
+            .tabular_nums()
+            .truncate(),
         )
 }
 
@@ -2425,9 +2669,29 @@ pub fn render_composer_send_button_ext(
         .child(icon_el)
 }
 
-/// 1:1 Flutter `ComposerAttachmentTray` (Option A: Unified Compact Horizontal
-/// Card Shelf) shared across Desktop Main, Desktop Thread, Mobile Main, and
-/// Mobile Thread composers.
+#[derive(Clone, PartialEq, Eq)]
+struct UploadItemStructKey {
+    id: Uuid,
+    name: String,
+    mime: String,
+    size_bytes: u64,
+    phase: ComposerUploadPhase,
+    preview_uri: Option<SharedString>,
+    error_text: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct AttachmentTrayStructKey {
+    locale: oarchat_i18n::Locale,
+    editing: bool,
+    pending_ids: Vec<Uuid>,
+    uploads: Vec<UploadItemStructKey>,
+    legacy_ids: Vec<Uuid>,
+}
+
+/// Structurally-memoized composer attachment tray: live byte-progress ticks
+/// (`uploaded_bytes` / `progress_pct`) NEVER rebuild the horizontal scroll
+/// container, staged image thumbnails, `+ Add` hover state, or `×` cancel buttons.
 pub fn render_composer_attachment_tray(
     s: ClientStore,
     scope: ComposerScope,
@@ -2436,10 +2700,86 @@ pub fn render_composer_attachment_tray(
     embedded: bool,
     show_upload_status_in_header: bool,
 ) -> View {
-    let pending = s.pending_attachments_signal(scope).get();
-    let mut uploads = s.upload_items_signal(scope).get();
+    let struct_key = computed(move || {
+        let locale = s.locale.get();
+        let editing = match scope {
+            ComposerScope::Main => s.editing_message_id.get().is_some(),
+            ComposerScope::Thread => s.thread_editing_message_id.get().is_some(),
+        };
+        if editing {
+            return AttachmentTrayStructKey {
+                locale,
+                editing: true,
+                pending_ids: Vec::new(),
+                uploads: Vec::new(),
+                legacy_ids: Vec::new(),
+            };
+        }
+        let pending_ids = s
+            .pending_attachments_signal(scope)
+            .with(|list| list.iter().map(|a| a.id).collect());
+        let uploads = s.upload_items_signal(scope).with(|list| {
+            list.iter()
+                .map(|u| UploadItemStructKey {
+                    id: u.id,
+                    name: u.name.clone(),
+                    mime: u.mime.clone(),
+                    size_bytes: u.size_bytes,
+                    phase: u.phase,
+                    preview_uri: u.preview_uri.clone(),
+                    error_text: u.error_text.clone(),
+                })
+                .collect::<Vec<_>>()
+        });
+        let legacy_ids = if scope == ComposerScope::Main {
+            s.uploading_files.with(|u| {
+                u.iter()
+                    .filter(|(id, _)| !uploads.iter().any(|x| x.id == *id))
+                    .map(|(id, _)| *id)
+                    .collect()
+            })
+        } else {
+            Vec::new()
+        };
+        AttachmentTrayStructKey {
+            locale,
+            editing: false,
+            pending_ids,
+            uploads,
+            legacy_ids,
+        }
+    });
+
+    view().w_full().child(dynamic(move || {
+        let key = struct_key.get();
+        if key.editing
+            || (key.pending_ids.is_empty() && key.uploads.is_empty() && key.legacy_ids.is_empty())
+        {
+            return view();
+        }
+        render_composer_attachment_tray_inner(
+            s,
+            scope,
+            compact,
+            touch,
+            embedded,
+            show_upload_status_in_header,
+        )
+    }))
+}
+
+fn render_composer_attachment_tray_inner(
+    s: ClientStore,
+    scope: ComposerScope,
+    compact: bool,
+    touch: bool,
+    embedded: bool,
+    show_upload_status_in_header: bool,
+) -> View {
+    let pending = s.pending_attachments_signal(scope).get_untracked();
+    let mut uploads = s.upload_items_signal(scope).get_untracked();
     if scope == ComposerScope::Main {
-        for (uid, fname) in s.uploading_files.get() {
+        for (uid, fname) in s.uploading_files.get_untracked() {
             if !uploads.iter().any(|u| u.id == uid) {
                 let mime = crate::media::normalize_upload_mime("", &fname, &[]);
                 uploads.push(ComposerUploadItem {
@@ -2447,8 +2787,9 @@ pub fn render_composer_attachment_tray(
                     name: fname,
                     mime,
                     size_bytes: 0,
+                    uploaded_bytes: 0,
                     phase: ComposerUploadPhase::Uploading,
-                    progress_pct: None,
+                    progress_pct: Some(5),
                     preview_uri: None,
                     error_text: None,
                     retry_bytes: None,
@@ -2465,11 +2806,6 @@ pub fn render_composer_attachment_tray(
         .iter()
         .filter(|u| u.phase == ComposerUploadPhase::Failed)
         .count();
-    let all_finalizing = active_count > 0
-        && uploads
-            .iter()
-            .filter(|u| u.is_active())
-            .all(|u| u.phase == ComposerUploadPhase::Finalizing);
     let total_slot_count = pending.len() + active_count;
     let total_visible = pending.len() + uploads.len();
     let single_item = total_visible == 1;
@@ -2489,77 +2825,94 @@ pub fn render_composer_attachment_tray(
     if show_header_row {
         let mut left = ui_row(10.0).flex_1().min_w(px(0.0)).flex_wrap();
         if show_hdr_upload {
-            let lbl = if all_finalizing {
-                s.tr("composerUploadingFinalizing")
-            } else {
-                s.tr_plural("composerUploadingSimple", active_count as i64, &[])
-            };
+            let hdr_st = active_upload_status_memo(s, scope);
+            let hdr_pct = computed(move || hdr_st.get().2.unwrap_or(5));
             left = left.child(
-                ui_row(6.0)
+                ui_row(5.5)
                     .test_id("composer-tray-upload-status")
-                    .child(tide_icon(
-                        I::Upload,
-                        if touch { 14.0 } else { 13.0 },
-                        P::accent(),
-                    ))
-                    .child(
-                        ui_txt(
-                            lbl,
-                            if touch { 12.0 } else { 11.5 },
-                            FontWeight::MEDIUM,
-                            P::ink2(),
+                    .items_center()
+                    .child(dynamic(move || {
+                        oarchat_progress_ring(
+                            hdr_pct.get(),
+                            if touch { 13.5 } else { 12.5 },
+                            P::accent(),
+                            P::line_strong(),
                         )
+                    }))
+                    .child(
+                        text(move || {
+                            let _loc = s.locale.get();
+                            let (cnt, all_fin, avg_pct) = hdr_st.get();
+                            if all_fin {
+                                s.tr("composerUploadingFinalizing")
+                            } else if let Some(pct) = avg_pct {
+                                s.tr_plural(
+                                    "composerUploadingSummary",
+                                    cnt.max(1) as i64,
+                                    &[("percent", &pct.to_string())],
+                                )
+                            } else {
+                                s.tr_plural("composerUploadingSimple", cnt.max(1) as i64, &[])
+                            }
+                        })
+                        .text_size(px(if touch { 12.0 } else { 11.5 }))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(P::ink2())
                         .tabular_nums()
                         .truncate(),
                     ),
             );
         }
         if show_hdr_failed {
+            let retryable_failed = uploads
+                .iter()
+                .any(|u| u.phase == ComposerUploadPhase::Failed && u.retry_bytes.is_some());
             let fail_lbl = s.tr_plural("composerFailedCount", failed_count as i64, &[]);
-            let retry_all = ui_pressable("composer-retry-all-uploads", move || {
-                if touch {
-                    s.trigger_haptic(nsh_core::Haptic::Selection);
-                }
-                crate::live_api_ext::retry_all_failed_uploads(s, scope);
-            })
-            .min_h(px(if touch { 44.0 } else { 22.0 }))
-            .px(px(if touch { 10.0 } else { 8.0 }))
-            .rounded(px(R::FULL))
-            .bg(P::surface())
-            .border_1()
-            .border_color(P::danger_border())
-            .hover(|st| st.bg(P::red_soft()))
-            .items_center()
-            .justify_center()
-            .child(ui_txt(
-                s.tr("composerRetryAllUploads"),
-                if touch { 11.5 } else { 11.0 },
-                FontWeight::SEMIBOLD,
-                P::red(),
-            ));
-            left = left.child(
-                ui_row(5.0)
-                    .test_id("composer-tray-failed-status")
-                    .child(
-                        view()
-                            .flex_shrink_0()
-                            .w(px(6.0))
-                            .h(px(6.0))
-                            .rounded(px(R::FULL))
-                            .bg(P::red()),
+            let mut fail_row = ui_row(5.0)
+                .test_id("composer-tray-failed-status")
+                .child(
+                    view()
+                        .flex_shrink_0()
+                        .w(px(6.0))
+                        .h(px(6.0))
+                        .rounded(px(R::FULL))
+                        .bg(P::red()),
+                )
+                .child(
+                    ui_txt(
+                        fail_lbl,
+                        if touch { 12.0 } else { 11.5 },
+                        FontWeight::MEDIUM,
+                        P::red(),
                     )
-                    .child(
-                        ui_txt(
-                            fail_lbl,
-                            if touch { 12.0 } else { 11.5 },
-                            FontWeight::MEDIUM,
-                            P::red(),
-                        )
-                        .tabular_nums()
-                        .truncate(),
-                    )
-                    .child(retry_all),
-            );
+                    .tabular_nums()
+                    .truncate(),
+                );
+            if retryable_failed {
+                let retry_all = ui_pressable("composer-retry-all-uploads", move || {
+                    if touch {
+                        s.trigger_haptic(nsh_core::Haptic::Selection);
+                    }
+                    crate::live_api_ext::retry_all_failed_uploads(s, scope);
+                })
+                .min_h(px(if touch { 44.0 } else { 22.0 }))
+                .px(px(if touch { 10.0 } else { 8.0 }))
+                .rounded(px(R::FULL))
+                .bg(P::surface())
+                .border_1()
+                .border_color(P::danger_border())
+                .hover(|st| st.bg(P::red_soft()))
+                .items_center()
+                .justify_center()
+                .child(ui_txt(
+                    s.tr("composerRetryAllUploads"),
+                    if touch { 11.5 } else { 11.0 },
+                    FontWeight::SEMIBOLD,
+                    P::red(),
+                ));
+                fail_row = fail_row.child(retry_all);
+            }
+            left = left.child(fail_row);
         }
         if !show_hdr_upload && !show_hdr_failed && show_count && total_bytes > 0 {
             let sz = format_file_size(total_bytes);

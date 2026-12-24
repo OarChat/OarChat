@@ -698,52 +698,61 @@ const dlZhHtml = fs.readFileSync(path.join(distDir, 'zh/download/index.html'), '
 const homeEnHtml = fs.readFileSync(path.join(distDir, 'index.html'), 'utf8');
 const homeZhHtml = fs.readFileSync(path.join(distDir, 'zh/index.html'), 'utf8');
 
-const desktopOnlyV103 = [
+const downloadsSrc = fs.readFileSync(path.join(distDir, '../src/data/downloads.ts'), 'utf8');
+const ssrVerMatch = downloadsSrc.match(/export const LATEST_VERSION = '(\d+)\.(\d+)\.(\d+)';/);
+const ssrVer = ssrVerMatch ? `${ssrVerMatch[1]}.${ssrVerMatch[2]}.${ssrVerMatch[3]}` : '1.0.3';
+const ssrTag = `v${ssrVer}`;
+const nextVer = ssrVerMatch ? `${ssrVerMatch[1]}.${ssrVerMatch[2]}.${Number(ssrVerMatch[3]) + 1}` : '1.0.4';
+const nextTag = `v${nextVer}`;
+const next2Ver = ssrVerMatch ? `${ssrVerMatch[1]}.${ssrVerMatch[2]}.${Number(ssrVerMatch[3]) + 2}` : '1.0.5';
+const next2Tag = `v${next2Ver}`;
+
+const desktopOnlyNext = [
   {
-    tag_name: 'v1.0.3',
+    tag_name: nextTag,
     draft: false,
     prerelease: false,
     published_at: '2026-12-28T00:00:00Z',
     assets: [
-      { name: 'OarChat-1.0.3-macos-arm64.dmg', browser_download_url: 'https://github.com/OarChat/OarChat/releases/download/v1.0.3/OarChat-1.0.3-macos-arm64.dmg', size: 26600000 },
-      { name: 'OarChat-1.0.3-macos-x86_64.dmg', browser_download_url: 'https://github.com/OarChat/OarChat/releases/download/v1.0.3/OarChat-1.0.3-macos-x86_64.dmg', size: 29000000 },
-      { name: 'OarChat-1.0.3-windows-x86_64.zip', browser_download_url: 'https://github.com/OarChat/OarChat/releases/download/v1.0.3/OarChat-1.0.3-windows-x86_64.zip', size: 40300000 },
-      { name: 'OarChat-1.0.3-linux-x86_64.tar.gz', browser_download_url: 'https://github.com/OarChat/OarChat/releases/download/v1.0.3/OarChat-1.0.3-linux-x86_64.tar.gz', size: 27100000 },
+      { name: `OarChat-${nextVer}-macos-arm64.dmg`, browser_download_url: `https://github.com/OarChat/OarChat/releases/download/${nextTag}/OarChat-${nextVer}-macos-arm64.dmg`, size: 26600000 },
+      { name: `OarChat-${nextVer}-macos-x86_64.dmg`, browser_download_url: `https://github.com/OarChat/OarChat/releases/download/${nextTag}/OarChat-${nextVer}-macos-x86_64.dmg`, size: 29000000 },
+      { name: `OarChat-${nextVer}-windows-x86_64.zip`, browser_download_url: `https://github.com/OarChat/OarChat/releases/download/${nextTag}/OarChat-${nextVer}-windows-x86_64.zip`, size: 40300000 },
+      { name: `OarChat-${nextVer}-linux-x86_64.tar.gz`, browser_download_url: `https://github.com/OarChat/OarChat/releases/download/${nextTag}/OarChat-${nextVer}-linux-x86_64.tar.gz`, size: 27100000 },
     ],
   },
 ];
 
-const fullV103WithLinuxArm64AndApk = [
+const fullNextWithLinuxArm64AndApk = [
   {
-    tag_name: 'v1.0.3',
+    tag_name: nextTag,
     draft: false,
     prerelease: false,
     published_at: '2026-12-28T00:00:00Z',
     assets: [
-      ...desktopOnlyV103[0].assets,
-      { name: 'OarChat-1.0.3-linux-aarch64.tar.gz', browser_download_url: 'https://github.com/OarChat/OarChat/releases/download/v1.0.3/OarChat-1.0.3-linux-aarch64.tar.gz', size: 25500000 },
-      { name: 'OarChat-v1.0.3-android.apk', browser_download_url: 'https://github.com/OarChat/OarChat/releases/download/v1.0.3/OarChat-v1.0.3-android.apk', size: 45900000 },
+      ...desktopOnlyNext[0].assets,
+      { name: `OarChat-${nextVer}-linux-aarch64.tar.gz`, browser_download_url: `https://github.com/OarChat/OarChat/releases/download/${nextTag}/OarChat-${nextVer}-linux-aarch64.tar.gz`, size: 25500000 },
+      { name: `OarChat-${nextTag}-android.apk`, browser_download_url: `https://github.com/OarChat/OarChat/releases/download/${nextTag}/OarChat-${nextTag}-android.apk`, size: 45900000 },
     ],
   },
 ];
 
 const multiReleaseSplit = [
   {
-    tag_name: 'v1.0.4',
+    tag_name: next2Tag,
     draft: false,
     prerelease: false,
     published_at: '2026-12-30T00:00:00Z',
     assets: [
-      { name: 'OarChat-1.0.4-macos-arm64.dmg', browser_download_url: 'https://github.com/OarChat/OarChat/releases/download/v1.0.4/OarChat-1.0.4-macos-arm64.dmg', size: 26600000 },
-      { name: 'OarChat-1.0.4-macos-x86_64.dmg', browser_download_url: 'https://github.com/OarChat/OarChat/releases/download/v1.0.4/OarChat-1.0.4-macos-x86_64.dmg', size: 29000000 },
-      { name: 'OarChat-1.0.4-windows-x86_64.zip', browser_download_url: 'https://github.com/OarChat/OarChat/releases/download/v1.0.4/OarChat-1.0.4-windows-x86_64.zip', size: 40300000 },
-      { name: 'OarChat-1.0.4-linux-x86_64.tar.gz', browser_download_url: 'https://github.com/OarChat/OarChat/releases/download/v1.0.4/OarChat-1.0.4-linux-x86_64.tar.gz', size: 27100000 },
+      { name: `OarChat-${next2Ver}-macos-arm64.dmg`, browser_download_url: `https://github.com/OarChat/OarChat/releases/download/${next2Tag}/OarChat-${next2Ver}-macos-arm64.dmg`, size: 26600000 },
+      { name: `OarChat-${next2Ver}-macos-x86_64.dmg`, browser_download_url: `https://github.com/OarChat/OarChat/releases/download/${next2Tag}/OarChat-${next2Ver}-macos-x86_64.dmg`, size: 29000000 },
+      { name: `OarChat-${next2Ver}-windows-x86_64.zip`, browser_download_url: `https://github.com/OarChat/OarChat/releases/download/${next2Tag}/OarChat-${next2Ver}-windows-x86_64.zip`, size: 40300000 },
+      { name: `OarChat-${next2Ver}-linux-x86_64.tar.gz`, browser_download_url: `https://github.com/OarChat/OarChat/releases/download/${next2Tag}/OarChat-${next2Ver}-linux-x86_64.tar.gz`, size: 27100000 },
     ],
   },
-  fullV103WithLinuxArm64AndApk[0],
+  fullNextWithLinuxArm64AndApk[0],
 ];
 
-// 1. Linux ARM64 when API fails: must use SSR v1.0.2 aarch64 direct build (never x64)
+// 1. Linux ARM64 when API fails: must use SSR aarch64 direct build (never x64)
 for (const [label, html] of [['EN', dlEnHtml], ['ZH', dlZhHtml]]) {
   const doc = await runDownloadScript(html, 'oarchat-gh-releases-v3', {
     ua: 'Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
@@ -753,72 +762,72 @@ for (const [label, html] of [['EN', dlEnHtml], ['ZH', dlZhHtml]]) {
   const btn = doc.getElementById('dl-hero-primary-btn');
   const note = doc.getElementById('dl-hero-status-note');
   const armStatus = doc.querySelector('[data-dl-status="linux-arm64"]');
-  if (!btn?.getAttribute('href')?.includes('OarChat-1.0.2-linux-aarch64.tar.gz')) {
-    errors.push(`DownloadView (${label}) Linux ARM64 offline must link directly to v1.0.2 aarch64, got ${btn?.getAttribute('href')}`);
+  if (!btn?.getAttribute('href')?.includes(`OarChat-${ssrVer}-linux-aarch64.tar.gz`)) {
+    errors.push(`DownloadView (${label}) Linux ARM64 offline must link directly to ${ssrTag} aarch64, got ${btn?.getAttribute('href')}`);
   }
   if (!note?.hidden || !armStatus?.hidden) {
     errors.push(`DownloadView (${label}) Linux ARM64 published build must keep upcoming note/status hidden`);
   }
 }
 
-// 2. Linux ARM64 via Chromium frozen x86_64 UA + userAgentData.architecture === 'arm' with x64-only v1.0.3: must stay on v1.0.2 aarch64, never fall back to v1.0.3 x64
+// 2. Linux ARM64 via Chromium frozen x86_64 UA + userAgentData.architecture === 'arm' with x64-only nextTag: must stay on SSR aarch64, never fall back to nextTag x64
 {
   const doc = await runDownloadScript(dlEnHtml, 'oarchat-gh-releases-v3', {
     ua: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
     platform: 'Linux x86_64',
     highEntropyArch: 'arm',
-    fetchPayload: desktopOnlyV103,
+    fetchPayload: desktopOnlyNext,
   });
   const btn = doc.getElementById('dl-hero-primary-btn');
   const meta = doc.getElementById('dl-hero-meta');
-  if (!btn?.getAttribute('href')?.includes('OarChat-1.0.2-linux-aarch64.tar.gz') || meta?.textContent !== 'v1.0.2') {
-    errors.push(`DownloadView Linux ARM64 (via userAgentData) must stay on v1.0.2 aarch64 and not fall back to x64, got ${btn?.getAttribute('href')} (${meta?.textContent})`);
+  if (!btn?.getAttribute('href')?.includes(`OarChat-${ssrVer}-linux-aarch64.tar.gz`) || meta?.textContent !== ssrTag) {
+    errors.push(`DownloadView Linux ARM64 (via userAgentData) must stay on ${ssrTag} aarch64 and not fall back to x64, got ${btn?.getAttribute('href')} (${meta?.textContent})`);
   }
 }
 
-// 3. Linux ARM64 once GitHub Release v1.0.3 publishes linux-aarch64 artifact
+// 3. Linux ARM64 once GitHub Release nextTag publishes linux-aarch64 artifact
 {
   const doc = await runDownloadScript(dlEnHtml, 'oarchat-gh-releases-v3', {
     ua: 'Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36',
     platform: 'Linux aarch64',
-    fetchPayload: fullV103WithLinuxArm64AndApk,
+    fetchPayload: fullNextWithLinuxArm64AndApk,
   });
   const btn = doc.getElementById('dl-hero-primary-btn');
   const meta = doc.getElementById('dl-hero-meta');
   const note = doc.getElementById('dl-hero-status-note');
   const armStatus = doc.querySelector('[data-dl-status="linux-arm64"]');
-  if (!btn?.getAttribute('href')?.includes('OarChat-1.0.3-linux-aarch64.tar.gz')) {
-    errors.push(`DownloadView Linux ARM64 published v1.0.3 should link directly to aarch64 asset, got ${btn?.getAttribute('href')}`);
+  if (!btn?.getAttribute('href')?.includes(`OarChat-${nextVer}-linux-aarch64.tar.gz`)) {
+    errors.push(`DownloadView Linux ARM64 published ${nextTag} should link directly to aarch64 asset, got ${btn?.getAttribute('href')}`);
   }
-  if (meta?.textContent !== 'v1.0.3' || !note?.hidden || !armStatus?.hidden) {
+  if (meta?.textContent !== nextTag || !note?.hidden || !armStatus?.hidden) {
     errors.push('DownloadView Linux ARM64 published state did not update meta/note/status cleanly');
   }
 }
 
-// 4. Split desktop v1.0.3 (no APK) + Android v1.0.2 on DownloadView (EN & ZH)
+// 4. Split desktop nextTag (no APK) + Android ssrTag on DownloadView (EN & ZH)
 for (const [label, html] of [['EN', dlEnHtml], ['ZH', dlZhHtml]]) {
   const doc = await runDownloadScript(html, 'oarchat-gh-releases-v3', {
     ua: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Mobile Safari/537.36',
     platform: 'Linux armv8l',
-    fetchPayload: desktopOnlyV103,
+    fetchPayload: desktopOnlyNext,
   });
   const heroMeta = doc.getElementById('dl-hero-meta')?.textContent;
   const androidVer = doc.querySelector('[data-dl-platform-ver="android"]')?.textContent;
   const macVer = doc.querySelector('[data-dl-platform-ver="macos"]')?.textContent;
   const mastheadVer = doc.querySelector('[data-dl-masthead-ver]')?.textContent || '';
   const apkHref = doc.querySelector('[data-dl-asset="android-apk"]')?.getAttribute('href') || '';
-  if (heroMeta !== 'v1.0.2' || androidVer !== 'v1.0.2' || !apkHref.includes('v1.0.2')) {
-    errors.push(`DownloadView (${label}) Android must stay at v1.0.2 when v1.0.3 has no APK (hero=${heroMeta}, card=${androidVer}, href=${apkHref})`);
+  if (heroMeta !== ssrTag || androidVer !== ssrTag || !apkHref.includes(ssrTag)) {
+    errors.push(`DownloadView (${label}) Android must stay at ${ssrTag} when ${nextTag} has no APK (hero=${heroMeta}, card=${androidVer}, href=${apkHref})`);
   }
-  if (macVer !== 'v1.0.3') {
-    errors.push(`DownloadView (${label}) macOS card expected v1.0.3, got ${macVer}`);
+  if (macVer !== nextTag) {
+    errors.push(`DownloadView (${label}) macOS card expected ${nextTag}, got ${macVer}`);
   }
-  if (!mastheadVer.includes('v1.0.3') || !mastheadVer.includes('v1.0.2')) {
-    errors.push(`DownloadView (${label}) masthead must reflect both desktop v1.0.3 and Android v1.0.2, got "${mastheadVer}"`);
+  if (!mastheadVer.includes(nextTag) || !mastheadVer.includes(ssrTag)) {
+    errors.push(`DownloadView (${label}) masthead must reflect both desktop ${nextTag} and Android ${ssrTag}, got "${mastheadVer}"`);
   }
 }
 
-// 5. Multi-release split (v1.0.4 desktop-only + v1.0.3 with APK) resolves newest available per platform
+// 5. Multi-release split (next2Tag desktop-only + nextTag with APK) resolves newest available per platform
 {
   const doc = await runDownloadScript(dlEnHtml, 'oarchat-gh-releases-v3', {
     ua: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Mobile Safari/537.36',
@@ -828,7 +837,7 @@ for (const [label, html] of [['EN', dlEnHtml], ['ZH', dlZhHtml]]) {
   const macVer = doc.querySelector('[data-dl-platform-ver="macos"]')?.textContent;
   const androidVer = doc.querySelector('[data-dl-platform-ver="android"]')?.textContent;
   const apkHref = doc.querySelector('[data-dl-asset="android-apk"]')?.getAttribute('href') || '';
-  if (macVer !== 'v1.0.4' || androidVer !== 'v1.0.3' || !apkHref.includes('v1.0.3')) {
+  if (macVer !== next2Tag || androidVer !== nextTag || !apkHref.includes(nextTag)) {
     errors.push(`DownloadView multi-release split failed (mac=${macVer}, android=${androidVer}, apk=${apkHref})`);
   }
 }
@@ -838,31 +847,31 @@ for (const [label, html] of [['EN', homeEnHtml], ['ZH', homeZhHtml]]) {
   const doc = await runDownloadScript(html, 'oarchat-gh-releases-v3', {
     ua: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
     platform: 'MacIntel',
-    fetchPayload: desktopOnlyV103,
+    fetchPayload: desktopOnlyNext,
   });
   const badge = doc.querySelector('[data-dl-version-badge]')?.textContent || '';
   const macVer = doc.querySelector('[data-dl-platform-ver="macos"]')?.textContent;
   const androidVer = doc.querySelector('[data-dl-platform-ver="android"]')?.textContent;
   const apkHref = doc.querySelector('[data-dl-asset="android-apk"]')?.getAttribute('href') || '';
-  if (macVer !== 'v1.0.3' || androidVer !== 'v1.0.2' || !apkHref.includes('v1.0.2')) {
+  if (macVer !== nextTag || androidVer !== ssrTag || !apkHref.includes(ssrTag)) {
     errors.push(`DownloadSection (${label}) split release version mismatch (mac=${macVer}, android=${androidVer}, apk=${apkHref})`);
   }
-  if (!badge.includes('v1.0.3') || !badge.includes('v1.0.2')) {
-    errors.push(`DownloadSection (${label}) header badge must show both desktop v1.0.3 and Android v1.0.2, got "${badge}"`);
+  if (!badge.includes(nextTag) || !badge.includes(ssrTag)) {
+    errors.push(`DownloadSection (${label}) header badge must show both desktop ${nextTag} and Android ${ssrTag}, got "${badge}"`);
   }
 }
 
-// 7. Unified release (v1.0.3 desktop + APK) shows single clean v1.0.3 everywhere
+// 7. Unified release (nextTag desktop + APK) shows single clean nextTag everywhere
 {
   const doc = await runDownloadScript(homeEnHtml, 'oarchat-gh-releases-v3', {
     ua: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
     platform: 'MacIntel',
-    fetchPayload: fullV103WithLinuxArm64AndApk,
+    fetchPayload: fullNextWithLinuxArm64AndApk,
   });
   const badge = doc.querySelector('[data-dl-version-badge]')?.textContent;
   const androidVer = doc.querySelector('[data-dl-platform-ver="android"]')?.textContent;
-  if (badge !== 'v1.0.3' || androidVer !== 'v1.0.3') {
-    errors.push(`DownloadSection unified v1.0.3 expected single v1.0.3 badge & android card (badge=${badge}, android=${androidVer})`);
+  if (badge !== nextTag || androidVer !== nextTag) {
+    errors.push(`DownloadSection unified ${nextTag} expected single ${nextTag} badge & android card (badge=${badge}, android=${androidVer})`);
   }
 }
 
@@ -870,15 +879,15 @@ for (const [label, html] of [['EN', homeEnHtml], ['ZH', homeZhHtml]]) {
 {
   const winSetupRelease = [
     {
-      tag_name: 'v1.0.3',
+      tag_name: nextTag,
       draft: false,
       prerelease: false,
       published_at: '2026-12-28T00:00:00Z',
       assets: [
-        { name: 'OarChat-1.0.3-windows-x86_64.zip', browser_download_url: 'https://github.com/OarChat/OarChat/releases/download/v1.0.3/OarChat-1.0.3-windows-x86_64.zip', size: 40300000 },
-        { name: 'OarChat-1.0.3-windows-x86_64-setup.exe', browser_download_url: 'https://github.com/OarChat/OarChat/releases/download/v1.0.3/OarChat-1.0.3-windows-x86_64-setup.exe', size: 28200000 },
-        { name: 'OarChat-1.0.3-windows-aarch64.zip', browser_download_url: 'https://github.com/OarChat/OarChat/releases/download/v1.0.3/OarChat-1.0.3-windows-aarch64.zip', size: 38700000 },
-        { name: 'OarChat-1.0.3-windows-aarch64-setup.exe', browser_download_url: 'https://github.com/OarChat/OarChat/releases/download/v1.0.3/OarChat-1.0.3-windows-aarch64-setup.exe', size: 27100000 },
+        { name: `OarChat-${nextVer}-windows-x86_64.zip`, browser_download_url: `https://github.com/OarChat/OarChat/releases/download/${nextTag}/OarChat-${nextVer}-windows-x86_64.zip`, size: 40300000 },
+        { name: `OarChat-${nextVer}-windows-x86_64-setup.exe`, browser_download_url: `https://github.com/OarChat/OarChat/releases/download/${nextTag}/OarChat-${nextVer}-windows-x86_64-setup.exe`, size: 28200000 },
+        { name: `OarChat-${nextVer}-windows-aarch64.zip`, browser_download_url: `https://github.com/OarChat/OarChat/releases/download/${nextTag}/OarChat-${nextVer}-windows-aarch64.zip`, size: 38700000 },
+        { name: `OarChat-${nextVer}-windows-aarch64-setup.exe`, browser_download_url: `https://github.com/OarChat/OarChat/releases/download/${nextTag}/OarChat-${nextVer}-windows-aarch64-setup.exe`, size: 27100000 },
       ],
     },
   ];
@@ -891,13 +900,13 @@ for (const [label, html] of [['EN', homeEnHtml], ['ZH', homeZhHtml]]) {
   const x64Href = dlDoc.querySelector('[data-dl-asset="windows-x64"]')?.getAttribute('href') || '';
   const armHref = dlDoc.querySelector('[data-dl-asset="windows-arm64"]')?.getAttribute('href') || '';
   const portableHref = dlDoc.querySelector('[data-dl-asset="windows-x64-portable"]')?.getAttribute('href') || '';
-  if (!heroHref.endsWith('OarChat-1.0.3-windows-x86_64-setup.exe') || !x64Href.endsWith('OarChat-1.0.3-windows-x86_64-setup.exe')) {
+  if (!heroHref.endsWith(`OarChat-${nextVer}-windows-x86_64-setup.exe`) || !x64Href.endsWith(`OarChat-${nextVer}-windows-x86_64-setup.exe`)) {
     errors.push(`DownloadView Windows x64 must prefer -setup.exe over .zip (hero=${heroHref}, x64=${x64Href})`);
   }
-  if (!armHref.endsWith('OarChat-1.0.3-windows-aarch64-setup.exe')) {
+  if (!armHref.endsWith(`OarChat-${nextVer}-windows-aarch64-setup.exe`)) {
     errors.push(`DownloadView Windows ARM64 must prefer -setup.exe over .zip (arm64=${armHref})`);
   }
-  if (!portableHref.endsWith('OarChat-1.0.3-windows-x86_64.zip')) {
+  if (!portableHref.endsWith(`OarChat-${nextVer}-windows-x86_64.zip`)) {
     errors.push(`DownloadView Windows portable link must keep .zip (portable=${portableHref})`);
   }
   const homeDoc = await runDownloadScript(homeEnHtml, 'oarchat-gh-releases-v3', {
@@ -906,7 +915,7 @@ for (const [label, html] of [['EN', homeEnHtml], ['ZH', homeZhHtml]]) {
     fetchPayload: winSetupRelease,
   });
   const homeWinHref = homeDoc.querySelector('[data-dl-asset="windows-x64"]')?.getAttribute('href') || '';
-  if (!homeWinHref.endsWith('OarChat-1.0.3-windows-x86_64-setup.exe')) {
+  if (!homeWinHref.endsWith(`OarChat-${nextVer}-windows-x86_64-setup.exe`)) {
     errors.push(`DownloadSection Windows x64 must prefer -setup.exe over .zip (got=${homeWinHref})`);
   }
 }

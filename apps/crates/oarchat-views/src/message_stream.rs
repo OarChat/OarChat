@@ -1,6 +1,6 @@
 use crate::state::{
     ActiveOverlay, CachedMarkdownEntry, ChatMessageItem, ClientStore, FifoSet, MessageDensity,
-    MessageQuoteItem, ReactionPickerAnchor,
+    MessageQuoteItem, ReactionPickerAnchor, ThemePreference,
 };
 use crate::{icon_btn_press_wash, row_hover_wash};
 use nsh_base::text_view::{Block, CodeBlock, Document, PartStyle, TextViewStyles, text_view};
@@ -13,14 +13,15 @@ use oarchat_markdown::{
     CalloutKind, InlineNode, MarkdownBlock, SmartLinkKind, TableAlignment, TableData, parse_message,
 };
 use oarchat_theme::{
-    OpsToastTone, TideFontFamilies, TideMotion as M, TideRadius as R, TideTypography as T,
+    BoxShadowSpec, LiquidGlassSpec, OpsToastTone, TideElevation, TideFontFamilies, TideMotion as M,
+    TideRadius as R, TideTypography as T,
 };
 use oarchat_ui::{
     ContextMenuGroup, ContextMenuRow, ContextMenuSpec, OarChatButtonVariant as V,
-    TideAdaptivePalette as P, TideIcon as I, enter_bar_up, enter_floating_pill, enter_hover_bar,
-    enter_surface_fade, motion_reduced, oarchat_button, oarchat_context_menu_card, oarchat_tooltip,
-    skeleton_pulse, spring_control, tide_avatar_shared, tide_icon, ui_col, ui_divider,
-    ui_pressable, ui_row, ui_txt,
+    TideAdaptivePalette as P, TideIcon as I, adaptive, enter_bar_up, enter_floating_pill,
+    enter_hover_bar, enter_surface_fade, motion_reduced, oarchat_button, oarchat_context_menu_card,
+    oarchat_tooltip, skeleton_pulse, spring_control, tide_avatar_shared, tide_icon, to_nsh_color,
+    ui_col, ui_divider, ui_pressable, ui_row, ui_txt,
 };
 use std::{
     collections::HashSet,
@@ -41,6 +42,9 @@ struct MessageRowSnap {
     is_webhook: bool,
     reply_to: Option<MessageQuoteItem>,
     body: String,
+    edited: bool,
+    edited_at: Option<chrono::DateTime<chrono::Utc>>,
+    editing_now: bool,
     attachments: Vec<crate::state::AttachmentItem>,
     created_at_minute: i64,
     time_str: String,
@@ -65,7 +69,7 @@ impl PartialEq for MessageRowSnapRef {
 struct RowLiveMeta {
     stable_key: Uuid,
     id: Uuid,
-    edited: bool,
+    edited_at: Option<chrono::DateTime<chrono::Utc>>,
     pinned: bool,
     saved: bool,
     pending_outbox: bool,
@@ -74,6 +78,24 @@ struct RowLiveMeta {
     sender_title: Option<String>,
     sender_avatar_url: Option<String>,
     reactions: Vec<crate::state::ReactionItem>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum UnderEditedMode {
+    None,
+    Always,
+    Reactive(Memo<bool>),
+}
+
+impl UnderEditedMode {
+    #[inline]
+    pub(crate) fn is_active(self) -> bool {
+        match self {
+            Self::None => false,
+            Self::Always => true,
+            Self::Reactive(m) => m.get(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -858,13 +880,16 @@ pub(crate) struct ChatBottomFollowState {
     pub(crate) last_offset_y: f32,
     pub(crate) last_content_h: f32,
     pub(crate) last_viewport_h: f32,
+    pub(crate) last_layout_h: f32,
     pub(crate) has_scroll_sample: bool,
     pub(crate) opened_non_bottom: bool,
     pub(crate) user_scrolled_up: bool,
     pub(crate) user_dragging: bool,
     pub(crate) stick_active: bool,
+    pub(crate) entry_stick: bool,
     pub(crate) stick_gen: u64,
     pub(crate) stick_resnaps: u8,
+    pub(crate) stick_max_resnaps: u8,
     pub(crate) stick_tail: Option<(usize, Uuid)>,
 }
 
@@ -876,13 +901,16 @@ impl ChatBottomFollowState {
             last_offset_y: 0.0,
             last_content_h: 0.0,
             last_viewport_h: 0.0,
+            last_layout_h: 0.0,
             has_scroll_sample: false,
             opened_non_bottom,
             user_scrolled_up: false,
             user_dragging: false,
             stick_active: false,
+            entry_stick: false,
             stick_gen: 0,
             stick_resnaps: 0,
+            stick_max_resnaps: 4,
             stick_tail: None,
         }
     }
@@ -907,6 +935,7 @@ impl ChatBottomFollowState {
 
     pub(crate) fn cancel_stick(&mut self) {
         self.stick_active = false;
+        self.entry_stick = false;
         self.stick_resnaps = 0;
         self.stick_tail = None;
         self.stick_gen = self.stick_gen.wrapping_add(1);
@@ -915,9 +944,39 @@ impl ChatBottomFollowState {
     pub(crate) fn expire_stick(&mut self, stick_gen: u64) {
         if self.stick_gen == stick_gen {
             self.stick_active = false;
+            self.entry_stick = false;
             self.stick_resnaps = 0;
             self.stick_tail = None;
         }
+    }
+
+    /// Arms a temporary channel-entry bottom-stick window so asynchronous row measurements
+    /// (markdown parsing, image/link-preview cards, late server reconciliation, or mobile
+    /// pinned-strip viewport shrinks) keep the stream locked cleanly at the newest message.
+    /// Immediately yields to the user on drag start or intentional upward scroll.
+    pub(crate) fn begin_initial_bottom_stick(
+        &mut self,
+        scope: Uuid,
+        current_tail: Option<(usize, Uuid)>,
+    ) -> u64 {
+        if self.scope != scope {
+            self.scope = scope;
+            self.last_dist = 0.0;
+            self.last_offset_y = 0.0;
+            self.last_content_h = 0.0;
+            self.last_viewport_h = 0.0;
+            self.has_scroll_sample = false;
+        }
+        self.opened_non_bottom = false;
+        self.user_scrolled_up = false;
+        self.user_dragging = false;
+        self.stick_active = true;
+        self.entry_stick = true;
+        self.stick_resnaps = 0;
+        self.stick_max_resnaps = 16;
+        self.stick_tail = current_tail;
+        self.stick_gen = self.stick_gen.wrapping_add(1);
+        self.stick_gen
     }
 
     pub(crate) fn begin_scroll_to_bottom(
@@ -941,7 +1000,9 @@ impl ChatBottomFollowState {
         self.user_scrolled_up = false;
         self.user_dragging = false;
         self.stick_active = true;
+        self.entry_stick = false;
         self.stick_resnaps = 0;
+        self.stick_max_resnaps = 4;
         self.stick_tail = current_tail;
         self.stick_gen = self.stick_gen.wrapping_add(1);
         (should_animate, self.stick_gen)
@@ -980,8 +1041,12 @@ impl ChatBottomFollowState {
             self.user_scrolled_up = false;
             self.cancel_stick();
         }
-        let moved_up =
-            self.has_scroll_sample && ev.offset.y.0 + 4.0 < self.last_offset_y && dist > 16.0;
+        let layout_changed = (ev.content_size.height.0 - self.last_content_h).abs() > 1.0
+            || (ev.size.height.0 - self.last_viewport_h).abs() > 1.0;
+        let moved_up = self.has_scroll_sample
+            && ev.offset.y.0 + 4.0 < self.last_offset_y
+            && dist > 16.0
+            && !(self.entry_stick && !self.user_dragging && layout_changed);
         self.last_dist = dist;
         self.last_offset_y = ev.offset.y.0;
         self.last_content_h = ev.content_size.height.0;
@@ -1021,7 +1086,7 @@ impl ChatBottomFollowState {
         if dist <= 48.0 {
             return false;
         }
-        if !moved_up && !self.user_scrolled_up && !self.opened_non_bottom {
+        if !moved_up && !self.user_scrolled_up {
             return false;
         }
         let threshold = (viewport_h * 0.35).clamp(120.0, 280.0);
@@ -1048,7 +1113,7 @@ impl ChatBottomFollowState {
         if self.stick_active
             && self.scope == scope
             && self.last_dist > 8.0
-            && self.stick_resnaps < 4
+            && self.stick_resnaps < self.stick_max_resnaps
         {
             self.stick_resnaps += 1;
             return true;
@@ -1061,7 +1126,7 @@ impl ChatBottomFollowState {
             && self.scope == scope
             && !self.user_dragging
             && self.stick_tail != tail
-            && self.stick_resnaps < 4
+            && self.stick_resnaps < self.stick_max_resnaps
         {
             self.stick_tail = tail;
             self.stick_resnaps += 1;
@@ -1070,19 +1135,76 @@ impl ChatBottomFollowState {
         false
     }
 
+    /// Follows tail appends both during active stick windows and when resting flush at the
+    /// bottom (e.g., slow-network server history reconciliation arriving after local cache
+    /// hydration), while strictly respecting any upward scroll, drag, or non-bottom anchor.
+    pub(crate) fn should_follow_tail_append(
+        &mut self,
+        scope: Uuid,
+        tail: Option<(usize, Uuid)>,
+        allow_resting_tail_follow: bool,
+    ) -> bool {
+        if self.on_items_changed(scope, tail) {
+            return true;
+        }
+        if self.scope != scope
+            || self.user_dragging
+            || self.user_scrolled_up
+            || self.opened_non_bottom
+            || !allow_resting_tail_follow
+        {
+            self.stick_tail = tail;
+            return false;
+        }
+        let appended_newer = match (self.stick_tail, tail) {
+            (Some((old_n, old_k)), Some((new_n, new_k))) => new_n > old_n && new_k != old_k,
+            _ => false,
+        };
+        self.stick_tail = tail;
+        appended_newer && self.has_scroll_sample && self.last_dist <= 48.0
+    }
+
     pub(crate) fn on_content_size_change(&mut self, scope: Uuid, new_height: f32) -> bool {
-        let grew = new_height > self.last_content_h + 1.0;
+        let changed = if self.entry_stick {
+            (new_height - self.last_content_h).abs() > 1.0
+        } else {
+            new_height > self.last_content_h + 1.0
+        };
         self.last_content_h = new_height;
-        if grew
+        if changed
             && self.stick_active
             && self.scope == scope
             && !self.user_dragging
-            && self.stick_resnaps < 4
+            && self.stick_resnaps < self.stick_max_resnaps
         {
             self.stick_resnaps += 1;
             return true;
         }
         false
+    }
+
+    /// Re-pins the bottom when the list viewport shrinks (e.g. mobile `pinned_strip`,
+    /// workspace lifecycle banner, or multi-line composer mounting above/below the feed)
+    /// while sticking or resting at the bottom.
+    pub(crate) fn on_viewport_resize(&mut self, scope: Uuid, new_height: f32) -> bool {
+        let prev = self.last_layout_h;
+        self.last_layout_h = new_height;
+        if prev <= 0.5 || new_height <= 0.5 || (new_height - prev).abs() <= 1.0 {
+            return false;
+        }
+        if self.scope != scope
+            || self.user_dragging
+            || self.user_scrolled_up
+            || self.opened_non_bottom
+        {
+            return false;
+        }
+        if self.stick_active && self.entry_stick && self.stick_resnaps < self.stick_max_resnaps {
+            self.stick_resnaps += 1;
+            return true;
+        }
+        new_height < prev
+            && (self.stick_active || (self.has_scroll_sample && self.last_dist <= 48.0))
     }
 
     pub(crate) fn should_follow_keyboard_open(&self, scope: Uuid, pill_shown: bool) -> bool {
@@ -1092,6 +1214,255 @@ impl ChatBottomFollowState {
             && !self.opened_non_bottom
             && self.last_dist <= 180.0
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScrollToBottomScope {
+    Channel,
+    Thread,
+}
+
+fn floating_fab_shadows(is_dark: bool) -> Vec<BoxShadow> {
+    TideElevation::floating_bar_shadows(is_dark)
+        .iter()
+        .copied()
+        .map(|spec: BoxShadowSpec| BoxShadow {
+            offset_x: px(spec.offset_x),
+            offset_y: px(spec.offset_y),
+            blur: px(spec.blur_radius),
+            spread: px(spec.spread_radius),
+            color: nsh_core::Color::from(to_nsh_color(spec.color)),
+            inset: false,
+        })
+        .collect()
+}
+
+/// Quiet Precision v5.0 floating scroll-to-bottom control shared by the main channel
+/// stream and thread drawer:
+/// - **Mobile (touch)**: 38×38pt frosted ceramic orb inside a `>= 44×44pt` touch hit
+///   target (`ArrowDown` icon aligned above the composer's `ArrowUp` send button), crowned
+///   with a compact Tide Slate numeric counter badge when unread messages sit below.
+/// - **Desktop**: 34×34pt frosted ceramic orb with native tooltip when caught up, expanding
+///   into a crisp icon-led unread pill (`ArrowDown` + count) only when new messages arrive.
+pub(crate) fn render_scroll_to_bottom_fab(
+    store: ClientStore,
+    test_id: &'static str,
+    scope: ScrollToBottomScope,
+    unread_sig: Signal<u32>,
+    on_jump_btm: impl Fn() + 'static,
+) -> View {
+    let on_jump = Rc::new(on_jump_btm);
+    let touch = store
+        .viewport_flags_memo
+        .get_untracked()
+        .is_touch_or_compact;
+    let is_dark = computed(move || match store.theme.get() {
+        ThemePreference::Dark => true,
+        ThemePreference::Light => false,
+        ThemePreference::System => dark(),
+    });
+    let (lg_l, lg_d) = (
+        LiquidGlassSpec::palette(false),
+        LiquidGlassSpec::palette(true),
+    );
+    let glass_top = adaptive(lg_l.top_tint, lg_d.top_tint);
+    let glass_bot = adaptive(lg_l.bottom_tint, lg_d.bottom_tint);
+    let glass_border = adaptive(
+        TideElevation::floating_bar_border_color(false),
+        TideElevation::floating_bar_border_color(true),
+    );
+    let format_unread = move |n: u32| match scope {
+        ScrollToBottomScope::Channel => {
+            if n > 99 {
+                store.tr("newMessagesPillOverflow")
+            } else {
+                store.tr_plural("newMessagesPill", n as i64, &[])
+            }
+        }
+        ScrollToBottomScope::Thread => store.tr_plural("threadsNewReplies", n as i64, &[]),
+    };
+    let a11y_label = move || {
+        let n = unread_sig.get();
+        if n > 0 {
+            format_unread(n)
+        } else {
+            store.tr("scrollToBottom")
+        }
+    };
+    let (bottom_pt, right_pt) = match (touch, scope) {
+        (true, _) => (10.0_f32, 12.0_f32),
+        (false, ScrollToBottomScope::Channel) => (14.0_f32, 20.0_f32),
+        (false, ScrollToBottomScope::Thread) => (12.0_f32, 14.0_f32),
+    };
+    let orb_tid = format!("{test_id}-orb");
+    let badge_tid = format!("{test_id}-badge");
+
+    let control = if touch {
+        let inner = dynamic(move || {
+            let shadows = floating_fab_shadows(is_dark.get());
+            let orb = view()
+                .test_id(&orb_tid)
+                .size_full()
+                .rounded(px(R::FULL))
+                .backdrop_blur(px(16.0))
+                .backdrop_material(BackdropMaterial::Thin)
+                .bg_linear_to_b()
+                .gradient_from(glass_top)
+                .gradient_to(glass_bot)
+                .border_1()
+                .border_color(glass_border)
+                .shadow(shadows)
+                .items_center()
+                .justify_center()
+                .child(tide_icon(I::ArrowDown, 17.5, move || {
+                    if unread_sig.get() > 0 {
+                        P::accent()
+                    } else {
+                        P::ink2()
+                    }
+                }));
+            let b_tid = badge_tid.clone();
+            let badge = when(
+                move || unread_sig.get() > 0,
+                move || {
+                    let count_txt = move || {
+                        let n = unread_sig.get();
+                        if n > 99 {
+                            "99+".to_string()
+                        } else {
+                            n.to_string()
+                        }
+                    };
+                    view()
+                        .absolute()
+                        .top(px(-7.0))
+                        .left(px(-14.0))
+                        .right(px(-14.0))
+                        .flex_row()
+                        .justify_center()
+                        .pointer_events(PointerEvents::None)
+                        .child(
+                            view()
+                                .test_id(&b_tid)
+                                .min_w(px(19.0))
+                                .h(px(19.0))
+                                .px(px(5.5))
+                                .rounded(px(R::FULL))
+                                .bg(P::brand_surface())
+                                .border(px(1.5))
+                                .border_color(P::surface())
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    ui_txt(count_txt, 10.5, FontWeight::BOLD, P::on_brand())
+                                        .line_height(px(12.0))
+                                        .tabular_nums(),
+                                ),
+                        )
+                },
+            );
+            view()
+                .relative()
+                .w(px(38.0))
+                .h(px(38.0))
+                .items_center()
+                .justify_center()
+                .child(orb)
+                .child(badge)
+        });
+        let cb = Rc::clone(&on_jump);
+        ui_pressable(test_id, move || {
+            store.trigger_haptic(nsh_core::Haptic::Selection);
+            cb();
+        })
+        .label(a11y_label)
+        .absolute()
+        .bottom(px(bottom_pt))
+        .right(px(right_pt))
+        .z_index(8)
+        .min_w(px(44.0))
+        .min_h(px(44.0))
+        .items_center()
+        .justify_center()
+        .active(|st| st.scale(0.92).opacity(1.0))
+        .child(inner)
+    } else {
+        let has_unread = computed(move || unread_sig.get() > 0);
+        let body = dynamic(move || {
+            let shadows = floating_fab_shadows(is_dark.get());
+            if has_unread.get() {
+                let cb = Rc::clone(&on_jump);
+                let lbl = move || format_unread(unread_sig.get().max(1));
+                let (bg_c, hov_c, brd_c, fg_c) = match scope {
+                    ScrollToBottomScope::Channel => (
+                        P::brand_surface(),
+                        P::brand_surface_deep(),
+                        P::brand_surface(),
+                        P::on_brand(),
+                    ),
+                    ScrollToBottomScope::Thread => (
+                        P::accent_soft(),
+                        P::accent_soft_hover(),
+                        P::accent_border(),
+                        P::accent(),
+                    ),
+                };
+                ui_pressable(test_id, move || cb())
+                    .key("scroll-fab-pill")
+                    .label(a11y_label)
+                    .h(px(32.0))
+                    .pl(px(10.0))
+                    .pr(px(12.0))
+                    .rounded(px(R::FULL))
+                    .bg(bg_c)
+                    .border_1()
+                    .border_color(brd_c)
+                    .hover(move |st| st.bg(hov_c))
+                    .active(|st| st.scale(0.96).opacity(1.0))
+                    .shadow(shadows)
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.5))
+                    .child(tide_icon(I::ArrowDown, 13.5, fg_c))
+                    .child(
+                        ui_txt(lbl, T::CAPTION, FontWeight::SEMIBOLD, fg_c)
+                            .line_height(px(16.0))
+                            .tabular_nums(),
+                    )
+            } else {
+                let cb = Rc::clone(&on_jump);
+                ui_pressable(test_id, move || cb())
+                    .key("scroll-fab-orb")
+                    .label(move || store.tr("scrollToBottom"))
+                    .w(px(34.0))
+                    .h(px(34.0))
+                    .rounded(px(R::FULL))
+                    .backdrop_blur(px(14.0))
+                    .backdrop_material(BackdropMaterial::Thin)
+                    .bg_linear_to_b()
+                    .gradient_from(glass_top)
+                    .gradient_to(glass_bot)
+                    .border_1()
+                    .border_color(glass_border)
+                    .hover(|st| st.bg(P::subtle()).border_color(P::line_strong()))
+                    .active(|st| st.scale(0.94).opacity(1.0))
+                    .shadow(shadows)
+                    .tooltip(oarchat_tooltip(move || {
+                        SharedString::from(store.tr("scrollToBottom"))
+                    }))
+                    .items_center()
+                    .justify_center()
+                    .child(tide_icon(I::ArrowDown, 15.5, P::ink2()))
+            }
+        });
+        view()
+            .absolute()
+            .bottom(px(bottom_pt))
+            .right(px(right_pt))
+            .z_index(8)
+            .child(body)
+    };
+    enter_floating_pill(control, store.viewport.get_untracked().reduce_motion)
 }
 
 pub(crate) fn schedule_stick_expiry(
@@ -1104,6 +1475,19 @@ pub(crate) fn schedule_stick_expiry(
     owner.run(|| {
         drop(nsh_core::prelude::spawn(async move {
             nsh_core::prelude::timer(std::time::Duration::from_millis(ms)).await;
+            let _ = state.try_with(|st| st.expire_stick(stick_gen));
+        }));
+    });
+}
+
+fn schedule_entry_stick_expiry(
+    owner: nsh_core::prelude::Owner,
+    state: Stored<ChatBottomFollowState>,
+    stick_gen: u64,
+) {
+    owner.run(|| {
+        drop(nsh_core::prelude::spawn(async move {
+            nsh_core::prelude::timer(std::time::Duration::from_millis(850)).await;
             let _ = state.try_with(|st| st.expire_stick(stick_gen));
         }));
     });
@@ -1516,47 +1900,177 @@ ms_fns! {
             }
         });
     };
+    pub(crate) fn entry_supports_inline_edited(
+        entry: &CachedMarkdownEntry,
+        body: &str,
+        has_no_atts: bool,
+    ) -> bool => {
+        if body.trim().is_empty() {
+            return false;
+        }
+        if has_no_atts
+            && crate::link_preview::is_standalone_single_url_message(body, &entry.preview_urls)
+        {
+            return false;
+        }
+        entry.content.jumbo_emoji.is_none()
+            && matches!(
+                entry.content.blocks.last(),
+                Some(MarkdownBlock::Paragraph(inlines)) if !inlines.is_empty()
+            )
+    };
+    pub(crate) fn format_edited_tooltip(
+        store: ClientStore,
+        edited_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> String => {
+        let loc = store.locale.get();
+        match edited_at {
+            Some(dt) => {
+                let formatted = oarchat_i18n::formatters::format_search_timestamp(
+                    loc,
+                    dt,
+                    chrono::Utc::now(),
+                    false,
+                );
+                oarchat_i18n::t_args(loc, "editedAtTooltip", &[("time", &formatted)])
+            }
+            None => oarchat_i18n::t(loc, "edited").to_string(),
+        }
+    };
+    pub(crate) fn render_edited_indicator(
+        store: ClientStore,
+        msg_id: Uuid,
+        edited_at: Option<chrono::DateTime<chrono::Utc>>,
+        text_scale: f32,
+        touch: bool,
+        inline_trailing: bool,
+    ) -> View => {
+        let font_sz = T::scaled(11.0, text_scale);
+        let lh_sz = T::scaled_line_height(15.0, text_scale);
+        let icon_sz = T::scaled(10.0, text_scale);
+        let mut el = ui_row(3.0)
+            .test_id(&format!("msg-edited-{msg_id}"))
+            .flex_shrink_0()
+            .select_none()
+            .child(tide_icon(I::Edit, icon_sz, P::ink4()))
+            .child(
+                text(store.t("edited"))
+                    .text_size(px(font_sz))
+                    .line_height(px(lh_sz))
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(P::ink3())
+                    .select_none(),
+            );
+        if inline_trailing {
+            el = el.pl(px(5.0));
+        }
+        if !touch {
+            el = el
+                .hover(|st| st.opacity(0.76))
+                .tooltip(oarchat_tooltip(move || {
+                    SharedString::from(format_edited_tooltip(store, edited_at))
+                }));
+        }
+        el
+    };
+    pub(crate) fn render_compact_edited_tag(
+        store: ClientStore,
+        test_id: &str,
+        edited_at: Option<chrono::DateTime<chrono::Utc>>,
+        text_scale: f32,
+        touch: bool,
+    ) -> View => {
+        let font_sz = T::scaled(10.5, text_scale);
+        let lh_sz = T::scaled_line_height(14.0, text_scale);
+        let icon_sz = T::scaled(9.5, text_scale);
+        let mut el = ui_row(2.5)
+            .test_id(test_id)
+            .flex_shrink_0()
+            .select_none()
+            .child(tide_icon(I::Edit, icon_sz, P::ink4()))
+            .child(
+                text(store.t("edited"))
+                    .text_size(px(font_sz))
+                    .line_height(px(lh_sz))
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(P::ink3())
+                    .select_none(),
+            );
+        if !touch {
+            el = el
+                .hover(|st| st.opacity(0.76))
+                .tooltip(oarchat_tooltip(move || {
+                    SharedString::from(format_edited_tooltip(store, edited_at))
+                }));
+        }
+        el
+    };
     #[allow(clippy::too_many_arguments)]
-    fn render_cached_markdown_entry(
+    fn render_cached_markdown_entry_with_suffix(
         store: ClientStore, msg_id: Uuid, body: &str, entry: &CachedMarkdownEntry,
         body_size: f32, body_lh: f32, text_scale: f32, has_at: bool,
         can_toggle_tasks: bool, allow_select: bool, hover_gate: Option<StreamHoverGate>,
+        trailing_suffix: Option<View>,
     ) -> View => {
         if let Some(ref j) = entry.content.jumbo_emoji {
             let pt = j.resolve_font_size(body_size, text_scale);
             let t = text(body.to_string()).text_size(px(pt)).line_height(px(pt * 1.25));
             view().w_full().py(px(2.0)).child(if allow_select { t } else { t.select_none() })
         } else {
-            render_markdown_blocks_ext_with_gate(
+            render_markdown_blocks_ext_with_gate_and_suffix(
                 store, msg_id, &entry.content.blocks, body_size, body_lh, has_at,
-                Some(body), can_toggle_tasks, allow_select, hover_gate,
+                Some(body), can_toggle_tasks, allow_select, hover_gate, trailing_suffix,
             )
         }
     };
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn render_parsed_message_body_ext_with_gate(
+    pub(crate) fn render_parsed_message_body_with_suffix(
         store: ClientStore, msg_id: Uuid, body: String, body_size: f32, body_lh: f32, text_scale: f32,
         can_toggle_tasks: bool, allow_select: bool, hover_gate: Option<StreamHoverGate>,
+        has_no_atts: bool, trailing_suffix_fn: Option<Rc<dyn Fn() -> View>>,
     ) -> View => {
         let (key, has_at) = (ClientStore::markdown_content_key(&body), body.contains('@'));
         // Fast path: immutable `body` already parsed -> render directly with zero
         // `WatcherMap` signal registration, zero `computed`, zero `dynamic`, and zero extra wrapper div.
         if let Some(entry) = store.parsed_markdown_cache.get_untracked(&key) {
-            return render_cached_markdown_entry(
+            let sfx = trailing_suffix_fn
+                .as_ref()
+                .filter(|_| entry_supports_inline_edited(&entry, &body, has_no_atts))
+                .map(|f| f());
+            return render_cached_markdown_entry_with_suffix(
                 store, msg_id, &body, &entry, body_size, body_lh, text_scale, has_at,
-                can_toggle_tasks, allow_select, hover_gate,
+                can_toggle_tasks, allow_select, hover_gate, sfx,
             );
         }
         schedule_markdown_parse(store, vec![(key, body.clone())]);
         let pm = computed(move || store.parsed_markdown_cache.watch(key));
         view().w_full().child(dynamic(move || match pm.get() {
-            Some(entry) => render_cached_markdown_entry(
-                store, msg_id, &body, &entry, body_size, body_lh, text_scale, has_at,
-                can_toggle_tasks, allow_select, hover_gate,
-            ),
+            Some(entry) => {
+                let sfx = trailing_suffix_fn
+                    .as_ref()
+                    .filter(|_| entry_supports_inline_edited(&entry, &body, has_no_atts))
+                    .map(|f| f());
+                render_cached_markdown_entry_with_suffix(
+                    store, msg_id, &body, &entry, body_size, body_lh, text_scale, has_at,
+                    can_toggle_tasks, allow_select, hover_gate, sfx,
+                )
+            }
             None => {
-                let t = text(body.clone()).text_size(px(body_size)).line_height(px(body_lh)).text_color(P::ink());
-                view().child(if allow_select { t.select_text() } else { t.select_none() })
+                if let Some(ref f) = trailing_suffix_fn {
+                    let mut r = text("")
+                        .text_size(px(body_size))
+                        .line_height(px(body_lh))
+                        .text_color(P::ink());
+                    r = if allow_select { r.select_text() } else { r.select_none() };
+                    let t = text(body.clone())
+                        .text_size(px(body_size))
+                        .line_height(px(body_lh))
+                        .text_color(P::ink());
+                    view().w_full().min_w(px(0.0)).child(r.child(t).child(f()))
+                } else {
+                    let t = text(body.clone()).text_size(px(body_size)).line_height(px(body_lh)).text_color(P::ink());
+                    view().child(if allow_select { t.select_text() } else { t.select_none() })
+                }
             }
         }))
     };
@@ -1688,11 +2202,15 @@ ms_fns! {
             ];
             let mut col = ui_col(if compact { 12.0 } else { 18.0 })
                 .test_id("message-stream-loading-skeleton")
-                .flex_1()
-                .w_full()
+                .absolute()
+                .inset_0()
+                .z_index(2)
+                .bg(P::surface())
+                .overflow_hidden()
+                .justify_end()
                 .px(px([18.0, 14.0][touch as usize]))
-                .pt(px(20.0))
-                .pb(px(16.0));
+                .pt(px(16.0))
+                .pb(px(14.0));
             for (name_w, line1, line2, has_card) in specs {
                 let mut body = ui_col(7.0)
                     .flex_1()
@@ -1738,7 +2256,18 @@ ms_fns! {
                 }
                 chips = chips.child(view().px(px(8.0)).py(px(3.0)).rounded(px(R::XS)).bg(P::green_soft())
                     .child(ui_txt(badge, T::CAPTION, FontWeight::MEDIUM, P::green())));
-                view().flex_1().size_full().flex_col().px(px(24.0)).pt(px(28.0))
+                let touch = s.viewport_flags_memo.get_untracked().is_touch_or_compact;
+                view()
+                    .absolute()
+                    .inset_0()
+                    .z_index(2)
+                    .bg(P::surface())
+                    .overflow_hidden()
+                    .flex_col()
+                    .justify_end()
+                    .px(px([24.0, 16.0][touch as usize]))
+                    .pt(px(20.0))
+                    .pb(px(24.0))
                     .child(ui_col(10.0).w_full().pb(px(18.0)).border_b_1().border_color(P::line())
                         .child(ui_row(10.0).child(ic_box).child(ui_txt(nm, 22.0, FontWeight::BOLD, P::ink())))
                         .child(chips))
@@ -1949,10 +2478,16 @@ ms_fns! {
         }
         InitialScrollTarget::Bottom
     };
-    pub fn message_stream(store: ClientStore) -> View => {
-        let (profile, list_ref) = (store.viewport.get_untracked(), element_ref());
+    fn render_channel_virtual_list(
+        store: ClientStore,
+        cid: Uuid,
+        shared_scroll_snap: Stored<Option<(Uuid, Uuid, f32)>>,
+    ) -> View => {
+        let list_ref = element_ref();
         let list_mounted = signal(false);
         let jump_settle_gen: Stored<u64> = stored(0);
+        let entry_settle_gen: Stored<u64> = stored(0);
+        let entry_index_target: Stored<Option<(u64, Uuid, f32, f32)>> = stored(None);
         let attempted_jump_fetch: Stored<Option<(Uuid, Uuid)>> = stored(None);
         let fresh_mount_jump: Stored<bool> = stored(
             store.scroll_to_message_request.get_untracked().is_some()
@@ -1962,8 +2497,9 @@ ms_fns! {
         let last_top_visible_msg: Stored<Option<(Uuid, Uuid)>> = stored(None);
         let sched_keys: Stored<ScheduledMsgKeys> = stored((Uuid::nil(), false, false, FifoSet::new(1024)));
 
-        // Resolve initial scroll target synchronously before frame 1 so Mobile push &
-        // Desktop mount land directly at the bottom or last-read/unread position with zero jump.
+        // Resolve initial scroll target synchronously before frame 1 so both Desktop channel
+        // switches and Mobile pushes mount a clean VirtualList directly at Bottom, FirstUnread,
+        // SavedAnchor, or ExplicitJump with zero stale offset or height bleed from prior channels.
         let stream_owner = nsh_core::prelude::Owner::current();
         stream_owner.run(|| {
             drop(nsh_core::prelude::spawn(async move {
@@ -1972,12 +2508,12 @@ ms_fns! {
             }));
         });
         let hover_gate = StreamHoverGate::new(stream_owner);
-        let mount_cid = store.active_channel_id.get_untracked();
-        let mount_target = store
-            .active_channel_messages_memo
-            .with_untracked(|items| {
-                (!items.is_empty()).then(|| resolve_initial_scroll_target(store, mount_cid, items))
-            });
+        let (mount_target, mount_tail) = store.active_channel_messages_memo.with_untracked(|items| {
+            let target = (!items.is_empty() && !cid.is_nil())
+                .then(|| resolve_initial_scroll_target(store, cid, items));
+            let tail = items.last().map(|m| (items.len(), m.stable_key()));
+            (target, tail)
+        });
         let mount_non_bottom = matches!(
             mount_target,
             Some(
@@ -1986,11 +2522,19 @@ ms_fns! {
                     | InitialScrollTarget::ExplicitJump(_)
             )
         );
-        let follow_state: Stored<ChatBottomFollowState> =
-            stored(ChatBottomFollowState::new(mount_cid, mount_non_bottom));
+        let mut initial_follow = ChatBottomFollowState::new(cid, mount_non_bottom);
+        let initial_stick_gen = if !cid.is_nil() && matches!(mount_target, Some(InitialScrollTarget::Bottom)) {
+            Some(initial_follow.begin_initial_bottom_stick(cid, mount_tail))
+        } else {
+            initial_follow.stick_tail = mount_tail;
+            None
+        };
+        let follow_state: Stored<ChatBottomFollowState> = stored(initial_follow);
+        if let Some(stick_gen) = initial_stick_gen {
+            schedule_entry_stick_expiry(stream_owner, follow_state, stick_gen);
+        }
         hover_gate.set_on_settle(Rc::new(move || {
-            let cid = store.active_channel_id.get_untracked();
-            if cid.is_nil() {
+            if cid.is_nil() || store.active_channel_id.get_untracked() != cid {
                 return;
             }
             let sticking = follow_state
@@ -2009,19 +2553,14 @@ ms_fns! {
 
         effect(move || {
             let _mounted = list_mounted.get();
-            let (cid, open_seq, msgs) = (
-                store.active_channel_id.get(),
+            let active_cid = store.active_channel_id.get();
+            if active_cid != cid {
+                return;
+            }
+            let (open_seq, msgs) = (
                 store.channel_open_seq.get(),
                 store.active_channel_messages_memo.get(),
             );
-            // Flush any deferred scroll anchor for the channel we are leaving before resetting.
-            if let Some((prev_cid, prev_mid)) = last_top_visible_msg.get()
-                && prev_cid != cid
-                && !prev_cid.is_nil()
-                && store.show_scroll_to_bottom.get_untracked()
-            {
-                store.save_channel_scroll_anchor(prev_cid, Some(prev_mid));
-            }
             if cid.is_nil() {
                 hover_gate.reset_for_channel();
                 follow_state.with(|st| st.reset_for_scope(Uuid::nil(), false));
@@ -2044,26 +2583,119 @@ ms_fns! {
             last_top_visible_msg.replace(None);
             hover_gate.reset_for_channel();
             let target = resolve_initial_scroll_target(store, cid, &msgs);
-            let non_bottom = !matches!(target, InitialScrollTarget::Bottom);
-            follow_state.with(|st| st.reset_for_scope(cid, non_bottom));
+            let tail = msgs.last().map(|m| (msgs.len(), m.stable_key()));
+            let eg = entry_settle_gen.with(|g| {
+                *g = g.wrapping_add(1);
+                *g
+            });
             match target {
-                InitialScrollTarget::ExplicitJump(_) => {}
-                InitialScrollTarget::FirstUnread(idx) => {
-                    list_ref.scroll_to_index(idx as u32, Percentage(0.08), px(0.0), false);
+                InitialScrollTarget::ExplicitJump(_) => {
+                    entry_index_target.replace(None);
+                    follow_state.with(|st| st.reset_for_scope(cid, true));
                 }
-                InitialScrollTarget::SavedAnchor(idx) => {
-                    list_ref.scroll_to_index(idx as u32, Percentage(0.0), px(8.0), false);
+                InitialScrollTarget::FirstUnread(idx) | InitialScrollTarget::SavedAnchor(idx) => {
+                    let is_unread = matches!(target, InitialScrollTarget::FirstUnread(_));
+                    let (vp, vo) = if is_unread {
+                        (Percentage(0.08), px(0.0))
+                    } else {
+                        (Percentage(0.0), px(8.0))
+                    };
+                    let target_mid = msgs[idx].id;
+                    entry_index_target.replace(Some((eg, target_mid, vp.0, vo.0)));
+                    follow_state.with(|st| st.reset_for_scope(cid, true));
+                    list_ref.scroll_to_index(idx as u32, vp, vo, false);
+                    let lr = list_ref;
+                    stream_owner.run(|| {
+                        drop(nsh_core::prelude::spawn(async move {
+                            for delay_ms in [0u64, 140u64] {
+                                if delay_ms == 0 {
+                                    nsh_core::prelude::next_frame().await;
+                                } else {
+                                    nsh_core::prelude::timer(std::time::Duration::from_millis(delay_ms)).await;
+                                }
+                                if entry_settle_gen.try_with(|g| *g == eg) != Some(true) {
+                                    return;
+                                }
+                                if store.active_channel_id.get_untracked() != cid
+                                    || store.channel_open_seq.get_untracked() != open_seq
+                                    || store.scroll_to_message_request.get_untracked().is_some()
+                                    || store.jump_context_loading.get_untracked().is_some()
+                                    || follow_state
+                                        .try_with(|st| {
+                                            st.is_user_dragging() || st.user_scrolled_up || st.stick_active
+                                        })
+                                        .unwrap_or(true)
+                                {
+                                    let _ = entry_index_target.try_with(|t| {
+                                        if t.is_some_and(|(g, ..)| g == eg) {
+                                            *t = None;
+                                        }
+                                    });
+                                    return;
+                                }
+                                if let Some(cur_idx) = store
+                                    .active_channel_messages_memo
+                                    .with_untracked(|v| v.iter().position(|m| m.id == target_mid))
+                                {
+                                    lr.scroll_to_index(cur_idx as u32, vp, vo, false);
+                                }
+                            }
+                            nsh_core::prelude::timer(std::time::Duration::from_millis(710)).await;
+                            let _ = entry_index_target.try_with(|t| {
+                                if t.is_some_and(|(g, ..)| g == eg) {
+                                    *t = None;
+                                }
+                            });
+                        }));
+                    });
                 }
                 InitialScrollTarget::Bottom => {
+                    entry_index_target.replace(None);
+                    let stick_gen = follow_state.with(|st| st.begin_initial_bottom_stick(cid, tail));
                     list_ref.scroll_to_end(false);
+                    schedule_entry_stick_expiry(stream_owner, follow_state, stick_gen);
+                    let lr = list_ref;
+                    stream_owner.run(|| {
+                        drop(nsh_core::prelude::spawn(async move {
+                            nsh_core::prelude::next_frame().await;
+                            if entry_settle_gen.try_with(|g| *g == eg) != Some(true) {
+                                return;
+                            }
+                            if store.active_channel_id.get_untracked() != cid
+                                || store.channel_open_seq.get_untracked() != open_seq
+                                || store.scroll_to_message_request.get_untracked().is_some()
+                                || store.jump_context_loading.get_untracked().is_some()
+                                || follow_state
+                                    .try_with(|st| {
+                                        !st.stick_active || st.stick_gen != stick_gen || st.is_user_dragging()
+                                    })
+                                    .unwrap_or(true)
+                            {
+                                return;
+                            }
+                            lr.scroll_to_end(false);
+                        }));
+                    });
                 }
             }
         });
 
         effect(move || {
-            let (cid, lp_on, live, msgs) = (store.active_channel_id.get(), store.link_previews_enabled.get(), store.is_live_connected(), store.active_channel_messages_memo.get());
+            let active_cid = store.active_channel_id.get();
+            if active_cid != cid {
+                return;
+            }
+            let (lp_on, live, msgs) = (
+                store.link_previews_enabled.get(),
+                store.is_live_connected(),
+                store.active_channel_messages_memo.get(),
+            );
             let tail = msgs.last().map(|m| (msgs.len(), m.stable_key()));
-            if follow_state.with(|st| st.on_items_changed(cid, tail)) {
+            let allow_resting_follow = store.first_unread_message_id.get_untracked().is_none()
+                && store.scroll_to_message_request.get_untracked().is_none()
+                && store.jump_context_loading.get_untracked().is_none()
+                && store.channel_has_newer_gap.get_untracked() != Some(cid);
+            if follow_state.with(|st| st.should_follow_tail_append(cid, tail, allow_resting_follow)) {
                 list_ref.scroll_to_end(false);
             }
             let (mut unparsed, mut urls, mut media, mut ths, mut av_fids) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -2115,11 +2747,13 @@ ms_fns! {
 
         effect(move || {
             let _mounted = list_mounted.get();
+            if store.active_channel_id.get() != cid {
+                return;
+            }
             let Some(tid) = store.scroll_to_message_request.get() else {
                 attempted_jump_fetch.replace(None);
                 return;
             };
-            let cid = store.active_channel_id.get();
             let (items, more, loading, jump_loading) = (
                 store.active_channel_messages_memo.get(),
                 store.has_more_history.get(),
@@ -2228,6 +2862,8 @@ ms_fns! {
                 }
             });
             if changed && seq > 0 {
+                shared_scroll_snap.replace(None);
+                entry_index_target.replace(None);
                 let cid = store.active_channel_id.get_untracked();
                 let tail = store
                     .active_channel_messages_memo
@@ -2341,7 +2977,7 @@ ms_fns! {
                             let p = &prev.0;
                             (p.stable_key == sk
                                 && p.id == msg.id
-                                && p.edited == msg.edited
+                                && p.edited_at == msg.edited_at
                                 && p.pinned == msg.pinned
                                 && p.saved == msg.saved
                                 && p.pending_outbox == msg.pending_outbox
@@ -2357,7 +2993,7 @@ ms_fns! {
                         let next = RowLiveMetaRef(Arc::new(RowLiveMeta {
                             stable_key: sk,
                             id: msg.id,
-                            edited: msg.edited,
+                            edited_at: msg.edited_at,
                             pinned: msg.pinned,
                             saved: msg.saved,
                             pending_outbox: msg.pending_outbox,
@@ -2390,6 +3026,7 @@ ms_fns! {
                         let created_at_minute = msg.created_at.timestamp().div_euclid(60);
                         let (date_d, unr_d) = (idx == 0 || items[idx - 1].date_group != msg.date_group, fu == Some(msg.id));
                         let col_s = is_grouped_with_prev(store, items, idx, fu);
+                        let editing_now = msg.edited && store.editing_message_id.get() == Some(msg.id);
                         if let Some(hit) = cached_snap.with(|prev_opt| {
                             let prev = prev_opt.as_ref()?;
                             let p = &prev.0;
@@ -2405,6 +3042,9 @@ ms_fns! {
                                 && p.locale == loc
                                 && p.sender_name == msg.sender_name
                                 && p.body == msg.body
+                                && p.edited == msg.edited
+                                && p.edited_at == msg.edited_at
+                                && p.editing_now == editing_now
                                 && p.reply_to == msg.reply_to
                                 && p.attachments == msg.attachments)
                                 .then(|| prev.clone())
@@ -2419,6 +3059,9 @@ ms_fns! {
                             is_webhook: msg.is_webhook,
                             reply_to: msg.reply_to.clone(),
                             body: msg.body.clone(),
+                            edited: msg.edited,
+                            edited_at: msg.edited_at,
+                            editing_now,
                             attachments: msg.attachments.clone(),
                             created_at_minute,
                             time_str: oarchat_i18n::formatters::format_chat_time(msg.created_at),
@@ -2476,9 +3119,30 @@ ms_fns! {
             },
         )
         .test_id("message-stream-list").element_ref(&list_ref).flex_1().size_full().bounces(false)
-        .on_layout(move |_: &Bounds<Points>| {
+        .on_layout(move |bounds: &Bounds<Points>| {
             if !list_mounted.get_untracked() {
                 list_mounted.set(true);
+            }
+            if store.active_channel_id.get_untracked() == cid {
+                let prev_h = follow_state.with(|st| st.last_layout_h);
+                let cur_h = bounds.size.height.0;
+                if follow_state.with(|st| st.on_viewport_resize(cid, cur_h)) {
+                    list_ref.scroll_to_end(false);
+                } else if prev_h > 0.5
+                    && cur_h > 0.5
+                    && (cur_h - prev_h).abs() > 1.0
+                    && let Some((_, target_mid, vp, vo)) = entry_index_target.get()
+                    && !follow_state.with(|st| {
+                        st.is_user_dragging() || st.user_scrolled_up || st.stick_active
+                    })
+                    && store.scroll_to_message_request.get_untracked().is_none()
+                    && store.jump_context_loading.get_untracked().is_none()
+                    && let Some(cur_idx) = store
+                        .active_channel_messages_memo
+                        .with_untracked(|v| v.iter().position(|m| m.id == target_mid))
+                {
+                    list_ref.scroll_to_index(cur_idx as u32, Percentage(vp), px(vo), false);
+                }
             }
         })
         .keyboard_dismiss_mode(KeyboardDismissMode::Interactive)
@@ -2494,18 +3158,28 @@ ms_fns! {
         })
         .content_padding_top(px(6.0))
         .content_padding_bottom(px(8.0))
+        .alignment(nsh_core::ListAlignment::Bottom)
         .key_at(move |i| store.active_channel_messages_memo.with(|v| v.get(i).map(|m| m.stable_key()).unwrap_or_default()))
         .estimated_item_size(px(64.0)).follow_end(px(180.0)).fading_edge_length(|| nsh_core::FadingEdge::both(px(14.0)))
         .on_viewable_items_change(move |v: &ViewableItems| {
-            let cid = store.active_channel_id.get_untracked();
-            if cid.is_nil() { return; }
+            if cid.is_nil() || store.active_channel_id.get_untracked() != cid { return; }
             let Some((first_idx, _)) = v.viewable else { return; };
             let top_id = store
                 .active_channel_messages_memo
                 .with_untracked(|items| items.get(first_idx).map(|m| m.id));
             if let Some(mid) = top_id {
                 last_top_visible_msg.replace(Some((cid, mid)));
-                let sticking = follow_state.with(|st| st.stick_active && st.scope == cid);
+                let (sticking, last_dist) =
+                    follow_state.with(|st| (st.stick_active && st.scope == cid, st.last_dist));
+                if !sticking
+                    && positioned_open.get() == Some((cid, store.channel_open_seq.get_untracked()))
+                {
+                    if last_dist > 180.0 {
+                        shared_scroll_snap.replace(Some((cid, mid, last_dist)));
+                    } else if last_dist <= 120.0 {
+                        shared_scroll_snap.replace(None);
+                    }
+                }
                 if !sticking
                     && !hover_gate.is_scrolling()
                     && positioned_open.get() == Some((cid, store.channel_open_seq.get_untracked()))
@@ -2548,7 +3222,11 @@ ms_fns! {
                 if let Some(th) = th && !th.is_empty() { crate::live_api::decode_thumbhash_async(store, id, th); }
             }
         })
+        .on_wheel(move |_: &WheelEvent| {
+            entry_index_target.replace(None);
+        })
         .on_scroll_drag_start(move |_: &Point<Points>| {
+            entry_index_target.replace(None);
             follow_state.with(ChatBottomFollowState::on_drag_start);
         })
         .on_scroll_drag_end(move |_: &Point<Points>| {
@@ -2597,35 +3275,51 @@ ms_fns! {
         })
         .on_scroll(move |ev: &ScrollEvent| {
             hover_gate.on_scroll_offset(ev.offset.y.0);
-            let cid = store.active_channel_id.get_untracked();
+            if store.active_channel_id.get_untracked() != cid {
+                return;
+            }
             let settled = positioned_open.get() == Some((cid, store.channel_open_seq.get_untracked()));
             let (dist, suppress_up_ui, moved_up) =
                 follow_state.with(|st| st.on_scroll_with_direction(cid, ev));
             let has_gap = !cid.is_nil() && store.channel_has_newer_gap.get_untracked() == Some(cid);
             let up = dist > 180.0 || has_gap;
             if !suppress_up_ui {
+                if moved_up {
+                    entry_index_target.replace(None);
+                }
                 let prev_up = store.show_scroll_to_bottom.get_untracked();
-                if prev_up != up { store.show_scroll_to_bottom.set(up); }
+                if prev_up != up && (settled || !up) {
+                    store.show_scroll_to_bottom.set(up);
+                }
                 if settled && !cid.is_nil() {
-                    if up {
-                        if (!prev_up || !hover_gate.is_scrolling())
-                            && let Some((tc, mid)) = last_top_visible_msg.get()
-                            && tc == cid
-                        {
-                            store.save_channel_scroll_anchor(cid, Some(mid));
+                    if let Some((tc, mid)) = last_top_visible_msg.get()
+                        && tc == cid
+                    {
+                        if up {
+                            shared_scroll_snap.replace(Some((cid, mid, dist)));
+                            if !prev_up || !hover_gate.is_scrolling() {
+                                store.save_channel_scroll_anchor(cid, Some(mid));
+                            }
+                        } else if dist <= 120.0 {
+                            shared_scroll_snap.replace(None);
                         }
-                    } else if dist <= 120.0
+                    }
+                    if !up
+                        && dist <= 120.0
                         && store.channel_scroll_anchors.with_untracked(|m| m.contains_key(&cid))
                     {
                         store.save_channel_scroll_anchor(cid, None);
                     }
                 }
-            } else if dist <= 120.0 && !cid.is_nil() {
-                if store.show_scroll_to_bottom.get_untracked() {
-                    store.show_scroll_to_bottom.set(false);
-                }
-                if store.channel_scroll_anchors.with_untracked(|m| m.contains_key(&cid)) {
-                    store.save_channel_scroll_anchor(cid, None);
+            } else {
+                shared_scroll_snap.replace(None);
+                if dist <= 120.0 && !cid.is_nil() {
+                    if store.show_scroll_to_bottom.get_untracked() {
+                        store.show_scroll_to_bottom.set(false);
+                    }
+                    if store.channel_scroll_anchors.with_untracked(|m| m.contains_key(&cid)) {
+                        store.save_channel_scroll_anchor(cid, None);
+                    }
                 }
             }
             if dist <= 48.0 && store.unread_below_count.get_untracked() > 0 { store.unread_below_count.set(0); }
@@ -2661,11 +3355,40 @@ ms_fns! {
             Some(InitialScrollTarget::ExplicitJump(None)) => vfeed,
             Some(InitialScrollTarget::Bottom) | None => vfeed.initial_scroll_at_end(),
         };
+        view().size_full().flex_col().child(vfeed)
+    };
+    pub fn message_stream(store: ClientStore) -> View => {
+        let profile = store.viewport.get_untracked();
+        let shared_scroll_snap: Stored<Option<(Uuid, Uuid, f32)>> = stored(None);
+        let active_cid_memo = computed(move || store.active_channel_id.get());
+        // Persist the outgoing channel's scroll anchor in a dedicated `effect` rather than
+        // mutating reactive Signals inside the `dynamic` view builder closure.
+        effect(move || {
+            let cid = active_cid_memo.get();
+            if let Some((prev_cid, prev_mid, prev_dist)) = shared_scroll_snap.get()
+                && prev_cid != cid
+            {
+                shared_scroll_snap.replace(None);
+                if !prev_cid.is_nil() && prev_dist > 180.0 {
+                    store.save_channel_scroll_anchor(prev_cid, Some(prev_mid));
+                }
+            }
+        });
+        let vfeed_slot = dynamic(move || {
+            let cid = active_cid_memo.get();
+            render_channel_virtual_list(store, cid, shared_scroll_snap)
+                .key(format!("stream-ch-{cid}"))
+        });
 
-        let feed = view().flex_1().size_full().flex_col()
+        let feed = view()
+            .relative()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .overflow_hidden()
+            .child(vfeed_slot)
             .child(render_message_stream_skeleton(store))
-            .child(render_empty_channel(store))
-            .child(vfeed);
+            .child(render_empty_channel(store));
         let ms_bar = when(move || !store.multi_select_ids.with(HashSet::is_empty), move || {
             let copy_cb = move || {
                 let merged = store.multi_select_ids.with_untracked(|ids| store.messages.with_untracked(|all| {
@@ -2691,15 +3414,15 @@ ms_fns! {
             enter_surface_fade(banner, store.viewport.get_untracked().reduce_motion)
         });
         let btm_pill = when(move || store.unread_below_count.get() > 0 || store.show_scroll_to_bottom.get() || store.channel_has_newer_gap.get() == Some(store.active_channel_id.get()), move || {
-            let has_u = move || store.unread_below_count.get() > 0;
-            let touch = store.viewport_flags_memo.get_untracked().is_touch_or_compact;
             let on_jump_btm = move || {
+                shared_scroll_snap.replace(None);
                 let cid = store.active_channel_id.get_untracked();
                 let had_gap = !cid.is_nil() && store.channel_has_newer_gap.get_untracked() == Some(cid);
                 batch(|| {
                     store.save_channel_scroll_anchor(cid, None);
                     store.unread_below_count.set(0);
                     store.first_unread_message_id.set(None);
+                    store.pending_unread_read_seq.set(None);
                     store.show_scroll_to_bottom.set(false);
                     store.scroll_to_message_request.set(None);
                     store.jump_context_loading.set(None);
@@ -2714,33 +3437,13 @@ ms_fns! {
                     crate::live_api::fetch_channel_messages(store, cid, None);
                 }
             };
-            let pill_label = ui_txt(move || {
-                let n = store.unread_below_count.get();
-                if n > 0 { store.tr_args("nshUnreadBelowCount", &[("count", &n.to_string())]) } else { store.tr("scrollToBottom") }
-            }, T::CAPTION, FontWeight::SEMIBOLD, P::ink()).text_color(move || [P::ink(), P::on_brand()][has_u() as usize]);
-            let pill = if touch {
-                let capsule = view().h(px(32.0)).px(px(12.0)).rounded(px(R::FULL))
-                    .bg(move || [P::surface(), P::brand_surface()][has_u() as usize])
-                    .border_1().border_color(move || [P::line_strong(), P::brand_surface()][has_u() as usize])
-                    .shadow_sm()
-                    .flex_row().items_center().gap(px(6.0))
-                    .child(pill_label);
-                ui_pressable("scroll-to-bottom-pill", on_jump_btm)
-                    .absolute().bottom(px(8.0)).right(px(14.0))
-                    .min_w(px(44.0)).min_h(px(44.0))
-                    .items_center().justify_center()
-                    .child(capsule)
-            } else {
-                ui_pressable("scroll-to-bottom-pill", on_jump_btm)
-                    .absolute().bottom(px(14.0)).right(px(20.0)).h(px(32.0)).px(px(12.0)).rounded(px(R::FULL))
-                    .bg(move || [P::surface(), P::brand_surface()][has_u() as usize])
-                    .border_1().border_color(move || [P::line_strong(), P::brand_surface()][has_u() as usize])
-                    .hover(move |s| s.bg(move || [P::subtle(), P::brand_surface_deep()][has_u() as usize]))
-                    .shadow_sm()
-                    .flex_row().items_center().gap(px(6.0))
-                    .child(pill_label)
-            };
-            enter_floating_pill(pill, store.viewport.get_untracked().reduce_motion)
+            render_scroll_to_bottom_fab(
+                store,
+                "scroll-to-bottom-pill",
+                ScrollToBottomScope::Channel,
+                store.unread_below_count,
+                on_jump_btm,
+            )
         });
         let typing = when(move || store.typing_indicator.get().is_some(), move || {
             view().px(px(20.0)).py(px(4.0)).child(text(move || store.typing_indicator.get().unwrap_or_default()).text_size(px(T::MICRO)).text_color(P::ink3()))
@@ -3162,16 +3865,16 @@ ms_fns! {
         let (stable_key, sid, sname, webhook, time_str) = (row.stable_key, row.sender_id, row.sender_name.clone(), row.is_webhook, row.time_str.clone());
         let sn_m = sname.clone();
         let mstate = computed(move || {
-            let (cur_mid, ed, pin, sav_m, pend, st_m) = slot_live.with(|r| {
+            let (cur_mid, pin, sav_m, pend, st_m) = slot_live.with(|r| {
                 r.as_ref()
                     .filter(|x| x.0.stable_key == stable_key)
-                    .map_or((stable_key, false, false, false, false, None), |x| {
-                        (x.0.id, x.0.edited, x.0.pinned, x.0.saved, x.0.pending_outbox, x.0.sender_title.clone())
+                    .map_or((stable_key, false, false, false, None), |x| {
+                        (x.0.id, x.0.pinned, x.0.saved, x.0.pending_outbox, x.0.sender_title.clone())
                     })
             });
             let sav = sav_m || s.saved_ids.with(|set| set.contains(&cur_mid));
             let editing_now = s.editing_message_id.get() == Some(cur_mid);
-            if webhook { return (cur_mid, None, None, None, ed, pin, sav, pend, editing_now); }
+            if webhook { return (cur_mid, None, None, None, pin, sav, pend, editing_now); }
             let (unset, is_me) = (s.t("settingsAccountTitleUnset"), sid.is_some() && sid == s.current_user_id.get());
             let mm = s.member_index_memo.with(|idx| idx.resolve(sid, &sn_m).map(|m| {
                 let t = m.title.trim();
@@ -3186,10 +3889,10 @@ ms_fns! {
                 .or_else(|| st_m.as_deref().map(str::trim).filter(|x| !x.is_empty() && *x != unset).map(str::to_string));
             let r_stat = mm.and_then(|(_, _, st)| st)
                 .or_else(|| is_me.then(|| s.active_user_status().map(|(e, t, _)| (e, t))).flatten());
-            (cur_mid, m_uid, r_title, r_stat, ed, pin, sav, pend, editing_now)
+            (cur_mid, m_uid, r_title, r_stat, pin, sav, pend, editing_now)
         });
         dynamic(move || {
-            let (mid, m_uid, r_title, r_stat, ed, pin, sav, pend, editing_now) = mstate.get();
+            let (mid, m_uid, r_title, r_stat, pin, sav, pend, editing_now) = mstate.get();
             let cn = sname.clone();
             let mut nbtn = ui_txt(sname.clone(), ssz, FontWeight::SEMIBOLD, P::ink())
                 .test_id(&format!("msg-sender-name-{mid}"));
@@ -3208,7 +3911,6 @@ ms_fns! {
             if let Some((ref em, ref tx)) = r_stat { row = row.child(render_sender_status_badge(m_uid.or(sid), em, tx)); }
             row = row.child(text(time_str.clone()).text_size(px(T::CAPTION)).tabular_nums().text_color(P::ink3()));
             if editing_now { row = row.child(render_editing_status_badge(s)); }
-            if ed && !editing_now { row = row.child(text(s.t("nshEditedSuffix")).text_size(px(T::MICRO)).text_color(P::ink3())); }
             if pin { row = row.child(tide_icon(I::Pin, 11.5, P::accent())); }
             if sav { row = row.child(tide_icon(I::Saved, 11.5, P::accent())); }
             if pend { row = row.child(text(s.t("nshPendingOutbox")).text_size(px(T::MICRO)).text_color(P::amber_text())); }
@@ -3219,27 +3921,31 @@ ms_fns! {
         s: ClientStore,
         stable_key: Uuid,
         slot_live: Memo<Option<RowLiveMetaRef>>,
+        under_edited: UnderEditedMode,
+        text_scale: f32,
+        touch: bool,
     ) -> impl IntoElement => {
         let cstate = computed(move || {
-            let (cur_mid, ed, pin, sav_m, pend) = slot_live.with(|r| {
+            let (cur_mid, ed_at, pin, sav_m, pend) = slot_live.with(|r| {
                 r.as_ref()
                     .filter(|x| x.0.stable_key == stable_key)
-                    .map_or((stable_key, false, false, false, false), |x| {
-                        (x.0.id, x.0.edited, x.0.pinned, x.0.saved, x.0.pending_outbox)
+                    .map_or((stable_key, None, false, false, false), |x| {
+                        (x.0.id, x.0.edited_at, x.0.pinned, x.0.saved, x.0.pending_outbox)
                     })
             });
             let sav = sav_m || s.saved_ids.with(|set| set.contains(&cur_mid));
             let editing_now = s.editing_message_id.get() == Some(cur_mid);
-            (cur_mid, ed, pin, sav, pend, editing_now)
+            let show_ed = under_edited.is_active() && !editing_now;
+            (cur_mid, show_ed, ed_at, pin, sav, pend, editing_now)
         });
         when(
             move || {
-                let (_, ed, pin, sav, pend, editing_now) = cstate.get();
-                editing_now || ed || pin || sav || pend
+                let (_, show_ed, _, pin, sav, pend, editing_now) = cstate.get();
+                editing_now || show_ed || pin || sav || pend
             },
             move || {
                 dynamic(move || {
-                    let (mid, ed, pin, sav, pend, editing_now) = cstate.get();
+                    let (mid, show_ed, ed_at, pin, sav, pend, editing_now) = cstate.get();
                     let mut row = ui_row(6.0)
                         .test_id(&format!("msg-collapsed-status-{mid}"))
                         .w_full()
@@ -3248,12 +3954,15 @@ ms_fns! {
                     if editing_now {
                         row = row.child(render_editing_status_badge(s));
                     }
-                    if ed && !editing_now {
-                        row = row.child(
-                            text(s.t("nshEditedSuffix"))
-                                .text_size(px(T::MICRO))
-                                .text_color(P::ink3()),
-                        );
+                    if show_ed {
+                        row = row.child(render_edited_indicator(
+                            s,
+                            mid,
+                            ed_at,
+                            text_scale,
+                            touch,
+                            false,
+                        ));
                     }
                     if pin {
                         row = row.child(tide_icon(I::Pin, 11.5, P::accent()));
@@ -3294,10 +4003,8 @@ ms_fns! {
         let time_str = msg.time_str.clone();
 
         let mdk = ClientStore::markdown_content_key(&msg.body);
-        let p_urls_init = store
-            .parsed_markdown_cache
-            .get_untracked(&mdk)
-            .map(|e| (*e.preview_urls).clone());
+        let cached_entry_init = store.parsed_markdown_cache.get_untracked(&mdk);
+        let p_urls_init = cached_entry_init.as_ref().map(|e| (*e.preview_urls).clone());
         let has_no_atts = msg.attachments.is_empty();
         let can_toggle_tasks = match (store.current_user_id.get_untracked(), msg.sender_id) {
             (Some(me), Some(sid)) => me == sid,
@@ -3306,15 +4013,44 @@ ms_fns! {
         };
         let allow_inline_select = !p.is_touch;
         let has_body = !msg.body.trim().is_empty();
+        let show_edited = msg.edited && !msg.editing_now;
+        let edited_at = msg.edited_at;
+        let text_scale = p.text_scale;
+        let inline_edited_fn: Option<Rc<dyn Fn() -> View>> = show_edited.then(|| {
+            Rc::new(move || {
+                render_edited_indicator(store, initial_mid, edited_at, text_scale, touch, true)
+            }) as Rc<dyn Fn() -> View>
+        });
+        let under_edited = if !show_edited {
+            UnderEditedMode::None
+        } else if !has_body {
+            UnderEditedMode::Always
+        } else if let Some(ref entry) = cached_entry_init {
+            if entry_supports_inline_edited(entry, &msg.body, has_no_atts) {
+                UnderEditedMode::None
+            } else {
+                UnderEditedMode::Always
+            }
+        } else {
+            let body_ue = msg.body.clone();
+            let ue_memo = computed(move || {
+                store
+                    .parsed_markdown_cache
+                    .watch(mdk)
+                    .is_some_and(|e| !entry_supports_inline_edited(&e, &body_ue, has_no_atts))
+            });
+            UnderEditedMode::Reactive(ue_memo)
+        };
         let body_inner = if !has_body {
             None
         } else if let Some(ref p_urls) = p_urls_init {
             Some(if has_no_atts && crate::link_preview::is_standalone_single_url_message(&msg.body, p_urls) {
                 crate::link_preview::render_compact_message_link_pill(store, p_urls[0].clone(), touch)
             } else {
-                render_parsed_message_body_ext_with_gate(
-                    store, stable_key, msg.body.clone(), bsz, blh, p.text_scale,
+                render_parsed_message_body_with_suffix(
+                    store, stable_key, msg.body.clone(), bsz, blh, text_scale,
                     can_toggle_tasks, allow_inline_select, Some(hover_gate),
+                    has_no_atts, inline_edited_fn,
                 )
             })
         } else {
@@ -3333,16 +4069,18 @@ ms_fns! {
                 if let Some(url) = standalone_url.get() {
                     crate::link_preview::render_compact_message_link_pill(store, url, touch)
                 } else {
-                    render_parsed_message_body_ext_with_gate(
+                    render_parsed_message_body_with_suffix(
                         store,
                         stable_key,
                         body_c.clone(),
                         bsz,
                         blh,
-                        p.text_scale,
+                        text_scale,
                         can_toggle_tasks,
                         allow_inline_select,
                         Some(hover_gate),
+                        has_no_atts,
+                        inline_edited_fn.clone(),
                     )
                 }
             })))
@@ -3418,7 +4156,45 @@ ms_fns! {
             ));
         }
         if collapsed_sender {
-            col = col.child(render_collapsed_status_row(store, stable_key, slot_live));
+            col = col.child(render_collapsed_status_row(
+                store,
+                stable_key,
+                slot_live,
+                under_edited,
+                text_scale,
+                touch,
+            ));
+        } else {
+            match under_edited {
+                UnderEditedMode::None => {}
+                UnderEditedMode::Always => {
+                    col = col.child(
+                        ui_row(6.0).w_full().pt(px(2.0)).child(render_edited_indicator(
+                            store,
+                            initial_mid,
+                            edited_at,
+                            text_scale,
+                            touch,
+                            false,
+                        )),
+                    );
+                }
+                UnderEditedMode::Reactive(ue_memo) => {
+                    col = col.child(when(
+                        move || ue_memo.get(),
+                        move || {
+                            ui_row(6.0).w_full().pt(px(2.0)).child(render_edited_indicator(
+                                store,
+                                initial_mid,
+                                edited_at,
+                                text_scale,
+                                touch,
+                                false,
+                            ))
+                        },
+                    ));
+                }
+            }
         }
         let rx_add_anchor = element_ref();
         let hover_emoji_anchor = element_ref();
@@ -4354,7 +5130,14 @@ ms_fns! {
         s: ClientStore, msg_id: Uuid, nodes: &[InlineNode], st: InlineStyle,
         ctx: &MentionContext, spoiler_counter: &mut usize,
     ) -> View => {
-        if let [InlineNode::Text(plain)] = nodes
+        render_inline_para_with_suffix(s, msg_id, nodes, st, ctx, spoiler_counter, None)
+    };
+    fn render_inline_para_with_suffix(
+        s: ClientStore, msg_id: Uuid, nodes: &[InlineNode], st: InlineStyle,
+        ctx: &MentionContext, spoiler_counter: &mut usize, trailing_suffix: Option<View>,
+    ) -> View => {
+        if trailing_suffix.is_none()
+            && let [InlineNode::Text(plain)] = nodes
             && !plain.contains('@')
         {
             let span = apply_inline_style(text(plain.clone()), st, false);
@@ -4365,7 +5148,11 @@ ms_fns! {
             .text_color([P::ink(), P::ink2()][st.muted as usize]);
         r = if st.selectable { r.select_text() } else { r.select_none() };
         if st.bold { r = r.font_weight(FontWeight::BOLD); }
-        view().w_full().min_w(px(0.0)).child(push_inline_nodes(r, s, msg_id, nodes, st, ctx, None, spoiler_counter, 0))
+        let mut built = push_inline_nodes(r, s, msg_id, nodes, st, ctx, None, spoiler_counter, 0);
+        if let Some(sfx) = trailing_suffix {
+            built = built.child(sfx);
+        }
+        view().w_full().min_w(px(0.0)).child(built)
     };
     pub fn render_markdown_table(store: ClientStore, table: &TableData, body_size: f32, body_lh: f32, allow_expand: bool) -> View => {
         let mut sp = 0usize;
@@ -4523,19 +5310,34 @@ ms_fns! {
         has_at: bool, raw_body: Option<&str>, can_toggle_tasks: bool, allow_select: bool,
         hover_gate: Option<StreamHoverGate>,
     ) -> View => {
-        let ctx = if has_at { MentionContext::from_store(store) } else { MentionContext::empty() };
-        let mut ctrs = BlockCounters::new(allow_select);
-        render_blocks_inner(store, msg_id, blocks, body_size, body_lh, false, 0, 0, &ctx, raw_body, can_toggle_tasks, &mut ctrs, hover_gate)
+        render_markdown_blocks_ext_with_gate_and_suffix(
+            store, msg_id, blocks, body_size, body_lh, has_at, raw_body,
+            can_toggle_tasks, allow_select, hover_gate, None,
+        )
     };
     #[allow(clippy::too_many_arguments)]
-    fn render_single_block_inner(
+    fn render_markdown_blocks_ext_with_gate_and_suffix(
+        store: ClientStore, msg_id: Uuid, blocks: &[MarkdownBlock], body_size: f32, body_lh: f32,
+        has_at: bool, raw_body: Option<&str>, can_toggle_tasks: bool, allow_select: bool,
+        hover_gate: Option<StreamHoverGate>, trailing_suffix: Option<View>,
+    ) -> View => {
+        let ctx = if has_at { MentionContext::from_store(store) } else { MentionContext::empty() };
+        let mut ctrs = BlockCounters::new(allow_select);
+        render_blocks_inner_with_suffix(
+            store, msg_id, blocks, body_size, body_lh, false, 0, 0, &ctx, raw_body,
+            can_toggle_tasks, &mut ctrs, hover_gate, trailing_suffix,
+        )
+    };
+    #[allow(clippy::too_many_arguments)]
+    fn render_single_block_inner_with_suffix(
         s: ClientStore, mid: Uuid, blk: &MarkdownBlock, bsz: f32, blh: f32,
         muted: bool, list_depth: usize, nest_depth: usize, ctx: &MentionContext, raw_body: Option<&str>,
         can_toggle_tasks: bool, ctrs: &mut BlockCounters, hover_gate: Option<StreamHoverGate>,
+        trailing_suffix: Option<View>,
     ) -> View => {
         match blk {
-            MarkdownBlock::Paragraph(inl) => render_inline_para(
-                s, mid, inl, InlineStyle { font_size: bsz, line_height: blh, bold: false, italic: false, strike: false, muted, selectable: ctrs.allow_select }, ctx, &mut ctrs.spoilers,
+            MarkdownBlock::Paragraph(inl) => render_inline_para_with_suffix(
+                s, mid, inl, InlineStyle { font_size: bsz, line_height: blh, bold: false, italic: false, strike: false, muted, selectable: ctrs.allow_select }, ctx, &mut ctrs.spoilers, trailing_suffix,
             ),
             MarkdownBlock::Heading { level, inlines } => {
                 let (sz, mult, pt, pb, hm) = match level {
@@ -4689,10 +5491,34 @@ ms_fns! {
         muted: bool, list_depth: usize, nest_depth: usize, ctx: &MentionContext, raw_body: Option<&str>,
         can_toggle_tasks: bool, ctrs: &mut BlockCounters, hover_gate: Option<StreamHoverGate>,
     ) -> View => {
+        render_blocks_inner_with_suffix(
+            s, mid, blocks, bsz, blh, muted, list_depth, nest_depth, ctx, raw_body,
+            can_toggle_tasks, ctrs, hover_gate, None,
+        )
+    };
+    #[allow(clippy::too_many_arguments)]
+    fn render_blocks_inner_with_suffix(
+        s: ClientStore, mid: Uuid, blocks: &[MarkdownBlock], bsz: f32, blh: f32,
+        muted: bool, list_depth: usize, nest_depth: usize, ctx: &MentionContext, raw_body: Option<&str>,
+        can_toggle_tasks: bool, ctrs: &mut BlockCounters, hover_gate: Option<StreamHoverGate>,
+        mut trailing_suffix: Option<View>,
+    ) -> View => {
         if nest_depth >= MAX_RENDER_DEPTH {
             let plain = flatten_blocks_plain_iter(blocks);
             if plain.is_empty() {
                 return view();
+            }
+            if let Some(sfx) = trailing_suffix {
+                let mut r = text("")
+                    .text_size(px(bsz))
+                    .line_height(px(blh))
+                    .text_color([P::ink(), P::ink2()][muted as usize]);
+                r = if ctrs.allow_select { r.select_text() } else { r.select_none() };
+                let t = text(plain)
+                    .text_size(px(bsz))
+                    .line_height(px(blh))
+                    .text_color([P::ink(), P::ink2()][muted as usize]);
+                return view().w_full().min_w(px(0.0)).child(r.child(t).child(sfx));
             }
             let mut t = text(plain)
                 .text_size(px(bsz))
@@ -4702,15 +5528,17 @@ ms_fns! {
             return view().w_full().min_w(px(0.0)).child(t);
         }
         if let [single] = blocks {
-            return render_single_block_inner(
+            return render_single_block_inner_with_suffix(
                 s, mid, single, bsz, blh, muted, list_depth, nest_depth, ctx, raw_body,
-                can_toggle_tasks, ctrs, hover_gate,
+                can_toggle_tasks, ctrs, hover_gate, trailing_suffix,
             );
         }
-        blocks.iter().fold(ui_col(6.0), |col, blk| {
-            col.child(render_single_block_inner(
+        let last_idx = blocks.len().saturating_sub(1);
+        blocks.iter().enumerate().fold(ui_col(6.0), |col, (idx, blk)| {
+            let sfx = if idx == last_idx { trailing_suffix.take() } else { None };
+            col.child(render_single_block_inner_with_suffix(
                 s, mid, blk, bsz, blh, muted, list_depth, nest_depth, ctx, raw_body,
-                can_toggle_tasks, ctrs, hover_gate,
+                can_toggle_tasks, ctrs, hover_gate, sfx,
             ))
         })
     };

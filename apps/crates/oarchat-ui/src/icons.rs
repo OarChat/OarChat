@@ -33,7 +33,7 @@ def_icons!(
     AlertTriangle => r#"<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/>"#,
     AlertCircle => r#"<circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/>"#,
     ChevronDown => r#"<path d="m6 9 6 6 6-6"/>"#, ChevronUp => r#"<path d="m18 15-6-6-6 6"/>"#, ChevronLeft => r#"<path d="m15 18-6-6 6-6"/>"#, ChevronRight => r#"<path d="m9 18 6-6-6-6"/>"#,
-    ArrowLeft => r#"<path d="m12 19-7-7 7-7"/><path d="M19 12H5"/>"#, ArrowRight => r#"<path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>"#, ArrowUp => r#"<path d="m5 12 7-7 7 7"/><path d="M12 19V5"/>"#,
+    ArrowLeft => r#"<path d="m12 19-7-7 7-7"/><path d="M19 12H5"/>"#, ArrowRight => r#"<path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>"#, ArrowUp => r#"<path d="m5 12 7-7 7 7"/><path d="M12 19V5"/>"#, ArrowDown => r#"<path d="M12 5v14"/><path d="m19 12-7 7-7-7"/>"#,
     ArrowUpRight => r#"<path d="M7 7h10v10"/><path d="M7 17 17 7"/>"#, CornerDownLeft => r#"<polyline points="9 10 4 15 9 20"/><path d="M20 4v7a4 4 0 0 1-4 4H4"/>"#,
     Bell => r#"<path d="M10.268 21a2 2 0 0 0 3.464 0"/><path d="M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326"/>"#,
     BellRing => r#"<path d="M10.268 21a2 2 0 0 0 3.464 0"/><path d="M22 8c0-2.3-.8-4.3-2-6"/><path d="M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326"/><path d="M4 2C2.8 3.7 2 5.7 2 8"/>"#,
@@ -133,6 +133,69 @@ fn svg_box(src: ImageSrc, sz: f32) -> View {
 
 pub fn tide_icon(icon: TideIcon, size_pt: f32, color: impl IntoReactive<AdaptiveColor>) -> View {
     svg_box(icon.svg_src(), size_pt).text_color(color)
+}
+
+/// Crisp vector circular progress ring (`0..=100%`) driven purely by `currentColor`
+/// theme tokens (zero hardcoded hex colors) with `OnceLock`-cached SVG geometry.
+pub fn oarchat_progress_ring(
+    pct: u8,
+    size_pt: f32,
+    ring_color: impl IntoReactive<AdaptiveColor>,
+    track_color: impl IntoReactive<AdaptiveColor>,
+) -> View {
+    static TRACK: OnceLock<ImageSrc> = OnceLock::new();
+    static ARCS: [OnceLock<ImageSrc>; 101] = [const { OnceLock::new() }; 101];
+    let clamped = pct.min(100);
+    let track_src = TRACK
+        .get_or_init(|| {
+            ImageSrc::svg_markup(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3"><circle cx="12" cy="12" r="9.5"/></svg>"#,
+            )
+        })
+        .clone();
+    let mut ring = view()
+        .relative()
+        .flex_shrink_0()
+        .w(px(size_pt))
+        .h(px(size_pt))
+        .child(
+            view()
+                .absolute()
+                .inset_0()
+                .items_center()
+                .justify_center()
+                .text_color(track_color)
+                .child(svg(track_src).w(px(size_pt)).h(px(size_pt))),
+        );
+    if clamped > 0 {
+        let arc_src = ARCS[clamped as usize]
+            .get_or_init(|| {
+                let markup = if clamped >= 100 {
+                    r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3"><circle cx="12" cy="12" r="9.5"/></svg>"#.to_string()
+                } else {
+                    let theta = (f64::from(clamped) / 100.0) * std::f64::consts::TAU
+                        - std::f64::consts::FRAC_PI_2;
+                    let x = 12.0 + 9.5 * theta.cos();
+                    let y = 12.0 + 9.5 * theta.sin();
+                    let large = usize::from(clamped > 50);
+                    format!(
+                        r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"><path d="M 12 2.5 A 9.5 9.5 0 {large} 1 {x:.3} {y:.3}"/></svg>"#
+                    )
+                };
+                ImageSrc::svg_markup(&markup)
+            })
+            .clone();
+        ring = ring.child(
+            view()
+                .absolute()
+                .inset_0()
+                .items_center()
+                .justify_center()
+                .text_color(ring_color)
+                .child(svg(arc_src).w(px(size_pt)).h(px(size_pt))),
+        );
+    }
+    ring
 }
 
 pub fn oarchat_brand_mark(size_pt: f32, color: impl IntoReactive<AdaptiveColor>) -> View {

@@ -2311,20 +2311,44 @@ async fn reset_send_does_not_leak_unknown_emails() {
     email_tokens::request_password_reset(&pool, &mailer, "http://127.0.0.1:8091", &email)
         .await
         .unwrap();
-    {
+    let otp = {
         let messages = mailer.messages.lock().unwrap();
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].0, email);
-        assert!(messages[0].2.contains("#/reset?token="));
-    }
+        extract_six_digit_otp(&messages[0].2)
+    };
+    assert_eq!(otp.len(), 6);
 
-    let count: (i64,) =
-        sqlx::query_as("SELECT count(*) FROM email_tokens WHERE user_id = $1 AND kind = 'reset'")
-            .bind(fx.user1)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let count: (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM email_tokens WHERE user_id = $1 AND kind = 'reset_otp'",
+    )
+    .bind(fx.user1)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     assert_eq!(count.0, 1);
+
+    // Wrong 6-digit OTP is rejected; correct 6-digit OTP resets password and cannot be reused.
+    let bad_otp = if otp == "000000" { "111111" } else { "000000" };
+    let wrong_err =
+        email_tokens::reset_password_with_otp(&pool, &email, bad_otp, "new-otp-pass-123")
+            .await
+            .unwrap_err();
+    assert_eq!(wrong_err.code(), "verification_code_invalid");
+    email_tokens::reset_password_with_otp(&pool, &email, &otp, "new-otp-pass-123")
+        .await
+        .unwrap();
+    let reuse_err = email_tokens::reset_password_with_otp(&pool, &email, &otp, "another-pass-456")
+        .await
+        .unwrap_err();
+    assert_eq!(reuse_err.code(), "verification_code_invalid");
+}
+
+fn extract_six_digit_otp(body: &str) -> String {
+    body.split(|c: char| !c.is_ascii_digit())
+        .find(|seg| seg.len() == 6)
+        .unwrap_or_else(|| panic!("expected a 6-digit OTP in email body, got: {body}"))
+        .to_string()
 }
 
 #[tokio::test]
@@ -2342,13 +2366,8 @@ async fn email_verification_sets_flag_and_cannot_be_reused() {
     assert!(!already);
     assert_eq!(mailer.messages.lock().unwrap().len(), 1);
 
-    let token = mailer.messages.lock().unwrap()[0]
-        .2
-        .split("token=")
-        .nth(1)
-        .unwrap()
-        .to_string();
-    email_tokens::verify_email_token(&pool, &token)
+    let otp = extract_six_digit_otp(&mailer.messages.lock().unwrap()[0].2);
+    email_tokens::verify_email_otp(&pool, fx.user1, &otp)
         .await
         .unwrap();
     let verified: bool = sqlx::query_scalar("SELECT email_verified FROM users WHERE id = $1")
@@ -2358,10 +2377,10 @@ async fn email_verification_sets_flag_and_cannot_be_reused() {
         .unwrap();
     assert!(verified);
 
-    let reused = email_tokens::verify_email_token(&pool, &token).await;
+    let reused = email_tokens::verify_email_otp(&pool, fx.user1, &otp).await;
     assert!(matches!(
         reused,
-        Err(ApiError::BadRequest { code, .. }) if code == "token_invalid"
+        Err(ApiError::BadRequest { code, .. }) if code == "verification_code_invalid"
     ));
 
     let already =
@@ -9292,7 +9311,7 @@ async fn auth_register_login_and_deactivation_security_invariants() {
         let sent_msgs = legacy_mailer.messages.lock().unwrap();
         assert_eq!(sent_msgs.len(), 1);
         assert_eq!(sent_msgs[0].0, legacy_internal.email);
-        assert!(sent_msgs[0].2.contains("#/reset?token="));
+        assert_eq!(extract_six_digit_otp(&sent_msgs[0].2).len(), 6);
     }
 
     // 8. Unverified passwordless legacy GitHub-only accounts cannot be taken over
@@ -9550,20 +9569,14 @@ async fn auth_register_login_and_deactivation_security_invariants() {
         .await
         .unwrap()
     );
-    let verify_new_tok = {
+    let verify_new_otp = {
         let sent = verify_new_mailer.messages.lock().unwrap();
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].0, "alice@personal.example");
-        sent[0]
-            .2
-            .split("#/verify?token=")
-            .nth(1)
-            .unwrap()
-            .trim()
-            .to_string()
+        extract_six_digit_otp(&sent[0].2)
     };
     assert_eq!(
-        crate::email_tokens::verify_email_token(&pool, &verify_new_tok)
+        crate::email_tokens::verify_email_otp(&pool, legacy_gh.id, &verify_new_otp)
             .await
             .unwrap(),
         legacy_gh.id
@@ -9610,7 +9623,7 @@ async fn auth_register_login_and_deactivation_security_invariants() {
         let sent = post_recovery_mailer.messages.lock().unwrap();
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].0, "alice@personal.example");
-        assert!(sent[0].2.contains("#/reset?token="));
+        assert_eq!(extract_six_digit_otp(&sent[0].2).len(), 6);
     }
 
     // 9. Rebinding recovery email revokes prior `recovery` tokens atomically and
@@ -9934,20 +9947,14 @@ async fn auth_register_login_and_deactivation_security_invariants() {
         .await
         .unwrap()
     );
-    let non_auth_tok = {
+    let non_auth_otp = {
         let sent = non_auth_mailer.messages.lock().unwrap();
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].0, "bob@fastmail.example");
-        sent[0]
-            .2
-            .split("#/verify?token=")
-            .nth(1)
-            .unwrap()
-            .trim()
-            .to_string()
+        extract_six_digit_otp(&sent[0].2)
     };
     assert_eq!(
-        crate::email_tokens::verify_email_token(&pool, &non_auth_tok)
+        crate::email_tokens::verify_email_otp(&pool, google_non_auth.id, &non_auth_otp)
             .await
             .unwrap(),
         google_non_auth.id
@@ -10040,20 +10047,14 @@ async fn auth_register_login_and_deactivation_security_invariants() {
         .await
         .unwrap()
     );
-    let order_b_verify_tok = {
+    let order_b_verify_otp = {
         let sent = order_b_verify_mailer.messages.lock().unwrap();
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].0, "order-b@personal.example");
-        sent[0]
-            .2
-            .split("#/verify?token=")
-            .nth(1)
-            .unwrap()
-            .trim()
-            .to_string()
+        extract_six_digit_otp(&sent[0].2)
     };
     assert_eq!(
-        crate::email_tokens::verify_email_token(&pool, &order_b_verify_tok)
+        crate::email_tokens::verify_email_otp(&pool, order_b_gh.id, &order_b_verify_otp)
             .await
             .unwrap(),
         order_b_gh.id
@@ -10088,7 +10089,7 @@ async fn auth_register_login_and_deactivation_security_invariants() {
         let sent = order_b_reset_mailer.messages.lock().unwrap();
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].0, "order-b@personal.example");
-        assert!(sent[0].2.contains("#/reset?token="));
+        assert_eq!(extract_six_digit_otp(&sent[0].2).len(), 6);
     }
 
     // 15. Recovery CLI `DATABASE_SCHEMA` must strictly scope `search_path` (no
@@ -11026,25 +11027,10 @@ async fn deferred_email_invites_redeem_on_verify_across_register_login_and_oauth
     let issue_verify_token = |uid: Uuid| {
         let pool = pool.clone();
         async move {
-            let mailer = RecordingMailer::default();
-            let already = crate::email_tokens::request_email_verification(
-                &pool,
-                &mailer,
-                &format!("http://{addr}"),
-                uid,
-            )
-            .await
-            .unwrap();
-            assert!(!already);
-            mailer.messages.lock().unwrap()[0]
-                .2
-                .split("token=")
-                .nth(1)
+            crate::email_tokens::create_token(&pool, uid, "verify", Duration::hours(24))
+                .await
                 .unwrap()
-                .split_whitespace()
-                .next()
-                .unwrap()
-                .to_string()
+                .0
         }
     };
     let verify_tok_1 = issue_verify_token(reg_user_id).await;
@@ -11339,25 +11325,10 @@ async fn seat_recovery_retries_pending_invites_and_cross_device_login_skips_pers
     let issue_verify_token = |uid: Uuid| {
         let pool = pool.clone();
         async move {
-            let mailer = RecordingMailer::default();
-            let already = crate::email_tokens::request_email_verification(
-                &pool,
-                &mailer,
-                &format!("http://{addr}"),
-                uid,
-            )
-            .await
-            .unwrap();
-            assert!(!already);
-            mailer.messages.lock().unwrap()[0]
-                .2
-                .split("token=")
-                .nth(1)
+            crate::email_tokens::create_token(&pool, uid, "verify", Duration::hours(24))
+                .await
                 .unwrap()
-                .split_whitespace()
-                .next()
-                .unwrap()
-                .to_string()
+                .0
         }
     };
 
@@ -11648,18 +11619,12 @@ async fn login_with_original_invite_succeeds_while_seats_full_and_unverified_wor
     .await
     .unwrap();
     assert!(!already);
-    let vtok = mailer.messages.lock().unwrap()[0]
-        .2
-        .split("token=")
-        .nth(1)
-        .unwrap()
-        .split_whitespace()
-        .next()
-        .unwrap()
-        .to_string();
+    let votp = extract_six_digit_otp(&mailer.messages.lock().unwrap()[0].2);
+    let seat_verify_jwt = issue_token(secret, seat_uid, 0).unwrap();
     let vresp = http
         .post(format!("http://{addr}/v1/auth/email/verify"))
-        .json(&json!({ "token": vtok }))
+        .bearer_auth(&seat_verify_jwt)
+        .json(&json!({ "token": votp }))
         .send()
         .await
         .unwrap();
@@ -11903,15 +11868,7 @@ async fn pending_invite_queue_timeout_does_not_fail_committed_email_verify_or_oa
     .await
     .unwrap();
     assert!(!already);
-    let verify_token = mailer.messages.lock().unwrap()[0]
-        .2
-        .split("token=")
-        .nth(1)
-        .unwrap()
-        .split_whitespace()
-        .next()
-        .unwrap()
-        .to_string();
+    let verify_otp = extract_six_digit_otp(&mailer.messages.lock().unwrap()[0].2);
 
     // Prepare a valid one-time Google OAuth handoff attempt.
     let oauth_state = Uuid::new_v4();
@@ -11952,7 +11909,8 @@ async fn pending_invite_queue_timeout_does_not_fail_committed_email_verify_or_oa
     // even though the post-commit pending invite queue query timed out.
     let verify_resp = http
         .post(format!("http://{addr}/v1/auth/email/verify"))
-        .json(&json!({ "token": verify_token }))
+        .bearer_auth(&verify_jwt)
+        .json(&json!({ "token": verify_otp }))
         .send()
         .await
         .unwrap();
@@ -12063,25 +12021,10 @@ async fn verify_email_returns_promptly_under_workspace_lock_and_provisions_uninv
     let issue_verify_token = |uid: Uuid| {
         let pool = pool.clone();
         async move {
-            let mailer = RecordingMailer::default();
-            let already = crate::email_tokens::request_email_verification(
-                &pool,
-                &mailer,
-                &format!("http://{addr}"),
-                uid,
-            )
-            .await
-            .unwrap();
-            assert!(!already);
-            mailer.messages.lock().unwrap()[0]
-                .2
-                .split("token=")
-                .nth(1)
+            crate::email_tokens::create_token(&pool, uid, "verify", Duration::hours(24))
+                .await
                 .unwrap()
-                .split_whitespace()
-                .next()
-                .unwrap()
-                .to_string()
+                .0
         }
     };
 
@@ -24692,4 +24635,417 @@ async fn s3_direct_upload_fallback_and_multi_format_photo_video_file_uploads_suc
 
     server.abort();
     s3_server.abort();
+}
+
+#[tokio::test]
+async fn email_otp_security_boundaries_lockout_isolation_replay_and_auth() {
+    use tokio::net::TcpListener;
+
+    let test_db = crate::test_db::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let fx = setup(&pool, true).await;
+    let email1 = format!("{}@test.local", fx.user1);
+    let email2 = format!("{}@test.local", fx.user2);
+
+    // 1. 5 wrong attempts lockout on `verify_otp`, plus cross-user & cross-purpose isolation.
+    let mailer = RecordingMailer::default();
+    assert!(
+        !crate::email_tokens::request_email_verification(
+            &pool,
+            &mailer,
+            "http://127.0.0.1:8091",
+            fx.user1,
+        )
+        .await
+        .unwrap()
+    );
+    let verify_code = extract_six_digit_otp(&mailer.messages.lock().unwrap()[0].2);
+    let wrong_verify = if verify_code == "000000" {
+        "111111"
+    } else {
+        "000000"
+    };
+
+    // Cross-user: user2 cannot redeem user1's verify OTP.
+    assert_eq!(
+        crate::email_tokens::verify_email_otp(&pool, fx.user2, &verify_code)
+            .await
+            .unwrap_err()
+            .code(),
+        "verification_code_invalid"
+    );
+    // Cross-purpose: verify_otp cannot be used as reset_otp or password_change OTP.
+    assert_eq!(
+        crate::email_tokens::reset_password_with_otp(&pool, &email1, &verify_code, "StrongPass#26")
+            .await
+            .unwrap_err()
+            .code(),
+        "verification_code_invalid"
+    );
+    for attempt in 1..=4 {
+        let err = crate::email_tokens::verify_email_otp(&pool, fx.user1, wrong_verify)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code(),
+            "verification_code_invalid",
+            "verify_otp attempt {attempt}"
+        );
+    }
+    let fifth_err = crate::email_tokens::verify_email_otp(&pool, fx.user1, wrong_verify)
+        .await
+        .unwrap_err();
+    assert_eq!(fifth_err.code(), "verification_code_expired");
+    // Even the real code is now locked out.
+    assert_eq!(
+        crate::email_tokens::verify_email_otp(&pool, fx.user1, &verify_code)
+            .await
+            .unwrap_err()
+            .code(),
+        "verification_code_invalid"
+    );
+
+    // 2. Expired verify_otp & email_version change invalidation.
+    sqlx::query("DELETE FROM email_tokens WHERE user_id = $1")
+        .bind(fx.user1)
+        .execute(&pool)
+        .await
+        .unwrap();
+    mailer.messages.lock().unwrap().clear();
+    assert!(
+        !crate::email_tokens::request_email_verification(
+            &pool,
+            &mailer,
+            "http://127.0.0.1:8091",
+            fx.user1,
+        )
+        .await
+        .unwrap()
+    );
+    let exp_verify_code = extract_six_digit_otp(&mailer.messages.lock().unwrap()[0].2);
+    sqlx::query(
+        "UPDATE email_tokens SET expires_at = now() - interval '1 minute' WHERE user_id = $1 AND kind = 'verify_otp'",
+    )
+    .bind(fx.user1)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        crate::email_tokens::verify_email_otp(&pool, fx.user1, &exp_verify_code)
+            .await
+            .unwrap_err()
+            .code(),
+        "verification_code_expired"
+    );
+
+    sqlx::query("DELETE FROM email_tokens WHERE user_id = $1")
+        .bind(fx.user1)
+        .execute(&pool)
+        .await
+        .unwrap();
+    mailer.messages.lock().unwrap().clear();
+    assert!(
+        !crate::email_tokens::request_email_verification(
+            &pool,
+            &mailer,
+            "http://127.0.0.1:8091",
+            fx.user1,
+        )
+        .await
+        .unwrap()
+    );
+    let ver_verify_code = extract_six_digit_otp(&mailer.messages.lock().unwrap()[0].2);
+    sqlx::query("UPDATE users SET email_version = email_version + 1 WHERE id = $1")
+        .bind(fx.user1)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        crate::email_tokens::verify_email_otp(&pool, fx.user1, &ver_verify_code)
+            .await
+            .unwrap_err()
+            .code(),
+        "verification_code_invalid"
+    );
+
+    // 3. Verify email via fresh OTP, then test password_change cross-purpose isolation.
+    sqlx::query("DELETE FROM email_tokens WHERE user_id = $1")
+        .bind(fx.user1)
+        .execute(&pool)
+        .await
+        .unwrap();
+    mailer.messages.lock().unwrap().clear();
+    assert!(
+        !crate::email_tokens::request_email_verification(
+            &pool,
+            &mailer,
+            "http://127.0.0.1:8091",
+            fx.user1,
+        )
+        .await
+        .unwrap()
+    );
+    let ok_verify_code = extract_six_digit_otp(&mailer.messages.lock().unwrap()[0].2);
+    crate::email_tokens::verify_email_otp(&pool, fx.user1, &ok_verify_code)
+        .await
+        .unwrap();
+
+    crate::email_tokens::insert_password_change_otp_for_test(&pool, fx.user1, "654321")
+        .await
+        .unwrap();
+    assert_eq!(
+        crate::email_tokens::reset_password_with_otp(&pool, &email1, "654321", "StrongPass#26")
+            .await
+            .unwrap_err()
+            .code(),
+        "verification_code_invalid"
+    );
+    assert_eq!(
+        crate::email_tokens::verify_email_otp(&pool, fx.user1, "654321")
+            .await
+            .unwrap_err()
+            .code(),
+        "verification_code_invalid"
+    );
+
+    // 4. `reset_otp`: 5 wrong attempts lockout, expired rejection, cross-purpose isolation,
+    //    email_version invalidation, concurrent replay race, and session + OAuth revocation.
+    mailer.messages.lock().unwrap().clear();
+    crate::email_tokens::request_password_reset(&pool, &mailer, "http://127.0.0.1:8091", &email1)
+        .await
+        .unwrap();
+    let reset_code1 = extract_six_digit_otp(&mailer.messages.lock().unwrap()[0].2);
+    let wrong_reset = if reset_code1 == "000000" {
+        "111111"
+    } else {
+        "000000"
+    };
+    assert_eq!(
+        crate::email_tokens::verify_email_otp(&pool, fx.user1, &reset_code1)
+            .await
+            .unwrap_err()
+            .code(),
+        "verification_code_invalid"
+    );
+    assert_eq!(
+        crate::email_tokens::reset_password_with_otp(&pool, &email2, &reset_code1, "StrongPass#26")
+            .await
+            .unwrap_err()
+            .code(),
+        "verification_code_invalid"
+    );
+    for _ in 0..5 {
+        let err = crate::email_tokens::reset_password_with_otp(
+            &pool,
+            &email1,
+            wrong_reset,
+            "StrongPass#26",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), "verification_code_invalid");
+    }
+    // Real code is locked out after 5 wrong guesses.
+    assert_eq!(
+        crate::email_tokens::reset_password_with_otp(&pool, &email1, &reset_code1, "StrongPass#26")
+            .await
+            .unwrap_err()
+            .code(),
+        "verification_code_invalid"
+    );
+
+    // Expired reset_otp rejected.
+    sqlx::query("DELETE FROM email_tokens WHERE user_id = $1 AND kind = 'reset_otp'")
+        .bind(fx.user1)
+        .execute(&pool)
+        .await
+        .unwrap();
+    mailer.messages.lock().unwrap().clear();
+    crate::email_tokens::request_password_reset(&pool, &mailer, "http://127.0.0.1:8091", &email1)
+        .await
+        .unwrap();
+    let exp_reset_code = extract_six_digit_otp(&mailer.messages.lock().unwrap()[0].2);
+    sqlx::query(
+        "UPDATE email_tokens SET expires_at = now() - interval '1 minute' WHERE user_id = $1 AND kind = 'reset_otp'",
+    )
+    .bind(fx.user1)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        crate::email_tokens::reset_password_with_otp(
+            &pool,
+            &email1,
+            &exp_reset_code,
+            "StrongPass#26",
+        )
+        .await
+        .unwrap_err()
+        .code(),
+        "verification_code_invalid"
+    );
+
+    // Concurrent replay race + OAuth & session revocation on `reset_otp`.
+    sqlx::query("DELETE FROM email_tokens WHERE user_id = $1 AND kind = 'reset_otp'")
+        .bind(fx.user1)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO oauth_identities (provider, provider_user_id, user_id, email)
+         VALUES ('google', 'sub-otp-race-1', $1, $2)",
+    )
+    .bind(fx.user1)
+    .bind(&email1)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut sess_tx = pool.begin().await.unwrap();
+    let old_refresh = crate::auth::create_session_in_tx(
+        &mut sess_tx,
+        "5d9fad840274762a0719b0d6974f16e50580234e0ea064759c4cc34d1ea1ec4f",
+        fx.user1,
+        0,
+        3600,
+        30,
+        true,
+        &crate::auth::SessionMetadata::default(),
+    )
+    .await
+    .unwrap();
+    sess_tx.commit().await.unwrap();
+    mailer.messages.lock().unwrap().clear();
+    crate::email_tokens::request_password_reset(&pool, &mailer, "http://127.0.0.1:8091", &email1)
+        .await
+        .unwrap();
+    let race_code = extract_six_digit_otp(&mailer.messages.lock().unwrap()[0].2);
+    let (r1, r2) = tokio::join!(
+        crate::email_tokens::reset_password_with_otp(&pool, &email1, &race_code, "RacePassA#2026"),
+        crate::email_tokens::reset_password_with_otp(&pool, &email1, &race_code, "RacePassB#2026"),
+    );
+    let ok_count = usize::from(r1.is_ok()) + usize::from(r2.is_ok());
+    assert_eq!(
+        ok_count, 1,
+        "exactly one concurrent reset_otp replay may succeed: r1={r1:?}, r2={r2:?}"
+    );
+    let oauth_left: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM oauth_identities WHERE user_id = $1")
+            .bind(fx.user1)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(oauth_left, 0, "reset_otp must clear oauth_identities");
+    let session_revoked: bool =
+        sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM user_sessions WHERE id = $1")
+            .bind(old_refresh.session_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(
+        session_revoked,
+        "reset_otp must revoke active user sessions"
+    );
+
+    // 5. HTTP checks: unauthenticated 6-digit verify_otp -> 401; reset_otp without email -> email_required_for_otp;
+    //    no-oracle identical response for missing vs wrong reset_otp.
+    let secret = "5d9fad840274762a0719b0d6974f16e50580234e0ea064759c4cc34d1ea1ec4f".to_string();
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let (hub, _) = tokio::sync::broadcast::channel(64);
+    let temp = tempfile::tempdir().unwrap();
+    let storage: std::sync::Arc<dyn crate::storage::Storage> =
+        std::sync::Arc::new(crate::storage::LocalStorage::new(temp.path().to_path_buf()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = crate::state::AppState::with_optional_redis(
+        pool.clone(),
+        None,
+        secret,
+        hub,
+        storage,
+        format!("http://{addr}"),
+        false,
+        crate::oauth::OAuthConfig::default(),
+        shutdown_rx,
+    );
+    let app = crate::api::router(state.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await;
+    });
+    let http = reqwest::Client::new();
+
+    let unauth_verify = http
+        .post(format!("http://{addr}/v1/auth/email/verify"))
+        .json(&json!({ "token": "123456" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_verify.status(), 401);
+
+    let missing_email_reset = http
+        .post(format!("http://{addr}/v1/auth/password/reset"))
+        .json(&json!({ "token": "123456", "password": "StrongPassword#26" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_email_reset.status(), 400);
+    assert_eq!(
+        missing_email_reset
+            .json::<serde_json::Value>()
+            .await
+            .unwrap()["code"],
+        "email_required_for_otp"
+    );
+
+    // No-oracle check: user2 has no active reset_otp; user1 gets a fresh reset_otp;
+    // submitting wrong OTP for both yields identical code & message.
+    sqlx::query("DELETE FROM email_tokens WHERE user_id = $1 AND kind = 'reset_otp'")
+        .bind(fx.user1)
+        .execute(&pool)
+        .await
+        .unwrap();
+    mailer.messages.lock().unwrap().clear();
+    crate::email_tokens::request_password_reset(&pool, &mailer, "http://127.0.0.1:8091", &email1)
+        .await
+        .unwrap();
+    let active_code = extract_six_digit_otp(&mailer.messages.lock().unwrap()[0].2);
+    let probe_code = if active_code == "999999" {
+        "888888"
+    } else {
+        "999999"
+    };
+    let resp_no_otp: serde_json::Value = http
+        .post(format!("http://{addr}/v1/auth/password/reset"))
+        .json(&json!({
+            "email": email2,
+            "token": probe_code,
+            "password": "StrongPassword#26",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let resp_wrong_otp: serde_json::Value = http
+        .post(format!("http://{addr}/v1/auth/password/reset"))
+        .json(&json!({
+            "email": email1,
+            "token": probe_code,
+            "password": "StrongPassword#26",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resp_no_otp["code"], resp_wrong_otp["code"]);
+    assert!(!resp_no_otp["message"].is_null());
+    assert_eq!(resp_no_otp["message"], resp_wrong_otp["message"]);
+
+    server.abort();
 }

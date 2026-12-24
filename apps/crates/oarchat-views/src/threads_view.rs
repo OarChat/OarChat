@@ -12,9 +12,10 @@ use crate::mentions_view::{
     copy_clip, format_triage_channel_label, render_sender_avatar, resolve_sender_display,
     strip_markdown_fast, triage_loading_skeleton_with_id, triage_message_preview,
 };
+use crate::message_stream::{format_edited_tooltip, render_compact_edited_tag};
 use crate::state::{
-    ActiveOverlay as Ov, ChatMessageItem, ClientStore, RailView as RV, RightPanel as RP,
-    ThreadsFilter as TF, reactive_user_avatar,
+    ActiveOverlay as Ov, ChatMessageItem, ClientStore, RailView as RV, ThreadsFilter as TF,
+    reactive_user_avatar,
 };
 use crate::{row_hover_wash, row_press_wash, with_icon_btn_feedback, with_icon_btn_feedback_store};
 use chrono::{DateTime, Datelike, Local, NaiveDate, Utc};
@@ -356,6 +357,8 @@ pub(crate) fn overlay_thread_action_sheet(store: ClientStore, root_id: Uuid) -> 
     };
     let cid = root.channel_id;
     let following = store.is_thread_followed_untracked(root_id);
+    let root_edited = root.edited;
+    let root_edited_at = root.edited_at;
     let copy_val = root.body.clone();
     let free_val = root.body;
     let follow_lbl = store.tr(if following {
@@ -364,7 +367,7 @@ pub(crate) fn overlay_thread_action_sheet(store: ClientStore, root_id: Uuid) -> 
         "settingsNotificationsThreadFollow"
     });
 
-    let spec = BottomSheetSpec::new("thread-action-sheet")
+    let mut spec = BottomSheetSpec::new("thread-action-sheet")
         .group(vec![
             SheetRow::action(
                 "thread-sheet-copy-text",
@@ -411,6 +414,9 @@ pub(crate) fn overlay_thread_action_sheet(store: ClientStore, root_id: Uuid) -> 
                 },
             ),
         ]);
+    if root_edited {
+        spec = spec.footnote(format_edited_tooltip(store, root_edited_at));
+    }
 
     oarchat_bottom_sheet_overlay(
         Some("thread-action-sheet-backdrop"),
@@ -1065,6 +1071,28 @@ fn render_thread_summary_card(
     );
     let root_sz: f32 = if mobile { 14.5 } else { T::BODY_DESKTOP };
     let root_lh: f32 = root_sz * 1.44;
+    let mut root_sender_row = ui_row(6.0).w_full().min_w(px(0.0)).flex_wrap().child(
+        tsb(
+            sender_name,
+            T::scaled(if mobile { 14.0 } else { 13.5 }, vp.text_scale),
+            P::ink(),
+        )
+        .line_height(px(T::scaled_line_height(
+            if mobile { 17.5 } else { 17.0 },
+            vp.text_scale,
+        )))
+        .min_w(px(0.0))
+        .truncate(),
+    );
+    if item.parent.edited {
+        root_sender_row = root_sender_row.child(render_compact_edited_tag(
+            store,
+            &format!("thread-edited-{rid}"),
+            item.parent.edited_at,
+            vp.text_scale,
+            vp.is_touch,
+        ));
+    }
     let root_row = view()
         .w_full()
         .flex_row()
@@ -1075,11 +1103,7 @@ fn render_thread_summary_card(
             ui_col(3.0)
                 .flex_1()
                 .min_w(px(0.0))
-                .child(
-                    tsb(sender_name, if mobile { 14.0 } else { 13.5 }, P::ink())
-                        .line_height(px(if mobile { 17.5 } else { 17.0 }))
-                        .truncate(),
-                )
+                .child(root_sender_row)
                 .child(
                     view()
                         .w_full()
@@ -1558,9 +1582,6 @@ pub fn desktop_threads_view(store: ClientStore) -> View {
             .tooltip(oarchat_tooltip(store.t("close")))
             .child(tide_icon(I::Close, 16.0, P::ink3()));
             right = right.child(close_btn);
-        }
-        if compact && vf.win_trailing_controls && store.right_panel.get() == RP::None {
-            right = right.child(view().w(px(138.0)).h(px(32.0)));
         }
 
         let bar = ui_row(if compact { 4.0 } else { 8.0 })
