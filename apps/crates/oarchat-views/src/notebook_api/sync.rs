@@ -139,7 +139,20 @@ fn apply_deleted_note_tombstones(store: ClientStore, workspace_id: Uuid, deleted
         nb.md_source_debounce_gen.with(|g| *g = g.wrapping_add(1));
         nb.md_source_dirty_note.replace(None);
     }
-    persist_offline_queue(store, workspace_id);
+    if nb.hydrated_workspace.get() == Some(workspace_id) {
+        persist_offline_queue(store, workspace_id);
+    } else if let Some(uid) = store
+        .current_user_id
+        .get_untracked()
+        .filter(|u| !u.is_nil())
+    {
+        // Unhydrated workspace: prune ONLY the deleted note IDs from the
+        // persisted queue so unrelated offline entries are never wiped (W6-03).
+        let origin = store.api_base_url.get_untracked();
+        for &nid in &del_set {
+            remove_note_from_persisted_notebook_offline_queue(uid, &origin, workspace_id, nid);
+        }
+    }
     close_overlays_targeting_notes(store, &del_set);
     if nb
         .tag_editor_note_id
@@ -199,6 +212,10 @@ fn apply_deleted_note_tombstones(store: ClientStore, workspace_id: Uuid, deleted
 pub fn handle_ws_note_deleted(store: ClientStore, workspace_id: Uuid, note_id: Uuid) {
     crate::local_cache::delete_notebook_note_async(workspace_id, note_id);
     if store.active_workspace_id.get_untracked() == workspace_id {
+        // `apply_deleted_note_tombstones` guards `persist_offline_queue` on
+        // `nb.hydrated_workspace == Some(workspace_id)` and falls back to
+        // per-note `remove_note_from_persisted_notebook_offline_queue` when
+        // unhydrated so unrelated offline queue entries are never wiped (W6-03).
         apply_deleted_note_tombstones(store, workspace_id, &[note_id]);
     } else if let Some(uid) = store
         .current_user_id
@@ -1239,7 +1256,10 @@ pub fn handle_ws_note_upserted(
     incoming_version: i64,
 ) {
     let nb = store.notebook;
-    if !has_live_session(store) || store.active_workspace_id.get_untracked() != workspace_id {
+    if !has_live_session(store)
+        || store.active_workspace_id.get_untracked() != workspace_id
+        || nb.hydrated_workspace.get() != Some(workspace_id)
+    {
         return;
     }
     if is_note_locally_dirty(nb, note_id)
@@ -1269,6 +1289,7 @@ pub fn handle_ws_note_upserted(
         };
         if store.session_generation.get_untracked() != sgen
             || store.active_workspace_id.get_untracked() != workspace_id
+            || nb.hydrated_workspace.get() != Some(workspace_id)
         {
             return;
         }
@@ -1280,11 +1301,12 @@ pub fn handle_ws_note_upserted(
         if !skipped
             && store.session_generation.get_untracked() == sgen
             && store.active_workspace_id.get_untracked() == workspace_id
+            && nb.hydrated_workspace.get() == Some(workspace_id)
         {
             nb.last_sync_seq
                 .replace(nb.last_sync_seq.get().max(latest_seq));
         }
-        if has_more {
+        if has_more && nb.hydrated_workspace.get() == Some(workspace_id) {
             let hgen = nb.hydrate_gen.get();
             continue_paginated_notebook_hydration(store, workspace_id, sgen, hgen, latest_seq);
         }
@@ -1297,7 +1319,10 @@ pub fn handle_ws_note_upserted(
 /// `last_sync_seq` so note updates are never swallowed.
 pub fn handle_ws_folders_updated(store: ClientStore, workspace_id: Uuid) {
     let nb = store.notebook;
-    if !has_live_session(store) || store.active_workspace_id.get_untracked() != workspace_id {
+    if !has_live_session(store)
+        || store.active_workspace_id.get_untracked() != workspace_id
+        || nb.hydrated_workspace.get() != Some(workspace_id)
+    {
         return;
     }
     let sgen = store.session_generation.get_untracked();
@@ -1311,6 +1336,7 @@ pub fn handle_ws_folders_updated(store: ClientStore, workspace_id: Uuid) {
         };
         if store.session_generation.get_untracked() != sgen
             || store.active_workspace_id.get_untracked() != workspace_id
+            || nb.hydrated_workspace.get() != Some(workspace_id)
         {
             return;
         }
@@ -1387,6 +1413,7 @@ pub fn handle_ws_folders_updated(store: ClientStore, workspace_id: Uuid) {
             merge_server_notes_into_store_async(store, workspace_id, sgen, delta_notes, None).await;
         if store.session_generation.get_untracked() != sgen
             || store.active_workspace_id.get_untracked() != workspace_id
+            || nb.hydrated_workspace.get() != Some(workspace_id)
         {
             return;
         }
@@ -4218,6 +4245,21 @@ fn apply_local_restore_note_from_trash(
     nb.bump_structure();
 }
 
+/// RAII guard for `nb.in_flight_trash_ops` so direct online `/trash` and
+/// `/restore` calls never race with reconnect/WS replays or leak on cancel (W6-09).
+struct TrashOpGuard {
+    nb: NotebookClientState,
+    note_id: Uuid,
+}
+
+impl Drop for TrashOpGuard {
+    fn drop(&mut self) {
+        self.nb.in_flight_trash_ops.with(|s| {
+            s.remove(&self.note_id);
+        });
+    }
+}
+
 pub fn move_note_to_trash(store: ClientStore, note_id: Uuid) {
     let nb = store.notebook;
     let Some(note) = nb.find_any_note(note_id) else {
@@ -4255,8 +4297,44 @@ pub fn move_note_to_trash(store: ClientStore, note_id: Uuid) {
         return;
     }
 
+    // Serialize online trash AFTER any pending/in-flight content PATCH so the
+    // backend (`400 notebook_trashed`) never rejects unsynced edits and
+    // `POST /trash` never overwrites local ciphertext with an older snapshot (W6-09).
+    let has_pending_content_edit = nb.save_debounce_gen.with(|m| m.contains_key(&note_id))
+        || nb.in_flight_saves.with(|m| m.contains_key(&note_id))
+        || nb.pending_resave_after_save.with(|s| s.contains(&note_id))
+        || nb.pending_offline_saves.with(|s| s.contains(&note_id));
+    if has_pending_content_edit {
+        let had_debounce = nb.save_debounce_gen.with(|m| m.remove(&note_id).is_some());
+        let save_in_flight = nb.in_flight_saves.with(|m| m.contains_key(&note_id));
+        if had_debounce && save_in_flight {
+            nb.pending_resave_after_save.with(|s| {
+                s.insert(note_id);
+            });
+        }
+        nb.pending_note_trash_ops.with(|m| {
+            m.insert(note_id, true);
+        });
+        nb.pending_offline_saves.with(|s| {
+            s.insert(note_id);
+        });
+        apply_local_move_note_to_trash(store, note_id, now, None);
+        persist_offline_queue(store, ws_id);
+        nb.sync_status.set(NotebookSyncStatus::Syncing);
+        if !save_in_flight {
+            execute_note_save(store, note_id, sgen, ws_id);
+        }
+        store.show_toast(store.tr("notebookMovedTrashToast"), OpsToastTone::Info);
+        return;
+    }
+
+    if !nb.in_flight_trash_ops.with(|s| s.insert(note_id)) {
+        return;
+    }
+    let trash_guard = TrashOpGuard { nb, note_id };
     nb.sync_status.set(NotebookSyncStatus::Syncing);
     spawn_app(async move {
+        let _trash_guard = trash_guard;
         let res = authed_request_typed::<NotebookNoteDto>(
             store,
             "POST",
@@ -4264,6 +4342,7 @@ pub fn move_note_to_trash(store: ClientStore, note_id: Uuid) {
             None,
         )
         .await;
+        drop(_trash_guard);
         if store.session_generation.get_untracked() != sgen
             || store.active_workspace_id.get_untracked() != ws_id
         {
@@ -4343,8 +4422,13 @@ pub fn restore_note_from_trash(store: ClientStore, note_id: Uuid) {
         return;
     }
 
+    if !nb.in_flight_trash_ops.with(|s| s.insert(note_id)) {
+        return;
+    }
+    let trash_guard = TrashOpGuard { nb, note_id };
     nb.sync_status.set(NotebookSyncStatus::Syncing);
     spawn_app(async move {
+        let _trash_guard = trash_guard;
         let res = authed_request_typed::<NotebookNoteDto>(
             store,
             "POST",
@@ -4352,6 +4436,7 @@ pub fn restore_note_from_trash(store: ClientStore, note_id: Uuid) {
             None,
         )
         .await;
+        drop(_trash_guard);
         if store.session_generation.get_untracked() != sgen
             || store.active_workspace_id.get_untracked() != ws_id
         {

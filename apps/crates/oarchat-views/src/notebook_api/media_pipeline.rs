@@ -1044,6 +1044,65 @@ pub(super) fn resume_pending_conflict_image_reencryptions(store: ClientStore) {
     }
 }
 
+/// Cooperatively decodes a `data:...;base64,...` URI into a zeroized byte
+/// buffer: offloads to `run_cpu_task` on native and yields `>= 3.5ms` slices
+/// every 48 KiB chunk on `--target web` while re-checking `still_valid` (W3-F8, W6-13).
+async fn decode_base64_data_uri_bytes_cooperative(
+    uri: String,
+    still_valid: impl Fn() -> bool,
+) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    let owned = zeroize::Zeroizing::new(uri);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = still_valid;
+        run_cpu_task(move || {
+            let (_, b64) = owned.split_once("base64,")?;
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD
+                .decode(b64.trim())
+                .ok()
+                .map(zeroize::Zeroizing::new)
+        })
+        .await
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let (_, b64_part) = owned.split_once("base64,")?;
+        use base64::Engine as _;
+        let trimmed = b64_part.trim();
+        let clean_bytes: zeroize::Zeroizing<Vec<u8>> =
+            zeroize::Zeroizing::new(if trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
+                trimmed
+                    .bytes()
+                    .filter(|b| !b.is_ascii_whitespace())
+                    .collect()
+            } else {
+                trimmed.as_bytes().to_vec()
+            });
+        let perf = web_sys::window().and_then(|w| w.performance());
+        let now_ms = || perf.as_ref().map_or_else(js_sys::Date::now, |p| p.now());
+        let mut slice_start = now_ms();
+        let mut raw = zeroize::Zeroizing::new(Vec::with_capacity((clean_bytes.len() / 4) * 3));
+        const CHUNK_B64_BYTES: usize = 48 * 1024;
+        for chunk in clean_bytes.chunks(CHUNK_B64_BYTES) {
+            if base64::engine::general_purpose::STANDARD
+                .decode_vec(chunk, &mut raw)
+                .is_err()
+            {
+                return None;
+            }
+            if now_ms() - slice_start >= 3.5 {
+                nsh_core::prelude::next_frame().await;
+                if !still_valid() {
+                    return None;
+                }
+                slice_start = now_ms();
+            }
+        }
+        Some(raw)
+    }
+}
+
 /// Re-encrypts and uploads independent blobs for any images cloned into a
 /// private Conflict Copy (`owner_note_id != conflict_note_id`), decoupling the
 /// conflict copy's images from the original note's AEAD AAD & blob lifecycle
@@ -1095,15 +1154,21 @@ pub(super) fn reencrypt_cloned_conflict_images_async(
     let base = store.api_base_url.get_untracked();
     spawn_app(async move {
         let _guard = guard;
+        let note_still_eligible = move || {
+            store.session_generation.get_untracked() == sgen
+                && store.active_workspace_id.get_untracked() == ws_id
+                && is_conflict_note_eligible_for_reencrypt(nb, conflict_note_id)
+        };
         for (item, orig_owner_id) in cloned_items {
-            if store.session_generation.get_untracked() != sgen
-                || store.active_workspace_id.get_untracked() != ws_id
-                || !is_conflict_note_eligible_for_reencrypt(nb, conflict_note_id)
-                || !conflict_item_still_present(nb, conflict_note_id, &item.id, item.blob_id)
-            {
+            if !note_still_eligible() {
                 return;
             }
-            // 1. Acquire decrypted original bytes (zeroized on drop, W2b-21).
+            // Single-item deletion must ONLY skip this image, never abort the
+            // remaining cloned images in the conflict copy (W6-12).
+            if !conflict_item_still_present(nb, conflict_note_id, &item.id, item.blob_id) {
+                continue;
+            }
+            // 1. Acquire decrypted original bytes (zeroized on drop, W2b-21, W6-13).
             let cached_full = nb.full_image_uris.get_untracked(&item.blob_id).or_else(|| {
                 safe_notebook_local_preview_uri(
                     store.live_mode.get_untracked(),
@@ -1113,14 +1178,16 @@ pub(super) fn reencrypt_cloned_conflict_images_async(
             });
             let orig_plain: Option<zeroize::Zeroizing<Vec<u8>>> = if let Some(uri_str) = cached_full
             {
-                let owned = zeroize::Zeroizing::new(uri_str.to_string());
-                run_cpu_task(move || {
-                    let (_, b64) = owned.split_once("base64,")?;
-                    use base64::Engine as _;
-                    base64::engine::general_purpose::STANDARD
-                        .decode(b64.trim())
-                        .ok()
-                        .map(zeroize::Zeroizing::new)
+                let item_id_c = item.id.clone();
+                let item_blob_c = item.blob_id;
+                decode_base64_data_uri_bytes_cooperative(uri_str.to_string(), move || {
+                    note_still_eligible()
+                        && conflict_item_still_present(
+                            nb,
+                            conflict_note_id,
+                            &item_id_c,
+                            item_blob_c,
+                        )
                 })
                 .await
             } else {
@@ -1157,6 +1224,12 @@ pub(super) fn reencrypt_cloned_conflict_images_async(
                     Err(_) => None,
                 }
             };
+            if !note_still_eligible() {
+                return;
+            }
+            if !conflict_item_still_present(nb, conflict_note_id, &item.id, item.blob_id) {
+                continue;
+            }
             let Some(orig_bytes) = orig_plain else {
                 continue;
             };
@@ -1201,6 +1274,7 @@ pub(super) fn reencrypt_cloned_conflict_images_async(
 
             let new_blob_id = Uuid::new_v4();
             let new_thumb_id = thumb_bytes.as_ref().map(|_| Uuid::new_v4());
+            #[cfg(not(target_arch = "wasm32"))]
             let encrypted = run_cpu_task(move || {
                 let dek = zeroize::Zeroizing::new(notebook_crypto::generate_blob_dek().ok()?);
                 let orig_ctx = BlobCryptoContext {
@@ -1228,15 +1302,66 @@ pub(super) fn reencrypt_cloned_conflict_images_async(
                 Some((orig_enc, thumb_enc))
             })
             .await;
+            #[cfg(target_arch = "wasm32")]
+            let encrypted = {
+                // Yield a frame between original and thumbnail encryption on Web
+                // to stay within the 4ms cooperative frame budget (W6-13).
+                let Ok(dek_raw) = notebook_crypto::generate_blob_dek() else {
+                    continue;
+                };
+                let dek = zeroize::Zeroizing::new(dek_raw);
+                let dek_for_orig = zeroize::Zeroizing::new(*dek);
+                let orig_enc = run_cpu_task(move || {
+                    let orig_ctx = BlobCryptoContext {
+                        workspace_id: ws_id,
+                        note_id: conflict_note_id,
+                        blob_id: new_blob_id,
+                        kind: "original",
+                    };
+                    notebook_crypto::encrypt_blob_bytes(&orig_bytes, &dek_for_orig, &orig_ctx).ok()
+                })
+                .await;
+                let Some(orig_enc) = orig_enc else {
+                    continue;
+                };
+                let thumb_enc = if let (Some(tb), Some(tid)) = (thumb_bytes, new_thumb_id) {
+                    nsh_core::prelude::next_frame().await;
+                    if !note_still_eligible() {
+                        return;
+                    }
+                    if !conflict_item_still_present(nb, conflict_note_id, &item.id, item.blob_id) {
+                        continue;
+                    }
+                    let dek_for_thumb = zeroize::Zeroizing::new(*dek);
+                    let t_res = run_cpu_task(move || {
+                        let tctx = BlobCryptoContext {
+                            workspace_id: ws_id,
+                            note_id: conflict_note_id,
+                            blob_id: tid,
+                            kind: "thumbnail",
+                        };
+                        notebook_crypto::encrypt_blob_bytes(&tb, &dek_for_thumb, &tctx)
+                            .ok()
+                            .map(|enc| (tid, enc))
+                    })
+                    .await;
+                    let Some(t_pair) = t_res else {
+                        continue;
+                    };
+                    Some(t_pair)
+                } else {
+                    None
+                };
+                Some((orig_enc, thumb_enc))
+            };
             let Some((mut orig_enc, mut thumb_enc)) = encrypted else {
                 continue;
             };
-            if store.session_generation.get_untracked() != sgen
-                || store.active_workspace_id.get_untracked() != ws_id
-                || !is_conflict_note_eligible_for_reencrypt(nb, conflict_note_id)
-                || !conflict_item_still_present(nb, conflict_note_id, &item.id, item.blob_id)
-            {
+            if !note_still_eligible() {
                 return;
+            }
+            if !conflict_item_still_present(nb, conflict_note_id, &item.id, item.blob_id) {
+                continue;
             }
             let new_size = orig_enc.ciphertext.len() as u64;
             let create_orig = CreateNotebookBlobRequest {
@@ -1305,11 +1430,7 @@ pub(super) fn reencrypt_cloned_conflict_images_async(
                     }
                 }
             }
-            if store.session_generation.get_untracked() != sgen
-                || store.active_workspace_id.get_untracked() != ws_id
-                || !is_conflict_note_eligible_for_reencrypt(nb, conflict_note_id)
-                || !conflict_item_still_present(nb, conflict_note_id, &item.id, item.blob_id)
-            {
+            if !note_still_eligible() {
                 cleanup_orphan_conflict_blobs(
                     store,
                     sgen,
@@ -1318,6 +1439,16 @@ pub(super) fn reencrypt_cloned_conflict_images_async(
                 )
                 .await;
                 return;
+            }
+            if !conflict_item_still_present(nb, conflict_note_id, &item.id, item.blob_id) {
+                cleanup_orphan_conflict_blobs(
+                    store,
+                    sgen,
+                    Some(created_orig.id),
+                    uploaded_thumb.as_ref().map(|(id, _)| *id),
+                )
+                .await;
+                continue;
             }
             let old_item_id = item.id.clone();
             let old_blob_id = item.blob_id;
@@ -1884,70 +2015,16 @@ pub fn save_notebook_image_to_device(store: ClientStore, item: NoteImageItem) {
 
     spawn_app(async move {
         let decoded: Option<(Vec<u8>, &'static str)> = if let Some(uri_str) = cached_full {
-            let owned = uri_str.to_string();
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                run_cpu_task(move || {
-                    let (_, b64) = owned.split_once("base64,")?;
-                    use base64::Engine as _;
-                    let raw = base64::engine::general_purpose::STANDARD
-                        .decode(b64.trim())
-                        .ok()?;
-                    let safe_mime = oarchat_ui::detect_safe_raster_image_mime(&raw)?;
-                    Some((raw, safe_mime))
-                })
-                .await
+            let raw =
+                decode_base64_data_uri_bytes_cooperative(uri_str.to_string(), still_authorized)
+                    .await;
+            if !still_authorized() {
+                return;
             }
-            #[cfg(target_arch = "wasm32")]
-            {
-                // Cooperatively decode Base64 in 48 KiB (4-byte-aligned) chunks
-                // on `--target web` yielding >= 3.5ms slices (W3-F8).
-                if let Some((_, b64_part)) = owned.split_once("base64,") {
-                    use base64::Engine as _;
-                    let trimmed = b64_part.trim();
-                    let clean_bytes: std::borrow::Cow<'_, [u8]> =
-                        if trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
-                            std::borrow::Cow::Owned(
-                                trimmed
-                                    .bytes()
-                                    .filter(|b| !b.is_ascii_whitespace())
-                                    .collect(),
-                            )
-                        } else {
-                            std::borrow::Cow::Borrowed(trimmed.as_bytes())
-                        };
-                    let perf = web_sys::window().and_then(|w| w.performance());
-                    let now_ms = || perf.as_ref().map_or_else(js_sys::Date::now, |p| p.now());
-                    let mut slice_start = now_ms();
-                    let mut raw = Vec::with_capacity((clean_bytes.len() / 4) * 3);
-                    let mut decode_ok = true;
-                    const CHUNK_B64_BYTES: usize = 48 * 1024;
-                    for chunk in clean_bytes.chunks(CHUNK_B64_BYTES) {
-                        if base64::engine::general_purpose::STANDARD
-                            .decode_vec(chunk, &mut raw)
-                            .is_err()
-                        {
-                            decode_ok = false;
-                            break;
-                        }
-                        if now_ms() - slice_start >= 3.5 {
-                            nsh_core::prelude::next_frame().await;
-                            if !still_authorized() {
-                                return;
-                            }
-                            slice_start = now_ms();
-                        }
-                    }
-                    if decode_ok {
-                        oarchat_ui::detect_safe_raster_image_mime(&raw)
-                            .map(|safe_mime| (raw, safe_mime))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            }
+            raw.and_then(|mut buf| {
+                let safe_mime = oarchat_ui::detect_safe_raster_image_mime(&buf)?;
+                Some((std::mem::take(&mut *buf), safe_mime))
+            })
         } else if live {
             let url = format!(
                 "{}/v1/notebooks/blobs/{fid}/content",

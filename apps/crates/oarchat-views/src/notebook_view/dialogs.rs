@@ -12,6 +12,7 @@ pub(crate) fn render_notebook_overlay(store: ClientStore, ov: &Ov) -> Option<Vie
         nb.rec_input.set(String::new());
         nb.change_pw_expanded.set(false);
         nb.pending_recovery_code.set(None);
+        nb.reset_security_dialog_state();
         store.overlay.set(None);
     };
 
@@ -190,28 +191,17 @@ pub(super) fn render_security_dialog(
     let row_px = if compact { 12.0 } else { 14.0 };
     let row_py = if touch { 11.0 } else { 10.0 };
     let privacy_open = signal(false);
-    let confirm_regen_open = signal(false);
-    let rec_copied = signal(false);
-    let confirm_uncopied_close_open = signal(false);
-    let pending_lock_after_uncopied = signal(false);
-    let last_seen_rec: Stored<Option<String>> = stored(nb.pending_recovery_code.get_untracked());
-    effect(move || {
-        let cur = nb.pending_recovery_code.get();
-        if last_seen_rec.with(|prev| *prev != cur) {
-            last_seen_rec.replace(cur);
-            rec_copied.set(false);
-        }
-    });
     let has_uncopied_rec_untracked = move || {
-        nb.pending_recovery_code.with_untracked(Option::is_some) && !rec_copied.get_untracked()
+        nb.pending_recovery_code.with_untracked(Option::is_some)
+            && !nb.security_recovery_copied.get_untracked()
     };
     let request_close = move || {
         if nb.busy.get_untracked() {
             return;
         }
         if has_uncopied_rec_untracked() {
-            pending_lock_after_uncopied.set(false);
-            confirm_uncopied_close_open.set(true);
+            nb.security_pending_lock_after_uncopied.set(false);
+            nb.security_confirm_uncopied_close_open.set(true);
         } else {
             close();
         }
@@ -603,7 +593,7 @@ pub(super) fn render_security_dialog(
             if nb.has_recovery_code.get_untracked()
                 || nb.pending_recovery_code.with_untracked(Option::is_some)
             {
-                confirm_regen_open.set(true);
+                nb.security_confirm_regen_open.set(true);
             } else {
                 notebook_api::regenerate_recovery_code(store);
             }
@@ -713,13 +703,21 @@ pub(super) fn render_security_dialog(
                     stack_controls,
                     false,
                     move || {
+                        let copied_code = copy_c.clone();
                         let write = nsh_core::element::set_clipboard_text(copy_c.clone());
                         crate::live_api::spawn_app(async move {
                             if matches!(write.await, nsh_core::element::ClipboardWrite::Failed) {
                                 store
                                     .show_toast(store.tr("toastCopyFailed"), OpsToastTone::Warning);
                             } else {
-                                rec_copied.set(true);
+                                // Store-owned signal never panics after dialog unmount (W6-01),
+                                // and verify the copied string still matches the current code
+                                // so a stale async write cannot mark a regenerated code copied.
+                                if nb.pending_recovery_code.with_untracked(|cur| {
+                                    cur.as_deref() == Some(copied_code.as_str())
+                                }) {
+                                    nb.security_recovery_copied.set(true);
+                                }
                                 store.show_toast(
                                     store.tr("notebookRecoveryCopied"),
                                     OpsToastTone::Success,
@@ -954,8 +952,8 @@ pub(super) fn render_security_dialog(
                     return;
                 }
                 if has_uncopied_rec_untracked() {
-                    pending_lock_after_uncopied.set(true);
-                    confirm_uncopied_close_open.set(true);
+                    nb.security_pending_lock_after_uncopied.set(true);
+                    nb.security_confirm_uncopied_close_open.set(true);
                 } else {
                     close();
                     notebook_api::lock_vault_now(store);
@@ -1007,30 +1005,25 @@ pub(super) fn render_security_dialog(
         Some(header_sub),
         468.0,
         vp,
-        move || !nb.busy.get() && !confirm_regen_open.get() && !confirm_uncopied_close_open.get(),
+        move || {
+            !nb.busy.get()
+                && !nb.security_confirm_regen_open.get()
+                && !nb.security_confirm_uncopied_close_open.get()
+        },
         request_close,
         body,
         Some(lock_btn.into_element()),
         done_btn,
     );
+    // `Escape` & Android hardware back route through `request_cancel_active_overlay()`
+    // in `state.rs` using the store-owned `security_*` signals (W6-01, W6-02).
     view()
         .absolute()
         .inset_0()
         .child(sec_dialog)
         .child(when(
-            move || confirm_regen_open.get(),
+            move || nb.security_confirm_regen_open.get(),
             move || {
-                on_key_with(
-                    "Escape",
-                    KeyOptions {
-                        when: nsh_core::keymap::When::Always,
-                        ..Default::default()
-                    },
-                    move |_| {
-                        confirm_regen_open.set(false);
-                        store.mark_escape_consumed();
-                    },
-                );
                 oarchat_confirm_dialog(
                     "nb-confirm-regen-recovery",
                     store.t("notebookSecurityRegenConfirmTitle"),
@@ -1039,30 +1032,18 @@ pub(super) fn render_security_dialog(
                     store.t("notebookSecurityRecoveryRegenShort"),
                     true,
                     vp,
-                    move || confirm_regen_open.set(false),
+                    move || nb.security_confirm_regen_open.set(false),
                     move || {
-                        confirm_regen_open.set(false);
-                        rec_copied.set(false);
+                        nb.security_confirm_regen_open.set(false);
+                        nb.security_recovery_copied.set(false);
                         notebook_api::regenerate_recovery_code(store);
                     },
                 )
             },
         ))
         .child(when(
-            move || confirm_uncopied_close_open.get(),
+            move || nb.security_confirm_uncopied_close_open.get(),
             move || {
-                on_key_with(
-                    "Escape",
-                    KeyOptions {
-                        when: nsh_core::keymap::When::Always,
-                        ..Default::default()
-                    },
-                    move |_| {
-                        confirm_uncopied_close_open.set(false);
-                        pending_lock_after_uncopied.set(false);
-                        store.mark_escape_consumed();
-                    },
-                );
                 oarchat_confirm_dialog(
                     "nb-confirm-uncopied-recovery",
                     store.t("notebookSecurityUncopiedCloseTitle"),
@@ -1072,13 +1053,13 @@ pub(super) fn render_security_dialog(
                     true,
                     vp,
                     move || {
-                        confirm_uncopied_close_open.set(false);
-                        pending_lock_after_uncopied.set(false);
+                        nb.security_confirm_uncopied_close_open.set(false);
+                        nb.security_pending_lock_after_uncopied.set(false);
                     },
                     move || {
-                        confirm_uncopied_close_open.set(false);
-                        let do_lock = pending_lock_after_uncopied.get_untracked();
-                        pending_lock_after_uncopied.set(false);
+                        nb.security_confirm_uncopied_close_open.set(false);
+                        let do_lock = nb.security_pending_lock_after_uncopied.get_untracked();
+                        nb.security_pending_lock_after_uncopied.set(false);
                         close();
                         if do_lock {
                             notebook_api::lock_vault_now(store);

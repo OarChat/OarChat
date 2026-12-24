@@ -1023,9 +1023,14 @@ pub(super) fn render_desktop_list_pane(store: ClientStore) -> View {
     let list_hover_gate = new_scroll_hover_gate();
     let active_locked_memo = computed(move || {
         let _rev = nb.struct_rev.get();
-        nb.visible_active_note_id()
-            .and_then(|id| nb.find_any_note(id))
-            .is_some_and(|n| n.is_locked_hidden())
+        let _nlen = nb.notes_len_memo.get();
+        nb.visible_active_note_id().is_some_and(|id| {
+            nb.notes.with_untracked(|all| {
+                all.iter()
+                    .find(|n| n.id == id)
+                    .is_some_and(DecryptedNotebookNote::is_locked_hidden)
+            })
+        })
     });
 
     let clear_search_btn = when(

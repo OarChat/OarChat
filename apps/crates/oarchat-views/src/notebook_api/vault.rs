@@ -965,6 +965,7 @@ pub fn regenerate_recovery_code(store: ClientStore) {
                         nb.error_text.set(None);
                         nb.has_recovery_code.set(updated.has_recovery_code);
                         nb.vault_dto.set(Some(updated));
+                        nb.security_recovery_copied.set(false);
                         nb.pending_recovery_code.set(Some(code_copy));
                     });
                 }
@@ -987,6 +988,7 @@ pub fn regenerate_recovery_code(store: ClientStore) {
         batch(|| {
             nb.has_recovery_code.set(true);
             nb.vault_dto.set(Some(v));
+            nb.security_recovery_copied.set(false);
             nb.pending_recovery_code.set(Some(code));
         });
     }
@@ -1012,7 +1014,10 @@ pub fn verify_and_unlock_single_note(store: ClientStore, note_id: Uuid) {
     let sgen = store.session_generation.get_untracked();
     let ws_id = store.active_workspace_id.get_untracked();
     let vgen = nb.vault_op_gen.get();
-    let ugen = nb.unlock_gen.with(|g| {
+    let ugen = nb.unlock_gen.get();
+    // Use independent `single_note_unlock_gen` so unlocking a single note
+    // NEVER bumps shared `unlock_gen` and aborts in-flight folder ops (W6-05).
+    let sugen = nb.single_note_unlock_gen.with(|g| {
         *g = g.wrapping_add(1).max(1);
         *g
     });
@@ -1025,6 +1030,7 @@ pub fn verify_and_unlock_single_note(store: ClientStore, note_id: Uuid) {
             store.session_generation.get_untracked() == sgen
                 && store.active_workspace_id.get_untracked() == ws_id
                 && nb.unlock_gen.get() == ugen
+                && nb.single_note_unlock_gen.get() == sugen
                 && nb.vault_op_gen.get() == vgen
                 && nb.secrets.with(|s| s.is_some())
         };
@@ -1073,7 +1079,8 @@ pub fn trigger_biometric_single_note_unlock(store: ClientStore, note_id: Uuid) {
     {
         let ws_id = store.active_workspace_id.get_untracked();
         let vgen = nb.vault_op_gen.get();
-        let ugen = nb.unlock_gen.with(|g| {
+        let ugen = nb.unlock_gen.get();
+        let sugen = nb.single_note_unlock_gen.with(|g| {
             *g = g.wrapping_add(1).max(1);
             *g
         });
@@ -1093,6 +1100,7 @@ pub fn trigger_biometric_single_note_unlock(store: ClientStore, note_id: Uuid) {
             if store.session_generation.get_untracked() != sgen
                 || store.active_workspace_id.get_untracked() != ws_id
                 || nb.unlock_gen.get() != ugen
+                || nb.single_note_unlock_gen.get() != sugen
                 || nb.vault_op_gen.get() != vgen
                 || nb.secrets.with(|s| s.is_none())
             {
@@ -1129,6 +1137,7 @@ pub(super) fn unlock_single_note_in_session(store: ClientStore, note_id: Uuid) {
     let ws_id = store.active_workspace_id.get_untracked();
     let vgen = nb.vault_op_gen.get();
     let ugen = nb.unlock_gen.get();
+    let sugen = nb.single_note_unlock_gen.get();
 
     if let Some(dto) = raw_dto {
         // Decrypt the single-locked note ON DEMAND from ciphertext off-thread.
@@ -1142,6 +1151,7 @@ pub(super) fn unlock_single_note_in_session(store: ClientStore, note_id: Uuid) {
             if store.session_generation.get_untracked() != sgen
                 || store.active_workspace_id.get_untracked() != ws_id
                 || nb.unlock_gen.get() != ugen
+                || nb.single_note_unlock_gen.get() != sugen
                 || nb.vault_op_gen.get() != vgen
                 || nb.secrets.with(|s| s.is_none())
             {

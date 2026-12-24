@@ -3564,6 +3564,7 @@ impl_store_inlines! {
             if vf.sidebar_as_drawer {
                 let next = !self.pad_sidebar_drawer_open.get_untracked();
                 if next {
+                    self.notebook.panel_editing.set(false);
                     self.right_panel.set(RightPanel::None);
                 }
                 self.pad_sidebar_drawer_open.set(next);
@@ -5403,10 +5404,38 @@ compact_items! {
                 }
                 ActiveOverlay::NotebookSecurity => {
                     if !self.notebook.busy.get_untracked() {
-                        self.notebook.clear_inputs();
-                        self.notebook.change_pw_expanded.set(false);
-                        self.notebook.pending_recovery_code.set(None);
-                        self.close_overlay();
+                        if self.notebook.security_confirm_regen_open.get_untracked() {
+                            self.notebook.security_confirm_regen_open.set(false);
+                        } else if self
+                            .notebook
+                            .security_confirm_uncopied_close_open
+                            .get_untracked()
+                        {
+                            batch(|| {
+                                self.notebook.security_confirm_uncopied_close_open.set(false);
+                                self.notebook
+                                    .security_pending_lock_after_uncopied
+                                    .set(false);
+                            });
+                        } else if self
+                            .notebook
+                            .pending_recovery_code
+                            .with_untracked(Option::is_some)
+                            && !self.notebook.security_recovery_copied.get_untracked()
+                        {
+                            batch(|| {
+                                self.notebook
+                                    .security_pending_lock_after_uncopied
+                                    .set(false);
+                                self.notebook.security_confirm_uncopied_close_open.set(true);
+                            });
+                        } else {
+                            self.notebook.clear_inputs();
+                            self.notebook.change_pw_expanded.set(false);
+                            self.notebook.pending_recovery_code.set(None);
+                            self.notebook.reset_security_dialog_state();
+                            self.close_overlay();
+                        }
                     }
                 }
                 ActiveOverlay::NotebookForgotPassword
@@ -5568,6 +5597,7 @@ compact_items! {
                         self.notebook.clear_inputs();
                         self.notebook.change_pw_expanded.set(false);
                         self.notebook.pending_recovery_code.set(None);
+                        self.notebook.reset_security_dialog_state();
                         self.notebook.folder_editor_error.set(None);
                     }
                     Some(
@@ -8338,6 +8368,7 @@ compact_items! {
                     #[cfg(not(target_arch = "wasm32"))]
                     self.persist_boot_snapshot();
                 }
+                self.notebook.panel_editing.set(false);
                 self.right_panel.set(RightPanel::None);
                 self.pad_sidebar_drawer_open.set(false);
                 set_defaults!(
@@ -9645,6 +9676,7 @@ compact_items! {
             self.discard_composer_attachments_and_uploads(ComposerScope::Thread);
             batch(|| {
                 self.notebook.panel_editing.set(false);
+                self.notebook.panel_editing.set(false);
                 self.right_panel.set(RightPanel::None);
                 self.pad_sidebar_drawer_open.set(false);
                 set_defaults!(
@@ -10768,6 +10800,7 @@ compact_items! {
             let scope_changed = prev_channel != channel_id || prev_mine;
             batch(|| {
                 self.workspace_menu_open.set(false);
+                self.notebook.panel_editing.set(false);
                 self.right_panel.set(RightPanel::None);
                 self.pad_sidebar_drawer_open.set(false);
                 if channel_id.is_none() {
@@ -11106,6 +11139,7 @@ compact_items! {
         pub fn open_file_in_channel(self, file: &WorkspaceFileItem) {
             batch(|| {
                 self.overlay.set(None);
+                self.notebook.panel_editing.set(false);
                 self.right_panel.set(RightPanel::None);
                 self.pad_sidebar_drawer_open.set(false);
                 self.rail_view.set(RailView::Home);

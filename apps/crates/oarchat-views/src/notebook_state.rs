@@ -348,6 +348,21 @@ pub struct NotebookClientState {
     pub lock_flushed_while_saving: Stored<HashMap<Uuid, NotebookNoteDto>>,
     pub unlock_gen: Stored<u64>,
     pub vault_op_gen: Stored<u64>,
+    /// Independent monotonic generation for single-note unlock operations so
+    /// unlocking a single note NEVER bumps shared `unlock_gen` and aborts
+    /// in-flight folder/move callbacks (W6-05).
+    pub single_note_unlock_gen: Stored<u64>,
+    /// Independent monotonic generation for full async note/folder decryption
+    /// so concurrent `reindex_all()` (which bumps `search_index.epoch`) NEVER
+    /// aborts hydration commits or page 51+ continuation (W6-10).
+    pub decrypt_gen: Stored<u64>,
+    /// Security dialog state lifted to store-owned signals so detached
+    /// clipboard callbacks never panic on disposed local signals (W6-01) and
+    /// `Escape` / Android hardware back share one state machine (W6-02).
+    pub security_recovery_copied: Signal<bool>,
+    pub security_confirm_regen_open: Signal<bool>,
+    pub security_confirm_uncopied_close_open: Signal<bool>,
+    pub security_pending_lock_after_uncopied: Signal<bool>,
     /// Tracks whether the current `nb.busy` state belongs to a workspace-scoped
     /// single-note unlock so `reset_for_workspace_switch()` clears it without
     /// clobbering an in-flight user-scoped vault operation (W3-F3).
@@ -809,6 +824,12 @@ impl NotebookClientState {
             lock_flushed_while_saving: stored(HashMap::new()),
             unlock_gen: stored(0),
             vault_op_gen: stored(0),
+            single_note_unlock_gen: stored(0),
+            decrypt_gen: stored(0),
+            security_recovery_copied: signal(false),
+            security_confirm_regen_open: signal(false),
+            security_confirm_uncopied_close_open: signal(false),
+            security_pending_lock_after_uncopied: signal(false),
             single_note_unlock_busy: stored(false),
             single_lock_gate_note_id: stored(None),
             md_preserved_assets_note_id: stored(None),
@@ -920,6 +941,15 @@ impl NotebookClientState {
                 }
             });
         }
+    }
+
+    pub fn reset_security_dialog_state(self) {
+        batch(|| {
+            self.security_recovery_copied.set(false);
+            self.security_confirm_regen_open.set(false);
+            self.security_confirm_uncopied_close_open.set(false);
+            self.security_pending_lock_after_uncopied.set(false);
+        });
     }
 
     pub fn mark_note_content_edited(self, note_id: Uuid) {
@@ -1928,6 +1958,8 @@ impl NotebookClientState {
         self.pending_note_folder_move_prev.with(|m| m.clear());
         self.unlock_gen.with(|g| *g = g.wrapping_add(1));
         self.vault_op_gen.with(|g| *g = g.wrapping_add(1));
+        self.single_note_unlock_gen.with(|g| *g = g.wrapping_add(1));
+        self.decrypt_gen.with(|g| *g = g.wrapping_add(1));
         // NOTE: `in_flight_saves` (token-guarded) and `lock_flushed_while_saving`
         // are intentionally preserved across lock/workspace-switch so in-flight
         // PATCHes remain mutually excluded on quick unlock or ws A->B->A (W2b-F1/F2).
@@ -1967,6 +1999,10 @@ impl NotebookClientState {
             self.tag_filter.set(None);
             self.quick_todo_draft.set(String::new());
             self.pending_recovery_code.set(None);
+            self.security_recovery_copied.set(false);
+            self.security_confirm_regen_open.set(false);
+            self.security_confirm_uncopied_close_open.set(false);
+            self.security_pending_lock_after_uncopied.set(false);
             self.mobile_detail_open.set(false);
             self.desktop_dir_drawer_open.set(false);
             self.mobile_folders_open.set(false);
@@ -2026,6 +2062,8 @@ impl NotebookClientState {
         self.note_folder_move_gen.with(|m| m.clear());
         self.pending_note_folder_move_prev.with(|m| m.clear());
         self.unlock_gen.with(|g| *g = g.wrapping_add(1));
+        self.single_note_unlock_gen.with(|g| *g = g.wrapping_add(1));
+        self.decrypt_gen.with(|g| *g = g.wrapping_add(1));
         // NOTE: Do NOT bump `vault_op_gen` on workspace switch: the vault is
         // user-scoped across workspaces, so bumping it here would silently
         // cancel in-flight user-level vault HTTP ops (setup/recovery/unlock/
@@ -2101,6 +2139,10 @@ impl NotebookClientState {
             self.change_pw_expanded.set(false);
             if !in_recovery_optional {
                 self.pending_recovery_code.set(None);
+                self.security_recovery_copied.set(false);
+                self.security_confirm_regen_open.set(false);
+                self.security_confirm_uncopied_close_open.set(false);
+                self.security_pending_lock_after_uncopied.set(false);
             }
             self.search_query.set(String::new());
             self.search_fts_hits.set(None);

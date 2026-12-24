@@ -1293,9 +1293,11 @@ pub fn import_markdown_text_as_note(store: ClientStore, filename: &str, md_text:
                     persist_offline_queue(store, ws_id);
                     nb.sync_status.set(NotebookSyncStatus::OfflineSaved);
                 } else {
+                    let mut updated_note = None;
                     nb.notes.update(|all| {
                         if let Some(n) = all.iter_mut().find(|n| n.id == note_id) {
                             n.folder_id = None;
+                            updated_note = Some(n.clone());
                         }
                     });
                     nb.raw_encrypted_notes.with(|all| {
@@ -1303,6 +1305,10 @@ pub fn import_markdown_text_as_note(store: ClientStore, filename: &str, md_text:
                             n.folder_id = None;
                         }
                     });
+                    nb.bump_structure();
+                    if let Some(ref updated) = updated_note {
+                        nb.index_decrypted_note_async(updated);
+                    }
                     if let Some(raw) = nb
                         .raw_encrypted_notes
                         .with(|all| all.iter().find(|n| n.id == note_id).cloned())

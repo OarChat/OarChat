@@ -931,19 +931,47 @@ pub(super) fn render_mobile_context_sheet(
                                 close();
                             },
                         ),
-                        SheetRow::action(
-                            "nb-m-blk-reorder",
-                            I::ArrowUpDown,
-                            store.tr("notebookCtxReorderBlocks"),
-                            move || {
-                                close();
-                                nb.mobile_selection.set(None);
-                                nb.mobile_editing.set(true);
-                                nb.mobile_reordering.set(true);
-                            },
-                        )
-                        .with_disabled(total <= 1),
                     ])
+                    .group({
+                        // Only expose Reorder when hosted inside the compact mobile
+                        // Notebook Detail view (the sole mount site of
+                        // `render_mobile_reorder_screen`, W6-14).
+                        let flags = store.viewport_flags_memo.get_untracked();
+                        let vp_now = store.viewport.get_untracked();
+                        let fold = store.fold_geometry.get_untracked();
+                        let pane_width = match fold.posture {
+                            oarchat_ui::FoldPosture::BookVertical { hinge_right, .. } => {
+                                (vp_now.width - hinge_right - vp_now.chrome.safe_right - 14.0)
+                                    .max(0.0)
+                            }
+                            _ => vp_now.width,
+                        };
+                        let is_compact = flags.is_compact_shell
+                            || pane_width < oarchat_ui::K_FOLDABLE_DUAL_PANE_BREAKPOINT;
+                        let can_reorder = store.rail_view.get_untracked()
+                            == crate::state::RailView::Notebook
+                            && store.right_panel.get_untracked() == crate::state::RightPanel::None
+                            && is_compact
+                            && nb.mobile_detail_open.get_untracked();
+                        if can_reorder {
+                            vec![
+                                SheetRow::action(
+                                    "nb-m-blk-reorder",
+                                    I::ArrowUpDown,
+                                    store.tr("notebookCtxReorderBlocks"),
+                                    move || {
+                                        close();
+                                        nb.mobile_selection.set(None);
+                                        nb.mobile_editing.set(true);
+                                        nb.mobile_reordering.set(true);
+                                    },
+                                )
+                                .with_disabled(total <= 1),
+                            ]
+                        } else {
+                            Vec::new()
+                        }
+                    })
                     .group(vec![SheetRow::danger(
                         "nb-m-blk-del",
                         I::Trash,

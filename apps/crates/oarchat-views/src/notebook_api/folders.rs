@@ -1347,12 +1347,17 @@ async fn sync_note_folder_http(
                     m.remove(&note_id);
                 });
                 persist_offline_queue(store, ws_id);
-                crate::local_cache::upsert_notebook_notes_async(vec![saved.clone()]);
+                // Patch ONLY `folder_id` onto the local RAM DTO before writing
+                // `local_cache` so a `PUT /folder` response never overwrites newer
+                // unsynced ciphertext or a higher `version` on disk (W6-06).
+                let mut patched_raw: Option<NotebookNoteDto> = None;
                 nb.raw_encrypted_notes.with(|all| {
                     if let Some(n) = all.iter_mut().find(|n| n.id == note_id) {
                         n.folder_id = saved.folder_id;
+                        patched_raw = Some(n.clone());
                     }
                 });
+                crate::local_cache::upsert_notebook_notes_async(vec![patched_raw.unwrap_or(saved)]);
                 finish_folder_op_and_wake(store, false);
             } else {
                 // Server committed `saved.folder_id` before the queued follow-up

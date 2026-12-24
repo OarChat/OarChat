@@ -2258,6 +2258,15 @@ async_fn_defs! {
                 }
                 q_exec! { &mut *tx, "DELETE FROM files WHERE workspace_id = $1", ws_id }?;
             }
+            // Acquire `notebook_notes` locks in deterministic `id ASC` order BEFORE
+            // `enqueue_workspace_notebook_blobs_deletion_tx` locks `notebook_blobs`
+            // so concurrent `reset_vault` / `purge_expired_trashed_notes` follow
+            // the same global lock order `notebook_notes -> notebook_blobs` (W6-08).
+            let _ = q_exec! {
+                &mut *tx,
+                "SELECT id FROM notebook_notes WHERE workspace_id = $1 ORDER BY id ASC FOR UPDATE",
+                ws_id
+            }?;
             let nb_blobs_deleted = crate::notebook::enqueue_workspace_notebook_blobs_deletion_tx(&mut tx, &[ws_id]).await?;
             if nb_blobs_deleted > 0 {
                 q_exec! { &mut *tx, "DELETE FROM notebook_blobs WHERE workspace_id = $1", ws_id }?;

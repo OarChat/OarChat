@@ -274,7 +274,36 @@ pub(super) fn persist_offline_queue(store: ClientStore, ws_id: Uuid) {
     };
     let origin = store.api_base_url.get_untracked();
     let q = snapshot_offline_queue(store.notebook);
-    save_persisted_notebook_offline_queue(uid, &origin, ws_id, &q);
+    if store.notebook.hydrated_workspace.get() == Some(ws_id) {
+        save_persisted_notebook_offline_queue(uid, &origin, ws_id, &q);
+        return;
+    }
+    // Unhydrated workspace: NEVER overwrite an unloaded persisted queue with an
+    // empty/partial in-memory snapshot; skip when empty or union-merge when
+    // non-empty so prior offline work is never lost (W6-07).
+    if q.is_empty() {
+        return;
+    }
+    let mut merged = load_persisted_notebook_offline_queue(uid, &origin, ws_id);
+    merged.pending_note_creates.extend(q.pending_note_creates);
+    merged.pending_note_saves.extend(q.pending_note_saves);
+    merged.pending_note_deletes.extend(q.pending_note_deletes);
+    for (k, v) in q.pending_note_trash_ops {
+        merged.pending_note_trash_ops.insert(k, v);
+    }
+    merged
+        .pending_folder_creates
+        .extend(q.pending_folder_creates);
+    merged
+        .pending_folder_updates
+        .extend(q.pending_folder_updates);
+    merged
+        .pending_folder_deletes
+        .extend(q.pending_folder_deletes);
+    for (k, v) in q.pending_note_folder_moves {
+        merged.pending_note_folder_moves.insert(k, v);
+    }
+    save_persisted_notebook_offline_queue(uid, &origin, ws_id, &merged);
 }
 
 pub(super) fn clear_offline_queue_for_workspace(store: ClientStore, ws_id: Uuid) {
@@ -543,6 +572,13 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
     let prev_move_gens: std::collections::HashMap<Uuid, u64> =
         nb.note_folder_move_gen.with(|m| m.clone());
     let idx = nb.search_index.with(|i| i.clone());
+    // Decouple full-decryption cancellation (`decrypt_gen`) from FTS5
+    // `search_index.epoch` so concurrent folder rename/delete `reindex_all()`
+    // never aborts hydration commits or page 51+ continuation (W6-10).
+    let dgen = nb.decrypt_gen.with(|g| {
+        *g = g.wrapping_add(1).max(1);
+        *g
+    });
     let expected_epoch = idx.bump_epoch();
     let rebuild_seq = idx.next_op_seq();
     spawn_app(async move {
@@ -550,14 +586,11 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
         let raw_folders_c = raw_folders.clone();
 
         #[cfg(not(target_arch = "wasm32"))]
-        let (decrypted, decrypted_folders) = {
+        let (decrypted, decrypted_folders, indexed_ok) = {
             let idx_c = idx.clone();
             run_cpu_task(move || {
                 let mut dec_folders = Vec::with_capacity(raw_folders_c.len());
                 for fdto in &raw_folders_c {
-                    if idx_c.current_epoch() != expected_epoch {
-                        return (Vec::new(), Vec::new());
-                    }
                     if let Ok(fp) = notebook_crypto::decrypt_folder_payload(fdto, &secrets) {
                         dec_folders.push(DecryptedNotebookFolder {
                             id: fdto.id,
@@ -585,9 +618,6 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
                 let mut dec_notes = Vec::with_capacity(raw_notes_c.len());
                 let mut index_items = Vec::with_capacity(raw_notes_c.len());
                 for dto in &raw_notes_c {
-                    if idx_c.current_epoch() != expected_epoch {
-                        return (Vec::new(), Vec::new());
-                    }
                     let unlocked = !dto.is_locked || prev_unlocked.contains(&dto.id);
                     if let Some(n) = decrypt_single_note_dto(dto, &secrets, current_uid, unlocked) {
                         if !n.is_trashed() && !n.is_locked_hidden() {
@@ -597,21 +627,20 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
                         dec_notes.push(n);
                     }
                 }
-                if !idx_c.replace_all_checked_sequenced(expected_epoch, rebuild_seq, &index_items) {
-                    return (Vec::new(), Vec::new());
-                }
+                let indexed_ok =
+                    idx_c.replace_all_checked_sequenced(expected_epoch, rebuild_seq, &index_items);
                 dec_notes.sort_by(|a, b| {
                     b.is_pinned
                         .cmp(&a.is_pinned)
                         .then_with(|| b.updated_at.cmp(&a.updated_at))
                 });
-                (dec_notes, dec_folders)
+                (dec_notes, dec_folders, indexed_ok)
             })
             .await
         };
 
         #[cfg(target_arch = "wasm32")]
-        let (decrypted, decrypted_folders) = {
+        let (decrypted, decrypted_folders, indexed_ok) = {
             let mut dec_folders = Vec::with_capacity(raw_folders_c.len());
             let mut slice_start = js_sys::Date::now();
             for fdto in &raw_folders_c {
@@ -620,7 +649,7 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
                     if store.session_generation.get_untracked() != sgen
                         || (!ws_id.is_nil() && store.active_workspace_id.get_untracked() != ws_id)
                         || nb.secrets.with(|s| s.is_none())
-                        || idx.current_epoch() != expected_epoch
+                        || nb.decrypt_gen.get() != dgen
                     {
                         return;
                     }
@@ -658,7 +687,7 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
                     if store.session_generation.get_untracked() != sgen
                         || (!ws_id.is_nil() && store.active_workspace_id.get_untracked() != ws_id)
                         || nb.secrets.with(|s| s.is_none())
-                        || idx.current_epoch() != expected_epoch
+                        || nb.decrypt_gen.get() != dgen
                     {
                         return;
                     }
@@ -675,47 +704,51 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
             }
             // Cooperatively rebuild the full-text search index in <= 3.5ms slices
             // while preserving atomic epoch cancellation and note_op_seq ordering (#9, W2b-02).
-            if !idx.begin_replace_checked_sequenced(expected_epoch, rebuild_seq) {
-                return;
-            }
-            for (nid, payload, fname) in &index_items {
-                if js_sys::Date::now() - slice_start >= 3.5 {
-                    nsh_core::prelude::next_frame().await;
-                    if store.session_generation.get_untracked() != sgen
-                        || (!ws_id.is_nil() && store.active_workspace_id.get_untracked() != ws_id)
-                        || nb.secrets.with(|s| s.is_none())
-                        || idx.current_epoch() != expected_epoch
-                    {
-                        return;
+            // If a concurrent `reindex_all()` bumped `idx.epoch`, skip finishing
+            // this stale index write and trigger a post-commit `reindex_all()` (W6-10).
+            let mut indexed_ok = idx.begin_replace_checked_sequenced(expected_epoch, rebuild_seq);
+            if indexed_ok {
+                for (nid, payload, fname) in &index_items {
+                    if js_sys::Date::now() - slice_start >= 3.5 {
+                        nsh_core::prelude::next_frame().await;
+                        if store.session_generation.get_untracked() != sgen
+                            || (!ws_id.is_nil()
+                                && store.active_workspace_id.get_untracked() != ws_id)
+                            || nb.secrets.with(|s| s.is_none())
+                            || nb.decrypt_gen.get() != dgen
+                        {
+                            return;
+                        }
+                        slice_start = js_sys::Date::now();
                     }
-                    slice_start = js_sys::Date::now();
-                }
-                if !idx.append_index_entry_checked_sequenced(
-                    expected_epoch,
-                    rebuild_seq,
-                    *nid,
-                    payload,
-                    fname.as_deref(),
-                ) {
-                    return;
+                    if !idx.append_index_entry_checked_sequenced(
+                        expected_epoch,
+                        rebuild_seq,
+                        *nid,
+                        payload,
+                        fname.as_deref(),
+                    ) {
+                        indexed_ok = false;
+                        break;
+                    }
                 }
             }
-            if !idx.finish_replace_checked(expected_epoch) {
-                return;
+            if indexed_ok {
+                indexed_ok = idx.finish_replace_checked(expected_epoch);
             }
             dec_notes.sort_by(|a, b| {
                 b.is_pinned
                     .cmp(&a.is_pinned)
                     .then_with(|| b.updated_at.cmp(&a.updated_at))
             });
-            (dec_notes, dec_folders)
+            (dec_notes, dec_folders, indexed_ok)
         };
 
         if store.session_generation.get_untracked() != sgen || nb.secrets.with(|s| s.is_none()) {
             return;
         }
         let ws_switched = !ws_id.is_nil() && store.active_workspace_id.get_untracked() != ws_id;
-        if ws_switched || idx.current_epoch() != expected_epoch {
+        if ws_switched || nb.decrypt_gen.get() != dgen {
             // If we exited early ONLY because the user switched workspaces while
             // `nb.secrets` is already installed and vault was not yet marked
             // Unlocked (and NOT in RecoveryOptional, W4a-F03), converge to
@@ -1099,6 +1132,12 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
         nb.sync_active_note_to_filtered();
         if !preserve_active_md_draft {
             nb.sync_md_source_draft_for_active();
+        }
+        if !indexed_ok || idx.current_epoch() != expected_epoch {
+            // Concurrent folder rename/delete bumped `search_index.epoch` while
+            // full decryption was running: schedule a clean reindex over the
+            // newly committed notes/folders (W6-10).
+            nb.reindex_all();
         }
         touch_auto_lock_timer(store);
         flush_pending_offline_saves(store);

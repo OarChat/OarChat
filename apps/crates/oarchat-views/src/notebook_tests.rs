@@ -5547,13 +5547,31 @@ mod cases {
                 nb.editor_mode
                     .set(crate::notebook_state::NotebookEditorMode::RichBlocks);
 
-                // 7. P2: Esc closing NotebookSecurity clears change_pw_expanded & pending_recovery_code
+                // 7. P2 + W6-02: Esc/request_cancel_active_overlay on NotebookSecurity with
+                // uncopied recovery code opens confirm instead of dropping the code; once
+                // copied, it clears change_pw_expanded & pending_recovery_code and closes.
                 nb.change_pw_expanded.set(true);
+                nb.security_recovery_copied.set(false);
                 nb.pending_recovery_code
                     .set(Some("1111-2222-3333-4444".into()));
                 store
                     .overlay
                     .set(Some(crate::state::ActiveOverlay::NotebookSecurity));
+                assert!(store.request_cancel_active_overlay());
+                assert!(
+                    nb.security_confirm_uncopied_close_open.get_untracked(),
+                    "W6-02: Esc/back with uncopied recovery code must open confirm dialog"
+                );
+                assert!(
+                    nb.pending_recovery_code.with_untracked(Option::is_some),
+                    "W6-02: uncopied recovery code must NOT be discarded on first Esc/back"
+                );
+                assert!(store.request_cancel_active_overlay());
+                assert!(
+                    !nb.security_confirm_uncopied_close_open.get_untracked(),
+                    "W6-02: second Esc/back must dismiss only the nested confirm dialog"
+                );
+                nb.security_recovery_copied.set(true);
                 assert!(store.request_cancel_active_overlay());
                 assert!(
                     !nb.change_pw_expanded.get_untracked(),
@@ -5566,6 +5584,7 @@ mod cases {
 
                 // 7b. P2: direct close_overlay() on NotebookSecurity also clears change_pw_expanded & pending_recovery_code
                 nb.change_pw_expanded.set(true);
+                nb.security_recovery_copied.set(false);
                 nb.pending_recovery_code
                     .set(Some("5555-6666-7777-8888".into()));
                 store
@@ -5579,6 +5598,12 @@ mod cases {
                 assert!(
                     nb.pending_recovery_code.with_untracked(Option::is_none),
                     "close_overlay() closing NotebookSecurity must clear pending_recovery_code"
+                );
+                assert!(
+                    !nb.security_confirm_uncopied_close_open.get_untracked()
+                        && !nb.security_confirm_regen_open.get_untracked()
+                        && !nb.security_recovery_copied.get_untracked(),
+                    "W6-02: close_overlay() must reset all NotebookSecurity confirm/copied flags"
                 );
 
                 // 7c. H5 + M1: create_encrypted_note_in_channel ignores stale channel-A scope_filter,
@@ -7500,5 +7525,332 @@ mod cases {
                 "W5-03: tablet folder sheet must switch desktop scope_filter to target folder"
             );
         }
+    }
+
+    #[test]
+    fn wave6_final_release_gate_regressions() {
+        use std::time::Duration;
+        use uuid::Uuid;
+
+        let gone = Duration::from_secs(3);
+
+        // ---- Part 1: W6-01/02 (Uncopied recovery code Escape guard + no panic on close after copy),
+        // W6-03/04/07 (Unhydrated offline queue & WS guards), W6-05 (Single-note unlock keeps
+        // shared unlock_gen intact), W6-09 (Online trash serializes behind pending debounce save),
+        // W6-10 (reindex_all does not bump decrypt_gen), W6-14 (nb-m-blk-reorder host gating),
+        // W6-16 (panel_editing reset across panel-closing paths). ----
+        #[component]
+        fn Wave6CoreAndSecurityFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("desktop_light"));
+            let nb = store.notebook;
+            let uid = Uuid::new_v4();
+            let ws_unhydrated = Uuid::new_v4();
+            let origin = "https://api.wave6.test";
+            store.current_user_id.set(Some(uid));
+            store.api_base_url.set(origin.to_string());
+
+            // 1. W6-03 / W6-04 / W6-07: Unhydrated workspace offline queue & WS guards.
+            let keep_note = Uuid::new_v4();
+            let del_note = Uuid::new_v4();
+            let mut q = crate::notebook_state::NotebookOfflineQueue::default();
+            q.pending_note_creates.insert(keep_note);
+            q.pending_note_creates.insert(del_note);
+            crate::notebook_state::save_persisted_notebook_offline_queue(
+                uid,
+                origin,
+                ws_unhydrated,
+                &q,
+            );
+            store.live_mode.set(true);
+            store.access_token.set(Some("w6-tok".to_string()));
+            store.active_workspace_id.set(ws_unhydrated);
+            nb.seed_demo_vault_and_notes(ws_unhydrated, None, uid);
+            nb.hydrated_workspace.replace(None);
+            nb.pending_offline_creates.with(|s| s.clear());
+            // WS note deleted on active-but-unhydrated workspace prunes ONLY del_note.
+            crate::notebook_api::handle_ws_note_deleted(store, ws_unhydrated, del_note);
+            let after_del = crate::notebook_state::load_persisted_notebook_offline_queue(
+                uid,
+                origin,
+                ws_unhydrated,
+            );
+            assert!(
+                after_del.pending_note_creates.contains(&keep_note)
+                    && !after_del.pending_note_creates.contains(&del_note),
+                "W6-03: WS note_deleted on unhydrated workspace must remove ONLY deleted note"
+            );
+            // W6-04: WS upserted / folders_updated on unhydrated workspace must no-op.
+            let seq_before = nb.last_sync_seq.get();
+            crate::notebook_api::handle_ws_note_upserted(store, ws_unhydrated, keep_note, 5);
+            crate::notebook_api::handle_ws_folders_updated(store, ws_unhydrated);
+            assert_eq!(nb.last_sync_seq.get(), seq_before);
+            // W6-07: offline write while unhydrated union-merges instead of wiping keep_note.
+            store.access_token.set(None);
+            let extra_fid = crate::notebook_api::create_encrypted_folder(
+                store,
+                "Offline W6".to_string(),
+                None,
+                oarchat_core::NotebookFolderColor::Tide,
+                None,
+            );
+            let after_merge = crate::notebook_state::load_persisted_notebook_offline_queue(
+                uid,
+                origin,
+                ws_unhydrated,
+            );
+            assert!(
+                after_merge.pending_note_creates.contains(&keep_note)
+                    && extra_fid
+                        .is_some_and(|fid| after_merge.pending_folder_creates.contains(&fid)),
+                "W6-07: persist_offline_queue while unhydrated must union-merge with unloaded disk queue"
+            );
+            nb.pending_folder_creates.with(|s| s.clear());
+            nb.in_flight_folder_ops.with(|m| m.clear());
+            nb.folders.set(Vec::new());
+            nb.raw_encrypted_folders.replace(Vec::new());
+            crate::notebook_state::clear_persisted_notebook_offline_queues_for_account(uid, origin);
+
+            // Seed demo notes in an unlocked workspace for remaining checks.
+            let active_ws = Uuid::new_v4();
+            store.active_workspace_id.set(active_ws);
+            nb.seed_demo_vault_and_notes(active_ws, None, uid);
+            nb.hydrated_workspace.replace(Some(active_ws));
+            let first_note = nb.notes.with_untracked(|all| all[0].id);
+
+            // 2. W6-05: Single-note unlock bumps single_note_unlock_gen, NOT shared unlock_gen.
+            store.live_mode.set(false);
+            let ugen_before = nb.unlock_gen.get();
+            let sugen_before = nb.single_note_unlock_gen.get();
+            nb.single_lock_pw_input
+                .set("OarChat-Quiet-Precision-2026".to_string());
+            crate::notebook_api::verify_and_unlock_single_note(store, first_note);
+            assert_eq!(
+                nb.unlock_gen.get(),
+                ugen_before,
+                "W6-05: single-note unlock must NOT bump shared unlock_gen used by folder ops"
+            );
+            assert!(
+                nb.single_note_unlock_gen.get() > sugen_before,
+                "W6-05: single-note unlock must bump independent single_note_unlock_gen"
+            );
+            // Cancel the spawned KDF task cleanly via single_note_unlock_gen & reset busy.
+            nb.single_note_unlock_gen.with(|g| *g = g.wrapping_add(1));
+            nb.single_note_unlock_busy.replace(false);
+            nb.busy.set(false);
+
+            // 3. W6-09: Online move_note_to_trash with pending debounce edit queues serialized
+            // PATCH -> /trash instead of firing direct POST /trash with stale ciphertext.
+            store.live_mode.set(true);
+            store.access_token.set(Some("w6-tok".to_string()));
+            store.api_base_url.set("http://127.0.0.1:1".to_string());
+            nb.save_debounce_gen.with(|m| {
+                m.insert(first_note, 42);
+            });
+            crate::notebook_api::move_note_to_trash(store, first_note);
+            assert_eq!(
+                nb.pending_note_trash_ops
+                    .with(|m| m.get(&first_note).copied()),
+                Some(true),
+                "W6-09: online trash with pending edit must register pending_note_trash_ops=true"
+            );
+            assert!(
+                nb.pending_offline_saves.with(|s| s.contains(&first_note)),
+                "W6-09: online trash with pending edit must preserve pending_offline_saves"
+            );
+            assert!(
+                !nb.save_debounce_gen.with(|m| m.contains_key(&first_note)),
+                "W6-09: online trash must cancel stale debounce timer"
+            );
+            // Bump session generation so the localhost:1 PATCH exits cleanly, then restore demo mode.
+            store.session_generation.update(|g| *g = g.wrapping_add(1));
+            store.live_mode.set(false);
+            nb.pending_note_trash_ops.with(|m| m.clear());
+            nb.pending_offline_saves.with(|s| s.clear());
+            nb.in_flight_saves.with(|m| m.clear());
+
+            // 4. W6-10: reindex_all() bumps search_index.epoch WITHOUT bumping nb.decrypt_gen.
+            let dgen_before = nb.decrypt_gen.get();
+            let ep_before = nb.search_index.with(|i| i.current_epoch());
+            nb.reindex_all();
+            assert_eq!(
+                nb.decrypt_gen.get(),
+                dgen_before,
+                "W6-10: reindex_all() must NOT invalidate independent decrypt_gen"
+            );
+            assert!(
+                nb.search_index.with(|i| i.current_epoch()) > ep_before,
+                "W6-10: reindex_all() must still advance search_index.epoch"
+            );
+
+            // 5. W6-16: panel_editing resets across channel switch, sidebar drawer, and workspace files.
+            nb.panel_editing.set(true);
+            store.right_panel.set(RightPanel::ChannelNotebook);
+            store.open_workspace_files(None);
+            assert!(
+                !nb.panel_editing.get_untracked(),
+                "W6-16: open_workspace_files must reset notebook.panel_editing"
+            );
+            nb.panel_editing.set(true);
+            store.right_panel.set(RightPanel::ChannelNotebook);
+            let ch_id = store.channels.with_untracked(|chs| chs[0].id);
+            store.select_channel(ch_id);
+            assert!(
+                !nb.panel_editing.get_untracked(),
+                "W6-16: select_channel must reset notebook.panel_editing"
+            );
+            // Drawer branch of toggle_channel_sidebar (sidebar_as_drawer = true at 760px width).
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 760.0,
+                is_touch: false,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: oarchat_ui::WindowChromeInsets::default(),
+            });
+            store.pad_sidebar_drawer_open.set(false);
+            nb.panel_editing.set(true);
+            store.right_panel.set(RightPanel::ChannelNotebook);
+            store.toggle_channel_sidebar();
+            assert!(
+                !nb.panel_editing.get_untracked(),
+                "W6-16: toggle_channel_sidebar drawer branch must reset notebook.panel_editing"
+            );
+
+            // Reset viewport & open NotebookSecurity with uncopied recovery code for W6-01/02 UI test.
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 1024.0,
+                is_touch: false,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: oarchat_ui::WindowChromeInsets::default(),
+            });
+            nb.has_recovery_code.set(true);
+            nb.security_recovery_copied.set(false);
+            nb.pending_recovery_code
+                .set(Some("W601-W602-ABCD-EFGH".to_string()));
+            store
+                .overlay
+                .set(Some(crate::state::ActiveOverlay::NotebookSecurity));
+
+            view()
+                .size_full()
+                .relative()
+                .child(crate::panels::active_overlay_layer(store))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<Wave6CoreAndSecurityFixture>());
+        cfg.viewport = Size::new(Points(1024.0), Points(760.0));
+        let mut app = Headless::start(cfg).expect("start Wave6CoreAndSecurityFixture");
+
+        app.wait_for("id:nb-security-dialog")
+            .expect("security dialog mounted");
+        app.wait_for("id:nb-sec-recovery-card")
+            .expect("uncopied recovery card mounted");
+        // W6-02: Pressing Escape directly while uncopied recovery code is shown MUST open
+        // confirmation dialog instead of closing & discarding the code.
+        app.press_key("Escape")
+            .expect("press Escape with uncopied recovery code");
+        app.wait_for("id:nb-confirm-uncopied-recovery")
+            .expect("W6-02: Escape with uncopied recovery code must open confirm dialog");
+        // Pressing Escape again dismisses ONLY the confirm dialog (zero re-open loop).
+        app.press_key("Escape")
+            .expect("press Escape to dismiss confirm dialog");
+        app.wait_for_gone("id:nb-confirm-uncopied-recovery", gone)
+            .expect("W6-02: second Escape must close only nested confirm dialog");
+        app.wait_for("id:nb-sec-recovery-card")
+            .expect("W6-02: security dialog & recovery card must stay intact");
+        // W6-01 + W6-02: Copy recovery code then press Escape -> closes cleanly with zero panic.
+        app.press("id:nb-sec-copy-rec").expect("copy recovery code");
+        app.press_key("Escape")
+            .expect("press Escape after copying recovery code");
+        app.wait_for_gone("id:nb-security-dialog", gone)
+            .expect("W6-02: Escape must close security dialog once recovery code is copied");
+
+        // ---- Part 2: W6-14 (nb-m-blk-reorder hidden in ChannelNotebook panel, shown in mobile Detail) ----
+        #[component]
+        fn Wave6ReorderHostFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("mobile_light"));
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 375.0,
+                is_touch: true,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: oarchat_ui::WindowChromeInsets::default(),
+            });
+            let nb = store.notebook;
+            let ws_id = store.active_workspace_id.get_untracked();
+            let uid = store
+                .current_user_id
+                .get_untracked()
+                .unwrap_or_else(Uuid::new_v4);
+            nb.seed_demo_vault_and_notes(ws_id, None, uid);
+            let (nid, bid) = nb.notes.with_untracked(|all| {
+                let n = all.iter().find(|n| n.payload.blocks.len() >= 2).unwrap();
+                (n.id, n.payload.blocks[0].id().to_string())
+            });
+            // Host 1: ChannelNotebook right panel on mobile -> MUST hide nb-m-blk-reorder.
+            store.rail_view.set(RailView::Home);
+            store.right_panel.set(RightPanel::ChannelNotebook);
+            nb.mobile_detail_open.set(false);
+            nb.open_context_menu(
+                crate::notebook_state::NotebookContextTarget::Block {
+                    note_id: nid,
+                    block_id: bid.clone(),
+                    selection_start: 0,
+                    selection_end: 0,
+                    selected_text: String::new(),
+                },
+                100.0,
+                200.0,
+                true,
+            );
+            let bid_detail = bid;
+            view()
+                .size_full()
+                .relative()
+                .child(crate::notebook_context_menu::render_notebook_context_menu_host(store))
+                .child(
+                    oarchat_ui::ui_pressable("w6-switch-mobile-detail", move || {
+                        nb.close_context_menu();
+                        store.rail_view.set(RailView::Notebook);
+                        store.right_panel.set(RightPanel::None);
+                        nb.mobile_detail_open.set(true);
+                        nb.open_context_menu(
+                            crate::notebook_state::NotebookContextTarget::Block {
+                                note_id: nid,
+                                block_id: bid_detail.clone(),
+                                selection_start: 0,
+                                selection_end: 0,
+                                selected_text: String::new(),
+                            },
+                            100.0,
+                            200.0,
+                            true,
+                        );
+                    })
+                    .absolute()
+                    .top(px(0.0))
+                    .right(px(0.0))
+                    .w(px(32.0))
+                    .h(px(32.0)),
+                )
+        }
+
+        let mut rcfg = EngineConfig::new(windowed_root::<Wave6ReorderHostFixture>());
+        rcfg.environment.os = nsh_core::platform::Os::Ios;
+        rcfg.viewport = Size::new(Points(375.0), Points(760.0));
+        let mut rapp = Headless::start(rcfg).expect("start Wave6ReorderHostFixture");
+        rapp.wait_for("id:nb-m-blk-insert")
+            .expect("mobile block sheet mounted in ChannelNotebook panel");
+        assert!(
+            rapp.screen()
+                .layout("id:nb-m-blk-reorder")
+                .unwrap()
+                .is_none(),
+            "W6-14: nb-m-blk-reorder must NOT render inside ChannelNotebook panel"
+        );
+        rapp.press("id:w6-switch-mobile-detail")
+            .expect("open block sheet inside compact mobile Notebook Detail");
+        rapp.wait_for("id:nb-m-blk-reorder")
+            .expect("W6-14: nb-m-blk-reorder must render inside compact mobile Notebook Detail");
     }
 }
