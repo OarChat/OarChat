@@ -12,7 +12,7 @@ import {
   buildTechArticleNode,
   wrapJsonLdGraph,
 } from '../lib/seo';
-import { SITE_LAST_MODIFIED, SITE_URL, localizePath, type Locale } from '../lib/site';
+import { SITE_URL, localizePath, type Locale } from '../lib/site';
 
 interface Props {
   locale: Locale;
@@ -61,9 +61,7 @@ const jsonLd = wrapJsonLdGraph([
   <article>
     <section class="page-hero">
       <div class="shell">
-        <div class="section-kicker hero-enter hero-enter-1">
-          {data.eyebrow} · <span class="mono" style="opacity: 0.78;">Last verified {SITE_LAST_MODIFIED}</span>
-        </div>
+        <div class="section-kicker hero-enter hero-enter-1">{data.eyebrow}</div>
         <h1 class="page-title hero-enter hero-enter-2">{data.h1}</h1>
 
         <div class="compare-hero-split hero-enter hero-enter-3">

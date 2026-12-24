@@ -13,16 +13,7 @@ export type ComparisonSlug =
   | 'zulip'
   | 'rocketchat'
   | 'discord'
-  | 'microsoft-teams'
-  | 'pumble'
-  | 'campfire';
-
-export interface ComparisonDeepDive {
-  kicker: string;
-  heading: string;
-  body: string;
-  bullets?: string[];
-}
+  | 'microsoft-teams';
 
 export interface ComparisonPageData {
   slug: ComparisonSlug;
@@ -35,7 +26,6 @@ export interface ComparisonPageData {
   rows: ComparisonRow[];
   chooseOarChat: string[];
   chooseCompetitor: string[];
-  deepDiveSections?: ComparisonDeepDive[];
   faqs: FaqItem[];
 }
 
@@ -46,104 +36,77 @@ export const COMPARISONS: Record<ComparisonSlug, Record<Locale, ComparisonPageDa
       competitorName: 'Slack',
       title: 'OarChat vs Slack (2026) — 55 MB Open-Source Alternative',
       description:
-        'Compare OarChat vs Slack (2026): 55 MB Pure Rust vs 1.24 GB Electron, no 90-day hide or 1-year free deletion, $0/seat flat pricing & 6-platform import.',
+        'Compare OarChat vs Slack: 55 MB native app vs 1.2 GB Electron, 0ms offline switching, AGPLv3 self-hosting, and flat unlimited-member pricing.',
       eyebrow: 'Comparison · OarChat vs Slack',
-      h1: 'OarChat vs Slack: Native 55 MB speed & flat pricing vs per-seat SaaS lock-in',
+      h1: 'OarChat vs Slack: Native speed & data ownership vs SaaS seat-tax',
       verdict:
-        'Choose OarChat if you want an open-source Slack alternative that uses ~55 MB RAM instead of 1.24 GB Electron, switches channels in 0ms offline, keeps 100% of your history forever (no 90-day cutoff or 1-year free deletion), and charges $0/seat ($0 AGPLv3 self-host, permanent $0 Cloud Free 5 GB, $288/yr Cloud Team, or $948/yr Cloud Business with SAML SSO). Choose Slack if your sales team depends daily on Slack Connect with external enterprises and 2,600+ closed SaaS marketplace apps.',
+        'Choose OarChat if you want a self-hosted, open-source team chat that uses ~55 MB RAM instead of 1.2 GB Electron, switches channels in 0ms offline, charges $0/seat, and keeps all engineering history in your own PostgreSQL database. Choose Slack if you rely on its 2,600+ commercial SaaS marketplace integrations and Slack Connect with external clients.',
       rows: [
         {
           dimension: 'Desktop client architecture',
-          oarchat: '100% Pure Rust NSH native (macOS 14+, Win10 1903+/11, Linux GTK 4) · ~55 MB RAM, ~180 ms cold start',
-          competitor: 'Electron (Chromium + Node.js) · 800 MB–1.5 GB RAM, ~3,200 ms cold start',
+          oarchat: '100% Pure Rust NSH native (macOS, Windows, Linux) · ~55 MB RAM',
+          competitor: 'Electron (Chromium + Node.js) · 800 MB–1.5 GB RAM',
         },
         {
           dimension: 'Channel switching & offline',
           oarchat: '0ms local SQLite WAL + FTS5 + synced drafts + durable offline outbox',
-          competitor: 'Network-dependent loading (~380 ms switch); limited offline queueing',
+          competitor: 'Network-dependent loading; limited offline queueing',
         },
         {
-          dimension: 'History retention & data ownership',
-          oarchat: 'Permanent searchable history on every tier; $0 AGPLv3 self-hosted (Rust + PG 16) or Germany/EU Cloud + R2 EU',
-          competitor: 'Closed US SaaS only; Free hides messages at 90 days and permanently deletes them after 1 year',
+          dimension: 'Data ownership & hosting',
+          oarchat: '100% self-hosted (single Rust binary + PostgreSQL + S3/R2)',
+          competitor: 'Closed SaaS cloud only; 90-day history cap on free tier',
         },
         {
           dimension: 'Pricing (50–100 person team)',
-          oarchat: 'Unlimited members · $0 AGPLv3 Self-Host · $0 Cloud Free (5 GB) · $288/yr Team · $948/yr Business (SSO included)',
-          competitor: '$4,350–$18,000/year (Pro $7.25–$8.75 / Business+ raised to $15/user/mo for bundled features & SAML SSO)',
+          oarchat: 'Unlimited members · $0 AGPLv3 Self-Host · $0 Cloud Free (5 GB) · $288/yr Team · $948/yr Business',
+          competitor: '$5,250–$18,000/year (Pro $8.75 / Business+ $15/user/mo for SSO)',
         },
         {
-          dimension: 'External clients & guests',
-          oarchat: 'Unlimited single-channel (Team) & multi-channel (Business) Magic Link guests at $0/seat',
-          competitor: 'Multi-channel guests billed as full paid seats; single-channel guest ratios capped on paid tiers',
+          dimension: 'Notification philosophy',
+          oarchat: 'Quiet by default: mentions & followed threads, Focus Mode, Later',
+          competitor: 'High-noise channel badges unless manually tuned per workspace',
         },
         {
-          dimension: 'DM privacy & workspace exports',
-          oarchat: 'Zero-Peek isolated Ops Console; exports include public/workspace channels + DMs only with unanimous export_dm_consent',
-          competitor: 'Business+ & Enterprise Grid allow Corporate Exports of private channels and DMs without per-DM consent',
-        },
-        {
-          dimension: 'Migration & portability',
-          oarchat: 'Native 6-platform lossless importer (Slack, Mattermost, Zulip, Rocket.Chat, Discord, OarChat) + 1-click ZIP export',
-          competitor: 'Restrictive self-service export on Free/Pro; no self-hosted escape path',
+          dimension: 'Files, search & integrations',
+          oarchat: 'Built-in Files Center, PostgreSQL full-text search & Incoming Webhooks',
+          competitor: 'Cloud file storage + extensive third-party commercial app directory',
         },
       ],
       chooseOarChat: [
-        'Your team wants to leave behind 1.2 GB Electron RAM drain, hot MacBooks, and 90-day/1-year free history loss.',
-        'You have 15–500+ employees, contractors, or client guests and refuse to pay $5,000–$18,000+/yr in per-seat & SSO bills.',
-        'You want EU GDPR sovereignty (Germany/EU hosting + R2 EU or $0 AGPLv3 self-hosting) and a Zero-Peek privacy boundary.',
+        'You are an engineering or product team tired of Electron RAM drain and notification fatigue.',
+        'You need full data sovereignty, compliance, or unlimited searchable history without paying per-seat SaaS fees.',
+        'You want fast native desktop + mobile apps, clean 1-level threads, and lightweight CI/GitHub webhooks.',
       ],
       chooseCompetitor: [
-        'Your revenue and customer-success teams rely daily on Slack Connect shared channels across external companies.',
-        'Your workflow depends on closed-source commercial Slack App Directory bots that cannot be replaced with standard webhooks or official integrations.',
-      ],
-      deepDiveSections: [
-        {
-          kicker: '2026 PRICING & RETENTION TRAPS',
-          heading: 'Three hidden costs pushing teams off Slack in 2026',
-          body: 'Slack’s headline per-user price rarely reflects what growing teams actually pay at renewal. Three structural policies quietly multiply annual spend:',
-          bullets: [
-            '90-day visibility wall + 1-year permanent deletion on Free: Slack Free hides history after 90 days and permanently deletes messages and files after 1 year, making free workspaces unsafe for long-term company records.',
-            'Business+ $15/user/mo bundled price hike & SSO Tax: Needing Okta, Entra ID, or Google SAML SSO forces every single active user onto Business+, turning a 100-person chat bill into $15,000–$18,000/yr.',
-            'Multi-channel guest seat trap: Adding an agency, client stakeholder, or contractor to more than one channel converts them into a full billable seat. OarChat includes unlimited members and Magic Link guests at one flat workspace rate.',
-          ],
-        },
-        {
-          kicker: 'MIGRATION & PRIVACY BOUNDARY',
-          heading: 'Zero-Peek DM privacy + 6-platform lossless migration',
-          body: 'Moving off Slack does not mean starting with empty channels, and it should never require trusting a vendor admin panel with private employee chats.',
-          bullets: [
-            '6-platform lossless importer: Import Slack ZIP exports (plus Mattermost, Zulip, Rocket.Chat, DiscordChatExporter, and OarChat archives) via Workspace Settings UI or CLI while preserving channels, 1-level threads, timestamps, reactions, and files.',
-            'Zero-Peek unanimous-consent exports: OarChat’s isolated Pure Rust Ops Console cannot query private DM or draft bodies, and workspace ZIP exports include DMs only when every participant grants explicit export_dm_consent.',
-            'Zero AI training commitment: OarChat never trains AI models on customer messages, files, or workspace metadata.',
-          ],
-        },
+        'Your sales or customer-success teams heavily depend on Slack Connect with external organizations.',
+        'You require turnkey commercial integrations from the Slack App Directory with zero self-hosting.',
       ],
       faqs: [
         {
-          question: 'Why is Slack so expensive compared to OarChat in 2026?',
+          question: 'Is OarChat really faster than Slack on macOS and Windows?',
           answer:
-            'Slack charges every active employee and multi-channel guest $7.25–$8.75/user/mo on Pro and up to $15/user/mo on Business+ for SAML SSO, totaling $5,250 to $18,000/yr for 50–100 people. Because OarChat’s single-binary Rust server and local-first SQLite clients run efficiently, we charge flat workspace rates ($0 AGPLv3 self-hosted, permanent $0 Cloud Free 5 GB, $288/yr Cloud Team, $948/yr Cloud Business with unlimited SSO/SCIM).',
+            'Yes. OarChat compiles to 100% Pure Rust native binaries via Native Shell (AppKit on macOS, Win32/Direct2D on Windows, GTK 4 on Linux) and reads recent messages directly from embedded SQLite WAL + FTS5, resulting in 0ms channel switching and ~55 MB desktop RAM compared to Slack’s Electron shell.',
         },
         {
-          question: 'Does Slack delete free messages after 90 days or 1 year?',
+          question: 'How much money can a 50-person team save switching from Slack to OarChat?',
           answer:
-            'On Slack Free, messages and files older than 90 days are hidden from view and search, and Slack permanently deletes them after 1 year. Every OarChat tier (including $0 AGPLv3 Self-Hosted and permanent $0 Cloud Free 5 GB) keeps 100% of history searchable forever.',
+            'At Slack Pro ($8.75/user/month), a 50-person team spends $5,250 per year. OarChat Cloud Team costs a flat $288/yr ($24/mo; Founding 100 lock $199/yr), saving 95%—and AGPLv3 self-hosting on a $14–$32/mo European VPS costs roughly $168–$384/yr.',
         },
         {
-          question: 'Is OarChat really faster than Slack on macOS, Windows, and Linux?',
+          question: 'What happens to our messages after 90 days on Slack Free vs OarChat?',
           answer:
-            'Yes. OarChat compiles to 100% Pure Rust native binaries via longbridge/nsh (AppKit on macOS 14+, Win32/Direct2D on Windows 10 1903+/11, GTK 4.14+ on Linux) sharing 92%+ code across 6 targets, with ~55 MB idle RAM, ~180 ms cold start, and 0 ms local SQLite WAL + FTS5 channel switching.',
+            'On Slack’s free plan, messages and files older than 90 days are hidden behind a paywall—forcing you to pay per seat just to search last quarter’s decisions. Every OarChat tier (AGPLv3 Self-Hosted $0, permanent Cloud Free 5 GB, Cloud Team, and Cloud Business) keeps 100% of your message and file history searchable forever.',
         },
         {
-          question: 'Can we invite clients and freelancers to OarChat without paying per seat?',
+          question: 'Can we invite clients and freelancers to OarChat without paying per person?',
           answer:
-            'Yes. Unlike Slack, where multi-channel guests bill as full seats, OarChat charges $0/seat. Cloud Team includes unlimited single-channel Magic Link guests, Cloud Business adds unlimited multi-channel unbranded guests, and AGPLv3 Self-Hosted has zero seat caps.',
+            'Yes. Unlike Slack—where multi-channel guests quickly turn into paid seats—OarChat never charges per user. You can invite employees, contractors, agencies, and clients into channels at $0/seat.',
         },
         {
           question: 'Can my boss or workspace admin see my private DMs on Slack vs OarChat?',
           answer:
-            'On Slack Business+ and Enterprise Grid, workspace owners can run Corporate Exports covering private DMs and private channels. OarChat’s isolated Zero-Peek Ops Console has no API to read private DMs or unsent drafts, and workspace ZIP exports include DMs only when all participants grant unanimous export_dm_consent.',
+            'On Slack Business+ and Enterprise Grid, workspace owners can request Corporate Exports that expose private DMs and private channels. OarChat separates governance from snooping: its isolated Zero-Peek Admin Console lets operators manage billing, SSO, and security without any API ability to read private DM or draft bodies.',
         },
       ],
     },
@@ -231,96 +194,59 @@ export const COMPARISONS: Record<ComparisonSlug, Record<Locale, ComparisonPageDa
     en: {
       slug: 'mattermost',
       competitorName: 'Mattermost',
-      title: 'OarChat vs Mattermost (2026) — Pricing, v11 & Speed',
+      title: 'OarChat vs Mattermost (2026) — 55 MB Pure Rust Chat',
       description:
-        'Compare Mattermost vs OarChat & Slack (2026): escape Mattermost v11 10k-message & 250-user caps, OIDC paywalls & 680 MB Electron with 55 MB AGPLv3 Rust.',
-      eyebrow: 'Comparison · OarChat vs Mattermost (v11 & Pricing)',
-      h1: 'OarChat vs Mattermost (2026): Pure Rust AGPLv3 without v11 caps or per-seat pricing',
+        'Compare OarChat vs Mattermost: 55 MB native clients vs Electron wrapper, 0ms instant offline switching, simpler ops, and zero SSO paywalls.',
+      eyebrow: 'Comparison · OarChat vs Mattermost',
+      h1: 'OarChat vs Mattermost: Local-first native craft vs enterprise web wrapper',
       verdict:
-        'Comparing Mattermost vs Slack and OarChat after Mattermost v11 (Oct 2025)? Mattermost tightened its free tiers, introducing a 10,000-message cap on Entry and a 250 active-user limit on Team Edition while keeping OIDC/SAML SSO behind $10+/user/mo Enterprise pricing and a ~680 MB Electron desktop wrapper. Choose OarChat for AGPLv3 $0 self-hosting with zero message or seat caps, 55 MB Pure Rust native clients (0ms offline switching), 1-line install.sh / Railway / Coolify deployment, 1,500 free/mo ID-Only mobile push relay alerts, and native Mattermost ZIP import. Choose Mattermost if your defense or enterprise org requires legacy AD/LDAP compliance modules and existing Mattermost Go plugins.',
+        'Both OarChat and Mattermost are open-source and self-hostable. Choose OarChat for a dramatically lighter, faster 100% Pure Rust native experience (~55 MB RAM, 0ms offline switching), simpler Rust/Axum operations, and calm focus workflows without enterprise paywalls. Choose Mattermost if you need legacy enterprise compliance plugins like AD/LDAP playbooks and existing Mattermost Go plugins.',
       rows: [
         {
-          dimension: 'Free self-hosted limits (2026)',
-          oarchat: 'AGPLv3 $0 forever · Unlimited messages, unlimited active users, zero artificial cutoffs',
-          competitor: 'Mattermost v11 (Oct 2025): Entry capped at 10,000 messages; Team Edition capped at 250 active users',
-        },
-        {
-          dimension: 'Mattermost pricing vs OarChat (100 seats + SSO)',
-          oarchat: '$0 AGPLv3 Self-Host (SSO/SCIM included) or flat $948/yr Cloud Business ($288/yr Cloud Team)',
-          competitor: '$10+/user/mo Enterprise ($12,000+/yr per seat for SAML/OIDC SSO & enterprise controls)',
-        },
-        {
           dimension: 'Desktop & mobile clients',
-          oarchat: 'Unified 100% Pure Rust NSH across 6 platforms (~55 MB desktop RAM, 92%+ shared code)',
-          competitor: 'Electron desktop wrapper (~680 MB RAM) + React Native mobile app',
+          oarchat: 'Unified 100% Pure Rust NSH across 6 platforms (~55 MB desktop)',
+          competitor: 'Electron desktop wrapper + React Native mobile app',
         },
         {
           dimension: 'Local-first & offline sync',
-          oarchat: 'True local SQLite WAL + FTS5 + monotonic seq delta sync + durable offline outbox (0 ms switch)',
-          competitor: 'Server-first web architecture (~240 ms channel switch; reload spinners on reconnect)',
+          oarchat: 'True local SQLite WAL + FTS5 + monotonic seq delta sync + outbox',
+          competitor: 'Server-first web architecture; reload spinners on reconnect',
         },
         {
-          dimension: 'Deployment & mobile push relay',
-          oarchat: '1-line install.sh (Caddy Auto-HTTPS / CF Tunnel), Railway & Coolify; 1,500 free/mo ID-Only push relay (opt. $9/mo for 500k/mo)',
-          competitor: 'Go server + PostgreSQL; free push proxy rate-limited, full mobile security gated to paid plans',
+          dimension: 'Backend stack & footprint',
+          oarchat: 'Single Rust/Axum binary + PostgreSQL 16 (+ optional Redis)',
+          competitor: 'Go server + PostgreSQL; heavier memory & enterprise feature tiers',
         },
         {
-          dimension: 'Migration path',
-          oarchat: 'Built-in native Mattermost importer (--import-mattermost & Settings UI) + Slack/Zulip/Rocket.Chat/Discord',
-          competitor: 'Requires mmctl export tooling; moving off Enterprise locks compliance formats',
+          dimension: 'UI craft & noise control',
+          oarchat: 'Calm, distraction-free light/dark UI with Focus Mode & Later queue built-in',
+          competitor: 'Traditional Slack-clone layout with dense enterprise chrome',
+        },
+        {
+          dimension: 'OIDC / SAML SSO & pricing',
+          oarchat: 'Flat Business rate (Zero per-seat SSO tax): $948/yr Cloud Business ($0 AGPLv3 Self-Host)',
+          competitor: 'SAML/AD SSO locked behind $10+/user/mo Enterprise tiers',
         },
       ],
       chooseOarChat: [
-        'You hit Mattermost v11’s 10,000-message Entry cap, 250-user Team Edition limit, or OIDC/SAML SSO paywall.',
-        'You want a self-hosted Slack alternative that feels like a native macOS/Windows/Linux/iOS/Android app (~55 MB RAM) instead of a 680 MB Electron tab.',
-        'You want 1-command self-hosting (install.sh, Railway, Coolify), built-in ID-Only mobile push (1,500 free/mo; $9/mo 500k pack), and native Mattermost ZIP import.',
+        'You want a self-hosted Slack alternative that feels like a native macOS/iOS app—not a browser tab in Electron.',
+        'You value zero-latency offline reading, quiet focus workflows, and minimal server maintenance.',
+        'You want Files Center, full-text search, Prometheus metrics, and S3/R2 support without enterprise license tiers.',
       ],
       chooseCompetitor: [
-        'Your enterprise or public-sector org is already standardized on Mattermost Enterprise Incident Playbooks and legacy AD/LDAP modules.',
-        'You maintain custom Go server plugins built exclusively for the Mattermost plugin API.',
-      ],
-      deepDiveSections: [
-        {
-          kicker: 'MATTERMOST V11 CHANGES (OCT 2025)',
-          heading: 'Why teams are evaluating Mattermost alternatives in 2026',
-          body: 'For years, Mattermost was the default open-source answer to “Mattermost vs Slack.” That calculus shifted sharply with Mattermost v11 and its licensing changes:',
-          bullets: [
-            'Hard message & active-user ceilings: Mattermost v11 introduced a 10,000-message ceiling on Entry deployments and capped open-source Team Edition at 250 active users, pushing growing engineering teams into per-seat Enterprise contracts.',
-            'OIDC & SAML SSO paywall: Connecting Okta, Entra ID, Keycloak, or Google Workspace SSO remains locked behind per-seat Mattermost Enterprise tiers ($10+/user/mo, or $12,000+/yr for 100 people).',
-            'OarChat keeps self-hosting genuinely uncapped under AGPL-3.0-only: unlimited users, unlimited searchable PostgreSQL 16 history, built-in OIDC/SAML/SCIM on self-hosted ($0) or flat $948/yr on Cloud Business.',
-          ],
-        },
-        {
-          kicker: 'OPS & NATIVE MIGRATION',
-          heading: '2-container Rust deployment + native Mattermost archive import',
-          body: 'Switching from Mattermost to OarChat takes one afternoon, without compiling custom mobile apps or rewriting your infrastructure:',
-          bullets: [
-            '3 fast deploy paths: run curl -fsSL https://oarchat.com/install.sh | sh (auto-HTTPS Caddy or zero-port Cloudflare Tunnel), click Deploy on Railway, or point Coolify at /deploy/coolify/docker-compose.yml.',
-            'Built-in ID-Only mobile push: AGPLv3 self-hosted instances get free VAPID Web Push, Android UnifiedPush, and 1,500 free monthly official ID-Only mobile push relay alerts (expandable to 500k/mo for $9/mo flat, never per seat).',
-            'Direct Mattermost import: Export your Mattermost archive and run oarchat-server --import-mattermost (or upload in Workspace Settings) to bring over teams, channels, threads, and attachments cleanly.',
-          ],
-        },
+        'You require Mattermost Enterprise Edition features such as legacy SAML/AD compliance modules and Incident Playbooks.',
+        'Your organization already runs custom Mattermost Go plugins.',
       ],
       faqs: [
         {
-          question: 'Is Mattermost still open source in 2026?',
+          question: 'Why choose OarChat over Mattermost for a self-hosted engineering team?',
           answer:
-            'Mattermost maintains an open-source Team Edition repository, but Mattermost v11 (October 2025) tightened free usage with a 10,000-message cap on Entry and a 250 active-user cap on Team Edition while reserving OIDC/SAML SSO, compliance, and scale controls for per-seat Enterprise licensing. OarChat is AGPL-3.0-only with zero message or user limits forever.',
+            'Mattermost’s desktop client is an Electron wrapper around its web app and remains server-first. OarChat is built local-first from day one with 100% Pure Rust native NSH clients (~55 MB RAM), 0ms channel switching, and a single Rust/Axum binary.',
         },
         {
-          question: 'Is there a free version of Mattermost without message or user caps, or a better alternative?',
+          question: 'Does OarChat gate core features behind per-seat Enterprise licenses like Mattermost?',
           answer:
-            'Once a free Mattermost workspace crosses v11 limits or requires SSO, you must upgrade to per-seat Enterprise pricing ($10+/user/mo). OarChat Self-Hosted (AGPLv3) is $0 forever with unlimited users, unlimited history, ~55 MB Pure Rust native apps, and 1,500 free/mo ID-Only mobile push alerts.',
-        },
-        {
-          question: 'Mattermost vs Slack vs OarChat: which costs less for a 50–100 person team?',
-          answer:
-            'For 100 people needing SAML SSO, Slack Business+ costs $15,000–$18,000/yr and Mattermost Enterprise starts around $12,000+/yr. OarChat Cloud Business costs a flat $948/yr ($79/mo) for unlimited members, and AGPLv3 Self-Hosted costs $0 in license fees (running cleanly on a $14–$32/mo European VPS).',
-        },
-        {
-          question: 'Can we migrate existing channels and messages from Mattermost to OarChat?',
-          answer:
-            'Yes. OarChat includes a native Mattermost archive importer (available both in Workspace Settings UI and via CLI: oarchat-server --import-mattermost) that preserves channels, threads, timestamps, and files.',
+            'No. OarChat Self-Hosted (AGPLv3) ships all six native clients, Files Center, full-text PostgreSQL search, Prometheus metrics, S3/R2 storage, webhooks, and 1,500 free/mo push relay alerts for $0 forever (optional $9/mo Push Relay Pack for 500k/mo). Official Cloud starts with permanent $0 Cloud Free (5 GB) and flat Team ($288/yr) / Business ($948/yr)—never per user.',
         },
       ],
     },
@@ -388,23 +314,23 @@ export const COMPARISONS: Record<ComparisonSlug, Record<Locale, ComparisonPageDa
     en: {
       slug: 'zulip',
       competitorName: 'Zulip',
-      title: 'OarChat vs Zulip (2026) — 55 MB Rust vs 6-App Stack',
+      title: 'OarChat vs Zulip (2026) — 55 MB Native Rust vs Electron',
       description:
-        'Compare OarChat vs Zulip: 55 MB Pure Rust vs 590 MB Electron, 2-container Rust+PG vs 6-app Python stack, native Zulip import & calm async threads.',
+        'Compare OarChat vs Zulip: 55 MB Pure Rust native clients vs 590 MB Electron, single Rust binary vs Python/RabbitMQ stack, and flat unlimited-member pricing.',
       eyebrow: 'Comparison · OarChat vs Zulip',
-      h1: 'OarChat vs Zulip: Native 55 MB speed & 2 containers vs 6-service Python stack',
+      h1: 'OarChat vs Zulip: Native 55 MB speed & 1 binary vs Python/RabbitMQ stack',
       verdict:
-        'Both OarChat and Zulip focus on calm, structured communication, making both popular choices for teams leaving Slack or Twist (shutting down March 1, 2027). Choose OarChat if you want 55 MB Pure Rust native apps (vs 590 MB Electron), a 2-container Rust + PostgreSQL 16 stack instead of Python/Django/RabbitMQ/Memcached, familiar zero-training channels with 1-level threads & Later queue, native Zulip archive import, and flat $0/$288/$948 pricing. Choose Zulip if your open-source community strongly prefers mandatory email-style topic headers on every single message.',
+        'Both OarChat and Zulip excel at calm, structured engineering communication. Choose OarChat if you want 55 MB Pure Rust native desktop/mobile apps (vs 590 MB Electron), a 2-container Rust + PostgreSQL stack instead of Python/Django/RabbitMQ/Memcached, and $0 AGPLv3 self-hosting / $0 Cloud Free (5 GB) / flat $288–$948/yr Cloud. Choose Zulip if your community strongly prefers email-style mandatory topic names on every single message.',
       rows: [
         {
           dimension: 'Desktop client & idle RAM',
-          oarchat: '100% Pure Rust (longbridge/nsh) · ~55 MB RAM, ~180 ms cold start',
-          competitor: 'Electron wrapper around web UI · ~590 MB RAM, ~1,900 ms cold start',
+          oarchat: '100% Pure Rust (longbridge/nsh) · ~55 MB RAM',
+          competitor: 'Electron wrapper around web UI · ~590 MB RAM',
         },
         {
           dimension: 'Self-hosted stack',
-          oarchat: '2 containers: single Rust/Axum binary + PostgreSQL 16 (+ optional Redis)',
-          competitor: '6 services: Python/Django + PostgreSQL + RabbitMQ + Redis + Memcached + Tornado',
+          oarchat: 'Single Rust/Axum binary + PostgreSQL 16 (+ optional Redis)',
+          competitor: 'Python / Django + PostgreSQL + RabbitMQ + Redis + Memcached + Tornado',
         },
         {
           dimension: 'Channel switching & offline',
@@ -412,57 +338,40 @@ export const COMPARISONS: Record<ComparisonSlug, Record<Locale, ComparisonPageDa
           competitor: 'Server-first web architecture (~190ms switch)',
         },
         {
-          dimension: 'Calm async UX (post-Twist 2027)',
-          oarchat: 'Familiar channels + docked 1-level threads + Later queue + Focus Mode + Quiet Hours',
-          competitor: 'Mandatory stream + topic hierarchy (steeper friction for non-engineering staff)',
+          dimension: 'Thread & focus ergonomics',
+          oarchat: 'Familiar channels + docked 1-level threads + Later queue + Focus Mode',
+          competitor: 'Mandatory stream + topic hierarchy (steeper learning curve for non-devs)',
         },
         {
           dimension: 'Cloud pricing (100 people)',
-          oarchat: 'Flat $288/yr Team ($24/mo) or $948/yr Business ($79/mo) for unlimited seats',
+          oarchat: 'Flat $288/yr Team ($24/mo) or $948/yr Business ($79/mo) — unlimited seats',
           competitor: '$6.67–$8/user/mo ($8,000–$9,600/year per-seat cloud pricing)',
         },
         {
-          dimension: 'Migration & self-hosted mobile push',
-          oarchat: 'Native Zulip importer (--import-zulip) + 1,500/mo free ID-Only push relay (opt. $9/mo for 500k/mo)',
-          competitor: 'Push gateway free tier capped; paid gateway scales per user',
+          dimension: 'Self-hosted mobile push',
+          oarchat: '1,500/mo free ID-Only relay (AGPLv3) · Optional $9/mo pack (500k/mo)',
+          competitor: 'Push gateway free tier capped; paid plans scale per user',
         },
       ],
       chooseOarChat: [
-        'You are migrating from Slack or Twist (shutting down March 1, 2027; data deleted May 1, 2027) and want calm async workflows without forcing every quick reply into a named topic.',
-        'You want 2 containers (Rust binary + PostgreSQL 16) via install.sh, Railway, or Coolify instead of maintaining RabbitMQ, Memcached, Tornado, and Django.',
-        'You want 55 MB native speed, native Zulip archive import, and flat $0/$288/$948 pricing instead of $6.67–$8/user/mo seat fees.',
+        'You want a familiar Slack-grade workflow that product, design, and engineering adopt on day one without mandatory topic-naming friction.',
+        'You want 2 containers (Rust binary + PostgreSQL 16) instead of maintaining RabbitMQ, Memcached, Tornado, and Django workers.',
+        'You want 55 MB native speed and $0 self-hosting / $0 Cloud Free (5 GB) / $288/yr Cloud Team instead of $6.67–$8/user/mo seat fees.',
       ],
       chooseCompetitor: [
         'You run a large asynchronous open-source community (like Rust or Lean) that loves mandatory email-style topic headers on every message.',
         'Your team is already comfortable operating Zulip’s multi-service Python/RabbitMQ stack.',
       ],
-      deepDiveSections: [
-        {
-          kicker: 'CALM ASYNC WITHOUT TOPIC FRICTION',
-          heading: 'Leaving Twist (2027 sunset) or noisy Slack? Structured calm vs mandatory topics',
-          body: 'With Doist retiring Twist on March 1, 2027 (with final workspace data deletion on May 1, 2027), calm-first remote teams are weighing Zulip against OarChat. Both eliminate chat chaos, but with very different daily ergonomics:',
-          bullets: [
-            'Zero-training adoption across departments: Zulip forces designers, marketers, and clients to pick or rename a topic header before posting. OarChat pairs familiar Slack-grade channels with docked 1-level threads, mention-only defaults, Quiet Hours, Focus Mode, and a built-in Later queue.',
-            'Fraction of the ops burden: Running Zulip self-hosted requires tuning 6 backend components (Django, Tornado, RabbitMQ, Redis, Memcached, PostgreSQL). OarChat ships as 2 containers: one compiled Rust binary plus PostgreSQL 16.',
-            'Native Zulip migration included: Moving an existing Zulip org to OarChat preserves streams, topics-as-threads, and attachments via oarchat-server --import-zulip or Workspace Settings.',
-          ],
-        },
-      ],
       faqs: [
         {
           question: 'Why is OarChat easier to self-host than Zulip?',
           answer:
-            'Zulip runs a 6-component stack requiring Django, Tornado, RabbitMQ, Redis, Memcached, and PostgreSQL, typically needing 4+ GB RAM just to idle. OarChat compiles into a single Rust binary backed by PostgreSQL 16, deploying in 1 command on a $14–$32/mo European VPS.',
+            'Zulip runs a multi-component stack requiring Django, Tornado, RabbitMQ, Redis, Memcached, and PostgreSQL—typically needing 4+ GB RAM just to boot. OarChat compiles into one single Rust binary backed by PostgreSQL 16, running cleanly on a $15/mo VPS.',
         },
         {
           question: 'How does OarChat prevent noisy channels without Zulip’s mandatory topics?',
           answer:
-            'OarChat keeps main channels calm using docked 1-level threads, quote replies, a built-in Later queue, mention-only notification defaults, Quiet Hours, and Focus Mode. Teams get Twist and Zulip-level calm without forcing every quick message into a named topic.',
-        },
-        {
-          question: 'Can we import our existing Zulip export archive into OarChat?',
-          answer:
-            'Yes. OarChat ships a built-in Zulip importer (Settings UI or CLI --import-zulip) alongside native importers for Slack, Mattermost, Rocket.Chat, DiscordChatExporter, and OarChat archives.',
+            'OarChat keeps main channels calm using docked 1-level threads, quote replies, a built-in Later queue, mention-only notification defaults, and Focus Mode—giving teams async clarity without forcing every casual message into a named topic.',
         },
       ],
     },
@@ -535,33 +444,33 @@ export const COMPARISONS: Record<ComparisonSlug, Record<Locale, ComparisonPageDa
     en: {
       slug: 'rocketchat',
       competitorName: 'Rocket.Chat',
-      title: 'OarChat vs Rocket.Chat (2026) — Unlimited Rust vs Mongo',
+      title: 'OarChat vs Rocket.Chat (2026) — Pure Rust vs MongoDB',
       description:
-        'Compare OarChat vs Rocket.Chat (2026): AGPLv3 unlimited seats vs 50-user Starter / 100-concurrent Community caps, 55 MB Rust & PostgreSQL 16 vs MongoDB.',
+        'Compare OarChat vs Rocket.Chat: AGPLv3 unlimited seats vs Community caps, 55 MB Pure Rust vs 740 MB Electron, and PostgreSQL 16 vs MongoDB.',
       eyebrow: 'Comparison · OarChat vs Rocket.Chat',
-      h1: 'OarChat vs Rocket.Chat: Uncapped AGPLv3 & PostgreSQL 16 vs Community limits & MongoDB',
+      h1: 'OarChat vs Rocket.Chat: AGPLv3 unlimited seats & Rust vs Meteor/MongoDB',
       verdict:
-        'Choose OarChat if you want AGPLv3 self-hosting with zero seat or concurrency caps (avoiding Rocket.Chat’s 50-user Starter ceiling, 100 concurrent-user Community limit, and 10,000 monthly push cap), ~55 MB Pure Rust native clients (vs 740 MB Electron), standard PostgreSQL 16 instead of a MongoDB Replica Set, and native Rocket.Chat archive import. Choose Rocket.Chat only if you specifically need an omnichannel customer-support contact center routing WhatsApp, SMS, and website livechat.',
+        'Choose OarChat if you want AGPLv3 self-hosting with zero seat caps, 55 MB Pure Rust native clients (vs 740 MB Electron), and clean PostgreSQL 16 operations instead of a Node.js/Meteor + MongoDB Replica Set. Choose Rocket.Chat only if you specifically need omnichannel customer-support livechat widgets and WhatsApp/SMS contact-center routing.',
       rows: [
         {
-          dimension: 'Free self-hosted seat & concurrency caps',
-          oarchat: 'AGPLv3 $0 forever · Unlimited active users, unlimited concurrent connections, zero workspace caps',
-          competitor: 'Starter capped at 50 users; Community limited to 100 concurrent connections & gates features behind Pro ($7+/seat)',
-        },
-        {
           dimension: 'Desktop client & idle RAM',
-          oarchat: '100% Pure Rust (longbridge/nsh) · ~55 MB RAM, ~180 ms cold start',
-          competitor: 'Electron wrapper · ~740 MB RAM, ~2,700 ms cold start',
+          oarchat: '100% Pure Rust (longbridge/nsh) · ~55 MB RAM',
+          competitor: 'Electron wrapper · ~740 MB RAM',
         },
         {
           dimension: 'Backend & database ops',
-          oarchat: '2 containers: Rust/Axum binary + PostgreSQL 16 (install.sh, Railway, Coolify)',
-          competitor: 'Node.js / Meteor + mandatory MongoDB Replica Set (Oplog tailing & version upgrades)',
+          oarchat: '2 containers: Rust/Axum binary + PostgreSQL 16',
+          competitor: 'Node.js / Meteor + mandatory MongoDB Replica Set (Oplog)',
+        },
+        {
+          dimension: 'Open-source license & caps',
+          oarchat: 'AGPLv3 Self-Hosted ($0 forever, unlimited seats) · Cloud Free $0 (5 GB) · Team $288/yr',
+          competitor: 'Community Edition caps workspaces/seats & gates features behind Pro ($7+/seat)',
         },
         {
           dimension: 'Self-hosted mobile push',
-          oarchat: 'Free VAPID/UnifiedPush + 1,500/mo free ID-Only relay · Optional $9/mo flat pack raises cap to 500k/mo',
-          competitor: 'Community capped at 10,000 monthly push alerts; exceeding cap requires per-seat Pro/Enterprise',
+          oarchat: '1,500/mo free ID-Only relay + VAPID/UnifiedPush · Optional $9/mo pack (500k/mo)',
+          competitor: 'Community push gateway quota-capped; paid licensing scales per seat',
         },
         {
           dimension: 'Channel switching & offline',
@@ -569,60 +478,29 @@ export const COMPARISONS: Record<ComparisonSlug, Record<Locale, ComparisonPageDa
           competitor: 'DDP WebSocket reconnect delays (~290ms switch)',
         },
         {
-          dimension: 'Migration & admin privacy',
-          oarchat: 'Native Rocket.Chat importer (--import-rocketchat) + Zero-Peek isolated Ops Console',
-          competitor: 'Shared Meteor admin interface; complex MongoDB export tooling',
+          dimension: 'Admin privacy boundary',
+          oarchat: 'Zero-Peek isolated Pure Rust Ops Console',
+          competitor: 'Shared Meteor admin interface',
         },
       ],
       chooseOarChat: [
-        'You hit Rocket.Chat’s 50-user Starter ceiling, 100 concurrent-user limit, or 10,000/mo push notification cap.',
-        'You want to stop babysitting MongoDB Replica Sets, Oplog errors, and Node.js memory spikes on modest VPS hardware.',
-        'You want ~55 MB Pure Rust native apps, PostgreSQL 16 durability, native Rocket.Chat import, and $0 AGPLv3 or flat $288–$948/yr Cloud.',
+        'You were burned by Rocket.Chat Community Edition seat caps, per-seat licensing surprises, or MongoDB Replica Set upgrade headaches.',
+        'You want a rock-solid AGPLv3 Rust codebase on standard PostgreSQL 16 with ~55 MB native clients.',
+        'You want $0 AGPLv3 self-hosting, permanent $0 Cloud Free (5 GB), or flat Cloud ($288–$948/yr) with zero per-seat billing.',
       ],
       chooseCompetitor: [
-        'Your primary use case is an omnichannel customer-service contact center bridging WhatsApp, SMS, and website livechat widgets.',
-      ],
-      deepDiveSections: [
-        {
-          kicker: 'ESCAPING COMMUNITY CAPS',
-          heading: 'Rocket.Chat’s 50/100/10k self-hosted limits vs uncapped AGPLv3',
-          body: 'Many teams originally picked Rocket.Chat for free self-hosting, only to get surprised by progressively tighter workspace limits:',
-          bullets: [
-            'User & concurrency ceilings: Rocket.Chat’s Starter plan caps workspaces at 50 users and Community deployments hit 100 concurrent-connection ceilings plus gated compliance/SSO controls, pushing teams onto $7+/seat/mo commercial licensing.',
-            '10,000 monthly push cap: Active mobile teams quickly exhaust Rocket.Chat’s 10k/mo Community push gateway ceiling. OarChat Self-Hosted includes free VAPID Web Push, Android UnifiedPush, 1,500 free/mo ID-Only official mobile push alerts, and an optional flat $9/mo ($90/yr) Push Relay Pack raising the cap to 500,000/mo for unlimited users.',
-            'Predictable flat Cloud fallback: Prefer managed hosting? OarChat Cloud Team ($288/yr) and Cloud Business ($948/yr with SAML/OIDC SSO & SCIM) stay flat regardless of headcount.',
-          ],
-        },
-        {
-          kicker: 'POSTGRESQL 16 VS MONGODB REPLICA SET',
-          heading: 'Drop MongoDB Oplog ops and import Rocket.Chat history cleanly',
-          body: 'Running a chat server should not require operating a stateful MongoDB Replica Set on top of Node.js/Meteor:',
-          bullets: [
-            '2-container simplicity: OarChat compiles to one Rust/Axum binary paired with standard PostgreSQL 16 (ACID transactions, pg_trgm/tsvector full-text search, standard pg_dump backups) running easily on a $14–$32/mo European VPS.',
-            'Direct Rocket.Chat importer: Export your Rocket.Chat archive and ingest channels, messages, threads, and files directly via Workspace Settings UI or CLI (oarchat-server --import-rocketchat).',
-          ],
-        },
+        'Your primary use case is an omnichannel customer-service contact center bridging WhatsApp, SMS, and website livechat.',
       ],
       faqs: [
         {
-          question: 'Is Rocket.Chat still free for self-hosting without user limits?',
+          question: 'Does OarChat impose Community Edition seat caps like Rocket.Chat?',
           answer:
-            'Rocket.Chat offers a Starter tier capped at 50 users and a Community Edition limited to 100 concurrent connections and 10,000 monthly push alerts, with SSO and scale controls gated to per-seat paid tiers. OarChat Self-Hosted (AGPLv3) is $0 forever with unlimited users and concurrent connections.',
+            'No. OarChat AGPLv3 Self-Hosted is $0 forever with zero seat caps and zero 90-day history cutoffs, and includes 1,500 free monthly official ID-Only push relay alerts plus free VAPID/UnifiedPush. Heavy mobile teams can optionally add the $9/mo ($90/yr) Push Relay Pack for 500k/mo—still unlimited users.',
         },
         {
-          question: 'Why migrate from Rocket.Chat MongoDB to OarChat PostgreSQL 16?',
+          question: 'Why does OarChat use PostgreSQL 16 instead of MongoDB?',
           answer:
-            'PostgreSQL 16 gives engineering teams ACID transactions, built-in full-text search, simple SQL backups, and low RAM overhead, eliminating MongoDB Replica Set Oplog maintenance and Node.js/Meteor container bloat.',
-        },
-        {
-          question: 'Can we import our Rocket.Chat history directly into OarChat?',
-          answer:
-            'Yes. OarChat includes a native Rocket.Chat importer in Workspace Settings and via CLI (oarchat-server --import-rocketchat) alongside Slack, Mattermost, Zulip, DiscordChatExporter, and OarChat imports.',
-        },
-        {
-          question: 'How does OarChat self-hosted mobile push compare to Rocket.Chat’s 10k cap?',
-          answer:
-            'OarChat AGPLv3 Self-Hosted includes free browser VAPID Web Push, free Android UnifiedPush (ntfy), plus 1,500 free/mo official ID-Only mobile push alerts. Teams needing high-volume iOS/Android lock-screen push add one flat $9/mo ($90/yr) pack for 500,000 alerts/mo, still at $0/seat.',
+            'PostgreSQL 16 gives engineering teams ACID transactions, built-in full-text search (pg_trgm/tsvector), standard SQL backups, and predictable operations without maintaining a MongoDB Replica Set and Oplog tailing.',
         },
       ],
     },
@@ -695,86 +573,69 @@ export const COMPARISONS: Record<ComparisonSlug, Record<Locale, ComparisonPageDa
     en: {
       slug: 'discord',
       competitorName: 'Discord',
-      title: 'OarChat vs Discord (2026) — Slack Alternative for Work',
+      title: 'OarChat vs Discord for Work (2026) — Calm Business Chat',
       description:
-        'Deciding between Slack vs Discord for work? OarChat keeps Discord’s $0/seat unlimited members with 55 MB native speed, SSO, EU GDPR & native Discord import.',
-      eyebrow: 'Comparison · OarChat vs Discord (Slack vs Discord for Work)',
-      h1: 'OarChat vs Discord for Work: Professional calm & governance without per-seat bills',
+        'Looking for an open-source, self-hosted Discord alternative for work? Clean business channels, 55 MB native speed, unlimited members & EU GDPR.',
+      eyebrow: 'Comparison · OarChat vs Discord for Work',
+      h1: 'OarChat vs Discord for Work: Professional calm & data ownership without per-seat bills',
       verdict:
-        'Weighing Slack vs Discord for a growing startup or agency? Teams start on Discord because it is free with unlimited seats. Eventually personal gaming servers distract staff, age-verification prompts and consumer account rules break company governance, clients question the gaming UI, or 10 MB upload caps and GDPR audits hit. OarChat keeps unlimited members at $0/seat ($0 AGPLv3 self-host, permanent $0 Cloud Free 5 GB, or $288/yr Cloud Team) with a calm, client-ready workspace, ~55 MB Pure Rust native apps, SAML/OIDC SSO offboarding, EU GDPR compliance, and native DiscordChatExporter ZIP import. Keep Discord for public gaming or creator voice communities.',
+        'Looking for an open-source, self-hosted Discord alternative for work? Many startups and indie teams start on Discord because it is free and does not charge per person—until clients complain it feels like a gaming server, work chats mix with personal gaming servers, or privacy/GDPR audits arrive. Choose OarChat to keep unlimited members and zero per-seat pricing while upgrading to a clean, client-ready workspace with ~55 MB native apps, full ownership of company data, and EU GDPR compliance. Keep Discord if you run a public gamer/creator community centered around drop-in voice rooms.',
       rows: [
         {
-          dimension: 'Professional look & focus',
-          oarchat: 'Calm, distraction-free business workspace clients and enterprise buyers trust on day one',
-          competitor: 'Gaming-first UI with Nitro upsells, stickers, and personal gaming servers in the same sidebar',
+          dimension: 'Professional look & client readiness',
+          oarchat: 'Calm, distraction-free business workspace clients trust immediately',
+          competitor: 'Gaming-first UI with Nitro upsells, stickers, and personal servers in the same sidebar',
         },
         {
-          dimension: 'Account governance & offboarding',
-          oarchat: 'Company-managed workspace, OIDC/SAML 2.0 SSO + SCIM, 1-click offboarding kill-switch & audit logs',
-          competitor: 'Personal consumer accounts, regional age-verification friction, no company SSO or instant session revocation',
-        },
-        {
-          dimension: 'Clear tier boundaries (Free / Team / Biz)',
-          oarchat: 'Cloud Free $0 (5 GB, Desktop/Web) · Team $288/yr (100 GB, native mobile push, Magic Link guests) · Biz $948/yr (500 GB, SSO/SCIM)',
-          competitor: 'Free core chat capped at 10 MB uploads; larger files require per-user Nitro or recurring server boosts',
+          dimension: 'Pricing for teams & guests',
+          oarchat: 'Unlimited members & Magic Link guests ($0 AGPLv3 self-host or flat $288/yr Cloud Team)',
+          competitor: 'Free core chat, but larger file uploads require per-user Nitro / server boosts',
         },
         {
           dimension: 'Data privacy & EU GDPR compliance',
-          oarchat: '100% self-hostable (AGPLv3) or Germany/EU Cloud + R2 EU storage; Zero-Peek Ops Console',
-          competitor: 'US consumer platform; no self-hosting, no EU data residency, no B2B GDPR DPA',
+          oarchat: '100% self-hostable (AGPLv3) or Germany/EU Cloud + R2 EU storage; zero data resale',
+          competitor: 'US consumer platform; no self-hosting, no EU data residency, weak enterprise admin controls',
         },
         {
-          dimension: 'Desktop memory & offline search',
-          oarchat: '100% Pure Rust native (~55 MB RAM) · 0ms offline SQLite search on flights',
+          dimension: 'Desktop memory & laptop battery',
+          oarchat: '100% Pure Rust native (~55 MB RAM) · zero fan spin, instant offline search',
           competitor: 'Electron wrapper (~450–700 MB RAM) · requires live internet to browse history',
         },
         {
-          dimension: 'Migration from Discord',
-          oarchat: 'Native DiscordChatExporter archive importer (--import-discord & Settings UI)',
-          competitor: 'No official workspace export; history stays locked inside Discord servers',
+          dimension: 'Work organization & files',
+          oarchat: 'Clean 1-level threads, Later queue, synced drafts, unified Files Center & 250–500 MB uploads',
+          competitor: 'Fast-scrolling chat streams; free file upload limit capped at 10 MB',
+        },
+        {
+          dimension: 'Company admin & SSO security',
+          oarchat: 'OIDC / SAML 2.0 SSO (Zero SSO Tax), employee offboarding, audit logs & Zero-Peek Admin',
+          competitor: 'Personal user accounts; no company SAML SSO or clean workspace data export',
         },
       ],
       chooseOarChat: [
-        'Your startup, studio, or agency outgrew Discord for work, and clients expect a clean business workspace without gaming servers or Nitro banners.',
-        'You need proper company identity governance (SSO, offboarding kill-switch, 250–500 MB file uploads, EU GDPR) without Slack’s per-seat bill.',
-        'You want to bring over existing Discord server history cleanly using OarChat’s native DiscordChatExporter importer.',
+        'Your startup or agency uses Discord for work, but inviting clients, investors, or enterprise partners feels unprofessional.',
+        'Teammates keep getting distracted by personal gaming servers sitting right next to company channels.',
+        'You want to keep unlimited members & guests with zero per-seat fees, while gaining real company ownership, 250 MB+ file uploads, SSO offboarding, and EU GDPR compliance.',
       ],
       chooseCompetitor: [
         'You are running a public gaming, creator, or hobbyist community with thousands of casual visitors.',
         'Always-on drop-in voice lounges and game streaming are your primary daily workflow.',
       ],
-      deepDiveSections: [
-        {
-          kicker: 'SLACK VS DISCORD FOR WORK',
-          heading: 'Why teams leave Discord for work without paying Slack’s seat tax',
-          body: 'Every “Slack vs Discord” thread ends in the same compromise: Discord is free per seat but unsuited for business governance, while Slack is built for work but charges $8.75–$15/user/mo. OarChat bridges that exact gap:',
-          bullets: [
-            'No consumer account or age-verification friction: Employees sign in with work email or company SSO instead of mixing personal gaming profiles, consumer policy popups, and company IP in one sidebar.',
-            'Clear Free → Team → Business boundaries: Start on permanent $0 Cloud Free (5 GB EU R2, unlimited members, Desktop & Web alerts), step up to flat $288/yr Cloud Team for 100 GB (250 MB/file), native iOS/Android push & Magic Link guests, or $948/yr Cloud Business for 500 GB & SAML/OIDC SSO.',
-            'Bring your Discord history with you: Export channels with DiscordChatExporter and import them directly into OarChat via Workspace Settings or CLI (--import-discord).',
-          ],
-        },
-      ],
       faqs: [
         {
-          question: 'Why do people use Slack instead of Discord for work, and where does OarChat fit?',
+          question: 'Is there an open-source, self-hosted Discord alternative for work that does not charge per seat?',
           answer:
-            'Teams choose Slack over Discord because Discord centers on personal consumer accounts, gaming notifications, and 10 MB free file caps, lacking clean 1-level work threads, B2B GDPR DPAs, SAML SSO, and instant employee offboarding. OarChat gives teams Slack-grade structure and governance while keeping Discord’s $0/seat unlimited-member freedom.',
+            'Yes—OarChat is an AGPLv3 open-source, self-hosted Discord alternative built for real business teams. You get professional channels, 1-level threads, ⌘K search, and client-ready polish without Slack’s per-seat bills ($0 forever AGPLv3 self-hosted, permanent $0 Cloud Free 5 GB, or flat $288/yr Cloud Team for unlimited people).',
         },
         {
-          question: 'Why are teams leaving Discord for internal work communication in 2026?',
+          question: 'Why do growing companies move off Discord for internal work communication?',
           answer:
-            'Growing teams move off Discord because personal servers distract staff, consumer policy & age-verification checks disrupt work access, clients view Discord as unprofessional, and compliance/GDPR audits require company-owned storage and clean offboarding.',
-        },
-        {
-          question: 'Can we import our existing Discord server history into OarChat?',
-          answer:
-            'Yes. OarChat ships a built-in DiscordChatExporter archive importer (via Workspace Settings UI or CLI: oarchat-server --import-discord) that imports channels, messages, threads, and attachments cleanly.',
+            'Three practical reasons: (1) personal Discord accounts blur work and private gaming servers, (2) there is no clean company offboarding, SSO, or EU GDPR data residency, and (3) free 10 MB file upload caps and noisy feeds slow down real project work.',
         },
         {
           question: 'Is OarChat faster than Discord on MacBook and Windows laptops?',
           answer:
-            'Yes. Discord Desktop runs inside Electron (~450–700 MB RAM). OarChat compiles natively in 100% Pure Rust (~55 MB RAM, ~180 ms cold start) with local SQLite caching so channels open in 0ms, even offline.',
+            'Yes. Discord Desktop runs inside Electron (typically 450–700 MB RAM). OarChat is compiled natively in Pure Rust (~55 MB RAM) with local SQLite caching so channels open in 0ms—even on flights with no Wi-Fi.',
         },
       ],
     },
@@ -847,18 +708,18 @@ export const COMPARISONS: Record<ComparisonSlug, Record<Locale, ComparisonPageDa
     en: {
       slug: 'microsoft-teams',
       competitorName: 'Microsoft Teams',
-      title: 'OarChat vs Microsoft Teams (2026) — Fast, Calm Chat',
+      title: 'OarChat vs Microsoft Teams (2026) — Fast, Calm Work Chat',
       description:
-        'Evaluating Slack vs Teams or a lightweight Microsoft Teams alternative? Compare 55 MB Pure Rust OarChat vs 1.08 GB Teams across Linux, guests & EU GDPR.',
-      eyebrow: 'Comparison · OarChat vs Microsoft Teams (Slack vs Teams)',
-      h1: 'OarChat vs Microsoft Teams: 55 MB chat-first clarity vs bloated 1 GB suite',
+        'Compare OarChat vs Microsoft Teams (features & 2026 pricing): 55 MB native chat vs 1 GB+ bloat, Linux support, unlimited guests & EU GDPR.',
+      eyebrow: 'Comparison · OarChat vs Microsoft Teams',
+      h1: 'OarChat vs Microsoft Teams: Fast, chat-first clarity vs bloated enterprise suite',
       verdict:
-        'Deciding between Slack vs Microsoft Teams, or looking for a faster Microsoft Teams alternative just for daily chat? Teams Essentials starts at $4/user/mo and Microsoft 365 Business runs $6–$12.50/user/mo, yet employees routinely fight 1.08 GB WebView2 memory bloat, dropped Linux desktop support, clunky external tenant switching, and US CLOUD Act jurisdiction. Choose OarChat for ~55 MB Pure Rust native apps across all 6 platforms (including GTK 4 Linux), 0ms offline SQLite search, flat $0/$288/$948 pricing for unlimited employees & external guests, Entra ID SAML/OIDC SSO, and Germany/EU or AGPLv3 self-hosted sovereignty. Stay on Teams if real-time Office 365 doc co-authoring and PSTN telephony are your core needs.',
+        'Comparing OarChat vs Microsoft Teams pricing and daily usability? Teams Essentials starts at $4/user/month and Microsoft 365 Business Basic/Standard runs $6–$12.50/user/month—yet employees routinely complain Teams is slow, confusing, and buries conversations inside SharePoint mazes and heavy WebView shells (800 MB–1.4 GB RAM). Choose OarChat if your team wants a fast, calm, chat-first workspace (~55 MB native RAM across macOS, Windows, Linux, iOS & Android), zero per-seat pricing for contractors and guests, and true EU-owned data sovereignty without US CLOUD Act exposure. Stay on Microsoft Teams if your organization lives inside live co-editing of Office 365 docs and enterprise PSTN phone calling.',
       rows: [
         {
           dimension: 'Speed & desktop memory footprint',
           oarchat: '100% Pure Rust native (~55 MB RAM, 180 ms cold start, 0 ms channel switch)',
-          competitor: 'Heavy WebView2 / web shell (~1,080 MB RAM, 3,600 ms cold start, 420 ms switch)',
+          competitor: 'Heavy WebView2 / web shell (~800 MB–1.4 GB RAM, frequent UI stalls)',
         },
         {
           dimension: 'Everyday usability & clarity',
@@ -867,13 +728,13 @@ export const COMPARISONS: Record<ComparisonSlug, Record<Locale, ComparisonPageDa
         },
         {
           dimension: 'Platform parity (Linux & Mac)',
-          oarchat: 'First-class native apps on macOS 14+, Windows 10 1903+/11, Linux (GTK 4.14+), iOS 15+, Android 8.0+ & Web',
+          oarchat: 'First-class native apps on macOS, Windows, Linux (GTK 4), iOS, Android & Web',
           competitor: 'Dropped official Linux desktop app (PWA only); sluggish on macOS laptops',
         },
         {
           dimension: 'Pricing for growing teams & guests',
-          oarchat: 'Flat pricing ($0 AGPLv3 Self-Host · $0 Cloud Free 5 GB · $288–$948/yr Cloud, unlimited seats & Magic Link guests)',
-          competitor: 'Per-user Microsoft 365 licensing ($4–$22/user/mo) + painful external tenant switching',
+          oarchat: 'Flat pricing ($0 AGPLv3 Self-Host · $0 Cloud Free 5 GB · $288–$948/yr Cloud — unlimited seats)',
+          competitor: 'Per-user Microsoft 365 licensing ($4–$22/user/mo) + clunky external tenant switching',
         },
         {
           dimension: 'Data sovereignty & EU GDPR',
@@ -887,45 +748,33 @@ export const COMPARISONS: Record<ComparisonSlug, Record<Locale, ComparisonPageDa
         },
       ],
       chooseOarChat: [
-        'Your team is caught between Slack’s $15/seat cost and Microsoft Teams’ 1 GB WebView2 bloat.',
-        'You have macOS or Linux engineers who need true native speed instead of browser PWAs and slow SharePoint tabs.',
-        'You want Microsoft Entra ID SSO without paying per seat ($948/yr flat Cloud Business or $0 AGPLv3 self-hosted) plus real EU data sovereignty.',
+        'Your team finds Microsoft Teams bloated, slow, and confusing for fast daily messaging and engineering collaboration.',
+        'You have macOS or Linux developers who hate browser-wrapped chat apps and broken Linux support.',
+        'You are a European or privacy-conscious company seeking genuine EU data sovereignty or on-premise control.',
       ],
       chooseCompetitor: [
         'Your entire company relies heavily on real-time Word/Excel/PowerPoint co-authoring, Outlook calendars, and Teams enterprise phone/video meetings in one Microsoft 365 bill.',
-      ],
-      deepDiveSections: [
-        {
-          kicker: 'BREAKING THE SLACK VS TEAMS DEADLOCK',
-          heading: 'Why engineering & EU teams replace Microsoft Teams for daily chat',
-          body: 'Many organizations default to Microsoft Teams because it comes bundled with M365, then discover employees still spin up shadow Slack or Discord channels to escape the friction:',
-          bullets: [
-            '19× lighter desktop footprint: Teams consumes ~1,080 MB idle RAM and ~3.6 seconds to cold-start inside WebView2. OarChat runs natively at ~55 MB RAM with 180 ms startup and 0 ms channel switching, even on flights.',
-            'Native Linux & simple external guests: Unlike Teams (which discontinued its native Linux desktop client and forces painful tenant switching for clients), OarChat ships native GTK 4 Linux builds and passwordless Magic Link guests at $0/seat.',
-            'Keep Microsoft Entra ID (Azure AD): Pair OarChat with your existing Entra ID via standard SAML 2.0 / OIDC + SCIM on Cloud Business ($948/yr flat) or AGPLv3 Self-Hosted ($0), and launch Teams/Meet/Zoom calls cleanly with /meet cards.',
-          ],
-        },
       ],
       faqs: [
         {
           question: 'What is a simpler, faster alternative to Microsoft Teams just for team chat?',
           answer:
-            'OarChat is built specifically for fast, calm team chat rather than a bloated office suite. It uses ~55 MB of RAM, switches channels in 0ms, supports macOS, Windows, Linux, iOS, and Android natively, and pairs cleanly with your existing Google Meet, Zoom, or Office tools.',
+            'OarChat is purpose-built for fast, calm team chat—not a bloated office suite. It uses ~55 MB of RAM, switches channels in 0ms, supports macOS, Windows, Linux, iOS, and Android natively, and works seamlessly alongside your existing Google Meet, Zoom, or Office tools.',
         },
         {
           question: 'Why do European companies look for alternatives to Microsoft Teams?',
           answer:
-            'Microsoft is a US-headquartered provider subject to the US CLOUD Act, and Teams cannot be self-hosted on your own servers. OarChat can be 100% self-hosted for $0 forever under AGPLv3 on your own European infrastructure (with SAML/OIDC SSO & SCIM included), or hosted on OarChat’s Germany/EU cloud with R2 EU storage.',
+            'Microsoft is a US-headquartered provider subject to the US CLOUD Act, and Teams cannot be self-hosted on your own servers. OarChat can be 100% self-hosted for $0 forever under AGPLv3 on your own European infrastructure (with SAML/OIDC SSO & SCIM included)—or hosted on OarChat’s Germany/EU cloud with R2 EU storage.',
         },
         {
           question: 'How much does Microsoft Teams cost in 2026 compared to OarChat?',
           answer:
-            'Microsoft Teams pricing starts at $4/user/month for Teams Essentials, $6/user/month for Microsoft 365 Business Basic, and $12.50/user/month for Business Standard (billed annually). A 100-person team spends $4,800 to $15,000/year. OarChat charges $0 forever for AGPLv3 self-hosting (and permanent $0 Cloud Free 5 GB), or a flat $288/yr ($24/mo) Cloud Team / $948/yr ($79/mo) Cloud Business workspace for unlimited employees and external guests.',
+            'Microsoft Teams pricing starts at $4/user/month for Teams Essentials, $6/user/month for Microsoft 365 Business Basic, and $12.50/user/month for Business Standard (billed annually)—so a 100-person team spends $4,800 to $15,000/year. OarChat charges $0 forever for AGPLv3 self-hosting (and permanent $0 Cloud Free 5 GB), or a flat $288/yr ($24/mo) Cloud Team / $948/yr ($79/mo) Cloud Business workspace for unlimited employees and external guests.',
         },
         {
-          question: 'Are Microsoft Teams chats monitored by admins, and how does OarChat protect employee privacy?',
+          question: 'Are Microsoft Teams chats monitored by admins—and how does OarChat protect employee privacy?',
           answer:
-            'In Microsoft 365, Purview eDiscovery and compliance policies allow administrators to inspect private Teams chats. OarChat’s isolated Zero-Peek Admin Console is architecturally prohibited from reading private DM or unsent draft bodies, keeping IT security governance separate from private employee chats.',
+            'In Microsoft 365, Purview eDiscovery and compliance policies allow administrators to inspect private Teams chats. OarChat’s isolated Zero-Peek Admin Console is architecturally prohibited from reading private DM or unsent draft bodies—enforcing clean separation between IT security governance and private employee chats.',
         },
         {
           question: 'Can we still use Microsoft Entra ID (Azure AD) login with OarChat?',
@@ -1006,219 +855,6 @@ export const COMPARISONS: Record<ComparisonSlug, Record<Locale, ComparisonPageDa
             '完全可以。OarChat 支持标准 OIDC、SAML 2.0 与 SCIM（兼容 Microsoft Entra ID、Google Workspace、Okta），Cloud Business $948/年一口价覆盖无限全员，不按人数加收 SSO 税。',
         },
       ],
-    },
-  },
-  pumble: {
-    en: {
-      slug: 'pumble',
-      competitorName: 'Pumble',
-      title: 'OarChat vs Pumble (2026) — Open-Source Flat-Rate Chat',
-      description:
-        'Compare OarChat vs Pumble (2026): AGPLv3 open-source self-hosting, 55 MB Pure Rust speed & flat $288/$948 pricing vs closed-source per-seat Pumble.',
-      eyebrow: 'Comparison · OarChat vs Pumble (2026)',
-      h1: 'OarChat vs Pumble: AGPLv3 open-source & flat pricing vs closed-source per-seat SaaS',
-      verdict:
-        'Pumble appeals to teams leaving Slack Free because it removes Slack’s 90-day cutoff. Still, Pumble remains closed-source SaaS with no self-hosting, charges per seat on Pro ($2.49–$2.99/user/mo), Business ($3.99–$4.99), and Enterprise ($6.99–$7.99 for SAML SSO), and wraps a ~520 MB Electron desktop app. Choose OarChat for AGPL-3.0-only $0 self-hosting, permanent $0 Cloud Free (5 GB EU R2), flat $288/yr Team or $948/yr Business (unlimited seats & SAML/OIDC SSO), ~55 MB Pure Rust speed, and 6-platform archive import. Choose Pumble if you already bundle CAKE.com (Clockify + Plaky) and want built-in video meetings inside a low-cost closed SaaS.',
-      rows: [
-        {
-          dimension: 'Open source & self-hosting',
-          oarchat: '100% AGPL-3.0-only open source · 2-container Docker self-host ($0 forever)',
-          competitor: 'Closed-source proprietary SaaS only (zero self-hosted option)',
-        },
-        {
-          dimension: 'Pricing model (50–100 people)',
-          oarchat: 'Flat per workspace: $0 Self-Hosted / $0 Cloud Free / $288/yr Team / $948/yr Business (unlimited seats)',
-          competitor: 'Per-seat SaaS: Pro $2.49–$2.99 · Business $3.99–$4.99 · Enterprise $6.99–$7.99/user/mo',
-        },
-        {
-          dimension: '100-seat SAML SSO annual bill',
-          oarchat: '$0 AGPLv3 Self-Hosted or $948/yr flat Cloud Business (zero SSO tax)',
-          competitor: '$8,388–$9,588/yr on Pumble Enterprise (SAML SSO gated to top per-seat tier)',
-        },
-        {
-          dimension: 'Desktop client & idle RAM',
-          oarchat: '100% Pure Rust native (~55 MB RAM, ~180 ms cold start, 0ms offline SQLite switch)',
-          competitor: 'Electron desktop wrapper (~520 MB idle RAM, online-first channel loading)',
-        },
-        {
-          dimension: 'EU data sovereignty & admin privacy',
-          oarchat: 'Germany/EU Cloud + Cloudflare R2 EU + Zero-Peek isolated Ops Console + unanimous DM export consent',
-          competitor: 'Vendor-controlled US/cloud SaaS; Enterprise retention & compliance exports controlled by admin',
-        },
-        {
-          dimension: 'Migration & portability',
-          oarchat: '6-platform lossless importer (Slack, Mattermost, Zulip, Rocket.Chat, Discord, OarChat) + Zero-Peek ZIP export anytime',
-          competitor: 'Slack importer available on paid plans; data export gated by workspace tier',
-        },
-      ],
-      chooseOarChat: [
-        'You want flat-rate predictability as headcount and external clients grow, paying $288/yr or $948/yr instead of $3,000–$9,588/yr in per-seat Pumble tiers.',
-        'You require AGPLv3 open-source auditability, EU GDPR Germany hosting, or 100% private self-hosting (2 containers: Rust + PostgreSQL 16).',
-        'You want ~55 MB Pure Rust native apps (0ms offline switching) instead of another 500+ MB Electron wrapper.',
-      ],
-      chooseCompetitor: [
-        'Your company already standardizes on the CAKE.com suite (Clockify + Plaky + Pumble) and wants bundled billing.',
-        'You want built-in 1:1 and group video/voice calls inside a closed-source SaaS rather than linking `/meet` cards to Zoom, Meet, or Jitsi.',
-      ],
-      deepDiveSections: [
-        {
-          kicker: 'PUMBLE VS SLACK VS OARCHAT IN 2026',
-          heading: 'Why “cheap per-seat” still adds up past 15 people',
-          body: 'Many teams compare Pumble vs Slack to escape Slack’s $8.75–$15/seat/mo bills. Pumble is genuinely cheaper than Slack at small team sizes, yet per-seat pricing still punishes growth as soon as you need guest access, larger storage, or SAML SSO:',
-          bullets: [
-            'Break-even happens fast: For a 25-person team needing external guest controls or custom retention, Pumble Business ($3.99–$4.99/user/mo) runs $1,197–$1,497/yr, already 4×–5× OarChat Cloud Team ($288/yr flat; Founding 100 lock $199/yr).',
-            'The SAML SSO cliff: Turning on SAML SSO for 100 people on Pumble Enterprise costs $8,388–$9,588/yr. OarChat Cloud Business includes unlimited SAML 2.0 / OIDC SSO, SCIM auto-provisioning, and 1-click offboarding kill-switch at $948/yr flat (or $0 forever self-hosted).',
-            'True exit freedom: With closed-source SaaS, if pricing changes tomorrow you are stuck migrating again. OarChat runs identical AGPLv3 code on Official Cloud and Self-Hosted. Export a Slack-compatible ZIP anytime and move to your own European VPS in minutes.',
-          ],
-        },
-        {
-          kicker: 'NATIVE SPEED & CALM WORKFLOWS',
-          heading: '55 MB Pure Rust native clients vs Chromium desktop wrappers',
-          body: 'Switching away from Slack’s 1.24 GB Electron footprint only to land on another 520 MB Electron app leaves laptops warm and battery-drained:',
-          bullets: [
-            '100% Pure Rust clients (92%+ shared core): Notarized macOS 14+ (AppKit), Windows 10 1903+/11 (Win32/Direct2D), Linux GTK 4.14+, signed Android 8.0+ APK live now (iOS App Store & Google Play currently in store review), plus instant WebAssembly.',
-            '0ms local-first SQLite WAL + FTS5: Read channel history, search past decisions, and queue replies on flights or weak Wi-Fi without blank spinners.',
-            'Calm by default: Docked 1-level threads, mention-only defaults, timed Focus Mode, scheduled Quiet Hours, and a built-in Later queue keep teams focused without noise.',
-          ],
-        },
-      ],
-      faqs: [
-        {
-          question: 'Which is better in 2026: Slack, Pumble, or OarChat?',
-          answer:
-            'Slack leads in closed enterprise app integrations (Slack Connect & 2,600+ apps) at $8.75–$15/seat/mo. Pumble is a lower-cost closed-source Slack clone ($2.49–$7.99/seat/mo) bundled with CAKE.com tools. OarChat is the strongest fit for teams wanting AGPLv3 open-source ownership, flat $0/seat workspace pricing ($0 Self-Hosted, $0 Cloud Free 5 GB, $288/yr Team, $948/yr Business SSO), EU GDPR hosting, and ~55 MB Pure Rust native apps.',
-        },
-        {
-          question: 'How much does Pumble cost compared to OarChat for 25 to 100 users?',
-          answer:
-            'Pumble Pro ($2.49–$2.99/user/mo) costs $747–$897/yr for 25 people and $2,988–$3,588/yr for 100 people; Pumble Enterprise with SAML SSO ($6.99–$7.99/user/mo) costs $8,388–$9,588/yr for 100 people. OarChat costs $0 forever self-hosted (AGPLv3), $0 forever on Cloud Free (5 GB), $288/yr flat on Cloud Team (Founding 100 $199/yr), or $948/yr flat on Cloud Business with unlimited SAML/OIDC SSO & SCIM.',
-        },
-        {
-          question: 'Can Pumble be self-hosted on our own European servers?',
-          answer:
-            'No. Pumble is closed-source cloud SaaS with no self-hosted or on-premise option. OarChat ships as 2 Docker containers (single Rust binary + PostgreSQL 16) under AGPL-3.0-only for $0 forever, deploying via 1-line install.sh (Caddy Auto-HTTPS or Cloudflare Tunnel), Railway, or Coolify.',
-        },
-        {
-          question: 'Can we migrate off Slack cleanly without losing our history?',
-          answer:
-            'Yes. Upload a standard Slack ZIP archive in Workspace Settings (or run oarchat-server --import-slack) alongside native importers for Mattermost, Zulip, Rocket.Chat, DiscordChatExporter, and OarChat to keep channels, 1-level threads, timestamps, reactions, and files intact.',
-        },
-      ],
-    },
-    zh: {
-      slug: 'pumble',
-      competitorName: 'Pumble',
-      title: 'OarChat vs Pumble (2026)',
-      description: 'Compare OarChat vs Pumble across pricing, open-source self-hosting, and desktop RAM.',
-      eyebrow: 'Comparison · OarChat vs Pumble',
-      h1: 'OarChat vs Pumble',
-      verdict: 'Compare OarChat AGPLv3 flat pricing against Pumble per-seat SaaS.',
-      rows: [],
-      chooseOarChat: [],
-      chooseCompetitor: [],
-      faqs: [],
-    },
-  },
-  campfire: {
-    en: {
-      slug: 'campfire',
-      competitorName: 'Campfire',
-      title: 'OarChat vs Basecamp Campfire (2026) — AGPLv3 & 6 Native Apps',
-      description:
-        'Compare OarChat vs ONCE Campfire (2026): AGPLv3 $0 self-hosting, 1-level threads, 6 native Rust apps (~55 MB), 6-source import & flat SSO vs $299 Campfire.',
-      eyebrow: 'Comparison · OarChat vs Basecamp Campfire (ONCE)',
-      h1: 'OarChat vs Basecamp Campfire: AGPLv3, 1-level threads & 6 native apps vs $299 web chat',
-      verdict:
-        '37signals’ ONCE Campfire ($299 one-time source-available Rails/SQLite web app) proved teams are eager to escape monthly per-seat SaaS rent. However, Campfire intentionally omits threaded replies, SAML/OIDC SSO & SCIM, native Pure Rust desktop/mobile apps, and 6-platform archive importers. Choose OarChat if you want $0 AGPL-3.0-only open-source self-hosting (or optional Germany/EU Cloud $0/$288/$948), docked 1-level threads, Later queue, ~55 MB Pure Rust native clients, PostgreSQL 16 scale, and 6-platform Slack/Mattermost/Discord migration. Choose Campfire if you specifically want a minimal single-stream Rails chat room with no threads and a 37signals one-time license.',
-      rows: [
-        {
-          dimension: 'License & self-hosted cost',
-          oarchat: 'AGPL-3.0-only open source ($0 forever; optional $9/mo 500k push relay pack)',
-          competitor: '$299 one-time commercial source-available license (ONCE by 37signals)',
-        },
-        {
-          dimension: 'Clients & offline speed',
-          oarchat: '100% Pure Rust native desktop/mobile (~55 MB RAM, 0ms offline SQLite WAL + FTS5) + Web',
-          competitor: 'Rails web app / PWA wrapper (no native Pure Rust desktop/mobile SQLite engine)',
-        },
-        {
-          dimension: 'Threads & async focus tools',
-          oarchat: 'Docked 1-level threads, quote replies, Later queue, Focus Mode & Quiet Hours',
-          competitor: 'Flat single-stream rooms only (intentionally omits reply threads)',
-        },
-        {
-          dimension: 'Enterprise SSO, SCIM & governance',
-          oarchat: 'SAML 2.0 / OIDC SSO, SCIM auto-sync, offboarding kill-switch, SIEM audit logs & Zero-Peek Ops',
-          competitor: 'Basic email/password & invite links; no native SAML/OIDC SSO or SCIM provisioning',
-        },
-        {
-          dimension: 'Backend & migration importers',
-          oarchat: '2 containers (Rust/Axum + PostgreSQL 16 + S3/R2) + 6-platform lossless archive importer',
-          competitor: 'Ruby on Rails + single-node SQLite container; no native 6-platform archive importer',
-        },
-        {
-          dimension: 'Managed EU Cloud option',
-          oarchat: 'Optional Germany/EU Cloud: $0 Cloud Free (5 GB), $288/yr Team, $948/yr Business',
-          competitor: 'Self-hosted only (no official managed EU GDPR cloud tier)',
-        },
-      ],
-      chooseOarChat: [
-        'Your team relies on clean 1-level reply threads, quote replies, Later queue, and Focus Mode so parallel engineering or client discussions never collide in one flat stream.',
-        'You want true ~55 MB Pure Rust native clients (notarized macOS/Windows/Linux + signed Android APK live now; iOS App Store & Google Play in review) with 0ms offline switching.',
-        'You need $0 AGPLv3 open-source freedom, PostgreSQL 16 + S3/R2 scalability, SAML/OIDC SSO + SCIM, 6-platform Slack/Discord/Mattermost import, or a managed Germany/EU Cloud option.',
-      ],
-      chooseCompetitor: [
-        'You love 37signals’ opinionated flat-room philosophy with zero threads and prefer modifying a Ruby on Rails codebase.',
-        'You want a one-time $299 self-hosted web chat for a small team that does not need native desktop/mobile apps, SSO, or historical Slack migration.',
-      ],
-      deepDiveSections: [
-        {
-          kicker: 'FLAT-RATE PHILOSOPHY, FULL TEAM CAPABILITY',
-          heading: 'Why teams comparing Basecamp Campfire alternatives upgrade to OarChat',
-          body: 'Campfire sparked a healthy rebellion against $15/seat/month SaaS chat tax. Once teams evaluate Campfire for daily engineering and client operations, four practical gaps usually decide the choice:',
-          bullets: [
-            '1-level threads prevent room chaos: Flat rooms work for 6 people in one time zone, but once 20+ teammates discuss bugs, deploys, and customer issues across time zones, docked 1-level threads and a Later queue keep the main channel readable.',
-            'Native desktop & mobile speed: OarChat compiles 92%+ shared Pure Rust directly to AppKit (macOS 14+), Win32/Direct2D (Windows 10 1903+/11), GTK 4.14+ (Linux), UIKit (iOS 15+), and Android Views (API 26+) with local SQLite WAL + FTS5, plus 1,500 free/mo ID-Only mobile push alerts on self-hosted servers.',
-            'PostgreSQL 16 + 6-source migration: Instead of starting from an empty room, import your existing Slack, Mattermost, Zulip, Rocket.Chat, or DiscordChatExporter history cleanly in one afternoon and deploy in 60 seconds via install.sh, Railway, or Coolify.',
-            'Both paths under one roof: Self-host AGPLv3 for $0 forever today, or run on Germany/EU Official Cloud ($0 Free / $288/yr Team / $948/yr Business) with Zero-Peek Slack-compatible ZIP portability between the two anytime.',
-          ],
-        },
-      ],
-      faqs: [
-        {
-          question: 'What is the best open-source alternative to Basecamp ONCE Campfire in 2026?',
-          answer:
-            'OarChat is a true AGPL-3.0-only open-source alternative ($0 forever self-hosted vs Campfire’s $299 commercial source-available license) that adds docked 1-level threads, ~55 MB Pure Rust native clients, PostgreSQL 16 + S3/R2 storage, SAML 2.0 / OIDC SSO + SCIM, 1,500 free/mo ID-Only mobile push alerts, and 6-platform archive import.',
-        },
-        {
-          question: 'Does OarChat support reply threads unlike Basecamp Campfire?',
-          answer:
-            'Yes. OarChat includes clean docked 1-level reply threads, quote replies, a built-in Later queue, Focus Mode, and Quiet Hours, giving teams structured discussions without Slack’s clutter.',
-        },
-        {
-          question: 'Can we self-host OarChat as easily as Campfire without running Kubernetes?',
-          answer:
-            'Yes. OarChat deploys as just 2 Docker containers (one Rust/Axum binary + PostgreSQL 16) using our 1-line installer (curl -fsSL https://oarchat.com/install.sh | sh with Caddy Auto-HTTPS or zero-port Cloudflare Tunnel), or 1-click Railway and Coolify templates.',
-        },
-        {
-          question: 'Can we import our old Slack or Discord channels when choosing OarChat over Campfire?',
-          answer:
-            'Yes. OarChat includes built-in importers for 6 sources (Slack, Mattermost, Zulip, Rocket.Chat, DiscordChatExporter, and OarChat) to import channels, threads, timestamps, reactions, and files via Workspace Settings UI or CLI.',
-        },
-      ],
-    },
-    zh: {
-      slug: 'campfire',
-      competitorName: 'Campfire',
-      title: 'OarChat vs Basecamp Campfire (2026)',
-      description: 'Compare OarChat vs ONCE Campfire across AGPLv3 licensing, threads, and native clients.',
-      eyebrow: 'Comparison · OarChat vs Campfire',
-      h1: 'OarChat vs Basecamp Campfire',
-      verdict: 'Compare OarChat AGPLv3 native team chat against ONCE Campfire.',
-      rows: [],
-      chooseOarChat: [],
-      chooseCompetitor: [],
-      faqs: [],
     },
   },
 };

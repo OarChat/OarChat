@@ -6,22 +6,6 @@ export const GET: APIRoute = ({ site }) => {
   const origin = (site?.origin ?? SITE_URL).replace(/\/+$/, '');
   const d = USE_CASES['self-hosted-team-chat'].en;
 
-  const tablesMd = (d.comparisonTables ?? [])
-    .map(
-      (t) =>
-        `\n## ${t.heading}\n${t.intro}\n\n| ${t.headers.join(' | ')} |\n| ${t.headers.map(() => '---').join(' | ')} |\n${t.rows
-          .map((r) => `| ${r.cells.join(' | ')} |`)
-          .join('\n')}`,
-    )
-    .join('\n');
-
-  const deepMd = (d.deepSections ?? [])
-    .map(
-      (s) =>
-        `\n## ${s.heading}\n${s.body}${s.bullets?.length ? `\n${s.bullets.map((b) => `- ${b}`).join('\n')}` : ''}`,
-    )
-    .join('\n');
-
   const md = `# ${d.h1}
 Canonical: ${origin}/use-cases/self-hosted-team-chat/
 Updated: ${SITE_LAST_MODIFIED}
@@ -31,7 +15,6 @@ ${d.verdict}
 
 ## Core Capabilities
 ${d.highlights.map((h) => `- **${h.title}**: ${h.body}`).join('\n')}
-${tablesMd}${deepMd}
 
 ## ${d.codeTitle}
 \`\`\`bash

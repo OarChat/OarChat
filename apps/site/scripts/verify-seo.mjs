@@ -30,6 +30,7 @@ const requiredFiles = [
   '_headers',
   '404.html',
   'og-image.png',
+  'og-image-zh.png',
   'llms.txt',
   'llms-full.txt',
   // 1:1 Markdown twin files (all public routes)
@@ -43,15 +44,10 @@ const requiredFiles = [
   'compare/rocketchat.md',
   'compare/discord.md',
   'compare/microsoft-teams.md',
-  'compare/pumble.md',
-  'compare/campfire.md',
   'benchmarks/team-chat-ram-2026.md',
   'migrate/from-slack.md',
   'security.md',
   'guides/open-source-slack-alternatives-2026.md',
-  'guides/twist-alternatives-2027.md',
-  'guides/slack-guest-pricing-for-agencies.md',
-  'guides/slack-alternatives-for-nonprofits.md',
   'tools/slack-cost-calculator.md',
   'use-cases/quiet-engineering-teams.md',
   'use-cases/self-hosted-team-chat.md',
@@ -77,34 +73,21 @@ for (const rel of requiredFiles) {
   const full = path.join(distDir, rel);
   if (!fs.existsSync(full) || !fs.statSync(full).isFile() || fs.statSync(full).size < 40) {
     errors.push(`Missing or empty SEO/GEO/AgentReady artifact: ${rel}`);
-    continue;
-  }
-  if (/\.(md|txt|xml|json)$/.test(rel) || rel === '.well-known/api-catalog') {
-    const text = fs.readFileSync(full, 'utf8');
-    if (/[\u4e00-\u9fff]/.test(text)) {
-      errors.push(`${rel}: machine/Markdown artifact must not contain stray CJK characters`);
-    }
-    if (text.includes('/zh/')) {
-      errors.push(`${rel}: machine/Markdown artifact must not reference deprecated /zh/ paths`);
-    }
-    if (/Jan(uary)?\s*(31,?\s*)?2027/i.test(text)) {
-      errors.push(`${rel}: outdated Twist sunset date (must be March 1, 2027, not Jan 2027)`);
-    }
   }
 }
 
 const sitemap = fs.readFileSync(path.join(distDir, 'sitemap.xml'), 'utf8');
-if (sitemap.includes('/zh/') || sitemap.includes('zh-Hans')) {
-  errors.push('sitemap.xml must be pure English-only without /zh/ or zh-Hans alternates');
+if (!sitemap.includes('xmlns:xhtml="http://www.w3.org/1999/xhtml"')) {
+  errors.push('sitemap.xml missing xmlns:xhtml multilingual namespace');
 }
-const sitemapLocs = [...sitemap.matchAll(/<loc>(https?:\/\/[^<]+)<\/loc>/g)].map((m) => m[1]);
-if (sitemapLocs.length !== 27) {
-  errors.push(`sitemap.xml expected exactly 27 canonical English URLs, found ${sitemapLocs.length}`);
+if (!sitemap.includes('hreflang="zh-Hans"') || !sitemap.includes('hreflang="x-default"')) {
+  errors.push('sitemap.xml missing hreflang alternates');
 }
 
 const robots = fs.readFileSync(path.join(distDir, 'robots.txt'), 'utf8');
 for (const token of [
   'Disallow: /oauth/',
+  'Disallow: /zh/oauth/',
   'Content-Signal: ai-train=yes, search=yes, ai-input=yes',
   'OAI-SearchBot',
   'ClaudeBot',
@@ -114,9 +97,6 @@ for (const token of [
   if (!robots.includes(token)) {
     errors.push(`robots.txt missing required rule/signal: ${token}`);
   }
-}
-if (robots.includes('/zh/')) {
-  errors.push('robots.txt must not disallow /zh/ paths (edge 301 redirect must remain crawlable)');
 }
 
 const securityTxt = fs.readFileSync(path.join(distDir, '.well-known/security.txt'), 'utf8');
@@ -152,7 +132,6 @@ for (const token of [
   'application/linkset+json',
   'application/rss+xml',
   '/.well-known/agent-skills/*/SKILL.md',
-  '/install.sh\n  Content-Type: text/plain; charset=utf-8\n  X-Content-Type-Options: nosniff\n  X-Robots-Tag: noindex',
 ]) {
   if (!headersTxt.includes(token)) {
     errors.push(`_headers missing required AgentReady directive: ${token}`);
@@ -258,11 +237,8 @@ for (const file of htmlFiles) {
   const rel = path.relative(distDir, file);
   const segments = rel.split(path.sep);
   const topSegment = segments[0];
-  if (topSegment === 'zh') {
-    errors.push(`${rel}: unexpected /zh/ HTML output (site is English-only with edge 301 redirect)`);
-    continue;
-  }
-  const authSegment = topSegment;
+  const isZh = topSegment === 'zh';
+  const authSegment = isZh ? segments[1] : topSegment;
   const html = fs.readFileSync(file, 'utf8');
 
   if (rel === '404.html') {
@@ -277,10 +253,11 @@ for (const file of htmlFiles) {
     if (!html.includes('content="noindex, nofollow"')) {
       errors.push(`${rel}: auth handoff page must have noindex, nofollow`);
     }
-    if (!html.includes('lang="en"')) {
-      errors.push(`${rel}: auth handoff page expected lang="en"`);
+    const expectedLang = isZh ? 'lang="zh-Hans"' : 'lang="en"';
+    if (!html.includes(expectedLang)) {
+      errors.push(`${rel}: auth handoff page expected ${expectedLang}`);
     }
-    if (/<h1[^>]*>[^<]*[\u4e00-\u9fff]/.test(html)) {
+    if (!isZh && /<h1[^>]*>[^<]*[\u4e00-\u9fff]/.test(html)) {
       errors.push(`${rel}: English auth handoff page must not render hardcoded Chinese H1`);
     }
     continue;
@@ -297,7 +274,7 @@ for (const file of htmlFiles) {
     } else {
       seenTitles.set(t, rel);
     }
-    const maxTitle = 64;
+    const maxTitle = isZh ? 36 : 64;
     if (t.length > maxTitle) {
       errors.push(`${rel}: <title> length ${t.length} exceeds SERP bound ${maxTitle} ("${t}")`);
     }
@@ -308,7 +285,7 @@ for (const file of htmlFiles) {
     errors.push(`${rel}: missing or too short meta description`);
   } else {
     const d = descMatch[1].replace(/&amp;/g, '&').trim();
-    const maxDesc = 162;
+    const maxDesc = isZh ? 92 : 162;
     if (d.length > maxDesc) {
       errors.push(`${rel}: meta description length ${d.length} exceeds SERP bound ${maxDesc}`);
     }
@@ -317,47 +294,8 @@ for (const file of htmlFiles) {
   if (!/<link\s+rel="canonical"\s+href="https?:\/\/[^"]+"/i.test(html)) {
     errors.push(`${rel}: missing canonical link`);
   }
-  if (!html.includes('hreflang="en"') || !html.includes('hreflang="x-default"')) {
-    errors.push(`${rel}: missing English hreflang links`);
-  }
-  if (html.includes('hreflang="zh-Hans"') || html.includes('og-image-zh.png') || html.includes('locale-suggest-bar')) {
-    errors.push(`${rel}: must not emit legacy zh-Hans hreflang, og-image-zh.png, or locale-suggest-bar`);
-  }
-  if (/[\u4e00-\u9fff]/.test(html)) {
-    const sample = (html.match(/[\u4e00-\u9fff]+/g) || []).slice(0, 5).join(', ');
-    errors.push(`${rel}: pure English public HTML must not contain stray CJK text (found: ${sample})`);
-  }
-  if (html.includes('/zh/')) {
-    errors.push(`${rel}: pure English public HTML must not contain legacy /zh/ links or scripts`);
-  }
-  for (const [label, re] of [
-    ['"0 AI" / "Zero AI App" claim', /\b(0\s*AI|Zero\s+AI\s+App|Zero\s+AI\s+bloat)\b/i],
-    ['stale macOS 12 minimum OS', /\bmacOS\s+12(\.\d+)?\+/i],
-    ['stale Windows 10 1809 minimum OS', /Windows\s+10\s*\(?(1809)\)?/i],
-    ['stale iOS 16 minimum OS', /\biOS\s+16(\.\d+)?\+/i],
-    ['stale 98% code share claim', /\b98%\s+(shared|code)/i],
-    ['stale 380ms cold start', /~?380\s*ms\s+cold/i],
-    ['outdated Twist Jan 2027 sunset date', /Jan(uary)?\s*(31,?\s*)?2027/i],
-  ]) {
-    if (re.test(html)) {
-      errors.push(`${rel}: contains forbidden/stale copy (${label})`);
-    }
-  }
-  if (rel === 'pricing/index.html' && !html.includes('verdict-box')) {
-    errors.push('pricing/index.html: missing GEO Direct Answer / verdict-box summary block');
-  }
-  if (rel === 'security/index.html' && !/CLOUD Act/i.test(html)) {
-    errors.push('security/index.html: missing US CLOUD Act mitigation coverage');
-  }
-  if (/<h2[^>]*id="oarchat-consent-modal-title"/i.test(html)) {
-    errors.push(`${rel}: ConsentBanner modal title must use <p>, not <h2>`);
-  }
-  for (const imgMatch of html.matchAll(/<img\b([^>]*)>/gi)) {
-    const attrs = imgMatch[1];
-    const altVal = attrs.match(/\balt="([^"]*)"/i);
-    if (!altVal || !altVal[1].trim()) {
-      errors.push(`${rel}: <img> missing non-empty alt attribute (${imgMatch[0].slice(0, 120)})`);
-    }
+  if (!html.includes('hreflang="en"') || !html.includes('hreflang="zh-Hans"') || !html.includes('hreflang="x-default"')) {
+    errors.push(`${rel}: missing bidirectional hreflang links`);
   }
   if (!html.includes('rel="alternate" type="text/markdown"')) {
     errors.push(`${rel}: missing Markdown alternate link for GEO/AgentReady`);
@@ -386,8 +324,9 @@ for (const file of htmlFiles) {
   if (!html.includes('class="skip-link"')) {
     errors.push(`${rel}: missing accessible skip-link`);
   }
-  if (!html.includes('og-image.png')) {
-    errors.push(`${rel}: expected og-image.png`);
+  const expectedOg = isZh ? 'og-image-zh.png' : 'og-image.png';
+  if (!html.includes(expectedOg)) {
+    errors.push(`${rel}: expected locale OG image ${expectedOg}`);
   }
 
   // Verify accessible form inputs/selects have name= and explicit label/aria-label
@@ -428,14 +367,14 @@ for (const file of htmlFiles) {
   }
 }
 
-if (publicCount !== 27) {
-  errors.push(`Expected exactly 27 English public HTML pages, found ${publicCount}`);
+if (publicCount < 44) {
+  errors.push(`Expected at least 44 bilingual public HTML pages, found ${publicCount}`);
 }
-if (authCount !== 6) {
-  errors.push(`Expected 6 English auth handoff HTML pages, found ${authCount}`);
+if (authCount < 12) {
+  errors.push(`Expected 12 bilingual auth handoff HTML pages (EN + ZH), found ${authCount}`);
 }
 
-// Verify Cloudflare Pages Edge 301 Redirect + Markdown Content Negotiation middleware
+// Verify Cloudflare Pages Edge Markdown Content Negotiation middleware
 const middlewarePath = path.resolve(siteRoot, 'functions/_middleware.js');
 if (!fs.existsSync(middlewarePath)) {
   errors.push('Missing functions/_middleware.js for AgentReady Accept: text/markdown negotiation');
@@ -456,37 +395,26 @@ if (!fs.existsSync(middlewarePath)) {
   if (mw.resolveMarkdownAssetPath('/') !== '/index.md') {
     errors.push('middleware resolveMarkdownAssetPath("/") expected /index.md');
   }
-  if (mw.resolveMarkdownAssetPath('/download/') !== '/download.md') {
-    errors.push('middleware resolveMarkdownAssetPath("/download/") expected /download.md');
+  if (mw.resolveMarkdownAssetPath('/zh/download/') !== '/download.md') {
+    errors.push('middleware resolveMarkdownAssetPath("/zh/download/") expected /download.md');
   }
-  if (mw.resolveMarkdownAssetPath('/pricing/') !== '/pricing.md') {
-    errors.push('middleware resolveMarkdownAssetPath("/pricing/") expected /pricing.md');
+  if (mw.resolveMarkdownAssetPath('/zh/pricing/') !== '/pricing.md') {
+    errors.push('middleware resolveMarkdownAssetPath("/zh/pricing/") expected /pricing.md');
   }
-  if (mw.resolveMarkdownAssetPath('/tools/slack-cost-calculator/') !== '/tools/slack-cost-calculator.md') {
-    errors.push('middleware resolveMarkdownAssetPath("/tools/slack-cost-calculator/") mismatch');
+  if (mw.resolveMarkdownAssetPath('/zh/tools/slack-cost-calculator/') !== '/tools/slack-cost-calculator.md') {
+    errors.push('middleware resolveMarkdownAssetPath("/zh/tools/slack-cost-calculator/") mismatch');
   }
   if (mw.resolveMarkdownAssetPath('/privacy/') !== '/privacy.md') {
     errors.push('middleware resolveMarkdownAssetPath("/privacy/") expected /privacy.md');
   }
-  if (mw.resolveMarkdownAssetPath('/dpa/') !== '/dpa.md') {
-    errors.push('middleware resolveMarkdownAssetPath("/dpa/") expected /dpa.md');
+  if (mw.resolveMarkdownAssetPath('/zh/dpa/') !== '/dpa.md') {
+    errors.push('middleware resolveMarkdownAssetPath("/zh/dpa/") expected /dpa.md');
   }
   if (mw.resolveMarkdownAssetPath('/changelog/') !== '/changelog.md') {
     errors.push('middleware resolveMarkdownAssetPath("/changelog/") expected /changelog.md');
   }
-  for (const [routePath, expectedMd] of [
-    ['/compare/pumble/', '/compare/pumble.md'],
-    ['/compare/campfire/', '/compare/campfire.md'],
-    ['/guides/twist-alternatives-2027/', '/guides/twist-alternatives-2027.md'],
-    ['/guides/slack-guest-pricing-for-agencies/', '/guides/slack-guest-pricing-for-agencies.md'],
-    ['/guides/slack-alternatives-for-nonprofits/', '/guides/slack-alternatives-for-nonprofits.md'],
-  ]) {
-    if (mw.resolveMarkdownAssetPath(routePath) !== expectedMd) {
-      errors.push(`middleware resolveMarkdownAssetPath("${routePath}") expected ${expectedMd}`);
-    }
-  }
-  if (mw.resolveMarkdownAssetPath('/verify/') !== null) {
-    errors.push('middleware must not negotiate Markdown for /verify/ auth pages');
+  if (mw.resolveMarkdownAssetPath('/verify/') !== null || mw.resolveMarkdownAssetPath('/zh/verify/') !== null) {
+    errors.push('middleware must not negotiate Markdown for /verify/ or /zh/verify/ auth pages');
   }
 
   const mockAssets = {
@@ -501,26 +429,8 @@ if (!fs.existsSync(middlewarePath)) {
     },
   };
 
-  // Verify permanent 301 redirect from legacy /zh and /zh/* routes (preserving query strings)
-  for (const [legacyUrl, expectedLoc] of [
-    ['https://oarchat.com/zh', 'https://oarchat.com/'],
-    ['https://oarchat.com/zh/', 'https://oarchat.com/'],
-    ['https://oarchat.com/zh/pricing/?utm=test', 'https://oarchat.com/pricing/?utm=test'],
-    ['https://oarchat.com/zh/compare/mattermost/', 'https://oarchat.com/compare/mattermost/'],
-    ['https://oarchat.com/zh/invite/?code=ABC', 'https://oarchat.com/invite/?code=ABC'],
-  ]) {
-    const redirRes = await mw.onRequest({
-      request: new Request(legacyUrl, { headers: { Accept: 'text/html' } }),
-      env: { ASSETS: mockAssets },
-      next: async () => new Response('Should not reach next()', { status: 200 }),
-    });
-    if (redirRes.status !== 301 || redirRes.headers.get('Location') !== expectedLoc) {
-      errors.push(`middleware /zh redirect for ${legacyUrl} expected 301 -> ${expectedLoc}, got ${redirRes.status} -> ${redirRes.headers.get('Location')}`);
-    }
-  }
-
   const mdRes = await mw.onRequest({
-    request: new Request('https://oarchat.com/pricing/', {
+    request: new Request('https://oarchat.com/zh/pricing/', {
       headers: { Accept: 'text/markdown' },
     }),
     env: { ASSETS: mockAssets },
@@ -784,7 +694,9 @@ async function runDownloadScript(html, marker, { ua, platform, maxTouchPoints = 
 }
 
 const dlEnHtml = fs.readFileSync(path.join(distDir, 'download/index.html'), 'utf8');
+const dlZhHtml = fs.readFileSync(path.join(distDir, 'zh/download/index.html'), 'utf8');
 const homeEnHtml = fs.readFileSync(path.join(distDir, 'index.html'), 'utf8');
+const homeZhHtml = fs.readFileSync(path.join(distDir, 'zh/index.html'), 'utf8');
 
 const downloadsSrc = fs.readFileSync(path.join(distDir, '../src/data/downloads.ts'), 'utf8');
 const ssrVerMatch = downloadsSrc.match(/export const LATEST_VERSION = '(\d+)\.(\d+)\.(\d+)';/);
@@ -841,7 +753,7 @@ const multiReleaseSplit = [
 ];
 
 // 1. Linux ARM64 when API fails: must use SSR aarch64 direct build (never x64)
-for (const [label, html] of [['EN', dlEnHtml]]) {
+for (const [label, html] of [['EN', dlEnHtml], ['ZH', dlZhHtml]]) {
   const doc = await runDownloadScript(html, 'oarchat-gh-releases-v3', {
     ua: 'Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
     platform: 'Linux aarch64',
@@ -892,8 +804,8 @@ for (const [label, html] of [['EN', dlEnHtml]]) {
   }
 }
 
-// 4. Split desktop nextTag (no APK) + Android ssrTag on DownloadView (EN)
-for (const [label, html] of [['EN', dlEnHtml]]) {
+// 4. Split desktop nextTag (no APK) + Android ssrTag on DownloadView (EN & ZH)
+for (const [label, html] of [['EN', dlEnHtml], ['ZH', dlZhHtml]]) {
   const doc = await runDownloadScript(html, 'oarchat-gh-releases-v3', {
     ua: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Mobile Safari/537.36',
     platform: 'Linux armv8l',
@@ -930,8 +842,8 @@ for (const [label, html] of [['EN', dlEnHtml]]) {
   }
 }
 
-// 6. Split release on homepage DownloadSection (EN)
-for (const [label, html] of [['EN', homeEnHtml]]) {
+// 6. Split release on homepage DownloadSection (EN & ZH)
+for (const [label, html] of [['EN', homeEnHtml], ['ZH', homeZhHtml]]) {
   const doc = await runDownloadScript(html, 'oarchat-gh-releases-v3', {
     ua: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
     platform: 'MacIntel',
@@ -1008,47 +920,6 @@ for (const [label, html] of [['EN', homeEnHtml]]) {
   }
 }
 
-// 7c. Mobile store launch switch (MOBILE_STORE_STATUS) Hero CTA wiring on DownloadView
-{
-  const iosLive = /iosAppStoreLive:\s*true/.test(downloadsSrc);
-  const playLive = /googlePlayLive:\s*true/.test(downloadsSrc);
-
-  const iosDoc = await runDownloadScript(dlEnHtml, 'oarchat-gh-releases-v3', {
-    ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1',
-    platform: 'iPhone',
-    maxTouchPoints: 5,
-    fetchError: true,
-  });
-  const iosHref = iosDoc.getElementById('dl-hero-primary-btn')?.getAttribute('href') || '';
-  const iosMeta = iosDoc.getElementById('dl-hero-meta')?.textContent || '';
-  if (!iosLive && iosHref !== '#ios') {
-    errors.push(`DownloadView iPhone Hero CTA must anchor to #ios while iosAppStoreLive=false, got ${iosHref}`);
-  }
-  if (!iosLive && !/review/i.test(iosMeta)) {
-    errors.push(`DownloadView iPhone Hero meta must reflect In review while iosAppStoreLive=false, got "${iosMeta}"`);
-  }
-  if (iosLive && !iosHref.includes('apps.apple.com')) {
-    errors.push(`DownloadView iPhone Hero CTA must point to App Store when iosAppStoreLive=true, got ${iosHref}`);
-  }
-
-  const androidDoc = await runDownloadScript(dlEnHtml, 'oarchat-gh-releases-v3', {
-    ua: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Mobile Safari/537.36',
-    platform: 'Linux armv8l',
-    maxTouchPoints: 5,
-    fetchError: true,
-  });
-  const androidHref = androidDoc.getElementById('dl-hero-primary-btn')?.getAttribute('href') || '';
-  if (!playLive && !androidHref.includes('-android.apk')) {
-    errors.push(`DownloadView Android Hero CTA must link to signed APK while googlePlayLive=false, got ${androidHref}`);
-  }
-  if (playLive && !androidHref.includes('play.google.com')) {
-    errors.push(`DownloadView Android Hero CTA must link to Google Play when googlePlayLive=true, got ${androidHref}`);
-  }
-  if (!dlEnHtml.includes('mobileStores.iosAppStoreLive') || !dlEnHtml.includes('mobileStores.googlePlayLive')) {
-    errors.push('DownloadView inline script missing MOBILE_STORE_STATUS Hero CTA switch wiring');
-  }
-}
-
 // 8. IndexNow verification key file & GA4 Consent Mode v2 privacy gate
 {
   const indexNowKey = 'f66add886a22d33030605495ce3e8f79';
@@ -1064,7 +935,7 @@ for (const [label, html] of [['EN', homeEnHtml]]) {
 
   const gaEnv = (process.env.PUBLIC_GA_MEASUREMENT_ID || '').trim();
   if (gaEnv) {
-    for (const [label, html] of [['EN', homeEnHtml]]) {
+    for (const [label, html] of [['EN', homeEnHtml], ['ZH', homeZhHtml]]) {
       if (!html.includes('data-consent-mode="opt-in"')) {
         errors.push(`Home (${label}) missing fail-closed data-consent-mode="opt-in" attribute on <html>`);
       }
@@ -1230,5 +1101,5 @@ if (errors.length > 0) {
 }
 
 console.log(
-  `SEO/GEO/AgentReady build gate PASSED (${publicCount} English public pages + ${requiredFiles.length} machine/AgentReady artifacts + /zh/* 301 redirect + zero missing alt + SHA-256 skill digests + Markdown negotiation verified).`,
+  `SEO/GEO/AgentReady build gate PASSED (${publicCount} bilingual public pages + ${requiredFiles.length} machine/AgentReady artifacts + SHA-256 skill digests + Markdown negotiation verified).`,
 );

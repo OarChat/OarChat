@@ -36,14 +36,14 @@ export const DOCS_DATA: Record<Locale, DocsData> = {
   en: {
     title: 'OarChat Self-Hosting & 1-Command Deploy Docs',
     description:
-      'Deploy private OarChat in 1 command (auto-HTTPS Caddy or Cloudflare Tunnel) or 1-click on Railway & Coolify. 2-container Rust + PostgreSQL 16, $0 AGPLv3.',
+      'Deploy private OarChat in 1 command (auto-HTTPS Caddy or Cloudflare Tunnel) or 1-click on Railway & Coolify—2-container Rust + PostgreSQL 16, $0 AGPLv3.',
     eyebrow: 'Documentation · 1-Command Self-Hosting & Templates',
-    h1: 'Self-host OarChat in 1 command, or 1 click on Railway & Coolify',
+    h1: 'Self-host OarChat in 1 command—or 1 click on Railway & Coolify',
     verdict:
-      'Run OarChat AGPLv3 ($0 forever) on any Linux server with one command (curl -fsSL https://oarchat.com/install.sh | sh) supporting automatic Let’s Encrypt HTTPS via Caddy or zero-open-port Cloudflare Tunnel, or deploy in one click on Railway (railway.toml) and Coolify (/deploy/coolify/docker-compose.yml). Standard PostgreSQL 16 + single-binary Rust/Axum with zero cloud vendor lock-in.',
+      'Run OarChat AGPLv3 ($0 forever) on any Linux server with one command (curl -fsSL https://oarchat.com/install.sh | sh) supporting automatic Let’s Encrypt HTTPS via Caddy or zero-open-port Cloudflare Tunnel—or deploy in one click on Railway (railway.toml) and Coolify (/deploy/coolify/docker-compose.yml). Standard PostgreSQL 16 + single-binary Rust/Axum with zero cloud vendor lock-in.',
     deployTitle: 'Choose your fastest path to self-hosted OarChat',
     deploySubtitle:
-      'Every deployment runs the exact same 2-container Rust/Axum + PostgreSQL 16 stack with OARCHAT_SELF_HOSTED=true, with no Cloudflare Durable Objects lock-in and full portability anytime.',
+      'Every deployment runs the exact same 2-container Rust/Axum + PostgreSQL 16 stack with OARCHAT_SELF_HOSTED=true—no Cloudflare Durable Objects lock-in and full portability anytime.',
     deployOptions: [
       {
         id: 'install-sh',
@@ -84,7 +84,7 @@ export const DOCS_DATA: Record<Locale, DocsData> = {
         title: 'Deploy on Coolify',
         priceTag: 'Zero secrets',
         summary:
-          'Point Coolify to our GitHub repo with Docker Compose location /deploy/coolify/docker-compose.yml. Coolify auto-generates HTTPS, the DB password, and a 64-char JWT secret.',
+          'Point Coolify to our GitHub repo with Docker Compose location /deploy/coolify/docker-compose.yml—Coolify auto-generates HTTPS, DB password, and 64-char JWT secret.',
         bullets: [
           'Uses Coolify magic vars (SERVICE_URL_OARCHAT_8091, SERVICE_PASSWORD_64_JWT)',
           'Persistent volumes for PostgreSQL 16 & attachments pre-wired',
@@ -99,7 +99,7 @@ export const DOCS_DATA: Record<Locale, DocsData> = {
     steps: [
       {
         name: '1. Run the 1-line installer (Caddy Auto-HTTPS or Cloudflare Tunnel)',
-        text: 'On any Linux VPS, home server, or NAS with Docker Compose v2, run the interactive installer or pass flags for headless automation. Choose Caddy for automatic Let’s Encrypt HTTPS on 80/443, or Cloudflare Tunnel for zero open inbound ports.',
+        text: 'On any Linux VPS, home server, or NAS with Docker Compose v2, run the interactive installer—or pass flags for headless automation. Choose Caddy for automatic Let’s Encrypt HTTPS on 80/443, or Cloudflare Tunnel for zero open inbound ports.',
         code: `# Interactive setup (prompts for Caddy HTTPS, Cloudflare Tunnel, or Local mode):
 curl -fsSL https://oarchat.com/install.sh | sh
 
@@ -132,7 +132,7 @@ curl -fsS http://127.0.0.1:8091/readyz`,
     ],
     archTitle: 'System Architecture at a Glance',
     archPoints: [
-      { label: 'Client Runtime', value: '100% Pure Rust NSH (macOS 14+, Windows 10 1903+/11, Linux GTK 4.14+, iOS 15+, Android 8.0+, Web) · 92%+ shared code · ~55 MB desktop RAM' },
+      { label: 'Client Runtime', value: '100% Pure Rust NSH (macOS, Windows, Linux, iOS, Android, Web) · ~55 MB desktop RAM' },
       { label: 'Local Storage', value: 'Embedded SQLite WAL + FTS5 + durable offline Outbox + monotonic seq WebSocket delta sync' },
       { label: 'Backend Server', value: 'Single-binary Rust / Axum (REST + WebSocket + /healthz + /readyz + Prometheus /metrics)' },
       { label: 'Primary Database', value: 'PostgreSQL 16 with built-in full-text search & audit logs (zero proprietary cloud DB lock-in)' },
@@ -140,14 +140,13 @@ curl -fsS http://127.0.0.1:8091/readyz`,
       { label: 'Multi-Node Fanout', value: 'Redis 7 Pub/Sub (optional for single-node deployments)' },
       { label: 'Object Storage', value: 'Local disk, Cloudflare R2, AWS S3, or MinIO with server-side WebP thumbnails' },
       { label: 'Recommended VPS Sizing', value: 'European production VPS (~$14–$32/mo, 2–4 vCPU, 4–8 GB RAM) easily serves 50–200+ users' },
-      { label: '6-Platform Importer', value: 'Native lossless import from Slack, Mattermost, Zulip, Rocket.Chat, DiscordChatExporter & OarChat (UI & CLI)' },
       { label: 'License & Self-Hosting', value: 'AGPL-3.0-only ($0 forever · unlimited seats · 1,500 free/mo push relay · optional $9/mo pack)' },
     ],
     envTitle: 'Essential Environment Variables',
     envRows: [
       { key: 'POSTGRES_PASSWORD / DATABASE_URL', required: 'Required', desc: 'PostgreSQL 16 URL-safe password (Docker Compose) or full connection string.' },
       { key: 'JWT_SECRET', required: 'Required', desc: 'At least 32 random characters used to sign auth tokens.' },
-      { key: 'OARCHAT_SELF_HOSTED', required: 'Recommended', desc: 'Defaults to true in docker-compose.yml & templates; enables full AGPLv3 capabilities and own-disk storage.' },
+      { key: 'OARCHAT_SELF_HOSTED', required: 'Recommended', desc: 'Defaults to true in docker-compose.yml & templates; unlocks full AGPLv3 capabilities and own-disk storage.' },
       { key: 'DB_MANAGED_CONFIG', required: 'Recommended', desc: 'Set true on first boot to manage Resend, S3/R2, and OAuth cleanly from the Zero-Peek Ops Console.' },
       { key: 'APP_BASE_URL', required: 'Required (prod)', desc: 'Public HTTPS workspace URL (e.g. https://chat.yourcompany.com).' },
       { key: 'RESEND_API_KEY / MAIL_WEBHOOK_URL', required: 'Optional w/ DB config', desc: 'Transactional email delivery for verification, password resets, and Magic Links.' },
@@ -163,7 +162,7 @@ curl -fsS http://127.0.0.1:8091/readyz`,
       {
         question: 'Does self-hosted OarChat actually have a good mobile app and push notifications?',
         answer:
-          'Yes. OarChat ships native iOS (UIKit) and Android (Views) apps rather than sluggish web wrappers or fragile iOS PWAs. Self-Hosted (AGPLv3 · $0) includes free VAPID Web Push, Android UnifiedPush (ntfy), and 1,500 free monthly official ID-Only zero-payload push relay alerts (UTC reset). Heavy mobile teams can optionally add the $9/mo ($90/yr) Official Push Relay Pack for 500,000 alerts/month while keeping all message text strictly on your server.',
+          'Yes. OarChat ships native iOS (UIKit) and Android (Views) apps—not sluggish web wrappers or fragile iOS PWAs. Self-Hosted (AGPLv3 · $0) includes free VAPID Web Push, Android UnifiedPush (ntfy), and 1,500 free monthly official ID-Only zero-payload push relay alerts (UTC reset). Heavy mobile teams can optionally add the $9/mo ($90/yr) Official Push Relay Pack for 500,000 alerts/month while keeping all message text strictly on your server.',
       },
       {
         question: 'Can I deploy on Railway or Coolify without writing Docker config by hand?',

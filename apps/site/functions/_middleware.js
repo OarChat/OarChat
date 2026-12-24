@@ -1,8 +1,7 @@
 /**
  * Cloudflare Pages Functions Middleware:
- *   1. Permanent 301 redirect from legacy `/zh` and `/zh/*` paths to canonical English routes
- *   2. AgentReady Markdown Content Negotiation (`Accept: text/markdown` -> static `.md` twin)
- *   3. Regional Privacy Consent Mode (`data-consent-mode="opt-in" | "opt-out"`)
+ *   1. AgentReady Markdown Content Negotiation (`Accept: text/markdown` -> static `.md` twin)
+ *   2. Regional Privacy Consent Mode (`data-consent-mode="opt-in" | "opt-out"`)
  *      - Strict opt-in jurisdictions (EEA, UK, Switzerland, Quebec, China, South Korea, Brazil,
  *        India, South Africa, Thailand, Turkey, Vietnam, Indonesia, Saudi Arabia, plus unknown/Tor
  *        fail-closed) receive `opt-in`: GA4 stays blocked until explicit banner acceptance.
@@ -18,6 +17,12 @@ const NOINDEX_PREFIXES = [
   '/oauth',
   '/magic-link',
   '/sso',
+  '/zh/verify',
+  '/zh/reset',
+  '/zh/invite',
+  '/zh/oauth',
+  '/zh/magic-link',
+  '/zh/sso',
 ];
 
 // Countries requiring prior opt-in consent before loading GA4 analytics cookies.
@@ -89,15 +94,10 @@ const ROUTE_TO_MARKDOWN = new Map([
   ['/compare/rocketchat/', '/compare/rocketchat.md'],
   ['/compare/discord/', '/compare/discord.md'],
   ['/compare/microsoft-teams/', '/compare/microsoft-teams.md'],
-  ['/compare/pumble/', '/compare/pumble.md'],
-  ['/compare/campfire/', '/compare/campfire.md'],
   ['/benchmarks/team-chat-ram-2026/', '/benchmarks/team-chat-ram-2026.md'],
   ['/migrate/from-slack/', '/migrate/from-slack.md'],
   ['/security/', '/security.md'],
   ['/guides/open-source-slack-alternatives-2026/', '/guides/open-source-slack-alternatives-2026.md'],
-  ['/guides/twist-alternatives-2027/', '/guides/twist-alternatives-2027.md'],
-  ['/guides/slack-guest-pricing-for-agencies/', '/guides/slack-guest-pricing-for-agencies.md'],
-  ['/guides/slack-alternatives-for-nonprofits/', '/guides/slack-alternatives-for-nonprofits.md'],
   ['/tools/slack-cost-calculator/', '/tools/slack-cost-calculator.md'],
   ['/use-cases/quiet-engineering-teams/', '/use-cases/quiet-engineering-teams.md'],
   ['/use-cases/self-hosted-team-chat/', '/use-cases/self-hosted-team-chat.md'],
@@ -136,17 +136,6 @@ export function prefersMarkdown(acceptHeader) {
   return mdQ > 0 && mdQ >= htmlQ;
 }
 
-export function resolveZhRedirect(url) {
-  const { pathname } = url;
-  if (pathname !== '/zh' && !pathname.startsWith('/zh/')) {
-    return null;
-  }
-  const stripped = pathname === '/zh' || pathname === '/zh/' ? '/' : pathname.slice(3);
-  const target = new URL(stripped || '/', url.origin);
-  target.search = url.search;
-  return target.toString();
-}
-
 export function resolveMarkdownAssetPath(pathname) {
   if (NOINDEX_PREFIXES.some((p) => pathname === p || pathname.startsWith(`${p}/`))) {
     return null;
@@ -154,7 +143,12 @@ export function resolveMarkdownAssetPath(pathname) {
   if (pathname.includes('.') && !pathname.endsWith('/')) {
     return null;
   }
-  const normalized = pathname.endsWith('/') ? pathname : `${pathname}/`;
+  let normalized = pathname.endsWith('/') ? pathname : `${pathname}/`;
+  if (normalized === '/zh/') {
+    normalized = '/';
+  } else if (normalized.startsWith('/zh/')) {
+    normalized = normalized.slice(3);
+  }
   return ROUTE_TO_MARKDOWN.get(normalized) || null;
 }
 
@@ -170,17 +164,6 @@ export async function onRequest(context) {
   }
 
   const url = new URL(request.url);
-  const zhRedirectTarget = resolveZhRedirect(url);
-  if (zhRedirectTarget) {
-    return new Response(null, {
-      status: 301,
-      headers: {
-        Location: zhRedirectTarget,
-        'Cache-Control': 'public, max-age=3600',
-      },
-    });
-  }
-
   const mdPath = resolveMarkdownAssetPath(url.pathname);
 
   if (mdPath && prefersMarkdown(request.headers.get('Accept')) && env && env.ASSETS) {

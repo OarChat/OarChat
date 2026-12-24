@@ -57,7 +57,7 @@ export const CHANGELOG_DATA: Record<Locale, ChangelogPageData> = {
         summary:
           'Simplified to 4 transparent flat tiers ($0 AGPLv3 Self-Hosted, permanent $0 Cloud Free with 5 GB EU R2, $288/yr Cloud Team, $948/yr Cloud Business), unified Official Cloud hosting to Germany/EU + Cloudflare R2 EU, upgraded to a 30-day first-purchase refund policy, and published full Privacy Policy, Terms of Service, Article 28 GDPR DPA, and RFC 9116 security.txt.',
         highlights: [
-          'Launched 4-Tier Flat Pricing: Self-Hosted AGPLv3 ($0 forever with 1,500 free/mo push relay & optional $9/mo pack), Cloud Free ($0 forever, 5 GB EU R2, Desktop & Web alerts, never freezes), Cloud Team ($24/mo billed $288/yr; Founding 100 $199/yr, adding native iOS/Android push), and Cloud Business ($79/mo billed $948/yr).',
+          'Launched 4-Tier Flat Pricing: Self-Hosted AGPLv3 ($0 forever with 1,500 free/mo push relay & optional $9/mo pack), Cloud Free ($0 forever, 5 GB EU R2, Desktop & Web alerts, never freezes), Cloud Team ($24/mo billed $288/yr; Founding 100 $199/yr, unlocking native iOS/Android push), and Cloud Business ($79/mo billed $948/yr).',
           'Published /privacy/, /terms/, and /dpa/ with 30-day first-purchase refund terms, permanent Cloud Free 180-day inactivity notice policy, and 7-day past-due grace period.',
           'Added /.well-known/security.txt (RFC 9116), HSTS/CSP headers, and English-default bilingual auth handoff pages without losing tokens.',
         ],
@@ -100,7 +100,7 @@ export const CHANGELOG_DATA: Record<Locale, ChangelogPageData> = {
         category: 'Migration & Cloud',
         title: '1-Click Lossless Slack ZIP Importer, Germany/EU Cloud & ID-Only Mobile Push Relay',
         summary:
-          'Solved the two biggest blockers to leaving Slack: lossless migration past the 90-day cutoff and reliable iOS/Android lock-screen notifications for self-hosted servers.',
+          'Eliminated the two biggest blockers to leaving Slack: lossless migration past the 90-day cutoff and effortless iOS/Android lock-screen notifications for self-hosted servers.',
         highlights: [
           'Slack ZIP importer preserves public/private channels, 1-level reply threads, timestamps, reactions, and file attachments in minutes.',
           'Launched EU-sovereign Managed Cloud in Germany/EU with Cloudflare R2 EU-region storage and daily encrypted off-site backups.',
@@ -227,6 +227,7 @@ export function renderChangelogMarkdown(origin: string): string {
     `# ${data.h1}`,
     `Canonical URL: ${origin}/changelog/`,
     `RSS 2.0 Feed: ${origin}/rss.xml`,
+    `Chinese Version: ${origin}/zh/changelog/`,
     '',
     '## Overview',
     data.verdict,

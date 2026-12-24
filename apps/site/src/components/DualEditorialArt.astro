@@ -8,16 +8,7 @@ interface Props {
   className?: string;
 }
 
-const DEFAULT_ALT: Record<EditorialArtName, string> = {
-  'oar-team': 'Minimalist monoline illustration of teammates collaborating in OarChat',
-  'chat-code': 'Minimalist monoline illustration of OarChat Pure Rust native desktop chat (~55 MB RAM)',
-  'threads-later': 'Minimalist monoline illustration of tidy 1-level threads and Later queue in OarChat',
-  'offline-search': 'Minimalist monoline illustration of 0ms local SQLite offline search in OarChat',
-  'focus-sovereign': 'Minimalist monoline illustration of EU GDPR hosting and Zero-Peek privacy in OarChat',
-};
-
-const { name, alt, eager = false, className = '' } = Astro.props;
-const resolvedAlt = (alt && alt.trim()) || DEFAULT_ALT[name];
+const { name, alt = '', eager = false, className = '' } = Astro.props;
 
 const DIMS: Record<EditorialArtName, { w: number; h: number }> = {
   'oar-team': { w: 816, h: 388 },
@@ -32,11 +23,11 @@ const loading = eager ? 'eager' : 'lazy';
 const fetchpriority = eager ? 'high' : 'auto';
 ---
 
-<span class={`dual-art-wrap ${className}`.trim()}>
+<span class={`dual-art-wrap ${className}`.trim()} aria-hidden={alt === '' ? 'true' : undefined}>
   <img
     class="dual-art-img dual-art-light"
     src={`/illustrations/${name}-light.webp`}
-    alt={resolvedAlt}
+    alt={alt}
     width={w}
     height={h}
     loading={loading}
@@ -46,7 +37,7 @@ const fetchpriority = eager ? 'high' : 'auto';
   <img
     class="dual-art-img dual-art-dark"
     src={`/illustrations/${name}-dark.webp`}
-    alt={`${resolvedAlt} (dark theme)`}
+    alt=""
     aria-hidden="true"
     width={w}
     height={h}

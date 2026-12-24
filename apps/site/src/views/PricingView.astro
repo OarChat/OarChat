@@ -7,7 +7,7 @@ import { PRICING_DATA } from '../data/pricing';
 import { HOME_DATA } from '../data/home';
 import { UI_COPY } from '../lib/i18n';
 import { buildBreadcrumbNode, buildCoreGraph, buildFaqNode, wrapJsonLdGraph } from '../lib/seo';
-import { SITE_LAST_MODIFIED, SITE_URL, localizePath, type Locale } from '../lib/site';
+import { SITE_URL, localizePath, type Locale } from '../lib/site';
 
 interface Props {
   locale: Locale;
@@ -43,9 +43,7 @@ const jsonLd = wrapJsonLdGraph([
 >
   <section class="page-hero pricing-hero">
     <div class="shell">
-      <div class="section-kicker hero-enter hero-enter-1">
-        {data.kicker} · <span class="mono" style="opacity: 0.78;">Last verified {SITE_LAST_MODIFIED}</span>
-      </div>
+      <div class="section-kicker hero-enter hero-enter-1">{data.kicker}</div>
       <h1 class="page-title hero-enter hero-enter-2" style="text-wrap: balance;">
         {isZh ? '按工作区一口价，永不按人数收费。' : 'Flat pricing per workspace. $0 per seat, forever.'}
       </h1>
@@ -53,20 +51,9 @@ const jsonLd = wrapJsonLdGraph([
         {
           isZh
             ? '全档位无限成员与永久历史——选择 $0 开源自建、永久免费云，或德国/欧盟一口价托管。'
-            : 'Unlimited members and permanent searchable history on every tier. Self-host for $0 or pick flat Germany/EU Cloud.'
+            : 'Unlimited members and permanent searchable history on every tier—self-host for $0 or pick flat Germany/EU Cloud.'
         }
       </p>
-      <aside class="verdict-box hero-enter hero-enter-4" style="margin-top: 22px;" aria-label={copy.common.verdict}>
-        <div class="verdict-label">{copy.common.verdict}</div>
-        <p style="margin: 0; font-size: 14.8px; color: var(--ink-2); line-height: 1.7;">
-          OarChat charges <strong>$0 per seat</strong> across all 4 tiers with unlimited members and permanent searchable history:
-          <strong>Self-Hosted AGPLv3 ($0 forever)</strong> with 1,500 free/mo ID-Only mobile push relay alerts (optional $9/mo pack for 500k/mo);
-          <strong>Cloud Free ($0 forever, 5 GB EU R2, no card, never freezes)</strong>;
-          <strong>Cloud Team ($288/yr · $24/mo annual; Founding 100 lock $199/yr)</strong>; and
-          <strong>Cloud Business ($948/yr · $79/mo annual)</strong> including unlimited SAML 2.0 / OIDC SSO &amp; SCIM with zero SSO tax.
-          All USD prices are net excl. VAT/GST (EU B2B 0% reverse charge) with a 30-day first-order refund and Zero-Peek ZIP export anytime.
-        </p>
-      </aside>
     </div>
   </section>
 

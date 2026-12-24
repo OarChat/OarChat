@@ -1,21 +1,6 @@
 import type { FaqItem } from '../lib/seo';
 import type { Locale } from '../lib/site';
 
-export interface UseCaseTable {
-  kicker: string;
-  heading: string;
-  intro: string;
-  headers: string[];
-  rows: { cells: string[]; highlight?: boolean }[];
-}
-
-export interface UseCaseDeepSection {
-  kicker: string;
-  heading: string;
-  body: string;
-  bullets?: string[];
-}
-
 export interface UseCaseData {
   slug: 'quiet-engineering-teams' | 'self-hosted-team-chat';
   title: string;
@@ -24,8 +9,6 @@ export interface UseCaseData {
   h1: string;
   verdict: string;
   highlights: { title: string; body: string }[];
-  comparisonTables?: UseCaseTable[];
-  deepSections?: UseCaseDeepSection[];
   codeTitle: string;
   codeSnippet: string;
   faqs: FaqItem[];
@@ -40,102 +23,41 @@ export const USE_CASES: Record<
       slug: 'quiet-engineering-teams',
       title: 'Quiet Local-First Chat for Engineering Teams — OarChat',
       description:
-        'Protect deep engineering focus with ~55 MB Pure Rust speed, 0ms SQLite switching, 1-level threads, Later queue, Focus Mode, Quiet Hours & CI webhooks.',
-      eyebrow: 'Use Case · Calm Async & Engineering Collaboration',
+        'Protect deep engineering focus with 0ms instant offline switching, 1-level threads, Later queue, Files Center, and lightweight CI/GitHub webhooks.',
+      eyebrow: 'Use Case · Engineering Collaboration',
       h1: 'A calm, zero-lag workspace built for deep engineering work',
       verdict:
-        'OarChat reduces chat fatigue without forcing awkward topic-naming rules. Main timelines stay calm via docked 1-level thread drawers, mention-only notification defaults, timed Focus Mode, scheduled Quiet Hours, a built-in Later queue, Files Center, and 0ms local-first SQLite WAL + FTS5 performance (~55 MB Pure Rust RAM) across macOS 14+, Windows 10 1903+/11, Linux GTK 4, iOS 15+, Android 8.0+, and Web. It is a straightforward home for engineering teams leaving noisy Slack or Twist (shutting down March 1, 2027).',
+        'OarChat eliminates chat fatigue by keeping main timelines quiet with 1-level thread drawers, mention-only defaults, Focus Mode timers, a built-in Later queue, Files Center, and 0ms local-first SQLite performance across macOS, Windows, Linux, iOS, Android, and Web.',
       highlights: [
         {
           title: '1-level threads, quote replies & Later queue',
-          body: 'Keep channel feeds scannable instead of noisy walls of replies. Deep design discussions live inside docked 1-level thread drawers, and action items park cleanly in your Later queue so important decisions never scroll away.',
+          body: 'Keep channel feeds scannable instead of noisy walls of replies. Deep design discussions live inside docked thread sheets, and follow-ups park cleanly in your Later queue.',
         },
         {
-          title: 'Focus Mode, Quiet Hours & mention-only defaults',
-          body: 'By default, OarChat alerts you only on direct @mentions and threads you follow. Activate Focus Mode during a 2-hour coding block or configure recurring Quiet Hours so non-urgent badges stay silent until you finish deep work.',
+          title: 'Files Center, rich link previews & full-text search',
+          body: 'Paste screenshots via Cmd/Ctrl+V, browse shared artifacts in the workspace Files Center with server-side WebP thumbnails, and search every channel and thread in milliseconds.',
         },
         {
-          title: '0ms offline SQLite WAL + FTS5 & durable outbox',
-          body: 'Every native client caches recent channels, threads, and synced cross-device drafts inside local SQLite WAL + FTS5. Jump between 24 channels in 0ms on flights or weak VPNs; outgoing replies queue safely and deliver cleanly on reconnect.',
-        },
-        {
-          title: 'Files Center, rich link previews & CI Incoming Webhooks',
-          body: 'Paste screenshots via Cmd/Ctrl+V, browse artifacts in Files Center with server-side WebP thumbnails, search full history forever in milliseconds, and route GitHub/Linear/Sentry release alerts via rate-limited webhooks.',
-        },
-      ],
-      comparisonTables: [
-        {
-          kicker: 'DEEP-WORK ERGONOMICS MATRIX',
-          heading: 'How OarChat protects uninterrupted engineering focus',
-          intro: 'Every interaction is designed around calm, asynchronous clarity rather than constant red-dot interruption or 1.2 GB Electron overhead.',
-          headers: ['Workflow Need', 'OarChat Native Capability', 'Traditional Chat Friction'],
-          rows: [
-            {
-              cells: ['Long architecture debates', 'Docked 1-level thread drawer + quote replies', 'Main channel floods into unreadable walls of chatter'],
-              highlight: true,
-            },
-            {
-              cells: ['Deferring non-urgent reviews', '1-click Save to Later queue synced across desktop & mobile', 'Marking unread manually or losing messages in scrollback'],
-              highlight: true,
-            },
-            {
-              cells: ['Coding blocks & time zones', 'Focus Mode timer + scheduled Quiet Hours + mention-only defaults', 'Constant unread badges unless muted channel-by-channel'],
-              highlight: true,
-            },
-            {
-              cells: ['Flights, trains & flaky VPNs', 'Embedded SQLite WAL + FTS5 (0ms switch) + durable Outbox', 'Blank loading spinners and dropped drafts on reconnect'],
-              highlight: true,
-            },
-            {
-              cells: ['Laptop thermals alongside IDE', '~55 MB idle RAM, ~180 ms cold start (100% Pure Rust)', '1.08–1.24 GB Chromium/WebView2 memory & fan spin'],
-              highlight: true,
-            },
-          ],
-        },
-      ],
-      deepSections: [
-        {
-          kicker: 'POST-TWIST 2027 CALM ASYNC',
-          heading: 'Leaving Twist (shutting down March 1, 2027) or noisy Slack?',
-          body: 'Remote engineering and product teams searching for calm async chat ahead of Doist’s Twist shutdown on March 1, 2027 (data deleted May 1, 2027) often worry they must choose between Slack’s chaotic noise and Zulip’s strict mandatory topic headers. OarChat delivers calm structure with zero onboarding friction:',
-          bullets: [
-            'Familiar on day one for non-engineers: Design, product, and ops recognize channels, threads, DMs, and ⌘K search immediately, with no mandatory topic naming on every quick reply.',
-            'Native desktop builds: 92%+ shared Pure Rust core compiles directly to AppKit (macOS 14+), Win32/Direct2D (Windows 10 1903+/11), GTK 4.14+ (Linux), UIKit (iOS 15+), and Android Views.',
-            'Zero seat tax for contractors & open-source contributors: Invite external reviewers, agencies, or QA testers via Magic Link at $0/seat on Cloud Team ($288/yr), Cloud Business ($948/yr), permanent Cloud Free ($0), or AGPLv3 Self-Hosted ($0).',
-          ],
+          title: 'Lightweight CI & release Incoming Webhooks',
+          body: 'Route GitHub releases, build failures, or alerting notifications into dedicated channels using standard HTTP Incoming Webhooks—with workspace-level rate limits and instant revoke controls.',
         },
       ],
       codeTitle: 'Example: Posting a release notification via Incoming Webhook',
       codeSnippet: `curl -X POST https://chat.yourcompany.com/v1/hooks/<token> \\
   -H "Content-Type: application/json" \\
   -d '{
-    "text": "v1.0.3 shipped: all Rust + NSH contract tests passed. macOS, Windows, Linux, iOS, Android & Web builds ready."
+    "text": "v1.0.2 shipped: all Rust + NSH contract tests passed. macOS, Windows, Linux, iOS, Android & Web builds ready."
   }'`,
       faqs: [
         {
           question: 'How does OarChat prevent constant red-dot interruptions?',
           answer:
-            'By default, OarChat only alerts you on direct @mentions and threads you follow. You can also start a Focus Mode timer, schedule recurring Quiet Hours across time zones, park follow-ups in the Later queue, or override notifications per channel.',
+            'By default, OarChat only alerts you on direct @mentions and threads you follow. You can also start a Focus Mode timer, schedule Quiet Hours, or override notifications per channel.',
         },
         {
           question: 'Can engineers still read history and draft messages on flights or flaky Wi-Fi?',
           answer:
-            'Yes. Recent channels, threads, and synced cross-device drafts live in an embedded local SQLite WAL + FTS5 database, giving 0ms channel switching and local search while outgoing replies wait safely in a durable offline outbox until the WebSocket reconnects.',
-        },
-        {
-          question: 'Why does ~55 MB native RAM matter when running Docker, Rust, and IDEs locally?',
-          answer:
-            'Electron chat apps like Slack (~1,240 MB) and Teams (~1,080 MB) compete directly with your IDE, local Docker containers, and browser tabs on 16 GB laptops. OarChat’s Pure Rust native client holds steady around ~55 MB idle RAM with ~180 ms cold starts.',
-        },
-        {
-          question: 'Is OarChat a good calm async replacement for teams leaving Twist in 2026–2027?',
-          answer:
-            'Yes. With Twist shutting down on March 1, 2027 (and remaining workspace data deleted May 1, 2027), teams that want quiet asynchronous focus without forcing Zulip-style mandatory topics on every message get docked 1-level threads, mention-only defaults, Quiet Hours, Focus Mode, and a built-in Later queue in OarChat.',
-        },
-        {
-          question: 'Can we migrate our existing Slack, Mattermost, Zulip, or Discord channels cleanly?',
-          answer:
-            'Yes. OarChat ships native importers for 6 sources (Slack, Mattermost, Zulip, Rocket.Chat, DiscordChatExporter, and OarChat) via Workspace Settings UI or CLI, preserving channels, threads, timestamps, reactions, and attachments.',
+            'Yes. Recent channels, threads, and synced drafts live in a local SQLite WAL + FTS5 database, and outgoing messages queue cleanly in a durable offline outbox until the WebSocket reconnects.',
         },
       ],
     },
@@ -185,147 +107,42 @@ export const USE_CASES: Record<
   'self-hosted-team-chat': {
     en: {
       slug: 'self-hosted-team-chat',
-      title: 'Self-Hosted Team Chat (Rust + PostgreSQL 16) — OarChat',
+      title: 'Self-Hosted Team Chat (Rust + PostgreSQL) — OarChat',
       description:
-        'Self-host uncapped AGPLv3 team chat ($0 forever) in 1 command (Caddy HTTPS / CF Tunnel), Railway, or Coolify: 2 containers, 55 MB apps & ID-Only mobile push.',
-      eyebrow: 'Use Case · Self-Hosted & Sovereign Team Chat',
-      h1: 'Private self-hosted team chat in 2 containers ($0 forever under AGPLv3)',
+        'Self-host private team chat in 5 minutes with one Rust binary, PostgreSQL 16, S3/R2 storage, Prometheus metrics, and Zero-Peek admin isolation.',
+      eyebrow: 'Use Case · Self-Hosted & Sovereign',
+      h1: 'Private team chat that runs on a single $14–$32 European VPS',
       verdict:
-        'OarChat compiles into a single Rust/Axum binary backed by standard PostgreSQL 16 (2 containers total, optional Redis 7 for multi-node fanout) so 50–200+ teammates run smoothly on a single $14–$32/mo European VPS. Unlike Mattermost v11 (10k-message Entry / 250-user Team limits) or Rocket.Chat (50-user Starter / MongoDB Replica Set), OarChat AGPLv3 Self-Hosted has zero seat or message caps, deploys in 1 command via install.sh (Caddy Auto-HTTPS or zero-port Cloudflare Tunnel), Railway, or Coolify, includes 1,500 free/mo ID-Only mobile push relay alerts (optional $9/mo pack for 500k/mo), and imports history natively from 6 platforms.',
+        'OarChat’s backend compiles into a single Rust/Axum binary requiring only PostgreSQL 16 (2 containers total, plus optional Redis 7 for multi-node fanout). Self-host under AGPLv3 for $0 forever (including 1,500 free/mo ID-Only mobile push relay alerts, with an optional $9/mo push relay pack for 500k/mo) on your own server or private network with 100% ownership of messages, files, and audit logs.',
       highlights: [
         {
-          title: '2 containers, zero microservice sprawl',
-          body: 'No Elasticsearch, no Kafka, no RabbitMQ, no MongoDB Replica Set, no JVM tuning. Auto-migrations, rate limiting, server-side WebP thumbnails, full-text PostgreSQL search, and Prometheus /metrics ship in one compiled Rust binary.',
+          title: 'Zero microservice sprawl',
+          body: 'No Elasticsearch, no Kafka, no JVM tuning. Auto-migrations, rate limiting, WebP server-side thumbnails, and full-text search are built right into the binary.',
         },
         {
-          title: 'Bring your own disk, S3, Cloudflare R2, or MinIO',
-          body: 'Store attachments on local disk for completely air-gapped networks or point S3_* environment variables to Cloudflare R2, AWS S3, or MinIO with presigned URLs and zero vendor lock-in.',
+          title: 'Bring your own S3 / R2 storage',
+          body: 'Store attachments on local disk for air-gapped networks or point directly to Cloudflare R2, AWS S3, or MinIO with presigned URLs.',
         },
         {
-          title: 'ID-Only zero-payload mobile push relay',
-          body: 'Your team installs the official Pure Rust clients (signed Android APK live today; iOS App Store & Google Play currently in store review) with no custom builds needed. Get free VAPID Web Push, Android UnifiedPush (ntfy), 1,500 free/mo official ID-Only alerts, and an optional $9/mo ($90/yr) 500k/mo pack.',
-        },
-        {
-          title: 'Isolated Zero-Peek Pure Rust Ops Console',
-          body: 'Manage workspaces, SAML/OIDC SSO, SCIM provisioning, quotas, and system health on 127.0.0.1:9091, isolated at compile time from private DM or unsent draft bodies.',
-        },
-      ],
-      comparisonTables: [
-        {
-          kicker: '3 DEPLOYMENT PATHS',
-          heading: 'Choose your fastest path to self-hosted OarChat',
-          intro: 'All three paths deploy the exact same uncapped AGPLv3 Rust/Axum + PostgreSQL 16 stack with zero proprietary cloud database lock-in.',
-          headers: ['Deploy Path', 'Best For', 'HTTPS & Networking', 'Secrets & Ops', 'Launch Time'],
-          rows: [
-            {
-              cells: [
-                '1-Line install.sh (Caddy or CF Tunnel)',
-                'Hetzner, DigitalOcean, Bare-Metal VPS & Homelabs',
-                'Auto Let’s Encrypt HTTPS (Caddy) or zero open inbound ports (Cloudflare Tunnel)',
-                'Auto-generates POSTGRES_PASSWORD & 64-char JWT_SECRET (chmod 600)',
-                '~60 seconds',
-              ],
-              highlight: true,
-            },
-            {
-              cells: [
-                '1-Click Railway (railway.toml)',
-                'Teams wanting managed PaaS without SSH',
-                'Automatic Railway HTTPS + custom domains + /readyz healthcheck',
-                'Pairs directly with Railway Managed PostgreSQL 16 + Volume or R2',
-                '~3 minutes',
-              ],
-            },
-            {
-              cells: [
-                'Coolify Template (/deploy/coolify)',
-                'Existing Coolify clusters on Hetzner or on-prem',
-                'Automatic Traefik/Caddy proxy via SERVICE_URL_OARCHAT_8091',
-                'Zero manual secrets via Coolify magic password generators',
-                '~2 minutes',
-              ],
-            },
-          ],
-        },
-        {
-          kicker: 'SERVER RESOURCE & LICENSE COMPARISON',
-          heading: '2-container Rust + PostgreSQL 16 vs competing self-hosted chat stacks',
-          intro: 'Compare infrastructure complexity, typical minimum server RAM, desktop client efficiency, and free self-hosted ceilings in 2026.',
-          headers: ['Self-Hosted Tool', 'Server Stack', 'Min Server RAM', 'Desktop Client RAM', '2026 Free Self-Host Limits'],
-          rows: [
-            {
-              cells: ['OarChat (AGPLv3)', '2 containers: Rust binary + PostgreSQL 16', '1–2 GB (50–200+ users on 4 GB)', '~55 MB Pure Rust native', 'Unlimited users & messages · SSO included · 1,500/mo free push relay'],
-              highlight: true,
-            },
-            {
-              cells: ['Mattermost v11', 'Go server + PostgreSQL', '2–4 GB', '~680 MB Electron', 'Entry capped at 10k messages; Team capped at 250 active users; SSO paid'],
-            },
-            {
-              cells: ['Zulip', '6 services: Django, Tornado, PG, RabbitMQ, Redis, Memcached', '4+ GB minimum', '~590 MB Electron', 'Uncapped OSS; paid push gateway above free cap'],
-            },
-            {
-              cells: ['Rocket.Chat', 'Node.js / Meteor + MongoDB Replica Set (Oplog)', '4+ GB', '~740 MB Electron', 'Starter 50-user cap; Community 100 concurrent / 10k monthly push cap'],
-            },
-            {
-              cells: ['Element (Matrix Synapse)', 'Python Synapse + PostgreSQL + federation worker', '4+ GB', '~650 MB Electron', 'Uncapped OSS; E2EE key management & server-side search friction'],
-            },
-          ],
-        },
-      ],
-      deepSections: [
-        {
-          kicker: '6-SOURCE LOSSLESS IMPORTER',
-          heading: 'Migrate existing self-hosted or SaaS chat history without starting over',
-          body: 'Moving to self-hosted OarChat brings your team’s entire institutional memory with you in one afternoon:',
-          bullets: [
-            '6 native archive importers built directly into oarchat-server: Slack (--import-slack), Mattermost (--import-mattermost), Zulip (--import-zulip), Rocket.Chat (--import-rocketchat), DiscordChatExporter (--import-discord), and OarChat exports.',
-            'Safe dry-run validation: Preview channel, user, thread, and attachment counts with --dry-run before committing to PostgreSQL 16.',
-            'Zero-Peek export portability: Export public and workspace channels anytime as a Slack-compatible ZIP (with DMs included only under unanimous export_dm_consent).',
-          ],
-        },
-        {
-          kicker: 'HOW SELF-HOSTED MOBILE PUSH WORKS',
-          heading: 'Official iOS & Android lock-screen alerts without Apple/Google cert maintenance',
-          body: 'Traditional self-hosted chat dies on mobile because maintaining custom APNs/FCM builds is painful. OarChat solves mobile push cleanly while keeping plaintext 100% private:',
-          bullets: [
-            'Zero plaintext leaves your server: Your server sends only an opaque device token + event_id wake-up ping to the relay; the phone fetches the message directly from your server over TLS 1.3.',
-            '1,500 free monthly alerts included ($0 forever): Resets every UTC calendar month, alongside unlimited free browser VAPID Web Push and Android UnifiedPush (ntfy).',
-            'Optional $9/mo ($90/yr) Push Relay Pack: Raises your server’s official ID-Only mobile push quota from 1,500/mo to 500,000/mo flat (never per seat), with a 14-day grace period and clean fallback to 1,500/mo free without locking your data.',
-          ],
+          title: 'Isolated Official Web Admin Console',
+          body: 'Manage workspaces, operator RBAC, rate limits, and system health via a dedicated admin bind interface—strictly isolated from private message bodies.',
         },
       ],
       codeTitle: '1-line installer (Caddy Auto-HTTPS or Cloudflare Tunnel) + Railway / Coolify',
       codeSnippet: `# Interactive 1-line installer (Caddy Auto-HTTPS, Cloudflare Tunnel, or Local 2-container stack):
 curl -fsSL https://oarchat.com/install.sh | sh
-# Headless Auto-HTTPS (Caddy):
-#   curl -fsSL https://oarchat.com/install.sh | sh -s -- --mode caddy --domain chat.example.com --non-interactive
 # Also ships 1-click Railway (railway.toml) and Coolify (/deploy/coolify/docker-compose.yml)
 # API: http://127.0.0.1:8091 (/readyz)  |  Zero-Peek Ops: 127.0.0.1:9091  |  Metrics: /metrics`,
       faqs: [
         {
           question: 'Can OarChat run completely air-gapped on an internal corporate network?',
           answer:
-            'Yes. With local disk (or internal MinIO) attachment storage and PostgreSQL 16 on your private network, OarChat makes zero mandatory outbound calls to any external cloud service.',
+            'Yes. With local disk attachment storage and PostgreSQL on your private network, OarChat makes zero mandatory outbound calls to third-party cloud services.',
         },
         {
           question: 'How does OarChat scale when our team grows beyond one server?',
           answer:
-            'Enable optional Redis 7 Pub/Sub fanout and run multiple stateless oarchat-server replicas behind Caddy, Nginx, or Cloudflare Tunnel while sharing PostgreSQL 16 and S3/R2/MinIO storage.',
-        },
-        {
-          question: 'Are SAML 2.0 / OIDC SSO and SCIM included on $0 AGPLv3 Self-Hosted?',
-          answer:
-            'Yes. Unlike Mattermost and Rocket.Chat, which gate SAML/OIDC SSO behind per-seat Enterprise tiers, OarChat AGPLv3 Self-Hosted includes OIDC, SAML 2.0, SCIM 2.0, and SIEM audit streaming at $0 forever.',
-        },
-        {
-          question: 'What VPS hardware do we need for 50–200 active users?',
-          answer:
-            'A standard 2–4 vCPU, 4–8 GB RAM European production VPS ($14–$32/mo from Hetzner, Netcup, or DigitalOcean) comfortably runs both the Rust/Axum container and PostgreSQL 16 for 50–200+ users.',
-        },
-        {
-          question: 'Does self-hosted OarChat work with the official desktop and mobile apps?',
-          answer:
-            'Yes. All official signed desktop apps (macOS 14+, Windows 10 1903+/11, Linux GTK 4), signed Android APK, and mobile store apps let users enter any custom self-hosted server URL right on the sign-in screen.',
+            'Enable Redis 7 Pub/Sub fanout and run multiple stateless oarchat-server replicas behind Nginx, Caddy, or Cloudflare Tunnel while sharing PostgreSQL and S3/R2.',
         },
       ],
     },

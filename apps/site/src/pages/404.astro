@@ -13,6 +13,10 @@ import BaseLayout from '../layouts/BaseLayout.astro';
     <div class="island" id="not-found-card" style="padding: 36px 34px;">
       <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;">
         <span class="eyebrow mono" id="nf-code">404 · NOT FOUND</span>
+        <div class="ceramic-pill" role="group" aria-label="Language">
+          <button type="button" data-nf-lang="en" aria-pressed="true">EN</button>
+          <button type="button" data-nf-lang="zh" aria-pressed="false">中文</button>
+        </div>
       </div>
 
       <h1 id="nf-heading" style="font-size: clamp(28px, 4vw, 38px); letter-spacing: -0.035em; line-height: 1.15; margin: 18px 0 12px;">
@@ -55,4 +59,103 @@ import BaseLayout from '../layouts/BaseLayout.astro';
       </div>
     </div>
   </section>
+
+  <script is:inline>
+    (function () {
+      var COPY = {
+        en: {
+          title: '404 — Page Not Found | OarChat',
+          code: '404 · NOT FOUND',
+          heading: 'This channel doesn’t exist.',
+          body: 'The link you followed may have moved, expired, or been typed incorrectly. Jump back to any core section of OarChat below.',
+          home: 'Back to Home',
+          homeHref: '/',
+          pricing: 'Pricing ($0/seat)',
+          pricingHref: '/pricing/',
+          docs: 'Self-Hosting Docs',
+          docsHref: '/docs/',
+          c1Title: 'vs Slack, Teams & Discord →',
+          c1Desc: 'Side-by-side 2026 benchmarks & pricing.',
+          c1Href: '/compare/',
+          c2Title: 'Slack Cost Calculator →',
+          c2Desc: 'Estimate your annual seat & SSO tax savings.',
+          c2Href: '/tools/slack-cost-calculator/',
+          c3Title: 'Changelog & RSS →',
+          c3Desc: 'Latest Pure Rust client & server updates.',
+          c3Href: '/changelog/',
+        },
+        zh: {
+          title: '404 — 页面未找到 | OarChat',
+          code: '404 · 页面不存在',
+          heading: '你要找的频道或页面不存在。',
+          body: '该链接可能已迁移、过期或拼写有误。你可以直接从下方返回 OarChat 核心页面。',
+          home: '返回首页',
+          homeHref: '/zh/',
+          pricing: '查看一口价方案',
+          pricingHref: '/zh/pricing/',
+          docs: '私有部署文档',
+          docsHref: '/zh/docs/',
+          c1Title: '六大竞品全景对比 →',
+          c1Desc: '2026 六大团队聊天实测内存与价格横评。',
+          c1Href: '/zh/compare/',
+          c2Title: 'Slack 成本与 SSO 税计算器 →',
+          c2Desc: '一键算清按人数年费与一口价差额。',
+          c2Href: '/zh/tools/slack-cost-calculator/',
+          c3Title: '产品更新日志与 RSS →',
+          c3Desc: '查看 Pure Rust 客户端与服务端最新进展。',
+          c3Href: '/zh/changelog/',
+        },
+      };
+
+      var langBtns = document.querySelectorAll('[data-nf-lang]');
+      var pathIsZh = window.location.pathname === '/zh' || window.location.pathname.indexOf('/zh/') === 0;
+      var navLang = ((navigator.languages && navigator.languages[0]) || navigator.language || '').toLowerCase();
+      var active = pathIsZh || navLang.indexOf('zh') === 0 ? 'zh' : 'en';
+
+      function setText(id, val) {
+        var el = document.getElementById(id);
+        if (el) el.textContent = val;
+      }
+      function setHref(id, val) {
+        var el = document.getElementById(id);
+        if (el) el.setAttribute('href', val);
+      }
+
+      function render() {
+        var d = COPY[active] || COPY.en;
+        document.documentElement.lang = active === 'zh' ? 'zh-Hans' : 'en';
+        document.title = d.title;
+        langBtns.forEach(function (b) {
+          b.setAttribute('aria-pressed', b.getAttribute('data-nf-lang') === active ? 'true' : 'false');
+        });
+        setText('nf-code', d.code);
+        setText('nf-heading', d.heading);
+        setText('nf-body', d.body);
+        setText('nf-home-label', d.home);
+        setHref('nf-home-btn', d.homeHref);
+        setText('nf-pricing-btn', d.pricing);
+        setHref('nf-pricing-btn', d.pricingHref);
+        setText('nf-docs-btn', d.docs);
+        setHref('nf-docs-btn', d.docsHref);
+        setText('nf-c1-title', d.c1Title);
+        setText('nf-c1-desc', d.c1Desc);
+        setHref('nf-link-compare', d.c1Href);
+        setText('nf-c2-title', d.c2Title);
+        setText('nf-c2-desc', d.c2Desc);
+        setHref('nf-link-calc', d.c2Href);
+        setText('nf-c3-title', d.c3Title);
+        setText('nf-c3-desc', d.c3Desc);
+        setHref('nf-link-changelog', d.c3Href);
+      }
+
+      langBtns.forEach(function (b) {
+        b.addEventListener('click', function () {
+          active = b.getAttribute('data-nf-lang') === 'zh' ? 'zh' : 'en';
+          render();
+        });
+      });
+
+      render();
+    })();
+  </script>
 </BaseLayout>

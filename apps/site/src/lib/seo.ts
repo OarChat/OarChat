@@ -27,7 +27,7 @@ export function buildCoreGraph(locale: Locale, origin = SITE_URL) {
   const siteId = `${origin}/#website`;
   const appId = `${origin}/#software`;
   const pricingUrl = new URL(localizePath('/pricing/', locale), origin).toString();
-  const ogImg = `${origin}/og-image.png`;
+  const ogImg = `${origin}/${locale === 'zh' ? 'og-image-zh.png' : 'og-image.png'}`;
 
   const description =
     locale === 'en'
@@ -47,13 +47,13 @@ export function buildCoreGraph(locale: Locale, origin = SITE_URL) {
           '@type': 'ContactPoint',
           contactType: 'customer support',
           email: SUPPORT_EMAIL,
-          availableLanguage: ['English'],
+          availableLanguage: ['English', 'Chinese'],
         },
         {
           '@type': 'ContactPoint',
           contactType: 'sales',
           email: SUPPORT_EMAIL,
-          availableLanguage: ['English'],
+          availableLanguage: ['English', 'Chinese'],
         },
       ],
       logo: {
@@ -87,12 +87,6 @@ export function buildCoreGraph(locale: Locale, origin = SITE_URL) {
         'Zero SSO Tax',
         'AGPLv3 open-source team chat',
         'PostgreSQL full-text search',
-        'Mattermost v11 alternative',
-        'Twist by Doist alternative',
-        'Slack single-channel guest pricing',
-        'Nonprofit Slack alternative',
-        '6-platform lossless chat migration',
-        'Zero-Peek unanimous-consent DM export',
       ],
     },
     {
@@ -118,7 +112,7 @@ export function buildCoreGraph(locale: Locale, origin = SITE_URL) {
       memoryRequirements: '55 MB RAM desktop client',
       softwareRequirements: 'PostgreSQL 16 (self-hosted server); native OS (desktop & mobile clients)',
       screenshot: ogImg,
-      inLanguage: ['en'],
+      inLanguage: ['en', 'zh-Hans'],
       description,
       url: origin,
       installUrl: APP_URL,
@@ -130,12 +124,12 @@ export function buildCoreGraph(locale: Locale, origin = SITE_URL) {
       featureList:
         locale === 'en'
           ? [
-              '100% Pure Rust native clients via longbridge/nsh (~55 MB desktop RAM, 92%+ shared code across macOS 14+, Windows 10 1903+/11, Linux GTK 4.14+, iOS 15+, Android 8.0+, and Web)',
+              '100% Pure Rust native clients via longbridge/nsh (~55 MB desktop RAM across macOS, Windows, Linux, iOS, Android, Web)',
               '0ms local-first channel switching via embedded SQLite WAL + FTS5 and durable offline outbox',
               'Simple flat pricing: unlimited members and searchable history with zero per-seat fees',
               'Permanent $0 Cloud Free (5 GB Cloudflare R2 EU, desktop & web alerts, never freezes) + flat Germany/EU Cloud ($288/yr Team · $948/yr Business)',
-              '2-container AGPLv3 self-hosting ($0 forever) via 1-line install.sh (Caddy Auto-HTTPS / Cloudflare Tunnel), Railway, or Coolify with 1,500 free/mo ID-Only mobile push relay & optional $9/mo pack',
-              '6-platform lossless importer (Slack, Mattermost, Zulip, Rocket.Chat, Discord, OarChat), flat-rate SAML/OIDC SSO + SCIM + offboarding kill-switch, and Zero-Peek Slack-compatible export',
+              '2-container AGPLv3 self-hosting ($0 forever) with 1,500 free/mo ID-Only mobile push relay & optional $9/mo push relay pack',
+              '1-click Slack ZIP importer, flat-rate SAML/OIDC SSO + SCIM + offboarding kill-switch, and 1-click full export',
             ]
           : [
               '100% Pure Rust + longbridge/nsh 六端原生客户端（桌面仅占约 55 MB 内存，覆盖 macOS/Windows/Linux/iOS/Android/Web）',
@@ -448,14 +442,6 @@ export function buildComparisonListNode(locale: Locale, origin = SITE_URL) {
     {
       slug: 'microsoft-teams',
       name: isZh ? 'OarChat 对比 Microsoft Teams（55 MB 清爽专注 vs 臃肿庞大套件）' : 'OarChat vs Microsoft Teams (55 MB Chat-First vs Bloated Suite)',
-    },
-    {
-      slug: 'pumble',
-      name: 'OarChat vs Pumble (AGPLv3 Open-Source Flat-Rate vs Per-Seat SaaS)',
-    },
-    {
-      slug: 'campfire',
-      name: 'OarChat vs Basecamp Campfire ($0 AGPLv3, Threads & 6 Native Apps)',
     },
   ];
   return {

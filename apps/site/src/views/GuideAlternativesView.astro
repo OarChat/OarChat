@@ -11,7 +11,7 @@ import {
   buildTechArticleNode,
   wrapJsonLdGraph,
 } from '../lib/seo';
-import { LOCALES, SITE_LAST_MODIFIED, SITE_URL, localizePath, type Locale } from '../lib/site';
+import { LOCALES, SITE_URL, localizePath, type Locale } from '../lib/site';
 
 interface Props {
   locale: Locale;
@@ -76,9 +76,7 @@ const jsonLd = wrapJsonLdGraph([
           <span style="color: var(--ink);">{isZh ? '2026 客观选型指南' : '2026 Alternatives Guide'}</span>
         </nav>
 
-        <div class="section-kicker hero-enter hero-enter-1">
-          {data.eyebrow} · <span class="mono" style="opacity: 0.78;">Last verified {SITE_LAST_MODIFIED}</span>
-        </div>
+        <div class="section-kicker hero-enter hero-enter-1">{data.eyebrow}</div>
         <h1 class="page-title hero-enter hero-enter-2" style="text-wrap: balance;">{data.h1}</h1>
 
         <aside class="verdict-box hero-enter hero-enter-3" style="margin-top: 24px;" aria-label={copy.common.verdict}>
@@ -95,7 +93,7 @@ const jsonLd = wrapJsonLdGraph([
     <!-- Scenario-First Decision Matrix (Real-User Pain Points!) -->
     <section class="band-ruled" aria-labelledby="scenarios-heading">
       <div class="shell" data-reveal>
-        <div class="section-kicker">{isZh ? '按真实痛点快速对号入座' : 'Quick Picker by Team Bottleneck'}</div>
+        <div class="section-kicker">{isZh ? '按真实痛点快速对号入座' : 'Quick Picker by Team Pain Point'}</div>
         <h2 id="scenarios-heading" class="section-heading" style="margin-bottom: 22px;">
           {isZh ? '你们团队今天最想解决哪一个问题？' : 'Which problem are you actually trying to escape?'}
         </h2>
@@ -264,9 +262,6 @@ const jsonLd = wrapJsonLdGraph([
           </a>
           <a href={localizePath('/benchmarks/team-chat-ram-2026/', locale)} class="btn">
             {isZh ? '查看 55 MB 内存实测报告' : 'Read 55 MB RAM Benchmark'}
-          </a>
-          <a href={localizePath('/use-cases/self-hosted-team-chat/', locale)} class="btn btn-ghost">
-            {isZh ? '私有化自建架构指南' : 'Self-Hosted Architecture Guide'}
           </a>
           <a href={localizePath('/security/', locale)} class="btn btn-ghost">
             {isZh ? 'EU GDPR 与隐私说明' : 'EU GDPR & Security'}

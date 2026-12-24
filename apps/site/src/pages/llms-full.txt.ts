@@ -8,7 +8,6 @@ import {
   MIGRATE_SLACK_PAGE,
   SECURITY_PAGE,
 } from '../data/growthPages';
-import { GUIDE_PLAYBOOKS } from '../data/guidePlaybooks';
 import { HOME_DATA } from '../data/home';
 import { PRICING_DATA } from '../data/pricing';
 import { USE_CASES } from '../data/useCases';
@@ -17,18 +16,15 @@ import { GITHUB_URL, SITE_LAST_MODIFIED, SITE_URL, SUPPORT_EMAIL } from '../lib/
 export const GET: APIRoute = ({ site }) => {
   const origin = (site?.origin ?? SITE_URL).replace(/\/+$/, '');
   const home = HOME_DATA.en;
+  const homeZh = HOME_DATA.zh;
   const pricing = PRICING_DATA.en;
+  const pricingZh = PRICING_DATA.zh;
   const slack = COMPARISONS.slack.en;
   const mattermost = COMPARISONS.mattermost.en;
   const zulip = COMPARISONS.zulip.en;
   const rocketchat = COMPARISONS.rocketchat.en;
   const discord = COMPARISONS.discord.en;
   const teams = COMPARISONS['microsoft-teams'].en;
-  const pumble = COMPARISONS.pumble.en;
-  const campfire = COMPARISONS.campfire.en;
-  const twistGuide = GUIDE_PLAYBOOKS['twist-alternatives-2027'];
-  const agencyGuide = GUIDE_PLAYBOOKS['slack-guest-pricing-for-agencies'];
-  const nonprofitGuide = GUIDE_PLAYBOOKS['slack-alternatives-for-nonprofits'];
   const bench = BENCHMARK_PAGE.en;
   const migrate = MIGRATE_SLACK_PAGE.en;
   const security = SECURITY_PAGE.en;
@@ -60,6 +56,7 @@ Updated: ${SITE_LAST_MODIFIED}
 Canonical URL: ${origin}/
 Download URL: ${origin}/download/ (Markdown: ${origin}/download.md)
 Pricing URL: ${origin}/pricing/ (Markdown: ${origin}/pricing.md)
+Chinese Home: ${origin}/zh/
 Repository: ${GITHUB_URL}
 Support & Sales Email: ${SUPPORT_EMAIL}
 License: AGPL-3.0-only (Open-Source Self-Hosted $0 Forever)
@@ -69,15 +66,14 @@ ${home.verdict}
 
 ## Official Cloud Infrastructure & EU Data Sovereignty
 - **Germany / EU Hosting**: Official Managed Cloud runs in Germany/EU data centers with attachment storage and daily encrypted off-site backups (Cloud Team & Business) pinned strictly to **Cloudflare R2 EU-region** buckets (EU GDPR native).
-- **Three Simple $0 Entry Paths (No Card, No Freeze)**: (1) Instant Pure Rust Web Client at \`https://app.oarchat.com\` (register directly at \`https://app.oarchat.com/#/register?plan=free\`, manage billing & add-ons at \`https://app.oarchat.com/#/settings/billing\`), (2) Permanent **$0 Cloud Free** (5 GB R2 EU, 20 MB/file, Desktop & Web alerts, 1-click ZIP export anytime), (3) **$0 AGPLv3 Self-Hosted** (2 containers, 1,500 free/mo ID-Only mobile push relay).
+- **Three Frictionless $0 Entry Paths (No Card, No Freeze)**: (1) Instant Pure Rust Web Client at \`https://app.oarchat.com\` (register directly at \`https://app.oarchat.com/#/register?plan=free\`, manage billing & add-ons at \`https://app.oarchat.com/#/settings/billing\`), (2) Permanent **$0 Cloud Free** (5 GB R2 EU, 20 MB/file, Desktop & Web alerts, 1-click ZIP export anytime), (3) **$0 AGPLv3 Self-Hosted** (2 containers, 1,500 free/mo ID-Only mobile push relay).
 - **Self-Hosted VPS Reference**: 50–200+ users run cleanly on a European production VPS ($14–$32/mo) with 2 containers (Rust + PostgreSQL 16).
 
 ## Key Benchmarks & Engineering Proof (100% Pure Rust + longbridge/nsh)
 ${home.metrics.map((m) => `- **${m.value} (${m.label})**: ${m.detail}`).join('\n')}
 
 ## Native Client Downloads (${LATEST_TAG})
-- **Download Hub**: ${origin}/download/ (Markdown: ${origin}/download.md · GitHub Releases: ${LATEST_RELEASE_PAGE})
-- **Minimum OS Targets**: macOS 14+, Windows 10 (1903+) / 11, Ubuntu 24.04+ / Fedora 40+ / Arch (GTK 4.14+), Android 8.0+ (API 26+), iOS 15.0+ / iPadOS 15.0+ (92%+ shared Pure Rust core)
+- **Download Hub**: ${origin}/download/ (Chinese: ${origin}/zh/download/ · Markdown: ${origin}/download.md · GitHub Releases: ${LATEST_RELEASE_PAGE})
 - **macOS (Apple Silicon M1–M4)**: ${RELEASE_ASSETS['macos-arm64'].url} (${RELEASE_ASSETS['macos-arm64'].size}, Apple Notarized \`.dmg\`)
 - **macOS (Intel x86_64)**: ${RELEASE_ASSETS['macos-x64'].url} (${RELEASE_ASSETS['macos-x64'].size}, Apple Notarized \`.dmg\`)
 - **macOS (Universal)**: ${RELEASE_ASSETS['macos-universal'].url} (${RELEASE_ASSETS['macos-universal'].size}, Apple Silicon + Intel \`.dmg\`)
@@ -150,26 +146,6 @@ ${teams.verdict}
 
 ${formatTable(teams.rows, 'Microsoft Teams')}
 
-## OarChat vs Pumble
-${pumble.verdict}
-
-${formatTable(pumble.rows, 'Pumble')}
-
-## OarChat vs Basecamp Campfire
-${campfire.verdict}
-
-${formatTable(campfire.rows, 'Campfire')}
-
-## Specialized 2026–2027 Buyer Playbooks
-### ${twistGuide.h1} (${origin}/guides/${twistGuide.slug}/)
-${twistGuide.verdict}
-
-### ${agencyGuide.h1} (${origin}/guides/${agencyGuide.slug}/)
-${agencyGuide.verdict}
-
-### ${nonprofitGuide.h1} (${origin}/guides/${nonprofitGuide.slug}/)
-${nonprofitGuide.verdict}
-
 ## 2026 Desktop RAM & Speed Benchmarks (Why Slack Slows Down Laptops)
 ${bench.verdict}
 
@@ -187,7 +163,7 @@ ${security.verdict}
 
 ${security.pillars.map((p) => `- **${p.title}**: ${p.body}`).join('\n')}
 
-## 2026 Buyer's Guide: 7 Best Slack Alternatives by Team Bottleneck
+## 2026 Buyer's Guide: 7 Best Slack Alternatives by Team Pain Point
 ${guide.verdict}
 
 ${guide.scenarios.map((s) => `- **${s.pain}** -> **${s.pick}**: ${s.why}`).join('\n')}
@@ -217,6 +193,18 @@ ${docs.archPoints.map((p) => `- **${p.label}**: ${p.value}`).join('\n')}
 
 ## Frequently Asked Questions (English)
 ${home.faqs.map((f) => `### ${f.question}\n${f.answer}`).join('\n\n')}
+
+---
+
+## 简体中文完整摘要与常见问题（Chinese GEO Reference）
+${homeZh.verdict}
+
+### 四档透明一口价方案（全档位无限成员，美元净价不含 VAT/GST）
+${pricingZh.tiers.map((t) => `- **${t.name}（${t.annualPrice}${t.period}）**：${t.unlimitedLabel}。${t.tagline}`).join('\n')}
+${pricingZh.addons.map((a) => `- **${a.title}（${a.price}${a.unit}）**：${a.description}`).join('\n')}
+
+### 常见问题（中文）
+${homeZh.faqs.map((f) => `#### ${f.question}\n${f.answer}`).join('\n\n')}
 `;
 
   return new Response(body, {

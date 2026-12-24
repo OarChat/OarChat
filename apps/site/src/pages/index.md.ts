@@ -6,7 +6,7 @@ import { APP_URL, GITHUB_URL, SITE_LAST_MODIFIED, SITE_URL, SUPPORT_EMAIL } from
 
 /**
  * Concise Home Page Markdown Twin (`/index.md`)
- * Served directly via `Accept: text/markdown` on `/` for optimal AgentReady token efficiency.
+ * Served directly via `Accept: text/markdown` on `/` and `/zh/` for optimal AgentReady token efficiency.
  */
 export const GET: APIRoute = ({ site }) => {
   const origin = (site?.origin ?? SITE_URL).replace(/\/+$/, '');
@@ -15,6 +15,7 @@ export const GET: APIRoute = ({ site }) => {
 
   const md = `# OarChat — ${home.heroTitle.replace('\n', ' ')}
 Canonical: ${origin}/
+Chinese Home: ${origin}/zh/
 Updated: ${SITE_LAST_MODIFIED}
 License: AGPL-3.0-only (${GITHUB_URL})
 Support & Sales: ${SUPPORT_EMAIL}

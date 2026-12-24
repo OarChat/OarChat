@@ -9,18 +9,6 @@ export const LATEST_RELEASE_PAGE = `${RELEASES_BASE_URL}/latest`;
 export const LATEST_DOWNLOAD_BASE = `${RELEASES_BASE_URL}/download/${LATEST_TAG}`;
 export const UPDATER_PUBLIC_KEY = 'Bg/waAazy9NHwqmRPPS+1FzWGhjzyh9vie9WnFJdA1Q=';
 
-/**
- * One-line launch toggle for mobile store approval day.
- * Flip `iosAppStoreLive` / `googlePlayLive` to `true` and paste the live store URLs
- * to switch DownloadView, DownloadSection, and machine endpoints in one commit.
- */
-export const MOBILE_STORE_STATUS = {
-  iosAppStoreLive: false,
-  iosAppStoreUrl: '',
-  googlePlayLive: false,
-  googlePlayUrl: '',
-} as const;
-
 export type AssetKind =
   | 'macos-arm64'
   | 'macos-x64'
@@ -240,20 +228,20 @@ export const DOWNLOAD_DATA: Record<Locale, DownloadPageContent> = {
     heroLine1: 'Native on every device.',
     heroLine2: 'Zero Electron bloat.',
     heroSub:
-      'Download signed native OarChat clients for macOS, Windows (x64 & ARM64), Linux (x64 & ARM64), Android, and iOS. Built in 100% Pure Rust with 0ms local-first SQLite channel switching.',
+      'Download signed native OarChat clients for macOS, Windows (x64 & ARM64), Linux (x64 & ARM64), Android, and iOS—built in 100% Pure Rust with 0ms local-first SQLite channel switching.',
     verdict:
-      'OarChat ships 100% Pure Rust native desktop and mobile apps (AppKit on macOS, Win32/Direct2D on Windows x64 & ARM64, GTK 4 on Linux x64 & ARM64, UIKit on iOS, Android Views on Android) using ~55 MB idle RAM, 22× lighter than Electron chat apps. Every client works with both Official Cloud and AGPLv3 Self-Hosted servers.',
+      'OarChat ships 100% Pure Rust native desktop and mobile apps (AppKit on macOS, Win32/Direct2D on Windows x64 & ARM64, GTK 4 on Linux x64 & ARM64, UIKit on iOS, Android Views on Android) using ~55 MB idle RAM—22× lighter than Electron chat apps. Every client works with both Official Cloud and AGPLv3 Self-Hosted servers.',
     allReleasesCta: 'All GitHub Releases',
     recommendedBadge: 'This device',
     nextReleaseLabel: 'Not yet published ↗',
     desktopHeading: 'Desktop clients',
     desktopSub:
-      '~180 ms cold start, ~55 MB idle RAM, local SQLite FTS5 offline search, and Ed25519-verified auto-updates across x64 & ARM64.',
+      '~380ms cold start, ~55 MB idle RAM, local SQLite FTS5 offline search, and Ed25519-verified auto-updates across x64 & ARM64.',
     mobileHeading: 'Mobile apps & self-hosted server',
     mobileSub:
-      'Touch-native Android and iOS clients sharing the same Rust core (92%+ shared code), plus 1-command AGPLv3 server installation.',
+      'Touch-native Android and iOS clients sharing the same Rust core, plus 1-command AGPLv3 server installation.',
     macosTitle: 'macOS',
-    macosMeta: 'macOS 14+ · Apple Notarized',
+    macosMeta: 'macOS 12+ · Apple Notarized',
     macosNote: 'AppKit native with Keychain and auto-updates.',
     macosArmLabel: 'Apple Silicon (M1–M4)',
     macosArmSub: '',
@@ -291,13 +279,13 @@ export const DOWNLOAD_DATA: Record<Locale, DownloadPageContent> = {
     androidBtnSub: '',
     androidStoreNote: 'Google Play in review · Official signed package ready now',
     iosTitle: 'iOS & iPadOS',
-    iosMeta: 'iOS 15+ · Native UIKit',
+    iosMeta: 'iOS 16+ · Native UIKit',
     iosNote: 'Native UIKit gestures, APNs push, and offline sync.',
     iosStatusBadge: 'App Store Review In Progress',
     iosSecondaryCta: 'Start Cloud Free',
     serverTitle: 'Self-Hosted Server',
     serverMeta: 'AGPLv3 · Rust + PostgreSQL',
-    serverNote: 'Deploy in 5 minutes. $0 forever for unlimited seats.',
+    serverNote: 'Deploy in 5 minutes—$0 forever for unlimited seats.',
     serverDocsCta: 'Self-Hosting Docs',
     specsSummary: 'System requirements, Ed25519 update verification & checksums',
     specsLead:
@@ -305,7 +293,7 @@ export const DOWNLOAD_DATA: Record<Locale, DownloadPageContent> = {
     requirements: [
       {
         platform: 'macOS',
-        osVersion: 'macOS 14+ (Apple Silicon arm64, Intel x86_64, Universal)',
+        osVersion: 'macOS 12+ (Apple Silicon arm64, Intel x86_64, Universal)',
         nativeBackend: 'AppKit + Metal (longbridge/nsh)',
         idleRam: '~55 MB',
         packageFormat: '.dmg / .tar.gz',
@@ -333,7 +321,7 @@ export const DOWNLOAD_DATA: Record<Locale, DownloadPageContent> = {
       },
       {
         platform: 'iOS & iPadOS',
-        osVersion: 'iOS 15.0+ / iPadOS 15.0+',
+        osVersion: 'iOS 16.0+ / iPadOS 16.0+',
         nativeBackend: 'UIKit + Rust Core',
         idleRam: '~42 MB',
         packageFormat: 'App Store (in review)',
@@ -356,7 +344,7 @@ export const DOWNLOAD_DATA: Record<Locale, DownloadPageContent> = {
       {
         question: 'Can the official desktop and mobile apps connect to my self-hosted server?',
         answer:
-          'Yes. On the sign-in screen, enter your self-hosted domain (for example chat.yourcompany.com) to switch server endpoints immediately. The same official apps work directly with OarChat Cloud and AGPLv3 self-hosted instances.',
+          'Yes. On the sign-in screen, enter your self-hosted domain (for example chat.yourcompany.com) to switch server endpoints immediately. The same official apps work seamlessly with OarChat Cloud and AGPLv3 self-hosted instances.',
       },
       {
         question: 'How do automatic desktop updates verify security?',
@@ -381,7 +369,7 @@ export const DOWNLOAD_DATA: Record<Locale, DownloadPageContent> = {
       kicker: 'NATIVE CLIENTS · 6 PLATFORMS',
       heading: 'Download OarChat for every device.',
       headingMuted: 'True native speed, ~55 MB RAM.',
-      lead: '100% Pure Rust native builds for x64 & ARM64 across macOS, Windows, Linux, Android, and iOS. Works with Cloud or your self-hosted server.',
+      lead: '100% Pure Rust native builds for x64 & ARM64 across macOS, Windows, Linux, Android, and iOS—works with Cloud or your self-hosted server.',
       allDownloadsLink: 'All platforms & ARM64 downloads',
       detectedPrefix: 'This device',
       iosStatusShort: 'App Store in review',
@@ -403,11 +391,11 @@ export const DOWNLOAD_DATA: Record<Locale, DownloadPageContent> = {
     recommendedBadge: '当前设备',
     nextReleaseLabel: '尚未发布 ↗',
     desktopHeading: '桌面端原生应用',
-    desktopSub: '约 180 ms 冷启动、55 MB 待机内存、内置 SQLite FTS5 离线全文搜索，完整覆盖 x64 与 ARM64 架构。',
+    desktopSub: '约 380ms 冷启动、55 MB 待机内存、内置 SQLite FTS5 离线全文搜索，完整覆盖 x64 与 ARM64 架构。',
     mobileHeading: '移动端与开源服务端',
     mobileSub: '原生触控体验的 Android 与 iOS 客户端，以及 1 行命令完成部署的 AGPLv3 开源服务端。',
     macosTitle: 'macOS',
-    macosMeta: 'macOS 14+ · Apple 官方公证',
+    macosMeta: 'macOS 12+ · Apple 官方公证',
     macosNote: '原生 AppKit 与钥匙串托管，自动安全更新。',
     macosArmLabel: 'Apple Silicon (M1–M4)',
     macosArmSub: '',
@@ -445,7 +433,7 @@ export const DOWNLOAD_DATA: Record<Locale, DownloadPageContent> = {
     androidBtnSub: '',
     androidStoreNote: 'Google Play 审核中 · 官方签名安装包可直接使用',
     iosTitle: 'iOS & iPadOS',
-    iosMeta: 'iOS 15+ · 原生 UIKit',
+    iosMeta: 'iOS 16+ · 原生 UIKit',
     iosNote: '原生 UIKit 触控手势、锁屏推送与离线队列。',
     iosStatusBadge: 'App Store 审核上架中',
     iosSecondaryCta: '先免费创建云端工作区',
@@ -459,7 +447,7 @@ export const DOWNLOAD_DATA: Record<Locale, DownloadPageContent> = {
     requirements: [
       {
         platform: 'macOS',
-        osVersion: 'macOS 14+（Apple Silicon arm64 / Intel x86_64 / Universal）',
+        osVersion: 'macOS 12+（Apple Silicon arm64 / Intel x86_64 / Universal）',
         nativeBackend: 'AppKit + Metal (longbridge/nsh)',
         idleRam: '~55 MB',
         packageFormat: '.dmg / .tar.gz',
@@ -487,7 +475,7 @@ export const DOWNLOAD_DATA: Record<Locale, DownloadPageContent> = {
       },
       {
         platform: 'iOS & iPadOS',
-        osVersion: 'iOS 15.0+ / iPadOS 15.0+',
+        osVersion: 'iOS 16.0+ / iPadOS 16.0+',
         nativeBackend: 'UIKit + Rust 核心',
         idleRam: '~42 MB',
         packageFormat: 'App Store（审核上架中）',

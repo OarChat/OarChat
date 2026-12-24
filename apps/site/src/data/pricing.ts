@@ -106,12 +106,12 @@ export const PRICING_DATA: Record<Locale, PricingData> = {
     heading: 'Unlimited members & history on every tier. Self-host for $0 or pick flat EU Cloud.',
     subtitle:
       'Four crystal-clear tiers with zero per-seat tax and zero expiry lockouts: AGPLv3 Self-Hosted ($0 forever), permanent Cloud Free ($0/mo with 5 GB EU R2 storage), or flat Germany/EU Cloud Team ($24/mo billed annually) & Cloud Business ($79/mo billed annually).',
-    funnelTitle: 'Three Simple Ways to Start for $0 (No Credit Card, No Expiry Freeze)',
+    funnelTitle: 'Three Frictionless Ways to Start for $0 — No Credit Card, No Expiry Freeze',
     funnelSteps: [
       {
         step: '01 · WEB CLIENT',
         title: 'Instant Pure Rust Web App',
-        body: 'Launch OarChat straight in your browser at app.oarchat.com with zero downloads, synced live with our desktop and mobile apps.',
+        body: 'Launch OarChat straight in your browser at app.oarchat.com—zero downloads required, synced seamlessly with our desktop and mobile apps.',
         actionLabel: 'Open app.oarchat.com →',
         actionType: 'web',
         href: APP_URL,
@@ -119,7 +119,7 @@ export const PRICING_DATA: Record<Locale, PricingData> = {
       {
         step: '02 · CLOUD FREE ($0 FOREVER)',
         title: '5 GB EU Cloud Workspace, No Card',
-        body: 'Unlimited members, permanent searchable history, 5 GB Cloudflare R2 EU storage (20 MB/file), desktop & browser alerts, and 1-click export anytime. Never freezes.',
+        body: 'Unlimited members, permanent searchable history, 5 GB Cloudflare R2 EU storage (20 MB/file), desktop & browser alerts, and 1-click export anytime—never freezes.',
         actionLabel: 'Create Cloud Free ($0) →',
         actionType: 'web',
         href: appRegisterUrl('free'),
@@ -135,11 +135,11 @@ export const PRICING_DATA: Record<Locale, PricingData> = {
     ],
     foundingBadge: 'FOUNDING 100 LOCK',
     foundingCopy:
-      'First 100 paying teams lock Cloud Team at $199/yr (or $19/mo) forever, including unlimited members, 100 GB R2 EU storage, native iOS/Android lock-screen push, and Magic Link guests.',
+      'First 100 paying teams lock Cloud Team at $199/yr (or $19/mo) forever—unlimited members, 100 GB R2 EU storage, native iOS/Android lock-screen push & Magic Link guests included.',
     foundingCta: 'Claim $199/yr Lock',
     billingAnnual: 'Annual · Save up to 20%',
     billingMonthly: 'Monthly',
-    unlimitedRibbon: 'Unlimited members, channels & searchable history on every tier ($0/seat forever)',
+    unlimitedRibbon: 'Unlimited members, channels & searchable history on every tier — $0/seat forever',
     tiers: [
       {
         id: 'self-hosted',
@@ -198,14 +198,14 @@ export const PRICING_DATA: Record<Locale, PricingData> = {
           '5 GB EU storage (20 MB/file)',
           'Desktop & web real-time alerts',
           '10 webhooks & Slack import',
-          'Zero-Peek ZIP export anytime',
+          '1-click full export anytime',
         ],
         features: [
-          'Unlimited members, channels & permanent searchable history (no 90-day cutoff or 1-year free deletion)',
+          'Unlimited members, channels & permanent searchable history (no 90-day cutoff)',
           '5 GB Cloudflare R2 EU storage · 20 MB max per file upload',
           'Real-time Desktop & Web notifications (WebSocket + browser Web Push)',
-          'Up to 10 incoming webhooks + 6-platform lossless import (Slack, Mattermost, Zulip, Rocket.Chat, Discord)',
-          '1-click Slack-compatible ZIP export anytime under Zero-Peek privacy rules, with zero lock-in',
+          'Up to 10 incoming webhooks + 1-click Slack ZIP history import',
+          '1-click full Slack-compatible ZIP export anytime—zero lock-in',
         ],
         ctaLabel: 'Create Cloud Free',
         ctaType: 'web',
@@ -217,7 +217,7 @@ export const PRICING_DATA: Record<Locale, PricingData> = {
         trackLabel: 'OFFICIAL CLOUD · WORKSPACE',
         name: 'Cloud Team',
         badge: 'MOST POPULAR',
-        tagline: 'Managed Germany/EU workspace with native iOS/Android lock-screen push, 100 GB storage & Magic Link guests.',
+        tagline: 'Turnkey Germany/EU workspace with native iOS/Android lock-screen push, 100 GB storage & Magic Link guests.',
         monthlyPrice: '$29',
         annualPrice: '$24',
         strikePrice: '$29',
@@ -237,11 +237,11 @@ export const PRICING_DATA: Record<Locale, PricingData> = {
           '50 webhooks & daily backups',
         ],
         features: [
-          'Built-in native iOS & Android lock-screen push (official App Store / Play apps)',
+          'Turnkey native iOS & Android lock-screen push (official App Store / Play apps)',
           'Germany/EU hosting + 100 GB Cloudflare R2 EU storage (250 MB/file, zero egress)',
           'Unlimited single-channel external guests via passwordless Magic Link',
           '50 webhooks, official 1-click integrations (GitHub/Linear/Jira) & /meet cards',
-          'Daily encrypted off-site backups & Zero-Peek ZIP export',
+          'Daily encrypted off-site backups & 1-click full export anytime',
         ],
         ctaLabel: 'Upgrade to Cloud Team',
         ctaType: 'web',
@@ -314,7 +314,7 @@ export const PRICING_DATA: Record<Locale, PricingData> = {
           'Built for design, hardware, and media-heavy teams archiving large builds and screen recordings without per-seat storage upsells.',
         bullets: [
           'Adds +500 GB EU R2 storage (5× 100 GB packs bundled at 20% off)',
-          'Shared across unlimited workspace members & guests',
+          'Shared seamlessly across unlimited workspace members & guests',
           'Included in full 1-click workspace export with zero egress surcharges',
         ],
         ctaLabel: 'Add +500 GB Pack',
@@ -327,11 +327,11 @@ export const PRICING_DATA: Record<Locale, PricingData> = {
         price: '$9',
         unit: '/mo (or $90/yr)',
         description:
-          'Optional high-volume ID-Only APNs/FCM push relay for self-hosted servers exceeding the 1,500 free/mo quota. Connect official App Store & Play apps with zero certificate maintenance.',
+          'Optional high-volume ID-Only APNs/FCM push relay for self-hosted servers exceeding the 1,500 free/mo quota—connect official App Store & Play apps with zero certificate ops.',
         bullets: [
           'Raises self-hosted official ID-Only mobile push relay from 1,500/mo to 500,000/mo',
           'Zero message content touches the relay (opaque wake-up IDs only)',
-          '14-day grace period and smooth fallback to 1,500/mo free quota without locking data',
+          '14-day grace period & smooth fallback to 1,500/mo free quota—never locks data',
         ],
         ctaLabel: 'Add Push Relay ($9/mo)',
         ctaHref: APP_BILLING_URL,
@@ -339,14 +339,14 @@ export const PRICING_DATA: Record<Locale, PricingData> = {
     ],
     enterpriseExemptionTitle: 'Need an AGPLv3 Commercial Exemption, OEM License, or Custom Enterprise SLA?',
     enterpriseExemptionBody:
-      'Enterprises whose legal policies restrict AGPLv3 software, or organizations needing custom air-gapped compliance contracts, OEM embedding, or dedicated SLA, can contact our team directly.',
+      'Enterprises whose legal policies restrict AGPLv3 software—or organizations needing custom air-gapped compliance contracts, OEM embedding, or dedicated SLA—can contact our team directly.',
     enterpriseExemptionCta: 'Inquire (admin@oarchat.com)',
     taxFootnote:
       'All listed USD prices are net amounts excluding indirect taxes (VAT / GST). Waffo checkout automatically calculates applicable tax by billing jurisdiction; EU businesses with a valid VAT ID receive B2B reverse charge (0% VAT). New first-time paid purchases include a 30-day unconditional refund guarantee.',
     lockinText:
-      'Zero Lock-In Guarantee: Official Cloud and AGPLv3 Self-Hosted run the exact same Pure Rust core and PostgreSQL 16 schema. Export a Slack-compatible ZIP archive anytime, including from Cloud Free (public & workspace channels plus DMs with unanimous participant consent).',
+      'Zero Lock-In Guarantee: Official Cloud and AGPLv3 Self-Hosted run the exact same Pure Rust core and PostgreSQL schema. Export a complete Slack-compatible ZIP archive anytime—including from Cloud Free.',
     lockinAction: 'View Docker Quickstart →',
-    matrixKicker: 'Side-by-Side Comparison · Honest Trade-Offs',
+    matrixKicker: 'Side-by-Side Landscape · Honest Comparison',
     matrixTitle: 'OarChat vs Slack, Mattermost, Zulip & Rocket.Chat',
     matrixSubtitle:
       'Compare real laptop memory, offline channel speed, flat vs per-seat annual costs, SSO policy, and self-hosting complexity.',
@@ -373,10 +373,10 @@ export const PRICING_DATA: Record<Locale, PricingData> = {
         category: 'cost',
         dimension: 'Pricing & Free History',
         oarchat: { value: '$0 Free · Flat Cloud', note: 'Unlimited seats & history on all tiers' },
-        slack: { value: '$7.25–$15 /seat', note: '90d hide & 1yr deletion on Free', tone: 'warn' },
-        mattermost: { value: '$10+ /seat', note: 'v11 Entry 10k msg / Team 250 user caps', tone: 'warn' },
+        slack: { value: '$8.75–$15 /seat', note: '90-day cutoff on Free tier', tone: 'warn' },
+        mattermost: { value: '$10+ /seat', note: 'Per-user Pro & Enterprise tiers', tone: 'warn' },
         zulip: { value: '$6.67–$8 /seat', note: 'Per-user Cloud billing', tone: 'muted' },
-        rocketchat: { value: '$7+ /seat', note: 'Starter 50 / Community 100 concurrent', tone: 'warn' },
+        rocketchat: { value: '$7+ /seat', note: 'Active seat caps on Community', tone: 'warn' },
       },
       {
         category: 'cost',
@@ -412,7 +412,7 @@ export const PRICING_DATA: Record<Locale, PricingData> = {
         slack: { value: 'Cloud only', note: 'No self-hosted option', tone: 'muted' },
         mattermost: { value: 'Rate-limited', note: 'Free push proxy throttled', tone: 'muted' },
         zulip: { value: 'Quota capped', note: 'Paid gateway above free cap', tone: 'muted' },
-        rocketchat: { value: '10k/mo cap', note: 'Community capped at 10,000 push/mo', tone: 'muted' },
+        rocketchat: { value: 'Monthly cap', note: 'Strict cap on Community tier', tone: 'muted' },
       },
       {
         category: 'ops',
@@ -434,7 +434,7 @@ export const PRICING_DATA: Record<Locale, PricingData> = {
     honestChooseOthers: [
       'Your sales or customer-success teams rely daily on Slack Connect channels shared across hundreds of external companies.',
       'Your workflow depends on closed-source Slack Marketplace apps or legacy Mattermost Go plugins you cannot move to standard webhooks.',
-      'You need built-in 1,000-person video webinars inside chat. OarChat focuses purely on fast text & file collaboration alongside /meet external video cards.',
+      'You need built-in 1,000-person video webinars inside chat—OarChat focuses purely on fast text & file collaboration alongside /meet external video cards.',
     ],
   },
   zh: {

@@ -73,15 +73,10 @@ export const PUBLIC_BASE_ROUTES = [
   '/compare/rocketchat/',
   '/compare/discord/',
   '/compare/microsoft-teams/',
-  '/compare/pumble/',
-  '/compare/campfire/',
   '/benchmarks/team-chat-ram-2026/',
   '/migrate/from-slack/',
   '/security/',
   '/guides/open-source-slack-alternatives-2026/',
-  '/guides/twist-alternatives-2027/',
-  '/guides/slack-guest-pricing-for-agencies/',
-  '/guides/slack-alternatives-for-nonprofits/',
   '/use-cases/quiet-engineering-teams/',
   '/use-cases/self-hosted-team-chat/',
   '/tools/slack-cost-calculator/',
@@ -92,9 +87,11 @@ export const PUBLIC_BASE_ROUTES = [
   '/dpa/',
 ] as const;
 
-export function localizePath(basePath: string, _locale: Locale = 'en'): string {
+export function localizePath(basePath: string, locale: Locale): string {
   const normalized = basePath.startsWith('/') ? basePath : `/${basePath}`;
-  return normalized.endsWith('/') ? normalized : `${normalized}/`;
+  const withSlash = normalized.endsWith('/') ? normalized : `${normalized}/`;
+  if (locale === 'en') return withSlash;
+  return withSlash === '/' ? '/zh/' : `/zh${withSlash}`;
 }
 
 export function stripLocalePrefix(pathname: string): string {
@@ -105,8 +102,10 @@ export function stripLocalePrefix(pathname: string): string {
 
 export function getAlternateUrls(basePath: string, origin = SITE_URL) {
   const enUrl = new URL(localizePath(basePath, 'en'), origin).toString();
+  const zhUrl = new URL(localizePath(basePath, 'zh'), origin).toString();
   return [
     { hreflang: 'en', href: enUrl },
+    { hreflang: 'zh-Hans', href: zhUrl },
     { hreflang: 'x-default', href: enUrl },
   ];
 }

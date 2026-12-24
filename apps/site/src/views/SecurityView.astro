@@ -1,6 +1,5 @@
 ---
 import BaseLayout from '../layouts/BaseLayout.astro';
-import CopyCodeBlock from '../components/CopyCodeBlock.astro';
 import SecurityArchitectureVisual from '../components/SecurityArchitectureVisual.astro';
 import QuietSpotArt from '../components/QuietSpotArt.astro';
 import { SECURITY_PAGE } from '../data/growthPages';
@@ -12,7 +11,7 @@ import {
   buildTechArticleNode,
   wrapJsonLdGraph,
 } from '../lib/seo';
-import { SITE_LAST_MODIFIED, SITE_URL, SUPPORT_EMAIL, SUPPORT_MAILTO, appRegisterUrl, localizePath, type Locale } from '../lib/site';
+import { SITE_URL, SUPPORT_EMAIL, SUPPORT_MAILTO, appRegisterUrl, localizePath, type Locale } from '../lib/site';
 
 interface Props {
   locale: Locale;
@@ -61,9 +60,7 @@ const jsonLd = wrapJsonLdGraph([
           <span style="color: var(--ink);">{isZh ? '安全、EU GDPR 与零 SSO 税' : 'Security, EU GDPR & SSO'}</span>
         </nav>
 
-        <div class="section-kicker hero-enter hero-enter-1">
-          {data.eyebrow} · <span class="mono" style="opacity: 0.78;">Last verified {SITE_LAST_MODIFIED}</span>
-        </div>
+        <div class="section-kicker hero-enter hero-enter-1">{data.eyebrow}</div>
         <h1 class="page-title hero-enter hero-enter-2" style="text-wrap: balance;">{data.h1}</h1>
 
         <aside class="verdict-box hero-enter hero-enter-3" style="margin-top: 24px;" aria-label={copy.common.verdict}>
@@ -163,42 +160,8 @@ const jsonLd = wrapJsonLdGraph([
             ))
           }
         </div>
-
-        {
-          data.pushAuditSnippet && (
-            <div style="margin-top: 22px;">
-              <CopyCodeBlock
-                code={data.pushAuditSnippet}
-                label="ID-Only Zero-Payload Push Relay Wire Format & Audit Check"
-                copyLabel={copy.common.copyCommand}
-                copiedLabel={copy.common.copied}
-              />
-            </div>
-          )
-        }
       </div>
     </section>
-
-    {
-      data.continuityGuarantees && data.continuityGuarantees.length > 0 && (
-        <section class="band-ruled" aria-labelledby="continuity-heading">
-          <div class="shell" data-reveal>
-            <div class="section-kicker">DATA CONTINUITY &amp; BILLING SAFEGUARDS</div>
-            <h2 id="continuity-heading" class="section-heading" style="margin-bottom: 20px;">
-              No hostage locks: grace periods, clean downgrades &amp; AGPLv3 portability
-            </h2>
-            <div class="hairline-grid" style="grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));">
-              {data.continuityGuarantees.map((g) => (
-                <div class="hairline-cell" data-spotlight>
-                  <h3 style="margin: 0 0 8px; font-size: 16px; letter-spacing: -0.015em;">{g.title}</h3>
-                  <p style="margin: 0; font-size: 14px; color: var(--ink-2); line-height: 1.64;">{g.detail}</p>
-                </div>
-              ))}
-            </div>
-          </div>
-        </section>
-      )
-    }
 
     <section class="band-ruled">
       <div class="shell">

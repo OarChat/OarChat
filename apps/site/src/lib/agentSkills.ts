@@ -103,9 +103,8 @@ Use this skill when a user wants to move off Slack (due to 90-day free history c
 
 ## Step-by-Step Procedure
 
-1. **Export your archive before Slack Free deletes messages at 1 year (or hides them at 90 days)**:
+1. **Export Slack ZIP before messages age past 90 days**:
    - In Slack: \`Settings & administration -> Workspace settings -> Import/Export Data -> Export -> Start Export\`.
-   - OarChat also natively imports **Mattermost** (\`--import-mattermost\`), **Zulip** (\`--import-zulip\`), **Rocket.Chat** (\`--import-rocketchat\`), **DiscordChatExporter** (\`--import-discord\`), and **OarChat** exports.
 2. **Prepare the destination OarChat workspace**:
    - Official Managed Cloud: create a permanent **$0 Cloud Free** workspace (5 GB Cloudflare R2 EU, no card, never freezes) at ${base}/pricing/, or upgrade to Cloud Team ($288/yr; Founding 100 $199/yr) / Cloud Business ($948/yr).
    - Self-Hosted AGPLv3 ($0 forever): deploy in 5 min via Docker Compose (\`git clone ${GITHUB_URL}.git && cd OarChat && cp backend/.env.docker.example .env && docker compose up -d\`).
@@ -116,8 +115,8 @@ Use this skill when a user wants to move off Slack (due to 90-day free history c
      1. \`POST /v1/workspaces/{workspace_id}/imports/upload\` (multipart Slack ZIP)
      2. \`POST /v1/imports/{job_id}/start\`
      3. \`GET /v1/imports/{job_id}/report\` to verify zero missing channels/messages
-4. **Verify Zero Lock-In & Zero-Peek Export Rules**:
-   - At any time (including on Cloud Free), export a Slack-compatible ZIP archive via \`POST /v1/workspaces/{workspace_id}/exports\` covering all public channels, workspace-owned channels, and only those DMs where every participant granted explicit \`export_dm_consent\`, so you can move cleanly between Official Cloud and Self-Hosted AGPLv3 without compromising employee DM privacy.
+4. **Verify Zero Lock-In Exit Path**:
+   - At any time (including on Cloud Free), export your complete Slack-compatible ZIP archive via \`POST /v1/workspaces/{workspace_id}/exports\` and move cleanly between Official Cloud and Self-Hosted AGPLv3.
 
 ## Reference Endpoints
 - Complete Migration Guide (Markdown): ${base}/migrate/from-slack.md

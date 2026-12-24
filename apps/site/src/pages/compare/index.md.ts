@@ -8,7 +8,7 @@ export const GET: APIRoute = ({ site }) => {
   const matrix = PRICING_DATA.en.matrixRows;
   const fmt = (c: { value: string; note: string }) => `${c.value} (${c.note})`;
 
-  const md = `# OarChat vs Slack, Microsoft Teams, Discord, Mattermost, Zulip, Rocket.Chat, Pumble & Campfire
+  const md = `# OarChat vs Slack, Microsoft Teams, Discord, Mattermost, Zulip & Rocket.Chat
 Canonical: ${origin}/compare/
 Updated: ${SITE_LAST_MODIFIED}
 

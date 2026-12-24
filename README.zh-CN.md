@@ -14,11 +14,11 @@
 </p>
 
 <p align="center">
-  <a href="https://oarchat.com/"><strong>官方网站</strong></a> ·
-  <a href="https://oarchat.com/pricing/"><strong>定价方案</strong></a> ·
+  <a href="https://oarchat.com/zh/"><strong>中文官网</strong></a> ·
+  <a href="https://oarchat.com/zh/pricing/"><strong>定价方案</strong></a> ·
   <a href="https://demo.oarchat.com"><strong>在线沙盒</strong></a> ·
-  <a href="https://oarchat.com/docs/"><strong>部署文档</strong></a> ·
-  <a href="https://oarchat.com/tools/slack-cost-calculator/"><strong>Slack 成本计算器</strong></a>
+  <a href="https://oarchat.com/zh/docs/"><strong>部署文档</strong></a> ·
+  <a href="https://oarchat.com/zh/tools/slack-cost-calculator/"><strong>Slack 成本计算器</strong></a>
 </p>
 
 <p align="center">
@@ -118,7 +118,7 @@
 
 ## 桌面端三维度性能实测
 
-*实测环境：macOS Apple Silicon，接入 1 个工作区、24 个活跃频道、10,000 条本地缓存消息（[查看 2026 完整实测方法 →](https://oarchat.com/benchmarks/team-chat-ram-2026/)）：*
+*实测环境：macOS Apple Silicon，接入 1 个工作区、24 个活跃频道、10,000 条本地缓存消息（[查看 2026 完整实测方法 →](https://oarchat.com/zh/benchmarks/team-chat-ram-2026/)）：*
 
 | 桌面客户端 | 底层渲染架构 | 待机内存 | 冷启动耗时 | 切换频道延迟 |
 | :--- | :--- | ---: | ---: | ---: |
@@ -161,7 +161,7 @@ docker compose up -d
 docker compose exec omachat oarchat-server --import-slack ./slack-export-2026.zip --workspace acme --include-dms
 ```
 
-完整 4 步搬家指南：[oarchat.com/migrate/from-slack/](https://oarchat.com/migrate/from-slack/)。
+完整 4 步搬家指南：[oarchat.com/zh/migrate/from-slack/](https://oarchat.com/zh/migrate/from-slack/)。
 
 </details>
 
@@ -169,7 +169,7 @@ docker compose exec omachat oarchat-server --import-slack ./slack-export-2026.zi
 
 ## 极简四档一口价（全档位不按人数收费）
 
-全档位无限成员、无限频道、永久全文检索，Cloud Free 永不到期冻结。所有美元价格为不含 VAT/GST 净价（付费首单 30 天无理由退款 · [完整报价与计算器 →](https://oarchat.com/pricing/)）。
+全档位无限成员、无限频道、永久全文检索，Cloud Free 永不到期冻结。所有美元价格为不含 VAT/GST 净价（付费首单 30 天无理由退款 · [完整报价与计算器 →](https://oarchat.com/zh/pricing/)）。
 
 | 档位 | 一口价（美元净价） | 存储与推送 | 核心能力 |
 | :--- | :--- | :--- | :--- |
@@ -184,7 +184,7 @@ docker compose exec omachat oarchat-server --import-slack ./slack-export-2026.zi
 
 ## 全景横向对比
 
-| 核心维度 | **OarChat** | [Slack](https://oarchat.com/compare/slack/) | [Teams](https://oarchat.com/compare/microsoft-teams/) | [Discord（办公）](https://oarchat.com/compare/discord/) | [Mattermost](https://oarchat.com/compare/mattermost/) | [Zulip](https://oarchat.com/compare/zulip/) | [Rocket.Chat](https://oarchat.com/compare/rocketchat/) |
+| 核心维度 | **OarChat** | [Slack](https://oarchat.com/zh/compare/slack/) | [Teams](https://oarchat.com/zh/compare/microsoft-teams/) | [Discord（办公）](https://oarchat.com/zh/compare/discord/) | [Mattermost](https://oarchat.com/zh/compare/mattermost/) | [Zulip](https://oarchat.com/zh/compare/zulip/) | [Rocket.Chat](https://oarchat.com/zh/compare/rocketchat/) |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **桌面待机内存** | **~55 MB**（Pure Rust） | ~1,240 MB | ~1,080 MB | ~620 MB | ~680 MB | ~590 MB | ~740 MB |
 | **切频道与断网** | **0ms 本地 SQLite** · 离线 | ~380ms | ~420ms | 需联网 | ~240ms | ~190ms | ~290ms |
@@ -193,7 +193,7 @@ docker compose exec omachat oarchat-server --import-slack ./slack-export-2026.zi
 | **管理员私聊边界** | **零窥探隔离运维台** | 企业档可导出 | Purview 审查 | 绑定个人号 | 共享后台 | 常规后台 | 共享后台 |
 
 - **坦诚取舍**：如果你需要安静、极速（`~55 MB`）、不按人数收费且可自由在 `$0` AGPLv3 自建与欧盟托管云之间迁移的工作区，**OarChat** 是理想选择；如果你的业务高度依赖跨公司 Slack Connect、Slack 闭源应用市场或内置千人视频会议，继续使用 Slack / Mattermost 会更合适。
-- **深度 1v1 评测与纯 Markdown 原文（`.md`）**：[对比 Slack](https://oarchat.com/compare/slack/)（[`.md`](https://oarchat.com/compare/slack.md)）· [对比 Teams](https://oarchat.com/compare/microsoft-teams/)（[`.md`](https://oarchat.com/compare/microsoft-teams.md)）· [对比 Discord](https://oarchat.com/compare/discord/)（[`.md`](https://oarchat.com/compare/discord.md)）· [对比 Mattermost](https://oarchat.com/compare/mattermost/)（[`.md`](https://oarchat.com/compare/mattermost.md)）· [对比 Zulip](https://oarchat.com/compare/zulip/)（[`.md`](https://oarchat.com/compare/zulip.md)）· [对比 Rocket.Chat](https://oarchat.com/compare/rocketchat/)（[`.md`](https://oarchat.com/compare/rocketchat.md)）· [对比 Pumble](https://oarchat.com/compare/pumble/)（[`.md`](https://oarchat.com/compare/pumble.md)）· [对比 Campfire](https://oarchat.com/compare/campfire/)（[`.md`](https://oarchat.com/compare/campfire.md)）· [2026 七大替代品横评](https://oarchat.com/guides/open-source-slack-alternatives-2026/) · [Todoist Comms & Twist 指南](https://oarchat.com/guides/twist-alternatives-2027/) · [Agency 访客计费指南](https://oarchat.com/guides/slack-guest-pricing-for-agencies/) · [非营利组织替代指南](https://oarchat.com/guides/slack-alternatives-for-nonprofits/) · [安全与 EU GDPR](https://oarchat.com/security/) · [`llms.txt`](https://oarchat.com/llms.txt) · [`llms-full.txt`](https://oarchat.com/llms-full.txt)
+- **深度 1v1 评测与纯 Markdown 原文（`.md`）**：[对比 Slack](https://oarchat.com/zh/compare/slack/)（[`.md`](https://oarchat.com/compare/slack.md)）· [对比 Teams](https://oarchat.com/zh/compare/microsoft-teams/)（[`.md`](https://oarchat.com/compare/microsoft-teams.md)）· [对比 Discord](https://oarchat.com/zh/compare/discord/)（[`.md`](https://oarchat.com/compare/discord.md)）· [对比 Mattermost](https://oarchat.com/zh/compare/mattermost/)（[`.md`](https://oarchat.com/compare/mattermost.md)）· [对比 Zulip](https://oarchat.com/zh/compare/zulip/)（[`.md`](https://oarchat.com/compare/zulip.md)）· [对比 Rocket.Chat](https://oarchat.com/zh/compare/rocketchat/)（[`.md`](https://oarchat.com/compare/rocketchat.md)）· [2026 七大替代品横评](https://oarchat.com/zh/guides/open-source-slack-alternatives-2026/) · [安全与 EU GDPR](https://oarchat.com/zh/security/) · [`llms.txt`](https://oarchat.com/llms.txt) · [`llms-full.txt`](https://oarchat.com/llms-full.txt)
 
 ---
 
@@ -204,12 +204,12 @@ docker compose exec omachat oarchat-server --import-slack ./slack-export-2026.zi
 
 <br />
 
-一套 Pure Rust 代码库（桌面与移动端共享 **`92%+`** 核心代码）通过 [`longbridge/nsh`](https://github.com/longbridge/nsh) 编译为六大平台原生应用：
+一套 Pure Rust 代码库（桌面与移动端共享 **`98%+`** 核心代码）通过 [`longbridge/nsh`](https://github.com/longbridge/nsh) 编译为六大平台原生应用：
 
 | 平台 | 官方原生渲染后端 | 资源表现与系统集成 |
 | :--- | :--- | :--- |
 | **macOS** | 原生 AppKit + CoreAnimation + CoreText（macOS 14+） | `~52 MB` 内存 · 原生红绿灯标题栏 · Keychain |
-| **Windows** | 原生 Win32 + Direct2D + DirectWrite（Win10 1903+） | `~55 MB` 内存 · 自适应标题栏按钮 · Credential Manager |
+| **Windows** | 原生 Win32 + Direct2D + DirectWrite（Win10 1809+） | `~55 MB` 内存 · 自适应标题栏按钮 · Credential Manager |
 | **Linux** | 原生 GTK 4.14+ + Pango | `~54 MB` 内存 · `libsecret-1` 密钥环 · 内置中文字体兜底 |
 | **iOS** | 原生 UIKit + CoreText（iOS 15+） | 悬浮液态玻璃底栏 · Keychain · APNs 锁屏推送 |
 | **Android** | 原生 Android Views + StaticLayout（API 26+） | 触控原生交互 · 半屏话题串抽屉 · FCM 推送 |
@@ -217,7 +217,7 @@ docker compose exec omachat oarchat-server --import-slack ./slack-export-2026.zi
 
 ```mermaid
 flowchart LR
-  subgraph Clients["100% Pure Rust 六端客户端（longbridge/nsh · 92%+ 共享）"]
+  subgraph Clients["100% Pure Rust 六端客户端（longbridge/nsh · 98% 共享）"]
     D["桌面端\nmacOS · Windows · Linux\n(~55 MB 内存)"]
     M["移动端\niOS · Android\n(悬浮液态玻璃底栏)"]
     W["Web 端\n(HTML + WASM)"]
@@ -245,7 +245,7 @@ flowchart LR
 | [`apps/oarchat/`](apps/oarchat/) | 100% Pure Rust 六端原生 NSH 客户端 + `ext/oarchat-nshm` 平台桥接。 |
 | [`apps/crates/`](apps/crates/) | 共享前端组件与状态库（`oarchat-core`、`oarchat-i18n`、`oarchat-markdown`、`oarchat-theme`、`oarchat-ui`、`oarchat-views`）。 |
 | [`apps/ops_console/`](apps/ops_console/) | 严格隔离的 Pure Rust 零窥探管理后台（与客户端 crate 零依赖边）。 |
-| [`apps/site/`](apps/site/) | 零框架 Astro 纯静态英文 SEO/GEO/AgentReady 官网（含 `install.sh`、`llms.txt`、`agent-skills`、`openapi.json`、`.md` 原文与 `/zh/*` 301）。 |
+| [`apps/site/`](apps/site/) | 零框架 Astro 纯静态双语 SEO/GEO/AgentReady 官网（含 `install.sh`、`llms.txt`、`agent-skills`、`openapi.json`、`.md` 原文）。 |
 | [`backend/`](backend/) | 单二进制 Rust/Axum 业务服务端、SQLx 迁移与内嵌管理台宿主（`src/ops_web.rs`）。 |
 | [`crates/oarchat-protocol/`](crates/oarchat-protocol/) | `wasm32` 干净共享协议（HTTP DTO、WebSocket 事件与 `Utf16Offset`）。 |
 | [`crates/oarchat-push-relay/`](crates/oarchat-push-relay/) | 官方 ID-Only 零正文移动端推送中继服务（APNs/FCM 唤醒转发）。 |
@@ -263,7 +263,7 @@ flowchart LR
 <br />
 
 - **工具链**：Rust `1.97+`（edition 2024，[`rust-toolchain.toml`](rust-toolchain.toml) 固定为 **`1.99.1`** + `wasm32-unknown-unknown`）、`longbridge/nsh` CLI `v0.10.1`（`curl -fsSL https://nsh.dev/install.sh | sh`）、Node.js `20+`（仅构建 `apps/site/` 需要）。
-- **平台 SDK**：Xcode（macOS 14+ / iOS 15+）、Android NDK（API 26+）、Windows 10 1903+ MSVC、Linux GTK 4.14+ 与 `libsecret-1`。
+- **平台 SDK**：Xcode（macOS 14+ / iOS 15+）、Android NDK（API 26+）、Windows 10 1809+ MSVC、Linux GTK 4.14+ 与 `libsecret-1`。
 
 ```bash
 # 1. 启动本地 PostgreSQL & Redis（映射端口 5433 / 6380）
@@ -297,7 +297,7 @@ make fmt-check && make lint && make test-nsh && make test-contract && make site-
 <details>
 <summary><strong>私有部署不想自己维护苹果/谷歌开发者证书，如何获得稳定手机锁屏推送？</strong></summary>
 
-员工直接安装官方 OarChat 原生客户端（Android 官方签名 APK 现已发布，iOS App Store 与 Google Play 正在商店审核中）。AGPLv3 开源自建免费自带每月 **1,500 条** ID-Only 零正文推送中继（UTC 自然月重置），同时免费支持 VAPID Web Push 与 Android UnifiedPush（ntfy）；高频团队可按需选购 **`$9/月`（`$90/年`）官方推送中继扩容包**提至 50 万条/月——聊天正文与附件绝不经过中继服务器。
+员工直接从 App Store 与 Google Play 安装官方 OarChat 原生 App。AGPLv3 开源自建免费自带每月 **1,500 条** ID-Only 零正文推送中继（UTC 自然月重置），同时免费支持 VAPID Web Push 与 Android UnifiedPush（ntfy）；高频团队可按需选购 **`$9/月`（`$90/年`）官方推送中继扩容包**提至 50 万条/月——聊天正文与附件绝不经过中继服务器。
 </details>
 
 <details>
@@ -309,7 +309,7 @@ make fmt-check && make lint && make test-nsh && make test-contract && make site-
 <details>
 <summary><strong>能无损导入 Slack 历史并满足欧洲 GDPR 合规吗？</strong></summary>
 
-可以。原生支持 **6 平台历史无损导入**（Slack / Mattermost / Zulip / Rocket.Chat / DiscordChatExporter / OarChat，完整保留频道、一级话题串、表情回应、附件与原始时间），彻底摆脱 Slack 90 天隐藏与 1 年删库。官方托管云运行在 **德国/欧盟 ISO 27001 机房**并配合 **Cloudflare R2 欧盟区**存储与标准 DPA，且包括 Cloud Free 在内的所有工作区随时可一键导出 Slack 兼容 ZIP（公开与工作区频道随时导出，私聊遵循 Zero-Peek 全员 `export_dm_consent` 授权导出）。
+可以。支持导入标准 Slack ZIP 压缩包（完整保留频道、一级话题串、表情回应、附件与原始时间），彻底摆脱 90 天历史锁定。官方托管云运行在 **德国/欧盟 ISO 27001 机房**并配合 **Cloudflare R2 欧盟区**存储与标准 DPA，且包括 Cloud Free 在内的所有工作区随时可一键导出 Slack 兼容 ZIP。
 </details>
 
 <details>
@@ -322,8 +322,8 @@ make fmt-check && make lint && make test-nsh && make test-contract && make site-
 
 <p align="center">
   <strong>官方客服、Slack 迁移与商业授权：</strong> <a href="mailto:admin@oarchat.com"><code>admin@oarchat.com</code></a> ·
-  <a href="https://oarchat.com/docs/">部署文档</a> ·
-  <a href="https://oarchat.com/security/">EU GDPR 与安全</a> ·
+  <a href="https://oarchat.com/zh/docs/">部署文档</a> ·
+  <a href="https://oarchat.com/zh/security/">EU GDPR 与安全</a> ·
   <a href="https://oarchat.com/llms.txt"><code>llms.txt</code></a><br />
   <sub>开源协议：<a href="LICENSE">GNU AGPL-3.0-only</a> · <a href="CONTRIBUTING.md">参与贡献</a> · <a href="SECURITY.md">安全披露</a> · <a href="CODE_OF_CONDUCT.md">行为准则</a> · 可选推送中继包与 AGPLv3 商业免除：<a href="LICENSE-EE"><code>LICENSE-EE</code></a></sub>
 </p>

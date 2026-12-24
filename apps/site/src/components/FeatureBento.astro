@@ -46,7 +46,7 @@ const items: {
         art: 'chat-code',
         kicker: '~55 MB NATIVE APP',
         title: '22× lighter, zero laptop lag',
-        desc: '100% Pure Rust native apps across 6 platforms, with no 1.2 GB Electron browser wrappers draining battery.',
+        desc: '100% Pure Rust native apps across 6 platforms—no 1.2 GB Electron browser wrappers draining battery.',
       },
       {
         art: 'offline-search',
@@ -74,7 +74,7 @@ const items: {
     items.map((item) => (
       <article class="editorial-pillar-card">
         <div class="editorial-pillar-art">
-          <DualEditorialArt name={item.art} alt={`${item.kicker} — ${item.title}`} className="pillar-art-img" />
+          <DualEditorialArt name={item.art} className="pillar-art-img" />
         </div>
         <div class="editorial-pillar-kicker mono">{item.kicker}</div>
         <h3 class="editorial-pillar-title">{item.title}</h3>

@@ -11,7 +11,7 @@ import {
   buildTechArticleNode,
   wrapJsonLdGraph,
 } from '../lib/seo';
-import { SITE_LAST_MODIFIED, SITE_URL, localizePath, type Locale } from '../lib/site';
+import { SITE_URL, localizePath, type Locale } from '../lib/site';
 
 interface Props {
   locale: Locale;
@@ -55,9 +55,7 @@ const jsonLd = wrapJsonLdGraph([
   <article>
     <section class="page-hero">
       <div class="shell">
-        <div class="section-kicker hero-enter hero-enter-1">
-          {data.eyebrow} · <span class="mono" style="opacity: 0.78;">Last verified {SITE_LAST_MODIFIED}</span>
-        </div>
+        <div class="section-kicker hero-enter hero-enter-1">{data.eyebrow}</div>
         <h1 class="page-title hero-enter hero-enter-2">{data.h1}</h1>
 
         <div class="compare-hero-split hero-enter hero-enter-3">
@@ -109,74 +107,6 @@ const jsonLd = wrapJsonLdGraph([
         </div>
       </div>
     </section>
-
-    {
-      data.comparisonTables && data.comparisonTables.length > 0 && (
-        data.comparisonTables.map((tbl) => (
-          <section class="band-ruled">
-            <div class="shell" data-reveal>
-              <div class="section-kicker">{tbl.kicker}</div>
-              <h2 class="section-heading" style="margin-bottom: 12px;">{tbl.heading}</h2>
-              <p style="margin: 0 0 22px; max-width: 720px; font-size: 14.5px; color: var(--ink-2); line-height: 1.66;">
-                {tbl.intro}
-              </p>
-              <div class="table-wrap">
-                <table class="spec-table">
-                  <thead>
-                    <tr>
-                      {tbl.headers.map((h) => <th>{h}</th>)}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {tbl.rows.map((r) => (
-                      <tr>
-                        {r.cells.map((c, idx) => (
-                          <td class={r.highlight ? 'col-oarchat' : ''}>
-                            {idx === 0 ? <strong>{c}</strong> : c}
-                          </td>
-                        ))}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          </section>
-        ))
-      )
-    }
-
-    {
-      data.deepSections && data.deepSections.length > 0 && (
-        <section class="band-ruled">
-          <div class="shell" data-reveal>
-            <div
-              class="hairline-grid"
-              style="grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr));"
-            >
-              {data.deepSections.map((sec) => (
-                <div class="hairline-cell" data-spotlight>
-                  <div class="mono" style="font-size: 10.5px; font-weight: 600; color: var(--accent); letter-spacing: 0.05em; margin-bottom: 8px;">
-                    {sec.kicker}
-                  </div>
-                  <h2 style="margin: 0 0 10px; font-size: 18px; letter-spacing: -0.02em; line-height: 1.32;">
-                    {sec.heading}
-                  </h2>
-                  <p style="margin: 0; font-size: 14px; color: var(--ink-2); line-height: 1.66;">
-                    {sec.body}
-                  </p>
-                  {sec.bullets && sec.bullets.length > 0 && (
-                    <ul style="margin: 12px 0 0; padding-left: 18px; display: grid; gap: 7px; font-size: 13.6px; color: var(--ink-2); line-height: 1.58;">
-                      {sec.bullets.map((b) => <li>{b}</li>)}
-                    </ul>
-                  )}
-                </div>
-              ))}
-            </div>
-          </div>
-        </section>
-      )
-    }
 
     <section class="band-ruled">
       <div class="shell">
