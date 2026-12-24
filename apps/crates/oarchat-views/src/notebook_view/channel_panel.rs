@@ -294,8 +294,6 @@ pub fn channel_notebook_panel(store: ClientStore) -> View {
                 let bio_available = stage == NotebookVaultStage::BiometricLocked
                     && nb.biometric_available.get()
                     && nb.touch_id_enabled.get();
-                let rnb_pw_comp = signal(false);
-                let rnb_pw_ref = element_ref();
                 let mut col = ui_col(12.0)
                     .w_full()
                     .max_w(px(300.0))
@@ -329,46 +327,106 @@ pub fn channel_notebook_panel(store: ClientStore) -> View {
                         )
                     }));
                 if bio_available {
-                    col = col.child(oarchat_button(
-                        "nb-rnb-unlock-bio",
-                        store.tr("notebookUnlockBioBtn"),
-                        OarChatButtonVariant::Secondary,
-                        vp,
-                        move || notebook_api::trigger_biometric_vault_unlock(store),
-                    ));
-                }
-                let rnb_pw_submit_ref = rnb_pw_ref;
-                col = col
-                    .child(
-                        oarchat_input(
-                            "nb-rnb-unlock-pw",
-                            nb.pw_input,
-                            store.t("notebookUnlockPasswordPlaceholder"),
+                    col = col.child(dynamic(move || {
+                        let busy = nb.busy.get();
+                        oarchat_action_button(
+                            "nb-rnb-unlock-bio",
+                            Some(I::Fingerprint),
+                            store.tr("notebookUnlockBioBtn"),
+                            OarChatButtonVariant::Secondary,
                             vp,
+                            !busy,
                             true,
+                            busy,
+                            move || {
+                                if !nb.busy.get_untracked() {
+                                    notebook_api::trigger_biometric_vault_unlock(store);
+                                }
+                            },
                         )
-                        .element_ref(&rnb_pw_ref)
-                        .on_composition_change(move |c: &Composition| rnb_pw_comp.set(c.composing))
-                        .submit_behavior(SubmitBehavior::Submit)
-                        .on_submit(move |_: &str| {
-                            if rnb_pw_comp.get_untracked() {
-                                return;
-                            }
-                            rnb_pw_submit_ref.commit_composition();
-                            notebook_api::submit_vault_unlock_password(store);
-                        }),
-                    )
-                    .child(view().w_full().child(oarchat_button(
-                        "nb-rnb-go-unlock",
-                        store.tr("notebookUnlockSubmit"),
-                        OarChatButtonVariant::Primary,
+                    }));
+                }
+                let forgot_btn = ui_pressable("nb-rnb-forgot-btn", move || {
+                    nb.error_text.set(None);
+                    store.overlay.set(Some(Ov::NotebookForgotPassword));
+                })
+                .min_h(px(if is_compact_panel { 44.0 } else { 24.0 }))
+                .px(px(6.0))
+                .rounded(px(R::XS))
+                .items_center()
+                .justify_center()
+                .hover(|s| s.opacity(0.75))
+                .child(tm(store.t("notebookForgotBtn"), T::MICRO, P::accent()));
+                col = col
+                    .child(view().w_full().child(nb_password_field(
+                        "nb-rnb-unlock-pw",
+                        "nb-rnb-unlock-pw-eye",
+                        store,
+                        nb.pw_input,
+                        store.t("notebookUnlockPasswordPlaceholder"),
                         vp,
+                        !bio_available,
+                        nb.error_text,
                         move || {
-                            rnb_pw_ref.commit_composition();
-                            notebook_api::submit_vault_unlock_password(store);
+                            if !nb.busy.get_untracked() {
+                                notebook_api::submit_vault_unlock_password(store);
+                            }
                         },
-                    )));
-                return center_v(view().flex_1().w_full().p(px(24.0))).child(col);
+                    )))
+                    .child(view().w_full().child(dynamic(move || {
+                        let busy = nb.busy.get();
+                        oarchat_action_button(
+                            "nb-rnb-go-unlock",
+                            None,
+                            store.tr(if busy {
+                                "notebookPasswordDeriving"
+                            } else {
+                                "notebookUnlockSubmit"
+                            }),
+                            OarChatButtonVariant::Primary,
+                            vp,
+                            !busy,
+                            true,
+                            busy,
+                            move || {
+                                if !nb.busy.get_untracked() {
+                                    notebook_api::submit_vault_unlock_password(store);
+                                }
+                            },
+                        )
+                    })))
+                    .child(forgot_btn);
+                let sc = scroll()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .bounces(false)
+                    .keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)
+                    .child(
+                        view()
+                            .w_full()
+                            .min_h(relative(1.0))
+                            .px(px(24.0))
+                            .pt(px(24.0))
+                            .pb(move || {
+                                if is_compact_panel {
+                                    let kb = keyboard_height().0.max(0.0);
+                                    let sb = store.viewport_chrome_memo.get().safe_bottom.max(0.0);
+                                    px(if kb > 0.0 { 24.0 + kb } else { 36.0 + sb })
+                                } else {
+                                    px(24.0)
+                                }
+                            })
+                            .items_center()
+                            .justify_center()
+                            .child(col),
+                    );
+                return view()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .overflow_hidden()
+                    .child(sc);
             }
 
             return center_v(view().flex_1().w_full().p(px(24.0))).child(
@@ -485,9 +543,14 @@ pub fn channel_notebook_panel(store: ClientStore) -> View {
                     };
                     r.child(
                         ui_pressable(&format!("nb-rnb-tab-{idx}"), move || {
+                            if cn_id != nid {
+                                nb.single_lock_pw_input.set(String::new());
+                                nb.single_lock_error.set(None);
+                                nb.block_drop_target.set(None);
+                            }
                             nb.panel_preview_note.set(Some((ch_id, cn_id)));
                         })
-                        .h(px(if is_compact_panel { 34.0 } else { 28.0 }))
+                        .min_h(px(if is_compact_panel { 44.0 } else { 28.0 }))
                         .px(px(10.0))
                         .rounded(px(R::FULL))
                         .cursor(Cursor::Pointer)
@@ -567,10 +630,11 @@ pub fn channel_notebook_panel(store: ClientStore) -> View {
                     let qt_comp = signal(false);
                     let qt_ref = element_ref();
                     let qt_submit_ref = qt_ref;
-                    attach_input_focus(
+                    attach_input_focus_with_ref(
                         nb,
                         NB_FOCUS_QUICK_TODO,
                         false,
+                        qt_ref,
                         oarchat_input(
                             "nb-rnb-quick-todo",
                             nb.quick_todo_draft,
@@ -578,7 +642,6 @@ pub fn channel_notebook_panel(store: ClientStore) -> View {
                             vp,
                             false,
                         )
-                        .element_ref(&qt_ref)
                         .on_composition_change(move |c: &Composition| qt_comp.set(c.composing))
                         .on_selection_change(move |sel: &Selection| {
                             nb.record_selection(NB_FOCUS_QUICK_TODO, sel.start, sel.end);

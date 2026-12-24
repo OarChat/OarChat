@@ -529,6 +529,14 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
             .map(|n| n.id)
             .collect()
     });
+    // Snapshot existing note/folder IDs before async decryption so notes or
+    // folders created and committed during decryption are never wiped (W3-F5).
+    let prev_note_ids: std::collections::HashSet<Uuid> = nb
+        .notes
+        .with_untracked(|all| all.iter().map(|n| n.id).collect());
+    let prev_folder_ids: std::collections::HashSet<Uuid> = nb
+        .folders
+        .with_untracked(|all| all.iter().map(|f| f.id).collect());
     let idx = nb.search_index.with(|i| i.clone());
     let expected_epoch = idx.bump_epoch();
     let rebuild_seq = idx.next_op_seq();
@@ -698,11 +706,29 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
             (dec_notes, dec_folders)
         };
 
-        if store.session_generation.get_untracked() != sgen
-            || (!ws_id.is_nil() && store.active_workspace_id.get_untracked() != ws_id)
-            || nb.secrets.with(|s| s.is_none())
-            || idx.current_epoch() != expected_epoch
-        {
+        if store.session_generation.get_untracked() != sgen || nb.secrets.with(|s| s.is_none()) {
+            return;
+        }
+        let ws_switched = !ws_id.is_nil() && store.active_workspace_id.get_untracked() != ws_id;
+        if ws_switched || idx.current_epoch() != expected_epoch {
+            // If we exited early ONLY because the user switched workspaces while
+            // `nb.secrets` is already installed and vault was not yet marked
+            // Unlocked, converge to Unlocked + start auto-lock + hydrate the new
+            // workspace so secrets never strand without auto-lock (W3-F4).
+            if ws_switched && !nb.is_unlocked_untracked() {
+                batch(|| {
+                    nb.vault_stage.set(NotebookVaultStage::Unlocked);
+                    nb.busy.set(false);
+                    nb.error_text.set(None);
+                    nb.failed_attempts.set(0);
+                });
+                touch_auto_lock_timer(store);
+                if store.live_mode.get_untracked() && has_live_session(store) {
+                    hydrate_notebook(store);
+                }
+            } else if !ws_switched && nb.busy.get_untracked() && !nb.single_note_unlock_busy.get() {
+                // Keep `busy` accurate only when no newer decrypt owns it.
+            }
             return;
         }
         let (mut decrypted, mut decrypted_folders) = (decrypted, decrypted_folders);
@@ -710,8 +736,9 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
         let mut raw_folders = raw_folders;
 
         // Preserve any concurrent active edits, debounced typing, in-flight
-        // creates/saves/shares, offline queues, and folder mutations that
-        // occurred while this full decryption ran asynchronously (#010).
+        // creates/saves/shares, offline queues, completed higher-version edits,
+        // newly created notes/folders, and newly unlocked single-locked notes
+        // that occurred while this full decryption ran asynchronously (#010, W3-F5).
         let mut dirty_note_ids: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
         nb.save_debounce_gen
             .with(|m| dirty_note_ids.extend(m.keys().copied()));
@@ -741,24 +768,41 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
         nb.in_flight_deletes
             .with(|s| deleting_notes.extend(s.iter().copied()));
 
-        if !dirty_note_ids.is_empty() {
-            let live_notes = nb.notes.get_untracked();
-            let live_raws = nb.raw_encrypted_notes.with(|r| r.clone());
-            for nid in &dirty_note_ids {
-                if deleting_notes.contains(nid) {
-                    continue;
+        let live_notes = nb.notes.get_untracked();
+        let live_raws = nb.raw_encrypted_notes.with(|r| r.clone());
+        for live_n in &live_notes {
+            let nid = live_n.id;
+            if deleting_notes.contains(&nid) {
+                continue;
+            }
+            let is_dirty = dirty_note_ids.contains(&nid);
+            let is_newly_created = !prev_note_ids.contains(&nid);
+            let mut keep_live_note = false;
+            if let Some(slot) = decrypted.iter_mut().find(|n| n.id == nid) {
+                if is_dirty || live_n.version > slot.version {
+                    *slot = live_n.clone();
+                    keep_live_note = true;
+                } else if live_n.is_locked
+                    && live_n.unlocked_in_session
+                    && !slot.unlocked_in_session
+                    && live_n.version == slot.version
+                {
+                    slot.payload = live_n.payload.clone();
+                    slot.dek = live_n.dek;
+                    slot.unlocked_in_session = true;
+                    nb.index_decrypted_note_async(slot);
                 }
-                if let Some(live_n) = live_notes.iter().find(|n| n.id == *nid) {
-                    if let Some(slot) = decrypted.iter_mut().find(|n| n.id == *nid) {
-                        *slot = live_n.clone();
-                    } else {
-                        decrypted.push(live_n.clone());
-                    }
-                    nb.index_decrypted_note_async(live_n);
-                }
-                if let Some(live_r) = live_raws.iter().find(|r| r.id == *nid) {
-                    if let Some(slot) = raw_notes.iter_mut().find(|r| r.id == *nid) {
-                        *slot = live_r.clone();
+            } else if is_dirty || is_newly_created {
+                decrypted.push(live_n.clone());
+                keep_live_note = true;
+            }
+            if keep_live_note {
+                nb.index_decrypted_note_async(live_n);
+                if let Some(live_r) = live_raws.iter().find(|r| r.id == nid) {
+                    if let Some(raw_slot) = raw_notes.iter_mut().find(|r| r.id == nid) {
+                        if is_dirty || live_r.version >= raw_slot.version {
+                            *raw_slot = live_r.clone();
+                        }
                     } else {
                         raw_notes.push(live_r.clone());
                     }
@@ -788,7 +832,6 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
             .in_flight_note_folder_moves
             .with(|m| m.keys().copied().collect());
         if !pending_moves.is_empty() || !in_flight_moves.is_empty() {
-            let live_notes = nb.notes.get_untracked();
             for n in &mut decrypted {
                 if let Some(&target_fid) = pending_moves.get(&n.id) {
                     n.folder_id = target_fid;
@@ -823,32 +866,39 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
             nb.pending_folder_deletes.with(|s| s.clone());
         nb.in_flight_folder_deletes
             .with(|m| del_live_folders.extend(m.keys().copied()));
-        if !keep_live_folders.is_empty() || !del_live_folders.is_empty() {
-            let live_dec_folders = nb.folders.get_untracked();
-            let live_raw_folders = nb.raw_encrypted_folders.with(|f| f.clone());
-            for &fid in &live_in_flight_folders {
-                if !nb.pending_folder_creates.with(|s| s.contains(&fid))
-                    && !live_dec_folders.iter().any(|f| f.id == fid)
-                {
-                    del_live_folders.insert(fid);
-                }
+        let live_dec_folders = nb.folders.get_untracked();
+        let live_raw_folders = nb.raw_encrypted_folders.with(|f| f.clone());
+        for &fid in &live_in_flight_folders {
+            if !nb.pending_folder_creates.with(|s| s.contains(&fid))
+                && !live_dec_folders.iter().any(|f| f.id == fid)
+            {
+                del_live_folders.insert(fid);
             }
-            for fid in &keep_live_folders {
-                if del_live_folders.contains(fid) {
-                    continue;
+        }
+        let mut folders_mutated = false;
+        for lf in &live_dec_folders {
+            let fid = lf.id;
+            if del_live_folders.contains(&fid) {
+                continue;
+            }
+            let is_pending = keep_live_folders.contains(&fid);
+            let is_newly_created = !prev_folder_ids.contains(&fid);
+            let mut keep_folder = false;
+            if let Some(slot) = decrypted_folders.iter_mut().find(|f| f.id == fid) {
+                if (is_pending && lf.version >= slot.version) || lf.version > slot.version {
+                    *slot = lf.clone();
+                    keep_folder = true;
                 }
-                if let Some(lf) = live_dec_folders.iter().find(|f| f.id == *fid) {
-                    if let Some(slot) = decrypted_folders.iter_mut().find(|f| f.id == *fid) {
-                        if lf.version >= slot.version {
-                            *slot = lf.clone();
-                        }
-                    } else {
-                        decrypted_folders.push(lf.clone());
-                    }
-                }
-                if let Some(lrf) = live_raw_folders.iter().find(|f| f.id == *fid) {
-                    if let Some(slot) = raw_folders.iter_mut().find(|f| f.id == *fid) {
-                        if lrf.version >= slot.version {
+            } else if is_pending || is_newly_created {
+                decrypted_folders.push(lf.clone());
+                keep_folder = true;
+            }
+            if keep_folder {
+                folders_mutated = true;
+                if let Some(lrf) = live_raw_folders.iter().find(|f| f.id == fid) {
+                    if let Some(slot) = raw_folders.iter_mut().find(|f| f.id == fid) {
+                        if (is_pending && lrf.version >= slot.version) || lrf.version > slot.version
+                        {
                             *slot = lrf.clone();
                         }
                     } else {
@@ -856,10 +906,13 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
                     }
                 }
             }
-            if !del_live_folders.is_empty() {
-                decrypted_folders.retain(|f| !del_live_folders.contains(&f.id));
-                raw_folders.retain(|f| !del_live_folders.contains(&f.id));
-            }
+        }
+        if !del_live_folders.is_empty() {
+            decrypted_folders.retain(|f| !del_live_folders.contains(&f.id));
+            raw_folders.retain(|f| !del_live_folders.contains(&f.id));
+            folders_mutated = true;
+        }
+        if folders_mutated {
             decrypted_folders.sort_by(|a, b| {
                 a.sort_order
                     .cmp(&b.sort_order)

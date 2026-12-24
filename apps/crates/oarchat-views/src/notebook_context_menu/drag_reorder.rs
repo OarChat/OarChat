@@ -1,8 +1,10 @@
 use super::*;
 
-pub(crate) fn is_block_dragging(nb: NotebookClientState, block_id: &str) -> bool {
-    nb.block_drop_target
-        .with(|opt| opt.as_ref().is_some_and(|t| t.source_block_id == block_id))
+pub(crate) fn is_block_dragging(nb: NotebookClientState, note_id: Uuid, block_id: &str) -> bool {
+    nb.block_drop_target.with(|opt| {
+        opt.as_ref()
+            .is_some_and(|t| t.note_id == note_id && t.source_block_id == block_id)
+    })
 }
 
 pub(crate) fn is_any_block_dragging(nb: NotebookClientState) -> bool {
@@ -164,7 +166,8 @@ pub(crate) fn block_handle_button(
                 .rounded(px(5.0))
                 .pointer_events(PointerEvents::None)
                 .bg(move || {
-                    if is_block_ctx_target(nb, &bid_vis) || is_block_dragging(nb, &bid_vis) {
+                    if is_block_ctx_target(nb, &bid_vis) || is_block_dragging(nb, note_id, &bid_vis)
+                    {
                         P::accent_soft()
                     } else if hovered.get() && handle_hov.get() && !is_any_block_dragging(nb) {
                         P::subtle()
@@ -175,7 +178,7 @@ pub(crate) fn block_handle_button(
                 .opacity(move || {
                     if hovered.get()
                         || is_block_ctx_target(nb, &bid_op)
-                        || is_block_dragging(nb, &bid_op)
+                        || is_block_dragging(nb, note_id, &bid_op)
                     {
                         1.0_f32
                     } else {
@@ -204,11 +207,28 @@ pub(crate) fn attach_block_drop_target(
     let nb = store.notebook;
     let bid_over = block_id.clone();
     let bid_leave = block_id.clone();
+    let bid_clean = block_id.clone();
     let bid_drop = block_id.clone();
     let bid_dim = block_id.clone();
     let bid_z = block_id.clone();
     let bid_top = block_id.clone();
     let bid_bot = block_id.clone();
+
+    // Clear stale `block_drop_target` if this drop target unmounts mid-drag
+    // (e.g. remote sync `struct_rev` rebuild or note/mode switch; nsh-core does
+    // not emit `DragLeave` on node release, #059).
+    cleanup(move || {
+        let is_mine = nb.block_drop_target.with_untracked(|opt| {
+            opt.as_ref().is_some_and(|t| {
+                t.note_id == note_id
+                    && (t.target_block_id.as_deref() == Some(bid_clean.as_str())
+                        || t.source_block_id == bid_clean)
+            })
+        });
+        if is_mine {
+            nb.block_drop_target.set(None);
+        }
+    });
 
     let top_line = block_drop_insertion_line(
         &format!("nb-drop-before-{block_id}"),
@@ -254,7 +274,7 @@ pub(crate) fn attach_block_drop_target(
             if active { 15 } else { 0 }
         })
         .opacity(move || {
-            if is_block_dragging(nb, &bid_dim) {
+            if is_block_dragging(nb, note_id, &bid_dim) {
                 0.38_f32
             } else {
                 1.0_f32
@@ -296,8 +316,9 @@ pub(crate) fn attach_block_drop_target(
         })
         .on_drag_leave(move |_: &DragEvent| {
             let is_mine = nb.block_drop_target.with_untracked(|opt| {
-                opt.as_ref()
-                    .is_some_and(|t| t.target_block_id.as_deref() == Some(bid_leave.as_str()))
+                opt.as_ref().is_some_and(|t| {
+                    t.note_id == note_id && t.target_block_id.as_deref() == Some(bid_leave.as_str())
+                })
             });
             if is_mine {
                 nb.block_drop_target.set(None);
@@ -332,6 +353,15 @@ pub(crate) fn attach_tail_drop_target(
     total_blocks: usize,
 ) -> View {
     let nb = store.notebook;
+    cleanup(move || {
+        let is_tail = nb.block_drop_target.with_untracked(|opt| {
+            opt.as_ref()
+                .is_some_and(|t| t.note_id == note_id && t.target_block_id.is_none())
+        });
+        if is_tail {
+            nb.block_drop_target.set(None);
+        }
+    });
     let top_line = block_drop_insertion_line(
         "nb-drop-tail",
         move || {
@@ -375,9 +405,10 @@ pub(crate) fn attach_tail_drop_target(
             );
         })
         .on_drag_leave(move |_: &DragEvent| {
-            let is_tail = nb
-                .block_drop_target
-                .with_untracked(|opt| opt.as_ref().is_some_and(|t| t.target_block_id.is_none()));
+            let is_tail = nb.block_drop_target.with_untracked(|opt| {
+                opt.as_ref()
+                    .is_some_and(|t| t.note_id == note_id && t.target_block_id.is_none())
+            });
             if is_tail {
                 nb.block_drop_target.set(None);
             }
@@ -422,6 +453,16 @@ pub(crate) fn render_mobile_reorder_canvas(
             .collect::<Vec<_>>(),
     );
     nb.mobile_reorder_rects.with(|m| m.clear());
+    // Clear active `mobile_drag` when the reorder canvas rebuilds (`struct_rev`)
+    // or unmounts so a mid-drag remote sync never freezes a lifted card (#060).
+    cleanup(move || {
+        let is_mine = nb
+            .mobile_drag
+            .with_untracked(|opt| opt.as_ref().is_some_and(|d| d.note_id == nid));
+        if is_mine {
+            nb.mobile_drag.set(None);
+        }
+    });
 
     let mut list = ui_col(8.0)
         .test_id("nb-m-reorder-list")
@@ -524,7 +565,10 @@ pub(crate) fn render_mobile_reorder_canvas(
                 let prev_slot = nb
                     .mobile_drag
                     .with_untracked(|opt| opt.as_ref().map(|d| d.target_slot));
-                if prev_slot.is_some_and(|p| p != next_slot) {
+                // Do not fire haptic feedback when crossing between the two
+                // no-op slots (`b_idx` and `b_idx + 1`) around the card itself (#060).
+                let is_noop_slot = next_slot == b_idx || next_slot == b_idx + 1;
+                if prev_slot.is_some_and(|p| p != next_slot) && !is_noop_slot {
                     store.trigger_haptic(Haptic::Selection);
                 }
                 nb.mobile_drag.set(Some(NotebookMobileDragState {

@@ -2500,6 +2500,12 @@ pub(crate) fn flush_dirty_notes_before_lock(store: ClientStore) {
     // Commit active Markdown source buffer into `nb.notes` first.
     flush_markdown_source_if_active(store, nb.active_note_id.get_untracked());
 
+    let live = store.live_mode.get_untracked();
+    let ws_id = store.active_workspace_id.get_untracked();
+    let sgen = store.session_generation.get_untracked();
+    let current_uid = store.current_user_id.get_untracked();
+    let origin = store.api_base_url.get_untracked();
+
     let mut dirty_ids = std::collections::HashSet::new();
     nb.save_debounce_gen.with(|m| {
         dirty_ids.extend(m.keys().copied());
@@ -2508,19 +2514,22 @@ pub(crate) fn flush_dirty_notes_before_lock(store: ClientStore) {
     nb.pending_resave_after_save.with(|s| {
         dirty_ids.extend(s.iter().copied());
     });
+    // Filter `in_flight_saves` by current workspace so in-flight PATCHes from a
+    // previous workspace never trigger an empty-queue overwrite of `ws_id` (W3-F1).
     nb.in_flight_saves.with(|m| {
-        dirty_ids.extend(m.keys().copied());
+        dirty_ids.extend(
+            m.iter()
+                .filter(|&(_, &(_, entry_ws))| ws_id.is_nil() || entry_ws == ws_id)
+                .map(|(&nid, _)| nid),
+        );
     });
     if dirty_ids.is_empty() {
         return;
     }
 
-    let live = store.live_mode.get_untracked();
-    let ws_id = store.active_workspace_id.get_untracked();
-    let sgen = store.session_generation.get_untracked();
-    let current_uid = store.current_user_id.get_untracked();
-    let origin = store.api_base_url.get_untracked();
     let mut best_effort_patches: Vec<(Uuid, String, UpdateNotebookNoteRequest)> = Vec::new();
+    let mut flushed_save_ids: Vec<Uuid> = Vec::new();
+    let mut flushed_any = false;
 
     for note_id in dirty_ids {
         let Some(note) = nb.find_active_note(note_id) else {
@@ -2540,10 +2549,12 @@ pub(crate) fn flush_dirty_notes_before_lock(store: ClientStore) {
         };
         let snapshot_dto =
             persist_local_encrypted_note_snapshot(nb, &note, ct.clone(), nonce.clone(), live);
+        flushed_any = true;
         if live && !nb.pending_offline_creates.with(|s| s.contains(&note_id)) {
             nb.pending_offline_saves.with(|s| {
                 s.insert(note_id);
             });
+            flushed_save_ids.push(note_id);
             let already_saving = nb.in_flight_saves.with(|m| m.contains_key(&note_id));
             if already_saving {
                 // Do NOT fire a duplicate concurrent same-version PATCH while a
@@ -2575,8 +2586,26 @@ pub(crate) fn flush_dirty_notes_before_lock(store: ClientStore) {
             }
         }
     }
-    if live {
-        persist_offline_queue(store, ws_id);
+    // Only persist full in-memory offline queue when `ws_id` is hydrated and at
+    // least one note was actually flushed; if unhydrated, merge individual flushed
+    // note IDs into the persisted queue so pre-existing offline ops are never wiped (W3-F1).
+    if live && flushed_any {
+        if nb.hydrated_workspace.get() == Some(ws_id) {
+            persist_offline_queue(store, ws_id);
+        } else if !flushed_save_ids.is_empty()
+            && let Some(uid) = current_uid.filter(|u| !u.is_nil())
+        {
+            let mut q = load_persisted_notebook_offline_queue(uid, &origin, ws_id);
+            let mut changed = false;
+            for nid in flushed_save_ids {
+                if q.pending_note_saves.insert(nid) {
+                    changed = true;
+                }
+            }
+            if changed {
+                save_persisted_notebook_offline_queue(uid, &origin, ws_id, &q);
+            }
+        }
     }
     // Fire best-effort ciphertext-only PATCHes (zero plaintext/DEK captured),
     // acquiring the unified token-guarded `NoteSaveGuard` (survives lock &
@@ -2599,8 +2628,10 @@ pub(crate) fn flush_dirty_notes_before_lock(store: ClientStore) {
             if store.session_generation.get_untracked() != sgen {
                 return;
             }
+            let in_hydrated_ws = store.active_workspace_id.get_untracked() == ws_id
+                && nb.hydrated_workspace.get() == Some(ws_id);
             match res {
-                Ok(saved) if store.active_workspace_id.get_untracked() == ws_id => {
+                Ok(saved) if in_hydrated_ws => {
                     let lock_flushed = nb.lock_flushed_while_saving.with(|m| m.remove(&note_id));
                     let needs_resave = nb.pending_resave_after_save.with(|s| s.remove(&note_id));
                     let has_more_debounce = nb.save_debounce_gen.with(|m| m.contains_key(&note_id));
@@ -2674,11 +2705,10 @@ pub(crate) fn flush_dirty_notes_before_lock(store: ClientStore) {
                     nb.lock_flushed_while_saving.with(|m| {
                         m.remove(&note_id);
                     });
-                    let same_ws = store.active_workspace_id.get_untracked() == ws_id;
                     let needs_resave =
-                        same_ws && nb.pending_resave_after_save.with(|s| s.remove(&note_id));
+                        in_hydrated_ws && nb.pending_resave_after_save.with(|s| s.remove(&note_id));
                     drop(save_guard.take());
-                    if same_ws && nb.is_unlocked_untracked() {
+                    if in_hydrated_ws && nb.is_unlocked_untracked() {
                         if needs_resave {
                             execute_note_save(store, note_id, sgen, ws_id);
                         } else if is_transient_sync_error(&err) {
@@ -2705,6 +2735,8 @@ pub(crate) fn flush_dirty_notes_for_reauth(store: ClientStore) -> Vec<NotebookNo
     }
     flush_markdown_source_if_active(store, nb.active_note_id.get_untracked());
 
+    let live = store.live_mode.get_untracked();
+    let ws_id = store.active_workspace_id.get_untracked();
     let mut dirty_ids = std::collections::HashSet::new();
     nb.save_debounce_gen.with(|m| {
         dirty_ids.extend(m.keys().copied());
@@ -2714,15 +2746,18 @@ pub(crate) fn flush_dirty_notes_for_reauth(store: ClientStore) -> Vec<NotebookNo
         dirty_ids.extend(s.iter().copied());
     });
     nb.in_flight_saves.with(|m| {
-        dirty_ids.extend(m.keys().copied());
+        dirty_ids.extend(
+            m.iter()
+                .filter(|&(_, &(_, entry_ws))| ws_id.is_nil() || entry_ws == ws_id)
+                .map(|(&nid, _)| nid),
+        );
     });
     if dirty_ids.is_empty() {
         return Vec::new();
     }
 
-    let live = store.live_mode.get_untracked();
-    let ws_id = store.active_workspace_id.get_untracked();
     let mut snapshots = Vec::new();
+    let mut flushed_save_ids = Vec::new();
 
     for note_id in dirty_ids {
         let Some(note) = nb.find_active_note(note_id) else {
@@ -2747,18 +2782,39 @@ pub(crate) fn flush_dirty_notes_for_reauth(store: ClientStore) -> Vec<NotebookNo
             nb.pending_offline_saves.with(|s| {
                 s.insert(note_id);
             });
+            flushed_save_ids.push(note_id);
         }
     }
     if live && !snapshots.is_empty() {
-        persist_offline_queue(store, ws_id);
+        if nb.hydrated_workspace.get() == Some(ws_id) {
+            persist_offline_queue(store, ws_id);
+        } else if !flushed_save_ids.is_empty()
+            && let Some(uid) = store
+                .current_user_id
+                .get_untracked()
+                .filter(|u| !u.is_nil())
+        {
+            let origin = store.api_base_url.get_untracked();
+            let mut q = load_persisted_notebook_offline_queue(uid, &origin, ws_id);
+            let mut changed = false;
+            for nid in flushed_save_ids {
+                if q.pending_note_saves.insert(nid) {
+                    changed = true;
+                }
+            }
+            if changed {
+                save_persisted_notebook_offline_queue(uid, &origin, ws_id, &q);
+            }
+        }
     }
     snapshots
 }
 
 /// Synchronously converges a successful `PATCH` that completed AFTER the user
-/// switched away from `ws_id` (W2b-12, W2b-F2): strictly verifies
-/// `session_generation == sgen` (zero cross-account pollution) and uses the
-/// in-memory `lock_flushed_dto` snapshot directly (zero Native read-before-write race).
+/// switched away from `ws_id` OR switched back to `ws_id` before hydration
+/// completed (W2b-12, W2b-F2, W3-F2): strictly verifies `session_generation == sgen`
+/// (zero cross-account pollution) and uses the in-memory `lock_flushed_dto`
+/// snapshot directly (zero Native read-before-write race).
 #[allow(clippy::too_many_arguments)]
 fn converge_switched_workspace_note_save(
     store: ClientStore,
@@ -2785,6 +2841,13 @@ fn converge_switched_workspace_note_save(
         return;
     }
     crate::local_cache::upsert_notebook_notes_async(vec![saved]);
+    if store.active_workspace_id.get_untracked() == ws_id {
+        // If `hydrate_notebook` already reloaded the in-memory offline queue
+        // while decryption is still pending, remove this completed save too (W3-F2).
+        store.notebook.pending_offline_saves.with(|s| {
+            s.remove(&note_id);
+        });
+    }
     if let Some(uid) = current_uid.filter(|u| !u.is_nil()) {
         let mut q = load_persisted_notebook_offline_queue(uid, origin, ws_id);
         if q.pending_note_saves.remove(&note_id) {
@@ -3211,18 +3274,18 @@ fn execute_note_save(store: ClientStore, note_id: Uuid, sgen: u64, ws_id: Uuid) 
             key_epoch: None,
             envelopes: None,
         };
-        match authed_request_typed::<NotebookNoteDto>(
+        let patch_res = authed_request_typed::<NotebookNoteDto>(
             store,
             "PATCH",
             &format!("/v1/notebooks/{note_id}"),
             Some(json!(req)),
         )
-        .await
-        {
-            Ok(mut saved)
-                if store.session_generation.get_untracked() == sgen
-                    && store.active_workspace_id.get_untracked() == ws_id =>
-            {
+        .await;
+        let in_hydrated_ws = store.session_generation.get_untracked() == sgen
+            && store.active_workspace_id.get_untracked() == ws_id
+            && nb.hydrated_workspace.get() == Some(ws_id);
+        match patch_res {
+            Ok(mut saved) if in_hydrated_ws => {
                 let lock_flushed = nb.lock_flushed_while_saving.with(|m| m.remove(&note_id));
                 let newer_raw_exists = lock_flushed
                     .as_ref()
@@ -3321,11 +3384,7 @@ fn execute_note_save(store: ClientStore, note_id: Uuid, sgen: u64, ws_id: Uuid) 
                 );
             }
             Ok(_) => {}
-            Err(err)
-                if store.session_generation.get_untracked() == sgen
-                    && store.active_workspace_id.get_untracked() == ws_id
-                    && is_version_conflict_error(&err) =>
-            {
+            Err(err) if in_hydrated_ws && is_version_conflict_error(&err) => {
                 nb.lock_flushed_while_saving.with(|m| {
                     m.remove(&note_id);
                 });
@@ -3353,11 +3412,7 @@ fn execute_note_save(store: ClientStore, note_id: Uuid, sgen: u64, ws_id: Uuid) 
                 store.show_toast(msg, OpsToastTone::Warning);
                 refresh_note_from_server_on_conflict(store, ws_id, note_id);
             }
-            Err(err)
-                if store.session_generation.get_untracked() == sgen
-                    && store.active_workspace_id.get_untracked() == ws_id
-                    && is_transient_sync_error(&err) =>
-            {
+            Err(err) if in_hydrated_ws && is_transient_sync_error(&err) => {
                 nb.lock_flushed_while_saving.with(|m| {
                     m.remove(&note_id);
                 });
@@ -3367,10 +3422,7 @@ fn execute_note_save(store: ClientStore, note_id: Uuid, sgen: u64, ws_id: Uuid) 
                 persist_offline_queue(store, ws_id);
                 nb.sync_status.set(NotebookSyncStatus::OfflineSaved);
             }
-            Err(err)
-                if store.session_generation.get_untracked() == sgen
-                    && store.active_workspace_id.get_untracked() == ws_id =>
-            {
+            Err(err) if in_hydrated_ws => {
                 nb.pending_offline_saves.with(|s| {
                     s.remove(&note_id);
                 });
@@ -4655,11 +4707,11 @@ pub fn toggle_note_lock(store: ClientStore, note_id: Uuid) {
         )
         .await;
         drop(lock_save_guard.take());
+        let in_hydrated_ws = store.session_generation.get_untracked() == sgen
+            && store.active_workspace_id.get_untracked() == ws_id
+            && nb.hydrated_workspace.get() == Some(ws_id);
         match patch_res {
-            Ok(saved)
-                if store.session_generation.get_untracked() == sgen
-                    && store.active_workspace_id.get_untracked() == ws_id =>
-            {
+            Ok(saved) if in_hydrated_ws => {
                 let lock_flushed = nb.lock_flushed_while_saving.with(|m| m.remove(&note_id));
                 let newer_raw_exists = lock_flushed
                     .as_ref()
@@ -4734,11 +4786,7 @@ pub fn toggle_note_lock(store: ClientStore, note_id: Uuid) {
                 );
             }
             Ok(_) => {}
-            Err(err)
-                if store.session_generation.get_untracked() == sgen
-                    && store.active_workspace_id.get_untracked() == ws_id
-                    && is_version_conflict_error(&err) =>
-            {
+            Err(err) if in_hydrated_ws && is_version_conflict_error(&err) => {
                 nb.lock_flushed_while_saving.with(|m| {
                     m.remove(&note_id);
                 });
@@ -4760,11 +4808,7 @@ pub fn toggle_note_lock(store: ClientStore, note_id: Uuid) {
                 store.show_toast(msg, OpsToastTone::Warning);
                 refresh_note_from_server_on_conflict(store, ws_id, note_id);
             }
-            Err(err)
-                if store.session_generation.get_untracked() == sgen
-                    && store.active_workspace_id.get_untracked() == ws_id
-                    && is_transient_sync_error(&err) =>
-            {
+            Err(err) if in_hydrated_ws && is_transient_sync_error(&err) => {
                 nb.lock_flushed_while_saving.with(|m| {
                     m.remove(&note_id);
                 });
@@ -4774,10 +4818,7 @@ pub fn toggle_note_lock(store: ClientStore, note_id: Uuid) {
                 persist_offline_queue(store, ws_id);
                 nb.sync_status.set(NotebookSyncStatus::OfflineSaved);
             }
-            Err(err)
-                if store.session_generation.get_untracked() == sgen
-                    && store.active_workspace_id.get_untracked() == ws_id =>
-            {
+            Err(err) if in_hydrated_ws => {
                 nb.lock_flushed_while_saving.with(|s| {
                     s.remove(&note_id);
                 });

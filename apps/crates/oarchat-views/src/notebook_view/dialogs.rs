@@ -611,6 +611,7 @@ pub(super) fn render_security_dialog(
                         tb(code, T::scaled(13.0, vp.text_scale), P::ink())
                             .font_family(oarchat_theme::TideFontFamilies::MONO)
                             .tabular_nums()
+                            .select_text()
                             .flex_1()
                             .min_w(px(0.0)),
                     ),

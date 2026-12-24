@@ -19,10 +19,15 @@ pub(super) fn render_mobile_tag_sheet(store: ClientStore, note_id: Uuid) -> View
         note.payload.title.clone()
     };
     let composing = signal(false);
-    let close_commit = move || notebook_api::commit_tag_draft_and_close(store, note_id);
+    let tag_ref = element_ref();
+    let close_commit = move || {
+        tag_ref.commit_composition();
+        notebook_api::commit_tag_draft_and_close(store, note_id);
+    };
 
     let tag_inp = input()
         .test_id("nb-tag-add-input")
+        .element_ref(&tag_ref)
         .submit_behavior(SubmitBehavior::Submit)
         .value(move || nb.tag_draft_input.get())
         .placeholder(store.tr("notebookTagInputPlaceholder"))
@@ -45,6 +50,7 @@ pub(super) fn render_mobile_tag_sheet(store: ClientStore, note_id: Uuid) -> View
             if composing.get_untracked() {
                 return;
             }
+            tag_ref.commit_composition();
             if !val.trim().trim_start_matches('#').trim().is_empty() {
                 notebook_api::add_tag_to_note(store, note_id, val);
                 store.trigger_haptic(Haptic::Impact(HapticImpact::Light));
@@ -52,6 +58,7 @@ pub(super) fn render_mobile_tag_sheet(store: ClientStore, note_id: Uuid) -> View
         });
 
     let add_btn = ui_pressable("nb-m-tag-add-submit", move || {
+        tag_ref.commit_composition();
         let draft = nb.tag_draft_input.get_untracked();
         if !draft.trim().trim_start_matches('#').trim().is_empty() {
             notebook_api::add_tag_to_note(store, note_id, &draft);
@@ -270,6 +277,7 @@ pub(crate) fn render_responsive_note_more_overlay(
     let nb = store.notebook;
     if !(vp.is_touch || vp.is_compact_shell()) {
         let Some(spec) = build_desktop_note_more_spec(store, note_id, close) else {
+            nsh_core::element::after_answer(close);
             return view();
         };
         let card = oarchat_context_menu_card(spec.bounded_height(), vp.reduce_motion, false);
@@ -293,9 +301,20 @@ pub(crate) fn render_responsive_note_more_overlay(
     }
 
     let Some(note) = nb.find_any_note(note_id) else {
+        nsh_core::element::after_answer(close);
         return view();
     };
     let trashed = note.is_trashed();
+    let is_owner = store
+        .current_user_id
+        .get_untracked()
+        .is_none_or(|me| me == note.owner_id);
+    // Avoid rendering an empty bottom sheet with zero actions for non-owner
+    // trashed shared notes, and dismiss the overlay cleanly (#062).
+    if trashed && !is_owner {
+        nsh_core::element::after_answer(close);
+        return view();
+    }
     let locked_hidden = note.is_locked_hidden();
     let title = if note.payload.title.trim().is_empty() {
         store.tr("notebookUntitled")
@@ -312,11 +331,6 @@ pub(crate) fn render_responsive_note_more_overlay(
         Some("nb-more-sheet-close".to_string()),
         store.tr("close"),
     ));
-
-    let is_owner = store
-        .current_user_id
-        .get_untracked()
-        .is_none_or(|me| me == note.owner_id);
 
     if trashed {
         if is_owner {
@@ -738,8 +752,8 @@ pub(super) fn render_mobile_context_sheet(
             let block = note.payload.blocks[idx].clone();
             let total = note.payload.blocks.len();
             let editable = !note.is_trashed() && !note.is_locked_hidden();
-            let has_text = notebook_api::block_plain_text(&block)
-                .is_some_and(|s| !s.trim().is_empty());
+            let has_text =
+                notebook_api::block_plain_text(&block).is_some_and(|s| !s.trim().is_empty());
             if !editable && !has_text {
                 nsh_core::element::after_answer(move || nb.close_context_menu());
                 return view();
@@ -761,11 +775,13 @@ pub(super) fn render_mobile_context_sheet(
             ));
 
             if editable {
-                let bid_cp = block_id.clone();
-                let bid_ps = block_id.clone();
                 let bid_dup = block_id.clone();
-                spec = spec.quick_tiles(vec![
-                    SheetQuickTile::new(
+                let mut tiles = Vec::with_capacity(4);
+                // Hide meaningless text Copy/Paste quick tiles on Divider / Images blocks (#099).
+                if convertible {
+                    let bid_cp = block_id.clone();
+                    let bid_ps = block_id.clone();
+                    tiles.push(SheetQuickTile::new(
                         "nb-m-blk-copy",
                         I::Copy,
                         store.tr("notebookCtxCopy"),
@@ -781,8 +797,8 @@ pub(super) fn render_mobile_context_sheet(
                             );
                             close();
                         },
-                    ),
-                    SheetQuickTile::new(
+                    ));
+                    tiles.push(SheetQuickTile::new(
                         "nb-m-blk-paste",
                         I::Clipboard,
                         store.tr("notebookCtxPaste"),
@@ -798,28 +814,29 @@ pub(super) fn render_mobile_context_sheet(
                             );
                             close();
                         },
-                    ),
-                    SheetQuickTile::new(
-                        "nb-m-blk-dup",
-                        I::Layers,
-                        store.tr("notebookCtxDuplicateBlock"),
-                        false,
-                        move || {
-                            notebook_api::duplicate_block(store, note_id, &bid_dup);
-                            close();
-                        },
-                    ),
-                    SheetQuickTile::new(
-                        "nb-m-blk-img",
-                        I::Image,
-                        store.tr("notebookCtxInsertImageShort"),
-                        true,
-                        move || {
-                            close();
-                            notebook_api::pick_and_insert_encrypted_images(store, note_id);
-                        },
-                    ),
-                ]);
+                    ));
+                }
+                tiles.push(SheetQuickTile::new(
+                    "nb-m-blk-dup",
+                    I::Layers,
+                    store.tr("notebookCtxDuplicateBlock"),
+                    false,
+                    move || {
+                        notebook_api::duplicate_block(store, note_id, &bid_dup);
+                        close();
+                    },
+                ));
+                tiles.push(SheetQuickTile::new(
+                    "nb-m-blk-img",
+                    I::Image,
+                    store.tr("notebookCtxInsertImageShort"),
+                    true,
+                    move || {
+                        close();
+                        notebook_api::pick_and_insert_encrypted_images(store, note_id);
+                    },
+                ));
+                spec = spec.quick_tiles(tiles);
 
                 if convertible {
                     let turn_card = oarchat_sheet_inset_card(
@@ -976,6 +993,10 @@ pub(super) fn render_mobile_context_sheet(
                 .current_user_id
                 .get_untracked()
                 .is_none_or(|me| me == note.owner_id);
+            if note.is_trashed() && !is_owner {
+                nsh_core::element::after_answer(move || nb.close_context_menu());
+                return view();
+            }
             if note.is_trashed() {
                 if is_owner {
                     spec = spec
@@ -1063,8 +1084,9 @@ pub(super) fn render_mobile_context_sheet(
                         move || {
                             close();
                             nb.share_selected_scope.set(scope_cur.clone());
-                            nb.share_selected_channel_id
-                                .set(ch_cur.or_else(|| Some(store.active_channel_id.get_untracked())));
+                            nb.share_selected_channel_id.set(
+                                ch_cur.or_else(|| Some(store.active_channel_id.get_untracked())),
+                            );
                             store.overlay.set(Some(Ov::NotebookShare(note_id)));
                         },
                     ));

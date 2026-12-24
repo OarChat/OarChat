@@ -348,6 +348,14 @@ pub struct NotebookClientState {
     pub lock_flushed_while_saving: Stored<HashMap<Uuid, NotebookNoteDto>>,
     pub unlock_gen: Stored<u64>,
     pub vault_op_gen: Stored<u64>,
+    /// Tracks whether the current `nb.busy` state belongs to a workspace-scoped
+    /// single-note unlock so `reset_for_workspace_switch()` clears it without
+    /// clobbering an in-flight user-scoped vault operation (W3-F3).
+    pub single_note_unlock_busy: Stored<bool>,
+    /// Tracks which `note_id` currently owns `md_preserved_images` /
+    /// `md_preserved_quotes` so same-note re-renders merge incrementally
+    /// instead of wiping cut image/quote metadata (#023).
+    pub md_preserved_assets_note_id: Stored<Option<Uuid>>,
     pub pending_save_after_create: Stored<HashSet<Uuid>>,
     pub pending_resave_after_save: Stored<HashSet<Uuid>>,
     pub pending_blob_deletes: Stored<HashMap<Uuid, Vec<Uuid>>>,
@@ -778,6 +786,8 @@ impl NotebookClientState {
             lock_flushed_while_saving: stored(HashMap::new()),
             unlock_gen: stored(0),
             vault_op_gen: stored(0),
+            single_note_unlock_busy: stored(false),
+            md_preserved_assets_note_id: stored(None),
             pending_save_after_create: stored(HashSet::new()),
             pending_resave_after_save: stored(HashSet::new()),
             pending_blob_deletes: stored(HashMap::new()),
@@ -897,7 +907,7 @@ impl NotebookClientState {
             .and_then(|id| self.find_any_note(id))
             .filter(|n| !n.is_locked_hidden())
             .map(|n| {
-                self.cache_note_markdown_assets(&n.payload);
+                self.cache_note_markdown_assets_for(n.id, &n.payload);
                 n.payload.to_editable_markdown()
             })
             .unwrap_or_default();
@@ -1678,6 +1688,13 @@ impl NotebookClientState {
         client_y: f32,
         is_mobile_sheet: bool,
     ) {
+        let keep_tag_editor = matches!(
+            target,
+            NotebookContextTarget::TextField {
+                field: NotebookTextFieldKind::TagDraft,
+                ..
+            }
+        );
         batch(|| {
             self.toc_popover_open.set(false);
             self.more_popover_open.set(false);
@@ -1685,8 +1702,10 @@ impl NotebookClientState {
             self.slash_popover_open.set(false);
             self.folder_picker_popover_open.set(false);
             self.desktop_dir_drawer_open.set(false);
-            self.tag_editor_note_id.set(None);
-            self.tag_draft_input.set(String::new());
+            if !keep_tag_editor {
+                self.tag_editor_note_id.set(None);
+                self.tag_draft_input.set(String::new());
+            }
             self.context_menu.set(Some(NotebookContextMenuState {
                 target,
                 client_x,
@@ -1713,6 +1732,7 @@ impl NotebookClientState {
     }
 
     pub fn cache_note_markdown_assets(self, payload: &NotePlaintextPayload) {
+        self.md_preserved_assets_note_id.replace(None);
         self.md_preserved_images.with(|map| {
             map.clear();
             for b in &payload.blocks {
@@ -1726,6 +1746,43 @@ impl NotebookClientState {
         });
         self.md_preserved_quotes.with(|qs| {
             qs.clear();
+            for b in &payload.blocks {
+                if let NoteBlock::Quote {
+                    channel_id: Some(_),
+                    ..
+                } = b
+                    && !qs.iter().any(|existing| existing == b)
+                {
+                    qs.push(b.clone());
+                }
+            }
+        });
+    }
+
+    /// Caches Markdown image & quote metadata for `note_id`: clears previous
+    /// entries ONLY when switching to a different note, and merges incrementally
+    /// on same-note re-renders so temporarily cut `e2ee://` images / channel
+    /// quotes survive unrelated `struct_rev` bumps (#023).
+    pub fn cache_note_markdown_assets_for(self, note_id: Uuid, payload: &NotePlaintextPayload) {
+        let same_note = self.md_preserved_assets_note_id.get() == Some(note_id);
+        self.md_preserved_assets_note_id.replace(Some(note_id));
+        self.md_preserved_images.with(|map| {
+            if !same_note {
+                map.clear();
+            }
+            for b in &payload.blocks {
+                if let NoteBlock::Images { items, .. } = b {
+                    for im in items {
+                        map.insert(im.id.clone(), im.clone());
+                        map.insert(im.blob_id.to_string(), im.clone());
+                    }
+                }
+            }
+        });
+        self.md_preserved_quotes.with(|qs| {
+            if !same_note {
+                qs.clear();
+            }
             for b in &payload.blocks {
                 if let NoteBlock::Quote {
                     channel_id: Some(_),
@@ -1809,8 +1866,10 @@ impl NotebookClientState {
         self.pending_recovery_req.replace(None);
         self.md_source_debounce_gen.with(|g| *g = g.wrapping_add(1));
         self.md_source_dirty_note.replace(None);
+        self.md_preserved_assets_note_id.replace(None);
         self.md_preserved_images.with(|m| m.clear());
         self.md_preserved_quotes.with(|q| q.clear());
+        self.single_note_unlock_busy.replace(false);
         self.pending_focus_block_id.replace(None);
         self.block_selections.with(|m| m.clear());
         self.mobile_reorder_rects.with(|m| m.clear());
@@ -1886,7 +1945,11 @@ impl NotebookClientState {
         self.note_folder_move_gen.with(|m| m.clear());
         self.pending_note_folder_move_prev.with(|m| m.clear());
         self.unlock_gen.with(|g| *g = g.wrapping_add(1));
-        self.vault_op_gen.with(|g| *g = g.wrapping_add(1));
+        // NOTE: Do NOT bump `vault_op_gen` on workspace switch: the vault is
+        // user-scoped across workspaces, so bumping it here would silently
+        // cancel in-flight user-level vault HTTP ops (setup/recovery/unlock/
+        // change-password/regenerate-recovery). Workspace-scoped single-note
+        // unlock uses `unlock_gen` + `active_workspace_id` instead (W3-F3).
         // NOTE: `in_flight_saves` (token-guarded) and `lock_flushed_while_saving`
         // are intentionally preserved across lock/workspace-switch so in-flight
         // PATCHes remain mutually excluded on quick unlock or ws A->B->A (W2b-F1/F2).
@@ -1908,6 +1971,7 @@ impl NotebookClientState {
         self.full_image_uris.clear();
         self.md_source_debounce_gen.with(|g| *g = g.wrapping_add(1));
         self.md_source_dirty_note.replace(None);
+        self.md_preserved_assets_note_id.replace(None);
         self.md_preserved_images.with(|m| m.clear());
         self.md_preserved_quotes.with(|q| q.clear());
         self.pending_focus_block_id.replace(None);
@@ -1920,8 +1984,13 @@ impl NotebookClientState {
         if !in_recovery_optional {
             self.pending_recovery_req.replace(None);
         }
+        // Only clear `busy` if a workspace-scoped single-note unlock owned it;
+        // preserve `busy` for in-flight user-scoped vault ops (W3-F3).
+        let clear_single_note_busy = self.single_note_unlock_busy.replace(false);
         batch(|| {
-            self.busy.set(false);
+            if clear_single_note_busy {
+                self.busy.set(false);
+            }
             self.notes.set(Vec::new());
             self.folders.set(Vec::new());
             self.expanded_folder_ids.set(HashSet::new());
@@ -2041,7 +2110,12 @@ impl NotebookClientState {
             ids.first().copied()
         };
         if cur != resolved {
-            self.active_note_id.set(resolved);
+            batch(|| {
+                self.active_note_id.set(resolved);
+                self.single_lock_pw_input.set(String::new());
+                self.single_lock_error.set(None);
+                self.block_drop_target.set(None);
+            });
             self.sync_md_source_draft_for_active();
         }
     }

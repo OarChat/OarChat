@@ -1349,6 +1349,11 @@ pub(super) fn render_note_list_card(
         let prev_id = nb.active_note_id.get_untracked();
         if prev_id != Some(nid) {
             notebook_api::flush_markdown_source_if_active(store, prev_id);
+            // Clear stale single-note lock input/error and drag drop targets
+            // when switching to a different note (#059, #066).
+            nb.single_lock_pw_input.set(String::new());
+            nb.single_lock_error.set(None);
+            nb.block_drop_target.set(None);
         }
         nb.active_note_id.set(Some(nid));
         nb.sync_md_source_draft_for_active();

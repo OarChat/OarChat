@@ -749,7 +749,7 @@ pub fn set_notebook_editor_mode(store: ClientStore, note_id: Uuid, next_mode: No
         if note.is_locked_hidden() {
             nb.md_source_draft.set(String::new());
         } else {
-            nb.cache_note_markdown_assets(&note.payload);
+            nb.cache_note_markdown_assets_for(note_id, &note.payload);
             nb.md_source_draft.set(note.payload.to_editable_markdown());
             if !store.viewport.get_untracked().is_touch {
                 nb.set_pending_focus_block(NB_FOCUS_MD_SOURCE.to_string());
@@ -757,6 +757,7 @@ pub fn set_notebook_editor_mode(store: ClientStore, note_id: Uuid, next_mode: No
         }
     }
     batch(|| {
+        nb.block_drop_target.set(None);
         nb.editor_mode.set(next_mode);
         nb.close_popovers();
         nb.bump_structure();
@@ -1062,6 +1063,23 @@ pub fn import_markdown_text_as_note(store: ClientStore, filename: &str, md_text:
             return;
         };
 
+        // If the target folder was deleted (or deletion is pending/in-flight)
+        // while Markdown was being parsed/encrypted, clear `initial_folder_id`
+        // to Unfiled so the imported note never stalls waiting on a deleted folder (W3-F7).
+        let mut initial_folder_id = initial_folder_id;
+        if let Some(fid) = initial_folder_id {
+            let folder_deleted_or_missing = nb.pending_folder_deletes.with(|s| s.contains(&fid))
+                || nb.in_flight_folder_deletes.with(|m| m.contains_key(&fid))
+                || (!nb
+                    .folders
+                    .with_untracked(|all| all.iter().any(|f| f.id == fid))
+                    && !nb.pending_folder_creates.with(|s| s.contains(&fid))
+                    && !nb.in_flight_folder_ops.with(|m| m.contains_key(&fid)));
+            if folder_deleted_or_missing {
+                initial_folder_id = None;
+            }
+        }
+
         let now = Utc::now();
         let local_dto = NotebookNoteDto {
             id: note_id,
@@ -1156,22 +1174,22 @@ pub fn import_markdown_text_as_note(store: ClientStore, filename: &str, md_text:
             nb.sync_status.set(NotebookSyncStatus::Synced);
             return;
         }
+        let folder_in_flight = initial_folder_id
+            .is_some_and(|fid| nb.in_flight_folder_ops.with(|m| m.contains_key(&fid)));
         let waiting_on_folder = initial_folder_id.is_some_and(|fid| {
-            nb.pending_folder_creates.with(|s| s.contains(&fid))
-                || nb.in_flight_folder_ops.with(|m| m.contains_key(&fid))
-                || nb.pending_folder_deletes.with(|s| s.contains(&fid))
-                || nb.in_flight_folder_deletes.with(|m| m.contains_key(&fid))
+            nb.pending_folder_creates.with(|s| s.contains(&fid)) || folder_in_flight
         });
         if !has_live_session(store) || waiting_on_folder {
             nb.pending_offline_creates.with(|s| {
                 s.insert(note_id);
             });
             persist_offline_queue(store, ws_id);
-            nb.sync_status.set(if has_live_session(store) {
-                NotebookSyncStatus::Syncing
-            } else {
-                NotebookSyncStatus::OfflineSaved
-            });
+            nb.sync_status
+                .set(if has_live_session(store) && folder_in_flight {
+                    NotebookSyncStatus::Syncing
+                } else {
+                    NotebookSyncStatus::OfflineSaved
+                });
             return;
         }
         nb.in_flight_creates.with(|s| {

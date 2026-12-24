@@ -6517,4 +6517,266 @@ mod cases {
         app.wait_for("id:wave3-ok")
             .expect("all Wave 3 & W2b-followup regressions must pass");
     }
+
+    #[test]
+    fn wave4a_w3_followups_and_ui_menu_block_regressions() {
+        use oarchat_core::{NoteBlock, NoteImageItem, NotePlaintextPayload};
+        use uuid::Uuid;
+
+        #[component]
+        fn Wave4aFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("desktop_light"));
+            let nb = store.notebook;
+            let uid = Uuid::new_v4();
+            let ws_a = Uuid::new_v4();
+            let ws_b = Uuid::new_v4();
+            store.current_user_id.set(Some(uid));
+            store
+                .api_base_url
+                .set("https://api.wave4a.test".to_string());
+
+            // 1. W3-F1: flush_dirty_notes_before_lock filters in_flight_saves by ws_id
+            // and never wipes an unhydrated workspace's persisted offline queue.
+            let stale_ws_a_note = Uuid::new_v4();
+            let persisted_ws_b_note = Uuid::new_v4();
+            let mut q_b = crate::notebook_state::NotebookOfflineQueue::default();
+            q_b.pending_note_creates.insert(persisted_ws_b_note);
+            crate::notebook_state::save_persisted_notebook_offline_queue(
+                uid,
+                "https://api.wave4a.test",
+                ws_b,
+                &q_b,
+            );
+            store.live_mode.set(true);
+            store.active_workspace_id.set(ws_b);
+            nb.hydrated_workspace.replace(None);
+            nb.in_flight_saves.with(|m| {
+                m.insert(stale_ws_a_note, (1, ws_a));
+            });
+            crate::notebook_api::flush_dirty_notes_before_lock(store);
+            let reloaded_q_b = crate::notebook_state::load_persisted_notebook_offline_queue(
+                uid,
+                "https://api.wave4a.test",
+                ws_b,
+            );
+            assert!(
+                reloaded_q_b
+                    .pending_note_creates
+                    .contains(&persisted_ws_b_note),
+                "W3-F1: unhydrated ws_b persisted offline queue must NOT be wiped by ws_a in_flight_saves"
+            );
+            crate::notebook_state::clear_persisted_notebook_offline_queues_for_account(
+                uid,
+                "https://api.wave4a.test",
+            );
+            store.live_mode.set(false);
+
+            // 2. W3-F3: reset_for_workspace_switch does NOT bump vault_op_gen or clear
+            // busy when a user-scoped vault op is running, but DOES clear busy and bump
+            // unlock_gen for a workspace-scoped single-note unlock.
+            let vgen_0 = nb.vault_op_gen.get();
+            let ugen_0 = nb.unlock_gen.get();
+            nb.single_note_unlock_busy.replace(false);
+            nb.busy.set(true);
+            nb.reset_for_workspace_switch();
+            assert_eq!(
+                nb.vault_op_gen.get(),
+                vgen_0,
+                "W3-F3: workspace switch must NOT bump user-scoped vault_op_gen"
+            );
+            assert!(
+                nb.unlock_gen.get() > ugen_0,
+                "W3-F3: workspace switch must bump unlock_gen"
+            );
+            assert!(
+                nb.busy.get_untracked(),
+                "W3-F3: workspace switch must NOT clobber busy for in-flight user-scoped vault ops"
+            );
+            nb.single_note_unlock_busy.replace(true);
+            nb.reset_for_workspace_switch();
+            assert!(
+                !nb.busy.get_untracked(),
+                "W3-F3: workspace switch must clear busy owned by single-note unlock"
+            );
+
+            // Re-seed demo notes after workspace switch tests.
+            let active_ws = store.active_workspace_id.get_untracked();
+            nb.seed_demo_vault_and_notes(active_ws, None, uid);
+            let note_id = nb.notes.with_untracked(|all| all[0].id);
+            let note_b_id = Uuid::new_v4();
+
+            // 3. #023: cache_note_markdown_assets_for preserves cut image metadata on
+            // same-note re-render, and clears it when switching to another note.
+            let cut_img = NoteImageItem {
+                id: "im-cut-keep".into(),
+                blob_id: Uuid::new_v4(),
+                thumb_blob_id: None,
+                nonce_b64: "n".into(),
+                thumb_nonce_b64: None,
+                dek_b64: "KEEP_DEK".into(),
+                caption: "cut.png".into(),
+                width: 100,
+                height: 100,
+                size_bytes: 512,
+                mime: "image/png".into(),
+                local_preview_b64: None,
+                owner_note_id: None,
+            };
+            let payload_with_img = NotePlaintextPayload {
+                title: "A".into(),
+                tags: Vec::new(),
+                blocks: vec![NoteBlock::Images {
+                    id: "imgb-orig".into(),
+                    layout: "single".into(),
+                    items: vec![cut_img.clone()],
+                }],
+            };
+            let payload_after_cut = NotePlaintextPayload {
+                title: "A".into(),
+                tags: Vec::new(),
+                blocks: vec![NoteBlock::Paragraph {
+                    id: "p-1".into(),
+                    text: "temp text".into(),
+                }],
+            };
+            nb.cache_note_markdown_assets_for(note_id, &payload_with_img);
+            nb.cache_note_markdown_assets_for(note_id, &payload_after_cut);
+            assert!(
+                nb.md_preserved_images
+                    .with(|m| m.contains_key("im-cut-keep")),
+                "#023: same-note re-render must preserve temporarily cut image metadata"
+            );
+            nb.cache_note_markdown_assets_for(note_b_id, &payload_after_cut);
+            assert!(
+                nb.md_preserved_images
+                    .with(|m| !m.contains_key("im-cut-keep")),
+                "#023: switching to another note must clear previous note's image metadata"
+            );
+
+            // 4. W3-F6: remove_image_from_block falls back to matching `im.id` when
+            // MarkdownSource flush regenerates sequential `imgb_N` block IDs.
+            nb.notes.update(|all| {
+                if let Some(n) = all.iter_mut().find(|n| n.id == note_id) {
+                    n.payload = payload_with_img.clone();
+                }
+            });
+            nb.active_note_id.set(Some(note_id));
+            nb.editor_mode
+                .set(crate::notebook_state::NotebookEditorMode::MarkdownSource);
+            nb.sync_md_source_draft_for_active();
+            // Mark draft dirty with an extra line above the image so flush rewrites block IDs.
+            let dirty_md = format!("New heading line\n\n{}", nb.md_source_draft.get_untracked());
+            nb.md_source_draft.set(dirty_md);
+            nb.md_source_dirty_note.replace(Some(note_id));
+            // Pass the old pre-flush block ID ("imgb-orig") which no longer exists after flush.
+            crate::notebook_api::remove_image_from_block(
+                store,
+                note_id,
+                "imgb-orig",
+                "im-cut-keep",
+            );
+            assert!(
+                nb.find_any_note(note_id)
+                    .unwrap()
+                    .payload
+                    .blocks
+                    .iter()
+                    .all(|b| !matches!(b, NoteBlock::Images { .. })),
+                "W3-F6: remove_image_from_block must still remove image after MarkdownSource flush rewrites block_id"
+            );
+
+            // 5. #021: TextField desktop context menu omits unconfirmed `nb-ctx-field-clear`
+            // for MarkdownSource and Title, while keeping it for Search/TagDraft/QuickTodo.
+            let has_clear_row = |fld: crate::notebook_state::NotebookTextFieldKind| -> bool {
+                let ctx = crate::notebook_state::NotebookContextMenuState {
+                    target: crate::notebook_state::NotebookContextTarget::TextField {
+                        note_id: Some(note_id),
+                        field: fld,
+                        selection_start: 0,
+                        selection_end: 0,
+                        selected_text: String::new(),
+                    },
+                    client_x: 100.0,
+                    client_y: 100.0,
+                    is_mobile_sheet: false,
+                };
+                crate::notebook_context_menu::build_desktop_context_spec(store, &ctx, || {})
+                    .is_some_and(|spec| {
+                        spec.groups
+                            .iter()
+                            .any(|g| g.rows.iter().any(|r| r.id == "nb-ctx-field-clear"))
+                    })
+            };
+            assert!(
+                !has_clear_row(crate::notebook_state::NotebookTextFieldKind::MarkdownSource),
+                "#021: MarkdownSource right-click must NOT expose unconfirmed direct Clear"
+            );
+            assert!(
+                !has_clear_row(crate::notebook_state::NotebookTextFieldKind::Title),
+                "#021: Title right-click must NOT expose unconfirmed direct Clear"
+            );
+            assert!(
+                has_clear_row(crate::notebook_state::NotebookTextFieldKind::Search),
+                "#021: transient Search input retains Clear"
+            );
+            assert!(
+                has_clear_row(crate::notebook_state::NotebookTextFieldKind::TagDraft),
+                "#021: transient TagDraft input retains Clear"
+            );
+
+            // 6. #056: open_context_menu for TagDraft preserves tag_editor_note_id & tag_draft_input.
+            nb.tag_editor_note_id.set(Some(note_id));
+            nb.tag_draft_input.set("draft-tag".into());
+            nb.open_context_menu(
+                crate::notebook_state::NotebookContextTarget::TextField {
+                    note_id: Some(note_id),
+                    field: crate::notebook_state::NotebookTextFieldKind::TagDraft,
+                    selection_start: 0,
+                    selection_end: 0,
+                    selected_text: String::new(),
+                },
+                100.0,
+                100.0,
+                false,
+            );
+            assert_eq!(nb.tag_editor_note_id.get_untracked(), Some(note_id));
+            assert_eq!(nb.tag_draft_input.get_untracked(), "draft-tag");
+            // Opening a non-TagDraft context menu still closes tag editor cleanly.
+            nb.open_context_menu(
+                crate::notebook_state::NotebookContextTarget::Canvas { note_id },
+                100.0,
+                100.0,
+                false,
+            );
+            assert!(nb.tag_editor_note_id.get_untracked().is_none());
+            assert!(nb.tag_draft_input.get_untracked().is_empty());
+
+            // 7. #068: format_readonly_code_fence expands fence past inner backticks and sanitizes lang.
+            let fenced = crate::notebook_view::format_readonly_code_fence(
+                "rust`\n# injected",
+                "```rust\nfn main() {}\n```",
+            );
+            assert!(
+                fenced.starts_with("````rust# injected\n") && fenced.ends_with("\n````"),
+                "#068: readonly code fence must use >=4 backticks and strip backticks/newlines from lang, got: {fenced:?}"
+            );
+
+            nb.close_context_menu();
+
+            // 8. #083: setup password mismatch live hint renders when pw != pw2 and !pw2.is_empty().
+            nb.vault_stage
+                .set(crate::notebook_state::NotebookVaultStage::Setup);
+            nb.pw_input.set("StrongPassphrase!123".into());
+            nb.pw_confirm_input.set("DifferentPass!456".into());
+
+            view()
+                .size_full()
+                .child(crate::notebook_view::notebook_pane_view(store))
+        }
+
+        let cfg = EngineConfig::new(windowed_root::<Wave4aFixture>());
+        let mut app = Headless::start(cfg).expect("start Wave4aFixture");
+        app.wait_for("id:notebook-setup-pw-mismatch")
+            .expect("#083: live password mismatch hint must render during vault setup");
+    }
 }

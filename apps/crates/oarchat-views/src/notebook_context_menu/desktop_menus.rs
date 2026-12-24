@@ -362,6 +362,7 @@ pub(crate) fn render_desktop_tag_picker_popover(
             if composing.get_untracked() {
                 return;
             }
+            iref.commit_composition();
             if val.trim().trim_start_matches('#').trim().is_empty() {
                 nb.close_tag_editor();
             } else {
@@ -428,6 +429,7 @@ pub(crate) fn render_desktop_tag_picker_popover(
             let norm_add = norm.clone();
             col = col.child(
                 ui_pressable("nb-tag-create-row", move || {
+                    iref.commit_composition();
                     notebook_api::add_tag_to_note(store, note_id, &norm_add);
                 })
                 .w_full()
@@ -559,6 +561,20 @@ pub(crate) fn render_desktop_tag_picker_popover(
         .offset(Points(6.0))
         .margin(Points(8.0))
         .on_press_outside(move |_: &Point<Points>| {
+            // Keep the tag picker open when interacting with the tag input's own
+            // right-click context menu (#056).
+            if nb.context_menu.with_untracked(|cm| {
+                matches!(
+                    cm.as_ref().map(|c| &c.target),
+                    Some(NotebookContextTarget::TextField {
+                        field: NotebookTextFieldKind::TagDraft,
+                        ..
+                    })
+                )
+            }) {
+                return;
+            }
+            iref.commit_composition();
             notebook_api::commit_tag_draft_and_close(store, note_id);
         })
         .on_cancel(move |_: &()| {
@@ -1014,7 +1030,7 @@ impl IntoViewOrWrap for AnyElement {
     }
 }
 
-pub(super) fn build_desktop_context_spec(
+pub(crate) fn build_desktop_context_spec(
     store: ClientStore,
     ctx: &NotebookContextMenuState,
     close: impl Fn() + Copy + 'static,
@@ -1494,6 +1510,9 @@ pub(super) fn build_desktop_context_spec(
                         store,
                         nb.active_note_id.get_untracked(),
                     );
+                    // Clear any stale mobile folder drill-in ID so desktop folder
+                    // right-click creates the note inside `fid` (#058).
+                    nb.mobile_active_folder_id.set(None);
                     nb.scope_filter.set(NotebookScopeFilter::Folder(fid));
                     nb.tag_filter.set(None);
                     notebook_api::create_encrypted_note(store, "blank");
@@ -1622,14 +1641,10 @@ pub(super) fn build_desktop_context_spec(
                     store.tr("notebookCtxCopyCaption"),
                     move || {
                         if !cap_copy.trim().is_empty() {
-                            let cp = cap_copy.clone();
-                            crate::live_api::spawn_app(async move {
-                                let _ = nsh_core::prelude::set_clipboard_text(cp).await;
-                                store.show_toast(
-                                    store.tr("copiedShortLabel"),
-                                    oarchat_theme::OpsToastTone::Success,
-                                );
-                            });
+                            store.copy_text_with_toast(
+                                cap_copy.clone(),
+                                store.tr("copiedShortLabel"),
+                            );
                         }
                         close();
                     },
@@ -1763,7 +1778,7 @@ pub(super) fn build_desktop_context_spec(
                     close();
                 },
             );
-            let spec = ContextMenuSpec::new("nb-ctx-field-menu", 224.0)
+            let mut spec = ContextMenuSpec::new("nb-ctx-field-menu", 224.0)
                 .top_slot(top)
                 .group(ContextMenuGroup::unnamed(vec![
                     ContextMenuRow::action(
@@ -1776,6 +1791,18 @@ pub(super) fn build_desktop_context_spec(
                         },
                     )
                     .with_shortcut("\u{21E7}\u{2318}V"),
+                ]));
+            // Only offer direct unconfirmed "Clear" on transient inputs
+            // (Search / TagDraft / QuickTodo); never silently wipe whole-note
+            // MarkdownSource or Title content without confirmation (#021).
+            let allow_direct_clear = matches!(
+                fld,
+                NotebookTextFieldKind::Search
+                    | NotebookTextFieldKind::TagDraft
+                    | NotebookTextFieldKind::QuickTodo
+            );
+            if allow_direct_clear {
+                spec = spec.group(ContextMenuGroup::unnamed(vec![
                     ContextMenuRow::action(
                         "nb-ctx-field-clear",
                         I::Trash,
@@ -1787,6 +1814,7 @@ pub(super) fn build_desktop_context_spec(
                     )
                     .with_disabled(!has_text),
                 ]));
+            }
             Some(spec)
         }
     }
@@ -1848,14 +1876,7 @@ pub(crate) fn render_lightbox_image_menu(
                 move || {
                     close_menu();
                     if !cap_copy.trim().is_empty() {
-                        let cp = cap_copy.clone();
-                        crate::live_api::spawn_app(async move {
-                            let _ = nsh_core::prelude::set_clipboard_text(cp).await;
-                            store.show_toast(
-                                store.tr("copiedShortLabel"),
-                                oarchat_theme::OpsToastTone::Success,
-                            );
-                        });
+                        store.copy_text_with_toast(cap_copy.clone(), store.tr("copiedShortLabel"));
                     }
                 },
             )
@@ -1917,14 +1938,10 @@ pub(crate) fn render_lightbox_image_menu(
                     move || {
                         close_menu();
                         if !cap_copy.trim().is_empty() {
-                            let cp = cap_copy.clone();
-                            crate::live_api::spawn_app(async move {
-                                let _ = nsh_core::prelude::set_clipboard_text(cp).await;
-                                store.show_toast(
-                                    store.tr("copiedShortLabel"),
-                                    oarchat_theme::OpsToastTone::Success,
-                                );
-                            });
+                            store.copy_text_with_toast(
+                                cap_copy.clone(),
+                                store.tr("copiedShortLabel"),
+                            );
                         }
                     },
                 )

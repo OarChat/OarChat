@@ -1721,6 +1721,21 @@ pub fn remove_image_from_block(store: ClientStore, note_id: Uuid, block_id: &str
                 {
                     removed_item = Some(items.remove(pos));
                     n.updated_at = Utc::now();
+                    break;
+                }
+            }
+            // Fallback: `flush_markdown_source_if_active` regenerates sequential
+            // `imgb_N` block IDs from Markdown, so locate by stable `im.id` if
+            // the original `block_id` no longer matches (W3-F6).
+            if removed_item.is_none() {
+                for b in &mut n.payload.blocks {
+                    if let NoteBlock::Images { items, .. } = b
+                        && let Some(pos) = items.iter().position(|im| im.id == iid)
+                    {
+                        removed_item = Some(items.remove(pos));
+                        n.updated_at = Utc::now();
+                        break;
+                    }
                 }
             }
             n.payload
@@ -1870,16 +1885,69 @@ pub fn save_notebook_image_to_device(store: ClientStore, item: NoteImageItem) {
     spawn_app(async move {
         let decoded: Option<(Vec<u8>, &'static str)> = if let Some(uri_str) = cached_full {
             let owned = uri_str.to_string();
-            run_cpu_task(move || {
-                let (_, b64) = owned.split_once("base64,")?;
-                use base64::Engine as _;
-                let raw = base64::engine::general_purpose::STANDARD
-                    .decode(b64.trim())
-                    .ok()?;
-                let safe_mime = oarchat_ui::detect_safe_raster_image_mime(&raw)?;
-                Some((raw, safe_mime))
-            })
-            .await
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                run_cpu_task(move || {
+                    let (_, b64) = owned.split_once("base64,")?;
+                    use base64::Engine as _;
+                    let raw = base64::engine::general_purpose::STANDARD
+                        .decode(b64.trim())
+                        .ok()?;
+                    let safe_mime = oarchat_ui::detect_safe_raster_image_mime(&raw)?;
+                    Some((raw, safe_mime))
+                })
+                .await
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                // Cooperatively decode Base64 in 48 KiB (4-byte-aligned) chunks
+                // on `--target web` yielding >= 3.5ms slices (W3-F8).
+                if let Some((_, b64_part)) = owned.split_once("base64,") {
+                    use base64::Engine as _;
+                    let trimmed = b64_part.trim();
+                    let clean_bytes: std::borrow::Cow<'_, [u8]> =
+                        if trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
+                            std::borrow::Cow::Owned(
+                                trimmed
+                                    .bytes()
+                                    .filter(|b| !b.is_ascii_whitespace())
+                                    .collect(),
+                            )
+                        } else {
+                            std::borrow::Cow::Borrowed(trimmed.as_bytes())
+                        };
+                    let perf = web_sys::window().and_then(|w| w.performance());
+                    let now_ms = || perf.as_ref().map_or_else(js_sys::Date::now, |p| p.now());
+                    let mut slice_start = now_ms();
+                    let mut raw = Vec::with_capacity((clean_bytes.len() / 4) * 3);
+                    let mut decode_ok = true;
+                    const CHUNK_B64_BYTES: usize = 48 * 1024;
+                    for chunk in clean_bytes.chunks(CHUNK_B64_BYTES) {
+                        if base64::engine::general_purpose::STANDARD
+                            .decode_vec(chunk, &mut raw)
+                            .is_err()
+                        {
+                            decode_ok = false;
+                            break;
+                        }
+                        if now_ms() - slice_start >= 3.5 {
+                            nsh_core::prelude::next_frame().await;
+                            if !still_authorized() {
+                                return;
+                            }
+                            slice_start = now_ms();
+                        }
+                    }
+                    if decode_ok {
+                        oarchat_ui::detect_safe_raster_image_mime(&raw)
+                            .map(|safe_mime| (raw, safe_mime))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
         } else if live {
             let url = format!(
                 "{}/v1/notebooks/blobs/{fid}/content",

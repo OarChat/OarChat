@@ -266,10 +266,9 @@ pub(super) fn snapshot_note_list_card(
 }
 
 pub(super) fn copy_notebook_text(store: ClientStore, txt: String, toast_key: &'static str) {
-    crate::live_api::spawn_app(async move {
-        let _ = nsh_core::prelude::set_clipboard_text(txt).await;
-    });
-    store.show_toast(store.tr(toast_key), OpsToastTone::Success);
+    // Dispatch clipboard write synchronously inside the current user gesture and
+    // report the actual `ClipboardWrite` result (never fake success on failure, #026).
+    store.copy_text_with_toast(txt, store.tr(toast_key));
 }
 
 pub(super) fn e2ee_badge_pill(label: impl IntoReactive<SharedString>, locked_tone: bool) -> View {
@@ -446,6 +445,8 @@ mod dialogs;
 mod mobile_shell;
 mod vault_gate;
 
+#[cfg(test)]
+pub(crate) use blocks::format_readonly_code_fence;
 use blocks::*;
 pub use channel_panel::channel_notebook_panel;
 pub(crate) use channel_panel::render_notebook_card_el;

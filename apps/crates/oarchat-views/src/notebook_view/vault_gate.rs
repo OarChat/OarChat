@@ -364,17 +364,41 @@ pub(super) fn render_setup_password_card(store: ClientStore) -> View {
             false,
             nb.error_text,
             move || {
+                if nb.busy.get_untracked() {
+                    return;
+                }
                 let pw = nb.pw_input.get_untracked();
                 let pw2 = nb.pw_confirm_input.get_untracked();
-                if !nb.busy.get_untracked()
-                    && nb.pw_ack.get_untracked()
+                if pw != pw2 {
+                    nb.error_text
+                        .set(Some(store.tr("notebookPasswordMismatch")));
+                    return;
+                }
+                if nb.pw_ack.get_untracked()
                     && notebook_crypto::evaluate_passphrase_strength(&pw).acceptable
-                    && pw == pw2
                 {
                     notebook_api::submit_vault_setup(store);
                 }
             },
         ),
+    );
+
+    let pw_mismatch_hint = when(
+        move || {
+            let pw2 = nb.pw_confirm_input.get();
+            !pw2.is_empty() && nb.pw_input.get() != pw2
+        },
+        move || {
+            ui_row(5.0)
+                .test_id("notebook-setup-pw-mismatch")
+                .w_full()
+                .items_center()
+                .child(tide_icon(I::AlertCircle, 12.0, P::red()))
+                .child(
+                    tc(store.t("notebookPasswordMismatch"), T::MICRO, P::red())
+                        .line_height(px(16.0)),
+                )
+        },
     );
 
     let ack_row = ui_pressable("notebook-setup-ack", move || {
@@ -480,6 +504,7 @@ pub(super) fn render_setup_password_card(store: ClientStore) -> View {
         .child(pw_field)
         .child(strength_bar)
         .child(pw2_field)
+        .child(pw_mismatch_hint)
         .child(nb_inline_error_row("nb-vault-err-banner", nb.error_text))
         .child(ack_row)
         .child(submit_btn)
@@ -610,7 +635,11 @@ pub(super) fn render_optional_recovery_card(store: ClientStore) -> View {
                     .border_1()
                     .border_color(P::line_strong()),
             )
-            .child(tb(code_str, 13.5, P::ink()).font_family(oarchat_theme::TideFontFamilies::MONO)),
+            .child(
+                tb(code_str, 13.5, P::ink())
+                    .font_family(oarchat_theme::TideFontFamilies::MONO)
+                    .select_text(),
+            ),
         )
         .child(
             oarchat_button(
@@ -644,9 +673,11 @@ pub(super) fn render_unlock_vault_card(store: ClientStore, biometric_ready: bool
         nb.error_text.set(None);
         store.overlay.set(Some(Ov::NotebookForgotPassword));
     })
-    .px(px(2.0))
-    .py(px(if vp.is_touch { 6.0 } else { 1.0 }))
+    .min_h(px(if vp.is_touch { 44.0 } else { 20.0 }))
+    .px(px(if vp.is_touch { 6.0 } else { 2.0 }))
     .rounded(px(R::XS))
+    .items_center()
+    .justify_center()
     .hover(|s| s.opacity(0.75))
     .child(tm(store.t("notebookForgotBtn"), T::MICRO, P::accent()));
 

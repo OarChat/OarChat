@@ -82,6 +82,17 @@ fn finish_vault_unlock_transition(
         return;
     }
 
+    // Even on the normal non-switched path, transition to `Unlocked` and start
+    // the auto-lock timer immediately once `nb.secrets` is installed so a
+    // workspace switch during async decryption can never strand `VaultSecrets`
+    // in RAM without an active auto-lock timer (W3-F4).
+    batch(|| {
+        nb.vault_stage.set(NotebookVaultStage::Unlocked);
+        nb.error_text.set(None);
+        nb.failed_attempts.set(0);
+    });
+    touch_auto_lock_timer(store);
+
     let raw = nb.raw_encrypted_notes.with(|r| r.clone());
     let raw_f = nb.raw_encrypted_folders.with(|r| r.clone());
     decrypt_raw_notes_into_store_async(store, raw, raw_f, secrets, cur_ws_id, sgen);
@@ -998,13 +1009,21 @@ pub fn verify_and_unlock_single_note(store: ClientStore, note_id: Uuid) {
         return;
     }
     let sgen = store.session_generation.get_untracked();
-    let vgen = bump_vault_op_gen(nb);
+    let ws_id = store.active_workspace_id.get_untracked();
+    let vgen = nb.vault_op_gen.get();
+    let ugen = nb.unlock_gen.with(|g| {
+        *g = g.wrapping_add(1).max(1);
+        *g
+    });
+    nb.single_note_unlock_busy.replace(true);
     nb.busy.set(true);
     nb.single_lock_error.set(None);
 
     spawn_app(async move {
         let is_still_valid = move || {
             store.session_generation.get_untracked() == sgen
+                && store.active_workspace_id.get_untracked() == ws_id
+                && nb.unlock_gen.get() == ugen
                 && nb.vault_op_gen.get() == vgen
                 && nb.secrets.with(|s| s.is_some())
         };
@@ -1025,6 +1044,7 @@ pub fn verify_and_unlock_single_note(store: ClientStore, note_id: Uuid) {
         if !is_still_valid() {
             return;
         }
+        nb.single_note_unlock_busy.replace(false);
         nb.busy.set(false);
         if ok {
             unlock_single_note_in_session(store, note_id);
@@ -1050,7 +1070,13 @@ pub fn trigger_biometric_single_note_unlock(store: ClientStore, note_id: Uuid) {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let vgen = bump_vault_op_gen(nb);
+        let ws_id = store.active_workspace_id.get_untracked();
+        let vgen = nb.vault_op_gen.get();
+        let ugen = nb.unlock_gen.with(|g| {
+            *g = g.wrapping_add(1).max(1);
+            *g
+        });
+        nb.single_note_unlock_busy.replace(true);
         nb.busy.set(true);
         nb.single_lock_error.set(None);
         let sgen = store.session_generation.get_untracked();
@@ -1064,11 +1090,14 @@ pub fn trigger_biometric_single_note_unlock(store: ClientStore, note_id: Uuid) {
                 .await
                 .unwrap_or_else(|_| Err("biometrics_cancelled".to_string()));
             if store.session_generation.get_untracked() != sgen
+                || store.active_workspace_id.get_untracked() != ws_id
+                || nb.unlock_gen.get() != ugen
                 || nb.vault_op_gen.get() != vgen
                 || nb.secrets.with(|s| s.is_none())
             {
                 return;
             }
+            nb.single_note_unlock_busy.replace(false);
             nb.busy.set(false);
             if res.is_ok() {
                 unlock_single_note_in_session(store, note_id);
@@ -1096,10 +1125,13 @@ pub(super) fn unlock_single_note_in_session(store: ClientStore, note_id: Uuid) {
         .raw_encrypted_notes
         .with(|all| all.iter().find(|n| n.id == note_id).cloned());
     let sgen = store.session_generation.get_untracked();
+    let ws_id = store.active_workspace_id.get_untracked();
     let vgen = nb.vault_op_gen.get();
+    let ugen = nb.unlock_gen.get();
 
     if let Some(dto) = raw_dto {
         // Decrypt the single-locked note ON DEMAND from ciphertext off-thread.
+        nb.single_note_unlock_busy.replace(true);
         nb.busy.set(true);
         spawn_app(async move {
             let dec = run_cpu_task(move || {
@@ -1107,11 +1139,14 @@ pub(super) fn unlock_single_note_in_session(store: ClientStore, note_id: Uuid) {
             })
             .await;
             if store.session_generation.get_untracked() != sgen
+                || store.active_workspace_id.get_untracked() != ws_id
+                || nb.unlock_gen.get() != ugen
                 || nb.vault_op_gen.get() != vgen
                 || nb.secrets.with(|s| s.is_none())
             {
                 return;
             }
+            nb.single_note_unlock_busy.replace(false);
             nb.busy.set(false);
             match dec {
                 Ok((payload, dek)) => {

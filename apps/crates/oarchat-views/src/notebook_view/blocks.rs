@@ -88,17 +88,24 @@ pub(super) fn render_single_note_lock_gate(
     let bio_btn = when(
         move || nb.biometric_available.get() && nb.touch_id_enabled.get(),
         move || {
-            oarchat_action_button(
-                "nb-single-unlock-bio",
-                Some(I::Fingerprint),
-                store.tr("notebookUnlockBioBtn"),
-                OarChatButtonVariant::Primary,
-                vp,
-                true,
-                true,
-                false,
-                move || notebook_api::trigger_biometric_single_note_unlock(store, nid),
-            )
+            dynamic(move || {
+                let busy = nb.busy.get();
+                oarchat_action_button(
+                    "nb-single-unlock-bio",
+                    Some(I::Fingerprint),
+                    store.tr("notebookUnlockBioBtn"),
+                    OarChatButtonVariant::Primary,
+                    vp,
+                    !busy,
+                    true,
+                    busy,
+                    move || {
+                        if !nb.busy.get_untracked() {
+                            notebook_api::trigger_biometric_single_note_unlock(store, nid);
+                        }
+                    },
+                )
+            })
         },
     );
 
@@ -116,20 +123,37 @@ pub(super) fn render_single_note_lock_gate(
             vp,
             !can_biometric_init,
             nb.single_lock_error,
-            move || notebook_api::verify_and_unlock_single_note(store, nid),
+            move || {
+                if !nb.busy.get_untracked() {
+                    notebook_api::verify_and_unlock_single_note(store, nid);
+                }
+            },
         )))
         .child(dynamic(move || {
             let can_bio = nb.biometric_available.get() && nb.touch_id_enabled.get();
-            oarchat_button(
+            let busy = nb.busy.get();
+            oarchat_action_button(
                 "nb-single-unlock-pw-btn",
-                store.tr("notebookSingleLockUnlockBtn"),
+                None,
+                store.tr(if busy {
+                    "notebookPasswordDeriving"
+                } else {
+                    "notebookSingleLockUnlockBtn"
+                }),
                 if can_bio {
                     OarChatButtonVariant::Secondary
                 } else {
                     OarChatButtonVariant::Primary
                 },
                 vp,
-                move || notebook_api::verify_and_unlock_single_note(store, nid),
+                !busy,
+                false,
+                busy,
+                move || {
+                    if !nb.busy.get_untracked() {
+                        notebook_api::verify_and_unlock_single_note(store, nid);
+                    }
+                },
             )
         }));
 
@@ -146,7 +170,15 @@ pub(super) fn render_single_note_lock_gate(
                 .min_h(relative(1.0))
                 .px(px(20.0))
                 .pt(px(24.0))
-                .pb(px(56.0))
+                .pb(move || {
+                    if is_mobile {
+                        let kb = keyboard_height().0.max(0.0);
+                        let sb = store.viewport_chrome_memo.get().safe_bottom.max(0.0);
+                        px(if kb > 0.0 { 24.0 + kb } else { 56.0 + sb })
+                    } else {
+                        px(56.0)
+                    }
+                })
                 .items_center()
                 .justify_center()
                 .child(
@@ -220,7 +252,6 @@ pub(super) fn render_document_canvas(
         let title_submit_ref = title_ref;
         let mut t_inp = input()
             .test_id("nb-doc-title-input")
-            .element_ref(&title_ref)
             .submit_behavior(SubmitBehavior::Submit)
             .value(move || title_sig.get())
             .placeholder(store.tr("notebookUntitled"))
@@ -273,7 +304,7 @@ pub(super) fn render_document_canvas(
                     }
                 });
         }
-        attach_input_focus(nb, NB_FOCUS_TITLE, false, t_inp).into_element()
+        attach_input_focus_with_ref(nb, NB_FOCUS_TITLE, false, title_ref, t_inp).into_element()
     } else {
         tb(
             if note.payload.title.trim().is_empty() {
@@ -689,7 +720,9 @@ pub(super) fn render_markdown_source_canvas(
     let nb = store.notebook;
     let nid = note.id;
     let hover_gate = (!store.viewport.get_untracked().is_touch).then(new_scroll_hover_gate);
-    nb.cache_note_markdown_assets(&note.payload);
+    // Merge incrementally for same-note re-renders so temporarily cut `e2ee://`
+    // images & chat quotes survive unrelated `struct_rev` sync bumps (#023).
+    nb.cache_note_markdown_assets_for(nid, &note.payload);
     let mut all_images: Vec<NoteImageItem> = Vec::new();
     for b in &note.payload.blocks {
         if let NoteBlock::Images { items, .. } = b {
@@ -974,13 +1007,13 @@ pub(super) fn block_action_controls(
         .child(del_btn)
 }
 
-pub(super) fn attach_input_focus(
+pub(super) fn attach_input_focus_with_ref(
     nb: crate::notebook_state::NotebookClientState,
     focus_key: &str,
     is_block: bool,
+    iref: ElementRef,
     inp: Input,
 ) -> Input {
-    let iref = element_ref();
     let bid_focus = is_block.then(|| focus_key.to_string());
     let bid_req = focus_key.to_string();
     let want_auto_focus = nb.take_pending_focus_block(focus_key);
@@ -1019,18 +1052,28 @@ pub(super) fn attach_input_focus(
     out
 }
 
-pub(super) fn attach_block_focus(
+pub(super) fn attach_input_focus(
+    nb: crate::notebook_state::NotebookClientState,
+    focus_key: &str,
+    is_block: bool,
+    inp: Input,
+) -> Input {
+    attach_input_focus_with_ref(nb, focus_key, is_block, element_ref(), inp)
+}
+
+pub(super) fn attach_block_focus_with_ref(
     store: ClientStore,
     note_id: Uuid,
     block_id: &str,
     is_mobile: bool,
+    iref: ElementRef,
     inp: Input,
 ) -> Input {
     let nb = store.notebook;
     let bid_sel = block_id.to_string();
     let bid_ctx = block_id.to_string();
-    let mut out =
-        attach_input_focus(nb, block_id, true, inp).on_selection_change(move |sel: &Selection| {
+    let mut out = attach_input_focus_with_ref(nb, block_id, true, iref, inp).on_selection_change(
+        move |sel: &Selection| {
             nb.record_selection(&bid_sel, sel.start, sel.end);
             if is_mobile {
                 if sel.end > sel.start {
@@ -1048,7 +1091,8 @@ pub(super) fn attach_block_focus(
                     });
                 }
             }
-        });
+        },
+    );
     if !store.viewport.get_untracked().is_touch {
         out = out.on_context_menu(move |ev: &ContextMenuEvent| {
             nb_ctx::open_block_context_menu(
@@ -1062,6 +1106,42 @@ pub(super) fn attach_block_focus(
         });
     }
     out
+}
+
+pub(super) fn attach_block_focus(
+    store: ClientStore,
+    note_id: Uuid,
+    block_id: &str,
+    is_mobile: bool,
+    inp: Input,
+) -> Input {
+    attach_block_focus_with_ref(store, note_id, block_id, is_mobile, element_ref(), inp)
+}
+
+/// Safely wraps a read-only `NoteBlock::Code` block in a CommonMark code fence
+/// longer than any backtick run inside `code`, and strips backticks/newlines
+/// from `lang` so user content can never escape the code fence (#068).
+pub(crate) fn format_readonly_code_fence(lang: &str, code: &str) -> String {
+    let clean_lang: String = lang
+        .chars()
+        .filter(|c| !matches!(c, '`' | '\n' | '\r'))
+        .collect::<String>()
+        .trim()
+        .to_ascii_lowercase();
+    let mut max_run = 0usize;
+    let mut cur_run = 0usize;
+    for b in code.bytes() {
+        if b == b'`' {
+            cur_run += 1;
+            if cur_run > max_run {
+                max_run = cur_run;
+            }
+        } else {
+            cur_run = 0;
+        }
+    }
+    let fence = "`".repeat(max_run.max(2) + 1);
+    format!("{fence}{clean_lang}\n{code}\n{fence}")
 }
 
 pub(super) fn attach_block_row_context(
@@ -1155,11 +1235,13 @@ pub(super) fn render_note_block_inner(
                 let sig = signal(txt.clone());
                 let composing = signal(false);
                 let bid_chg = bid.clone();
-                let h_inp = attach_block_focus(
+                let h_ref = element_ref();
+                let h_inp = attach_block_focus_with_ref(
                     store,
                     note_id,
                     id,
                     is_mobile,
+                    h_ref,
                     input()
                         .test_id(&format!("nb-h-{bid}"))
                         .submit_behavior(SubmitBehavior::Submit)
@@ -1190,6 +1272,7 @@ pub(super) fn render_note_block_inner(
                             if composing.get_untracked() {
                                 return;
                             }
+                            h_ref.commit_composition();
                             notebook_api::submit_heading_enter(store, note_id, &bid_sub, val);
                         })
                         .on_key_press(move |key: &str| {
@@ -1509,14 +1592,16 @@ pub(super) fn render_note_block_inner(
             let label_el = if editable {
                 let sig = signal(txt.clone());
                 let composing = signal(false);
+                let todo_ref = element_ref();
                 let bid_sub = bid_edit.clone();
                 let bid_key = bid_edit.clone();
                 let bid_chg = bid_edit.clone();
-                let todo_inp = attach_block_focus(
+                let todo_inp = attach_block_focus_with_ref(
                     store,
                     note_id,
                     id,
                     is_mobile,
+                    todo_ref,
                     input()
                         .test_id(&format!("nb-todo-txt-{bid_edit}"))
                         .submit_behavior(SubmitBehavior::Submit)
@@ -1549,6 +1634,7 @@ pub(super) fn render_note_block_inner(
                             if composing.get_untracked() {
                                 return;
                             }
+                            todo_ref.commit_composition();
                             notebook_api::submit_todo_enter(store, note_id, &bid_sub, val);
                         })
                         .on_key_press(move |key: &str| {
@@ -1666,8 +1752,10 @@ pub(super) fn render_note_block_inner(
                 if has_title {
                     let bid_ct = bid.clone();
                     let bid_ct_chg = bid.clone();
+                    let ct_ref = element_ref();
                     let mut ct_inp = input()
                         .test_id(&format!("nb-callout-title-{bid}"))
+                        .element_ref(&ct_ref)
                         .cursor(Cursor::Text)
                         .submit_behavior(SubmitBehavior::Submit)
                         .value(move || title_sig.get())
@@ -1695,6 +1783,7 @@ pub(super) fn render_note_block_inner(
                         })
                         .on_submit(move |_: &str| {
                             if !title_comp.get_untracked() {
+                                ct_ref.commit_composition();
                                 nb.request_focus_block(bid_sub_t.clone());
                             }
                         });
@@ -1815,6 +1904,28 @@ pub(super) fn render_note_block_inner(
             attach_block_row_context(card, store, note_id, id, is_mobile)
         }
         NoteBlock::Code { id, lang, code } => {
+            if !editable {
+                let fenced = format_readonly_code_fence(lang, code);
+                return attach_block_row_context(
+                    view().w_full().my(px(2.0)).child(
+                        crate::message_stream::render_notebook_markdown_view(
+                            store,
+                            note_id,
+                            id,
+                            &fenced,
+                            T::CAPTION,
+                            19.5,
+                            false,
+                            !is_mobile,
+                            hover_gate,
+                        ),
+                    ),
+                    store,
+                    note_id,
+                    id,
+                    is_mobile,
+                );
+            }
             let ctrls = block_action_controls(store, note_id, id.clone(), editable, is_mobile, hov);
             let bid = id.clone();
             let bid_foc_l = id.clone();
@@ -1824,11 +1935,13 @@ pub(super) fn render_note_block_inner(
             let code_sig = signal(code.clone());
             let lang_comp = signal(false);
             let code_comp = signal(false);
-            let lang_el = if editable {
+            let lang_el = {
                 let bid_cl = bid.clone();
                 let bid_cl_chg = bid.clone();
+                let lang_ref = element_ref();
                 let mut l_inp = input()
                     .test_id(&format!("nb-code-lang-{bid}"))
+                    .element_ref(&lang_ref)
                     .cursor(Cursor::Text)
                     .submit_behavior(SubmitBehavior::Submit)
                     .value(move || lang_sig.get())
@@ -1855,6 +1968,7 @@ pub(super) fn render_note_block_inner(
                     })
                     .on_submit(move |_: &str| {
                         if !lang_comp.get_untracked() {
+                            lang_ref.commit_composition();
                             nb.request_focus_block(bid_sub_l.clone());
                         }
                     });
@@ -1871,31 +1985,7 @@ pub(super) fn render_note_block_inner(
                     });
                 }
                 l_inp.into_element()
-            } else {
-                tm(lang.clone(), T::MICRO, P::ink3()).into_element()
             };
-            if !editable {
-                let fenced = format!("```{}\n{code}\n```", lang.trim().to_ascii_lowercase());
-                return attach_block_row_context(
-                    view().w_full().my(px(2.0)).child(
-                        crate::message_stream::render_notebook_markdown_view(
-                            store,
-                            note_id,
-                            id,
-                            &fenced,
-                            T::CAPTION,
-                            19.5,
-                            false,
-                            !is_mobile,
-                            hover_gate,
-                        ),
-                    ),
-                    store,
-                    note_id,
-                    id,
-                    is_mobile,
-                );
-            }
             let bid_code_chg = bid.clone();
             let body_el = attach_block_focus(
                 store,
@@ -1945,9 +2035,12 @@ pub(super) fn render_note_block_inner(
             let mut copy_btn = ui_pressable(&format!("nb-copy-code-{b_idx}"), move || {
                 copy_notebook_text(store, code_sig.get_untracked(), "toastCopiedClipboard");
             })
-            .px(px(8.0))
+            .min_h(px(if is_mobile { 44.0 } else { 22.0 }))
+            .px(px(if is_mobile { 12.0 } else { 8.0 }))
             .py(px(3.0))
             .rounded(px(R::XS))
+            .items_center()
+            .justify_center()
             .bg(move || {
                 if !is_mobile && hov.get() && copy_hov.get() {
                     P::subtle()
@@ -2176,9 +2269,8 @@ pub(super) fn render_note_block_inner(
                 return attach_block_row_context(qrow, store, note_id, id, is_mobile);
             }
             let bid_qc = id.clone();
-            let mut qcard = ui_col(6.0)
-                .test_id(&format!("nb-row-{id}"))
-                .w_full()
+            let qcard = ui_col(6.0)
+                .flex_1()
                 .min_w(px(0.0))
                 .my(px(2.0))
                 .p(px(12.0))
@@ -2197,6 +2289,7 @@ pub(super) fn render_note_block_inner(
                 .child(
                     ui_row(6.0)
                         .w_full()
+                        .min_w(px(0.0))
                         .items_center()
                         .justify_between()
                         .child(
@@ -2205,6 +2298,8 @@ pub(super) fn render_note_block_inner(
                                 T::MICRO,
                                 P::ink3(),
                             )
+                            .flex_1()
+                            .min_w(px(0.0))
                             .truncate(),
                         )
                         .child(
@@ -2223,6 +2318,10 @@ pub(super) fn render_note_block_inner(
                                                 }
                                             },
                                         )
+                                        .min_h(px(if is_mobile { 44.0 } else { 20.0 }))
+                                        .px(px(if is_mobile { 8.0 } else { 0.0 }))
+                                        .items_center()
+                                        .justify_center()
                                         .opacity(move || {
                                             if !is_mobile && hov.get() && j_hov.get() {
                                                 0.75_f32
@@ -2253,12 +2352,23 @@ pub(super) fn render_note_block_inner(
                         ),
                 )
                 .child(quote_body);
+            let mut qwrap = ui_row(4.0)
+                .test_id(&format!("nb-row-{id}"))
+                .w_full()
+                .min_w(px(0.0))
+                .items_start();
+            if !is_mobile && editable {
+                qwrap = qwrap.child(nb_ctx::block_handle_button(
+                    store, note_id, block, editable, hov,
+                ));
+            }
+            qwrap = qwrap.child(qcard);
             if editable && let Some(gate) = hover_gate {
-                qcard = qcard
+                qwrap = qwrap
                     .on_mouse_enter(move |_: &MouseEvent| gate.enter_item(row_uid, hov))
                     .on_mouse_leave(move |_: &MouseEvent| gate.leave_item(row_uid, hov));
             }
-            attach_block_row_context(qcard, store, note_id, id, is_mobile)
+            attach_block_row_context(qwrap, store, note_id, id, is_mobile)
         }
         NoteBlock::Images { id, layout, items } => {
             let gallery = render_encrypted_image_gallery(
