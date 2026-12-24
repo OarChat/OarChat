@@ -8,15 +8,13 @@ repository.workspace = true
 homepage.workspace = true
 
 [features]
-default = ["shader", "rich-editor"]
+default = []
 shader = ["nsh-core/shader"]
-rich-editor = ["nsh-base/editor", "nsh-base/highlight", "nsh-base/rich-editor"]
 
 [dependencies]
-nsh-base = { version = "=0.10.1", default-features = false }
-nsh-core = { version = "=0.10.1", features = ["svg"] }
+nsh-core = { version = "=0.11.0", features = ["svg"] }
 oarchat-theme = { path = "../oarchat-theme" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-nsh-engine = { version = "=0.10.1", default-features = false }
-nsh-testing = { version = "=0.10.1", default-features = false }
+nsh-engine = { version = "=0.11.0", default-features = false }
+nsh-testing = { version = "=0.11.0", default-features = false }

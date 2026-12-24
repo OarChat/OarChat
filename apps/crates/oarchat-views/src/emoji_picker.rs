@@ -146,7 +146,7 @@ ep_fns! {
     };
     fn render_search_bar(s: ClientStore, m: usize) -> View => {
         let composing = signal(false);
-        let i = input().test_id("emoji-search-input").flex_1().min_w(px(0.0)).h(px([30.0, 40.0][m]))
+        let i = input().test_id("emoji-search-input").auto_correct(false).flex_1().min_w(px(0.0)).h(px([30.0, 40.0][m]))
             .bg(P::transparent()).text_color(P::ink()).text_size(px([13.0, 14.0][m]))
             .value(move || s.emoji_search_query.get())
             .placeholder(move || s.t("emojiSearchHint").to_string())

@@ -1,6 +1,6 @@
 .PHONY: db-up db-down backend app check-ios package-macos package-macos-dmg package-macos-dmg-all package-ios package-android test test-backend test-contract test-nsh update-contracts fmt fmt-check lint site-build ops-build ops-verify web-build web-verify nsh-version-check visual-check ci-local ci-nsh seed-reset
 
-NSH_CLI_VERSION ?= 0.10.1
+NSH_CLI_VERSION ?= 0.11.0
 
 nsh-version-check:
 	@ver="$$(nsh --version 2>/dev/null || true)"; \

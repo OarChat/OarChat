@@ -1049,7 +1049,7 @@
   "nshRenameWsHint": "输入新的工作区名称",
   "nshRenameWsTitle": "重命名工作区",
   "nshRenderEngine": "渲染与引擎",
-  "nshRenderEngineDesc": "100% Pure Rust longbridge/nsh v0.10.1（零 JS / 零 Flutter）",
+  "nshRenderEngineDesc": "100% Pure Rust longbridge/nsh v0.11.0（零 JS / 零 Flutter）",
   "nshRepliesArrow": "{count} 条回复 →",
   "nshReplyCountLabel": "{count} 条回复",
   "nshResendVerifyCode": "发送 / 重新发送验证码",
@@ -3087,5 +3087,18 @@
   "notebookMdToolbarTable": "表格",
   "notebookSecurityUncopiedCloseBody": "此恢复码仅显示这一次。如果现在关闭而不保存，之后将无法再次查看。",
   "notebookSecurityUncopiedCloseConfirm": "仍要关闭",
-  "notebookSecurityUncopiedCloseTitle": "恢复码尚未复制"
+  "notebookSecurityUncopiedCloseTitle": "恢复码尚未复制",
+  "settingsPrivacyScreenCaptureTitle": "隐私防截屏保护",
+  "settingsPrivacyScreenCaptureBody": "在系统截屏、录屏与共享屏幕中隐藏 OarChat 窗口（macOS / Windows）。笔记本恢复码与单篇加密笔记始终自动受保护。",
+  "settingsKeyboardCustomHint": "点击任意快捷键胶囊即可录制新组合键，按 Backspace 恢复默认。",
+  "settingsKeyboardNewChannel": "新建频道",
+  "settingsKeyboardResetDefaults": "恢复默认快捷键",
+  "settingsKeyboardRecordPlaceholder": "按下组合键…",
+  "auditViewTimeline": "时间线",
+  "auditViewTable": "表格",
+  "auditColTime": "时间",
+  "auditColActor": "操作者",
+  "auditColAction": "操作",
+  "auditColTarget": "目标",
+  "auditColIp": "IP 地址"
 }

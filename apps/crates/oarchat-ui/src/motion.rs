@@ -1,4 +1,4 @@
-//! Native UI-thread Quiet Precision v5.0 motion primitives for NSH `0.10.1`.
+//! Native UI-thread Quiet Precision v5.0 motion primitives for NSH `0.11.0`.
 //!
 //! Every entrance helper binds directly to NSH's platform UI-thread animation
 //! graph (`animated_value` -> `interpolate` -> `bind_opacity` / `bind_scale` /

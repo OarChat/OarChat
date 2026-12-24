@@ -571,6 +571,7 @@ att_fns! {
         touch: bool,
         hero: bool,
         more: usize,
+        enable_shared_bounds: bool,
     ) -> View => {
         let (gallery, gallery_index) = gallery_ctx;
         let (fid, nm, hov) = (att.id, att.name.clone(), signal(false));
@@ -592,9 +593,9 @@ att_fns! {
         // Strict quality hierarchy: Original (when already cached in RAM) > Retina Thumbnail > ThumbHash.
         // Never downgrade Original -> Thumbnail, and keep the native `Image` node mounted across
         // source upgrades (`ThumbHash -> Thumbnail -> Original`) by binding `ImageSrc` reactively
-        // instead of recreating the `Image` inside `dynamic(...)`. Also avoid `shared_element` inside
-        // an `overflow_hidden()` `Cover` tile so closing the fullscreen `Contain` Lightbox never
-        // animates a clipped frame jump.
+        // instead of recreating the `Image` inside `dynamic(...)`. Under NSH 0.11+, `shared_bounds`
+        // with `SharedResize::Layout` and `shared_scope("lightbox")` transitions layout cleanly into
+        // the fullscreen Lightbox without stretched or clipped return jumps.
         let m_src = computed(move || {
             let resolved = s
                 .resolved_file_urls
@@ -640,7 +641,16 @@ att_fns! {
                 )
             } else if has_src.get() {
                 let err_mime = att_mime_err.clone();
-                let loaded = view().key("att-img-loaded").test_id(&format!("att-img-surface-{fid}")).w_full().h(px(tile_h))
+                let mut loaded = view().key("att-img-loaded").test_id(&format!("att-img-surface-{fid}")).w_full().h(px(tile_h));
+                if !rm && enable_shared_bounds {
+                    loaded = loaded
+                        .shared_bounds(Some(std::sync::Arc::<str>::from(format!(
+                            "lightbox-img-{fid}"
+                        ))))
+                        .shared_scope(Some(std::sync::Arc::<str>::from("lightbox")))
+                        .shared_resize(nsh_core::SharedResize::Layout);
+                }
+                let loaded = loaded
                     .child(
                         image(move || m_src.get().unwrap_or_else(|| ImageSrc::from("")))
                             .w_full()
@@ -999,26 +1009,26 @@ att_fns! {
         }
         card
     };
-    fn render_image_gallery(s: ClientStore, imgs: &[&AttachmentItem], touch: bool, origin: Option<crate::state::PreviewOrigin>) -> View => {
+    fn render_image_gallery(s: ClientStore, imgs: &[&AttachmentItem], touch: bool, origin: Option<crate::state::PreviewOrigin>, enable_shared_bounds: bool) -> View => {
         let t = touch as usize;
         let full_gallery: Vec<AttachmentItem> = imgs.iter().map(|a| (*a).clone()).collect();
         if imgs.len() == 1 {
-            return render_image_tile(s, imgs[0], (full_gallery, 0), origin, [196.0, 184.0][t], touch, true, 0);
+            return render_image_tile(s, imgs[0], (full_gallery, 0), origin, [196.0, 184.0][t], touch, true, 0, enable_shared_bounds);
         }
         let vis_n = if touch && imgs.len() > 4 { 4 } else { imgs.len() };
         let (more, cols) = (imgs.len().saturating_sub(vis_n), match vis_n { 2 | 4 => 2, 3 if touch => 2, _ => 3 });
         let th = if vis_n == 2 { [164.0, 138.0][t] } else { [136.0, 122.0][t] };
         let mut g = ui_col(5.0).test_id("att-image-gallery").w_full().max_w(px([440.0, 400.0][t]));
         if touch && vis_n == 3 {
-            return g.child(render_image_tile(s, imgs[0], (full_gallery.clone(), 0), origin, 156.0, true, false, 0))
+            return g.child(render_image_tile(s, imgs[0], (full_gallery.clone(), 0), origin, 156.0, true, false, 0, enable_shared_bounds))
                 .child(view().w_full().flex_row().gap(px(5.0))
-                    .child(render_image_tile(s, imgs[1], (full_gallery.clone(), 1), origin, 118.0, true, false, 0))
-                    .child(render_image_tile(s, imgs[2], (full_gallery, 2), origin, 118.0, true, false, 0)));
+                    .child(render_image_tile(s, imgs[1], (full_gallery.clone(), 1), origin, 118.0, true, false, 0, enable_shared_bounds))
+                    .child(render_image_tile(s, imgs[2], (full_gallery, 2), origin, 118.0, true, false, 0, enable_shared_bounds)));
         }
         for (ri, ch) in imgs[..vis_n].chunks(cols).enumerate() {
             let row = ch.iter().enumerate().fold(view().w_full().flex_row().gap(px(5.0)), |r, (ci, att)| {
                 let gidx = ri * cols + ci;
-                r.child(render_image_tile(s, att, (full_gallery.clone(), gidx), origin, th, touch, false, if gidx + 1 == vis_n { more } else { 0 }))
+                r.child(render_image_tile(s, att, (full_gallery.clone(), gidx), origin, th, touch, false, if gidx + 1 == vis_n { more } else { 0 }, enable_shared_bounds))
             });
             g = g.child(row);
         }
@@ -1252,6 +1262,26 @@ att_fns! {
         is_touch: bool,
         origin: Option<crate::state::PreviewOrigin>,
     ) -> View => {
+        render_message_attachments_inner(s, attachments, is_touch, origin, true)
+    };
+    /// Renders message attachments inside secondary side panels (e.g. Thread panel) without
+    /// registering `shared_bounds("lightbox-img-{fid}")` so concurrent main-stream tiles never
+    /// collide on the same shared-element ID.
+    pub fn render_message_attachments_in_panel(
+        s: ClientStore,
+        attachments: &[AttachmentItem],
+        is_touch: bool,
+        origin: Option<crate::state::PreviewOrigin>,
+    ) -> View => {
+        render_message_attachments_inner(s, attachments, is_touch, origin, false)
+    };
+    fn render_message_attachments_inner(
+        s: ClientStore,
+        attachments: &[AttachmentItem],
+        is_touch: bool,
+        origin: Option<crate::state::PreviewOrigin>,
+        enable_shared_bounds: bool,
+    ) -> View => {
         if attachments.is_empty() { return view(); }
         let (mut imgs, mut vids, mut auds, mut docs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for a in attachments {
@@ -1261,7 +1291,7 @@ att_fns! {
             else { docs.push(a); }
         }
         let mut col = ui_col(8.0).w_full().mt(px(6.0));
-        if !imgs.is_empty() { col = col.child(render_image_gallery(s, &imgs, is_touch, origin)); }
+        if !imgs.is_empty() { col = col.child(render_image_gallery(s, &imgs, is_touch, origin, enable_shared_bounds)); }
         for v in vids { col = col.child(render_video_card(s, v, is_touch, origin)); }
         for a in auds { col = col.child(render_audio_card(s, a, is_touch, origin)); }
         if docs.len() == 1 { col = col.child(render_document_card(s, docs[0], is_touch, origin)); }

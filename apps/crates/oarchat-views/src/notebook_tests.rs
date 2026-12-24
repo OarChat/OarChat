@@ -7853,4 +7853,193 @@ mod cases {
         rapp.wait_for("id:nb-m-blk-reorder")
             .expect("W6-14: nb-m-blk-reorder must render inside compact mobile Notebook Detail");
     }
+
+    #[test]
+    fn notebook_code_editor_backspace_selection_and_external_sync() {
+        use crate::notebook_view::editor_position_to_utf16_offset;
+        use nsh_base::EditorPosition;
+        use oarchat_ui::ViewportProfile;
+
+        // 1. UTF-16 offset conversion across ASCII, CRLF, and surrogate-pair emoji
+        assert_eq!(
+            editor_position_to_utf16_offset("abc\ndef", EditorPosition::new(0, 2)),
+            2
+        );
+        assert_eq!(
+            editor_position_to_utf16_offset("abc\ndef", EditorPosition::new(1, 3)),
+            7
+        );
+        assert_eq!(
+            editor_position_to_utf16_offset("😀a\nb", EditorPosition::new(0, 2)),
+            2
+        );
+        assert_eq!(
+            editor_position_to_utf16_offset("😀a\nb", EditorPosition::new(1, 1)),
+            5
+        );
+        assert_eq!(
+            editor_position_to_utf16_offset("ab\r\ncd", EditorPosition::new(1, 2)),
+            6
+        );
+
+        // 2. Headless test: external `nb.notes` sync without `struct_rev` bump, selection
+        //    recording, and empty code block Backspace converting back to Paragraph.
+        let note_id = uuid::Uuid::from_u128(0xC0DE_0001);
+        let code_bid = "blk-code-sync-1".to_string();
+        let code_bid_c = code_bid.clone();
+
+        #[component]
+        fn CodeBlockRegressionFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            store.viewport.set(ViewportProfile {
+                width: 1280.0,
+                is_touch: false,
+                text_scale: 1.0,
+                reduce_motion: true,
+                ..Default::default()
+            });
+            let nid = uuid::Uuid::from_u128(0xC0DE_0001);
+            let bid = "blk-code-sync-1".to_string();
+            let now = chrono::Utc::now();
+            store
+                .notebook
+                .notes
+                .set(vec![crate::notebook_state::DecryptedNotebookNote {
+                    id: nid,
+                    workspace_id: store.active_workspace_id.get_untracked(),
+                    owner_id: store.current_user_id.get_untracked().unwrap_or_default(),
+                    scope: "private".into(),
+                    channel_id: None,
+                    archived_channel_id: None,
+                    folder_id: None,
+                    is_pinned: false,
+                    is_starred: false,
+                    is_locked: false,
+                    unlocked_in_session: true,
+                    key_epoch: 1,
+                    version: 1,
+                    trashed_at: None,
+                    created_at: now,
+                    updated_at: now,
+                    member_count: 1,
+                    payload: oarchat_core::NotePlaintextPayload {
+                        title: "Code Regression".into(),
+                        tags: vec![],
+                        blocks: vec![oarchat_core::NoteBlock::Code {
+                            id: bid.clone(),
+                            lang: "rust".into(),
+                            code: "let x = 1;".into(),
+                        }],
+                    },
+                    dek: None,
+                }]);
+            store.notebook.active_note_id.set(Some(nid));
+            store
+                .notebook
+                .vault_stage
+                .set(crate::notebook_state::NotebookVaultStage::Unlocked);
+            store.rail_view.set(crate::state::RailView::Notebook);
+
+            let bid_ext = bid.clone();
+            let bid_clr = bid.clone();
+            let bid_foc = bid.clone();
+            let bid_probe = bid.clone();
+            let probe = dynamic(move || {
+                let srev = store.notebook.struct_rev.get();
+                let kind = store.notebook.notes.with(|ns| {
+                    ns.iter()
+                        .find(|n| n.id == nid)
+                        .and_then(|n| n.payload.blocks.first())
+                        .map(|b| match b {
+                            oarchat_core::NoteBlock::Code { .. } => "code",
+                            oarchat_core::NoteBlock::Paragraph { .. } => "para",
+                            _ => "other",
+                        })
+                        .unwrap_or("missing")
+                });
+                let sel = store.notebook.selection_for(&bid_probe);
+                text(format!(
+                    "cb:kind={kind}:srev={srev}:sel={},{}",
+                    sel.0, sel.1
+                ))
+            });
+
+            view()
+                .size_full()
+                .flex_col()
+                .child(
+                    oarchat_ui::ui_row(6.0)
+                        .child(
+                            oarchat_ui::ui_pressable("cb-ext-sync", move || {
+                                store.notebook.notes.update(|ns| {
+                                    if let Some(n) = ns.iter_mut().find(|n| n.id == nid)
+                                        && let Some(oarchat_core::NoteBlock::Code { code, .. }) =
+                                            n.payload.blocks.iter_mut().find(|b| b.id() == bid_ext)
+                                    {
+                                        *code = "fn synced_externally() {}".into();
+                                    }
+                                });
+                            })
+                            .child(text("ext-sync")),
+                        )
+                        .child(
+                            oarchat_ui::ui_pressable("cb-clear-code", move || {
+                                store.notebook.notes.update(|ns| {
+                                    if let Some(n) = ns.iter_mut().find(|n| n.id == nid)
+                                        && let Some(oarchat_core::NoteBlock::Code { code, .. }) =
+                                            n.payload.blocks.iter_mut().find(|b| b.id() == bid_clr)
+                                    {
+                                        code.clear();
+                                    }
+                                });
+                            })
+                            .child(text("clear-code")),
+                        )
+                        .child(
+                            oarchat_ui::ui_pressable("cb-focus-code", move || {
+                                store.notebook.request_focus_block(bid_foc.clone());
+                            })
+                            .child(text("focus-code")),
+                        ),
+                )
+                .child(probe)
+                .child(
+                    view()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .w_full()
+                        .child(crate::notebook_view::notebook_pane_view(store)),
+                )
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<CodeBlockRegressionFixture>());
+        cfg.environment.os = nsh_core::platform::Os::Linux;
+        cfg.viewport = Size::new(Points(1280.0), Points(860.0));
+        let mut app = Headless::start(cfg).expect("start CodeBlockRegressionFixture");
+        let _ = note_id;
+
+        app.wait_for(&format!("id:nb-code-txt-{code_bid_c}"))
+            .expect("code editor mounted");
+        app.wait_for("text:cb:kind=code:srev=0:sel=0,0")
+            .expect("initial code block state");
+
+        // External update without bumping struct_rev must sync into Editor
+        app.press("id:cb-ext-sync")
+            .expect("trigger external code sync");
+        app.wait_for("text:fn synced_externally() {}").expect(
+            "controlled Editor must display external note update without struct_rev remount",
+        );
+        app.wait_for("text:cb:kind=code:srev=0:sel=0,0")
+            .expect("external code sync must keep srev=0");
+
+        // Clear code, focus the Editor, and press Backspace -> converts empty Code block to Paragraph
+        app.press("id:cb-clear-code")
+            .expect("clear code block externally");
+        app.press("id:cb-focus-code")
+            .expect("focus empty code editor via focus_block_req");
+        app.press_key("Backspace")
+            .expect("press Backspace in empty focused code editor");
+        app.wait_for("text:cb:kind=para:srev=1:sel=0,0")
+            .expect("Backspace in empty Code block must convert in-place to Paragraph");
+    }
 }

@@ -293,6 +293,7 @@ pub fn inp(id: &str, sig: Signal<String>, ph: &str, masked: bool) -> Input {
 pub fn multiline_inp(id: &str, sig: Signal<String>, ph: &str, masked: bool) -> Input {
     input()
         .test_id(id)
+        .auto_correct(false)
         .value(move || sig.get())
         .placeholder(ph.to_string())
         .masked(masked)
@@ -314,6 +315,7 @@ pub fn multiline_inp(id: &str, sig: Signal<String>, ph: &str, masked: bool) -> I
 
 pub fn mono_inp(id: &str, sig: Signal<String>, ph: &str, masked: bool) -> Input {
     inp(id, sig, ph, masked)
+        .auto_correct(false)
         .font_family(F::MONO)
         .text_size(px(T::SUBHEAD))
 }
@@ -343,6 +345,7 @@ pub fn search_bar_with_on_change(
         .child(
             input()
                 .test_id(id)
+                .auto_correct(false)
                 .flex_1()
                 .min_w(px(0.0))
                 .value(move || sig.get())

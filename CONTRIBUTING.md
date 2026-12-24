@@ -5,7 +5,7 @@ Thank you for your interest in contributing to **OarChat**! Whether you are fixi
 ## Prerequisites
 
 - **Rust**: `1.99.1` (pinned in [`rust-toolchain.toml`](rust-toolchain.toml), with `wasm32-unknown-unknown`, `rustfmt`, and `clippy`).
-- **NSH CLI**: `v0.10.1` (`cargo install --locked --version 0.10.1 nsh-cli` or `curl -fsSL https://nsh.dev/install.sh | sh`).
+- **NSH CLI**: `v0.11.0` (`cargo install --locked --version 0.11.0 nsh-cli` or `curl -fsSL https://nsh.dev/install.sh | sh`).
 - **Docker**: For running local PostgreSQL 16 & Redis via `make db-up`.
 - **Node.js `20+`**: Only needed when building or editing the static marketing/docs site under `apps/site/`.
 - **Platform SDKs (optional, for native client builds)**:

@@ -2102,6 +2102,10 @@ pub(crate) fn overlay_audit_filter_sheet(store: ClientStore, vp: ViewportProfile
 pub(crate) fn audit_section(store: ClientStore) -> View {
     let open_menu: Signal<Option<&'static str>> = signal(None);
     let committed_query = signal(store.audit_query.get_untracked());
+    // Desktop view mode: 0 = grouped Timeline (default), 1 = virtualized DataTable.
+    let view_mode: Signal<u8> = signal(0);
+    let table_sort: Signal<Option<nsh_base::DataTableSort>> = signal(None);
+    let selected_table_id: Signal<Option<String>> = signal(None);
     effect(move || {
         if store.audit_query.with(String::is_empty)
             && !committed_query.with_untracked(String::is_empty)
@@ -2206,340 +2210,412 @@ pub(crate) fn audit_section(store: ClientStore) -> View {
 
             // 2. Search + Secondary Filters Row (search input NEVER remounts)
             let search_box = build_search_box(store, committed_query, touch);
-            let filters_trailing =
-                if narrow {
-                    dynamic(move || {
-                        let cnt = secondary_filter_count(store);
-                        let active = cnt > 0;
-                        let lbl = if active {
-                            format!("{} \u{00B7} {cnt}", store.tr("auditFilterButton"))
+            let filters_trailing = if narrow {
+                dynamic(move || {
+                    let cnt = secondary_filter_count(store);
+                    let active = cnt > 0;
+                    let lbl = if active {
+                        format!("{} \u{00B7} {cnt}", store.tr("auditFilterButton"))
+                    } else {
+                        store.tr("auditFilterButton")
+                    };
+                    let pill = ui_row(4.0)
+                        .h(px(36.0))
+                        .px(px(12.0))
+                        .rounded(px(R::FULL))
+                        .bg(if active {
+                            P::accent_soft()
                         } else {
-                            store.tr("auditFilterButton")
-                        };
-                        let pill = ui_row(4.0)
-                            .h(px(36.0))
-                            .px(px(12.0))
-                            .rounded(px(R::FULL))
-                            .bg(if active {
-                                P::accent_soft()
-                            } else {
-                                P::surface()
-                            })
-                            .border_1()
-                            .border_color(if active {
-                                P::accent_border()
-                            } else {
-                                P::line()
-                            })
-                            .child(
-                                ui_txt(
-                                    lbl,
-                                    13.0,
-                                    if active {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    },
-                                    if active { P::accent() } else { P::ink2() },
-                                )
-                                .tabular_nums()
-                                .truncate(),
+                            P::surface()
+                        })
+                        .border_1()
+                        .border_color(if active {
+                            P::accent_border()
+                        } else {
+                            P::line()
+                        })
+                        .child(
+                            ui_txt(
+                                lbl,
+                                13.0,
+                                if active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                },
+                                if active { P::accent() } else { P::ink2() },
                             )
-                            .child(tide_icon(
-                                I::ChevronDown,
-                                14.0,
-                                if active { P::accent() } else { P::ink3() },
-                            ));
-                        center_v(
-                            ui_pressable("audit-mobile-filter-btn", move || {
-                                store.trigger_haptic(nsh_core::Haptic::Selection);
-                                store.overlay.set(Some(Ov::AuditFilterSheet));
-                            })
-                            .flex_shrink_0()
-                            .min_w(px(44.0))
-                            .min_h(px(44.0))
-                            .rounded(px(R::FULL)),
+                            .tabular_nums()
+                            .truncate(),
                         )
-                        .child(pill)
-                    })
-                } else {
-                    let actor_active = computed(move || {
-                        store.audit_system_only.get()
-                            || store.audit_actor_filter.with(|a| a != "all")
+                        .child(tide_icon(
+                            I::ChevronDown,
+                            14.0,
+                            if active { P::accent() } else { P::ink3() },
+                        ));
+                    center_v(
+                        ui_pressable("audit-mobile-filter-btn", move || {
+                            store.trigger_haptic(nsh_core::Haptic::Selection);
+                            store.overlay.set(Some(Ov::AuditFilterSheet));
+                        })
+                        .flex_shrink_0()
+                        .min_w(px(44.0))
+                        .min_h(px(44.0))
+                        .rounded(px(R::FULL)),
+                    )
+                    .child(pill)
+                })
+            } else {
+                let actor_active = computed(move || {
+                    store.audit_system_only.get() || store.audit_actor_filter.with(|a| a != "all")
+                });
+                let range_active = computed(move || store.audit_time_filter.with(|t| t != "all"));
+                let actor_ref = element_ref();
+                let actor_pop = when(
+                    move || open_menu.get() == Some("actor"),
+                    move || {
+                        let close = move || {
+                            if open_menu.get_untracked() == Some("actor") {
+                                open_menu.set(None);
+                            }
+                        };
+                        let cur_sys = store.audit_system_only.get_untracked();
+                        let cur_act = store.audit_actor_filter.get_untracked();
+                        let mut col = ui_col(2.0)
+                            .w_full()
+                            .child(dropdown_menu_row(
+                                "audit-actor-opt-all",
+                                store.tr("auditActorAll"),
+                                !cur_sys && cur_act == "all",
+                                false,
+                                move || {
+                                    close();
+                                    batch(|| {
+                                        store.audit_system_only.set(false);
+                                        store.audit_actor_filter.set("all".to_string());
+                                    });
+                                    live_api::fetch_audit_logs(store);
+                                },
+                            ))
+                            .child(dropdown_menu_row(
+                                "audit-actor-opt-system",
+                                store.tr("auditActorSystem"),
+                                cur_sys,
+                                false,
+                                move || {
+                                    close();
+                                    batch(|| {
+                                        store.audit_system_only.set(true);
+                                        store.audit_actor_filter.set("all".to_string());
+                                    });
+                                    live_api::fetch_audit_logs(store);
+                                },
+                            ));
+                        let members = store.members.get_untracked();
+                        for m in members {
+                            let uid_s = m.id.to_string();
+                            let sel = !cur_sys && cur_act == uid_s;
+                            let uid_pick = uid_s.clone();
+                            col = col.child(dropdown_menu_row(
+                                &format!("audit-actor-opt-{}", m.id),
+                                m.display_name,
+                                sel,
+                                false,
+                                move || {
+                                    close();
+                                    batch(|| {
+                                        store.audit_system_only.set(false);
+                                        store.audit_actor_filter.set(uid_pick.clone());
+                                    });
+                                    live_api::fetch_audit_logs(store);
+                                },
+                            ));
+                        }
+                        anchored_filter_menu(
+                            store,
+                            &actor_ref,
+                            200.0,
+                            false,
+                            vp.reduce_motion,
+                            "audit-actor-menu",
+                            close,
+                            col,
+                        )
+                    },
+                );
+                let actor_btn = ui_pressable("audit-actor-filter", move || {
+                    open_menu.set(if open_menu.get_untracked() == Some("actor") {
+                        None
+                    } else {
+                        Some("actor")
                     });
-                    let range_active =
-                        computed(move || store.audit_time_filter.with(|t| t != "all"));
-                    let actor_ref = element_ref();
-                    let actor_pop = when(
-                        move || open_menu.get() == Some("actor"),
-                        move || {
-                            let close = move || {
-                                if open_menu.get_untracked() == Some("actor") {
-                                    open_menu.set(None);
-                                }
-                            };
-                            let cur_sys = store.audit_system_only.get_untracked();
-                            let cur_act = store.audit_actor_filter.get_untracked();
-                            let mut col = ui_col(2.0)
-                                .w_full()
-                                .child(dropdown_menu_row(
-                                    "audit-actor-opt-all",
-                                    store.tr("auditActorAll"),
-                                    !cur_sys && cur_act == "all",
-                                    false,
-                                    move || {
-                                        close();
-                                        batch(|| {
-                                            store.audit_system_only.set(false);
-                                            store.audit_actor_filter.set("all".to_string());
-                                        });
-                                        live_api::fetch_audit_logs(store);
-                                    },
-                                ))
-                                .child(dropdown_menu_row(
-                                    "audit-actor-opt-system",
-                                    store.tr("auditActorSystem"),
-                                    cur_sys,
-                                    false,
-                                    move || {
-                                        close();
-                                        batch(|| {
-                                            store.audit_system_only.set(true);
-                                            store.audit_actor_filter.set("all".to_string());
-                                        });
-                                        live_api::fetch_audit_logs(store);
-                                    },
-                                ));
-                            let members = store.members.get_untracked();
-                            for m in members {
-                                let uid_s = m.id.to_string();
-                                let sel = !cur_sys && cur_act == uid_s;
-                                let uid_pick = uid_s.clone();
-                                col = col.child(dropdown_menu_row(
-                                    &format!("audit-actor-opt-{}", m.id),
-                                    m.display_name,
-                                    sel,
-                                    false,
-                                    move || {
-                                        close();
-                                        batch(|| {
-                                            store.audit_system_only.set(false);
-                                            store.audit_actor_filter.set(uid_pick.clone());
-                                        });
-                                        live_api::fetch_audit_logs(store);
-                                    },
-                                ));
-                            }
-                            anchored_filter_menu(
-                                store,
-                                &actor_ref,
-                                200.0,
-                                false,
-                                vp.reduce_motion,
-                                "audit-actor-menu",
-                                close,
-                                col,
+                })
+                .element_ref(&actor_ref)
+                .flex_shrink_0()
+                .h(px(36.0))
+                .px(px(10.0))
+                .rounded(px(R::SM))
+                .bg(move || {
+                    if actor_active.get() {
+                        P::accent_soft()
+                    } else {
+                        P::surface()
+                    }
+                })
+                .border_1()
+                .border_color(move || {
+                    if actor_active.get() {
+                        P::accent_border()
+                    } else {
+                        P::line()
+                    }
+                })
+                .hover(|s| s.bg(P::subtle()))
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .child(
+                    view()
+                        .max_w(px(136.0))
+                        .overflow_hidden()
+                        .child(dynamic(move || {
+                            let act = actor_active.get();
+                            let actor_lbl = store.tr_args(
+                                "auditActorFilterLabel",
+                                &[("value", &actor_filter_display(store))],
+                            );
+                            ui_txt(
+                                actor_lbl,
+                                12.5,
+                                if act {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                },
+                                if act { P::accent() } else { P::ink2() },
                             )
+                            .truncate()
+                        })),
+                )
+                .child(dynamic(move || {
+                    tide_icon(
+                        I::ChevronDown,
+                        14.0,
+                        if actor_active.get() {
+                            P::accent()
+                        } else {
+                            P::ink3()
                         },
-                    );
-                    let actor_btn =
-                        ui_pressable("audit-actor-filter", move || {
-                            open_menu.set(if open_menu.get_untracked() == Some("actor") {
-                                None
-                            } else {
-                                Some("actor")
-                            });
+                    )
+                }))
+                .child(actor_pop);
+
+                let range_ref = element_ref();
+                let range_pop = when(
+                    move || open_menu.get() == Some("time"),
+                    move || {
+                        let close = move || {
+                            if open_menu.get_untracked() == Some("time") {
+                                open_menu.set(None);
+                            }
+                        };
+                        let cur = store.audit_time_filter.get_untracked();
+                        let opts = [
+                            ("all", "auditRangeAll"),
+                            ("7d", "auditRange7d"),
+                            ("30d", "auditRange30d"),
+                            ("90d", "auditRange90d"),
+                        ];
+                        let col = opts.into_iter().fold(ui_col(2.0).w_full(), |c, (v, k)| {
+                            c.child(dropdown_menu_row(
+                                &format!("audit-time-opt-{v}"),
+                                store.tr(k),
+                                cur == v,
+                                false,
+                                move || {
+                                    close();
+                                    store.audit_time_filter.set(v.to_string());
+                                    live_api::fetch_audit_logs(store);
+                                },
+                            ))
+                        });
+                        anchored_filter_menu(
+                            store,
+                            &range_ref,
+                            172.0,
+                            false,
+                            vp.reduce_motion,
+                            "audit-time-menu",
+                            close,
+                            col,
+                        )
+                    },
+                );
+                let range_btn = ui_pressable("audit-time-filter", move || {
+                    open_menu.set(if open_menu.get_untracked() == Some("time") {
+                        None
+                    } else {
+                        Some("time")
+                    });
+                })
+                .element_ref(&range_ref)
+                .flex_shrink_0()
+                .h(px(36.0))
+                .px(px(10.0))
+                .rounded(px(R::SM))
+                .bg(move || {
+                    if range_active.get() {
+                        P::accent_soft()
+                    } else {
+                        P::surface()
+                    }
+                })
+                .border_1()
+                .border_color(move || {
+                    if range_active.get() {
+                        P::accent_border()
+                    } else {
+                        P::line()
+                    }
+                })
+                .hover(|s| s.bg(P::subtle()))
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .child(
+                    view()
+                        .max_w(px(136.0))
+                        .overflow_hidden()
+                        .child(dynamic(move || {
+                            let act = range_active.get();
+                            let cur_tf = store.audit_time_filter.get();
+                            let range_lbl = store.tr_args(
+                                "auditTimeFilterLabel",
+                                &[("value", &range_label(store, &cur_tf))],
+                            );
+                            ui_txt(
+                                range_lbl,
+                                12.5,
+                                if act {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                },
+                                if act { P::accent() } else { P::ink2() },
+                            )
+                            .truncate()
+                        })),
+                )
+                .child(dynamic(move || {
+                    tide_icon(
+                        I::ChevronDown,
+                        14.0,
+                        if range_active.get() {
+                            P::accent()
+                        } else {
+                            P::ink3()
+                        },
+                    )
+                }))
+                .child(range_pop);
+
+                let reset_slot = when(
+                    move || has_active_filters(store),
+                    move || {
+                        oarchat_action_button(
+                            "audit-reset-filters",
+                            None,
+                            store.t("auditResetFilters"),
+                            BVar::Ghost,
+                            ViewportProfile {
+                                is_touch: false,
+                                ..vp
+                            },
+                            true,
+                            false,
+                            false,
+                            move || reset_audit_filters(store, committed_query),
+                        )
+                    },
+                );
+                let view_toggle = {
+                    let mk_tab = |tid: &'static str, mode: u8, icon: I, lbl_key: &'static str| {
+                        ui_pressable(tid, move || {
+                            store.trigger_haptic(nsh_core::Haptic::Selection);
+                            view_mode.set(mode);
                         })
-                        .element_ref(&actor_ref)
-                        .flex_shrink_0()
-                        .h(px(36.0))
-                        .px(px(10.0))
-                        .rounded(px(R::SM))
+                        .h(px(30.0))
+                        .px(px(9.0))
+                        .rounded(px(R::XS))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
                         .bg(move || {
-                            if actor_active.get() {
-                                P::accent_soft()
-                            } else {
+                            if view_mode.get() == mode {
                                 P::surface()
+                            } else {
+                                P::transparent()
                             }
                         })
                         .border_1()
                         .border_color(move || {
-                            if actor_active.get() {
-                                P::accent_border()
-                            } else {
+                            if view_mode.get() == mode {
                                 P::line()
+                            } else {
+                                P::transparent()
                             }
                         })
-                        .hover(|s| s.bg(P::subtle()))
-                        .flex_row()
-                        .items_center()
-                        .gap(px(4.0))
-                        .child(view().max_w(px(136.0)).overflow_hidden().child(dynamic(
-                            move || {
-                                let act = actor_active.get();
-                                let actor_lbl = store.tr_args(
-                                    "auditActorFilterLabel",
-                                    &[("value", &actor_filter_display(store))],
-                                );
-                                ui_txt(
-                                    actor_lbl,
-                                    12.5,
-                                    if act {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    },
-                                    if act { P::accent() } else { P::ink2() },
-                                )
-                                .truncate()
-                            },
-                        )))
                         .child(dynamic(move || {
                             tide_icon(
-                                I::ChevronDown,
-                                14.0,
-                                if actor_active.get() {
-                                    P::accent()
+                                icon,
+                                13.0,
+                                if view_mode.get() == mode {
+                                    P::ink()
                                 } else {
                                     P::ink3()
                                 },
                             )
                         }))
-                        .child(actor_pop);
-
-                    let range_ref = element_ref();
-                    let range_pop = when(
-                        move || open_menu.get() == Some("time"),
-                        move || {
-                            let close = move || {
-                                if open_menu.get_untracked() == Some("time") {
-                                    open_menu.set(None);
-                                }
-                            };
-                            let cur = store.audit_time_filter.get_untracked();
-                            let opts = [
-                                ("all", "auditRangeAll"),
-                                ("7d", "auditRange7d"),
-                                ("30d", "auditRange30d"),
-                                ("90d", "auditRange90d"),
-                            ];
-                            let col = opts.into_iter().fold(ui_col(2.0).w_full(), |c, (v, k)| {
-                                c.child(dropdown_menu_row(
-                                    &format!("audit-time-opt-{v}"),
-                                    store.tr(k),
-                                    cur == v,
-                                    false,
-                                    move || {
-                                        close();
-                                        store.audit_time_filter.set(v.to_string());
-                                        live_api::fetch_audit_logs(store);
-                                    },
-                                ))
-                            });
-                            anchored_filter_menu(
-                                store,
-                                &range_ref,
-                                172.0,
-                                false,
-                                vp.reduce_motion,
-                                "audit-time-menu",
-                                close,
-                                col,
-                            )
-                        },
-                    );
-                    let range_btn =
-                        ui_pressable("audit-time-filter", move || {
-                            open_menu.set(if open_menu.get_untracked() == Some("time") {
-                                None
-                            } else {
-                                Some("time")
-                            });
-                        })
-                        .element_ref(&range_ref)
-                        .flex_shrink_0()
-                        .h(px(36.0))
-                        .px(px(10.0))
-                        .rounded(px(R::SM))
-                        .bg(move || {
-                            if range_active.get() {
-                                P::accent_soft()
-                            } else {
-                                P::surface()
-                            }
-                        })
-                        .border_1()
-                        .border_color(move || {
-                            if range_active.get() {
-                                P::accent_border()
-                            } else {
-                                P::line()
-                            }
-                        })
-                        .hover(|s| s.bg(P::subtle()))
-                        .flex_row()
-                        .items_center()
-                        .gap(px(4.0))
-                        .child(view().max_w(px(136.0)).overflow_hidden().child(dynamic(
-                            move || {
-                                let act = range_active.get();
-                                let cur_tf = store.audit_time_filter.get();
-                                let range_lbl = store.tr_args(
-                                    "auditTimeFilterLabel",
-                                    &[("value", &range_label(store, &cur_tf))],
-                                );
-                                ui_txt(
-                                    range_lbl,
-                                    12.5,
-                                    if act {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    },
-                                    if act { P::accent() } else { P::ink2() },
-                                )
-                                .truncate()
-                            },
-                        )))
                         .child(dynamic(move || {
-                            tide_icon(
-                                I::ChevronDown,
-                                14.0,
-                                if range_active.get() {
-                                    P::accent()
+                            let act = view_mode.get() == mode;
+                            ui_txt(
+                                store.tr(lbl_key),
+                                12.0,
+                                if act {
+                                    FontWeight::SEMIBOLD
                                 } else {
-                                    P::ink3()
+                                    FontWeight::MEDIUM
                                 },
+                                if act { P::ink() } else { P::ink3() },
                             )
                         }))
-                        .child(range_pop);
-
-                    let reset_slot = when(
-                        move || has_active_filters(store),
-                        move || {
-                            oarchat_action_button(
-                                "audit-reset-filters",
-                                None,
-                                store.t("auditResetFilters"),
-                                BVar::Ghost,
-                                ViewportProfile {
-                                    is_touch: false,
-                                    ..vp
-                                },
-                                true,
-                                false,
-                                false,
-                                move || reset_audit_filters(store, committed_query),
-                            )
-                        },
-                    );
-                    ui_row(8.0)
+                    };
+                    ui_row(2.0)
+                        .test_id("audit-view-toggle")
                         .flex_shrink_0()
-                        .child(actor_btn)
-                        .child(range_btn)
-                        .child(reset_slot)
-                        .into_element()
+                        .h(px(36.0))
+                        .p(px(2.0))
+                        .rounded(px(R::SM))
+                        .bg(P::paper2())
+                        .border_1()
+                        .border_color(P::line())
+                        .items_center()
+                        .child(mk_tab(
+                            "audit-view-timeline",
+                            0,
+                            I::Clock,
+                            "auditViewTimeline",
+                        ))
+                        .child(mk_tab("audit-view-table", 1, I::Table, "auditViewTable"))
                 };
+                ui_row(8.0)
+                    .flex_shrink_0()
+                    .child(actor_btn)
+                    .child(range_btn)
+                    .child(view_toggle)
+                    .child(reset_slot)
+                    .into_element()
+            };
 
             let filter_controls = ui_row(8.0)
                 .w_full()
@@ -2703,6 +2779,298 @@ pub(crate) fn audit_section(store: ClientStore) -> View {
                         .collect()
                 });
                 let today = Local::now().date_naive();
+
+                if !narrow && view_mode.get() == 1 {
+                    let cur_sort = table_sort.get();
+                    let locale = store.locale.get_untracked();
+                    let mut prepared: Vec<_> = filtered
+                        .into_iter()
+                        .map(|item| {
+                            let (actor_name, _, _) = resolve_actor_display(store, &item);
+                            let action_label =
+                                live_api::audit_action_label(locale, &item.event_code);
+                            let meta = parse_meta(&item);
+                            let target_subject =
+                                resolve_target_subject(store, &item, &meta, &channel_names);
+                            let change_summary = extract_change_summary(store, &item, &meta);
+                            let target_text = match (target_subject, change_summary) {
+                                (Some(t), Some(c)) if t != c => format!("{t} \u{00B7} {c}"),
+                                (Some(t), _) => t,
+                                (None, Some(c)) => c,
+                                (None, None) => item.target.clone(),
+                            };
+                            let time_text = format_audit_row_time(store, &item, today);
+                            let risk = risk_for_action(&item.event_code);
+                            let tag_label = tag_label_for_action(store, &item.event_code);
+                            let actor_sort = actor_name.to_lowercase();
+                            let action_sort = action_label.to_lowercase();
+                            (
+                                item,
+                                time_text,
+                                actor_name,
+                                actor_sort,
+                                action_label,
+                                action_sort,
+                                target_text,
+                                risk,
+                                tag_label,
+                            )
+                        })
+                        .collect();
+                    if let Some(ref s) = cur_sort {
+                        let desc =
+                            matches!(s.direction, nsh_base::DataTableSortDirection::Descending);
+                        prepared.sort_by(|a, b| {
+                            let ord = match s.key.as_str() {
+                                "actor" => {
+                                    a.3.cmp(&b.3)
+                                        .then_with(|| a.2.cmp(&b.2))
+                                        .then_with(|| b.0.created_at_dt.cmp(&a.0.created_at_dt))
+                                }
+                                "action" => {
+                                    a.5.cmp(&b.5)
+                                        .then_with(|| a.4.cmp(&b.4))
+                                        .then_with(|| b.0.created_at_dt.cmp(&a.0.created_at_dt))
+                                }
+                                "ip" => {
+                                    a.0.ip
+                                        .cmp(&b.0.ip)
+                                        .then_with(|| b.0.created_at_dt.cmp(&a.0.created_at_dt))
+                                }
+                                _ => a.0.created_at_dt.cmp(&b.0.created_at_dt),
+                            };
+                            if desc { ord.reverse() } else { ord }
+                        });
+                    }
+                    let row_count = prepared.len();
+                    let mut rows = Vec::with_capacity(row_count);
+                    let mut times = Vec::with_capacity(row_count);
+                    let mut actors = Vec::with_capacity(row_count);
+                    let mut actions = Vec::with_capacity(row_count);
+                    let mut targets = Vec::with_capacity(row_count);
+                    let mut ips = Vec::with_capacity(row_count);
+                    let mut row_risks = Vec::with_capacity(row_count);
+                    let mut row_tags = Vec::with_capacity(row_count);
+                    for (
+                        item,
+                        time_text,
+                        actor_name,
+                        _,
+                        action_label,
+                        _,
+                        target_text,
+                        risk,
+                        tag_label,
+                    ) in prepared
+                    {
+                        times.push(time_text);
+                        actors.push(actor_name);
+                        actions.push(action_label);
+                        targets.push(target_text);
+                        ips.push(item.ip.clone());
+                        row_risks.push(risk);
+                        row_tags.push(tag_label);
+                        rows.push(item);
+                    }
+                    let rows_data = nsh_base::DataTableRows::new(row_count)
+                        .texts("time", times)
+                        .texts("actor", actors)
+                        .texts("action", actions)
+                        .texts("target", targets)
+                        .texts("ip", ips);
+
+                    let risks_rc = std::rc::Rc::new(row_risks);
+                    let tags_rc = std::rc::Rc::new(row_tags);
+                    let action_renderer =
+                        nsh_core::element::Renderer::new(move |cell: &nsh_base::DataTableCell| {
+                            let idx = cell.row as usize;
+                            let r_col = risks_rc
+                                .get(idx)
+                                .copied()
+                                .map(risk_color)
+                                .unwrap_or_else(P::ink4);
+                            let tag_lbl = tags_rc.get(idx).cloned().unwrap_or_default();
+                            ui_row(6.0)
+                                .w_full()
+                                .h_full()
+                                .px(px(10.0))
+                                .items_center()
+                                .overflow_hidden()
+                                .child(
+                                    view()
+                                        .flex_shrink_0()
+                                        .w(px(7.0))
+                                        .h(px(7.0))
+                                        .rounded(px(R::FULL))
+                                        .bg(r_col),
+                                )
+                                .child(
+                                    view()
+                                        .flex_shrink_0()
+                                        .px(px(6.0))
+                                        .py(px(1.5))
+                                        .rounded(px(R::FULL))
+                                        .bg(P::subtle())
+                                        .border_1()
+                                        .border_color(P::line())
+                                        .child(tm(tag_lbl, 10.5, P::ink3())),
+                                )
+                                .child(tc(cell.text.clone(), 12.5, P::ink()).truncate())
+                        });
+
+                    let mut col_time = nsh_base::DataTableColumn::default();
+                    col_time.key = SharedString::from("time");
+                    col_time.title = Some(SharedString::from(store.tr("auditColTime")));
+                    col_time.width = Some(px(148.0));
+                    col_time.min_width = Some(px(110.0));
+                    col_time.sortable = true;
+
+                    let mut col_actor = nsh_base::DataTableColumn::default();
+                    col_actor.key = SharedString::from("actor");
+                    col_actor.title = Some(SharedString::from(store.tr("auditColActor")));
+                    col_actor.width = Some(px(152.0));
+                    col_actor.min_width = Some(px(110.0));
+                    col_actor.sortable = true;
+
+                    let mut col_action = nsh_base::DataTableColumn::default();
+                    col_action.key = SharedString::from("action");
+                    col_action.title = Some(SharedString::from(store.tr("auditColAction")));
+                    col_action.width = Some(px(230.0));
+                    col_action.min_width = Some(px(160.0));
+                    col_action.sortable = true;
+                    col_action.render_cell = Some(action_renderer);
+
+                    let mut col_target = nsh_base::DataTableColumn::default();
+                    col_target.key = SharedString::from("target");
+                    col_target.title = Some(SharedString::from(store.tr("auditColTarget")));
+                    col_target.width = Some(px(210.0));
+                    col_target.min_width = Some(px(140.0));
+                    col_target.grow = Some(1.0);
+
+                    let mut col_ip = nsh_base::DataTableColumn::default();
+                    col_ip.key = SharedString::from("ip");
+                    col_ip.title = Some(SharedString::from(store.tr("auditColIp")));
+                    col_ip.width = Some(px(126.0));
+                    col_ip.min_width = Some(px(96.0));
+                    col_ip.sortable = true;
+
+                    let ps = |r: nsh_core::element::StyleRefinement| {
+                        Some(nsh_base::text_view::PartStyle::from(
+                            nsh_core::element::Style::from(r),
+                        ))
+                    };
+                    let sr = nsh_core::element::StyleRefinement::default;
+                    let mut dt_styles = nsh_base::DataTableStyles::default();
+                    dt_styles.root = ps(sr()
+                        .bg(P::surface())
+                        .rounded(px(R::MD))
+                        .border_1()
+                        .border_color(P::line()));
+                    dt_styles.header =
+                        ps(sr().bg(P::paper2()).border_b_1().border_color(P::line()));
+                    dt_styles.header_cell = ps(sr()
+                        .px(px(10.0))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(P::ink3()));
+                    dt_styles.row = ps(sr().bg(P::surface()).border_b_1().border_color(P::line()));
+                    dt_styles.row_odd = ps(sr().bg(P::subtle()));
+                    dt_styles.row_hover = ps(sr().bg(P::accent_soft()));
+                    dt_styles.row_selected = ps(sr().bg(P::accent_soft()));
+                    dt_styles.cell = ps(sr().px(px(10.0)).text_size(px(12.5)).text_color(P::ink()));
+
+                    let rows_rc = std::rc::Rc::new(rows);
+                    let rows_press = rows_rc.clone();
+                    let rows_act = rows_rc.clone();
+                    let rows_detail = rows_rc;
+                    let ch_detail = Arc::new(channel_names);
+                    let table_h =
+                        (38.0 + (row_count.clamp(1, 12) as f32) * 44.0).clamp(160.0, 560.0);
+
+                    let dt_el = nsh_base::data_table()
+                        .test_id("audit-desktop-data-table")
+                        .w_full()
+                        .h(px(table_h))
+                        .columns(vec![col_time, col_actor, col_action, col_target, col_ip])
+                        .data(rows_data)
+                        .row_height(px(44.0))
+                        .header_height(Some(px(38.0)))
+                        .font_size(px(12.5))
+                        .stripe(true)
+                        .bounces(false)
+                        .column_selectable(false)
+                        .movable_columns(false)
+                        .sort(cur_sort)
+                        .styles(dt_styles)
+                        .on_sort_change(move |next: &Option<nsh_base::DataTableSort>| {
+                            table_sort.set(next.clone());
+                        })
+                        .on_row_press(move |ev: &nsh_base::DataTablePress| {
+                            if let Some(item) = rows_press.get(ev.row as usize) {
+                                let id = item.id.clone();
+                                selected_table_id.update(|cur| {
+                                    if cur.as_deref() == Some(id.as_str()) {
+                                        *cur = None;
+                                    } else {
+                                        *cur = Some(id);
+                                    }
+                                });
+                            }
+                        })
+                        .on_row_activate(move |row: &u32| {
+                            if let Some(item) = rows_act.get(*row as usize) {
+                                selected_table_id.set(Some(item.id.clone()));
+                            }
+                        });
+
+                    let detail_panel = dynamic(move || {
+                        let Some(sel_id) = selected_table_id.get() else {
+                            return view();
+                        };
+                        let Some(item) = rows_detail.iter().find(|it| it.id == sel_id) else {
+                            return view();
+                        };
+                        let (actor_name, _, _) = resolve_actor_display(store, item);
+                        let meta = parse_meta(item);
+                        let target_subject = resolve_target_subject(store, item, &meta, &ch_detail);
+                        let change_summary = extract_change_summary(store, item, &meta);
+                        let summary_copy = format_audit_summary_copy(store, item, &actor_name);
+                        view().test_id("audit-table-detail-panel").w_full().child(
+                            build_expanded_detail_card(
+                                store,
+                                item,
+                                change_summary.as_deref(),
+                                target_subject.as_deref(),
+                                summary_copy,
+                                false,
+                                touch,
+                                vp,
+                            ),
+                        )
+                    });
+
+                    body = body.child(view().w_full().child(dt_el)).child(detail_panel);
+
+                    if has_more {
+                        body = body.child(view().w_full().pt(px(4.0)).items_center().child(
+                            oarchat_action_button(
+                                "audit-load-more-btn",
+                                None,
+                                store.t("auditLoadMore"),
+                                BVar::Secondary,
+                                ViewportProfile {
+                                    is_touch: touch,
+                                    ..vp
+                                },
+                                !loading,
+                                loading,
+                                false,
+                                move || live_api::fetch_more_audit_logs(store),
+                            ),
+                        ));
+                    }
+                    return body;
+                }
 
                 // Group by local calendar day preserving descending order
                 let mut groups: Vec<(String, Vec<AuditLogItem>)> = Vec::new();

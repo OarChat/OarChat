@@ -1857,6 +1857,8 @@ define_client_store! {
         pub recently_deleted_message_ids: Stored<FifoSet<Uuid>> = stored(FifoSet::new(256)),
         pub parsed_markdown_cache: PerKeyLru<(u64, u64), CachedMarkdownEntry> = PerKeyLru::from_lru(c.initial_md_cache),
         pub collapsed_category_ids: Signal<HashSet<Uuid>> = signal(load_persisted_collapsed_categories()),
+        pub screen_capture_protection: Signal<bool> = signal(load_persisted_screen_capture_protection()),
+        pub custom_shortcuts: Signal<CustomShortcuts> = signal(load_persisted_custom_shortcuts()),
         pub online_user_ids: Signal<HashSet<Uuid>> = c.online_user_ids_sig,
         pub qr_svg_cache: Stored<ByteBoundedLru<String, SharedString>> = stored(ByteBoundedLru::new(8, 256 * 1024)),
         pub active_channel_messages_memo: Memo<Arc<Vec<ChatMessageItem>>> = c.active_channel_messages_memo,
@@ -3845,6 +3847,85 @@ impl_store_inlines! {
         crate::live_api_ext::sync_preferences(self);
         if enabled {
             crate::live_api_ext::request_os_notification_permission(self);
+        }
+    }
+    pub fn set_screen_capture_protection(self, enabled: bool) {
+        self.screen_capture_protection.set(enabled);
+        if self.live_mode.get_untracked() {
+            persist_screen_capture_protection(enabled);
+        }
+    }
+    // Returns `true` when NSH 0.11 `WindowAttributes::capture` should be `false`
+    // (excluding the window from macOS/Windows screenshots, recordings, and screen sharing):
+    // - user enabled always-on Screen Capture Protection, OR
+    // - Notebook recovery code is currently visible on screen, OR
+    // - Notebook vault security/recovery dialogs are open, OR
+    // - user is actively viewing an unlocked single-locked confidential E2EE note.
+    pub fn is_screen_capture_blocked(self) -> bool {
+        if self.screen_capture_protection.get() {
+            return true;
+        }
+        if self.notebook.pending_recovery_code.with(Option::is_some) {
+            return true;
+        }
+        if matches!(
+            self.overlay.get(),
+            Some(ActiveOverlay::NotebookSecurity | ActiveOverlay::NotebookForgotPassword)
+        ) {
+            return true;
+        }
+        if self.rail_view.get() == RailView::Notebook
+            && let Some(nid) = self.notebook.active_note_id.get()
+            && self
+                .notebook
+                .notes
+                .with(|ns| ns.iter().any(|n| n.id == nid && n.is_locked && n.unlocked_in_session))
+        {
+            return true;
+        }
+        false
+    }
+    pub fn set_custom_shortcut(self, slot: CustomShortcutSlot, raw: &str) {
+        let normalized = raw.trim().to_ascii_lowercase();
+        let os = nsh_core::prelude::os();
+        let apple = nsh_core::prelude::apple_keys();
+        let val = if normalized.is_empty()
+            || CustomShortcuts::same_keystroke(&normalized, slot.default_binding(), apple)
+        {
+            slot.default_binding().to_string()
+        } else {
+            if !CustomShortcuts::is_valid_binding(&normalized, os, apple) {
+                return;
+            }
+            normalized
+        };
+        let next = self.custom_shortcuts.with_untracked(|cur| {
+            let mut updated = cur.clone();
+            let prev = cur.get(slot).to_string();
+            for other in [
+                CustomShortcutSlot::QuickSwitcher,
+                CustomShortcutSlot::ToggleSidebar,
+                CustomShortcutSlot::OpenSettings,
+                CustomShortcutSlot::NewChannel,
+            ] {
+                if other != slot && CustomShortcuts::same_keystroke(updated.get(other), &val, apple)
+                {
+                    updated.set(other, prev.clone());
+                }
+            }
+            updated.set(slot, val.clone());
+            updated
+        });
+        self.custom_shortcuts.set(next.clone());
+        if self.live_mode.get_untracked() {
+            persist_custom_shortcuts(&next);
+        }
+    }
+    pub fn reset_custom_shortcuts(self) {
+        let def = CustomShortcuts::default();
+        self.custom_shortcuts.set(def.clone());
+        if self.live_mode.get_untracked() {
+            persist_custom_shortcuts(&def);
         }
     }
     pub fn refresh_notification_permission(self) {
@@ -11238,6 +11319,161 @@ compact_items! {
     pub fn persist_collapsed_categories(ids: &HashSet<Uuid>) {
         let list: Vec<Uuid> = ids.iter().copied().collect();
         if let Ok(json) = serde_json::to_string(&list) { let _ = nsh_core::storage::Storage::set_item("oarchat.pref.collapsed_categories", &json); }
+    }
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CustomShortcutSlot {
+        QuickSwitcher,
+        ToggleSidebar,
+        OpenSettings,
+        NewChannel,
+    }
+    impl CustomShortcutSlot {
+        pub const fn default_binding(self) -> &'static str {
+            match self {
+                Self::QuickSwitcher => "mod+k",
+                Self::ToggleSidebar => "mod+\\",
+                Self::OpenSettings => "mod+,",
+                Self::NewChannel => "mod+n",
+            }
+        }
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct CustomShortcuts {
+        pub quick_switcher: String,
+        pub toggle_sidebar: String,
+        pub open_settings: String,
+        pub new_channel: String,
+    }
+    impl Default for CustomShortcuts {
+        fn default() -> Self {
+            Self {
+                quick_switcher: CustomShortcutSlot::QuickSwitcher.default_binding().to_string(),
+                toggle_sidebar: CustomShortcutSlot::ToggleSidebar.default_binding().to_string(),
+                open_settings: CustomShortcutSlot::OpenSettings.default_binding().to_string(),
+                new_channel: CustomShortcutSlot::NewChannel.default_binding().to_string(),
+            }
+        }
+    }
+    impl CustomShortcuts {
+        pub fn get(&self, slot: CustomShortcutSlot) -> &str {
+            match slot {
+                CustomShortcutSlot::QuickSwitcher => &self.quick_switcher,
+                CustomShortcutSlot::ToggleSidebar => &self.toggle_sidebar,
+                CustomShortcutSlot::OpenSettings => &self.open_settings,
+                CustomShortcutSlot::NewChannel => &self.new_channel,
+            }
+        }
+        pub fn set(&mut self, slot: CustomShortcutSlot, value: String) {
+            match slot {
+                CustomShortcutSlot::QuickSwitcher => self.quick_switcher = value,
+                CustomShortcutSlot::ToggleSidebar => self.toggle_sidebar = value,
+                CustomShortcutSlot::OpenSettings => self.open_settings = value,
+                CustomShortcutSlot::NewChannel => self.new_channel = value,
+            }
+        }
+        pub fn is_customized(&self) -> bool {
+            let apple = nsh_core::prelude::try_apple_keys().unwrap_or(cfg!(target_os = "macos"));
+            [
+                CustomShortcutSlot::QuickSwitcher,
+                CustomShortcutSlot::ToggleSidebar,
+                CustomShortcutSlot::OpenSettings,
+                CustomShortcutSlot::NewChannel,
+            ]
+            .into_iter()
+            .any(|slot| !Self::same_keystroke(self.get(slot), slot.default_binding(), apple))
+        }
+        /// Returns whether two shortcut strings parse to the same `Keystroke` on `apple`.
+        pub fn same_keystroke(a: &str, b: &str, apple: bool) -> bool {
+            let pa = nsh_core::keymap::Keystroke::parse_with(a.trim(), apple).ok();
+            let pb = nsh_core::keymap::Keystroke::parse_with(b.trim(), apple).ok();
+            pa.is_some() && pa == pb
+        }
+        /// Returns whether `raw` parses as a valid, non-OS-reserved global shortcut on `(os, apple)`.
+        /// Requires a shortcut modifier (`Cmd` / `Ctrl` / `Alt`) or a function key (`F1`-`F24`) so
+        /// bare typing keys can never hijack text input or navigation, rejects standard text-editing
+        /// keystrokes (`edits_text()`), ensures `desktop::Shortcut::parse` accepts the binding (so
+        /// native menu items never panic), and rejects collisions with fixed built-in app shortcuts.
+        pub fn is_valid_binding(raw: &str, os: nsh_core::platform::Os, apple: bool) -> bool {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return false;
+            }
+            let Ok(ks) = nsh_core::keymap::Keystroke::parse_with(trimmed, apple) else {
+                return false;
+            };
+            if nsh_core::desktop::Shortcut::parse(trimmed, apple).is_err()
+                || nsh_core::desktop::Shortcut::parse(trimmed, cfg!(target_os = "macos")).is_err()
+            {
+                return false;
+            }
+            if ks.reserved(os).is_some() || ks.edits_text() {
+                return false;
+            }
+            if !ks.modifiers.holds_shortcut() && !matches!(ks.key, nsh_core::keymap::Key::F(_)) {
+                return false;
+            }
+            const FIXED_APP_BINDINGS: &[&str] = &[
+                "cmd+u",
+                "ctrl+u",
+                "mod+w",
+                "mod+b",
+                "mod+i",
+                "mod+e",
+                "mod+shift+u",
+                "mod+shift+z",
+                "mod+1",
+                "mod+2",
+                "mod+3",
+                "mod+4",
+                "mod+5",
+                "mod+6",
+                "mod+7",
+                "mod+shift+l",
+                "mod+shift+d",
+                "mod+shift+n",
+            ];
+            if FIXED_APP_BINDINGS.iter().any(|fixed| {
+                nsh_core::keymap::Keystroke::parse_with(fixed, apple).ok() == Some(ks)
+            }) {
+                return false;
+            }
+            true
+        }
+        /// Returns the validated binding for `slot` (falling back to the slot's default if invalid/reserved),
+        /// suitable for native desktop menu item `.shortcut(...)` display & interception.
+        pub fn effective_binding(
+            &self,
+            slot: CustomShortcutSlot,
+            os: nsh_core::platform::Os,
+            apple: bool,
+        ) -> String {
+            let raw = self.get(slot).trim();
+            if Self::is_valid_binding(raw, os, apple) {
+                raw.to_string()
+            } else {
+                slot.default_binding().to_string()
+            }
+        }
+    }
+    fn load_persisted_screen_capture_protection() -> bool {
+        nsh_core::storage::Storage::get_item("oarchat.pref.screen_capture_protection.v1")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    }
+    fn persist_screen_capture_protection(enabled: bool) {
+        let _ = nsh_core::storage::Storage::set_item(
+            "oarchat.pref.screen_capture_protection.v1",
+            if enabled { "1" } else { "0" },
+        );
+    }
+    fn load_persisted_custom_shortcuts() -> CustomShortcuts {
+        nsh_core::storage::Storage::get_item("oarchat.pref.custom_shortcuts.v1")
+            .and_then(|raw| serde_json::from_str::<CustomShortcuts>(&raw).ok())
+            .unwrap_or_default()
+    }
+    fn persist_custom_shortcuts(sc: &CustomShortcuts) {
+        if let Ok(json) = serde_json::to_string(sc) {
+            let _ = nsh_core::storage::Storage::set_item("oarchat.pref.custom_shortcuts.v1", &json);
+        }
     }
     const EMOJI_MEMORY_KEY_PREFIX: &str = "oarchat.pref.emoji_memory.";
     const EMOJI_MEMORY_LOCAL_KEY: &str = "oarchat.pref.emoji_memory.local";

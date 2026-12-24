@@ -3493,9 +3493,38 @@ fn privacy_section(store: ClientStore) -> View {
         None,
     );
 
+    let mut visibility_rows = vec![r_online, r_typing, r_read];
+    // `WindowAttributes::capture = Some(false)` is supported on native macOS and Windows
+    // desktop windows (Linux/GTK does not implement window capture protection);
+    // omit on Linux, Web, and mobile so users never see an inert switch.
+    if !cfg!(target_arch = "wasm32")
+        && matches!(
+            nsh_core::prelude::os(),
+            nsh_core::platform::Os::MacOs | nsh_core::platform::Os::Windows
+        )
+    {
+        let r_capture = notif_settings_row(
+            "privacy-screen-capture-row",
+            store.tr("settingsPrivacyScreenCaptureTitle"),
+            Some(store.tr("settingsPrivacyScreenCaptureBody")),
+            oarchat_switch_visual(
+                "privacy-screen-capture-switch",
+                store.screen_capture_protection,
+            ),
+            narrow_row,
+            Some(Box::new(move || {
+                store.trigger_haptic(nsh_core::Haptic::Selection);
+                let next = !store.screen_capture_protection.get_untracked();
+                store.set_screen_capture_protection(next);
+            })),
+        )
+        .role(AccessibilityRole::Switch);
+        visibility_rows.push(r_capture);
+    }
+
     let visibility_card = notif_group_card(
         Some(store.t("settingsPrivacyVisibilityTitle")),
-        vec![r_online, r_typing, r_read],
+        visibility_rows,
         narrow_row,
     );
 
@@ -5310,23 +5339,90 @@ fn shortcuts_section(store: ClientStore) -> View {
         )
     };
 
+    let mk_recorder =
+        |rec_id: &str, title_key: &'static str, slot: crate::state::CustomShortcutSlot| -> View {
+            let lbl = store.tr(title_key);
+            let ph = store.tr("settingsKeyboardRecordPlaceholder");
+            let rec = nsh_base::shortcut_input()
+                .test_id(rec_id)
+                .min_w(px(96.0))
+                .min_h(px(28.0))
+                .px(px(10.0))
+                .py(px(4.0))
+                .rounded(px(R::SM))
+                .bg(P::well())
+                .border_1()
+                .border_color(P::line_strong())
+                .focus(|s| s.border_color(P::accent()).bg(P::surface()))
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(P::ink())
+                .items_center()
+                .justify_center()
+                .placeholder(ph)
+                .accessibility_label(lbl)
+                .value(move || {
+                    Some(SharedString::from(
+                        store.custom_shortcuts.with(|sc| sc.get(slot).to_string()),
+                    ))
+                })
+                .on_change(move |val: &SharedString| {
+                    store.trigger_haptic(nsh_core::Haptic::Selection);
+                    store.set_custom_shortcut(slot, val.as_ref());
+                });
+            view().child(rec)
+        };
+
     let nav_card = notif_group_card(
         Some(store.t("settingsKeyboardGroupNavigation")),
         vec![
-            mk_row(
+            notif_settings_row(
                 "shortcut-quick-switcher",
-                "settingsKeyboardQuickSwitcher",
-                &[mod_key, "K"],
+                store.tr("settingsKeyboardQuickSwitcher"),
+                None,
+                mk_recorder(
+                    "shortcut-recorder-quick-switcher",
+                    "settingsKeyboardQuickSwitcher",
+                    crate::state::CustomShortcutSlot::QuickSwitcher,
+                ),
+                narrow_row,
+                None,
             ),
-            mk_row(
+            notif_settings_row(
                 "shortcut-toggle-sidebar",
-                "shortcutToggleSidebar",
-                &[mod_key, "\\"],
+                store.tr("shortcutToggleSidebar"),
+                None,
+                mk_recorder(
+                    "shortcut-recorder-toggle-sidebar",
+                    "shortcutToggleSidebar",
+                    crate::state::CustomShortcutSlot::ToggleSidebar,
+                ),
+                narrow_row,
+                None,
             ),
-            mk_row(
+            notif_settings_row(
                 "shortcut-open-settings",
-                "settingsKeyboardOpenSettings",
-                &[mod_key, ","],
+                store.tr("settingsKeyboardOpenSettings"),
+                None,
+                mk_recorder(
+                    "shortcut-recorder-open-settings",
+                    "settingsKeyboardOpenSettings",
+                    crate::state::CustomShortcutSlot::OpenSettings,
+                ),
+                narrow_row,
+                None,
+            ),
+            notif_settings_row(
+                "shortcut-new-channel",
+                store.tr("settingsKeyboardNewChannel"),
+                None,
+                mk_recorder(
+                    "shortcut-recorder-new-channel",
+                    "settingsKeyboardNewChannel",
+                    crate::state::CustomShortcutSlot::NewChannel,
+                ),
+                narrow_row,
+                None,
             ),
             mk_row(
                 "shortcut-close-overlay",
@@ -5336,6 +5432,32 @@ fn shortcuts_section(store: ClientStore) -> View {
         ],
         narrow_row,
     );
+
+    let reset_bar = ui_row(8.0)
+        .w_full()
+        .flex_wrap()
+        .justify_between()
+        .items_center()
+        .child(
+            tc(store.tr("settingsKeyboardCustomHint"), 12.0, P::ink3())
+                .flex_1()
+                .min_w(px(0.0)),
+        )
+        .child(when(
+            move || store.custom_shortcuts.with(|sc| sc.is_customized()),
+            move || {
+                oarchat_button(
+                    "shortcut-reset-defaults",
+                    store.tr("settingsKeyboardResetDefaults"),
+                    BVar::Secondary,
+                    vp,
+                    move || {
+                        store.trigger_haptic(nsh_core::Haptic::Selection);
+                        store.reset_custom_shortcuts();
+                    },
+                )
+            },
+        ));
 
     let send_mod_keys: [&'static str; 2] = [mod_key, "Enter"];
     let send_keys: &[&'static str] = if enter { &["Enter"] } else { &send_mod_keys };
@@ -5382,6 +5504,7 @@ fn shortcuts_section(store: ClientStore) -> View {
 
     ui_col(if narrow_row { 18.0 } else { 20.0 })
         .w_full()
+        .child(reset_bar)
         .child(nav_card)
         .child(msg_card)
         .child(fmt_card)

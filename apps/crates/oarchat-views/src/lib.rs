@@ -9589,8 +9589,17 @@ mod tests {
             );
             prev_y = b.origin.y.0;
         }
+        for rid in [
+            "shortcut-recorder-quick-switcher",
+            "shortcut-recorder-toggle-sidebar",
+            "shortcut-recorder-open-settings",
+            "shortcut-recorder-new-channel",
+        ] {
+            app.wait_for(&format!("id:{rid}"))
+                .unwrap_or_else(|e| panic!("custom ShortcutInput `{rid}` missing: {e}"));
+        }
         for keycap in [
-            "⌘", "K", "\\", ",", "Esc", "Enter", "Shift", "/", "B", "I", "E", "U",
+            "⌘K", "⌘\\", "⌘,", "⌘N", "Esc", "Enter", "Shift", "/", "B", "I", "E", "U",
         ] {
             app.wait_for(keycap)
                 .unwrap_or_else(|e| panic!("macOS keycap `{keycap}` missing: {e}"));
@@ -9600,10 +9609,15 @@ mod tests {
             "shortcut reference rows must be non-interactive"
         );
 
-        let cmd_count_before = app.screen().texts().iter().filter(|t| **t == "⌘").count();
+        let cmd_count_before = app
+            .screen()
+            .texts()
+            .iter()
+            .filter(|t| t.contains('⌘'))
+            .count();
         assert_eq!(
-            cmd_count_before, 7,
-            "with Enter send key, macOS Shortcuts must show 7 ⌘ keycaps (K, backslash, comma, B, I, E, Shift+U)"
+            cmd_count_before, 8,
+            "with Enter send key, macOS Shortcuts must show 8 ⌘ entries (4 ShortcutInput global bindings + B, I, E, Shift+U)"
         );
 
         // Changing Send key to modEnter dynamically updates the Send message shortcut row
@@ -9617,10 +9631,15 @@ mod tests {
             .expect("return to Shortcuts");
         app.wait_for("id:shortcut-send-message")
             .expect("Send message shortcut row visible after modEnter switch");
-        let cmd_count_after = app.screen().texts().iter().filter(|t| **t == "⌘").count();
+        let cmd_count_after = app
+            .screen()
+            .texts()
+            .iter()
+            .filter(|t| t.contains('⌘'))
+            .count();
         assert_eq!(
-            cmd_count_after, 8,
-            "with modEnter send key, macOS Shortcuts must show 8 ⌘ keycaps (adding ⌘ Enter)"
+            cmd_count_after, 9,
+            "with modEnter send key, macOS Shortcuts must show 9 ⌘ entries (adding ⌘ Enter)"
         );
 
         // 3. Desktop Windows 1280x860: keycaps show `Ctrl` instead of `⌘`
@@ -31179,10 +31198,29 @@ mod tests {
             .expect("pill and unread count cleared after send");
 
         // 4. Scroll far up to top, edit an OLD message: MUST NOT yank to bottom!
-        app.scroll("id:message-stream-list", Points(-6000.0))
-            .expect("scroll up to top");
-        app.wait_for(&row_sel(msg_id(ch_a, 1)))
+        // Under NSH 0.11+, `Headless::scroll` shifts its drag target along with any
+        // `ScrollBy` anchor adjustments as newly materialized upper rows measure taller
+        // than `estimated_item_size`, so reaching offset 0 from the bottom may take a
+        // follow-up drag once upper rows have materialized.
+        let old_row = row_sel(msg_id(ch_a, 1));
+        for _ in 0..4 {
+            let _ = app.scroll("id:message-stream-list", Points(-6000.0));
+            if let (Ok(Some(list_b)), Ok(Some(row_b))) = (
+                app.screen().layout("id:message-stream-list"),
+                app.screen().layout(&old_row),
+            ) && row_b.bounds.origin.y.0 >= list_b.bounds.origin.y.0 - 4.0
+            {
+                break;
+            }
+        }
+        app.wait_for(&old_row)
             .expect("old message #1 visible at top");
+        assert_row_in_viewport(
+            &app,
+            "id:message-stream-list",
+            &old_row,
+            "old message #1 visible at top before edit",
+        );
         app.press("id:sa-edit-old")
             .expect("edit old message while scrolled up");
         // Inline edited indicator attaches as an inline View (U+FFFC in raw Text, stripped by
@@ -43689,6 +43727,391 @@ mod tests {
                 .any(|t| t.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))),
             "English mobile upload surface must contain zero CJK characters: {m_texts:?}"
         );
+    }
+
+    #[test]
+    fn phase2_nsh011_privacy_capture_guard_shortcuts_math_and_audit_data_table() {
+        // 1. Privacy screen-capture protection + CustomShortcuts state invariants + Audit DataTable + Math
+        #[component]
+        fn Phase2DesktopFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            store.viewport.set(ViewportProfile {
+                width: 1280.0,
+                is_touch: false,
+                text_scale: 1.0,
+                reduce_motion: false,
+                ..Default::default()
+            });
+            store.locale.set(Locale::En);
+            let ch_id = store.channels.with_untracked(|c| c[0].id);
+            store.select_channel(ch_id);
+
+            // Seed a message containing both block and inline LaTeX math for `nsh-base/math` (`ratex`).
+            let math_mid = uuid::Uuid::from_u128(0x9901);
+            store.messages.set(vec![crate::state::ChatMessageItem {
+                id: math_mid,
+                client_key: None,
+                channel_id: ch_id,
+                seq: 1,
+                parent_id: None,
+                sender_id: None,
+                sender_name: "Ada".into(),
+                sender_avatar_url: None,
+                sender_title: None,
+                is_webhook: false,
+                reply_to: None,
+                body: "Energy: $E = mc^2$\n\n$$\n\\sum_{i=1}^{n} i = \\frac{n(n+1)}{2}\n$$".into(),
+                created_at: chrono::Utc::now(),
+                date_group: "Today".into(),
+                reply_count: 0,
+                pinned: false,
+                saved: false,
+                edited: false,
+                edited_at: None,
+                pending_outbox: false,
+                reactions: vec![],
+                attachments: vec![],
+            }]);
+
+            // Seed audit logs for virtualized DataTable toggle test.
+            let _ = seed_audit_fixture_logs(store, true);
+
+            // Verify `is_screen_capture_blocked()` across all sensitive triggers:
+            assert!(
+                !store.is_screen_capture_blocked(),
+                "screen capture protection must default to false"
+            );
+            store.set_screen_capture_protection(true);
+            assert!(store.is_screen_capture_blocked());
+            store.set_screen_capture_protection(false);
+            assert!(!store.is_screen_capture_blocked());
+
+            store
+                .notebook
+                .pending_recovery_code
+                .set(Some("OAR-TEST-RECOVERY".into()));
+            assert!(
+                store.is_screen_capture_blocked(),
+                "pending notebook recovery code must automatically block screen capture"
+            );
+            store.notebook.pending_recovery_code.set(None);
+
+            store.overlay.set(Some(ActiveOverlay::NotebookSecurity));
+            assert!(
+                store.is_screen_capture_blocked(),
+                "NotebookSecurity dialog must automatically block screen capture"
+            );
+            store.overlay.set(None);
+
+            let locked_id = uuid::Uuid::from_u128(0x7701);
+            let now = chrono::Utc::now();
+            store
+                .notebook
+                .notes
+                .set(vec![crate::notebook_state::DecryptedNotebookNote {
+                    id: locked_id,
+                    workspace_id: store.active_workspace_id.get_untracked(),
+                    owner_id: store.current_user_id.get_untracked().unwrap_or_default(),
+                    scope: "private".into(),
+                    channel_id: None,
+                    archived_channel_id: None,
+                    folder_id: None,
+                    is_pinned: false,
+                    is_starred: false,
+                    is_locked: true,
+                    unlocked_in_session: false,
+                    key_epoch: 1,
+                    version: 1,
+                    trashed_at: None,
+                    created_at: now,
+                    updated_at: now,
+                    member_count: 1,
+                    payload: oarchat_core::NotePlaintextPayload::default(),
+                    dek: None,
+                }]);
+            store.notebook.active_note_id.set(Some(locked_id));
+            store.rail_view.set(crate::state::RailView::Notebook);
+            assert!(
+                !store.is_screen_capture_blocked(),
+                "still-locked hidden note does not expose plaintext"
+            );
+            store.notebook.notes.update(|ns| {
+                ns[0].unlocked_in_session = true;
+            });
+            assert!(
+                store.is_screen_capture_blocked(),
+                "active unlocked single-locked E2EE note must automatically block screen capture"
+            );
+            store.rail_view.set(crate::state::RailView::Home);
+            assert!(!store.is_screen_capture_blocked());
+
+            // Verify CustomShortcuts customization, OS-reserved rejection, duplicate swap, and reset
+            assert!(!store.custom_shortcuts.with_untracked(|s| s.is_customized()));
+            store.set_custom_shortcut(crate::state::CustomShortcutSlot::QuickSwitcher, "mod+p");
+            assert!(store.custom_shortcuts.with_untracked(|s| s.is_customized()));
+            assert_eq!(
+                store
+                    .custom_shortcuts
+                    .with_untracked(|s| s.quick_switcher.clone()),
+                "mod+p"
+            );
+            // OS-reserved shortcut (`cmd+q` on macOS) must be rejected without corrupting UI state
+            store.set_custom_shortcut(crate::state::CustomShortcutSlot::QuickSwitcher, "cmd+q");
+            assert_eq!(
+                store
+                    .custom_shortcuts
+                    .with_untracked(|s| s.quick_switcher.clone()),
+                "mod+p",
+                "OS-reserved cmd+q must be rejected"
+            );
+            // Bare typing keys, standard text-editing shortcuts, and fixed built-in shortcuts must be rejected
+            for bad in [
+                "a",
+                "cmd+c",
+                "cmd+v",
+                "cmd+x",
+                "cmd+a",
+                "cmd+z",
+                "cmd+y",
+                "mod+shift+z",
+                "mod+w",
+                "mod+b",
+                "mod+i",
+                "mod+e",
+                "mod+shift+u",
+                "cmd+u",
+                "ctrl+u",
+                "mod+u",
+                "mod+1",
+                "cmd+invalidkey",
+            ] {
+                store.set_custom_shortcut(crate::state::CustomShortcutSlot::QuickSwitcher, bad);
+                assert_eq!(
+                    store
+                        .custom_shortcuts
+                        .with_untracked(|s| s.quick_switcher.clone()),
+                    "mod+p",
+                    "shortcut {bad:?} must be rejected"
+                );
+            }
+            // Dirty persisted shortcut must safely fall back via effective_binding so MenuItem::shortcut never panics
+            let dirty = crate::state::CustomShortcuts {
+                quick_switcher: "cmd+notarealkey".to_string(),
+                ..Default::default()
+            };
+            assert_eq!(
+                dirty.effective_binding(
+                    crate::state::CustomShortcutSlot::QuickSwitcher,
+                    nsh_core::platform::Os::MacOs,
+                    true,
+                ),
+                "mod+k"
+            );
+            // Concrete macOS `cmd+n` must detect collision with portable default `mod+n` and swap cleanly!
+            store.set_custom_shortcut(crate::state::CustomShortcutSlot::QuickSwitcher, "cmd+n");
+            assert_eq!(
+                store
+                    .custom_shortcuts
+                    .with_untracked(|s| (s.quick_switcher.clone(), s.new_channel.clone())),
+                ("cmd+n".to_string(), "mod+p".to_string()),
+                "concrete cmd+n must detect & swap with portable mod+n"
+            );
+            store.reset_custom_shortcuts();
+            assert!(!store.custom_shortcuts.with_untracked(|s| s.is_customized()));
+
+            let tab = signal("audit");
+            let probe = dynamic(move || {
+                let cap = store.is_screen_capture_blocked();
+                text(format!("p2:cap={cap}"))
+            });
+            view()
+                .size_full()
+                .flex_col()
+                .child(
+                    oarchat_ui::ui_row(8.0)
+                        .child(
+                            oarchat_ui::ui_pressable("p2-tab-audit", move || tab.set("audit"))
+                                .child(text("tab-audit")),
+                        )
+                        .child(
+                            oarchat_ui::ui_pressable("p2-tab-privacy", move || tab.set("privacy"))
+                                .child(text("tab-privacy")),
+                        )
+                        .child(
+                            oarchat_ui::ui_pressable("p2-tab-math", move || tab.set("math"))
+                                .child(text("tab-math")),
+                        ),
+                )
+                .child(view().flex_1().min_h(px(0.0)).w_full().child(dynamic(
+                    move || match tab.get() {
+                        "privacy" => {
+                            store.settings_section.set(SettingsSection::Privacy);
+                            settings::settings_view(store)
+                        }
+                        "math" => message_stream(store),
+                        _ => audit_view::audit_section(store),
+                    },
+                )))
+                .child(probe)
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<Phase2DesktopFixture>());
+        cfg.environment.os = nsh_core::platform::Os::MacOs;
+        cfg.viewport = Size::new(Points(1280.0), Points(860.0));
+        let mut app = Headless::start(cfg).expect("start Phase2DesktopFixture");
+
+        // Audit view starts on Timeline, switches to virtualized DataTable via `audit-view-table`,
+        // verifies clicking a table row opens the detail card, and switches back.
+        app.wait_for("id:audit-desktop-timeline-card")
+            .expect("audit view defaults to Timeline");
+        app.wait_for("id:audit-view-table")
+            .expect("desktop audit table view toggle mounted");
+        app.press("id:audit-view-table")
+            .expect("switch audit view to DataTable");
+        app.wait_for("id:audit-desktop-data-table")
+            .expect("virtualized nsh_base::DataTable mounted");
+        let dt_bounds = app
+            .screen()
+            .layout("id:audit-desktop-data-table")
+            .unwrap()
+            .expect("DataTable layout bounds")
+            .bounds;
+        assert!(
+            dt_bounds.size.width.0 > 400.0 && dt_bounds.size.height.0 >= 150.0,
+            "Audit DataTable must have non-collapsed layout bounds, got {dt_bounds:?}"
+        );
+        // Click first data row text directly to verify `on_row_press` opens detail panel.
+        app.press("text:Taylor Chen · Member → Admin")
+            .expect("click first DataTable row");
+        app.wait_for("id:audit-table-detail-panel")
+            .expect("clicking Audit DataTable row must open detail inspector panel");
+        app.press("id:audit-view-timeline")
+            .expect("switch audit view back to Timeline");
+        app.wait_for("id:audit-desktop-timeline-card")
+            .expect("audit Timeline restored");
+
+        // Privacy screen-capture switch toggles reactive `is_screen_capture_blocked()`
+        app.press("id:p2-tab-privacy").expect("open privacy tab");
+        app.wait_for("id:privacy-screen-capture-switch")
+            .expect("screen capture privacy switch mounted");
+        app.wait_for("text:p2:cap=false")
+            .expect("initial cap=false");
+        app.press("id:privacy-screen-capture-switch")
+            .expect("enable screen capture protection");
+        app.wait_for("text:p2:cap=true")
+            .expect("enabling privacy toggle updates is_screen_capture_blocked()");
+
+        // Native pure-Rust LaTeX math (ratex via nsh-base/math) renders inline & block formulas with real non-zero geometry
+        app.press("id:p2-tab-math").expect("open math stream tab");
+        app.wait_for("id:md-inline-math")
+            .expect("inline LaTeX math rendered via nsh-base/math");
+        app.wait_for("id:md-math-block-00000000-0000-0000-0000-000000009901-0")
+            .expect("display LaTeX math block rendered via nsh-base/math");
+        let inl_b = app
+            .screen()
+            .layout("id:md-inline-math")
+            .unwrap()
+            .expect("inline math layout")
+            .bounds;
+        let blk_b = app
+            .screen()
+            .layout("id:md-math-block-00000000-0000-0000-0000-000000009901-0")
+            .unwrap()
+            .expect("block math layout")
+            .bounds;
+        assert!(
+            inl_b.size.width.0 > 12.0 && inl_b.size.width.0 < 300.0 && inl_b.size.height.0 > 12.0,
+            "inline LaTeX math must lay out as compact non-zero inline pill, got {inl_b:?}"
+        );
+        assert!(
+            blk_b.size.width.0 > 60.0 && blk_b.size.height.0 > 24.0,
+            "block LaTeX math must lay out with real formula height, got {blk_b:?}"
+        );
+
+        // On mobile (iOS), desktop-only WindowAttributes::capture switch must NOT be rendered (no inert toggle).
+        #[component]
+        fn Phase2MobilePrivacyFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            store.viewport.set(ViewportProfile {
+                width: 390.0,
+                is_touch: true,
+                text_scale: 1.0,
+                reduce_motion: false,
+                ..Default::default()
+            });
+            store.locale.set(Locale::En);
+            store.settings_section.set(SettingsSection::Privacy);
+            store.mobile_settings_detail_open.set(true);
+            settings::settings_view(store)
+        }
+        let mut m_cfg = EngineConfig::new(windowed_root::<Phase2MobilePrivacyFixture>());
+        m_cfg.environment.os = nsh_core::platform::Os::Ios;
+        m_cfg.viewport = Size::new(Points(390.0), Points(844.0));
+        let mut mapp = Headless::start(m_cfg).expect("start Phase2MobilePrivacyFixture");
+        mapp.wait_for("id:privacy-online-switch")
+            .expect("mobile privacy online switch mounted");
+        assert!(
+            mapp.screen()
+                .layout("id:privacy-screen-capture-switch")
+                .unwrap()
+                .is_none(),
+            "desktop-only screen capture switch must not render on mobile"
+        );
+
+        // On Linux desktop, WindowAttributes::capture is unsupported by NSH 0.11 GTK host,
+        // so the macOS/Windows-only screen capture switch must NOT be rendered.
+        #[component]
+        fn Phase2LinuxPrivacyFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            store.viewport.set(ViewportProfile {
+                width: 1280.0,
+                is_touch: false,
+                text_scale: 1.0,
+                reduce_motion: false,
+                ..Default::default()
+            });
+            store.locale.set(Locale::En);
+            store.settings_section.set(SettingsSection::Privacy);
+            settings::settings_view(store)
+        }
+        let mut l_cfg = EngineConfig::new(windowed_root::<Phase2LinuxPrivacyFixture>());
+        l_cfg.environment.os = nsh_core::platform::Os::Linux;
+        l_cfg.viewport = Size::new(Points(1280.0), Points(860.0));
+        let mut lapp = Headless::start(l_cfg).expect("start Phase2LinuxPrivacyFixture");
+        lapp.wait_for("id:privacy-online-switch")
+            .expect("Linux desktop privacy online switch mounted");
+        assert!(
+            lapp.screen()
+                .layout("id:privacy-screen-capture-switch")
+                .unwrap()
+                .is_none(),
+            "macOS/Windows-only screen capture switch must not render on Linux desktop"
+        );
+
+        // Verify MediaSession metadata formatting: channels use `#name`, DMs omit `#`,
+        // and screen-capture privacy protection redacts filename and channel/DM names.
+        let ch_meta = panels::build_overlay_media_metadata(
+            "demo.mp4",
+            Some(("engineering", "public")),
+            false,
+        );
+        assert_eq!(ch_meta.title, "demo.mp4");
+        assert_eq!(ch_meta.artist.as_deref(), Some("#engineering"));
+        assert_eq!(ch_meta.album.as_deref(), Some("OarChat"));
+
+        let dm_meta =
+            panels::build_overlay_media_metadata("voice.m4a", Some(("Alice", "dm")), false);
+        assert_eq!(dm_meta.title, "voice.m4a");
+        assert_eq!(dm_meta.artist.as_deref(), Some("Alice"));
+
+        let priv_meta = panels::build_overlay_media_metadata(
+            "secret-board-meeting.mp4",
+            Some(("Alice", "dm")),
+            true,
+        );
+        assert_eq!(priv_meta.title, "OarChat");
+        assert!(priv_meta.artist.is_none());
+        assert!(priv_meta.album.is_none());
     }
 }
 

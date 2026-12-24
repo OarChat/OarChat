@@ -11,8 +11,8 @@ homepage.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-nsh-base = { version = "=0.10.1", default-features = false }
-nsh-core = { version = "=0.10.1" }
+nsh-base = { version = "=0.11.0", default-features = false }
+nsh-core = { version = "=0.11.0" }
 oarchat-protocol = { path = "../../crates/oarchat-protocol" }
 oarchat-theme = { path = "../crates/oarchat-theme" }
 oarchat-ui = { path = "../crates/oarchat-ui", default-features = false }
@@ -24,5 +24,5 @@ wasm-bindgen = "0.2"
 web-sys = { version = "0.3", features = ["Event", "EventTarget", "History", "Location", "Window"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-nsh-engine = { version = "=0.10.1", default-features = false }
-nsh-testing = { version = "=0.10.1", default-features = false }
+nsh-engine = { version = "=0.11.0", default-features = false }
+nsh-testing = { version = "=0.11.0", default-features = false }

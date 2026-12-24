@@ -23,7 +23,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  NSH_VERSION: '0.10.1'
+  NSH_VERSION: '0.11.0'
   RUST_TOOLCHAIN: '1.99.1'
   CARGO_TERM_COLOR: always
 
@@ -135,16 +135,18 @@ jobs:
           ARGS+=(--keystore "${KEYSTORE_FILE}" --key-alias "${ANDROID_KEY_ALIAS}")
 
           nsh package "${ARGS[@]}" .
-          shopt -s nullglob
-          APKS=("${OUT_DIR}"/*.apk)
-          if [ "${#APKS[@]}" -ne 1 ]; then
-            echo "::error::Expected 1 APK in ${OUT_DIR}, found ${#APKS[@]}"
+          # NSH 0.11+ emits the primary multi-ABI APK (`OarChat.apk`) alongside per-ABI
+          # updater copies (`OarChat-<ver>-android-<arch>.apk`) when `updater` is configured.
+          PRIMARY_APK="${OUT_DIR}/OarChat.apk"
+          if [ ! -s "${PRIMARY_APK}" ]; then
+            echo "::error::Expected primary packaged APK at ${PRIMARY_APK}"
             ls -la "${OUT_DIR}"
             exit 1
           fi
+          rm -f "${OUT_DIR}"/OarChat-*-android-*.apk
           APK_NAME="OarChat-${RELEASE_TAG}-android.apk"
           APK_PATH="${OUT_DIR}/${APK_NAME}"
-          mv "${APKS[0]}" "${APK_PATH}"
+          mv "${PRIMARY_APK}" "${APK_PATH}"
 
           # Generate and Ed25519-sign android-latest.json + android-latest.json.sig
           # using the exact nsh-updater manifest framing ("nsh-updater-manifest\0" + bytes).
@@ -155,14 +157,20 @@ jobs:
           python3 - "${RELEASE_VERSION}" "${APK_URL}" "${APK_SHA256}" "${APK_SIZE}" "${OUT_DIR}/android-latest.json" "${PRIV_DER}" "${PUB_DER}" "${FRAMED_BIN}" <<'PY'
           import base64, json, os, sys
           ver, url, sha, size_s, manifest_path, priv_der, pub_der, framed_bin = sys.argv[1:9]
+          apk_entry = {
+              "url": url,
+              "sha256": sha,
+              "size": int(size_s),
+          }
+          # Publish NSH 0.11.0 ABI-aware platform keys (`android-aarch64`, `android-arm`)
+          # alongside the universal `"android"` entry so both `nsh-updater` 0.11+ direct-APK
+          # ABI lookups and legacy universal fallbacks resolve to the verified signed APK.
           manifest_obj = {
               "version": ver,
               "platforms": {
-                  "android": {
-                      "url": url,
-                      "sha256": sha,
-                      "size": int(size_s),
-                  }
+                  "android": apk_entry,
+                  "android-aarch64": dict(apk_entry),
+                  "android-arm": dict(apk_entry),
               },
           }
           manifest_bytes = (json.dumps(manifest_obj, indent=2) + "\n").encode("utf-8")

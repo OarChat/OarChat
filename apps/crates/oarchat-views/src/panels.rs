@@ -1114,7 +1114,7 @@ fn render_thread_msg_card(
         s, stable_key, touch,
     ));
     if !m.attachments.is_empty() {
-        col = col.child(att::render_message_attachments_with_origin(
+        col = col.child(att::render_message_attachments_in_panel(
             s,
             &m.attachments,
             touch,
@@ -6297,7 +6297,10 @@ fn render_command_palette_inner(s: S, mob: bool, data_m: Pm, vis_m: Vm) -> View 
             _ => {}
         }
     };
-    let sinp = input().element_ref(&iref).test_id("cmd-palette-input");
+    let sinp = input()
+        .element_ref(&iref)
+        .test_id("cmd-palette-input")
+        .auto_correct(false);
     let sinp = sinp.cursor(Cursor::Text).flex_1().min_w(px(0.0));
     let sinp = sinp.h(px([28.0, 40.0][t])).bg(P::transparent());
     let sinp = sinp.value(move || s.command_query.get());
@@ -7885,6 +7888,7 @@ fn overlay_image_lightbox(
     let has_msrc = computed(move || msrc.with(Option::is_some));
     let ci_err = cur_item_untracked.clone();
     let ci_retry = cur_item_untracked.clone();
+    let ci_stage_sb = cur_item.clone();
     let media_stage = dynamic(move || {
         if lb_img_err.get() {
             let ci_r = ci_retry.clone();
@@ -7936,11 +7940,19 @@ fn overlay_image_lightbox(
                 .into_element()
         } else if has_msrc.get() {
             let ci_e = ci_err.clone();
-            view()
-                .key("lb-img")
-                .w_full()
-                .h_full()
-                .center()
+            let ci_sb = ci_stage_sb.clone();
+            let mut lb_wrap = view().key("lb-img").w_full().h_full().center();
+            if !s.reduce_motion_memo.get_untracked() {
+                lb_wrap = lb_wrap
+                    .shared_bounds(move || {
+                        ci_sb()
+                            .0
+                            .map(|id| std::sync::Arc::<str>::from(format!("lightbox-img-{id}")))
+                    })
+                    .shared_scope(Some(std::sync::Arc::<str>::from("lightbox")))
+                    .shared_resize(nsh_core::SharedResize::Layout);
+            }
+            lb_wrap
                 .child(
                     image(move || msrc.get().unwrap_or_else(|| ImageSrc::from("")))
                         .w_full()
@@ -9739,6 +9751,7 @@ fn file_preview_ov(
                         input()
                             .test_id("file-preview-search-input")
                             .element_ref(&search_ref)
+                            .auto_correct(false)
                             .flex_1()
                             .h(px(28.0))
                             .text_size(px(12.5))
@@ -10423,6 +10436,32 @@ fn file_preview_ov(
         .child(card)
 }
 
+static OVERLAY_MEDIA_SESSION_GEN: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Builds `MediaMetadata` for the audio/video preview overlay.
+/// When screen-capture privacy protection is active, redacts title & channel/DM name
+/// so private filenames or DM peers never leak to the OS lock-screen Now Playing card.
+/// In normal mode, DMs omit the `#` channel prefix.
+pub(crate) fn build_overlay_media_metadata(
+    title: &str,
+    channel: Option<(&str, &str)>,
+    privacy_blocked: bool,
+) -> nsh_core::media_session::MediaMetadata {
+    use nsh_core::media_session::MediaMetadata;
+    if privacy_blocked {
+        return MediaMetadata::new("OarChat");
+    }
+    let artist = match channel {
+        Some((name, "dm")) => name.to_string(),
+        Some((name, _)) => format!("#{name}"),
+        None => "OarChat".to_string(),
+    };
+    MediaMetadata::new(title.to_string())
+        .artist(artist)
+        .album("OarChat")
+}
+
 fn overlay_video_player(
     cx: Cx,
     fid: UId,
@@ -10544,6 +10583,71 @@ fn overlay_video_player(
         }
     };
 
+    // Bind NSH 0.11 `MediaSession` (Now Playing / Control Center / Android MediaStyle /
+    // Windows SMTC / Linux MPRIS / Web MediaSession) for both audio & video overlays.
+    let media_paused = signal(false);
+    let last_progress_time: Stored<Option<f32>> = stored(None);
+    {
+        use nsh_core::media_session::{MediaSessionAction, MediaSessionPlaybackState};
+        use std::sync::atomic::Ordering;
+
+        let session_gen = OVERLAY_MEDIA_SESSION_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+        let meta_title = title.clone();
+        effect(move || {
+            if OVERLAY_MEDIA_SESSION_GEN.load(Ordering::SeqCst) != session_gen {
+                return;
+            }
+            let private = s.is_screen_capture_blocked();
+            let ch_info = s
+                .active_channel_meta_memo
+                .with(|m| m.as_ref().map(|c| (c.name.clone(), c.kind.clone())));
+            let ch_ref = ch_info
+                .as_ref()
+                .map(|(name, kind)| (name.as_str(), kind.as_str()));
+            nsh_core::prelude::set_media_metadata(Some(build_overlay_media_metadata(
+                &meta_title,
+                ch_ref,
+                private,
+            )));
+        });
+        effect(move || {
+            if OVERLAY_MEDIA_SESSION_GEN.load(Ordering::SeqCst) != session_gen {
+                return;
+            }
+            let uri = src_m.get();
+            let st = if !is_valid_av_media_uri(&uri) || playback_err.get().is_some() {
+                MediaSessionPlaybackState::None
+            } else if media_paused.get() {
+                MediaSessionPlaybackState::Paused
+            } else {
+                MediaSessionPlaybackState::Playing
+            };
+            nsh_core::prelude::set_media_playback_state(st);
+        });
+        // `set_media_action_handler` registers its own owner-scoped `ClearActionIf`
+        // cleanup keyed by its unique handler ID, so we must NOT call the unconditional
+        // `clear_media_action_handler` inside `cleanup`.
+        nsh_core::prelude::set_media_action_handler(MediaSessionAction::Play, move || {
+            media_paused.set(false);
+        });
+        nsh_core::prelude::set_media_action_handler(MediaSessionAction::Pause, move || {
+            last_progress_time.replace(None);
+            media_paused.set(true);
+        });
+        nsh_core::prelude::set_media_action_handler(MediaSessionAction::Stop, move || {
+            last_progress_time.replace(None);
+            media_paused.set(true);
+            s.video_mobile_sheet_open.set(false);
+            s.overlay.set(None);
+        });
+        nsh_core::prelude::cleanup(move || {
+            if OVERLAY_MEDIA_SESSION_GEN.load(Ordering::SeqCst) == session_gen {
+                nsh_core::prelude::set_media_playback_state(MediaSessionPlaybackState::None);
+                nsh_core::prelude::set_media_metadata(None);
+            }
+        });
+    }
+
     // Audio attachments stay in a calm, centered dedicated audio preview card.
     if aud {
         let sub = if size_bytes > 0 {
@@ -10570,8 +10674,23 @@ fn overlay_video_player(
                     .child(
                         video(r.as_ref())
                             .controls(true)
+                            .paused(move || media_paused.get())
                             .audio_session(|| nsh_core::AudioSession::Playback)
                             .rate(move || playback_rate.get())
+                            .on_progress(move |prog: &nsh_core::prelude::VideoProgress| {
+                                let prev = last_progress_time.replace(Some(prog.current_time));
+                                if media_paused.get_untracked()
+                                    && prev.is_some_and(|p| {
+                                        prog.current_time > p && (prog.current_time - p) <= 2.5
+                                    })
+                                {
+                                    media_paused.set(false);
+                                }
+                            })
+                            .on_end(move |_: &()| {
+                                last_progress_time.replace(None);
+                                media_paused.set(true);
+                            })
                             .on_error(move |err: &str| playback_err.set(Some(err.to_string())))
                             .w_full()
                             .h(px(76.0)),
@@ -10662,8 +10781,23 @@ fn overlay_video_player(
         if is_valid_av_media_uri(&r) && err_msg.is_none() {
             let mut v = video(r.as_ref())
                 .controls(true)
+                .paused(move || media_paused.get())
                 .audio_session(|| nsh_core::AudioSession::Playback)
                 .rate(move || playback_rate.get())
+                .on_progress(move |prog: &nsh_core::prelude::VideoProgress| {
+                    let prev = last_progress_time.replace(Some(prog.current_time));
+                    if media_paused.get_untracked()
+                        && prev.is_some_and(|p| {
+                            prog.current_time > p && (prog.current_time - p) <= 2.5
+                        })
+                    {
+                        media_paused.set(false);
+                    }
+                })
+                .on_end(move |_: &()| {
+                    last_progress_time.replace(None);
+                    media_paused.set(true);
+                })
                 .on_error(move |e: &str| playback_err.set(Some(e.to_string())))
                 .w_full()
                 .h_full();
@@ -14091,7 +14225,10 @@ fn invite_workspace_dialog(s: S, p: VP) -> View {
     let qe = move || show_note.set(!show_note.get());
     let u7 = lay.tog(qg, Ic::Edit, qf, qh, qe);
     let esec_hdr = ui_row(8.0).w_full().justify_between().c2(u5, u7);
-    let einp = input().test_id("invite-email-input").cursor(Cursor::Text);
+    let einp = input()
+        .test_id("invite-email-input")
+        .auto_correct(false)
+        .cursor(Cursor::Text);
     let einp = einp.w_full().min_h(px([30.0, 36.0][c]));
     let einp = einp.text_size(px([13.5, 14.0][c])).text_color(P::ink());
     let einp = einp.placeholder(s.tr("inviteByEmailHint"));

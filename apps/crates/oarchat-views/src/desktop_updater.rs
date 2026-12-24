@@ -2967,6 +2967,35 @@ mod mobile_engine {
         verified_android_asset: Option<VerifiedAndroidAsset>,
     }
 
+    /// Resolves an Android platform entry from an Ed25519-signed manifest with
+    /// NSH 0.11.0 ABI-aware precedence: `android-<arch>` (plus legacy `android-arm64`
+    /// for `aarch64`), falling back to the universal `"android"` entry.
+    pub(super) fn parse_android_platform_entry_for_arch(
+        root: &serde_json::Value,
+        base_url: &str,
+        arch: &str,
+    ) -> Option<(String, String, Option<u64>)> {
+        let map = root.get("platforms")?.as_object()?;
+        let arch_key = format!("android-{arch}");
+        let mut keys: Vec<&str> = Vec::with_capacity(3);
+        keys.push(&arch_key);
+        if arch == "aarch64" {
+            keys.push("android-arm64");
+        }
+        keys.push("android");
+        let entry = keys.into_iter().find_map(|k| map.get(k))?;
+        let raw_url = entry.get("url")?.as_str()?;
+        let resolved = resolve_manifest_relative_url(base_url, raw_url)?;
+        let sha256 = entry
+            .get("sha256")
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(ToOwned::to_owned)?;
+        let size = entry.get("size").and_then(|s| s.as_u64());
+        Some((resolved, sha256, size))
+    }
+
     static MOBILE_PREFS_IO_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     static MOBILE_PREFS_TMP_COUNTER: std::sync::atomic::AtomicU64 =
         std::sync::atomic::AtomicU64::new(0);
@@ -3239,29 +3268,11 @@ mod mobile_engine {
                     // `release-android.yml`. Never downgrade to an unverified APK URL.
                     let parse_android_platform_entry =
                         |root: &serde_json::Value, base_url: &str| {
-                            root.get("platforms")
-                                .and_then(|p| p.as_object())
-                                .and_then(|map| {
-                                    ["android", "android-aarch64", "android-arm64"]
-                                        .iter()
-                                        .find_map(|k| map.get(*k))
-                                })
-                                .and_then(|entry| {
-                                    let raw_url = entry.get("url")?.as_str()?;
-                                    let resolved =
-                                        resolve_manifest_relative_url(base_url, raw_url)?;
-                                    let sha256 = entry
-                                        .get("sha256")
-                                        .and_then(|s| s.as_str())
-                                        .map(str::trim)
-                                        .filter(|s| {
-                                            s.len() == 64
-                                                && s.bytes().all(|b| b.is_ascii_hexdigit())
-                                        })
-                                        .map(ToOwned::to_owned)?;
-                                    let size = entry.get("size").and_then(|s| s.as_u64());
-                                    Some((resolved, sha256, size))
-                                })
+                            parse_android_platform_entry_for_arch(
+                                root,
+                                base_url,
+                                std::env::consts::ARCH,
+                            )
                         };
                     let mut signed_android_entry =
                         parse_android_platform_entry(&val, GITHUB_LATEST_MANIFEST_URL);
@@ -7486,5 +7497,71 @@ mod tests {
             80 * 1024
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn android_manifest_abi_resolution_prefers_arch_specific_and_falls_back_to_universal() {
+        let base =
+            "https://github.com/OarChat/OarChat/releases/download/v1.2.0/android-latest.json";
+        let sha_arm64 = "a".repeat(64);
+        let sha_arm = "b".repeat(64);
+        let sha_uni = "c".repeat(64);
+        let manifest = serde_json::json!({
+            "version": "1.2.0",
+            "platforms": {
+                "android-aarch64": {
+                    "url": "https://github.com/OarChat/OarChat/releases/download/v1.2.0/OarChat-v1.2.0-android-aarch64.apk",
+                    "sha256": sha_arm64,
+                    "size": 24_000_000u64,
+                },
+                "android-arm": {
+                    "url": "https://github.com/OarChat/OarChat/releases/download/v1.2.0/OarChat-v1.2.0-android-arm.apk",
+                    "sha256": sha_arm,
+                    "size": 21_000_000u64,
+                },
+                "android": {
+                    "url": "https://github.com/OarChat/OarChat/releases/download/v1.2.0/OarChat-v1.2.0-android.apk",
+                    "sha256": sha_uni,
+                    "size": 32_000_000u64,
+                },
+            }
+        });
+
+        let (u64, h64, sz64) =
+            mobile_engine::parse_android_platform_entry_for_arch(&manifest, base, "aarch64")
+                .expect("aarch64 resolves android-aarch64");
+        assert!(u64.ends_with("-android-aarch64.apk"));
+        assert_eq!(h64, sha_arm64);
+        assert_eq!(sz64, Some(24_000_000));
+
+        let (u32, h32, sz32) =
+            mobile_engine::parse_android_platform_entry_for_arch(&manifest, base, "arm")
+                .expect("arm resolves android-arm");
+        assert!(u32.ends_with("-android-arm.apk"));
+        assert_eq!(h32, sha_arm);
+        assert_eq!(sz32, Some(21_000_000));
+
+        let (ux, hx, szx) =
+            mobile_engine::parse_android_platform_entry_for_arch(&manifest, base, "x86_64")
+                .expect("x86_64 falls back to universal android entry");
+        assert!(ux.ends_with("-android.apk"));
+        assert_eq!(hx, sha_uni);
+        assert_eq!(szx, Some(32_000_000));
+
+        // Missing or invalid sha256 fails closed.
+        let unsigned = serde_json::json!({
+            "version": "1.2.0",
+            "platforms": {
+                "android": {
+                    "url": "https://github.com/OarChat/OarChat/releases/download/v1.2.0/OarChat-v1.2.0-android.apk",
+                    "sha256": "short"
+                }
+            }
+        });
+        assert!(
+            mobile_engine::parse_android_platform_entry_for_arch(&unsigned, base, "aarch64")
+                .is_none(),
+            "malformed sha256 must fail closed"
+        );
     }
 }

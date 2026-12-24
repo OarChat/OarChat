@@ -1826,7 +1826,7 @@ pub fn detect_smart_link_chip(url: &str) -> Option<SmartLinkChip> {
 /// inside fenced code blocks (including inside blockquotes), 4-space indented code blocks,
 /// or single- and multi-line inline code spans.
 pub fn unescape_wysiwyg_extensions(md: &str) -> String {
-    if !md.contains('\\') {
+    if !md.contains('\\') && !md.contains("&#32;") && !md.contains("&#9;") {
         return md.to_string();
     }
     let lines: Vec<&str> = md.split('\n').collect();
@@ -1996,6 +1996,7 @@ fn unescape_line_outside_inline_code(
         Code(String),
     }
 
+    let started_in_code_span = open_code_ticks.is_some();
     let bytes = working.as_bytes();
     let tick_index = working.contains('`').then(|| LineTickIndex::build(bytes));
     let mut segs: Vec<LineSeg> = Vec::new();
@@ -2057,6 +2058,16 @@ fn unescape_line_outside_inline_code(
         segs.push(LineSeg::Plain(unescape_html_tags(&working[plain_start..])));
     }
 
+    // Decode NSH 0.11+ `MarkdownFormat` line-boundary whitespace character references
+    // (`&#32;` -> `' '`, `&#9;` -> `'\t'`) outside fenced/indented/inline code spans,
+    // preserving user-typed literal `\&#32;` / `\&#9;` (preceded by an odd number of `\`).
+    if !started_in_code_span && let Some(LineSeg::Plain(first)) = segs.first_mut() {
+        decode_leading_space_ref(first);
+    }
+    if let Some(LineSeg::Plain(last)) = segs.last_mut() {
+        decode_trailing_space_ref(last);
+    }
+
     // Collect every `\|\|` marker across Plain segments (ignoring Code segments)
     const ESC_SP: &str = r"\|\|";
     let mut markers: Vec<(usize, usize)> = Vec::new();
@@ -2114,11 +2125,120 @@ fn unescape_line_outside_inline_code(
                     r_idx += 1;
                 }
                 plain_buf.push_str(&s[cur..]);
-                out.push_str(&unescape_bare_url_escapes(&plain_buf));
+                let urls_fixed = unescape_bare_url_escapes(&plain_buf);
+                out.push_str(&unescape_bare_email_escapes(&urls_fixed));
             }
         }
     }
     out
+}
+
+#[inline]
+fn skip_task_list_checkbox(b: &[u8], after_list: usize) -> usize {
+    let len = b.len();
+    let mut t = after_list;
+    while t < len && matches!(b[t], b' ' | b'\t') {
+        t += 1;
+    }
+    if t + 3 < len
+        && b[t] == b'['
+        && matches!(b[t + 1], b' ' | b'x' | b'X')
+        && b[t + 2] == b']'
+        && matches!(b[t + 3], b' ' | b'\t')
+    {
+        t + 4
+    } else {
+        after_list
+    }
+}
+
+#[inline]
+fn line_container_prefix_len(s: &str) -> usize {
+    let b = s.as_bytes();
+    let len = b.len();
+    let mut p = 0usize;
+    // Skip any leading blockquote markers (`> ` / `>\t` / `>`).
+    loop {
+        let mut q = p;
+        let mut spaces = 0usize;
+        while q < len && b[q] == b' ' && spaces < 3 {
+            q += 1;
+            spaces += 1;
+        }
+        if q < len && b[q] == b'>' {
+            q += 1;
+            if q < len && matches!(b[q], b' ' | b'\t') {
+                q += 1;
+            }
+            p = q;
+        } else {
+            break;
+        }
+    }
+    // Skip up to 3 spaces before an ATX heading (`# `..`###### `) or list marker (`- `, `1. `),
+    // including GFM task list checkboxes (`- [ ] `, `- [x] `, `1. [ ] `).
+    let mut q = p;
+    let mut spaces = 0usize;
+    while q < len && b[q] == b' ' && spaces < 3 {
+        q += 1;
+        spaces += 1;
+    }
+    if q < len && b[q] == b'#' {
+        let mut h = q;
+        while h < len && b[h] == b'#' && h - q < 6 {
+            h += 1;
+        }
+        if h < len && matches!(b[h], b' ' | b'\t') {
+            return h + 1;
+        }
+    } else if q + 1 < len && matches!(b[q], b'-' | b'*' | b'+') && matches!(b[q + 1], b' ' | b'\t')
+    {
+        return skip_task_list_checkbox(b, q + 2);
+    } else if q < len && b[q].is_ascii_digit() {
+        let mut d = q;
+        while d < len && b[d].is_ascii_digit() && d - q < 9 {
+            d += 1;
+        }
+        if d + 1 < len && matches!(b[d], b'.' | b')') && matches!(b[d + 1], b' ' | b'\t') {
+            return skip_task_list_checkbox(b, d + 2);
+        }
+    }
+    p
+}
+
+fn decode_leading_space_ref(s: &mut String) {
+    let p = line_container_prefix_len(s);
+    let tail = &s[p..];
+    if tail.starts_with("&#32;") {
+        s.replace_range(p..p + 5, " ");
+    } else if tail.starts_with("&#9;") {
+        s.replace_range(p..p + 4, "\t");
+    }
+}
+
+fn decode_trailing_space_ref(s: &mut String) {
+    let end = if s.ends_with('\r') {
+        s.len() - 1
+    } else {
+        s.len()
+    };
+    let head = &s[..end];
+    let (entity_len, ch) = if head.ends_with("&#32;") {
+        (5usize, " ")
+    } else if head.ends_with("&#9;") {
+        (4usize, "\t")
+    } else {
+        return;
+    };
+    let start = end - entity_len;
+    let bs = s.as_bytes()[..start]
+        .iter()
+        .rev()
+        .take_while(|&&b| b == b'\\')
+        .count();
+    if bs % 2 == 0 {
+        s.replace_range(start..end, ch);
+    }
 }
 
 #[inline]
@@ -2127,15 +2247,34 @@ fn is_bare_url_boundary_before(c: char) -> bool {
 }
 
 #[inline]
-fn bare_url_prefix_len(rb: &[u8]) -> usize {
+fn contains_bare_url_hint_or_escaped_ci(s: &str) -> bool {
+    if crate::contains_url_hint_ci(s) || s.contains(r"\://") {
+        return true;
+    }
+    let b = s.as_bytes();
+    b.len() >= 5
+        && b.windows(5)
+            .any(|w| w[..3].eq_ignore_ascii_case(b"www") && &w[3..] == b"\\.")
+}
+
+/// Returns `(consumed_bytes, optional_backslash_offset_to_drop)` for bare URL prefixes,
+/// including NSH 0.11+ `MarkdownFormat` autolink-separator escapes (`https\://`, `http\://`, `www\.`).
+#[inline]
+fn bare_url_prefix_match(rb: &[u8]) -> Option<(usize, Option<usize>)> {
     if rb.len() >= 8 && rb[..8].eq_ignore_ascii_case(b"https://") {
-        8
+        Some((8, None))
+    } else if rb.len() >= 9 && rb[..5].eq_ignore_ascii_case(b"https") && &rb[5..9] == b"\\://" {
+        Some((9, Some(5)))
     } else if rb.len() >= 7 && rb[..7].eq_ignore_ascii_case(b"http://") {
-        7
+        Some((7, None))
+    } else if rb.len() >= 8 && rb[..4].eq_ignore_ascii_case(b"http") && &rb[4..8] == b"\\://" {
+        Some((8, Some(4)))
     } else if rb.len() >= 4 && rb[..4].eq_ignore_ascii_case(b"www.") {
-        4
+        Some((4, None))
+    } else if rb.len() >= 5 && rb[..3].eq_ignore_ascii_case(b"www") && &rb[3..5] == b"\\." {
+        Some((5, Some(3)))
     } else {
-        0
+        None
     }
 }
 
@@ -2162,19 +2301,131 @@ fn build_paren_close_map(bytes: &[u8]) -> std::collections::HashMap<usize, usize
     paren_close
 }
 
+/// Matches a valid CommonMark/GFM `<...>` autolink (no whitespace or nested `<`, containing `:`
+/// or `@`) or HTML open/close tag starting at `start`, returning the exclusive end byte offset.
+/// Plain prose inequalities like `if x<y then email alice\@oarchat.com and z>0` return `None`.
+fn match_angle_autolink_or_html_tag(seg: &str, start: usize) -> Option<usize> {
+    let b = seg.as_bytes();
+    let len = b.len();
+    if start + 2 >= len || b[start] != b'<' {
+        return None;
+    }
+    // 1. Closing HTML tag: `</tagname\s*>`
+    if b[start + 1] == b'/' {
+        let mut p = start + 2;
+        if p >= len || !b[p].is_ascii_alphabetic() {
+            return None;
+        }
+        p += 1;
+        while p < len && (b[p].is_ascii_alphanumeric() || b[p] == b'-') {
+            p += 1;
+        }
+        while p < len && b[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        return (p < len && b[p] == b'>').then_some(p + 1);
+    }
+    if !b[start + 1].is_ascii_alphabetic() {
+        return None;
+    }
+    // 2. Autolink: `<scheme:...>` or `<user@domain>` with no whitespace or `<`.
+    {
+        let mut p = start + 1;
+        let mut has_sep = false;
+        while p < len && !b[p].is_ascii_whitespace() && b[p] != b'<' && b[p] != b'>' {
+            if b[p] == b':' || b[p] == b'@' {
+                has_sep = true;
+            }
+            p += 1;
+        }
+        if p < len && b[p] == b'>' && has_sep {
+            return Some(p + 1);
+        }
+    }
+    // 3. CommonMark HTML open / self-closing tag:
+    //    `<tagname (ws+ attr_name (ws* '=' ws* attr_val)?)* ws* '/'? '>'`
+    let mut p = start + 2;
+    while p < len && (b[p].is_ascii_alphanumeric() || b[p] == b'-') {
+        p += 1;
+    }
+    loop {
+        let ws_start = p;
+        while p < len && b[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        if p >= len {
+            return None;
+        }
+        if b[p] == b'>' {
+            return Some(p + 1);
+        }
+        if b[p] == b'/' {
+            return (p + 1 < len && b[p + 1] == b'>').then_some(p + 2);
+        }
+        if p == ws_start {
+            return None;
+        }
+        // Attribute name: `[A-Za-z_:][A-Za-z0-9_.:-]*`
+        if !(b[p].is_ascii_alphabetic() || b[p] == b'_' || b[p] == b':') {
+            return None;
+        }
+        p += 1;
+        while p < len && (b[p].is_ascii_alphanumeric() || matches!(b[p], b'_' | b'.' | b':' | b'-'))
+        {
+            p += 1;
+        }
+        let after_name = p;
+        while p < len && b[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        if p < len && b[p] == b'=' {
+            p += 1;
+            while p < len && b[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            if p >= len {
+                return None;
+            }
+            if b[p] == b'"' || b[p] == b'\'' {
+                let quote = b[p];
+                p += 1;
+                while p < len && b[p] != quote {
+                    p += 1;
+                }
+                if p >= len {
+                    return None;
+                }
+                p += 1;
+            } else {
+                let val_start = p;
+                while p < len
+                    && !b[p].is_ascii_whitespace()
+                    && !matches!(b[p], b'"' | b'\'' | b'=' | b'<' | b'>' | b'`')
+                {
+                    p += 1;
+                }
+                if p == val_start {
+                    return None;
+                }
+            }
+        } else {
+            p = after_name;
+        }
+    }
+}
+
 /// Removes Markdown backslash escapes (`\&`, `\_`, `\~`, `\*`, `\[`, `\]`, `\!`, `\$`)
 /// injected inside bare `http://` / `https://` / `www.` URLs by WYSIWYG
 /// Markdown serializers, without touching code spans, `<url>` autolinks,
 /// explicit `](url)` destinations, or non-URL text after unbalanced `]` / `)`.
 pub fn unescape_bare_url_escapes(seg: &str) -> String {
-    if !seg.contains('\\') || !crate::contains_url_hint_ci(seg) {
+    if !seg.contains('\\') || !contains_bare_url_hint_or_escaped_ci(seg) {
         return seg.to_string();
     }
     let bytes = seg.as_bytes();
     let len = bytes.len();
     let paren_close = seg.contains("](").then(|| build_paren_close_map(bytes));
     let mut out = String::with_capacity(len);
-    let mut no_gt_from = usize::MAX;
     let mut i = 0usize;
     while i < len {
         // Respect backslash escapes outside bare URLs (`\<`, `\]`, etc.).
@@ -2185,17 +2436,11 @@ pub fn unescape_bare_url_escapes(seg: &str) -> String {
         }
         // Never rewrite `<url>` autolinks or HTML tags (`<a href="...">`).
         if bytes[i] == b'<'
-            && i + 1 < len
-            && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'/')
-            && i < no_gt_from
+            && let Some(end) = match_angle_autolink_or_html_tag(seg, i)
         {
-            if let Some(rel_gt) = seg[i..].find('>') {
-                let end = i + rel_gt + 1;
-                out.push_str(&seg[i..end]);
-                i = end;
-                continue;
-            }
-            no_gt_from = i;
+            out.push_str(&seg[i..end]);
+            i = end;
+            continue;
         }
         // Never rewrite balanced explicit Markdown link destinations `](...)`.
         // Pre-matched O(N) parens ensure an earlier unclosed `](` never breaks
@@ -2211,8 +2456,9 @@ pub fn unescape_bare_url_escapes(seg: &str) -> String {
             continue;
         }
 
-        let plen = bare_url_prefix_len(&bytes[i..]);
-        if plen > 0 {
+        if let Some((plen, drop_bs)) = bare_url_prefix_match(&bytes[i..]) {
+            let has_host_after =
+                drop_bs.is_none() || seg[i + plen..].chars().next().is_some_and(crate::url_ch);
             let at_bound = i == 0
                 || seg[..i]
                     .chars()
@@ -2228,8 +2474,13 @@ pub fn unescape_bare_url_escapes(seg: &str) -> String {
                     .count();
                 bs % 2 == 0
             };
-            if at_bound && !inside_md_dest && !inside_angle {
-                out.push_str(&seg[i..i + plen]);
+            if has_host_after && at_bound && !inside_md_dest && !inside_angle {
+                if let Some(bs_rel) = drop_bs {
+                    out.push_str(&seg[i..i + bs_rel]);
+                    out.push_str(&seg[i + bs_rel + 1..i + plen]);
+                } else {
+                    out.push_str(&seg[i..i + plen]);
+                }
                 i += plen;
                 let mut in_path = false;
                 let mut prev_ch: Option<char> = None;
@@ -2239,7 +2490,12 @@ pub fn unescape_bare_url_escapes(seg: &str) -> String {
                 let mut bc = 0usize;
                 while i < len {
                     let b = bytes[i];
-                    if b == b'\\' && i + 1 < len && is_bare_url_escape_byte(bytes[i + 1]) {
+                    if b == b'\\'
+                        && i + 1 < len
+                        && (is_bare_url_escape_byte(bytes[i + 1])
+                            || bytes[i + 1] == b'@'
+                            || (bytes[i + 1] == b':' && bytes.get(i + 2..i + 4) == Some(b"//")))
+                    {
                         if bytes[i + 1] == b']' && bc >= bo {
                             break;
                         }
@@ -2290,6 +2546,112 @@ pub fn unescape_bare_url_escapes(seg: &str) -> String {
         i += ch.len_utf8();
     }
     out
+}
+
+/// Removes NSH 0.11+ `MarkdownFormat` autolink-separator backslash escapes (`user\@domain.tld`,
+/// including escaped underscores in the local part such as `john\_doe\@oarchat.com`)
+/// on bare email addresses outside `<...>` autolinks, HTML tags, and balanced `](...)` destinations.
+fn unescape_bare_email_escapes(seg: &str) -> std::borrow::Cow<'_, str> {
+    if !seg.contains(r"\@") {
+        return std::borrow::Cow::Borrowed(seg);
+    }
+    let bytes = seg.as_bytes();
+    let len = bytes.len();
+    let paren_close = seg.contains("](").then(|| build_paren_close_map(bytes));
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] == b'\\' && i + 1 < len {
+            if bytes[i + 1] == b'@' {
+                // Check local part immediately before `\@` (`[A-Za-z0-9+._-]+`, also allowing
+                // `MarkdownFormat`-escaped `\_` segments, not immediately after `/`).
+                let out_bytes = out.as_bytes();
+                let mut ls = out_bytes.len();
+                let mut has_escaped_underscore = false;
+                while ls > 0 {
+                    let b = out_bytes[ls - 1];
+                    if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.') {
+                        ls -= 1;
+                    } else if b == b'_' {
+                        // Count consecutive backslashes before `_`; an odd count means `\_` is escaped.
+                        let bs = out_bytes[..ls - 1]
+                            .iter()
+                            .rev()
+                            .take_while(|&&c| c == b'\\')
+                            .count();
+                        if bs % 2 == 1 {
+                            has_escaped_underscore = true;
+                            ls -= 2;
+                        } else {
+                            ls -= 1;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                let valid_local = ls < out_bytes.len() && (ls == 0 || out_bytes[ls - 1] != b'/');
+                // Check domain immediately after `@`: at least one `.` before alnum, ending with alpha.
+                let mut valid_domain = false;
+                if valid_local {
+                    let mut has_dot = false;
+                    let mut last_alpha = false;
+                    let mut d = i + 2;
+                    while d < len {
+                        let b = bytes[d];
+                        if b == b'.' && bytes.get(d + 1).is_some_and(u8::is_ascii_alphanumeric) {
+                            has_dot = true;
+                            last_alpha = false;
+                        } else if b.is_ascii_alphabetic() {
+                            last_alpha = true;
+                        } else if b.is_ascii_digit() || b == b'-' {
+                            last_alpha = false;
+                        } else {
+                            break;
+                        }
+                        d += 1;
+                    }
+                    valid_domain = has_dot && last_alpha;
+                }
+                if valid_domain {
+                    if has_escaped_underscore {
+                        let unescaped_local = out[ls..].replace(r"\_", "_");
+                        out.replace_range(ls.., &unescaped_local);
+                    }
+                    out.push('@');
+                } else {
+                    out.push_str(r"\@");
+                }
+                i += 2;
+                continue;
+            }
+            if bytes[i + 1].is_ascii_punctuation() {
+                out.push_str(&seg[i..i + 2]);
+                i += 2;
+                continue;
+            }
+        }
+        if bytes[i] == b'<'
+            && let Some(end) = match_angle_autolink_or_html_tag(seg, i)
+        {
+            out.push_str(&seg[i..end]);
+            i = end;
+            continue;
+        }
+        if bytes[i] == b']'
+            && i + 1 < len
+            && bytes[i + 1] == b'('
+            && let Some(&close_paren) = paren_close.as_ref().and_then(|m| m.get(&(i + 1)))
+        {
+            let end = close_paren + 1;
+            out.push_str(&seg[i..end]);
+            i = end;
+            continue;
+        }
+        let ch = seg[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 fn matched_details_or_summary_prefix_len(tail: &str) -> Option<usize> {
@@ -2444,7 +2806,136 @@ pub fn extract_obsidian_callout(
 
 #[cfg(test)]
 mod tests {
-    use super::{toggle_task_checkbox, unescape_bare_url_escapes};
+    use super::{toggle_task_checkbox, unescape_bare_url_escapes, unescape_wysiwyg_extensions};
+
+    #[test]
+    fn unescape_wysiwyg_nsh_0_11_space_refs_and_autolink_escapes() {
+        // Trailing/leading whitespace character references emitted by NSH 0.11 `MarkdownFormat`
+        assert_eq!(
+            unescape_wysiwyg_extensions("hello @Alice&#32;"),
+            "hello @Alice "
+        );
+        assert_eq!(
+            unescape_wysiwyg_extensions("请看 @林一&#32;"),
+            "请看 @林一 "
+        );
+        assert_eq!(
+            unescape_wysiwyg_extensions("&#32;indented&#9;"),
+            " indented\t"
+        );
+        assert_eq!(
+            unescape_wysiwyg_extensions("> &#32;# Quote&#32;"),
+            ">  # Quote "
+        );
+        assert_eq!(unescape_wysiwyg_extensions("- &#32;item&#32;"), "-  item ");
+        assert_eq!(
+            unescape_wysiwyg_extensions("### &#32;Plan&#32;"),
+            "###  Plan "
+        );
+        // Escaped literal `\&#32;` and code spans/blocks stay verbatim
+        assert_eq!(
+            unescape_wysiwyg_extensions(r"literal \&#32;"),
+            r"literal \&#32;"
+        );
+        assert_eq!(unescape_wysiwyg_extensions(r"slash \\&#32;"), r"slash \\ ");
+        assert_eq!(
+            unescape_wysiwyg_extensions("inline `&#32;`"),
+            "inline `&#32;`"
+        );
+        assert_eq!(unescape_wysiwyg_extensions("`code`&#32;"), "`code` ");
+        assert_eq!(
+            unescape_wysiwyg_extensions("```txt\nhello&#32;\n```"),
+            "```txt\nhello&#32;\n```"
+        );
+        // Bare URL autolink separator escapes emitted by NSH 0.11 (`https\://`, `http\://`, `www\.`)
+        assert_eq!(
+            unescape_wysiwyg_extensions(
+                r"https\://x.com/survivors492814/status/2135183356396732534?a=eKh-P6qCWRQ7HTPsNJE\&s=46"
+            ),
+            "https://x.com/survivors492814/status/2135183356396732534?a=eKh-P6qCWRQ7HTPsNJE&s=46"
+        );
+        assert_eq!(
+            unescape_wysiwyg_extensions(
+                r"see http\://example.com/?next=https\://b.com\&e=a\@b.com"
+            ),
+            "see http://example.com/?next=https://b.com&e=a@b.com"
+        );
+        assert_eq!(
+            unescape_wysiwyg_extensions(r"visit Www\.example.com/a\_b\&c=1"),
+            "visit Www.example.com/a_b&c=1"
+        );
+        // Explicit link destinations and angle autolinks stay untouched
+        assert_eq!(
+            unescape_bare_url_escapes(r"[label](https\://b.com/?c=3\&d=4)"),
+            r"[label](https\://b.com/?c=3\&d=4)"
+        );
+        assert_eq!(
+            unescape_bare_url_escapes(r"<https\://example.com/?a=1\&b=2>"),
+            r"<https\://example.com/?a=1\&b=2>"
+        );
+        // Bare email autolink separator escapes emitted by NSH 0.11 (`alice\@oarchat.com`)
+        assert_eq!(
+            unescape_wysiwyg_extensions(
+                r"Contact alice\@oarchat.com and bob.smith+1\@sub.example.co.uk&#32;"
+            ),
+            "Contact alice@oarchat.com and bob.smith+1@sub.example.co.uk "
+        );
+        // Plain prose inequalities (`x<y ... z>0`) must NOT swallow bare email escapes between `<` and `>`
+        assert_eq!(
+            unescape_wysiwyg_extensions(r"if x<y then email alice\@oarchat.com and z>0"),
+            "if x<y then email alice@oarchat.com and z>0"
+        );
+        // Real HTML tags and angle autolinks still keep their interior escapes untouched
+        assert_eq!(
+            unescape_wysiwyg_extensions(r#"<a href="mailto:alice\@oarchat.com">mail</a>"#),
+            r#"<a href="mailto:alice\@oarchat.com">mail</a>"#
+        );
+        // Task list checkboxes (`- [ ] `, `- [x] `, `- [X] `, `1. [ ] `) decode leading space refs cleanly
+        assert_eq!(
+            unescape_wysiwyg_extensions("- [ ] &#32;task&#32;"),
+            "- [ ]  task "
+        );
+        assert_eq!(
+            unescape_wysiwyg_extensions("- [x] &#9;done"),
+            "- [x] \tdone"
+        );
+        assert_eq!(
+            unescape_wysiwyg_extensions("- [X] &#32;done"),
+            "- [X]  done"
+        );
+        assert_eq!(
+            unescape_wysiwyg_extensions("1. [ ] &#32;ordered task"),
+            "1. [ ]  ordered task"
+        );
+        assert_eq!(
+            unescape_wysiwyg_extensions("> - [ ] &#32;quoted task"),
+            "> - [ ]  quoted task"
+        );
+        // Underscore email addresses serialized by NSH 0.11 `MarkdownFormat` (`john\_doe\@oarchat.com`)
+        // round-trip cleanly back to `john_doe@oarchat.com` without stranding `\_`
+        assert_eq!(
+            unescape_wysiwyg_extensions(r"Mail john\_doe\@oarchat.com or a\_b\_c\@sub.example.org"),
+            "Mail john_doe@oarchat.com or a_b_c@sub.example.org"
+        );
+        // Non-email, double-backslash, inline code, angle autolink & link dest stay untouched
+        assert_eq!(unescape_wysiwyg_extensions(r"not\@domain"), r"not\@domain");
+        assert_eq!(
+            unescape_wysiwyg_extensions(r"keep\\@oarchat.com"),
+            r"keep\\@oarchat.com"
+        );
+        assert_eq!(
+            unescape_wysiwyg_extensions(r"`alice\@oarchat.com`"),
+            r"`alice\@oarchat.com`"
+        );
+        assert_eq!(
+            unescape_wysiwyg_extensions(r"<alice\@oarchat.com>"),
+            r"<alice\@oarchat.com>"
+        );
+        assert_eq!(
+            unescape_wysiwyg_extensions(r"[mail](mailto:alice\@oarchat.com)"),
+            r"[mail](mailto:alice\@oarchat.com)"
+        );
+    }
 
     #[test]
     fn unescape_bare_url_escapes_is_linear_on_whitespace_heavy_input() {

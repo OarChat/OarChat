@@ -6,7 +6,7 @@ description: >-
 
 inputs:
   version:
-    description: NSH release version without leading 'v' (e.g. 0.10.1)
+    description: NSH release version without leading 'v' (e.g. 0.11.0)
     required: true
 
 runs:

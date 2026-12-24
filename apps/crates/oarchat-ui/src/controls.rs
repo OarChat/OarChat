@@ -287,6 +287,7 @@ pub fn oarchat_input(
 ) -> Input {
     let v = input().test_id(id).value(move || val.get_text());
     let v = v.placeholder(ph.to_string()).masked(m).px(px(12.0));
+    let v = if m { v.auto_correct(false) } else { v };
     let v = v.min_h(px(p.control_height())).bg(P::surface());
     let v = v
         .rounded(px([R::SM, R::MD][p.is_touch as usize]))

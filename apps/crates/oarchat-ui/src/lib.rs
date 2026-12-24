@@ -5,6 +5,7 @@ pub mod controls;
 pub mod dialog;
 pub mod fonts;
 pub mod icons;
+#[cfg(feature = "shader")]
 pub mod liquid_glass;
 pub mod motion;
 pub mod settings_row;
@@ -37,6 +38,7 @@ pub use fonts::register_oarchat_fonts;
 pub use icons::{
     TideIcon, google_brand_mark, oarchat_brand_mark, oarchat_progress_ring, tide_icon,
 };
+#[cfg(feature = "shader")]
 pub use liquid_glass::oarchat_liquid_glass;
 pub use motion::{
     PopoverAnimGuard, ease_out_cubic, ease_out_quint, enter_bar_up, enter_command_palette,
