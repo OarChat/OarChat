@@ -334,7 +334,8 @@ pub struct NotebookClientState {
     pub auto_lock_worker_session: Stored<Option<u64>>,
     pub save_debounce_gen: Stored<HashMap<Uuid, u64>>,
     pub in_flight_creates: Stored<HashSet<Uuid>>,
-    pub in_flight_saves: Stored<HashSet<Uuid>>,
+    pub in_flight_saves: Stored<HashMap<Uuid, (u64, Uuid)>>,
+    pub note_save_token_seq: Stored<u64>,
     pub in_flight_shares: Stored<HashSet<Uuid>>,
     pub in_flight_deletes: Stored<HashSet<Uuid>>,
     pub in_flight_trash_ops: Stored<HashSet<Uuid>>,
@@ -344,9 +345,9 @@ pub struct NotebookClientState {
     pub folder_op_token_seq: Stored<u64>,
     pub note_folder_move_gen: Stored<HashMap<Uuid, u64>>,
     pub pending_note_folder_move_prev: Stored<HashMap<Uuid, Option<Uuid>>>,
-    pub lock_flushed_while_saving: Stored<HashSet<Uuid>>,
-    pub in_flight_lock_patches: Stored<HashSet<Uuid>>,
+    pub lock_flushed_while_saving: Stored<HashMap<Uuid, NotebookNoteDto>>,
     pub unlock_gen: Stored<u64>,
+    pub vault_op_gen: Stored<u64>,
     pub pending_save_after_create: Stored<HashSet<Uuid>>,
     pub pending_resave_after_save: Stored<HashSet<Uuid>>,
     pub pending_blob_deletes: Stored<HashMap<Uuid, Vec<Uuid>>>,
@@ -763,7 +764,8 @@ impl NotebookClientState {
             auto_lock_worker_session: stored(None),
             save_debounce_gen: stored(HashMap::new()),
             in_flight_creates: stored(HashSet::new()),
-            in_flight_saves: stored(HashSet::new()),
+            in_flight_saves: stored(HashMap::new()),
+            note_save_token_seq: stored(0),
             in_flight_shares: stored(HashSet::new()),
             in_flight_deletes: stored(HashSet::new()),
             in_flight_trash_ops: stored(HashSet::new()),
@@ -773,9 +775,9 @@ impl NotebookClientState {
             folder_op_token_seq: stored(0),
             note_folder_move_gen: stored(HashMap::new()),
             pending_note_folder_move_prev: stored(HashMap::new()),
-            lock_flushed_while_saving: stored(HashSet::new()),
-            in_flight_lock_patches: stored(HashSet::new()),
+            lock_flushed_while_saving: stored(HashMap::new()),
             unlock_gen: stored(0),
+            vault_op_gen: stored(0),
             pending_save_after_create: stored(HashSet::new()),
             pending_resave_after_save: stored(HashSet::new()),
             pending_blob_deletes: stored(HashMap::new()),
@@ -1779,7 +1781,6 @@ impl NotebookClientState {
         self.full_image_uris.clear();
         self.save_debounce_gen.with(|m| m.clear());
         self.in_flight_creates.with(|s| s.clear());
-        self.in_flight_saves.with(|s| s.clear());
         self.in_flight_shares.with(|s| s.clear());
         self.in_flight_deletes.with(|s| s.clear());
         self.in_flight_trash_ops.with(|s| s.clear());
@@ -1789,9 +1790,10 @@ impl NotebookClientState {
         self.note_folder_move_gen.with(|m| m.clear());
         self.pending_note_folder_move_prev.with(|m| m.clear());
         self.unlock_gen.with(|g| *g = g.wrapping_add(1));
-        // NOTE: `lock_flushed_while_saving` and `in_flight_lock_patches` are
-        // intentionally preserved across lock/workspace-switch so in-flight
-        // saves and lock-time PATCHes stay coordinated (W2b-12).
+        self.vault_op_gen.with(|g| *g = g.wrapping_add(1));
+        // NOTE: `in_flight_saves` (token-guarded) and `lock_flushed_while_saving`
+        // are intentionally preserved across lock/workspace-switch so in-flight
+        // PATCHes remain mutually excluded on quick unlock or ws A->B->A (W2b-F1/F2).
         self.pending_save_after_create.with(|s| s.clear());
         self.pending_resave_after_save.with(|s| s.clear());
         self.pending_blob_deletes.with(|m| m.clear());
@@ -1875,7 +1877,6 @@ impl NotebookClientState {
         self.last_sync_seq.replace(0);
         self.save_debounce_gen.with(|m| m.clear());
         self.in_flight_creates.with(|s| s.clear());
-        self.in_flight_saves.with(|s| s.clear());
         self.in_flight_shares.with(|s| s.clear());
         self.in_flight_deletes.with(|s| s.clear());
         self.in_flight_trash_ops.with(|s| s.clear());
@@ -1885,9 +1886,10 @@ impl NotebookClientState {
         self.note_folder_move_gen.with(|m| m.clear());
         self.pending_note_folder_move_prev.with(|m| m.clear());
         self.unlock_gen.with(|g| *g = g.wrapping_add(1));
-        // NOTE: `lock_flushed_while_saving` and `in_flight_lock_patches` are
-        // intentionally preserved across lock/workspace-switch so in-flight
-        // saves and lock-time PATCHes stay coordinated (W2b-12).
+        self.vault_op_gen.with(|g| *g = g.wrapping_add(1));
+        // NOTE: `in_flight_saves` (token-guarded) and `lock_flushed_while_saving`
+        // are intentionally preserved across lock/workspace-switch so in-flight
+        // PATCHes remain mutually excluded on quick unlock or ws A->B->A (W2b-F1/F2).
         self.pending_save_after_create.with(|s| s.clear());
         self.pending_resave_after_save.with(|s| s.clear());
         self.pending_blob_deletes.with(|m| m.clear());
@@ -1986,8 +1988,9 @@ impl NotebookClientState {
         self.pending_folder_deletes.with(|s| s.clear());
         self.pending_note_folder_moves.with(|m| m.clear());
         self.pending_note_folder_move_prev.with(|m| m.clear());
-        self.lock_flushed_while_saving.with(|s| s.clear());
-        self.in_flight_lock_patches.with(|s| s.clear());
+        self.in_flight_saves.with(|m| m.clear());
+        self.lock_flushed_while_saving.with(|m| m.clear());
+        self.vault_op_gen.with(|g| *g = g.wrapping_add(1));
         self.vault_dto.set(None);
         self.has_recovery_code.set(false);
         self.key_fingerprint.set(String::new());

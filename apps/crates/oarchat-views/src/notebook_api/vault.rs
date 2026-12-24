@@ -30,8 +30,63 @@ pub fn clear_keychain_on_logout(store: ClientStore) {
         let origin = store.api_base_url.get_untracked();
         clear_keychain_for_account(uid, &origin);
     } else {
-        KEYCHAIN_OP_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        bump_all_keychain_scope_seqs();
         oarchat_nshm::clear_all_ram_notebook_keys();
+    }
+}
+
+fn bump_vault_op_gen(nb: NotebookClientState) -> u64 {
+    nb.vault_op_gen.with(|g| {
+        *g = g.wrapping_add(1).max(1);
+        *g
+    })
+}
+
+/// Completes a vault unlock / recovery step after `nb.secrets` is installed,
+/// re-reading the CURRENT active workspace so switching workspaces mid-unlock
+/// never strands `VaultSecrets` in RAM without an active auto-lock timer (#055),
+/// and optionally marking `hydrated_workspace` + triggering a live hydration
+/// after initial setup/reset so offline queues flush cleanly (#019).
+fn finish_vault_unlock_transition(
+    store: ClientStore,
+    secrets: VaultSecrets,
+    started_ws_id: Uuid,
+    sgen: u64,
+    mark_hydrated_and_sync: bool,
+) {
+    let nb = store.notebook;
+    let cur_ws_id = store.active_workspace_id.get_untracked();
+    if mark_hydrated_and_sync && !cur_ws_id.is_nil() {
+        nb.hydrated_workspace.replace(Some(cur_ws_id));
+    }
+    let switched_ws = !started_ws_id.is_nil() && cur_ws_id != started_ws_id;
+    let live = store.live_mode.get_untracked();
+    if switched_ws
+        || (live && !cur_ws_id.is_nil() && nb.hydrated_workspace.get() != Some(cur_ws_id))
+    {
+        batch(|| {
+            nb.vault_stage.set(NotebookVaultStage::Unlocked);
+            nb.busy.set(false);
+            nb.error_text.set(None);
+            nb.failed_attempts.set(0);
+            nb.bump_structure();
+        });
+        touch_auto_lock_timer(store);
+        if live && has_live_session(store) {
+            hydrate_notebook(store);
+        } else if !cur_ws_id.is_nil() {
+            let raw = nb.raw_encrypted_notes.with(|r| r.clone());
+            let raw_f = nb.raw_encrypted_folders.with(|r| r.clone());
+            decrypt_raw_notes_into_store_async(store, raw, raw_f, secrets, cur_ws_id, sgen);
+        }
+        return;
+    }
+
+    let raw = nb.raw_encrypted_notes.with(|r| r.clone());
+    let raw_f = nb.raw_encrypted_folders.with(|r| r.clone());
+    decrypt_raw_notes_into_store_async(store, raw, raw_f, secrets, cur_ws_id, sgen);
+    if mark_hydrated_and_sync && live && has_live_session(store) && !cur_ws_id.is_nil() {
+        hydrate_notebook(store);
     }
 }
 
@@ -175,11 +230,13 @@ pub fn lock_vault_now(store: ClientStore) {
         && let Some(scope) = keychain_scope_for(store)
     {
         let sgen = store.session_generation.get_untracked();
+        let vgen = nb.vault_op_gen.get();
         spawn_app(async move {
             let has_key =
                 run_cpu_task(move || oarchat_nshm::has_saved_notebook_master_key(&scope)).await;
             if has_key
                 && store.session_generation.get_untracked() == sgen
+                && nb.vault_op_gen.get() == vgen
                 && nb.vault_stage.get_untracked() == NotebookVaultStage::NewDeviceUnlock
                 && nb.touch_id_enabled.get_untracked()
             {
@@ -194,6 +251,9 @@ pub fn lock_vault_now(store: ClientStore) {
 /// Code NEVER leaves a ghost recovery code on the server.
 pub fn submit_vault_setup(store: ClientStore) {
     let nb = store.notebook;
+    if nb.busy.get_untracked() {
+        return;
+    }
     let pw = nb.pw_input.get_untracked();
     let pw2 = nb.pw_confirm_input.get_untracked();
     if !notebook_crypto::evaluate_passphrase_strength(&pw).acceptable {
@@ -208,6 +268,7 @@ pub fn submit_vault_setup(store: ClientStore) {
     if !nb.pw_ack.get_untracked() {
         return;
     }
+    let vgen = bump_vault_op_gen(nb);
     nb.busy.set(true);
     nb.error_text.set(None);
 
@@ -227,15 +288,17 @@ pub fn submit_vault_setup(store: ClientStore) {
         // Upload vault with `generate_recovery = false`; only upload recovery
         // wrap if user explicitly confirms saving it in `finish_recovery_step`.
         let Ok(salt) = notebook_crypto::generate_kdf_salt() else {
-            nb.busy.set(false);
-            nb.error_text.set(Some(store.tr("notebookStrengthWeak")));
+            if store.session_generation.get_untracked() == sgen && nb.vault_op_gen.get() == vgen {
+                nb.busy.set(false);
+                nb.error_text.set(Some(store.tr("notebookStrengthWeak")));
+            }
             return;
         };
         let kek_res = derive_password_kek_cooperative(pw, salt.to_vec(), params, move || {
-            store.session_generation.get_untracked() == sgen
+            store.session_generation.get_untracked() == sgen && nb.vault_op_gen.get() == vgen
         })
         .await;
-        if store.session_generation.get_untracked() != sgen {
+        if store.session_generation.get_untracked() != sgen || nb.vault_op_gen.get() != vgen {
             return;
         }
         let derived = match kek_res {
@@ -273,7 +336,7 @@ pub fn submit_vault_setup(store: ClientStore) {
                 )
                 .await
             };
-            if store.session_generation.get_untracked() != sgen {
+            if store.session_generation.get_untracked() != sgen || nb.vault_op_gen.get() != vgen {
                 return;
             }
             match res {
@@ -369,6 +432,7 @@ pub fn finish_recovery_step(store: ClientStore, keep_recovery: bool) {
                     nb.error_text.set(Some(store.tr("notebookOfflineSaved")));
                     return;
                 }
+                let vgen = bump_vault_op_gen(nb);
                 nb.busy.set(true);
                 nb.error_text.set(None);
                 spawn_app(async move {
@@ -380,7 +444,10 @@ pub fn finish_recovery_step(store: ClientStore, keep_recovery: bool) {
                     )
                     .await
                     {
-                        Ok(updated) if store.session_generation.get_untracked() == sgen => {
+                        Ok(updated)
+                            if store.session_generation.get_untracked() == sgen
+                                && nb.vault_op_gen.get() == vgen =>
+                        {
                             nb.pending_recovery_req.replace(None);
                             crate::local_cache::save_notebook_vault_async(uid, updated.clone());
                             batch(|| {
@@ -391,16 +458,23 @@ pub fn finish_recovery_step(store: ClientStore, keep_recovery: bool) {
                                 nb.busy.set(false);
                             });
                             if let Some(sec) = nb.secrets.with(|s| s.clone()) {
-                                let raw = nb.raw_encrypted_notes.with(|r| r.clone());
-                                let raw_f = nb.raw_encrypted_folders.with(|r| r.clone());
-                                decrypt_raw_notes_into_store_async(
-                                    store, raw, raw_f, sec, ws_id, sgen,
-                                );
+                                finish_vault_unlock_transition(store, sec, ws_id, sgen, true);
                             } else {
+                                let cur_ws_id = store.active_workspace_id.get_untracked();
+                                if !cur_ws_id.is_nil() {
+                                    nb.hydrated_workspace.replace(Some(cur_ws_id));
+                                }
                                 nb.vault_stage.set(NotebookVaultStage::Unlocked);
+                                touch_auto_lock_timer(store);
+                                if has_live_session(store) {
+                                    hydrate_notebook(store);
+                                }
                             }
                         }
-                        Err(e) if store.session_generation.get_untracked() == sgen => {
+                        Err(e)
+                            if store.session_generation.get_untracked() == sgen
+                                && nb.vault_op_gen.get() == vgen =>
+                        {
                             // Keep `pending_recovery_req` and `pending_recovery_code`
                             // intact so the user can retry without losing the code.
                             nb.busy.set(false);
@@ -450,16 +524,25 @@ pub fn finish_recovery_step(store: ClientStore, keep_recovery: bool) {
     }
 
     if let Some(sec) = nb.secrets.with(|s| s.clone()) {
-        let raw = nb.raw_encrypted_notes.with(|r| r.clone());
-        let raw_f = nb.raw_encrypted_folders.with(|r| r.clone());
-        decrypt_raw_notes_into_store_async(store, raw, raw_f, sec, ws_id, sgen);
+        finish_vault_unlock_transition(store, sec, ws_id, sgen, true);
     } else {
+        let cur_ws_id = store.active_workspace_id.get_untracked();
+        if !cur_ws_id.is_nil() {
+            nb.hydrated_workspace.replace(Some(cur_ws_id));
+        }
         nb.vault_stage.set(NotebookVaultStage::Unlocked);
+        touch_auto_lock_timer(store);
+        if live && has_live_session(store) {
+            hydrate_notebook(store);
+        }
     }
 }
 
 pub fn submit_vault_unlock_password(store: ClientStore) {
     let nb = store.notebook;
+    if nb.busy.get_untracked() {
+        return;
+    }
     let pw = nb.pw_input.get_untracked();
     if pw.is_empty() {
         return;
@@ -468,6 +551,7 @@ pub fn submit_vault_unlock_password(store: ClientStore) {
         nb.vault_stage.set(NotebookVaultStage::Setup);
         return;
     };
+    let vgen = bump_vault_op_gen(nb);
     nb.busy.set(true);
     nb.error_text.set(None);
     let key_scope = keychain_scope_for(store);
@@ -479,6 +563,7 @@ pub fn submit_vault_unlock_password(store: ClientStore) {
             Ok((salt, params)) => {
                 match derive_password_kek_cooperative(pw, salt.clone(), params, move || {
                     store.session_generation.get_untracked() == sgen
+                        && nb.vault_op_gen.get() == vgen
                 })
                 .await
                 {
@@ -491,7 +576,7 @@ pub fn submit_vault_unlock_password(store: ClientStore) {
             }
             Err(err) => Err(err),
         };
-        if store.session_generation.get_untracked() != sgen {
+        if store.session_generation.get_untracked() != sgen || nb.vault_op_gen.get() != vgen {
             return;
         }
         match unlocked {
@@ -501,9 +586,7 @@ pub fn submit_vault_unlock_password(store: ClientStore) {
                 }
                 nb.secrets.replace(Some(secrets.clone()));
                 nb.pw_input.set(String::new());
-                let raw = nb.raw_encrypted_notes.with(|r| r.clone());
-                let raw_f = nb.raw_encrypted_folders.with(|r| r.clone());
-                decrypt_raw_notes_into_store_async(store, raw, raw_f, secrets, ws_id, sgen);
+                finish_vault_unlock_transition(store, secrets, ws_id, sgen, false);
             }
             Err(_) => {
                 let next_fails = nb.failed_attempts.get_untracked().saturating_add(1);
@@ -548,6 +631,7 @@ pub fn trigger_biometric_vault_unlock(store: ClientStore) {
     {
         let sgen = store.session_generation.get_untracked();
         let ws_id = store.active_workspace_id.get_untracked();
+        let vgen = bump_vault_op_gen(nb);
         nb.busy.set(true);
         nb.error_text.set(None);
         let reason = store.tr("notebookUnlockTitle");
@@ -559,7 +643,7 @@ pub fn trigger_biometric_vault_unlock(store: ClientStore) {
             let res = rx
                 .await
                 .unwrap_or_else(|_| Err("biometrics_cancelled".to_string()));
-            if store.session_generation.get_untracked() != sgen {
+            if store.session_generation.get_untracked() != sgen || nb.vault_op_gen.get() != vgen {
                 return;
             }
             if res.is_err() {
@@ -574,7 +658,7 @@ pub fn trigger_biometric_vault_unlock(store: ClientStore) {
                     .flatten()
             })
             .await;
-            if store.session_generation.get_untracked() != sgen {
+            if store.session_generation.get_untracked() != sgen || nb.vault_op_gen.get() != vgen {
                 return;
             }
             let Some(mut mk) = mk_opt else {
@@ -586,9 +670,7 @@ pub fn trigger_biometric_vault_unlock(store: ClientStore) {
             zeroize::Zeroize::zeroize(&mut mk);
             if let Ok(sec) = sec_res {
                 nb.secrets.replace(Some(sec.clone()));
-                let raw = nb.raw_encrypted_notes.with(|r| r.clone());
-                let raw_f = nb.raw_encrypted_folders.with(|r| r.clone());
-                decrypt_raw_notes_into_store_async(store, raw, raw_f, sec, ws_id, sgen);
+                finish_vault_unlock_transition(store, sec, ws_id, sgen, false);
             } else {
                 nb.busy.set(false);
                 nb.vault_stage.set(NotebookVaultStage::NewDeviceUnlock);
@@ -604,10 +686,14 @@ pub fn trigger_biometric_vault_unlock(store: ClientStore) {
 
 pub fn submit_recovery_code_unlock(store: ClientStore) {
     let nb = store.notebook;
+    if nb.busy.get_untracked() {
+        return;
+    }
     let code = nb.rec_input.get_untracked();
     let Some(vault) = nb.vault_dto.get_untracked() else {
         return;
     };
+    let vgen = bump_vault_op_gen(nb);
     nb.busy.set(true);
     nb.error_text.set(None);
     let key_scope = keychain_scope_for(store);
@@ -619,7 +705,7 @@ pub fn submit_recovery_code_unlock(store: ClientStore) {
         let res =
             run_cpu_task(move || notebook_crypto::unlock_vault_with_recovery_code(&code, &v_clone))
                 .await;
-        if store.session_generation.get_untracked() != sgen {
+        if store.session_generation.get_untracked() != sgen || nb.vault_op_gen.get() != vgen {
             return;
         }
         match res {
@@ -629,9 +715,7 @@ pub fn submit_recovery_code_unlock(store: ClientStore) {
                 }
                 nb.secrets.replace(Some(secrets.clone()));
                 nb.rec_input.set(String::new());
-                let raw = nb.raw_encrypted_notes.with(|r| r.clone());
-                let raw_f = nb.raw_encrypted_folders.with(|r| r.clone());
-                decrypt_raw_notes_into_store_async(store, raw, raw_f, secrets, ws_id, sgen);
+                finish_vault_unlock_transition(store, secrets, ws_id, sgen, false);
                 store.close_notebook_overlays();
             }
             Err(_) => {
@@ -644,6 +728,9 @@ pub fn submit_recovery_code_unlock(store: ClientStore) {
 
 pub fn submit_change_vault_password(store: ClientStore) {
     let nb = store.notebook;
+    if nb.busy.get_untracked() {
+        return;
+    }
     let old_pw = nb.pw_old_input.get_untracked();
     let new_pw = nb.pw_input.get_untracked();
     let new_pw2 = nb.pw_confirm_input.get_untracked();
@@ -662,6 +749,7 @@ pub fn submit_change_vault_password(store: ClientStore) {
             .set(Some(store.tr("notebookPasswordMismatch")));
         return;
     }
+    let vgen = bump_vault_op_gen(nb);
     nb.busy.set(true);
     nb.error_text.set(None);
     let live = store.live_mode.get_untracked();
@@ -673,13 +761,19 @@ pub fn submit_change_vault_password(store: ClientStore) {
     };
 
     spawn_app(async move {
+        let is_still_valid = move || {
+            store.session_generation.get_untracked() == sgen
+                && nb.vault_op_gen.get() == vgen
+                && nb.is_unlocked_untracked()
+                && nb.secrets.with(|s| s.is_some())
+        };
         let old_ok = match notebook_crypto::validate_vault_kdf_params(&vault) {
             Ok((old_salt, old_params)) => {
                 match derive_password_kek_cooperative(
                     old_pw,
                     old_salt.clone(),
                     old_params,
-                    move || store.session_generation.get_untracked() == sgen,
+                    is_still_valid,
                 )
                 .await
                 {
@@ -693,7 +787,7 @@ pub fn submit_change_vault_password(store: ClientStore) {
             }
             Err(_) => false,
         };
-        if store.session_generation.get_untracked() != sgen {
+        if !is_still_valid() {
             return;
         }
         if !old_ok {
@@ -709,24 +803,26 @@ pub fn submit_change_vault_password(store: ClientStore) {
                 .set(Some(store.tr("notebookSecurityOldPwWrong")));
             return;
         };
-        let new_kek =
-            match derive_password_kek_cooperative(new_pw, new_salt.to_vec(), params, move || {
-                store.session_generation.get_untracked() == sgen
-            })
-            .await
-            {
-                Ok(Some(k)) => k,
-                Ok(None) => return,
-                Err(_) => {
-                    if store.session_generation.get_untracked() == sgen {
-                        nb.busy.set(false);
-                        nb.error_text
-                            .set(Some(store.tr("notebookSecurityOldPwWrong")));
-                    }
-                    return;
+        let new_kek = match derive_password_kek_cooperative(
+            new_pw,
+            new_salt.to_vec(),
+            params,
+            is_still_valid,
+        )
+        .await
+        {
+            Ok(Some(k)) => k,
+            Ok(None) => return,
+            Err(_) => {
+                if is_still_valid() {
+                    nb.busy.set(false);
+                    nb.error_text
+                        .set(Some(store.tr("notebookSecurityOldPwWrong")));
                 }
-            };
-        if store.session_generation.get_untracked() != sgen {
+                return;
+            }
+        };
+        if !is_still_valid() {
             return;
         }
 
@@ -750,6 +846,7 @@ pub fn submit_change_vault_password(store: ClientStore) {
         let next_vault = if live {
             if !has_live_session(store) {
                 nb.busy.set(false);
+                nb.error_text.set(Some(store.tr("notebookOfflineSaved")));
                 return;
             }
             match authed_request_typed::<NotebookVaultDto>(
@@ -760,10 +857,10 @@ pub fn submit_change_vault_password(store: ClientStore) {
             )
             .await
             {
-                Ok(v) if store.session_generation.get_untracked() == sgen => v,
+                Ok(v) if is_still_valid() => v,
                 Ok(_) => return,
                 Err(e) => {
-                    if store.session_generation.get_untracked() == sgen {
+                    if is_still_valid() {
                         nb.busy.set(false);
                         nb.error_text.set(Some(if e.message.is_empty() {
                             e.code
@@ -804,39 +901,69 @@ pub fn submit_change_vault_password(store: ClientStore) {
 
 pub fn regenerate_recovery_code(store: ClientStore) {
     let nb = store.notebook;
+    if nb.busy.get_untracked() {
+        return;
+    }
     let Some(vault) = nb.vault_dto.get_untracked() else {
         return;
     };
     let Some(secrets) = nb.secrets.with(|s| s.clone()) else {
         return;
     };
+    let live = store.live_mode.get_untracked();
+    if live && !has_live_session(store) {
+        // Never fall into the local demo branch in live mode without a session:
+        // doing so would show a fake recovery code never saved on the server (#020).
+        nb.error_text.set(Some(store.tr("notebookOfflineSaved")));
+        return;
+    }
     let Ok((code, upd_req)) =
         notebook_crypto::generate_recovery_update(vault.user_id, &secrets, vault.vault_version)
     else {
         return;
     };
-    let live = store.live_mode.get_untracked();
     let sgen = store.session_generation.get_untracked();
-    if live && has_live_session(store) {
-        let code_copy = code.clone();
+    if live {
+        let vgen = bump_vault_op_gen(nb);
+        nb.busy.set(true);
+        nb.error_text.set(None);
+        let code_copy = code;
         spawn_app(async move {
-            if let Ok(updated) = authed_request_typed::<NotebookVaultDto>(
+            let res = authed_request_typed::<NotebookVaultDto>(
                 store,
                 "PUT",
                 "/v1/me/notebook/vault/recovery",
                 Some(json!(upd_req)),
             )
-            .await
-                && store.session_generation.get_untracked() == sgen
+            .await;
+            if store.session_generation.get_untracked() != sgen
+                || nb.vault_op_gen.get() != vgen
+                || !nb.is_unlocked_untracked()
+                || nb.secrets.with(|s| s.is_none())
             {
-                if let Some(uid) = store.current_user_id.get_untracked() {
-                    crate::local_cache::save_notebook_vault_async(uid, updated.clone());
+                return;
+            }
+            match res {
+                Ok(updated) => {
+                    if let Some(uid) = store.current_user_id.get_untracked() {
+                        crate::local_cache::save_notebook_vault_async(uid, updated.clone());
+                    }
+                    batch(|| {
+                        nb.busy.set(false);
+                        nb.error_text.set(None);
+                        nb.has_recovery_code.set(updated.has_recovery_code);
+                        nb.vault_dto.set(Some(updated));
+                        nb.pending_recovery_code.set(Some(code_copy));
+                    });
                 }
-                batch(|| {
-                    nb.has_recovery_code.set(updated.has_recovery_code);
-                    nb.vault_dto.set(Some(updated));
-                    nb.pending_recovery_code.set(Some(code_copy));
-                });
+                Err(e) => {
+                    nb.busy.set(false);
+                    nb.error_text.set(Some(if e.message.is_empty() {
+                        e.code
+                    } else {
+                        e.message
+                    }));
+                }
             }
         });
     } else {
@@ -855,6 +982,9 @@ pub fn regenerate_recovery_code(store: ClientStore) {
 
 pub fn verify_and_unlock_single_note(store: ClientStore, note_id: Uuid) {
     let nb = store.notebook;
+    if nb.busy.get_untracked() {
+        return;
+    }
     let pw = nb.single_lock_pw_input.get_untracked();
     if pw.is_empty() {
         nb.single_lock_error
@@ -864,17 +994,24 @@ pub fn verify_and_unlock_single_note(store: ClientStore, note_id: Uuid) {
     let Some(vault) = nb.vault_dto.get_untracked() else {
         return;
     };
+    if nb.secrets.with(|s| s.is_none()) {
+        return;
+    }
     let sgen = store.session_generation.get_untracked();
+    let vgen = bump_vault_op_gen(nb);
     nb.busy.set(true);
     nb.single_lock_error.set(None);
 
     spawn_app(async move {
+        let is_still_valid = move || {
+            store.session_generation.get_untracked() == sgen
+                && nb.vault_op_gen.get() == vgen
+                && nb.secrets.with(|s| s.is_some())
+        };
         let ok = match notebook_crypto::validate_vault_kdf_params(&vault) {
             Ok((salt, params)) => {
-                match derive_password_kek_cooperative(pw, salt.clone(), params, move || {
-                    store.session_generation.get_untracked() == sgen
-                })
-                .await
+                match derive_password_kek_cooperative(pw, salt.clone(), params, is_still_valid)
+                    .await
                 {
                     Ok(Some(kek)) => {
                         notebook_crypto::unlock_vault_with_kek(&vault, &salt, params, kek).is_ok()
@@ -885,7 +1022,7 @@ pub fn verify_and_unlock_single_note(store: ClientStore, note_id: Uuid) {
             }
             Err(_) => false,
         };
-        if store.session_generation.get_untracked() != sgen {
+        if !is_still_valid() {
             return;
         }
         nb.busy.set(false);
@@ -908,11 +1045,12 @@ pub fn trigger_biometric_single_note_unlock(store: ClientStore, note_id: Uuid) {
             .set(Some(store.tr("notebookSingleLockPassPlaceholder")));
         return;
     }
-    if nb.busy.get_untracked() {
+    if nb.busy.get_untracked() || nb.secrets.with(|s| s.is_none()) {
         return;
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
+        let vgen = bump_vault_op_gen(nb);
         nb.busy.set(true);
         nb.single_lock_error.set(None);
         let sgen = store.session_generation.get_untracked();
@@ -925,7 +1063,10 @@ pub fn trigger_biometric_single_note_unlock(store: ClientStore, note_id: Uuid) {
             let res = rx
                 .await
                 .unwrap_or_else(|_| Err("biometrics_cancelled".to_string()));
-            if store.session_generation.get_untracked() != sgen {
+            if store.session_generation.get_untracked() != sgen
+                || nb.vault_op_gen.get() != vgen
+                || nb.secrets.with(|s| s.is_none())
+            {
                 return;
             }
             nb.busy.set(false);
@@ -955,6 +1096,7 @@ pub(super) fn unlock_single_note_in_session(store: ClientStore, note_id: Uuid) {
         .raw_encrypted_notes
         .with(|all| all.iter().find(|n| n.id == note_id).cloned());
     let sgen = store.session_generation.get_untracked();
+    let vgen = nb.vault_op_gen.get();
 
     if let Some(dto) = raw_dto {
         // Decrypt the single-locked note ON DEMAND from ciphertext off-thread.
@@ -964,7 +1106,9 @@ pub(super) fn unlock_single_note_in_session(store: ClientStore, note_id: Uuid) {
                 notebook_crypto::decrypt_note_payload(&dto, &secrets, current_uid)
             })
             .await;
-            if store.session_generation.get_untracked() != sgen || nb.secrets.with(|s| s.is_none())
+            if store.session_generation.get_untracked() != sgen
+                || nb.vault_op_gen.get() != vgen
+                || nb.secrets.with(|s| s.is_none())
             {
                 return;
             }

@@ -6042,19 +6042,48 @@ mod cases {
             nb.in_flight_note_folder_moves.with(|m| {
                 m.insert(orig_note_id, 1);
             });
-            nb.lock_flushed_while_saving.with(|s| {
-                s.insert(orig_note_id);
+            nb.in_flight_saves.with(|m| {
+                m.insert(orig_note_id, (1, Uuid::new_v4()));
+            });
+            nb.lock_flushed_while_saving.with(|m| {
+                let n = nb.find_any_note(orig_note_id).expect("orig note");
+                let dto = oarchat_protocol::NotebookNoteDto {
+                    id: n.id,
+                    workspace_id: n.workspace_id,
+                    owner_id: n.owner_id,
+                    scope: n.scope.as_str().to_string(),
+                    channel_id: n.channel_id,
+                    archived_channel_id: n.archived_channel_id,
+                    folder_id: n.folder_id,
+                    is_pinned: n.is_pinned,
+                    is_starred: n.is_starred,
+                    is_locked: n.is_locked,
+                    key_epoch: n.key_epoch,
+                    cipher_alg: "xchacha20poly1305".to_string(),
+                    ciphertext_b64: "ct".to_string(),
+                    ciphertext_nonce_b64: "nonce".to_string(),
+                    content_size_bytes: 2,
+                    version: 9,
+                    trashed_at: n.trashed_at,
+                    created_at: n.created_at,
+                    updated_at: n.updated_at,
+                    envelope: None,
+                    member_count: n.member_count,
+                };
+                m.insert(orig_note_id, dto);
             });
 
             nb.wipe_decrypted_memory(crate::notebook_state::NotebookVaultStage::NewDeviceUnlock);
             assert!(!nb.change_pw_expanded.get_untracked());
             assert!(nb.share_selected_channel_id.get_untracked().is_none());
-            // W2b-12: lock_flushed_while_saving survives lock/workspace-switch so
-            // in-flight PATCHes still preserve newer snapshots until logout.
+            // W2b-12 / W2b-F1 / W2b-F2: lock_flushed_while_saving and in_flight_saves
+            // survive lock/workspace-switch so in-flight PATCHes preserve newer snapshots
+            // and serialize against rapid unlock/resave until logout.
             assert!(
                 nb.lock_flushed_while_saving
-                    .with(|s| s.contains(&orig_note_id))
+                    .with(|m| m.contains_key(&orig_note_id))
             );
+            assert!(nb.in_flight_saves.with(|m| m.contains_key(&orig_note_id)));
 
             nb.pw_input.set("secret-pw-2".into());
             nb.folder_editor_name.set("Personal".into());
@@ -6069,14 +6098,15 @@ mod cases {
             assert!(nb.in_flight_note_folder_moves.with(|m| m.is_empty()));
             assert!(
                 nb.lock_flushed_while_saving
-                    .with(|s| s.contains(&orig_note_id))
+                    .with(|m| m.contains_key(&orig_note_id))
             );
+            assert!(nb.in_flight_saves.with(|m| m.contains_key(&orig_note_id)));
 
             nb.focus_mode.set(true);
             nb.reset_for_logout();
             assert!(!nb.focus_mode.get_untracked());
-            assert!(nb.lock_flushed_while_saving.with(|s| s.is_empty()));
-            assert!(nb.in_flight_lock_patches.with(|s| s.is_empty()));
+            assert!(nb.lock_flushed_while_saving.with(|m| m.is_empty()));
+            assert!(nb.in_flight_saves.with(|m| m.is_empty()));
 
             view().test_id("wave2-state-ok").size_full()
         }
@@ -6270,5 +6300,221 @@ mod cases {
         let mut app = Headless::start(cfg).expect("start Wave2bFixture");
         app.wait_for("id:wave2b-ok")
             .expect("all Wave 2b regressions must pass");
+    }
+
+    #[test]
+    fn wave3_vault_media_editor_and_w2b_followup_regressions() {
+        use oarchat_core::{NoteBlock, NoteImageItem};
+        use uuid::Uuid;
+
+        #[component]
+        fn Wave3Fixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("desktop_light"));
+            let nb = store.notebook;
+
+            // 1. #008: safe_notebook_local_preview_uri blocks external URLs, file://, SVG,
+            // and ignores all previews in live mode; allows valid raster PNG data URI in offline/demo mode.
+            let valid_png_b64 = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+            assert!(
+                crate::notebook_api::safe_notebook_local_preview_uri(true, Some(valid_png_b64))
+                    .is_none(),
+                "live mode must ignore untrusted local_preview_b64"
+            );
+            assert!(
+                crate::notebook_api::safe_notebook_local_preview_uri(false, Some(valid_png_b64))
+                    .is_some(),
+                "offline/demo mode must accept magic-byte-verified PNG data URI"
+            );
+            for bad in [
+                "https://attacker.example/pixel.png",
+                "http://127.0.0.1:8080/internal",
+                "file:///etc/passwd",
+                "data:image/svg+xml;base64,PHN2Zy8+",
+                "data:image/png;base64,not-a-png-header",
+            ] {
+                assert!(
+                    crate::notebook_api::safe_notebook_local_preview_uri(false, Some(bad))
+                        .is_none(),
+                    "must reject unsafe preview URI: {bad}"
+                );
+            }
+
+            // 2. #049: safe_notebook_image_filename never panics on multi-byte UTF-8 item.id.
+            let bid = Uuid::parse_str("12345678-1234-4123-8123-123456789abc").unwrap();
+            assert_eq!(
+                crate::notebook_api::safe_notebook_image_filename("", "图片_12345", bid),
+                "oarchat-image-_12345.png"
+            );
+            assert_eq!(
+                crate::notebook_api::safe_notebook_image_filename("", "图片图片图片", bid),
+                "oarchat-image-12345678.png"
+            );
+            assert_eq!(
+                crate::notebook_api::safe_notebook_image_filename("a/b:c", "x", bid),
+                "a-b-c.png"
+            );
+
+            // 3. #044: block_editable_text returns only body text for titled Callout,
+            // so selection slicing operates on body UTF-16 offsets instead of title text.
+            let callout = NoteBlock::Callout {
+                id: "cal-1".into(),
+                tone: "info".into(),
+                title: "Callout Header".into(),
+                text: "Body target text".into(),
+            };
+            assert_eq!(
+                crate::notebook_api::block_editable_text(&callout),
+                Some("Body target text")
+            );
+            let note_id = nb.notes.with_untracked(|all| all[0].id);
+            nb.notes.update(|all| {
+                if let Some(n) = all.iter_mut().find(|n| n.id == note_id) {
+                    n.payload.blocks = vec![callout.clone()];
+                }
+            });
+            nb.block_selections.with(|m| {
+                m.insert("cal-1".into(), (5, 11));
+            });
+            let (sel_s, sel_e, sel_text) =
+                crate::notebook_api::resolve_block_selection(nb, note_id, "cal-1");
+            assert_eq!((sel_s, sel_e, sel_text.as_str()), (5, 11, "target"));
+
+            // 4. #095: apply_inline_markdown_format returns false on out-of-range UTF-16
+            // selection and does not schedule save or mutate note.
+            nb.save_debounce_gen.with(|m| m.clear());
+            let applied = crate::notebook_api::apply_inline_markdown_format(
+                store, note_id, "cal-1", 999, 1005, "bold",
+            );
+            assert!(!applied, "out-of-range selection must not report applied");
+            assert!(
+                nb.save_debounce_gen.with(|m| !m.contains_key(&note_id)),
+                "no-op inline format must not schedule a save"
+            );
+
+            // 5. #048: remove_image_from_block in MarkdownSource mode updates md_source_draft
+            // so removed e2ee:// image syntax does not linger and degrade into plain text.
+            let img_blob = Uuid::new_v4();
+            let img_item = NoteImageItem {
+                id: "im-md-rm".into(),
+                blob_id: img_blob,
+                thumb_blob_id: None,
+                nonce_b64: "n".into(),
+                thumb_nonce_b64: None,
+                dek_b64: "k".into(),
+                caption: "photo".into(),
+                width: 100,
+                height: 100,
+                size_bytes: 200,
+                mime: "image/png".into(),
+                local_preview_b64: None,
+                owner_note_id: None,
+            };
+            nb.notes.update(|all| {
+                if let Some(n) = all.iter_mut().find(|n| n.id == note_id) {
+                    n.payload.blocks = vec![
+                        NoteBlock::Paragraph {
+                            id: "p-1".into(),
+                            text: "Keep me".into(),
+                        },
+                        NoteBlock::Images {
+                            id: "imgb-rm".into(),
+                            layout: "single".into(),
+                            items: vec![img_item.clone()],
+                        },
+                    ];
+                }
+            });
+            nb.active_note_id.set(Some(note_id));
+            nb.editor_mode
+                .set(crate::notebook_state::NotebookEditorMode::MarkdownSource);
+            nb.sync_md_source_draft_for_active();
+            assert!(
+                nb.md_source_draft.get_untracked().contains("e2ee://"),
+                "precondition: draft should contain image syntax"
+            );
+            crate::notebook_api::remove_image_from_block(store, note_id, "imgb-rm", "im-md-rm");
+            assert!(
+                !nb.md_source_draft.get_untracked().contains("e2ee://"),
+                "removing image in MarkdownSource mode must refresh md_source_draft"
+            );
+
+            // 6. W2b-F4: direct online move (A -> B) records baseline A in
+            // pending_note_folder_move_prev, and an immediate follow-up move (B -> C)
+            // while in-flight preserves original baseline A rather than overwriting with B.
+            let f_orig = Uuid::new_v4();
+            let f_dest = Uuid::new_v4();
+            let f_dest_2 = Uuid::new_v4();
+            nb.notes.update(|all| {
+                if let Some(n) = all.iter_mut().find(|n| n.id == note_id) {
+                    n.folder_id = Some(f_orig);
+                }
+            });
+            nb.pending_note_folder_move_prev.with(|m| m.clear());
+            nb.pending_folder_creates.with(|s| s.clear());
+            nb.in_flight_folder_ops.with(|m| m.clear());
+            nb.in_flight_note_folder_moves.with(|m| m.clear());
+            store.live_mode.set(true);
+            store.access_token.set(Some("test-tok".to_string()));
+            store.api_base_url.set("http://127.0.0.1:1".to_string());
+            crate::notebook_api::move_note_to_folder(store, note_id, Some(f_dest));
+            assert_eq!(
+                nb.pending_note_folder_move_prev
+                    .with(|m| m.get(&note_id).copied()),
+                Some(Some(f_orig)),
+                "direct online move must record pre-move folder baseline in pending_note_folder_move_prev"
+            );
+            crate::notebook_api::move_note_to_folder(store, note_id, Some(f_dest_2));
+            assert_eq!(
+                nb.pending_note_folder_move_prev
+                    .with(|m| m.get(&note_id).copied()),
+                Some(Some(f_orig)),
+                "follow-up queued move while direct move is in-flight must preserve original baseline A"
+            );
+            assert_eq!(
+                nb.notes.with_untracked(|all| all
+                    .iter()
+                    .find(|n| n.id == note_id)
+                    .unwrap()
+                    .folder_id),
+                Some(f_dest_2)
+            );
+
+            // 7. #018 & #020: vault_op_gen bumps on lock/reset; regenerate_recovery_code in
+            // live_mode without access_token refuses demo fallback and sets error_text.
+            let op_gen_0 = nb.vault_op_gen.get();
+            store.live_mode.set(true);
+            store.access_token.set(None);
+            nb.pending_recovery_code.set(None);
+            nb.error_text.set(None);
+            let before_ver = nb.vault_dto.with(|v| v.as_ref().map(|d| d.vault_version));
+            crate::notebook_api::regenerate_recovery_code(store);
+            assert!(
+                nb.pending_recovery_code.get_untracked().is_none(),
+                "live mode without session must NOT generate fake demo recovery code"
+            );
+            assert!(
+                nb.error_text.get_untracked().is_some(),
+                "live mode without session must surface an error message"
+            );
+            assert_eq!(
+                nb.vault_dto.with(|v| v.as_ref().map(|d| d.vault_version)),
+                before_ver,
+                "live mode without session must NOT bump vault_version"
+            );
+            crate::notebook_api::lock_vault_now(store);
+            assert!(
+                nb.vault_op_gen.get() > op_gen_0,
+                "lock_vault_now must bump vault_op_gen to cancel in-flight vault ops"
+            );
+            // Bump session_generation so any background tasks spawned above exit cleanly before teardown.
+            store.session_generation.update(|g| *g = g.wrapping_add(1));
+
+            view().test_id("wave3-ok").size_full()
+        }
+
+        let cfg = EngineConfig::new(windowed_root::<Wave3Fixture>());
+        let mut app = Headless::start(cfg).expect("start Wave3Fixture");
+        app.wait_for("id:wave3-ok")
+            .expect("all Wave 3 & W2b-followup regressions must pass");
     }
 }

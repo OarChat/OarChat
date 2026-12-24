@@ -628,6 +628,7 @@ pub fn create_encrypted_folder(
                 persist_offline_queue(store, ws_id);
                 // Strictly serialize auto-move AFTER folder creation succeeds,
                 // verifying the note still targets this folder and exists on server (#005).
+                let mut auto_move_transient = false;
                 if moved_locally && let Some(nid) = auto_move_note_id {
                     let still_targeted = nb
                         .find_any_note(nid)
@@ -651,7 +652,10 @@ pub fn create_encrypted_folder(
                             });
                             persist_offline_queue(store, ws_id);
                         } else if let Some(move_guard) = NoteMoveGuard::try_acquire(nb, nid) {
-                            sync_note_folder_http(
+                            nb.pending_note_folder_move_prev.with(|m| {
+                                m.entry(nid).or_insert(prev_auto_move_folder);
+                            });
+                            auto_move_transient = sync_note_folder_http(
                                 store,
                                 nid,
                                 Some(folder_id),
@@ -666,7 +670,12 @@ pub fn create_encrypted_folder(
                         }
                     }
                 }
-                finish_folder_op_and_wake(store, true);
+                if !is_folder_op_context_valid(store, sgen, ws_id, ugen) {
+                    return;
+                }
+                if !auto_move_transient {
+                    finish_folder_op_and_wake(store, true);
+                }
             }
             Err(err) if err.status == 409 || err.code == "version_conflict" => {
                 let auto_snap = moved_locally
@@ -712,16 +721,23 @@ pub fn create_encrypted_folder(
                     persist_offline_queue(store, ws_id);
                     nb.sync_status.set(NotebookSyncStatus::OfflineSaved);
                 } else {
-                    // User deleted this never-created folder while POST was in flight;
-                    // drop both create & delete cleanly (W2b-19).
+                    // POST was already sent on the wire and may have committed on the
+                    // server before the timeout/5xx: KEEP `folder_id` in
+                    // `pending_folder_deletes` so Step 1 idempotently sends DELETE on
+                    // reconnect (404 converges cleanly) instead of letting the folder
+                    // resurrect (W2b-F3).
                     nb.pending_folder_creates.with(|s| {
                         s.remove(&folder_id);
                     });
-                    nb.pending_folder_deletes.with(|s| {
-                        s.remove(&folder_id);
-                    });
+                    if moved_locally && let Some(nid) = auto_move_note_id {
+                        nb.pending_note_folder_moves.with(|m| {
+                            if m.get(&nid).copied() == Some(Some(folder_id)) {
+                                m.remove(&nid);
+                            }
+                        });
+                    }
                     persist_offline_queue(store, ws_id);
-                    finish_folder_op_and_wake(store, true);
+                    nb.sync_status.set(NotebookSyncStatus::OfflineSaved);
                 }
             }
             Err(err) => {
@@ -1284,6 +1300,8 @@ pub(super) fn apply_local_note_folder_move(
     true
 }
 
+/// Returns `true` when the request encountered a transient error (and left
+/// `sync_status` in `OfflineSaved`), `false` otherwise (W2b-F5).
 #[allow(clippy::too_many_arguments)]
 async fn sync_note_folder_http(
     store: ClientStore,
@@ -1295,7 +1313,7 @@ async fn sync_note_folder_http(
     sgen: u64,
     ugen: u64,
     move_guard: NoteMoveGuard,
-) {
+) -> bool {
     let nb = store.notebook;
     let req = SetNotebookNoteFolderRequest {
         folder_id: target_folder_id,
@@ -1309,7 +1327,7 @@ async fn sync_note_folder_http(
     .await;
     move_guard.release();
     if !is_folder_op_context_valid(store, sgen, ws_id, ugen) {
-        return;
+        return false;
     }
     let is_current_gen = nb
         .note_folder_move_gen
@@ -1333,12 +1351,20 @@ async fn sync_note_folder_http(
                     }
                 });
                 finish_folder_op_and_wake(store, false);
-            } else if nb
-                .pending_note_folder_moves
-                .with(|m| m.contains_key(&note_id))
-            {
-                flush_pending_folder_ops(store);
+            } else {
+                // Server committed `saved.folder_id` before the queued follow-up
+                // move runs: advance rollback baseline to `saved.folder_id` (W2b-F4).
+                nb.pending_note_folder_move_prev.with(|m| {
+                    m.insert(note_id, saved.folder_id);
+                });
+                if nb
+                    .pending_note_folder_moves
+                    .with(|m| m.contains_key(&note_id))
+                {
+                    flush_pending_folder_ops(store);
+                }
             }
+            false
         }
         Err(err) if is_transient_sync_error(&err) => {
             if is_current_gen {
@@ -1352,6 +1378,9 @@ async fn sync_note_folder_http(
                 });
                 persist_offline_queue(store, ws_id);
                 nb.sync_status.set(NotebookSyncStatus::OfflineSaved);
+                true
+            } else {
+                false
             }
         }
         Err(err) => {
@@ -1361,15 +1390,12 @@ async fn sync_note_folder_http(
                         m.remove(&note_id);
                     }
                 });
-                let recorded_prev = prev_folder_id.or_else(|| {
-                    nb.pending_note_folder_move_prev
-                        .with(|m| m.remove(&note_id))
-                });
-                if prev_folder_id.is_some() {
-                    nb.pending_note_folder_move_prev.with(|m| {
-                        m.remove(&note_id);
-                    });
-                }
+                // Prefer the earliest recorded server baseline from
+                // `pending_note_folder_move_prev` before falling back to `prev_folder_id` (W2b-F4).
+                let recorded_prev = nb
+                    .pending_note_folder_move_prev
+                    .with(|m| m.remove(&note_id))
+                    .or(prev_folder_id);
                 persist_offline_queue(store, ws_id);
                 store.show_toast(
                     err.localized(store.locale.get_untracked()),
@@ -1390,6 +1416,7 @@ async fn sync_note_folder_http(
             {
                 flush_pending_folder_ops(store);
             }
+            false
         }
     }
 }
@@ -1449,9 +1476,15 @@ pub fn move_note_to_folder(store: ClientStore, note_id: Uuid, target_folder_id: 
         persist_offline_queue(store, ws_id);
         return;
     };
+    // Record the server-confirmed original folder even on the direct-send path
+    // so a concurrent second move cannot overwrite the rollback baseline with
+    // the unconfirmed optimistic target (W2b-F4).
+    nb.pending_note_folder_move_prev.with(|m| {
+        m.entry(note_id).or_insert(prev_folder_id);
+    });
     let sgen = store.session_generation.get_untracked();
     spawn_app(async move {
-        sync_note_folder_http(
+        let _ = sync_note_folder_http(
             store,
             note_id,
             target_folder_id,
@@ -1843,7 +1876,7 @@ pub(super) fn flush_pending_folder_ops(store: ClientStore) {
             .pending_note_folder_move_prev
             .with(|m| m.get(&nid).copied());
         spawn_app(async move {
-            sync_note_folder_http(
+            let _ = sync_note_folder_http(
                 store, nid, target_fid, prev_opt, move_gen, ws_id, sgen, ugen, move_guard,
             )
             .await;

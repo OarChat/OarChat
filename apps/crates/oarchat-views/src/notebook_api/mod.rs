@@ -148,7 +148,36 @@ pub(super) fn upsert_raw_folder_dto(nb: NotebookClientState, dto: NotebookFolder
     });
 }
 
-static KEYCHAIN_OP_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn keychain_scope_seqs() -> &'static std::sync::Mutex<std::collections::HashMap<String, u64>> {
+    static MAP: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, u64>>> =
+        std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn next_keychain_scope_seq(scope: &str) -> u64 {
+    let mut map = keychain_scope_seqs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let entry = map.entry(scope.to_string()).or_insert(0);
+    *entry = entry.wrapping_add(1).max(1);
+    *entry
+}
+
+fn is_keychain_scope_seq_latest(scope: &str, seq: u64) -> bool {
+    let map = keychain_scope_seqs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.get(scope).copied().unwrap_or(0) == seq
+}
+
+pub(super) fn bump_all_keychain_scope_seqs() {
+    let mut map = keychain_scope_seqs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for v in map.values_mut() {
+        *v = v.wrapping_add(1).max(1);
+    }
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 fn keychain_op_lock() -> &'static std::sync::Mutex<()> {
@@ -178,41 +207,42 @@ pub fn probe_biometric_availability_async(store: ClientStore) {
     });
 }
 
-/// Serializes Keychain clear operations against in-flight saves by advancing
-/// `KEYCHAIN_OP_GEN` synchronously on the UI thread before dispatching the
-/// background clear under `keychain_op_lock()`.
+/// Serializes Keychain clear operations against in-flight saves using per-scope
+/// monotonic sequence numbers checked under `keychain_op_lock()`, preventing an
+/// out-of-order earlier clear from deleting a newer saved Master Key (#050).
 pub(super) fn clear_keychain_key_serialized_async(scope: String) {
-    KEYCHAIN_OP_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    let op_seq = next_keychain_scope_seq(&scope);
     spawn_app(async move {
         let _ = run_cpu_task(move || {
             #[cfg(not(target_arch = "wasm32"))]
             let _guard = keychain_op_lock().lock().unwrap_or_else(|e| e.into_inner());
-            oarchat_nshm::clear_notebook_master_key(&scope);
+            if is_keychain_scope_seq_latest(&scope, op_seq) {
+                oarchat_nshm::clear_notebook_master_key(&scope);
+            }
         })
         .await;
     });
 }
 
-pub(super) fn save_keychain_key_async(scope: Option<String>, mk: [u8; 32]) {
+pub(super) fn save_keychain_key_async(scope: Option<String>, mut mk: [u8; 32]) {
     let Some(sc) = scope else {
-        let mut mk = mk;
         zeroize::Zeroize::zeroize(&mut mk);
         return;
     };
-    let op_gen = KEYCHAIN_OP_GEN.load(std::sync::atomic::Ordering::Acquire);
+    let op_seq = next_keychain_scope_seq(&sc);
+    // Move Master Key into a heap-allocated `Zeroizing` box and immediately
+    // wipe the caller stack copy so no non-zeroizing `[u8; 32]` copy sits in
+    // the async state machine (#096).
+    let key_box = Box::new(zeroize::Zeroizing::new(mk));
+    zeroize::Zeroize::zeroize(&mut mk);
     spawn_app(async move {
-        let mut key_copy = mk;
         let _ = run_cpu_task(move || {
             #[cfg(not(target_arch = "wasm32"))]
             let _guard = keychain_op_lock().lock().unwrap_or_else(|e| e.into_inner());
-            // Skip writing if a logout/clear/reset occurred after this save was queued,
-            // and probe biometric availability off the UI thread.
-            if KEYCHAIN_OP_GEN.load(std::sync::atomic::Ordering::Acquire) == op_gen
-                && oarchat_nshm::is_biometric_available()
-            {
-                let _ = oarchat_nshm::save_notebook_master_key(&sc, &key_copy);
+            if is_keychain_scope_seq_latest(&sc, op_seq) && oarchat_nshm::is_biometric_available() {
+                let _ = oarchat_nshm::save_notebook_master_key(&sc, &key_box);
             }
-            zeroize::Zeroize::zeroize(&mut key_copy);
+            drop(key_box);
         })
         .await;
     });
@@ -303,11 +333,16 @@ pub(super) async fn derive_password_kek_cooperative(
     params: KdfParams,
     #[cfg_attr(not(target_arch = "wasm32"), allow(unused_variables))] should_continue: impl Fn() -> bool,
 ) -> Result<Option<[u8; 32]>, oarchat_core::NotebookCryptoError> {
+    let password = zeroize::Zeroizing::new(password);
     #[cfg(not(target_arch = "wasm32"))]
     {
-        run_cpu_task(move || notebook_crypto::derive_password_kek(&password, &salt, params))
-            .await
-            .map(Some)
+        run_cpu_task(move || {
+            let res = notebook_crypto::derive_password_kek(&password, &salt, params);
+            drop(password);
+            res
+        })
+        .await
+        .map(Some)
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -316,9 +351,14 @@ pub(super) async fn derive_password_kek_cooperative(
         // responsive even when unlocking desktop-created 64 MiB vaults on Web.
         nsh_core::prelude::next_frame().await;
         if !should_continue() {
+            drop(password);
             return Ok(None);
         }
-        let mut stepper = notebook_crypto::Argon2idStepper::new(&password, &salt, params)?;
+        // Absorb password into Argon2id H_0 and immediately zeroize & drop the
+        // plaintext passphrase before spanning the multi-frame `.await` loop (#096).
+        let stepper_res = notebook_crypto::Argon2idStepper::new(&password, &salt, params);
+        drop(password);
+        let mut stepper = stepper_res?;
         let perf = web_sys::window().and_then(|w| w.performance());
         let now_ms = || perf.as_ref().map_or_else(js_sys::Date::now, |p| p.now());
         let mut slice_start = now_ms();
@@ -665,11 +705,183 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
         {
             return;
         }
+        let (mut decrypted, mut decrypted_folders) = (decrypted, decrypted_folders);
+        let mut raw_notes = raw_notes;
+        let mut raw_folders = raw_folders;
+
+        // Preserve any concurrent active edits, debounced typing, in-flight
+        // creates/saves/shares, offline queues, and folder mutations that
+        // occurred while this full decryption ran asynchronously (#010).
+        let mut dirty_note_ids: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
+        nb.save_debounce_gen
+            .with(|m| dirty_note_ids.extend(m.keys().copied()));
+        nb.in_flight_creates
+            .with(|s| dirty_note_ids.extend(s.iter().copied()));
+        nb.in_flight_saves.with(|m| {
+            dirty_note_ids.extend(
+                m.iter()
+                    .filter(|&(_, &(_, entry_ws))| ws_id.is_nil() || entry_ws == ws_id)
+                    .map(|(&nid, _)| nid),
+            );
+        });
+        nb.in_flight_shares
+            .with(|s| dirty_note_ids.extend(s.iter().copied()));
+        nb.pending_resave_after_save
+            .with(|s| dirty_note_ids.extend(s.iter().copied()));
+        nb.pending_offline_creates
+            .with(|s| dirty_note_ids.extend(s.iter().copied()));
+        nb.pending_offline_saves
+            .with(|s| dirty_note_ids.extend(s.iter().copied()));
+        let dirty_md_note = nb.md_source_dirty_note.get();
+        if let Some(md_id) = dirty_md_note {
+            dirty_note_ids.insert(md_id);
+        }
+        let mut deleting_notes: std::collections::HashSet<Uuid> =
+            nb.pending_offline_deletes.with(|s| s.clone());
+        nb.in_flight_deletes
+            .with(|s| deleting_notes.extend(s.iter().copied()));
+
+        if !dirty_note_ids.is_empty() {
+            let live_notes = nb.notes.get_untracked();
+            let live_raws = nb.raw_encrypted_notes.with(|r| r.clone());
+            for nid in &dirty_note_ids {
+                if deleting_notes.contains(nid) {
+                    continue;
+                }
+                if let Some(live_n) = live_notes.iter().find(|n| n.id == *nid) {
+                    if let Some(slot) = decrypted.iter_mut().find(|n| n.id == *nid) {
+                        *slot = live_n.clone();
+                    } else {
+                        decrypted.push(live_n.clone());
+                    }
+                    nb.index_decrypted_note_async(live_n);
+                }
+                if let Some(live_r) = live_raws.iter().find(|r| r.id == *nid) {
+                    if let Some(slot) = raw_notes.iter_mut().find(|r| r.id == *nid) {
+                        *slot = live_r.clone();
+                    } else {
+                        raw_notes.push(live_r.clone());
+                    }
+                }
+            }
+        }
+        if !deleting_notes.is_empty() {
+            decrypted.retain(|n| !deleting_notes.contains(&n.id));
+            raw_notes.retain(|r| !deleting_notes.contains(&r.id));
+        }
+        let pending_trash = nb.pending_note_trash_ops.with(|m| m.clone());
+        if !pending_trash.is_empty() {
+            let now = Utc::now();
+            for n in &mut decrypted {
+                if let Some(&want_trash) = pending_trash.get(&n.id) {
+                    n.trashed_at = want_trash.then_some(now);
+                }
+            }
+            for r in &mut raw_notes {
+                if let Some(&want_trash) = pending_trash.get(&r.id) {
+                    r.trashed_at = want_trash.then_some(now);
+                }
+            }
+        }
+        let pending_moves = nb.pending_note_folder_moves.with(|m| m.clone());
+        let in_flight_moves: std::collections::HashSet<Uuid> = nb
+            .in_flight_note_folder_moves
+            .with(|m| m.keys().copied().collect());
+        if !pending_moves.is_empty() || !in_flight_moves.is_empty() {
+            let live_notes = nb.notes.get_untracked();
+            for n in &mut decrypted {
+                if let Some(&target_fid) = pending_moves.get(&n.id) {
+                    n.folder_id = target_fid;
+                } else if in_flight_moves.contains(&n.id)
+                    && let Some(live_n) = live_notes.iter().find(|x| x.id == n.id)
+                {
+                    n.folder_id = live_n.folder_id;
+                }
+            }
+            for r in &mut raw_notes {
+                if let Some(&target_fid) = pending_moves.get(&r.id) {
+                    r.folder_id = target_fid;
+                } else if in_flight_moves.contains(&r.id)
+                    && let Some(live_n) = live_notes.iter().find(|x| x.id == r.id)
+                {
+                    r.folder_id = live_n.folder_id;
+                }
+            }
+        }
+
+        let mut keep_live_folders: std::collections::HashSet<Uuid> =
+            std::collections::HashSet::new();
+        nb.pending_folder_creates
+            .with(|s| keep_live_folders.extend(s.iter().copied()));
+        nb.pending_folder_updates
+            .with(|s| keep_live_folders.extend(s.iter().copied()));
+        let live_in_flight_folders: std::collections::HashSet<Uuid> = nb
+            .in_flight_folder_ops
+            .with(|m| m.keys().copied().collect());
+        keep_live_folders.extend(live_in_flight_folders.iter().copied());
+        let mut del_live_folders: std::collections::HashSet<Uuid> =
+            nb.pending_folder_deletes.with(|s| s.clone());
+        nb.in_flight_folder_deletes
+            .with(|m| del_live_folders.extend(m.keys().copied()));
+        if !keep_live_folders.is_empty() || !del_live_folders.is_empty() {
+            let live_dec_folders = nb.folders.get_untracked();
+            let live_raw_folders = nb.raw_encrypted_folders.with(|f| f.clone());
+            for &fid in &live_in_flight_folders {
+                if !nb.pending_folder_creates.with(|s| s.contains(&fid))
+                    && !live_dec_folders.iter().any(|f| f.id == fid)
+                {
+                    del_live_folders.insert(fid);
+                }
+            }
+            for fid in &keep_live_folders {
+                if del_live_folders.contains(fid) {
+                    continue;
+                }
+                if let Some(lf) = live_dec_folders.iter().find(|f| f.id == *fid) {
+                    if let Some(slot) = decrypted_folders.iter_mut().find(|f| f.id == *fid) {
+                        if lf.version >= slot.version {
+                            *slot = lf.clone();
+                        }
+                    } else {
+                        decrypted_folders.push(lf.clone());
+                    }
+                }
+                if let Some(lrf) = live_raw_folders.iter().find(|f| f.id == *fid) {
+                    if let Some(slot) = raw_folders.iter_mut().find(|f| f.id == *fid) {
+                        if lrf.version >= slot.version {
+                            *slot = lrf.clone();
+                        }
+                    } else {
+                        raw_folders.push(lrf.clone());
+                    }
+                }
+            }
+            if !del_live_folders.is_empty() {
+                decrypted_folders.retain(|f| !del_live_folders.contains(&f.id));
+                raw_folders.retain(|f| !del_live_folders.contains(&f.id));
+            }
+            decrypted_folders.sort_by(|a, b| {
+                a.sort_order
+                    .cmp(&b.sort_order)
+                    .then_with(|| a.created_at.cmp(&b.created_at))
+            });
+        }
+        decrypted.sort_by(|a, b| {
+            b.is_pinned
+                .cmp(&a.is_pinned)
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+        });
+
         let prev_active = nb.active_note_id.get_untracked();
         let next_active = prev_active
             .filter(|id| decrypted.iter().any(|n| n.id == *id))
             .or_else(|| decrypted.iter().find(|n| !n.is_trashed()).map(|n| n.id))
             .or_else(|| decrypted.first().map(|n| n.id));
+        let preserve_active_md_draft = next_active.is_some()
+            && next_active == prev_active
+            && (dirty_md_note == next_active
+                || (nb.editor_mode.get_untracked() == NotebookEditorMode::MarkdownSource
+                    && next_active.is_some_and(|aid| dirty_note_ids.contains(&aid))));
         let valid_folder_ids: std::collections::HashSet<Uuid> =
             decrypted_folders.iter().map(|f| f.id).collect();
         nb.raw_encrypted_notes.replace(raw_notes);
@@ -696,7 +908,9 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
             nb.bump_structure();
         });
         nb.sync_active_note_to_filtered();
-        nb.sync_md_source_draft_for_active();
+        if !preserve_active_md_draft {
+            nb.sync_md_source_draft_for_active();
+        }
         touch_auto_lock_timer(store);
         flush_pending_offline_saves(store);
         resume_pending_conflict_image_reencryptions(store);
@@ -802,5 +1016,36 @@ mod tests {
             .is_err(),
             "blob decryption must reject cross-note AAD swap"
         );
+    }
+
+    #[test]
+    fn keychain_scope_seq_rejects_out_of_order_clear_after_save() {
+        let scope = format!("test-scope-{}", Uuid::new_v4());
+        let other_scope = format!("test-other-{}", Uuid::new_v4());
+
+        let clear_seq = next_keychain_scope_seq(&scope);
+        let save_seq = next_keychain_scope_seq(&scope);
+        let other_seq = next_keychain_scope_seq(&other_scope);
+
+        assert!(save_seq > clear_seq);
+        assert!(
+            !is_keychain_scope_seq_latest(&scope, clear_seq),
+            "earlier clear must NOT execute after a newer save on the same scope (#050)"
+        );
+        assert!(
+            is_keychain_scope_seq_latest(&scope, save_seq),
+            "latest save on scope must be allowed"
+        );
+        assert!(
+            is_keychain_scope_seq_latest(&other_scope, other_seq),
+            "independent scope must not be invalidated by another scope's ops"
+        );
+
+        bump_all_keychain_scope_seqs();
+        assert!(
+            !is_keychain_scope_seq_latest(&scope, save_seq),
+            "logout/reset bump must invalidate all prior per-scope ops"
+        );
+        assert!(!is_keychain_scope_seq_latest(&other_scope, other_seq));
     }
 }

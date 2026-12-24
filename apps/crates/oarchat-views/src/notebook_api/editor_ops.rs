@@ -662,6 +662,7 @@ pub fn toggle_tag_on_note(store: ClientStore, note_id: Uuid, raw: &str) {
 
 pub fn export_note_markdown(store: ClientStore, note_id: Uuid) {
     let nb = store.notebook;
+    flush_markdown_source_if_active(store, Some(note_id));
     let Some(note) = nb.find_any_note(note_id) else {
         return;
     };
@@ -951,10 +952,18 @@ pub fn pick_and_import_markdown_file(store: ClientStore) {
         store.show_toast(store.tr("notebookUnlockPrompt"), OpsToastTone::Info);
         return;
     }
+    let sgen = store.session_generation.get_untracked();
+    let ws_id = store.active_workspace_id.get_untracked();
     let req = nsh_core::picker::FilePickRequest::new(false, 1).max_size(4 * 1024 * 1024);
     let fut = nsh_core::prelude::pick_files(req);
     spawn_app(async move {
         let picked = fut.await;
+        if store.session_generation.get_untracked() != sgen
+            || store.active_workspace_id.get_untracked() != ws_id
+            || !nb.is_unlocked_untracked()
+        {
+            return;
+        }
         for f in picked {
             if f.status == nsh_core::picker::PickedStatus::Read
                 && !f.data.bytes().is_empty()
@@ -965,6 +974,12 @@ pub fn pick_and_import_markdown_file(store: ClientStore) {
                 let name = f.name;
                 let text =
                     run_cpu_task(move || String::from_utf8_lossy(&raw_bytes).into_owned()).await;
+                if store.session_generation.get_untracked() != sgen
+                    || store.active_workspace_id.get_untracked() != ws_id
+                    || !nb.is_unlocked_untracked()
+                {
+                    return;
+                }
                 import_markdown_text_as_note(store, &name, &text);
                 break;
             }
@@ -1141,12 +1156,22 @@ pub fn import_markdown_text_as_note(store: ClientStore, filename: &str, md_text:
             nb.sync_status.set(NotebookSyncStatus::Synced);
             return;
         }
-        if !has_live_session(store) {
+        let waiting_on_folder = initial_folder_id.is_some_and(|fid| {
+            nb.pending_folder_creates.with(|s| s.contains(&fid))
+                || nb.in_flight_folder_ops.with(|m| m.contains_key(&fid))
+                || nb.pending_folder_deletes.with(|s| s.contains(&fid))
+                || nb.in_flight_folder_deletes.with(|m| m.contains_key(&fid))
+        });
+        if !has_live_session(store) || waiting_on_folder {
             nb.pending_offline_creates.with(|s| {
                 s.insert(note_id);
             });
             persist_offline_queue(store, ws_id);
-            nb.sync_status.set(NotebookSyncStatus::OfflineSaved);
+            nb.sync_status.set(if has_live_session(store) {
+                NotebookSyncStatus::Syncing
+            } else {
+                NotebookSyncStatus::OfflineSaved
+            });
             return;
         }
         nb.in_flight_creates.with(|s| {
@@ -1182,13 +1207,20 @@ pub fn import_markdown_text_as_note(store: ClientStore, filename: &str, md_text:
             return;
         }
         match post_res {
-            Ok(saved) => {
+            Ok(mut saved) => {
                 nb.pending_offline_creates.with(|s| {
                     s.remove(&note_id);
                 });
                 nb.pending_offline_saves.with(|s| {
                     s.remove(&note_id);
                 });
+                let pending_trash = nb.pending_note_trash_ops.with(|m| m.get(&note_id).copied());
+                if pending_trash == Some(true) {
+                    saved.trashed_at = nb
+                        .find_any_note(note_id)
+                        .and_then(|n| n.trashed_at)
+                        .or_else(|| Some(Utc::now()));
+                }
                 persist_offline_queue(store, ws_id);
                 nb.notes.update(|all| {
                     if let Some(n) = all.iter_mut().find(|n| n.id == note_id) {
@@ -1196,7 +1228,8 @@ pub fn import_markdown_text_as_note(store: ClientStore, filename: &str, md_text:
                         n.updated_at = saved.updated_at;
                     }
                 });
-                if nb.pending_save_after_create.with(|s| s.remove(&note_id)) {
+                let needs_followup = nb.pending_save_after_create.with(|s| s.remove(&note_id));
+                if needs_followup {
                     nb.raw_encrypted_notes.with(|all| {
                         if let Some(slot) = all.iter_mut().find(|n| n.id == note_id) {
                             slot.version = saved.version;
@@ -1211,7 +1244,57 @@ pub fn import_markdown_text_as_note(store: ClientStore, filename: &str, md_text:
                 } else {
                     crate::local_cache::upsert_notebook_notes_async(vec![saved.clone()]);
                     upsert_raw_note_dto(nb, saved.clone());
+                    flush_deferred_blob_deletes_after_save(store, note_id);
                     nb.sync_status.set(NotebookSyncStatus::Synced);
+                }
+                if let Some(want_trash) = pending_trash
+                    && !needs_followup
+                {
+                    retry_offline_trash_op(store, note_id, want_trash);
+                }
+                if nb
+                    .pending_note_folder_moves
+                    .with(|m| m.contains_key(&note_id))
+                {
+                    flush_pending_folder_ops(store);
+                }
+            }
+            Err(err) if err.code == "folder_not_found" => {
+                // Mirror `create_encrypted_note_with_target` (#003): retain in
+                // offline creates while parent folder is still creating, else
+                // fall back to Unfiled and retry cleanly.
+                let still_pending_folder = initial_folder_id.is_some_and(|fid| {
+                    nb.pending_folder_creates.with(|s| s.contains(&fid))
+                        || nb.in_flight_folder_ops.with(|m| m.contains_key(&fid))
+                });
+                if still_pending_folder {
+                    nb.pending_offline_creates.with(|s| {
+                        s.insert(note_id);
+                    });
+                    persist_offline_queue(store, ws_id);
+                    nb.sync_status.set(NotebookSyncStatus::OfflineSaved);
+                } else {
+                    nb.notes.update(|all| {
+                        if let Some(n) = all.iter_mut().find(|n| n.id == note_id) {
+                            n.folder_id = None;
+                        }
+                    });
+                    nb.raw_encrypted_notes.with(|all| {
+                        if let Some(n) = all.iter_mut().find(|n| n.id == note_id) {
+                            n.folder_id = None;
+                        }
+                    });
+                    if let Some(raw) = nb
+                        .raw_encrypted_notes
+                        .with(|all| all.iter().find(|n| n.id == note_id).cloned())
+                    {
+                        crate::local_cache::upsert_notebook_notes_async(vec![raw]);
+                    }
+                    nb.pending_offline_creates.with(|s| {
+                        s.insert(note_id);
+                    });
+                    persist_offline_queue(store, ws_id);
+                    retry_offline_create(store, note_id);
                 }
             }
             Err(err) if is_transient_sync_error(&err) => {
@@ -1221,8 +1304,15 @@ pub fn import_markdown_text_as_note(store: ClientStore, filename: &str, md_text:
                 persist_offline_queue(store, ws_id);
                 nb.sync_status.set(NotebookSyncStatus::OfflineSaved);
             }
-            Err(_) => {
-                nb.sync_status.set(NotebookSyncStatus::OfflineSaved);
+            Err(err) => {
+                // Non-transient server rejection: remove ghost note and inform user (#003).
+                apply_local_note_destruction(store, ws_id, note_id);
+                persist_offline_queue(store, ws_id);
+                nb.sync_status.set(NotebookSyncStatus::Synced);
+                store.show_toast(
+                    err.localized(store.locale.get_untracked()),
+                    OpsToastTone::Error,
+                );
             }
         }
     });
@@ -1257,7 +1347,22 @@ pub fn utf16_range_to_byte_range(text: &str, start: u32, end: u32) -> (usize, us
     (bs, be)
 }
 
-/// Extracts editable plain text from a `NoteBlock` (for copy/cut/convert).
+/// Returns the exact editable body slice tracked by `block_selections` and
+/// `mutate_block_editable_text` (notably `Callout.text` only, without the
+/// separate `Callout.title` input prefix, #044).
+pub fn block_editable_text(block: &NoteBlock) -> Option<&str> {
+    match block {
+        NoteBlock::Heading { text, .. }
+        | NoteBlock::Paragraph { text, .. }
+        | NoteBlock::Todo { text, .. }
+        | NoteBlock::Callout { text, .. }
+        | NoteBlock::Quote { text, .. } => Some(text.as_str()),
+        NoteBlock::Code { code, .. } => Some(code.as_str()),
+        NoteBlock::Images { .. } | NoteBlock::Divider { .. } => None,
+    }
+}
+
+/// Extracts full display plain text from a `NoteBlock` (for whole-block copy/convert).
 pub fn block_plain_text(block: &NoteBlock) -> Option<String> {
     match block {
         NoteBlock::Heading { text, .. }
@@ -1328,7 +1433,7 @@ pub fn resolve_block_selection(
                 .blocks
                 .iter()
                 .find(|b| b.id() == block_id)
-                .and_then(block_plain_text)
+                .and_then(|b| block_editable_text(b).map(str::to_string))
         })
         .unwrap_or_default();
     resolve_field_selection(nb, block_id, &full)
@@ -1660,9 +1765,9 @@ pub fn copy_block_or_selection(
         return;
     };
     let text = if sel_end > sel_start
-        && let Some(full) = block_plain_text(blk)
+        && let Some(full) = block_editable_text(blk)
     {
-        let (bs, be) = utf16_range_to_byte_range(&full, sel_start, sel_end);
+        let (bs, be) = utf16_range_to_byte_range(full, sel_start, sel_end);
         full[bs..be].to_string()
     } else if as_markdown {
         block_markdown_text(blk)
@@ -1740,9 +1845,18 @@ pub fn paste_clipboard_into_block(
     sel_end: u32,
     plain_text: bool,
 ) {
+    let nb = store.notebook;
+    let sgen = store.session_generation.get_untracked();
+    let ws_id = store.active_workspace_id.get_untracked();
     let bid = block_id.to_string();
     spawn_app(async move {
         let clip = nsh_core::prelude::clipboard_text().await;
+        if store.session_generation.get_untracked() != sgen
+            || store.active_workspace_id.get_untracked() != ws_id
+            || !nb.is_unlocked_untracked()
+        {
+            return;
+        }
         if clip.is_empty() {
             store.show_toast(store.tr("notebookCtxClipboardEmpty"), OpsToastTone::Info);
             return;
@@ -1767,7 +1881,9 @@ pub fn splice_text_into_block(
     let mut mutated = false;
     let mut next_caret = sel_start;
     nb.notes.update(|all| {
-        if let Some(n) = all.iter_mut().find(|n| n.id == note_id && !n.is_trashed())
+        if let Some(n) = all
+            .iter_mut()
+            .find(|n| n.id == note_id && !n.is_trashed() && !n.is_locked_hidden())
             && let Some(blk) = n.payload.blocks.iter_mut().find(|b| b.id() == bid)
         {
             let single_line = matches!(blk, NoteBlock::Heading { .. } | NoteBlock::Todo { .. });
@@ -1828,13 +1944,15 @@ pub fn apply_inline_markdown_format(
         "link" => ("[", "](https://)"),
         _ => return false,
     };
-    let mut mutated = false;
+    let mut applied = false;
     let mut new_end = sel_end;
     nb.notes.update(|all| {
-        if let Some(n) = all.iter_mut().find(|n| n.id == note_id && !n.is_trashed())
+        if let Some(n) = all
+            .iter_mut()
+            .find(|n| n.id == note_id && !n.is_trashed() && !n.is_locked_hidden())
             && let Some(blk) = n.payload.blocks.iter_mut().find(|b| b.id() == bid)
         {
-            mutated = mutate_block_editable_text(blk, |s| {
+            let _ = mutate_block_editable_text(blk, |s| {
                 let (bs, be) = utf16_range_to_byte_range(s, sel_start, sel_end);
                 if be <= bs {
                     return;
@@ -1852,20 +1970,21 @@ pub fn apply_inline_markdown_format(
                 let rep_u16 = replacement.encode_utf16().count() as u32;
                 s.replace_range(bs..be, &replacement);
                 new_end = sel_start.saturating_add(rep_u16);
+                applied = true;
             });
-            if mutated {
+            if applied {
                 n.updated_at = Utc::now();
             }
         }
     });
-    if mutated {
+    if applied {
         nb.record_selection(block_id, sel_start, new_end);
         nb.mobile_selection.set(None);
         nb.set_pending_focus_block(block_id.to_string());
         nb.bump_structure();
         schedule_note_save(store, note_id);
     }
-    mutated
+    applied
 }
 
 /// Inserts selected notebook text as a Markdown quote into the active channel's
@@ -1898,6 +2017,7 @@ pub fn quote_text_to_channel_draft(store: ClientStore, raw_text: String) {
 /// Copies the entire note as clean Markdown.
 pub fn copy_note_as_markdown(store: ClientStore, note_id: Uuid) {
     let nb = store.notebook;
+    flush_markdown_source_if_active(store, Some(note_id));
     let Some(note) = nb.find_any_note(note_id) else {
         return;
     };
@@ -1910,18 +2030,29 @@ pub fn copy_note_as_markdown(store: ClientStore, note_id: Uuid) {
 
 /// Appends clipboard text as a new paragraph at the end of the document canvas.
 pub fn paste_clipboard_at_canvas_end(store: ClientStore, note_id: Uuid) {
+    let nb = store.notebook;
+    let sgen = store.session_generation.get_untracked();
+    let ws_id = store.active_workspace_id.get_untracked();
     spawn_app(async move {
         let clip = nsh_core::prelude::clipboard_text().await;
+        if store.session_generation.get_untracked() != sgen
+            || store.active_workspace_id.get_untracked() != ws_id
+            || !nb.is_unlocked_untracked()
+        {
+            return;
+        }
         if clip.is_empty() {
             store.show_toast(store.tr("notebookCtxClipboardEmpty"), OpsToastTone::Info);
             return;
         }
-        let nb = store.notebook;
         let new_id = format!("p_{}", Uuid::new_v4().simple());
         let text = normalize_plain_paste(&clip, false);
         let mut appended = false;
         nb.notes.update(|all| {
-            if let Some(n) = all.iter_mut().find(|n| n.id == note_id && !n.is_trashed()) {
+            if let Some(n) = all
+                .iter_mut()
+                .find(|n| n.id == note_id && !n.is_trashed() && !n.is_locked_hidden())
+            {
                 n.payload.blocks.push(NoteBlock::Paragraph {
                     id: new_id.clone(),
                     text,
@@ -1948,6 +2079,7 @@ pub fn read_text_field_value(
     match field {
         NotebookTextFieldKind::Title => note_id
             .and_then(|id| nb.find_any_note(id))
+            .filter(|n| !n.is_trashed() && !n.is_locked_hidden())
             .map_or_else(String::new, |n| n.payload.title.clone()),
         NotebookTextFieldKind::MarkdownSource => nb.md_source_draft.get_untracked(),
         NotebookTextFieldKind::Search => nb.search_query.get_untracked(),
@@ -1961,34 +2093,60 @@ pub(super) fn write_text_field_value(
     note_id: Option<Uuid>,
     field: NotebookTextFieldKind,
     next: String,
-) {
+) -> bool {
     let nb = store.notebook;
     match field {
         NotebookTextFieldKind::Title => {
-            if let Some(nid) = note_id {
-                nb.notes.update(|all| {
-                    if let Some(n) = all.iter_mut().find(|n| n.id == nid && !n.is_trashed()) {
-                        n.payload.title = next;
-                        n.updated_at = Utc::now();
-                    }
-                });
+            let Some(nid) = note_id else {
+                return false;
+            };
+            let mut updated = false;
+            nb.notes.update(|all| {
+                if let Some(n) = all
+                    .iter_mut()
+                    .find(|n| n.id == nid && !n.is_trashed() && !n.is_locked_hidden())
+                {
+                    n.payload.title = next;
+                    n.updated_at = Utc::now();
+                    updated = true;
+                }
+            });
+            if updated {
                 nb.set_pending_focus_block(NB_FOCUS_TITLE.to_string());
                 nb.bump_structure();
                 schedule_note_save(store, nid);
             }
+            updated
         }
         NotebookTextFieldKind::MarkdownSource => {
-            if let Some(nid) = note_id {
-                update_markdown_source_text(store, nid, next);
+            let Some(nid) = note_id else {
+                return false;
+            };
+            let eligible = nb.editor_mode.get_untracked() == NotebookEditorMode::MarkdownSource
+                && nb.active_note_id.get_untracked() == Some(nid)
+                && nb
+                    .find_active_note(nid)
+                    .is_some_and(|n| !n.is_locked_hidden());
+            if !eligible {
+                return false;
             }
+            update_markdown_source_text(store, nid, next);
+            true
         }
         NotebookTextFieldKind::Search => {
             flush_markdown_source_if_active(store, None);
             nb.set_search_query(next);
             nb.sync_active_note_to_filtered();
+            true
         }
-        NotebookTextFieldKind::TagDraft => nb.tag_draft_input.set(next),
-        NotebookTextFieldKind::QuickTodo => nb.quick_todo_draft.set(next),
+        NotebookTextFieldKind::TagDraft => {
+            nb.tag_draft_input.set(next);
+            true
+        }
+        NotebookTextFieldKind::QuickTodo => {
+            nb.quick_todo_draft.set(next);
+            true
+        }
     }
 }
 
@@ -2030,8 +2188,7 @@ pub fn cut_text_field(
     } else {
         std::mem::take(&mut full)
     };
-    if !cut_str.is_empty() {
-        write_text_field_value(store, note_id, field, full);
+    if !cut_str.is_empty() && write_text_field_value(store, note_id, field, full) {
         write_clipboard_with_toast(store, cut_str, "notebookCtxCutToast");
     }
 }
@@ -2044,8 +2201,23 @@ pub fn paste_text_field(
     sel_end: u32,
     plain_text: bool,
 ) {
+    let nb = store.notebook;
+    let sgen = store.session_generation.get_untracked();
+    let ws_id = store.active_workspace_id.get_untracked();
     spawn_app(async move {
         let clip = nsh_core::prelude::clipboard_text().await;
+        if store.session_generation.get_untracked() != sgen
+            || store.active_workspace_id.get_untracked() != ws_id
+            || !nb.is_unlocked_untracked()
+        {
+            return;
+        }
+        if field == NotebookTextFieldKind::MarkdownSource
+            && (nb.editor_mode.get_untracked() != NotebookEditorMode::MarkdownSource
+                || nb.active_note_id.get_untracked() != note_id)
+        {
+            return;
+        }
         if clip.is_empty() {
             store.show_toast(store.tr("notebookCtxClipboardEmpty"), OpsToastTone::Info);
             return;
@@ -2065,11 +2237,12 @@ pub fn paste_text_field(
         };
         let (bs, be) = utf16_range_to_byte_range(&full, eff_s, eff_e);
         full.replace_range(bs..be, &insert_str);
-        write_text_field_value(store, note_id, field, full);
-        store.show_toast(store.tr("notebookCtxPastedToast"), OpsToastTone::Success);
+        if write_text_field_value(store, note_id, field, full) {
+            store.show_toast(store.tr("notebookCtxPastedToast"), OpsToastTone::Success);
+        }
     });
 }
 
 pub fn clear_text_field(store: ClientStore, note_id: Option<Uuid>, field: NotebookTextFieldKind) {
-    write_text_field_value(store, note_id, field, String::new());
+    let _ = write_text_field_value(store, note_id, field, String::new());
 }

@@ -786,10 +786,13 @@ pub(super) fn render_markdown_source_canvas(
                 .items_center()
                 .gap(px(6.0))
                 .child(dynamic(move || {
-                    let uri = nb
-                        .decrypted_image_uris
-                        .watch(watch_id)
-                        .or_else(|| inline.as_ref().map(|s| SharedString::from(s.clone())));
+                    let uri = nb.decrypted_image_uris.watch(watch_id).or_else(|| {
+                        notebook_api::safe_notebook_local_preview_uri(
+                            store.live_mode.get_untracked(),
+                            inline.as_deref(),
+                        )
+                        .map(|s| SharedString::from(s.to_string()))
+                    });
                     match uri {
                         Some(u) => image(ImageSrc::from(u))
                             .w(px(24.0))
@@ -1435,7 +1438,8 @@ pub(super) fn render_note_block_inner(
                     view()
                         .w_full()
                         .child(crate::message_stream::render_notebook_markdown_view(
-                            store, note_id, id, txt, body_sz, body_lh, false, !is_mobile, hover_gate,
+                            store, note_id, id, txt, body_sz, body_lh, false, !is_mobile,
+                            hover_gate,
                         )),
                     store,
                     note_id,
@@ -2372,9 +2376,11 @@ pub(super) fn render_encrypted_image_gallery(
         .justify_center()
         .child(dynamic(move || {
             let uri_opt = nb.decrypted_image_uris.watch(watch_id).or_else(|| {
-                inline_fallback
-                    .as_ref()
-                    .map(|s| SharedString::from(s.clone()))
+                notebook_api::safe_notebook_local_preview_uri(
+                    store.live_mode.get_untracked(),
+                    inline_fallback.as_deref(),
+                )
+                .map(|s| SharedString::from(s.to_string()))
             });
             match uri_opt {
                 Some(uri) => image(ImageSrc::from(uri))

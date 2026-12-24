@@ -10,7 +10,7 @@ fn is_version_conflict_error(err: &crate::live_api::ApiClientError) -> bool {
 
 fn is_note_locally_dirty(nb: NotebookClientState, note_id: Uuid) -> bool {
     nb.in_flight_creates.with(|s| s.contains(&note_id))
-        || nb.in_flight_saves.with(|s| s.contains(&note_id))
+        || nb.in_flight_saves.with(|m| m.contains_key(&note_id))
         || nb.in_flight_shares.with(|s| s.contains(&note_id))
         || nb.pending_resave_after_save.with(|s| s.contains(&note_id))
         || nb.pending_offline_creates.with(|s| s.contains(&note_id))
@@ -111,14 +111,9 @@ fn apply_deleted_note_tombstones(store: ClientStore, workspace_id: Uuid, deleted
             m.remove(nid);
         }
     });
-    nb.lock_flushed_while_saving.with(|s| {
+    nb.lock_flushed_while_saving.with(|m| {
         for nid in &del_set {
-            s.remove(nid);
-        }
-    });
-    nb.in_flight_lock_patches.with(|s| {
-        for nid in &del_set {
-            s.remove(nid);
+            m.remove(nid);
         }
     });
     nb.in_flight_trash_ops.with(|s| {
@@ -592,8 +587,13 @@ fn hydrate_notebook_inner(store: ClientStore, force_full: bool) {
                             .with(|m| live_dirty_ids.extend(m.keys().copied()));
                         nb.pending_resave_after_save
                             .with(|s| live_dirty_ids.extend(s.iter().copied()));
-                        nb.in_flight_saves
-                            .with(|s| live_dirty_ids.extend(s.iter().copied()));
+                        nb.in_flight_saves.with(|m| {
+                            live_dirty_ids.extend(
+                                m.iter()
+                                    .filter(|&(_, &(_, entry_ws))| entry_ws == ws_id)
+                                    .map(|(&nid, _)| nid),
+                            );
+                        });
                         if let Some(dirty_md) = nb.md_source_dirty_note.get() {
                             live_dirty_ids.insert(dirty_md);
                         }
@@ -630,8 +630,13 @@ fn hydrate_notebook_inner(store: ClientStore, force_full: bool) {
                     }
                     nb.in_flight_creates
                         .with(|s| active_dirty_notes.extend(s.iter().copied()));
-                    nb.in_flight_saves
-                        .with(|s| active_dirty_notes.extend(s.iter().copied()));
+                    nb.in_flight_saves.with(|m| {
+                        active_dirty_notes.extend(
+                            m.iter()
+                                .filter(|&(_, &(_, entry_ws))| entry_ws == ws_id)
+                                .map(|(&nid, _)| nid),
+                        );
+                    });
                     nb.pending_resave_after_save
                         .with(|s| active_dirty_notes.extend(s.iter().copied()));
                     nb.in_flight_shares
@@ -2008,7 +2013,7 @@ pub(super) fn persist_local_encrypted_note_snapshot(
     dto
 }
 
-fn retry_offline_create(store: ClientStore, note_id: Uuid) {
+pub(super) fn retry_offline_create(store: ClientStore, note_id: Uuid) {
     let nb = store.notebook;
     let ws_id = store.active_workspace_id.get_untracked();
     // Never replay or prune offline create queue while vault is locked or
@@ -2380,7 +2385,7 @@ fn retry_offline_delete(store: ClientStore, note_id: Uuid) {
 /// `PATCH` / `POST` succeeded, double-checking across ALL loaded notes that no
 /// queued blob is still referenced by `note_id` or any sibling/original note
 /// (H4, W2b-10).
-fn flush_deferred_blob_deletes_after_save(store: ClientStore, note_id: Uuid) {
+pub(super) fn flush_deferred_blob_deletes_after_save(store: ClientStore, note_id: Uuid) {
     let nb = store.notebook;
     let Some(queued) = nb.pending_blob_deletes.with(|m| m.remove(&note_id)) else {
         return;
@@ -2449,7 +2454,7 @@ pub(super) fn flush_single_note_before_relock(store: ClientStore, note_id: Uuid)
     };
     let had_pending = nb.save_debounce_gen.with(|m| m.remove(&note_id).is_some())
         || nb.pending_resave_after_save.with(|s| s.contains(&note_id))
-        || nb.in_flight_saves.with(|s| s.contains(&note_id))
+        || nb.in_flight_saves.with(|m| m.contains_key(&note_id))
         || nb.pending_offline_saves.with(|s| s.contains(&note_id));
 
     let live = store.live_mode.get_untracked();
@@ -2503,8 +2508,8 @@ pub(crate) fn flush_dirty_notes_before_lock(store: ClientStore) {
     nb.pending_resave_after_save.with(|s| {
         dirty_ids.extend(s.iter().copied());
     });
-    nb.in_flight_saves.with(|s| {
-        dirty_ids.extend(s.iter().copied());
+    nb.in_flight_saves.with(|m| {
+        dirty_ids.extend(m.keys().copied());
     });
     if dirty_ids.is_empty() {
         return;
@@ -2533,18 +2538,20 @@ pub(crate) fn flush_dirty_notes_before_lock(store: ClientStore) {
         else {
             continue;
         };
-        persist_local_encrypted_note_snapshot(nb, &note, ct.clone(), nonce.clone(), live);
+        let snapshot_dto =
+            persist_local_encrypted_note_snapshot(nb, &note, ct.clone(), nonce.clone(), live);
         if live && !nb.pending_offline_creates.with(|s| s.contains(&note_id)) {
             nb.pending_offline_saves.with(|s| {
                 s.insert(note_id);
             });
-            let already_saving = nb.in_flight_saves.with(|s| s.contains(&note_id));
+            let already_saving = nb.in_flight_saves.with(|m| m.contains_key(&note_id));
             if already_saving {
-                // Do NOT fire a duplicate concurrent same-version PATCH while an
-                // `execute_note_save` is already in flight; mark it so `execute_note_save`
-                // preserves this newer snapshot & updates its version on completion (#015).
-                nb.lock_flushed_while_saving.with(|s| {
-                    s.insert(note_id);
+                // Do NOT fire a duplicate concurrent same-version PATCH while a
+                // PATCH is already in flight; store the fresher encrypted DTO
+                // snapshot directly so switched-workspace convergence needs no
+                // racy disk readback (#015, W2b-F2).
+                nb.lock_flushed_while_saving.with(|m| {
+                    m.insert(note_id, snapshot_dto);
                 });
             } else if has_live_session(store)
                 && !nb.in_flight_creates.with(|s| s.contains(&note_id))
@@ -2572,110 +2579,116 @@ pub(crate) fn flush_dirty_notes_before_lock(store: ClientStore) {
         persist_offline_queue(store, ws_id);
     }
     // Fire best-effort ciphertext-only PATCHes (zero plaintext/DEK captured),
-    // tracked in `in_flight_lock_patches` (survives `wipe_decrypted_memory` &
-    // workspace switch) so quick biometric unlock never fires a duplicate same-version
-    // PATCH in parallel (W2b-12).
-    struct InFlightLockPatchGuard {
-        store: ClientStore,
-        sgen: u64,
-        note_id: Uuid,
-    }
-    impl Drop for InFlightLockPatchGuard {
-        fn drop(&mut self) {
-            if self.store.session_generation.get_untracked() == self.sgen {
-                self.store.notebook.in_flight_lock_patches.with(|s| {
-                    s.remove(&self.note_id);
-                });
-            }
-        }
-    }
+    // acquiring the unified token-guarded `NoteSaveGuard` (survives lock &
+    // workspace switch) so quick unlock / ws A->B->A never overlaps same-version
+    // PATCHes (W2b-F1).
     for (note_id, sent_ct, req) in best_effort_patches {
-        if !nb.in_flight_lock_patches.with(|s| s.insert(note_id)) {
+        let Some(save_guard) = NoteSaveGuard::try_acquire(store, sgen, ws_id, note_id) else {
             continue;
-        }
-        let lock_patch_guard = InFlightLockPatchGuard {
-            store,
-            sgen,
-            note_id,
         };
         let origin_c = origin.clone();
         spawn_app(async move {
-            let mut lock_patch_guard = Some(lock_patch_guard);
-            let Ok(saved) = authed_request_typed::<NotebookNoteDto>(
+            let mut save_guard = Some(save_guard);
+            let res = authed_request_typed::<NotebookNoteDto>(
                 store,
                 "PATCH",
                 &format!("/v1/notebooks/{note_id}"),
                 Some(json!(req)),
             )
-            .await
-            else {
-                return;
-            };
+            .await;
             if store.session_generation.get_untracked() != sgen {
                 return;
             }
-            if store.active_workspace_id.get_untracked() == ws_id {
-                // Only overwrite local cache & clear `pending_offline_saves` if no
-                // newer edit arrived after this best-effort snapshot (#015).
-                let newer_edit_active = nb.in_flight_saves.with(|s| s.contains(&note_id))
-                    || nb.save_debounce_gen.with(|m| m.contains_key(&note_id))
-                    || nb.pending_resave_after_save.with(|s| s.contains(&note_id))
-                    || nb.raw_encrypted_notes.with(|all| {
-                        all.iter()
-                            .find(|n| n.id == note_id)
-                            .is_some_and(|r| r.ciphertext_b64 != sent_ct)
-                    });
-                if newer_edit_active {
-                    let mut updated_newer = None;
-                    nb.raw_encrypted_notes.with(|all| {
-                        if let Some(slot) = all.iter_mut().find(|n| n.id == note_id) {
-                            slot.version = saved.version;
-                            slot.updated_at = saved.updated_at;
-                            updated_newer = Some(slot.clone());
+            match res {
+                Ok(saved) if store.active_workspace_id.get_untracked() == ws_id => {
+                    let lock_flushed = nb.lock_flushed_while_saving.with(|m| m.remove(&note_id));
+                    let needs_resave = nb.pending_resave_after_save.with(|s| s.remove(&note_id));
+                    let has_more_debounce = nb.save_debounce_gen.with(|m| m.contains_key(&note_id));
+                    let newer_edit_active = lock_flushed
+                        .as_ref()
+                        .is_some_and(|d| d.ciphertext_b64 != sent_ct)
+                        || needs_resave
+                        || has_more_debounce
+                        || nb.raw_encrypted_notes.with(|all| {
+                            all.iter()
+                                .find(|n| n.id == note_id)
+                                .is_some_and(|r| r.ciphertext_b64 != sent_ct)
+                        });
+                    if newer_edit_active {
+                        let mut updated_newer = None;
+                        nb.raw_encrypted_notes.with(|all| {
+                            if let Some(slot) = all.iter_mut().find(|n| n.id == note_id) {
+                                slot.version = saved.version;
+                                slot.updated_at = saved.updated_at;
+                                updated_newer = Some(slot.clone());
+                            }
+                        });
+                        if let Some(dto) = updated_newer {
+                            crate::local_cache::upsert_notebook_notes_async(vec![dto]);
                         }
-                    });
-                    if let Some(dto) = updated_newer {
-                        crate::local_cache::upsert_notebook_notes_async(vec![dto]);
-                    }
-                    nb.notes.update(|all| {
-                        if let Some(n) = all.iter_mut().find(|n| n.id == note_id) {
-                            n.version = saved.version;
-                            n.updated_at = saved.updated_at;
+                        nb.notes.update(|all| {
+                            if let Some(n) = all.iter_mut().find(|n| n.id == note_id) {
+                                n.version = saved.version;
+                                n.updated_at = saved.updated_at;
+                            }
+                        });
+                        drop(save_guard.take());
+                        if nb.is_unlocked_untracked() && !has_more_debounce {
+                            if needs_resave {
+                                execute_note_save(store, note_id, sgen, ws_id);
+                            } else if nb.pending_offline_saves.with(|s| s.contains(&note_id)) {
+                                flush_pending_offline_saves(store);
+                            }
                         }
-                    });
-                    drop(lock_patch_guard.take());
-                    if nb.is_unlocked_untracked()
-                        && nb.pending_offline_saves.with(|s| s.contains(&note_id))
-                    {
-                        flush_pending_offline_saves(store);
-                    }
-                } else {
-                    crate::local_cache::upsert_notebook_notes_async(vec![saved.clone()]);
-                    upsert_raw_note_dto(nb, saved.clone());
-                    nb.pending_offline_saves.with(|s| {
-                        s.remove(&note_id);
-                    });
-                    persist_offline_queue(store, ws_id);
-                    nb.notes.update(|all| {
-                        if let Some(n) = all.iter_mut().find(|n| n.id == note_id) {
-                            n.version = saved.version;
-                            n.updated_at = saved.updated_at;
-                        }
-                    });
-                    drop(lock_patch_guard.take());
-                }
-            } else {
-                // User already switched away from `ws_id`: update disk cache AND
-                // clear `ws_id`'s persisted offline queue so switching back never
-                // replays stale v1 into a false 409 conflict copy (#015).
-                crate::local_cache::upsert_notebook_notes_async(vec![saved]);
-                if let Some(uid) = current_uid.filter(|u| !u.is_nil()) {
-                    let mut q = load_persisted_notebook_offline_queue(uid, &origin_c, ws_id);
-                    if q.pending_note_saves.remove(&note_id) {
-                        save_persisted_notebook_offline_queue(uid, &origin_c, ws_id, &q);
+                    } else {
+                        crate::local_cache::upsert_notebook_notes_async(vec![saved.clone()]);
+                        upsert_raw_note_dto(nb, saved.clone());
+                        nb.pending_offline_saves.with(|s| {
+                            s.remove(&note_id);
+                        });
+                        persist_offline_queue(store, ws_id);
+                        nb.notes.update(|all| {
+                            if let Some(n) = all.iter_mut().find(|n| n.id == note_id) {
+                                n.version = saved.version;
+                                n.updated_at = saved.updated_at;
+                            }
+                        });
+                        drop(save_guard.take());
                     }
                 }
-                drop(lock_patch_guard.take());
+                Ok(saved) => {
+                    let lock_flushed = nb.lock_flushed_while_saving.with(|m| m.remove(&note_id));
+                    drop(save_guard.take());
+                    converge_switched_workspace_note_save(
+                        store,
+                        sgen,
+                        saved,
+                        &sent_ct,
+                        lock_flushed,
+                        ws_id,
+                        current_uid,
+                        &origin_c,
+                    );
+                }
+                Err(err) => {
+                    nb.lock_flushed_while_saving.with(|m| {
+                        m.remove(&note_id);
+                    });
+                    let same_ws = store.active_workspace_id.get_untracked() == ws_id;
+                    let needs_resave =
+                        same_ws && nb.pending_resave_after_save.with(|s| s.remove(&note_id));
+                    drop(save_guard.take());
+                    if same_ws && nb.is_unlocked_untracked() {
+                        if needs_resave {
+                            execute_note_save(store, note_id, sgen, ws_id);
+                        } else if is_transient_sync_error(&err) {
+                            nb.sync_status.set(NotebookSyncStatus::OfflineSaved);
+                        } else if nb.pending_offline_saves.with(|s| s.contains(&note_id)) {
+                            // Surface 409/permanent error on unlocked workspace via normal path.
+                            execute_note_save(store, note_id, sgen, ws_id);
+                        }
+                    }
+                }
             }
         });
     }
@@ -2700,8 +2713,8 @@ pub(crate) fn flush_dirty_notes_for_reauth(store: ClientStore) -> Vec<NotebookNo
     nb.pending_resave_after_save.with(|s| {
         dirty_ids.extend(s.iter().copied());
     });
-    nb.in_flight_saves.with(|s| {
-        dirty_ids.extend(s.iter().copied());
+    nb.in_flight_saves.with(|m| {
+        dirty_ids.extend(m.keys().copied());
     });
     if dirty_ids.is_empty() {
         return Vec::new();
@@ -2742,43 +2755,102 @@ pub(crate) fn flush_dirty_notes_for_reauth(store: ClientStore) -> Vec<NotebookNo
     snapshots
 }
 
-/// Converges a successful `PATCH` that completed AFTER the user switched away
-/// from `ws_id` (W2b-12): updates disk cache & clears `ws_id`'s persisted
-/// `pending_note_saves`, OR preserves a newer lock-flushed snapshot on disk by
-/// advancing ONLY its `version` so switching back never fires a stale-version 409.
-async fn converge_switched_workspace_note_save(
+/// Synchronously converges a successful `PATCH` that completed AFTER the user
+/// switched away from `ws_id` (W2b-12, W2b-F2): strictly verifies
+/// `session_generation == sgen` (zero cross-account pollution) and uses the
+/// in-memory `lock_flushed_dto` snapshot directly (zero Native read-before-write race).
+#[allow(clippy::too_many_arguments)]
+fn converge_switched_workspace_note_save(
+    store: ClientStore,
+    sgen: u64,
     saved: NotebookNoteDto,
-    sent_ct: String,
-    lock_flushed: bool,
+    sent_ct: &str,
+    lock_flushed_dto: Option<NotebookNoteDto>,
     ws_id: Uuid,
     current_uid: Option<Uuid>,
-    origin: String,
+    origin: &str,
 ) {
+    if store.session_generation.get_untracked() != sgen {
+        return;
+    }
     let note_id = saved.id;
-    if lock_flushed {
-        let disk_notes =
-            crate::local_cache::load_notebook_notes_async(ws_id, current_uid, origin.clone()).await;
-        if let Some(mut newer_disk) = disk_notes.into_iter().find(|n| n.id == note_id)
-            && newer_disk.ciphertext_b64 != sent_ct
-        {
-            newer_disk.version = saved.version;
-            newer_disk.updated_at = saved.updated_at;
-            crate::local_cache::upsert_notebook_notes_async(vec![newer_disk]);
-            // Keep `pending_note_saves` so switching back replays the newer snapshot
-            // with the updated `expected_version = saved.version`.
-            return;
-        }
+    if let Some(mut newer_dto) = lock_flushed_dto
+        && newer_dto.ciphertext_b64 != sent_ct
+    {
+        newer_dto.version = saved.version;
+        newer_dto.updated_at = saved.updated_at;
+        crate::local_cache::upsert_notebook_notes_async(vec![newer_dto.clone()]);
+        // Keep `pending_note_saves` so switching back replays the newer snapshot
+        // with the updated `expected_version = saved.version`.
+        return;
     }
     crate::local_cache::upsert_notebook_notes_async(vec![saved]);
     if let Some(uid) = current_uid.filter(|u| !u.is_nil()) {
-        let mut q = load_persisted_notebook_offline_queue(uid, &origin, ws_id);
+        let mut q = load_persisted_notebook_offline_queue(uid, origin, ws_id);
         if q.pending_note_saves.remove(&note_id) {
-            save_persisted_notebook_offline_queue(uid, &origin, ws_id, &q);
+            save_persisted_notebook_offline_queue(uid, origin, ws_id, &q);
         }
     }
 }
 
-fn retry_offline_trash_op(store: ClientStore, note_id: Uuid, want_trash: bool) {
+/// Token-checked RAII mutex guard for `nb.in_flight_saves` shared by
+/// `execute_note_save`, `toggle_note_lock`, and lock-time `best_effort_patches`
+/// so quick unlock / workspace A->B->A never overlaps same-version PATCHes or
+/// steals locks (W2b-F1).
+struct NoteSaveGuard {
+    store: ClientStore,
+    sgen: u64,
+    note_id: Uuid,
+    token: u64,
+    released: bool,
+}
+
+impl NoteSaveGuard {
+    fn try_acquire(store: ClientStore, sgen: u64, ws_id: Uuid, note_id: Uuid) -> Option<Self> {
+        let nb = store.notebook;
+        let token = nb.note_save_token_seq.with(|seq| {
+            *seq = seq.wrapping_add(1).max(1);
+            *seq
+        });
+        let acquired = nb.in_flight_saves.with(|m| {
+            if let std::collections::hash_map::Entry::Vacant(e) = m.entry(note_id) {
+                e.insert((token, ws_id));
+                true
+            } else {
+                false
+            }
+        });
+        acquired.then_some(Self {
+            store,
+            sgen,
+            note_id,
+            token,
+            released: false,
+        })
+    }
+
+    fn release_inner(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        if self.store.session_generation.get_untracked() == self.sgen {
+            self.store.notebook.in_flight_saves.with(|m| {
+                if m.get(&self.note_id).map(|(t, _)| *t) == Some(self.token) {
+                    m.remove(&self.note_id);
+                }
+            });
+        }
+    }
+}
+
+impl Drop for NoteSaveGuard {
+    fn drop(&mut self) {
+        self.release_inner();
+    }
+}
+
+pub(super) fn retry_offline_trash_op(store: ClientStore, note_id: Uuid, want_trash: bool) {
     let nb = store.notebook;
     let ws_id = store.active_workspace_id.get_untracked();
     if !has_live_session(store)
@@ -2794,7 +2866,7 @@ fn retry_offline_trash_op(store: ClientStore, note_id: Uuid, want_trash: bool) {
     // FIRST so offline edits are not lost when server marks note read-only (#016).
     if want_trash
         && (nb.pending_offline_saves.with(|s| s.contains(&note_id))
-            || nb.in_flight_saves.with(|s| s.contains(&note_id))
+            || nb.in_flight_saves.with(|m| m.contains_key(&note_id))
             || nb.pending_resave_after_save.with(|s| s.contains(&note_id))
             || nb.save_debounce_gen.with(|m| m.contains_key(&note_id)))
     {
@@ -2936,7 +3008,7 @@ pub fn flush_pending_offline_saves(store: ClientStore) {
         if nb.pending_offline_creates.with(|s| s.contains(&nid))
             || nb.pending_offline_deletes.with(|s| s.contains(&nid))
             || nb.in_flight_trash_ops.with(|s| s.contains(&nid))
-            || nb.in_flight_lock_patches.with(|s| s.contains(&nid))
+            || nb.in_flight_saves.with(|m| m.contains_key(&nid))
             || nb
                 .pending_note_trash_ops
                 .with(|m| m.get(&nid).copied() == Some(false))
@@ -3026,31 +3098,11 @@ fn execute_note_save(store: ClientStore, note_id: Uuid, sgen: u64, ws_id: Uuid) 
         });
         return;
     }
-    if !nb.in_flight_saves.with(|s| s.insert(note_id)) {
+    let Some(save_guard) = NoteSaveGuard::try_acquire(store, sgen, ws_id, note_id) else {
         nb.pending_resave_after_save.with(|s| {
             s.insert(note_id);
         });
         return;
-    }
-
-    struct InFlightSaveGuard {
-        store: ClientStore,
-        sgen: u64,
-        note_id: Uuid,
-    }
-    impl Drop for InFlightSaveGuard {
-        fn drop(&mut self) {
-            if self.store.session_generation.get_untracked() == self.sgen {
-                self.store.notebook.in_flight_saves.with(|s| {
-                    s.remove(&self.note_id);
-                });
-            }
-        }
-    }
-    let save_guard = InFlightSaveGuard {
-        store,
-        sgen,
-        note_id,
     };
 
     spawn_app(async move {
@@ -3171,12 +3223,15 @@ fn execute_note_save(store: ClientStore, note_id: Uuid, sgen: u64, ws_id: Uuid) 
                 if store.session_generation.get_untracked() == sgen
                     && store.active_workspace_id.get_untracked() == ws_id =>
             {
-                let lock_flushed = nb.lock_flushed_while_saving.with(|s| s.remove(&note_id));
-                let newer_raw_exists = nb.raw_encrypted_notes.with(|all| {
-                    all.iter()
-                        .find(|n| n.id == note_id)
-                        .is_some_and(|r| r.ciphertext_b64 != sent_ct)
-                });
+                let lock_flushed = nb.lock_flushed_while_saving.with(|m| m.remove(&note_id));
+                let newer_raw_exists = lock_flushed
+                    .as_ref()
+                    .is_some_and(|d| d.ciphertext_b64 != sent_ct)
+                    || nb.raw_encrypted_notes.with(|all| {
+                        all.iter()
+                            .find(|n| n.id == note_id)
+                            .is_some_and(|r| r.ciphertext_b64 != sent_ct)
+                    });
                 nb.notes.update(|all| {
                     if let Some(n) = all.iter_mut().find(|n| n.id == note_id) {
                         n.version = saved.version;
@@ -3185,7 +3240,7 @@ fn execute_note_save(store: ClientStore, note_id: Uuid, sgen: u64, ws_id: Uuid) 
                 });
                 let needs_resave = nb.pending_resave_after_save.with(|s| s.remove(&note_id));
                 let has_more_debounce = nb.save_debounce_gen.with(|m| m.contains_key(&note_id));
-                if lock_flushed || newer_raw_exists {
+                if lock_flushed.is_some() || newer_raw_exists {
                     // `flush_dirty_notes_before_lock` (or a newer local snapshot)
                     // wrote fresher ciphertext while this PATCH was in flight:
                     // advance ONLY `version` on the newer snapshot & keep it in
@@ -3250,19 +3305,20 @@ fn execute_note_save(store: ClientStore, note_id: Uuid, sgen: u64, ws_id: Uuid) 
             }
             Ok(saved) if store.session_generation.get_untracked() == sgen => {
                 // User switched to another workspace while PATCH was in flight:
-                // converge disk cache & `ws_id`'s persisted offline queue so
-                // switching back never triggers a false 409 (W2b-12).
-                let lock_flushed = nb.lock_flushed_while_saving.with(|s| s.remove(&note_id));
+                // converge disk cache & `ws_id`'s persisted offline queue synchronously
+                // using the cached snapshot (W2b-12, W2b-F2).
+                let lock_flushed = nb.lock_flushed_while_saving.with(|m| m.remove(&note_id));
                 drop(save_guard.take());
                 converge_switched_workspace_note_save(
+                    store,
+                    sgen,
                     saved,
-                    sent_ct,
+                    &sent_ct,
                     lock_flushed,
                     ws_id,
                     current_uid,
-                    origin,
-                )
-                .await;
+                    &origin,
+                );
             }
             Ok(_) => {}
             Err(err)
@@ -3270,6 +3326,9 @@ fn execute_note_save(store: ClientStore, note_id: Uuid, sgen: u64, ws_id: Uuid) 
                     && store.active_workspace_id.get_untracked() == ws_id
                     && is_version_conflict_error(&err) =>
             {
+                nb.lock_flushed_while_saving.with(|m| {
+                    m.remove(&note_id);
+                });
                 // Preserve local unsynced edits as a private Conflict Copy BEFORE
                 // pulling the authoritative server snapshot so multi-device edits
                 // are never silently overwritten (#4), and cancel deferred blob
@@ -3299,6 +3358,9 @@ fn execute_note_save(store: ClientStore, note_id: Uuid, sgen: u64, ws_id: Uuid) 
                     && store.active_workspace_id.get_untracked() == ws_id
                     && is_transient_sync_error(&err) =>
             {
+                nb.lock_flushed_while_saving.with(|m| {
+                    m.remove(&note_id);
+                });
                 nb.pending_offline_saves.with(|s| {
                     s.insert(note_id);
                 });
@@ -3654,7 +3716,7 @@ pub fn share_note_and_send_card(
         return;
     }
     if nb.in_flight_creates.with(|s| s.contains(&note_id))
-        || nb.in_flight_saves.with(|s| s.contains(&note_id))
+        || nb.in_flight_saves.with(|m| m.contains_key(&note_id))
     {
         store.show_toast(store.tr("notebookSyncing"), OpsToastTone::Info);
         return;
@@ -4226,7 +4288,7 @@ pub fn restore_note_from_trash(store: ClientStore, note_id: Uuid) {
     });
 }
 
-fn apply_local_note_destruction(store: ClientStore, ws_id: Uuid, note_id: Uuid) {
+pub(super) fn apply_local_note_destruction(store: ClientStore, ws_id: Uuid, note_id: Uuid) {
     let nb = store.notebook;
     if let Some(note) = nb.find_any_note(note_id) {
         nb.purge_note_image_ram_caches(&note);
@@ -4253,11 +4315,8 @@ fn apply_local_note_destruction(store: ClientStore, ws_id: Uuid, note_id: Uuid) 
     nb.in_flight_note_folder_moves.with(|m| {
         m.remove(&note_id);
     });
-    nb.lock_flushed_while_saving.with(|s| {
-        s.remove(&note_id);
-    });
-    nb.in_flight_lock_patches.with(|s| {
-        s.remove(&note_id);
+    nb.lock_flushed_while_saving.with(|m| {
+        m.remove(&note_id);
     });
     nb.pending_blob_deletes.with(|m| {
         m.remove(&note_id);
@@ -4447,7 +4506,7 @@ pub fn toggle_note_lock(store: ClientStore, note_id: Uuid) {
     let live = store.live_mode.get_untracked();
     if live
         && (nb.in_flight_creates.with(|s| s.contains(&note_id))
-            || nb.in_flight_saves.with(|s| s.contains(&note_id))
+            || nb.in_flight_saves.with(|m| m.contains_key(&note_id))
             || nb.in_flight_shares.with(|s| s.contains(&note_id)))
     {
         store.show_toast(store.tr("notebookSyncing"), OpsToastTone::Info);
@@ -4468,30 +4527,12 @@ pub fn toggle_note_lock(store: ClientStore, note_id: Uuid) {
     nb.pending_resave_after_save.with(|s| {
         s.remove(&note_id);
     });
-    struct ToggleLockSaveGuard {
-        store: ClientStore,
-        sgen: u64,
-        note_id: Uuid,
-    }
-    impl Drop for ToggleLockSaveGuard {
-        fn drop(&mut self) {
-            if self.store.session_generation.get_untracked() == self.sgen {
-                self.store.notebook.in_flight_saves.with(|s| {
-                    s.remove(&self.note_id);
-                });
-            }
-        }
-    }
     let lock_save_guard = if live {
-        if !nb.in_flight_saves.with(|s| s.insert(note_id)) {
+        let Some(g) = NoteSaveGuard::try_acquire(store, sgen, ws_id, note_id) else {
             store.show_toast(store.tr("notebookSyncing"), OpsToastTone::Info);
             return;
-        }
-        Some(ToggleLockSaveGuard {
-            store,
-            sgen,
-            note_id,
-        })
+        };
+        Some(g)
     } else {
         None
     };
@@ -4619,12 +4660,15 @@ pub fn toggle_note_lock(store: ClientStore, note_id: Uuid) {
                 if store.session_generation.get_untracked() == sgen
                     && store.active_workspace_id.get_untracked() == ws_id =>
             {
-                let lock_flushed = nb.lock_flushed_while_saving.with(|s| s.remove(&note_id));
-                let newer_raw_exists = nb.raw_encrypted_notes.with(|all| {
-                    all.iter()
-                        .find(|n| n.id == note_id)
-                        .is_some_and(|r| r.ciphertext_b64 != sent_ct)
-                });
+                let lock_flushed = nb.lock_flushed_while_saving.with(|m| m.remove(&note_id));
+                let newer_raw_exists = lock_flushed
+                    .as_ref()
+                    .is_some_and(|d| d.ciphertext_b64 != sent_ct)
+                    || nb.raw_encrypted_notes.with(|all| {
+                        all.iter()
+                            .find(|n| n.id == note_id)
+                            .is_some_and(|r| r.ciphertext_b64 != sent_ct)
+                    });
                 nb.notes.update(|all| {
                     if let Some(n) = all.iter_mut().find(|n| n.id == note_id) {
                         n.version = saved.version;
@@ -4633,7 +4677,7 @@ pub fn toggle_note_lock(store: ClientStore, note_id: Uuid) {
                 });
                 let needs_resave = nb.pending_resave_after_save.with(|s| s.remove(&note_id));
                 let has_more_debounce = nb.save_debounce_gen.with(|m| m.contains_key(&note_id));
-                if lock_flushed || newer_raw_exists {
+                if lock_flushed.is_some() || newer_raw_exists {
                     // Preserve fresher post-unlock edit snapshot; only advance `version`
                     // so `pending_offline_saves` flushes without losing edits (W2b-13).
                     let mut updated_newer = None;
@@ -4676,18 +4720,18 @@ pub fn toggle_note_lock(store: ClientStore, note_id: Uuid) {
                 }
             }
             Ok(saved) if store.session_generation.get_untracked() == sgen => {
-                // Converge switched-workspace lock PATCH so switching back never
-                // replays stale expected_version into a false 409 (W2b-13).
-                let lock_flushed = nb.lock_flushed_while_saving.with(|s| s.remove(&note_id));
+                // Converge switched-workspace lock PATCH synchronously (W2b-13, W2b-F2).
+                let lock_flushed = nb.lock_flushed_while_saving.with(|m| m.remove(&note_id));
                 converge_switched_workspace_note_save(
+                    store,
+                    sgen,
                     saved,
-                    sent_ct,
+                    &sent_ct,
                     lock_flushed,
                     ws_id,
                     current_uid,
-                    origin,
-                )
-                .await;
+                    &origin,
+                );
             }
             Ok(_) => {}
             Err(err)
@@ -4695,8 +4739,8 @@ pub fn toggle_note_lock(store: ClientStore, note_id: Uuid) {
                     && store.active_workspace_id.get_untracked() == ws_id
                     && is_version_conflict_error(&err) =>
             {
-                nb.lock_flushed_while_saving.with(|s| {
-                    s.remove(&note_id);
+                nb.lock_flushed_while_saving.with(|m| {
+                    m.remove(&note_id);
                 });
                 // Preserve local unsynced content from `original_note_snapshot`
                 // (since `nb.notes[note_id]` was already wiped on UI thread, #017).
@@ -4721,6 +4765,9 @@ pub fn toggle_note_lock(store: ClientStore, note_id: Uuid) {
                     && store.active_workspace_id.get_untracked() == ws_id
                     && is_transient_sync_error(&err) =>
             {
+                nb.lock_flushed_while_saving.with(|m| {
+                    m.remove(&note_id);
+                });
                 nb.pending_offline_saves.with(|s| {
                     s.insert(note_id);
                 });

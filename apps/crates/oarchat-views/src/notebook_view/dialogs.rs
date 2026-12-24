@@ -2437,7 +2437,13 @@ pub(super) fn render_notebook_image_lightbox(
                     .full_image_uris
                     .watch(full_id)
                     .or_else(|| nb.decrypted_image_uris.watch(thumb_id))
-                    .or_else(|| inline.map(SharedString::from));
+                    .or_else(|| {
+                        notebook_api::safe_notebook_local_preview_uri(
+                            store.live_mode.get_untracked(),
+                            inline.as_deref(),
+                        )
+                        .map(|s| SharedString::from(s.to_string()))
+                    });
                 let vp_now = store.viewport.get();
                 let vp_h = store.viewport_height.get();
                 let base_w =
