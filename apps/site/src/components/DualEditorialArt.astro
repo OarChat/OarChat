@@ -1,5 +1,12 @@
 ---
-export type EditorialArtName = 'oar-team' | 'chat-code' | 'threads-later' | 'offline-search' | 'focus-sovereign';
+export type EditorialArtName =
+  | 'oar-team'
+  | 'chat-code'
+  | 'threads-later'
+  | 'offline-search'
+  | 'focus-sovereign'
+  | 'flat-pricing'
+  | 'easy-migration';
 
 interface Props {
   name: EditorialArtName;
@@ -14,6 +21,8 @@ const DEFAULT_ALT: Record<EditorialArtName, string> = {
   'threads-later': 'Minimalist monoline illustration of tidy 1-level threads and Later queue in OarChat',
   'offline-search': 'Minimalist monoline illustration of 0ms local SQLite offline search in OarChat',
   'focus-sovereign': 'Minimalist monoline illustration of EU GDPR hosting and Zero-Peek privacy in OarChat',
+  'flat-pricing': 'Minimalist monoline illustration of teammates and external guests sharing one flat-rate OarChat workspace',
+  'easy-migration': 'Minimalist monoline illustration of lossless 6-platform chat migration and zero lock-in export in OarChat',
 };
 
 const { name, alt, eager = false, className = '' } = Astro.props;
@@ -25,6 +34,8 @@ const DIMS: Record<EditorialArtName, { w: number; h: number }> = {
   'threads-later': { w: 734, h: 510 },
   'offline-search': { w: 652, h: 580 },
   'focus-sovereign': { w: 762, h: 539 },
+  'flat-pricing': { w: 760, h: 513 },
+  'easy-migration': { w: 760, h: 511 },
 };
 
 const { w, h } = DIMS[name];

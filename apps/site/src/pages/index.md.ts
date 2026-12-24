@@ -25,11 +25,6 @@ ${home.verdict}
 ## Key Outcomes
 ${home.trustPoints.map((p) => `- ${p}`).join('\n')}
 
-## 2026 Desktop Performance vs Electron Apps
-${home.benchMetrics[0].rows.map((r) => `- **${r.name}** (${r.stack}): ${r.display}`).join('\n')}
-
-Full reproducible benchmarks: ${origin}/benchmarks/team-chat-ram-2026.md
-
 ## 4-Tier Flat Pricing (Net USD excl. VAT/GST · Unlimited Members)
 ${pricing.tiers.map((t) => `- **${t.name}** [${t.trackLabel}]: ${t.annualPrice}${t.period === 'forever' ? ' forever' : t.period} — ${t.unlimitedLabel}. ${t.tagline}`).join('\n')}
 
@@ -46,6 +41,11 @@ Security specification: ${origin}/security.md
 \`\`\`bash
 ${home.quickstartCode}
 \`\`\`
+
+## 2026 Desktop Performance vs Electron Apps (Engineering Proof)
+${home.benchMetrics[0].rows.map((r) => `- **${r.name}** (${r.stack}): ${r.display}`).join('\n')}
+
+Full reproducible benchmarks: ${origin}/benchmarks/team-chat-ram-2026.md
 
 ## Native Clients (${LATEST_TAG}) & Pure Rust Web App
 - **Instant Web Client (Zero Install)**: ${APP_URL}

@@ -13,7 +13,7 @@ export const GET: APIRoute = ({ site }) => {
 
   const body = `# OarChat
 
-> OarChat is a fast, calm, AGPLv3 open-source team chat platform (Slack, Mattermost, Zulip & Rocket.Chat alternative) for startups, product teams, and growing companies. Built with 100% Pure Rust Native Shell (longbridge/nsh) clients (~55 MB desktop RAM across macOS, Windows, Linux, iOS, Android, and Web) and a 2-container Rust/Axum + PostgreSQL 16 backend. $0 AGPLv3 self-hosting, permanent $0 Cloud Free (5 GB EU R2), and flat EU Cloud pricing with unlimited members and unlimited searchable history (no 90-day cutoff), zero per-seat fees, and zero per-seat SSO tax.
+> OarChat is an AGPLv3 open-source Slack, Mattermost, Zulip, and Rocket.Chat alternative built around flat workspace pricing ($0/seat), unlimited members and external guests, permanent searchable history (no 90-day cutoff or 1-year deletion), and zero per-seat SSO tax. Deploy $0 AGPLv3 2-container self-hosting (Rust/Axum + PostgreSQL 16), start on permanent $0 Cloud Free (5 GB EU R2), or pick flat Germany/EU Managed Cloud ($288/yr Team · $948/yr Business with SAML/OIDC SSO & SCIM), backed by 6-platform lossless import, Zero-Peek privacy, and ~55 MB Pure Rust native apps across 6 platforms.
 
 ## Core Facts (English)
 - **License**: **AGPL-3.0-only** (\`LICENSE\`). Custom commercial AGPLv3 exemption / OEM licensing / dedicated SLA available on inquiry (${SUPPORT_EMAIL}).

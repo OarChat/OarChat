@@ -31,8 +31,8 @@ export function buildCoreGraph(locale: Locale, origin = SITE_URL) {
 
   const description =
     locale === 'en'
-      ? 'OarChat is a quiet, local-first, AGPLv3 open-source team communication platform (Slack and Mattermost alternative) built with 100% Pure Rust native clients via longbridge/nsh (~55 MB RAM across 6 platforms) and a 2-container Rust/Axum + PostgreSQL 16 backend. $0 self-hosting, permanent $0 Cloud Free (5 GB EU R2), and flat EU Cloud with unlimited members.'
-      : 'OarChat 是一款安静、本地优先的 AGPLv3 开源团队沟通平台（Slack 与 Mattermost 极速替代方案），采用 100% Pure Rust + longbridge/nsh 六端原生客户端（约 55 MB 内存）与 2 容器 Rust/Axum + PostgreSQL 16 后端。自托管 $0 永久免费，Cloud Free 5 GB 永久免费，托管云一口价全档位无限成员。';
+      ? 'OarChat is an AGPLv3 open-source Slack and Mattermost alternative built around flat workspace pricing ($0/seat), unlimited members and permanent searchable history, zero per-seat SSO tax, 6-platform lossless import, Germany/EU GDPR hosting, and 2-container self-hosting (Rust/Axum + PostgreSQL 16), paired with ~55 MB Pure Rust native apps across 6 platforms.'
+      : 'OarChat 是一款按工作区一口价（永不按人数收费）、全档位无限成员与永久历史的 AGPLv3 开源 Slack 与 Mattermost 替代方案，支持 2 容器自建与德国/欧盟 GDPR 托管、六源无损导入及 ~55 MB 六端 Pure Rust 原生客户端。';
 
   return [
     {
