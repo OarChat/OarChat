@@ -9676,7 +9676,6 @@ compact_items! {
             self.discard_composer_attachments_and_uploads(ComposerScope::Thread);
             batch(|| {
                 self.notebook.panel_editing.set(false);
-                self.notebook.panel_editing.set(false);
                 self.right_panel.set(RightPanel::None);
                 self.pad_sidebar_drawer_open.set(false);
                 set_defaults!(
