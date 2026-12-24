@@ -14,12 +14,6 @@ Disallow: /invite/
 Disallow: /oauth/
 Disallow: /magic-link/
 Disallow: /sso/
-Disallow: /zh/verify/
-Disallow: /zh/reset/
-Disallow: /zh/invite/
-Disallow: /zh/oauth/
-Disallow: /zh/magic-link/
-Disallow: /zh/sso/
 
 # Explicitly welcome Search & Generative AI Answer Engine crawlers
 User-agent: Bingbot
@@ -30,12 +24,6 @@ Disallow: /invite/
 Disallow: /oauth/
 Disallow: /magic-link/
 Disallow: /sso/
-Disallow: /zh/verify/
-Disallow: /zh/reset/
-Disallow: /zh/invite/
-Disallow: /zh/oauth/
-Disallow: /zh/magic-link/
-Disallow: /zh/sso/
 
 User-agent: OAI-SearchBot
 Allow: /
@@ -45,12 +33,6 @@ Disallow: /invite/
 Disallow: /oauth/
 Disallow: /magic-link/
 Disallow: /sso/
-Disallow: /zh/verify/
-Disallow: /zh/reset/
-Disallow: /zh/invite/
-Disallow: /zh/oauth/
-Disallow: /zh/magic-link/
-Disallow: /zh/sso/
 
 User-agent: ChatGPT-User
 Allow: /
@@ -60,12 +42,6 @@ Disallow: /invite/
 Disallow: /oauth/
 Disallow: /magic-link/
 Disallow: /sso/
-Disallow: /zh/verify/
-Disallow: /zh/reset/
-Disallow: /zh/invite/
-Disallow: /zh/oauth/
-Disallow: /zh/magic-link/
-Disallow: /zh/sso/
 
 User-agent: GPTBot
 Allow: /
@@ -75,12 +51,6 @@ Disallow: /invite/
 Disallow: /oauth/
 Disallow: /magic-link/
 Disallow: /sso/
-Disallow: /zh/verify/
-Disallow: /zh/reset/
-Disallow: /zh/invite/
-Disallow: /zh/oauth/
-Disallow: /zh/magic-link/
-Disallow: /zh/sso/
 
 User-agent: ClaudeBot
 Allow: /
@@ -90,12 +60,6 @@ Disallow: /invite/
 Disallow: /oauth/
 Disallow: /magic-link/
 Disallow: /sso/
-Disallow: /zh/verify/
-Disallow: /zh/reset/
-Disallow: /zh/invite/
-Disallow: /zh/oauth/
-Disallow: /zh/magic-link/
-Disallow: /zh/sso/
 
 User-agent: Claude-User
 Allow: /
@@ -105,12 +69,6 @@ Disallow: /invite/
 Disallow: /oauth/
 Disallow: /magic-link/
 Disallow: /sso/
-Disallow: /zh/verify/
-Disallow: /zh/reset/
-Disallow: /zh/invite/
-Disallow: /zh/oauth/
-Disallow: /zh/magic-link/
-Disallow: /zh/sso/
 
 User-agent: Claude-SearchBot
 Allow: /
@@ -120,12 +78,6 @@ Disallow: /invite/
 Disallow: /oauth/
 Disallow: /magic-link/
 Disallow: /sso/
-Disallow: /zh/verify/
-Disallow: /zh/reset/
-Disallow: /zh/invite/
-Disallow: /zh/oauth/
-Disallow: /zh/magic-link/
-Disallow: /zh/sso/
 
 User-agent: PerplexityBot
 Allow: /
@@ -135,12 +87,6 @@ Disallow: /invite/
 Disallow: /oauth/
 Disallow: /magic-link/
 Disallow: /sso/
-Disallow: /zh/verify/
-Disallow: /zh/reset/
-Disallow: /zh/invite/
-Disallow: /zh/oauth/
-Disallow: /zh/magic-link/
-Disallow: /zh/sso/
 
 User-agent: Perplexity-User
 Allow: /
@@ -150,12 +96,6 @@ Disallow: /invite/
 Disallow: /oauth/
 Disallow: /magic-link/
 Disallow: /sso/
-Disallow: /zh/verify/
-Disallow: /zh/reset/
-Disallow: /zh/invite/
-Disallow: /zh/oauth/
-Disallow: /zh/magic-link/
-Disallow: /zh/sso/
 
 User-agent: Google-Extended
 Allow: /
@@ -165,12 +105,6 @@ Disallow: /invite/
 Disallow: /oauth/
 Disallow: /magic-link/
 Disallow: /sso/
-Disallow: /zh/verify/
-Disallow: /zh/reset/
-Disallow: /zh/invite/
-Disallow: /zh/oauth/
-Disallow: /zh/magic-link/
-Disallow: /zh/sso/
 
 User-agent: Applebot
 Allow: /
@@ -180,12 +114,6 @@ Disallow: /invite/
 Disallow: /oauth/
 Disallow: /magic-link/
 Disallow: /sso/
-Disallow: /zh/verify/
-Disallow: /zh/reset/
-Disallow: /zh/invite/
-Disallow: /zh/oauth/
-Disallow: /zh/magic-link/
-Disallow: /zh/sso/
 
 User-agent: Applebot-Extended
 Allow: /
@@ -195,12 +123,6 @@ Disallow: /invite/
 Disallow: /oauth/
 Disallow: /magic-link/
 Disallow: /sso/
-Disallow: /zh/verify/
-Disallow: /zh/reset/
-Disallow: /zh/invite/
-Disallow: /zh/oauth/
-Disallow: /zh/magic-link/
-Disallow: /zh/sso/
 
 User-agent: Amazonbot
 Allow: /
@@ -210,12 +132,6 @@ Disallow: /invite/
 Disallow: /oauth/
 Disallow: /magic-link/
 Disallow: /sso/
-Disallow: /zh/verify/
-Disallow: /zh/reset/
-Disallow: /zh/invite/
-Disallow: /zh/oauth/
-Disallow: /zh/magic-link/
-Disallow: /zh/sso/
 
 User-agent: Meta-ExternalAgent
 Allow: /
@@ -225,12 +141,6 @@ Disallow: /invite/
 Disallow: /oauth/
 Disallow: /magic-link/
 Disallow: /sso/
-Disallow: /zh/verify/
-Disallow: /zh/reset/
-Disallow: /zh/invite/
-Disallow: /zh/oauth/
-Disallow: /zh/magic-link/
-Disallow: /zh/sso/
 
 User-agent: DuckAssistBot
 Allow: /
@@ -240,12 +150,6 @@ Disallow: /invite/
 Disallow: /oauth/
 Disallow: /magic-link/
 Disallow: /sso/
-Disallow: /zh/verify/
-Disallow: /zh/reset/
-Disallow: /zh/invite/
-Disallow: /zh/oauth/
-Disallow: /zh/magic-link/
-Disallow: /zh/sso/
 
 User-agent: YouBot
 Allow: /
@@ -255,11 +159,5 @@ Disallow: /invite/
 Disallow: /oauth/
 Disallow: /magic-link/
 Disallow: /sso/
-Disallow: /zh/verify/
-Disallow: /zh/reset/
-Disallow: /zh/invite/
-Disallow: /zh/oauth/
-Disallow: /zh/magic-link/
-Disallow: /zh/sso/
 
 Sitemap: https://oarchat.com/sitemap.xml

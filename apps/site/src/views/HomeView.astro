@@ -38,8 +38,8 @@ const [heroLine1, heroLine2] = data.heroTitle.split('\n');
 const securityHref = localizePath('/security/', locale);
 
 const heroShortSub = isZh
-  ? '熟悉的频道、话题串与永久历史，没有 90 天限制、卡顿或按人数账单。支持永久免费云端版或 AGPLv3 开源自建。'
-  : 'Familiar channels, threads, and permanent searchable history—no 90-day cutoff, no Electron bloat, and $0/seat forever.';
+  ? '无限成员、外部访客与永久可搜历史，告别 90 天过期与按人头 SSO 税。支持 AGPLv3 永久免费自建、永久免费欧盟云或一口价托管，配 ~55 MB 真原生客户端。'
+  : 'Unlimited members, external guests, and permanent searchable history with no 90-day cutoff or SSO tax. Self-host free under AGPLv3, start on permanent Cloud Free (5 GB EU), or pick flat EU Cloud, backed by fast ~55 MB native apps.';
 
 const readingIndex = isZh
   ? [
@@ -71,7 +71,7 @@ const readingIndex = isZh
         tag: '竞品对比',
         href: localizePath('/compare/', locale),
         title: '1v1 对比 Slack / Teams / Discord / Mattermost',
-        desc: '六大主流团队沟通工具的成本、性能与数据主权深度拆解。',
+        desc: '八大主流团队沟通工具的成本、性能与数据主权深度拆解。',
       },
       {
         tag: '部署文档',
@@ -85,19 +85,19 @@ const readingIndex = isZh
         tag: '2026 GUIDE',
         href: localizePath('/guides/open-source-slack-alternatives-2026/', locale),
         title: '7 Best Open-Source Slack Alternatives (2026)',
-        desc: 'Honest picks for escaping 90-day cutoffs, slow laptops & seat taxes.',
+        desc: 'Honest picks for escaping 90-day cutoffs, seat taxes & Mattermost v11 caps.',
       },
       {
-        tag: 'BENCHMARKS',
-        href: localizePath('/benchmarks/team-chat-ram-2026/', locale),
-        title: '55 MB Native Rust vs Electron RAM Benchmarks',
-        desc: 'Reproducible measurements across Slack, Teams, Mattermost & Zulip.',
+        tag: 'PRICING & ROI',
+        href: localizePath('/tools/slack-cost-calculator/', locale),
+        title: '2026 Slack Pricing Breakdown & Seat Calculator',
+        desc: 'Compare 5 to 100-seat Slack Pro & Business+ SSO bills against flat OarChat.',
       },
       {
         tag: 'MIGRATION',
         href: localizePath('/migrate/from-slack/', locale),
         title: 'Migrate From Slack in One Afternoon',
-        desc: '4-step ZIP import preserving channels, threads, timestamps & files.',
+        desc: '6-platform lossless import preserving channels, threads, timestamps & files.',
       },
       {
         tag: 'EU GDPR & SECURITY',
@@ -108,14 +108,14 @@ const readingIndex = isZh
       {
         tag: 'COMPARISONS',
         href: localizePath('/compare/', locale),
-        title: 'Compare vs Slack, Teams, Discord & Mattermost',
-        desc: '6 head-to-head breakdowns across speed, offline cache & pricing.',
+        title: 'Compare vs Slack, Teams, Pumble, Mattermost & Campfire',
+        desc: '8 head-to-head breakdowns across pricing, self-hosting, privacy & speed.',
       },
       {
-        tag: 'DOCUMENTATION',
-        href: localizePath('/docs/', locale),
-        title: '5-Minute AGPLv3 Self-Hosting & Architecture Docs',
-        desc: '2-container Docker Compose, PostgreSQL 16 & S3/R2 env reference.',
+        tag: 'BENCHMARKS',
+        href: localizePath('/benchmarks/team-chat-ram-2026/', locale),
+        title: '55 MB Native Rust vs Electron RAM Benchmarks',
+        desc: 'Reproducible measurements across Slack, Teams, Mattermost & Zulip.',
       },
     ];
 
@@ -141,9 +141,10 @@ const jsonLd = wrapJsonLdGraph([
   markdownPath="/index.md"
   jsonLd={jsonLd}
 >
-  <script is:inline define:vars={{ authBasePrefix: locale === 'zh' ? '/zh/' : '/' }}>
-    // Preserve OarChat auth handoff hash redirects on root & /zh/ landing pages
+  <script is:inline>
+    // Preserve OarChat auth handoff hash redirects on root landing page
     (function () {
+      var authBasePrefix = '/';
       var match = /^#\/(verify|reset|oauth|invite|magic-link|sso)(?:\?(.*))?$/.exec(window.location.hash);
       if (match) {
         var page = match[1];
@@ -176,7 +177,7 @@ const jsonLd = wrapJsonLdGraph([
         <div class="editorial-hero-copy">
           <div class="editorial-masthead">
             <span class="editorial-masthead-dot" aria-hidden="true"></span>
-            <span>{isZh ? 'AGPLv3 开源 · 六端纯原生 · 永不按人数收费' : 'AGPLv3 Open Source · 6 Native Targets · $0/Seat'}</span>
+            <span>{isZh ? 'AGPLv3 开源 · 永不按人数收费 · EU GDPR' : 'AGPLv3 Open Source · $0/Seat Flat Pricing · EU GDPR'}</span>
           </div>
 
           <h1 class="hero-title">
@@ -210,13 +211,13 @@ const jsonLd = wrapJsonLdGraph([
 
           <!-- Quiet Single-Line Spec & Compliance Strip (Zero Box Clutter) -->
           <div class="editorial-meta-strip" aria-label={isZh ? '核心指标与安全合规' : 'Key metrics and compliance'}>
-            <span>~55 MB {isZh ? '内存' : 'RAM'}</span>
+            <span>{isZh ? '$0/席位 · 永久历史' : '$0/Seat · Unlimited History'}</span>
             <span class="meta-sep" aria-hidden="true">·</span>
-            <span>0ms {isZh ? '离线秒切' : 'Offline Switch'}</span>
-            <span class="meta-sep" aria-hidden="true">·</span>
-            <a href={localizePath('/download/', locale)}>{isZh ? '下载六端客户端 ↓' : 'Download Apps ↓'}</a>
+            <span>{isZh ? '零 SSO 税' : 'Zero SSO Tax'}</span>
             <span class="meta-sep" aria-hidden="true">·</span>
             <a href={securityHref}>EU GDPR ↗</a>
+            <span class="meta-sep" aria-hidden="true">·</span>
+            <a href={localizePath('/download/', locale)}>{isZh ? '~55 MB 原生客户端 ↓' : '~55 MB Native Apps ↓'}</a>
           </div>
         </div>
 
@@ -235,7 +236,7 @@ const jsonLd = wrapJsonLdGraph([
     </div>
   </section>
 
-  <!-- 2. Airy 2×2 Editorial Pillars with Bespoke Monoline Illustrations -->
+  <!-- 2. Airy 2×2 Editorial Pillars with Custom Monoline Illustrations -->
   <section class="band-ruled band-editorial">
     <div class="shell">
       <div class="editorial-section-head">
@@ -244,13 +245,13 @@ const jsonLd = wrapJsonLdGraph([
           {
             isZh ? (
               <>
-                全员一秒上手，
-                <span class="section-heading-muted">把速度、专注与数据主权握在手里。</span>
+                为真实团队预算而生，
+                <span class="section-heading-muted">开源、安静，数据完全属于你。</span>
               </>
             ) : (
               <>
-                Effortless on day one.{' '}
-                <span class="section-heading-muted">Fast, calm, and completely yours.</span>
+                Built for real team budgets.{' '}
+                <span class="section-heading-muted">Open, calm, and yours.</span>
               </>
             )
           }
@@ -261,10 +262,38 @@ const jsonLd = wrapJsonLdGraph([
     </div>
   </section>
 
-  <!-- 3. Native Speed & Engineering Benchmarks -->
-  <BenchmarkProof locale={locale} />
+  <!-- 3. Transparent Flat Pricing (Commercial Hero — Clean 4 Cards + Progressive SSR Disclosures) -->
+  <PricingSection locale={locale} />
 
-  <!-- 4. Borderless 3-Step Slack / Mattermost Migration -->
+  <!-- 4. Interactive ROI & Zero-SSO-Tax Calculator -->
+  <section id="calculator" class="band-ruled band-editorial" style="scroll-margin-top: 68px;">
+    <div class="shell">
+      <div class="editorial-section-head">
+        <div class="section-kicker">{isZh ? 'ROI 成本测算' : 'ROI Calculator'}</div>
+        <h2 class="section-heading">
+          {
+            isZh
+              ? '算一算你们团队每年多交了多少席位税与 SSO 税'
+              : 'See how much per-seat & SSO tax you leave behind'
+          }
+        </h2>
+        <p class="editorial-lead">
+          {
+            isZh
+              ? '拖动团队人数并勾选 SSO，对比按人数账单与 OarChat 一口价。'
+              : 'Slide your team size and toggle SSO to compare per-seat bills against OarChat’s flat pricing.'
+          }
+        </p>
+      </div>
+
+      <SlackCalculator locale={locale} />
+    </div>
+  </section>
+
+  <!-- 5. 5-Competitor GEO Comparison Matrix (Cost, SSO, Self-Hosting & Speed) -->
+  <ComparisonMatrix locale={locale} />
+
+  <!-- 6. Borderless 3-Step 6-Platform Lossless Migration -->
   <section class="band-ruled band-editorial">
     <div class="shell">
       <div class="editorial-section-head">
@@ -287,41 +316,7 @@ const jsonLd = wrapJsonLdGraph([
     </div>
   </section>
 
-  <!-- 5. Transparent Flat Pricing (Clean 4 Cards + Progressive SSR Disclosures) -->
-  <PricingSection locale={locale} />
-
-  <!-- 6. Interactive ROI & Zero-SSO-Tax Calculator -->
-  <section id="calculator" class="band-ruled band-editorial" style="scroll-margin-top: 68px;">
-    <div class="shell">
-      <div class="editorial-section-head">
-        <div class="section-kicker">{isZh ? 'ROI 成本测算' : 'ROI Calculator'}</div>
-        <h2 class="section-heading">
-          {
-            isZh
-              ? '算一算你们团队每年多交了多少席位税与 SSO 税'
-              : 'See how much per-seat & SSO tax your team leaves behind'
-          }
-        </h2>
-        <p class="editorial-lead">
-          {
-            isZh
-              ? '拖动团队人数并勾选 SSO，对比按人数账单与 OarChat 一口价。'
-              : 'Slide your team size and toggle SSO to compare per-seat bills against OarChat’s flat pricing.'
-          }
-        </p>
-      </div>
-
-      <SlackCalculator locale={locale} />
-    </div>
-  </section>
-
-  <!-- 7. 5-Competitor GEO Comparison Matrix -->
-  <ComparisonMatrix locale={locale} />
-
-  <!-- 8. Native Client Downloads (6 Platforms, OS Auto-Detect) -->
-  <DownloadSection locale={locale} />
-
-  <!-- 9. 1-Command Self-Hosting + Clean 2-Column Editorial Reading Index (Preserves All Deep SEO Links) -->
+  <!-- 7. 1-Command Self-Hosting + Clean 2-Column Editorial Reading Index -->
   <section id="quickstart" class="band-ruled band-editorial" style="scroll-margin-top: 68px;">
     <div class="shell">
       <div class="editorial-section-head">
@@ -360,7 +355,7 @@ const jsonLd = wrapJsonLdGraph([
       <!-- Borderless Anthropic/Notion-Style 2-Column Deep Reading Index (100% Internal SEO Link Equity) -->
       <nav class="editorial-index" aria-label={isZh ? '深度评测、迁移与部署指南' : 'Guides, benchmarks, comparisons & docs'}>
         <div class="section-kicker" style="margin-bottom: 16px;">
-          {isZh ? '深入阅读 · 实测报告与迁移指南' : 'FURTHER READING · BENCHMARKS & GUIDES'}
+          {isZh ? '深入阅读 · 选型指南与迁移文档' : 'FURTHER READING · GUIDES & COMPARISONS'}
         </div>
         <div class="editorial-index-grid">
           {
@@ -379,6 +374,12 @@ const jsonLd = wrapJsonLdGraph([
       </nav>
     </div>
   </section>
+
+  <!-- 8. Engineering Bonus: Native Speed & 55 MB Benchmarks -->
+  <BenchmarkProof locale={locale} />
+
+  <!-- 9. Native Client Downloads (6 Platforms, OS Auto-Detect) -->
+  <DownloadSection locale={locale} />
 
   <!-- 9. Centered Calm FAQ Accordion (100% Indexable SSR HTML + FAQPage Schema) -->
   <section id="faq" class="band-ruled band-editorial" style="scroll-margin-top: 68px;">
@@ -416,7 +417,11 @@ const jsonLd = wrapJsonLdGraph([
   <section class="band-ruled cta-band cta-band-editorial">
     <div class="shell">
       <div class="cta-editorial-art">
-        <DualEditorialArt name="oar-team" className="cta-art-img" />
+        <DualEditorialArt
+          name="oar-team"
+          alt="OarChat team rowing together — start a flat-rate Cloud Free or AGPLv3 self-hosted workspace"
+          className="cta-art-img"
+        />
       </div>
       <h2 class="cta-editorial-title">{data.ctaBandTitle}</h2>
       <p class="cta-editorial-sub">{data.ctaBandSubtitle}</p>

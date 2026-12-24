@@ -22,7 +22,7 @@ ${d.whySlowPoints.map((p) => `### ${p.title}\n${p.body}`).join('\n\n')}
 
 ## Methodology
 ${d.methodSteps.map((s) => `- ${s}`).join('\n')}
-
+${d.reproCommand ? `\n### Reproducible Local RSS Measurement Command\n\`\`\`bash\n${d.reproCommand}\n\`\`\`\n` : ''}
 ## Honest Caveats
 ${d.caveats.map((c) => `- ${c}`).join('\n')}
 

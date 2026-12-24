@@ -52,7 +52,7 @@ export const GET: APIRoute = ({ site }) => {
       { name: 'External Guests', description: 'Single-channel and multi-channel Magic Link external guest access.' },
       { name: 'Enterprise SSO & SCIM', description: 'OIDC / SAML 2.0 SSO, SCIM 2.0 provisioning, and SIEM audit streaming.' },
       { name: 'Billing', description: 'Flat-rate workspace Waffo Pancake checkout and billing portal.' },
-      { name: 'Migration & Portability', description: 'Lossless 5-platform import (Slack, Mattermost, Zulip, Rocket.Chat, Discord) and Slack-compatible ZIP export.' },
+      { name: 'Migration & Portability', description: '6-platform lossless import (Slack, Mattermost, Zulip, Rocket.Chat, Discord, OarChat) and Zero-Peek Slack-compatible ZIP export.' },
     ],
     paths: {
       '/api/catalog.json': {
@@ -376,7 +376,7 @@ export const GET: APIRoute = ({ site }) => {
         post: {
           tags: ['Migration & Portability'],
           operationId: 'createWorkspaceExport',
-          summary: 'Trigger a 1-click complete Slack-compatible ZIP workspace export (Zero Lock-In guarantee, available even in read-only freeze)',
+          summary: 'Trigger a 1-click Slack-compatible ZIP workspace export (public & workspace channels plus DMs with unanimous participant consent under Zero-Peek privacy)',
           security: [{ bearerAuth: [] }],
           parameters: [
             { name: 'workspace_id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },

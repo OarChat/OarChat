@@ -1,5 +1,12 @@
 ---
-export type EditorialArtName = 'oar-team' | 'chat-code' | 'threads-later' | 'offline-search' | 'focus-sovereign';
+export type EditorialArtName =
+  | 'oar-team'
+  | 'chat-code'
+  | 'threads-later'
+  | 'offline-search'
+  | 'focus-sovereign'
+  | 'flat-pricing'
+  | 'easy-migration';
 
 interface Props {
   name: EditorialArtName;
@@ -8,7 +15,18 @@ interface Props {
   className?: string;
 }
 
-const { name, alt = '', eager = false, className = '' } = Astro.props;
+const DEFAULT_ALT: Record<EditorialArtName, string> = {
+  'oar-team': 'Minimalist monoline illustration of teammates collaborating in OarChat',
+  'chat-code': 'Minimalist monoline illustration of OarChat Pure Rust native desktop chat (~55 MB RAM)',
+  'threads-later': 'Minimalist monoline illustration of tidy 1-level threads and Later queue in OarChat',
+  'offline-search': 'Minimalist monoline illustration of 0ms local SQLite offline search in OarChat',
+  'focus-sovereign': 'Minimalist monoline illustration of EU GDPR hosting and Zero-Peek privacy in OarChat',
+  'flat-pricing': 'Minimalist monoline illustration of teammates and external guests sharing one flat-rate OarChat workspace',
+  'easy-migration': 'Minimalist monoline illustration of lossless 6-platform chat migration and zero lock-in export in OarChat',
+};
+
+const { name, alt, eager = false, className = '' } = Astro.props;
+const resolvedAlt = (alt && alt.trim()) || DEFAULT_ALT[name];
 
 const DIMS: Record<EditorialArtName, { w: number; h: number }> = {
   'oar-team': { w: 816, h: 388 },
@@ -16,6 +34,8 @@ const DIMS: Record<EditorialArtName, { w: number; h: number }> = {
   'threads-later': { w: 734, h: 510 },
   'offline-search': { w: 652, h: 580 },
   'focus-sovereign': { w: 762, h: 539 },
+  'flat-pricing': { w: 760, h: 513 },
+  'easy-migration': { w: 760, h: 511 },
 };
 
 const { w, h } = DIMS[name];
@@ -23,11 +43,11 @@ const loading = eager ? 'eager' : 'lazy';
 const fetchpriority = eager ? 'high' : 'auto';
 ---
 
-<span class={`dual-art-wrap ${className}`.trim()} aria-hidden={alt === '' ? 'true' : undefined}>
+<span class={`dual-art-wrap ${className}`.trim()}>
   <img
     class="dual-art-img dual-art-light"
     src={`/illustrations/${name}-light.webp`}
-    alt={alt}
+    alt={resolvedAlt}
     width={w}
     height={h}
     loading={loading}
@@ -37,7 +57,7 @@ const fetchpriority = eager ? 'high' : 'auto';
   <img
     class="dual-art-img dual-art-dark"
     src={`/illustrations/${name}-dark.webp`}
-    alt=""
+    alt={`${resolvedAlt} (dark theme)`}
     aria-hidden="true"
     width={w}
     height={h}

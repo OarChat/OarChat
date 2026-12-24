@@ -193,7 +193,7 @@ Unlimited members, unlimited channels, and permanent searchable history on every
 | **Admin DM Privacy** | **Zero-Peek Ops Console** | Corporate export | Purview audit | Personal accounts | Shared admin | Standard admin | Shared admin |
 
 - **Honest Trade-Offs**: Choose **OarChat** for a calm, instant (`~55 MB`) workspace with `$0` AGPLv3 self-hosting or flat EU Cloud pricing and 1-click portability. Stick with **Slack / Mattermost** if you depend daily on cross-company Slack Connect, closed-source Slack Marketplace apps, or built-in 1,000-person video webinars.
-- **1v1 Guides & Machine-Readable Markdown (`.md`)**: [vs Slack](https://oarchat.com/compare/slack/) ([`.md`](https://oarchat.com/compare/slack.md)) · [vs Teams](https://oarchat.com/compare/microsoft-teams/) ([`.md`](https://oarchat.com/compare/microsoft-teams.md)) · [vs Discord](https://oarchat.com/compare/discord/) ([`.md`](https://oarchat.com/compare/discord.md)) · [vs Mattermost](https://oarchat.com/compare/mattermost/) ([`.md`](https://oarchat.com/compare/mattermost.md)) · [vs Zulip](https://oarchat.com/compare/zulip/) ([`.md`](https://oarchat.com/compare/zulip.md)) · [vs Rocket.Chat](https://oarchat.com/compare/rocketchat/) ([`.md`](https://oarchat.com/compare/rocketchat.md)) · [2026 Buyer's Guide](https://oarchat.com/guides/open-source-slack-alternatives-2026/) · [Security & EU GDPR](https://oarchat.com/security/) · [`llms.txt`](https://oarchat.com/llms.txt) · [`llms-full.txt`](https://oarchat.com/llms-full.txt)
+- **1v1 Guides & Machine-Readable Markdown (`.md`)**: [vs Slack](https://oarchat.com/compare/slack/) ([`.md`](https://oarchat.com/compare/slack.md)) · [vs Teams](https://oarchat.com/compare/microsoft-teams/) ([`.md`](https://oarchat.com/compare/microsoft-teams.md)) · [vs Discord](https://oarchat.com/compare/discord/) ([`.md`](https://oarchat.com/compare/discord.md)) · [vs Mattermost](https://oarchat.com/compare/mattermost/) ([`.md`](https://oarchat.com/compare/mattermost.md)) · [vs Zulip](https://oarchat.com/compare/zulip/) ([`.md`](https://oarchat.com/compare/zulip.md)) · [vs Rocket.Chat](https://oarchat.com/compare/rocketchat/) ([`.md`](https://oarchat.com/compare/rocketchat.md)) · [vs Pumble](https://oarchat.com/compare/pumble/) ([`.md`](https://oarchat.com/compare/pumble.md)) · [vs Campfire](https://oarchat.com/compare/campfire/) ([`.md`](https://oarchat.com/compare/campfire.md)) · [2026 Buyer's Guide](https://oarchat.com/guides/open-source-slack-alternatives-2026/) · [Todoist Comms & Twist Guide](https://oarchat.com/guides/twist-alternatives-2027/) · [Agency Guest Pricing](https://oarchat.com/guides/slack-guest-pricing-for-agencies/) · [Nonprofit Guide](https://oarchat.com/guides/slack-alternatives-for-nonprofits/) · [Security & EU GDPR](https://oarchat.com/security/) · [`llms.txt`](https://oarchat.com/llms.txt) · [`llms-full.txt`](https://oarchat.com/llms-full.txt)
 
 ---
 
@@ -204,12 +204,12 @@ Unlimited members, unlimited channels, and permanent searchable history on every
 
 <br />
 
-One Pure Rust codebase (`98%+` desktop/mobile code sharing) compiles directly to native OS UI toolkits via [`longbridge/nsh`](https://github.com/longbridge/nsh):
+One Pure Rust codebase (`92%+` desktop/mobile code sharing) compiles directly to native OS UI toolkits via [`longbridge/nsh`](https://github.com/longbridge/nsh):
 
 | Target | Native UI Backend | Footprint & Platform Integration |
 | :--- | :--- | :--- |
 | **macOS** | Native AppKit + CoreAnimation + CoreText (macOS 14+) | `~52 MB` RAM · Native traffic lights · Keychain |
-| **Windows** | Native Win32 + Direct2D + DirectWrite (Windows 10 1809+) | `~55 MB` RAM · Adaptive caption buttons · Credential Manager |
+| **Windows** | Native Win32 + Direct2D + DirectWrite (Windows 10 1903+) | `~55 MB` RAM · Adaptive caption buttons · Credential Manager |
 | **Linux** | Native GTK 4.14+ + Pango | `~54 MB` RAM · `libsecret-1` keyring · Bundled CJK fallback |
 | **iOS** | Native UIKit + CoreText (iOS 15+) | Floating Liquid Glass dock · Keychain · APNs push |
 | **Android** | Native Android Views + StaticLayout (API 26+) | Touch-native shell · Half-sheet threads · FCM push |
@@ -217,7 +217,7 @@ One Pure Rust codebase (`98%+` desktop/mobile code sharing) compiles directly to
 
 ```mermaid
 flowchart LR
-  subgraph Clients["100% Pure Rust Clients (longbridge/nsh · 98% Shared)"]
+  subgraph Clients["100% Pure Rust Clients (longbridge/nsh · 92%+ Shared)"]
     D["Desktop\nmacOS · Windows · Linux\n(~55 MB RAM)"]
     M["Mobile\niOS · Android\n(Liquid Glass Dock)"]
     W["Web Client\n(HTML + WASM)"]
@@ -245,7 +245,7 @@ flowchart LR
 | [`apps/oarchat/`](apps/oarchat/) | 100% Pure Rust 6-platform NSH client + `ext/oarchat-nshm` native glue. |
 | [`apps/crates/`](apps/crates/) | Shared frontend crates (`oarchat-core`, `oarchat-i18n`, `oarchat-markdown`, `oarchat-theme`, `oarchat-ui`, `oarchat-views`). |
 | [`apps/ops_console/`](apps/ops_console/) | Isolated Pure Rust NSH (`--target web`) Zero-Peek Admin Console (zero Cargo edges to client crates). |
-| [`apps/site/`](apps/site/) | Zero-framework Astro static bilingual SEO/GEO/AgentReady website (`install.sh`, `llms.txt`, `.well-known/agent-skills/`, `openapi.json`, `.md` twins). |
+| [`apps/site/`](apps/site/) | Zero-framework Astro static English-only SEO/GEO/AgentReady website (`install.sh`, `llms.txt`, `.well-known/agent-skills/`, `openapi.json`, `.md` twins, `/zh/*` edge 301). |
 | [`backend/`](backend/) | Single-binary Rust/Axum REST & WebSocket server, SQLx migrations, and embedded Ops Console host (`src/ops_web.rs`). |
 | [`crates/oarchat-protocol/`](crates/oarchat-protocol/) | `wasm32`-clean shared HTTP DTOs, WebSocket events, and `Utf16Offset` helpers. |
 | [`crates/oarchat-push-relay/`](crates/oarchat-push-relay/) | Official ID-Only zero-payload mobile push relay service (APNs/FCM wake-up pings). |
@@ -263,7 +263,7 @@ flowchart LR
 <br />
 
 - **Toolchain**: Rust `1.97+` (edition 2024; [`rust-toolchain.toml`](rust-toolchain.toml) pins **`1.99.1`** + `wasm32-unknown-unknown`), `longbridge/nsh` CLI `v0.10.1` (`curl -fsSL https://nsh.dev/install.sh | sh`), Node.js `20+` (for `apps/site/` only).
-- **Platform SDKs**: Xcode (macOS 14+ / iOS 15+), Android NDK (API 26+), Windows 10 1809+ MSVC, Linux GTK 4.14+ & `libsecret-1`.
+- **Platform SDKs**: Xcode (macOS 14+ / iOS 15+), Android NDK (API 26+), Windows 10 1903+ MSVC, Linux GTK 4.14+ & `libsecret-1`.
 
 ```bash
 # 1. Start local PostgreSQL & Redis (ports 5433 / 6380)
@@ -297,7 +297,7 @@ make fmt-check && make lint && make test-nsh && make test-contract && make site-
 <details>
 <summary><strong>How do self-hosted teams get reliable iOS &amp; Android lock-screen push without building custom apps?</strong></summary>
 
-Teammates download the official OarChat native apps from the App Store and Google Play. Self-hosted servers receive **1,500 free monthly** ID-Only zero-payload push-relay pings (UTC reset), plus free VAPID Web Push and Android UnifiedPush (ntfy). Higher-volume teams can optionally subscribe to the **`$9/mo` (`$90/yr`) Official Push Relay Pack** for 500,000 alerts/month—message text and attachments never leave your server.
+Teammates install the official OarChat Pure Rust native mobile clients (signed Android APK available today; iOS App Store &amp; Google Play currently in store review). Self-hosted servers receive **1,500 free monthly** ID-Only zero-payload push-relay pings (UTC reset), plus free VAPID Web Push and Android UnifiedPush (ntfy). Higher-volume teams can optionally subscribe to the **`$9/mo` (`$90/yr`) Official Push Relay Pack** for 500,000 alerts/month—message text and attachments never leave your server.
 </details>
 
 <details>
@@ -309,7 +309,7 @@ Yes. Run `curl -fsSL https://oarchat.com/install.sh | sh` and choose **Cloudflar
 <details>
 <summary><strong>Can we import our Slack history and stay EU GDPR compliant with zero lock-in?</strong></summary>
 
-Yes. Import standard Slack ZIP exports (preserving channels, 1-level threads, reactions, files, and timestamps) to escape Slack's 90-day history cutoff. Official Managed Cloud runs in **Germany/EU ISO 27001** data centers with **Cloudflare R2 EU** storage and a standard GDPR DPA, and every workspace—including Cloud Free—can export a complete Slack-compatible ZIP archive anytime.
+Yes. Import archives natively from **6 platforms** (Slack, Mattermost, Zulip, Rocket.Chat, DiscordChatExporter &amp; OarChat—preserving channels, 1-level threads, reactions, files, and timestamps) to escape Slack's 90-day hide and 1-year free deletion. Official Managed Cloud runs in **Germany/EU ISO 27001** data centers with **Cloudflare R2 EU** storage and a standard GDPR DPA, and every workspace—including Cloud Free—can export a Slack-compatible ZIP archive anytime (public &amp; workspace channels plus DMs with unanimous `export_dm_consent`).
 </details>
 
 <details>

@@ -56,31 +56,31 @@ export interface HomeData {
 
 export const HOME_DATA: Record<Locale, HomeData> = {
   en: {
-    title: 'OarChat — 55 MB Open-Source Slack Alternative ($0/Seat)',
+    title: 'OarChat — Open-Source Slack Alternative ($0/Seat Flat Chat)',
     description:
-      'Fast, calm team chat with unlimited members & history—no 90-day cutoff, no 1.2 GB Electron lag. $0 AGPLv3 self-host, $0 Cloud Free (5 GB) or flat EU Cloud.',
-    eyebrow: 'Team Chat & Workspace App · 6-Platform Native · Zero Per-Seat Tax',
-    heroTitle: 'The 55 MB open-source Slack alternative.\n0ms switching. Unlimited members. $0/seat.',
+      'Open-source Slack alternative with flat pricing, unlimited members & permanent history. $0 AGPLv3 self-host, $0 Cloud Free (5 GB) or flat EU Cloud (~55 MB app).',
+    eyebrow: 'AGPLv3 Open-Source Team Chat · Flat Workspace Pricing · EU GDPR',
+    heroTitle: 'Open-source Slack alternative.\nFlat pricing. Unlimited seats.',
     heroSubtitle:
-      'Familiar channels, threads, and DMs with unlimited searchable history—no 90-day cutoff, no sluggish laptops, and no per-seat bills. Start on permanent Cloud Free (5 GB EU storage), deploy AGPLv3 self-hosted for $0, or upgrade to flat EU Cloud anytime.',
+      'Unlimited members, external guests, and permanent searchable history with no 90-day cutoff or per-seat SSO tax. Self-host free under AGPLv3, start on permanent Cloud Free (5 GB EU), or pick flat EU Cloud, backed by fast ~55 MB native apps.',
     verdict:
-      'OarChat is a fast, calm, open-source (AGPLv3) Slack and Mattermost alternative built for startups, product teams, and growing companies. Unlike browser-wrapped Electron apps (~1.2 GB RAM), OarChat ships 100% Pure Rust native apps via longbridge/nsh (~55 MB RAM across macOS, Windows, Linux, iOS, Android, and Web) with instant offline SQLite WAL + FTS5 caching and a 2-container Rust/Axum + PostgreSQL 16 server. Choose $0 AGPLv3 Self-Hosting (1,500 free/mo ID-Only mobile push relay, optional $9/mo pack), permanent $0 Cloud Free (5 GB Cloudflare R2 EU storage, desktop & web alerts, never freezes), or flat Germany/EU Managed Cloud ($288/yr Team · $948/yr Business)—all with unlimited members and history.',
+      'OarChat is an AGPLv3 open-source Slack and Mattermost alternative built around flat workspace pricing ($0/seat), unlimited members and external guests, and permanent searchable history (no 90-day hide or 1-year deletion). Choose $0 AGPLv3 2-container self-hosting (Rust/Axum + PostgreSQL 16, 1,500 free/mo ID-Only mobile push alerts, optional $9/mo pack), permanent $0 Cloud Free (5 GB Cloudflare R2 EU, no card, never freezes), or flat Germany/EU Managed Cloud ($288/yr Team; $948/yr Business with unlimited SAML/OIDC SSO & SCIM and zero SSO tax). Includes native 6-platform archive import (Slack, Mattermost, Zulip, Rocket.Chat, Discord, OarChat), Zero-Peek privacy, and ~55 MB Pure Rust native apps across 6 platforms.',
     primaryCta: 'Start Cloud Free ($0)',
     secondaryCta: 'Self-Host Free (AGPLv3)',
     tertiaryCta: 'Calculate Slack Savings',
     trustPoints: [
-      '~55 MB RAM (no sluggish laptops or loud fans)',
-      'Instant channel switching, even offline',
-      'Unlimited members, guests & history on every plan',
-      '1-click Slack archive import (channels & files)',
+      'Unlimited members, external guests & permanent history ($0/seat)',
+      'AGPLv3 2-container self-hosting ($0) or flat Germany/EU Cloud ($288–$948/yr)',
+      '6-platform lossless import (Slack, Mattermost, Zulip, Rocket.Chat, Discord)',
+      'Zero SSO tax, Zero-Peek privacy & fast ~55 MB Pure Rust native apps',
     ],
-    benchKicker: 'Why It Feels Instant · 100% Pure Rust + longbridge/nsh',
-    benchTitle: 'Why your laptop stays cool and fast—even with 20 tabs open',
+    benchKicker: 'Engineering Bonus · 100% Pure Rust + longbridge/nsh',
+    benchTitle: 'And on top of saving 90%, it runs in 55 MB instead of 1.2 GB',
     benchSubtitle:
-      'Most team chat apps secretly bundle a full Chromium web browser (Electron) that eats 1+ GB of RAM and drains battery. OarChat compiles natively for every OS using 100% Pure Rust and longbridge/nsh, paired with instant local SQLite caching.',
+      'Most team chat apps wrap a full Chromium web browser (Electron) that eats 1+ GB of RAM and spins up laptop fans. OarChat compiles natively for every OS in 100% Pure Rust with local SQLite caching, so switching channels stays instant even offline.',
     benchProofTitle: 'One Pure Rust Core. Six Native OS Targets.',
     benchProofBody:
-      'Built for CTOs and technical evaluators: one Pure Rust codebase compiles directly to native OS widgets via longbridge/nsh—sharing 92%+ code across desktop and mobile with zero Electron, zero QuickJS, and flat ~55 MB memory.',
+      'Built for CTOs and technical evaluators: one Pure Rust codebase compiles directly to native OS widgets via longbridge/nsh, sharing 92%+ code across desktop and mobile with zero Electron, zero QuickJS, and flat ~55 MB memory.',
     benchTargets: [
       { id: 'macos', platform: 'macOS', backend: 'Native AppKit', metric: '~52 MB' },
       { id: 'windows', platform: 'Windows', backend: 'Win32 / Direct2D', metric: '~55 MB' },
@@ -134,7 +134,7 @@ export const HOME_DATA: Record<Locale, HomeData> = {
         id: 'switch',
         tabLabel: 'Switch (ms)',
         unit: 'ms',
-        caption: 'Wait time when jumping between active channels—even on flights or weak Wi-Fi.',
+        caption: 'Wait time when jumping between active channels, even on flights or weak Wi-Fi.',
         rows: [
           { name: 'OarChat', stack: 'Instant Local Cache (SQLite)', value: 0, display: '0 ms', pct: 3.5, isOarChat: true },
           { name: 'Zulip Desktop', stack: 'Waits for Server', value: 190, display: '190 ms', pct: 50 },
@@ -145,14 +145,14 @@ export const HOME_DATA: Record<Locale, HomeData> = {
       },
     ],
     migrationKicker: 'Switch Without Disruption',
-    migrationTitle: 'Move from Slack in an afternoon—without losing a single file or thread',
+    migrationTitle: 'Move from Slack in one afternoon without losing history',
     migrationSubtitle:
       'Bring over every channel, reply thread, timestamp, emoji reaction, and shared file. Pilot with one department first or move your entire company in one afternoon.',
     migrationSteps: [
       {
         step: 'STEP 01',
-        title: 'Export your Slack or Mattermost history',
-        body: 'Download your standard workspace ZIP archive right from Slack settings—no pricey enterprise export plan or complex scripts needed.',
+        title: 'Export from Slack, Mattermost, Zulip, Rocket.Chat, or Discord',
+        body: 'Download your standard workspace ZIP archive (Slack, Mattermost, Zulip, Rocket.Chat, or DiscordChatExporter). No pricey enterprise export plan or custom migration scripts needed.',
       },
       {
         step: 'STEP 02',
@@ -161,14 +161,14 @@ export const HOME_DATA: Record<Locale, HomeData> = {
       },
       {
         step: 'STEP 03',
-        title: 'Invite your whole team & clients—at $0/seat',
+        title: 'Invite your whole team and clients at $0/seat',
         body: 'Share one invite link with engineering, product, ops, and external partners. Add 20 or 500 people without watching your monthly bill grow.',
       },
     ],
     quickstartKicker: 'For IT & DevOps · 1-Command Self-Hosting (AGPLv3)',
-    quickstartTitle: 'Prefer hosting on your own server? Up and running in 1 command.',
+    quickstartTitle: 'Prefer your own server? Up and running in 1 command.',
     quickstartSubtitle:
-      'Run our 1-line installer with automatic Caddy HTTPS or zero-open-port Cloudflare Tunnel—or deploy in 1 click on Railway & Coolify. Standard 2-container Rust + PostgreSQL 16 with zero cloud vendor lock-in.',
+      'Run our 1-line installer with automatic Caddy HTTPS or zero-open-port Cloudflare Tunnel, or deploy in 1 click on Railway & Coolify. Standard 2-container Rust + PostgreSQL 16 with zero cloud vendor lock-in.',
     quickstartCode: `# 1-line installer (auto-generates secrets · Auto-HTTPS via Caddy or Cloudflare Tunnel):
 curl -fsSL https://oarchat.com/install.sh | sh
 
@@ -179,12 +179,12 @@ curl -fsSL https://oarchat.com/install.sh | sh
       {
         value: '0 ms',
         label: 'Instant channel switching',
-        detail: 'Local SQLite caching displays messages immediately—even on flights or weak Wi-Fi.',
+        detail: 'Local SQLite caching displays messages immediately, even on flights or weak Wi-Fi.',
       },
       {
         value: '~55 MB',
         label: 'Memory footprint',
-        detail: '100% Pure Rust native apps (longbridge/nsh)—22× lighter than browser-wrapped Electron apps.',
+        detail: '100% Pure Rust native apps (longbridge/nsh), 22× lighter than browser-wrapped Electron apps.',
       },
       {
         value: '$0 / seat',
@@ -199,7 +199,7 @@ curl -fsSL https://oarchat.com/install.sh | sh
     ],
     pillarsTitle: 'Team chat that respects your budget, battery, and focus.',
     pillarsSubtitle:
-      'Designed so founders, product managers, designers, and engineers all feel at home on day one—without notification overload or runaway seat fees.',
+      'Built so founders, product managers, designers, and engineers feel at home on day one, without notification overload or climbing per-seat fees.',
     comparePreviewTitle: 'Head-to-head comparisons & deployment guides',
     comparePreviewSubtitle:
       'See how OarChat stacks up against Slack, Mattermost, Zulip, and Rocket.Chat, or inspect our 5-minute self-hosting documentation.',
@@ -208,32 +208,32 @@ curl -fsSL https://oarchat.com/install.sh | sh
       {
         question: 'Why does OarChat never charge per person or limit message history?',
         answer:
-          'Per-seat chat pricing punishes your company every time you hire or invite a client, contractor, or intern—and 90-day history cutoffs destroy company memory. Because our single-binary Rust server runs efficiently on Germany/EU hosting + Cloudflare R2 EU storage, we offer $0 AGPLv3 self-hosting, permanent $0 Cloud Free (5 GB), and flat per-workspace Cloud plans while keeping members and searchable history unlimited on every tier.',
+          'Per-seat chat pricing taxes your company every time you hire or invite a client, contractor, or intern, and 90-day history cutoffs erase team memory. Because our single-binary Rust server runs efficiently on Germany/EU hosting + Cloudflare R2 EU storage, we offer $0 AGPLv3 self-hosting, permanent $0 Cloud Free (5 GB), and flat per-workspace Cloud plans while keeping members and searchable history unlimited on every tier.',
       },
       {
         question: 'Will non-technical teammates (marketing, ops, design, sales) be comfortable switching from Slack?',
         answer:
-          'Yes. OarChat keeps the familiar channels, 1-level reply threads, DMs, emoji reactions, file center, and instant search everyone already knows from Slack—just cleaner, calmer, and noticeably faster on every Mac, Windows PC, iPhone, and Android phone.',
+          'Yes. OarChat keeps the familiar channels, 1-level reply threads, DMs, emoji reactions, file center, and instant search everyone already knows from Slack. It is simply cleaner, calmer, and noticeably faster on every Mac, Windows PC, iPhone, and Android phone.',
       },
       {
         question: 'How does OarChat stay ~55 MB of RAM while Slack uses over 1 GB?',
         answer:
-          'Slack and most competitors wrap a full Chromium web browser (Electron) inside a desktop app. OarChat is compiled natively for macOS, Windows, Linux, iOS, Android, and Web in 100% Pure Rust (using longbridge/nsh) with local SQLite caching—so it opens instantly, switches channels in 0ms, and never spins up laptop fans.',
+          'Slack and most competitors wrap a full Chromium web browser (Electron) inside a desktop app. OarChat compiles natively for macOS, Windows, Linux, iOS, Android, and Web in 100% Pure Rust (using longbridge/nsh) with local SQLite caching, so it opens quickly, switches channels in 0ms, and keeps laptop fans quiet.',
       },
       {
         question: 'What is included in Cloud Free ($0) vs Cloud Team ($24/mo) & Cloud Business ($79/mo)?',
         answer:
-          'Cloud Free is $0/mo forever with no credit card and no expiry freeze: unlimited members, permanent searchable history, 5 GB Cloudflare R2 EU storage (20 MB/file), 10 webhooks, and real-time Desktop & Web notifications. Cloud Team ($288/yr, $24/mo; monthly $29/mo; Founding 100 lock $199/yr or $19/mo) unlocks native iOS & Android lock-screen push, 100 GB R2 EU storage (250 MB/file), single-channel Magic Link guests, official integrations, and daily encrypted backups. Cloud Business ($948/yr, $79/mo; monthly $99/mo) adds 500 GB storage (500 MB/file), SAML/OIDC SSO, SCIM provisioning, multi-channel unbranded guests, offboarding kill-switch, and SIEM audit export. All USD prices are net excluding VAT/GST.',
+          'Cloud Free is $0/mo forever with no credit card and no expiry freeze: unlimited members, permanent searchable history, 5 GB Cloudflare R2 EU storage (20 MB/file), 10 webhooks, and real-time Desktop & Web notifications. Cloud Team ($288/yr, $24/mo; monthly $29/mo; Founding 100 lock $199/yr or $19/mo) adds native iOS & Android lock-screen push, 100 GB R2 EU storage (250 MB/file), single-channel Magic Link guests, official integrations, and daily encrypted backups. Cloud Business ($948/yr, $79/mo; monthly $99/mo) adds 500 GB storage (500 MB/file), SAML/OIDC SSO, SCIM provisioning, multi-channel unbranded guests, offboarding kill-switch, and SIEM audit export. All USD prices are net excluding VAT/GST.',
       },
       {
         question: 'Is Self-Hosted really $0 forever, and how does mobile push work on self-hosted servers?',
         answer:
-          'Yes—OarChat Self-Hosted (AGPL-3.0-only) is $0 forever with unlimited members, unlimited history, 2-container Docker deployment, free browser VAPID Web Push, free Android UnifiedPush (ntfy), plus 1,500 free monthly official ID-Only mobile push relay alerts (reset every UTC month) for our official App Store & Google Play apps. Teams that need high-volume mobile lock-screen push without managing Apple/Google certificates can optionally add the Official Push Relay Pack for $9/mo ($90/yr, 500,000 alerts/mo). The relay only forwards opaque wake-up IDs and never sees message bodies.',
+          'Yes. OarChat Self-Hosted (AGPL-3.0-only) is $0 forever with unlimited members, unlimited history, 2-container Docker deployment, free browser VAPID Web Push, free Android UnifiedPush (ntfy), plus 1,500 free monthly official ID-Only mobile push relay alerts (reset every UTC month) for our official App Store & Google Play apps. Teams that need high-volume mobile lock-screen push without managing Apple/Google certificates can optionally add the Official Push Relay Pack for $9/mo ($90/yr, 500,000 alerts/mo). The relay only forwards opaque wake-up IDs and never sees message bodies.',
       },
       {
-        question: 'Can we import our Slack history—and leave Managed Cloud later without lock-in?',
+        question: 'Can we import our Slack history and leave Managed Cloud later without lock-in?',
         answer:
-          'Yes to both. Import your Slack ZIP archive while preserving channels, threads, files, and timestamps. Managed Cloud and AGPLv3 Self-Hosted run the exact same Pure Rust core and PostgreSQL schema, and 1-click Slack-compatible ZIP export remains available anytime—including on Cloud Free. New first-time paid purchases also include a 30-day unconditional refund guarantee.',
+          'Yes to both. OarChat natively imports archives from 6 platforms (Slack, Mattermost, Zulip, Rocket.Chat, DiscordChatExporter, and OarChat) while preserving channels, threads, files, and timestamps. Managed Cloud and AGPLv3 Self-Hosted run the exact same Pure Rust core and PostgreSQL 16 schema, and 1-click Slack-compatible ZIP export stays permanently available, including on Cloud Free (exporting public & workspace channels plus DMs with unanimous participant consent). New first-time paid purchases also include a 30-day unconditional refund guarantee.',
       },
       {
         question: 'Where is OarChat Managed Cloud hosted, and is it EU GDPR compliant?',
@@ -241,9 +241,9 @@ curl -fsSL https://oarchat.com/install.sh | sh
           'Official Managed Cloud runs in Germany/EU data centers with Cloudflare R2 EU-region object storage, encrypted daily off-site backups (Cloud Team/Business), and our standard EU GDPR Data Processing Agreement (DPA). Organizations with strict on-premise or air-gapped requirements can self-host our AGPLv3 2-container stack for $0 on their own European VPS or internal network.',
       },
     ],
-    ctaBandTitle: 'Faster for every teammate. 90% cheaper for your company.',
+    ctaBandTitle: 'Keep your team history. Cut your chat bill by 90%.',
     ctaBandSubtitle:
-      'Create a permanent Cloud Free workspace on app.oarchat.com (5 GB EU storage, no card), or deploy AGPLv3 self-hosted in 5 minutes for $0.',
+      'Start on permanent $0 Cloud Free (5 GB EU storage, no card), pick flat EU Cloud ($288/yr Team · $948/yr Business SSO), or self-host free under AGPLv3 in 1 command.',
   },
   zh: {
     title: 'OarChat — 55 MB 开源 Slack 替代 · 不按人数收费',

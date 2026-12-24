@@ -11,7 +11,7 @@ import {
   wrapJsonLdGraph,
   type FaqItem,
 } from '../lib/seo';
-import { SITE_URL, localizePath, type Locale } from '../lib/site';
+import { SITE_LAST_MODIFIED, SITE_URL, localizePath, type Locale } from '../lib/site';
 
 interface Props {
   locale: Locale;
@@ -25,10 +25,10 @@ const canonicalPath = localizePath('/compare/', locale);
 
 const title = isZh
   ? 'OarChat 竞品对比 — Slack/Teams/Discord'
-  : 'OarChat vs Slack, Teams, Discord, Mattermost & Zulip';
+  : 'OarChat vs Slack, Teams, Pumble, Mattermost & Campfire';
 const description = isZh
   ? '横向实测 OarChat 与 Slack、Teams、Discord、Mattermost、Zulip、Rocket.Chat：55 MB 原生内存、0ms 切频道与无限成员一口价。'
-  : 'Side-by-side benchmarks comparing OarChat against Slack, Microsoft Teams, Discord, Mattermost, Zulip & Rocket.Chat across RAM, speed & pricing.';
+  : 'Side-by-side 2026 benchmarks comparing OarChat vs Slack, Teams, Discord, Mattermost, Zulip, Rocket.Chat, Pumble & Campfire across RAM, speed & cost.';
 
 const hubVerdict = isZh
   ? '横向对比结论：不同于基于 Electron 网页套壳（590–1,240 MB 内存）并按人数收取高额年费与 SSO 税的传统聊天工具，OarChat 以 100% Pure Rust（longbridge/nsh）编译六端真原生客户端（约 55 MB 内存、0ms 本地离线切频道），配 2 容器 Rust + PostgreSQL 16 后端；AGPLv3 开源自托管永久 $0、Cloud Free（5 GB）永久 $0，以及德国/欧盟托管云全档位一口价不限成员。'
@@ -56,7 +56,7 @@ const compareFaqs: FaqItem[] = isZh
       {
         question: 'How long does migrating from Slack or Mattermost to OarChat take?',
         answer:
-          'Most teams migrate in a single afternoon with zero data loss. Upload a standard Slack workspace ZIP export directly in OarChat to preserve channels, threads, timestamps, reactions, and files—no pricey enterprise export tier required.',
+          'Most teams migrate in a single afternoon with zero data loss. Import archives natively from 6 platforms (Slack, Mattermost, Zulip, Rocket.Chat, DiscordChatExporter, and OarChat), preserving channels, threads, timestamps, reactions, and files with no enterprise export upgrade required.',
       },
       {
         question: 'For self-hosting, should we pick OarChat vs Mattermost, Zulip, or Rocket.Chat?',
@@ -81,7 +81,7 @@ const jsonLd = wrapJsonLdGraph([
 ]);
 
 interface CompareCardMeta {
-  slug: 'slack' | 'mattermost' | 'zulip' | 'rocketchat' | 'discord' | 'microsoft-teams';
+  slug: 'slack' | 'mattermost' | 'zulip' | 'rocketchat' | 'discord' | 'microsoft-teams' | 'pumble' | 'campfire';
   badge: string;
   stats: { label: string; value: string }[];
   summary: string;
@@ -105,7 +105,7 @@ const cards: CompareCardMeta[] = [
         ],
     summary: isZh
       ? '同样顺手的频道、话题串与私信，但告别 1.2 GB 电脑卡顿、90 天免费历史过期与按人数递增的席位账单；支持一键无损导入 Slack 历史，免费自建或一口价托管。'
-      : 'Familiar channels, threads, and DMs without 1.2 GB Electron lag, 90-day free history cutoffs, or runaway per-seat bills. Import Slack cleanly in 1 click.',
+      : 'Familiar channels, threads, and DMs without 1.2 GB Electron lag, 90-day free history cutoffs, or climbing per-seat bills. Import Slack cleanly in 1 click.',
     data: COMPARISONS.slack[locale],
   },
   {
@@ -181,7 +181,7 @@ const cards: CompareCardMeta[] = [
         ],
     summary: isZh
       ? '保留 Discord 无限成员不按人数收费的爽感，但告别私人游戏群混杂、10 MB 文件限制与弱合规，升级为拉客户大方体面、55 MB 真原生的专业团队工作区。'
-      : 'Keep Discord’s unlimited-member freedom without gaming clutter, 10 MB upload caps, or personal account risk—upgrade to a calm, client-ready workspace with EU GDPR & SSO.',
+      : 'Keep Discord’s unlimited-member freedom without gaming clutter, 10 MB upload caps, or personal account risk. Move to a calm, client-ready workspace with EU GDPR & SSO.',
     data: COMPARISONS.discord[locale],
   },
   {
@@ -203,6 +203,30 @@ const cards: CompareCardMeta[] = [
       : 'Escape bloated menus, sluggish Mac/Windows performance, and dropped Linux support. Purpose-built for fast, calm team messaging with Microsoft Entra ID SSO included.',
     data: COMPARISONS['microsoft-teams'][locale],
   },
+  {
+    slug: 'pumble',
+    badge: 'AGPLv3 Open Source · $0/Seat',
+    stats: [
+      { label: '100-Seat SSO', value: '$948 vs $8.4k+' },
+      { label: 'Idle RAM', value: '55 MB vs 520 MB' },
+      { label: 'Self-Host', value: '$0 AGPLv3 vs None' },
+    ],
+    summary:
+      'Beat Pumble’s per-seat SaaS tiers ($2.49–$7.99/user/mo) and closed-source lock-in with $0 AGPLv3 self-hosting, flat $288/$948 EU Cloud, and 55 MB Pure Rust native apps.',
+    data: COMPARISONS.pumble[locale],
+  },
+  {
+    slug: 'campfire',
+    badge: '$0 AGPLv3 · Threads & Native',
+    stats: [
+      { label: 'Self-Host', value: '$0 vs $299 ONCE' },
+      { label: 'UX Model', value: '1-Level Threads' },
+      { label: 'Clients', value: '6 Native vs PWA' },
+    ],
+    summary:
+      'Keep Campfire’s anti-seat-tax spirit while gaining $0 AGPLv3 licensing, docked 1-level threads, 6 Pure Rust native apps, SAML/OIDC SSO + SCIM, and 6-platform archive import.',
+    data: COMPARISONS.campfire[locale],
+  },
 ];
 ---
 
@@ -216,7 +240,9 @@ const cards: CompareCardMeta[] = [
 >
   <section class="page-hero">
     <div class="shell">
-      <div class="section-kicker hero-enter hero-enter-1">{copy.nav.compare}</div>
+      <div class="section-kicker hero-enter hero-enter-1">
+        {copy.nav.compare} · <span class="mono" style="opacity: 0.78;">Last verified {SITE_LAST_MODIFIED}</span>
+      </div>
       <h1 class="page-title hero-enter hero-enter-2" style="text-wrap: balance;">
         {
           isZh

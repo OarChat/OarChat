@@ -6,7 +6,7 @@ import { APP_URL, GITHUB_URL, SITE_LAST_MODIFIED, SITE_URL, SUPPORT_EMAIL } from
 
 /**
  * Concise Home Page Markdown Twin (`/index.md`)
- * Served directly via `Accept: text/markdown` on `/` and `/zh/` for optimal AgentReady token efficiency.
+ * Served directly via `Accept: text/markdown` on `/` for optimal AgentReady token efficiency.
  */
 export const GET: APIRoute = ({ site }) => {
   const origin = (site?.origin ?? SITE_URL).replace(/\/+$/, '');
@@ -15,7 +15,6 @@ export const GET: APIRoute = ({ site }) => {
 
   const md = `# OarChat — ${home.heroTitle.replace('\n', ' ')}
 Canonical: ${origin}/
-Chinese Home: ${origin}/zh/
 Updated: ${SITE_LAST_MODIFIED}
 License: AGPL-3.0-only (${GITHUB_URL})
 Support & Sales: ${SUPPORT_EMAIL}
@@ -25,11 +24,6 @@ ${home.verdict}
 
 ## Key Outcomes
 ${home.trustPoints.map((p) => `- ${p}`).join('\n')}
-
-## 2026 Desktop Performance vs Electron Apps
-${home.benchMetrics[0].rows.map((r) => `- **${r.name}** (${r.stack}): ${r.display}`).join('\n')}
-
-Full reproducible benchmarks: ${origin}/benchmarks/team-chat-ram-2026.md
 
 ## 4-Tier Flat Pricing (Net USD excl. VAT/GST · Unlimited Members)
 ${pricing.tiers.map((t) => `- **${t.name}** [${t.trackLabel}]: ${t.annualPrice}${t.period === 'forever' ? ' forever' : t.period} — ${t.unlimitedLabel}. ${t.tagline}`).join('\n')}
@@ -47,6 +41,11 @@ Security specification: ${origin}/security.md
 \`\`\`bash
 ${home.quickstartCode}
 \`\`\`
+
+## 2026 Desktop Performance vs Electron Apps (Engineering Proof)
+${home.benchMetrics[0].rows.map((r) => `- **${r.name}** (${r.stack}): ${r.display}`).join('\n')}
+
+Full reproducible benchmarks: ${origin}/benchmarks/team-chat-ram-2026.md
 
 ## Native Clients (${LATEST_TAG}) & Pure Rust Web App
 - **Instant Web Client (Zero Install)**: ${APP_URL}

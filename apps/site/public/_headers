@@ -15,9 +15,6 @@
 /
   Link: </.well-known/api-catalog>; rel="api-catalog"; type="application/linkset+json", </openapi.json>; rel="service-desc"; type="application/openapi+json", </docs/>; rel="service-doc"; type="text/html", </llms.txt>; rel="describedby"; type="text/plain", </index.md>; rel="alternate"; type="text/markdown", </sitemap.xml>; rel="sitemap"; type="application/xml"
 
-/zh/
-  Link: </.well-known/api-catalog>; rel="api-catalog"; type="application/linkset+json", </openapi.json>; rel="service-desc"; type="application/openapi+json", </zh/docs/>; rel="service-doc"; type="text/html", </llms.txt>; rel="describedby"; type="text/plain", </index.md>; rel="alternate"; type="text/markdown", </sitemap.xml>; rel="sitemap"; type="application/xml"
-
 /fonts/*
   Cache-Control: public, max-age=31536000, immutable
 
@@ -49,6 +46,7 @@
 /install.sh
   Content-Type: text/plain; charset=utf-8
   X-Content-Type-Options: nosniff
+  X-Robots-Tag: noindex
   Cache-Control: public, max-age=300
 
 /f66add886a22d33030605495ce3e8f79.txt
@@ -178,36 +176,6 @@
   Cache-Control: no-store
 
 /sso/*
-  X-Robots-Tag: noindex, nofollow
-  Referrer-Policy: no-referrer
-  Cache-Control: no-store
-
-/zh/verify/*
-  X-Robots-Tag: noindex, nofollow
-  Referrer-Policy: no-referrer
-  Cache-Control: no-store
-
-/zh/reset/*
-  X-Robots-Tag: noindex, nofollow
-  Referrer-Policy: no-referrer
-  Cache-Control: no-store
-
-/zh/invite/*
-  X-Robots-Tag: noindex, nofollow
-  Referrer-Policy: no-referrer
-  Cache-Control: no-store
-
-/zh/oauth/*
-  X-Robots-Tag: noindex, nofollow
-  Referrer-Policy: no-referrer
-  Cache-Control: no-store
-
-/zh/magic-link/*
-  X-Robots-Tag: noindex, nofollow
-  Referrer-Policy: no-referrer
-  Cache-Control: no-store
-
-/zh/sso/*
   X-Robots-Tag: noindex, nofollow
   Referrer-Policy: no-referrer
   Cache-Control: no-store
