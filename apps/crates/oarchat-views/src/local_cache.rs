@@ -908,7 +908,7 @@ cfg_items! {
             MessageDto {
                 id: m.id, channel_id, parent_id: m.parent_id, sender_id: m.sender_id.unwrap_or_else(Uuid::nil),
                 sender_name: m.sender_name, webhook: m.is_webhook, seq: m.seq, body, client_msg_id: m.id,
-                created_at: m.created_at, edited_at: m.edited.then_some(m.created_at), reactions,
+                created_at: m.created_at, edited_at: m.edited_at.or_else(|| m.edited.then_some(m.created_at)), reactions,
                 mentions: Vec::new(), reply_count: m.reply_count as i64, rank: None, pinned: m.pinned, saved: m.saved,
             }
         }
@@ -3704,52 +3704,87 @@ compact_items! {
         let now = Utc::now();
         let mut to_prefetch: Vec<ChatMessageItem> = Vec::new();
         let mut hydrated_confirmed = false;
-        store.messages.update(|existing| {
-            let has_confirmed = existing.iter().any(|m| m.channel_id == channel_id && m.parent_id.is_none() && !m.pending_outbox);
-            let mut seen: HashSet<Uuid> = HashSet::with_capacity(existing.len().saturating_mul(2));
-            for m in existing.iter() {
-                seen.insert(m.id);
-                if let Some(ck) = m.client_key {
-                    seen.insert(ck);
-                }
-            }
-            let mut added = false;
-            if !has_confirmed {
-                for item in cached_items {
-                    if store.recently_deleted_message_ids.with(|d| {
-                        d.contains(&item.id)
-                            || item.parent_id.is_some_and(|p| d.contains(&p))
-                            || item.client_key.is_some_and(|ck| d.contains(&ck))
-                    }) {
-                        continue;
+        let mut resolved_first_unread: Option<Uuid> = None;
+        batch(|| {
+            store.messages.update(|existing| {
+                let has_confirmed = existing.iter().any(|m| m.channel_id == channel_id && m.parent_id.is_none() && !m.pending_outbox);
+                let mut seen: HashSet<Uuid> = HashSet::with_capacity(existing.len().saturating_mul(2));
+                for m in existing.iter() {
+                    seen.insert(m.id);
+                    if let Some(ck) = m.client_key {
+                        seen.insert(ck);
                     }
-                    let already = seen.contains(&item.id)
-                        || item.client_key.is_some_and(|ck| seen.contains(&ck));
-                    if !already {
-                        seen.insert(item.id);
-                        if let Some(ck) = item.client_key {
-                            seen.insert(ck);
+                }
+                let mut added = false;
+                if !has_confirmed {
+                    for item in cached_items {
+                        if store.recently_deleted_message_ids.with(|d| {
+                            d.contains(&item.id)
+                                || item.parent_id.is_some_and(|p| d.contains(&p))
+                                || item.client_key.is_some_and(|ck| d.contains(&ck))
+                        }) {
+                            continue;
                         }
+                        let already = seen.contains(&item.id)
+                            || item.client_key.is_some_and(|ck| seen.contains(&ck));
+                        if !already {
+                            seen.insert(item.id);
+                            if let Some(ck) = item.client_key {
+                                seen.insert(ck);
+                            }
+                            to_prefetch.push(item.clone());
+                            existing.push(item);
+                            added = true;
+                            hydrated_confirmed = true;
+                        }
+                    }
+                }
+                for e in pending_entries {
+                    if seen.insert(e.client_msg_id) {
+                        let item = outbox_to_item(store, e, now, existing);
                         to_prefetch.push(item.clone());
                         existing.push(item);
                         added = true;
-                        hydrated_confirmed = true;
                     }
                 }
-            }
-            for e in pending_entries {
-                if seen.insert(e.client_msg_id) {
-                    let item = outbox_to_item(store, e, now, existing);
-                    to_prefetch.push(item.clone());
-                    existing.push(item);
-                    added = true;
+                if added {
+                    sort_msgs(existing);
                 }
+                if hydrated_confirmed
+                    && store.active_channel_id.get_untracked() == channel_id
+                    && store.first_unread_message_id.get_untracked().is_none()
+                    && store.scroll_to_message_request.get_untracked().is_none()
+                    && store.jump_context_loading.get_untracked().is_none()
+                    && let Some((pending_cid, prev_read_seq)) =
+                        store.pending_unread_read_seq.get_untracked()
+                    && pending_cid == channel_id
+                {
+                    resolved_first_unread = existing
+                        .iter()
+                        .filter(|m| {
+                            m.channel_id == channel_id
+                                && m.parent_id.is_none()
+                                && !m.pending_outbox
+                                && m.seq > prev_read_seq
+                        })
+                        .min_by_key(|m| m.seq)
+                        .map(|m| m.id);
+                }
+            });
+            if hydrated_confirmed && store.active_channel_id.get_untracked() == channel_id {
+                if let Some(unread_id) = resolved_first_unread {
+                    store.first_unread_message_id.set(Some(unread_id));
+                    store.pending_unread_read_seq.set(None);
+                    store.channel_scroll_anchors.update(|m| {
+                        m.remove(&channel_id);
+                    });
+                    store
+                        .channel_open_seq
+                        .set(store.channel_open_seq.get_untracked().wrapping_add(1));
+                }
+                store.history_loading.set(false);
             }
-            if added { sort_msgs(existing); }
         });
-        if hydrated_confirmed && store.active_channel_id.get_untracked() == channel_id {
-            store.history_loading.set(false);
-        }
         if !to_prefetch.is_empty() {
             crate::live_api::prefetch_messages_media(store, &to_prefetch);
         }

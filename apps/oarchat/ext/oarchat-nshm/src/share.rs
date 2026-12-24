@@ -11,7 +11,7 @@
 //! - **Windows / Linux / Web**: Returns [`NativeShareResult::Unavailable`] so
 //!   callers cleanly use `nsh_core::open_path` / save dialogs / Web Share / in-app Forward.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeShareResult {
@@ -28,6 +28,91 @@ pub enum NativeShareResult {
     Unavailable,
     /// Native operation attempted but failed with a diagnostic error.
     Failed(String),
+}
+
+/// Outcome of launching the Android package installer for a downloaded APK update.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AndroidApkInstallOutcome {
+    /// System package installer activity was launched cleanly.
+    Launched,
+    /// Android 8+ requires the user to enable "Install unknown apps" for OarChat;
+    /// the system settings screen for OarChat's package has been opened.
+    NeedsUnknownSourcesPermission,
+    /// App has no foreground Activity (backgrounded), so launching the installer
+    /// would be silently blocked by Android 10+ BAL; caller should retry on user tap.
+    DeferredInBackground,
+    /// Platform is not Android or `FilesProvider` is unavailable.
+    Unavailable,
+    /// Launch failed with a diagnostic error message.
+    Failed(String),
+}
+
+const APK_ZIP_MAGIC: [u8; 4] = [b'P', b'K', 0x03, 0x04];
+
+/// Defense-in-depth boundary check before handing any path to the Android package
+/// installer: rejects missing files, symlinks, non-`.apk` extensions, and non-ZIP files.
+pub(crate) fn validate_apk_path(path: &Path) -> Result<(), String> {
+    use std::io::Read as _;
+    let ext_ok = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("apk"));
+    if !ext_ok {
+        return Err("file does not have .apk extension".into());
+    }
+    let meta = std::fs::symlink_metadata(path).map_err(|_| "apk file missing".to_string())?;
+    if meta.file_type().is_symlink() {
+        return Err("refusing symlink apk path".into());
+    }
+    if !meta.is_file() {
+        return Err("apk path is not a regular file".into());
+    }
+    let mut f = std::fs::File::open(path).map_err(|e| format!("failed to open apk: {e}"))?;
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic)
+        .map_err(|_| "apk file is truncated".to_string())?;
+    if magic != APK_ZIP_MAGIC {
+        return Err("file is not a valid ZIP/APK archive".into());
+    }
+    Ok(())
+}
+
+/// Public boundary validation before handing any path to the Android package
+/// installer: rejects missing files, symlinks, non-`.apk` extensions, and non-ZIP files.
+/// Call on a background thread (`blocking(...)`) before dispatching the Activity launch
+/// onto the Android UI main thread.
+pub fn validate_android_apk_path(path: &Path) -> Result<(), String> {
+    validate_apk_path(path)
+}
+
+/// Launches the Android system package installer (`Intent.ACTION_VIEW` with
+/// `application/vnd.android.package-archive` and `FileProvider` read grant)
+/// for an ALREADY-validated APK file.
+///
+/// MUST be called on the Android UI main thread (`nsh_core::prelude::run_on_main_thread`)
+/// while `lifecycle() == Lifecycle::Active`, because `nsh::presenting_activity(env)`
+/// reads a thread-local activity pointer only populated on the Android main thread.
+pub fn launch_android_apk_installer(path: &Path) -> AndroidApkInstallOutcome {
+    #[cfg(target_os = "android")]
+    {
+        android_impl::install_apk(path)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = path;
+        AndroidApkInstallOutcome::Unavailable
+    }
+}
+
+/// Test-only synchronous helper combining [`validate_apk_path`] and
+/// [`launch_android_apk_installer`]. Production callers MUST split disk validation
+/// (`blocking`) from main-thread Activity launch (`run_on_main_thread`).
+#[cfg(test)]
+pub fn install_android_apk(path: &Path) -> AndroidApkInstallOutcome {
+    if let Err(err) = validate_apk_path(path) {
+        return AndroidApkInstallOutcome::Failed(err);
+    }
+    launch_android_apk_installer(path)
 }
 
 /// Presents the platform-native share sheet for a local file on disk (preserving its
@@ -946,11 +1031,67 @@ mod tests {
         assert_eq!(roundtrip, SAMPLE_PNG);
         let _: () = unsafe { msg_send![&*pb, releaseGlobally] };
     }
+
+    #[test]
+    fn install_android_apk_validates_extension_symlink_and_zip_magic() {
+        let dir =
+            std::env::temp_dir().join(format!("oarchat-nshm-apk-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Missing file -> Failed
+        assert!(matches!(
+            install_android_apk(&dir.join("missing.apk")),
+            AndroidApkInstallOutcome::Failed(_)
+        ));
+        // Directory with .apk suffix -> Failed
+        let fake_dir = dir.join("dir.apk");
+        std::fs::create_dir_all(&fake_dir).unwrap();
+        assert!(matches!(
+            install_android_apk(&fake_dir),
+            AndroidApkInstallOutcome::Failed(_)
+        ));
+        // Wrong extension -> Failed
+        let txt = dir.join("payload.zip");
+        std::fs::write(&txt, b"PK\x03\x04hello").unwrap();
+        assert!(matches!(
+            install_android_apk(&txt),
+            AndroidApkInstallOutcome::Failed(_)
+        ));
+        // Bad magic -> Failed
+        let html_apk = dir.join("bad.apk");
+        std::fs::write(&html_apk, b"<html>not an apk</html>").unwrap();
+        assert!(matches!(
+            install_android_apk(&html_apk),
+            AndroidApkInstallOutcome::Failed(_)
+        ));
+        // Valid APK file -> passes validation (Unavailable on non-Android host)
+        let good_apk = dir.join("OarChat-v1.0.3-android.apk");
+        std::fs::write(&good_apk, b"PK\x03\x04fake-apk-body").unwrap();
+        assert!(validate_apk_path(&good_apk).is_ok());
+        #[cfg(not(target_os = "android"))]
+        assert_eq!(
+            install_android_apk(&good_apk),
+            AndroidApkInstallOutcome::Unavailable
+        );
+        // Symlink -> Failed
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.apk");
+            std::os::unix::fs::symlink(&good_apk, &link).unwrap();
+            assert!(matches!(
+                install_android_apk(&link),
+                AndroidApkInstallOutcome::Failed(_)
+            ));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(target_os = "android")]
 mod android_impl {
-    use super::NativeShareResult;
+    use super::{AndroidApkInstallOutcome, NativeShareResult};
     use jni::{
         JNIEnv,
         objects::{JClass, JObject, JValue},
@@ -1708,6 +1849,200 @@ mod android_impl {
             Ok(()) => NativeShareResult::Presented,
             Err(e) if e == "UNAVAILABLE" => NativeShareResult::Unavailable,
             Err(e) => NativeShareResult::Failed(e),
+        }
+    }
+
+    fn describe_jni_err(env: &mut JNIEnv<'_>, err: jni::errors::Error, step: &str) -> String {
+        if env.exception_check().unwrap_or(false) {
+            let exc_res = env.exception_occurred();
+            let _ = env.exception_clear();
+            if let Ok(exc) = exc_res
+                && !exc.is_null()
+            {
+                let cls_name = env
+                    .call_method(&exc, "getClass", "()Ljava/lang/Class;", &[])
+                    .and_then(|v| v.l())
+                    .and_then(|cls| {
+                        env.call_method(&cls, "getName", "()Ljava/lang/String;", &[])
+                            .and_then(|v| v.l())
+                    })
+                    .and_then(|s| env.get_string((&s).into()).map(String::from))
+                    .unwrap_or_else(|_| "JavaException".to_string());
+                if env.exception_check().unwrap_or(false) {
+                    let _ = env.exception_clear();
+                }
+                let msg = env
+                    .call_method(&exc, "getMessage", "()Ljava/lang/String;", &[])
+                    .and_then(|v| v.l())
+                    .ok()
+                    .filter(|s| !s.is_null())
+                    .and_then(|s| env.get_string((&s).into()).ok().map(String::from));
+                if env.exception_check().unwrap_or(false) {
+                    let _ = env.exception_clear();
+                }
+                return match msg {
+                    Some(m) if !m.trim().is_empty() => format!("{step}: {cls_name}: {m}"),
+                    _ => format!("{step}: {cls_name}"),
+                };
+            }
+        }
+        format!("{step}: {err}")
+    }
+
+    pub(super) fn install_apk(path: &Path) -> AndroidApkInstallOutcome {
+        let res = with_android_ctx(|env, app_ctx| {
+            // Prefer the foreground Activity so Android 10+ Background Activity Launch (BAL)
+            // restrictions never silently drop `startActivity` when an auto-download finishes
+            // while the app is backgrounded.
+            let Some(activity_ref) = nsh::presenting_activity(env)
+                .map_err(|e| describe_jni_err(env, e, "presenting_activity"))?
+            else {
+                return Ok(AndroidApkInstallOutcome::DeferredInBackground);
+            };
+            let activity = activity_ref.as_obj();
+
+            // Android 8.0+ (API 26+): verify "Install unknown apps" grant before launching installer.
+            if android_sdk_int(env) >= 26 {
+                let pm = env
+                    .call_method(
+                        app_ctx,
+                        "getPackageManager",
+                        "()Landroid/content/pm/PackageManager;",
+                        &[],
+                    )
+                    .and_then(|v| v.l())
+                    .map_err(|e| describe_jni_err(env, e, "getPackageManager"))?;
+                if !pm.is_null() {
+                    let can_install = env
+                        .call_method(&pm, "canRequestPackageInstalls", "()Z", &[])
+                        .and_then(|v| v.z())
+                        .unwrap_or(true);
+                    if env.exception_check().unwrap_or(false) {
+                        let _ = env.exception_clear();
+                    }
+                    if !can_install {
+                        let pkg_obj = env
+                            .call_method(app_ctx, "getPackageName", "()Ljava/lang/String;", &[])
+                            .and_then(|v| v.l())
+                            .map_err(|e| describe_jni_err(env, e, "getPackageName"))?;
+                        let pkg: String = env
+                            .get_string((&pkg_obj).into())
+                            .map_err(|e| describe_jni_err(env, e, "getPackageName string"))?
+                            .into();
+                        let pkg_uri_str = env
+                            .new_string(format!("package:{pkg}"))
+                            .map_err(|e| describe_jni_err(env, e, "new package uri string"))?;
+                        let pkg_uri = env
+                            .call_static_method(
+                                "android/net/Uri",
+                                "parse",
+                                "(Ljava/lang/String;)Landroid/net/Uri;",
+                                &[JValue::Object(&pkg_uri_str)],
+                            )
+                            .and_then(|v| v.l())
+                            .map_err(|e| describe_jni_err(env, e, "Uri.parse(package:)"))?;
+                        let action_manage = env
+                            .new_string("android.settings.MANAGE_UNKNOWN_APP_SOURCES")
+                            .map_err(|e| {
+                                describe_jni_err(env, e, "new MANAGE_UNKNOWN_APP_SOURCES")
+                            })?;
+                        let settings_intent = env
+                            .new_object(
+                                "android/content/Intent",
+                                "(Ljava/lang/String;Landroid/net/Uri;)V",
+                                &[JValue::Object(&action_manage), JValue::Object(&pkg_uri)],
+                            )
+                            .map_err(|e| {
+                                describe_jni_err(env, e, "new Intent(MANAGE_UNKNOWN_APP_SOURCES)")
+                            })?;
+                        let first_try = env.call_method(
+                            activity,
+                            "startActivity",
+                            "(Landroid/content/Intent;)V",
+                            &[JValue::Object(&settings_intent)],
+                        );
+                        if let Err(first_err) = first_try {
+                            let _first_detail = describe_jni_err(
+                                env,
+                                first_err,
+                                "startActivity(MANAGE_UNKNOWN_APP_SOURCES with package URI)",
+                            );
+                            // Fallback to URI-less settings Intent on OEM ROMs that reject package: URI.
+                            let fallback_intent = env
+                                .new_object(
+                                    "android/content/Intent",
+                                    "(Ljava/lang/String;)V",
+                                    &[JValue::Object(&action_manage)],
+                                )
+                                .map_err(|e| {
+                                    describe_jni_err(
+                                        env,
+                                        e,
+                                        "new fallback Intent(MANAGE_UNKNOWN_APP_SOURCES)",
+                                    )
+                                })?;
+                            env.call_method(
+                                activity,
+                                "startActivity",
+                                "(Landroid/content/Intent;)V",
+                                &[JValue::Object(&fallback_intent)],
+                            )
+                            .map_err(|e| {
+                                describe_jni_err(
+                                    env,
+                                    e,
+                                    "startActivity(MANAGE_UNKNOWN_APP_SOURCES fallback)",
+                                )
+                            })?;
+                        }
+                        return Ok(AndroidApkInstallOutcome::NeedsUnknownSourcesPermission);
+                    }
+                }
+            }
+
+            let Some(uri) = resolve_fileprovider_uri(env, app_ctx, path)? else {
+                return Ok(AndroidApkInstallOutcome::Unavailable);
+            };
+            let action_view = env
+                .new_string("android.intent.action.VIEW")
+                .map_err(|e| describe_jni_err(env, e, "new ACTION_VIEW"))?;
+            let intent = env
+                .new_object(
+                    "android/content/Intent",
+                    "(Ljava/lang/String;)V",
+                    &[JValue::Object(&action_view)],
+                )
+                .map_err(|e| describe_jni_err(env, e, "new Intent(ACTION_VIEW)"))?;
+            let apk_mime = env
+                .new_string("application/vnd.android.package-archive")
+                .map_err(|e| describe_jni_err(env, e, "new apk mime"))?;
+            env.call_method(
+                &intent,
+                "setDataAndType",
+                "(Landroid/net/Uri;Ljava/lang/String;)Landroid/content/Intent;",
+                &[JValue::Object(&uri), JValue::Object(&apk_mime)],
+            )
+            .map_err(|e| describe_jni_err(env, e, "Intent.setDataAndType"))?;
+            // FLAG_GRANT_READ_URI_PERMISSION (1)
+            env.call_method(
+                &intent,
+                "addFlags",
+                "(I)Landroid/content/Intent;",
+                &[JValue::Int(1)],
+            )
+            .map_err(|e| describe_jni_err(env, e, "Intent.addFlags"))?;
+            env.call_method(
+                activity,
+                "startActivity",
+                "(Landroid/content/Intent;)V",
+                &[JValue::Object(&intent)],
+            )
+            .map_err(|e| describe_jni_err(env, e, "Activity.startActivity(ACTION_VIEW APK)"))?;
+            Ok(AndroidApkInstallOutcome::Launched)
+        });
+        match res {
+            Ok(outcome) => outcome,
+            Err(err) => AndroidApkInstallOutcome::Failed(err),
         }
     }
 }

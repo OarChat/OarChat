@@ -295,7 +295,7 @@ def_ops_state! {
     strs: [
         active_config_domain = "mail", unsaved_mail_from = "oarchat@localhost",
         mail_transport_input = "log", mail_resend_url_input = "https://api.resend.com/emails",
-        mail_verify_ttl_input = "24", ops_audit_retention_input = "365",
+        mail_verify_ttl_input = "15", ops_audit_retention_input = "365",
         ops_slow_ack_ms_input = "500", ops_session_ttl_input = "4",
         config_ticket_id = "OPS-WEB", config_change_note = "动态配置中心在线更新",
         auth_access_ttl_mins = "15", auth_min_password = "8", push_apns_env = "auto",
@@ -575,7 +575,7 @@ impl OpsConsoleState {
                 self.mail_resend_url_input
                     .set("https://api.resend.com/emails".into());
                 self.mail_webhook_url_input.set(String::new());
-                self.mail_verify_ttl_input.set("24".into());
+                self.mail_verify_ttl_input.set("15".into());
             }
             "auth" => {
                 self.auth_public_reg.set(true);
@@ -2773,7 +2773,7 @@ mod tests {
                     "domains": {
                         "mail": {
                             "version": 3,
-                            "config_public": { "transport": "log", "mail_from": "noreply@oarchat.com", "verify_ttl_hours": 24 },
+                            "config_public": { "transport": "log", "mail_from": "noreply@oarchat.com", "verify_ttl_minutes": 15 },
                             "secrets_masked": { "resend_api_key": "****" }
                         },
                         "push": {
@@ -3379,7 +3379,7 @@ mod tests {
                                 "transport": "log",
                                 "mail_from": "orig@oarchat.com",
                                 "resend_api_url": "https://api.resend.com/emails",
-                                "verify_ttl_hours": 24
+                                "verify_ttl_minutes": 15
                             },
                             "secrets_masked": {}
                         },
@@ -3776,7 +3776,7 @@ mod tests {
                 domains: [(
                     "mail".to_string(),
                     OpsDomainSnapshot {
-                        config_public: json!({ "transport": "log", "mail_from": "orig@oarchat.com", "verify_ttl_hours": 24 }),
+                        config_public: json!({ "transport": "log", "mail_from": "orig@oarchat.com", "verify_ttl_minutes": 15 }),
                         secrets_masked: json!({}),
                         version: 1,
                         updated_at: None,
@@ -4077,7 +4077,7 @@ mod tests {
                                 "mail_from": "noreply@oarchat.com",
                                 "resend_api_url": "https://api.resend.com/emails",
                                 "webhook_url": "",
-                                "verify_ttl_hours": 24
+                                "verify_ttl_minutes": 15
                             },
                             "secrets_masked": {}
                         },
@@ -4962,7 +4962,7 @@ mod tests {
                     "domains": {
                         "mail": {
                             "version": 1,
-                            "config_public": { "transport": "log", "mail_from": "orig@oarchat.com", "verify_ttl_hours": 24 },
+                            "config_public": { "transport": "log", "mail_from": "orig@oarchat.com", "verify_ttl_minutes": 15 },
                             "secrets_masked": {}
                         }
                     },
@@ -5616,7 +5616,7 @@ mod tests {
                             "domains": {
                                 "mail": {
                                     "version": ver,
-                                    "config_public": { "transport": "log", "mail_from": from, "verify_ttl_hours": 24 },
+                                    "config_public": { "transport": "log", "mail_from": from, "verify_ttl_minutes": 15 },
                                     "secrets_masked": {}
                                 }
                             },
@@ -6163,7 +6163,7 @@ mod tests {
                     "domains": {
                         "mail": {
                             "version": 2,
-                            "config_public": { "transport": "log", "mail_from": "noreply@oarchat.com", "verify_ttl_hours": 24 },
+                            "config_public": { "transport": "log", "mail_from": "noreply@oarchat.com", "verify_ttl_minutes": 15 },
                             "secrets_masked": {}
                         },
                         "messaging": {
@@ -6287,7 +6287,7 @@ mod tests {
                         "domains": {
                             "mail": {
                                 "version": 1,
-                                "config_public": { "transport": "log", "mail_from": "orig@oarchat.com", "verify_ttl_hours": 24 },
+                                "config_public": { "transport": "log", "mail_from": "orig@oarchat.com", "verify_ttl_minutes": 15 },
                                 "secrets_masked": {}
                             }
                         },
@@ -6300,7 +6300,7 @@ mod tests {
                     json!({
                         "domain": "mail",
                         "version": 2,
-                        "config_public": { "transport": "log", "mail_from": "updated@oarchat.com", "verify_ttl_hours": 24 },
+                        "config_public": { "transport": "log", "mail_from": "updated@oarchat.com", "verify_ttl_minutes": 15 },
                         "secrets_masked": {}
                     }),
                     Some(std::time::Duration::from_millis(120)),

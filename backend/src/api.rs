@@ -816,11 +816,17 @@ fn legacy_token_landing() -> impl IntoResponse {
       return;
     }
   }
-  var token = params.get('token');
+  var token = (params.get('token') || '').trim();
   var verify = hash.startsWith('/verify');
+  if (token) {
+    var dl = (verify ? 'oarchat://verify#token=' : 'oarchat://reset#token=') + encodeURIComponent(token) + '&server=' + encodeURIComponent(location.origin);
+    openBtn.href = dl;
+    openBtn.style.display = 'inline-block';
+    history.replaceState(null, '', location.pathname);
+  }
   inst.textContent = verify
-    ? '打开 OarChat 客户端，在设置页选择「验证邮箱」并粘贴下方 token。Open the OarChat app, choose Verify email in Settings, and paste the token below.'
-    : '打开 OarChat 客户端，选择「已有重置 token」并粘贴下方 token。Open the OarChat app and paste the reset token below.';
+    ? '点击下方按钮在 OarChat 中打开完成邮箱验证，或在设置 → 账号安全中获取 6 位邮箱验证码。Open in OarChat to verify your email, or request a 6-digit code in Settings.'
+    : '点击下方按钮在 OarChat 中打开设置新密码，或在登录页点击「忘记密码?」通过 6 位邮箱验证码重置。Open in OarChat to set a new password, or use Forgot password in OarChat for a 6-digit email code.';
   box.textContent = token || '当前链接中没有 token。No token in this link.';
 })();
 "#;
@@ -829,7 +835,7 @@ fn legacy_token_landing() -> impl IntoResponse {
 <body style="font-family:-apple-system,BlinkMacSystemFont,'SF Pro Text','PingFang SC',sans-serif;background:#F2F1ED;color:#141413;margin:0;padding:48px 20px;line-height:1.7">
 <div style="max-width:560px;margin:0 auto;background:#FFFFFF;border:1px solid rgba(20,20,19,0.085);border-radius:14px;padding:32px;box-shadow:0 6px 24px -8px rgba(15,15,14,0.08)">
 <div style="display:flex;align-items:center;gap:10px;margin-bottom:16px">{LOGO_BADGE_HTML}<h1 style="margin:0;font-size:20px;letter-spacing:-0.02em">OarChat</h1></div>
-<p id="instruction" style="color:#555450;margin:0 0 16px">打开 OarChat 客户端，选择「已有重置 token」并粘贴下方 token。Open the OarChat app and paste the token below.</p>
+<p id="instruction" style="color:#555450;margin:0 0 16px">点击下方按钮在 OarChat 中打开，或在客户端登录页「忘记密码?」使用 6 位邮箱验证码完成操作。Open in OarChat or use a 6-digit email verification code inside the app.</p>
 <p style="margin:0 0 12px"><a id="open-app" href="#" style="display:none;background:#2B5B84;color:#FFFFFF;text-decoration:none;font-weight:600;padding:10px 16px;border-radius:9px">Open in OarChat / 在 OarChat 中打开</a></p>
 <p style="margin:0 0 6px;font-size:13px;color:#8A8883">Token / Link:</p>
 <pre id="token" style="white-space:pre-wrap;word-break:break-all;background:#F7F6F3;border:1px solid rgba(20,20,19,0.08);padding:12px 14px;border-radius:9px;margin:0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace"></pre>
@@ -1548,12 +1554,48 @@ raw_ep! { reset_password(state, headers; Json(body): Json<PasswordResetRequest>)
     }
     enforce_rate(&state, "password_reset_confirm", &request_ip(&headers), 10, 60).await?;
     let snap = state.runtime.load();
-    let user_id = email_tokens::reset_password_for_state(&state, &body.token, &body.password, snap.auth.min_password_chars, snap.auth.block_weak_passwords).await?;
+    let trimmed_email = body.email.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let looks_short_non_link = !body.token.contains("://")
+        && !body.token.contains("token=")
+        && body.token.trim().len() < 32;
+    if trimmed_email.is_none() && email_tokens::looks_like_otp(&body.token) {
+        return Err(bad_req(
+            "email_required_for_otp",
+            "使用 6 位邮箱验证码重置密码需要同时提供邮箱地址，请升级客户端后重试",
+        ));
+    }
+    let use_otp = trimmed_email.is_some()
+        && (email_tokens::looks_like_otp(&body.token) || looks_short_non_link);
+    let (user_id, notice_method) = if let (true, Some(em)) = (use_otp, trimmed_email) {
+        if let Some(norm_em) = crate::auth::normalize_lookup_email(em) {
+            enforce_rate(&state, "password_reset_confirm_email", &norm_em, 10, 300).await?;
+        }
+        let uid = email_tokens::reset_password_with_otp_for_state(
+            &state,
+            em,
+            &body.token,
+            &body.password,
+            snap.auth.min_password_chars,
+            snap.auth.block_weak_passwords,
+        )
+        .await?;
+        (uid, "password_reset_otp")
+    } else {
+        let uid = email_tokens::reset_password_for_state(
+            &state,
+            &body.token,
+            &body.password,
+            snap.auth.min_password_chars,
+            snap.auth.block_weak_passwords,
+        )
+        .await?;
+        (uid, "password_reset")
+    };
     publish_event(&state, json!({ "type": "session.revoked", "target_user_id": user_id, "reason": "password_reset" })).await;
     let ws_id = db::workspaces_for_user(&state.db, user_id).await?.first().map(|w| w.id);
     let audit_ip = audit::client_ip(&headers);
     let device_label = format_security_notice_source(None, None, audit_ip.as_deref());
-    if let Err(err) = email_tokens::enqueue_password_changed_notice(&state.db, user_id, effective_app_base_url(&state, &snap), "password_reset", &device_label, snap.mail.max_pending_jobs).await {
+    if let Err(err) = email_tokens::enqueue_password_changed_notice(&state.db, user_id, effective_app_base_url(&state, &snap), notice_method, &device_label, snap.mail.max_pending_jobs).await {
         tracing::warn!(%user_id, ?err, "failed to enqueue password_changed_notice after reset");
     }
     audit::log(&state.db, ws_id, Some(user_id), "auth.password_reset", "user", user_id.to_string(), json!({}), audit_ip).await;
@@ -1583,8 +1625,19 @@ user_ep! { send_email_verification(st, uid, headers) -> Json<Value> {
         redeem_and_ensure_verified_workspace(&st, uid, &snap.auth.default_channel_name, audit::client_ip(&headers)).await;
         return Ok(Json(json!({ "ok": true, "already_verified": true })));
     }
-    enforce_rate(&st, "email_verify_send", &uid.to_string(), 1, 60).await?;
+    let uid_key = uid.to_string();
+    let cd_peek = peek_rate(&st, "email_verify_send", &uid_key, 1, 60).await;
+    if !cd_peek.allowed {
+        return Err(ApiError::rate_limited(cd_peek.retry_after));
+    }
+    let hr_peek = peek_rate(&st, "email_verify_send_hourly", &uid_key, 5, 3600).await;
+    if !hr_peek.allowed {
+        return Err(ApiError::rate_limited(hr_peek.retry_after));
+    }
+    email_tokens::preflight_email_verification_send(&st.db, uid).await?;
     email_tokens::enqueue_email_verification_with_limit(&st.db, effective_app_base_raw(&st, &snap), uid, snap.mail.max_pending_jobs).await?;
+    let _ = enforce_rate(&st, "email_verify_send", &uid_key, 1, 60).await;
+    let _ = enforce_rate(&st, "email_verify_send_hourly", &uid_key, 5, 3600).await;
     Ok(Json(json!({ "ok": true, "already_verified": false })))
 } }
 
@@ -1612,7 +1665,17 @@ async fn redeem_pending_invites_for_verified_user(state: &AppState, user_id: Uui
 
 raw_ep! { verify_email(state, headers; Json(body): Json<EmailVerifyRequest>) -> Json<Value> {
     enforce_rate(&state, "email_verify_confirm", &request_ip(&headers), 10, 60).await?;
-    let user_id = email_tokens::verify_email_token(&state.db, &body.token).await?;
+    let looks_short_non_link = !body.token.contains("://")
+        && !body.token.contains("token=")
+        && body.token.trim().len() < 32;
+    let use_otp = email_tokens::looks_like_otp(&body.token)
+        || (headers.get(AUTHORIZATION).is_some() && looks_short_non_link);
+    let user_id = if use_otp {
+        let uid = require_user(&headers, &state).await?;
+        email_tokens::verify_email_otp(&state.db, uid, &body.token).await?
+    } else {
+        email_tokens::verify_email_token(&state.db, &body.token).await?
+    };
     let default_chan = state.runtime.load().auth.default_channel_name.clone();
     redeem_and_ensure_verified_workspace(&state, user_id, &default_chan, audit::client_ip(&headers)).await;
     ok_json()
@@ -4423,8 +4486,11 @@ fn is_fail_closed_rate_scope(scope: &str) -> bool {
             | "password_reset_cooldown"
             | "password_reset_recipient"
             | "password_reset_confirm"
+            | "password_reset_confirm_email"
             | "password-change-code"
             | "password-change"
+            | "email_verify_send"
+            | "email_verify_send_hourly"
             | "email_verify_confirm"
             | "oauth_authorize"
             | "oauth_exchange"

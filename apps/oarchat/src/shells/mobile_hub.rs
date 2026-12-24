@@ -17,7 +17,7 @@ use oarchat_theme::{
 };
 use oarchat_ui::{
     TideAdaptivePalette as P, TideIcon, VerticalBarSide, WindowControlsSide, adaptive,
-    enter_surface_fade, tide_icon, to_nsh_color, ui_pressable, ui_row, ui_txt,
+    enter_surface_fade, oarchat_brand_mark, tide_icon, to_nsh_color, ui_pressable, ui_row, ui_txt,
 };
 use oarchat_views::{
     ActiveOverlay as AO, ClientStore, MobileTab, RailView, RightPanel, ThemePreference,
@@ -867,6 +867,22 @@ pub fn mobile_hub_shell(store: ClientStore) -> View {
             .is_some()
         },
         move || {
+            let win_brand = when(
+                move || {
+                    store.viewport_chrome_memo.get().controls_side == WindowControlsSide::Trailing
+                },
+                move || {
+                    ui_row(6.0)
+                        .pl(px(12.0))
+                        .items_center()
+                        .select_none()
+                        .child(oarchat_brand_mark(13.5, P::ink3()))
+                        .child(
+                            ui_txt("OarChat", 11.5, FontWeight::MEDIUM, P::ink3())
+                                .line_height(px(14.0)),
+                        )
+                },
+            );
             st!(view(); test_id("narrow-desktop-titlebar"), w_full, flex_shrink_0,
                 h(move || {
                     let h = narrow_desktop_titlebar_height(
@@ -876,7 +892,7 @@ pub fn mobile_hub_shell(store: ClientStore) -> View {
                     .unwrap_or(28.0);
                     px(h)
                 }),
-                bg(P::canvas()), window_drag(true))
+                bg(P::canvas()), flex_row, items_center, window_drag(true), child(win_brand))
         },
     );
     let duo_vbar = when(

@@ -2632,10 +2632,13 @@ async fn production_unconfigured_mail_preserves_pending_outbox_hot_mail_template
         "[OarChat Hot] 重置你的官方账号密码"
     );
     let text = sent[0].body["text"].as_str().unwrap();
-    assert!(
-        text.contains("https://chat-hot.oarchat.com/#/reset?token="),
-        "expected hot-reloaded app_base_url in public reset email, got: {text}"
-    );
+    let otp = text
+        .split(|c: char| !c.is_ascii_digit())
+        .find(|seg| seg.len() == 6)
+        .unwrap_or_else(|| {
+            panic!("expected 6-digit OTP in hot-reloaded public reset email, got: {text}")
+        });
+    assert_eq!(otp.len(), 6);
     assert!(text.contains("AliceProd"));
     assert!(text.contains("45 分钟"));
 }
@@ -3970,7 +3973,7 @@ async fn listener_reconnect_reconcile_monotonic_publish_deadlock_free_invites_ma
     mail_cfg["reset_subject_zh"] = json!("密码重置通知");
     mail_cfg["reset_body_zh"] =
         json!("你好 {{display_name}}，有效期 {{ttl_minutes}} 分钟：{{action_url}}");
-    mail_cfg["reset_ttl_minutes"] = json!(90);
+    mail_cfg["reset_ttl_minutes"] = json!(55);
     assert_eq!(
         owner
             .put_json(
@@ -4004,32 +4007,29 @@ async fn listener_reconnect_reconcile_monotonic_publish_deadlock_free_invites_ma
     };
     assert_eq!(eve_mail_subj, "[DynamicRetry] 密码重置通知");
     assert!(
-        eve_mail_text.contains("https://retry-hot.oarchat.com/#/reset?token="),
-        "manual single retry used stale/default domain instead of DynamicMailer: {eve_mail_text}"
+        eve_mail_text.contains("有效期 55 分钟"),
+        "manual single retry used default 30m TTL instead of configured 55m: {eve_mail_text}"
     );
-    assert!(
-        eve_mail_text.contains("有效期 90 分钟"),
-        "manual single retry used default 30m TTL instead of configured 90m: {eve_mail_text}"
-    );
-    let eve_reset_token = eve_mail_text
-        .split("token=")
-        .nth(1)
-        .unwrap()
-        .trim()
+    let eve_reset_otp = eve_mail_text
+        .split(|c: char| !c.is_ascii_digit())
+        .find(|seg| seg.len() == 6)
+        .unwrap_or_else(|| {
+            panic!("expected 6-digit reset OTP in retried mail, got: {eve_mail_text}")
+        })
         .to_string();
 
-    // Verify Eve's minted reset token in DB actually has ~90m expiry (> 60 minutes from now, NOT default 30m)!
+    // Verify Eve's minted reset OTP in DB actually has ~55m expiry (> 40 minutes from now, NOT default 30m)!
     let ttl_secs: i64 = sqlx::query_scalar(
         "SELECT EXTRACT(EPOCH FROM (expires_at - now()))::bigint
-         FROM email_tokens WHERE user_id = $1 AND kind = 'reset' ORDER BY created_at DESC LIMIT 1",
+         FROM email_tokens WHERE user_id = $1 AND kind = 'reset_otp' ORDER BY created_at DESC LIMIT 1",
     )
     .bind(eve.user.id)
     .fetch_one(&harness.db.pool)
     .await
     .unwrap();
     assert!(
-        ttl_secs > 70 * 60,
-        "expected reset token TTL ~90m (>70m), got {ttl_secs}s"
+        ttl_secs > 40 * 60 && ttl_secs <= 60 * 60 + 5,
+        "expected reset OTP TTL ~55m (40m..=60m cap), got {ttl_secs}s"
     );
 
     // Trigger manual BATCH retry -> delivers Frank's backoff job with DynamicMailer policy too!
@@ -4042,10 +4042,15 @@ async fn listener_reconnect_reconcile_monotonic_publish_deadlock_free_invites_ma
         assert_eq!(mails.len(), 2);
         mails[1]["text"].as_str().unwrap().to_string()
     };
-    assert!(frank_mail_text.contains("https://retry-hot.oarchat.com/#/reset?token="));
-    assert!(frank_mail_text.contains("有效期 90 分钟"));
+    assert!(
+        frank_mail_text
+            .split(|c: char| !c.is_ascii_digit())
+            .any(|seg| seg.len() == 6),
+        "expected 6-digit OTP in Frank's retried reset email, got: {frank_mail_text}"
+    );
+    assert!(frank_mail_text.contains("有效期 55 分钟"));
 
-    // --- Medium-Risk #4: Password reset & official 0032 recovery enforce admin `min_password_chars` & `block_weak_passwords` ---
+    // --- Medium-Risk #4: Password reset OTP & official 0032 recovery enforce admin `min_password_chars` & `block_weak_passwords` ---
     let cfg_a: Value = owner.get("/ops/v1/config").await.json().await.unwrap();
     let mut auth_cfg = cfg_a["domains"]["auth"]["config_public"].clone();
     auth_cfg["min_password_chars"] = json!(11);
@@ -4065,11 +4070,12 @@ async fn listener_reconnect_reconcile_monotonic_publish_deadlock_free_invites_ma
         StatusCode::OK
     );
 
-    // 1) Public `reset` token rejects 9-char password (`password_too_short`) and 11-char weak password (`password123` -> `password_too_weak`)!
+    // 1) Public `reset_otp` rejects 9-char password (`password_too_short`) and 11-char weak password (`password123` -> `password_too_weak`)!
     let short_reset = http
         .post(format!("{}/v1/auth/password/reset", harness.public_base))
         .json(&json!({
-            "token": eve_reset_token,
+            "token": eve_reset_otp,
+            "email": eve.user.email,
             "password": "NineChar1",
         }))
         .send()
@@ -4084,7 +4090,8 @@ async fn listener_reconnect_reconcile_monotonic_publish_deadlock_free_invites_ma
     let weak_reset = http
         .post(format!("{}/v1/auth/password/reset", harness.public_base))
         .json(&json!({
-            "token": eve_reset_token,
+            "token": eve_reset_otp,
+            "email": eve.user.email,
             "password": "password123",
         }))
         .send()
@@ -4100,7 +4107,8 @@ async fn listener_reconnect_reconcile_monotonic_publish_deadlock_free_invites_ma
     let good_reset = http
         .post(format!("{}/v1/auth/password/reset", harness.public_base))
         .json(&json!({
-            "token": eve_reset_token,
+            "token": eve_reset_otp,
+            "email": eve.user.email,
             "password": "EveCompliant#26",
         }))
         .send()
@@ -6038,23 +6046,19 @@ async fn gc_persistent_item_claims_parent_job_settlement_live_ws_ip_ban_disconne
         .await
         .unwrap();
     assert_eq!(sent_cnt, 1);
-    let verify_token = {
+    let verify_otp = {
         let mails = captured_verify.lock().unwrap();
-        mails[0]["text"]
-            .as_str()
-            .unwrap()
-            .split("token=")
-            .nth(1)
-            .unwrap()
-            .split_whitespace()
-            .next()
-            .unwrap()
+        let text = mails[0]["text"].as_str().unwrap();
+        text.split(|c: char| !c.is_ascii_digit())
+            .find(|seg| seg.len() == 6)
+            .unwrap_or_else(|| panic!("expected 6-digit verify OTP in email body, got: {text}"))
             .to_string()
     };
 
     assert_eq!(
         http.post(format!("{}/v1/auth/email/verify", harness.public_base))
-            .json(&json!({ "token": verify_token }))
+            .bearer_auth(&unverified_reg.token)
+            .json(&json!({ "token": verify_otp }))
             .send()
             .await
             .unwrap()

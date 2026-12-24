@@ -1,3 +1,7 @@
+# Direct-distribution signed APK release workflow (GitHub Releases sideload channel).
+# NOTE (Google Play policy): `apps/oarchat/nsh.json` declares `REQUEST_INSTALL_PACKAGES`
+# for direct GitHub Releases self-updates. Any future Google Play `.aab` release pipeline
+# MUST strip `REQUEST_INSTALL_PACKAGES` from the Android manifest before building the AAB.
 name: Release Android (Signed APK)
 
 on:
@@ -89,6 +93,7 @@ jobs:
           RELEASE_VERSION: ${{ steps.resolve.outputs.version }}
           OARCHAT_API_BASE_URL: 'https://api.oarchat.com'
           OARCHAT_API_CN_BASE_URL: ${{ secrets.OARCHAT_API_CN_BASE_URL }}
+          NSH_UPDATER_SECRET_KEY: ${{ secrets.NSH_UPDATER_SECRET_KEY }}
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
@@ -96,6 +101,15 @@ jobs:
           set -euo pipefail
           OUT_DIR="${RUNNER_TEMP}/oarchat-android-dist"
           mkdir -p "${OUT_DIR}"
+
+          if [ -z "${ANDROID_KEYSTORE_BASE64}" ] || [ -z "${ANDROID_KEYSTORE_PASSWORD}" ] || [ -z "${ANDROID_KEY_ALIAS}" ]; then
+            echo "::error::Missing required ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS secrets; refusing to publish debug-signed release APK."
+            exit 1
+          fi
+          if [ -z "${NSH_UPDATER_SECRET_KEY}" ]; then
+            echo "::error::Missing required NSH_UPDATER_SECRET_KEY secret; refusing to publish unsigned Android update manifest."
+            exit 1
+          fi
 
           if [ -z "${ANDROID_NDK_HOME:-}" ] && [ -n "${ANDROID_NDK_LATEST_HOME:-}" ]; then
             export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME}"
@@ -110,15 +124,15 @@ jobs:
           )
 
           KEYSTORE_FILE="${RUNNER_TEMP}/oarchat-release.jks"
-          trap 'rm -f "${KEYSTORE_FILE}"' EXIT
-          if [ -n "${ANDROID_KEYSTORE_BASE64}" ] && [ -n "${ANDROID_KEYSTORE_PASSWORD}" ] && [ -n "${ANDROID_KEY_ALIAS}" ]; then
-            umask 077
-            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 -d > "${KEYSTORE_FILE}"
-            export NSH_KEYSTORE_PASSWORD="${ANDROID_KEYSTORE_PASSWORD}"
-            ARGS+=(--keystore "${KEYSTORE_FILE}" --key-alias "${ANDROID_KEY_ALIAS}")
-          else
-            echo "::warning::ANDROID_KEYSTORE_* secrets not configured; falling back to debug keystore."
-          fi
+          PRIV_DER="${RUNNER_TEMP}/android-updater-priv.der"
+          PUB_DER="${RUNNER_TEMP}/android-updater-pub.der"
+          FRAMED_BIN="${RUNNER_TEMP}/android-manifest-framed.bin"
+          SIG_BIN="${RUNNER_TEMP}/android-manifest.sig.bin"
+          trap 'rm -f "${KEYSTORE_FILE}" "${PRIV_DER}" "${PUB_DER}" "${FRAMED_BIN}" "${SIG_BIN}"' EXIT
+          umask 077
+          printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 -d > "${KEYSTORE_FILE}"
+          export NSH_KEYSTORE_PASSWORD="${ANDROID_KEYSTORE_PASSWORD}"
+          ARGS+=(--keystore "${KEYSTORE_FILE}" --key-alias "${ANDROID_KEY_ALIAS}")
 
           nsh package "${ARGS[@]}" .
           shopt -s nullglob
@@ -128,10 +142,66 @@ jobs:
             ls -la "${OUT_DIR}"
             exit 1
           fi
-          mv "${APKS[0]}" "${OUT_DIR}/OarChat-${RELEASE_TAG}-android.apk"
-          ls -lh "${OUT_DIR}/OarChat-${RELEASE_TAG}-android.apk"
+          APK_NAME="OarChat-${RELEASE_TAG}-android.apk"
+          APK_PATH="${OUT_DIR}/${APK_NAME}"
+          mv "${APKS[0]}" "${APK_PATH}"
 
-      - name: Upload signed APK to GitHub Release
+          # Generate and Ed25519-sign android-latest.json + android-latest.json.sig
+          # using the exact nsh-updater manifest framing ("nsh-updater-manifest\0" + bytes).
+          APK_SHA256="$(sha256sum "${APK_PATH}" | awk '{print $1}')"
+          APK_SIZE="$(stat -c '%s' "${APK_PATH}")"
+          APK_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/${APK_NAME}"
+
+          python3 - "${RELEASE_VERSION}" "${APK_URL}" "${APK_SHA256}" "${APK_SIZE}" "${OUT_DIR}/android-latest.json" "${PRIV_DER}" "${PUB_DER}" "${FRAMED_BIN}" <<'PY'
+          import base64, json, os, sys
+          ver, url, sha, size_s, manifest_path, priv_der, pub_der, framed_bin = sys.argv[1:9]
+          manifest_obj = {
+              "version": ver,
+              "platforms": {
+                  "android": {
+                      "url": url,
+                      "sha256": sha,
+                      "size": int(size_s),
+                  }
+              },
+          }
+          manifest_bytes = (json.dumps(manifest_obj, indent=2) + "\n").encode("utf-8")
+          with open(manifest_path, "wb") as f:
+              f.write(manifest_bytes)
+          with open(framed_bin, "wb") as f:
+              f.write(b"nsh-updater-manifest\x00" + manifest_bytes)
+
+          raw_priv = base64.b64decode(os.environ["NSH_UPDATER_SECRET_KEY"].strip(), validate=True)
+          if len(raw_priv) != 32:
+              raise SystemExit("NSH_UPDATER_SECRET_KEY must decode to 32 bytes")
+          # PKCS#8 PrivateKeyInfo DER header for OID 1.3.101.112 (id-Ed25519) + 32-byte seed
+          pkcs8_der = bytes.fromhex("302e020100300506032b657004220420") + raw_priv
+          with open(priv_der, "wb") as f:
+              f.write(pkcs8_der)
+
+          with open("nsh.json", "r", encoding="utf-8") as f:
+              pub_b64 = (json.load(f).get("updater") or {}).get("publicKey", "")
+          raw_pub = base64.b64decode(pub_b64.strip(), validate=True)
+          if len(raw_pub) != 32:
+              raise SystemExit("updater.publicKey must decode to 32 bytes")
+          spki_der = bytes.fromhex("302a300506032b6570032100") + raw_pub
+          with open(pub_der, "wb") as f:
+              f.write(spki_der)
+          PY
+
+          openssl pkeyutl -sign \
+            -inkey "${PRIV_DER}" -keyform DER \
+            -rawin -in "${FRAMED_BIN}" \
+            -out "${SIG_BIN}"
+          openssl pkeyutl -verify \
+            -pubin -inkey "${PUB_DER}" -keyform DER \
+            -rawin -in "${FRAMED_BIN}" \
+            -sigfile "${SIG_BIN}"
+          base64 -w 0 "${SIG_BIN}" > "${OUT_DIR}/android-latest.json.sig"
+          printf '\n' >> "${OUT_DIR}/android-latest.json.sig"
+          ls -lh "${OUT_DIR}"
+
+      - name: Upload signed APK and Android manifest to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.resolve.outputs.tag }}
@@ -139,5 +209,7 @@ jobs:
           set -euo pipefail
           gh release upload "${RELEASE_TAG}" \
             "${RUNNER_TEMP}/oarchat-android-dist/OarChat-${RELEASE_TAG}-android.apk" \
+            "${RUNNER_TEMP}/oarchat-android-dist/android-latest.json" \
+            "${RUNNER_TEMP}/oarchat-android-dist/android-latest.json.sig" \
             --repo "${GITHUB_REPOSITORY}" \
             --clobber

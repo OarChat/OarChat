@@ -293,13 +293,13 @@ domain_structs! {
     MailDomainConfig {
         transport: String = "log".into(), resend_api_url: String = RESEND_API_URL.into(),
         mail_from: String = "oarchat@localhost".into(), webhook_url: String = String::new(),
-        verify_ttl_hours: i64 = 24, reset_ttl_minutes: i64 = 30, password_change_ttl_minutes: i64 = 10,
+        verify_ttl_hours: i64 = 24, verify_ttl_minutes: i64 = 15, reset_ttl_minutes: i64 = 30, password_change_ttl_minutes: i64 = 10,
         max_pending_jobs: i64 = 10_000, batch_size: i64 = 10, max_attempts: i32 = 10,
         subject_prefix: String = "[OarChat]".into(),
         verify_subject_zh: String = "验证你的 OarChat 邮箱".into(),
-        verify_body_zh: String = "你好 {{display_name}}，请打开以下链接验证邮箱（{{ttl_hours}} 小时内有效）：\n{{action_url}}".into(),
+        verify_body_zh: String = "你好 {{display_name}}，请在应用内输入以下 6 位邮箱验证码完成验证（{{ttl_minutes}} 分钟内有效）：\n{{code}}".into(),
         reset_subject_zh: String = "重置你的 OarChat 密码".into(),
-        reset_body_zh: String = "请在 {{ttl_minutes}} 分钟内打开以下单次链接重置密码：\n{{action_url}}".into(),
+        reset_body_zh: String = "你正在重置 OarChat 登录密码。请在应用内输入以下 6 位邮箱验证码（{{ttl_minutes}} 分钟内有效）：\n{{code}}".into(),
         recovery_subject_zh: String = "[OarChat 官方救援] 重置并恢复你的账号访问".into(),
         recovery_body_zh: String = "OarChat 官方支持团队已核验你的工单，请在 {{ttl_minutes}} 分钟内打开以下单次救援链接设置新密码：\n{{action_url}}".into(),
         password_change_subject_zh: String = "修改密码安全验证码".into(),
@@ -574,7 +574,7 @@ impl Mailer for DynamicMailer {
         let s = self.runtime.load();
         mk! { => MailDeliveryPolicy {
             app_base_url_override: Some(s.release.app_base_url.clone()).filter(|v| !v.trim().is_empty()),
-            verify_ttl_hours: s.mail.verify_ttl_hours, reset_ttl_minutes: s.mail.reset_ttl_minutes,
+            verify_ttl_hours: s.mail.verify_ttl_hours, verify_ttl_minutes: s.mail.verify_ttl_minutes, reset_ttl_minutes: s.mail.reset_ttl_minutes,
             password_change_ttl_minutes: s.mail.password_change_ttl_minutes,
             batch_size: s.mail.batch_size, max_attempts: s.mail.max_attempts,
             subject_prefix: s.mail.subject_prefix.clone(),
@@ -1411,6 +1411,9 @@ fn_defs! {
         OAuthConfig { google }
     }
     pub fn validate_domain_config(domain: &str, pub_val: &Value, merged_secrets: &Map<String, Value>, app_env: &str) -> ApiResult<Value> => {
+        validate_domain_config_with_prev(domain, pub_val, None, merged_secrets, app_env)
+    }
+    pub fn validate_domain_config_with_prev(domain: &str, pub_val: &Value, prev_public: Option<&Value>, merged_secrets: &Map<String, Value>, app_env: &str) -> ApiResult<Value> => {
         let check_url = |raw: &str, setting: &str, code: &'static str| {
             validate_base_url(raw.trim(), setting, app_env).map_err(|e| ApiError::bad_request(code, e.to_string()))
         };
@@ -1450,11 +1453,24 @@ fn_defs! {
                         }
                     }
                 }
-                for (name, body) in [("verify_body_zh", &cfg.verify_body_zh), ("reset_body_zh", &cfg.reset_body_zh), ("recovery_body_zh", &cfg.recovery_body_zh)] {
-                    check_rules! { body.contains("{{action_url}}") => ("invalid_mail_template", format!("邮件正文模板 `{name}` 必须包含 `{{{{action_url}}}}` 链接占位符")); }
+                let tpl_changed = |name: &str, new_body: &str| {
+                    prev_public
+                        .and_then(|p| p.get(name))
+                        .and_then(Value::as_str)
+                        != Some(new_body)
+                };
+                for (name, body) in [("verify_body_zh", &cfg.verify_body_zh), ("reset_body_zh", &cfg.reset_body_zh)] {
+                    check_rules! { body.contains("{{code}}") || body.contains("{{action_url}}") => ("invalid_mail_template", format!("邮件正文模板 `{name}` 必须包含 `{{{{code}}}}` 验证码占位符")); }
+                    if tpl_changed(name, body) {
+                        check_rules! { !body.contains("{{ttl_hours}}") => ("invalid_mail_template", format!("邮件正文模板 `{name}` 已升级为分钟级验证码，请改用 `{{{{ttl_minutes}}}}` 替换 `{{{{ttl_hours}}}}`")); }
+                    }
                 }
+                check_rules! { cfg.recovery_body_zh.contains("{{action_url}}") => ("invalid_mail_template", "邮件正文模板 `recovery_body_zh` 必须包含 `{{action_url}}` 链接占位符"); }
                 check_rules! { cfg.password_change_body_zh.contains("{{code}}") => ("invalid_mail_template", "邮件正文模板 `password_change_body_zh` 必须包含 `{{code}}` 验证码占位符"); }
-                clamp_all! { cfg; verify_ttl_hours: 1, 168; reset_ttl_minutes: 5, 1440; password_change_ttl_minutes: 3, 60; batch_size: 1, 100; max_attempts: 1, 30; max_pending_jobs: 100, 500_000 }
+                if tpl_changed("password_change_body_zh", &cfg.password_change_body_zh) {
+                    check_rules! { !cfg.password_change_body_zh.contains("{{ttl_hours}}") => ("invalid_mail_template", "邮件正文模板 `password_change_body_zh` 不支持 `{{ttl_hours}}`，请使用 `{{ttl_minutes}}`"); }
+                }
+                clamp_all! { cfg; verify_ttl_hours: 1, 168; verify_ttl_minutes: 3, 60; reset_ttl_minutes: 5, 1440; password_change_ttl_minutes: 3, 60; batch_size: 1, 100; max_attempts: 1, 30; max_pending_jobs: 100, 500_000 }
                 to_domain_val(cfg)
             }
             "auth" => {
@@ -1877,6 +1893,31 @@ mod tests {
         });
         assert!(validate_domain_config("mail", &good, &secrets, "production").is_ok());
         assert!(validate_domain_config("mail", &good, &secrets, "staging").is_ok());
+
+        // New/modified templates introducing `{{ttl_hours}}` must be rejected...
+        let legacy_tpl = json!({
+            "transport": "resend",
+            "mail_from": "OarChat <noreply@mail.oarchat.com>",
+            "verify_body_zh": "Custom verify {{action_url}} ({{ttl_hours}} 小时内有效)"
+        });
+        assert_eq!(
+            validate_domain_config("mail", &legacy_tpl, &secrets, "production")
+                .unwrap_err()
+                .code(),
+            "invalid_mail_template"
+        );
+        // ...while unchanged legacy custom templates (e.g. Ops Console key rotation or rollback)
+        // must remain saveable so operators are never locked out of rotating Resend keys.
+        assert!(
+            validate_domain_config_with_prev(
+                "mail",
+                &legacy_tpl,
+                Some(&legacy_tpl),
+                &secrets,
+                "production"
+            )
+            .is_ok()
+        );
     }
 
     #[test]

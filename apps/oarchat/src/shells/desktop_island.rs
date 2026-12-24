@@ -11,8 +11,8 @@ use nsh_core::{BackdropMaterial, BoxShadow, Color};
 use oarchat_theme::{BoxShadowSpec, TideElevation, TidePalette, TideRadius as R};
 use oarchat_ui::{
     FoldPosture, FoldPostureKind, TideAdaptivePalette as P, TideIcon, enter_left_drawer,
-    enter_right_drawer, enter_surface_fade, fade_backdrop, tide_icon, to_nsh_color, ui_pressable,
-    ui_row, ui_txt,
+    enter_right_drawer, enter_surface_fade, fade_backdrop, oarchat_brand_mark, tide_icon,
+    to_nsh_color, ui_pressable, ui_row, ui_txt,
 };
 use oarchat_views::{
     ClientStore, ComposerScope, RailView, RightPanel, SidebarChromeLayout, ThemePreference,
@@ -300,7 +300,14 @@ fn render_floating_right_sheet(store: ClientStore, has_right: Memo<bool>, book_p
                     view();
                     absolute,
                     inset_0,
-                    py(px(8.0)),
+                    pt(move || {
+                        px(if store.viewport_flags_memo.get().win_trailing_controls {
+                            0.0
+                        } else {
+                            8.0
+                        })
+                    }),
+                    pb(px(8.0)),
                     pr(px(8.0)),
                     flex_row,
                     justify_end,
@@ -399,7 +406,14 @@ fn render_flat_island_row(
         flex_1,
         min_w(px(0.0)),
         h_full,
-        py(px(8.0)),
+        pt(move || {
+            px(if store.viewport_flags_memo.get().win_trailing_controls {
+                0.0
+            } else {
+                8.0
+            })
+        }),
+        pb(px(8.0)),
         pr(px(8.0)),
         flex_row,
         child(main),
@@ -415,6 +429,7 @@ fn render_flat_island_row(
         key("island-posture-flat"),
         relative,
         flex_1,
+        min_h(px(0.0)),
         size_full,
         flex_row,
         child(icon_rail),
@@ -487,7 +502,14 @@ fn render_book_vertical_row(
         flex_1,
         min_w(px(0.0)),
         h_full,
-        py(px(8.0)),
+        pt(move || {
+            px(if store.viewport_flags_memo.get().win_trailing_controls {
+                0.0
+            } else {
+                8.0
+            })
+        }),
+        pb(px(8.0)),
         pr(px(8.0)),
         flex_row,
         child(main),
@@ -498,6 +520,7 @@ fn render_book_vertical_row(
         key("island-posture-book"),
         relative,
         flex_1,
+        min_h(px(0.0)),
         size_full,
         flex_row,
         child(left_pane),
@@ -527,6 +550,7 @@ fn render_tabletop_column(store: ClientStore, is_home: Memo<bool>, has_right: Me
         relative,
         w_full,
         flex_1,
+        min_h(px(0.0)),
         flex_col,
         child(top_body),
         child(channel_notify_menu_overlay(store))
@@ -537,14 +561,25 @@ fn render_tabletop_column(store: ClientStore, is_home: Memo<bool>, has_right: Me
         flex_shrink_0,
         w_full,
         px(px(8.0)),
-        pt(px(8.0)),
+        pt(move || {
+            px(if store.viewport_flags_memo.get().win_trailing_controls {
+                0.0
+            } else {
+                8.0
+            })
+        }),
         flex_col,
         h(move || {
             let vp = store.viewport.get();
+            let tb_h = if store.viewport_flags_memo.get().win_trailing_controls {
+                store.viewport_chrome_memo.get().titlebar_height.max(32.0)
+            } else {
+                0.0
+            };
             if let FoldPosture::TabletopHorizontal { hinge_top, .. } =
                 store.fold_geometry.get().posture
             {
-                px((hinge_top - vp.chrome.safe_top - 6.0).max(160.0))
+                px((hinge_top - vp.chrome.safe_top - tb_h - 6.0).max(160.0))
             } else {
                 px(320.0)
             }
@@ -752,6 +787,7 @@ fn render_tabletop_column(store: ClientStore, is_home: Memo<bool>, has_right: Me
         key("island-posture-tabletop"),
         relative,
         flex_1,
+        min_h(px(0.0)),
         size_full,
         flex_col,
         child(top_pane),
@@ -778,6 +814,35 @@ pub fn desktop_island_shell(store: ClientStore) -> View {
             });
         }
     });
+
+    let win_titlebar = when(
+        move || store.viewport_flags_memo.get().win_trailing_controls,
+        move || {
+            let brand = ui_row(6.0)
+                .pl(px(14.0))
+                .items_center()
+                .select_none()
+                .child(oarchat_brand_mark(13.5, P::ink3()))
+                .child(
+                    ui_txt("OarChat", 11.5, FontWeight::MEDIUM, P::ink3()).line_height(px(14.0)),
+                );
+            let cap_slot = view().w(px(138.0)).h_full().flex_shrink_0();
+            st!(
+                view();
+                test_id("desktop-window-titlebar"),
+                w_full,
+                flex_shrink_0,
+                h(move || px(store.viewport_chrome_memo.get().titlebar_height.max(32.0))),
+                bg(P::canvas()),
+                flex_row,
+                items_center,
+                justify_between,
+                window_drag(true),
+                child(brand),
+                child(cap_slot)
+            )
+        },
+    );
 
     let posture_body = dynamic(move || match fold_kind.get() {
         FoldPostureKind::BookVertical => {
@@ -823,6 +888,7 @@ pub fn desktop_island_shell(store: ClientStore) -> View {
                 px(0.0)
             }
         }),
+        child(win_titlebar),
         child(posture_body),
         child(workspace_menu_overlay(store))
     )

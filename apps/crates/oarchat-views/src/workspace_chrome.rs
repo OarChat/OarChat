@@ -833,6 +833,16 @@ impl SidebarChromeLayout {
                 rail_top_inset: 8.0,
                 header_top_inset: 8.0,
             }
+        } else if profile.chrome.controls_side == WindowControlsSide::Trailing {
+            // Windows / Linux desktop renders a dedicated 32pt `desktop-window-titlebar`
+            // in `P::canvas()` above the entire shell, so rail & sidebar align flush underneath.
+            Self {
+                rail_width: Self::BASE_ICON_RAIL_WIDTH,
+                channel_width: Self::CHANNEL_INNER_WIDTH + 6.0 + Self::CHANNEL_RIGHT_PAD,
+                channel_left_pad: 6.0,
+                rail_top_inset: off,
+                header_top_inset: 0.0,
+            }
         } else {
             Self {
                 rail_width: Self::BASE_ICON_RAIL_WIDTH,
@@ -950,38 +960,17 @@ pub fn workspace_icon_rail(store: ClientStore, _top_inset: f32) -> View {
                 .rounded(px(10.0))
                 .bg(P::ink())
                 .border_2()
-                .border_color(move || [P::transparent(), P::accent()][is_open() as usize])
-                .shadow_xs(),
+                .border_color(move || [P::transparent(), P::accent()][is_open() as usize]),
         )
-        .child(tb(init, 15.0, P::on_ink()));
-        let corner_off = if touch { 2.0 } else { -2.0 };
-        let corner_dot = center_v(
-            view()
-                .absolute()
-                .right(px(corner_off))
-                .bottom(px(corner_off))
-                .w(px(14.0))
-                .h(px(14.0))
-                .rounded(px(R::FULL))
-                .bg(move || [P::surface(), P::accent()][is_open() as usize])
-                .border_1()
-                .border_color(move || [P::line_strong(), P::accent()][is_open() as usize])
-                .pointer_events(PointerEvents::None),
-        )
-        .child(tide_icon(I::ChevronDown, 8.5, move || {
-            [P::ink2(), P::on_brand()][is_open() as usize]
-        }));
+        .child(ui_txt(init, 15.0, FontWeight::SEMIBOLD, P::on_ink()).line_height(px(18.0)));
         let hit_sz = if touch { 44.0 } else { sz };
         let b = b
-            .relative()
             .w(px(hit_sz))
             .h(px(hit_sz))
             .rounded(px(10.0))
-            .hover(|s| s.opacity(0.92))
-            .active(|s| s.opacity(0.84));
-        center_v(b.tooltip(oarchat_tooltip(ws_name)))
-            .child(badge)
-            .child(corner_dot)
+            .hover(|s| s.opacity(0.90))
+            .active(|s| s.scale(0.95).opacity(0.84));
+        center_v(b.tooltip(oarchat_tooltip(ws_name))).child(badge)
     });
 
     let zero_u = |_: ClientStore| 0u32;
@@ -1129,10 +1118,16 @@ fn render_ws_menu_overlay(store: ClientStore) -> View {
     } else {
         (0.0, 0.0)
     };
+    let win_tb_h = if !touch && vp.chrome.controls_side == WindowControlsSide::Trailing {
+        vp.chrome.titlebar_height.max(32.0)
+    } else {
+        0.0
+    };
     let pop_w = 288.0_f32.min((vp.width - 20.0).max(240.0));
     let m_left = (safe_l + (layout.rail_width - SidebarChromeLayout::RAIL_LOGO_SIZE) / 2.0)
         .min((vp.width - pop_w - 8.0).max(8.0));
-    let m_top = safe_t + layout.rail_top_inset + SidebarChromeLayout::RAIL_LOGO_SIZE + 6.0;
+    let m_top =
+        safe_t + win_tb_h + layout.rail_top_inset + SidebarChromeLayout::RAIL_LOGO_SIZE + 6.0;
 
     let active_id = store.active_workspace_id.get();
     let workspaces = store.workspaces.get();
@@ -1525,6 +1520,122 @@ fn ch_sel_unread(store: ClientStore, cid: uuid::Uuid) -> (Memo<bool>, Memo<u32>,
     (sel, u_cnt, computed(move || sel.get() || u_cnt.get() > 0))
 }
 
+fn render_channel_attachment_badge(
+    store: ClientStore,
+    cid: uuid::Uuid,
+    hide_when_selected: bool,
+) -> impl IntoElement {
+    let badge_memo = computed(move || {
+        if hide_when_selected && store.active_channel_id.get() == cid {
+            return crate::state::ChannelAttachmentBadgeSummary::default();
+        }
+        store.channel_attachment_badge_summary(cid)
+    });
+    // Coarse state discriminant so 1% upload progress ticks update text in-place without
+    // tearing down the badge DOM or flickering its hover tooltip.
+    let badge_kind = computed(move || {
+        let sum = badge_memo.get();
+        if sum.active_uploads > 0 {
+            1u8
+        } else if sum.failed_count > 0 {
+            2u8
+        } else if sum.ready_count > 0 {
+            3u8
+        } else {
+            0u8
+        }
+    });
+    when(
+        move || badge_kind.get() != 0,
+        move || {
+            dynamic(move || match badge_kind.get() {
+                1 => ui_row(3.0)
+                    .test_id(&format!("ch-bg-upload-{cid}"))
+                    .flex_shrink_0()
+                    .items_center()
+                    .px(px(5.0))
+                    .py(px(1.5))
+                    .rounded(px(4.5))
+                    .bg(P::accent_soft())
+                    .border_1()
+                    .border_color(P::accent_border())
+                    .tooltip(oarchat_tooltip(move || {
+                        let sum = badge_memo.get();
+                        let pct = sum.avg_progress_pct.to_string();
+                        SharedString::from(store.tr_plural(
+                            "sidebarBackgroundUploadingTooltip",
+                            sum.active_uploads.max(1) as i64,
+                            &[("percent", &pct)],
+                        ))
+                    }))
+                    .child(shrink_el(tide_icon(I::Upload, 10.5, P::accent())))
+                    .child(
+                        text(move || format!("{}%", badge_memo.get().avg_progress_pct))
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(P::accent())
+                            .tabular_nums()
+                            .line_height(px(13.0)),
+                    )
+                    .into_element(),
+                2 => ui_row(3.0)
+                    .test_id(&format!("ch-bg-upload-fail-{cid}"))
+                    .flex_shrink_0()
+                    .items_center()
+                    .px(px(5.0))
+                    .py(px(1.5))
+                    .rounded(px(4.5))
+                    .bg(P::red_soft())
+                    .tooltip(oarchat_tooltip(move || {
+                        let sum = badge_memo.get();
+                        SharedString::from(store.tr_plural(
+                            "sidebarBackgroundUploadFailedTooltip",
+                            sum.failed_count.max(1) as i64,
+                            &[],
+                        ))
+                    }))
+                    .child(shrink_el(tide_icon(I::AlertCircle, 10.5, P::red())))
+                    .child(
+                        text(move || badge_memo.get().failed_count.to_string())
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(P::red())
+                            .tabular_nums()
+                            .line_height(px(13.0)),
+                    )
+                    .into_element(),
+                3 => ui_row(3.0)
+                    .test_id(&format!("ch-bg-att-draft-{cid}"))
+                    .flex_shrink_0()
+                    .items_center()
+                    .px(px(5.0))
+                    .py(px(1.5))
+                    .rounded(px(4.5))
+                    .bg(P::amber_soft())
+                    .tooltip(oarchat_tooltip(move || {
+                        let sum = badge_memo.get();
+                        SharedString::from(store.tr_plural(
+                            "sidebarBackgroundAttachmentsTooltip",
+                            sum.ready_count.max(1) as i64,
+                            &[],
+                        ))
+                    }))
+                    .child(shrink_el(tide_icon(I::Paperclip, 10.5, P::amber_text())))
+                    .child(
+                        text(move || badge_memo.get().ready_count.to_string())
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(P::amber_text())
+                            .tabular_nums()
+                            .line_height(px(13.0)),
+                    )
+                    .into_element(),
+                _ => view().into_element(),
+            })
+        },
+    )
+}
+
 fn render_sidebar_ch_row(
     store: ClientStore,
     ch: &ChStub,
@@ -1552,7 +1663,12 @@ fn render_sidebar_ch_row(
         let d = view().flex_shrink_0().w(px(6.0)).h(px(6.0));
         d.rounded(px(R::FULL)).bg(P::brand_surface())
     };
-    r.child(left).child(when(move || u_cnt.get() > 0, mk_dot))
+    let trailing = ui_row(5.0)
+        .flex_shrink_0()
+        .items_center()
+        .child(render_channel_attachment_badge(store, cid, true))
+        .child(when(move || u_cnt.get() > 0, mk_dot));
+    r.child(left).child(trailing)
 }
 
 fn is_self_user(
@@ -1694,6 +1810,8 @@ fn render_sidebar_dm_row(
         .child(emoji_el);
     let trailing = ui_row(4.0)
         .flex_shrink_0()
+        .items_center()
+        .child(render_channel_attachment_badge(store, cid, true))
         .child(when(
             move || has_draft.get(),
             move || {
@@ -2058,69 +2176,66 @@ fn workspace_channel_sidebar_inner(store: ClientStore, mode: SidebarMode) -> Vie
 
     let ws_title = flex_min0(view().test_id("sidebar-ws-title"))
         .min_h(px(if touch { 44.0 } else { 28.0 }))
-        .px(px(4.0))
-        .py(px(4.0))
+        .py(px(2.0))
+        .overflow_hidden()
         .flex_row()
         .items_center()
         .window_drag(!touch)
         .tooltip(oarchat_tooltip(move || {
             SharedString::from(active_ws_name(store))
         }))
-        .child(tb(move || active_ws_name(store), 15.0, P::ink()).truncate());
+        .child(
+            ui_txt(
+                move || active_ws_name(store),
+                if touch { 15.5 } else { 14.5 },
+                FontWeight::SEMIBOLD,
+                P::ink(),
+            )
+            .test_id("sidebar-ws-title-text")
+            .flex_1()
+            .min_w(px(0.0))
+            .line_height(px(20.0))
+            .truncate(),
+        );
 
     let cmd_k = ui_pressable("desktop-cmd-k-trigger", move || {
         store.close_pad_sidebar_drawer();
         store.open_command_palette();
     });
     let cmd_k = if touch {
-        let inner = center_v(
-            view()
-                .w(px(32.0))
-                .h(px(32.0))
-                .rounded(px(9.0))
-                .bg(P::active_pill())
-                .border_1()
-                .border_color(P::line())
-                .shadow_2xs(),
-        )
-        .child(tide_icon(I::Search, 15.5, P::ink2()));
         let b = cmd_k
             .flex_shrink_0()
             .w(px(44.0))
             .h(px(44.0))
             .rounded(px(10.0))
-            .hover(|s| s.bg(P::subtle()))
-            .active(|s| s.opacity(0.82));
-        with_tip(center_v(b), store, "search").child(inner)
+            .hover(|s| s.bg(P::well()))
+            .active(|s| s.scale(0.94).opacity(0.84));
+        with_tip(center_v(b), store, "search").child(tide_icon(I::Search, 16.5, P::ink2()))
     } else {
         let b = cmd_k
             .flex_shrink_0()
-            .w(px(30.0))
-            .h(px(30.0))
-            .rounded(px(9.0))
-            .bg(P::active_pill())
-            .border_1()
-            .border_color(P::line())
-            .shadow_2xs()
-            .hover(|s| s.bg(P::subtle()).border_color(P::line_strong()))
-            .active(|s| s.opacity(0.82));
+            .w(px(28.0))
+            .h(px(28.0))
+            .rounded(px(8.0))
+            .hover(|s| s.bg(P::well()))
+            .active(|s| s.scale(0.94).opacity(0.84));
         with_tip(center_v(b), store, "search").child(tide_icon(I::Search, 15.0, P::ink2()))
     };
 
     let drawer_close = as_drawer.then(|| {
-        let btn_sz = if touch { 44.0 } else { 30.0 };
+        let btn_sz = if touch { 44.0 } else { 28.0 };
         let b = ui_pressable("pad-drawer-close-btn", move || {
             store.close_pad_sidebar_drawer();
         })
         .flex_shrink_0()
         .w(px(btn_sz))
         .h(px(btn_sz))
-        .rounded(px(10.0))
-        .hover(|s| s.bg(P::subtle()))
-        .active(|s| s.opacity(0.82));
+        .rounded(px(8.0))
+        .hover(|s| s.bg(P::well()))
+        .active(|s| s.scale(0.94).opacity(0.84));
         with_tip(center_v(b), store, "sidebarCloseTooltip").child(tide_icon(
             I::PanelLeft,
-            if touch { 17.5 } else { 15.5 },
+            if touch { 17.5 } else { 15.0 },
             P::ink2(),
         ))
     });
@@ -2130,8 +2245,8 @@ fn workspace_channel_sidebar_inner(store: ClientStore, mode: SidebarMode) -> Vie
     } else {
         SidebarChromeLayout::SIDEBAR_HEADER_HEIGHT
     };
-    let mut top_hdr = ui_row(4.0).w_full().h(px(hdr_h));
-    top_hdr = top_hdr.pl(px(lpad)).pr(px(rpad)).overflow_hidden();
+    let mut top_hdr = ui_row(8.0).w_full().h(px(hdr_h));
+    top_hdr = top_hdr.pl(px(lpad + 6.0)).pr(px(rpad)).overflow_hidden();
     top_hdr = top_hdr.justify_between();
     if !touch {
         top_hdr = top_hdr.window_drag(true);
@@ -2817,18 +2932,6 @@ pub fn channel_island_header(store: ClientStore) -> View {
         store.open_command_palette();
     };
     let search_btn = header_tool_btn(s_sp, store, s_act, s_cb);
-    let win_sp = when(
-        move || {
-            store.viewport_flags_memo.get().win_trailing_controls
-                && store.right_panel.get() == RP::None
-        },
-        || {
-            view()
-                .test_id("channel-header-win-caption-spacer")
-                .w(px(138.0))
-                .h(px(32.0))
-        },
-    );
     let bar = ui_row(2.0)
         .test_id("channel-header-toolbar")
         .flex_shrink_0();
@@ -2836,8 +2939,7 @@ pub fn channel_island_header(store: ClientStore) -> View {
         .child(offline_pill)
         .child(full_tools_group)
         .child(search_btn)
-        .child(view().child(more_trig).child(more_pop))
-        .child(win_sp);
+        .child(view().child(more_trig).child(more_pop));
 
     let hdr = ui_row(8.0).test_id("channel-island-header").w_full();
     let hdr = hdr
@@ -2901,8 +3003,10 @@ fn render_mobile_hub_ch_row(
 
     let tap = ui_pressable(&format!("mobile-ch-{}", ch.name), move || {
         store.trigger_haptic(Haptic::Selection);
-        store.select_channel(cid);
-        store.mobile_chat_open.set(true);
+        batch(|| {
+            store.select_channel(cid);
+            store.mobile_chat_open.set(true);
+        });
     });
     let tap = with_row_press_feedback(
         tap.w_full().min_h(px(48.0)).px(px(14.0)).py(px(10.0)),
@@ -2953,7 +3057,12 @@ fn render_mobile_hub_ch_row(
             }))
         },
     );
-    let trailing = ui_row(6.0).flex_shrink_0().child(muted_ic).child(bdg);
+    let trailing = ui_row(6.0)
+        .flex_shrink_0()
+        .items_center()
+        .child(render_channel_attachment_badge(store, cid, false))
+        .child(muted_ic)
+        .child(bdg);
 
     let row = view().test_id(&format!("mobile-ch-row-{}", ch.name));
     let row = row.relative().w_full().min_h(px(48.0));
@@ -3101,49 +3210,31 @@ pub fn mobile_home_hub_view(store: ClientStore) -> View {
         let is_open = move || store.workspace_menu_open.get();
         let badge = center_v(
             view()
-                .w(px(36.0))
-                .h(px(36.0))
-                .rounded(px(10.0))
+                .w(px(38.0))
+                .h(px(38.0))
+                .rounded(px(11.0))
                 .bg(P::ink())
                 .border_2()
-                .border_color(move || [P::transparent(), P::accent()][is_open() as usize])
-                .shadow_xs(),
+                .border_color(move || [P::transparent(), P::accent()][is_open() as usize]),
         )
-        .child(tb(init, 15.5, P::on_ink()));
-        let corner_dot = center_v(
-            view()
-                .absolute()
-                .right(px(1.0))
-                .bottom(px(1.0))
-                .w(px(14.0))
-                .h(px(14.0))
-                .rounded(px(R::FULL))
-                .bg(move || [P::surface(), P::accent()][is_open() as usize])
-                .border_1()
-                .border_color(move || [P::line_strong(), P::accent()][is_open() as usize])
-                .pointer_events(PointerEvents::None),
-        )
-        .child(tide_icon(I::ChevronDown, 8.5, move || {
-            [P::ink2(), P::on_brand()][is_open() as usize]
-        }));
+        .child(ui_txt(init, 16.0, FontWeight::SEMIBOLD, P::on_ink()).line_height(px(20.0)));
         center_v(
             ui_pressable("mobile-ws-switcher-btn", move || {
+                store.trigger_haptic(Haptic::Selection);
                 let next = !store.workspace_menu_open.get();
                 if next {
                     dismiss_keyboard();
                 }
                 store.workspace_menu_open.set(next);
             })
-            .relative()
             .flex_shrink_0()
             .w(px(44.0))
             .h(px(44.0))
             .rounded(px(12.0))
             .hover(|s| s.opacity(0.90))
-            .active(|s| s.opacity(0.80)),
+            .active(|s| s.scale(0.94).opacity(0.84)),
         )
         .child(badge)
-        .child(corner_dot)
     });
 
     let ws_sub_s = move || {
@@ -3176,10 +3267,23 @@ pub fn mobile_home_hub_view(store: ClientStore) -> View {
         );
     let ws_title = flex_min0(view().test_id("mobile-ws-title-static"))
         .min_h(px(44.0))
+        .overflow_hidden()
         .flex_col()
         .justify_center()
         .gap(px(2.0))
-        .child(tb(move || active_ws_name(store), T::TITLE, P::ink()).truncate())
+        .child(
+            ui_txt(
+                move || active_ws_name(store),
+                T::TITLE,
+                FontWeight::SEMIBOLD,
+                P::ink(),
+            )
+            .test_id("mobile-ws-title-text")
+            .w_full()
+            .min_w(px(0.0))
+            .line_height(px(22.0))
+            .truncate(),
+        )
         .child(ws_sub_row);
 
     let comp = when(
@@ -4216,8 +4320,10 @@ fn render_mobile_dm_row(
 
     let tap = ui_pressable(&format!("mobile-dm-{dm_name}"), move || {
         store.trigger_haptic(Haptic::Selection);
-        store.select_channel(cid);
-        store.mobile_chat_open.set(true);
+        batch(|| {
+            store.select_channel(cid);
+            store.mobile_chat_open.set(true);
+        });
     });
     let tap = with_row_press_feedback(
         tap.w_full().min_h(px(70.0)).px(px(14.0)).py(px(11.0)),
@@ -4344,11 +4450,17 @@ fn render_mobile_dm_row(
         None
     };
 
+    let bot_trailing = ui_row(6.0)
+        .flex_shrink_0()
+        .items_center()
+        .child(render_channel_attachment_badge(store, dm.id, false))
+        .child(trailing_badge);
+
     let bot_line = ui_row(8.0)
         .w_full()
         .justify_between()
         .child(preview_el)
-        .child(trailing_badge);
+        .child(bot_trailing);
 
     let mid = ui_col(3.0)
         .flex_1()
@@ -4938,11 +5050,8 @@ fn render_notify_menu_overlay(store: ClientStore) -> View {
         if mob {
             list
         } else {
-            let side = store.viewport.get_untracked().chrome.controls_side;
             let off = if store.right_panel.get() != RP::None {
                 332.0
-            } else if side == WindowControlsSide::Trailing {
-                138.0
             } else {
                 0.0
             };

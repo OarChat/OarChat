@@ -1939,11 +1939,7 @@ comp_fns! {
             });
         view().w_full().child(popup_keys).child(focus_keys).child(esc_keys).child(quick_edit_up).child(ed)
     };
-    fn render_attachment_tray(s: ClientStore, compact: bool, touch: bool) -> impl IntoElement => dynamic(move || {
-        let _loc = s.locale.get();
-        if s.editing_message_id.get().is_some() {
-            return view();
-        }
+    fn render_attachment_tray(s: ClientStore, compact: bool, touch: bool) -> impl IntoElement => {
         crate::attachments::render_composer_attachment_tray(
             s,
             ComposerScope::Main,
@@ -1952,7 +1948,7 @@ comp_fns! {
             !compact,
             compact,
         )
-    });
+    };
     #[allow(clippy::too_many_arguments)]
     fn render_slash_popup(
         s: ClientStore, h: ComposerRichHandle, anchor: ElementRef, p: ViewportProfile,

@@ -6,8 +6,9 @@ pub mod share;
 pub use auth_session::{NativeAuthSessionResult, start_in_app_auth_session};
 pub use media_picker::{NativePickedMedia, pick_native_media};
 pub use share::{
-    NativeShareResult, copy_image_bytes_to_clipboard, copy_local_image_to_clipboard,
-    export_document_to_user, save_media_to_photos, share_local_file,
+    AndroidApkInstallOutcome, NativeShareResult, copy_image_bytes_to_clipboard,
+    copy_local_image_to_clipboard, export_document_to_user, launch_android_apk_installer,
+    save_media_to_photos, share_local_file, validate_android_apk_path,
 };
 
 use oarchat_core::{

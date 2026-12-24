@@ -34,7 +34,9 @@ pub use dialog::{
     oarchat_rich_dialog_reactive,
 };
 pub use fonts::register_oarchat_fonts;
-pub use icons::{TideIcon, google_brand_mark, oarchat_brand_mark, tide_icon};
+pub use icons::{
+    TideIcon, google_brand_mark, oarchat_brand_mark, oarchat_progress_ring, tide_icon,
+};
 pub use liquid_glass::oarchat_liquid_glass;
 pub use motion::{
     PopoverAnimGuard, ease_out_cubic, ease_out_quint, enter_bar_up, enter_command_palette,

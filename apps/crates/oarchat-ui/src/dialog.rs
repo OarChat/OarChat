@@ -4,7 +4,7 @@ use crate::color::TideAdaptivePalette as P;
 use crate::controls::{
     OarChatButtonVariant as V, oarchat_button, ui_col, ui_pressable, ui_row, ui_txt,
 };
-use crate::icons::{TideIcon, tide_icon};
+use crate::icons::{TideIcon, oarchat_brand_mark, tide_icon};
 use crate::motion::{enter_dialog, fade_backdrop};
 use crate::sheet_menu::{BottomSheetSpec, SheetHeader, SheetRow, oarchat_bottom_sheet_panel};
 use crate::viewport_profile::{FoldGeometry, ViewportProfile};
@@ -17,6 +17,7 @@ pub enum OarChatDialogIconTone {
     Neutral,
     Accent,
     Destructive,
+    BrandMark,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -241,24 +242,41 @@ pub fn oarchat_rich_dialog_reactive(
         hdr_row.items_center()
     };
     if let Some((ic, tone)) = icon {
-        let (bg, bc, fg) = match tone {
-            OarChatDialogIconTone::Neutral => (P::subtle(), P::line(), P::ink()),
-            OarChatDialogIconTone::Accent => (P::accent_soft(), P::accent_border(), P::accent()),
-            OarChatDialogIconTone::Destructive => {
-                (P::red_soft(), P::danger_border(), P::red_text())
-            }
+        let mut badge = if tone == OarChatDialogIconTone::BrandMark {
+            view()
+                .flex_shrink_0()
+                .w(px(40.0))
+                .h(px(40.0))
+                .rounded(px(R::MD))
+                .bg(P::ink())
+                .border_1()
+                .border_color(P::line_strong())
+                .items_center()
+                .justify_center()
+                .child(oarchat_brand_mark(20.0, P::on_ink()))
+        } else {
+            let (bg, bc, fg) = match tone {
+                OarChatDialogIconTone::Neutral => (P::subtle(), P::line(), P::ink()),
+                OarChatDialogIconTone::Accent => {
+                    (P::accent_soft(), P::accent_border(), P::accent())
+                }
+                OarChatDialogIconTone::Destructive => {
+                    (P::red_soft(), P::danger_border(), P::red_text())
+                }
+                OarChatDialogIconTone::BrandMark => unreachable!(),
+            };
+            view()
+                .flex_shrink_0()
+                .w(px(34.0))
+                .h(px(34.0))
+                .rounded(px(R::MD))
+                .bg(bg)
+                .border_1()
+                .border_color(bc)
+                .items_center()
+                .justify_center()
+                .child(tide_icon(ic, 17.0, fg))
         };
-        let mut badge = view()
-            .flex_shrink_0()
-            .w(px(34.0))
-            .h(px(34.0))
-            .rounded(px(R::MD))
-            .bg(bg)
-            .border_1()
-            .border_color(bc)
-            .items_center()
-            .justify_center()
-            .child(tide_icon(ic, 17.0, fg));
         if has_sub {
             badge = badge.mt(px(1.0));
         }
