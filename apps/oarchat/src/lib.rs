@@ -357,6 +357,11 @@ fn sync_desktop_application_menu(
                     if store.settings_open.get_untracked() {
                         store.close_settings();
                     }
+                    if target == RailView::Notebook
+                        && store.right_panel.get_untracked() == RightPanel::ChannelNotebook
+                    {
+                        store.set_right_panel_adaptive(RightPanel::None);
+                    }
                     store.rail_view.set(target);
                 }
             })
@@ -405,11 +410,14 @@ fn sync_desktop_application_menu(
 
     let toggle_focus_win = win.clone();
     let view_menu = vec![
-        authed_item(
-            "sidebarToggleTooltip",
-            "mod+\\",
-            ClientStore::toggle_channel_sidebar,
-        ),
+        authed_item("sidebarToggleTooltip", "mod+\\", |s| {
+            if s.rail_view.get_untracked() == RailView::Notebook {
+                let next = !s.notebook.focus_mode.get_untracked();
+                s.notebook.focus_mode.set(next);
+            } else {
+                s.toggle_channel_sidebar();
+            }
+        }),
         MI::new(store.tr("menuToggleTheme"))
             .shortcut("mod+shift+l")
             .on_select(move || store.toggle_quick_theme()),
@@ -439,6 +447,7 @@ fn sync_desktop_application_menu(
         rail_item("railThreads", "mod+4", RailView::Threads),
         rail_item("railFiles", "mod+5", RailView::Files),
         rail_item("railSaved", "mod+6", RailView::Saved),
+        rail_item("railNotebook", "mod+7", RailView::Notebook),
     ];
 
     let show_from_win_menu = win.clone();
@@ -1271,6 +1280,7 @@ fn handle_global_escape(store: ClientStore) {
             store.context_menu_message_id.set(None);
             store.context_menu_in_thread.set(false);
         },
+        store.notebook.has_open_popover_or_menu_untracked() => store.notebook.close_popovers(),
         store.workspace_menu_open.get() => store.workspace_menu_open.set(false),
         store.channel_notify_menu_open.get() => store.channel_notify_menu_open.set(false),
         store.settings_open.get() => {
@@ -1291,7 +1301,13 @@ fn handle_global_escape(store: ClientStore) {
         store.editing_message_id.get().is_some() => store.cancel_editing_in_composer(),
         store.active_reply_target().is_some() => store.clear_reply_target(None),
         store.pad_sidebar_drawer_open.get() => store.close_pad_sidebar_drawer(),
-        store.right_panel.get() != RightPanel::None => store.right_panel.set(RightPanel::None),
+        store.viewport_flags_memo.get_untracked().is_compact_shell
+            && store.rail_view.get() == RailView::Notebook
+            && store.notebook.step_back_mobile() => {},
+        store.right_panel.get() != RightPanel::None => {
+            store.notebook.panel_editing.set(false);
+            store.right_panel.set(RightPanel::None);
+        },
     )
 }
 
@@ -1354,6 +1370,10 @@ fn handle_modal_back_press(store: ClientStore, compact_shell: bool) -> bool {
         store.context_menu_in_thread.set(false);
         return true;
     }
+    if store.notebook.has_open_popover_or_menu_untracked() {
+        store.notebook.close_popovers();
+        return true;
+    }
     false
 }
 
@@ -1363,7 +1383,14 @@ fn bind_global_shortcuts(store: ClientStore) {
             ["cmd+k", "ctrl+k"],
             handle_shortcut_cmd_k as fn(ClientStore),
         ),
-        (["cmd+\\", "ctrl+\\"], ClientStore::toggle_channel_sidebar),
+        (["cmd+\\", "ctrl+\\"], |s| {
+            if s.rail_view.get_untracked() == RailView::Notebook {
+                let next = !s.notebook.focus_mode.get_untracked();
+                s.notebook.focus_mode.set(next);
+            } else {
+                s.toggle_channel_sidebar();
+            }
+        }),
         (["cmd+,", "ctrl+,"], handle_shortcut_cmd_comma),
         (["cmd+n", "ctrl+n"], handle_shortcut_cmd_n),
         (["cmd+u", "ctrl+u"], |s| {
@@ -1826,7 +1853,12 @@ pub fn oarchat_root_with_scenario(scenario: Option<&str>) -> View {
         store.overlay.with(|o| {
             matches!(
                 o,
-                Some(AO::ImageLightbox { .. } | AO::VideoPlayer { .. } | AO::AvatarCrop)
+                Some(
+                    AO::ImageLightbox { .. }
+                        | AO::NotebookImageLightbox { .. }
+                        | AO::VideoPlayer { .. }
+                        | AO::AvatarCrop
+                )
             )
         })
     });
@@ -1862,8 +1894,17 @@ pub fn oarchat_root_with_scenario(scenario: Option<&str>) -> View {
                     }
                 },
                 store.pad_sidebar_drawer_open.get() => store.close_pad_sidebar_drawer(),
-                store.rail_view.get() != RailView::Home => store.rail_view.set(RailView::Home),
-                store.right_panel.get() != RightPanel::None => store.right_panel.set(RightPanel::None),
+                store.notebook.has_open_popover_or_menu_untracked() => store.notebook.close_popovers(),
+                store.rail_view.get() == RailView::Notebook
+                    && store.notebook.step_back_mobile() => {},
+                store.rail_view.get() != RailView::Home => {
+                    store.notebook.reset_mobile_nav();
+                    store.rail_view.set(RailView::Home);
+                },
+                store.right_panel.get() != RightPanel::None => {
+                    store.notebook.panel_editing.set(false);
+                    store.right_panel.set(RightPanel::None);
+                },
                 store.mobile_chat_open.get() => store.mobile_chat_open.set(false),
             );
         }
@@ -1881,6 +1922,7 @@ pub fn oarchat_root_with_scenario(scenario: Option<&str>) -> View {
             || store.composer_emoji_open.get()
             || store.thread_emoji_open.get()
             || store.reaction_picker_anchor.get() != ReactionPickerAnchor::None
+            || store.notebook.has_open_popover_or_menu()
             || (!compact_shell.get() && store.command_palette_open.get())
     });
     let modal_back_handler = when(
@@ -6104,8 +6146,13 @@ mod tests {
         app.back().expect("pop Pinned inspector");
         app.back().expect("pop Chat to Hub");
 
-        // 4. Level-2 Rail pages (Files / Later / Saved) -> full-bleed 111pt surface header + 4pt left back
+        // 4. Level-2 Rail pages (Notebook / Files / Later / Saved) -> full-bleed 111pt surface header + 4pt left back
         for (card_id, hdr_id, label) in [
+            (
+                "id:mobile-quick-notebook",
+                "id:notebook-page-header",
+                "Mobile Notebook",
+            ),
             (
                 "id:mobile-quick-files",
                 "id:files-pane-header",
@@ -10795,5 +10842,311 @@ mod tests {
             "reactive SidebarChromeLayout must update rail width to 78pt after viewport chrome changes, got {}",
             mac_rail.size.width.0
         );
+    }
+
+    #[test]
+    fn notebook_desktop_rail_channel_panel_and_mobile_320px_english_zero_cjk() {
+        const N1_CARD_ID: &str = "id:nb-card-00000000-0000-4000-8000-000000010001";
+
+        // 1. Desktop (1280x800): Rail Notebook entry + Channel Notebook right inspector panel
+        #[component]
+        fn DesktopNotebookFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("desktop_light"));
+            store.set_locale_preference(oarchat_views::LocalePreference::En);
+            desktop_island_shell(store)
+        }
+        let mut dcfg = EngineConfig::new(windowed_root::<DesktopNotebookFixture>());
+        dcfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut dapp = Headless::start(dcfg).expect("start DesktopNotebookFixture");
+        dapp.wait_for("id:rail-nav-notebook")
+            .expect("desktop icon rail must expose Notebook button");
+        dapp.wait_for("id:header-btn-channel-notebook")
+            .expect("desktop channel header must expose Channel Notebook button");
+
+        dapp.press("id:header-btn-channel-notebook")
+            .expect("open Channel Notebook right inspector");
+        dapp.wait_for("id:channel-notebook-panel")
+            .expect("Channel Notebook right panel must mount");
+
+        dapp.press("id:rail-nav-notebook")
+            .expect("switch to full-island E2EE Notebook");
+        dapp.wait_for("id:notebook-dir-pane")
+            .expect("desktop Notebook 3-pane workspace must mount");
+        dapp.wait_for("id:notebook-editor-pane")
+            .expect("desktop Notebook editor pane must mount");
+
+        // 2. Mobile 320x640 @ 130% text scale in English: 2x2 hub grid + NavStack + zero CJK
+        #[component]
+        fn MobileNotebook320EnFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("mobile_hub_light"));
+            store.set_locale_preference(oarchat_views::LocalePreference::En);
+            store.channels.update(|chs| {
+                for (idx, c) in chs.iter_mut().enumerate() {
+                    c.name = format!("channel-{}", idx + 1);
+                }
+            });
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 320.0,
+                is_touch: true,
+                text_scale: 1.3,
+                reduce_motion: true,
+                chrome: oarchat_ui::WindowChromeInsets::default(),
+            });
+            store.viewport_height.set(640.0);
+            view()
+                .relative()
+                .size_full()
+                .child(mobile_hub_shell(store))
+                .child(active_overlay_layer(store))
+        }
+        let mut mcfg = EngineConfig::new(windowed_root::<MobileNotebook320EnFixture>());
+        mcfg.viewport = Size::new(Points(320.0), Points(640.0));
+        let mut mapp = Headless::start(mcfg).expect("start MobileNotebook320EnFixture");
+
+        // Verify 2x2 ceramic shortcut grid fits inside 320px with >= 44pt touch height
+        for qid in [
+            "id:mobile-quick-notebook",
+            "id:mobile-quick-files",
+            "id:mobile-quick-later",
+            "id:mobile-quick-saved",
+        ] {
+            mapp.wait_for(qid)
+                .unwrap_or_else(|e| panic!("mobile hub 2x2 tile {qid} missing: {e}"));
+            let b = mapp
+                .screen()
+                .layout(qid)
+                .unwrap()
+                .unwrap_or_else(|| panic!("layout missing for {qid}"))
+                .bounds;
+            assert!(
+                b.size.height.0 >= 44.0,
+                "mobile tile {qid} must satisfy >=44pt touch height (got {b:?})"
+            );
+            assert!(
+                b.origin.x.0 + b.size.width.0 <= 320.5,
+                "mobile tile {qid} must not overflow 320px viewport (got {b:?})"
+            );
+        }
+
+        // Enter Mobile Notebook List -> tap note -> Detail -> Back to List -> Back to Hub
+        mapp.press("id:mobile-quick-notebook")
+            .expect("open Mobile Notebook from Hub");
+        mapp.wait_for("id:notebook-page-header")
+            .expect("Mobile Notebook list header mounted");
+        mapp.wait_for("id:rail-mobile-back")
+            .expect("Mobile Notebook back button mounted");
+
+        // Verify Mobile scope filter chips keep >= 44pt touch target & switch selection cleanly
+        for chip_id in ["id:nb-ms-all", "id:nb-ms-channel"] {
+            mapp.wait_for(chip_id)
+                .unwrap_or_else(|e| panic!("mobile scope chip {chip_id} missing: {e}"));
+            let cb = mapp
+                .screen()
+                .layout(chip_id)
+                .unwrap()
+                .unwrap_or_else(|| panic!("layout missing for {chip_id}"))
+                .bounds;
+            assert!(
+                cb.size.height.0 >= 44.0,
+                "mobile scope chip {chip_id} must satisfy >=44pt touch hit-height (got {cb:?})"
+            );
+        }
+        mapp.press("id:nb-ms-channel")
+            .expect("switch mobile notebook scope to channel shared");
+        mapp.press("id:nb-ms-all")
+            .expect("switch mobile notebook scope back to all");
+
+        // Zero CJK leakage in Locale::En on Mobile Notebook list screen
+        let list_texts = mapp.screen().texts();
+        assert!(
+            !list_texts
+                .iter()
+                .any(|t| t.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))),
+            "Mobile Notebook list in Locale::En must not contain raw CJK characters (got {list_texts:?})"
+        );
+
+        mapp.press(N1_CARD_ID)
+            .expect("open note detail screen on mobile");
+        mapp.wait_for("id:notebook-detail-header")
+            .expect("Mobile Notebook detail screen mounted");
+        let detail_texts = mapp.screen().texts();
+        assert!(
+            !detail_texts
+                .iter()
+                .any(|t| t.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))),
+            "Mobile Notebook detail in Locale::En must not contain raw CJK characters (got {detail_texts:?})"
+        );
+
+        // First Back unwinds Detail -> List
+        mapp.press("id:rail-mobile-back")
+            .expect("unwind Mobile Notebook detail back to list");
+        mapp.wait_for("id:notebook-page-header")
+            .expect("returned to Mobile Notebook list");
+
+        // Open Mobile Security Dialog at 320x640 @ 130% text scale: verify >= 44pt targets, zero overflow, zero CJK
+        mapp.press("id:nb-mobile-sec-banner")
+            .expect("open Mobile Notebook Security dialog");
+        mapp.wait_for("id:nb-security-dialog")
+            .expect("Mobile Security dialog mounted");
+        for sid in [
+            "id:nb-sec-toggle-chpw",
+            "id:nb-sec-autolock-segmented",
+            "id:nb-sec-regen-rec",
+            "id:nb-sec-privacy-toggle",
+            "id:nb-sec-lock-now",
+            "id:nb-sec-done",
+        ] {
+            mapp.wait_for(sid)
+                .unwrap_or_else(|e| panic!("mobile security control {sid} missing: {e}"));
+            let sb = mapp
+                .screen()
+                .layout(sid)
+                .unwrap()
+                .unwrap_or_else(|| panic!("layout missing for {sid}"))
+                .bounds;
+            assert!(
+                sb.size.height.0 >= 44.0,
+                "mobile security control {sid} must satisfy >=44pt touch height (got {sb:?})"
+            );
+            assert!(
+                sb.origin.x.0 + sb.size.width.0 <= 320.5,
+                "mobile security control {sid} must not overflow 320px viewport (got {sb:?})"
+            );
+        }
+        let sec_texts = mapp.screen().texts();
+        assert!(
+            !sec_texts
+                .iter()
+                .any(|t| t.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))),
+            "Mobile Security dialog in Locale::En must not contain raw CJK characters (got {sec_texts:?})"
+        );
+        mapp.press("id:nb-sec-done")
+            .expect("close Mobile Security dialog");
+
+        // Second Back pops Notebook -> Mobile Hub
+        mapp.press("id:rail-mobile-back")
+            .expect("pop Mobile Notebook back to Hub");
+        mapp.wait_for("id:mobile-quick-notebook")
+            .expect("returned cleanly to Mobile Home Hub");
+    }
+
+    #[test]
+    fn mobile_notebook_multi_level_stack_steps_back_one_level_at_a_time() {
+        use std::time::Duration;
+
+        #[component]
+        fn MobileNotebookStackFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("mobile_hub_light"));
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 390.0,
+                is_touch: true,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: oarchat_ui::WindowChromeInsets::default(),
+            });
+            store.viewport_height.set(844.0);
+            view()
+                .relative()
+                .size_full()
+                .child(mobile_hub_shell(store))
+                .child(active_overlay_layer(store))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<MobileNotebookStackFixture>());
+        cfg.environment.os = nsh_core::platform::Os::Ios;
+        cfg.viewport = Size::new(Points(390.0), Points(844.0));
+        let mut app = Headless::start(cfg).expect("start MobileNotebookStackFixture");
+        let gone = Duration::from_secs(3);
+
+        // Level 0 (Hub) -> Level 1 (Notebook List)
+        app.wait_for("id:mobile-quick-notebook")
+            .expect("Mobile Home Hub mounted");
+        app.press("id:mobile-quick-notebook")
+            .expect("open Mobile Notebook from Home Hub");
+        app.wait_for("id:notebook-page-header")
+            .expect("Level 1: Notebook List mounted");
+
+        // Level 1 -> Level 2 (All Folders)
+        app.press("id:nb-m-folders-manage")
+            .expect("open All Folders screen");
+        app.wait_for("id:nb-m-folders-header")
+            .expect("Level 2: All Folders mounted");
+
+        // Level 2 -> Level 3 (Projects folder)
+        let f1_id = "00000000-0000-4000-8000-000000020001";
+        let f2_id = "00000000-0000-4000-8000-000000020002";
+        let n1_id = "00000000-0000-4000-8000-000000010001";
+        app.press(&format!("id:nb-m-tree-folder-{f1_id}"))
+            .expect("drill into Projects folder");
+        app.wait_for("id:nb-m-folder-header")
+            .expect("Level 3: Projects folder mounted");
+
+        // Level 3 -> Level 4 (Design System subfolder)
+        app.press(&format!("id:nb-m-sub-row-{f2_id}"))
+            .expect("drill into Design System subfolder");
+        app.wait_for("id:nb-m-folder-breadcrumbs")
+            .expect("Level 4: Design System subfolder mounted");
+
+        // Level 4 -> Level 5 (Note Detail) -> Edit -> Level 6 (Reorder Mode)
+        app.press(&format!("id:nb-card-{n1_id}"))
+            .expect("open note detail from nested folder");
+        app.wait_for("id:notebook-detail-header")
+            .expect("Level 5: Note Detail mounted");
+        app.press("id:nb-m-edit-toggle")
+            .expect("enter mobile edit mode");
+        app.wait_for("id:nb-m-reorder-btn")
+            .expect("reorder button visible in mobile edit mode");
+        app.press("id:nb-m-reorder-btn")
+            .expect("enter mobile reorder screen");
+        app.wait_for("id:notebook-reorder-header")
+            .expect("Level 6: Reorder Mode mounted");
+
+        // Step back 1: Reorder -> Note Detail (MUST NOT jump to List or Hub!)
+        app.press("id:rail-mobile-back")
+            .expect("back from Reorder Mode");
+        app.wait_for_gone("id:notebook-reorder-header", gone)
+            .expect("Level 6 Reorder Mode popped");
+        app.wait_for("id:notebook-detail-header")
+            .expect("returned to Level 5: Note Detail");
+
+        // Step back 2: Note Detail -> Design System subfolder (MUST NOT jump to Hub!)
+        app.press("id:rail-mobile-back")
+            .expect("back from Note Detail");
+        app.wait_for_gone("id:notebook-detail-header", gone)
+            .expect("Level 5 Note Detail popped");
+        app.wait_for("id:nb-m-folder-breadcrumbs")
+            .expect("returned to Level 4: Design System subfolder");
+
+        // Step back 3: Design System -> Projects folder
+        app.press("id:rail-mobile-back")
+            .expect("back from Design System subfolder");
+        app.wait_for_gone("id:nb-m-folder-breadcrumbs", gone)
+            .expect("Level 4 Design System subfolder popped");
+        app.wait_for(&format!("id:nb-m-sub-row-{f2_id}"))
+            .expect("returned to Level 3: Projects folder");
+
+        // Step back 4: Projects -> All Folders
+        app.press("id:rail-mobile-back")
+            .expect("back from Projects folder");
+        app.wait_for_gone("id:nb-m-folder-header", gone)
+            .expect("Level 3 Projects folder popped");
+        app.wait_for("id:nb-m-folders-header")
+            .expect("returned to Level 2: All Folders");
+
+        // Step back 5: All Folders -> Notebook List
+        app.press("id:rail-mobile-back")
+            .expect("back from All Folders");
+        app.wait_for_gone("id:nb-m-folders-header", gone)
+            .expect("Level 2 All Folders popped");
+        app.wait_for("id:notebook-page-header")
+            .expect("returned to Level 1: Notebook List");
+
+        // Step back 6: Notebook List -> Home Hub
+        app.press("id:rail-mobile-back")
+            .expect("back from Notebook List");
+        app.wait_for_gone("id:notebook-page-header", gone)
+            .expect("Level 1 Notebook List popped");
+        app.wait_for("id:mobile-quick-notebook")
+            .expect("returned cleanly to Level 0: Mobile Home Hub");
     }
 }

@@ -1,0 +1,1141 @@
+use super::*;
+
+#[derive(Clone)]
+pub struct PreparedEncryptedImage {
+    pub orig_blob_id: Uuid,
+    pub thumb_blob_id: Uuid,
+    pub orig_cipher: Vec<u8>,
+    pub orig_nonce_b64: String,
+    pub orig_sha256_hex: String,
+    pub thumb_cipher: Vec<u8>,
+    pub thumb_nonce_b64: String,
+    pub thumb_sha256_hex: String,
+    pub dek_b64: String,
+    pub width: u32,
+    pub height: u32,
+    pub thumb_width: u32,
+    pub thumb_height: u32,
+    pub plain_size_bytes: u64,
+    pub orig_data_uri: String,
+    pub preview_data_uri: String,
+    pub caption: String,
+}
+
+impl Drop for PreparedEncryptedImage {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.dek_b64);
+        zeroize::Zeroize::zeroize(&mut self.orig_nonce_b64);
+        zeroize::Zeroize::zeroize(&mut self.thumb_nonce_b64);
+        zeroize::Zeroize::zeroize(&mut self.orig_data_uri);
+        zeroize::Zeroize::zeroize(&mut self.preview_data_uri);
+        zeroize::Zeroize::zeroize(&mut self.caption);
+    }
+}
+
+impl std::fmt::Debug for PreparedEncryptedImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedEncryptedImage")
+            .field("orig_blob_id", &self.orig_blob_id)
+            .field("thumb_blob_id", &self.thumb_blob_id)
+            .field("orig_cipher_len", &self.orig_cipher.len())
+            .field("thumb_cipher_len", &self.thumb_cipher.len())
+            .field("dek_b64", &"[REDACTED]")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("plain_size_bytes", &self.plain_size_bytes)
+            .finish()
+    }
+}
+
+pub(super) fn encode_clean_png(w: u32, h: u32, rgba: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity((w as usize * h as usize * 4) / 2 + 128);
+    let mut enc = png::Encoder::new(&mut out, w, h);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.set_compression(png::Compression::Fast);
+    enc.write_header().ok()?.write_image_data(rgba).ok()?;
+    Some(out)
+}
+
+/// Decodes raw image bytes (applying EXIF orientation), downscales to <= 2560px
+/// long edge, re-encodes to clean PNG (**100% EXIF/GPS metadata stripped**),
+/// produces a <= 640px encrypted thumbnail, and encrypts both with a fresh
+/// per-image 256-bit XChaCha20-Poly1305 key bound via AEAD AAD to
+/// `(workspace_id, note_id, blob_id, kind)`.
+pub fn strip_exif_and_encrypt_image_for_note(
+    raw_bytes: &[u8],
+    filename: &str,
+    workspace_id: Uuid,
+    note_id: Uuid,
+) -> Result<PreparedEncryptedImage, String> {
+    if raw_bytes.is_empty() || raw_bytes.len() > MAX_NOTEBOOK_IMAGE_BYTES {
+        return Err("image_size_invalid".to_string());
+    }
+    let (w, h, rgba) =
+        media::decode_avatar_rgba(raw_bytes).ok_or_else(|| "image_decode_failed".to_string())?;
+    let (ow, oh) = media::compute_retina_thumbnail_dims(w, h, MAX_NOTEBOOK_IMAGE_EDGE);
+    let orig_rgba = if ow < w || oh < h {
+        media::downscale_rgba_area(&rgba, w, h, ow, oh)
+    } else {
+        rgba
+    };
+    let clean_orig_png =
+        encode_clean_png(ow, oh, &orig_rgba).ok_or_else(|| "png_encode_failed".to_string())?;
+
+    let (tw, th) = media::compute_retina_thumbnail_dims(ow, oh, NOTEBOOK_THUMB_EDGE);
+    let (thumb_png, actual_tw, actual_th) = if tw < ow || th < oh {
+        let thumb_rgba = media::downscale_rgba_area(&orig_rgba, ow, oh, tw, th);
+        match encode_clean_png(tw, th, &thumb_rgba) {
+            Some(bytes) => (bytes, tw, th),
+            None => (clean_orig_png.clone(), ow, oh),
+        }
+    } else {
+        (clean_orig_png.clone(), ow, oh)
+    };
+
+    let orig_blob_id = Uuid::new_v4();
+    let thumb_blob_id = Uuid::new_v4();
+    let dek = notebook_crypto::generate_blob_dek().map_err(|e| e.to_string())?;
+    let orig_ctx = BlobCryptoContext {
+        workspace_id,
+        note_id,
+        blob_id: orig_blob_id,
+        kind: "original",
+    };
+    let thumb_ctx = BlobCryptoContext {
+        workspace_id,
+        note_id,
+        blob_id: thumb_blob_id,
+        kind: "thumbnail",
+    };
+    let mut enc_orig = notebook_crypto::encrypt_blob_bytes(&clean_orig_png, &dek, &orig_ctx)
+        .map_err(|e| e.to_string())?;
+    let mut enc_thumb = notebook_crypto::encrypt_blob_bytes(&thumb_png, &dek, &thumb_ctx)
+        .map_err(|e| e.to_string())?;
+    let orig_data_uri = media::bytes_to_data_uri("image/png", &clean_orig_png);
+    let preview_data_uri = media::bytes_to_data_uri("image/png", &thumb_png);
+    let caption = filename
+        .rsplit_once('.')
+        .map_or(filename, |(stem, _)| stem)
+        .trim()
+        .chars()
+        .take(80)
+        .collect::<String>();
+
+    Ok(PreparedEncryptedImage {
+        orig_blob_id,
+        thumb_blob_id,
+        orig_cipher: std::mem::take(&mut enc_orig.ciphertext),
+        orig_nonce_b64: std::mem::take(&mut enc_orig.nonce_b64),
+        orig_sha256_hex: std::mem::take(&mut enc_orig.sha256_hex),
+        thumb_cipher: std::mem::take(&mut enc_thumb.ciphertext),
+        thumb_nonce_b64: std::mem::take(&mut enc_thumb.nonce_b64),
+        thumb_sha256_hex: std::mem::take(&mut enc_thumb.sha256_hex),
+        dek_b64: enc_orig.dek_b64.clone(),
+        width: ow,
+        height: oh,
+        thumb_width: actual_tw,
+        thumb_height: actual_th,
+        plain_size_bytes: clean_orig_png.len() as u64,
+        orig_data_uri,
+        preview_data_uri,
+        caption,
+    })
+}
+
+pub fn strip_exif_and_encrypt_image(
+    raw_bytes: &[u8],
+    filename: &str,
+) -> Result<PreparedEncryptedImage, String> {
+    strip_exif_and_encrypt_image_for_note(raw_bytes, filename, Uuid::nil(), Uuid::nil())
+}
+
+pub fn is_markdown_import_file(name: &str, mime: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    let mime_l = mime.trim().to_ascii_lowercase();
+    lower.ends_with(".md")
+        || lower.ends_with(".markdown")
+        || lower.ends_with(".mdown")
+        || lower.ends_with(".mkd")
+        || lower.ends_with(".txt")
+        || mime_l.starts_with("text/markdown")
+        || mime_l.starts_with("text/x-markdown")
+        || mime_l.starts_with("text/plain")
+}
+
+pub fn handle_notebook_dropped_entries(
+    store: ClientStore,
+    note_id: Uuid,
+    entries: Vec<(String, String, Vec<u8>)>,
+) {
+    let nb = store.notebook;
+    if !nb.is_unlocked_untracked() {
+        store.show_toast(store.tr("notebookUnlockPrompt"), OpsToastTone::Info);
+        return;
+    }
+    let mut md_imports: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut image_files: Vec<(String, Vec<u8>)> = Vec::new();
+    for (name, mime, bytes) in entries {
+        if bytes.is_empty() {
+            continue;
+        }
+        if is_markdown_import_file(&name, &mime)
+            && bytes.len() <= 4 * 1024 * 1024
+            && !bytes.contains(&0)
+        {
+            md_imports.push((name, bytes));
+        } else if crate::attachments::is_raster_image_attachment(&name, &mime)
+            && image_files.len() < MAX_NOTEBOOK_IMAGE_BATCH
+        {
+            image_files.push((name, bytes));
+        }
+    }
+    if !image_files.is_empty() {
+        ingest_raw_images_into_note(store, note_id, image_files);
+    }
+    for (name, bytes) in md_imports {
+        if let Ok(text) = String::from_utf8(bytes) {
+            import_markdown_text_as_note(store, &name, &text);
+        }
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn decode_file_uri_to_path(uri: &str) -> String {
+    let raw = uri
+        .strip_prefix("file://localhost")
+        .or_else(|| uri.strip_prefix("file://"))
+        .unwrap_or(uri);
+    let mut bytes = Vec::with_capacity(raw.len());
+    let src = raw.as_bytes();
+    let mut i = 0;
+    while i < src.len() {
+        if src[i] == b'%'
+            && i + 2 < src.len()
+            && let (Some(hi), Some(lo)) = (
+                (src[i + 1] as char).to_digit(16),
+                (src[i + 2] as char).to_digit(16),
+            )
+        {
+            bytes.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        bytes.push(src[i]);
+        i += 1;
+    }
+    let decoded = String::from_utf8_lossy(&bytes).into_owned();
+    // Strip leading '/' on Windows drive paths like `/C:/Users/...`.
+    if decoded.len() >= 3
+        && decoded.as_bytes()[0] == b'/'
+        && decoded.as_bytes()[1].is_ascii_alphabetic()
+        && decoded.as_bytes()[2] == b':'
+    {
+        decoded[1..].to_string()
+    } else {
+        decoded
+    }
+}
+
+pub fn handle_notebook_file_drop(store: ClientStore, note_id: Uuid, ev: &FileDropEvent) {
+    let nb = store.notebook;
+    nb.drag_hover.set(false);
+    if !nb.is_unlocked_untracked() {
+        store.show_toast(store.tr("notebookUnlockPrompt"), OpsToastTone::Info);
+        return;
+    }
+    if !ev.files.is_empty() {
+        let entries: Vec<(String, String, Vec<u8>)> = ev
+            .files
+            .iter()
+            .filter(|f| f.status == nsh_core::picker::PickedStatus::Read)
+            .map(|f| (f.name.clone(), f.mime.clone(), f.data.bytes().to_vec()))
+            .collect();
+        handle_notebook_dropped_entries(store, note_id, entries);
+        #[cfg(not(target_arch = "wasm32"))]
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if !ev.uris.is_empty() {
+        let sgen = store.session_generation.get_untracked();
+        let ws_id = store.active_workspace_id.get_untracked();
+        let uris: Vec<(String, String)> = ev
+            .uris
+            .iter()
+            .enumerate()
+            .take(MAX_NOTEBOOK_IMAGE_BATCH)
+            .map(|(i, u)| {
+                let mime = ev.mime_types.get(i).cloned().unwrap_or_default();
+                (u.clone(), mime)
+            })
+            .collect();
+        spawn_app(async move {
+            let (loaded_imgs, loaded_mds) = run_cpu_task(move || {
+                let mut imgs = Vec::new();
+                let mut mds = Vec::new();
+                for (uri, mime) in uris {
+                    let path_str = decode_file_uri_to_path(&uri);
+                    let path = std::path::Path::new(&path_str);
+                    let name = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("file")
+                        .to_string();
+                    if is_markdown_import_file(&name, &mime) {
+                        if let Ok(meta) = std::fs::metadata(path)
+                            && meta.len() > 0
+                            && meta.len() <= 4 * 1024 * 1024
+                            && let Ok(bytes) = std::fs::read(path)
+                            && !bytes.contains(&0)
+                            && let Ok(text) = String::from_utf8(bytes)
+                        {
+                            mds.push((name, text));
+                        }
+                        continue;
+                    }
+                    if !crate::attachments::is_raster_image_attachment(&name, &mime) {
+                        continue;
+                    }
+                    if let Ok(meta) = std::fs::metadata(path)
+                        && meta.len() > 0
+                        && meta.len() <= MAX_NOTEBOOK_IMAGE_BYTES as u64
+                        && let Ok(bytes) = std::fs::read(path)
+                    {
+                        imgs.push((name, bytes));
+                    }
+                }
+                (imgs, mds)
+            })
+            .await;
+            if store.session_generation.get_untracked() != sgen
+                || store.active_workspace_id.get_untracked() != ws_id
+            {
+                return;
+            }
+            if !loaded_imgs.is_empty() {
+                ingest_raw_images_into_note(store, note_id, loaded_imgs);
+            }
+            for (name, text) in loaded_mds {
+                import_markdown_text_as_note(store, &name, &text);
+            }
+        });
+    }
+}
+
+pub fn pick_and_insert_encrypted_images(store: ClientStore, note_id: Uuid) {
+    let nb = store.notebook;
+    if !nb.is_unlocked_untracked() {
+        store.show_toast(store.tr("notebookUnlockPrompt"), OpsToastTone::Info);
+        return;
+    }
+    let Some(note) = nb.find_active_note(note_id) else {
+        return;
+    };
+    if note.is_locked_hidden() {
+        return;
+    }
+    let sgen = store.session_generation.get_untracked();
+    let req = nsh_core::picker::FilePickRequest::new(true, MAX_NOTEBOOK_IMAGE_BATCH as u32)
+        .max_size(MAX_NOTEBOOK_IMAGE_BYTES as u64);
+    let fut = nsh_core::prelude::pick_files(req);
+    spawn_app(async move {
+        let picked = fut.await;
+        if store.session_generation.get_untracked() != sgen {
+            return;
+        }
+        let files: Vec<(String, Vec<u8>)> = picked
+            .into_iter()
+            .filter(|f| {
+                f.status == nsh_core::picker::PickedStatus::Read
+                    && !f.data.bytes().is_empty()
+                    && crate::attachments::is_raster_image_attachment(&f.name, &f.mime)
+            })
+            .map(|f| (f.name, f.data.bytes().to_vec()))
+            .collect();
+        if !files.is_empty() {
+            ingest_raw_images_into_note(store, note_id, files);
+        }
+    });
+}
+
+/// Cooperatively runs EXIF stripping, downscaling, PNG encoding, and AEAD
+/// encryption: single background task on native, staged `<= 3.5ms` cooperative
+/// slices across animation frames on `--target web` (M4).
+async fn strip_exif_and_encrypt_image_for_note_async(
+    raw_bytes: Vec<u8>,
+    filename: String,
+    workspace_id: Uuid,
+    note_id: Uuid,
+) -> Result<PreparedEncryptedImage, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        run_cpu_task(move || {
+            strip_exif_and_encrypt_image_for_note(&raw_bytes, &filename, workspace_id, note_id)
+        })
+        .await
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        if raw_bytes.is_empty() || raw_bytes.len() > MAX_NOTEBOOK_IMAGE_BYTES {
+            return Err("image_size_invalid".to_string());
+        }
+        // Offload decode, EXIF orientation/stripping, downscaling, and PNG encoding
+        // to browser async `createImageBitmap` + `canvas.toBlob` (or row-sliced <= 3.5ms
+        // cooperative fallback) so large single images never stall the Web UI thread.
+        let (clean_orig_png, ow, oh, thumb_png, actual_tw, actual_th) =
+            media::transcode_notebook_image_web_async(
+                &raw_bytes,
+                MAX_NOTEBOOK_IMAGE_EDGE,
+                NOTEBOOK_THUMB_EDGE,
+            )
+            .await
+            .ok_or_else(|| "image_decode_failed".to_string())?;
+
+        let perf = web_sys::window().and_then(|w| w.performance());
+        let now_ms = || perf.as_ref().map_or_else(js_sys::Date::now, |p| p.now());
+        let mut slice_start = now_ms();
+
+        let orig_blob_id = Uuid::new_v4();
+        let thumb_blob_id = Uuid::new_v4();
+        let dek = notebook_crypto::generate_blob_dek().map_err(|e| e.to_string())?;
+        let orig_ctx = BlobCryptoContext {
+            workspace_id,
+            note_id,
+            blob_id: orig_blob_id,
+            kind: "original",
+        };
+        let thumb_ctx = BlobCryptoContext {
+            workspace_id,
+            note_id,
+            blob_id: thumb_blob_id,
+            kind: "thumbnail",
+        };
+        let mut enc_orig = notebook_crypto::encrypt_blob_bytes(&clean_orig_png, &dek, &orig_ctx)
+            .map_err(|e| e.to_string())?;
+        if now_ms() - slice_start >= 3.5 {
+            nsh_core::prelude::next_frame().await;
+            slice_start = now_ms();
+        }
+
+        let mut enc_thumb = notebook_crypto::encrypt_blob_bytes(&thumb_png, &dek, &thumb_ctx)
+            .map_err(|e| e.to_string())?;
+        if now_ms() - slice_start >= 3.5 {
+            nsh_core::prelude::next_frame().await;
+            slice_start = now_ms();
+        }
+
+        let orig_data_uri = media::bytes_to_data_uri("image/png", &clean_orig_png);
+        if now_ms() - slice_start >= 3.5 {
+            nsh_core::prelude::next_frame().await;
+        }
+        let preview_data_uri = media::bytes_to_data_uri("image/png", &thumb_png);
+        let caption = filename
+            .rsplit_once('.')
+            .map_or(filename.as_str(), |(stem, _)| stem)
+            .trim()
+            .chars()
+            .take(80)
+            .collect::<String>();
+
+        Ok(PreparedEncryptedImage {
+            orig_blob_id,
+            thumb_blob_id,
+            orig_cipher: std::mem::take(&mut enc_orig.ciphertext),
+            orig_nonce_b64: std::mem::take(&mut enc_orig.nonce_b64),
+            orig_sha256_hex: std::mem::take(&mut enc_orig.sha256_hex),
+            thumb_cipher: std::mem::take(&mut enc_thumb.ciphertext),
+            thumb_nonce_b64: std::mem::take(&mut enc_thumb.nonce_b64),
+            thumb_sha256_hex: std::mem::take(&mut enc_thumb.sha256_hex),
+            dek_b64: enc_orig.dek_b64.clone(),
+            width: ow,
+            height: oh,
+            thumb_width: actual_tw,
+            thumb_height: actual_th,
+            plain_size_bytes: clean_orig_png.len() as u64,
+            orig_data_uri,
+            preview_data_uri,
+            caption,
+        })
+    }
+}
+
+pub fn ingest_raw_images_into_note(
+    store: ClientStore,
+    note_id: Uuid,
+    raw_files: Vec<(String, Vec<u8>)>,
+) {
+    let nb = store.notebook;
+    let Some(note) = nb.find_active_note(note_id) else {
+        return;
+    };
+    if !nb.is_unlocked_untracked() || note.is_locked_hidden() {
+        return;
+    }
+    let ws_id = note.workspace_id;
+    let sgen = store.session_generation.get_untracked();
+    let live = store.live_mode.get_untracked();
+    nb.sync_status.set(NotebookSyncStatus::Syncing);
+
+    spawn_app(async move {
+        let mut prepared = Vec::new();
+        let mut failed_count = 0usize;
+        for (name, bytes) in raw_files.into_iter().take(MAX_NOTEBOOK_IMAGE_BATCH) {
+            let res =
+                strip_exif_and_encrypt_image_for_note_async(bytes, name, ws_id, note_id).await;
+            if store.session_generation.get_untracked() != sgen
+                || store.active_workspace_id.get_untracked() != ws_id
+                || !nb.is_unlocked_untracked()
+            {
+                return;
+            }
+            match res {
+                Ok(p) => prepared.push(p),
+                Err(_) => failed_count += 1,
+            }
+        }
+        if prepared.is_empty() {
+            nb.sync_status.set(NotebookSyncStatus::Synced);
+            if failed_count > 0 {
+                store.show_toast(store.tr("errUploadFailed"), OpsToastTone::Error);
+            }
+            return;
+        }
+        let mut items = Vec::with_capacity(prepared.len());
+        for mut p in prepared {
+            let orig_blob_id = p.orig_blob_id;
+            let mut thumb_blob_id: Option<Uuid> = Some(p.thumb_blob_id);
+            if live {
+                if !has_live_session(store) {
+                    failed_count += 1;
+                    continue;
+                }
+                let created_orig = authed_request_typed::<NotebookBlobDto>(
+                    store,
+                    "POST",
+                    &format!("/v1/notebooks/{note_id}/blobs"),
+                    Some(json!(CreateNotebookBlobRequest {
+                        id: Some(orig_blob_id),
+                        kind: "original".into(),
+                        size_bytes: p.orig_cipher.len() as i64,
+                        sha256_hex: p.orig_sha256_hex.clone(),
+                        width: Some(p.width as i32),
+                        height: Some(p.height as i32),
+                        nonce_b64: p.orig_nonce_b64.clone(),
+                    })),
+                )
+                .await;
+                let Ok(b_orig) = created_orig else {
+                    failed_count += 1;
+                    continue;
+                };
+                if put_authed_bytes_with_refresh(
+                    store,
+                    &format!("/v1/notebooks/blobs/{}/content", b_orig.id),
+                    "application/octet-stream",
+                    std::mem::take(&mut p.orig_cipher),
+                )
+                .await
+                .is_err()
+                {
+                    let _ = authed_request_typed::<serde_json::Value>(
+                        store,
+                        "DELETE",
+                        &format!("/v1/notebooks/blobs/{}", b_orig.id),
+                        None,
+                    )
+                    .await;
+                    failed_count += 1;
+                    continue;
+                }
+                // Thumbnail upload is best-effort; if it fails, omit thumb_blob_id
+                // so readers fall back cleanly to the uploaded original blob.
+                let thumb_ok = match authed_request_typed::<NotebookBlobDto>(
+                    store,
+                    "POST",
+                    &format!("/v1/notebooks/{note_id}/blobs"),
+                    Some(json!(CreateNotebookBlobRequest {
+                        id: Some(p.thumb_blob_id),
+                        kind: "thumbnail".into(),
+                        size_bytes: p.thumb_cipher.len() as i64,
+                        sha256_hex: p.thumb_sha256_hex.clone(),
+                        width: Some(p.thumb_width as i32),
+                        height: Some(p.thumb_height as i32),
+                        nonce_b64: p.thumb_nonce_b64.clone(),
+                    })),
+                )
+                .await
+                {
+                    Ok(b_thumb) => {
+                        if put_authed_bytes_with_refresh(
+                            store,
+                            &format!("/v1/notebooks/blobs/{}/content", b_thumb.id),
+                            "application/octet-stream",
+                            std::mem::take(&mut p.thumb_cipher),
+                        )
+                        .await
+                        .is_ok()
+                        {
+                            true
+                        } else {
+                            let _ = authed_request_typed::<serde_json::Value>(
+                                store,
+                                "DELETE",
+                                &format!("/v1/notebooks/blobs/{}", b_thumb.id),
+                                None,
+                            )
+                            .await;
+                            false
+                        }
+                    }
+                    Err(_) => false,
+                };
+                if !thumb_ok {
+                    thumb_blob_id = None;
+                }
+            }
+
+            if store.session_generation.get_untracked() != sgen
+                || store.active_workspace_id.get_untracked() != ws_id
+                || !nb.is_unlocked_untracked()
+            {
+                return;
+            }
+            // Store full-res <= 2560px URI in `full_image_uris` and 640px thumb
+            // URI in `decrypted_image_uris` (never pollute full-res cache with thumb!).
+            let thumb_uri: SharedString = p.preview_data_uri.clone().into();
+            let orig_uri: SharedString = p.orig_data_uri.clone().into();
+            nb.full_image_uris
+                .insert(orig_blob_id, orig_uri.clone(), orig_uri.len());
+            nb.decrypted_image_uris
+                .insert(orig_blob_id, thumb_uri.clone(), thumb_uri.len());
+            if let Some(tid) = thumb_blob_id {
+                nb.decrypted_image_uris
+                    .insert(tid, thumb_uri.clone(), thumb_uri.len());
+            }
+            items.push(new_image_item_placeholder(
+                orig_blob_id,
+                thumb_blob_id,
+                std::mem::take(&mut p.orig_nonce_b64),
+                thumb_blob_id.map(|_| std::mem::take(&mut p.thumb_nonce_b64)),
+                std::mem::take(&mut p.dek_b64),
+                std::mem::take(&mut p.caption),
+                p.width,
+                p.height,
+                p.plain_size_bytes,
+                if live {
+                    None
+                } else {
+                    Some(std::mem::take(&mut p.orig_data_uri))
+                },
+            ));
+        }
+
+        if store.session_generation.get_untracked() != sgen
+            || store.active_workspace_id.get_untracked() != ws_id
+            || !nb.is_unlocked_untracked()
+        {
+            return;
+        }
+        if items.is_empty() {
+            nb.sync_status.set(NotebookSyncStatus::Synced);
+            if failed_count > 0 {
+                store.show_toast(store.tr("errUploadFailed"), OpsToastTone::Error);
+            }
+            return;
+        }
+        // Flush any pending Markdown source edits before appending image blocks so
+        // unsynced typing in MarkdownSource mode is never overwritten.
+        if nb.editor_mode.get_untracked() == NotebookEditorMode::MarkdownSource
+            && nb.active_note_id.get_untracked() == Some(note_id)
+        {
+            flush_markdown_source_if_active(store, Some(note_id));
+        }
+        let count = items.len();
+        nb.md_preserved_images.with(|map| {
+            for im in &items {
+                map.insert(im.id.clone(), im.clone());
+                map.insert(im.blob_id.to_string(), im.clone());
+            }
+        });
+        nb.notes.update(|all| {
+            if let Some(n) = all.iter_mut().find(|n| n.id == note_id) {
+                if let Some(NoteBlock::Images {
+                    layout,
+                    items: existing,
+                    ..
+                }) = n.payload.blocks.last_mut()
+                    && existing.len() < 4
+                {
+                    existing.extend(items);
+                    if existing.len() > 1 {
+                        *layout = "cols-2".to_string();
+                    }
+                } else {
+                    let layout = if items.len() > 1 { "cols-2" } else { "single" };
+                    n.payload.blocks.push(NoteBlock::Images {
+                        id: format!("imgb_{}", Uuid::new_v4().simple()),
+                        layout: layout.to_string(),
+                        items,
+                    });
+                }
+                n.updated_at = Utc::now();
+            }
+        });
+        if nb.active_note_id.get_untracked() == Some(note_id) {
+            nb.sync_md_source_draft_for_active();
+        }
+        nb.bump_structure();
+        schedule_note_save(store, note_id);
+        if failed_count > 0 {
+            store.show_toast(store.tr("errUploadFailed"), OpsToastTone::Warning);
+        } else {
+            store.show_toast(
+                store.tr_plural("notebookImageInsertedToast", count as i64, &[]),
+                OpsToastTone::Success,
+            );
+        }
+    });
+}
+
+pub(super) fn resolve_blob_owner_context(
+    store: ClientStore,
+    blob_id: Uuid,
+    kind: &'static str,
+) -> BlobCryptoContext<'static> {
+    let nb = store.notebook;
+    let found = nb.notes.with_untracked(|all| {
+        for n in all {
+            for b in &n.payload.blocks {
+                if let NoteBlock::Images { items, .. } = b
+                    && items
+                        .iter()
+                        .any(|im| im.blob_id == blob_id || im.thumb_blob_id == Some(blob_id))
+                {
+                    return Some((n.workspace_id, n.id));
+                }
+            }
+        }
+        None
+    });
+    let (workspace_id, note_id) = found.unwrap_or_else(|| {
+        (
+            store.active_workspace_id.get_untracked(),
+            nb.active_note_id.get_untracked().unwrap_or_default(),
+        )
+    });
+    BlobCryptoContext {
+        workspace_id,
+        note_id,
+        blob_id,
+        kind,
+    }
+}
+
+pub fn ensure_notebook_image_decrypted(store: ClientStore, item: &NoteImageItem) {
+    let nb = store.notebook;
+    let is_thumb = item.thumb_blob_id.is_some();
+    let target_id = item.thumb_blob_id.unwrap_or(item.blob_id);
+    if nb.decrypted_image_uris.get_untracked(&target_id).is_some() {
+        return;
+    }
+    if let Some(ref inline_uri) = item.local_preview_b64 {
+        let s: SharedString = inline_uri.clone().into();
+        nb.decrypted_image_uris
+            .insert(target_id, s.clone(), s.len());
+        nb.decrypted_image_uris
+            .insert(item.blob_id, s.clone(), s.len());
+        return;
+    }
+    if !has_live_session(store) {
+        return;
+    }
+    // Deduplicate concurrent fetches for the same blob.
+    if !nb.in_flight_image_fetches.with(|s| s.insert(target_id)) {
+        return;
+    }
+    let sgen = store.session_generation.get_untracked();
+    let base = store.api_base_url.get_untracked();
+    let url = format!(
+        "{}/v1/notebooks/blobs/{target_id}/content",
+        base.trim_end_matches('/')
+    );
+    let nonce = item
+        .thumb_nonce_b64
+        .clone()
+        .unwrap_or_else(|| item.nonce_b64.clone());
+    let dek = item.dek_b64.clone();
+    let mime = item.mime.clone();
+    let orig_id = item.blob_id;
+    let bctx = resolve_blob_owner_context(
+        store,
+        target_id,
+        if is_thumb { "thumbnail" } else { "original" },
+    );
+    let owner_note_id = bctx.note_id;
+
+    spawn_app(async move {
+        let fetched = fetch_authed_bytes_bounded_with_refresh(
+            store,
+            &base,
+            url,
+            HttpCache::NoStore,
+            MAX_NOTEBOOK_IMAGE_BYTES,
+        )
+        .await;
+        let decrypted = match fetched {
+            Ok(body)
+                if store.session_generation.get_untracked() == sgen
+                    && nb.is_unlocked_untracked() =>
+            {
+                run_cpu_task(move || {
+                    let plain =
+                        notebook_crypto::decrypt_blob_bytes(&body, &nonce, &dek, &bctx).ok()?;
+                    Some(media::bytes_to_data_uri(&mime, &plain))
+                })
+                .await
+            }
+            _ => None,
+        };
+        nb.in_flight_image_fetches.with(|s| {
+            s.remove(&target_id);
+        });
+        let note_still_readable = owner_note_id.is_nil()
+            || nb
+                .find_any_note(owner_note_id)
+                .is_some_and(|n| !n.is_locked_hidden());
+        if let Some(uri_str) = decrypted
+            && store.session_generation.get_untracked() == sgen
+            && nb.is_unlocked_untracked()
+            && note_still_readable
+        {
+            let uri: SharedString = uri_str.into();
+            nb.decrypted_image_uris
+                .insert(target_id, uri.clone(), uri.len());
+            nb.decrypted_image_uris
+                .insert(orig_id, uri.clone(), uri.len());
+        }
+    });
+}
+
+/// Decrypts the full-resolution encrypted blob (`<= 2560px`) on demand when
+/// opening the E2EE Image Lightbox, keeping thumbnail previews lightweight.
+pub fn ensure_notebook_image_full_decrypted(store: ClientStore, item: &NoteImageItem) {
+    let nb = store.notebook;
+    let orig_id = item.blob_id;
+    if nb.full_image_uris.get_untracked(&orig_id).is_some() {
+        return;
+    }
+    if let Some(ref inline_uri) = item.local_preview_b64 {
+        let s: SharedString = inline_uri.clone().into();
+        nb.full_image_uris.insert(orig_id, s.clone(), s.len());
+        nb.decrypted_image_uris.insert(orig_id, s.clone(), s.len());
+        return;
+    }
+    if !has_live_session(store) {
+        return;
+    }
+    if !nb.in_flight_image_fetches.with(|s| s.insert(orig_id)) {
+        return;
+    }
+    let sgen = store.session_generation.get_untracked();
+    let base = store.api_base_url.get_untracked();
+    let url = format!(
+        "{}/v1/notebooks/blobs/{orig_id}/content",
+        base.trim_end_matches('/')
+    );
+    let nonce = item.nonce_b64.clone();
+    let dek = item.dek_b64.clone();
+    let mime = item.mime.clone();
+    let bctx = resolve_blob_owner_context(store, orig_id, "original");
+    let owner_note_id = bctx.note_id;
+
+    spawn_app(async move {
+        let fetched = fetch_authed_bytes_bounded_with_refresh(
+            store,
+            &base,
+            url,
+            HttpCache::NoStore,
+            MAX_NOTEBOOK_IMAGE_BYTES,
+        )
+        .await;
+        let decrypted = match fetched {
+            Ok(body)
+                if store.session_generation.get_untracked() == sgen
+                    && nb.is_unlocked_untracked() =>
+            {
+                run_cpu_task(move || {
+                    let plain =
+                        notebook_crypto::decrypt_blob_bytes(&body, &nonce, &dek, &bctx).ok()?;
+                    Some(media::bytes_to_data_uri(&mime, &plain))
+                })
+                .await
+            }
+            _ => None,
+        };
+        nb.in_flight_image_fetches.with(|s| {
+            s.remove(&orig_id);
+        });
+        let note_still_readable = owner_note_id.is_nil()
+            || nb
+                .find_any_note(owner_note_id)
+                .is_some_and(|n| !n.is_locked_hidden());
+        if let Some(uri_str) = decrypted
+            && store.session_generation.get_untracked() == sgen
+            && nb.is_unlocked_untracked()
+            && note_still_readable
+        {
+            let uri: SharedString = uri_str.into();
+            nb.full_image_uris.insert(orig_id, uri.clone(), uri.len());
+            nb.decrypted_image_uris
+                .insert(orig_id, uri.clone(), uri.len());
+        }
+    });
+}
+
+pub fn open_notebook_image_lightbox(store: ClientStore, items: &[NoteImageItem], index: usize) {
+    if items.is_empty() {
+        return;
+    }
+    let idx = index.min(items.len() - 1);
+    ensure_notebook_image_full_decrypted(store, &items[idx]);
+    if idx > 0 {
+        ensure_notebook_image_full_decrypted(store, &items[idx - 1]);
+    }
+    if idx + 1 < items.len() {
+        ensure_notebook_image_full_decrypted(store, &items[idx + 1]);
+    }
+    store
+        .overlay
+        .set(Some(crate::state::ActiveOverlay::NotebookImageLightbox {
+            items: items.to_vec(),
+            index: idx,
+        }));
+}
+
+/// Toggles an image gallery block between 2-column grid (`cols-2`) and single
+/// full-width display (`single`).
+pub fn toggle_image_block_layout(store: ClientStore, note_id: Uuid, block_id: &str) {
+    let nb = store.notebook;
+    let bid = block_id.to_string();
+    let mut changed = false;
+    nb.notes.update(|all| {
+        if let Some(n) = all.iter_mut().find(|n| n.id == note_id && !n.is_trashed()) {
+            for b in &mut n.payload.blocks {
+                if let NoteBlock::Images { id, layout, .. } = b
+                    && *id == bid
+                {
+                    *layout = if layout == "cols-2" {
+                        "single".to_string()
+                    } else {
+                        "cols-2".to_string()
+                    };
+                    n.updated_at = Utc::now();
+                    changed = true;
+                }
+            }
+        }
+    });
+    if changed {
+        nb.bump_structure();
+        schedule_note_save(store, note_id);
+    }
+}
+
+/// Removes a single encrypted image item from an `Images` block (dropping the
+/// whole block if no images remain), purges RAM caches, and deletes unreferenced
+/// ciphertext blobs on the server so deleted images never leak storage.
+pub fn remove_image_from_block(store: ClientStore, note_id: Uuid, block_id: &str, image_id: &str) {
+    let nb = store.notebook;
+    let bid = block_id.to_string();
+    let iid = image_id.to_string();
+    let mut removed_item: Option<NoteImageItem> = None;
+    let mut still_referenced_blobs = std::collections::HashSet::new();
+    nb.notes.update(|all| {
+        if let Some(n) = all.iter_mut().find(|n| n.id == note_id && !n.is_trashed()) {
+            for b in &mut n.payload.blocks {
+                if let NoteBlock::Images { id, items, .. } = b
+                    && *id == bid
+                    && let Some(pos) = items.iter().position(|im| im.id == iid)
+                {
+                    removed_item = Some(items.remove(pos));
+                    n.updated_at = Utc::now();
+                }
+            }
+            n.payload
+                .blocks
+                .retain(|b| !matches!(b, NoteBlock::Images { items, .. } if items.is_empty()));
+            for b in &n.payload.blocks {
+                if let NoteBlock::Images { items, .. } = b {
+                    for im in items {
+                        still_referenced_blobs.insert(im.blob_id);
+                        if let Some(tid) = im.thumb_blob_id {
+                            still_referenced_blobs.insert(tid);
+                        }
+                    }
+                }
+            }
+        }
+    });
+    if let Some(im) = removed_item {
+        nb.md_preserved_images.with(|map| {
+            map.remove(&im.id);
+            if !still_referenced_blobs.contains(&im.blob_id) {
+                map.remove(&im.blob_id.to_string());
+            }
+        });
+        let mut to_delete_remote = Vec::new();
+        if !still_referenced_blobs.contains(&im.blob_id) {
+            nb.decrypted_image_uris
+                .retain_with(|k, _| *k != im.blob_id, |_| {});
+            nb.full_image_uris
+                .retain_with(|k, _| *k != im.blob_id, |_| {});
+            to_delete_remote.push(im.blob_id);
+        }
+        if let Some(tid) = im.thumb_blob_id
+            && !still_referenced_blobs.contains(&tid)
+        {
+            nb.decrypted_image_uris
+                .retain_with(|k, _| *k != tid, |_| {});
+            to_delete_remote.push(tid);
+        }
+        if !to_delete_remote.is_empty() && store.live_mode.get_untracked() {
+            // Defer remote blob deletion until the note PATCH succeeds so a failed
+            // save or 409 conflict never orphans server-side image references (H4).
+            nb.pending_blob_deletes.with(|map| {
+                let entry = map.entry(note_id).or_default();
+                for bid in to_delete_remote {
+                    if !entry.contains(&bid) {
+                        entry.push(bid);
+                    }
+                }
+            });
+        }
+        nb.bump_structure();
+        schedule_note_save(store, note_id);
+        store.show_toast(store.tr("notebookImageDeletedToast"), OpsToastTone::Info);
+    }
+}
+
+/// Finds `(note_id, block_id)` owning an encrypted image `image_id` inside the
+/// active unlocked note (used by the full-screen Lightbox Obsidian menu).
+pub fn find_owner_for_image(store: ClientStore, image_id: &str) -> Option<(Uuid, String)> {
+    let nb = store.notebook;
+    let active = nb.active_note_id.get_untracked()?;
+    let note = nb.find_active_note(active)?;
+    if note.is_locked_hidden() {
+        return None;
+    }
+    for b in &note.payload.blocks {
+        if let NoteBlock::Images { id, items, .. } = b
+            && items.iter().any(|im| im.id == image_id)
+        {
+            return Some((note.id, id.clone()));
+        }
+    }
+    None
+}
+
+/// Decodes the full-resolution decrypted PNG off the UI thread (fetching &
+/// decrypting the full-res original blob on demand if not yet cached) and saves
+/// it via the platform download / Photos library bridge.
+pub fn save_notebook_image_to_device(store: ClientStore, item: NoteImageItem) {
+    let nb = store.notebook;
+    let sgen = store.session_generation.get_untracked();
+    let clean_stem: String = item
+        .caption
+        .chars()
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let stem = clean_stem.trim();
+    let filename = if stem.is_empty() {
+        format!("oarchat-image-{}.png", &item.id[..item.id.len().min(8)])
+    } else if stem.to_ascii_lowercase().ends_with(".png") {
+        stem.to_string()
+    } else {
+        format!("{stem}.png")
+    };
+    let mime = item.mime.clone();
+    let fid = item.blob_id;
+    let cached_full = nb
+        .full_image_uris
+        .get_untracked(&item.blob_id)
+        .or_else(|| item.local_preview_b64.clone().map(SharedString::from));
+    let bctx = resolve_blob_owner_context(store, item.blob_id, "original");
+    let base = store.api_base_url.get_untracked();
+    let live = has_live_session(store);
+
+    spawn_app(async move {
+        let bytes: Option<Vec<u8>> = if let Some(uri_str) = cached_full {
+            let owned = uri_str.to_string();
+            run_cpu_task(move || {
+                let (_, b64) = owned.split_once("base64,")?;
+                use base64::Engine as _;
+                base64::engine::general_purpose::STANDARD
+                    .decode(b64.trim())
+                    .ok()
+            })
+            .await
+        } else if live {
+            let url = format!(
+                "{}/v1/notebooks/blobs/{fid}/content",
+                base.trim_end_matches('/')
+            );
+            match fetch_authed_bytes_bounded_with_refresh(
+                store,
+                &base,
+                url,
+                HttpCache::NoStore,
+                MAX_NOTEBOOK_IMAGE_BYTES,
+            )
+            .await
+            {
+                Ok(body)
+                    if store.session_generation.get_untracked() == sgen
+                        && nb.is_unlocked_untracked() =>
+                {
+                    let nonce = item.nonce_b64.clone();
+                    let dek = item.dek_b64.clone();
+                    let mime_c = mime.clone();
+                    let dec = run_cpu_task(move || {
+                        let plain =
+                            notebook_crypto::decrypt_blob_bytes(&body, &nonce, &dek, &bctx).ok()?;
+                        let uri = media::bytes_to_data_uri(&mime_c, &plain);
+                        Some((plain, uri))
+                    })
+                    .await;
+                    if let Some((plain, uri_str)) = dec {
+                        let uri: SharedString = uri_str.into();
+                        nb.full_image_uris.insert(fid, uri.clone(), uri.len());
+                        Some(plain)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if store.session_generation.get_untracked() != sgen {
+            return;
+        }
+        let Some(bytes) = bytes else {
+            store.show_toast(store.tr("downloadFailed"), OpsToastTone::Error);
+            return;
+        };
+        let saved =
+            crate::live_api_ext::save_downloaded_bytes(store, filename, fid, &mime, bytes).await;
+        if saved {
+            store.show_toast(
+                store.tr("notebookCtxSavedImageToast"),
+                OpsToastTone::Success,
+            );
+        }
+    });
+}

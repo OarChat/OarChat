@@ -1664,6 +1664,190 @@ mod web_avatar {
         }
         Some(out)
     }
+
+    async fn downscale_and_encode_png_cooperative(
+        raw: &[u8],
+        src_w: u32,
+        src_h: u32,
+        dst_w: u32,
+        dst_h: u32,
+        perf: &Option<web_sys::Performance>,
+        t0: &mut f64,
+    ) -> Option<Vec<u8>> {
+        use std::io::Write as _;
+        let (sw, sh, dw, dh) = (src_w as usize, src_h as usize, dst_w as usize, dst_h as usize);
+        if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+            return None;
+        }
+        let mut out = Vec::with_capacity((dw * dh * 2).min(4 * 1024 * 1024));
+        {
+            let mut enc = png::Encoder::new(&mut out, dst_w, dst_h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.set_compression(png::Compression::Fast);
+            let mut writer = enc.write_header().ok()?;
+            let mut stream = writer.stream_writer().ok()?;
+            if sw == dw && sh == dh {
+                let row_bytes = dw * 4;
+                for y in 0..dh {
+                    stream
+                        .write_all(&raw[y * row_bytes..(y + 1) * row_bytes])
+                        .ok()?;
+                    if y % 8 == 7 {
+                        yield_if_over_budget(perf, t0).await;
+                    }
+                }
+            } else {
+                let mut row_buf = vec![0u8; dw * 4];
+                for dy in 0..dh {
+                    let y0 = (dy * sh) / dh;
+                    let y1 = (((dy + 1) * sh) / dh).max(y0 + 1).min(sh);
+                    for dx in 0..dw {
+                        let x0 = (dx * sw) / dw;
+                        let x1 = (((dx + 1) * sw) / dw).max(x0 + 1).min(sw);
+                        let mut acc = [0u64; 4];
+                        let mut cnt = 0u64;
+                        for sy in y0..y1 {
+                            let row_off = sy * sw * 4;
+                            for sx in x0..x1 {
+                                let p = row_off + sx * 4;
+                                acc[0] += raw[p] as u64;
+                                acc[1] += raw[p + 1] as u64;
+                                acc[2] += raw[p + 2] as u64;
+                                acc[3] += raw[p + 3] as u64;
+                                cnt += 1;
+                            }
+                        }
+                        let half = cnt / 2;
+                        let d = dx * 4;
+                        row_buf[d] = ((acc[0] + half) / cnt) as u8;
+                        row_buf[d + 1] = ((acc[1] + half) / cnt) as u8;
+                        row_buf[d + 2] = ((acc[2] + half) / cnt) as u8;
+                        row_buf[d + 3] = ((acc[3] + half) / cnt) as u8;
+                    }
+                    stream.write_all(&row_buf).ok()?;
+                    if dy % 8 == 7 {
+                        yield_if_over_budget(perf, t0).await;
+                    }
+                }
+            }
+            stream.finish().ok()?;
+        }
+        Some(out)
+    }
+
+    pub(super) async fn transcode_notebook_image_web_canvas(
+        bytes: &[u8],
+        max_orig_edge: u32,
+        max_thumb_edge: u32,
+    ) -> Option<(Vec<u8>, u32, u32, Vec<u8>, u32, u32)> {
+        let win = web_sys::window()?;
+        let doc = win.document()?;
+        let mime = detect_mime_from_magic_bytes(bytes).unwrap_or("application/octet-stream");
+        let blob = make_blob(bytes, mime)?;
+        // Browser `createImageBitmap` decodes & applies EXIF orientation off the main thread.
+        let bitmap_promise = win.create_image_bitmap_with_blob(&blob).ok()?;
+        let bitmap = BitmapGuard(
+            await_js_promise(bitmap_promise)
+                .await
+                .ok()?
+                .dyn_into::<web_sys::ImageBitmap>()
+                .ok()?,
+        );
+        let (iw, ih) = (bitmap.0.width(), bitmap.0.height());
+        check_bounds(iw, ih)?;
+
+        let (ow, oh) = compute_retina_thumbnail_dims(iw, ih, max_orig_edge);
+        let render_png = async |w: u32, h: u32| -> Option<Vec<u8>> {
+            let canvas = doc
+                .create_element("canvas")
+                .ok()?
+                .dyn_into::<web_sys::HtmlCanvasElement>()
+                .ok()?;
+            canvas.set_width(w);
+            canvas.set_height(h);
+            let ctx = canvas
+                .get_context("2d")
+                .ok()??
+                .dyn_into::<web_sys::CanvasRenderingContext2d>()
+                .ok()?;
+            ctx.draw_image_with_image_bitmap_and_dw_and_dh(
+                &bitmap.0, 0.0, 0.0, w as f64, h as f64,
+            )
+            .ok()?;
+            // `canvas.toBlob("image/png")` encodes off the main thread and strips 100% of EXIF/GPS.
+            canvas_to_png_bytes(&canvas).await
+        };
+
+        let orig_png = render_png(ow, oh).await?;
+        let (tw, th) = compute_retina_thumbnail_dims(ow, oh, max_thumb_edge);
+        let (thumb_png, actual_tw, actual_th) = if tw < ow || th < oh {
+            match render_png(tw, th).await {
+                Some(tb) => (tb, tw, th),
+                None => (orig_png.clone(), ow, oh),
+            }
+        } else {
+            (orig_png.clone(), ow, oh)
+        };
+        Some((orig_png, ow, oh, thumb_png, actual_tw, actual_th))
+    }
+
+    pub(super) async fn transcode_notebook_image_cooperative(
+        bytes: &[u8],
+        max_orig_edge: u32,
+        max_thumb_edge: u32,
+    ) -> Option<(Vec<u8>, u32, u32, Vec<u8>, u32, u32)> {
+        let perf = web_sys::window().and_then(|w| w.performance());
+        nsh_core::prelude::next_frame().await;
+        let mut t0 = perf.as_ref().map_or(0.0, |p| p.now());
+        let (w, h, raw) = if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+            decode_png_rgba_cooperative(bytes, &perf, &mut t0).await?
+        } else {
+            check_wasm_sync_fallback_bounds(bytes)?;
+            let (dw, dh, drgba) = decode_avatar_rgba(bytes)?;
+            if dw > WASM_SYNC_FALLBACK_MAX_DIM
+                || dh > WASM_SYNC_FALLBACK_MAX_DIM
+                || (dw as usize).saturating_mul(dh as usize) > WASM_SYNC_FALLBACK_MAX_PX
+            {
+                return None;
+            }
+            (dw, dh, drgba)
+        };
+        yield_if_over_budget(&perf, &mut t0).await;
+
+        let (ow, oh) = compute_retina_thumbnail_dims(w, h, max_orig_edge);
+        let orig_png =
+            downscale_and_encode_png_cooperative(&raw, w, h, ow, oh, &perf, &mut t0).await?;
+        let (tw, th) = compute_retina_thumbnail_dims(ow, oh, max_thumb_edge);
+        let (thumb_png, actual_tw, actual_th) = if tw < ow || th < oh {
+            match downscale_and_encode_png_cooperative(&raw, w, h, tw, th, &perf, &mut t0).await {
+                Some(tb) => (tb, tw, th),
+                None => (orig_png.clone(), ow, oh),
+            }
+        } else {
+            (orig_png.clone(), ow, oh)
+        };
+        Some((orig_png, ow, oh, thumb_png, actual_tw, actual_th))
+    }
+}
+
+/// Decodes, EXIF-orients/strips, downscales, and re-encodes a notebook image
+/// (original `<= max_orig_edge` + thumbnail `<= max_thumb_edge`) on WebAssembly
+/// without blocking the main thread: uses async off-main-thread browser
+/// `createImageBitmap` + `canvas.toBlob("image/png")` first, falling back to
+/// row-sliced `<= 3.5ms` cooperative PNG transcoding.
+#[cfg(target_arch = "wasm32")]
+pub async fn transcode_notebook_image_web_async(
+    bytes: &[u8],
+    max_orig_edge: u32,
+    max_thumb_edge: u32,
+) -> Option<(Vec<u8>, u32, u32, Vec<u8>, u32, u32)> {
+    if let Some(res) =
+        web_avatar::transcode_notebook_image_web_canvas(bytes, max_orig_edge, max_thumb_edge).await
+    {
+        return Some(res);
+    }
+    web_avatar::transcode_notebook_image_cooperative(bytes, max_orig_edge, max_thumb_edge).await
 }
 
 #[cfg(test)]

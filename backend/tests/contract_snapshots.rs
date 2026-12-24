@@ -12,6 +12,11 @@ use oarchat_protocol::imports::{
     ImportMemberPreviewDto, ImportPreviewResponse, ImportReportResponse, ImportSkippedItemDto,
     ImportTeamPreviewDto, PreviewImportRequest, StartImportRequest, WorkspaceImportsResponse,
 };
+use oarchat_protocol::notebook::{
+    NotebookBlobDto, NotebookCardDto, NotebookChannelMemberKeysResponse, NotebookFolderDto,
+    NotebookListResponse, NotebookMemberKeyDto, NotebookNoteDto, NotebookNoteEnvelopeDto,
+    NotebookVaultDto,
+};
 use oarchat_server::billing::{
     BillingOfferDto, BillingPortalResponse, BillingSubscriptionDto, BillingUsageDto,
     CreateBillingCheckoutResponse, WorkspaceBillingDto, entitlements_for_plan,
@@ -223,6 +228,28 @@ fn websocket_protocol_contracts_roundtrip_and_match_snapshot() {
             user_id: user2,
             user_name: "Bob".to_string(),
         },
+        WsServerEvent::NotebookVaultUpdated {
+            target_user_id: user1,
+            vault_version: 2,
+        },
+        WsServerEvent::NotebookFoldersUpdated {
+            workspace_id: workspace,
+            target_user_id: user1,
+        },
+        WsServerEvent::NotebookNoteUpserted {
+            workspace_id: workspace,
+            channel_id: Some(channel),
+            target_user_id: None,
+            note_id: msg_id,
+            version: 3,
+            updated_at: ts,
+        },
+        WsServerEvent::NotebookNoteDeleted {
+            workspace_id: workspace,
+            channel_id: None,
+            target_user_id: Some(user1),
+            note_id: msg_id,
+        },
         WsServerEvent::Pong,
         WsServerEvent::Error {
             code: "rate_limited".to_string(),
@@ -265,6 +292,7 @@ fn websocket_protocol_contracts_roundtrip_and_match_snapshot() {
                 mention_all: false,
                 reply_to_message_id: None,
                 meeting: None,
+                notebook_card: None,
             },
         },
         WsClientMessage::TypingStart {
@@ -932,7 +960,112 @@ fn http_rest_dto_contracts_match_snapshot() {
         }],
     };
 
+    let notebook_vault = NotebookVaultDto {
+        user_id: user1,
+        kdf_algorithm: "argon2id-v1".to_string(),
+        kdf_salt_b64: "AAAAAAAAAAAAAAAAAAAAAA==".to_string(),
+        kdf_mem_kib: 65536,
+        kdf_iters: 3,
+        kdf_parallelism: 1,
+        wrapped_master_key_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            .to_string(),
+        wrapped_master_key_nonce_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string(),
+        recovery_wrapped_master_key_b64: None,
+        recovery_wrapped_master_key_nonce_b64: None,
+        has_recovery_code: false,
+        x25519_public_key_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_string(),
+        wrapped_x25519_private_key_b64:
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string(),
+        wrapped_x25519_private_key_nonce_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string(),
+        key_fingerprint: "8F2A · 1C9E · 4B7D · A03F".to_string(),
+        vault_version: 1,
+        updated_at: ts,
+    };
+    let notebook_list = NotebookListResponse {
+        notes: vec![NotebookNoteDto {
+            id: msg_id,
+            workspace_id: workspace,
+            owner_id: user1,
+            scope: "channel".to_string(),
+            channel_id: Some(channel),
+            archived_channel_id: None,
+            folder_id: Some(file_id),
+            is_pinned: true,
+            is_starred: true,
+            is_locked: false,
+            key_epoch: 1,
+            cipher_alg: "xchacha20poly1305-v1".to_string(),
+            ciphertext_b64: "Y2lwaGVydGV4dA==".to_string(),
+            ciphertext_nonce_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string(),
+            content_size_bytes: 16,
+            version: 1,
+            trashed_at: None,
+            created_at: ts,
+            updated_at: ts,
+            envelope: Some(NotebookNoteEnvelopeDto {
+                recipient_user_id: user1,
+                ephemeral_public_key_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+                    .to_string(),
+                wrapped_dek_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                    .to_string(),
+                wrapped_dek_nonce_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string(),
+                key_epoch: 1,
+            }),
+            member_count: 3,
+        }],
+        sync_version: 1,
+        folders: vec![NotebookFolderDto {
+            id: file_id,
+            workspace_id: workspace,
+            owner_id: user1,
+            parent_folder_id: None,
+            sort_order: 0,
+            cipher_alg: "xchacha20poly1305-v1".to_string(),
+            ciphertext_b64: "Zm9sZGVyX2NpcGhlcnRleHQ=".to_string(),
+            ciphertext_nonce_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string(),
+            version: 1,
+            created_at: ts,
+            updated_at: ts,
+        }],
+        has_more: Some(true),
+        deleted_note_ids: vec![msg_id],
+    };
+    let notebook_member_keys = NotebookChannelMemberKeysResponse {
+        channel_id: channel,
+        members: vec![NotebookMemberKeyDto {
+            user_id: user1,
+            display_name: "Alice".to_string(),
+            x25519_public_key_b64: "CQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_string(),
+            key_fingerprint: "8F2A · 1C9E · 4B7D · A03F".to_string(),
+        }],
+    };
+    let notebook_blob = NotebookBlobDto {
+        id: file_id,
+        note_id: msg_id,
+        workspace_id: workspace,
+        kind: "original".to_string(),
+        size_bytes: 131_072,
+        sha256_hex: "a".repeat(64),
+        width: Some(1280),
+        height: Some(720),
+        nonce_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string(),
+        upload_url: format!("/v1/notebooks/blobs/{file_id}/content"),
+        uploaded_at: Some(ts),
+        created_at: ts,
+    };
+    let notebook_card = NotebookCardDto {
+        note_id: msg_id,
+        workspace_id: workspace,
+        scope: "channel".to_string(),
+        key_epoch: 1,
+    };
+
     let snapshot = json!({
+        "notebook_vault": notebook_vault,
+        "notebook_list": notebook_list,
+        "notebook_member_keys": notebook_member_keys,
+        "notebook_blob": notebook_blob,
+        "notebook_card": notebook_card,
         "auth_response": auth_response,
         "refresh_token_response": refresh_token_response,
         "password_change_code_response": password_change_code_response,

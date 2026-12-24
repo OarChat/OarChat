@@ -763,6 +763,7 @@ pub fn oarchat_modal_sheet(
             selected: false,
             danger: a.danger,
             muted: false,
+            disabled: false,
             on_press: Box::new(move || cb(aid.clone())),
         };
         cur_group.push(row);

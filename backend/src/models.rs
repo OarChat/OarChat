@@ -27,16 +27,17 @@ fwd! {
     fn push_fields(obj: &Map<String, Value>, keys: &[&str], out: &mut Vec<String>) => for &k in keys { if let Some(s) = obj.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) { out.push(s.to_string()); } };
 }
 
-pub fn normalize_body_full_with_limits(
+pub fn normalize_body_full_with_limits_and_card(
     t: &str,
     att: &[AttachmentRequest],
     blk: Option<&[Value]>,
+    has_notebook_card: bool,
     mc: usize,
     ma: usize,
 ) -> ApiResult<Value> {
     let (text, blocks) = (t.trim(), blk.unwrap_or(&[]));
     req!(
-        !text.is_empty() || !att.is_empty() || !blocks.is_empty(),
+        !text.is_empty() || !att.is_empty() || !blocks.is_empty() || has_notebook_card,
         "message_empty",
         "消息不能为空"
     );
@@ -93,6 +94,26 @@ pub fn normalize_body_full_with_limits(
         refresh_message_search_text(&mut body);
     }
     Ok(body)
+}
+
+pub fn normalize_body_full_with_limits(
+    t: &str,
+    att: &[AttachmentRequest],
+    blk: Option<&[Value]>,
+    mc: usize,
+    ma: usize,
+) -> ApiResult<Value> {
+    normalize_body_full_with_limits_and_card(t, att, blk, false, mc, ma)
+}
+
+/// Attaches an ID-only E2EE notebook reference card onto `messages.body`.
+/// Deliberately NEVER adds any title or plaintext into `search_text`.
+pub fn attach_notebook_card(body: &mut Value, card: &oarchat_protocol::NotebookCardDto) {
+    if let Some(m) = body.as_object_mut()
+        && let Ok(v) = serde_json::to_value(card)
+    {
+        m.insert("notebook_card".into(), v);
+    }
 }
 
 fn detect_meeting_provider(host: &str) -> &'static str {

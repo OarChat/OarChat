@@ -550,7 +550,7 @@ async fn build_dry_run_preview(
         }
         let storage_limit = eff.storage_quota_bytes;
         let used_bytes: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(SUM(size), 0)::bigint FROM files WHERE workspace_id = $1 AND uploaded_at IS NOT NULL",
+            "SELECT ((SELECT COALESCE(SUM(size), 0)::bigint FROM files WHERE workspace_id = $1 AND uploaded_at IS NOT NULL) + (SELECT COALESCE(SUM(size_bytes), 0)::bigint FROM notebook_blobs WHERE workspace_id = $1 AND uploaded_at IS NOT NULL))::bigint",
         )
         .bind(workspace_id)
         .fetch_one(pool)
@@ -632,7 +632,7 @@ async fn check_staging_quota_inner(
     )
     .storage_quota_bytes;
     let committed_bytes: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(size), 0)::bigint FROM files WHERE workspace_id = $1 AND uploaded_at IS NOT NULL",
+        "SELECT ((SELECT COALESCE(SUM(size), 0)::bigint FROM files WHERE workspace_id = $1 AND uploaded_at IS NOT NULL) + (SELECT COALESCE(SUM(size_bytes), 0)::bigint FROM notebook_blobs WHERE workspace_id = $1 AND uploaded_at IS NOT NULL))::bigint",
     )
     .bind(workspace_id)
     .fetch_one(&mut *conn)

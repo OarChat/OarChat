@@ -230,7 +230,7 @@ mod tests {
         let en = catalog(Locale::En);
         assert_eq!(zh_unique.len(), zh.len());
         assert_eq!(en_unique.len(), en.len());
-        assert_eq!(zh.len(), 2672, "expected 2,672 symmetrical zh-CN keys");
+        assert_eq!(zh.len(), 3028, "expected 3,028 symmetrical zh-CN keys");
         assert_eq!(
             zh.len(),
             en.len(),
@@ -258,6 +258,22 @@ mod tests {
         assert_eq!(
             t_plural(Locale::En, "settingsWorkspaceOverviewMembers", 12, &[]),
             "12 members"
+        );
+        assert_eq!(
+            t_plural(Locale::En, "notebookE2eeChannelBadge", 1, &[]),
+            "E2EE · 1 key"
+        );
+        assert_eq!(
+            t_plural(Locale::En, "notebookE2eeChannelBadge", 3, &[]),
+            "E2EE · 3 keys"
+        );
+        assert!(
+            t_plural(Locale::En, "notebookFolderDeleteBody", 1, &[])
+                .contains("Its 1 encrypted note stays")
+        );
+        assert!(
+            t_plural(Locale::En, "notebookFolderDeleteBody", 4, &[])
+                .contains("Its 4 encrypted notes stay")
         );
         assert_eq!(
             t_plural(Locale::ZhCn, "settingsWorkspaceOverviewMembers", 12, &[]),

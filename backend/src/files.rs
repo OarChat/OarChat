@@ -173,6 +173,7 @@ fns! {
     fn loc_from_row(r: &PgRow) -> FileStorageLocation => FileStorageLocation { backend: r.try_get("storage_backend").ok().flatten(), endpoint: r.try_get("storage_endpoint").ok().flatten(), bucket: r.try_get("storage_bucket").ok().flatten() };
     pub(crate) fn file_from_row(row: &PgRow) -> StoredFile => from_row!(row => StoredFile { id, workspace_id, uploader_id, object_key, name, mime, size, checksum, uploaded_at, presign_expires_at, upload_started_at, upload_lease; superseded_object_key = None, storage_location = loc_from_row(row) });
     fn parse_upload_spool_ids(name: &str) -> Option<(Uuid, Uuid)> => name.strip_prefix("upload-spool-")?.strip_suffix(".tmp").filter(|s| s.len() == 73 && s.as_bytes()[36] == b'-').and_then(|s| Some((Uuid::parse_str(&s[..36]).ok()?, Uuid::parse_str(&s[37..]).ok()?)));
+    fn parse_nb_blob_spool_ids(name: &str) -> Option<(Uuid, Uuid)> => name.strip_prefix("nb-blob-spool-")?.strip_suffix(".tmp").filter(|s| s.len() == 73 && s.as_bytes()[36] == b'-').and_then(|s| Some((Uuid::parse_str(&s[..36]).ok()?, Uuid::parse_str(&s[37..]).ok()?)));
     fn img_limits(alloc_mb: u64) -> image::Limits => { let mut l = image::Limits::default(); l.max_image_width = Some(12_000); l.max_image_height = Some(12_000); l.max_alloc = Some(alloc_mb * 1024 * 1024); l };
     fn escape_like(s: &str) -> String => s.chars().fold(String::with_capacity(s.len()), |mut o, c| { if matches!(c, '\\' | '%' | '_') { o.push('\\'); } o.push(c); o });
     pub fn analyze_raster_image_and_thumbnail(bytes: &[u8], max_dim: u32) -> Option<RasterImageAnalysis> => { let dec = decode_oriented_raster(bytes)?; let m = meta_from_decoded(&dec)?; Some(RasterImageAnalysis { width: m.width, height: m.height, thumbhash: m.thumbhash, thumbnail_bytes: resize_and_encode_webp(dec, max_dim)?, thumbnail_mime: "image/webp" }) };
@@ -325,10 +326,22 @@ afns! {
     async fn claim_stale_upload_rows(p: &PgPool) -> Result<Vec<PgRow>, sqlx::Error> => qa!(p, "WITH expired AS (SELECT id, object_key, storage_backend, storage_endpoint, storage_bucket FROM files WHERE uploaded_at IS NULL AND ((upload_started_at IS NOT NULL AND upload_started_at <= now() - interval '5 minutes') OR (upload_started_at IS NULL AND upload_lease IS NOT NULL AND presign_expires_at <= now())) ORDER BY COALESCE(upload_started_at, presign_expires_at) ASC LIMIT 200 FOR UPDATE SKIP LOCKED) UPDATE files f SET upload_started_at = NULL, upload_lease = NULL, needs_upload_reconcile = false FROM expired e WHERE f.id = e.id RETURNING f.id, e.object_key, e.storage_backend, e.storage_endpoint, e.storage_bucket");
     async fn finish_stale_row(p: &PgPool, fid: Uuid, key: &str, ok: bool) -> Result<usize, sqlx::Error> => if ok { let _ = qx!(p, "DELETE FROM files WHERE id = $1 AND uploaded_at IS NULL AND upload_started_at IS NULL AND upload_lease IS NULL AND presign_expires_at <= now()", fid); Ok(1) } else { qx!(p, "UPDATE files SET upload_started_at = now() - interval '6 minutes', upload_lease = NULL WHERE id = $1 AND uploaded_at IS NULL AND upload_started_at IS NULL AND upload_lease IS NULL AND object_key = $2", fid, key).map(|_| 0) };
     async fn purge_expired_unclaimed_presigns(p: &PgPool) -> Result<usize, sqlx::Error> => Ok(qx!(p, "DELETE FROM files WHERE id IN (SELECT id FROM files WHERE uploaded_at IS NULL AND upload_started_at IS NULL AND upload_lease IS NULL AND presign_expires_at <= now() ORDER BY presign_expires_at ASC LIMIT 500 FOR UPDATE SKIP LOCKED)")?.rows_affected() as usize);
+    async fn claim_stale_notebook_blob_rows(p: &PgPool) -> Result<Vec<PgRow>, sqlx::Error> => qa!(p, "WITH expired AS (SELECT id, object_key, storage_backend, storage_endpoint, storage_bucket FROM notebook_blobs WHERE uploaded_at IS NULL AND ((upload_started_at IS NOT NULL AND upload_started_at <= now() - interval '5 minutes') OR (upload_started_at IS NULL AND upload_lease IS NOT NULL AND presign_expires_at <= now())) ORDER BY COALESCE(upload_started_at, presign_expires_at) ASC LIMIT 200 FOR UPDATE SKIP LOCKED) UPDATE notebook_blobs b SET upload_started_at = NULL, upload_lease = NULL FROM expired e WHERE b.id = e.id RETURNING b.id, e.object_key, e.storage_backend, e.storage_endpoint, e.storage_bucket");
+    async fn finish_stale_notebook_blob_row(p: &PgPool, bid: Uuid, key: &str, ok: bool) -> Result<usize, sqlx::Error> => if ok { let _ = qx!(p, "DELETE FROM notebook_blobs WHERE id = $1 AND uploaded_at IS NULL AND upload_started_at IS NULL AND upload_lease IS NULL AND presign_expires_at <= now()", bid); Ok(1) } else { qx!(p, "UPDATE notebook_blobs SET upload_started_at = now() - interval '6 minutes', upload_lease = NULL WHERE id = $1 AND uploaded_at IS NULL AND upload_started_at IS NULL AND upload_lease IS NULL AND object_key = $2", bid, key).map(|_| 0) };
+    async fn purge_expired_unclaimed_notebook_blobs(p: &PgPool) -> Result<usize, sqlx::Error> => Ok(qx!(p, "DELETE FROM notebook_blobs WHERE id IN (SELECT id FROM notebook_blobs WHERE uploaded_at IS NULL AND upload_started_at IS NULL AND upload_lease IS NULL AND presign_expires_at <= now() ORDER BY presign_expires_at ASC LIMIT 500 FOR UPDATE SKIP LOCKED)")?.rows_affected() as usize);
+    async fn purge_expired_notebook_tombstones(p: &PgPool) -> Result<usize, sqlx::Error> => Ok(qx!(p, "DELETE FROM notebook_note_tombstones WHERE id IN (SELECT id FROM notebook_note_tombstones WHERE created_at < now() - interval '90 days' ORDER BY created_at ASC LIMIT 1000 FOR UPDATE SKIP LOCKED)")?.rows_affected() as usize);
     pub async fn all_object_keys(p: &PgPool) -> Res<Vec<String>> => Ok(qa!(p, "SELECT object_key FROM files")?.into_iter().flat_map(|r| { let k: String = r.get(0); [thumbnail_object_key(&k), k] }).collect());
     pub async fn reconcile_uploaded_files(p: &PgPool, st: &dyn Storage) -> Res<usize> => { let mut n = 0; for r in qa!(p, SQL_RECONCILE)? { n += usize::from(reconcile_row(p, st, &r).await?); } Ok(n) };
     pub async fn reconcile_uploaded_files_for_state(state: &AppState) -> Res<usize> => { let mut n = 0; for r in qa!(&state.db, SQL_RECONCILE)? { if let Some(st) = state.try_storage_for_location(&loc_from_row(&r)) { n += usize::from(reconcile_row(&state.db, st.as_ref(), &r).await?); } } Ok(n) };
-    pub async fn cleanup_stale_uploads(p: &PgPool, st: &dyn Storage) -> Res<usize> => { let mut n = 0; for r in claim_stale_upload_rows(p).await? { let (fid, key): (Uuid, String) = (r.get("id"), r.get("object_key")); n += finish_stale_row(p, fid, &key, st.delete(&key).await.is_ok()).await?; } n += purge_expired_unclaimed_presigns(p).await?; Ok(n) };
+    pub async fn cleanup_stale_uploads(p: &PgPool, st: &dyn Storage) -> Res<usize> => {
+        let mut n = 0;
+        for r in claim_stale_upload_rows(p).await? { let (fid, key): (Uuid, String) = (r.get("id"), r.get("object_key")); n += finish_stale_row(p, fid, &key, st.delete(&key).await.is_ok()).await?; }
+        n += purge_expired_unclaimed_presigns(p).await?;
+        for r in claim_stale_notebook_blob_rows(p).await? { let (bid, key): (Uuid, String) = (r.get("id"), r.get("object_key")); n += finish_stale_notebook_blob_row(p, bid, &key, st.delete(&key).await.is_ok()).await?; }
+        n += purge_expired_unclaimed_notebook_blobs(p).await?;
+        let _ = purge_expired_notebook_tombstones(p).await;
+        Ok(n)
+    };
     pub async fn cleanup_stale_uploads_for_state(state: &AppState) -> Res<usize> => {
         let mut n = 0;
         for r in claim_stale_upload_rows(&state.db).await? {
@@ -337,6 +350,13 @@ afns! {
             n += finish_stale_row(&state.db, fid, &key, ok).await?;
         }
         n += purge_expired_unclaimed_presigns(&state.db).await?;
+        for r in claim_stale_notebook_blob_rows(&state.db).await? {
+            let (bid, key): (Uuid, String) = (r.get("id"), r.get("object_key"));
+            let ok = match state.try_storage_for_location(&loc_from_row(&r)) { Some(st) => st.delete(&key).await.is_ok(), None => false };
+            n += finish_stale_notebook_blob_row(&state.db, bid, &key, ok).await?;
+        }
+        n += purge_expired_unclaimed_notebook_blobs(&state.db).await?;
+        let _ = purge_expired_notebook_tombstones(&state.db).await;
         Ok(n)
     };
     pub(crate) async fn enforce_quotas_tx(tx: &mut PgTx<'_>, ws: Uuid, sz: i64, pl: &PlansDomainConfig, gmax: i64, pgb: i64) -> ApiResult<()> => {
@@ -359,7 +379,7 @@ afns! {
             None => crate::billing::effective_workspace_quota_limits("free", "active", pl, None, None, None, None, 0, pgb, gmax),
         };
         let (max_f, quota) = (eff.max_upload_bytes.min(gmax), eff.storage_quota_bytes);
-        let used: i64 = qs1!(&mut **tx, "SELECT COALESCE(SUM(size), 0)::bigint FROM files WHERE workspace_id = $1 AND (uploaded_at IS NOT NULL OR presign_expires_at > now() OR (upload_started_at IS NOT NULL AND upload_started_at > now() - interval '15 minutes'))", ws)?;
+        let used: i64 = qs1!(&mut **tx, "SELECT ((SELECT COALESCE(SUM(size), 0)::bigint FROM files WHERE workspace_id = $1 AND (uploaded_at IS NOT NULL OR presign_expires_at > now() OR (upload_started_at IS NOT NULL AND upload_started_at > now() - interval '15 minutes'))) + (SELECT COALESCE(SUM(size_bytes), 0)::bigint FROM notebook_blobs WHERE workspace_id = $1 AND (uploaded_at IS NOT NULL OR presign_expires_at > now())))::bigint", ws)?;
         err_if! { sz > max_f => ApiError::PayloadTooLarge; used.saturating_add(sz) > quota => bad_err("storage_quota_exceeded", "工作区存储空间（含上传中预留配额）已达上限，请联系管理员扩容"); }
         Ok(())
     };
@@ -568,14 +588,27 @@ afns! {
             let meta = ent.metadata().await.ok();
             let age = meta.as_ref().and_then(|m| m.modified().ok()).and_then(|t| now.duration_since(t).ok()).unwrap_or_default();
             let sp = fnm.starts_with("upload-spool-");
-            let rm = if sp { match parse_upload_spool_ids(fnm) { Some((fid, l)) => !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM files WHERE id = $1 AND upload_lease = $2 AND uploaded_at IS NULL AND upload_started_at > now() - interval '5 minutes')").bind(fid).bind(l).fetch_one(p).await?, None => true } } else { meta.is_some() && age >= max_age };
+            let nb_sp = fnm.starts_with("nb-blob-spool-");
+            let rm = if sp {
+                match parse_upload_spool_ids(fnm) {
+                    Some((fid, l)) => !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM files WHERE id = $1 AND upload_lease = $2 AND uploaded_at IS NULL AND upload_started_at > now() - interval '5 minutes')").bind(fid).bind(l).fetch_one(p).await?,
+                    None => true,
+                }
+            } else if nb_sp {
+                match parse_nb_blob_spool_ids(fnm) {
+                    Some((bid, l)) => !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM notebook_blobs WHERE id = $1 AND upload_lease = $2 AND uploaded_at IS NULL AND upload_started_at > now() - interval '5 minutes')").bind(bid).bind(l).fetch_one(p).await?,
+                    None => true,
+                }
+            } else {
+                meta.is_some() && age >= max_age
+            };
             if rm {
                 match tokio::fs::remove_file(&path).await {
                     Ok(()) => { rm_cnt += 1; if let Some(b) = bgt { b.release_residual_file(&path); } }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => if let Some(b) = bgt { b.release_residual_file(&path); },
                     Err(_) => if let Some(m) = &meta { surv.insert(path, m.len()); },
                 }
-            } else if let Some((b, m)) = bgt.filter(|b| !b.is_live_path(&path)).zip(meta.as_ref()) && (sp || fresh || b.has_residual_file(&path) || age >= StdDuration::from_secs(30)) {
+            } else if let Some((b, m)) = bgt.filter(|b| !b.is_live_path(&path)).zip(meta.as_ref()) && (sp || nb_sp || fresh || b.has_residual_file(&path) || age >= StdDuration::from_secs(30)) {
                 surv.insert(path, m.len());
             }
         }

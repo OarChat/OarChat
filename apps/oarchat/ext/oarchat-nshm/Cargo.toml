@@ -31,6 +31,7 @@ min_sdk = 26
 legacy_keystore_alias = "oarchat_session_aes_gcm_key"
 
 [dependencies]
+base64 = "0.22"
 nsh-core = { version = "=0.10.1" }
 oarchat-core = { path = "../../../crates/oarchat-core" }
 oarchat-theme = { path = "../../../crates/oarchat-theme" }
@@ -38,6 +39,7 @@ oarchat-ui = { path = "../../../crates/oarchat-ui" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["serde"] }
+zeroize = "1"
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 block2 = "0.6"

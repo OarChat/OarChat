@@ -437,7 +437,7 @@ async fn lock_workspace_roles_with_mode(
     let ws_sql = if for_update {
         "SELECT suspended_at IS NOT NULL FROM workspaces WHERE id = $1 FOR UPDATE"
     } else {
-        "SELECT suspended_at IS NOT NULL FROM workspaces WHERE id = $1"
+        "SELECT suspended_at IS NOT NULL FROM workspaces WHERE id = $1 FOR KEY SHARE"
     };
     if sc_opt! { &mut **tx, ws_sql, workspace_id }?.unwrap_or(true) {
         return Err(ApiError::Forbidden);
@@ -660,7 +660,10 @@ pub(crate) async fn lock_workspace_memberships(
     workspace_id: Uuid,
     user_ids: &[Uuid],
 ) -> ApiResult<()> {
-    if sc_opt! { &mut **tx, "SELECT suspended_at IS NOT NULL FROM workspaces WHERE id = $1", workspace_id }?.unwrap_or(true) {
+    // Take `FOR KEY SHARE` on `workspaces` BEFORE `memberships` so every caller
+    // obeys the global `workspaces -> memberships -> channels -> ... -> sync_seq`
+    // lock order and cannot AB-BA deadlock with `workspaces FOR UPDATE` seat ops.
+    if sc_opt! { &mut **tx, "SELECT suspended_at IS NOT NULL FROM workspaces WHERE id = $1 FOR KEY SHARE", workspace_id }?.unwrap_or(true) {
         return Err(ApiError::Forbidden);
     }
     let mut unique = user_ids.to_vec();
@@ -1331,7 +1334,15 @@ pub async fn ensure_demo_sandbox_seeded(pool: &PgPool) -> anyhow::Result<Uuid> {
         tx.commit().await?;
         return Ok(ws_id);
     }
-    // Remove any partially broken acme-studio slug before recreating cleanly.
+    // Remove any partially broken acme-studio slug before recreating cleanly,
+    // enqueuing any associated notebook blobs for async storage reclamation.
+    let stale_ws_ids: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM workspaces WHERE slug = 'acme-studio'")
+            .fetch_all(&mut *tx)
+            .await?;
+    let _ =
+        crate::notebook::enqueue_workspace_notebook_blobs_deletion_tx(&mut tx, &stale_ws_ids)
+            .await?;
     q_exec! { &mut *tx, "DELETE FROM workspaces WHERE slug = 'acme-studio'" }?;
     let ws_id = populate_demo_sandbox_workspace_in_tx(&mut tx).await?;
     tx.commit().await?;
@@ -1357,6 +1368,14 @@ pub async fn reset_demo_sandbox_now(pool: &PgPool) -> anyhow::Result<Uuid> {
             .fetch_all(&mut *tx)
             .await?;
     if !demo_uids.is_empty() {
+        let ws_ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM workspaces WHERE slug = 'acme-studio' OR created_by = ANY($1)",
+        )
+        .bind(&demo_uids)
+        .fetch_all(&mut *tx)
+        .await?;
+        let _ =
+            crate::notebook::enqueue_workspace_notebook_blobs_deletion_tx(&mut tx, &ws_ids).await?;
         sqlx::query("DELETE FROM push_devices WHERE user_id = ANY($1)")
             .bind(&demo_uids)
             .execute(&mut *tx)
@@ -1370,6 +1389,12 @@ pub async fn reset_demo_sandbox_now(pool: &PgPool) -> anyhow::Result<Uuid> {
             .execute(&mut *tx)
             .await?;
     } else {
+        let ws_ids: Vec<Uuid> =
+            sqlx::query_scalar("SELECT id FROM workspaces WHERE slug = 'acme-studio'")
+                .fetch_all(&mut *tx)
+                .await?;
+        let _ =
+            crate::notebook::enqueue_workspace_notebook_blobs_deletion_tx(&mut tx, &ws_ids).await?;
         q_exec! { &mut *tx, "DELETE FROM workspaces WHERE slug = 'acme-studio'" }?;
     }
     let ws_id = populate_demo_sandbox_workspace_in_tx(&mut tx).await?;
@@ -1766,7 +1791,9 @@ pub async fn leave_channel_detailed_with_default(
     let brief = channel_brief(pool, channel_id).await?;
     let mut tx = pool.begin().await?;
     lock_workspace_memberships(&mut tx, brief.workspace_id, &[user_id]).await?;
-    let row = q_opt! { &mut *tx, "SELECT name, kind, dm_key FROM channels WHERE id = $1 FOR UPDATE", channel_id }?
+    // `FOR NO KEY UPDATE` (leave only mutates `dm_key`, never PK `id`) stays
+    // compatible with FK `FOR KEY SHARE` from concurrent note creates/shares.
+    let row = q_opt! { &mut *tx, "SELECT name, kind, dm_key FROM channels WHERE id = $1 FOR NO KEY UPDATE", channel_id }?
         .ok_or(ApiError::NotFound)?;
     let (name, kind, dm_key) =
         row_tuple! { row => "name": String, "kind": String, "dm_key": Option<String> };

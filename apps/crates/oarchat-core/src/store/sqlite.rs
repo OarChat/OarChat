@@ -1,5 +1,7 @@
 use crate::traits::{CoreError, CoreResult, LocalDraftRecord, LocalStore, OutboxEntry};
-use oarchat_protocol::{ChannelDto, MessageDto};
+use oarchat_protocol::{
+    ChannelDto, MessageDto, NotebookFolderDto, NotebookNoteDto, NotebookVaultDto,
+};
 use rusqlite::{
     CachedStatement, Connection, OptionalExtension, Params, Transaction, TransactionBehavior,
     params,
@@ -68,8 +70,15 @@ sql_consts!(
     S_UP_DR: "INSERT INTO drafts(channel_id,payload_json) VALUES(?1,?2) ON CONFLICT(channel_id) DO UPDATE SET payload_json=excluded.payload_json";
     S_SEED_DR: "INSERT OR IGNORE INTO drafts(channel_id,payload_json) VALUES(?1,?2)";
     S_UP_PREF: "INSERT INTO preferences(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value";
+    S_UPG_NOTEBOOK: "CREATE TABLE IF NOT EXISTS notebook_vault_cache(user_id TEXT PRIMARY KEY,payload_json TEXT NOT NULL); CREATE TABLE IF NOT EXISTS notebook_notes_cache(id TEXT PRIMARY KEY,workspace_id TEXT NOT NULL,updated_at TEXT NOT NULL,payload_json TEXT NOT NULL); CREATE INDEX IF NOT EXISTS idx_notebook_notes_ws_updated ON notebook_notes_cache(workspace_id,updated_at DESC); CREATE TABLE IF NOT EXISTS notebook_folders_cache(id TEXT PRIMARY KEY,workspace_id TEXT NOT NULL,sort_order INTEGER NOT NULL DEFAULT 0,payload_json TEXT NOT NULL); CREATE INDEX IF NOT EXISTS idx_notebook_folders_ws ON notebook_folders_cache(workspace_id,sort_order ASC);";
+    S_UP_NB_VAULT: "INSERT INTO notebook_vault_cache(user_id,payload_json) VALUES(?1,?2) ON CONFLICT(user_id) DO UPDATE SET payload_json=excluded.payload_json";
+    S_UP_NB_NOTE: "INSERT INTO notebook_notes_cache(id,workspace_id,updated_at,payload_json) VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO UPDATE SET workspace_id=excluded.workspace_id,updated_at=excluded.updated_at,payload_json=excluded.payload_json";
+    S_LS_NB_NOTES: "SELECT payload_json FROM notebook_notes_cache WHERE workspace_id=?1 ORDER BY updated_at DESC";
+    S_UP_NB_FOLDER: "INSERT INTO notebook_folders_cache(id,workspace_id,sort_order,payload_json) VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO UPDATE SET workspace_id=excluded.workspace_id,sort_order=excluded.sort_order,payload_json=excluded.payload_json";
+    S_LS_NB_FOLDERS: "SELECT payload_json FROM notebook_folders_cache WHERE workspace_id=?1 ORDER BY sort_order ASC";
+    S_CLEAR_NB: "DELETE FROM notebook_vault_cache; DELETE FROM notebook_notes_cache; DELETE FROM notebook_folders_cache;";
     S_CLEAR_MSG_CACHE: "DELETE FROM messages; DELETE FROM messages_fts;";
-    S_CLEAR: "DELETE FROM channels; DELETE FROM messages; DELETE FROM messages_fts; DELETE FROM deleted_message_tombstones; DELETE FROM outbox; DELETE FROM drafts;";
+    S_CLEAR: "DELETE FROM channels; DELETE FROM messages; DELETE FROM messages_fts; DELETE FROM deleted_message_tombstones; DELETE FROM outbox; DELETE FROM drafts; DELETE FROM notebook_vault_cache; DELETE FROM notebook_notes_cache; DELETE FROM notebook_folders_cache;";
 );
 
 pub struct SqliteLocalStore {
@@ -129,7 +138,7 @@ impl SqliteLocalStore {
         let ver = c
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .map_err(se)?;
-        if ver >= 6 {
+        if ver >= 7 {
             return Ok(Self {
                 conn: Mutex::new(c),
             });
@@ -141,7 +150,7 @@ impl SqliteLocalStore {
             let locked_ver = tx
                 .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .map_err(se)?;
-            if locked_ver < 6 {
+            if locked_ver < 7 {
                 tx.execute_batch(S_SCHEMA).map_err(se)?;
                 if !has_col(&tx, "channels", "sort_index")? {
                     tx.execute_batch(S_UPG_CH_SORT).map_err(se)?;
@@ -156,7 +165,8 @@ impl SqliteLocalStore {
                 }
                 tx.execute_batch(S_UPG_TOMBSTONES).map_err(se)?;
                 tx.execute_batch(S_IDX_MSG_EXTRA).map_err(se)?;
-                tx.execute_batch("PRAGMA user_version = 6;").map_err(se)?;
+                tx.execute_batch(S_UPG_NOTEBOOK).map_err(se)?;
+                tx.execute_batch("PRAGMA user_version = 7;").map_err(se)?;
             }
             tx.commit().map_err(se)?;
         }
@@ -318,6 +328,21 @@ impl LocalStore for SqliteLocalStore {
         fn delete_draft(&self, ch: Uuid) -> CoreResult<()> => self.exec("DELETE FROM drafts WHERE channel_id=?1", params![ch.to_string()]);
         fn set_preference(&self, k: &str, v: &str) -> CoreResult<()> => self.exec(S_UP_PREF, params![k, v]);
         fn get_preference(&self, k: &str) -> CoreResult<Option<String>> => self.q_opt("SELECT value FROM preferences WHERE key=?1", params![k]);
+        fn save_notebook_vault(&self, uid: Uuid, v: &NotebookVaultDto) -> CoreResult<()> => self.exec(S_UP_NB_VAULT, params![uid.to_string(), to_json(v)?]);
+        fn load_notebook_vault(&self, uid: Uuid) -> CoreResult<Option<NotebookVaultDto>> => self.q_opt("SELECT payload_json FROM notebook_vault_cache WHERE user_id=?1", params![uid.to_string()])?.map(|j| serde_json::from_str(&j).map_err(pe)).transpose();
+        fn upsert_notebook_notes(&self, notes: &[NotebookNoteDto]) -> CoreResult<()> => self.batch4(notes, S_UP_NB_NOTE, |n| Ok((n.id.to_string(), n.workspace_id.to_string(), n.updated_at.to_rfc3339(), to_json(n)?)));
+        fn list_notebook_notes(&self, ws: Uuid) -> CoreResult<Vec<NotebookNoteDto>> => self.q_json(S_LS_NB_NOTES, params![ws.to_string()]);
+        fn delete_notebook_note(&self, id: Uuid) -> CoreResult<()> => self.exec("DELETE FROM notebook_notes_cache WHERE id=?1", params![id.to_string()]);
+        fn upsert_notebook_folders(&self, folders: &[NotebookFolderDto]) -> CoreResult<()> => self.batch4(folders, S_UP_NB_FOLDER, |f| Ok((f.id.to_string(), f.workspace_id.to_string(), f.sort_order.to_string(), to_json(f)?)));
+        fn list_notebook_folders(&self, ws: Uuid) -> CoreResult<Vec<NotebookFolderDto>> => self.q_json(S_LS_NB_FOLDERS, params![ws.to_string()]);
+        fn delete_notebook_folder(&self, id: Uuid) -> CoreResult<()> => self.exec("DELETE FROM notebook_folders_cache WHERE id=?1", params![id.to_string()]);
+        fn purge_workspace_notebook_cache(&self, ws: Uuid) -> CoreResult<()> => self.with_tx(|tx| {
+            let ws_s = ws.to_string();
+            prep(tx, "DELETE FROM notebook_notes_cache WHERE workspace_id=?1")?.execute(params![&ws_s]).map_err(se)?;
+            prep(tx, "DELETE FROM notebook_folders_cache WHERE workspace_id=?1")?.execute(params![&ws_s]).map_err(se)?;
+            Ok(())
+        });
+        fn clear_notebook_cache(&self) -> CoreResult<()> => self.with_tx(|tx| tx.execute_batch(S_CLEAR_NB).map_err(se));
         fn search_local_messages(&self, q: &str, lim: usize) -> CoreResult<Vec<MessageDto>> => {
             let t = q.trim();
             if t.is_empty() || lim == 0 {
@@ -533,7 +558,7 @@ impl LocalStore for SqliteLocalStore {
         let c = self.lock()?;
         let has: i64 = prep(
             &c,
-            "SELECT (EXISTS(SELECT 1 FROM messages) OR EXISTS(SELECT 1 FROM drafts) OR EXISTS(SELECT 1 FROM outbox) OR EXISTS(SELECT 1 FROM channels))",
+            "SELECT (EXISTS(SELECT 1 FROM messages) OR EXISTS(SELECT 1 FROM drafts) OR EXISTS(SELECT 1 FROM outbox) OR EXISTS(SELECT 1 FROM channels) OR EXISTS(SELECT 1 FROM notebook_vault_cache) OR EXISTS(SELECT 1 FROM notebook_notes_cache) OR EXISTS(SELECT 1 FROM notebook_folders_cache))",
         )?
         .query_row([], |r| r.get(0))
         .map_err(se)?;
@@ -1401,14 +1426,16 @@ mod tests {
                 .unwrap();
         }
 
-        let store = SqliteLocalStore::open(&db_path).expect("retry v5->v6 migration");
+        let store = SqliteLocalStore::open(&db_path).expect("retry v5->v7 migration");
         {
             let conn = store.lock().unwrap();
             let ver: i64 = conn
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(ver, 6);
+            assert_eq!(ver, 7);
             assert!(!has_col(&conn, "messages_fts", "message_id").unwrap());
+            assert!(has_col(&conn, "notebook_notes_cache", "payload_json").unwrap());
+            assert!(has_col(&conn, "notebook_folders_cache", "sort_order").unwrap());
         }
         let hits = store
             .search_local_messages("migrated_fts_needle", 10)

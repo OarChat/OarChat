@@ -8,16 +8,26 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
+argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
+base64 = "0.22"
+blake2 = { version = "0.10", default-features = false }
+chacha20poly1305 = "0.10"
 chrono = { version = "0.4", features = ["serde"] }
+getrandom = "0.2"
+hkdf = "0.12"
 oarchat-protocol = { path = "../../../crates/oarchat-protocol" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 thiserror = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
+x25519-dalek = { version = "3", default-features = false, features = ["static_secrets", "zeroize"] }
+zeroize = { version = "1", features = ["derive"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rusqlite = { version = "0.44", default-features = false, features = ["bundled", "cache"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 chrono = { version = "0.4", features = ["wasmbind"] }
+getrandom = { version = "0.2", features = ["js"] }
 uuid = { version = "1", features = ["js"] }

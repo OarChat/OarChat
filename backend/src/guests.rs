@@ -401,6 +401,19 @@ pub async fn create_or_invite_guest(
                 .bind(guest_kind)
                 .execute(&mut *tx)
                 .await?;
+                if !channel_ids.is_empty() {
+                    sqlx::query(
+                        "INSERT INTO channel_members (channel_id, user_id)
+                         SELECT cid, $2
+                         FROM (SELECT DISTINCT cid FROM unnest($1::uuid[]) AS cid) req
+                         ORDER BY cid ASC
+                         ON CONFLICT DO NOTHING",
+                    )
+                    .bind(&channel_ids)
+                    .bind(uid)
+                    .execute(&mut *tx)
+                    .await?;
+                }
                 sqlx::query(
                     "DELETE FROM channel_members cm
                      USING channels c
@@ -415,16 +428,6 @@ pub async fn create_or_invite_guest(
                 .bind(&channel_ids)
                 .execute(&mut *tx)
                 .await?;
-                for &cid in &channel_ids {
-                    sqlx::query(
-                        "INSERT INTO channel_members (channel_id, user_id)
-                         VALUES ($1, $2) ON CONFLICT DO NOTHING",
-                    )
-                    .bind(cid)
-                    .bind(uid)
-                    .execute(&mut *tx)
-                    .await?;
-                }
                 active_existing_guest_uid = Some(uid);
             }
         }
@@ -652,6 +655,19 @@ pub async fn update_guest_channels(
         .filter(|id| !prev_set.contains(id))
         .collect();
 
+    if !added.is_empty() {
+        sqlx::query(
+            "INSERT INTO channel_members (channel_id, user_id)
+             SELECT cid, $2
+             FROM (SELECT DISTINCT cid FROM unnest($1::uuid[]) AS cid) req
+             ORDER BY cid ASC
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(&added)
+        .bind(guest_user_id)
+        .execute(&mut *tx)
+        .await?;
+    }
     if !removed.is_empty() {
         sqlx::query("DELETE FROM channel_members WHERE user_id = $1 AND channel_id = ANY($2)")
             .bind(guest_user_id)
@@ -663,15 +679,6 @@ pub async fn update_guest_channels(
             .bind(&removed)
             .execute(&mut *tx)
             .await?;
-    }
-    for &cid in &added {
-        sqlx::query(
-            "INSERT INTO channel_members (channel_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
-        )
-        .bind(cid)
-        .bind(guest_user_id)
-        .execute(&mut *tx)
-        .await?;
     }
 
     sqlx::query(
@@ -1170,7 +1177,25 @@ pub async fn redeem_magic_link(
     }
 
     // Sync guest channel memberships strictly for `public`/`private` channels in the link
-    // (preserving any existing `direct` DM channels).
+    // (preserving any existing `direct` DM channels). Insert BEFORE deleting so the
+    // statement-level insert trigger locks `notebook_notes` prior to any `oarchat_nb_sync_seq`
+    // advisory lock taken by the delete trigger.
+    if !ch_ids.is_empty() {
+        sqlx::query(
+            "INSERT INTO channel_members (channel_id, user_id)
+             SELECT c.id, $2
+             FROM channels c
+             JOIN (SELECT DISTINCT cid FROM unnest($1::uuid[]) AS cid) req ON req.cid = c.id
+             WHERE c.workspace_id = $3 AND c.kind IN ('public', 'private')
+             ORDER BY c.id ASC
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(&ch_ids)
+        .bind(user_id)
+        .bind(workspace_id)
+        .execute(&mut *tx)
+        .await?;
+    }
     sqlx::query(
         "DELETE FROM channel_members cm
          USING channels c
@@ -1185,18 +1210,6 @@ pub async fn redeem_magic_link(
     .bind(&ch_ids)
     .execute(&mut *tx)
     .await?;
-    for &cid in &ch_ids {
-        sqlx::query(
-            "INSERT INTO channel_members (channel_id, user_id)
-             SELECT id, $2 FROM channels WHERE id = $1 AND workspace_id = $3 AND kind IN ('public', 'private')
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(cid)
-        .bind(user_id)
-        .bind(workspace_id)
-        .execute(&mut *tx)
-        .await?;
-    }
 
     let user = UserDto {
         id: user_id,

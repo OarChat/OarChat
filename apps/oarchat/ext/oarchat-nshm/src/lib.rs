@@ -2,9 +2,20 @@
 
 pub mod auth_session;
 pub mod media_picker;
+pub mod notebook_context_menu;
+pub mod notebook_vault_key;
 pub mod share;
 pub use auth_session::{NativeAuthSessionResult, start_in_app_auth_session};
 pub use media_picker::{NativePickedMedia, pick_native_media};
+pub use notebook_context_menu::{
+    NativeTextSelection, install_notebook_context_menu_bridge,
+    take_recent_notebook_native_selection, take_recent_notebook_native_selection_for,
+};
+pub use notebook_vault_key::{
+    authenticate_biometrics, clear_all_ram_notebook_keys, clear_notebook_master_key,
+    has_saved_notebook_master_key, is_biometric_available, load_notebook_master_key,
+    save_notebook_master_key,
+};
 pub use share::{
     NativeShareResult, copy_image_bytes_to_clipboard, copy_local_image_to_clipboard,
     export_document_to_user, save_media_to_photos, share_local_file,

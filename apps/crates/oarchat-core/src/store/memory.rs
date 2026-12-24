@@ -1,5 +1,7 @@
 use crate::traits::{CoreError, CoreResult, LocalDraftRecord, LocalStore, OutboxEntry};
-use oarchat_protocol::{ChannelDto, MessageDto};
+use oarchat_protocol::{
+    ChannelDto, MessageDto, NotebookFolderDto, NotebookNoteDto, NotebookVaultDto,
+};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use uuid::Uuid;
@@ -17,6 +19,9 @@ struct State {
     outbox: HashMap<Uuid, OutboxEntry>,
     drafts: HashMap<Uuid, LocalDraftRecord>,
     prefs: HashMap<String, String>,
+    notebook_vaults: HashMap<Uuid, NotebookVaultDto>,
+    notebook_notes: HashMap<Uuid, NotebookNoteDto>,
+    notebook_folders: HashMap<Uuid, NotebookFolderDto>,
 }
 
 impl State {
@@ -112,7 +117,13 @@ impl LocalStore for MemoryLocalStore {
         };
         fn has_any_user_data(&self) -> CoreResult<bool> => {
             let s = self.r()?;
-            Ok(!s.messages.is_empty() || !s.drafts.is_empty() || !s.outbox.is_empty() || !s.channels.is_empty())
+            Ok(!s.messages.is_empty()
+                || !s.drafts.is_empty()
+                || !s.outbox.is_empty()
+                || !s.channels.is_empty()
+                || !s.notebook_vaults.is_empty()
+                || !s.notebook_notes.is_empty()
+                || !s.notebook_folders.is_empty())
         };
         fn enqueue_outbox(&self, e: &OutboxEntry) -> CoreResult<()> => { self.w()?.outbox.insert(e.client_msg_id, e.clone()); Ok(()) };
         fn remove_outbox(&self, id: Uuid) -> CoreResult<()> => { self.w()?.outbox.remove(&id); Ok(()) };
@@ -121,6 +132,43 @@ impl LocalStore for MemoryLocalStore {
         fn delete_draft(&self, id: Uuid) -> CoreResult<()> => { self.w()?.drafts.remove(&id); Ok(()) };
         fn set_preference(&self, k: &str, v: &str) -> CoreResult<()> => { self.w()?.prefs.insert(k.into(), v.into()); Ok(()) };
         fn get_preference(&self, k: &str) -> CoreResult<Option<String>> => Ok(self.r()?.prefs.get(k).cloned());
+        fn save_notebook_vault(&self, uid: Uuid, v: &NotebookVaultDto) -> CoreResult<()> => { self.w()?.notebook_vaults.insert(uid, v.clone()); Ok(()) };
+        fn load_notebook_vault(&self, uid: Uuid) -> CoreResult<Option<NotebookVaultDto>> => Ok(self.r()?.notebook_vaults.get(&uid).cloned());
+        fn upsert_notebook_notes(&self, notes: &[NotebookNoteDto]) -> CoreResult<()> => {
+            let mut s = self.w()?;
+            for n in notes { s.notebook_notes.insert(n.id, n.clone()); }
+            Ok(())
+        };
+        fn list_notebook_notes(&self, ws: Uuid) -> CoreResult<Vec<NotebookNoteDto>> => {
+            let mut out: Vec<_> = self.r()?.notebook_notes.values().filter(|n| n.workspace_id == ws).cloned().collect();
+            out.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+            Ok(out)
+        };
+        fn delete_notebook_note(&self, id: Uuid) -> CoreResult<()> => { self.w()?.notebook_notes.remove(&id); Ok(()) };
+        fn upsert_notebook_folders(&self, folders: &[NotebookFolderDto]) -> CoreResult<()> => {
+            let mut s = self.w()?;
+            for f in folders { s.notebook_folders.insert(f.id, f.clone()); }
+            Ok(())
+        };
+        fn list_notebook_folders(&self, ws: Uuid) -> CoreResult<Vec<NotebookFolderDto>> => {
+            let mut out: Vec<_> = self.r()?.notebook_folders.values().filter(|f| f.workspace_id == ws).cloned().collect();
+            out.sort_by_key(|a| (a.sort_order, a.created_at));
+            Ok(out)
+        };
+        fn delete_notebook_folder(&self, id: Uuid) -> CoreResult<()> => { self.w()?.notebook_folders.remove(&id); Ok(()) };
+        fn purge_workspace_notebook_cache(&self, ws: Uuid) -> CoreResult<()> => {
+            let mut s = self.w()?;
+            s.notebook_notes.retain(|_, n| n.workspace_id != ws);
+            s.notebook_folders.retain(|_, f| f.workspace_id != ws);
+            Ok(())
+        };
+        fn clear_notebook_cache(&self) -> CoreResult<()> => {
+            let mut s = self.w()?;
+            s.notebook_vaults.clear();
+            s.notebook_notes.clear();
+            s.notebook_folders.clear();
+            Ok(())
+        };
         fn list_outbox(&self) -> CoreResult<Vec<OutboxEntry>> => { let mut v: Vec<_> = self.r()?.outbox.values().cloned().collect(); v.sort_by_key(|o| o.created_at); Ok(v) };
     }
 

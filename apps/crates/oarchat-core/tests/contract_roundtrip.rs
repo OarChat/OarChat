@@ -8,7 +8,8 @@ use oarchat_core::{
 };
 use oarchat_protocol::{
     ChannelDto, CreatedSiemTokenDto, ExportConsentRemindResponse, ExportDownloadUrlResponse,
-    ImportPreviewResponse, ImportReportResponse, PersonalExportsResponse, WorkspaceExportsResponse,
+    ImportPreviewResponse, ImportReportResponse, NotebookBlobDto, NotebookCardDto,
+    NotebookListResponse, NotebookVaultDto, PersonalExportsResponse, WorkspaceExportsResponse,
     WorkspaceImportsResponse, WsClientMessage, WsServerEvent,
 };
 use serde_json::Value;
@@ -132,4 +133,22 @@ fn deserializes_http_export_and_siem_contracts() {
         "CreatedGuestResponse contract must never include plaintext token or magic_link_url"
     );
     assert!(guest_created.mail_queued);
+
+    let nb_vault: NotebookVaultDto =
+        serde_json::from_value(root["notebook_vault"].clone()).expect("NotebookVaultDto");
+    assert!(!nb_vault.has_recovery_code);
+    assert_eq!(nb_vault.kdf_algorithm, "argon2id-v1");
+
+    let nb_list: NotebookListResponse =
+        serde_json::from_value(root["notebook_list"].clone()).expect("NotebookListResponse");
+    assert_eq!(nb_list.notes.len(), 1);
+    assert!(nb_list.notes[0].envelope.is_some());
+
+    let nb_blob: NotebookBlobDto =
+        serde_json::from_value(root["notebook_blob"].clone()).expect("NotebookBlobDto");
+    assert_eq!(nb_blob.kind, "original");
+
+    let nb_card: NotebookCardDto =
+        serde_json::from_value(root["notebook_card"].clone()).expect("NotebookCardDto");
+    assert_eq!(nb_card.scope, "channel");
 }

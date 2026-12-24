@@ -1,5 +1,8 @@
 use chrono::{DateTime, Utc};
-use oarchat_protocol::{AttachmentRequest, ChannelDto, DraftMentionDto, MessageDto};
+use oarchat_protocol::{
+    AttachmentRequest, ChannelDto, DraftMentionDto, MessageDto, NotebookFolderDto, NotebookNoteDto,
+    NotebookVaultDto,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -147,6 +150,42 @@ pub trait LocalStore {
     }
     fn set_preference(&self, key: &str, value: &str) -> CoreResult<()>;
     fn get_preference(&self, key: &str) -> CoreResult<Option<String>>;
+    /// Stores the zero-knowledge encrypted `NotebookVaultDto` locally (no
+    /// password or plaintext Master Key is ever stored in SQLite).
+    fn save_notebook_vault(&self, _user_id: Uuid, _vault: &NotebookVaultDto) -> CoreResult<()> {
+        Ok(())
+    }
+    fn load_notebook_vault(&self, _user_id: Uuid) -> CoreResult<Option<NotebookVaultDto>> {
+        Ok(None)
+    }
+    /// Stores zero-knowledge encrypted `NotebookNoteDto` ciphertext records
+    /// locally for instant offline load without writing plaintext to disk.
+    fn upsert_notebook_notes(&self, _notes: &[NotebookNoteDto]) -> CoreResult<()> {
+        Ok(())
+    }
+    fn list_notebook_notes(&self, _workspace_id: Uuid) -> CoreResult<Vec<NotebookNoteDto>> {
+        Ok(Vec::new())
+    }
+    fn delete_notebook_note(&self, _note_id: Uuid) -> CoreResult<()> {
+        Ok(())
+    }
+    /// Stores zero-knowledge encrypted `NotebookFolderDto` ciphertext records
+    /// locally for instant offline load without writing plaintext folder names.
+    fn upsert_notebook_folders(&self, _folders: &[NotebookFolderDto]) -> CoreResult<()> {
+        Ok(())
+    }
+    fn list_notebook_folders(&self, _workspace_id: Uuid) -> CoreResult<Vec<NotebookFolderDto>> {
+        Ok(Vec::new())
+    }
+    fn delete_notebook_folder(&self, _folder_id: Uuid) -> CoreResult<()> {
+        Ok(())
+    }
+    fn purge_workspace_notebook_cache(&self, _workspace_id: Uuid) -> CoreResult<()> {
+        Ok(())
+    }
+    fn clear_notebook_cache(&self) -> CoreResult<()> {
+        Ok(())
+    }
     fn clear_message_cache(&self) -> CoreResult<()>;
     fn clear_all(&self) -> CoreResult<()>;
     fn reset_for_owner(

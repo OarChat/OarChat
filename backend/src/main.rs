@@ -409,17 +409,20 @@ async fn main() -> Result<()> {
                 files::all_object_keys(&db).await,
                 exports::active_export_object_keys(&db).await,
                 imports::active_import_staged_keys(&db).await,
+                oarchat_server::notebook::active_notebook_object_keys(&db).await,
             ) {
-                (Ok(mut k), Ok(exp_keys), Ok(imp_keys)) => {
+                (Ok(mut k), Ok(exp_keys), Ok(imp_keys), Ok(nb_keys)) => {
                     k.extend(exp_keys);
                     k.extend(imp_keys);
+                    k.extend(nb_keys);
                     log_sweep! { local.cleanup_unreferenced_objects(&k.into_iter().collect(), Duration::from_secs(3600)).await => removed; "removed unreferenced file objects", "failed to clean unreferenced file objects" }
                 }
-                (f_res, e_res, i_res) => {
+                (f_res, e_res, i_res, n_res) => {
                     tracing::warn!(
                         files_ok = f_res.is_ok(),
                         exports_ok = e_res.is_ok(),
                         imports_ok = i_res.is_ok(),
+                        notebook_ok = n_res.is_ok(),
                         "skipping startup unreferenced object cleanup because one or more key inventories failed"
                     );
                 }
@@ -517,6 +520,7 @@ async fn main() -> Result<()> {
     log_sweep! { email_tokens::purge_expired_email_tokens(&state.db).await => purged; "purged expired email tokens", "expired email token startup purge failed" }
     log_sweep! { oarchat_server::sso::purge_expired_sso_artifacts(&state.db).await => purged; "purged expired SSO attempts and SAML replay tokens", "expired SSO artifact startup purge failed" }
     log_sweep! { oarchat_server::guests::purge_expired_magic_links(&state.db).await => purged; "purged expired guest magic links", "expired guest magic link startup purge failed" }
+    log_sweep! { oarchat_server::notebook::purge_expired_trashed_notes(&state.db, 30).await => purged; "purged expired trashed notebook notes", "expired trashed notebook notes startup purge failed" }
     log_sweep! { exports::reconcile_interrupted_exports(&state.db).await => settled; "reconciled interrupted running export jobs", "interrupted export startup reconciliation failed" }
     log_sweep! { exports::purge_expired_exports(&state).await => purged; "purged expired data export archives", "expired data export startup purge failed" }
     log_sweep! { imports::reconcile_interrupted_imports(&state.db).await => settled; "reconciled interrupted running import jobs", "interrupted import startup reconciliation failed" }
@@ -558,6 +562,7 @@ async fn main() -> Result<()> {
             log_sweep! { email_tokens::purge_expired_email_tokens(&purge_state.db).await => purged; "purged expired email tokens", "expired email token purge tick failed" }
             log_sweep! { oarchat_server::sso::purge_expired_sso_artifacts(&purge_state.db).await => purged; "purged expired SSO attempts and SAML replay tokens", "expired SSO artifact purge tick failed" }
             log_sweep! { oarchat_server::guests::purge_expired_magic_links(&purge_state.db).await => purged; "purged expired guest magic links", "expired guest magic link purge tick failed" }
+            log_sweep! { oarchat_server::notebook::purge_expired_trashed_notes(&purge_state.db, 30).await => purged; "purged expired trashed notebook notes", "expired trashed notebook notes purge tick failed" }
             log_sweep! { exports::purge_expired_exports(&purge_state).await => purged; "purged expired data export archives", "expired data export purge tick failed" }
             log_sweep! { imports::purge_stale_staged_imports(&purge_state).await => purged; "purged stale staged import previews", "stale staged import purge tick failed" }
             match oarchat_server::billing::run_billing_lifecycle_sweep_for_state(&purge_state).await

@@ -20,11 +20,14 @@ use oarchat_ui::{
     enter_surface_fade, tide_icon, to_nsh_color, ui_pressable, ui_row, ui_txt,
 };
 use oarchat_views::{
-    ActiveOverlay as AO, ClientStore, MobileTab, RailView, RightPanel, ThemePreference,
+    ActiveOverlay as AO, ClientStore, MobileTab, NotebookClientState, NotebookEditorMode,
+    NotebookFolderId, NotebookVaultStage, RailView, RightPanel, ThemePreference,
     attachments::is_audio_attachment, channel_notify_menu_overlay, command_palette_overlay,
     mobile_channel_chat_page_view, mobile_dms_list_view, mobile_home_hub_view,
     mobile_profile_tab_view, mobile_settings_detail_view, mobile_settings_index_view,
-    mobile_threads_list_view, mobile_workspace_switcher_sheet, rail_workspace_view,
+    mobile_threads_list_view, mobile_workspace_switcher_sheet, notebook_context_menu_host_view,
+    notebook_mobile_detail_screen, notebook_mobile_folder_screen, notebook_mobile_folders_screen,
+    notebook_mobile_reorder_screen, notebook_mobile_root_screen, rail_workspace_view,
     right_inspector_panel, wire_settings_hydration,
 };
 
@@ -138,6 +141,10 @@ fn tab_index(tab: MobileTab) -> usize {
 enum MobileRoute {
     Hub,
     Rail,
+    NotebookFolders,
+    NotebookFolder(NotebookFolderId),
+    NotebookDetail,
+    NotebookReorder,
     Chat,
     ChatInspector,
     SettingsIndex,
@@ -148,6 +155,7 @@ enum MobileRoute {
 fn has_blocking_modal_or_sheet(store: ClientStore) -> bool {
     store.overlay.with(Option::is_some)
         || store.workspace_menu_open.get()
+        || store.pad_sidebar_drawer_open.get()
         || store.channel_notify_menu_open.get()
         || store.image_context_menu_key.with(Option::is_some)
         || store.link_context_menu_key.with(Option::is_some)
@@ -157,6 +165,7 @@ fn has_blocking_modal_or_sheet(store: ClientStore) -> bool {
         || store.composer_emoji_open.get()
         || store.thread_emoji_open.get()
         || store.reaction_picker_anchor.get() != oarchat_views::ReactionPickerAnchor::None
+        || store.notebook.has_open_popover_or_menu()
 }
 
 pub(crate) fn narrow_desktop_titlebar_height(
@@ -188,6 +197,7 @@ fn render_tab_btn(store: ClientStore, (id, tab, icon, key, badge_fn): TabSpec) -
             store.mobile_chat_open.set(false);
             store.right_panel.set(RightPanel::None);
             store.rail_view.set(RailView::Home);
+            store.notebook.reset_mobile_nav();
             store.close_settings();
             store.mobile_tab.set(tab);
         });
@@ -490,7 +500,12 @@ fn render_duo_outer_vertical_bar(
             } else {
                 store.close_settings();
             }
+        } else if store.rail_view.get_untracked() == RailView::Notebook
+            && store.notebook.step_back_mobile()
+        {
+            // Stepped back one Notebook sub-level (Reorder -> Detail -> Folder -> All Folders -> List).
         } else if store.rail_view.get_untracked() != RailView::Home {
+            store.notebook.reset_mobile_nav();
             store.rail_view.set(RailView::Home);
         } else if store.right_panel.get_untracked() != RightPanel::None {
             store.right_panel.set(RightPanel::None);
@@ -630,6 +645,7 @@ fn render_duo_outer_vertical_bar(
                         store.mobile_chat_open.set(false);
                         store.right_panel.set(RightPanel::None);
                         store.rail_view.set(RailView::Home);
+                        store.notebook.reset_mobile_nav();
                         store.close_settings();
                         store.mobile_tab.set(tab);
                     });
@@ -706,7 +722,7 @@ pub fn mobile_hub_shell(store: ClientStore) -> View {
     wire_settings_hydration(store);
     let reduce_motion_memo = store.reduce_motion_memo;
     let routes = computed(move || {
-        let mut r = Vec::with_capacity(6);
+        let mut r = Vec::with_capacity(10);
         r.push(MobileRoute::Hub);
         if store.mobile_chat_open.get() {
             r.push(MobileRoute::Chat);
@@ -714,8 +730,34 @@ pub fn mobile_hub_shell(store: ClientStore) -> View {
         if store.right_panel.get() != RightPanel::None {
             r.push(MobileRoute::ChatInspector);
         }
-        if store.rail_view.get() != RailView::Home {
+        let rv = store.rail_view.get();
+        if rv != RailView::Home {
             r.push(MobileRoute::Rail);
+            if rv == RailView::Notebook
+                && store.notebook.vault_stage.get() == NotebookVaultStage::Unlocked
+            {
+                if store.notebook.mobile_folders_open.get() {
+                    r.push(MobileRoute::NotebookFolders);
+                }
+                if let Some(active_fid) = store.notebook.mobile_active_folder_id.get() {
+                    let path = store
+                        .notebook
+                        .folders
+                        .with(|fs| NotebookClientState::folder_path_in(fs, active_fid));
+                    for seg in path {
+                        r.push(MobileRoute::NotebookFolder(seg.id));
+                    }
+                }
+                if store.notebook.mobile_detail_open.get() {
+                    r.push(MobileRoute::NotebookDetail);
+                    if store.notebook.mobile_editing.get()
+                        && store.notebook.mobile_reordering.get()
+                        && store.notebook.editor_mode.get() != NotebookEditorMode::MarkdownSource
+                    {
+                        r.push(MobileRoute::NotebookReorder);
+                    }
+                }
+            }
         }
         if store.settings_open.get() {
             if store.mobile_settings_detail_open.get() {
@@ -746,7 +788,7 @@ pub fn mobile_hub_shell(store: ClientStore) -> View {
     // so edge-to-edge screenshots never collide with live OS clock/battery indicators.
     let media_status_bar = computed(move || {
         let hide = store.overlay.with(|ov| match ov {
-            Some(AO::ImageLightbox { .. }) => true,
+            Some(AO::ImageLightbox { .. } | AO::NotebookImageLightbox { .. }) => true,
             Some(AO::VideoPlayer { title, .. }) => !is_audio_attachment(title, ""),
             _ => false,
         });
@@ -763,100 +805,177 @@ pub fn mobile_hub_shell(store: ClientStore) -> View {
         }
     });
 
-    let nav = stack().size_full().child(each(
-        move || routes.get(),
-        |route| *route,
-        move |route, _| match route.get_untracked() {
-            MobileRoute::Hub => screen()
-                .header_visible(false)
-                .status_bar(media_status_bar)
-                .animation(anim)
-                .child(render_hub_page(store, is_hub_top, reduce_motion_memo)),
-            MobileRoute::Rail => screen()
-                .header_visible(false)
-                .status_bar(media_status_bar)
-                .animation(anim)
-                .pop_on_swipe(can_pop)
-                .pop_on_back(can_pop)
-                .on_dismiss(move |_: &()| {
-                    store.rail_view.set(RailView::Home);
-                })
-                .child(
-                    view()
-                        .size_full()
-                        .bg(P::canvas())
-                        .child(rail_workspace_view(store).key("mobile-screen-rail")),
-                ),
-            MobileRoute::Chat => screen()
-                .header_visible(false)
-                .status_bar(media_status_bar)
-                .animation(anim)
-                .pop_on_swipe(can_pop)
-                .pop_on_back(can_pop)
-                .on_dismiss(move |_: &()| {
-                    store.channel_notify_menu_open.set(false);
-                    store.mobile_chat_open.set(false);
-                })
-                .child(
-                    view()
-                        .size_full()
-                        .bg(P::surface())
-                        .child(mobile_channel_chat_page_view(store).key("mobile-screen-chat")),
-                ),
-            MobileRoute::ChatInspector => screen()
-                .header_visible(false)
-                .status_bar(media_status_bar)
-                .animation(anim)
-                .pop_on_swipe(can_pop)
-                .pop_on_back(can_pop)
-                .on_dismiss(move |_: &()| {
-                    store.right_panel.set(RightPanel::None);
-                })
-                .child(
-                    view()
-                        .size_full()
-                        .bg(P::surface())
-                        .child(right_inspector_panel(store).key("mobile-screen-inspector")),
-                ),
-            MobileRoute::SettingsIndex => screen()
-                .header_visible(false)
-                .status_bar(media_status_bar)
-                .animation(anim)
-                .pop_on_swipe(can_pop)
-                .pop_on_back(can_pop)
-                .on_dismiss(move |_: &()| {
-                    store.close_settings();
-                })
-                .child(mobile_settings_index_view(store).key("mobile-screen-settings")),
-            MobileRoute::SettingsDetail => screen()
-                .header_visible(false)
-                .status_bar(media_status_bar)
-                .animation(anim)
-                .pop_on_swipe(can_pop)
-                .pop_on_back(can_pop)
-                .on_dismiss(move |_: &()| {
-                    store.back_from_mobile_settings_detail();
-                })
-                .child(mobile_settings_detail_view(store).key("mobile-screen-settings-detail")),
-            MobileRoute::Search => screen()
-                .header_visible(false)
-                .status_bar(media_status_bar)
-                .animation(anim)
-                .pop_on_swipe(can_pop)
-                .pop_on_back(can_pop)
-                .on_dismiss(move |_: &()| {
-                    store.mark_escape_consumed();
-                    store.close_command_palette();
-                })
-                .child(
-                    view()
-                        .relative()
-                        .size_full()
-                        .bg(P::surface())
-                        .child(command_palette_overlay(store).key("mobile-screen-search")),
-                ),
-        },
-    ));
+    let nav =
+        stack().size_full().child(each(
+            move || routes.get(),
+            |route| *route,
+            move |route, _| match route.get_untracked() {
+                MobileRoute::Hub => screen()
+                    .header_visible(false)
+                    .status_bar(media_status_bar)
+                    .animation(anim)
+                    .child(render_hub_page(store, is_hub_top, reduce_motion_memo)),
+                MobileRoute::Rail => screen()
+                    .header_visible(false)
+                    .status_bar(media_status_bar)
+                    .animation(anim)
+                    .pop_on_swipe(can_pop)
+                    .pop_on_back(can_pop)
+                    .on_dismiss(move |_: &()| {
+                        store.notebook.reset_mobile_nav();
+                        store.rail_view.set(RailView::Home);
+                    })
+                    .child(view().size_full().bg(P::canvas()).child(dynamic(move || {
+                        if store.rail_view.get() == RailView::Notebook {
+                            notebook_mobile_root_screen(store).key("mobile-screen-nb-root")
+                        } else {
+                            rail_workspace_view(store).key("mobile-screen-rail")
+                        }
+                    }))),
+                MobileRoute::NotebookFolders => screen()
+                    .header_visible(false)
+                    .status_bar(media_status_bar)
+                    .animation(anim)
+                    .pop_on_swipe(can_pop)
+                    .pop_on_back(can_pop)
+                    .on_dismiss(move |_: &()| {
+                        let nb = store.notebook;
+                        if nb.mobile_active_folder_id.get_untracked().is_none()
+                            && !nb.mobile_detail_open.get_untracked()
+                        {
+                            nb.mobile_folders_open.set(false);
+                        }
+                    })
+                    .child(view().size_full().bg(P::canvas()).child(
+                        notebook_mobile_folders_screen(store).key("mobile-screen-nb-folders"),
+                    )),
+                MobileRoute::NotebookFolder(fid) => screen()
+                    .header_visible(false)
+                    .status_bar(media_status_bar)
+                    .animation(anim)
+                    .pop_on_swipe(can_pop)
+                    .pop_on_back(can_pop)
+                    .on_dismiss(move |_: &()| {
+                        let nb = store.notebook;
+                        if nb.mobile_active_folder_id.get_untracked() == Some(fid) {
+                            let parent = nb
+                                .find_folder_untracked(fid)
+                                .and_then(|f| f.parent_folder_id);
+                            nb.mobile_active_folder_id.set(parent);
+                        }
+                    })
+                    .child(
+                        view().size_full().bg(P::canvas()).child(
+                            notebook_mobile_folder_screen(store, fid)
+                                .key(format!("mobile-screen-nb-folder-{fid}")),
+                        ),
+                    ),
+                MobileRoute::NotebookDetail => screen()
+                    .header_visible(false)
+                    .status_bar(media_status_bar)
+                    .animation(anim)
+                    .pop_on_swipe(can_pop)
+                    .pop_on_back(can_pop)
+                    .on_dismiss(move |_: &()| {
+                        let nb = store.notebook;
+                        batch(|| {
+                            nb.mobile_detail_open.set(false);
+                            nb.mobile_editing.set(false);
+                            nb.mobile_reordering.set(false);
+                            nb.mobile_drag.set(None);
+                            nb.mobile_selection.set(None);
+                        });
+                    })
+                    .child(view().size_full().bg(P::surface()).child(
+                        notebook_mobile_detail_screen(store).key("mobile-screen-nb-detail"),
+                    )),
+                MobileRoute::NotebookReorder => screen()
+                    .header_visible(false)
+                    .status_bar(media_status_bar)
+                    .animation(anim)
+                    .pop_on_swipe(can_pop)
+                    .pop_on_back(can_pop)
+                    .on_dismiss(move |_: &()| {
+                        let nb = store.notebook;
+                        batch(|| {
+                            nb.mobile_reordering.set(false);
+                            nb.mobile_drag.set(None);
+                        });
+                    })
+                    .child(view().size_full().bg(P::canvas()).child(
+                        notebook_mobile_reorder_screen(store).key("mobile-screen-nb-reorder"),
+                    )),
+                MobileRoute::Chat => screen()
+                    .header_visible(false)
+                    .status_bar(media_status_bar)
+                    .animation(anim)
+                    .pop_on_swipe(can_pop)
+                    .pop_on_back(can_pop)
+                    .on_dismiss(move |_: &()| {
+                        store.channel_notify_menu_open.set(false);
+                        store.mobile_chat_open.set(false);
+                    })
+                    .child(
+                        view()
+                            .size_full()
+                            .bg(P::surface())
+                            .child(mobile_channel_chat_page_view(store).key("mobile-screen-chat")),
+                    ),
+                MobileRoute::ChatInspector => screen()
+                    .header_visible(false)
+                    .status_bar(media_status_bar)
+                    .animation(anim)
+                    .pop_on_swipe(can_pop)
+                    .pop_on_back(can_pop)
+                    .on_dismiss(move |_: &()| {
+                        store.notebook.panel_editing.set(false);
+                        store.right_panel.set(RightPanel::None);
+                    })
+                    .child(
+                        view()
+                            .size_full()
+                            .bg(P::surface())
+                            .child(right_inspector_panel(store).key("mobile-screen-inspector")),
+                    ),
+                MobileRoute::SettingsIndex => screen()
+                    .header_visible(false)
+                    .status_bar(media_status_bar)
+                    .animation(anim)
+                    .pop_on_swipe(can_pop)
+                    .pop_on_back(can_pop)
+                    .on_dismiss(move |_: &()| {
+                        store.close_settings();
+                    })
+                    .child(mobile_settings_index_view(store).key("mobile-screen-settings")),
+                MobileRoute::SettingsDetail => screen()
+                    .header_visible(false)
+                    .status_bar(media_status_bar)
+                    .animation(anim)
+                    .pop_on_swipe(can_pop)
+                    .pop_on_back(can_pop)
+                    .on_dismiss(move |_: &()| {
+                        store.back_from_mobile_settings_detail();
+                    })
+                    .child(mobile_settings_detail_view(store).key("mobile-screen-settings-detail")),
+                MobileRoute::Search => screen()
+                    .header_visible(false)
+                    .status_bar(media_status_bar)
+                    .animation(anim)
+                    .pop_on_swipe(can_pop)
+                    .pop_on_back(can_pop)
+                    .on_dismiss(move |_: &()| {
+                        store.mark_escape_consumed();
+                        store.close_command_palette();
+                    })
+                    .child(
+                        view()
+                            .relative()
+                            .size_full()
+                            .bg(P::surface())
+                            .child(command_palette_overlay(store).key("mobile-screen-search")),
+                    ),
+            },
+        ));
 
     let desktop_bar = when(
         move || {
@@ -886,9 +1005,13 @@ pub fn mobile_hub_shell(store: ClientStore) -> View {
     let nav_wrap = st!(view(); flex_1, min_h(px(0.0)), w_full, child(nav));
 
     st!(view(); test_id("mobile-hub-shell"), relative, size_full, bg(P::canvas()), flex_col,
-        child(desktop_bar),
-        child(nav_wrap),
-        child(duo_vbar),
-        child(mobile_workspace_switcher_sheet(store)),
-        child(channel_notify_menu_overlay(store)))
+    child(desktop_bar),
+    child(nav_wrap),
+    child(duo_vbar),
+    child(mobile_workspace_switcher_sheet(store)),
+    child(channel_notify_menu_overlay(store)),
+    child(when(
+        move || store.rail_view.get() == RailView::Notebook,
+        move || notebook_context_menu_host_view(store),
+    )))
 }

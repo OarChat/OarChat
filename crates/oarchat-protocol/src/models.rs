@@ -289,6 +289,7 @@ dto! {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")] mention_all: bool, #[serde(default, skip_serializing_if = "Option::is_none")] reply_to_message_id: Option<Uuid>,
         #[serde(default, skip_serializing_if = "Option::is_none")] client_msg_id: Option<Uuid>,
         #[serde(default, skip_serializing_if = "Option::is_none")] meeting: Option<MeetingCardDto>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] notebook_card: Option<crate::NotebookCardDto>,
     }
     struct PresignFileRequest {
         name: String, mime: String, size: i64, #[serde(skip_serializing_if = "Option::is_none")] workspace_id: Option<Uuid>,
@@ -351,6 +352,7 @@ dto! {
         #[serde(default, skip_serializing_if = "Option::is_none")] blocks: Option<Vec<Value>>, #[serde(default, skip_serializing_if = "Vec::is_empty")] mention_user_ids: Vec<Uuid>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")] mention_all: bool, #[serde(default, skip_serializing_if = "Option::is_none")] reply_to_message_id: Option<Uuid>,
         #[serde(default, skip_serializing_if = "Option::is_none")] meeting: Option<MeetingCardDto>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] notebook_card: Option<crate::NotebookCardDto>,
     }
 }
 
@@ -426,6 +428,10 @@ ws_server_events! {
         #[serde(default, skip_serializing_if = "Option::is_none")] token_hash: Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] session_id: Option<Uuid>, reason: String,
     },
     "typing" => Typing { channel_id: Uuid, user_id: Uuid, user_name: String },
+    "notebook.vault_updated" => NotebookVaultUpdated { target_user_id: Uuid, vault_version: i64 },
+    "notebook.folders_updated" => NotebookFoldersUpdated { workspace_id: Uuid, target_user_id: Uuid },
+    "notebook.note_upserted" => NotebookNoteUpserted { workspace_id: Uuid, #[serde(default, skip_serializing_if = "Option::is_none")] channel_id: Option<Uuid>, #[serde(default, skip_serializing_if = "Option::is_none")] target_user_id: Option<Uuid>, note_id: Uuid, version: i64, updated_at: DateTime<Utc> },
+    "notebook.note_deleted" => NotebookNoteDeleted { workspace_id: Uuid, #[serde(default, skip_serializing_if = "Option::is_none")] channel_id: Option<Uuid>, #[serde(default, skip_serializing_if = "Option::is_none")] target_user_id: Option<Uuid>, note_id: Uuid },
     "pong" => Pong,
     "error" => Error { code: String, message: String, #[serde(default, skip_serializing_if = "Option::is_none")] client_msg_id: Option<Uuid> },
 }
