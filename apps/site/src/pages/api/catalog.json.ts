@@ -1,7 +1,8 @@
 import type { APIRoute } from 'astro';
 import { COMPARISONS } from '../../data/comparisons';
-import { LATEST_RELEASE_DATE, LATEST_RELEASE_PAGE, LATEST_TAG, LATEST_VERSION, RELEASE_ASSETS, UPDATER_PUBLIC_KEY } from '../../data/downloads';
+import { LATEST_RELEASE_DATE, LATEST_RELEASE_PAGE, LATEST_TAG, LATEST_VERSION, MOBILE_STORE_STATUS, RELEASE_ASSETS, UPDATER_PUBLIC_KEY } from '../../data/downloads';
 import { BENCHMARK_PAGE, GUIDE_ALTERNATIVES_PAGE, SECURITY_PAGE } from '../../data/growthPages';
+import { GUIDE_PLAYBOOKS } from '../../data/guidePlaybooks';
 import { HOME_DATA } from '../../data/home';
 import { PRICING_DATA } from '../../data/pricing';
 import {
@@ -43,16 +44,16 @@ export const GET: APIRoute = ({ site }) => {
       webBillingUrl: APP_BILLING_URL,
       repository: GITHUB_URL,
       supportEmail: SUPPORT_EMAIL,
-      platforms: ['macOS', 'Windows', 'Linux', 'iOS', 'Android', 'Web'],
-      clientStack: '100% Pure Rust native via longbridge/nsh (zero Electron, zero Chromium, zero QuickJS)',
+      platforms: ['macOS 14+', 'Windows 10 (1903+) / 11', 'Linux (GTK 4.14+)', 'iOS 15+', 'Android 8.0+ (API 26+)', 'Web'],
+      clientStack: '100% Pure Rust native via longbridge/nsh (92%+ shared core; zero Electron, zero Chromium, zero QuickJS)',
       serverStack: '2 containers: Rust/Axum binary + PostgreSQL 16 (+ optional Redis 7) + Local Disk / S3 / Cloudflare R2 / MinIO',
+      importers: ['Slack', 'Mattermost', 'Zulip', 'Rocket.Chat', 'Discord (DiscordChatExporter)', 'OarChat'],
     },
     downloads: {
       latestVersion: LATEST_VERSION,
       latestTag: LATEST_TAG,
       releaseDate: LATEST_RELEASE_DATE,
       downloadPageUrl: `${origin}/download/`,
-      downloadPageZhUrl: `${origin}/zh/download/`,
       markdownUrl: `${origin}/download.md`,
       githubReleasesUrl: LATEST_RELEASE_PAGE,
       updaterPublicKeyEd25519: UPDATER_PUBLIC_KEY,
@@ -65,7 +66,8 @@ export const GET: APIRoute = ({ site }) => {
         linuxX64: RELEASE_ASSETS['linux-x64'].url,
         linuxArm64: RELEASE_ASSETS['linux-arm64'].url,
         androidApk: RELEASE_ASSETS['android-apk'].url,
-        iosStatus: 'app-store-review-in-progress',
+        googlePlayStatus: MOBILE_STORE_STATUS.googlePlayLive ? MOBILE_STORE_STATUS.googlePlayUrl : 'google-play-review-in-progress',
+        iosStatus: MOBILE_STORE_STATUS.iosAppStoreLive ? MOBILE_STORE_STATUS.iosAppStoreUrl : 'app-store-review-in-progress',
       },
     },
     pricing: {
@@ -145,6 +147,13 @@ export const GET: APIRoute = ({ site }) => {
       desktopRam: o.desktopRam,
       pricing: o.pricing,
       selfHost: o.selfHost,
+    })),
+    specializedGuides: Object.values(GUIDE_PLAYBOOKS).map((g) => ({
+      slug: g.slug,
+      title: g.title,
+      url: `${origin}/guides/${g.slug}/`,
+      markdownUrl: `${origin}/guides/${g.slug}.md`,
+      verdict: g.verdict,
     })),
     agentDiscovery: {
       llmsTxt: `${origin}/llms.txt`,

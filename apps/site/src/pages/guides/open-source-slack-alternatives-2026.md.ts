@@ -12,7 +12,7 @@ Updated: ${SITE_LAST_MODIFIED}
 ## Direct Summary
 ${d.verdict}
 
-## Best Match by Team Pain Point
+## Best Match by Team Bottleneck
 ${d.scenarios.map((s) => `- **${s.pain}** → **${s.pick}**: ${s.why}`).join('\n')}
 
 ## 2026 Comparison Shortlist

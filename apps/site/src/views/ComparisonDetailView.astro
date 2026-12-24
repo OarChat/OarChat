@@ -10,7 +10,7 @@ import {
   buildTechArticleNode,
   wrapJsonLdGraph,
 } from '../lib/seo';
-import { SITE_URL, localizePath, type Locale } from '../lib/site';
+import { SITE_LAST_MODIFIED, SITE_URL, localizePath, type Locale } from '../lib/site';
 
 interface Props {
   locale: Locale;
@@ -62,7 +62,9 @@ const jsonLd = wrapJsonLdGraph([
           <span style="color: var(--ink);">OarChat vs {data.competitorName}</span>
         </nav>
 
-        <div class="section-kicker hero-enter hero-enter-1">{data.eyebrow}</div>
+        <div class="section-kicker hero-enter hero-enter-1">
+          {data.eyebrow} · <span class="mono" style="opacity: 0.78;">Last verified {SITE_LAST_MODIFIED}</span>
+        </div>
         <h1 class="page-title hero-enter hero-enter-2">{data.h1}</h1>
 
         <div class="compare-hero-split hero-enter hero-enter-3">
@@ -135,13 +137,48 @@ const jsonLd = wrapJsonLdGraph([
       </div>
     </section>
 
+    {
+      data.deepDiveSections && data.deepDiveSections.length > 0 && (
+        <section class="band-ruled">
+          <div class="shell" data-reveal>
+            <div class="section-kicker">
+              {isZh ? '2026 深度拆解' : `2026 Deep-Dive Analysis · OarChat vs ${data.competitorName}`}
+            </div>
+            <div
+              class="hairline-grid"
+              style="grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr)); margin-top: 16px;"
+            >
+              {data.deepDiveSections.map((sec) => (
+                <div class="hairline-cell" data-spotlight>
+                  <div class="mono" style="font-size: 10.5px; font-weight: 600; color: var(--accent); letter-spacing: 0.05em; margin-bottom: 8px;">
+                    {sec.kicker}
+                  </div>
+                  <h2 style="margin: 0 0 10px; font-size: 18px; letter-spacing: -0.02em; line-height: 1.32;">
+                    {sec.heading}
+                  </h2>
+                  <p style="margin: 0; font-size: 14px; color: var(--ink-2); line-height: 1.66;">
+                    {sec.body}
+                  </p>
+                  {sec.bullets && sec.bullets.length > 0 && (
+                    <ul style="margin: 12px 0 0; padding-left: 18px; display: grid; gap: 7px; font-size: 13.6px; color: var(--ink-2); line-height: 1.58;">
+                      {sec.bullets.map((b) => <li>{b}</li>)}
+                    </ul>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        </section>
+      )
+    }
+
     <section class="band-ruled">
       <div class="shell">
         <div class="faq-centered" data-reveal>
           <div class="faq-centered-head">
             <div class="section-kicker" style="justify-content: center;">FAQ</div>
             <h2 class="section-heading" style="margin-bottom: 0;">
-              {isZh ? `关于替代 ${data.competitorName} 的常见问题` : `Switching from ${data.competitorName} — FAQ`}
+              {isZh ? `关于替代 ${data.competitorName} 的常见问题` : `Switching from ${data.competitorName}: FAQ`}
             </h2>
           </div>
           <div class="faq-list">
@@ -167,7 +204,7 @@ const jsonLd = wrapJsonLdGraph([
           {
             isZh
               ? '无需全员一刀切迁移，先挑 2 个核心研发频道体验原生 55 MB 内存与 0ms 切换。'
-              : 'Skip disruptive big-bang migrations—start with 2 engineering channels and feel 0ms local speed.'
+              : 'Skip disruptive big-bang migrations. Start with 2 engineering channels and feel 0ms local speed.'
           }
         </p>
         <div style="display: flex; justify-content: center; flex-wrap: wrap; gap: 10px;">

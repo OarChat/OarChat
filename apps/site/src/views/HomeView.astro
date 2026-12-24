@@ -39,7 +39,7 @@ const securityHref = localizePath('/security/', locale);
 
 const heroShortSub = isZh
   ? '熟悉的频道、话题串与永久历史，没有 90 天限制、卡顿或按人数账单。支持永久免费云端版或 AGPLv3 开源自建。'
-  : 'Familiar channels, threads, and permanent searchable history—no 90-day cutoff, no Electron bloat, and $0/seat forever.';
+  : 'Familiar channels, threads, and permanent searchable history, with no 90-day cutoff, no Electron bloat, and $0/seat forever.';
 
 const readingIndex = isZh
   ? [
@@ -141,9 +141,10 @@ const jsonLd = wrapJsonLdGraph([
   markdownPath="/index.md"
   jsonLd={jsonLd}
 >
-  <script is:inline define:vars={{ authBasePrefix: locale === 'zh' ? '/zh/' : '/' }}>
-    // Preserve OarChat auth handoff hash redirects on root & /zh/ landing pages
+  <script is:inline>
+    // Preserve OarChat auth handoff hash redirects on root landing page
     (function () {
+      var authBasePrefix = '/';
       var match = /^#\/(verify|reset|oauth|invite|magic-link|sso)(?:\?(.*))?$/.exec(window.location.hash);
       if (match) {
         var page = match[1];
@@ -235,7 +236,7 @@ const jsonLd = wrapJsonLdGraph([
     </div>
   </section>
 
-  <!-- 2. Airy 2×2 Editorial Pillars with Bespoke Monoline Illustrations -->
+  <!-- 2. Airy 2×2 Editorial Pillars with Custom Monoline Illustrations -->
   <section class="band-ruled band-editorial">
     <div class="shell">
       <div class="editorial-section-head">
@@ -249,7 +250,7 @@ const jsonLd = wrapJsonLdGraph([
               </>
             ) : (
               <>
-                Effortless on day one.{' '}
+                Simple on day one.{' '}
                 <span class="section-heading-muted">Fast, calm, and completely yours.</span>
               </>
             )
@@ -416,7 +417,11 @@ const jsonLd = wrapJsonLdGraph([
   <section class="band-ruled cta-band cta-band-editorial">
     <div class="shell">
       <div class="cta-editorial-art">
-        <DualEditorialArt name="oar-team" className="cta-art-img" />
+        <DualEditorialArt
+          name="oar-team"
+          alt="OarChat team rowing together — start a flat-rate Cloud Free or AGPLv3 self-hosted workspace"
+          className="cta-art-img"
+        />
       </div>
       <h2 class="cta-editorial-title">{data.ctaBandTitle}</h2>
       <p class="cta-editorial-sub">{data.ctaBandSubtitle}</p>
