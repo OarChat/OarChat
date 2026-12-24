@@ -562,8 +562,28 @@ pub(crate) fn render_mobile_folder_actions_sheet(
         store.tr("notebookActionNewNoteInFolder"),
         move || {
             close();
-            nb.mobile_folders_open.set(false);
-            nb.mobile_active_folder_id.set(Some(folder_id));
+            let flags = store.viewport_flags_memo.get_untracked();
+            let vp_now = store.viewport.get_untracked();
+            let fold = store.fold_geometry.get_untracked();
+            let pane_width = match fold.posture {
+                oarchat_ui::FoldPosture::BookVertical { hinge_right, .. } => {
+                    (vp_now.width - hinge_right - vp_now.chrome.safe_right - 14.0).max(0.0)
+                }
+                _ => vp_now.width,
+            };
+            let is_compact =
+                flags.is_compact_shell || pane_width < oarchat_ui::K_FOLDABLE_DUAL_PANE_BREAKPOINT;
+            if is_compact {
+                nb.mobile_folders_open.set(false);
+                nb.mobile_active_folder_id.set(Some(folder_id));
+            } else {
+                // Tablet desktop shell shares this sheet (#072): switch desktop
+                // scope to the folder and NEVER leak `mobile_active_folder_id` (W5-03).
+                nb.mobile_active_folder_id.set(None);
+                nb.scope_filter.set(NotebookScopeFilter::Folder(folder_id));
+                nb.tag_filter.set(None);
+                nb.desktop_dir_drawer_open.set(false);
+            }
             notebook_api::create_encrypted_note(store, "blank");
         },
     )];

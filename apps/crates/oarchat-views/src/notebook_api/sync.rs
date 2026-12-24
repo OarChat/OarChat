@@ -621,26 +621,27 @@ fn hydrate_notebook_inner(store: ClientStore, force_full: bool) {
                     let queue = snapshot_offline_queue(nb);
                     // Also collect ALL active in-flight / debounced / dirty note &
                     // folder IDs so concurrent hydration never clobbers live edits (#011).
-                    let mut active_dirty_notes: std::collections::HashSet<Uuid> =
-                        std::collections::HashSet::new();
-                    nb.save_debounce_gen
-                        .with(|m| active_dirty_notes.extend(m.keys().copied()));
-                    if let Some(dirty_md) = nb.md_source_dirty_note.get() {
-                        active_dirty_notes.insert(dirty_md);
-                    }
-                    nb.in_flight_creates
-                        .with(|s| active_dirty_notes.extend(s.iter().copied()));
-                    nb.in_flight_saves.with(|m| {
-                        active_dirty_notes.extend(
-                            m.iter()
-                                .filter(|&(_, &(_, entry_ws))| entry_ws == ws_id)
-                                .map(|(&nid, _)| nid),
-                        );
-                    });
-                    nb.pending_resave_after_save
-                        .with(|s| active_dirty_notes.extend(s.iter().copied()));
-                    nb.in_flight_shares
-                        .with(|s| active_dirty_notes.extend(s.iter().copied()));
+                    let collect_active_dirty_notes = || {
+                        let mut set: std::collections::HashSet<Uuid> =
+                            std::collections::HashSet::new();
+                        nb.save_debounce_gen.with(|m| set.extend(m.keys().copied()));
+                        if let Some(dirty_md) = nb.md_source_dirty_note.get() {
+                            set.insert(dirty_md);
+                        }
+                        nb.in_flight_creates.with(|s| set.extend(s.iter().copied()));
+                        nb.in_flight_saves.with(|m| {
+                            set.extend(
+                                m.iter()
+                                    .filter(|&(_, &(_, entry_ws))| entry_ws == ws_id)
+                                    .map(|(&nid, _)| nid),
+                            );
+                        });
+                        nb.pending_resave_after_save
+                            .with(|s| set.extend(s.iter().copied()));
+                        nb.in_flight_shares.with(|s| set.extend(s.iter().copied()));
+                        set
+                    };
+                    let active_dirty_notes = collect_active_dirty_notes();
                     let mut active_deleting_notes = queue.pending_note_deletes.clone();
                     nb.in_flight_deletes
                         .with(|s| active_deleting_notes.extend(s.iter().copied()));
@@ -675,12 +676,13 @@ fn hydrate_notebook_inner(store: ClientStore, force_full: bool) {
                         if !is_still_current() {
                             return;
                         }
-                        // Re-read persisted queue after async disk loads so PATCHes
-                        // that converged while loading are no longer treated as
-                        // pending stale saves (W4a-F01).
+                        // Re-read persisted queue AND live dirty set AFTER async disk
+                        // loads so PATCHes that converged while loading are no longer
+                        // treated as pending stale saves (W4a-F01, W5-02).
                         let fresh_queue = uid
                             .map(|u| load_persisted_notebook_offline_queue(u, &base_url, ws_id))
                             .unwrap_or_default();
+                        let fresh_active_dirty_notes = collect_active_dirty_notes();
                         let mut local_raw_notes = disk_notes;
                         nb.raw_encrypted_notes.with(|ram| {
                             for n in ram {
@@ -716,7 +718,7 @@ fn hydrate_notebook_inner(store: ClientStore, force_full: bool) {
                         // while never downgrading version when ciphertext is identical (W4a-F01).
                         let mut preserve_note_ids = fresh_queue.pending_note_saves.clone();
                         preserve_note_ids.extend(fresh_queue.pending_note_creates.iter().copied());
-                        preserve_note_ids.extend(active_dirty_notes.iter().copied());
+                        preserve_note_ids.extend(fresh_active_dirty_notes.iter().copied());
                         for pid in &preserve_note_ids {
                             if let Some(local_dto) = local_raw_notes.iter().find(|n| n.id == *pid) {
                                 if let Some(slot) = server_notes.iter_mut().find(|n| n.id == *pid) {
@@ -784,6 +786,19 @@ fn hydrate_notebook_inner(store: ClientStore, force_full: bool) {
                             server_folders.retain(|f| !deleting_folders.contains(&f.id));
                         }
                     }
+                    // Unconditionally merge any higher-version raw notes that converged
+                    // into RAM (e.g. via `converge_switched_workspace_note_save`) while
+                    // pagination or disk reads were in flight, so a stale GET response
+                    // never downgrades an already-committed save (W5-02).
+                    nb.raw_encrypted_notes.with(|ram| {
+                        for n in ram {
+                            if let Some(slot) = server_notes.iter_mut().find(|x| x.id == n.id)
+                                && n.version > slot.version
+                            {
+                                *slot = n.clone();
+                            }
+                        }
+                    });
                     if has_more {
                         // Never replace the full local cache with a truncated page batch (#8).
                         crate::local_cache::upsert_notebook_notes_async(server_notes.clone());
@@ -2853,16 +2868,31 @@ fn converge_switched_workspace_note_save(
         return;
     }
     let note_id = saved.id;
+    let sync_ram_raw = |dto: &NotebookNoteDto| {
+        if store.active_workspace_id.get_untracked() == ws_id {
+            store.notebook.raw_encrypted_notes.with(|ram| {
+                if let Some(slot) = ram.iter_mut().find(|x| x.id == dto.id) {
+                    if dto.version >= slot.version {
+                        *slot = dto.clone();
+                    }
+                } else {
+                    ram.push(dto.clone());
+                }
+            });
+        }
+    };
     if let Some(mut newer_dto) = lock_flushed_dto
         && newer_dto.ciphertext_b64 != sent_ct
     {
         newer_dto.version = saved.version;
         newer_dto.updated_at = saved.updated_at;
+        sync_ram_raw(&newer_dto);
         crate::local_cache::upsert_notebook_notes_async(vec![newer_dto.clone()]);
         // Keep `pending_note_saves` so switching back replays the newer snapshot
         // with the updated `expected_version = saved.version`.
         return;
     }
+    sync_ram_raw(&saved);
     crate::local_cache::upsert_notebook_notes_async(vec![saved]);
     if store.active_workspace_id.get_untracked() == ws_id {
         // If `hydrate_notebook` already reloaded the in-memory offline queue
@@ -3136,6 +3166,7 @@ pub fn flush_pending_offline_saves(store: ClientStore) {
 /// and cloud sync (H1).
 pub fn schedule_note_save(store: ClientStore, note_id: Uuid) {
     let nb = store.notebook;
+    nb.mark_note_content_edited(note_id);
     nb.sync_status.set(NotebookSyncStatus::Syncing);
     touch_auto_lock_timer(store);
 

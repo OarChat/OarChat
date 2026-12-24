@@ -383,6 +383,16 @@ pub struct NotebookClientState {
     pub search_fts_hits: Signal<Option<(String, Arc<HashSet<Uuid>>)>>,
     pub search_index_rev: Signal<u64>,
     pub search_query_gen: Stored<u64>,
+    /// Equality-filtered memo of `notes.len()` so structural views & counters
+    /// never wake up on plain-text keystrokes (W5-04, W5-10).
+    pub notes_len_memo: Memo<usize>,
+    /// Single-pass O(F + N) recursive folder note counts shared across shells,
+    /// subscribed ONLY to `struct_rev`, `notes_len_memo`, and `folders` (W5-10).
+    pub folder_counts_memo: Memo<Arc<HashMap<Uuid, usize>>>,
+    /// Lightweight per-note content edit notification `(edited_note_id, seq)`
+    /// so `render_note_list_card_reactive` refreshes ONLY the 1 edited card
+    /// in O(1) while skipping the other N-1 cards (W5-05).
+    pub last_edited_note: Signal<(Option<Uuid>, u64)>,
     pub filtered_ids_memo: Memo<Arc<Vec<Uuid>>>,
     pub visible_active_note_id_memo: Memo<Option<Uuid>>,
 }
@@ -571,6 +581,15 @@ impl NotebookClientState {
         let search_query = signal(String::new());
         let search_fts_hits = signal(None::<(String, Arc<HashSet<Uuid>>)>);
         let struct_rev = signal(0u64);
+        let notes_len_memo = computed(move || notes.with(Vec::len));
+        let folder_counts_memo = computed(move || {
+            let _rev = struct_rev.get();
+            let _nlen = notes_len_memo.get();
+            folders.with(|fs| {
+                notes.with_untracked(|ns| Arc::new(Self::folder_recursive_counts_in(fs, ns)))
+            })
+        });
+        let last_edited_note = signal((None::<Uuid>, 0u64));
 
         let filtered_ids_memo = computed(move || {
             let scope = scope_filter.get();
@@ -579,7 +598,7 @@ impl NotebookClientState {
             let q_trimmed = q.trim();
             let fts_hits_opt = search_fts_hits.get();
             let _rev = struct_rev.get();
-            let _note_len = notes.with(Vec::len);
+            let _note_len = notes_len_memo.get();
             let _folder_len = folders.with(Vec::len);
 
             let q_lower = q_trimmed.to_lowercase();
@@ -815,6 +834,9 @@ impl NotebookClientState {
             search_fts_hits,
             search_index_rev: signal(0u64),
             search_query_gen: stored(0),
+            notes_len_memo,
+            folder_counts_memo,
+            last_edited_note,
             filtered_ids_memo,
             visible_active_note_id_memo,
         };
@@ -900,16 +922,32 @@ impl NotebookClientState {
         }
     }
 
+    pub fn mark_note_content_edited(self, note_id: Uuid) {
+        let next = self
+            .last_edited_note
+            .get_untracked()
+            .1
+            .wrapping_add(1)
+            .max(1);
+        self.last_edited_note.set((Some(note_id), next));
+    }
+
     pub fn sync_md_source_draft_for_active(self) {
         self.md_source_debounce_gen.with(|g| *g = g.wrapping_add(1));
         self.md_source_dirty_note.replace(None);
         if self.editor_mode.get_untracked() != NotebookEditorMode::MarkdownSource {
             return;
         }
+        // Use `with_untracked` so callers inside reactive scopes (e.g.
+        // `render_desktop_editor_pane` dynamic/effect) NEVER accidentally
+        // subscribe to `self.notes` (W5-06).
         let next_draft = self
             .active_note_id
             .get_untracked()
-            .and_then(|id| self.find_any_note(id))
+            .and_then(|id| {
+                self.notes
+                    .with_untracked(|all| all.iter().find(|n| n.id == id).cloned())
+            })
             .filter(|n| !n.is_locked_hidden())
             .map(|n| {
                 self.cache_note_markdown_assets_for(n.id, &n.payload);

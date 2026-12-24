@@ -1600,15 +1600,19 @@ mod cases {
             .expect("expand privacy details");
         app.wait_for("id:nb-sec-privacy-panel")
             .expect("privacy disclosure panel mounted");
-        app.wait_for("id:nb-sec-copy-fp")
+        app.press("id:nb-sec-copy-fp")
             .expect("fingerprint copy button mounted inside disclosure");
+        // W5-07: closing with an uncopied recovery code asks for confirmation first;
+        // copying it allows Done to close cleanly without confirmation.
+        app.press("id:nb-sec-copy-rec")
+            .expect("copy generated recovery code");
         app.press("id:nb-sec-done").expect("close security dialog");
         assert!(
             app.screen()
                 .layout("id:nb-security-dialog")
                 .unwrap()
                 .is_none(),
-            "Done must close security dialog"
+            "Done must close security dialog after recovery code is copied"
         );
     }
 
@@ -7069,5 +7073,432 @@ mod cases {
             None,
             "#025: tag_filter must be None after tapping All chip"
         );
+    }
+
+    #[test]
+    fn wave5_polish_and_regression_closure() {
+        use std::sync::{
+            Arc, Mutex, OnceLock,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use std::time::Duration;
+        use uuid::Uuid;
+
+        let gone = Duration::from_secs(3);
+
+        // ---- Part 1: W5-01 (Mobile Detail opens BOTH single-locked and trashed notes) ----
+        let locked_note_id = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0005_0001);
+        let trashed_note_id = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0005_0002);
+        static M_DETAIL_OPEN: OnceLock<Mutex<Option<Arc<Mutex<bool>>>>> = OnceLock::new();
+        let m_detail_open = Arc::new(Mutex::new(true));
+        *M_DETAIL_OPEN
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap() = Some(Arc::clone(&m_detail_open));
+
+        #[component]
+        fn Wave5MobileDetailFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("mobile_light"));
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 375.0,
+                is_touch: true,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: oarchat_ui::WindowChromeInsets::default(),
+            });
+            let nb = store.notebook;
+            let ws_id = store.active_workspace_id.get_untracked();
+            let uid = store
+                .current_user_id
+                .get_untracked()
+                .unwrap_or_else(Uuid::new_v4);
+            nb.seed_demo_vault_and_notes(ws_id, None, uid);
+            let now = chrono::Utc::now();
+            let locked_id = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0005_0001);
+            let trashed_id = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0005_0002);
+            nb.notes.set(vec![
+                crate::notebook_state::DecryptedNotebookNote {
+                    id: locked_id,
+                    workspace_id: ws_id,
+                    owner_id: uid,
+                    scope: "private".into(),
+                    channel_id: None,
+                    archived_channel_id: None,
+                    folder_id: None,
+                    is_pinned: false,
+                    is_starred: false,
+                    is_locked: true,
+                    unlocked_in_session: false,
+                    key_epoch: 1,
+                    version: 1,
+                    trashed_at: None,
+                    created_at: now,
+                    updated_at: now,
+                    member_count: 1,
+                    payload: oarchat_core::NotePlaintextPayload {
+                        title: "Locked Secret".into(),
+                        tags: vec![],
+                        blocks: vec![],
+                    },
+                    dek: None,
+                },
+                crate::notebook_state::DecryptedNotebookNote {
+                    id: trashed_id,
+                    workspace_id: ws_id,
+                    owner_id: uid,
+                    scope: "private".into(),
+                    channel_id: None,
+                    archived_channel_id: None,
+                    folder_id: None,
+                    is_pinned: false,
+                    is_starred: false,
+                    is_locked: false,
+                    unlocked_in_session: true,
+                    key_epoch: 1,
+                    version: 1,
+                    trashed_at: Some(now),
+                    created_at: now,
+                    updated_at: now,
+                    member_count: 1,
+                    payload: oarchat_core::NotePlaintextPayload {
+                        title: "Trashed Note".into(),
+                        tags: vec![],
+                        blocks: vec![oarchat_core::NoteBlock::Paragraph {
+                            id: "tp1".into(),
+                            text: "Trash preview".into(),
+                        }],
+                    },
+                    dek: None,
+                },
+            ]);
+            nb.bump_structure();
+            nb.active_note_id.set(Some(locked_id));
+            nb.mobile_detail_open.set(true);
+            effect(move || {
+                let open = nb.mobile_detail_open.get();
+                if let Some(arc) = M_DETAIL_OPEN.get().and_then(|m| m.lock().unwrap().clone()) {
+                    *arc.lock().unwrap() = open;
+                }
+            });
+            view()
+                .size_full()
+                .flex_col()
+                .child(
+                    oarchat_ui::ui_pressable("w5-switch-trashed", move || {
+                        nb.active_note_id.set(Some(trashed_id));
+                        nb.mobile_detail_open.set(true);
+                    })
+                    .w(px(44.0))
+                    .h(px(44.0)),
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .w_full()
+                        .child(crate::notebook_view::notebook_mobile_detail_screen(store)),
+                )
+        }
+
+        let mut mcfg = EngineConfig::new(windowed_root::<Wave5MobileDetailFixture>());
+        mcfg.environment.os = nsh_core::platform::Os::Ios;
+        mcfg.viewport = Size::new(Points(375.0), Points(760.0));
+        let mut mapp = Headless::start(mcfg).expect("start Wave5MobileDetailFixture");
+        mapp.wait_for("id:nb-single-unlock-pw-btn")
+            .expect("W5-01: mobile detail must mount single-note lock gate for locked notes");
+        assert!(
+            *m_detail_open.lock().unwrap(),
+            "W5-01: opening a single-locked note must NOT reset mobile_detail_open to false"
+        );
+        mapp.press("id:w5-switch-trashed")
+            .expect("switch to trashed note in mobile detail");
+        mapp.wait_for("id:nb-m-trash-restore").expect(
+            "W5-01: mobile detail must mount trash banner & restore button for trashed notes",
+        );
+        assert!(
+            *m_detail_open.lock().unwrap(),
+            "W5-01: opening a trashed note must NOT reset mobile_detail_open to false"
+        );
+        let _ = (locked_note_id, trashed_note_id);
+
+        // ---- Part 2: W5-04/05/06/10 (Keystroke reactive isolation), W5-03 (Tablet folder sheet),
+        // W5-07/08 (Uncopied recovery close confirm + Esc only closes inner confirm),
+        // W5-09 (Share dialog auto-closes when target note is trashed remotely). ----
+        #[derive(Default)]
+        struct W5State {
+            tablet_mobile_folder: Option<Uuid>,
+            tablet_scope_folder: Option<Uuid>,
+        }
+        static W5_STATE: OnceLock<Mutex<Option<Arc<Mutex<W5State>>>>> = OnceLock::new();
+        let w5_state = Arc::new(Mutex::new(W5State::default()));
+        *W5_STATE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(Arc::clone(&w5_state));
+
+        #[component]
+        fn Wave5DesktopFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("desktop_light"));
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 900.0,
+                is_touch: true,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: oarchat_ui::WindowChromeInsets::default(),
+            });
+            let nb = store.notebook;
+            let ws_id = store.active_workspace_id.get_untracked();
+            let uid = store
+                .current_user_id
+                .get_untracked()
+                .unwrap_or_else(Uuid::new_v4);
+            nb.seed_demo_vault_and_notes(ws_id, None, uid);
+            let (note_a, note_b) = nb.notes.with_untracked(|all| (all[0].id, all[1].id));
+            let first_folder_id = nb.folders.with_untracked(|fs| fs[0].id);
+
+            // W5-04 / W5-05 / W5-10: verify keystrokes on note_a do NOT re-run
+            // notes_len_memo, folder_counts_memo, or note_b's O(1) card gate.
+            let len_runs = Arc::new(AtomicUsize::new(0));
+            let fc_runs = Arc::new(AtomicUsize::new(0));
+            let card_b_runs = Arc::new(AtomicUsize::new(0));
+            let sync_runs = Arc::new(AtomicUsize::new(0));
+            let len_memo = {
+                let c = Arc::clone(&len_runs);
+                computed(move || {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    nb.notes_len_memo.get()
+                })
+            };
+            let fc_memo = {
+                let c = Arc::clone(&fc_runs);
+                computed(move || {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    nb.folder_counts_memo.get().len()
+                })
+            };
+            let b_edit_seq = stored(0u64);
+            let b_card_rev = computed(move || {
+                let srev = nb.struct_rev.get();
+                let nlen = nb.notes_len_memo.get();
+                let flen = nb.folders.with(Vec::len);
+                let (eid, eseq) = nb.last_edited_note.get();
+                let mine = if eid == Some(note_b) {
+                    b_edit_seq.replace(eseq);
+                    eseq
+                } else {
+                    b_edit_seq.get()
+                };
+                (srev, nlen, flen, mine)
+            });
+            let b_snap = {
+                let c = Arc::clone(&card_b_runs);
+                computed(move || {
+                    let _ = b_card_rev.get();
+                    c.fetch_add(1, Ordering::SeqCst);
+                    nb.notes.with_untracked(|all| all.len())
+                })
+            };
+            // W5-06: verify sync_md_source_draft_for_active + flush_markdown_source_if_active
+            // do NOT subscribe an enclosing memo to `nb.notes`.
+            nb.active_note_id.set(Some(note_a));
+            nb.editor_mode
+                .set(crate::notebook_state::NotebookEditorMode::MarkdownSource);
+            let sync_probe = {
+                let c = Arc::clone(&sync_runs);
+                computed(move || {
+                    let _ = nb.struct_rev.get();
+                    c.fetch_add(1, Ordering::SeqCst);
+                    crate::notebook_api::flush_markdown_source_if_active(store, None);
+                    nb.sync_md_source_draft_for_active();
+                    1usize
+                })
+            };
+            let _ = (
+                len_memo.get(),
+                fc_memo.get(),
+                b_snap.get(),
+                sync_probe.get(),
+            );
+            let (l0, f0, b0, s0) = (
+                len_runs.load(Ordering::SeqCst),
+                fc_runs.load(Ordering::SeqCst),
+                card_b_runs.load(Ordering::SeqCst),
+                sync_runs.load(Ordering::SeqCst),
+            );
+            for i in 0..5 {
+                nb.notes.update(|all| {
+                    if let Some(n) = all.iter_mut().find(|n| n.id == note_a) {
+                        n.payload.title = format!("Typed {i}");
+                    }
+                });
+                nb.mark_note_content_edited(note_a);
+                let _ = (
+                    len_memo.get(),
+                    fc_memo.get(),
+                    b_snap.get(),
+                    sync_probe.get(),
+                );
+            }
+            assert_eq!(
+                len_runs.load(Ordering::SeqCst),
+                l0,
+                "W5-04/10: notes_len_memo must NOT fire on plain-text keystrokes"
+            );
+            assert_eq!(
+                fc_runs.load(Ordering::SeqCst),
+                f0,
+                "W5-10: folder_counts_memo must NOT fire on plain-text keystrokes"
+            );
+            assert_eq!(
+                card_b_runs.load(Ordering::SeqCst),
+                b0,
+                "W5-05: editing note A must NOT re-snapshot sibling note B's card"
+            );
+            assert_eq!(
+                sync_runs.load(Ordering::SeqCst),
+                s0,
+                "W5-06: sync_md_source_draft_for_active / flush_markdown_source_if_active must NOT subscribe to nb.notes"
+            );
+
+            // Prepare Security dialog with has_recovery_code = true for W5-07 & W5-08.
+            nb.editor_mode
+                .set(crate::notebook_state::NotebookEditorMode::RichBlocks);
+            nb.has_recovery_code.set(true);
+            nb.pending_recovery_code.set(None);
+            store
+                .overlay
+                .set(Some(crate::state::ActiveOverlay::NotebookSecurity));
+
+            effect(move || {
+                let mf = nb.mobile_active_folder_id.get();
+                let sf = match nb.scope_filter.get() {
+                    crate::notebook_state::NotebookScopeFilter::Folder(fid) => Some(fid),
+                    _ => None,
+                };
+                if let Some(arc) = W5_STATE.get().and_then(|m| m.lock().unwrap().clone()) {
+                    let mut s = arc.lock().unwrap();
+                    s.tablet_mobile_folder = mf;
+                    s.tablet_scope_folder = sf;
+                }
+            });
+
+            view()
+                .size_full()
+                .relative()
+                .child(
+                    oarchat_ui::ui_pressable("w5-open-share", move || {
+                        store
+                            .overlay
+                            .set(Some(crate::state::ActiveOverlay::NotebookShare(note_a)));
+                    })
+                    .w(px(44.0))
+                    .h(px(44.0)),
+                )
+                .child(
+                    oarchat_ui::ui_pressable("w5-open-folder-sheet", move || {
+                        store.overlay.set(Some(
+                            crate::state::ActiveOverlay::NotebookFolderActionsSheet(
+                                first_folder_id,
+                            ),
+                        ));
+                    })
+                    .w(px(44.0))
+                    .h(px(44.0)),
+                )
+                .child(crate::panels::active_overlay_layer(store))
+                .child(
+                    oarchat_ui::ui_pressable("w5-trash-note-a", move || {
+                        nb.notes.update(|all| {
+                            if let Some(n) = all.iter_mut().find(|n| n.id == note_a) {
+                                n.trashed_at = Some(chrono::Utc::now());
+                            }
+                        });
+                        nb.bump_structure();
+                    })
+                    .absolute()
+                    .top(px(0.0))
+                    .right(px(0.0))
+                    .w(px(24.0))
+                    .h(px(24.0)),
+                )
+        }
+
+        let mut dcfg = EngineConfig::new(windowed_root::<Wave5DesktopFixture>());
+        dcfg.viewport = Size::new(Points(900.0), Points(760.0));
+        let mut dapp = Headless::start(dcfg).expect("start Wave5DesktopFixture");
+
+        // W5-08: Escape closes nested regen confirm dialog WITHOUT closing NotebookSecurity.
+        dapp.wait_for("id:nb-security-dialog")
+            .expect("security dialog mounted");
+        dapp.press("id:nb-sec-regen-rec")
+            .expect("open regen confirm");
+        dapp.wait_for("id:nb-confirm-regen-recovery")
+            .expect("regen confirm mounted");
+        dapp.press_key("Escape")
+            .expect("press Escape on regen confirm");
+        dapp.wait_for_gone("id:nb-confirm-regen-recovery", gone)
+            .expect("W5-08: Escape must dismiss regen confirm dialog");
+        assert!(
+            dapp.screen()
+                .layout("id:nb-security-dialog")
+                .unwrap()
+                .is_some(),
+            "W5-08: Escape on regen confirm must NOT close outer NotebookSecurity dialog"
+        );
+
+        // W5-07: Confirm regen -> uncopied recovery code blocks silent Done close & shows confirm.
+        dapp.press("id:nb-sec-regen-rec")
+            .expect("reopen regen confirm");
+        dapp.wait_for("id:nb-confirm-regen-recovery")
+            .expect("regen confirm mounted again");
+        dapp.press("id:nb-confirm-regen-recovery-confirm")
+            .expect("confirm recovery code regeneration");
+        dapp.wait_for("id:nb-sec-recovery-card")
+            .expect("new recovery code card displayed");
+        dapp.press("id:nb-sec-done")
+            .expect("click Done before copying recovery code");
+        dapp.wait_for("id:nb-confirm-uncopied-recovery")
+            .expect("W5-07: clicking Done with uncopied recovery code must open confirm dialog");
+        // Pressing Escape dismisses ONLY the uncopied confirm dialog, keeping recovery code intact.
+        dapp.press_key("Escape")
+            .expect("press Escape on uncopied confirm");
+        dapp.wait_for_gone("id:nb-confirm-uncopied-recovery", gone)
+            .expect("W5-08: Escape dismisses uncopied confirm dialog");
+        dapp.wait_for("id:nb-sec-recovery-card")
+            .expect("W5-08: recovery code card must remain intact after Escape");
+        // Copy recovery code -> Done now closes cleanly without confirmation!
+        dapp.press("id:nb-sec-copy-rec")
+            .expect("copy recovery code");
+        dapp.press("id:nb-sec-done")
+            .expect("click Done after copying recovery code");
+        dapp.wait_for_gone("id:nb-security-dialog", gone)
+            .expect("W5-07: Done must close security dialog after recovery code is copied");
+
+        // W5-09: Share dialog auto-closes when target note is trashed remotely.
+        dapp.press("id:w5-open-share").expect("open share dialog");
+        dapp.wait_for("id:nb-share-dialog")
+            .expect("share dialog mounted");
+        dapp.press("id:w5-trash-note-a")
+            .expect("simulate remote trash of target note");
+        dapp.wait_for_gone("id:nb-share-dialog", gone)
+            .expect("W5-09: share dialog must auto-close when target note is trashed");
+
+        // W5-03: Tablet NotebookFolderActionsSheet -> nb-m-folder-new-note sets desktop
+        // scope_filter = Folder(fid) and keeps mobile_active_folder_id == None.
+        dapp.press("id:w5-open-folder-sheet")
+            .expect("open folder actions sheet on tablet desktop shell");
+        dapp.wait_for("id:nb-m-folder-new-note")
+            .expect("folder new-note action mounted");
+        dapp.press("id:nb-m-folder-new-note")
+            .expect("create note in folder from tablet sheet");
+        dapp.wait_for_gone("id:nb-m-folder-sheet", gone)
+            .expect("folder actions sheet dismissed");
+        {
+            let snap = w5_state.lock().unwrap();
+            assert_eq!(
+                snap.tablet_mobile_folder, None,
+                "W5-03: tablet folder sheet must NOT pollute mobile_active_folder_id"
+            );
+            assert!(
+                snap.tablet_scope_folder.is_some(),
+                "W5-03: tablet folder sheet must switch desktop scope_filter to target folder"
+            );
+        }
     }
 }

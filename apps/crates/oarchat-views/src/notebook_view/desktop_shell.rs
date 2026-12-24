@@ -117,73 +117,75 @@ pub(super) fn render_desktop_directory_pane(store: ClientStore) -> View {
     let dir_hover_gate = new_scroll_hover_gate();
 
     // Single structural O(F + N) memo for directory counts, folder counts,
-    // linked channels, and tags: subscribes ONLY to `struct_rev`, `notes.len()`,
-    // `folders`, and `store.channels` — never re-scans or clones on keystrokes (#071).
+    // linked channels, and tags: subscribes ONLY to `struct_rev`,
+    // equality-filtered `notes_len_memo`, `folders`, and `store.channels`
+    // (borrowed, zero cloning) — never re-scans on keystrokes (#071, W5-04).
     let dir_stats_memo = computed(move || {
         let _rev = nb.struct_rev.get();
-        let _nlen = nb.notes.with(Vec::len);
-        let chs = store.channels.get();
-        nb.folders.with(|fs| {
-            nb.notes.with_untracked(|notes| {
-                let mut all = 0usize;
-                let mut unfiled = 0usize;
-                let mut private = 0usize;
-                let mut channel_all = 0usize;
-                let mut starred = 0usize;
-                let mut locked = 0usize;
-                let mut trash = 0usize;
-                let mut ch_counts: std::collections::HashMap<Uuid, usize> =
-                    std::collections::HashMap::new();
-                let mut tags_set = std::collections::BTreeSet::new();
+        let _nlen = nb.notes_len_memo.get();
+        store.channels.with(|chs| {
+            nb.folders.with(|fs| {
+                nb.notes.with_untracked(|notes| {
+                    let mut all = 0usize;
+                    let mut unfiled = 0usize;
+                    let mut private = 0usize;
+                    let mut channel_all = 0usize;
+                    let mut starred = 0usize;
+                    let mut locked = 0usize;
+                    let mut trash = 0usize;
+                    let mut ch_counts: std::collections::HashMap<Uuid, usize> =
+                        std::collections::HashMap::new();
+                    let mut tags_set = std::collections::BTreeSet::new();
 
-                for n in notes {
-                    if n.is_trashed() {
-                        trash += 1;
-                        continue;
-                    }
-                    all += 1;
-                    if n.folder_id.is_none() {
-                        unfiled += 1;
-                    }
-                    if n.scope == "private" {
-                        private += 1;
-                    } else if n.scope == "channel" {
-                        channel_all += 1;
-                        if let Some(cid) = n.channel_id {
-                            *ch_counts.entry(cid).or_insert(0) += 1;
+                    for n in notes {
+                        if n.is_trashed() {
+                            trash += 1;
+                            continue;
+                        }
+                        all += 1;
+                        if n.folder_id.is_none() {
+                            unfiled += 1;
+                        }
+                        if n.scope == "private" {
+                            private += 1;
+                        } else if n.scope == "channel" {
+                            channel_all += 1;
+                            if let Some(cid) = n.channel_id {
+                                *ch_counts.entry(cid).or_insert(0) += 1;
+                            }
+                        }
+                        if n.is_starred {
+                            starred += 1;
+                        }
+                        if n.is_locked {
+                            locked += 1;
+                        }
+                        for t in &n.payload.tags {
+                            tags_set.insert(t.clone());
                         }
                     }
-                    if n.is_starred {
-                        starred += 1;
+                    let folder_counts = NotebookClientState::folder_recursive_counts_in(fs, notes);
+                    let linked_channels = chs
+                        .iter()
+                        .filter(|c| c.kind != "dm" && c.kind != "direct")
+                        .filter_map(|c| {
+                            let cnt = ch_counts.get(&c.id).copied().unwrap_or(0);
+                            (cnt > 0).then(|| (c.id, c.name.clone(), cnt))
+                        })
+                        .collect();
+                    DesktopDirStats {
+                        all,
+                        unfiled,
+                        private,
+                        channel_all,
+                        starred,
+                        locked,
+                        trash,
+                        folder_counts,
+                        linked_channels,
+                        all_tags: tags_set.into_iter().collect(),
                     }
-                    if n.is_locked {
-                        locked += 1;
-                    }
-                    for t in &n.payload.tags {
-                        tags_set.insert(t.clone());
-                    }
-                }
-                let folder_counts = NotebookClientState::folder_recursive_counts_in(fs, notes);
-                let linked_channels = chs
-                    .iter()
-                    .filter(|c| c.kind != "dm")
-                    .filter_map(|c| {
-                        let cnt = ch_counts.get(&c.id).copied().unwrap_or(0);
-                        (cnt > 0).then(|| (c.id, c.name.clone(), cnt))
-                    })
-                    .collect();
-                DesktopDirStats {
-                    all,
-                    unfiled,
-                    private,
-                    channel_all,
-                    starred,
-                    locked,
-                    trash,
-                    folder_counts,
-                    linked_channels,
-                    all_tags: tags_set.into_iter().collect(),
-                }
+                })
             })
         })
     });
@@ -848,6 +850,7 @@ pub(super) fn render_desktop_folders_section(
                             .active(|s| s.bg(P::well()))
                             .on_press(move |_: &PressEvent| {
                                 store.trigger_haptic(nsh_core::Haptic::Selection);
+                                nb.desktop_dir_drawer_open.set(false);
                                 store.overlay.set(Some(Ov::NotebookFolderActionsSheet(fid)));
                             })
                             .child(tide_icon(I::MoreHoriz, 16.0, P::ink3())),
@@ -943,6 +946,7 @@ pub(super) fn render_desktop_folders_section(
             if touch {
                 row = row.on_long_press(move |_: &PressEvent| {
                     store.trigger_haptic(nsh_core::Haptic::Impact(nsh_core::HapticImpact::Medium));
+                    nb.desktop_dir_drawer_open.set(false);
                     store.overlay.set(Some(Ov::NotebookFolderActionsSheet(fid)));
                 });
             }
@@ -1439,9 +1443,10 @@ pub(super) fn render_desktop_list_pane(store: ClientStore) -> View {
         .child(sc)
 }
 
-/// Per-card reactive wrapper: only rebuilds the single edited card when its
-/// own `NotebookListCardSnap` changes (zero full-list cloning or N-card DOM
-/// rebuilds on keystrokes, #071, #081).
+/// Per-card reactive wrapper: gates updates via an O(1) `(struct_rev,
+/// notes_len, folders_len, my_edit_seq)` memo so typing in one note refreshes
+/// ONLY that 1 card while skipping the other N-1 cards in O(1) without scanning
+/// `nb.notes` (#071, #081, W5-05).
 pub(super) fn render_note_list_card_reactive(
     store: ClientStore,
     nid: Uuid,
@@ -1449,10 +1454,23 @@ pub(super) fn render_note_list_card_reactive(
     hover_gate: Option<StreamHoverGate>,
 ) -> View {
     let nb = store.notebook;
+    let my_edit_seq = stored(0u64);
+    let card_rev = computed(move || {
+        let srev = nb.struct_rev.get();
+        let nlen = nb.notes_len_memo.get();
+        let flen = nb.folders.with(Vec::len);
+        let (edited_id, edit_seq) = nb.last_edited_note.get();
+        let mine = if edited_id == Some(nid) {
+            my_edit_seq.replace(edit_seq);
+            edit_seq
+        } else {
+            my_edit_seq.get()
+        };
+        (srev, nlen, flen, mine)
+    });
     let snap_memo = computed(move || {
-        let _rev = nb.struct_rev.get();
-        let _f = nb.folders.with(Vec::len);
-        nb.notes.with(|all| {
+        let _ = card_rev.get();
+        nb.notes.with_untracked(|all| {
             all.iter()
                 .find(|n| n.id == nid)
                 .map(|n| snapshot_note_list_card(store, n))
@@ -2024,22 +2042,27 @@ pub(super) fn render_desktop_editor_pane(store: ClientStore) -> View {
     // or `struct_rev`, preserving input focus, caret, and CJK IME composition
     // with < 0.5ms frame time, while ensuring an empty scope/filter never
     // leaves a stale note from another folder on screen.
-    // Keep `active_note_id` and `md_source_draft` strictly synchronized with
-    // `visible_active_note_id()` whenever filtering/search/unstarring shifts
-    // the visible note, flushing any outgoing dirty Markdown draft first (#001).
+    // Keep `active_note_id`, lock-gate inputs, and `md_source_draft` strictly
+    // synchronized with `visible_active_note_id()` inside `untracked(...)` so
+    // neither the `effect` nor the editor `dynamic` EVER subscribes to `nb.notes`
+    // (avoiding focus/IME-destroying remounts after 80ms edits, #001, W5-06).
+    let sync_visible_note = move |vis_id: Option<Uuid>| {
+        nsh_core::prelude::untracked(|| {
+            if nb.active_note_id.get_untracked() != vis_id {
+                notebook_api::flush_markdown_source_if_active(store, None);
+                batch(|| {
+                    nb.active_note_id.set(vis_id);
+                    nb.single_lock_pw_input.set(String::new());
+                    nb.single_lock_error.set(None);
+                    nb.block_drop_target.set(None);
+                });
+                nb.sync_md_source_draft_for_active();
+            }
+        });
+    };
     effect(move || {
         let vis_id = nb.visible_active_note_id();
-        let cur_id = nb.active_note_id.get_untracked();
-        if vis_id != cur_id {
-            notebook_api::flush_markdown_source_if_active(store, None);
-            batch(|| {
-                nb.active_note_id.set(vis_id);
-                nb.single_lock_pw_input.set(String::new());
-                nb.single_lock_error.set(None);
-                nb.block_drop_target.set(None);
-            });
-            nb.sync_md_source_draft_for_active();
-        }
+        sync_visible_note(vis_id);
     });
     let struct_key = computed(move || {
         (
@@ -2060,12 +2083,8 @@ pub(super) fn render_desktop_editor_pane(store: ClientStore) -> View {
             let (active_id, _mode, _rev) = struct_key.get();
             // Guard against `dynamic` running before the sync `effect` on the
             // same reactive tick so `render_markdown_source_canvas` NEVER reads
-            // a stale/empty `md_source_draft` from another note (#001).
-            if nb.active_note_id.get_untracked() != active_id {
-                notebook_api::flush_markdown_source_if_active(store, None);
-                nb.active_note_id.set(active_id);
-                nb.sync_md_source_draft_for_active();
-            }
+            // a stale/empty `md_source_draft` from another note (#001, W5-06).
+            sync_visible_note(active_id);
             let Some(note) = active_id.and_then(|id| {
                 nb.notes
                     .with_untracked(|all| all.iter().find(|n| n.id == id).cloned())

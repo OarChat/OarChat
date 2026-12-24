@@ -3084,5 +3084,8 @@
   "notebookMdSnippetItalic": "*italic*",
   "notebookMdSnippetTable": "| Column A | Column B |\n| --- | --- |\n| Value 1 | Value 2 |",
   "notebookMdSnippetTodo": "- [ ] Task",
-  "notebookMdToolbarTable": "Table"
+  "notebookMdToolbarTable": "Table",
+  "notebookSecurityUncopiedCloseBody": "This recovery code is only shown once. If you close now without saving it, you will not be able to view it again.",
+  "notebookSecurityUncopiedCloseConfirm": "Close Anyway",
+  "notebookSecurityUncopiedCloseTitle": "Recovery code not copied"
 }

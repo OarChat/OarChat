@@ -721,10 +721,11 @@ pub fn flush_markdown_source_if_active(store: ClientStore, note_id: Option<Uuid>
     }
     nb.md_source_dirty_note.replace(None);
     let draft = nb.md_source_draft.get_untracked();
-    if nb
-        .find_any_note(dirty_id)
-        .is_some_and(|n| !n.is_locked_hidden() && !n.is_trashed())
-    {
+    if nb.notes.with_untracked(|all| {
+        all.iter()
+            .find(|n| n.id == dirty_id)
+            .is_some_and(|n| !n.is_locked_hidden() && !n.is_trashed())
+    }) {
         update_markdown_source_text(store, dirty_id, draft);
     }
 }

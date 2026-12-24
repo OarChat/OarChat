@@ -122,7 +122,7 @@ pub(super) fn render_mobile_list_screen(store: ClientStore) -> View {
 
     let scope_counts_memo = computed(move || {
         let _rev = nb.struct_rev.get();
-        let _nlen = nb.notes.with(Vec::len);
+        let _nlen = nb.notes_len_memo.get();
         nb.notes.with_untracked(|all| {
             let mut counts = (0usize, 0, 0, 0, 0, 0, 0);
             for n in all {
@@ -316,14 +316,13 @@ pub(super) fn render_mobile_list_screen(store: ClientStore) -> View {
         if !show {
             return view();
         }
-        // Subscribe only to structural changes (never keystrokes) and compute
-        // folder counts in a single O(F + N) pass without cloning `nb.notes` (#081).
+        // Subscribe only to structural changes via equality-filtered `notes_len_memo`
+        // and shared `folder_counts_memo` so typing in Detail NEVER rebuilds
+        // underlying navigation stack screens (#081, W5-10).
         let _rev = nb.struct_rev.get();
-        let _nlen = nb.notes.with(Vec::len);
+        let _nlen = nb.notes_len_memo.get();
         let all_folders = nb.folders.get();
-        let folder_counts = nb
-            .notes
-            .with_untracked(|ns| NotebookClientState::folder_recursive_counts_in(&all_folders, ns));
+        let folder_counts = nb.folder_counts_memo.get();
         let mut roots: Vec<_> = all_folders
             .iter()
             .filter(|f| f.parent_folder_id.is_none())
@@ -605,11 +604,9 @@ pub(super) fn render_mobile_folders_screen(store: ClientStore) -> View {
 
     let body = dynamic(move || {
         let _rev = nb.struct_rev.get();
-        let _nlen = nb.notes.with(Vec::len);
+        let _nlen = nb.notes_len_memo.get();
         let all_folders = nb.folders.get();
-        let folder_counts = nb
-            .notes
-            .with_untracked(|ns| NotebookClientState::folder_recursive_counts_in(&all_folders, ns));
+        let folder_counts = nb.folder_counts_memo.get();
         let flat = NotebookClientState::ordered_folders_with_depth(&all_folders);
 
         if flat.is_empty() {
@@ -853,21 +850,23 @@ pub(super) fn render_mobile_folder_screen(store: ClientStore, folder_id: Uuid) -
 
     let body = dynamic(move || {
         let _rev = nb.struct_rev.get();
-        let _nlen = nb.notes.with(Vec::len);
+        let _nlen = nb.notes_len_memo.get();
         let all_folders = nb.folders.get();
-        let (folder_counts, direct_note_ids) = nb.notes.with_untracked(|all_notes| {
-            let counts = NotebookClientState::folder_recursive_counts_in(&all_folders, all_notes);
+        let folder_counts = nb.folder_counts_memo.get();
+        let direct_note_ids = nb.notes.with_untracked(|all_notes| {
             let mut direct: Vec<(Uuid, bool, chrono::DateTime<chrono::Utc>)> = all_notes
                 .iter()
                 .filter(|n| !n.is_trashed() && n.folder_id == Some(folder_id))
                 .map(|n| (n.id, n.is_pinned, n.updated_at))
                 .collect();
             direct.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
-            let ids: Vec<Uuid> = direct.into_iter().map(|(id, _, _)| id).collect();
-            (counts, ids)
+            direct
+                .into_iter()
+                .map(|(id, _, _)| id)
+                .collect::<Vec<Uuid>>()
         });
         let path = NotebookClientState::folder_path_in(&all_folders, folder_id);
-        let subfolders = nb.folder_children(Some(folder_id), true);
+        let subfolders = nb.folder_children(Some(folder_id), false);
 
         let mut col = ui_col(12.0).w_full().px(px(14.0)).pt(px(12.0)).pb(px(32.0));
 
@@ -1185,12 +1184,12 @@ pub(super) fn render_mobile_detail_screen(store: ClientStore) -> View {
 
     view().size_full().flex_col().child(dynamic(move || {
         let (active_id, editing_flag, cur_mode, _rev) = struct_key.get();
+        // Lookup strictly by ID (NEVER filter out trashed or single-locked notes)
+        // because Detail is the sole mobile host for the single-note lock gate and
+        // trash banner / restore UI (W5-01).
         let Some(note) = active_id.and_then(|id| {
-            nb.notes.with_untracked(|all| {
-                all.iter()
-                    .find(|n| n.id == id && !n.is_trashed() && !n.is_locked_hidden())
-                    .cloned()
-            })
+            nb.notes
+                .with_untracked(|all| all.iter().find(|n| n.id == id).cloned())
         }) else {
             nsh_core::element::after_answer(move || {
                 nb.mobile_detail_open.set(false);

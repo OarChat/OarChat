@@ -213,7 +213,7 @@ pub(super) fn snapshot_note_list_card(
     let (folder_name, folder_color) = note
         .folder_id
         .and_then(|fid| {
-            store.notebook.folders.with(|fs| {
+            store.notebook.folders.with_untracked(|fs| {
                 fs.iter()
                     .find(|f| f.id == fid)
                     .map(|f| (f.payload.name.clone(), f.payload.color))

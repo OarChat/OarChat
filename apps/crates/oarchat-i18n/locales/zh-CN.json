@@ -3084,5 +3084,8 @@
   "notebookMdSnippetItalic": "*斜体*",
   "notebookMdSnippetTable": "| 列 A | 列 B |\n| --- | --- |\n| 内容 1 | 内容 2 |",
   "notebookMdSnippetTodo": "- [ ] 待办事项",
-  "notebookMdToolbarTable": "表格"
+  "notebookMdToolbarTable": "表格",
+  "notebookSecurityUncopiedCloseBody": "此恢复码仅显示这一次。如果现在关闭而不保存，之后将无法再次查看。",
+  "notebookSecurityUncopiedCloseConfirm": "仍要关闭",
+  "notebookSecurityUncopiedCloseTitle": "恢复码尚未复制"
 }

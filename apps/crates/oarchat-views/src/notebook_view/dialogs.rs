@@ -191,8 +191,28 @@ pub(super) fn render_security_dialog(
     let row_py = if touch { 11.0 } else { 10.0 };
     let privacy_open = signal(false);
     let confirm_regen_open = signal(false);
-    let guarded_close = move || {
-        if !nb.busy.get_untracked() {
+    let rec_copied = signal(false);
+    let confirm_uncopied_close_open = signal(false);
+    let pending_lock_after_uncopied = signal(false);
+    let last_seen_rec: Stored<Option<String>> = stored(nb.pending_recovery_code.get_untracked());
+    effect(move || {
+        let cur = nb.pending_recovery_code.get();
+        if last_seen_rec.with(|prev| *prev != cur) {
+            last_seen_rec.replace(cur);
+            rec_copied.set(false);
+        }
+    });
+    let has_uncopied_rec_untracked = move || {
+        nb.pending_recovery_code.with_untracked(Option::is_some) && !rec_copied.get_untracked()
+    };
+    let request_close = move || {
+        if nb.busy.get_untracked() {
+            return;
+        }
+        if has_uncopied_rec_untracked() {
+            pending_lock_after_uncopied.set(false);
+            confirm_uncopied_close_open.set(true);
+        } else {
             close();
         }
     };
@@ -693,7 +713,19 @@ pub(super) fn render_security_dialog(
                     stack_controls,
                     false,
                     move || {
-                        copy_notebook_text(store, copy_c.clone(), "notebookRecoveryCopied");
+                        let write = nsh_core::element::set_clipboard_text(copy_c.clone());
+                        crate::live_api::spawn_app(async move {
+                            if matches!(write.await, nsh_core::element::ClipboardWrite::Failed) {
+                                store
+                                    .show_toast(store.tr("toastCopyFailed"), OpsToastTone::Warning);
+                            } else {
+                                rec_copied.set(true);
+                                store.show_toast(
+                                    store.tr("notebookRecoveryCopied"),
+                                    OpsToastTone::Success,
+                                );
+                            }
+                        });
                     },
                 );
                 if stack_controls {
@@ -921,8 +953,13 @@ pub(super) fn render_security_dialog(
                 if nb.busy.get_untracked() {
                     return;
                 }
-                guarded_close();
-                notebook_api::lock_vault_now(store);
+                if has_uncopied_rec_untracked() {
+                    pending_lock_after_uncopied.set(true);
+                    confirm_uncopied_close_open.set(true);
+                } else {
+                    close();
+                    notebook_api::lock_vault_now(store);
+                }
             },
         )
     });
@@ -942,7 +979,7 @@ pub(super) fn render_security_dialog(
             !busy,
             compact,
             false,
-            guarded_close,
+            request_close,
         )
     });
 
@@ -970,31 +1007,86 @@ pub(super) fn render_security_dialog(
         Some(header_sub),
         468.0,
         vp,
-        move || !nb.busy.get() && !confirm_regen_open.get(),
-        guarded_close,
+        move || !nb.busy.get() && !confirm_regen_open.get() && !confirm_uncopied_close_open.get(),
+        request_close,
         body,
         Some(lock_btn.into_element()),
         done_btn,
     );
-    view().absolute().inset_0().child(sec_dialog).child(when(
-        move || confirm_regen_open.get(),
-        move || {
-            oarchat_confirm_dialog(
-                "nb-confirm-regen-recovery",
-                store.t("notebookSecurityRegenConfirmTitle"),
-                store.t("notebookSecurityRegenConfirmBody"),
-                store.t("cancel"),
-                store.t("notebookSecurityRecoveryRegenShort"),
-                true,
-                vp,
-                move || confirm_regen_open.set(false),
-                move || {
-                    confirm_regen_open.set(false);
-                    notebook_api::regenerate_recovery_code(store);
-                },
-            )
-        },
-    ))
+    view()
+        .absolute()
+        .inset_0()
+        .child(sec_dialog)
+        .child(when(
+            move || confirm_regen_open.get(),
+            move || {
+                on_key_with(
+                    "Escape",
+                    KeyOptions {
+                        when: nsh_core::keymap::When::Always,
+                        ..Default::default()
+                    },
+                    move |_| {
+                        confirm_regen_open.set(false);
+                        store.mark_escape_consumed();
+                    },
+                );
+                oarchat_confirm_dialog(
+                    "nb-confirm-regen-recovery",
+                    store.t("notebookSecurityRegenConfirmTitle"),
+                    store.t("notebookSecurityRegenConfirmBody"),
+                    store.t("cancel"),
+                    store.t("notebookSecurityRecoveryRegenShort"),
+                    true,
+                    vp,
+                    move || confirm_regen_open.set(false),
+                    move || {
+                        confirm_regen_open.set(false);
+                        rec_copied.set(false);
+                        notebook_api::regenerate_recovery_code(store);
+                    },
+                )
+            },
+        ))
+        .child(when(
+            move || confirm_uncopied_close_open.get(),
+            move || {
+                on_key_with(
+                    "Escape",
+                    KeyOptions {
+                        when: nsh_core::keymap::When::Always,
+                        ..Default::default()
+                    },
+                    move |_| {
+                        confirm_uncopied_close_open.set(false);
+                        pending_lock_after_uncopied.set(false);
+                        store.mark_escape_consumed();
+                    },
+                );
+                oarchat_confirm_dialog(
+                    "nb-confirm-uncopied-recovery",
+                    store.t("notebookSecurityUncopiedCloseTitle"),
+                    store.t("notebookSecurityUncopiedCloseBody"),
+                    store.t("cancel"),
+                    store.t("notebookSecurityUncopiedCloseConfirm"),
+                    true,
+                    vp,
+                    move || {
+                        confirm_uncopied_close_open.set(false);
+                        pending_lock_after_uncopied.set(false);
+                    },
+                    move || {
+                        confirm_uncopied_close_open.set(false);
+                        let do_lock = pending_lock_after_uncopied.get_untracked();
+                        pending_lock_after_uncopied.set(false);
+                        close();
+                        if do_lock {
+                            notebook_api::lock_vault_now(store);
+                        }
+                    },
+                )
+            },
+        ))
 }
 
 pub(super) fn render_forgot_dialog(
@@ -1170,6 +1262,32 @@ pub(super) fn render_share_dialog(
         nsh_core::element::after_answer(close);
         return view();
     }
+    // Reactively auto-close if the target note is trashed, deleted, or re-locked
+    // remotely while the Share dialog is open (W5-09).
+    let closed_for_missing = stored(false);
+    effect(move || {
+        let _rev = nb.struct_rev.get();
+        let _nlen = nb.notes_len_memo.get();
+        let still_valid = nb.notes.with_untracked(|all| {
+            all.iter().find(|n| n.id == note_id).is_some_and(|n| {
+                let owner_ok = store
+                    .current_user_id
+                    .get_untracked()
+                    .is_none_or(|me| me == n.owner_id);
+                owner_ok
+                    && !n.is_trashed()
+                    && !n.is_locked_hidden()
+                    && !(store.live_mode.get_untracked() && n.dek.is_none())
+            })
+        });
+        if !still_valid && !closed_for_missing.get() {
+            closed_for_missing.replace(true);
+            nsh_core::element::after_answer(move || {
+                close();
+                store.show_toast(store.tr("errNotFound"), OpsToastTone::Warning);
+            });
+        }
+    });
     let orig_scope = note_snap
         .as_ref()
         .map_or_else(|| "private".to_string(), |n| n.scope.clone());
@@ -1617,7 +1735,7 @@ pub(super) fn render_share_dialog(
         .child(channel_section);
 
     let orig_scope_footer = orig_scope;
-    let stack_footer = vp.width <= 380.0 || vp.text_scale > 1.1;
+    let stack_footer = vp.is_compact_overlay() && (vp.width <= 440.0 || vp.text_scale > 1.1);
     let footer = dynamic(move || {
         let is_ch = nb.share_selected_scope.get() == "channel";
         let sel_cid = nb.share_selected_channel_id.get();
@@ -1660,6 +1778,18 @@ pub(super) fn render_share_dialog(
                 if !can_save {
                     return;
                 }
+                let valid_now = nb.notes.with_untracked(|all| {
+                    all.iter().find(|n| n.id == note_id).is_some_and(|n| {
+                        !n.is_trashed()
+                            && !n.is_locked_hidden()
+                            && !(store.live_mode.get_untracked() && n.dek.is_none())
+                    })
+                });
+                if !valid_now {
+                    close();
+                    store.show_toast(store.tr("errNotFound"), OpsToastTone::Warning);
+                    return;
+                }
                 if is_noop_private {
                     close();
                     return;
@@ -1683,8 +1813,14 @@ pub(super) fn render_share_dialog(
             ui_row(8.0)
                 .w_full()
                 .justify_end()
-                .child(cancel_btn)
-                .child(view().min_w(px(0.0)).max_w(px(280.0)).child(save_btn))
+                .child(view().flex_shrink_0().child(cancel_btn))
+                .child(
+                    view()
+                        .flex_shrink(1.0)
+                        .min_w(px(0.0))
+                        .max_w(px(280.0))
+                        .child(save_btn),
+                )
         }
     });
 
@@ -2166,9 +2302,13 @@ pub(super) fn render_move_to_folder_overlay(
     if vp.is_compact_overlay() || vp.is_touch {
         return view().absolute().inset_0().child(dynamic(move || {
             let _ = nb.struct_rev.get();
-            let _ = nb.notes.with(Vec::len);
+            let _ = nb.notes_len_memo.get();
             let all_folders = nb.folders.get();
-            let Some(note) = nb.find_any_note(note_id).filter(|n| !n.is_trashed()) else {
+            let Some(note) = nb.notes.with_untracked(|all| {
+                all.iter()
+                    .find(|n| n.id == note_id && !n.is_trashed())
+                    .cloned()
+            }) else {
                 nsh_core::element::after_answer(close);
                 return view();
             };
@@ -2179,9 +2319,7 @@ pub(super) fn render_move_to_folder_overlay(
                 note.payload.title.clone()
             };
             let ordered = collect_ordered_folders(&all_folders);
-            let counts = nb.notes.with_untracked(|ns| {
-                NotebookClientState::folder_recursive_counts_in(&all_folders, ns)
-            });
+            let counts = nb.folder_counts_memo.get();
 
             let mut rows = vec![
                 SheetRow::action(
@@ -2263,17 +2401,19 @@ pub(super) fn render_move_to_folder_overlay(
     let pbg = row_press_wash();
     let reactive_list = dynamic(move || {
         let _ = nb.struct_rev.get();
-        let _ = nb.notes.with(Vec::len);
+        let _ = nb.notes_len_memo.get();
         let all_folders = nb.folders.get();
-        let Some(note) = nb.find_any_note(note_id).filter(|n| !n.is_trashed()) else {
+        let Some(note) = nb.notes.with_untracked(|all| {
+            all.iter()
+                .find(|n| n.id == note_id && !n.is_trashed())
+                .cloned()
+        }) else {
             nsh_core::element::after_answer(close);
             return view();
         };
         let current_folder = note.folder_id;
         let ordered = collect_ordered_folders(&all_folders);
-        let counts = nb
-            .notes
-            .with_untracked(|ns| NotebookClientState::folder_recursive_counts_in(&all_folders, ns));
+        let counts = nb.folder_counts_memo.get();
 
         let mut list = ui_col(0.0).w_full();
         let unfiled_active = current_folder.is_none();
