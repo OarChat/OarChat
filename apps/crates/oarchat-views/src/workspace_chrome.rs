@@ -882,9 +882,14 @@ fn rail_nav_button(
             crate::live_api::fetch_threads(store);
         } else if dst == RV::Saved {
             crate::live_api::fetch_saved_items(store);
+        } else if dst == RV::Notebook {
+            if store.right_panel.get_untracked() == RP::ChannelNotebook {
+                store.set_right_panel_adaptive(RP::None);
+            }
+            crate::notebook_api::hydrate_notebook(store);
         }
     });
-    let btn_sz = if touch { 44.0 } else { 36.0 };
+    let btn_sz = if touch { 44.0 } else { 34.0 };
     let pill_inset = if touch { 3.0 } else { 0.0 };
     let b = b.relative().w(px(btn_sz)).h(px(btn_sz)).rounded(px(10.0));
     let b = with_tip(center_v(b.bg(P::transparent())), store, tip_k);
@@ -1003,16 +1008,23 @@ pub fn workspace_icon_rail(store: ClientStore, _top_inset: f32) -> View {
         "railSaved",
         zero_u,
     );
-    let nav_gap = if touch { 2.0 } else { 6.0 };
+    let n7 = nav(
+        "rail-nav-notebook",
+        I::BookOpen,
+        RV::Notebook,
+        "railNotebook",
+        zero_u,
+    );
+    let nav_gap = if touch { 2.0 } else { 4.0 };
     let navs = ui_col(nav_gap)
         .items_center()
-        .child([n1, n2, n3, n4, n5, n6]);
+        .child([n1, n2, n3, n4, n5, n6, n7]);
     let top_col = view().flex_col().items_center().child(ws_logo);
     let top_col = top_col
-        .child(view().h(px(if touch { 6.0 } else { 12.0 })))
+        .child(view().h(px(if touch { 6.0 } else { 8.0 })))
         .child(navs);
 
-    let util_sz = if touch { 44.0 } else { 34.0 };
+    let util_sz = if touch { 44.0 } else { 32.0 };
     let rail_ic = |id: &str, tip_k: &'static str, body: View, cb: Box<dyn Fn()>| {
         let b = ui_pressable(id, cb).w(px(util_sz)).h(px(util_sz));
         let b = b.rounded(px(9.0)).hover(|s| s.bg(P::subtle()));
@@ -2635,6 +2647,17 @@ fn render_island_more_pop(
         store.open_workspace_files((!cid.is_nil()).then_some(cid));
     });
     let r_fl = more_item("header-more-files", I::Folder, "railFiles", None, c_fl);
+    let c_nb = Box::new(move || {
+        store.set_right_panel_adaptive(RP::ChannelNotebook);
+        crate::notebook_api::hydrate_notebook(store);
+    });
+    let r_nb = more_item(
+        "header-more-notebook",
+        I::BookOpen,
+        "notebookChannelPanelTitle",
+        None,
+        c_nb,
+    );
     let (is_dm, is_group_dm) = store.channels.with_untracked(|cs| {
         let cid = store.active_channel_id.get_untracked();
         cs.iter()
@@ -2732,7 +2755,11 @@ fn render_island_more_pop(
         );
         col = col.child([r_mem, r_pin, r_nt, mk_sep()]);
     }
-    let col = col.child([r_th, r_fl, mk_sep(), r_ex, r_st]);
+    col = col.child([r_th, r_fl]);
+    if !is_dm {
+        col = col.child(r_nb);
+    }
+    let col = col.child([mk_sep(), r_ex, r_st]);
     anchored_end_popover(
         store,
         anch,
@@ -2889,6 +2916,35 @@ pub fn channel_island_header(store: ClientStore) -> View {
         },
     );
 
+    let nb_act = move || store.right_panel.get() == RP::ChannelNotebook;
+    let nb_sp = (
+        "header-btn-channel-notebook",
+        I::BookOpen,
+        "notebookChannelPanelTitle",
+    );
+    let notebook_btn = when(
+        move || {
+            !compact_hdr_memo.get()
+                && !store.viewport_flags_memo.get().is_narrow_header
+                && !store
+                    .active_channel_meta_memo
+                    .get()
+                    .is_some_and(|m| m.kind == "dm")
+        },
+        move || {
+            let nb_cb = move || {
+                more_open.set(false);
+                if nb_act() {
+                    store.set_right_panel_adaptive(RP::None);
+                } else {
+                    store.set_right_panel_adaptive(RP::ChannelNotebook);
+                    crate::notebook_api::hydrate_notebook(store);
+                }
+            };
+            header_tool_btn(nb_sp, store, nb_act, nb_cb)
+        },
+    );
+
     let more_act = move || {
         more_open.get()
             || matches!(
@@ -2896,7 +2952,12 @@ pub fn channel_island_header(store: ClientStore) -> View {
                 RP::Thread | RP::Files | RP::ChannelSettings
             )
             || (compact_hdr_memo.get()
-                && matches!(store.right_panel.get(), RP::Members | RP::Pinned))
+                && matches!(
+                    store.right_panel.get(),
+                    RP::Members | RP::Pinned | RP::ChannelNotebook
+                ))
+            || (store.viewport_flags_memo.get().is_narrow_header
+                && store.right_panel.get() == RP::ChannelNotebook)
     };
     let m_sp = (
         "header-btn-ch-settings",
@@ -2938,6 +2999,7 @@ pub fn channel_island_header(store: ClientStore) -> View {
     let bar = bar
         .child(offline_pill)
         .child(full_tools_group)
+        .child(notebook_btn)
         .child(search_btn)
         .child(view().child(more_trig).child(more_pop));
 
@@ -3180,6 +3242,9 @@ pub fn mobile_home_hub_view(store: ClientStore) -> View {
                 crate::live_api::fetch_later_items(store);
             } else if dst == RV::Saved {
                 crate::live_api::fetch_saved_items(store);
+            } else if dst == RV::Notebook {
+                store.notebook.reset_mobile_nav();
+                crate::notebook_api::hydrate_notebook(store);
             }
         })
         .flex_1();
@@ -3316,10 +3381,22 @@ pub fn mobile_home_hub_view(store: ClientStore) -> View {
     let search = search.child(tide_icon(I::Search, 16.0, P::ink3()));
     let search = search.child(tc(s_ph, T::SUBHEAD, P::ink3()));
 
+    let q0 = quick_card(
+        "mobile-quick-notebook",
+        I::BookOpen,
+        "railNotebook",
+        RV::Notebook,
+    );
     let q1 = quick_card("mobile-quick-files", I::Folder, "filesTitle", RV::Files);
     let q2 = quick_card("mobile-quick-later", I::Bookmark, "railLater", RV::Later);
     let q3 = quick_card("mobile-quick-saved", I::Saved, "railSaved", RV::Saved);
-    let quick = view().w_full().flex_row().gap(px(8.0)).child([q1, q2, q3]);
+    let quick_r1 = view().w_full().flex_row().gap(px(8.0)).child([q0, q1]);
+    let quick_r2 = view().w_full().flex_row().gap(px(8.0)).child([q2, q3]);
+    let quick = view()
+        .w_full()
+        .flex_col()
+        .gap(px(8.0))
+        .child([quick_r1, quick_r2]);
 
     let body_top = ui_col(14.0)
         .w_full()
@@ -3873,6 +3950,17 @@ fn render_mobile_chat_more_pop(
         store.open_workspace_files((!cid.is_nil()).then_some(cid));
     });
     let i4 = more_item("mobile-more-files", I::Folder, "railFiles", 0, c4);
+    let c_nb = Box::new(move || {
+        store.set_right_panel_adaptive(RP::ChannelNotebook);
+        crate::notebook_api::hydrate_notebook(store);
+    });
+    let i_nb = more_item(
+        "mobile-more-notebook",
+        I::BookOpen,
+        "notebookChannelPanelTitle",
+        0,
+        c_nb,
+    );
     let c5 = Box::new(move || store.open_channel_settings(store.active_channel_id.get()));
     let i5 = more_item("mobile-more-settings", I::Settings, k_cs, 0, c5);
     let c6 = Box::new(move || {
@@ -3905,7 +3993,11 @@ fn render_mobile_chat_more_pop(
     if !is_dm || is_group_dm {
         col = col.child(i2);
     }
-    let col = col.child([i3, i4, sep, i6, i5]);
+    col = col.child([i3, i4]);
+    if !is_dm {
+        col = col.child(i_nb);
+    }
+    let col = col.child([sep, i6, i5]);
     anchored_end_popover(
         store,
         anch,

@@ -1867,7 +1867,10 @@ pub async fn edit_message_detailed_with_limit(
         .get("blocks")
         .and_then(Value::as_array)
         .is_some_and(|items| !items.is_empty());
-    if raw_text.is_empty() && !has_attachments && !has_blocks {
+    let has_notebook_card = original_body
+        .get("notebook_card")
+        .is_some_and(|v| !v.is_null());
+    if raw_text.is_empty() && !has_attachments && !has_blocks && !has_notebook_card {
         return Err(ApiError::bad_request("message_empty", "消息不能为空"));
     }
     if original_body.is_object() {

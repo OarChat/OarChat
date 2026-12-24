@@ -21,6 +21,10 @@ pub mod members_view;
 pub mod mention_picker;
 pub mod mentions_view;
 pub mod message_stream;
+pub mod notebook_api;
+pub mod notebook_context_menu;
+pub mod notebook_state;
+pub mod notebook_view;
 pub mod panels;
 pub mod pinned_view;
 pub mod saved_view;
@@ -37,6 +41,15 @@ pub use composer::{
     trigger_composer_pick_files,
 };
 pub use message_stream::message_stream;
+pub use notebook_state::{
+    NotebookClientState, NotebookEditorMode, NotebookScopeFilter, NotebookSyncStatus,
+    NotebookVaultStage,
+};
+pub type NotebookFolderId = uuid::Uuid;
+pub use notebook_view::{
+    notebook_context_menu_host_view, notebook_mobile_detail_screen, notebook_mobile_folder_screen,
+    notebook_mobile_folders_screen, notebook_mobile_reorder_screen, notebook_mobile_root_screen,
+};
 pub use panels::{
     active_overlay_layer, command_palette_overlay, rail_workspace_view, right_inspector_panel,
 };
@@ -43678,3 +43691,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod notebook_tests;

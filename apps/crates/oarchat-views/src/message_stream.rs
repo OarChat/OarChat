@@ -1745,31 +1745,65 @@ ms_fns! {
         });
     };
     pub(crate) fn schedule_markdown_parse(store: ClientStore, unparsed: Vec<((u64, u64), String)>) => {
-        schedule_markdown_parse_ext(store, unparsed, false);
+        schedule_markdown_parse_ext(store, unparsed, false, None);
+    };
+    pub(crate) fn schedule_notebook_markdown_parse(
+        store: ClientStore,
+        note_id: Uuid,
+        unparsed: Vec<((u64, u64), String)>,
+    ) => {
+        schedule_markdown_parse_ext(store, unparsed, false, Some(note_id));
     };
     pub(crate) fn schedule_markdown_parse_and_unfurl(
         store: ClientStore,
         unparsed: Vec<((u64, u64), String)>,
         unfurl_links: bool,
     ) => {
-        schedule_markdown_parse_ext(store, unparsed, unfurl_links);
+        schedule_markdown_parse_ext(store, unparsed, unfurl_links, None);
     };
     fn schedule_markdown_parse_ext(
         store: ClientStore,
         unparsed: Vec<((u64, u64), String)>,
         unfurl_links: bool,
+        require_notebook_note_id: Option<Uuid>,
     ) => {
         if unparsed.is_empty() { return; }
+        let sgen = store.session_generation.get_untracked();
+        let evict_gen = store.notebook.current_md_evict_gen();
+        let is_notebook_still_readable = move || {
+            let Some(nid) = require_notebook_note_id else {
+                return true;
+            };
+            store.session_generation.get_untracked() == sgen
+                && store.notebook.current_md_evict_gen() == evict_gen
+                && store.notebook.is_unlocked_untracked()
+                && store.notebook.notes.with_untracked(|all| {
+                    all.iter()
+                        .find(|n| n.id == nid)
+                        .is_some_and(|n| !n.is_locked_hidden())
+                })
+        };
+        let record_batch_keys = move |batch: &[((u64, u64), crate::state::CachedMarkdownEntry)]| {
+            if let Some(nid) = require_notebook_note_id {
+                for (k, _) in batch {
+                    store.notebook.record_notebook_md_cache_key(nid, *k);
+                }
+            }
+        };
         crate::live_api::spawn_app(async move {
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let batch = blocking(move || unparsed.into_iter().map(|(k, b)| (k, build_cached_md(&b))).collect::<Vec<_>>())
                     .await.unwrap_or_default();
+                if !is_notebook_still_readable() {
+                    return;
+                }
                 let urls: Vec<String> = if unfurl_links {
                     batch.iter().flat_map(|(_, e)| e.preview_urls.iter().cloned()).collect()
                 } else {
                     Vec::new()
                 };
+                record_batch_keys(&batch);
                 store.insert_parsed_markdown_batch(batch);
                 for u in urls {
                     crate::live_api_ext::unfurl_link(store, u);
@@ -1781,6 +1815,9 @@ ms_fns! {
                 let mut t0 = perf.as_ref().map_or(0.0, |p| p.now());
                 let mut out = Vec::with_capacity(8);
                 for (k, b) in unparsed {
+                    if !is_notebook_still_readable() {
+                        return;
+                    }
                     out.push((k, build_cached_md(&b)));
                     // Keep incremental parse slices <= 1.5ms so 240Hz (4.167ms)
                     // frames retain >= 2.6ms headroom for layout, composite, and paint.
@@ -1790,6 +1827,7 @@ ms_fns! {
                         } else {
                             Vec::new()
                         };
+                        record_batch_keys(&out);
                         store.insert_parsed_markdown_batch(std::mem::take(&mut out));
                         for u in urls {
                             crate::live_api_ext::unfurl_link(store, u);
@@ -1799,11 +1837,15 @@ ms_fns! {
                     }
                 }
                 if !out.is_empty() {
+                    if !is_notebook_still_readable() {
+                        return;
+                    }
                     let urls: Vec<String> = if unfurl_links {
                         out.iter().flat_map(|(_, e)| e.preview_urls.iter().cloned()).collect()
                     } else {
                         Vec::new()
                     };
+                    record_batch_keys(&out);
                     store.insert_parsed_markdown_batch(out);
                     for u in urls {
                         crate::live_api_ext::unfurl_link(store, u);
@@ -4075,6 +4117,11 @@ ms_fns! {
             }
         }
         col = col.child(render_meeting_card_el(store, stable_key, &msg.body, touch));
+        col = col.child(crate::notebook_view::render_notebook_card_el(
+            store,
+            stable_key,
+            touch,
+        ));
         if !msg.attachments.is_empty() {
             col = col.child(crate::attachments::render_message_attachments_with_origin(
                 store,
@@ -4836,6 +4883,15 @@ ms_fns! {
                 )
                 .with_shortcut("S"),
             );
+            triage_rows.push(ContextMenuRow::action(
+                "ctx-clip-notebook",
+                I::BookOpen,
+                store.tr("notebookClipToNotebook"),
+                move || {
+                    crate::notebook_api::clip_message_to_notebook(store, mid);
+                    close();
+                },
+            ));
             if can_mod {
                 triage_rows.push(
                     ContextMenuRow::action("ctx-edit", I::Edit, store.tr("nshCtxEdit"), move || {
@@ -5114,6 +5170,76 @@ ms_fns! {
     pub fn render_markdown_table(store: ClientStore, table: &TableData, body_size: f32, body_lh: f32, allow_expand: bool) -> View => {
         let mut sp = 0usize;
         render_table_inner(store, Uuid::nil(), table, body_size, body_lh, allow_expand, &MentionContext::from_store(store), &mut sp, true)
+    };
+    /// Renders full OarChat Markdown (bold, italic, inline code, links, smart
+    /// link chips, tables, syntax-highlighted code blocks, lists, math, callouts)
+    /// for E2EE Notebook reading & preview views.
+    ///
+    /// Reuses `store.parsed_markdown_cache` (O(1) hit on subsequent paints),
+    /// registers the cache key on `store.notebook` for deterministic eviction
+    /// on vault lock / single-note relock, and derives a unique per-block scope
+    /// UUID from `(note_id, block_scope_key)` so duplicate blocks with identical
+    /// content never collide on `BlockCounters`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_notebook_markdown_view(
+        store: ClientStore,
+        note_id: Uuid,
+        block_scope_key: &str,
+        md: &str,
+        body_size: f32,
+        body_lh: f32,
+        muted: bool,
+        allow_select: bool,
+        hover_gate: Option<StreamHoverGate>,
+    ) -> View => {
+        if md.trim().is_empty() {
+            return view();
+        }
+        let cache_key = ClientStore::markdown_content_key(md);
+        store.notebook.record_notebook_md_cache_key(note_id, cache_key);
+        let scope_hash = ClientStore::markdown_content_key(block_scope_key);
+        let block_scope_id = Uuid::from_u128(
+            note_id.as_u128() ^ (((scope_hash.0 as u128) << 64) | (scope_hash.1 as u128)),
+        );
+        let render_parsed = move |entry: &CachedMarkdownEntry, raw: &str| {
+            let ctx = MentionContext::from_store(store);
+            let mut ctrs = BlockCounters::new(allow_select);
+            render_blocks_inner(
+                store,
+                block_scope_id,
+                &entry.content.blocks,
+                body_size,
+                body_lh,
+                muted,
+                0,
+                0,
+                &ctx,
+                Some(raw),
+                false,
+                &mut ctrs,
+                hover_gate,
+            )
+        };
+        if let Some(entry) = store.parsed_markdown_cache.get_untracked(&cache_key) {
+            return render_parsed(&entry, md);
+        }
+        let body_owned = md.to_string();
+        schedule_notebook_markdown_parse(store, note_id, vec![(cache_key, body_owned.clone())]);
+        let pm = computed(move || store.parsed_markdown_cache.watch(cache_key));
+        view().w_full().min_w(px(0.0)).child(dynamic(move || match pm.get() {
+            Some(entry) => render_parsed(&entry, &body_owned),
+            None => {
+                let t = text(body_owned.clone())
+                    .text_size(px(body_size))
+                    .line_height(px(body_lh))
+                    .text_color([P::ink(), P::ink2()][muted as usize]);
+                view().w_full().min_w(px(0.0)).child(if allow_select {
+                    t.select_text()
+                } else {
+                    t.select_none()
+                })
+            }
+        }))
     };
     #[allow(clippy::too_many_arguments)]
     fn render_table_inner(

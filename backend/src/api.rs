@@ -39,7 +39,8 @@ use crate::models::{
 use crate::state::AppState;
 use crate::{
     billing, categories, db, drafts, ee, email_tokens, exports, files, guests, imports, invites,
-    messages, oauth, preferences, presence, push, ratelimit, realtime, scim, sso, webhooks,
+    messages, notebook, oauth, preferences, presence, push, ratelimit, realtime, scim, sso,
+    webhooks,
 };
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -64,6 +65,15 @@ use oarchat_protocol::exports::{
 use oarchat_protocol::imports::{
     ImportJobDto, ImportPreviewResponse, ImportReportResponse, PreviewImportRequest,
     StartImportRequest, WorkspaceImportsResponse,
+};
+use oarchat_protocol::notebook::{
+    CreateNotebookBlobRequest, CreateNotebookFolderRequest, CreateNotebookNoteRequest,
+    NotebookBlobDto, NotebookCardDto, NotebookChannelMemberKeysResponse, NotebookFolderDto,
+    NotebookFoldersListResponse, NotebookListQuery, NotebookListResponse, NotebookNoteDto,
+    NotebookVaultDto, NotebookVaultResponse, ResetNotebookVaultRequest,
+    RotateNotebookPasswordRequest, SetNotebookNoteFolderRequest, SetupNotebookVaultRequest,
+    ShareNotebookNoteRequest, UpdateNotebookFolderRequest, UpdateNotebookNoteRequest,
+    UpdateNotebookRecoveryRequest,
 };
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
@@ -235,6 +245,23 @@ pub fn router(state: AppState) -> Router {
         "/v1/files/{file_id}/content" => put(upload_file).layer(DefaultBodyLimit::disable()),
         "/v1/files/{file_id}" => get(download_file).delete(delete_file),
         "/v1/files/{file_id}/download-url" => get(get_file_download_url), "/v1/files/{file_id}/thumbnail" => get(download_thumbnail),
+        // E2EE Notebook (Zero-Knowledge Vault, Notes, Channel Member Keys, Encrypted Blobs)
+        "/v1/me/notebook/vault" => get(get_notebook_vault).put(setup_notebook_vault),
+        "/v1/me/notebook/vault/password" => patch(rotate_notebook_vault_password),
+        "/v1/me/notebook/vault/recovery" => put(update_notebook_vault_recovery),
+        "/v1/me/notebook/vault/reset" => post(reset_notebook_vault),
+        "/v1/channels/{channel_id}/notebook/member-keys" => get(list_channel_notebook_member_keys),
+        "/v1/workspaces/{workspace_id}/notebooks" => get(list_workspace_notebooks).post(create_notebook_note).layer(DefaultBodyLimit::max(3 * 1024 * 1024)),
+        "/v1/workspaces/{workspace_id}/notebooks/folders" => get(list_workspace_notebook_folders).post(create_notebook_folder),
+        "/v1/notebooks/folders/{folder_id}" => patch(update_notebook_folder).delete(delete_notebook_folder),
+        "/v1/notebooks/{note_id}/folder" => put(set_notebook_note_folder),
+        "/v1/notebooks/{note_id}" => patch(update_notebook_note).delete(delete_notebook_note_forever).layer(DefaultBodyLimit::max(3 * 1024 * 1024)),
+        "/v1/notebooks/{note_id}/share" => post(share_notebook_note).layer(DefaultBodyLimit::max(3 * 1024 * 1024)),
+        "/v1/notebooks/{note_id}/trash" => post(trash_notebook_note),
+        "/v1/notebooks/{note_id}/restore" => post(restore_notebook_note),
+        "/v1/notebooks/{note_id}/blobs" => post(create_notebook_blob),
+        "/v1/notebooks/blobs/{blob_id}" => delete(delete_notebook_blob),
+        "/v1/notebooks/blobs/{blob_id}/content" => put(upload_notebook_blob).get(download_notebook_blob).layer(DefaultBodyLimit::disable()),
         "/v1/links/unfurl" => get(unfurl_link), "/v1/links/image" => get(proxy_link_image),
         "/v1/search" => get(search), "/v1/ws" => get(ws_handler),
         // Wave 4 (#15 External Guests & Magic Link)
@@ -2052,6 +2079,7 @@ fn prepare_message_content(
     mention_all: bool,
     reply_to_message_id: Option<Uuid>,
     meeting: Option<&MeetingCardDto>,
+    notebook_card: Option<&NotebookCardDto>,
 ) -> ApiResult<Value> {
     if blocks.is_some_and(|b| !b.is_empty()) && !snap.release.flag_declarative_blocks_v2 {
         return Err(bad_req("feature_disabled", "声明式卡片功能当前已关闭"));
@@ -2060,11 +2088,22 @@ fn prepare_message_content(
     let effective_text = resolved_meeting
         .as_ref()
         .map_or(text, |(fallback, _)| fallback.as_str());
-    let mut content = crate::models::normalize_body_full_with_limits(
-        effective_text, attachments.unwrap_or(&[]), blocks, snap.messaging.max_message_chars, snap.messaging.max_attachments_per_msg,
+    let mut content = crate::models::normalize_body_full_with_limits_and_card(
+        effective_text,
+        attachments.unwrap_or(&[]),
+        blocks,
+        notebook_card.is_some(),
+        snap.messaging.max_message_chars,
+        snap.messaging.max_attachments_per_msg,
     )?;
     if let Some((_, ref card)) = resolved_meeting {
         crate::models::attach_meeting_card(&mut content, card);
+    }
+    if let Some(card) = notebook_card {
+        if card.scope != "channel" || card.key_epoch < 1 {
+            return Err(bad_req("invalid_notebook_card", "笔记卡片作用域或密钥纪元无效"));
+        }
+        crate::models::attach_notebook_card(&mut content, card);
     }
     crate::models::attach_mention_user_ids(&mut content, mention_user_ids);
     crate::models::attach_mention_all(&mut content, mention_all);
@@ -2076,6 +2115,7 @@ fn prepare_rest_message_content(snap: &crate::dynamic_config::RuntimeSnapshot, b
     prepare_message_content(
         snap, &b.text, b.attachments.as_deref(), b.blocks.as_deref(),
         &b.mention_user_ids, b.mention_all, b.reply_to_message_id, b.meeting.as_ref(),
+        b.notebook_card.as_ref(),
     )
 }
 
@@ -2088,6 +2128,9 @@ async fn send_message_or_reply(
     content: Value,
 ) -> ApiResult<(StatusCode, Json<MessageDto>)> {
     enforce_message_rate(state, user_id, channel_id).await?;
+    if let Some(ref card) = body.notebook_card {
+        notebook::validate_notebook_card_for_channel(&state.db, user_id, channel_id, card).await?;
+    }
     let client_msg_id = body.client_msg_id.unwrap_or_else(Uuid::new_v4);
     let outcome = messages::create_message_detailed(&state.db, channel_id, user_id, client_msg_id, content, parent_id).await?;
     if outcome.created {
@@ -4248,11 +4291,16 @@ async fn handle_ws_client_text(
             let content = match prepare_message_content(
                 &ws_snap, &body.text, body.attachments.as_deref(), body.blocks.as_deref(),
                 &body.mention_user_ids, body.mention_all, body.reply_to_message_id,
-                body.meeting.as_ref(),
+                body.meeting.as_ref(), body.notebook_card.as_ref(),
             ) {
                 Ok(c) => c,
                 Err(err) => return send_error(direct_tx, auth_stop_tx, err.code(), &err.message(), Some(client_msg_id)),
             };
+            if let Some(ref card) = body.notebook_card
+                && let Err(err) = notebook::validate_notebook_card_for_channel(&state.db, user_id, channel_id, card).await
+            {
+                return send_error(direct_tx, auth_stop_tx, err.code(), &err.message(), Some(client_msg_id));
+            }
             match messages::create_message_detailed(&state.db, channel_id, user_id, client_msg_id, content, parent_id).await {
                 Ok(outcome) => {
                     let msg = outcome.message;
@@ -6141,6 +6189,408 @@ async fn scim_delete_group(
         Err(resp) => resp,
     }
 }
+
+/* =========================================================================
+E2EE NOTEBOOK HANDLERS
+========================================================================= */
+
+user_ep! { get_notebook_vault(st, uid) -> Json<NotebookVaultResponse> {
+    enforce_rate(&st, "notebook_read", &uid.to_string(), 180, 60).await?;
+    let vault = notebook::get_vault(&st.db, uid).await?;
+    Ok(Json(NotebookVaultResponse { vault }))
+} }
+
+user_ep! { setup_notebook_vault(st, uid, headers; Json(body): Json<SetupNotebookVaultRequest>) -> (StatusCode, Json<NotebookVaultDto>) {
+    enforce_rate(&st, "notebook_vault", &uid.to_string(), 20, 60).await?;
+    let vault = notebook::setup_vault(&st.db, uid, &body).await?;
+    audit_log!(&st, &headers, None, Some(uid), "notebook.vault_setup", "user", uid.to_string(), json!({ "has_recovery_code": vault.has_recovery_code }));
+    publish_event(&st, jmap! { "type": "notebook.vault_updated", "target_user_id": uid, "vault_version": vault.vault_version }).await;
+    Ok((StatusCode::CREATED, Json(vault)))
+} }
+
+user_ep! { rotate_notebook_vault_password(st, uid, headers; Json(body): Json<RotateNotebookPasswordRequest>) -> Json<NotebookVaultDto> {
+    enforce_rate(&st, "notebook_vault", &uid.to_string(), 20, 60).await?;
+    let vault = notebook::rotate_vault_password(&st.db, uid, &body).await?;
+    audit_log!(&st, &headers, None, Some(uid), "notebook.password_rotated", "user", uid.to_string(), json!({ "vault_version": vault.vault_version }));
+    publish_event(&st, jmap! { "type": "notebook.vault_updated", "target_user_id": uid, "vault_version": vault.vault_version }).await;
+    Ok(Json(vault))
+} }
+
+user_ep! { update_notebook_vault_recovery(st, uid, headers; Json(body): Json<UpdateNotebookRecoveryRequest>) -> Json<NotebookVaultDto> {
+    enforce_rate(&st, "notebook_vault", &uid.to_string(), 20, 60).await?;
+    let vault = notebook::update_vault_recovery(&st.db, uid, &body).await?;
+    audit_log!(&st, &headers, None, Some(uid), "notebook.recovery_updated", "user", uid.to_string(), json!({ "has_recovery_code": vault.has_recovery_code }));
+    publish_event(&st, jmap! { "type": "notebook.vault_updated", "target_user_id": uid, "vault_version": vault.vault_version }).await;
+    Ok(Json(vault))
+} }
+
+user_ep! { reset_notebook_vault(st, uid, headers; Json(body): Json<ResetNotebookVaultRequest>) -> Json<NotebookVaultDto> {
+    enforce_rate(&st, "notebook_vault_reset", &uid.to_string(), 5, 300).await?;
+    let vault = notebook::reset_vault(&st.db, uid, &body).await?;
+    files::spawn_deleted_storage_object_flush(st.clone());
+    audit_log!(&st, &headers, None, Some(uid), "notebook.vault_reset", "user", uid.to_string(), json!({ "vault_version": vault.vault_version }));
+    publish_event(&st, jmap! { "type": "notebook.vault_updated", "target_user_id": uid, "vault_version": vault.vault_version }).await;
+    Ok(Json(vault))
+} }
+
+user_ep! { list_channel_notebook_member_keys(st, uid; Path(channel_id): Path<Uuid>) -> Json<NotebookChannelMemberKeysResponse> {
+    enforce_rate(&st, "notebook_read", &uid.to_string(), 180, 60).await?;
+    Ok(Json(notebook::list_channel_member_keys(&st.db, uid, channel_id).await?))
+} }
+
+user_ep! { list_workspace_notebooks(st, uid; Path(workspace_id): Path<Uuid>, Query(q): Query<NotebookListQuery>) -> Json<NotebookListResponse> {
+    enforce_rate(&st, "notebook_read", &uid.to_string(), 180, 60).await?;
+    Ok(Json(notebook::list_workspace_notes(&st.db, uid, workspace_id, &q).await?))
+} }
+
+user_ep! { list_workspace_notebook_folders(st, uid; Path(workspace_id): Path<Uuid>) -> Json<NotebookFoldersListResponse> {
+    enforce_rate(&st, "notebook_read", &uid.to_string(), 180, 60).await?;
+    Ok(Json(notebook::list_workspace_folders(&st.db, uid, workspace_id).await?))
+} }
+
+user_ep! { create_notebook_folder(st, uid; Path(workspace_id): Path<Uuid>, Json(body): Json<CreateNotebookFolderRequest>) -> (StatusCode, Json<NotebookFolderDto>) {
+    enforce_rate(&st, "notebook_write", &uid.to_string(), 120, 60).await?;
+    let folder = notebook::create_folder(&st.db, uid, workspace_id, &body).await?;
+    publish_event(&st, jmap! { "type": "notebook.folders_updated", "workspace_id": workspace_id, "target_user_id": uid }).await;
+    Ok((StatusCode::CREATED, Json(folder)))
+} }
+
+user_ep! { update_notebook_folder(st, uid; Path(folder_id): Path<Uuid>, Json(body): Json<UpdateNotebookFolderRequest>) -> Json<NotebookFolderDto> {
+    enforce_rate(&st, "notebook_write", &uid.to_string(), 120, 60).await?;
+    let folder = notebook::update_folder(&st.db, uid, folder_id, &body).await?;
+    publish_event(&st, jmap! { "type": "notebook.folders_updated", "workspace_id": folder.workspace_id, "target_user_id": uid }).await;
+    Ok(Json(folder))
+} }
+
+user_ep! { delete_notebook_folder(st, uid; Path(folder_id): Path<Uuid>) -> Json<Value> {
+    enforce_rate(&st, "notebook_write", &uid.to_string(), 120, 60).await?;
+    let workspace_id = notebook::delete_folder(&st.db, uid, folder_id).await?;
+    publish_event(&st, jmap! { "type": "notebook.folders_updated", "workspace_id": workspace_id, "target_user_id": uid }).await;
+    ok_json()
+} }
+
+user_ep! { set_notebook_note_folder(st, uid; Path(note_id): Path<Uuid>, Json(body): Json<SetNotebookNoteFolderRequest>) -> Json<NotebookNoteDto> {
+    enforce_rate(&st, "notebook_write", &uid.to_string(), 180, 60).await?;
+    let note = notebook::set_note_folder(&st.db, uid, note_id, &body).await?;
+    publish_event(&st, jmap! { "type": "notebook.folders_updated", "workspace_id": note.workspace_id, "target_user_id": uid }).await;
+    Ok(Json(note))
+} }
+
+async fn publish_notebook_upserted(st: &AppState, note: &NotebookNoteDto) {
+    let mut ev = jmap! {
+        "type": "notebook.note_upserted",
+        "workspace_id": note.workspace_id,
+        "note_id": note.id,
+        "version": note.version,
+        "updated_at": note.updated_at
+    };
+    if let Some(obj) = ev.as_object_mut() {
+        if note.scope == "channel"
+            && let Some(ch_id) = note.channel_id
+        {
+            obj.insert("channel_id".to_string(), json!(ch_id));
+        } else {
+            obj.insert("target_user_id".to_string(), json!(note.owner_id));
+        }
+    }
+    publish_event(st, ev).await;
+}
+
+user_ep! { create_notebook_note(st, uid; Path(workspace_id): Path<Uuid>, Json(body): Json<CreateNotebookNoteRequest>) -> (StatusCode, Json<NotebookNoteDto>) {
+    enforce_rate(&st, "notebook_write", &uid.to_string(), 120, 60).await?;
+    let note = notebook::create_note(&st, uid, workspace_id, &body).await?;
+    publish_notebook_upserted(&st, &note).await;
+    Ok((StatusCode::CREATED, Json(note)))
+} }
+
+user_ep! { update_notebook_note(st, uid; Path(note_id): Path<Uuid>, Json(body): Json<UpdateNotebookNoteRequest>) -> Json<NotebookNoteDto> {
+    enforce_rate(&st, "notebook_write", &uid.to_string(), 180, 60).await?;
+    let note = notebook::update_note(&st, uid, note_id, &body).await?;
+    publish_notebook_upserted(&st, &note).await;
+    Ok(Json(note))
+} }
+
+user_ep! { share_notebook_note(st, uid; Path(note_id): Path<Uuid>, Json(body): Json<ShareNotebookNoteRequest>) -> Json<NotebookNoteDto> {
+    enforce_rate(&st, "notebook_write", &uid.to_string(), 60, 60).await?;
+    let (note, old_ch, suppressed_user_ids) = notebook::share_note(&st, uid, note_id, &body).await?;
+    if let Some(prev_ch) = old_ch
+        && note.channel_id != Some(prev_ch)
+    {
+        publish_event(&st, jmap! {
+            "type": "notebook.note_deleted",
+            "workspace_id": note.workspace_id,
+            "channel_id": prev_ch,
+            "note_id": note.id,
+            "_suppressed_user_ids": suppressed_user_ids
+        }).await;
+    }
+    publish_notebook_upserted(&st, &note).await;
+    Ok(Json(note))
+} }
+
+user_ep! { trash_notebook_note(st, uid; Path(note_id): Path<Uuid>) -> Json<NotebookNoteDto> {
+    enforce_rate(&st, "notebook_write", &uid.to_string(), 120, 60).await?;
+    let note = notebook::set_note_trashed(&st.db, uid, note_id, true).await?;
+    publish_notebook_upserted(&st, &note).await;
+    Ok(Json(note))
+} }
+
+user_ep! { restore_notebook_note(st, uid; Path(note_id): Path<Uuid>) -> Json<NotebookNoteDto> {
+    enforce_rate(&st, "notebook_write", &uid.to_string(), 120, 60).await?;
+    let note = notebook::set_note_trashed(&st.db, uid, note_id, false).await?;
+    publish_notebook_upserted(&st, &note).await;
+    Ok(Json(note))
+} }
+
+user_ep! { delete_notebook_note_forever(st, uid; Path(note_id): Path<Uuid>) -> Json<Value> {
+    enforce_rate(&st, "notebook_write", &uid.to_string(), 60, 60).await?;
+    let (workspace_id, channel_id, owner_id) = notebook::delete_note_forever(&st.db, uid, note_id).await?;
+    files::spawn_deleted_storage_object_flush(st.clone());
+    let mut ev = jmap! {
+        "type": "notebook.note_deleted",
+        "workspace_id": workspace_id,
+        "note_id": note_id
+    };
+    if let Some(obj) = ev.as_object_mut() {
+        if let Some(ch_id) = channel_id {
+            obj.insert("channel_id".to_string(), json!(ch_id));
+        } else {
+            obj.insert("target_user_id".to_string(), json!(owner_id));
+        }
+    }
+    publish_event(&st, ev).await;
+    ok_json()
+} }
+
+user_ep! { create_notebook_blob(st, uid, headers; Path(note_id): Path<Uuid>, Json(body): Json<CreateNotebookBlobRequest>) -> (StatusCode, Json<NotebookBlobDto>) {
+    if st.demo_sandbox_mode {
+        return Err(ApiError::forbidden(
+            "demo_sandbox_upload_disabled",
+            "在线演示沙盒已禁用加密图片上传，如需体验完整附件功能请开启 14 天免费试用",
+        ));
+    }
+    enforce_rate(&st, "notebook_blob", &uid.to_string(), 60, 60).await?;
+    let loc = st.upload_storage_location_for_request(&headers);
+    let blob = notebook::create_blob(&st, uid, note_id, &loc, &body).await?;
+    Ok((StatusCode::CREATED, Json(blob)))
+} }
+
+user_ep! { upload_notebook_blob(st, uid, headers; Path(blob_id): Path<Uuid>, request_body: Body) -> Json<NotebookBlobDto> {
+    use sha2::Digest as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tokio::io::AsyncWriteExt as _;
+
+    if st.demo_sandbox_mode {
+        return Err(ApiError::forbidden(
+            "demo_sandbox_upload_disabled",
+            "在线演示沙盒已禁用加密图片上传，如需体验完整附件功能请开启 14 天免费试用",
+        ));
+    }
+    enforce_rate(&st, "notebook_blob", &uid.to_string(), 60, 60).await?;
+    let prep = notebook::prepare_blob_upload(&st, uid, blob_id).await?;
+    let lease = prep.upload_lease;
+    if prep.superseded_object_key.is_some() {
+        files::spawn_deleted_storage_object_flush(st.clone());
+    }
+
+    let storage = match st.resolve_storage_for_location(&prep.storage_location).await {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = notebook::release_blob_upload(&st.db, blob_id, lease).await;
+            return Err(err);
+        }
+    };
+    let spool_path = st.files_dir.join(format!("nb-blob-spool-{blob_id}-{lease}.tmp"));
+    let needed_spool = u64::try_from(prep.size_bytes.max(0)).unwrap_or(u64::MAX);
+    let Some(_spool_res) = st.spool_budget.try_reserve_for_upload(
+        needed_spool,
+        spool_path.clone(),
+        uid,
+        prep.workspace_id,
+        6,
+        16,
+    ) else {
+        let _ = notebook::release_blob_upload(&st.db, blob_id, lease).await;
+        return Err(ApiError::service_unavailable(
+            "upload_spool_full",
+            "当前节点上传暂存磁盘空间繁忙，请稍后重试",
+            3,
+        ));
+    };
+
+    let remaining_presign_secs = prep.remaining_presign_secs.clamp(1, 900);
+    let upload_deadline = Duration::from_secs(
+        files::direct_upload_window_secs(prep.size_bytes, 60)
+            .min(remaining_presign_secs)
+            .clamp(5, 900) as u64,
+    );
+    let started = tokio::time::Instant::now();
+    let last_progress_ms = Arc::new(AtomicU64::new(0));
+    let (hb_prog, hb_db) = (last_progress_ms.clone(), st.db.clone());
+    let hb_int = st.upload_lease_heartbeat_interval.max(Duration::from_millis(20));
+    let _lease_hb = AbortTaskOnDrop(tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(hb_int);
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            if started.elapsed() >= upload_deadline
+                || (started.elapsed().as_millis() as u64)
+                    .saturating_sub(hb_prog.load(Ordering::Relaxed))
+                    > 300_000
+            {
+                break;
+            }
+            match notebook::heartbeat_blob_upload_lease(&hb_db, blob_id, lease).await {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(error) => {
+                    tracing::warn!(?error, %blob_id, "failed to heartbeat notebook blob upload lease");
+                }
+            }
+        }
+    }));
+
+    let mut uploaded_object = false;
+    let upload_res: ApiResult<()> = tokio::time::timeout(upload_deadline, async {
+        if let Some(cl) = headers
+            .get(CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<i64>().ok())
+        {
+            if cl > notebook::MAX_NOTEBOOK_BLOB_BYTES {
+                return Err(ApiError::PayloadTooLarge);
+            }
+            if cl != prep.size_bytes {
+                return Err(bad_req("blob_size_mismatch", "上传的密文大小与声明不符"));
+            }
+        }
+
+        tokio::fs::create_dir_all(&st.files_dir).await.map_err(internal_err)?;
+        let _spool_guard = TempSpoolGuard(spool_path.clone());
+        let spool_file = tokio::fs::File::create(&spool_path).await.map_err(internal_err)?;
+        let mut writer = tokio::io::BufWriter::with_capacity(64 * 1024, spool_file);
+        let mut hasher = sha2::Sha256::new();
+        let mut received: i64 = 0;
+        let mut stream = request_body.into_data_stream();
+
+        while let Some(chunk_res) = tokio::time::timeout(Duration::from_secs(60), stream.next())
+            .await
+            .map_err(|_| bad_req("upload_interrupted", "图片密文上传超时中断，请重试"))?
+        {
+            let chunk = chunk_res.map_err(|_| bad_req("upload_interrupted", "图片密文上传流中断，请重试"))?;
+            last_progress_ms.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+            received = received.saturating_add(chunk.len() as i64);
+            if received > notebook::MAX_NOTEBOOK_BLOB_BYTES {
+                return Err(ApiError::PayloadTooLarge);
+            }
+            if received > prep.size_bytes {
+                return Err(bad_req("blob_size_mismatch", "上传的密文大小与声明不符"));
+            }
+            hasher.update(&chunk);
+            writer.write_all(&chunk).await.map_err(internal_err)?;
+        }
+        if received != prep.size_bytes {
+            return Err(bad_req("blob_size_mismatch", "上传的密文大小与声明不符"));
+        }
+        writer.flush().await.map_err(internal_err)?;
+        let inner_file = writer.into_inner();
+        if storage.backend_kind() == "local" {
+            inner_file.sync_all().await.map_err(internal_err)?;
+        }
+        drop(inner_file);
+
+        let actual_sha = hex::encode(hasher.finalize());
+        if actual_sha != prep.sha256_hex {
+            return Err(bad_req("blob_checksum_mismatch", "上传的密文 SHA-256 校验失败"));
+        }
+
+        uploaded_object = true;
+        last_progress_ms.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+        let prog_atom = last_progress_ms.clone();
+        let on_prog: crate::storage::UploadProgressCallback = Arc::new(move |_| {
+            prog_atom.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+        });
+        storage
+            .put_file_with_progress(
+                &prep.object_key,
+                &spool_path,
+                prep.size_bytes as u64,
+                &actual_sha,
+                Some(on_prog),
+            )
+            .await?;
+        Ok(())
+    })
+    .await
+    .unwrap_or_else(|_| Err(bad_req("upload_timeout", "图片密文上传超过最大允许时长，请重试")));
+
+    // Commit DB state OUTSIDE `upload_deadline` so a deadline firing mid-COMMIT
+    // can never race into deleting an already-committed storage object.
+    let upload_succeeded = upload_res.is_ok();
+    let outcome: ApiResult<Json<NotebookBlobDto>> = match upload_res {
+        Ok(()) => notebook::finish_blob_upload(&st, uid, &prep).await.map(Json),
+        Err(err) => Err(err),
+    };
+
+    drop(_lease_hb);
+    if outcome.is_err() {
+        let released_uncommitted = notebook::release_blob_upload(&st.db, blob_id, lease)
+            .await
+            .unwrap_or(false);
+        // `prep.object_key` (`nb-{blob_id}-{lease}`) is unique to this lease.
+        // Delete it whenever we know it is uncommitted:
+        // - `!upload_succeeded`: `finish_blob_upload` never ran (even if DB flickered);
+        // - `released_uncommitted`: this lease was still uncommitted when released;
+        // - `is_blob_object_uncommitted`: closes DELETE-before-PUT TOCTOU where a
+        //   concurrent delete/GC/takeover already flushed a 404 before PUT finished.
+        let should_cleanup = if !uploaded_object {
+            false
+        } else if !upload_succeeded || released_uncommitted {
+            true
+        } else {
+            notebook::is_blob_object_uncommitted(&st.db, blob_id, &prep.object_key)
+                .await
+                .unwrap_or(false)
+        };
+        if should_cleanup && storage.delete(&prep.object_key).await.is_err() {
+            let _ = files::enqueue_storage_object_cleanup(
+                &st.db,
+                blob_id,
+                &prep.object_key,
+                &prep.storage_location,
+                Duration::from_secs(0),
+            )
+            .await;
+            files::spawn_deleted_storage_object_flush(st.clone());
+        }
+    }
+    outcome
+} }
+
+user_ep! { download_notebook_blob(st, uid; Path(blob_id): Path<Uuid>) -> Response {
+    enforce_rate(&st, "notebook_blob_download", &uid.to_string(), 180, 60).await?;
+    let (stream, size_bytes) = notebook::download_blob_stream(&st, uid, blob_id).await?;
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "application/octet-stream")
+        .header(CONTENT_DISPOSITION, "attachment")
+        .header("x-content-type-options", "nosniff")
+        .header("content-security-policy", "default-src 'none'; sandbox")
+        .header(CACHE_CONTROL, "private, max-age=31536000, immutable");
+    if size_bytes >= 0 {
+        builder = builder.header(CONTENT_LENGTH, size_bytes.to_string());
+    }
+    Ok(builder
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()))
+} }
+
+user_ep! { delete_notebook_blob(st, uid; Path(blob_id): Path<Uuid>) -> Json<Value> {
+    enforce_rate(&st, "notebook_write", &uid.to_string(), 120, 60).await?;
+    notebook::delete_blob(&st.db, uid, blob_id).await?;
+    files::spawn_deleted_storage_object_flush(st.clone());
+    ok_json()
+} }
 
 #[cfg(test)]
 mod tests {

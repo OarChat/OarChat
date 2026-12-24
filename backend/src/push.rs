@@ -795,7 +795,15 @@ fns! {
             (false, false, false) => format!("{sender} · #{ch}"),
         };
         let txt = body_json.get("text").and_then(Value::as_str).map_or("", str::trim);
-        let body = if !txt.is_empty() { trunc_trim(txt, 120) } else if body_json.get("attachments").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) { pick("[Attachment]", "[附件]").into() } else { pick("Sent a message", "发来一条消息").into() };
+        let body = if !txt.is_empty() {
+            trunc_trim(txt, 120)
+        } else if body_json.get("notebook_card").is_some() {
+            pick("Shared an encrypted note", "分享了一篇加密笔记").into()
+        } else if body_json.get("attachments").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
+            pick("[Attachment]", "[附件]").into()
+        } else {
+            pick("Sent a message", "发来一条消息").into()
+        };
         (trunc_trim(&title, 96), body)
     };
     pub fn build_apns_payload(t: &str, b: &str, badge: Option<i64>, ws: Uuid, ch: Uuid, msg: Uuid) -> Value => {

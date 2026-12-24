@@ -1935,6 +1935,7 @@ compact_items! {
         store.clear_media_negative_cache();
         replay_pending_live_media_resolutions(store);
         store.bump_media_retry_epoch();
+        crate::notebook_api::flush_pending_offline_saves(store);
         store.persist_boot_snapshot();
         Some((next_sgen, apply_ws, switched))
     }
@@ -3025,6 +3026,7 @@ compact_items! {
         store.clear_media_negative_cache();
         replay_pending_live_media_resolutions(store);
         store.bump_media_retry_epoch();
+        crate::notebook_api::flush_pending_offline_saves(store);
         let ws_id = store.active_workspace_id.get_untracked();
         if ws_id.is_nil() {
             return;
@@ -4568,6 +4570,7 @@ compact_items! {
 
     fn hydrate_meeting_cards_from_dtos(store: ClientStore, dtos: &[MessageDto]) {
         let mut parsed: Vec<(Uuid, Uuid, oarchat_protocol::models::MeetingCardDto)> = Vec::new();
+        let mut parsed_nb: Vec<(Uuid, Uuid, oarchat_protocol::notebook::NotebookCardDto)> = Vec::new();
         for dto in dtos {
             if let Some(val) = dto.body.get("meeting")
                 && let Ok(card) =
@@ -4575,10 +4578,26 @@ compact_items! {
             {
                 parsed.push((dto.id, dto.client_msg_id, card));
             }
+            if let Some(val) = dto.body.get("notebook_card")
+                && let Ok(card) =
+                    serde_json::from_value::<oarchat_protocol::notebook::NotebookCardDto>(val.clone())
+            {
+                parsed_nb.push((dto.id, dto.client_msg_id, card));
+            }
         }
         if !parsed.is_empty() {
             store.meeting_cards.update(|m| {
                 for (id, cid, card) in parsed {
+                    if !cid.is_nil() {
+                        m.insert(cid, card.clone());
+                    }
+                    m.insert(id, card);
+                }
+            });
+        }
+        if !parsed_nb.is_empty() {
+            store.notebook_cards.update(|m| {
+                for (id, cid, card) in parsed_nb {
                     if !cid.is_nil() {
                         m.insert(cid, card.clone());
                     }
@@ -4621,7 +4640,7 @@ compact_items! {
                 text: body_text.clone(), attachments: (!attachments.is_empty()).then(|| attachments.clone()),
                 blocks: None, mention_user_ids: mention_user_ids.clone(),
                 mention_all: crate::composer::contains_broadcast_mention(&body_text),
-                reply_to_message_id, client_msg_id: Some(optimistic_id), meeting: None,
+                reply_to_message_id, client_msg_id: Some(optimistic_id), meeting: None, notebook_card: None,
             };
             match authed_request_typed::<MessageDto>(store, "POST", &path, to_val(&req)).await {
                 Ok(dto) => {
@@ -4649,6 +4668,21 @@ compact_items! {
                                 let ckey = confirmed.stable_key();
                                 let sid = dto.id;
                                 store.meeting_cards.update(|m| {
+                                    m.insert(ckey, card.clone());
+                                    m.insert(sid, card.clone());
+                                    if !optimistic_id.is_nil() {
+                                        m.insert(optimistic_id, card);
+                                    }
+                                });
+                            }
+                            if let Some(nb_val) = dto.body.get("notebook_card")
+                                && let Ok(card) = serde_json::from_value::<
+                                    oarchat_protocol::notebook::NotebookCardDto,
+                                >(nb_val.clone())
+                            {
+                                let ckey = confirmed.stable_key();
+                                let sid = dto.id;
+                                store.notebook_cards.update(|m| {
                                     m.insert(ckey, card.clone());
                                     m.insert(sid, card.clone());
                                     if !optimistic_id.is_nil() {
@@ -6937,12 +6971,14 @@ compact_items! {
         store.clear_media_negative_cache();
         replay_pending_live_media_resolutions(store);
         store.bump_media_retry_epoch();
+        crate::notebook_api::flush_pending_offline_saves(store);
         if *connected_once {
             // Re-sync workspace members so teammate avatar/profile changes made while offline
             // are picked up immediately on reconnect.
             let ws_id = store.active_workspace_id.get_untracked();
             if !ws_id.is_nil() {
                 refresh_workspace_members_and_presence(store, ws_id);
+                crate::notebook_api::catch_up_notebook_after_reconnect(store, ws_id);
             }
             let active_ch = store.active_channel_id.get_untracked();
             // Evict inactive cached channels from RAM so switching back re-fetches fresh state

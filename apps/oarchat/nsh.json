@@ -16,6 +16,7 @@
     "id": "com.oarchat.app",
     "infoPlist": {
       "CADisableMinimumFrameDurationOnPhone": true,
+      "NSFaceIDUsageDescription": "OarChat uses Face ID to quickly unlock your end-to-end encrypted Notebook.",
       "NSLocalNetworkUsageDescription": "OarChat connects to self-hosted OarChat servers on your local network.",
       "NSPhotoLibraryAddUsageDescription": "OarChat needs permission to save photos and videos to your Photo Library.",
       "UIRequiresFullScreen": false,
@@ -28,6 +29,7 @@
     },
     "infoPlistStrings": {
       "zh-Hans": {
+        "NSFaceIDUsageDescription": "OarChat 使用面容 ID 快速解锁您的端到端加密笔记本。",
         "NSLocalNetworkUsageDescription": "OarChat 需要访问局域网以连接您自建的 OarChat 服务器。",
         "NSPhotoLibraryAddUsageDescription": "OarChat 需要相册写入权限，以便将图片和视频保存到您的系统相册。"
       }

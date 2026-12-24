@@ -134,6 +134,7 @@ pub struct SheetRow {
     pub selected: bool,
     pub danger: bool,
     pub muted: bool,
+    pub disabled: bool,
     pub on_press: Box<dyn Fn()>,
 }
 
@@ -154,6 +155,7 @@ impl SheetRow {
             selected: false,
             danger: false,
             muted: false,
+            disabled: false,
             on_press: Box::new(on_press),
         }
     }
@@ -193,6 +195,16 @@ impl SheetRow {
 
     pub fn with_muted(mut self, muted: bool) -> Self {
         self.muted = muted;
+        self
+    }
+
+    /// Marks the row visually muted AND genuinely non-interactive (blocks
+    /// pointer presses and hover/active states).
+    pub fn with_disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        if disabled {
+            self.muted = true;
+        }
         self
     }
 
@@ -311,7 +323,33 @@ pub fn oarchat_sheet_row_view(row: SheetRow, tone: SheetSurfaceTone, p: Viewport
     let is_obs = tone == SheetSurfaceTone::Obsidian;
     let has_icon = row.icon.is_some();
 
-    let (fg, sub_fg, ic_bg, ic_fg, base_bg, hover_bg, press_bg) = if row.danger {
+    let (fg, sub_fg, ic_bg, ic_fg, base_bg, hover_bg, press_bg) = if row.disabled {
+        (
+            if is_obs {
+                P::lightbox_ink_disabled()
+            } else {
+                P::ink4()
+            },
+            if is_obs {
+                P::lightbox_ink_disabled()
+            } else {
+                P::ink4()
+            },
+            if is_obs {
+                P::obsidian_sheet_icon_bg()
+            } else {
+                P::sheet_icon_bg()
+            },
+            if is_obs {
+                P::lightbox_ink_disabled()
+            } else {
+                P::ink4()
+            },
+            P::transparent(),
+            P::transparent(),
+            P::transparent(),
+        )
+    } else if row.danger {
         if is_obs {
             (
                 P::obsidian_sheet_danger_fg(),
@@ -512,7 +550,24 @@ pub fn oarchat_sheet_row_view(row: SheetRow, tone: SheetSurfaceTone, p: Viewport
     }
     left = left.child(text_col);
 
-    let mut btn = ui_pressable(&row.id, row.on_press)
+    let is_disabled = row.disabled;
+    let press_cb = row.on_press;
+    let mut btn = if is_disabled {
+        let base = view().window_drag(false).cursor(Cursor::Default);
+        if row.id.is_empty() {
+            base
+        } else {
+            base.test_id(&row.id)
+        }
+    } else {
+        let mut interactive =
+            ui_pressable(&row.id, press_cb).active(move |s| s.opacity(1.0).bg(press_bg));
+        if !p.is_touch {
+            interactive = interactive.hover(move |s| s.bg(hover_bg));
+        }
+        interactive
+    };
+    btn = btn
         .w_full()
         .min_h(px(48.0))
         .px(px(14.0))
@@ -522,11 +577,7 @@ pub fn oarchat_sheet_row_view(row: SheetRow, tone: SheetSurfaceTone, p: Viewport
         .items_center()
         .justify_between()
         .gap(px(10.0))
-        .active(move |s| s.opacity(1.0).bg(press_bg));
-    if !p.is_touch {
-        btn = btn.hover(move |s| s.bg(hover_bg));
-    }
-    btn = btn.child(left);
+        .child(left);
 
     if let Some(tr) = row.trailing {
         let (pill_bg, pill_fg) = if is_obs {
@@ -783,6 +834,7 @@ pub fn oarchat_bottom_sheet_panel(
                 .bg(tile_bg)
                 .border_1()
                 .border_color(tile_border)
+                .overflow_hidden()
                 .flex_col()
                 .items_center()
                 .justify_center()
@@ -805,6 +857,8 @@ pub fn oarchat_bottom_sheet_panel(
                 FontWeight::MEDIUM,
                 tile_lbl_fg,
             )
+            .w_full()
+            .text_center()
             .line_height(px(T::scaled_line_height(14.0, p.text_scale)))
             .truncate();
             qrow = qrow.child(btn.child(ic_box).child(lbl));
@@ -993,6 +1047,7 @@ pub struct ContextMenuRow {
     pub selected: bool,
     pub danger: bool,
     pub muted: bool,
+    pub disabled: bool,
     pub on_press: Arc<dyn Fn()>,
 }
 
@@ -1012,6 +1067,7 @@ impl ContextMenuRow {
             selected: false,
             danger: false,
             muted: false,
+            disabled: false,
             on_press: Arc::new(on_press),
         }
     }
@@ -1051,6 +1107,16 @@ impl ContextMenuRow {
 
     pub fn with_muted(mut self, muted: bool) -> Self {
         self.muted = muted;
+        self
+    }
+
+    /// Marks the row visually muted AND genuinely non-interactive (blocks
+    /// pointer presses, hover states, and keyboard shortcuts).
+    pub fn with_disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        if disabled {
+            self.muted = true;
+        }
         self
     }
 }
@@ -1513,7 +1579,22 @@ pub fn oarchat_context_menu_card(
             );
         }
         for row in group.rows {
-            let (fg, ic_fg, base_bg, hbg) = if row.danger {
+            let (fg, ic_fg, base_bg, hbg) = if row.disabled {
+                (
+                    if is_obs {
+                        P::lightbox_ink_disabled()
+                    } else {
+                        P::ink4()
+                    },
+                    if is_obs {
+                        P::lightbox_ink_disabled()
+                    } else {
+                        P::ink4()
+                    },
+                    P::transparent(),
+                    P::transparent(),
+                )
+            } else if row.danger {
                 if is_obs {
                     (
                         P::obsidian_sheet_danger_fg(),
@@ -1597,15 +1678,25 @@ pub fn oarchat_context_menu_card(
                 .truncate(),
             );
 
+            let is_disabled = row.disabled;
             let press_cb = Arc::clone(&row.on_press);
-            let mut btn = ui_pressable(&row.id, move || press_cb())
+            let mut btn = if is_disabled {
+                let base = view().window_drag(false).cursor(Cursor::Default);
+                if row.id.is_empty() {
+                    base
+                } else {
+                    base.test_id(&row.id)
+                }
+            } else {
+                ui_pressable(&row.id, move || press_cb()).hover(move |s| s.bg(hbg))
+            };
+            btn = btn
                 .w_full()
                 .min_h(px(32.0))
                 .px(px(9.0))
                 .py(px(5.0))
                 .rounded(px(7.0))
                 .bg(base_bg)
-                .hover(move |s| s.bg(hbg))
                 .flex_row()
                 .items_center()
                 .justify_between()
@@ -1622,7 +1713,7 @@ pub fn oarchat_context_menu_card(
             if let Some(kbd) = row.shortcut
                 && let Some(chord) = shortcut_label_to_nsh_chord(&kbd)
             {
-                if !row.muted {
+                if !row.disabled && !row.muted {
                     let key_cb = Arc::clone(&row.on_press);
                     let opts = KeyOptions {
                         when: context_menu_shortcut_when(&chord),
@@ -1922,5 +2013,95 @@ mod tests {
                 .is_some(),
             "context menu keystrokes must not leak into the background text input"
         );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn disabled_rows_block_pointer_press_while_muted_info_rows_still_fire() {
+        use super::{
+            BottomSheetSpec, ContextMenuGroup, ContextMenuRow, ContextMenuSpec, SheetRow,
+            oarchat_bottom_sheet_panel, oarchat_context_menu_card,
+        };
+        use crate::TideIcon as I;
+        use nsh_core::geometry::{Points, Size};
+        use nsh_core::prelude::*;
+        use nsh_engine::EngineConfig;
+        use nsh_testing::{Headless, windowed_root};
+
+        #[component]
+        fn DisabledRowsProbe() -> impl IntoElement {
+            let desktop_disabled_hits = signal(0usize);
+            let desktop_muted_info_hits = signal(0usize);
+            let mobile_disabled_hits = signal(0usize);
+            let mobile_muted_info_hits = signal(0usize);
+
+            let desk_spec = ContextMenuSpec::new("disabled-desk-menu", 220.0).group(
+                ContextMenuGroup::unnamed(vec![
+                    ContextMenuRow::action("desk-disabled-row", I::Trash, "Disabled", move || {
+                        desktop_disabled_hits.set(desktop_disabled_hits.get_untracked() + 1);
+                    })
+                    .with_disabled(true),
+                    ContextMenuRow::action("desk-muted-row", I::Info, "Muted Info", move || {
+                        desktop_muted_info_hits.set(desktop_muted_info_hits.get_untracked() + 1);
+                    })
+                    .with_muted(true),
+                ]),
+            );
+            let mob_spec = BottomSheetSpec::new("disabled-mob-sheet").group(vec![
+                SheetRow::action("mob-disabled-row", I::Trash, "Disabled Mobile", move || {
+                    mobile_disabled_hits.set(mobile_disabled_hits.get_untracked() + 1);
+                })
+                .with_disabled(true),
+                SheetRow::action("mob-muted-row", I::Info, "Muted Info Mobile", move || {
+                    mobile_muted_info_hits.set(mobile_muted_info_hits.get_untracked() + 1);
+                })
+                .with_muted(true),
+            ]);
+
+            view()
+                .size_full()
+                .flex_col()
+                .gap(px(12.0))
+                .child(text(move || {
+                    format!(
+                        "rows:dd={} dm={} md={} mm={}",
+                        desktop_disabled_hits.get(),
+                        desktop_muted_info_hits.get(),
+                        mobile_disabled_hits.get(),
+                        mobile_muted_info_hits.get(),
+                    )
+                }))
+                .child(oarchat_context_menu_card(desk_spec, true, true))
+                .child(oarchat_bottom_sheet_panel(
+                    mob_spec,
+                    crate::ViewportProfile {
+                        width: 390.0,
+                        is_touch: true,
+                        reduce_motion: true,
+                        ..Default::default()
+                    },
+                    || (0.0, 0.0, 0.0),
+                    std::sync::Arc::new(|| {}),
+                ))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<DisabledRowsProbe>());
+        cfg.viewport = Size::new(Points(420.0), Points(680.0));
+        let mut app = Headless::start(cfg).expect("start DisabledRowsProbe");
+        app.wait_for("id:desk-disabled-row")
+            .expect("desktop disabled row mounted");
+        app.wait_for("id:mob-disabled-row")
+            .expect("mobile disabled row mounted");
+
+        app.press("id:desk-disabled-row")
+            .expect("click disabled desktop row");
+        app.press("id:desk-muted-row")
+            .expect("click muted info desktop row");
+        app.press("id:mob-disabled-row")
+            .expect("click disabled mobile row");
+        app.press("id:mob-muted-row")
+            .expect("click muted info mobile row");
+        app.wait_for("text:rows:dd=0 dm=1 md=0 mm=1")
+            .expect("disabled rows must block on_press while muted info rows still fire");
     }
 }

@@ -42,6 +42,116 @@ fn is_clearable_summary_pref_key(key: &str) -> bool {
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) fn merge_notebook_notes_in_map(
+    by_ws: &mut std::collections::HashMap<
+        Uuid,
+        std::collections::HashMap<Uuid, oarchat_protocol::notebook::NotebookNoteDto>,
+    >,
+    deleted: &mut HashSet<Uuid>,
+    incoming: Vec<oarchat_protocol::notebook::NotebookNoteDto>,
+) -> Vec<(Uuid, Vec<oarchat_protocol::notebook::NotebookNoteDto>)> {
+    let mut touched_ws: HashSet<Uuid> = HashSet::new();
+    for note in incoming {
+        deleted.remove(&note.id);
+        let ws = note.workspace_id;
+        by_ws.entry(ws).or_default().insert(note.id, note);
+        touched_ws.insert(ws);
+    }
+    touched_ws
+        .into_iter()
+        .map(|ws| {
+            let list = by_ws
+                .get(&ws)
+                .map(|m| m.values().cloned().collect())
+                .unwrap_or_default();
+            (ws, list)
+        })
+        .collect()
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) fn merge_notebook_folders_in_map(
+    by_ws: &mut std::collections::HashMap<
+        Uuid,
+        std::collections::HashMap<Uuid, oarchat_protocol::notebook::NotebookFolderDto>,
+    >,
+    deleted: &mut HashSet<Uuid>,
+    incoming: Vec<oarchat_protocol::notebook::NotebookFolderDto>,
+) -> Vec<(Uuid, Vec<oarchat_protocol::notebook::NotebookFolderDto>)> {
+    let mut touched_ws: HashSet<Uuid> = HashSet::new();
+    for folder in incoming {
+        deleted.remove(&folder.id);
+        let ws = folder.workspace_id;
+        by_ws.entry(ws).or_default().insert(folder.id, folder);
+        touched_ws.insert(ws);
+    }
+    touched_ws
+        .into_iter()
+        .map(|ws| {
+            let list = by_ws
+                .get(&ws)
+                .map(|m| m.values().cloned().collect())
+                .unwrap_or_default();
+            (ws, list)
+        })
+        .collect()
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) fn remove_notebook_note_in_map(
+    by_ws: &mut std::collections::HashMap<
+        Uuid,
+        std::collections::HashMap<Uuid, oarchat_protocol::notebook::NotebookNoteDto>,
+    >,
+    deleted: &mut HashSet<Uuid>,
+    workspace_id: Uuid,
+    note_id: Uuid,
+) -> Vec<(Uuid, Vec<oarchat_protocol::notebook::NotebookNoteDto>)> {
+    deleted.insert(note_id);
+    let mut out = Vec::new();
+    if !workspace_id.is_nil() {
+        if let Some(m) = by_ws.get_mut(&workspace_id) {
+            m.remove(&note_id);
+            out.push((workspace_id, m.values().cloned().collect()));
+        }
+    } else {
+        for (&ws, m) in by_ws.iter_mut() {
+            if m.remove(&note_id).is_some() {
+                out.push((ws, m.values().cloned().collect()));
+            }
+        }
+    }
+    out
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) fn remove_notebook_folder_in_map(
+    by_ws: &mut std::collections::HashMap<
+        Uuid,
+        std::collections::HashMap<Uuid, oarchat_protocol::notebook::NotebookFolderDto>,
+    >,
+    deleted: &mut HashSet<Uuid>,
+    workspace_id: Uuid,
+    folder_id: Uuid,
+) -> Vec<(Uuid, Vec<oarchat_protocol::notebook::NotebookFolderDto>)> {
+    deleted.insert(folder_id);
+    let mut out = Vec::new();
+    if !workspace_id.is_nil() {
+        if let Some(m) = by_ws.get_mut(&workspace_id) {
+            m.remove(&folder_id);
+            out.push((workspace_id, m.values().cloned().collect()));
+        }
+    } else {
+        for (&ws, m) in by_ws.iter_mut() {
+            if m.remove(&folder_id).is_some() {
+                out.push((ws, m.values().cloned().collect()));
+            }
+        }
+    }
+    out
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn is_web_message_cache_idb_key(key: &str) -> bool {
     key == "link_previews"
         || key.starts_with("ch_msgs:")
@@ -79,6 +189,11 @@ fn upsert_channel_dto_if_cached_in_map(
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn is_web_notebook_cache_idb_key(key: &str) -> bool {
+    key.starts_with("nb_vault.") || key.starts_with("nb_notes.") || key.starts_with("nb_folders.")
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn should_drop_staged_web_idb_write(
     key: &str,
     enqueued_gen: u64,
@@ -95,6 +210,23 @@ fn should_drop_staged_web_idb_write(
         return true;
     }
     false
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn should_drop_staged_web_idb_write_with_nb(
+    key: &str,
+    enqueued_gen: u64,
+    cache_clear_gen: u64,
+    notebook_clear_gen: u64,
+    deleted_key_gens: &std::collections::HashMap<String, u64>,
+) -> bool {
+    if is_web_notebook_cache_idb_key(key)
+        && notebook_clear_gen > 0
+        && enqueued_gen <= notebook_clear_gen
+    {
+        return true;
+    }
+    should_drop_staged_web_idb_write(key, enqueued_gen, cache_clear_gen, deleted_key_gens)
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
@@ -202,6 +334,7 @@ cfg_items! {
         use std::collections::{BTreeMap, BTreeSet};
         use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
         static PENDING_WIPE_GEN: AtomicU64 = AtomicU64::new(0);
+        static PENDING_NOTEBOOK_CLEAR_SEQ: AtomicU64 = AtomicU64::new(0);
         static NATIVE_SQLITE: OnceLock<Option<Arc<SqliteLocalStore>>> = OnceLock::new();
         struct CredentialIoState {
             last_applied_gen: u64,
@@ -264,6 +397,14 @@ cfg_items! {
             channel_purge_seq: BTreeMap<Uuid, u64>,
             channel_live_seq: BTreeMap<Uuid, u64>,
             tracked_summary_pref_keys: BTreeSet<String>,
+            notebook_clear_seq: u64,
+            notebook_vault_seq: BTreeMap<Uuid, u64>,
+            notebook_ws_notes_replace_seq: BTreeMap<Uuid, u64>,
+            notebook_ws_notes_latest_seq: BTreeMap<Uuid, u64>,
+            notebook_ws_folders_replace_seq: BTreeMap<Uuid, u64>,
+            notebook_ws_folders_latest_seq: BTreeMap<Uuid, u64>,
+            notebook_note_seq: BTreeMap<Uuid, u64>,
+            notebook_folder_seq: BTreeMap<Uuid, u64>,
         }
         static LOCAL_DB_IO_LOCK: Mutex<LocalDbIoState> = Mutex::new(LocalDbIoState {
             last_gen: 0,
@@ -275,6 +416,14 @@ cfg_items! {
             channel_purge_seq: BTreeMap::new(),
             channel_live_seq: BTreeMap::new(),
             tracked_summary_pref_keys: BTreeSet::new(),
+            notebook_clear_seq: 0,
+            notebook_vault_seq: BTreeMap::new(),
+            notebook_ws_notes_replace_seq: BTreeMap::new(),
+            notebook_ws_notes_latest_seq: BTreeMap::new(),
+            notebook_ws_folders_replace_seq: BTreeMap::new(),
+            notebook_ws_folders_latest_seq: BTreeMap::new(),
+            notebook_note_seq: BTreeMap::new(),
+            notebook_folder_seq: BTreeMap::new(),
         });
         fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
         fn db_pref<S: LocalStore>(db: &S, key: &str) -> Option<String> { db.get_preference(key).ok().flatten() }
@@ -283,6 +432,38 @@ cfg_items! {
             io.channel_purge_seq.clear();
             io.channel_live_seq.clear();
             io.tracked_summary_pref_keys.clear();
+            io.notebook_clear_seq = PENDING_NOTEBOOK_CLEAR_SEQ.load(Ordering::SeqCst);
+            io.notebook_vault_seq.clear();
+            io.notebook_ws_notes_replace_seq.clear();
+            io.notebook_ws_notes_latest_seq.clear();
+            io.notebook_ws_folders_replace_seq.clear();
+            io.notebook_ws_folders_latest_seq.clear();
+            io.notebook_note_seq.clear();
+            io.notebook_folder_seq.clear();
+        }
+        fn ensure_pending_notebook_clear_applied_with<S: LocalStore>(
+            io: &mut LocalDbIoState,
+            db: &S,
+            pending_seq: u64,
+        ) {
+            if io.notebook_clear_seq < pending_seq {
+                let _ = db.clear_notebook_cache();
+                io.notebook_clear_seq = pending_seq;
+                io.notebook_vault_seq.clear();
+                io.notebook_ws_notes_replace_seq.clear();
+                io.notebook_ws_notes_latest_seq.clear();
+                io.notebook_ws_folders_replace_seq.clear();
+                io.notebook_ws_folders_latest_seq.clear();
+                io.notebook_note_seq.clear();
+                io.notebook_folder_seq.clear();
+            }
+        }
+        fn ensure_pending_notebook_clear_applied<S: LocalStore>(io: &mut LocalDbIoState, db: &S) {
+            ensure_pending_notebook_clear_applied_with(
+                io,
+                db,
+                PENDING_NOTEBOOK_CLEAR_SEQ.load(Ordering::SeqCst),
+            );
         }
         fn record_native_summary_pref_key<S: LocalStore>(io: &mut LocalDbIoState, db: &S, key: &str) {
             if !is_clearable_summary_pref_key(key) {
@@ -659,6 +840,17 @@ cfg_items! {
                 let _ = db.set_preference(&key, "");
                 io.tracked_summary_pref_keys.remove(&key);
             }
+            ensure_pending_notebook_clear_applied(io, db);
+            for map in [
+                &mut io.notebook_ws_notes_replace_seq,
+                &mut io.notebook_ws_notes_latest_seq,
+                &mut io.notebook_ws_folders_replace_seq,
+                &mut io.notebook_ws_folders_latest_seq,
+            ] {
+                let e = map.entry(workspace_id).or_insert(0);
+                *e = (*e).max(seq);
+            }
+            let _ = db.purge_workspace_notebook_cache(workspace_id);
             true
         }
         #[cfg(test)]
@@ -947,6 +1139,21 @@ cfg_items! {
             workspace_channels_seq: std::collections::HashMap<Uuid, u64>,
             channel_purge_seq: std::collections::HashMap<Uuid, u64>,
             channel_live_seq: std::collections::HashMap<Uuid, u64>,
+            notebook_notes: std::collections::HashMap<
+                Uuid,
+                std::collections::HashMap<Uuid, oarchat_protocol::notebook::NotebookNoteDto>,
+            >,
+            notebook_folders: std::collections::HashMap<
+                Uuid,
+                std::collections::HashMap<Uuid, oarchat_protocol::notebook::NotebookFolderDto>,
+            >,
+            notebook_notes_loaded: HashSet<Uuid>,
+            notebook_folders_loaded: HashSet<Uuid>,
+            notebook_deleted_notes: HashSet<Uuid>,
+            notebook_deleted_folders: HashSet<Uuid>,
+            notebook_notes_replace_gen: std::collections::HashMap<Uuid, u64>,
+            notebook_folders_replace_gen: std::collections::HashMap<Uuid, u64>,
+            notebook_clear_gen: u64,
         }
         impl WebSessionCache {
             fn mark_live(&mut self, channel_id: Uuid, seq: u64) {
@@ -1259,6 +1466,7 @@ cfg_items! {
             static WEB_IDB_FLUSH_STATE: std::cell::Cell<(u64, bool)> = const { std::cell::Cell::new((0, false)) };
             static WEB_IDB_MUTATION_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
             static WEB_IDB_CACHE_CLEAR_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+            static WEB_IDB_NOTEBOOK_CLEAR_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
             static WEB_IDB_DELETED_KEY_GENS: std::cell::RefCell<std::collections::HashMap<String, u64>> = std::cell::RefCell::new(std::collections::HashMap::new());
             static WEB_IDB_FLUSHED_KEY_GENS: std::cell::RefCell<std::collections::HashMap<String, u64>> = std::cell::RefCell::new(std::collections::HashMap::new());
         }
@@ -1626,6 +1834,16 @@ cfg_items! {
             let sgen = current_session_generation();
             let owner = WEB_OWNER_PAIR.with(|cell| cell.borrow().clone());
             let Some((uid, origin)) = owner else { return };
+            web_idb_spawn_put_json_with_owner(sgen, uid, origin, key, val);
+        }
+
+        fn web_idb_spawn_put_json_with_owner<T: Serialize + 'static>(
+            sgen: u64,
+            uid: Uuid,
+            origin: String,
+            key: String,
+            val: T,
+        ) {
             let enqueued_gen = next_web_idb_mutation_gen();
             WEB_IDB_PENDING_PUTS.with(|cell| {
                 cell.borrow_mut().insert(
@@ -1669,11 +1887,13 @@ cfg_items! {
                                 }
                                 let superseded_early = {
                                     let clear_gen = WEB_IDB_CACHE_CLEAR_GEN.with(|c| c.get());
+                                    let nb_clear_gen = WEB_IDB_NOTEBOOK_CLEAR_GEN.with(|c| c.get());
                                     WEB_IDB_DELETED_KEY_GENS.with(|del_cell| {
-                                        should_drop_staged_web_idb_write(
+                                        should_drop_staged_web_idb_write_with_nb(
                                             &k,
                                             pending.enqueued_gen,
                                             clear_gen,
+                                            nb_clear_gen,
                                             &del_cell.borrow(),
                                         )
                                     })
@@ -1713,16 +1933,18 @@ cfg_items! {
                                     && WEB_IDB_OWNER.with(|c| c.borrow().is_some());
                                 if owner_still_valid {
                                     let clear_gen = WEB_IDB_CACHE_CLEAR_GEN.with(|c| c.get());
+                                    let nb_clear_gen = WEB_IDB_NOTEBOOK_CLEAR_GEN.with(|c| c.get());
                                     let surviving: Vec<(String, u64, String)> =
                                         WEB_IDB_DELETED_KEY_GENS.with(|del_cell| {
                                             let deleted_gens = del_cell.borrow();
                                             ready
                                                 .into_iter()
                                                 .filter(|(k, eg, _)| {
-                                                    !should_drop_staged_web_idb_write(
+                                                    !should_drop_staged_web_idb_write_with_nb(
                                                         k,
                                                         *eg,
                                                         clear_gen,
+                                                        nb_clear_gen,
                                                         &deleted_gens,
                                                     )
                                                 })
@@ -2264,6 +2486,14 @@ pub fn purge_workspace_channels_at(workspace_id: Uuid, seq: u64) {
             c.workspace_later.remove(&workspace_id);
             c.workspace_files.remove(&workspace_id);
             c.workspace_billing.remove(&workspace_id);
+            c.notebook_notes.remove(&workspace_id);
+            c.notebook_folders.remove(&workspace_id);
+            c.notebook_notes_loaded.remove(&workspace_id);
+            c.notebook_folders_loaded.remove(&workspace_id);
+            let ng = c.notebook_notes_replace_gen.entry(workspace_id).or_insert(0);
+            *ng = ng.wrapping_add(1);
+            let fg = c.notebook_folders_replace_gen.entry(workspace_id).or_insert(0);
+            *fg = fg.wrapping_add(1);
             for key in [
                 format!("ws_channels:{workspace_id}"),
                 format!("ws_cats:{workspace_id}"),
@@ -2274,6 +2504,8 @@ pub fn purge_workspace_channels_at(workspace_id: Uuid, seq: u64) {
                 format!("ws_later:{workspace_id}"),
                 format!("ws_files:{workspace_id}"),
                 format!("ws_billing:{workspace_id}"),
+                format!("nb_notes.{workspace_id}"),
+                format!("nb_folders.{workspace_id}"),
             ] {
                 web_idb_spawn_delete(key);
             }
@@ -4058,6 +4290,7 @@ compact_items! {
             reply_to_message_id: entry.reply_to_message_id,
             client_msg_id: Some(entry.client_msg_id),
             meeting: None,
+            notebook_card: None,
         };
         let req_seq = next_cache_op_seq();
         let ws_id = store.channels.with_untracked(|chs| {
@@ -4990,6 +5223,1035 @@ compact_items! {
             }
         }
     }
+    pub fn save_notebook_vault_async(
+        user_id: Uuid,
+        vault: oarchat_protocol::notebook::NotebookVaultDto,
+    ) {
+        let sgen = current_session_generation();
+        let seq = next_cache_op_seq();
+        dual_target! {
+            native => {
+                spawn_native_write_io(sgen, Some(user_id), move |db, io| {
+                    ensure_pending_notebook_clear_applied(io, db);
+                    if seq < io.notebook_clear_seq
+                        || io.notebook_vault_seq.get(&user_id).copied().unwrap_or(0) > seq
+                    {
+                        return;
+                    }
+                    io.notebook_vault_seq.insert(user_id, seq);
+                    let _ = db.save_notebook_vault(user_id, &vault);
+                });
+            },
+            web => {
+                let _ = seq;
+                if sgen == current_session_generation() {
+                    web_idb_spawn_put_json(format!("nb_vault.{user_id}"), vault);
+                }
+            }
+        }
+    }
+
+    pub fn upsert_notebook_notes_async(notes: Vec<oarchat_protocol::notebook::NotebookNoteDto>) {
+        if notes.is_empty() {
+            return;
+        }
+        let sgen = current_session_generation();
+        let seq = next_cache_op_seq();
+        dual_target! {
+            native => {
+                spawn_native_write_io(sgen, None, move |db, io| {
+                    ensure_pending_notebook_clear_applied(io, db);
+                    if seq < io.notebook_clear_seq {
+                        return;
+                    }
+                    let surviving: Vec<_> = notes
+                        .into_iter()
+                        .filter(|n| {
+                            io.notebook_ws_notes_replace_seq
+                                .get(&n.workspace_id)
+                                .copied()
+                                .unwrap_or(0)
+                                <= seq
+                                && io.notebook_note_seq.get(&n.id).copied().unwrap_or(0) <= seq
+                        })
+                        .collect();
+                    if surviving.is_empty() {
+                        return;
+                    }
+                    for n in &surviving {
+                        io.notebook_note_seq.insert(n.id, seq);
+                        let ws_slot = io
+                            .notebook_ws_notes_latest_seq
+                            .entry(n.workspace_id)
+                            .or_insert(0);
+                        *ws_slot = (*ws_slot).max(seq);
+                    }
+                    let _ = db.upsert_notebook_notes(&surviving);
+                });
+            },
+            web => {
+                let _ = seq;
+                if sgen != current_session_generation() {
+                    return;
+                }
+                let mut need_idb_merge: Vec<(Uuid, u64, u64)> = Vec::new();
+                let mut immediate_puts: Vec<(Uuid, Vec<oarchat_protocol::notebook::NotebookNoteDto>)> =
+                    Vec::new();
+                WEB_CACHE.with(|cell| {
+                    let mut guard = cell.borrow_mut();
+                    let c = &mut *guard;
+                    let touched = merge_notebook_notes_in_map(
+                        &mut c.notebook_notes,
+                        &mut c.notebook_deleted_notes,
+                        notes,
+                    );
+                    for (ws, list) in touched {
+                        if c.notebook_notes_loaded.contains(&ws) {
+                            immediate_puts.push((ws, list));
+                        } else {
+                            let rgen = c.notebook_notes_replace_gen.get(&ws).copied().unwrap_or(0);
+                            need_idb_merge.push((ws, c.notebook_clear_gen, rgen));
+                        }
+                    }
+                });
+                for (ws, list) in immediate_puts {
+                    web_idb_spawn_put_json(format!("nb_notes.{ws}"), list);
+                }
+                for (ws, start_clear_gen, start_rgen) in need_idb_merge {
+                    spawn_app(async move {
+                        let Some((uid, origin)) = WEB_OWNER_PAIR.with(|c| c.borrow().clone())
+                        else {
+                            return;
+                        };
+                        if !idb_ensure_owner(uid, &origin, true).await {
+                            return;
+                        }
+                        let existing: Vec<oarchat_protocol::notebook::NotebookNoteDto> =
+                            idb_get_str(&format!("nb_notes.{ws}"))
+                                .await
+                                .and_then(|raw| serde_json::from_str(&raw).ok())
+                                .unwrap_or_default();
+                        if current_session_generation() != sgen {
+                            return;
+                        }
+                        let merged = WEB_CACHE.with(|cell| {
+                            let mut guard = cell.borrow_mut();
+                            let c = &mut *guard;
+                            if c.notebook_clear_gen != start_clear_gen
+                                || c.notebook_notes_replace_gen.get(&ws).copied().unwrap_or(0)
+                                    != start_rgen
+                            {
+                                return None;
+                            }
+                            let already_loaded = c.notebook_notes_loaded.contains(&ws);
+                            let entry = c.notebook_notes.entry(ws).or_default();
+                            if !already_loaded {
+                                for item in existing {
+                                    if !c.notebook_deleted_notes.contains(&item.id) {
+                                        entry.entry(item.id).or_insert(item);
+                                    }
+                                }
+                                c.notebook_notes_loaded.insert(ws);
+                            }
+                            let out = entry.values().cloned().collect::<Vec<_>>();
+                            Some(out)
+                        });
+                        if let Some(merged) = merged {
+                            web_idb_spawn_put_json(format!("nb_notes.{ws}"), merged);
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    /// Persists encrypted notebook snapshots for an explicit `(sgen, owner, origin)`
+    /// — used by `reauth_preserving_local_data` (`W2b-15`) after `bump_session_generation()`
+    /// so dirty encrypted snapshots are never deterministically dropped by the generation bump,
+    /// while still failing closed if a different account signs in at a higher `sgen`.
+    pub fn upsert_notebook_notes_for_owner_async(
+        sgen: u64,
+        owner: Option<Uuid>,
+        origin: String,
+        notes: Vec<oarchat_protocol::notebook::NotebookNoteDto>,
+    ) {
+        if notes.is_empty() {
+            return;
+        }
+        let seq = next_cache_op_seq();
+        let norm_origin = crate::state::normalize_api_origin(&origin);
+        dual_target! {
+            native => {
+                spawn_app(async move {
+                    let _ = nsh_core::prelude::blocking(move || {
+                        let mut io = lock_unpoisoned(&LOCAL_DB_IO_LOCK);
+                        let Some(db) = native_store() else { return };
+                        let origin_opt = (!norm_origin.is_empty()).then_some(norm_origin.as_str());
+                        if !prepare_native_session_io(&mut io, &db, sgen, owner, origin_opt, true) {
+                            return;
+                        }
+                        ensure_pending_notebook_clear_applied(&mut io, &*db);
+                        if seq < io.notebook_clear_seq {
+                            return;
+                        }
+                        let surviving: Vec<_> = notes
+                            .into_iter()
+                            .filter(|n| {
+                                io.notebook_ws_notes_replace_seq
+                                    .get(&n.workspace_id)
+                                    .copied()
+                                    .unwrap_or(0)
+                                    <= seq
+                                    && io.notebook_note_seq.get(&n.id).copied().unwrap_or(0) <= seq
+                            })
+                            .collect();
+                        if surviving.is_empty() {
+                            return;
+                        }
+                        for n in &surviving {
+                            io.notebook_note_seq.insert(n.id, seq);
+                            let ws_slot = io
+                                .notebook_ws_notes_latest_seq
+                                .entry(n.workspace_id)
+                                .or_insert(0);
+                            *ws_slot = (*ws_slot).max(seq);
+                        }
+                        let _ = db.upsert_notebook_notes(&surviving);
+                    })
+                    .await;
+                });
+            },
+            web => {
+                let _ = seq;
+                if sgen != current_session_generation() {
+                    return;
+                }
+                let Some(uid) = owner.filter(|u| !u.is_nil()) else {
+                    return;
+                };
+                if norm_origin.is_empty() {
+                    return;
+                }
+                let mut need_idb_merge: Vec<(Uuid, u64, u64)> = Vec::new();
+                let mut immediate_puts: Vec<(Uuid, Vec<oarchat_protocol::notebook::NotebookNoteDto>)> =
+                    Vec::new();
+                WEB_CACHE.with(|cell| {
+                    let mut guard = cell.borrow_mut();
+                    let c = &mut *guard;
+                    let touched = merge_notebook_notes_in_map(
+                        &mut c.notebook_notes,
+                        &mut c.notebook_deleted_notes,
+                        notes,
+                    );
+                    for (ws, list) in touched {
+                        if c.notebook_notes_loaded.contains(&ws) {
+                            immediate_puts.push((ws, list));
+                        } else {
+                            let rgen = c.notebook_notes_replace_gen.get(&ws).copied().unwrap_or(0);
+                            need_idb_merge.push((ws, c.notebook_clear_gen, rgen));
+                        }
+                    }
+                });
+                for (ws, list) in immediate_puts {
+                    web_idb_spawn_put_json_with_owner(
+                        sgen,
+                        uid,
+                        norm_origin.clone(),
+                        format!("nb_notes.{ws}"),
+                        list,
+                    );
+                }
+                for (ws, start_clear_gen, start_rgen) in need_idb_merge {
+                    let origin_c = norm_origin.clone();
+                    spawn_app(async move {
+                        if !idb_ensure_owner(uid, &origin_c, true).await {
+                            return;
+                        }
+                        let existing: Vec<oarchat_protocol::notebook::NotebookNoteDto> =
+                            idb_get_str(&format!("nb_notes.{ws}"))
+                                .await
+                                .and_then(|raw| serde_json::from_str(&raw).ok())
+                                .unwrap_or_default();
+                        if current_session_generation() != sgen {
+                            return;
+                        }
+                        let merged = WEB_CACHE.with(|cell| {
+                            let mut guard = cell.borrow_mut();
+                            let c = &mut *guard;
+                            if c.notebook_clear_gen != start_clear_gen
+                                || c.notebook_notes_replace_gen.get(&ws).copied().unwrap_or(0)
+                                    != start_rgen
+                            {
+                                return None;
+                            }
+                            let already_loaded = c.notebook_notes_loaded.contains(&ws);
+                            let entry = c.notebook_notes.entry(ws).or_default();
+                            if !already_loaded {
+                                for item in existing {
+                                    if !c.notebook_deleted_notes.contains(&item.id) {
+                                        entry.entry(item.id).or_insert(item);
+                                    }
+                                }
+                                c.notebook_notes_loaded.insert(ws);
+                            }
+                            let out = entry.values().cloned().collect::<Vec<_>>();
+                            Some(out)
+                        });
+                        if let Some(merged) = merged {
+                            web_idb_spawn_put_json_with_owner(
+                                sgen,
+                                uid,
+                                origin_c,
+                                format!("nb_notes.{ws}"),
+                                merged,
+                            );
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    /// Replaces the cached notes & folders for `workspace_id` after an authoritative full
+    /// server listing (pruning notes/folders deleted on other devices while keeping the
+    /// merged snapshot passed by the caller).
+    pub fn replace_notebook_workspace_cache_async(
+        workspace_id: Uuid,
+        notes: Vec<oarchat_protocol::notebook::NotebookNoteDto>,
+        folders: Vec<oarchat_protocol::notebook::NotebookFolderDto>,
+    ) {
+        if workspace_id.is_nil() {
+            return;
+        }
+        let sgen = current_session_generation();
+        let seq = next_cache_op_seq();
+        dual_target! {
+            native => {
+                spawn_native_write_io(sgen, None, move |db, io| {
+                    ensure_pending_notebook_clear_applied(io, db);
+                    if seq < io.notebook_clear_seq {
+                        return;
+                    }
+                    let notes_superseded = io
+                        .notebook_ws_notes_replace_seq
+                        .get(&workspace_id)
+                        .copied()
+                        .unwrap_or(0)
+                        > seq
+                        || io
+                            .notebook_ws_notes_latest_seq
+                            .get(&workspace_id)
+                            .copied()
+                            .unwrap_or(0)
+                            > seq;
+                    let folders_superseded = io
+                        .notebook_ws_folders_replace_seq
+                        .get(&workspace_id)
+                        .copied()
+                        .unwrap_or(0)
+                        > seq
+                        || io
+                            .notebook_ws_folders_latest_seq
+                            .get(&workspace_id)
+                            .copied()
+                            .unwrap_or(0)
+                            > seq;
+                    if notes_superseded && folders_superseded {
+                        return;
+                    }
+                    if !notes_superseded && !folders_superseded {
+                        io.notebook_ws_notes_replace_seq.insert(workspace_id, seq);
+                        io.notebook_ws_notes_latest_seq.insert(workspace_id, seq);
+                        io.notebook_ws_folders_replace_seq.insert(workspace_id, seq);
+                        io.notebook_ws_folders_latest_seq.insert(workspace_id, seq);
+                        let _ = db.replace_notebook_workspace_cache(workspace_id, &notes, &folders);
+                    } else if !notes_superseded {
+                        io.notebook_ws_notes_replace_seq.insert(workspace_id, seq);
+                        io.notebook_ws_notes_latest_seq.insert(workspace_id, seq);
+                        let _ = db.replace_notebook_notes_cache(workspace_id, &notes);
+                    } else if !folders_superseded {
+                        io.notebook_ws_folders_replace_seq.insert(workspace_id, seq);
+                        io.notebook_ws_folders_latest_seq.insert(workspace_id, seq);
+                        let _ = db.replace_notebook_folders_cache(workspace_id, &folders);
+                    }
+                });
+            },
+            web => {
+                let _ = seq;
+                if sgen != current_session_generation() {
+                    return;
+                }
+                WEB_CACHE.with(|cell| {
+                    let mut c = cell.borrow_mut();
+                    let nmap: std::collections::HashMap<Uuid, _> =
+                        notes.iter().cloned().map(|n| (n.id, n)).collect();
+                    let fmap: std::collections::HashMap<Uuid, _> =
+                        folders.iter().cloned().map(|f| (f.id, f)).collect();
+                    c.notebook_notes.insert(workspace_id, nmap);
+                    c.notebook_folders.insert(workspace_id, fmap);
+                    c.notebook_notes_loaded.insert(workspace_id);
+                    c.notebook_folders_loaded.insert(workspace_id);
+                    let ng = c.notebook_notes_replace_gen.entry(workspace_id).or_insert(0);
+                    *ng = ng.wrapping_add(1);
+                    let fg = c.notebook_folders_replace_gen.entry(workspace_id).or_insert(0);
+                    *fg = fg.wrapping_add(1);
+                });
+                web_idb_spawn_put_json(format!("nb_notes.{workspace_id}"), notes);
+                web_idb_spawn_put_json(format!("nb_folders.{workspace_id}"), folders);
+            }
+        }
+    }
+
+    pub async fn load_notebook_vault_async(
+        user_id: Uuid,
+        api_base_url: String,
+    ) -> Option<oarchat_protocol::notebook::NotebookVaultDto> {
+        let sgen = current_session_generation();
+        let origin = crate::state::normalize_api_origin(&api_base_url);
+        dual_target! {
+            native => {
+                read_native_user(sgen, Some(user_id), origin, move |db, mut io| {
+                    ensure_pending_notebook_clear_applied(&mut io, db);
+                    db.load_notebook_vault(user_id).ok().flatten()
+                })
+                .await
+            },
+            web => {
+                let start_clear_gen = WEB_CACHE.with(|cell| cell.borrow().notebook_clear_gen);
+                if !idb_ensure_owner(user_id, &origin, false).await
+                    || current_session_generation() != sgen
+                {
+                    return None;
+                }
+                let raw = idb_get_str(&format!("nb_vault.{user_id}")).await?;
+                if current_session_generation() != sgen
+                    || WEB_CACHE.with(|cell| cell.borrow().notebook_clear_gen != start_clear_gen)
+                {
+                    return None;
+                }
+                serde_json::from_str(&raw).ok()
+            }
+        }
+    }
+
+    pub async fn load_notebook_notes_async(
+        workspace_id: Uuid,
+        user_id: Option<Uuid>,
+        api_base_url: String,
+    ) -> Vec<oarchat_protocol::notebook::NotebookNoteDto> {
+        let sgen = current_session_generation();
+        let origin = crate::state::normalize_api_origin(&api_base_url);
+        dual_target! {
+            native => {
+                read_native_user(sgen, user_id, origin, move |db, mut io| {
+                    ensure_pending_notebook_clear_applied(&mut io, db);
+                    db.list_notebook_notes(workspace_id).ok().unwrap_or_default()
+                })
+                .await
+            },
+            web => {
+                let Some(uid) = user_id else {
+                    return Vec::new();
+                };
+                let (start_clear_gen, start_rgen) = WEB_CACHE.with(|cell| {
+                    let c = cell.borrow();
+                    (
+                        c.notebook_clear_gen,
+                        c.notebook_notes_replace_gen
+                            .get(&workspace_id)
+                            .copied()
+                            .unwrap_or(0),
+                    )
+                });
+                if !idb_ensure_owner(uid, &origin, false).await
+                    || current_session_generation() != sgen
+                {
+                    return Vec::new();
+                }
+                let loaded: Vec<oarchat_protocol::notebook::NotebookNoteDto> =
+                    idb_get_str(&format!("nb_notes.{workspace_id}"))
+                        .await
+                        .and_then(|raw| serde_json::from_str(&raw).ok())
+                        .unwrap_or_default();
+                if current_session_generation() != sgen {
+                    return Vec::new();
+                }
+                WEB_CACHE.with(|cell| {
+                    let mut guard = cell.borrow_mut();
+                    let c = &mut *guard;
+                    if c.notebook_clear_gen != start_clear_gen
+                        || c.notebook_notes_replace_gen
+                            .get(&workspace_id)
+                            .copied()
+                            .unwrap_or(0)
+                            != start_rgen
+                        || c.notebook_notes_loaded.contains(&workspace_id)
+                    {
+                        return c
+                            .notebook_notes
+                            .get(&workspace_id)
+                            .map(|m| m.values().cloned().collect())
+                            .unwrap_or_default();
+                    }
+                    let entry = c.notebook_notes.entry(workspace_id).or_default();
+                    for item in loaded {
+                        if !c.notebook_deleted_notes.contains(&item.id) {
+                            entry.entry(item.id).or_insert(item);
+                        }
+                    }
+                    let out = entry.values().cloned().collect();
+                    c.notebook_notes_loaded.insert(workspace_id);
+                    out
+                })
+            }
+        }
+    }
+
+    pub fn delete_notebook_note_async(workspace_id: Uuid, note_id: Uuid) {
+        let sgen = current_session_generation();
+        let seq = next_cache_op_seq();
+        dual_target! {
+            native => {
+                spawn_native_write_io(sgen, None, move |db, io| {
+                    ensure_pending_notebook_clear_applied(io, db);
+                    if seq < io.notebook_clear_seq
+                        || io.notebook_note_seq.get(&note_id).copied().unwrap_or(0) > seq
+                    {
+                        return;
+                    }
+                    if !workspace_id.is_nil()
+                        && io
+                            .notebook_ws_notes_replace_seq
+                            .get(&workspace_id)
+                            .copied()
+                            .unwrap_or(0)
+                            > seq
+                    {
+                        return;
+                    }
+                    io.notebook_note_seq.insert(note_id, seq);
+                    if !workspace_id.is_nil() {
+                        let ws_slot = io
+                            .notebook_ws_notes_latest_seq
+                            .entry(workspace_id)
+                            .or_insert(0);
+                        *ws_slot = (*ws_slot).max(seq);
+                    }
+                    let _ = db.delete_notebook_note(note_id);
+                });
+            },
+            web => {
+                let _ = seq;
+                if sgen != current_session_generation() {
+                    return;
+                }
+                let mut need_idb_delete: Option<(u64, u64)> = None;
+                let updated = WEB_CACHE.with(|cell| {
+                    let mut guard = cell.borrow_mut();
+                    let c = &mut *guard;
+                    let list = remove_notebook_note_in_map(
+                        &mut c.notebook_notes,
+                        &mut c.notebook_deleted_notes,
+                        workspace_id,
+                        note_id,
+                    );
+                    if !workspace_id.is_nil() && !c.notebook_notes_loaded.contains(&workspace_id) {
+                        let rgen = c
+                            .notebook_notes_replace_gen
+                            .get(&workspace_id)
+                            .copied()
+                            .unwrap_or(0);
+                        need_idb_delete = Some((c.notebook_clear_gen, rgen));
+                    }
+                    list
+                });
+                if let Some((start_clear_gen, start_rgen)) = need_idb_delete {
+                    spawn_app(async move {
+                        let Some((uid, origin)) = WEB_OWNER_PAIR.with(|c| c.borrow().clone())
+                        else {
+                            return;
+                        };
+                        if !idb_ensure_owner(uid, &origin, true).await {
+                            return;
+                        }
+                        let existing: Vec<oarchat_protocol::notebook::NotebookNoteDto> =
+                            idb_get_str(&format!("nb_notes.{workspace_id}"))
+                                .await
+                                .and_then(|raw| serde_json::from_str(&raw).ok())
+                                .unwrap_or_default();
+                        if current_session_generation() != sgen {
+                            return;
+                        }
+                        let merged = WEB_CACHE.with(|cell| {
+                            let mut guard = cell.borrow_mut();
+                            let c = &mut *guard;
+                            if c.notebook_clear_gen != start_clear_gen
+                                || c.notebook_notes_replace_gen
+                                    .get(&workspace_id)
+                                    .copied()
+                                    .unwrap_or(0)
+                                    != start_rgen
+                            {
+                                return None;
+                            }
+                            let already_loaded = c.notebook_notes_loaded.contains(&workspace_id);
+                            let entry = c.notebook_notes.entry(workspace_id).or_default();
+                            if !already_loaded {
+                                for item in existing {
+                                    if !c.notebook_deleted_notes.contains(&item.id) {
+                                        entry.entry(item.id).or_insert(item);
+                                    }
+                                }
+                                c.notebook_notes_loaded.insert(workspace_id);
+                            }
+                            entry.remove(&note_id);
+                            let out = entry.values().cloned().collect::<Vec<_>>();
+                            Some(out)
+                        });
+                        if let Some(merged) = merged {
+                            web_idb_spawn_put_json(format!("nb_notes.{workspace_id}"), merged);
+                        }
+                    });
+                } else {
+                    for (ws, list) in updated {
+                        web_idb_spawn_put_json(format!("nb_notes.{ws}"), list);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn upsert_notebook_folders_async(
+        folders: Vec<oarchat_protocol::notebook::NotebookFolderDto>,
+    ) {
+        if folders.is_empty() {
+            return;
+        }
+        let sgen = current_session_generation();
+        let seq = next_cache_op_seq();
+        dual_target! {
+            native => {
+                spawn_native_write_io(sgen, None, move |db, io| {
+                    ensure_pending_notebook_clear_applied(io, db);
+                    if seq < io.notebook_clear_seq {
+                        return;
+                    }
+                    let surviving: Vec<_> = folders
+                        .into_iter()
+                        .filter(|f| {
+                            io.notebook_ws_folders_replace_seq
+                                .get(&f.workspace_id)
+                                .copied()
+                                .unwrap_or(0)
+                                <= seq
+                                && io.notebook_folder_seq.get(&f.id).copied().unwrap_or(0) <= seq
+                        })
+                        .collect();
+                    if surviving.is_empty() {
+                        return;
+                    }
+                    for f in &surviving {
+                        io.notebook_folder_seq.insert(f.id, seq);
+                        let ws_slot = io
+                            .notebook_ws_folders_latest_seq
+                            .entry(f.workspace_id)
+                            .or_insert(0);
+                        *ws_slot = (*ws_slot).max(seq);
+                    }
+                    let _ = db.upsert_notebook_folders(&surviving);
+                });
+            },
+            web => {
+                let _ = seq;
+                if sgen != current_session_generation() {
+                    return;
+                }
+                let mut need_idb_merge: Vec<(Uuid, u64, u64)> = Vec::new();
+                let mut immediate_puts: Vec<(
+                    Uuid,
+                    Vec<oarchat_protocol::notebook::NotebookFolderDto>,
+                )> = Vec::new();
+                WEB_CACHE.with(|cell| {
+                    let mut guard = cell.borrow_mut();
+                    let c = &mut *guard;
+                    let touched = merge_notebook_folders_in_map(
+                        &mut c.notebook_folders,
+                        &mut c.notebook_deleted_folders,
+                        folders,
+                    );
+                    for (ws, list) in touched {
+                        if c.notebook_folders_loaded.contains(&ws) {
+                            immediate_puts.push((ws, list));
+                        } else {
+                            let rgen = c
+                                .notebook_folders_replace_gen
+                                .get(&ws)
+                                .copied()
+                                .unwrap_or(0);
+                            need_idb_merge.push((ws, c.notebook_clear_gen, rgen));
+                        }
+                    }
+                });
+                for (ws, list) in immediate_puts {
+                    web_idb_spawn_put_json(format!("nb_folders.{ws}"), list);
+                }
+                for (ws, start_clear_gen, start_rgen) in need_idb_merge {
+                    spawn_app(async move {
+                        let Some((uid, origin)) = WEB_OWNER_PAIR.with(|c| c.borrow().clone())
+                        else {
+                            return;
+                        };
+                        if !idb_ensure_owner(uid, &origin, true).await {
+                            return;
+                        }
+                        let existing: Vec<oarchat_protocol::notebook::NotebookFolderDto> =
+                            idb_get_str(&format!("nb_folders.{ws}"))
+                                .await
+                                .and_then(|raw| serde_json::from_str(&raw).ok())
+                                .unwrap_or_default();
+                        if current_session_generation() != sgen {
+                            return;
+                        }
+                        let merged = WEB_CACHE.with(|cell| {
+                            let mut guard = cell.borrow_mut();
+                            let c = &mut *guard;
+                            if c.notebook_clear_gen != start_clear_gen
+                                || c.notebook_folders_replace_gen
+                                    .get(&ws)
+                                    .copied()
+                                    .unwrap_or(0)
+                                    != start_rgen
+                            {
+                                return None;
+                            }
+                            let already_loaded = c.notebook_folders_loaded.contains(&ws);
+                            let entry = c.notebook_folders.entry(ws).or_default();
+                            if !already_loaded {
+                                for item in existing {
+                                    if !c.notebook_deleted_folders.contains(&item.id) {
+                                        entry.entry(item.id).or_insert(item);
+                                    }
+                                }
+                                c.notebook_folders_loaded.insert(ws);
+                            }
+                            let out = entry.values().cloned().collect::<Vec<_>>();
+                            Some(out)
+                        });
+                        if let Some(merged) = merged {
+                            web_idb_spawn_put_json(format!("nb_folders.{ws}"), merged);
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    pub async fn load_notebook_folders_async(
+        workspace_id: Uuid,
+        user_id: Option<Uuid>,
+        api_base_url: String,
+    ) -> Vec<oarchat_protocol::notebook::NotebookFolderDto> {
+        let sgen = current_session_generation();
+        let origin = crate::state::normalize_api_origin(&api_base_url);
+        dual_target! {
+            native => {
+                read_native_user(sgen, user_id, origin, move |db, mut io| {
+                    ensure_pending_notebook_clear_applied(&mut io, db);
+                    db.list_notebook_folders(workspace_id)
+                        .ok()
+                        .unwrap_or_default()
+                })
+                .await
+            },
+            web => {
+                let Some(uid) = user_id else {
+                    return Vec::new();
+                };
+                let (start_clear_gen, start_rgen) = WEB_CACHE.with(|cell| {
+                    let c = cell.borrow();
+                    (
+                        c.notebook_clear_gen,
+                        c.notebook_folders_replace_gen
+                            .get(&workspace_id)
+                            .copied()
+                            .unwrap_or(0),
+                    )
+                });
+                if !idb_ensure_owner(uid, &origin, false).await
+                    || current_session_generation() != sgen
+                {
+                    return Vec::new();
+                }
+                let loaded: Vec<oarchat_protocol::notebook::NotebookFolderDto> =
+                    idb_get_str(&format!("nb_folders.{workspace_id}"))
+                        .await
+                        .and_then(|raw| serde_json::from_str(&raw).ok())
+                        .unwrap_or_default();
+                if current_session_generation() != sgen {
+                    return Vec::new();
+                }
+                WEB_CACHE.with(|cell| {
+                    let mut guard = cell.borrow_mut();
+                    let c = &mut *guard;
+                    if c.notebook_clear_gen != start_clear_gen
+                        || c.notebook_folders_replace_gen
+                            .get(&workspace_id)
+                            .copied()
+                            .unwrap_or(0)
+                            != start_rgen
+                        || c.notebook_folders_loaded.contains(&workspace_id)
+                    {
+                        return c
+                            .notebook_folders
+                            .get(&workspace_id)
+                            .map(|m| m.values().cloned().collect())
+                            .unwrap_or_default();
+                    }
+                    let entry = c.notebook_folders.entry(workspace_id).or_default();
+                    for item in loaded {
+                        if !c.notebook_deleted_folders.contains(&item.id) {
+                            entry.entry(item.id).or_insert(item);
+                        }
+                    }
+                    let out = entry.values().cloned().collect();
+                    c.notebook_folders_loaded.insert(workspace_id);
+                    out
+                })
+            }
+        }
+    }
+
+    pub fn delete_notebook_folder_async(workspace_id: Uuid, folder_id: Uuid) {
+        let sgen = current_session_generation();
+        let seq = next_cache_op_seq();
+        dual_target! {
+            native => {
+                spawn_native_write_io(sgen, None, move |db, io| {
+                    ensure_pending_notebook_clear_applied(io, db);
+                    if seq < io.notebook_clear_seq
+                        || io.notebook_folder_seq.get(&folder_id).copied().unwrap_or(0) > seq
+                    {
+                        return;
+                    }
+                    if !workspace_id.is_nil()
+                        && io
+                            .notebook_ws_folders_replace_seq
+                            .get(&workspace_id)
+                            .copied()
+                            .unwrap_or(0)
+                            > seq
+                    {
+                        return;
+                    }
+                    io.notebook_folder_seq.insert(folder_id, seq);
+                    if !workspace_id.is_nil() {
+                        let ws_slot = io
+                            .notebook_ws_folders_latest_seq
+                            .entry(workspace_id)
+                            .or_insert(0);
+                        *ws_slot = (*ws_slot).max(seq);
+                    }
+                    let _ = db.delete_notebook_folder(folder_id);
+                });
+            },
+            web => {
+                let _ = seq;
+                if sgen != current_session_generation() {
+                    return;
+                }
+                let mut need_idb_delete: Option<(u64, u64)> = None;
+                let updated = WEB_CACHE.with(|cell| {
+                    let mut guard = cell.borrow_mut();
+                    let c = &mut *guard;
+                    let list = remove_notebook_folder_in_map(
+                        &mut c.notebook_folders,
+                        &mut c.notebook_deleted_folders,
+                        workspace_id,
+                        folder_id,
+                    );
+                    if !workspace_id.is_nil() && !c.notebook_folders_loaded.contains(&workspace_id) {
+                        let rgen = c
+                            .notebook_folders_replace_gen
+                            .get(&workspace_id)
+                            .copied()
+                            .unwrap_or(0);
+                        need_idb_delete = Some((c.notebook_clear_gen, rgen));
+                    }
+                    list
+                });
+                if let Some((start_clear_gen, start_rgen)) = need_idb_delete {
+                    spawn_app(async move {
+                        let Some((uid, origin)) = WEB_OWNER_PAIR.with(|c| c.borrow().clone())
+                        else {
+                            return;
+                        };
+                        if !idb_ensure_owner(uid, &origin, true).await {
+                            return;
+                        }
+                        let existing: Vec<oarchat_protocol::notebook::NotebookFolderDto> =
+                            idb_get_str(&format!("nb_folders.{workspace_id}"))
+                                .await
+                                .and_then(|raw| serde_json::from_str(&raw).ok())
+                                .unwrap_or_default();
+                        if current_session_generation() != sgen {
+                            return;
+                        }
+                        let merged = WEB_CACHE.with(|cell| {
+                            let mut guard = cell.borrow_mut();
+                            let c = &mut *guard;
+                            if c.notebook_clear_gen != start_clear_gen
+                                || c.notebook_folders_replace_gen
+                                    .get(&workspace_id)
+                                    .copied()
+                                    .unwrap_or(0)
+                                    != start_rgen
+                            {
+                                return None;
+                            }
+                            let already_loaded = c.notebook_folders_loaded.contains(&workspace_id);
+                            let entry = c.notebook_folders.entry(workspace_id).or_default();
+                            if !already_loaded {
+                                for item in existing {
+                                    if !c.notebook_deleted_folders.contains(&item.id) {
+                                        entry.entry(item.id).or_insert(item);
+                                    }
+                                }
+                                c.notebook_folders_loaded.insert(workspace_id);
+                            }
+                            entry.remove(&folder_id);
+                            let out = entry.values().cloned().collect::<Vec<_>>();
+                            Some(out)
+                        });
+                        if let Some(merged) = merged {
+                            web_idb_spawn_put_json(format!("nb_folders.{workspace_id}"), merged);
+                        }
+                    });
+                } else {
+                    for (ws, list) in updated {
+                        web_idb_spawn_put_json(format!("nb_folders.{ws}"), list);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Replaces the cached folder list for `workspace_id` so folders deleted on
+    /// another device are removed cleanly from SQLite / Web IndexedDB.
+    pub fn replace_notebook_folders_cache_async(
+        workspace_id: Uuid,
+        folders: Vec<oarchat_protocol::notebook::NotebookFolderDto>,
+    ) {
+        if workspace_id.is_nil() {
+            return;
+        }
+        let sgen = current_session_generation();
+        let seq = next_cache_op_seq();
+        dual_target! {
+            native => {
+                spawn_native_write_io(sgen, None, move |db, io| {
+                    ensure_pending_notebook_clear_applied(io, db);
+                    if seq < io.notebook_clear_seq
+                        || io
+                            .notebook_ws_folders_replace_seq
+                            .get(&workspace_id)
+                            .copied()
+                            .unwrap_or(0)
+                            > seq
+                        || io
+                            .notebook_ws_folders_latest_seq
+                            .get(&workspace_id)
+                            .copied()
+                            .unwrap_or(0)
+                            > seq
+                    {
+                        return;
+                    }
+                    io.notebook_ws_folders_replace_seq.insert(workspace_id, seq);
+                    io.notebook_ws_folders_latest_seq.insert(workspace_id, seq);
+                    let _ = db.replace_notebook_folders_cache(workspace_id, &folders);
+                });
+            },
+            web => {
+                let _ = seq;
+                if sgen != current_session_generation() {
+                    return;
+                }
+                WEB_CACHE.with(|cell| {
+                    let mut c = cell.borrow_mut();
+                    let fmap: std::collections::HashMap<Uuid, _> =
+                        folders.iter().cloned().map(|f| (f.id, f)).collect();
+                    c.notebook_folders.insert(workspace_id, fmap);
+                    c.notebook_folders_loaded.insert(workspace_id);
+                    let fg = c.notebook_folders_replace_gen.entry(workspace_id).or_insert(0);
+                    *fg = fg.wrapping_add(1);
+                });
+                web_idb_spawn_put_json(format!("nb_folders.{workspace_id}"), folders);
+            }
+        }
+    }
+
+    pub fn clear_notebook_cache_async(user_id: Option<Uuid>, workspace_id: Uuid) {
+        let sgen = current_session_generation();
+        let seq = next_cache_op_seq();
+        dual_target! {
+            native => {
+                let _ = workspace_id;
+                PENDING_NOTEBOOK_CLEAR_SEQ.fetch_max(seq, Ordering::SeqCst);
+                spawn_native_write_io(sgen, user_id, move |db, io| {
+                    ensure_pending_notebook_clear_applied(io, db);
+                });
+            },
+            web => {
+                let _ = (user_id, workspace_id, seq);
+                let clear_gen = next_web_idb_mutation_gen();
+                WEB_IDB_NOTEBOOK_CLEAR_GEN.with(|c| c.set(c.get().max(clear_gen)));
+                WEB_IDB_DELETED_KEY_GENS.with(|cell| {
+                    cell.borrow_mut()
+                        .retain(|k, g| !(is_web_notebook_cache_idb_key(k) && *g <= clear_gen));
+                });
+                WEB_CACHE.with(|cell| {
+                    let mut c = cell.borrow_mut();
+                    c.notebook_notes.clear();
+                    c.notebook_folders.clear();
+                    c.notebook_notes_loaded.clear();
+                    c.notebook_folders_loaded.clear();
+                    c.notebook_deleted_notes.clear();
+                    c.notebook_deleted_folders.clear();
+                    c.notebook_notes_replace_gen.clear();
+                    c.notebook_folders_replace_gen.clear();
+                    c.notebook_clear_gen = c.notebook_clear_gen.wrapping_add(1);
+                });
+                WEB_IDB_PENDING_PUTS.with(|cell| {
+                    cell.borrow_mut().retain(|k, p| {
+                        !(is_web_notebook_cache_idb_key(k) && p.enqueued_gen <= clear_gen)
+                    });
+                });
+                spawn_app(async move {
+                    let _gate = acquire_idb_owner_gate().await;
+                    web_apply_pending_wipe_under_gate().await;
+                    if current_session_generation() != sgen {
+                        return;
+                    }
+                    let _ = idb_delete_matching_keys(sgen, |k| {
+                        if !is_web_notebook_cache_idb_key(k) {
+                            return false;
+                        }
+                        WEB_IDB_FLUSHED_KEY_GENS.with(|cell| {
+                            cell.borrow()
+                                .get(k)
+                                .copied()
+                                .is_none_or(|fg| fg <= clear_gen)
+                        })
+                    })
+                    .await;
+                    WEB_IDB_FLUSHED_KEY_GENS.with(|cell| {
+                        cell.borrow_mut()
+                            .retain(|k, g| !(is_web_notebook_cache_idb_key(k) && *g <= clear_gen));
+                    });
+                });
+            }
+        }
+    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -5031,6 +6293,14 @@ mod tests {
             channel_purge_seq: BTreeMap::new(),
             channel_live_seq: BTreeMap::new(),
             tracked_summary_pref_keys: BTreeSet::new(),
+            notebook_clear_seq: 0,
+            notebook_vault_seq: BTreeMap::new(),
+            notebook_ws_notes_replace_seq: BTreeMap::new(),
+            notebook_ws_notes_latest_seq: BTreeMap::new(),
+            notebook_ws_folders_replace_seq: BTreeMap::new(),
+            notebook_ws_folders_latest_seq: BTreeMap::new(),
+            notebook_note_seq: BTreeMap::new(),
+            notebook_folder_seq: BTreeMap::new(),
         }
     }
 
@@ -6815,6 +8085,332 @@ mod tests {
         assert!(
             !should_drop_staged_web_idb_write(&draft_key, 12, 5, &deleted_gens),
             "retained deleted_key_gens must never block higher-generation writes from a newer session"
+        );
+    }
+
+    #[test]
+    fn notebook_web_cache_merge_preserves_siblings_and_deletes_target() {
+        use oarchat_protocol::notebook::{NotebookFolderDto, NotebookNoteDto};
+        use std::collections::{HashMap, HashSet};
+
+        let ws = Uuid::new_v4();
+        let owner = Uuid::new_v4();
+        let n1 = Uuid::new_v4();
+        let n2 = Uuid::new_v4();
+        let now = chrono::Utc::now();
+
+        let mk_note = |id: Uuid, ver: i64| NotebookNoteDto {
+            id,
+            workspace_id: ws,
+            owner_id: owner,
+            scope: "private".into(),
+            channel_id: None,
+            archived_channel_id: None,
+            folder_id: None,
+            is_pinned: false,
+            is_starred: false,
+            is_locked: false,
+            key_epoch: 1,
+            cipher_alg: "xchacha20poly1305-v1".into(),
+            ciphertext_b64: format!("ct_{ver}"),
+            ciphertext_nonce_b64: "nonce".into(),
+            content_size_bytes: 16,
+            version: ver,
+            trashed_at: None,
+            created_at: now,
+            updated_at: now,
+            member_count: 1,
+            envelope: None,
+        };
+
+        let mut notes_map: HashMap<Uuid, HashMap<Uuid, NotebookNoteDto>> = HashMap::new();
+        let mut deleted_notes: HashSet<Uuid> = HashSet::new();
+        merge_notebook_notes_in_map(&mut notes_map, &mut deleted_notes, vec![mk_note(n1, 1)]);
+        // Single-note upsert for n2 MUST preserve sibling n1 (P1 #10 regression)
+        merge_notebook_notes_in_map(&mut notes_map, &mut deleted_notes, vec![mk_note(n2, 1)]);
+        assert_eq!(notes_map[&ws].len(), 2);
+        assert!(notes_map[&ws].contains_key(&n1));
+        assert!(notes_map[&ws].contains_key(&n2));
+
+        // Updating n1 preserves n2 and advances n1 version
+        merge_notebook_notes_in_map(&mut notes_map, &mut deleted_notes, vec![mk_note(n1, 2)]);
+        assert_eq!(notes_map[&ws].len(), 2);
+        assert_eq!(notes_map[&ws][&n1].version, 2);
+
+        // Deleting n1 removes ONLY n1 and records deletion tombstone
+        let affected = remove_notebook_note_in_map(&mut notes_map, &mut deleted_notes, ws, n1);
+        assert_eq!(affected.len(), 1);
+        assert_eq!(affected[0].0, ws);
+        assert_eq!(affected[0].1.len(), 1);
+        assert_eq!(affected[0].1[0].id, n2);
+        assert!(deleted_notes.contains(&n1));
+
+        // Same invariant for encrypted folders
+        let f1 = Uuid::new_v4();
+        let f2 = Uuid::new_v4();
+        let mk_folder = |id: Uuid, ver: i64| NotebookFolderDto {
+            id,
+            workspace_id: ws,
+            owner_id: owner,
+            parent_folder_id: None,
+            sort_order: 0,
+            cipher_alg: "xchacha20poly1305-v1".into(),
+            ciphertext_b64: format!("fct_{ver}"),
+            ciphertext_nonce_b64: "fnonce".into(),
+            version: ver,
+            created_at: now,
+            updated_at: now,
+        };
+        let mut folders_map: HashMap<Uuid, HashMap<Uuid, NotebookFolderDto>> = HashMap::new();
+        let mut deleted_folders: HashSet<Uuid> = HashSet::new();
+        merge_notebook_folders_in_map(
+            &mut folders_map,
+            &mut deleted_folders,
+            vec![mk_folder(f1, 1)],
+        );
+        merge_notebook_folders_in_map(
+            &mut folders_map,
+            &mut deleted_folders,
+            vec![mk_folder(f2, 1)],
+        );
+        assert_eq!(folders_map[&ws].len(), 2);
+        let f_affected =
+            remove_notebook_folder_in_map(&mut folders_map, &mut deleted_folders, ws, f1);
+        assert_eq!(f_affected.len(), 1);
+        assert_eq!(f_affected[0].1.len(), 1);
+        assert_eq!(f_affected[0].1[0].id, f2);
+        assert!(deleted_folders.contains(&f1));
+    }
+
+    #[test]
+    fn wave2_notebook_clear_gen_and_atomic_sqlite_replace() {
+        use oarchat_protocol::notebook::{NotebookFolderDto, NotebookNoteDto};
+
+        let ws = Uuid::new_v4();
+        let owner = Uuid::new_v4();
+        let deleted_gens = std::collections::HashMap::new();
+
+        // #041: Staged Web IDB notebook writes (nb_vault./nb_notes./nb_folders.) must be
+        // dropped when enqueued_gen <= notebook_clear_gen, unaffected by message cache_clear_gen.
+        for nb_key in [
+            format!("nb_vault.{owner}"),
+            format!("nb_notes.{ws}"),
+            format!("nb_folders.{ws}"),
+        ] {
+            assert!(is_web_notebook_cache_idb_key(&nb_key));
+            assert!(
+                should_drop_staged_web_idb_write_with_nb(&nb_key, 4, 0, 5, &deleted_gens),
+                "stale write enqueued before clear_notebook_cache_async must be dropped: {nb_key}"
+            );
+            assert!(
+                should_drop_staged_web_idb_write_with_nb(&nb_key, 5, 0, 5, &deleted_gens),
+                "write at exact clear_gen must be dropped: {nb_key}"
+            );
+            assert!(
+                !should_drop_staged_web_idb_write_with_nb(&nb_key, 6, 99, 5, &deleted_gens),
+                "newer notebook write must survive even if message cache_clear_gen is higher: {nb_key}"
+            );
+        }
+        // Non-notebook keys are NOT dropped by notebook_clear_gen.
+        assert!(!should_drop_staged_web_idb_write_with_nb(
+            &format!("draft:{ws}"),
+            2,
+            0,
+            10,
+            &deleted_gens
+        ));
+
+        // #040: Single-transaction replace_notebook_workspace_cache / notes / folders in SQLite.
+        let db = SqliteLocalStore::open_in_memory().expect("in-memory sqlite");
+        let now = chrono::Utc::now();
+        let mk_note = |id: Uuid, ver: i64| NotebookNoteDto {
+            id,
+            workspace_id: ws,
+            owner_id: owner,
+            scope: "private".into(),
+            channel_id: None,
+            archived_channel_id: None,
+            folder_id: None,
+            is_pinned: false,
+            is_starred: false,
+            is_locked: false,
+            key_epoch: 1,
+            cipher_alg: "xchacha20poly1305-v1".into(),
+            ciphertext_b64: format!("ct_{ver}"),
+            ciphertext_nonce_b64: "nonce".into(),
+            content_size_bytes: 16,
+            version: ver,
+            trashed_at: None,
+            created_at: now,
+            updated_at: now,
+            member_count: 1,
+            envelope: None,
+        };
+        let mk_folder = |id: Uuid, ver: i64| NotebookFolderDto {
+            id,
+            workspace_id: ws,
+            owner_id: owner,
+            parent_folder_id: None,
+            sort_order: 0,
+            cipher_alg: "xchacha20poly1305-v1".into(),
+            ciphertext_b64: format!("fct_{ver}"),
+            ciphertext_nonce_b64: "fnonce".into(),
+            version: ver,
+            created_at: now,
+            updated_at: now,
+        };
+        let (n1, n2, n3) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let (f1, f2) = (Uuid::new_v4(), Uuid::new_v4());
+        db.replace_notebook_workspace_cache(
+            ws,
+            &[mk_note(n1, 1), mk_note(n2, 1)],
+            &[mk_folder(f1, 1)],
+        )
+        .unwrap();
+        assert_eq!(db.list_notebook_notes(ws).unwrap().len(), 2);
+        assert_eq!(db.list_notebook_folders(ws).unwrap().len(), 1);
+
+        // Authoritative replace prunes n2 and adds n3 + f2 atomically.
+        db.replace_notebook_workspace_cache(
+            ws,
+            &[mk_note(n1, 2), mk_note(n3, 1)],
+            &[mk_folder(f2, 1)],
+        )
+        .unwrap();
+        let listed_notes: HashSet<Uuid> = db
+            .list_notebook_notes(ws)
+            .unwrap()
+            .into_iter()
+            .map(|n| n.id)
+            .collect();
+        assert_eq!(listed_notes, HashSet::from([n1, n3]));
+        let listed_folders: HashSet<Uuid> = db
+            .list_notebook_folders(ws)
+            .unwrap()
+            .into_iter()
+            .map(|f| f.id)
+            .collect();
+        assert_eq!(listed_folders, HashSet::from([f2]));
+
+        // Notes-only replace leaves folders intact; folders-only replace leaves notes intact.
+        db.replace_notebook_notes_cache(ws, &[mk_note(n3, 2)])
+            .unwrap();
+        assert_eq!(db.list_notebook_notes(ws).unwrap().len(), 1);
+        assert_eq!(db.list_notebook_folders(ws).unwrap().len(), 1);
+        db.replace_notebook_folders_cache(ws, &[]).unwrap();
+        assert_eq!(db.list_notebook_notes(ws).unwrap().len(), 1);
+        assert!(db.list_notebook_folders(ws).unwrap().is_empty());
+    }
+
+    #[test]
+    fn wave2b_native_workspace_purge_and_pending_notebook_clear_barrier() {
+        use oarchat_protocol::notebook::{NotebookFolderDto, NotebookNoteDto, NotebookVaultDto};
+
+        let db = SqliteLocalStore::open_in_memory().expect("in-memory sqlite");
+        let mut io = fresh_io_state();
+        let ws = Uuid::new_v4();
+        let owner = Uuid::new_v4();
+        let now = chrono::Utc::now();
+
+        let mk_note = |id: Uuid, ver: i64| NotebookNoteDto {
+            id,
+            workspace_id: ws,
+            owner_id: owner,
+            scope: "private".into(),
+            channel_id: None,
+            archived_channel_id: None,
+            folder_id: None,
+            is_pinned: false,
+            is_starred: false,
+            is_locked: false,
+            key_epoch: 1,
+            cipher_alg: "xchacha20poly1305-v1".into(),
+            ciphertext_b64: format!("ct_{ver}"),
+            ciphertext_nonce_b64: "nonce".into(),
+            content_size_bytes: 16,
+            version: ver,
+            trashed_at: None,
+            created_at: now,
+            updated_at: now,
+            member_count: 1,
+            envelope: None,
+        };
+        let mk_folder = |id: Uuid| NotebookFolderDto {
+            id,
+            workspace_id: ws,
+            owner_id: owner,
+            parent_folder_id: None,
+            sort_order: 0,
+            cipher_alg: "xchacha20poly1305-v1".into(),
+            ciphertext_b64: "fct".into(),
+            ciphertext_nonce_b64: "fnonce".into(),
+            version: 1,
+            created_at: now,
+            updated_at: now,
+        };
+
+        // W2b-03: `apply_native_workspace_purge` advances all 4 notebook workspace seq maps
+        // so pre-revocation writes at seq < purge_seq are rejected.
+        let n1 = Uuid::new_v4();
+        let f1 = Uuid::new_v4();
+        db.replace_notebook_workspace_cache(ws, &[mk_note(n1, 1)], &[mk_folder(f1)])
+            .unwrap();
+        assert!(apply_native_workspace_purge(&mut io, &db, ws, 50));
+        assert!(db.list_notebook_notes(ws).unwrap().is_empty());
+        assert!(db.list_notebook_folders(ws).unwrap().is_empty());
+        assert_eq!(io.notebook_ws_notes_replace_seq.get(&ws).copied(), Some(50));
+        assert_eq!(io.notebook_ws_notes_latest_seq.get(&ws).copied(), Some(50));
+        assert_eq!(
+            io.notebook_ws_folders_replace_seq.get(&ws).copied(),
+            Some(50)
+        );
+        assert_eq!(
+            io.notebook_ws_folders_latest_seq.get(&ws).copied(),
+            Some(50)
+        );
+
+        // W2b-05: Out-of-order `clear_notebook_cache` (seq=100) vs newer `save_notebook_vault`
+        // (seq=101): applying pending clear barrier (100) before write (101) clears stale rows,
+        // lets write (101) succeed, and turns the delayed clear (100) into a safe no-op!
+        let old_vault = NotebookVaultDto {
+            user_id: owner,
+            kdf_algorithm: "argon2id".into(),
+            kdf_salt_b64: "old_salt".into(),
+            kdf_mem_kib: 65_536,
+            kdf_iters: 3,
+            kdf_parallelism: 1,
+            wrapped_master_key_b64: "old_mk".into(),
+            wrapped_master_key_nonce_b64: "old_n".into(),
+            has_recovery_code: false,
+            recovery_wrapped_master_key_b64: None,
+            recovery_wrapped_master_key_nonce_b64: None,
+            x25519_public_key_b64: "old_pk".into(),
+            wrapped_x25519_private_key_b64: "old_sk".into(),
+            wrapped_x25519_private_key_nonce_b64: "old_skn".into(),
+            key_fingerprint: "old_fp".into(),
+            vault_version: 1,
+            updated_at: now,
+        };
+        let mut new_vault = old_vault.clone();
+        new_vault.key_fingerprint = "new_fp".into();
+        new_vault.vault_version = 2;
+
+        db.save_notebook_vault(owner, &old_vault).unwrap();
+        // Simulate `clear_notebook_cache_async` setting pending barrier = 100,
+        // and `save_notebook_vault_async(seq=101)` winning the lock first:
+        ensure_pending_notebook_clear_applied_with(&mut io, &db, 100);
+        assert!(db.load_notebook_vault(owner).unwrap().is_none());
+        assert!(101 >= io.notebook_clear_seq);
+        io.notebook_vault_seq.insert(owner, 101);
+        db.save_notebook_vault(owner, &new_vault).unwrap();
+        // Now the delayed clear task for seq=100 acquires the lock:
+        ensure_pending_notebook_clear_applied_with(&mut io, &db, 100);
+        assert_eq!(
+            db.load_notebook_vault(owner)
+                .unwrap()
+                .map(|v| v.key_fingerprint),
+            Some("new_fp".to_string()),
+            "delayed clear (seq=100) must NOT wipe newer vault written at seq=101"
         );
     }
 }

@@ -221,13 +221,13 @@ define_types! {
         ThemePreference { System, Light, Dark }
         MessageDensity { Cozy, Compact }
         AuthStage { Restoring, SignIn, Register, VerifyEmail, ForgotPassword, ResetPassword, Authenticated }
-        RailView { Home, Mentions, Threads, Files, Saved, Later }
+        RailView { Home, Mentions, Threads, Files, Saved, Later, Notebook }
         MobileTab { Home, Dms, Threads, Me }
         MobileMessagesSegment { Directs, Mentions }
         ThreadsFilter { All, Unread, Following }
         FilesViewMode { List, Grid }
         FilesSortOrder { Newest, Oldest, Largest, NameAsc }
-        RightPanel { None, Thread, Members, Files, Pinned, ChannelSettings }
+        RightPanel { None, Thread, Members, Files, Pinned, ChannelSettings, ChannelNotebook }
         MembersFilter { All, Online, Admins }
         SearchCategory { All, Messages, Channels, Members }
         SettingsSection { Account, Notifications, Appearance, Messages, Privacy, Language, Shortcuts, About, Workspace, Billing, Members, DataExport, AuditLogs }
@@ -351,6 +351,35 @@ define_types! {
             LinkActionSheet { url: String, collapse_key: Option<String>, collapsed: bool },
             ConfirmLocalFileUpload { scope: ComposerScope, channel_id: Uuid, paths: Vec<(String, String)> },
             DesktopUpdateDialog,
+            NotebookSecurity,
+            NotebookForgotPassword,
+            NotebookShare(Uuid),
+            NotebookNewTemplate,
+            NotebookMoreSheet(Uuid),
+            NotebookFolderEditor {
+                folder_id: Option<Uuid>,
+                preset_parent_id: Option<Uuid>,
+                auto_move_note_id: Option<Uuid>,
+            },
+            ConfirmDeleteNotebookFolder(Uuid),
+            NotebookMoveToFolder(Uuid),
+            NotebookFolderActionsSheet(Uuid),
+            NotebookImageLightbox {
+                items: Vec<oarchat_core::NoteImageItem>,
+                index: usize,
+            },
+            ConfirmTrashNotebookNote(Uuid),
+            ConfirmDestroyNotebookNote(Uuid),
+            ConfirmDeleteNotebookBlock {
+                note_id: Uuid,
+                block_id: String,
+            },
+            ConfirmDeleteNotebookImage {
+                note_id: Uuid,
+                block_id: String,
+                image_id: String,
+            },
+            ConfirmResetNotebookVault,
         }
     }
     @clone_structs {
@@ -1300,6 +1329,8 @@ compact_items! {
         messages_sig: Signal<Vec<ChatMessageItem>>, online_user_ids_sig: Signal<HashSet<Uuid>>,
         members_sig: Signal<Vec<MemberItem>>, current_user_name_sig: Signal<String>,
         meeting_cards_sig: Signal<HashMap<Uuid, oarchat_protocol::models::MeetingCardDto>>,
+        notebook_cards_sig: Signal<HashMap<Uuid, oarchat_protocol::notebook::NotebookCardDto>>,
+        notebook: crate::notebook_state::NotebookClientState,
         initial_md_cache: ByteBoundedLru<(u64, u64), CachedMarkdownEntry>,
         active_channel_messages_memo: Memo<Arc<Vec<ChatMessageItem>>>, member_index_memo: Memo<Arc<MemberIndex>>,
         mention_names_memo: Memo<Arc<MentionNameIndex>>, active_channel_meta_memo: Memo<Option<ActiveChannelMeta>>,
@@ -1308,6 +1339,7 @@ compact_items! {
         viewport_chrome_memo: Memo<oarchat_ui::WindowChromeInsets>,
         reduce_motion_memo: Memo<bool>,
         has_any_meeting_cards_memo: Memo<bool>,
+        has_any_notebook_cards_memo: Memo<bool>,
     }
 }
 
@@ -1838,6 +1870,9 @@ define_client_store! {
         pub reduce_motion_memo: Memo<bool> = c.reduce_motion_memo,
         pub meeting_cards: Signal<HashMap<Uuid, oarchat_protocol::models::MeetingCardDto>> = c.meeting_cards_sig,
         pub has_any_meeting_cards_memo: Memo<bool> = c.has_any_meeting_cards_memo,
+        pub notebook_cards: Signal<HashMap<Uuid, oarchat_protocol::notebook::NotebookCardDto>> = c.notebook_cards_sig,
+        pub has_any_notebook_cards_memo: Memo<bool> = c.has_any_notebook_cards_memo,
+        pub notebook: crate::notebook_state::NotebookClientState = c.notebook,
         pub auth_stage: Signal<AuthStage> = signal(c.initial_auth),
         pub rail_view: Signal<RailView> = signal(RailView::Home),
         pub mobile_tab: Signal<MobileTab> = signal(MobileTab::Home),
@@ -3529,6 +3564,7 @@ impl_store_inlines! {
             if vf.sidebar_as_drawer {
                 let next = !self.pad_sidebar_drawer_open.get_untracked();
                 if next {
+                    self.notebook.panel_editing.set(false);
                     self.right_panel.set(RightPanel::None);
                 }
                 self.pad_sidebar_drawer_open.set(next);
@@ -3539,6 +3575,7 @@ impl_store_inlines! {
                     && vf.tuck_sidebar_for_right
                     && self.right_panel.get_untracked() != RightPanel::None
                 {
+                    self.notebook.panel_editing.set(false);
                     self.right_panel.set(RightPanel::None);
                 }
                 self.sidebar_collapsed_desktop.set(next_collapsed);
@@ -3551,6 +3588,9 @@ impl_store_inlines! {
             dismiss_keyboard();
         }
         batch(|| {
+            if panel != RightPanel::ChannelNotebook {
+                self.notebook.panel_editing.set(false);
+            }
             if panel != RightPanel::None {
                 self.pad_sidebar_drawer_open.set(false);
                 if vf.tuck_sidebar_for_right && !self.sidebar_collapsed_desktop.get_untracked() {
@@ -4920,6 +4960,14 @@ compact_items! {
             let (channels_sig, messages_sig, members_sig) = (signal(seed.channels.clone()), signal(seed.messages.clone()), signal(seed.members.clone()));
             let current_user_name_sig = signal(boot_user_name);
             let meeting_cards_sig = signal(HashMap::new());
+            let notebook_cards_sig = signal(HashMap::new());
+            let demo_owner_id = seed.members.first().map(|m| m.id).unwrap_or_else(Uuid::nil);
+            let notebook = crate::notebook_state::NotebookClientState::new(
+                live_mode,
+                seed.ws_id,
+                Some(seed.ch_design),
+                demo_owner_id,
+            );
 
             let prev_active_msgs: Stored<(Uuid, Arc<Vec<ChatMessageItem>>)> =
                 stored((Uuid::nil(), Arc::new(Vec::new())));
@@ -5001,6 +5049,7 @@ compact_items! {
             let viewport_chrome_memo = computed(move || viewport_sig.with(|p| p.chrome));
             let reduce_motion_memo = computed(move || viewport_sig.with(|p| p.reduce_motion));
             let has_any_meeting_cards_memo = computed(move || meeting_cards_sig.with(|m| !m.is_empty()));
+            let has_any_notebook_cards_memo = computed(move || notebook_cards_sig.with(|m| !m.is_empty()));
 
             let store = Self::from_init(StoreInit {
                 live_mode, base_url, initial_locale_pref, initial_locale, initial_theme, initial_density, initial_auth,
@@ -5008,12 +5057,20 @@ compact_items! {
                 initial_mobile_chat: matches!(scenario, Some("mobile_chat_dark")),
                 seed, viewport_sig, viewport_height_sig, fold_geometry_sig, focus_mode_sig, thread_unread_counts_sig, overlay_sig, channels_sig,
                 active_channel_id_sig, messages_sig, online_user_ids_sig, members_sig, current_user_name_sig, meeting_cards_sig,
+                notebook_cards_sig, notebook,
                 initial_md_cache, active_channel_messages_memo, member_index_memo, mention_names_memo,
                 active_channel_meta_memo, channel_unread_map_memo, unread_summary_memo, viewport_flags_memo,
-                viewport_chrome_memo, reduce_motion_memo, has_any_meeting_cards_memo,
+                viewport_chrome_memo, reduce_motion_memo, has_any_meeting_cards_memo, has_any_notebook_cards_memo,
             });
-            if !cfg!(test) && scenario.is_none() {
-                store.hydrate_emoji_memory_for_user(None);
+            store
+                .notebook
+                .parsed_markdown_cache
+                .replace(Some(store.parsed_markdown_cache));
+            if !cfg!(test) {
+                crate::notebook_api::probe_biometric_availability_async(store);
+                if scenario.is_none() {
+                    store.hydrate_emoji_memory_for_user(None);
+                }
             }
             store
         }
@@ -5345,6 +5402,61 @@ compact_items! {
                         self.close_overlay();
                     }
                 }
+                ActiveOverlay::NotebookSecurity => {
+                    if !self.notebook.busy.get_untracked() {
+                        if self.notebook.security_confirm_regen_open.get_untracked() {
+                            self.notebook.security_confirm_regen_open.set(false);
+                        } else if self
+                            .notebook
+                            .security_confirm_uncopied_close_open
+                            .get_untracked()
+                        {
+                            batch(|| {
+                                self.notebook.security_confirm_uncopied_close_open.set(false);
+                                self.notebook
+                                    .security_pending_lock_after_uncopied
+                                    .set(false);
+                            });
+                        } else if self
+                            .notebook
+                            .pending_recovery_code
+                            .with_untracked(Option::is_some)
+                            && !self.notebook.security_recovery_copied.get_untracked()
+                        {
+                            batch(|| {
+                                self.notebook
+                                    .security_pending_lock_after_uncopied
+                                    .set(false);
+                                self.notebook.security_confirm_uncopied_close_open.set(true);
+                            });
+                        } else {
+                            self.notebook.clear_inputs();
+                            self.notebook.change_pw_expanded.set(false);
+                            self.notebook.pending_recovery_code.set(None);
+                            self.notebook.reset_security_dialog_state();
+                            self.close_overlay();
+                        }
+                    }
+                }
+                ActiveOverlay::NotebookForgotPassword
+                | ActiveOverlay::NotebookShare(_)
+                | ActiveOverlay::NotebookNewTemplate
+                | ActiveOverlay::NotebookMoreSheet(_)
+                | ActiveOverlay::NotebookFolderEditor { .. }
+                | ActiveOverlay::ConfirmDeleteNotebookFolder(_)
+                | ActiveOverlay::NotebookMoveToFolder(_)
+                | ActiveOverlay::NotebookFolderActionsSheet(_)
+                | ActiveOverlay::NotebookImageLightbox { .. }
+                | ActiveOverlay::ConfirmTrashNotebookNote(_)
+                | ActiveOverlay::ConfirmDestroyNotebookNote(_)
+                | ActiveOverlay::ConfirmDeleteNotebookBlock { .. }
+                | ActiveOverlay::ConfirmDeleteNotebookImage { .. }
+                | ActiveOverlay::ConfirmResetNotebookVault => {
+                    if !self.notebook.busy.get_untracked() {
+                        self.notebook.clear_inputs();
+                        self.close_overlay();
+                    }
+                }
                 ActiveOverlay::WorkspaceRename => {
                     if !self.rename_workspace_busy.get_untracked() {
                         self.close_overlay();
@@ -5481,6 +5593,23 @@ compact_items! {
                     Some(ActiveOverlay::RenameCategory { .. }) => {
                         self.rename_category_name_input.set(String::new());
                     }
+                    Some(ActiveOverlay::NotebookSecurity) => {
+                        self.notebook.clear_inputs();
+                        self.notebook.change_pw_expanded.set(false);
+                        self.notebook.pending_recovery_code.set(None);
+                        self.notebook.reset_security_dialog_state();
+                        self.notebook.folder_editor_error.set(None);
+                    }
+                    Some(
+                        ActiveOverlay::NotebookForgotPassword
+                        | ActiveOverlay::NotebookShare(_)
+                        | ActiveOverlay::NotebookFolderEditor { .. }
+                        | ActiveOverlay::NotebookMoveToFolder(_)
+                        | ActiveOverlay::ConfirmResetNotebookVault,
+                    ) => {
+                        self.notebook.clear_inputs();
+                        self.notebook.folder_editor_error.set(None);
+                    }
                     _ => {}
                 }
                 if self.avatar_crop_bytes.with_untracked(Option::is_some) { self.avatar_crop_bytes.set(None); }
@@ -5515,6 +5644,29 @@ compact_items! {
             if self.overlay.with_untracked(|ov| ov.as_ref().is_some_and(pred)) {
                 self.close_overlay();
             }
+        }
+        pub fn is_notebook_overlay(ov: &ActiveOverlay) -> bool {
+            matches!(
+                ov,
+                ActiveOverlay::NotebookSecurity
+                    | ActiveOverlay::NotebookForgotPassword
+                    | ActiveOverlay::NotebookShare(_)
+                    | ActiveOverlay::NotebookNewTemplate
+                    | ActiveOverlay::NotebookMoreSheet(_)
+                    | ActiveOverlay::NotebookFolderEditor { .. }
+                    | ActiveOverlay::ConfirmDeleteNotebookFolder(_)
+                    | ActiveOverlay::NotebookMoveToFolder(_)
+                    | ActiveOverlay::NotebookFolderActionsSheet(_)
+                    | ActiveOverlay::NotebookImageLightbox { .. }
+                    | ActiveOverlay::ConfirmTrashNotebookNote(_)
+                    | ActiveOverlay::ConfirmDestroyNotebookNote(_)
+                    | ActiveOverlay::ConfirmDeleteNotebookBlock { .. }
+                    | ActiveOverlay::ConfirmDeleteNotebookImage { .. }
+                    | ActiveOverlay::ConfirmResetNotebookVault
+            )
+        }
+        pub fn close_notebook_overlays(self) {
+            self.close_overlay_if(Self::is_notebook_overlay);
         }
         pub fn insert_link_preview_with_bytes(self, preview: LinkPreviewItem, backing_bytes: usize) {
             let key = preview.url.clone();
@@ -5843,7 +5995,7 @@ compact_items! {
                 self.sso_oidc_jwks_uri, self.sso_saml_idp_entity, self.sso_saml_sso_url,
                 self.sso_saml_cert, self.sso_wl_title, self.sso_wl_subtitle, self.sso_wl_logo,
                 self.sso_wl_hide_brand, self.sso_busy, self.scim_tokens, self.scim_token_name_input,
-                self.scim_last_created_token, self.scim_busy, self.meeting_cards,
+                self.scim_last_created_token, self.scim_busy, self.meeting_cards, self.notebook_cards,
             );
             self.audit_category.set("all".to_string());
             self.audit_actor_filter.set("all".to_string());
@@ -5910,6 +6062,7 @@ compact_items! {
             self.discard_all_stashed_attachment_drafts(true);
             self.clear_active_channel_ephemeral_state(None);
             self.close_workspace_scoped_overlay();
+            self.notebook.reset_for_workspace_switch();
         }
         fn clear_sensitive_auth_inputs_inner(self, preserve_deep_link_auth: bool) {
             if !preserve_deep_link_auth {
@@ -5994,11 +6147,40 @@ compact_items! {
                 });
             }
         }
+        pub(crate) fn capture_keychain_account_for_wipe(self) -> Option<(Uuid, String)> {
+            let uid = self
+                .current_user_id
+                .get_untracked()
+                .filter(|u| !u.is_nil())?;
+            let origin = self
+                .session_token_origin
+                .with(|o| o.clone())
+                .or_else(|| self.boot_snapshot_origin.with(|o| o.clone()))
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| self.api_base_url.get_untracked());
+            Some((uid, origin))
+        }
         fn wipe_user_scoped_memory(self) {
-            self.wipe_user_scoped_memory_inner(false, true, true);
+            let prev = self.capture_keychain_account_for_wipe();
+            self.wipe_user_scoped_memory_for_account(prev, false, true, true);
         }
         fn wipe_user_scoped_memory_inner(
             self,
+            preserve_deep_link_auth: bool,
+            touch_disk_caches: bool,
+            purge_disk_media_cache: bool,
+        ) {
+            let prev = self.capture_keychain_account_for_wipe();
+            self.wipe_user_scoped_memory_for_account(
+                prev,
+                preserve_deep_link_auth,
+                touch_disk_caches,
+                purge_disk_media_cache,
+            );
+        }
+        fn wipe_user_scoped_memory_for_account(
+            self,
+            prev_keychain_account: Option<(Uuid, String)>,
             preserve_deep_link_auth: bool,
             touch_disk_caches: bool,
             purge_disk_media_cache: bool,
@@ -6009,6 +6191,17 @@ compact_items! {
             if touch_disk_caches && purge_disk_media_cache {
                 crate::live_api_ext::purge_private_media_caches();
             }
+            if touch_disk_caches
+                && let Some((uid, origin)) = prev_keychain_account
+                && !uid.is_nil()
+            {
+                if purge_disk_media_cache {
+                    crate::notebook_api::clear_keychain_for_account(uid, &origin);
+                } else {
+                    crate::notebook_api::clear_keychain_only_for_account(uid, &origin);
+                }
+            }
+            self.notebook.reset_for_logout();
             batch(|| {
                 self.active_workspace_id.set(Uuid::nil());
                 if touch_disk_caches {
@@ -6170,6 +6363,7 @@ compact_items! {
         /// caller's newly validated tokens/credentials while atomically discarding
         /// all previous user-scoped RAM state, boot/sidebar snapshots, and local cache.
         pub(crate) fn wipe_for_account_or_origin_switch(self) -> u64 {
+            let prev_account = self.capture_keychain_account_for_wipe();
             let next_gen = crate::local_cache::bump_session_generation();
             batch(|| {
                 self.session_generation.set(next_gen);
@@ -6187,7 +6381,7 @@ compact_items! {
                 live_api::clear_ws_outbound_tx();
                 crate::local_cache::clear_all_local_data();
                 clear_all_boot_snapshots();
-                self.wipe_user_scoped_memory();
+                self.wipe_user_scoped_memory_for_account(prev_account, false, true, true);
             });
             next_gen
         }
@@ -6348,6 +6542,7 @@ compact_items! {
             }
         }
         fn clear_persisted_session_inner(self, preserve_deep_link_auth: bool) {
+            let prev_account = self.capture_keychain_account_for_wipe();
             let next_gen = crate::local_cache::bump_session_generation();
             batch(|| {
                 self.session_generation.set(next_gen);
@@ -6371,7 +6566,7 @@ compact_items! {
                 if !preserve_deep_link_auth {
                     self.set_pending_post_auth_action(None);
                 }
-                self.wipe_user_scoped_memory_inner(preserve_deep_link_auth, true, true);
+                self.wipe_user_scoped_memory_for_account(prev_account, preserve_deep_link_auth, true, true);
             });
         }
         /// Enters a pure in-memory offline interactive demo workspace from a live
@@ -6487,6 +6682,8 @@ compact_items! {
                 self.pad_sidebar_drawer_open.set(false);
                 self.settings_open.set(false);
                 self.auth_stage.set(AuthStage::Authenticated);
+                self.notebook
+                    .seed_demo_vault_and_notes(ws_id, Some(ch_design), me_id);
             });
             crate::message_stream::schedule_markdown_parse(self, unparsed_md);
         }
@@ -6641,6 +6838,13 @@ compact_items! {
         /// account recovers local work (while a different account automatically resets
         /// SQLite via `reset_for_owner`).
         pub fn reauth_preserving_local_data(self) -> u64 {
+            // Capture account identity and encrypt any dirty notebook notes + persist
+            // the offline sync queue BEFORE wiping memory and clearing `current_user_id`.
+            // Defer the SQLite/IDB note snapshot write until AFTER `bump_session_generation()`
+            // so the async disk write runs under `next_gen` instead of being deterministically
+            // dropped as a stale session generation (#027, W2b-15).
+            let prev_account = self.capture_keychain_account_for_wipe();
+            let reauth_notes = crate::notebook_api::flush_dirty_notes_for_reauth(self);
             let next_gen = crate::local_cache::bump_session_generation();
             batch(|| {
                 self.session_generation.set(next_gen);
@@ -6668,9 +6872,20 @@ compact_items! {
                 crate::local_cache::clear_unsynced_credential_write_marker();
                 nsh_core::storage::Storage::remove_item("oarchat.session.v1");
                 clear_all_boot_snapshots();
-                self.wipe_user_scoped_memory_inner(false, true, false);
+                self.wipe_user_scoped_memory_for_account(prev_account.clone(), false, true, false);
                 self.auth_stage.set(AuthStage::SignIn);
             });
+            if !reauth_notes.is_empty()
+                && let Some((uid, origin)) = prev_account
+                && !uid.is_nil()
+            {
+                crate::local_cache::upsert_notebook_notes_for_owner_async(
+                    next_gen,
+                    Some(uid),
+                    origin,
+                    reauth_notes,
+                );
+            }
             next_gen
         }
         fn merge_updated_into_slot(slot: &mut ChatMessageItem, updated: &ChatMessageItem, saved: bool) {
@@ -7146,6 +7361,17 @@ compact_items! {
                     m.entry(server_id).or_insert(card);
                 });
             }
+            let nb_card_opt = self.notebook_cards.with_untracked(|m| {
+                m.get(&server_id)
+                    .cloned()
+                    .or_else(|| m.get(&cid).cloned())
+            });
+            if let Some(card) = nb_card_opt {
+                self.notebook_cards.update(|m| {
+                    m.entry(cid).or_insert_with(|| card.clone());
+                    m.entry(server_id).or_insert(card);
+                });
+            }
             match self.overlay.get_untracked() {
                 Some(ActiveOverlay::MessageActionSheet(id)) if id == cid => {
                     self.overlay.set(Some(ActiveOverlay::MessageActionSheet(server_id)));
@@ -7215,6 +7441,20 @@ compact_items! {
                 let mkey = msg.stable_key();
                 let mid = msg.id;
                 self.meeting_cards.update(|m| {
+                    m.insert(mkey, card.clone());
+                    m.insert(mid, card.clone());
+                    if !client_id.is_nil() {
+                        m.insert(client_id, card);
+                    }
+                });
+            }
+            if let Some(nb_val) = message.body.get("notebook_card")
+                && let Ok(card) =
+                    serde_json::from_value::<oarchat_protocol::notebook::NotebookCardDto>(nb_val.clone())
+            {
+                let mkey = msg.stable_key();
+                let mid = msg.id;
+                self.notebook_cards.update(|m| {
                     m.insert(mkey, card.clone());
                     m.insert(mid, card.clone());
                     if !client_id.is_nil() {
@@ -7468,6 +7708,25 @@ compact_items! {
             });
             self.meeting_cards.update(|m| {
                 if let Some(card) = parsed_meeting {
+                    m.insert(updated.id, card.clone());
+                    if let Some(ck) = updated.client_key {
+                        m.insert(ck, card);
+                    }
+                } else {
+                    m.remove(&updated.id);
+                    if let Some(ck) = updated.client_key {
+                        m.remove(&ck);
+                    }
+                }
+            });
+            let parsed_notebook = message.body.get("notebook_card").and_then(|nb_val| {
+                serde_json::from_value::<oarchat_protocol::notebook::NotebookCardDto>(
+                    nb_val.clone(),
+                )
+                .ok()
+            });
+            self.notebook_cards.update(|m| {
+                if let Some(card) = parsed_notebook {
                     m.insert(updated.id, card.clone());
                     if let Some(ck) = updated.client_key {
                         m.insert(ck, card);
@@ -7875,6 +8134,13 @@ compact_items! {
                     let seq = crate::local_cache::next_cache_op_seq();
                     self.mark_workspace_revoked(workspace_id, seq);
                     crate::local_cache::purge_workspace_channels_at(workspace_id, seq);
+                    if let Some(uid) = self.current_user_id.get_untracked().filter(|u| !u.is_nil()) {
+                        crate::notebook_state::clear_persisted_notebook_offline_queue_for_workspace(
+                            uid,
+                            &self.api_base_url.get_untracked(),
+                            workspace_id,
+                        );
+                    }
                     let was_active = self.active_workspace_id.get_untracked() == workspace_id;
                     let mut next_first = None;
                     self.workspaces.update(|list| { list.retain(|w| w.id != workspace_id); next_first = list.first().cloned(); });
@@ -7885,6 +8151,14 @@ compact_items! {
                             self.rename_workspace_input.set(first.name);
                             self.persist_boot_snapshot();
                             live_api::hydrate_active_workspace(self);
+                            if self.live_mode.get_untracked()
+                                && (self.rail_view.get_untracked() == RailView::Notebook
+                                    || self.right_panel.get_untracked()
+                                        == RightPanel::ChannelNotebook
+                                    || self.notebook.is_unlocked_untracked())
+                            {
+                                crate::notebook_api::hydrate_notebook(self);
+                            }
                         } else {
                             self.active_workspace_id.set(Uuid::nil());
                             self.persist_boot_snapshot();
@@ -7893,6 +8167,67 @@ compact_items! {
                         self.persist_boot_snapshot();
                     }
                     self.toast_warn("toastWorkspaceRemoved");
+                }
+                WsServerEvent::NotebookVaultUpdated {
+                    target_user_id,
+                    vault_version,
+                } => {
+                    if self.is_live_connected_untracked()
+                        && self.current_user_id.get_untracked() == Some(target_user_id)
+                        && self
+                            .notebook
+                            .vault_dto
+                            .with_untracked(|v| v.as_ref().is_none_or(|d| d.vault_version < vault_version))
+                        && (self.rail_view.get_untracked() == RailView::Notebook
+                            || self.right_panel.get_untracked() == RightPanel::ChannelNotebook
+                            || self.notebook.vault_stage.get_untracked()
+                                == crate::notebook_state::NotebookVaultStage::Unlocked)
+                    {
+                        crate::notebook_api::hydrate_notebook(self);
+                    }
+                }
+                WsServerEvent::NotebookFoldersUpdated {
+                    workspace_id,
+                    target_user_id,
+                } => {
+                    if self.is_live_connected_untracked()
+                        && self.active_workspace_id.get_untracked() == workspace_id
+                        && self.current_user_id.get_untracked() == Some(target_user_id)
+                        && (self.rail_view.get_untracked() == RailView::Notebook
+                            || self.right_panel.get_untracked() == RightPanel::ChannelNotebook
+                            || self.notebook.vault_stage.get_untracked()
+                                == crate::notebook_state::NotebookVaultStage::Unlocked)
+                    {
+                        crate::notebook_api::handle_ws_folders_updated(self, workspace_id);
+                    }
+                }
+                WsServerEvent::NotebookNoteUpserted {
+                    workspace_id,
+                    note_id,
+                    version,
+                    ..
+                } => {
+                    if self.is_live_connected_untracked()
+                        && self.active_workspace_id.get_untracked() == workspace_id
+                        && (self.rail_view.get_untracked() == RailView::Notebook
+                            || self.right_panel.get_untracked() == RightPanel::ChannelNotebook
+                            || self.notebook.vault_stage.get_untracked()
+                                == crate::notebook_state::NotebookVaultStage::Unlocked)
+                    {
+                        crate::notebook_api::handle_ws_note_upserted(
+                            self,
+                            workspace_id,
+                            note_id,
+                            version,
+                        );
+                    }
+                }
+                WsServerEvent::NotebookNoteDeleted {
+                    workspace_id,
+                    note_id,
+                    ..
+                } => {
+                    crate::notebook_api::handle_ws_note_deleted(self, workspace_id, note_id);
                 }
                 WsServerEvent::Error { code, message, .. } => self.show_toast(api_error_text(locale, &code, Some(&message)), OpsToastTone::Error),
                 WsServerEvent::SessionRevoked { target_user_id, reason, .. } => {
@@ -8033,6 +8368,7 @@ compact_items! {
                     #[cfg(not(target_arch = "wasm32"))]
                     self.persist_boot_snapshot();
                 }
+                self.notebook.panel_editing.set(false);
                 self.right_panel.set(RightPanel::None);
                 self.pad_sidebar_drawer_open.set(false);
                 set_defaults!(
@@ -9185,7 +9521,7 @@ compact_items! {
                 | ActiveOverlay::QuietHourPicker { .. }
                 | ActiveOverlay::CustomStatusSheet | ActiveOverlay::MobileFocusSheet | ActiveOverlay::ConfirmSignOut | ActiveOverlay::ConfirmClearCache | ActiveOverlay::CreateWorkspace
             ))) {
-                self.overlay.set(None);
+                self.close_overlay();
                 if self.file_preview_content.with_untracked(Option::is_some) { self.file_preview_content.set(None); }
             }
         }
@@ -9304,7 +9640,22 @@ compact_items! {
                     | ActiveOverlay::ConfirmCancelImport { .. }
                     | ActiveOverlay::ConfirmRollbackImport { .. }
                     | ActiveOverlay::MobileQuickActions
-                    | ActiveOverlay::DesktopUpdateDialog,
+                    | ActiveOverlay::DesktopUpdateDialog
+                    | ActiveOverlay::NotebookSecurity
+                    | ActiveOverlay::NotebookForgotPassword
+                    | ActiveOverlay::NotebookShare(_)
+                    | ActiveOverlay::NotebookNewTemplate
+                    | ActiveOverlay::NotebookMoreSheet(_)
+                    | ActiveOverlay::NotebookFolderEditor { .. }
+                    | ActiveOverlay::ConfirmDeleteNotebookFolder(_)
+                    | ActiveOverlay::NotebookMoveToFolder(_)
+                    | ActiveOverlay::NotebookFolderActionsSheet(_)
+                    | ActiveOverlay::NotebookImageLightbox { .. }
+                    | ActiveOverlay::ConfirmTrashNotebookNote(_)
+                    | ActiveOverlay::ConfirmDestroyNotebookNote(_)
+                    | ActiveOverlay::ConfirmDeleteNotebookBlock { .. }
+                    | ActiveOverlay::ConfirmDeleteNotebookImage { .. }
+                    | ActiveOverlay::ConfirmResetNotebookVault,
                 ) => false,
             });
             if should_close {
@@ -9324,6 +9675,7 @@ compact_items! {
         pub(crate) fn clear_active_channel_ephemeral_state(self, target_channel_id: Option<Uuid>) {
             self.discard_composer_attachments_and_uploads(ComposerScope::Thread);
             batch(|| {
+                self.notebook.panel_editing.set(false);
                 self.right_panel.set(RightPanel::None);
                 self.pad_sidebar_drawer_open.set(false);
                 set_defaults!(
@@ -10118,6 +10470,9 @@ compact_items! {
             }
             if self.active_workspace_id.get_untracked() == workspace_id { self.rail_view.set(RailView::Home); return; }
             self.flush_prev_channel_draft(self.active_channel_id.get_untracked(), false);
+            // Flush any debounced/in-flight notebook edits and Markdown source draft into
+            // encrypted local cache + persisted offline queue BEFORE switching workspaces (#2).
+            crate::notebook_api::flush_dirty_notes_before_lock(self);
             let mut async_sidebar_miss: Option<(Uuid, String, String)> = None;
             let seeded_ch = batch(|| {
                 self.active_workspace_id.set(workspace_id);
@@ -10204,6 +10559,13 @@ compact_items! {
                 crate::local_cache::load_local_draft(self, seeded_ch);
             }
             live_api::hydrate_active_workspace(self);
+            if self.live_mode.get_untracked()
+                && (self.rail_view.get_untracked() == RailView::Notebook
+                    || self.right_panel.get_untracked() == RightPanel::ChannelNotebook
+                    || self.notebook.is_unlocked_untracked())
+            {
+                crate::notebook_api::hydrate_notebook(self);
+            }
         }
         pub fn mention_meta_for(self, message_id: Uuid) -> Option<MentionMeta> {
             self.mentions_meta.with(|m| m.get(&message_id).cloned())
@@ -10437,6 +10799,7 @@ compact_items! {
             let scope_changed = prev_channel != channel_id || prev_mine;
             batch(|| {
                 self.workspace_menu_open.set(false);
+                self.notebook.panel_editing.set(false);
                 self.right_panel.set(RightPanel::None);
                 self.pad_sidebar_drawer_open.set(false);
                 if channel_id.is_none() {
@@ -10775,6 +11138,7 @@ compact_items! {
         pub fn open_file_in_channel(self, file: &WorkspaceFileItem) {
             batch(|| {
                 self.overlay.set(None);
+                self.notebook.panel_editing.set(false);
                 self.right_panel.set(RightPanel::None);
                 self.pad_sidebar_drawer_open.set(false);
                 self.rail_view.set(RailView::Home);

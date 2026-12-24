@@ -685,6 +685,7 @@ pub fn rail_workspace_view(s: ClientStore) -> View {
         RV::Threads => 3u8,
         RV::Files => 4u8,
         RV::Saved => 5u8,
+        RV::Notebook => 6u8,
         RV::Home => 0u8,
     });
     view()
@@ -697,6 +698,7 @@ pub fn rail_workspace_view(s: ClientStore) -> View {
             3 => crate::threads_view::desktop_threads_view(s).key("rail-view-threads"),
             4 => crate::files_view::files_pane_view(s).key("rail-view-files"),
             5 => crate::saved_view::saved_pane_view(s).key("rail-view-saved"),
+            6 => crate::notebook_view::notebook_pane_view(s).key("rail-view-notebook"),
             _ => view().key("rail-view-none"),
         }))
 }
@@ -724,6 +726,9 @@ pub fn right_inspector_panel(s: ClientStore) -> View {
             RP::Files => files_panel(s).key("rp-files"),
             RP::Pinned => crate::pinned_view::pinned_pane_view(s).key("rp-pinned"),
             RP::ChannelSettings => channel_settings_panel(s).key("rp-ch-settings"),
+            RP::ChannelNotebook => {
+                crate::notebook_view::channel_notebook_panel(s).key("rp-ch-notebook")
+            }
         };
         if switched {
             enter_surface_fade(panel, s.viewport.get_untracked().reduce_motion)
@@ -1105,6 +1110,9 @@ fn render_thread_msg_card(
             },
         ));
     col = col.child(ms::render_meeting_card_el(s, stable_key, &m.body, touch));
+    col = col.child(crate::notebook_view::render_notebook_card_el(
+        s, stable_key, touch,
+    ));
     if !m.attachments.is_empty() {
         col = col.child(att::render_message_attachments_with_origin(
             s,
@@ -7049,6 +7057,16 @@ fn overlay_message_actions(cx: Cx, mid: Uuid) -> View {
                 s.toggle_later(mid);
             },
         ));
+        rows.push(SheetRow::action(
+            format!("{sheet_id}-action-clip-notebook"),
+            Ic::BookOpen,
+            s.tr("notebookClipToNotebook"),
+            move || {
+                s.trigger_haptic(nsh_core::Haptic::Selection);
+                s.overlay.set(None);
+                crate::notebook_api::clip_message_to_notebook(s, mid);
+            },
+        ));
         if !is_thread_reply {
             rows.push(SheetRow::action(
                 format!("{sheet_id}-action-pin"),
@@ -12361,9 +12379,16 @@ pub fn active_overlay_layer(s: ClientStore) -> AnyElement {
     let lkey = computed(move || {
         let vf = s.viewport_flags_memo.get();
         let chrome = s.viewport_chrome_memo.get();
-        let is_media = s
-            .overlay
-            .with(|ov| matches!(ov, Some(AO::ImageLightbox { .. } | AO::VideoPlayer { .. })));
+        let is_media = s.overlay.with(|ov| {
+            matches!(
+                ov,
+                Some(
+                    AO::ImageLightbox { .. }
+                        | AO::VideoPlayer { .. }
+                        | AO::NotebookImageLightbox { .. }
+                )
+            )
+        });
         let q3 = vf.text_scale_pct;
         let q6 = chrome.controls_side;
         if is_media {
@@ -13540,6 +13565,23 @@ fn render_active_overlay(cx: Cx, ov: AO) -> View {
                 b,
                 ft,
             )
+        }
+        AO::NotebookSecurity
+        | AO::NotebookForgotPassword
+        | AO::NotebookShare(_)
+        | AO::NotebookNewTemplate
+        | AO::NotebookMoreSheet(_)
+        | AO::NotebookFolderEditor { .. }
+        | AO::ConfirmDeleteNotebookFolder(_)
+        | AO::NotebookMoveToFolder(_)
+        | AO::NotebookFolderActionsSheet(_)
+        | AO::NotebookImageLightbox { .. }
+        | AO::ConfirmTrashNotebookNote(_)
+        | AO::ConfirmDestroyNotebookNote(_)
+        | AO::ConfirmDeleteNotebookBlock { .. }
+        | AO::ConfirmDeleteNotebookImage { .. }
+        | AO::ConfirmResetNotebookVault => {
+            crate::notebook_view::render_notebook_overlay(s, &ov).unwrap_or_else(view)
         }
     }
 }

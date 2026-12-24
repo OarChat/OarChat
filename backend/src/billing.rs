@@ -856,7 +856,7 @@ async_fn_defs! {
         let webhook_limit = eff_quota.webhook_limit;
 
         let active_members: i64 = sc_one! { pool, "SELECT count(*)::bigint FROM memberships WHERE workspace_id = $1 AND deactivated_at IS NULL", workspace_id }?;
-        let storage_used_bytes: i64 = sc_one! { pool, "SELECT COALESCE(SUM(size), 0)::bigint FROM files WHERE workspace_id = $1 AND uploaded_at IS NOT NULL", workspace_id }?;
+        let storage_used_bytes: i64 = sc_one! { pool, "SELECT ((SELECT COALESCE(SUM(size), 0)::bigint FROM files WHERE workspace_id = $1 AND uploaded_at IS NOT NULL) + (SELECT COALESCE(SUM(size_bytes), 0)::bigint FROM notebook_blobs WHERE workspace_id = $1 AND uploaded_at IS NOT NULL) + (SELECT COALESCE(SUM(content_size_bytes), 0)::bigint FROM notebook_notes WHERE workspace_id = $1))::bigint", workspace_id }?;
         let active_webhooks: i64 = sc_one! { pool, "SELECT count(*)::bigint FROM incoming_webhooks WHERE workspace_id = $1 AND revoked_at IS NULL AND quota_suspended_at IS NULL", workspace_id }?;
         let active_env = norm_env(&billing.environment);
 
@@ -2258,14 +2258,29 @@ async_fn_defs! {
                 }
                 q_exec! { &mut *tx, "DELETE FROM files WHERE workspace_id = $1", ws_id }?;
             }
+            // Acquire `notebook_notes` locks in deterministic `id ASC` order BEFORE
+            // `enqueue_workspace_notebook_blobs_deletion_tx` locks `notebook_blobs`
+            // so concurrent `reset_vault` / `purge_expired_trashed_notes` follow
+            // the same global lock order `notebook_notes -> notebook_blobs` (W6-08).
+            let _ = q_exec! {
+                &mut *tx,
+                "SELECT id FROM notebook_notes WHERE workspace_id = $1 ORDER BY id ASC FOR UPDATE",
+                ws_id
+            }?;
+            let nb_blobs_deleted = crate::notebook::enqueue_workspace_notebook_blobs_deletion_tx(&mut tx, &[ws_id]).await?;
+            if nb_blobs_deleted > 0 {
+                q_exec! { &mut *tx, "DELETE FROM notebook_blobs WHERE workspace_id = $1", ws_id }?;
+            }
+            let nb_notes_deleted = q_exec! { &mut *tx, "DELETE FROM notebook_notes WHERE workspace_id = $1", ws_id }?.rows_affected() as usize;
             q_exec! { &mut *tx, "UPDATE workspace_quotas SET storage_cleaned_at = now(), updated_at = now() WHERE workspace_id = $1", ws_id }?;
             record_billing_audit_in_tx(&mut tx, ws_id, "billing.frozen_storage_cleaned", &ws_id.to_string(), json!({
                 "frozen_at": frozen_at,
-                "files_deleted": file_ids.len(),
+                "files_deleted": file_ids.len() + nb_blobs_deleted,
+                "notebook_notes_deleted": nb_notes_deleted,
             })).await?;
             tx.commit().await?;
             out.storages_cleaned += 1;
-            out.files_queued_for_deletion += file_ids.len();
+            out.files_queued_for_deletion += file_ids.len() + nb_blobs_deleted;
         }
 
         Ok(out)

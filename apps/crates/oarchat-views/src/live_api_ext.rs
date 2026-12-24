@@ -689,6 +689,121 @@ compact_items! {
             other => other,
         }
     }
+    pub(crate) async fn put_authed_bytes_with_refresh(
+        store: ClientStore,
+        path: &str,
+        content_type: &str,
+        bytes: Vec<u8>,
+    ) -> Result<(), ApiClientError> {
+        let (sgen, base, sent) = (
+            current_session_generation(),
+            store.api_base_url.get_untracked(),
+            store.access_token.get_untracked(),
+        );
+        let expected_origin = crate::state::normalize_api_origin(&base);
+        let url = format!("{}{}", base.trim_end_matches('/'), path);
+        if !is_same_api_origin(&expected_origin, &url) {
+            return Err(ApiClientError {
+                status: 0,
+                code: "untrusted_origin".into(),
+                message: String::new(),
+            });
+        }
+        let parse_err = |status: u16, body: &[u8]| -> ApiClientError {
+            let text = String::from_utf8_lossy(body);
+            let parsed = serde_json::from_str::<Value>(&text).ok();
+            let default_code = match status {
+                401 => "unauthorized",
+                403 => "forbidden",
+                404 => "not_found",
+                409 => "conflict",
+                413 => "payload_too_large",
+                429 => "rate_limited",
+                _ => "upload_failed",
+            };
+            let code = parsed
+                .as_ref()
+                .and_then(|v| {
+                    v.get("code")
+                        .or_else(|| v.get("error"))
+                        .and_then(Value::as_str)
+                })
+                .unwrap_or(default_code)
+                .to_string();
+            let message = parsed
+                .as_ref()
+                .and_then(|v| v.get("message").and_then(Value::as_str))
+                .unwrap_or("")
+                .to_string();
+            ApiClientError {
+                status,
+                code,
+                message,
+            }
+        };
+        // Keep a retry copy up to the full 50 MiB encrypted blob limit so large
+        // notebook image uploads also recover cleanly from 401 token refresh.
+        let retry_copy = (sent.is_some() && bytes.len() <= 52 * 1024 * 1024).then(|| bytes.clone());
+        let mut headers = vec![("Content-Type".into(), content_type.to_string())];
+        if let Some(ref t) = sent {
+            headers.push(("Authorization".into(), format!("Bearer {t}")));
+        }
+        let r = fetch(HttpRequest {
+            method: "PUT".into(),
+            url: url.clone(),
+            headers,
+            body: HttpBody::Bytes(bytes),
+            follow_redirects: false,
+            cache: HttpCache::NoStore,
+        })
+        .await
+        .map_err(|_| ApiClientError {
+            status: 0,
+            code: "network_error".into(),
+            message: String::new(),
+        })?;
+        if r.status() == 401 {
+            let Some(fresh) = resolve_401_token(store, sgen, &expected_origin, &sent).await else {
+                return Err(parse_err(401, &r.body));
+            };
+            if current_session_generation() != sgen
+                || crate::state::normalize_api_origin(&store.api_base_url.get_untracked())
+                    != expected_origin
+            {
+                return Err(parse_err(401, &r.body));
+            }
+            let Some(retry_bytes) = retry_copy else {
+                return Err(parse_err(401, &r.body));
+            };
+            let r2 = fetch(HttpRequest {
+                method: "PUT".into(),
+                url,
+                headers: vec![
+                    ("Content-Type".into(), content_type.to_string()),
+                    ("Authorization".into(), format!("Bearer {fresh}")),
+                ],
+                body: HttpBody::Bytes(retry_bytes),
+                follow_redirects: false,
+                cache: HttpCache::NoStore,
+            })
+            .await
+            .map_err(|_| ApiClientError {
+                status: 0,
+                code: "network_error".into(),
+                message: String::new(),
+            })?;
+            return if (200..300).contains(&r2.status()) {
+                Ok(())
+            } else {
+                Err(parse_err(r2.status(), &r2.body))
+            };
+        }
+        if (200..300).contains(&r.status()) {
+            Ok(())
+        } else {
+            Err(parse_err(r.status(), &r.body))
+        }
+    }
 
     pub fn fetch_auth_providers(store: ClientStore) {
         let base_url = store.api_base_url.get_untracked();
@@ -11403,6 +11518,7 @@ compact_items! {
                     reply_to_message_id: None,
                     client_msg_id: Some(client_id),
                     meeting: None,
+                    notebook_card: None,
                 };
                 let body_val = serde_json::to_value(&req).ok();
                 match authed_request_typed::<MessageDto>(

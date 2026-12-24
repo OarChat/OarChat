@@ -21,6 +21,7 @@ pub mod messages;
 pub mod metrics;
 pub mod models;
 pub mod net_guard;
+pub mod notebook;
 pub mod oauth;
 pub mod ops_web;
 pub mod preferences;

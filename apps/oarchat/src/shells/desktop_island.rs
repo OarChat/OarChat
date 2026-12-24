@@ -333,6 +333,7 @@ fn render_flat_island_row(
             let rm = store.viewport.get_untracked().reduce_motion;
             let panel_w = move || match store.right_panel.get() {
                 RightPanel::Pinned => px(364.0),
+                RightPanel::ChannelNotebook => px(400.0),
                 RightPanel::ChannelSettings => px(344.0),
                 _ => px(320.0),
             };
@@ -702,6 +703,17 @@ fn render_tabletop_column(store: ClientStore, is_home: Memo<bool>, has_right: Me
     let bottom_body = dynamic(move || {
         if has_right.get() {
             right_inspector_panel(store).key("tabletop-bottom-inspector")
+        } else if !is_home.get() {
+            st!(
+                view();
+                key("tabletop-bottom-rail-desk"),
+                relative,
+                flex_1,
+                size_full,
+                flex_col,
+                justify_start,
+                child(render_desk_bar())
+            )
         } else {
             st!(view(); key("tabletop-bottom-composer"), relative, flex_1, size_full, flex_col,
                 justify_between,
