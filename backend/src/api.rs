@@ -6298,21 +6298,21 @@ async fn publish_notebook_upserted(st: &AppState, note: &NotebookNoteDto) {
 
 user_ep! { create_notebook_note(st, uid; Path(workspace_id): Path<Uuid>, Json(body): Json<CreateNotebookNoteRequest>) -> (StatusCode, Json<NotebookNoteDto>) {
     enforce_rate(&st, "notebook_write", &uid.to_string(), 120, 60).await?;
-    let note = notebook::create_note(&st.db, uid, workspace_id, &body).await?;
+    let note = notebook::create_note(&st, uid, workspace_id, &body).await?;
     publish_notebook_upserted(&st, &note).await;
     Ok((StatusCode::CREATED, Json(note)))
 } }
 
 user_ep! { update_notebook_note(st, uid; Path(note_id): Path<Uuid>, Json(body): Json<UpdateNotebookNoteRequest>) -> Json<NotebookNoteDto> {
     enforce_rate(&st, "notebook_write", &uid.to_string(), 180, 60).await?;
-    let note = notebook::update_note(&st.db, uid, note_id, &body).await?;
+    let note = notebook::update_note(&st, uid, note_id, &body).await?;
     publish_notebook_upserted(&st, &note).await;
     Ok(Json(note))
 } }
 
 user_ep! { share_notebook_note(st, uid; Path(note_id): Path<Uuid>, Json(body): Json<ShareNotebookNoteRequest>) -> Json<NotebookNoteDto> {
     enforce_rate(&st, "notebook_write", &uid.to_string(), 60, 60).await?;
-    let (note, old_ch) = notebook::share_note(&st.db, uid, note_id, &body).await?;
+    let (note, old_ch, suppressed_user_ids) = notebook::share_note(&st, uid, note_id, &body).await?;
     if let Some(prev_ch) = old_ch
         && note.channel_id != Some(prev_ch)
     {
@@ -6320,7 +6320,8 @@ user_ep! { share_notebook_note(st, uid; Path(note_id): Path<Uuid>, Json(body): J
             "type": "notebook.note_deleted",
             "workspace_id": note.workspace_id,
             "channel_id": prev_ch,
-            "note_id": note.id
+            "note_id": note.id,
+            "_suppressed_user_ids": suppressed_user_ids
         }).await;
     }
     publish_notebook_upserted(&st, &note).await;
@@ -6525,6 +6526,7 @@ user_ep! { upload_notebook_blob(st, uid, headers; Path(blob_id): Path<Uuid>, req
 
     // Commit DB state OUTSIDE `upload_deadline` so a deadline firing mid-COMMIT
     // can never race into deleting an already-committed storage object.
+    let upload_succeeded = upload_res.is_ok();
     let outcome: ApiResult<Json<NotebookBlobDto>> = match upload_res {
         Ok(()) => notebook::finish_blob_upload(&st, uid, &prep).await.map(Json),
         Err(err) => Err(err),
@@ -6532,17 +6534,25 @@ user_ep! { upload_notebook_blob(st, uid, headers; Path(blob_id): Path<Uuid>, req
 
     drop(_lease_hb);
     if outcome.is_err() {
-        // Only delete `prep.object_key` when `release_blob_upload` atomically
-        // proves this lease was still uncommitted (`uploaded_at IS NULL`). If
-        // another lease took over or the row was deleted, that transition
-        // already enqueued `prep.object_key` in `deleted_storage_objects`.
         let released_uncommitted = notebook::release_blob_upload(&st.db, blob_id, lease)
             .await
             .unwrap_or(false);
-        if uploaded_object
-            && released_uncommitted
-            && storage.delete(&prep.object_key).await.is_err()
-        {
+        // `prep.object_key` (`nb-{blob_id}-{lease}`) is unique to this lease.
+        // Delete it whenever we know it is uncommitted:
+        // - `!upload_succeeded`: `finish_blob_upload` never ran (even if DB flickered);
+        // - `released_uncommitted`: this lease was still uncommitted when released;
+        // - `is_blob_object_uncommitted`: closes DELETE-before-PUT TOCTOU where a
+        //   concurrent delete/GC/takeover already flushed a 404 before PUT finished.
+        let should_cleanup = if !uploaded_object {
+            false
+        } else if !upload_succeeded || released_uncommitted {
+            true
+        } else {
+            notebook::is_blob_object_uncommitted(&st.db, blob_id, &prep.object_key)
+                .await
+                .unwrap_or(false)
+        };
+        if should_cleanup && storage.delete(&prep.object_key).await.is_err() {
             let _ = files::enqueue_storage_object_cleanup(
                 &st.db,
                 blob_id,

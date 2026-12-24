@@ -3574,6 +3574,7 @@ impl_store_inlines! {
                     && vf.tuck_sidebar_for_right
                     && self.right_panel.get_untracked() != RightPanel::None
                 {
+                    self.notebook.panel_editing.set(false);
                     self.right_panel.set(RightPanel::None);
                 }
                 self.sidebar_collapsed_desktop.set(next_collapsed);
@@ -3586,6 +3587,9 @@ impl_store_inlines! {
             dismiss_keyboard();
         }
         batch(|| {
+            if panel != RightPanel::ChannelNotebook {
+                self.notebook.panel_editing.set(false);
+            }
             if panel != RightPanel::None {
                 self.pad_sidebar_drawer_open.set(false);
                 if vf.tuck_sidebar_for_right && !self.sidebar_collapsed_desktop.get_untracked() {
@@ -9651,6 +9655,7 @@ compact_items! {
         pub(crate) fn clear_active_channel_ephemeral_state(self, target_channel_id: Option<Uuid>) {
             self.discard_composer_attachments_and_uploads(ComposerScope::Thread);
             batch(|| {
+                self.notebook.panel_editing.set(false);
                 self.right_panel.set(RightPanel::None);
                 self.pad_sidebar_drawer_open.set(false);
                 set_defaults!(

@@ -404,12 +404,30 @@ impl NotePlaintextPayload {
                     ..
                 } => {
                     if !author.trim().is_empty() {
+                        let mut split = text.split('\n');
+                        let first = split.next().unwrap_or("").trim_end_matches('\r');
                         out.push_str(&format!(
-                            "> {author} ({channel_name} · {time_label}): {text}\n\n"
+                            "> {author} ({channel_name} · {time_label}): {first}\n"
                         ));
+                        for line in split {
+                            let line = line.trim_end_matches('\r');
+                            if line.is_empty() {
+                                out.push_str(">\n");
+                            } else {
+                                out.push_str(&format!("> {line}\n"));
+                            }
+                        }
+                        out.push('\n');
                     } else {
-                        for line in text.lines() {
-                            out.push_str(&format!("> {line}\n"));
+                        if !text.is_empty() {
+                            for line in text.split('\n') {
+                                let line = line.trim_end_matches('\r');
+                                if line.is_empty() {
+                                    out.push_str(">\n");
+                                } else {
+                                    out.push_str(&format!("> {line}\n"));
+                                }
+                            }
                         }
                         out.push('\n');
                     }
@@ -469,6 +487,7 @@ impl NotePlaintextPayload {
                 }
             }
         }
+        let mut consumed_quotes = vec![false; existing_quotes.len()];
 
         let normalized = raw_md.replace("\r\n", "\n");
         let lines: Vec<&str> = normalized.lines().collect();
@@ -663,28 +682,93 @@ impl NotePlaintextPayload {
                     });
                 } else {
                     let joined = q_lines.join("\n");
-                    // Preserve original channel jump metadata if matching existing quote
-                    let matched = existing_quotes.iter().find_map(|b| match b {
-                        NoteBlock::Quote {
+                    // Preserve original channel jump metadata using prioritized
+                    // matching and consumed-index tracking so multiple quotes
+                    // from the same author & channel never cross-contaminate
+                    // message_id / time_label.
+                    let mut best: Option<(u8, usize, String)> = None;
+                    for (q_idx, b) in existing_quotes.iter().enumerate() {
+                        if consumed_quotes[q_idx] {
+                            continue;
+                        }
+                        let NoteBlock::Quote {
                             author,
                             channel_name,
                             channel_id,
-                            message_id,
                             time_label,
                             text: old_txt,
                             ..
-                        } if (channel_id.is_some() || !author.trim().is_empty())
-                            && ((!old_txt.trim().is_empty()
-                                && joined.contains(old_txt.trim()))
-                                || (!author.trim().is_empty()
-                                    && joined
-                                        .starts_with(&format!("{author} ({channel_name}")))) =>
+                        } = b
+                        else {
+                            continue;
+                        };
+                        if channel_id.is_none() && author.trim().is_empty() {
+                            continue;
+                        }
+                        let full_prefix = format!("{author} ({channel_name} · {time_label}): ");
+                        let full_prefix_trimmed =
+                            format!("{author} ({channel_name} · {time_label}):");
+                        let header_body: Option<&str> = if !author.trim().is_empty() {
+                            if let Some(rest) = joined.strip_prefix(&full_prefix) {
+                                Some(rest)
+                            } else if joined == full_prefix_trimmed {
+                                Some("")
+                            } else {
+                                joined
+                                    .strip_prefix(&full_prefix_trimmed)
+                                    .and_then(|rest| rest.strip_prefix('\n'))
+                            }
+                        } else {
+                            None
+                        };
+
+                        let candidate: Option<(u8, String)> = if let Some(body) = header_body {
+                            if body.trim() == old_txt.trim() {
+                                Some((0, body.to_string()))
+                            } else {
+                                Some((1, body.to_string()))
+                            }
+                        } else if !old_txt.trim().is_empty()
+                            && (joined.trim() == old_txt.trim() || joined.contains(old_txt.trim()))
                         {
                             let body = joined
                                 .split_once("): ")
                                 .map_or(joined.as_str(), |(_, rhs)| rhs)
                                 .to_string();
-                            Some(NoteBlock::Quote {
+                            Some((2, body))
+                        } else if !author.trim().is_empty()
+                            && joined.starts_with(&format!("{author} ({channel_name}"))
+                        {
+                            let body = joined
+                                .split_once("): ")
+                                .map_or(joined.as_str(), |(_, rhs)| rhs)
+                                .to_string();
+                            Some((3, body))
+                        } else {
+                            None
+                        };
+
+                        if let Some((tier, body)) = candidate
+                            && best.as_ref().is_none_or(|(best_tier, _, _)| tier < *best_tier)
+                        {
+                            best = Some((tier, q_idx, body));
+                            if tier == 0 {
+                                break;
+                            }
+                        }
+                    }
+
+                    let matched = best.and_then(|(_, q_idx, body)| {
+                        consumed_quotes[q_idx] = true;
+                        match &existing_quotes[q_idx] {
+                            NoteBlock::Quote {
+                                author,
+                                channel_name,
+                                channel_id,
+                                message_id,
+                                time_label,
+                                ..
+                            } => Some(NoteBlock::Quote {
                                 id: next_id("q"),
                                 author: author.clone(),
                                 channel_name: channel_name.clone(),
@@ -692,9 +776,9 @@ impl NotePlaintextPayload {
                                 message_id: *message_id,
                                 time_label: time_label.clone(),
                                 text: body,
-                            })
+                            }),
+                            _ => None,
                         }
-                        _ => None,
                     });
                     blocks.push(matched.unwrap_or_else(|| NoteBlock::Quote {
                         id: next_id("q"),
@@ -846,60 +930,120 @@ pub fn contains_rich_markdown(s: &str) -> bool {
 }
 
 fn strip_inline_markdown_for_snippet(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let chars: Vec<char> = raw.chars().collect();
-    let mut i = 0usize;
-    while i < chars.len() {
+    // Bounded O(1)/linear-time snippet sanitizer safe on the UI thread even
+    // for 2 MiB notes or adversarial unclosed `[` sequences.
+    const MAX_OUT_CHARS: usize = 128;
+    const MAX_SCAN_CHARS: usize = 4096;
+    const MAX_LINK_LABEL_CHARS: usize = 256;
+    const MAX_LINK_URL_CHARS: usize = 512;
+
+    let mut out = String::with_capacity(MAX_OUT_CHARS);
+    let mut out_chars = 0usize;
+    let mut pending_space = false;
+
+    let push_normalized = |c: char, out: &mut String, out_chars: &mut usize, pending_space: &mut bool| {
+        if *out_chars >= MAX_OUT_CHARS {
+            return;
+        }
+        if c.is_whitespace() {
+            if !out.is_empty() {
+                *pending_space = true;
+            }
+            return;
+        }
+        if *pending_space {
+            if *out_chars + 1 >= MAX_OUT_CHARS {
+                return;
+            }
+            out.push(' ');
+            *out_chars += 1;
+            *pending_space = false;
+        }
+        out.push(c);
+        *out_chars += 1;
+    };
+
+    let bytes = raw.as_bytes();
+    let mut pos = 0usize;
+    let mut scanned_chars = 0usize;
+    while pos < bytes.len() && out_chars < MAX_OUT_CHARS && scanned_chars < MAX_SCAN_CHARS {
+        let rest = &raw[pos..];
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        let ch_len = ch.len_utf8();
+
         // Convert `[label](url)` or `![alt](url)` to plain `label` / `alt`
-        if (chars[i] == '[' || (chars[i] == '!' && i + 1 < chars.len() && chars[i + 1] == '['))
-            && let Some(start_label) = if chars[i] == '!' {
-                Some(i + 2)
-            } else {
-                Some(i + 1)
-            }
-        {
-            let mut j = start_label;
-            while j < chars.len() && chars[j] != ']' {
-                j += 1;
-            }
-            if j + 1 < chars.len() && chars[j] == ']' && chars[j + 1] == '(' {
-                let mut k = j + 2;
-                while k < chars.len() && chars[k] != ')' {
-                    k += 1;
+        // with strictly bounded lookahead (aborts on newline or nested `[`).
+        let link_label_start = if ch == '[' {
+            Some(pos + 1)
+        } else if ch == '!' && rest.starts_with("![") {
+            Some(pos + 2)
+        } else {
+            None
+        };
+        if let Some(label_start) = link_label_start {
+            let label_slice = &raw[label_start..];
+            let mut close_bracket = None;
+            let mut label_steps = 0usize;
+            for (rel_idx, lc) in label_slice.char_indices() {
+                if lc == ']' {
+                    close_bracket = Some(label_start + rel_idx);
+                    break;
                 }
-                if k < chars.len() && chars[k] == ')' {
-                    for &c in &chars[start_label..j] {
-                        out.push(c);
+                if lc == '[' || lc == '\n' || lc == '\r' || label_steps >= MAX_LINK_LABEL_CHARS {
+                    break;
+                }
+                label_steps += 1;
+            }
+            if let Some(bracket_pos) = close_bracket
+                && raw[bracket_pos..].starts_with("](")
+            {
+                let url_start = bracket_pos + 2;
+                let url_slice = &raw[url_start..];
+                let mut close_paren = None;
+                let mut url_steps = 0usize;
+                for (rel_idx, uc) in url_slice.char_indices() {
+                    if uc == ')' {
+                        close_paren = Some(url_start + rel_idx);
+                        break;
                     }
-                    i = k + 1;
+                    if uc == '\n' || uc == '\r' || url_steps >= MAX_LINK_URL_CHARS {
+                        break;
+                    }
+                    url_steps += 1;
+                }
+                if let Some(paren_pos) = close_paren {
+                    for lc in raw[label_start..bracket_pos].chars() {
+                        push_normalized(lc, &mut out, &mut out_chars, &mut pending_space);
+                        if out_chars >= MAX_OUT_CHARS {
+                            break;
+                        }
+                    }
+                    scanned_chars += label_steps + url_steps + 3;
+                    pos = paren_pos + 1;
                     continue;
                 }
             }
         }
+
         // Strip formatting delimiters `**`, `__`, `~~`, `` ` ``
-        if i + 1 < chars.len()
-            && ((chars[i] == '*' && chars[i + 1] == '*')
-                || (chars[i] == '_' && chars[i + 1] == '_')
-                || (chars[i] == '~' && chars[i + 1] == '~'))
-        {
-            i += 2;
+        if rest.starts_with("**") || rest.starts_with("__") || rest.starts_with("~~") {
+            pos += 2;
+            scanned_chars += 2;
             continue;
         }
-        if chars[i] == '`' {
-            i += 1;
+        if ch == '`' {
+            pos += 1;
+            scanned_chars += 1;
             continue;
         }
-        if chars[i] == '\n' || chars[i] == '\r' {
-            if !out.ends_with(' ') {
-                out.push(' ');
-            }
-            i += 1;
-            continue;
-        }
-        out.push(chars[i]);
-        i += 1;
+
+        push_normalized(ch, &mut out, &mut out_chars, &mut pending_space);
+        pos += ch_len;
+        scanned_chars += 1;
     }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    out
 }
 
 fn parse_heading_line(trimmed: &str) -> Option<(u8, &str)> {
@@ -1333,5 +1477,110 @@ mod tests {
             }
             other => panic!("expected Quote, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn multiline_channel_quotes_and_same_author_metadata_roundtrip_losslessly() {
+        let ch_id = Uuid::new_v4();
+        let msg1 = Uuid::new_v4();
+        let msg2 = Uuid::new_v4();
+        let original = NotePlaintextPayload {
+            title: "Clipped Thread".into(),
+            tags: Vec::new(),
+            blocks: vec![
+                NoteBlock::Quote {
+                    id: "q1".into(),
+                    author: "Alice".into(),
+                    channel_name: "#general".into(),
+                    channel_id: Some(ch_id),
+                    message_id: Some(msg1),
+                    time_label: "10:00".into(),
+                    text: "Line one\n\n# Not a heading\n- [ ] Not a todo".into(),
+                },
+                NoteBlock::Quote {
+                    id: "q2".into(),
+                    author: "Alice".into(),
+                    channel_name: "#general".into(),
+                    channel_id: Some(ch_id),
+                    message_id: Some(msg2),
+                    time_label: "10:05".into(),
+                    text: "Second message\nwith second line".into(),
+                },
+            ],
+        };
+
+        let md = original.to_editable_markdown();
+        assert!(md.contains("> Alice (#general · 10:00): Line one\n>\n> # Not a heading\n> - [ ] Not a todo\n"));
+        assert!(md.contains("> Alice (#general · 10:05): Second message\n> with second line"));
+
+        let parsed = NotePlaintextPayload::from_markdown_preserving_images(&md, Some(&original));
+        assert_eq!(parsed.blocks.len(), 2, "must not split multiline quote into extra blocks");
+        match (&parsed.blocks[0], &parsed.blocks[1]) {
+            (
+                NoteBlock::Quote {
+                    message_id: m1,
+                    time_label: t1,
+                    text: txt1,
+                    ..
+                },
+                NoteBlock::Quote {
+                    message_id: m2,
+                    time_label: t2,
+                    text: txt2,
+                    ..
+                },
+            ) => {
+                assert_eq!(*m1, Some(msg1));
+                assert_eq!(t1, "10:00");
+                assert_eq!(txt1, "Line one\n\n# Not a heading\n- [ ] Not a todo");
+                assert_eq!(*m2, Some(msg2));
+                assert_eq!(t2, "10:05");
+                assert_eq!(txt2, "Second message\nwith second line");
+            }
+            other => panic!("expected two Quote blocks, got {other:?}"),
+        }
+
+        // Reordering quotes in source mode still preserves each quote's own message_id & time_label
+        let reordered_md = "# Clipped Thread\n\n> Alice (#general · 10:05): Second message edited\n\n> Alice (#general · 10:00): Line one\n";
+        let reordered =
+            NotePlaintextPayload::from_markdown_preserving_images(reordered_md, Some(&original));
+        match (&reordered.blocks[0], &reordered.blocks[1]) {
+            (
+                NoteBlock::Quote {
+                    message_id: m_first,
+                    time_label: t_first,
+                    text: txt_first,
+                    ..
+                },
+                NoteBlock::Quote {
+                    message_id: m_second,
+                    time_label: t_second,
+                    ..
+                },
+            ) => {
+                assert_eq!(*m_first, Some(msg2));
+                assert_eq!(t_first, "10:05");
+                assert_eq!(txt_first, "Second message edited");
+                assert_eq!(*m_second, Some(msg1));
+                assert_eq!(t_second, "10:00");
+            }
+            other => panic!("expected two reordered Quote blocks, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn snippet_sanitizer_stays_linear_on_adversarial_unclosed_brackets() {
+        let pathological = "[".repeat(100_000);
+        let note = NotePlaintextPayload {
+            title: "Perf".into(),
+            tags: Vec::new(),
+            blocks: vec![NoteBlock::Paragraph {
+                id: "p1".into(),
+                text: pathological,
+            }],
+        };
+        let snip = note.snippet();
+        assert_eq!(snip.chars().count(), 96);
+        assert!(snip.chars().all(|c| c == '['));
     }
 }

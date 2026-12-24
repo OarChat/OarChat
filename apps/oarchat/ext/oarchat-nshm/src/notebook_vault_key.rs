@@ -252,58 +252,63 @@ fn apple_keychain_service() -> &'static str {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(target_os = "ios")]
 fn apple_keychain_write(acct: &str, key: &[u8; 32]) -> Result<(), String> {
     use security_framework::access_control::{ProtectionMode, SecAccessControl};
     use security_framework::passwords::{PasswordOptions, set_generic_password_options};
 
     let service = apple_keychain_service();
-    let write_plain = || {
-        let mut fallback = PasswordOptions::new_generic_password(service, acct);
-        fallback.set_access_synchronized(Some(false));
-        match set_generic_password_options(key, fallback) {
-            Ok(()) => Ok(()),
-            Err(e) if e.code() == -25299 => {
-                // errSecDuplicateItem when replacing an item with differing ACL attributes.
-                apple_keychain_delete(acct);
-                let mut retry = PasswordOptions::new_generic_password(service, acct);
-                retry.set_access_synchronized(Some(false));
-                set_generic_password_options(key, retry).map_err(|err| err.to_string())
-            }
-            Err(e) => Err(e.to_string()),
-        }
-    };
-
-    let build_primary_opts = || {
+    let build_ios_acl_opts = || -> Result<PasswordOptions, String> {
+        let acl = SecAccessControl::create_with_protection(
+            Some(ProtectionMode::AccessibleWhenUnlockedThisDeviceOnly),
+            0,
+        )
+        .map_err(|e| e.to_string())?;
         let mut opts = PasswordOptions::new_generic_password(service, acct);
         opts.set_access_synchronized(Some(false));
-        if cfg!(target_os = "ios")
-            && let Ok(acl) = SecAccessControl::create_with_protection(
-                Some(ProtectionMode::AccessibleWhenUnlockedThisDeviceOnly),
-                0,
-            )
-        {
-            opts.set_access_control(acl);
+        opts.set_access_control(acl);
+        Ok(opts)
+    };
+
+    // Note: `security-framework`'s `set_generic_password_options` catches
+    // `errSecDuplicateItem` (-25299) internally and retries `SecItemUpdate`
+    // using the same query dictionary. Because `kSecAttrAccessControl` is not
+    // valid in a `SecItemUpdate` search query on iOS, updating an existing item
+    // fails with `errSecParam` (-50) or `errSecItemNotFound` (-25300) instead
+    // of surfacing -25299. Delete the prior item and re-add with the exact
+    // `AccessibleWhenUnlockedThisDeviceOnly` ACL (upgrading any legacy plain
+    // entry as well), and never silently downgrade to a backup-migratable ACL.
+    match set_generic_password_options(key, build_ios_acl_opts()?) {
+        Ok(()) => Ok(()),
+        Err(e) if matches!(e.code(), -25299 | -25300 | -50) => {
+            apple_keychain_delete(acct);
+            set_generic_password_options(key, build_ios_acl_opts()?).map_err(|err| err.to_string())
         }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn apple_keychain_write(acct: &str, key: &[u8; 32]) -> Result<(), String> {
+    use security_framework::passwords::{PasswordOptions, set_generic_password_options};
+
+    let service = apple_keychain_service();
+    let build_macos_opts = || {
+        let mut opts = PasswordOptions::new_generic_password(service, acct);
+        opts.set_access_synchronized(Some(false));
         opts
     };
 
-    // On iOS, the Data Protection Keychain is always active and supports SecAccessControl.
-    // On macOS, SecAccessControl requires Data Protection Keychain entitlements and may
-    // return `-34018` (errSecMissingEntitlement) or `-50` (errSecParam) on legacy login
-    // keychains; never delete the prior entry before confirming the write path works,
-    // and on `-25299` (errSecDuplicateItem) retry WITH the same SecAccessControl options
-    // before ever falling back to plain write.
-    match set_generic_password_options(key, build_primary_opts()) {
+    // macOS legacy login keychains do not require `SecAccessControl` (which
+    // needs Data Protection Keychain entitlements). Without `kSecAttrAccessControl`
+    // in the query, `set_generic_password_options` updates existing items in
+    // place; only delete-and-readd if a legacy item with differing attributes
+    // causes a duplicate/mismatch error.
+    match set_generic_password_options(key, build_macos_opts()) {
         Ok(()) => Ok(()),
-        Err(e) if matches!(e.code(), -34018 | -50) => write_plain(),
-        Err(e) if e.code() == -25299 => {
+        Err(e) if matches!(e.code(), -25299 | -25300 | -50) => {
             apple_keychain_delete(acct);
-            match set_generic_password_options(key, build_primary_opts()) {
-                Ok(()) => Ok(()),
-                Err(e2) if matches!(e2.code(), -34018 | -50) => write_plain(),
-                Err(e2) => Err(e2.to_string()),
-            }
+            set_generic_password_options(key, build_macos_opts()).map_err(|err| err.to_string())
         }
         Err(e) => Err(e.to_string()),
     }

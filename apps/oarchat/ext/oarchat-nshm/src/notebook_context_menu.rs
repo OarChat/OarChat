@@ -292,6 +292,99 @@ mod macos_impl {
         });
     }
 
+    unsafe fn is_text_view(obj: &AnyObject) -> bool {
+        let cls_name = obj.class().name().to_string_lossy();
+        cls_name == "NshTextView"
+            || cls_name == "NshFieldEditor"
+            || unsafe { is_kind_of(obj, c"NSTextView") }
+    }
+
+    unsafe fn is_secure_text_field(obj: &AnyObject) -> bool {
+        let cls_name = obj.class().name().to_string_lossy();
+        cls_name == "NshSecureTextField" || unsafe { is_kind_of(obj, c"NSSecureTextField") }
+    }
+
+    enum HostedEditorLookup {
+        Active(Retained<AnyObject>),
+        Secure,
+        UnfocusedTextField,
+        None,
+    }
+
+    /// Resolves the active `NSTextView` hosted by a view (`NSTextView` directly,
+    /// `NSTextField.currentEditor`, `NSScrollView.documentView`, or an
+    /// `NshInputPad` container's hosted editor / active `window.firstResponder`).
+    unsafe fn resolve_hosted_editor(v: &AnyObject, win: &AnyObject) -> HostedEditorLookup {
+        if unsafe { is_secure_text_field(v) } {
+            return HostedEditorLookup::Secure;
+        }
+        if unsafe { is_text_view(v) } {
+            return HostedEditorLookup::Active(unsafe {
+                Retained::retain(v as *const AnyObject as *mut AnyObject).unwrap()
+            });
+        }
+        let cls_name = v.class().name().to_string_lossy();
+        if cls_name == "NshTextField" || unsafe { is_kind_of(v, c"NSTextField") } {
+            let responds_ed: Bool =
+                unsafe { msg_send![v, respondsToSelector: sel!(currentEditor)] };
+            if responds_ed.as_bool() {
+                let ed: Option<Retained<AnyObject>> = unsafe { msg_send![v, currentEditor] };
+                if let Some(ed) = ed
+                    && unsafe { is_text_view(&ed) }
+                {
+                    return HostedEditorLookup::Active(ed);
+                }
+            }
+            return HostedEditorLookup::UnfocusedTextField;
+        }
+        if unsafe { is_kind_of(v, c"NSScrollView") } {
+            let responds_doc: Bool =
+                unsafe { msg_send![v, respondsToSelector: sel!(documentView)] };
+            if responds_doc.as_bool() {
+                let doc: Option<Retained<AnyObject>> = unsafe { msg_send![v, documentView] };
+                if let Some(doc) = doc
+                    && unsafe { is_text_view(&doc) }
+                {
+                    return HostedEditorLookup::Active(doc);
+                }
+            }
+            return HostedEditorLookup::None;
+        }
+        if cls_name == "NshInputPad" {
+            let subviews: Option<Retained<AnyObject>> = unsafe { msg_send![v, subviews] };
+            let mut saw_unfocused_tf = false;
+            if let Some(subs) = subviews {
+                let count: usize = unsafe { msg_send![&*subs, count] };
+                for idx in (0..count).rev() {
+                    let sub: Option<Retained<AnyObject>> =
+                        unsafe { msg_send![&*subs, objectAtIndex: idx] };
+                    let Some(sub) = sub else { continue };
+                    match unsafe { resolve_hosted_editor(&sub, win) } {
+                        HostedEditorLookup::Secure => return HostedEditorLookup::Secure,
+                        HostedEditorLookup::Active(tv) => return HostedEditorLookup::Active(tv),
+                        HostedEditorLookup::UnfocusedTextField => saw_unfocused_tf = true,
+                        HostedEditorLookup::None => {}
+                    }
+                }
+            }
+            // Fallback: check whether `window.firstResponder` is an active
+            // `NSTextView` (e.g. shared field editor) descending from this pad.
+            let fr: Option<Retained<AnyObject>> = unsafe { msg_send![win, firstResponder] };
+            if let Some(fr) = fr
+                && unsafe { is_text_view(&fr) }
+            {
+                let is_desc: Bool = unsafe { msg_send![&*fr, isDescendantOf: v] };
+                if is_desc.as_bool() {
+                    return HostedEditorLookup::Active(fr);
+                }
+            }
+            if saw_unfocused_tf {
+                return HostedEditorLookup::UnfocusedTextField;
+            }
+        }
+        HostedEditorLookup::None
+    }
+
     unsafe fn handle_local_mouse_event(event: NonNull<AnyObject>) -> *mut AnyObject {
         let ev = unsafe { event.as_ref() };
         let ev_type: usize = unsafe { msg_send![ev, type] };
@@ -332,6 +425,7 @@ mod macos_impl {
         let mut is_hosted_text = false;
         let mut matched_field_id: Option<String> = None;
         let mut text_view: Option<Retained<AnyObject>> = None;
+        let mut confirmed_unfocused_tf = false;
         let mut root_nsh_view: Option<Retained<AnyObject>> = None;
 
         let mut cur: Option<Retained<AnyObject>> = Some(hit);
@@ -343,7 +437,7 @@ mod macos_impl {
             hops += 1;
 
             let cls_name = v.class().name().to_string_lossy();
-            if cls_name == "NshSecureTextField" || unsafe { is_kind_of(&v, c"NSSecureTextField") } {
+            if unsafe { is_secure_text_field(&v) } {
                 return event.as_ptr();
             }
 
@@ -358,12 +452,18 @@ mod macos_impl {
                 is_hosted_text = true;
             }
 
-            if text_view.is_none()
-                && (cls_name == "NshTextView"
-                    || cls_name == "NshFieldEditor"
-                    || unsafe { is_kind_of(&v, c"NSTextView") })
-            {
-                text_view = Some(v.clone());
+            if text_view.is_none() {
+                match unsafe { resolve_hosted_editor(&v, &win) } {
+                    HostedEditorLookup::Secure => return event.as_ptr(),
+                    HostedEditorLookup::Active(tv) => {
+                        text_view = Some(tv);
+                        confirmed_unfocused_tf = false;
+                    }
+                    HostedEditorLookup::UnfocusedTextField => {
+                        confirmed_unfocused_tf = true;
+                    }
+                    HostedEditorLookup::None => {}
+                }
             }
 
             if cls_name == "NshView" {
@@ -391,7 +491,10 @@ mod macos_impl {
 
         if let Some(tv) = text_view {
             unsafe { capture_text_view_selection(&tv, matched_field_id) };
-        } else {
+        } else if confirmed_unfocused_tf {
+            // Confirmed unfocused single-line NSTextField with no active field
+            // editor: clear any stale selection rather than clobbering an active
+            // editor's `.on_selection_change` state.
             record_native_selection(NativeTextSelection {
                 field_id: matched_field_id,
                 start: 0,

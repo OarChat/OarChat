@@ -106,6 +106,7 @@ BEGIN
        SET scope = 'private',
            channel_id = NULL,
            archived_channel_id = OLD.id,
+           version = version + 1,
            sync_seq = nextval('notebook_sync_seq'),
            updated_at = now()
      WHERE channel_id = OLD.id;
@@ -170,26 +171,28 @@ RETURNS trigger
 LANGUAGE plpgsql
 AS $$
 DECLARE
+    v_ws_ids uuid[];
     v_ws_id uuid;
 BEGIN
-    IF NOT EXISTS (
-        SELECT 1
-          FROM notebook_notes n
-          JOIN old_rows o ON o.channel_id = n.channel_id
-         WHERE EXISTS (SELECT 1 FROM workspaces w WHERE w.id = n.workspace_id)
-    ) THEN
+    -- Collect target workspaces directly from `old_rows JOIN channels` BEFORE
+    -- reading `notebook_notes` so a concurrent 0->1 note insert/share in the
+    -- same channel cannot slip past an unlocked `notebook_notes` pre-check.
+    -- When `DELETE FROM channels` / `DELETE FROM workspaces` cascades here, the
+    -- `channels` row is already gone so `v_ws_ids` is NULL and this short-circuits.
+    SELECT array_agg(DISTINCT c.workspace_id ORDER BY c.workspace_id ASC)
+      INTO v_ws_ids
+      FROM old_rows o
+      JOIN channels c ON c.id = o.channel_id
+     WHERE EXISTS (SELECT 1 FROM workspaces w WHERE w.id = c.workspace_id);
+
+    IF v_ws_ids IS NULL OR array_length(v_ws_ids, 1) IS NULL THEN
         RETURN NULL;
     END IF;
 
-    -- Statement-level tombstone fan-out: does NOT modify `notebook_notes`, so
-    -- it takes ZERO row locks on `notebook_notes` and acquires per-workspace
-    -- `sync_seq` advisory locks once in deterministic `workspace_id ASC` order.
-    FOR v_ws_id IN
-        SELECT DISTINCT n.workspace_id
-          FROM notebook_notes n
-          JOIN old_rows o ON o.channel_id = n.channel_id
-         WHERE EXISTS (SELECT 1 FROM workspaces w WHERE w.id = n.workspace_id)
-         ORDER BY n.workspace_id ASC
+    -- Acquire per-workspace `sync_seq` advisory locks in deterministic
+    -- `workspace_id ASC` order BEFORE reading `notebook_notes` or advancing
+    -- `notebook_sync_seq`.
+    FOREACH v_ws_id IN ARRAY v_ws_ids
     LOOP
         PERFORM pg_advisory_xact_lock(
             hashtext('oarchat_nb_sync_seq'),
@@ -203,7 +206,7 @@ BEGIN
           SELECT DISTINCT n.workspace_id, n.id AS note_id, o.user_id
             FROM notebook_notes n
             JOIN old_rows o ON o.channel_id = n.channel_id
-           WHERE EXISTS (SELECT 1 FROM workspaces w WHERE w.id = n.workspace_id)
+           WHERE n.workspace_id = ANY(v_ws_ids)
       ) r
      ORDER BY r.workspace_id ASC, r.note_id ASC, r.user_id ASC;
 

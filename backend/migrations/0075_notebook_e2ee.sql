@@ -87,6 +87,7 @@ BEGIN
        SET scope = 'private',
            channel_id = NULL,
            archived_channel_id = OLD.id,
+           version = version + 1,
            sync_seq = nextval('notebook_sync_seq'),
            updated_at = now()
      WHERE channel_id = OLD.id;

@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 use x25519_dalek::{PublicKey, StaticSecret};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub const NOTEBOOK_KDF_ALG: &str = "argon2id-v1";
 pub const NOTEBOOK_CIPHER_ALG: &str = "xchacha20poly1305-v1";
@@ -328,6 +328,7 @@ impl VaultSecrets {
         master_key: [u8; 32],
         vault: &NotebookVaultDto,
     ) -> Result<Self, NotebookCryptoError> {
+        let master_key = Zeroizing::new(master_key);
         let expected_pub = decode_key32(&vault.x25519_public_key_b64)?;
         if !is_valid_x25519_public_key(&expected_pub) {
             return Err(NotebookCryptoError::InvalidPublicKey);
@@ -339,23 +340,18 @@ impl VaultSecrets {
         let priv_ct = decode_b64(&vault.wrapped_x25519_private_key_b64)?;
         let priv_nonce = decode_nonce(&vault.wrapped_x25519_private_key_nonce_b64)?;
         let aad = aad_vault_x25519_priv(vault.user_id, &expected_pub);
-        let mut priv_plain = aead_decrypt(&master_key, &priv_nonce, &priv_ct, &aad)?;
-        let x25519_secret: [u8; 32] = match priv_plain.as_slice().try_into() {
-            Ok(arr) => arr,
-            Err(_) => {
-                priv_plain.zeroize();
-                return Err(NotebookCryptoError::Decrypt);
-            }
-        };
-        priv_plain.zeroize();
-        let secret_obj = StaticSecret::from(x25519_secret);
+        let priv_plain = Zeroizing::new(aead_decrypt(&master_key, &priv_nonce, &priv_ct, &aad)?);
+        let x25519_secret = Zeroizing::new(
+            <[u8; 32]>::try_from(priv_plain.as_slice()).map_err(|_| NotebookCryptoError::Decrypt)?,
+        );
+        let secret_obj = StaticSecret::from(*x25519_secret);
         let derived_pub = PublicKey::from(&secret_obj).to_bytes();
         if derived_pub != expected_pub {
             return Err(NotebookCryptoError::Decrypt);
         }
         Ok(Self {
-            master_key,
-            x25519_secret,
+            master_key: *master_key,
+            x25519_secret: *x25519_secret,
             x25519_public: derived_pub,
             key_fingerprint: expected_fp,
         })
@@ -1063,22 +1059,20 @@ pub fn setup_vault_with_kek(
     user_id: Uuid,
     salt: [u8; 16],
     params: KdfParams,
-    mut pw_kek: [u8; 32],
+    pw_kek: [u8; 32],
     generate_recovery: bool,
 ) -> Result<(VaultSecrets, SetupNotebookVaultRequest, Option<String>), NotebookCryptoError> {
+    let pw_kek = Zeroizing::new(pw_kek);
     params.validate()?;
-    let master_key = fill_random::<32>()?;
+    let master_key = Zeroizing::new(fill_random::<32>()?);
     let pw_aad = aad_vault_pw_mk(user_id, NOTEBOOK_KDF_ALG, params, &salt);
-    let wrap_res = aead_encrypt(&pw_kek, &master_key, &pw_aad);
-    pw_kek.zeroize();
-    let (wrapped_mk, mk_nonce) = wrap_res?;
+    let (wrapped_mk, mk_nonce) = aead_encrypt(&pw_kek, master_key.as_slice(), &pw_aad)?;
 
     let (recovery_code, rec_wrap_b64, rec_nonce_b64) = if generate_recovery {
         let code = generate_recovery_code()?;
-        let mut rec_kek = derive_recovery_kek(&code)?;
+        let rec_kek = Zeroizing::new(derive_recovery_kek(&code)?);
         let rec_aad = aad_vault_rec_mk(user_id);
-        let (rec_ct, rec_nonce) = aead_encrypt(&rec_kek, &master_key, &rec_aad)?;
-        rec_kek.zeroize();
+        let (rec_ct, rec_nonce) = aead_encrypt(&rec_kek, master_key.as_slice(), &rec_aad)?;
         (
             Some(code),
             Some(B64.encode(rec_ct)),
@@ -1088,11 +1082,12 @@ pub fn setup_vault_with_kek(
         (None, None, None)
     };
 
-    let x25519_secret = fill_random::<32>()?;
-    let static_sec = StaticSecret::from(x25519_secret);
+    let x25519_secret = Zeroizing::new(fill_random::<32>()?);
+    let static_sec = StaticSecret::from(*x25519_secret);
     let x25519_public = PublicKey::from(&static_sec).to_bytes();
     let priv_aad = aad_vault_x25519_priv(user_id, &x25519_public);
-    let (wrapped_x25519_priv, x25519_nonce) = aead_encrypt(&master_key, &x25519_secret, &priv_aad)?;
+    let (wrapped_x25519_priv, x25519_nonce) =
+        aead_encrypt(&master_key, x25519_secret.as_slice(), &priv_aad)?;
     let key_fingerprint = compute_key_fingerprint(&x25519_public);
 
     let req = SetupNotebookVaultRequest {
@@ -1112,8 +1107,8 @@ pub fn setup_vault_with_kek(
     };
 
     let secrets = VaultSecrets {
-        master_key,
-        x25519_secret,
+        master_key: *master_key,
+        x25519_secret: *x25519_secret,
         x25519_public,
         key_fingerprint,
     };
@@ -1134,23 +1129,17 @@ pub fn unlock_vault_with_kek(
     vault: &NotebookVaultDto,
     salt: &[u8],
     params: KdfParams,
-    mut kek: [u8; 32],
+    kek: [u8; 32],
 ) -> Result<VaultSecrets, NotebookCryptoError> {
+    let kek = Zeroizing::new(kek);
     let mk_ct = decode_b64(&vault.wrapped_master_key_b64)?;
     let mk_nonce = decode_nonce(&vault.wrapped_master_key_nonce_b64)?;
     let pw_aad = aad_vault_pw_mk(vault.user_id, &vault.kdf_algorithm, params, salt);
-    let mk_res = aead_decrypt(&kek, &mk_nonce, &mk_ct, &pw_aad);
-    kek.zeroize();
-    let mut mk_plain = mk_res?;
-    let master_key: [u8; 32] = match mk_plain.as_slice().try_into() {
-        Ok(arr) => arr,
-        Err(_) => {
-            mk_plain.zeroize();
-            return Err(NotebookCryptoError::Decrypt);
-        }
-    };
-    mk_plain.zeroize();
-    VaultSecrets::from_master_key_and_vault(master_key, vault)
+    let mk_plain = Zeroizing::new(aead_decrypt(&kek, &mk_nonce, &mk_ct, &pw_aad)?);
+    let master_key = Zeroizing::new(
+        <[u8; 32]>::try_from(mk_plain.as_slice()).map_err(|_| NotebookCryptoError::Decrypt)?,
+    );
+    VaultSecrets::from_master_key_and_vault(*master_key, vault)
 }
 
 pub fn verify_vault_password(password: &str, vault: &NotebookVaultDto) -> bool {
@@ -1167,22 +1156,15 @@ pub fn unlock_vault_with_recovery_code(
     ) else {
         return Err(NotebookCryptoError::NoRecoveryCode);
     };
-    let mut rec_kek = derive_recovery_kek(recovery_code)?;
     let mk_ct = decode_b64(wrap_b64)?;
     let mk_nonce = decode_nonce(nonce_b64)?;
+    let rec_kek = Zeroizing::new(derive_recovery_kek(recovery_code)?);
     let rec_aad = aad_vault_rec_mk(vault.user_id);
-    let mk_res = aead_decrypt(&rec_kek, &mk_nonce, &mk_ct, &rec_aad);
-    rec_kek.zeroize();
-    let mut mk_plain = mk_res?;
-    let master_key: [u8; 32] = match mk_plain.as_slice().try_into() {
-        Ok(arr) => arr,
-        Err(_) => {
-            mk_plain.zeroize();
-            return Err(NotebookCryptoError::Decrypt);
-        }
-    };
-    mk_plain.zeroize();
-    VaultSecrets::from_master_key_and_vault(master_key, vault)
+    let mk_plain = Zeroizing::new(aead_decrypt(&rec_kek, &mk_nonce, &mk_ct, &rec_aad)?);
+    let master_key = Zeroizing::new(
+        <[u8; 32]>::try_from(mk_plain.as_slice()).map_err(|_| NotebookCryptoError::Decrypt)?,
+    );
+    VaultSecrets::from_master_key_and_vault(*master_key, vault)
 }
 
 /// Rotates the Notebook Password by re-wrapping the existing 256-bit Master Key
@@ -1214,15 +1196,14 @@ pub fn rotate_vault_password_with_kek(
     user_id: Uuid,
     salt: [u8; 16],
     params: KdfParams,
-    mut new_kek: [u8; 32],
+    new_kek: [u8; 32],
     secrets: &VaultSecrets,
     expected_vault_version: i64,
 ) -> Result<RotateNotebookPasswordRequest, NotebookCryptoError> {
+    let new_kek = Zeroizing::new(new_kek);
     params.validate()?;
     let pw_aad = aad_vault_pw_mk(user_id, NOTEBOOK_KDF_ALG, params, &salt);
-    let wrap_res = aead_encrypt(&new_kek, &secrets.master_key, &pw_aad);
-    new_kek.zeroize();
-    let (wrapped_mk, mk_nonce) = wrap_res?;
+    let (wrapped_mk, mk_nonce) = aead_encrypt(&new_kek, &secrets.master_key, &pw_aad)?;
     Ok(RotateNotebookPasswordRequest {
         expected_vault_version,
         kdf_algorithm: NOTEBOOK_KDF_ALG.to_string(),
@@ -1241,10 +1222,9 @@ pub fn generate_recovery_update(
     expected_vault_version: i64,
 ) -> Result<(String, UpdateNotebookRecoveryRequest), NotebookCryptoError> {
     let code = generate_recovery_code()?;
-    let mut rec_kek = derive_recovery_kek(&code)?;
+    let rec_kek = Zeroizing::new(derive_recovery_kek(&code)?);
     let rec_aad = aad_vault_rec_mk(user_id);
     let (rec_ct, rec_nonce) = aead_encrypt(&rec_kek, &secrets.master_key, &rec_aad)?;
-    rec_kek.zeroize();
     Ok((
         code,
         UpdateNotebookRecoveryRequest {
@@ -1293,9 +1273,8 @@ fn wrap_dek_for_recipient(
     if !is_valid_x25519_public_key(recipient_pub_bytes) {
         return Err(NotebookCryptoError::InvalidPublicKey);
     }
-    let mut eph_secret_bytes = fill_random::<32>()?;
-    let eph_secret = StaticSecret::from(eph_secret_bytes);
-    eph_secret_bytes.zeroize();
+    let eph_secret_bytes = Zeroizing::new(fill_random::<32>()?);
+    let eph_secret = StaticSecret::from(*eph_secret_bytes);
     let eph_pub = PublicKey::from(&eph_secret).to_bytes();
     let recipient_pub = PublicKey::from(*recipient_pub_bytes);
     let shared = eph_secret.diffie_hellman(&recipient_pub);
@@ -1307,12 +1286,11 @@ fn wrap_dek_for_recipient(
     salt[..32].copy_from_slice(&eph_pub);
     salt[32..].copy_from_slice(recipient_pub_bytes);
     let hk = Hkdf::<Sha256>::new(Some(&salt), shared.as_bytes());
-    let mut wrap_key = [0u8; 32];
-    hk.expand(DEK_HKDF_INFO, &mut wrap_key)
+    let mut wrap_key = Zeroizing::new([0u8; 32]);
+    hk.expand(DEK_HKDF_INFO, wrap_key.as_mut())
         .map_err(|_| NotebookCryptoError::Kdf("dek wrap hkdf".into()))?;
     let env_aad = aad_note_envelope(ctx, recipient_user_id);
     let (wrapped_dek, nonce) = aead_encrypt(&wrap_key, dek, &env_aad)?;
-    wrap_key.zeroize();
 
     Ok(NotebookNoteEnvelopeDto {
         recipient_user_id,
@@ -1332,6 +1310,9 @@ fn unwrap_dek_from_envelope(
     if !is_valid_x25519_public_key(&eph_pub_bytes) {
         return Err(NotebookCryptoError::InvalidPublicKey);
     }
+    let ct = decode_b64(&envelope.wrapped_dek_b64)?;
+    let nonce = decode_nonce(&envelope.wrapped_dek_nonce_b64)?;
+
     let eph_pub = PublicKey::from(eph_pub_bytes);
     let my_secret = StaticSecret::from(secrets.x25519_secret);
     let shared = my_secret.diffie_hellman(&eph_pub);
@@ -1343,24 +1324,12 @@ fn unwrap_dek_from_envelope(
     salt[..32].copy_from_slice(&eph_pub_bytes);
     salt[32..].copy_from_slice(&secrets.x25519_public);
     let hk = Hkdf::<Sha256>::new(Some(&salt), shared.as_bytes());
-    let mut wrap_key = [0u8; 32];
-    hk.expand(DEK_HKDF_INFO, &mut wrap_key)
+    let mut wrap_key = Zeroizing::new([0u8; 32]);
+    hk.expand(DEK_HKDF_INFO, wrap_key.as_mut())
         .map_err(|_| NotebookCryptoError::Kdf("dek unwrap hkdf".into()))?;
-    let ct = decode_b64(&envelope.wrapped_dek_b64)?;
-    let nonce = decode_nonce(&envelope.wrapped_dek_nonce_b64)?;
     let env_aad = aad_note_envelope(ctx, envelope.recipient_user_id);
-    let res = aead_decrypt(&wrap_key, &nonce, &ct, &env_aad);
-    wrap_key.zeroize();
-    let mut dek_vec = res?;
-    let out: [u8; 32] = match dek_vec.as_slice().try_into() {
-        Ok(arr) => arr,
-        Err(_) => {
-            dek_vec.zeroize();
-            return Err(NotebookCryptoError::Decrypt);
-        }
-    };
-    dek_vec.zeroize();
-    Ok(out)
+    let dek_vec = Zeroizing::new(aead_decrypt(&wrap_key, &nonce, &ct, &env_aad)?);
+    <[u8; 32]>::try_from(dek_vec.as_slice()).map_err(|_| NotebookCryptoError::Decrypt)
 }
 
 pub fn generate_note_dek() -> Result<[u8; 32], NotebookCryptoError> {
@@ -1377,15 +1346,15 @@ pub fn encrypt_note_payload_with_dek(
     secrets: &VaultSecrets,
     recipients: &[NotebookMemberKeyDto],
 ) -> Result<EncryptedNoteMaterials, NotebookCryptoError> {
+    let dek = Zeroizing::new(dek);
     if ctx.key_epoch < 1 {
         return Err(NotebookCryptoError::EpochMismatch);
     }
-    let mut json_bytes =
-        serde_json::to_vec(payload).map_err(|e| NotebookCryptoError::Encoding(e.to_string()))?;
+    let json_bytes = Zeroizing::new(
+        serde_json::to_vec(payload).map_err(|e| NotebookCryptoError::Encoding(e.to_string()))?,
+    );
     let note_aad = aad_note_ciphertext(ctx);
-    let enc_res = aead_encrypt(&dek, &json_bytes, &note_aad);
-    json_bytes.zeroize();
-    let (ct, nonce) = enc_res?;
+    let (ct, nonce) = aead_encrypt(&dek, &json_bytes, &note_aad)?;
 
     let mut envelopes = Vec::with_capacity(recipients.len().max(1));
     envelopes.push(wrap_dek_for_recipient(
@@ -1410,7 +1379,7 @@ pub fn encrypt_note_payload_with_dek(
         ciphertext_b64: B64.encode(ct),
         ciphertext_nonce_b64: B64.encode(nonce),
         envelopes,
-        dek,
+        dek: *dek,
     })
 }
 
@@ -1469,12 +1438,12 @@ pub fn decrypt_note_payload(
     if env.recipient_user_id != current_user_id {
         return Err(NotebookCryptoError::Decrypt);
     }
-    let ctx = NoteCryptoContext::from_dto(note);
-    let mut dek = unwrap_dek_from_envelope(env, &ctx, secrets)?;
     let ct = decode_b64(&note.ciphertext_b64)?;
     let nonce = decode_nonce(&note.ciphertext_nonce_b64)?;
+    let ctx = NoteCryptoContext::from_dto(note);
+    let dek = Zeroizing::new(unwrap_dek_from_envelope(env, &ctx, secrets)?);
     let primary_aad = aad_note_ciphertext(&ctx);
-    let mut plain = match aead_decrypt(&dek, &nonce, &ct, &primary_aad) {
+    let plain = Zeroizing::new(match aead_decrypt(&dek, &nonce, &ct, &primary_aad) {
         Ok(p) => p,
         Err(err) => {
             // Safe owner-only fallback for notes auto-demoted from a deleted channel
@@ -1491,29 +1460,15 @@ pub fn decrypt_note_payload(
                     ..ctx
                 };
                 let archived_aad = aad_note_ciphertext(&archived_ctx);
-                match aead_decrypt(&dek, &nonce, &ct, &archived_aad) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        dek.zeroize();
-                        return Err(e);
-                    }
-                }
+                aead_decrypt(&dek, &nonce, &ct, &archived_aad)?
             } else {
-                dek.zeroize();
                 return Err(err);
             }
         }
-    };
-    let parsed = serde_json::from_slice::<NotePlaintextPayload>(&plain)
-        .map_err(|e| NotebookCryptoError::Encoding(e.to_string()));
-    plain.zeroize();
-    match parsed {
-        Ok(payload) => Ok((payload, dek)),
-        Err(e) => {
-            dek.zeroize();
-            Err(e)
-        }
-    }
+    });
+    let payload = serde_json::from_slice::<NotePlaintextPayload>(&plain)
+        .map_err(|e| NotebookCryptoError::Encoding(e.to_string()))?;
+    Ok((payload, *dek))
 }
 
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
@@ -1568,12 +1523,10 @@ pub fn decrypt_blob_bytes(
     dek_b64: &str,
     ctx: &BlobCryptoContext<'_>,
 ) -> Result<Vec<u8>, NotebookCryptoError> {
-    let mut dek = decode_key32(dek_b64)?;
     let nonce = decode_nonce(nonce_b64)?;
+    let dek = Zeroizing::new(decode_key32(dek_b64)?);
     let aad = aad_blob_ciphertext(ctx);
-    let res = aead_decrypt(&dek, &nonce, ciphertext, &aad);
-    dek.zeroize();
-    res
+    aead_decrypt(&dek, &nonce, ciphertext, &aad)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1583,10 +1536,10 @@ pub struct EncryptedFolderMaterials {
     pub ciphertext_nonce_b64: String,
 }
 
-fn derive_folder_key(master_key: &[u8; 32]) -> Result<[u8; 32], NotebookCryptoError> {
+fn derive_folder_key(master_key: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, NotebookCryptoError> {
     let hk = Hkdf::<Sha256>::new(None, master_key);
-    let mut subkey = [0u8; 32];
-    hk.expand(FOLDER_HKDF_INFO, &mut subkey)
+    let mut subkey = Zeroizing::new([0u8; 32]);
+    hk.expand(FOLDER_HKDF_INFO, subkey.as_mut())
         .map_err(|_| NotebookCryptoError::Encrypt)?;
     Ok(subkey)
 }
@@ -1599,13 +1552,10 @@ pub fn encrypt_folder_payload(
     ctx: &FolderCryptoContext,
     secrets: &VaultSecrets,
 ) -> Result<EncryptedFolderMaterials, NotebookCryptoError> {
-    let mut key = derive_folder_key(&secrets.master_key)?;
-    let mut plain = serde_json::to_vec(payload).map_err(|_| NotebookCryptoError::Encrypt)?;
+    let plain = Zeroizing::new(serde_json::to_vec(payload).map_err(|_| NotebookCryptoError::Encrypt)?);
+    let key = derive_folder_key(&secrets.master_key)?;
     let aad = aad_folder_ciphertext(ctx);
-    let res = aead_encrypt(&key, &plain, &aad);
-    key.zeroize();
-    plain.zeroize();
-    let (ct, nonce) = res?;
+    let (ct, nonce) = aead_encrypt(&key, &plain, &aad)?;
     Ok(EncryptedFolderMaterials {
         cipher_alg: NOTEBOOK_CIPHER_ALG.to_string(),
         ciphertext_b64: B64.encode(ct),
@@ -1623,17 +1573,13 @@ pub fn decrypt_folder_payload(
             dto.cipher_alg.clone(),
         ));
     }
-    let mut key = derive_folder_key(&secrets.master_key)?;
     let ct = decode_b64(&dto.ciphertext_b64)?;
     let nonce = decode_nonce(&dto.ciphertext_nonce_b64)?;
+    let key = derive_folder_key(&secrets.master_key)?;
     let ctx = FolderCryptoContext::from_dto(dto);
     let aad = aad_folder_ciphertext(&ctx);
-    let res = aead_decrypt(&key, &nonce, &ct, &aad);
-    key.zeroize();
-    let mut plain = res?;
-    let parsed = serde_json::from_slice(&plain).map_err(|_| NotebookCryptoError::Decrypt);
-    plain.zeroize();
-    parsed
+    let plain = Zeroizing::new(aead_decrypt(&key, &nonce, &ct, &aad)?);
+    serde_json::from_slice(&plain).map_err(|_| NotebookCryptoError::Decrypt)
 }
 
 #[cfg(test)]

@@ -1035,6 +1035,7 @@ async fn notebook_e2ee_full_postgres_lifecycle_isolation_blobs_cards_and_reset()
     assert_eq!(demoted.scope, "private");
     assert_eq!(demoted.channel_id, None);
     assert_eq!(demoted.archived_channel_id, Some(tmp_ch_id));
+    assert_eq!(demoted.version, ch_note.version + 1);
     assert_eq!(demoted.member_count, 1);
 
     // DELETE /v1/notebooks/blobs/{id} deletes individual blob and enqueues storage GC
@@ -1801,6 +1802,78 @@ async fn notebook_security_hardening_rbac_oracle_card_and_unauth_blob_dos() {
         .find(|n| n.id == shared_note.id)
         .unwrap()
         .version;
+    // Wave 1 #033: A channel member without a current key_epoch envelope MUST
+    // be blocked (403) from overwriting ciphertext, creating/downloading/deleting blobs.
+    sqlx::query("DELETE FROM notebook_note_envelopes WHERE note_id = $1 AND recipient_user_id = $2")
+        .bind(shared_note.id)
+        .bind(bob_id)
+        .execute(&tdb.pool)
+        .await
+        .unwrap();
+    let unkeyed_patch = http
+        .patch(format!("{base}/v1/notebooks/{}", shared_note.id))
+        .bearer_auth(&bob_tok)
+        .json(&UpdateNotebookNoteRequest {
+            expected_version: cur_shared_ver,
+            ciphertext_b64: Some(B64.encode(b"unkeyed_member_overwrite_attempt_tag")),
+            ciphertext_nonce_b64: Some(B64.encode([0x77; 24])),
+            key_epoch: None,
+            is_pinned: None,
+            is_starred: None,
+            is_locked: None,
+            envelopes: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        unkeyed_patch.status(),
+        StatusCode::FORBIDDEN,
+        "channel member without current key_epoch envelope must not overwrite ciphertext"
+    );
+    let unkeyed_create_blob = http
+        .post(format!("{base}/v1/notebooks/{}/blobs", shared_note.id))
+        .bearer_auth(&bob_tok)
+        .json(&CreateNotebookBlobRequest {
+            id: None,
+            kind: "original".into(),
+            size_bytes: 32,
+            sha256_hex: "c".repeat(64),
+            width: Some(16),
+            height: Some(16),
+            nonce_b64: B64.encode([0x78; 24]),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        unkeyed_create_blob.status(),
+        StatusCode::FORBIDDEN,
+        "channel member without current key_epoch envelope must not create blobs"
+    );
+    let unkeyed_dl_blob = http
+        .get(format!("{base}/v1/notebooks/blobs/{}/content", good_blob.id))
+        .bearer_auth(&bob_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        unkeyed_dl_blob.status(),
+        StatusCode::FORBIDDEN,
+        "channel member without current key_epoch envelope must not download blobs"
+    );
+    let unkeyed_del_blob = http
+        .delete(format!("{base}/v1/notebooks/blobs/{}", good_blob.id))
+        .bearer_auth(&bob_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        unkeyed_del_blob.status(),
+        StatusCode::FORBIDDEN,
+        "channel member without current key_epoch envelope must not delete blobs"
+    );
+
     let unshare_resp = http
         .post(format!("{base}/v1/notebooks/{}/share", shared_note.id))
         .bearer_auth(&alice_tok)
@@ -2043,6 +2116,46 @@ async fn notebook_security_hardening_rbac_oracle_card_and_unauth_blob_dos() {
         post_purge_sync.deleted_note_ids.contains(&old_trashed.id),
         "30-day trash purge must emit an incremental sync tombstone"
     );
+
+    // Wave 1 #089: `notebook_notes.content_size_bytes` counts toward workspace storage quota.
+    sqlx::query(
+        r#"INSERT INTO workspace_quotas (workspace_id, plan_tier, storage_quota_bytes)
+           VALUES ($1, 'free', 1)
+           ON CONFLICT (workspace_id) DO UPDATE SET storage_quota_bytes = 1"#,
+    )
+    .bind(ws_id)
+    .execute(&tdb.pool)
+    .await
+    .unwrap();
+    let over_quota_create = http
+        .post(format!("{base}/v1/workspaces/{ws_id}/notebooks"))
+        .bearer_auth(&alice_tok)
+        .json(&CreateNotebookNoteRequest {
+            id: None,
+            scope: "private".into(),
+            channel_id: None,
+            folder_id: None,
+            is_pinned: false,
+            is_starred: false,
+            is_locked: false,
+            key_epoch: 1,
+            cipher_alg: "xchacha20poly1305-v1".into(),
+            ciphertext_b64: B64.encode(b"over_quota_note_payload_valid_aead_tag"),
+            ciphertext_nonce_b64: B64.encode([0x91; 24]),
+            envelopes: vec![NotebookNoteEnvelopeDto {
+                recipient_user_id: alice_id,
+                key_epoch: 1,
+                ephemeral_public_key_b64: B64.encode([0x92; 32]),
+                wrapped_dek_b64: B64.encode([0x93; 48]),
+                wrapped_dek_nonce_b64: B64.encode([0x94; 24]),
+            }],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(over_quota_create.status(), StatusCode::BAD_REQUEST);
+    let over_quota_body: serde_json::Value = over_quota_create.json().await.unwrap();
+    assert_eq!(over_quota_body["code"], "storage_quota_exceeded");
 
     srv.abort();
 }

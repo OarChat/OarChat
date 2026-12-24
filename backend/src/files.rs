@@ -359,10 +359,13 @@ afns! {
         let _ = purge_expired_notebook_tombstones(&state.db).await;
         Ok(n)
     };
-    pub(crate) async fn enforce_quotas_tx(tx: &mut PgTx<'_>, ws: Uuid, sz: i64, pl: &PlansDomainConfig, gmax: i64, pgb: i64) -> ApiResult<()> => {
+    pub(crate) async fn lock_workspace_for_storage_quota_tx(tx: &mut PgTx<'_>, ws: Uuid) -> ApiResult<()> => {
         let susp: Option<Option<UtcDt>> = qso!(&mut **tx, "SELECT suspended_at FROM workspaces WHERE id = $1 FOR NO KEY UPDATE", ws)?;
         err_if! { !matches!(susp, Some(None)) => ApiError::Forbidden; }
         crate::billing::ensure_workspace_writable_in_tx(tx, ws).await?;
+        Ok(())
+    };
+    pub(crate) async fn check_storage_delta_within_quota_tx(tx: &mut PgTx<'_>, ws: Uuid, delta_bytes: i64, pl: &PlansDomainConfig, gmax: i64, pgb: i64) -> ApiResult<i64> => {
         let eff = match qo!(&mut **tx, "SELECT plan_tier, storage_quota_bytes, max_upload_bytes, extra_storage_packs, lifecycle_status FROM workspace_quotas WHERE workspace_id = $1", ws)? {
             Some(r) => crate::billing::effective_workspace_quota_limits(
                 &r.get::<String, _>(0),
@@ -379,8 +382,16 @@ afns! {
             None => crate::billing::effective_workspace_quota_limits("free", "active", pl, None, None, None, None, 0, pgb, gmax),
         };
         let (max_f, quota) = (eff.max_upload_bytes.min(gmax), eff.storage_quota_bytes);
-        let used: i64 = qs1!(&mut **tx, "SELECT ((SELECT COALESCE(SUM(size), 0)::bigint FROM files WHERE workspace_id = $1 AND (uploaded_at IS NOT NULL OR presign_expires_at > now() OR (upload_started_at IS NOT NULL AND upload_started_at > now() - interval '15 minutes'))) + (SELECT COALESCE(SUM(size_bytes), 0)::bigint FROM notebook_blobs WHERE workspace_id = $1 AND (uploaded_at IS NOT NULL OR presign_expires_at > now())))::bigint", ws)?;
-        err_if! { sz > max_f => ApiError::PayloadTooLarge; used.saturating_add(sz) > quota => bad_err("storage_quota_exceeded", "工作区存储空间（含上传中预留配额）已达上限，请联系管理员扩容"); }
+        if delta_bytes > 0 {
+            let used: i64 = qs1!(&mut **tx, "SELECT ((SELECT COALESCE(SUM(size), 0)::bigint FROM files WHERE workspace_id = $1 AND (uploaded_at IS NOT NULL OR presign_expires_at > now() OR (upload_started_at IS NOT NULL AND upload_started_at > now() - interval '15 minutes'))) + (SELECT COALESCE(SUM(size_bytes), 0)::bigint FROM notebook_blobs WHERE workspace_id = $1 AND (uploaded_at IS NOT NULL OR presign_expires_at > now())) + (SELECT COALESCE(SUM(content_size_bytes), 0)::bigint FROM notebook_notes WHERE workspace_id = $1))::bigint", ws)?;
+            err_if! { used.saturating_add(delta_bytes) > quota => bad_err("storage_quota_exceeded", "工作区存储空间（含上传中预留配额）已达上限，请联系管理员扩容"); }
+        }
+        Ok(max_f)
+    };
+    pub(crate) async fn enforce_quotas_tx(tx: &mut PgTx<'_>, ws: Uuid, sz: i64, pl: &PlansDomainConfig, gmax: i64, pgb: i64) -> ApiResult<()> => {
+        lock_workspace_for_storage_quota_tx(tx, ws).await?;
+        let max_f = check_storage_delta_within_quota_tx(tx, ws, sz, pl, gmax, pgb).await?;
+        err_if! { sz > max_f => ApiError::PayloadTooLarge; }
         Ok(())
     };
     async fn insert_file_tx(tx: &mut PgTx<'_>, ids: (Uuid, Uuid, i64), txt: (&str, &str, &str), exp: UtcDt, loc: &FileStorageLocation, purp: &str) -> ApiResult<StoredFile> => {

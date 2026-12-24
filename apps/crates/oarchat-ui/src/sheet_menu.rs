@@ -323,7 +323,33 @@ pub fn oarchat_sheet_row_view(row: SheetRow, tone: SheetSurfaceTone, p: Viewport
     let is_obs = tone == SheetSurfaceTone::Obsidian;
     let has_icon = row.icon.is_some();
 
-    let (fg, sub_fg, ic_bg, ic_fg, base_bg, hover_bg, press_bg) = if row.danger {
+    let (fg, sub_fg, ic_bg, ic_fg, base_bg, hover_bg, press_bg) = if row.disabled {
+        (
+            if is_obs {
+                P::lightbox_ink_disabled()
+            } else {
+                P::ink4()
+            },
+            if is_obs {
+                P::lightbox_ink_disabled()
+            } else {
+                P::ink4()
+            },
+            if is_obs {
+                P::obsidian_sheet_icon_bg()
+            } else {
+                P::sheet_icon_bg()
+            },
+            if is_obs {
+                P::lightbox_ink_disabled()
+            } else {
+                P::ink4()
+            },
+            P::transparent(),
+            P::transparent(),
+            P::transparent(),
+        )
+    } else if row.danger {
         if is_obs {
             (
                 P::obsidian_sheet_danger_fg(),
@@ -345,7 +371,7 @@ pub fn oarchat_sheet_row_view(row: SheetRow, tone: SheetSurfaceTone, p: Viewport
                 P::red_soft(),
             )
         }
-    } else if row.muted || row.disabled {
+    } else if row.muted {
         (
             if is_obs {
                 P::lightbox_ink_disabled()
@@ -526,29 +552,32 @@ pub fn oarchat_sheet_row_view(row: SheetRow, tone: SheetSurfaceTone, p: Viewport
 
     let is_disabled = row.disabled;
     let press_cb = row.on_press;
-    let mut btn = ui_pressable(&row.id, move || {
-        if !is_disabled {
-            press_cb();
+    let mut btn = if is_disabled {
+        let base = view().window_drag(false).cursor(Cursor::Default);
+        if row.id.is_empty() {
+            base
+        } else {
+            base.test_id(&row.id)
         }
-    })
-    .w_full()
-    .min_h(px(48.0))
-    .px(px(14.0))
-    .py(px(if has_icon { 9.0 } else { 11.0 }))
-    .bg(base_bg)
-    .flex_row()
-    .items_center()
-    .justify_between()
-    .gap(px(10.0));
-    if is_disabled {
-        btn = btn.cursor(Cursor::Default);
     } else {
-        btn = btn.active(move |s| s.opacity(1.0).bg(press_bg));
+        let mut interactive =
+            ui_pressable(&row.id, press_cb).active(move |s| s.opacity(1.0).bg(press_bg));
         if !p.is_touch {
-            btn = btn.hover(move |s| s.bg(hover_bg));
+            interactive = interactive.hover(move |s| s.bg(hover_bg));
         }
-    }
-    btn = btn.child(left);
+        interactive
+    };
+    btn = btn
+        .w_full()
+        .min_h(px(48.0))
+        .px(px(14.0))
+        .py(px(if has_icon { 9.0 } else { 11.0 }))
+        .bg(base_bg)
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .child(left);
 
     if let Some(tr) = row.trailing {
         let (pill_bg, pill_fg) = if is_obs {
@@ -1550,7 +1579,22 @@ pub fn oarchat_context_menu_card(
             );
         }
         for row in group.rows {
-            let (fg, ic_fg, base_bg, hbg) = if row.danger {
+            let (fg, ic_fg, base_bg, hbg) = if row.disabled {
+                (
+                    if is_obs {
+                        P::lightbox_ink_disabled()
+                    } else {
+                        P::ink4()
+                    },
+                    if is_obs {
+                        P::lightbox_ink_disabled()
+                    } else {
+                        P::ink4()
+                    },
+                    P::transparent(),
+                    P::transparent(),
+                )
+            } else if row.danger {
                 if is_obs {
                     (
                         P::obsidian_sheet_danger_fg(),
@@ -1566,7 +1610,7 @@ pub fn oarchat_context_menu_card(
                         P::red_soft(),
                     )
                 }
-            } else if row.muted || row.disabled {
+            } else if row.muted {
                 (
                     if is_obs {
                         P::lightbox_ink_disabled()
@@ -1636,27 +1680,28 @@ pub fn oarchat_context_menu_card(
 
             let is_disabled = row.disabled;
             let press_cb = Arc::clone(&row.on_press);
-            let mut btn = ui_pressable(&row.id, move || {
-                if !is_disabled {
-                    press_cb();
+            let mut btn = if is_disabled {
+                let base = view().window_drag(false).cursor(Cursor::Default);
+                if row.id.is_empty() {
+                    base
+                } else {
+                    base.test_id(&row.id)
                 }
-            })
-            .w_full()
-            .min_h(px(32.0))
-            .px(px(9.0))
-            .py(px(5.0))
-            .rounded(px(7.0))
-            .bg(base_bg)
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0));
-            if is_disabled {
-                btn = btn.cursor(Cursor::Default);
             } else {
-                btn = btn.hover(move |s| s.bg(hbg));
-            }
-            btn = btn.child(left);
+                ui_pressable(&row.id, move || press_cb()).hover(move |s| s.bg(hbg))
+            };
+            btn = btn
+                .w_full()
+                .min_h(px(32.0))
+                .px(px(9.0))
+                .py(px(5.0))
+                .rounded(px(7.0))
+                .bg(base_bg)
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(left);
 
             if let Some(tr) = row.trailing {
                 btn = btn.child(
@@ -1970,6 +2015,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn disabled_rows_block_pointer_press_while_muted_info_rows_still_fire() {
         use super::{

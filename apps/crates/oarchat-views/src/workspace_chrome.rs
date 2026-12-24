@@ -2924,7 +2924,7 @@ pub fn channel_island_header(store: ClientStore) -> View {
             let nb_cb = move || {
                 more_open.set(false);
                 if nb_act() {
-                    store.right_panel.set(RP::None);
+                    store.set_right_panel_adaptive(RP::None);
                 } else {
                     store.set_right_panel_adaptive(RP::ChannelNotebook);
                     crate::notebook_api::hydrate_notebook(store);

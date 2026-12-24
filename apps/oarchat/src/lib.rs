@@ -1392,7 +1392,7 @@ fn handle_global_escape(store: ClientStore) {
         store.editing_message_id.get().is_some() => store.cancel_editing_in_composer(),
         store.active_reply_target().is_some() => store.clear_reply_target(None),
         store.pad_sidebar_drawer_open.get() => store.close_pad_sidebar_drawer(),
-        store.viewport_flags_memo.get_untracked().is_compact_shell
+        is_notebook_compact_layout(store)
             && store.rail_view.get() == RailView::Notebook
             && store.notebook.step_back_mobile() => {},
         store.right_panel.get() != RightPanel::None => {
@@ -1400,6 +1400,19 @@ fn handle_global_escape(store: ClientStore) {
             store.right_panel.set(RightPanel::None);
         },
     )
+}
+
+fn is_notebook_compact_layout(store: ClientStore) -> bool {
+    let flags = store.viewport_flags_memo.get_untracked();
+    let vp = store.viewport.get_untracked();
+    let fold = store.fold_geometry.get_untracked();
+    let pane_width = match fold.posture {
+        oarchat_ui::FoldPosture::BookVertical { hinge_right, .. } => {
+            (vp.width - hinge_right - vp.chrome.safe_right - 14.0).max(0.0)
+        }
+        _ => vp.width,
+    };
+    flags.is_compact_shell || pane_width < oarchat_ui::K_FOLDABLE_DUAL_PANE_BREAKPOINT
 }
 
 fn handle_modal_back_press(store: ClientStore, compact_shell: bool) -> bool {
@@ -1986,7 +1999,8 @@ pub fn oarchat_root_with_scenario(scenario: Option<&str>) -> View {
                 },
                 store.pad_sidebar_drawer_open.get() => store.close_pad_sidebar_drawer(),
                 store.notebook.has_open_popover_or_menu_untracked() => store.notebook.close_popovers(),
-                store.rail_view.get() == RailView::Notebook
+                is_notebook_compact_layout(store)
+                    && store.rail_view.get() == RailView::Notebook
                     && store.notebook.step_back_mobile() => {},
                 store.rail_view.get() != RailView::Home => {
                     store.notebook.reset_mobile_nav();

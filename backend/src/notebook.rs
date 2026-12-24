@@ -21,6 +21,10 @@ use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 pub const MAX_NOTEBOOK_CIPHERTEXT_B64_BYTES: usize = 2 * 1024 * 1024;
+pub const DEMO_MAX_NOTEBOOK_CIPHERTEXT_B64_BYTES: usize = 128 * 1024;
+pub const MAX_NOTEBOOK_NOTES_PER_USER_PER_WORKSPACE: i64 = 5_000;
+pub const MAX_NOTEBOOK_NOTES_PER_WORKSPACE: i64 = 50_000;
+pub const DEMO_MAX_NOTEBOOK_NOTES_PER_USER_PER_WORKSPACE: i64 = 50;
 pub const MAX_NOTEBOOK_FOLDER_CIPHERTEXT_B64_BYTES: usize = 8 * 1024;
 pub const MAX_NOTEBOOK_FOLDER_DEPTH: usize = 3;
 pub const MAX_NOTEBOOK_FOLDERS_PER_WORKSPACE: i64 = 200;
@@ -1768,7 +1772,7 @@ async fn validate_channel_scope_tx(
 }
 
 pub async fn create_note(
-    pool: &PgPool,
+    state: &AppState,
     user_id: Uuid,
     workspace_id: Uuid,
     body: &CreateNotebookNoteRequest,
@@ -1778,21 +1782,72 @@ pub async fn create_note(
         "unsupported_cipher",
         "不支持的笔记加密算法",
     )?;
+    let max_ct_bytes = if state.demo_sandbox_mode {
+        DEMO_MAX_NOTEBOOK_CIPHERTEXT_B64_BYTES
+    } else {
+        MAX_NOTEBOOK_CIPHERTEXT_B64_BYTES
+    };
     let ct_trimmed = body.ciphertext_b64.trim();
     validate_b64_bytes(
         ct_trimmed,
-        MAX_NOTEBOOK_CIPHERTEXT_B64_BYTES,
+        max_ct_bytes,
         16,
-        MAX_NOTEBOOK_CIPHERTEXT_B64_BYTES,
+        max_ct_bytes,
         "invalid_ciphertext",
     )?;
     validate_nonce_b64(&body.ciphertext_nonce_b64, "invalid_nonce")?;
     req(body.key_epoch >= 1, "invalid_key_epoch", "密钥纪元无效")?;
     validate_envelopes(&body.envelopes, user_id, &body.scope, body.key_epoch)?;
 
-    let mut tx = pool.begin().await?;
+    // Lock-free membership pre-check BEFORE taking the workspace quota lock so
+    // non-members cannot amplify locks or probe another workspace's quota.
+    files::ensure_workspace_member(&state.db, workspace_id, user_id).await?;
+
+    let size_bytes = ct_trimmed.len() as i64;
+    let snap = state.runtime.load();
+    let mut tx = state.db.begin().await?;
+    // Canonical lock order: workspaces (FOR NO KEY UPDATE) -> memberships ->
+    // channels -> notebook_folders -> oarchat_nb_sync_seq.
+    files::lock_workspace_for_storage_quota_tx(&mut tx, workspace_id).await?;
+    files::check_storage_delta_within_quota_tx(
+        &mut tx,
+        workspace_id,
+        size_bytes,
+        &snap.plans,
+        max_ct_bytes as i64,
+        snap.billing.extra_storage_pack_gb,
+    )
+    .await?;
     db::lock_workspace_memberships(&mut tx, workspace_id, &[user_id]).await?;
-    crate::billing::ensure_workspace_writable_in_tx(&mut tx, workspace_id).await?;
+
+    let (user_note_count, ws_note_count): (i64, i64) = sqlx::query_as(
+        r#"SELECT count(*) FILTER (WHERE owner_id = $2)::bigint,
+                  count(*)::bigint
+           FROM notebook_notes
+           WHERE workspace_id = $1"#,
+    )
+    .bind(workspace_id)
+    .bind(user_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let user_note_cap = if state.demo_sandbox_mode {
+        DEMO_MAX_NOTEBOOK_NOTES_PER_USER_PER_WORKSPACE
+    } else {
+        MAX_NOTEBOOK_NOTES_PER_USER_PER_WORKSPACE
+    };
+    if user_note_count >= user_note_cap {
+        return Err(ApiError::bad_request(
+            "notebook_note_limit_reached",
+            "当前工作区个人加密笔记数量已达上限",
+        ));
+    }
+    if ws_note_count >= MAX_NOTEBOOK_NOTES_PER_WORKSPACE {
+        return Err(ApiError::bad_request(
+            "notebook_note_limit_reached",
+            "当前工作区加密笔记总数已达上限",
+        ));
+    }
+
     validate_channel_scope_tx(&mut tx, workspace_id, user_id, &body.scope, body.channel_id).await?;
     validate_envelope_recipients_tx(
         &mut tx,
@@ -1825,7 +1880,6 @@ pub async fn create_note(
     }
 
     let note_id = body.id.unwrap_or_else(Uuid::new_v4);
-    let size_bytes = ct_trimmed.len() as i64;
     let sync_seq = alloc_notebook_sync_seq_tx(&mut tx, workspace_id).await?;
     let ins = sqlx::query(
         r#"INSERT INTO notebook_notes (
@@ -1986,6 +2040,29 @@ async fn assert_note_write_access_with_channels_tx(
                 "无权操作此加密笔记",
             ));
         }
+        // Collaborative writes by non-owners MUST prove possession of a valid
+        // decryption envelope for the note's current `key_epoch`. Without this,
+        // newly joined or vault-reset channel members could overwrite ciphertext
+        // or delete/spam blobs on notes they cannot decrypt.
+        if !owner_only && user_id != owner_id {
+            let has_envelope: bool = sqlx::query_scalar(
+                r#"SELECT EXISTS (
+                       SELECT 1 FROM notebook_note_envelopes
+                       WHERE note_id = $1 AND recipient_user_id = $2 AND key_epoch = $3
+                   )"#,
+            )
+            .bind(note_id)
+            .bind(user_id)
+            .bind(key_epoch)
+            .fetch_one(&mut **tx)
+            .await?;
+            if !has_envelope {
+                return Err(ApiError::forbidden(
+                    "notebook_forbidden",
+                    "无权操作此加密笔记",
+                ));
+            }
+        }
     } else if owner_id != user_id {
         return Err(ApiError::forbidden(
             "notebook_forbidden",
@@ -2004,12 +2081,60 @@ async fn assert_note_write_access_with_channels_tx(
 }
 
 pub async fn update_note(
-    pool: &PgPool,
+    state: &AppState,
     user_id: Uuid,
     note_id: Uuid,
     body: &UpdateNotebookNoteRequest,
 ) -> ApiResult<NotebookNoteDto> {
-    let mut tx = pool.begin().await?;
+    let max_ct_bytes = if state.demo_sandbox_mode {
+        DEMO_MAX_NOTEBOOK_CIPHERTEXT_B64_BYTES
+    } else {
+        MAX_NOTEBOOK_CIPHERTEXT_B64_BYTES
+    };
+    let validated_ct = if let Some(ref ct) = body.ciphertext_b64 {
+        let ct_trimmed = ct.trim();
+        validate_b64_bytes(
+            ct_trimmed,
+            max_ct_bytes,
+            16,
+            max_ct_bytes,
+            "invalid_ciphertext",
+        )?;
+        let nonce = body.ciphertext_nonce_b64.as_deref().ok_or_else(|| {
+            ApiError::bad_request("invalid_nonce", "更新密文时必须提供新的随机串")
+        })?;
+        validate_nonce_b64(nonce, "invalid_nonce")?;
+        Some((ct_trimmed, nonce.trim()))
+    } else if body.ciphertext_nonce_b64.is_some() {
+        return Err(ApiError::bad_request(
+            "invalid_ciphertext",
+            "更新随机串时必须同时提供密文",
+        ));
+    } else {
+        None
+    };
+
+    // If ciphertext is being updated, acquire the workspace quota lock FIRST in
+    // canonical lock order (workspaces FOR NO KEY UPDATE -> memberships ->
+    // channels -> notebook_notes) after a lock-free membership pre-check.
+    let peek_ws_for_quota = if validated_ct.is_some() {
+        let peek_ws: Uuid =
+            sqlx::query_scalar("SELECT workspace_id FROM notebook_notes WHERE id = $1")
+                .bind(note_id)
+                .fetch_optional(&state.db)
+                .await?
+                .ok_or(ApiError::NotFound)?;
+        files::ensure_workspace_member(&state.db, peek_ws, user_id).await?;
+        Some(peek_ws)
+    } else {
+        None
+    };
+
+    let snap = state.runtime.load();
+    let mut tx = state.db.begin().await?;
+    if let Some(peek_ws) = peek_ws_for_quota {
+        files::lock_workspace_for_storage_quota_tx(&mut tx, peek_ws).await?;
+    }
     let (workspace_id, owner_id, scope, channel_id, current_epoch, current_ver, trashed_at) =
         assert_note_write_access_tx(&mut tx, note_id, user_id, false).await?;
     crate::billing::ensure_workspace_writable_in_tx(&mut tx, workspace_id).await?;
@@ -2066,20 +2191,25 @@ pub async fn update_note(
         ));
     }
 
-    if let Some(ref ct) = body.ciphertext_b64 {
-        let ct_trimmed = ct.trim();
-        validate_b64_bytes(
-            ct_trimmed,
-            MAX_NOTEBOOK_CIPHERTEXT_B64_BYTES,
-            16,
-            MAX_NOTEBOOK_CIPHERTEXT_B64_BYTES,
-            "invalid_ciphertext",
-        )?;
-        let nonce = body.ciphertext_nonce_b64.as_deref().ok_or_else(|| {
-            ApiError::bad_request("invalid_nonce", "更新密文时必须提供新的随机串")
-        })?;
-        validate_nonce_b64(nonce, "invalid_nonce")?;
+    if let Some((ct_trimmed, nonce_trimmed)) = validated_ct {
         let size_bytes = ct_trimmed.len() as i64;
+        let prev_size_bytes: i64 =
+            sqlx::query_scalar("SELECT content_size_bytes FROM notebook_notes WHERE id = $1")
+                .bind(note_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        let delta_bytes = size_bytes.saturating_sub(prev_size_bytes);
+        if delta_bytes > 0 {
+            files::check_storage_delta_within_quota_tx(
+                &mut tx,
+                workspace_id,
+                delta_bytes,
+                &snap.plans,
+                max_ct_bytes as i64,
+                snap.billing.extra_storage_pack_gb,
+            )
+            .await?;
+        }
         sqlx::query(
             r#"UPDATE notebook_notes
                SET ciphertext_b64 = $2,
@@ -2090,16 +2220,11 @@ pub async fn update_note(
         )
         .bind(note_id)
         .bind(ct_trimmed)
-        .bind(nonce.trim())
+        .bind(nonce_trimmed)
         .bind(size_bytes)
         .bind(next_epoch)
         .execute(&mut *tx)
         .await?;
-    } else if body.ciphertext_nonce_b64.is_some() {
-        return Err(ApiError::bad_request(
-            "invalid_ciphertext",
-            "更新随机串时必须同时提供密文",
-        ));
     }
 
     if let Some(ref envs) = body.envelopes {
@@ -2134,26 +2259,42 @@ pub async fn update_note(
 }
 
 /// Shares/unshares a note across private/channel scope, returning
-/// `(updated_note, previous_channel_id)` so callers can emit
-/// `notebook.note_deleted` to the former channel when access is revoked.
+/// `(updated_note, previous_channel_id, suppressed_user_ids)` so callers can
+/// emit `notebook.note_deleted` to the former channel while suppressing the
+/// owner and any collaborators who retain access in the target channel.
 pub async fn share_note(
-    pool: &PgPool,
+    state: &AppState,
     user_id: Uuid,
     note_id: Uuid,
     body: &ShareNotebookNoteRequest,
-) -> ApiResult<(NotebookNoteDto, Option<Uuid>)> {
+) -> ApiResult<(NotebookNoteDto, Option<Uuid>, Vec<Uuid>)> {
+    let max_ct_bytes = if state.demo_sandbox_mode {
+        DEMO_MAX_NOTEBOOK_CIPHERTEXT_B64_BYTES
+    } else {
+        MAX_NOTEBOOK_CIPHERTEXT_B64_BYTES
+    };
     let ct_trimmed = body.ciphertext_b64.trim();
     validate_b64_bytes(
         ct_trimmed,
-        MAX_NOTEBOOK_CIPHERTEXT_B64_BYTES,
+        max_ct_bytes,
         16,
-        MAX_NOTEBOOK_CIPHERTEXT_B64_BYTES,
+        max_ct_bytes,
         "invalid_ciphertext",
     )?;
     validate_nonce_b64(&body.ciphertext_nonce_b64, "invalid_nonce")?;
     req(body.key_epoch >= 1, "invalid_key_epoch", "密钥纪元无效")?;
 
-    let mut tx = pool.begin().await?;
+    let peek_ws: Uuid =
+        sqlx::query_scalar("SELECT workspace_id FROM notebook_notes WHERE id = $1")
+            .bind(note_id)
+            .fetch_optional(&state.db)
+            .await?
+            .ok_or(ApiError::NotFound)?;
+    files::ensure_workspace_member(&state.db, peek_ws, user_id).await?;
+
+    let snap = state.runtime.load();
+    let mut tx = state.db.begin().await?;
+    files::lock_workspace_for_storage_quota_tx(&mut tx, peek_ws).await?;
     let (workspace_id, owner_id, old_scope, old_ch, current_epoch, current_ver, trashed_at) =
         assert_note_write_access_with_channels_tx(&mut tx, note_id, user_id, true, body.channel_id)
             .await?;
@@ -2200,6 +2341,24 @@ pub async fn share_note(
     .await?;
 
     let size_bytes = ct_trimmed.len() as i64;
+    let prev_size_bytes: i64 =
+        sqlx::query_scalar("SELECT content_size_bytes FROM notebook_notes WHERE id = $1")
+            .bind(note_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    let delta_bytes = size_bytes.saturating_sub(prev_size_bytes);
+    if delta_bytes > 0 {
+        files::check_storage_delta_within_quota_tx(
+            &mut tx,
+            workspace_id,
+            delta_bytes,
+            &snap.plans,
+            max_ct_bytes as i64,
+            snap.billing.extra_storage_pack_gb,
+        )
+        .await?;
+    }
+
     let sync_seq = alloc_notebook_sync_seq_tx(&mut tx, workspace_id).await?;
     sqlx::query(
         r#"UPDATE notebook_notes
@@ -2226,7 +2385,35 @@ pub async fn share_note(
     .execute(&mut *tx)
     .await?;
 
+    let mut suppressed_user_ids = Vec::new();
     if revoking_channel && let Some(prev_ch) = old_ch {
+        // Collect users who still retain access to this note (always the owner;
+        // plus active members of the target channel when migrating channels) so
+        // the `notebook.note_deleted` WS broadcast on `prev_ch` suppresses them
+        // and never wipes their local cache or kicks them out of the editor.
+        let mut retained: HashSet<Uuid> = HashSet::new();
+        retained.insert(owner_id);
+        if body.scope == "channel"
+            && let Some(new_ch) = body.channel_id
+        {
+            let target_members: Vec<Uuid> = sqlx::query_scalar(
+                r#"SELECT DISTINCT cm.user_id
+                   FROM channel_members cm
+                   JOIN memberships m
+                     ON m.workspace_id = $1
+                    AND m.user_id = cm.user_id
+                    AND m.deactivated_at IS NULL
+                   WHERE cm.channel_id = $2"#,
+            )
+            .bind(workspace_id)
+            .bind(new_ch)
+            .fetch_all(&mut *tx)
+            .await?;
+            retained.extend(target_members);
+        }
+        suppressed_user_ids = retained.into_iter().collect();
+        suppressed_user_ids.sort();
+
         // Fan out per-user tombstones BEFORE removing old envelopes so former
         // channel members and envelope holders still receive the revocation
         // even if they leave the channel or the channel is later deleted.
@@ -2236,7 +2423,7 @@ pub async fn share_note(
     upsert_envelopes_tx(&mut tx, note_id, &body.envelopes).await?;
     let dto = fetch_note_for_user(&mut tx, note_id, user_id).await?;
     tx.commit().await?;
-    Ok((dto, old_ch))
+    Ok((dto, old_ch, suppressed_user_ids))
 }
 
 pub async fn set_note_trashed(
@@ -2454,7 +2641,12 @@ pub async fn create_blob(
                   (n.scope = 'channel' AND n.channel_id IS NOT NULL AND EXISTS (
                       SELECT 1 FROM channel_members cm
                       WHERE cm.channel_id = n.channel_id AND cm.user_id = $2
-                  )) AS is_ch_member
+                  ) AND (n.owner_id = $2 OR EXISTS (
+                      SELECT 1 FROM notebook_note_envelopes e
+                      WHERE e.note_id = n.id
+                        AND e.recipient_user_id = $2
+                        AND e.key_epoch = n.key_epoch
+                  ))) AS is_ch_member
            FROM notebook_notes n
            WHERE n.id = $1"#,
     )
@@ -2791,6 +2983,26 @@ pub async fn release_blob_upload(pool: &PgPool, blob_id: Uuid, lease: Uuid) -> A
     Ok(res.rows_affected() == 1)
 }
 
+/// Returns `true` when `(blob_id, object_key)` is NOT committed in `notebook_blobs`
+/// (either still uncommitted, taken over by another lease, or already deleted).
+pub async fn is_blob_object_uncommitted(
+    pool: &PgPool,
+    blob_id: Uuid,
+    object_key: &str,
+) -> ApiResult<bool> {
+    let committed: bool = sqlx::query_scalar(
+        r#"SELECT EXISTS (
+               SELECT 1 FROM notebook_blobs
+               WHERE id = $1 AND object_key = $2 AND uploaded_at IS NOT NULL
+           )"#,
+    )
+    .bind(blob_id)
+    .bind(object_key)
+    .fetch_one(pool)
+    .await?;
+    Ok(!committed)
+}
+
 pub async fn heartbeat_blob_upload_lease(
     pool: &PgPool,
     blob_id: Uuid,
@@ -2881,7 +3093,7 @@ pub async fn download_blob_stream(
 ) -> ApiResult<(ByteStream, i64)> {
     let row = sqlx::query(
         r#"SELECT b.object_key, b.size_bytes, b.storage_backend, b.storage_endpoint, b.storage_bucket,
-                  b.uploaded_at, n.workspace_id, n.owner_id, n.scope, n.channel_id
+                  b.uploaded_at, n.id AS note_id, n.workspace_id, n.owner_id, n.scope, n.channel_id, n.key_epoch
            FROM notebook_blobs b
            JOIN notebook_notes n ON n.id = b.note_id
            WHERE b.id = $1"#,
@@ -2891,16 +3103,31 @@ pub async fn download_blob_stream(
     .await?
     .ok_or(ApiError::NotFound)?;
 
+    let note_id: Uuid = row.get("note_id");
     let workspace_id: Uuid = row.get("workspace_id");
     files::ensure_workspace_member(&state.db, workspace_id, user_id).await?;
     let owner_id: Uuid = row.get("owner_id");
     let scope: String = row.get("scope");
     let channel_id: Option<Uuid> = row.get("channel_id");
-    // Enforce channel membership on ALL channel notes, even for original owner.
+    let key_epoch: i32 = row.get("key_epoch");
+    // Enforce channel membership AND current key_epoch envelope possession on
+    // channel notes so unkeyed/newly-joined/vault-reset members cannot fetch blobs.
     let allowed = if scope == "channel" {
         match channel_id {
-            Some(ch_id) => db::is_channel_member(&state.db, ch_id, user_id).await?,
-            None => false,
+            Some(ch_id) if db::is_channel_member(&state.db, ch_id, user_id).await? => {
+                sqlx::query_scalar::<_, bool>(
+                    r#"SELECT EXISTS (
+                           SELECT 1 FROM notebook_note_envelopes
+                           WHERE note_id = $1 AND recipient_user_id = $2 AND key_epoch = $3
+                       )"#,
+                )
+                .bind(note_id)
+                .bind(user_id)
+                .bind(key_epoch)
+                .fetch_one(&state.db)
+                .await?
+            }
+            _ => false,
         }
     } else {
         owner_id == user_id

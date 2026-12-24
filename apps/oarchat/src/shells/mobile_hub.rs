@@ -195,6 +195,7 @@ fn render_tab_btn(store: ClientStore, (id, tab, icon, key, badge_fn): TabSpec) -
         batch(|| {
             store.workspace_menu_open.set(false);
             store.mobile_chat_open.set(false);
+            store.notebook.panel_editing.set(false);
             store.right_panel.set(RightPanel::None);
             store.rail_view.set(RailView::Home);
             store.notebook.reset_mobile_nav();
@@ -508,6 +509,7 @@ fn render_duo_outer_vertical_bar(
             store.notebook.reset_mobile_nav();
             store.rail_view.set(RailView::Home);
         } else if store.right_panel.get_untracked() != RightPanel::None {
+            store.notebook.panel_editing.set(false);
             store.right_panel.set(RightPanel::None);
         } else if store.mobile_chat_open.get_untracked() {
             store.channel_notify_menu_open.set(false);
@@ -643,6 +645,7 @@ fn render_duo_outer_vertical_bar(
                     batch(|| {
                         store.workspace_menu_open.set(false);
                         store.mobile_chat_open.set(false);
+                        store.notebook.panel_editing.set(false);
                         store.right_panel.set(RightPanel::None);
                         store.rail_view.set(RailView::Home);
                         store.notebook.reset_mobile_nav();
