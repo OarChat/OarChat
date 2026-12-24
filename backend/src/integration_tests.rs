@@ -33,6 +33,32 @@ fn ws_bearer_req(
     req
 }
 
+/// Waits until PostgreSQL's cluster-wide `pg_snapshot_xmin(pg_current_snapshot())`
+/// advances strictly past `target_xid`. Required in parallel integration suites where
+/// sibling `TestDb` databases share the same PostgreSQL cluster and may momentarily
+/// hold open transactions with smaller xids that pin cluster-wide `xmin`.
+async fn wait_for_siem_xmin_past(pool: &PgPool, target_xid: i64) {
+    if target_xid <= 0 {
+        return;
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let xmin: i64 =
+            sqlx::query_scalar("SELECT pg_snapshot_xmin(pg_current_snapshot())::text::bigint")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        if xmin > target_xid {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for pg_snapshot_xmin ({xmin}) > target_xid ({target_xid})"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
 async fn seed_unverified_user_session(
     state: &crate::state::AppState,
     email: &str,
@@ -18623,6 +18649,15 @@ async fn data_exports_zero_peek_siem_and_cli_import_end_to_end_postgres() {
         .unwrap();
     assert!(created_siem.token.starts_with("oar_siem_"));
 
+    let setup_max_xid: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(tx_xid), 0) FROM audit_logs WHERE workspace_id = $1",
+    )
+    .bind(ws_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    wait_for_siem_xmin_past(&pool, setup_max_xid).await;
+
     let siem_resp = http
         .get(format!(
             "http://{addr}/v1/workspaces/{ws_id}/audit_logs/stream?after_id=0"
@@ -20972,6 +21007,17 @@ async fn audit_round2_16_security_and_consistency_regressions_postgres() {
     );
 
     // === H10: SIEM cursor is 100% gap-free under out-of-order concurrent Postgres commits ===
+    // Wait for cluster-wide pg_snapshot_xmin to advance past any setup events so
+    // parallel TestDb integration tests on the same Postgres cluster cannot pin xmin.
+    let setup_max_xid: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(tx_xid), 0) FROM audit_logs WHERE workspace_id = $1",
+    )
+    .bind(ws_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    wait_for_siem_xmin_past(&pool, setup_max_xid).await;
+
     // Prime cursor past existing setup audit events
     let (_, mut cur_h10) =
         crate::audit::list_logs_siem_stream(&pool, ws_id, Some((0, 0)), None, 500)
@@ -20991,13 +21037,13 @@ async fn audit_round2_16_security_and_consistency_regressions_postgres() {
     .unwrap();
 
     let mut tx_b = pool.begin().await.unwrap();
-    sqlx::query(
+    let b_xid: i64 = sqlx::query_scalar(
         "INSERT INTO audit_logs (workspace_id, actor_id, action, target_type, target_id, meta)
-         VALUES ($1, $2, 'siem.race.tx_b_early', 'test', 'b', '{}'::jsonb)",
+         VALUES ($1, $2, 'siem.race.tx_b_early', 'test', 'b', '{}'::jsonb) RETURNING tx_xid",
     )
     .bind(ws_id)
     .bind(alice)
-    .execute(&mut *tx_b)
+    .fetch_one(&mut *tx_b)
     .await
     .unwrap();
     tx_b.commit().await.unwrap();
@@ -21018,8 +21064,10 @@ async fn audit_round2_16_security_and_consistency_regressions_postgres() {
     );
     cur_h10 = cur_mid;
 
-    // Now commit Tx A -> next poll delivers BOTH tx_a AND tx_b with ZERO gap!
+    // Now commit Tx A -> once cluster-wide xmin passes b_xid (unrelated sibling test
+    // transactions finished), a SINGLE poll delivers BOTH tx_a AND tx_b with ZERO gap!
     tx_a.commit().await.unwrap();
+    wait_for_siem_xmin_past(&pool, b_xid).await;
     let (batch_after, cur_after) = crate::audit::list_logs_siem_stream(
         &pool,
         ws_id,
@@ -21041,14 +21089,14 @@ async fn audit_round2_16_security_and_consistency_regressions_postgres() {
     // inserts smaller bigserial id, uncommitted); Tx C inserts LARGER bigserial id and commits FIRST!
     let mut tx_c = pool.begin().await.unwrap();
     // Force Tx C to acquire its xid BEFORE Tx D starts
-    let _c_xid: i64 = sqlx::query_scalar("SELECT pg_current_xact_id()::text::bigint")
+    let c_xid: i64 = sqlx::query_scalar("SELECT pg_current_xact_id()::text::bigint")
         .fetch_one(&mut *tx_c)
         .await
         .unwrap();
     let mut tx_d = pool.begin().await.unwrap();
-    let id_d: i64 = sqlx::query_scalar(
+    let (id_d, d_xid): (i64, i64) = sqlx::query_as(
         "INSERT INTO audit_logs (workspace_id, actor_id, action, target_type, target_id, meta)
-         VALUES ($1, $2, 'siem.race.tx_d_smaller_id_late', 'test', 'd', '{}'::jsonb) RETURNING id",
+         VALUES ($1, $2, 'siem.race.tx_d_smaller_id_late', 'test', 'd', '{}'::jsonb) RETURNING id, tx_xid",
     )
     .bind(ws_id)
     .bind(alice)
@@ -21070,7 +21118,9 @@ async fn audit_round2_16_security_and_consistency_regressions_postgres() {
     );
     tx_c.commit().await.unwrap();
 
-    // Poll while Tx D is still open -> delivers Tx C (larger id, smaller xid)
+    // Poll while Tx D is still open -> wait only for unrelated older cluster xids to
+    // pass c_xid (tx_d has d_xid > c_xid, so xmin advances to d_xid > c_xid while tx_d stays open).
+    wait_for_siem_xmin_past(&pool, c_xid).await;
     let (batch_c, cur_c) = crate::audit::list_logs_siem_stream(
         &pool,
         ws_id,
@@ -21085,6 +21135,7 @@ async fn audit_round2_16_security_and_consistency_regressions_postgres() {
 
     // Now commit Tx D (smaller id, larger xid) -> next poll with cur_c MUST STILL deliver Tx D!
     tx_d.commit().await.unwrap();
+    wait_for_siem_xmin_past(&pool, d_xid).await;
     let (batch_d, _) = crate::audit::list_logs_siem_stream(
         &pool,
         ws_id,
