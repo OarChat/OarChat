@@ -52,9 +52,8 @@ const plausibleSrc =
 const umamiWebsiteId = (import.meta.env.PUBLIC_UMAMI_WEBSITE_ID ?? '').trim();
 const umamiSrc = (import.meta.env.PUBLIC_UMAMI_SRC ?? '').trim();
 const canonicalUrl = new URL(canonicalPath, siteOrigin).toString();
-const ogImageUrl = new URL(locale === 'zh' ? '/og-image-zh.png' : '/og-image.png', siteOrigin).toString();
+const ogImageUrl = new URL('/og-image.png', siteOrigin).toString();
 const localeMeta = LOCALES[locale];
-const altLocale: Locale = locale === 'en' ? 'zh' : 'en';
 const basePath = stripLocalePrefix(canonicalPath);
 const alternates = noindex ? [] : getAlternateUrls(basePath, siteOrigin);
 const copy = UI_COPY[locale];
@@ -81,10 +80,6 @@ if (!noindex && jsonLd && !Array.isArray(jsonLd) && Array.isArray((jsonLd as Rec
     };
   }
 }
-
-const isAuthRoute = /^\/(?:verify|reset|invite|oauth|magic-link|sso)\/?$/.test(basePath);
-const enSwitchHref = noindex && !isAuthRoute ? '/' : localizePath(basePath, 'en');
-const zhSwitchHref = noindex && !isAuthRoute ? '/zh/' : localizePath(basePath, 'zh');
 
 const footerTrustSeals =
   locale === 'zh'
@@ -247,7 +242,6 @@ const isCurrent = (targetBase: string) => {
     <meta property="og:type" content={ogType} />
     <meta property="og:site_name" content={SITE_NAME} />
     <meta property="og:locale" content={localeMeta.ogLocale} />
-    {!noindex && <meta property="og:locale:alternate" content={LOCALES[altLocale].ogLocale} />}
     <meta property="og:title" content={title} />
     <meta property="og:description" content={description} />
     <meta property="og:url" content={canonicalUrl} />
@@ -426,25 +420,6 @@ const isCurrent = (targetBase: string) => {
             <span class="nav-mit-tag">AGPLv3</span>
           </a>
 
-          <div class="ceramic-pill" role="navigation" aria-label="Language">
-            <a
-              href={enSwitchHref}
-              hreflang="en"
-              data-set-locale="en"
-              aria-current={locale === 'en' ? 'true' : undefined}
-            >
-              EN
-            </a>
-            <a
-              href={zhSwitchHref}
-              hreflang="zh-Hans"
-              data-set-locale="zh"
-              aria-current={locale === 'zh' ? 'true' : undefined}
-            >
-              中文
-            </a>
-          </div>
-
           <button
             type="button"
             id="theme-toggle"
@@ -579,47 +554,6 @@ const isCurrent = (targetBase: string) => {
     <main id="main-content" tabindex="-1">
       <slot />
     </main>
-
-    {
-      !noindex && (
-        <aside
-          id="locale-suggest-bar"
-          class="locale-suggest-bar"
-          role="region"
-          aria-label={locale === 'en' ? '语言切换建议' : 'Language suggestion'}
-          data-nosnippet
-          hidden
-        >
-          <span class="locale-suggest-ico" aria-hidden="true">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-              <circle cx="12" cy="12" r="9.5" />
-              <path d="M2.5 12h19" />
-              <path d="M12 2.5a14.5 14.5 0 0 1 0 19 14.5 14.5 0 0 1 0-19Z" />
-            </svg>
-          </span>
-          <span class="locale-suggest-text">
-            {locale === 'en' ? '检测到浏览器语言为中文' : 'Viewing Chinese version'}
-          </span>
-          <a
-            href={locale === 'en' ? zhSwitchHref : enSwitchHref}
-            hreflang={locale === 'en' ? 'zh-Hans' : 'en'}
-            class="locale-suggest-cta"
-            data-set-locale={locale === 'en' ? 'zh' : 'en'}
-          >
-            {locale === 'en' ? '切换至简体中文 →' : 'Switch to English →'}
-          </a>
-          <button
-            type="button"
-            id="locale-suggest-dismiss"
-            class="locale-suggest-close"
-            aria-label={locale === 'en' ? '继续浏览英文版' : 'Keep Chinese version'}
-            title={locale === 'en' ? '继续浏览英文版' : 'Keep Chinese version'}
-          >
-            ×
-          </button>
-        </aside>
-      )
-    }
 
     <footer class="site-footer">
       <div class="shell">
@@ -787,6 +721,12 @@ const isCurrent = (targetBase: string) => {
                 </a>
               </li>
               <li>
+                <a href={localizePath('/compare/pumble/', locale)}>OarChat vs Pumble</a>
+              </li>
+              <li>
+                <a href={localizePath('/compare/campfire/', locale)}>OarChat vs Campfire</a>
+              </li>
+              <li>
                 <a href={localizePath('/compare/', locale)}>{copy.footer.links.allCompare}</a>
               </li>
             </ul>
@@ -798,6 +738,21 @@ const isCurrent = (targetBase: string) => {
               <li>
                 <a href={localizePath('/guides/open-source-slack-alternatives-2026/', locale)}>
                   {copy.footer.links.buyersGuide}
+                </a>
+              </li>
+              <li>
+                <a href={localizePath('/guides/twist-alternatives-2027/', locale)}>
+                  Todoist Comms &amp; Twist Guide
+                </a>
+              </li>
+              <li>
+                <a href={localizePath('/guides/slack-guest-pricing-for-agencies/', locale)}>
+                  Agency Slack Guest Pricing
+                </a>
+              </li>
+              <li>
+                <a href={localizePath('/guides/slack-alternatives-for-nonprofits/', locale)}>
+                  Nonprofit Slack Alternatives
                 </a>
               </li>
               <li>
@@ -904,7 +859,7 @@ const isCurrent = (targetBase: string) => {
       )
     }
 
-    <script is:inline define:vars={{ isZhDoc: locale === 'zh', webAppUrl: APP_URL, webRegisterUrl: APP_REGISTER_URL, webBillingUrl: APP_BILLING_URL }}>
+    <script is:inline define:vars={{ webAppUrl: APP_URL, webRegisterUrl: APP_REGISTER_URL, webBillingUrl: APP_BILLING_URL }}>
       // Lightweight 60/120fps motion & interaction controller (zero external dependencies)
       (function () {
         var reduced =
@@ -1074,50 +1029,6 @@ const isCurrent = (targetBase: string) => {
               localStorage.setItem('oarchat-theme', next);
             } catch (_) {}
           });
-        }
-
-        // 5b. SEO-Safe Browser Language Suggestion Bar (Zero Auto-Redirect, Zero CLS, Remembers Preference)
-        document.querySelectorAll('[data-set-locale]').forEach(function (el) {
-          el.addEventListener('click', function () {
-            var targetLocale = el.getAttribute('data-set-locale');
-            if (targetLocale === 'en' || targetLocale === 'zh') {
-              try {
-                localStorage.setItem('oarchat-locale-pref', targetLocale);
-              } catch (_) {}
-            }
-          });
-        });
-
-        var localeBar = document.getElementById('locale-suggest-bar');
-        var localeDismiss = document.getElementById('locale-suggest-dismiss');
-        if (localeBar) {
-          try {
-            var savedLocalePref = localStorage.getItem('oarchat-locale-pref');
-            var ua = (navigator.userAgent || '').toLowerCase();
-            var isAutomated = /bot|crawl|spider|slurp|lighthouse|pagespeed|googleother|bingpreview|duckduck|yandex|baiduspider/.test(ua);
-            var primaryLang = (
-              (navigator.languages && navigator.languages[0]) ||
-              navigator.language ||
-              ''
-            ).toLowerCase();
-            var browserIsZh = primaryLang.indexOf('zh') === 0;
-            var shouldSuggest = !savedLocalePref && !isAutomated && (
-              (!isZhDoc && browserIsZh) ||
-              (isZhDoc && primaryLang.length > 0 && !browserIsZh)
-            );
-            if (shouldSuggest) {
-              localeBar.hidden = false;
-            }
-          } catch (_) {}
-
-          if (localeDismiss) {
-            localeDismiss.addEventListener('click', function () {
-              localeBar.hidden = true;
-              try {
-                localStorage.setItem('oarchat-locale-pref', isZhDoc ? 'zh' : 'en');
-              } catch (_) {}
-            });
-          }
         }
 
         // 6. Accessible overlay mobile navigation drawer with backdrop & scroll lock

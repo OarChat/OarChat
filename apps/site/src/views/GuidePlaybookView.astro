@@ -1,0 +1,243 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+import CopyCodeBlock from '../components/CopyCodeBlock.astro';
+import QuietIllustration from '../components/QuietIllustration.astro';
+import { GUIDE_PLAYBOOKS, type GuidePlaybookSlug } from '../data/guidePlaybooks';
+import { UI_COPY } from '../lib/i18n';
+import {
+  buildBreadcrumbNode,
+  buildCoreGraph,
+  buildFaqNode,
+  buildTechArticleNode,
+  wrapJsonLdGraph,
+} from '../lib/seo';
+import { SITE_LAST_MODIFIED, SITE_URL, appRegisterUrl, localizePath, type Locale } from '../lib/site';
+
+interface Props {
+  locale: Locale;
+  slug: GuidePlaybookSlug;
+}
+
+const { locale, slug } = Astro.props;
+const data = GUIDE_PLAYBOOKS[slug];
+const copy = UI_COPY[locale];
+const origin = Astro.site?.origin ?? SITE_URL;
+const canonicalPath = localizePath(`/guides/${slug}/`, locale);
+const canonicalUrl = new URL(canonicalPath, origin).toString();
+const markdownPath = `/guides/${slug}.md`;
+
+const jsonLd = wrapJsonLdGraph([
+  ...buildCoreGraph(locale, origin),
+  buildTechArticleNode({
+    headline: data.title,
+    description: data.description,
+    url: canonicalUrl,
+    locale,
+    origin,
+  }),
+  buildBreadcrumbNode([
+    { name: copy.common.home, url: new URL(localizePath('/', locale), origin).toString() },
+    { name: 'Guides', url: new URL(localizePath('/guides/open-source-slack-alternatives-2026/', locale), origin).toString() },
+    { name: data.breadcrumbLabel, url: canonicalUrl },
+  ]),
+  buildFaqNode(data.faqs, locale),
+]);
+---
+
+<BaseLayout
+  title={data.title}
+  description={data.description}
+  locale={locale}
+  canonicalPath={canonicalPath}
+  ogType="article"
+  markdownPath={markdownPath}
+  jsonLd={jsonLd}
+>
+  <article>
+    <section class="page-hero">
+      <div class="shell">
+        <nav aria-label="Breadcrumb" style="font-size: 12.5px; color: var(--ink-3); margin-bottom: 18px;">
+          <a href={localizePath('/', locale)}>{copy.common.home}</a> /
+          <a href={localizePath('/guides/open-source-slack-alternatives-2026/', locale)}>Guides</a> /
+          <span style="color: var(--ink);">{data.breadcrumbLabel}</span>
+        </nav>
+
+        <div class="section-kicker hero-enter hero-enter-1">
+          {data.eyebrow} · <span class="mono" style="opacity: 0.78;">Last verified {SITE_LAST_MODIFIED}</span>
+        </div>
+        <h1 class="page-title hero-enter hero-enter-2" style="text-wrap: balance;">{data.h1}</h1>
+
+        <div class="compare-hero-split hero-enter hero-enter-3" style="margin-top: 24px;">
+          <aside class="verdict-box" aria-label={copy.common.verdict}>
+            <div class="verdict-label">{copy.common.verdict}</div>
+            <p style="margin: 0; font-size: 14.8px; color: var(--ink-2); line-height: 1.72;">{data.verdict}</p>
+          </aside>
+          <div class="viz-card editorial-art-card">
+            <QuietIllustration variant={data.illustrationVariant} locale={locale} />
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="band-ruled">
+      <div class="shell" data-reveal>
+        <div
+          class="hairline-grid"
+          style="grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));"
+        >
+          {
+            data.highlights.map((h) => (
+              <div class="hairline-cell" data-spotlight>
+                <div class="mono" style="font-size: 10.5px; font-weight: 600; color: var(--accent); letter-spacing: 0.05em; margin-bottom: 10px;">
+                  {h.tag}
+                </div>
+                <h2 style="margin: 0 0 10px; font-size: 17px; font-weight: 620; letter-spacing: -0.02em; line-height: 1.35;">
+                  {h.title}
+                </h2>
+                <p style="margin: 0; font-size: 14px; color: var(--ink-2); line-height: 1.66;">
+                  {h.body}
+                </p>
+              </div>
+            ))
+          }
+        </div>
+      </div>
+    </section>
+
+    {
+      data.tables.map((tbl) => (
+        <section class="band-ruled">
+          <div class="shell" data-reveal>
+            <div class="section-kicker">{tbl.kicker}</div>
+            <h2 class="section-heading" style="margin-bottom: 12px;">{tbl.heading}</h2>
+            <p style="margin: 0 0 22px; max-width: 740px; font-size: 14.5px; color: var(--ink-2); line-height: 1.66;">
+              {tbl.intro}
+            </p>
+            <div class="table-wrap">
+              <table class="spec-table">
+                <thead>
+                  <tr>
+                    {tbl.headers.map((h) => <th>{h}</th>)}
+                  </tr>
+                </thead>
+                <tbody>
+                  {tbl.rows.map((r) => (
+                    <tr>
+                      {r.cells.map((c, idx) => (
+                        <td class={r.highlight ? 'col-oarchat' : ''}>
+                          {idx === 0 ? <strong>{c}</strong> : c}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+      ))
+    }
+
+    <section class="band-ruled">
+      <div class="shell" data-reveal>
+        <div
+          class="hairline-grid"
+          style="grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr));"
+        >
+          {
+            data.sections.map((sec) => (
+              <div class="hairline-cell" data-spotlight>
+                <div class="mono" style="font-size: 10.5px; font-weight: 600; color: var(--accent); letter-spacing: 0.05em; margin-bottom: 8px;">
+                  {sec.kicker}
+                </div>
+                <h2 style="margin: 0 0 10px; font-size: 18px; letter-spacing: -0.02em; line-height: 1.32;">
+                  {sec.heading}
+                </h2>
+                <p style="margin: 0; font-size: 14px; color: var(--ink-2); line-height: 1.66;">
+                  {sec.body}
+                </p>
+                <ul style="margin: 12px 0 0; padding-left: 18px; display: grid; gap: 7px; font-size: 13.6px; color: var(--ink-2); line-height: 1.58;">
+                  {sec.bullets.map((b) => <li>{b}</li>)}
+                </ul>
+              </div>
+            ))
+          }
+        </div>
+
+        {
+          data.codeSnippet && data.codeTitle && (
+            <div style="margin-top: 32px;">
+              <CopyCodeBlock
+                code={data.codeSnippet}
+                label={data.codeTitle}
+                copyLabel={copy.common.copyCommand}
+                copiedLabel={copy.common.copied}
+              />
+            </div>
+          )
+        }
+      </div>
+    </section>
+
+    <section class="band-ruled">
+      <div class="shell" data-reveal>
+        <div class="section-kicker">Related Guides &amp; Benchmarks</div>
+        <div
+          class="hairline-grid"
+          style="grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr)); margin-top: 14px;"
+        >
+          {
+            data.relatedLinks.map((lnk) => (
+              <a href={localizePath(lnk.href, locale)} class="hairline-cell" data-spotlight style="text-decoration: none; display: block;">
+                <div style="font-size: 15px; font-weight: 620; color: var(--ink); margin-bottom: 6px;">
+                  {lnk.label} →
+                </div>
+                <div style="font-size: 13.5px; color: var(--ink-2); line-height: 1.55;">
+                  {lnk.note}
+                </div>
+              </a>
+            ))
+          }
+        </div>
+      </div>
+    </section>
+
+    <section class="band-ruled">
+      <div class="shell">
+        <div class="faq-centered" data-reveal>
+          <div class="faq-centered-head">
+            <div class="section-kicker" style="justify-content: center;">FAQ</div>
+            <h2 class="section-heading" style="margin-bottom: 0;">Frequently Asked Questions</h2>
+          </div>
+          <div class="faq-list">
+            {
+              data.faqs.map((item, i) => (
+                <details class="faq-item" open={i === 0}>
+                  <summary>{item.question}</summary>
+                  <p class="faq-answer">{item.answer}</p>
+                </details>
+              ))
+            }
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="band-ruled cta-band">
+      <div class="shell" data-reveal>
+        <h2 class="section-heading" style="margin-bottom: 10px;">{data.ctaHeading}</h2>
+        <p style="margin: 0 auto; max-width: 620px; font-size: 15px; color: var(--ink-2); line-height: 1.65;">
+          {data.ctaBody}
+        </p>
+        <div style="display: flex; justify-content: center; gap: 10px; flex-wrap: wrap; margin-top: 22px;">
+          <a href={appRegisterUrl('free')} class="btn btn-primary" data-track-web-app={`guide-${slug}-free`}>
+            <span>Start Cloud Free ($0)</span>
+            <span class="btn-arrow" aria-hidden="true">→</span>
+          </a>
+          <a href={localizePath('/pricing/', locale)} class="btn">Compare All 4 Tiers</a>
+          <a href={localizePath('/docs/', locale)} class="btn btn-ghost">Self-Host Free (AGPLv3)</a>
+        </div>
+      </div>
+    </section>
+  </article>
+</BaseLayout>

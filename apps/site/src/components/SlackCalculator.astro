@@ -552,7 +552,6 @@ const copy = isZh
 <script
   is:inline
   define:vars={{
-    isZh,
     cloudTeamLabel: copy.oarchatCloudTeam,
     cloudBizLabel: copy.oarchatCloudBiz,
   }}
@@ -609,15 +608,15 @@ const copy = isZh
       var saveYear = Math.max(0, compYear - oarCloudYear);
       var pct = compYear > 0 ? Math.max(0, Math.round((saveYear / compYear) * 100)) : 0;
 
-      if (usersOut) usersOut.textContent = String(users) + (isZh ? ' 人' : '');
+      if (usersOut) usersOut.textContent = String(users);
       if (ssoAlert) ssoAlert.hidden = !ssoTaxTriggered;
       if (cloudLabelEl) cloudLabelEl.textContent = needSso ? cloudBizLabel : cloudTeamLabel;
-      if (compYrEl) compYrEl.textContent = fmt(compYear) + (isZh ? ' / 年' : ' / yr');
-      if (cloudYrEl) cloudYrEl.textContent = fmt(oarCloudYear) + (isZh ? ' / 年' : ' / yr');
-      if (shYrEl) shYrEl.textContent = fmt(shTotalYear) + (isZh ? ' / 年' : ' / yr');
+      if (compYrEl) compYrEl.textContent = fmt(compYear) + ' / yr';
+      if (cloudYrEl) cloudYrEl.textContent = fmt(oarCloudYear) + ' / yr';
+      if (shYrEl) shYrEl.textContent = fmt(shTotalYear) + ' / yr';
       if (saveYrEl) saveYrEl.textContent = fmt(saveYear);
       if (save3YrEl) save3YrEl.textContent = fmt(saveYear * 3);
-      if (pctEl) pctEl.textContent = pct + '% ' + (isZh ? '立省' : 'saved');
+      if (pctEl) pctEl.textContent = pct + '% saved';
 
       var maxVal = Math.max(compYear, oarCloudYear, shTotalYear, 1);
       if (barComp) barComp.style.width = Math.max(4, (compYear / maxVal) * 100).toFixed(1) + '%';

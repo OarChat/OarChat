@@ -144,6 +144,46 @@ const SPECS: Record<ComparisonSlug, Record<Locale, MeterSpec>> = {
       ],
     },
   },
+  pumble: {
+    en: {
+      badge: 'AGPLv3 OPEN SOURCE · $0/SEAT',
+      headline: 'Visual Snapshot: OarChat vs Pumble',
+      bars: [
+        { label: 'Desktop Idle RAM', oarVal: '55 MB', compVal: '520 MB', oarPct: 11, compPct: 100 },
+        { label: '100-Seat SAML SSO / Yr', oarVal: '$0 / $948', compVal: '$8,388+', oarPct: 11, compPct: 100 },
+        { label: 'Self-Hosting Freedom', oarVal: '$0 AGPLv3', compVal: 'Closed SaaS', oarPct: 100, compPct: 10 },
+      ],
+    },
+    zh: {
+      badge: 'AGPLv3 开源 · 一口价',
+      headline: 'OarChat vs Pumble',
+      bars: [
+        { label: '桌面待机内存', oarVal: '55 MB', compVal: '520 MB', oarPct: 11, compPct: 100 },
+        { label: '100 人 SSO 年费', oarVal: '$0 / $948', compVal: '$8,388+', oarPct: 11, compPct: 100 },
+        { label: '开源自托管', oarVal: '$0 AGPLv3', compVal: '闭源 SaaS', oarPct: 100, compPct: 10 },
+      ],
+    },
+  },
+  campfire: {
+    en: {
+      badge: '$0 AGPLv3 · THREADS & NATIVE',
+      headline: 'Visual Snapshot: OarChat vs Campfire',
+      bars: [
+        { label: 'Self-Hosted License', oarVal: '$0 AGPLv3', compVal: '$299 ONCE', oarPct: 5, compPct: 100 },
+        { label: 'Native Pure Rust Clients', oarVal: '6 Platforms', compVal: 'Web / PWA', oarPct: 100, compPct: 22 },
+        { label: 'Threads, SSO & 6 Importers', oarVal: 'Included', compVal: 'Omitted', oarPct: 100, compPct: 12 },
+      ],
+    },
+    zh: {
+      badge: '$0 AGPLv3 · 线程与六端原生',
+      headline: 'OarChat vs Campfire',
+      bars: [
+        { label: '自建授权', oarVal: '$0 AGPLv3', compVal: '$299 买断', oarPct: 5, compPct: 100 },
+        { label: '纯 Rust 原生端', oarVal: '六端原生', compVal: 'Web/PWA', oarPct: 100, compPct: 22 },
+        { label: '话题串与 SSO', oarVal: '全配齐', compVal: '缺失', oarPct: 100, compPct: 12 },
+      ],
+    },
+  },
 };
 
 const spec = SPECS[slug][locale];

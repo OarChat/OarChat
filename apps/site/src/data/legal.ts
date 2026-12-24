@@ -46,7 +46,7 @@ export const LEGAL_DOCS: Record<LegalSlug, Record<Locale, LegalDocData>> = {
         'OarChat never sells your data, never shows ads, never trains AI models on your messages, and architecturally prevents our support staff from reading private DMs or drafts (Zero-Peek Admin Console). When you self-host under AGPLv3, 100% of your workspace content stays on your own server.',
       summaryPoints: [
         { label: 'Message & File Ownership', value: '100% owned by your workspace; 1-click ZIP export anytime' },
-        { label: 'AI Training & Ad Tracking', value: 'Never — zero ad trackers, zero third-party ad SDKs' },
+        { label: 'AI Training & Ad Tracking', value: 'Never (zero ad trackers, zero third-party ad SDKs)' },
         { label: 'Official Cloud Hosting', value: 'Germany / EU hosting + Cloudflare R2 EU storage' },
         { label: 'Privacy Contact', value: SUPPORT_EMAIL },
       ],
@@ -117,9 +117,9 @@ export const LEGAL_DOCS: Record<LegalSlug, Record<Locale, LegalDocData>> = {
             'We enforce privacy in architecture, not merely in policy:',
           ],
           bullets: [
-            'Zero-Peek Ops Console: Our isolated operations backend manages workspace lifecycle, billing, Sponsored Cloud status, and health metrics only. It has no endpoint and no database capability to read private direct messages, private channels, or unsent drafts.',
+            'Zero-Peek Ops Console & Export Consent: Our isolated operations backend manages workspace lifecycle, billing, Sponsored Cloud status, and health metrics only. It has no endpoint and no database capability to read private direct messages, private channels, or unsent drafts. Workspace ZIP exports cover public and workspace-owned channels, and include DMs only when every participant grants explicit unanimous export_dm_consent.',
             'Zero AI Training: We never use customer messages, files, code snippets, or workspace metadata to train, fine-tune, or evaluate third-party or in-house AI models.',
-            'Zero Ads & Zero Data Brokering: OarChat is funded exclusively by transparent flat-rate Official Cloud subscriptions, optional Cloud storage packs, optional Self-Hosted push relay packs, and enterprise exemptions—never by advertising or selling user profiles.',
+            'Zero Ads & Zero Data Brokering: OarChat is funded exclusively by transparent flat-rate Official Cloud subscriptions, optional Cloud storage packs, optional Self-Hosted push relay packs, and enterprise exemptions, never by advertising or selling user profiles.',
           ],
         },
         {
@@ -134,7 +134,7 @@ export const LEGAL_DOCS: Record<LegalSlug, Record<Locale, LegalDocData>> = {
           id: 'your-rights',
           heading: '6. Your Privacy Rights & Account Deletion',
           paragraphs: [
-            'Under the EU GDPR, UK GDPR, Swiss FADP, and CCPA/CPRA, you have the right to access, rectify, export, restrict, object to, or erase your personal data. Workspace Owners can trigger a 1-click Slack-compatible full workspace export or delete a workspace at any time—including on Cloud Free.',
+            'Under the EU GDPR, UK GDPR, Swiss FADP, and CCPA/CPRA, you have the right to access, rectify, export, restrict, object to, or erase your personal data. Workspace Owners can trigger a 1-click Slack-compatible ZIP export (covering public & workspace channels plus DMs with unanimous participant consent under Zero-Peek privacy) or delete a workspace at any time, including on Cloud Free.',
             `Individual users can delete their account directly inside OarChat client Settings → Account → Delete Account, or by emailing ${SUPPORT_EMAIL}. We verify and complete deletion requests within 30 days (with encrypted backup rotation completing within 35 days).`,
           ],
         },
@@ -152,11 +152,11 @@ export const LEGAL_DOCS: Record<LegalSlug, Record<Locale, LegalDocData>> = {
         {
           question: 'Does OarChat train AI models on our team messages or files?',
           answer:
-            'No. OarChat never uses customer messages, threads, drafts, or attachments to train or fine-tune any AI model—ever.',
+            'No. OarChat never uses customer messages, threads, drafts, or attachments to train or fine-tune any AI model.',
         },
         {
           question: 'How do I permanently delete my OarChat account or workspace?',
-          answer: `You can delete your account directly in the OarChat app under Settings → Account → Delete Account, or email ${SUPPORT_EMAIL}. Workspace Owners can also export a complete Slack-compatible ZIP archive in 1 click and permanently erase the workspace; active data is deleted immediately and encrypted backups expire within 35 days.`,
+          answer: `You can delete your account directly in the OarChat app under Settings → Account → Delete Account, or email ${SUPPORT_EMAIL}. Workspace Owners can also export a Slack-compatible ZIP archive (public & workspace channels plus DMs with unanimous participant consent) in 1 click and permanently erase the workspace; active data is deleted immediately and encrypted backups expire within 35 days.`,
         },
         {
           question: 'What data does an AGPLv3 self-hosted instance send to OarChat?',
@@ -321,8 +321,8 @@ export const LEGAL_DOCS: Record<LegalSlug, Record<Locale, LegalDocData>> = {
           ],
           bullets: [
             'Self-Hosted (AGPL-3.0-only · $0 Forever): OarChat is open source under GNU AGPL-3.0-only (LICENSE). Any team of any size may self-host on their own server at $0 forever with unlimited members and history, subject to AGPLv3 source-sharing obligations for modified network deployments.',
-            'Optional Self-Hosted Mobile Push Relay Pack ($9/mo or $90/yr): Self-hosted servers receive 1,500 free monthly official ID-Only mobile push relay alerts (UTC reset). Teams needing high-volume push without managing Apple/Google certificates may optionally subscribe to the $9/mo Push Relay Pack (500,000 alerts/mo; 14-day grace period, smooth fallback to 1,500/mo free quota—we never lock or delete your self-hosted data).',
-            'Commercial Exemption / OEM / Custom Enterprise SLA: Organizations whose internal legal policies restrict AGPLv3—or vendors embedding OarChat in commercial appliances—may request a tailored Commercial Exemption / OEM agreement via ' +
+            'Optional Self-Hosted Mobile Push Relay Pack ($9/mo or $90/yr): Self-hosted servers receive 1,500 free monthly official ID-Only mobile push relay alerts (UTC reset). Teams needing high-volume push without managing Apple/Google certificates may optionally subscribe to the $9/mo Push Relay Pack (500,000 alerts/mo; 14-day grace period, smooth fallback to 1,500/mo free quota without locking or deleting self-hosted data).',
+            'Commercial Exemption / OEM / Custom Enterprise SLA: Organizations whose internal legal policies restrict AGPLv3, or vendors embedding OarChat in commercial appliances, may request a tailored Commercial Exemption / OEM agreement via ' +
               SUPPORT_EMAIL +
               '.',
           ],
@@ -331,12 +331,12 @@ export const LEGAL_DOCS: Record<LegalSlug, Record<Locale, LegalDocData>> = {
           id: 'pricing-taxes',
           heading: '2. 4-Tier Flat Pricing, Net USD & Indirect Taxes (VAT / GST)',
           paragraphs: [
-            'OarChat charges flat rates per Official Cloud workspace—never per user seat. Adding employees, contractors, or external guests does not increase your subscription price.',
+            'OarChat charges flat rates per Official Cloud workspace, never per user seat. Adding employees, contractors, or external guests does not increase your subscription price.',
           ],
           bullets: [
             'Self-Hosted (AGPLv3): $0 forever (2 containers: Rust + PostgreSQL 16, free VAPID/UnifiedPush, 1,500 free/mo ID-Only push relay; optional $9/mo or $90/yr 500k/mo Push Relay Pack).',
             'Cloud Free ($0/mo Forever): Germany/EU hosting, 5 GB Cloudflare R2 EU storage (20 MB/file), unlimited members & searchable history, real-time Desktop & Web notifications, 10 webhooks, and 1-click export anytime.',
-            'Cloud Team & Cloud Business (Germany/EU + Cloudflare R2 EU): Cloud Team at $288/yr ($24/mo) or $29/mo monthly (Founding 100 lock: $199/yr or $19/mo) unlocks native iOS/Android lock-screen push, 100 GB R2 EU storage (250 MB/file), Magic Link guests, official integrations & daily backups; Cloud Business at $948/yr ($79/mo) or $99/mo monthly adds 500 GB storage (500 MB/file), SAML/OIDC SSO, SCIM, multi-channel unbranded guests, offboarding kill-switch & SIEM export. Optional storage packs: +$5/mo ($50/yr) per +100 GB, +$20/mo per +500 GB ($0 egress).',
+            'Cloud Team & Cloud Business (Germany/EU + Cloudflare R2 EU): Cloud Team at $288/yr ($24/mo) or $29/mo monthly (Founding 100 lock: $199/yr or $19/mo) adds native iOS/Android lock-screen push, 100 GB R2 EU storage (250 MB/file), Magic Link guests, official integrations & daily backups; Cloud Business at $948/yr ($79/mo) or $99/mo monthly adds 500 GB storage (500 MB/file), SAML/OIDC SSO, SCIM, multi-channel unbranded guests, offboarding kill-switch & SIEM export. Optional storage packs: +$5/mo ($50/yr) per +100 GB, +$20/mo per +500 GB ($0 egress).',
             'Net USD Prices & Automated Indirect Tax: All published USD prices are net amounts excluding Value-Added Tax (VAT), Goods and Services Tax (GST), or local sales tax. Our payment processor (Waffo) automatically calculates and collects applicable indirect tax at checkout based on your billing jurisdiction. Eligible European Union businesses providing a valid VAT ID qualify for EU B2B reverse charge (0% VAT).',
           ],
         },
@@ -347,7 +347,7 @@ export const LEGAL_DOCS: Record<LegalSlug, Record<Locale, LegalDocData>> = {
             'Cloud Free is permanently $0/mo with no credit card required and no expiry freeze. To keep EU hosting sustainable and prevent abandoned file-host abuse:',
           ],
           bullets: [
-            'Cloud Free Quotas: Unlimited members and searchable history, 5 GB Cloudflare R2 EU storage (20 MB max per file), 10 webhooks, and real-time Desktop & Web notifications. Turnkey native iOS & Android lock-screen push is reserved for Cloud Team and Cloud Business.',
+            'Cloud Free Quotas: Unlimited members and searchable history, 5 GB Cloudflare R2 EU storage (20 MB max per file), 10 webhooks, and real-time Desktop & Web notifications. Built-in native iOS & Android lock-screen push is reserved for Cloud Team and Cloud Business.',
             '180-Day Inactivity Archival Notice: Free workspaces with zero member logins for 180 consecutive days receive at least 14 days advance email notice before archival or storage cleanup. Signing in once resets the inactivity timer.',
             'Anti-Abuse Limits: Cloud Free may not be used as a public file-sharing CDN, automated spam relay, or multi-account storage farm; we enforce email verification and reasonable per-user free workspace limits.',
           ],
@@ -359,11 +359,11 @@ export const LEGAL_DOCS: Record<LegalSlug, Record<Locale, LegalDocData>> = {
             'We protect active paid teams from accidental card declines while maintaining fair refund rules:',
           ],
           bullets: [
-            '7-Day Writable Renewal Grace Period: If an automatic renewal payment fails (past due), your paid Official Cloud workspace enters a 7-day writable Grace Period and notifies Workspace Owners/Admins by email to update their payment method via Waffo. If unpaid after Day 7, paid features pause (preserving read access and 1-click full export) until payment is updated or the workspace steps back within Cloud Free limits.',
+            '7-Day Writable Renewal Grace Period: If an automatic renewal payment fails (past due), your paid Official Cloud workspace enters a 7-day writable Grace Period and notifies Workspace Owners/Admins by email to update their payment method via Waffo. If unpaid after Day 7, the workspace steps back cleanly to Cloud Free limits (preserving read access and 1-click Slack-compatible ZIP export) until payment is updated.',
             '30-Day Unconditional First-Purchase Refund: Every new first-time paid order (Cloud Team, Cloud Business, or optional Self-Hosted Push Relay Pack) is eligible for a 100% unconditional refund within 30 calendar days of initial payment by emailing ' +
               SUPPORT_EMAIL +
               '.',
-            'Effect of Full Refund or Chargeback: Upon confirmation of a full refund or payment dispute/chargeback via Waffo webhook, (a) paid Cloud entitlements revert while preserving full 1-click ZIP export access so you never lose your data, and (b) for an optional Self-Hosted Push Relay Pack, the corresponding push-relay credential is revoked cleanly back to the 1,500/mo free AGPLv3 quota.',
+            'Effect of Cancellation, Refund, or Chargeback: Voluntary cancellations and 30-day refunds revert paid Cloud entitlements cleanly to permanent Cloud Free while keeping 1-click ZIP export unlocked. Read-only account freezes apply strictly to payment chargebacks/disputes (with 1-click export still preserved so you never lose your data). For an optional Self-Hosted Push Relay Pack, cancellation or refund reverts the relay cleanly to the 1,500/mo free AGPLv3 quota.',
           ],
         },
         {
@@ -408,7 +408,7 @@ export const LEGAL_DOCS: Record<LegalSlug, Record<Locale, LegalDocData>> = {
         {
           question: 'Are listed USD prices inclusive of VAT or GST?',
           answer:
-            'No—all listed USD prices are net excluding VAT/GST. Waffo checkout automatically calculates indirect tax based on your billing jurisdiction, and EU businesses with a valid VAT ID receive 0% VAT B2B reverse charge.',
+            'No. All listed USD prices are net excluding VAT/GST. Waffo checkout automatically calculates indirect tax based on your billing jurisdiction, and EU businesses with a valid VAT ID receive 0% VAT B2B reverse charge.',
         },
       ],
     },
@@ -551,7 +551,7 @@ export const LEGAL_DOCS: Record<LegalSlug, Record<Locale, LegalDocData>> = {
           heading: '1. Roles, Subject Matter & Processing Instructions',
           paragraphs: [
             'This Data Processing Agreement ("DPA") forms an integral part of the OarChat Terms of Service for all Official Managed Cloud workspaces subject to Regulation (EU) 2016/679 (EU GDPR), UK GDPR, or Swiss FADP. Customer acts as Data Controller and OarChat acts as Data Processor.',
-            'OarChat processes Customer Personal Data strictly on documented instructions from Customer—namely to host, sync, back up, index, and export your workspace messages, profiles, and attachments—and never for independent marketing, profiling, or AI training.',
+            'OarChat processes Customer Personal Data strictly on documented instructions from Customer (to host, sync, back up, index, and export your workspace messages, profiles, and attachments), and never for independent marketing, profiling, or AI training.',
             'Note: Organizations running self-hosted AGPLv3 OarChat on their own servers do not require a hosting DPA with OarChat for workspace storage, because OarChat never receives or processes your workspace content.',
           ],
         },
@@ -610,7 +610,7 @@ export const LEGAL_DOCS: Record<LegalSlug, Record<Locale, LegalDocData>> = {
           id: 'breach-rights',
           heading: '4. Incident Notification, Data Subject Assistance & Deletion',
           paragraphs: [
-            'Personal Data Breach Notification: In the event of a confirmed personal data breach affecting Customer Data, OarChat will notify affected Workspace Owners without undue delay—and no later than 48 hours after confirmation—providing the nature of the breach, affected records, mitigation steps taken, and contact details to assist Controller notifications under GDPR Articles 33–34.',
+            'Personal Data Breach Notification: In the event of a confirmed personal data breach affecting Customer Data, OarChat will notify affected Workspace Owners without undue delay, and no later than 48 hours after confirmation, providing the nature of the breach, affected records, mitigation steps taken, and contact details to assist Controller notifications under GDPR Articles 33–34.',
             'Data Subject Requests: OarChat provides self-service account deletion, workspace export, and message deletion tools, and will promptly assist Controllers in fulfilling GDPR Chapter III requests (access, rectification, erasure, portability).',
             'Return & Deletion Upon Termination: Customers may export all workspace data in 1 click anytime (including on Cloud Free). Upon manual workspace deletion, OarChat permanently erases active database records and R2 EU object storage within 30 days (with encrypted backups expiring within 35 days). Abandoned Cloud Free workspaces with zero logins for 180 consecutive days undergo archival/cleanup only after at least 14 days advance email notice.',
           ],
@@ -760,7 +760,6 @@ export function renderLegalMarkdown(slug: LegalSlug, origin: string): string {
     `# ${doc.h1}`,
     `Effective & Updated: ${doc.effectiveDate}`,
     `Canonical URL: ${origin}/${slug}/`,
-    `Chinese Version: ${origin}/zh/${slug}/`,
     `Contact: ${SUPPORT_EMAIL}`,
     '',
     '## Summary (TL;DR)',

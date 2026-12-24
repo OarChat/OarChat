@@ -11,7 +11,7 @@ import {
   wrapJsonLdGraph,
   type FaqItem,
 } from '../lib/seo';
-import { SITE_URL, localizePath, type Locale } from '../lib/site';
+import { SITE_LAST_MODIFIED, SITE_URL, localizePath, type Locale } from '../lib/site';
 
 interface Props {
   locale: Locale;
@@ -26,14 +26,75 @@ const canonicalUrl = new URL(canonicalPath, origin).toString();
 
 const title = isZh
   ? '2026 Slack 收费拆解与成本计算器 — 一口价测算'
-  : 'Slack Pricing (2026) & Cost Calculator — Escape Seat Taxes';
+  : 'Slack Pricing (2026) & Cost Calculator — Seat & SSO Tax';
 const description = isZh
   ? '2026 Slack 全档位真实价格与 SSO 税拆解：输入人数实时测算从 Slack 免费 90 天限制/按人数年费切换到无限成员 OarChat 每年能省多少钱。'
-  : 'How much does Slack cost in 2026? Compare Free (90-day limit), Slack Pro pricing ($7.25–$8.75) & Business+ SSO tax vs flat OarChat.';
+  : 'Slack pricing in 2026: compare Free (90-day hide, 1-yr delete), Slack Pro ($7.25–$8.75) & Business+ ($15/seat SSO) for 5–100 users vs flat OarChat.';
 
 const verdict = isZh
-  ? '2026 年 Slack 真实收费拆解：免费版仅显示最近 90 天聊天与文件；Slack Pro 按人数收 $7.25/人/月（年付）或 $8.75/人/月（月付）且不含 SAML 单点登录；只要开启 Okta / Google / 微软 SAML SSO，就必须全员升级 $12.50–$15/人/月 的 Business+。对比之下，OarChat 永不按人数收费（开源自托管 AGPLv3 $0、Cloud Free 5 GB $0 永久免费、Cloud Team $288/年、Cloud Business $948/年含全员 SSO/SCIM），30–100 人团队每年通常立省 88%–96%。'
-  : 'Slack 2026 pricing summary: Slack Free hides messages and files older than 90 days. Slack Pro pricing starts at $7.25/user/mo billed annually ($8.75 monthly) and excludes SAML SSO. Requiring Okta, Google, or Microsoft SAML SSO forces every seat onto Business+ at $12.50–$15/user/mo ($7,500–$18,000/yr for 50–100 people). OarChat charges $0/seat: $0 AGPLv3 Self-Hosted, permanent $0 Cloud Free (5 GB), $288/yr Cloud Team, or $948/yr Cloud Business with unlimited SSO/SCIM.';
+  ? '2026 年 Slack 真实收费拆解：免费版 90 天后隐藏历史、满 1 年永久删除；Slack Pro 按人数收 $7.25/人/月（年付）或 $8.75/人/月（月付）且不含 SAML 单点登录；只要开启 Okta / Google / 微软 SAML SSO，就必须全员升级 $12.50–$15/人/月 的 Business+。对比之下，OarChat 永不按人数收费（开源自托管 AGPLv3 $0、Cloud Free 5 GB $0 永久免费、Cloud Team $288/年、Cloud Business $948/年含全员 SSO/SCIM），30–100 人团队每年通常立省 88%–96%。'
+  : 'Slack 2026 pricing per user: Slack Free hides history at 90 days and permanently deletes messages & files after 1 year. Slack Pro pricing is $7.25/user/mo annually ($8.75 monthly) without SAML SSO. Slack Business+ pricing jumped to $15/user/mo monthly ($12.50 annual) with bundled add-ons and a mandatory company-wide upgrade for SAML SSO, costing $7,500–$18,000/yr for 50–100 seats. OarChat charges $0/seat: $0 AGPLv3 Self-Hosted, permanent $0 Cloud Free (5 GB), $288/yr Cloud Team, or $948/yr Cloud Business with unlimited SSO/SCIM.';
+
+const seatScaleRows = [
+  {
+    seats: '5 users',
+    slackPro: '$435 – $525/yr',
+    slackBiz: '$750 – $900/yr',
+    oarTeam: '$0 Free or $288/yr',
+    oarBiz: '$948/yr',
+    oarSelf: '$0 + VPS',
+  },
+  {
+    seats: '10 users',
+    slackPro: '$870 – $1,050/yr',
+    slackBiz: '$1,500 – $1,800/yr',
+    oarTeam: '$288/yr ($199 lock)',
+    oarBiz: '$948/yr',
+    oarSelf: '$0 + VPS',
+  },
+  {
+    seats: '25 users',
+    slackPro: '$2,175 – $2,625/yr',
+    slackBiz: '$3,750 – $4,500/yr',
+    oarTeam: '$288/yr ($199 lock)',
+    oarBiz: '$948/yr',
+    oarSelf: '$0 + VPS',
+  },
+  {
+    seats: '50 users',
+    slackPro: '$4,350 – $5,250/yr',
+    slackBiz: '$7,500 – $9,000/yr',
+    oarTeam: '$288/yr (save 93%–95%)',
+    oarBiz: '$948/yr (save 87%–89%)',
+    oarSelf: '$0 + VPS (~$240/yr)',
+  },
+  {
+    seats: '100 users',
+    slackPro: '$8,700 – $10,500/yr',
+    slackBiz: '$15,000 – $18,000/yr',
+    oarTeam: '$288/yr (save 97%)',
+    oarBiz: '$948/yr (save 94%–95%)',
+    oarSelf: '$0 + VPS (~$240/yr)',
+  },
+];
+
+const paaExplainers = [
+  {
+    kicker: 'SLACK PRICING ANALYSIS',
+    heading: 'Why is Slack so expensive in 2026?',
+    body: 'Slack’s per-seat model compounds four hidden multipliers as teams grow: (1) Free hides messages at 90 days and permanently deletes them after 1 year, pushing small teams onto paid tiers early; (2) multi-channel guests (agencies, freelancers, clients) bill as full seats; (3) Business+ rose to $15/user/mo monthly ($12.50 annual) with bundled add-ons teams cannot opt out of; and (4) basic SAML SSO forces a 100% workspace upgrade.',
+  },
+  {
+    kicker: 'PRO VS BUSINESS+',
+    heading: 'What are the differences between Slack Pro and Business Plus?',
+    body: 'Slack Pro ($7.25 annual / $8.75 monthly per user) gives you unlimited history, huddles, and unlimited apps, but excludes SAML 2.0 SSO, SCIM provisioning, 99.99% uptime SLA, and compliance exports. Slack Business+ ($12.50 annual / $15 monthly per user) adds SAML SSO and corporate exports across every active seat. OarChat splits infrastructure cleanly without per-seat math: $288/yr Cloud Team (unlimited seats, 100 GB EU R2, native mobile push) and $948/yr Cloud Business (500 GB, unlimited SAML/OIDC SSO & SCIM).',
+  },
+  {
+    kicker: 'MONTHLY BUSINESS BUDGET',
+    heading: 'How much does Slack cost per month for a business?',
+    body: 'Multiply your total active employees plus multi-channel guests by $7.25–$8.75/mo (Pro) or $12.50–$15/mo (Business+). A 25-person studio pays $181–$375/mo ($2,175–$4,500/yr); a 50-person company pays $363–$750/mo ($4,350–$9,000/yr); a 100-person company pays $725–$1,500/mo ($8,700–$18,000/yr). On OarChat, those exact same teams pay $24/mo billed annually ($288/yr) for Cloud Team, $79/mo ($948/yr) for Cloud Business, or $0/mo software cost on AGPLv3 self-hosting.',
+  },
+];
 
 const slackTiers = isZh
   ? [
@@ -71,23 +132,23 @@ const slackTiers = isZh
       {
         tier: 'Slack Free',
         perSeat: '$0',
-        cost50: '$0 (90-day cutoff)',
-        cost100: '$0 (90-day cutoff)',
-        catch: 'Messages and files older than 90 days are hidden from search; capped integrations; no SAML SSO.',
+        cost50: '$0 (90d hide / 1yr delete)',
+        cost100: '$0 (90d hide / 1yr delete)',
+        catch: 'History older than 90 days hidden from search and permanently deleted after 1 year; 10-app cap; no SAML SSO.',
       },
       {
         tier: 'Slack Pro',
         perSeat: '$7.25 annual / $8.75 monthly',
         cost50: '$4,350 – $5,250 / yr',
         cost100: '$8,700 – $10,500 / yr',
-        catch: 'No SAML SSO; multi-channel external guests count as paid seats; bill scales with every hire.',
+        catch: 'No SAML SSO; multi-channel external guests count as full paid seats; bill scales with every hire.',
       },
       {
         tier: 'Slack Business+ (SSO)',
         perSeat: '$12.50 annual / $15.00 monthly',
         cost50: '$7,500 – $9,000 / yr',
         cost100: '$15,000 – $18,000 / yr',
-        catch: 'Mandatory upgrade across the entire company just to enable Okta/Entra/Google SAML SSO (“SSO Tax”).',
+        catch: 'Bundled $15/mo rate hike + mandatory company-wide upgrade just to enable Okta/Entra/Google SAML SSO (“SSO Tax”).',
       },
       {
         tier: 'OarChat Cloud Team / Business',
@@ -141,12 +202,12 @@ const calcFaqs: FaqItem[] = isZh
       {
         question: 'What is the “Slack SSO Tax” and how much does it cost a 100-person team?',
         answer:
-          'Slack Pro ($7.25–$8.75/user/mo) excludes SAML SSO. Requiring Okta, Entra ID, or Google SAML forces your entire workspace onto Slack Business+ at $12.50–$15/user/mo—up to $18,000/year for 100 people. OarChat includes SAML 2.0 / OIDC SSO & SCIM for unlimited seats at a flat $948/yr on Cloud Business with zero per-seat markup.',
+          'Slack Pro ($7.25–$8.75/user/mo) excludes SAML SSO. Requiring Okta, Entra ID, or Google SAML forces your entire workspace onto Slack Business+ at $12.50–$15/user/mo, which reaches $18,000/year for 100 people. OarChat includes SAML 2.0 / OIDC SSO & SCIM for unlimited seats at a flat $948/yr on Cloud Business with zero per-seat markup.',
       },
       {
         question: 'Can we invite clients, agencies, and freelancers to OarChat without paying per person?',
         answer:
-          'Yes. Cloud Team includes unlimited single-channel Magic Link external guests and Cloud Business includes unlimited multi-channel guests with an unbranded portal—your flat fee never scales with team size.',
+          'Yes. Cloud Team includes unlimited single-channel Magic Link external guests and Cloud Business includes unlimited multi-channel guests with an unbranded portal. Your flat fee never scales with team size.',
       },
       {
         question: 'What is the real infrastructure cost to self-host OarChat under AGPLv3?',
@@ -183,7 +244,7 @@ const jsonLd = wrapJsonLdGraph([
   <section class="page-hero">
     <div class="shell">
       <div class="section-kicker hero-enter hero-enter-1">
-        {isZh ? '2026 Slack 真实定价拆解 · 免费成本计算器' : '2026 Slack Pricing Breakdown · Free Cost Calculator'}
+        {isZh ? '2026 Slack 真实定价拆解 · 免费成本计算器' : '2026 Slack Pricing Breakdown · Free Cost Calculator'} · <span class="mono" style="opacity: 0.78;">Last verified {SITE_LAST_MODIFIED}</span>
       </div>
       <h1 class="page-title hero-enter hero-enter-2" style="text-wrap: balance;">
         {isZh ? (
@@ -239,7 +300,7 @@ const jsonLd = wrapJsonLdGraph([
         {
           isZh
             ? '下面直接列出 50 人与 100 人团队在 Slack 各档位的年度实际支出（含月付/年付区间）以及最容易踩坑的隐藏限制。'
-            : 'Real annual totals for 50-person and 100-person teams across Slack’s 2026 tiers—alongside the exact limits (90-day cutoff, guest billing, SSO tax) that trigger surprise renewals.'
+            : 'Real annual totals for 50-person and 100-person teams across Slack’s 2026 tiers, alongside the exact limits (90-day cutoff, guest billing, SSO tax) that trigger surprise renewals.'
         }
       </p>
 
@@ -268,6 +329,68 @@ const jsonLd = wrapJsonLdGraph([
             }
           </tbody>
         </table>
+      </div>
+
+      <!-- 5 / 10 / 25 / 50 / 100-Seat Exact Annual Cost Matrix -->
+      <div style="margin-top: 40px;">
+        <div class="section-kicker">BY TEAM SIZE · 5 TO 100 SEATS</div>
+        <h2 class="section-heading" style="margin-bottom: 12px;">
+          Slack annual cost by team size (5, 10, 25, 50 &amp; 100 users)
+        </h2>
+        <p style="margin: 0 0 20px; max-width: 680px; font-size: 14.5px; color: var(--ink-2); line-height: 1.65;">
+          Compare annual bills across common startup and SMB headcounts, showing annual vs monthly Slack ranges against flat OarChat tiers (net USD excl. VAT/GST).
+        </p>
+
+        <div class="table-wrap">
+          <table class="spec-table">
+            <thead>
+              <tr>
+                <th>Team Size</th>
+                <th>Slack Pro / Yr</th>
+                <th>Slack Business+ (SSO) / Yr</th>
+                <th>OarChat Cloud Team</th>
+                <th>OarChat Cloud Business (SSO)</th>
+                <th>OarChat Self-Hosted (AGPLv3)</th>
+              </tr>
+            </thead>
+            <tbody>
+              {
+                seatScaleRows.map((r) => (
+                  <tr>
+                    <td><strong>{r.seats}</strong></td>
+                    <td class="tabular">{r.slackPro}</td>
+                    <td class="tabular">{r.slackBiz}</td>
+                    <td class="tabular col-oarchat"><strong>{r.oarTeam}</strong></td>
+                    <td class="tabular col-oarchat">{r.oarBiz}</td>
+                    <td class="tabular col-oarchat">{r.oarSelf}</td>
+                  </tr>
+                ))
+              }
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Real Google PAA Direct-Answer Blocks -->
+      <div
+        class="hairline-grid"
+        style="grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr)); margin-top: 32px;"
+      >
+        {
+          paaExplainers.map((item) => (
+            <div class="hairline-cell" data-spotlight>
+              <div class="mono" style="font-size: 10.5px; font-weight: 600; color: var(--accent); letter-spacing: 0.05em; margin-bottom: 8px;">
+                {item.kicker}
+              </div>
+              <h2 style="margin: 0 0 10px; font-size: 17.5px; letter-spacing: -0.02em; line-height: 1.32;">
+                {item.heading}
+              </h2>
+              <p style="margin: 0; font-size: 13.8px; color: var(--ink-2); line-height: 1.65;">
+                {item.body}
+              </p>
+            </div>
+          ))
+        }
       </div>
     </div>
   </section>

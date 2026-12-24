@@ -249,11 +249,11 @@ pub fn verify_seo(dist_dir: &Path) -> Result<()> {
         }
     }
     if let Ok(sm) = fs::read_to_string(dist_dir.join("sitemap.xml")) {
-        if !sm.contains(r#"xmlns:xhtml="http://www.w3.org/1999/xhtml""#) {
-            errors.push("sitemap.xml missing xmlns:xhtml multilingual namespace".into());
+        if sm.contains("/zh/") || sm.contains(r#"hreflang="zh-Hans""#) {
+            errors.push("sitemap.xml must be pure English-only without /zh/ or zh-Hans".into());
         }
-        if !sm.contains(r#"hreflang="zh-Hans""#) || !sm.contains(r#"hreflang="x-default""#) {
-            errors.push("sitemap.xml missing hreflang alternates".into());
+        if !sm.contains("<loc>https://") {
+            errors.push("sitemap.xml missing canonical <loc> entries".into());
         }
     }
     if let Ok(rb) = fs::read_to_string(dist_dir.join("robots.txt"))
@@ -280,14 +280,14 @@ pub fn verify_seo(dist_dir: &Path) -> Result<()> {
             }
             continue;
         }
-        let mut segs = rel.split('/');
-        let first = segs.next().unwrap_or("");
-        let auth_seg = if first == "zh" {
-            segs.next().unwrap_or("")
-        } else {
-            first
-        };
-        if ["verify", "reset", "invite", "oauth", "magic-link", "sso"].contains(&auth_seg) {
+        let first = rel.split('/').next().unwrap_or("");
+        if first == "zh" {
+            errors.push(format!(
+                "{rel}: unexpected /zh/ HTML output (site is English-only with edge 301 redirect)"
+            ));
+            continue;
+        }
+        if ["verify", "reset", "invite", "oauth", "magic-link", "sso"].contains(&first) {
             if !html.contains(r#"content="noindex, nofollow""#) {
                 errors.push(format!(
                     "{rel}: auth handoff page must have noindex, nofollow"
@@ -314,11 +314,16 @@ pub fn verify_seo(dist_dir: &Path) -> Result<()> {
         if !html.contains(r#"rel="canonical" href="https://"#) {
             errors.push(format!("{rel}: missing canonical link"));
         }
-        if ["en", "zh-Hans", "x-default"]
+        if ["en", "x-default"]
             .iter()
             .any(|l| !html.contains(&format!(r#"hreflang="{l}""#)))
         {
-            errors.push(format!("{rel}: missing bidirectional hreflang links"));
+            errors.push(format!("{rel}: missing English hreflang links"));
+        }
+        if html.contains(r#"hreflang="zh-Hans""#) || html.contains("/zh/") {
+            errors.push(format!(
+                "{rel}: pure English page must not emit zh-Hans or /zh/ links"
+            ));
         }
         if !html.contains("application/ld+json") {
             errors.push(format!("{rel}: missing JSON-LD structured data"));
@@ -328,9 +333,9 @@ pub fn verify_seo(dist_dir: &Path) -> Result<()> {
             errors.push(format!("{rel}: expected exactly 1 <h1>, found {h1}"));
         }
     }
-    if public_count < 16 {
+    if public_count < 27 {
         errors.push(format!(
-            "Expected at least 16 bilingual public HTML pages, found {public_count}"
+            "Expected at least 27 English public HTML pages, found {public_count}"
         ));
     }
     ensure!(
@@ -339,7 +344,7 @@ pub fn verify_seo(dist_dir: &Path) -> Result<()> {
         errors.join("\n  - ")
     );
     println!(
-        "SEO/AEO build gate PASSED ({public_count} bilingual public pages + {} rich machine endpoints verified).",
+        "SEO/AEO build gate PASSED ({public_count} English public pages + {} rich machine endpoints verified).",
         req.len()
     );
     Ok(())
@@ -946,7 +951,7 @@ mod tests {
 
         fs::write(
             tmp.join("sitemap.xml"),
-            r#"<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml"><url><loc>https://oarchat.com/</loc><xhtml:link rel="alternate" hreflang="en" href="https://oarchat.com/"/><xhtml:link rel="alternate" hreflang="zh-Hans" href="https://oarchat.com/zh/"/><xhtml:link rel="alternate" hreflang="x-default" href="https://oarchat.com/"/></url></urlset>"#,
+            r#"<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>https://oarchat.com/</loc><lastmod>2026-12-24</lastmod></url><url><loc>https://oarchat.com/pricing/</loc><lastmod>2026-12-24</lastmod></url><url><loc>https://oarchat.com/download/</loc><lastmod>2026-12-24</lastmod></url></urlset>"#,
         )
         .expect("write sitemap");
         fs::write(
@@ -965,7 +970,7 @@ mod tests {
         .expect("write mattermost.md");
         fs::write(tmp.join("docs/index.md"), "# Docs\n".repeat(300)).expect("write docs.md");
 
-        for i in 0..16 {
+        for i in 0..27 {
             let dir = if i == 0 {
                 tmp.clone()
             } else {
@@ -976,7 +981,7 @@ mod tests {
             fs::write(
                 dir.join("index.html"),
                 format!(
-                    r#"<!doctype html><html><head><title>OarChat Page {i}</title><meta name="description" content="OarChat Pure Rust local-first team chat documentation page {i}"><link rel="canonical" href="https://oarchat.com/page-{i}/"><link rel="alternate" hreflang="en" href="https://oarchat.com/"><link rel="alternate" hreflang="zh-Hans" href="https://oarchat.com/zh/"><link rel="alternate" hreflang="x-default" href="https://oarchat.com/"><script type="application/ld+json">{{}}</script></head><body><h1>Page {i}</h1></body></html>"#
+                    r#"<!doctype html><html><head><title>OarChat Page {i}</title><meta name="description" content="OarChat Pure Rust local-first team chat documentation page {i}"><link rel="canonical" href="https://oarchat.com/page-{i}/"><link rel="alternate" hreflang="en" href="https://oarchat.com/page-{i}/"><link rel="alternate" hreflang="x-default" href="https://oarchat.com/page-{i}/"><script type="application/ld+json">{{}}</script></head><body><h1>Page {i}</h1></body></html>"#
                 ),
             )
             .expect("write html");
@@ -991,8 +996,7 @@ mod tests {
             .expect("write auth html");
         }
 
-        verify_seo(&tmp)
-            .expect("verify-seo should pass all 16+ bilingual pages and rich endpoints");
+        verify_seo(&tmp).expect("verify-seo should pass all 27+ English pages and rich endpoints");
         fs::write(tmp.join("index.html.br"), b"stale-unhydrated-shell").expect("write stale br");
         assert!(
             verify_seo(&tmp).is_err(),
