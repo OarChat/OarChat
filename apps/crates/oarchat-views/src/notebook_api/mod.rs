@@ -479,7 +479,7 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
     secrets: VaultSecrets,
     ws_id: Uuid,
     sgen: u64,
-    continuation_cursor: Option<i64>,
+    continuation_cursor: Option<(u64, i64)>,
 ) {
     let nb = store.notebook;
     let current_uid = notebook_owner_uid(store);
@@ -491,6 +491,7 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
     });
     let idx = nb.search_index.with(|i| i.clone());
     let expected_epoch = idx.bump_epoch();
+    let rebuild_seq = idx.next_op_seq();
     spawn_app(async move {
         let raw_notes_c = raw_notes.clone();
         let raw_folders_c = raw_folders.clone();
@@ -543,7 +544,7 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
                         dec_notes.push(n);
                     }
                 }
-                if !idx_c.replace_all_checked(expected_epoch, &index_items) {
+                if !idx_c.replace_all_checked_sequenced(expected_epoch, rebuild_seq, &index_items) {
                     return (Vec::new(), Vec::new());
                 }
                 dec_notes.sort_by(|a, b| {
@@ -620,8 +621,8 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
                 }
             }
             // Cooperatively rebuild the full-text search index in <= 3.5ms slices
-            // while preserving atomic epoch cancellation (#9).
-            if !idx.begin_replace_checked(expected_epoch) {
+            // while preserving atomic epoch cancellation and note_op_seq ordering (#9, W2b-02).
+            if !idx.begin_replace_checked_sequenced(expected_epoch, rebuild_seq) {
                 return;
             }
             for (nid, payload, fname) in &index_items {
@@ -636,8 +637,13 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
                     }
                     slice_start = js_sys::Date::now();
                 }
-                if !idx.append_index_entry_checked(expected_epoch, *nid, payload, fname.as_deref())
-                {
+                if !idx.append_index_entry_checked_sequenced(
+                    expected_epoch,
+                    rebuild_seq,
+                    *nid,
+                    payload,
+                    fname.as_deref(),
+                ) {
                     return;
                 }
             }
@@ -693,10 +699,11 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
         nb.sync_md_source_draft_for_active();
         touch_auto_lock_timer(store);
         flush_pending_offline_saves(store);
+        resume_pending_conflict_image_reencryptions(store);
         // Serialize page 51+ continuation AFTER pages 1..=50 have committed so
-        // concurrent continuation deltas are never wiped by `nb.notes.set` (#011).
-        if let Some(next_cur) = continuation_cursor {
-            continue_paginated_notebook_hydration(store, ws_id, sgen, next_cur);
+        // concurrent continuation deltas are never wiped by `nb.notes.set` (#011, W2b-11).
+        if let Some((hgen, next_cur)) = continuation_cursor {
+            continue_paginated_notebook_hydration(store, ws_id, sgen, hgen, next_cur);
         }
     });
 }

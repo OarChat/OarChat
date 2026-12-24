@@ -1845,12 +1845,12 @@ pub async fn transcode_notebook_image_web_async(
     if bytes.is_empty() {
         return None;
     }
-    // Pre-check compressed header dimensions BEFORE calling browser
-    // `createImageBitmap` so a small decompression-bomb PNG/WebP cannot force
-    // >1 GiB bitmap allocation and OOM the WebAssembly tab.
-    if let Some((w, h)) = probe_image_dimensions(bytes) {
-        check_bounds(w as u32, h as u32)?;
-    }
+    // Fail-closed pre-check of compressed header dimensions BEFORE calling browser
+    // `createImageBitmap` so a decompression-bomb or malformed/oversized header
+    // cannot bypass dimension bounds and OOM the WebAssembly tab.
+    let sz = imagesize::blob_size(bytes).ok()?;
+    let (w, h) = (u32::try_from(sz.width).ok()?, u32::try_from(sz.height).ok()?);
+    check_bounds(w, h)?;
     if let Some(res) =
         web_avatar::transcode_notebook_image_web_canvas(bytes, max_orig_edge, max_thumb_edge).await
     {

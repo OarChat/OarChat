@@ -334,6 +334,7 @@ cfg_items! {
         use std::collections::{BTreeMap, BTreeSet};
         use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
         static PENDING_WIPE_GEN: AtomicU64 = AtomicU64::new(0);
+        static PENDING_NOTEBOOK_CLEAR_SEQ: AtomicU64 = AtomicU64::new(0);
         static NATIVE_SQLITE: OnceLock<Option<Arc<SqliteLocalStore>>> = OnceLock::new();
         struct CredentialIoState {
             last_applied_gen: u64,
@@ -431,7 +432,7 @@ cfg_items! {
             io.channel_purge_seq.clear();
             io.channel_live_seq.clear();
             io.tracked_summary_pref_keys.clear();
-            io.notebook_clear_seq = 0;
+            io.notebook_clear_seq = PENDING_NOTEBOOK_CLEAR_SEQ.load(Ordering::SeqCst);
             io.notebook_vault_seq.clear();
             io.notebook_ws_notes_replace_seq.clear();
             io.notebook_ws_notes_latest_seq.clear();
@@ -439,6 +440,30 @@ cfg_items! {
             io.notebook_ws_folders_latest_seq.clear();
             io.notebook_note_seq.clear();
             io.notebook_folder_seq.clear();
+        }
+        fn ensure_pending_notebook_clear_applied_with<S: LocalStore>(
+            io: &mut LocalDbIoState,
+            db: &S,
+            pending_seq: u64,
+        ) {
+            if io.notebook_clear_seq < pending_seq {
+                let _ = db.clear_notebook_cache();
+                io.notebook_clear_seq = pending_seq;
+                io.notebook_vault_seq.clear();
+                io.notebook_ws_notes_replace_seq.clear();
+                io.notebook_ws_notes_latest_seq.clear();
+                io.notebook_ws_folders_replace_seq.clear();
+                io.notebook_ws_folders_latest_seq.clear();
+                io.notebook_note_seq.clear();
+                io.notebook_folder_seq.clear();
+            }
+        }
+        fn ensure_pending_notebook_clear_applied<S: LocalStore>(io: &mut LocalDbIoState, db: &S) {
+            ensure_pending_notebook_clear_applied_with(
+                io,
+                db,
+                PENDING_NOTEBOOK_CLEAR_SEQ.load(Ordering::SeqCst),
+            );
         }
         fn record_native_summary_pref_key<S: LocalStore>(io: &mut LocalDbIoState, db: &S, key: &str) {
             if !is_clearable_summary_pref_key(key) {
@@ -814,6 +839,16 @@ cfg_items! {
                 let key = format!("oarchat.{prefix}.{workspace_id}");
                 let _ = db.set_preference(&key, "");
                 io.tracked_summary_pref_keys.remove(&key);
+            }
+            ensure_pending_notebook_clear_applied(io, db);
+            for map in [
+                &mut io.notebook_ws_notes_replace_seq,
+                &mut io.notebook_ws_notes_latest_seq,
+                &mut io.notebook_ws_folders_replace_seq,
+                &mut io.notebook_ws_folders_latest_seq,
+            ] {
+                let e = map.entry(workspace_id).or_insert(0);
+                *e = (*e).max(seq);
             }
             let _ = db.purge_workspace_notebook_cache(workspace_id);
             true
@@ -1799,6 +1834,16 @@ cfg_items! {
             let sgen = current_session_generation();
             let owner = WEB_OWNER_PAIR.with(|cell| cell.borrow().clone());
             let Some((uid, origin)) = owner else { return };
+            web_idb_spawn_put_json_with_owner(sgen, uid, origin, key, val);
+        }
+
+        fn web_idb_spawn_put_json_with_owner<T: Serialize + 'static>(
+            sgen: u64,
+            uid: Uuid,
+            origin: String,
+            key: String,
+            val: T,
+        ) {
             let enqueued_gen = next_web_idb_mutation_gen();
             WEB_IDB_PENDING_PUTS.with(|cell| {
                 cell.borrow_mut().insert(
@@ -2445,6 +2490,10 @@ pub fn purge_workspace_channels_at(workspace_id: Uuid, seq: u64) {
             c.notebook_folders.remove(&workspace_id);
             c.notebook_notes_loaded.remove(&workspace_id);
             c.notebook_folders_loaded.remove(&workspace_id);
+            let ng = c.notebook_notes_replace_gen.entry(workspace_id).or_insert(0);
+            *ng = ng.wrapping_add(1);
+            let fg = c.notebook_folders_replace_gen.entry(workspace_id).or_insert(0);
+            *fg = fg.wrapping_add(1);
             for key in [
                 format!("ws_channels:{workspace_id}"),
                 format!("ws_cats:{workspace_id}"),
@@ -5183,6 +5232,7 @@ compact_items! {
         dual_target! {
             native => {
                 spawn_native_write_io(sgen, Some(user_id), move |db, io| {
+                    ensure_pending_notebook_clear_applied(io, db);
                     if seq < io.notebook_clear_seq
                         || io.notebook_vault_seq.get(&user_id).copied().unwrap_or(0) > seq
                     {
@@ -5210,6 +5260,7 @@ compact_items! {
         dual_target! {
             native => {
                 spawn_native_write_io(sgen, None, move |db, io| {
+                    ensure_pending_notebook_clear_applied(io, db);
                     if seq < io.notebook_clear_seq {
                         return;
                     }
@@ -5289,22 +5340,171 @@ compact_items! {
                             if c.notebook_clear_gen != start_clear_gen
                                 || c.notebook_notes_replace_gen.get(&ws).copied().unwrap_or(0)
                                     != start_rgen
-                                || c.notebook_notes_loaded.contains(&ws)
                             {
                                 return None;
                             }
+                            let already_loaded = c.notebook_notes_loaded.contains(&ws);
                             let entry = c.notebook_notes.entry(ws).or_default();
-                            for item in existing {
-                                if !c.notebook_deleted_notes.contains(&item.id) {
-                                    entry.entry(item.id).or_insert(item);
+                            if !already_loaded {
+                                for item in existing {
+                                    if !c.notebook_deleted_notes.contains(&item.id) {
+                                        entry.entry(item.id).or_insert(item);
+                                    }
                                 }
+                                c.notebook_notes_loaded.insert(ws);
                             }
                             let out = entry.values().cloned().collect::<Vec<_>>();
-                            c.notebook_notes_loaded.insert(ws);
                             Some(out)
                         });
                         if let Some(merged) = merged {
                             web_idb_spawn_put_json(format!("nb_notes.{ws}"), merged);
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    /// Persists encrypted notebook snapshots for an explicit `(sgen, owner, origin)`
+    /// — used by `reauth_preserving_local_data` (`W2b-15`) after `bump_session_generation()`
+    /// so dirty encrypted snapshots are never deterministically dropped by the generation bump,
+    /// while still failing closed if a different account signs in at a higher `sgen`.
+    pub fn upsert_notebook_notes_for_owner_async(
+        sgen: u64,
+        owner: Option<Uuid>,
+        origin: String,
+        notes: Vec<oarchat_protocol::notebook::NotebookNoteDto>,
+    ) {
+        if notes.is_empty() {
+            return;
+        }
+        let seq = next_cache_op_seq();
+        let norm_origin = crate::state::normalize_api_origin(&origin);
+        dual_target! {
+            native => {
+                spawn_app(async move {
+                    let _ = nsh_core::prelude::blocking(move || {
+                        let mut io = lock_unpoisoned(&LOCAL_DB_IO_LOCK);
+                        let Some(db) = native_store() else { return };
+                        let origin_opt = (!norm_origin.is_empty()).then_some(norm_origin.as_str());
+                        if !prepare_native_session_io(&mut io, &db, sgen, owner, origin_opt, true) {
+                            return;
+                        }
+                        ensure_pending_notebook_clear_applied(&mut io, &*db);
+                        if seq < io.notebook_clear_seq {
+                            return;
+                        }
+                        let surviving: Vec<_> = notes
+                            .into_iter()
+                            .filter(|n| {
+                                io.notebook_ws_notes_replace_seq
+                                    .get(&n.workspace_id)
+                                    .copied()
+                                    .unwrap_or(0)
+                                    <= seq
+                                    && io.notebook_note_seq.get(&n.id).copied().unwrap_or(0) <= seq
+                            })
+                            .collect();
+                        if surviving.is_empty() {
+                            return;
+                        }
+                        for n in &surviving {
+                            io.notebook_note_seq.insert(n.id, seq);
+                            let ws_slot = io
+                                .notebook_ws_notes_latest_seq
+                                .entry(n.workspace_id)
+                                .or_insert(0);
+                            *ws_slot = (*ws_slot).max(seq);
+                        }
+                        let _ = db.upsert_notebook_notes(&surviving);
+                    })
+                    .await;
+                });
+            },
+            web => {
+                let _ = seq;
+                if sgen != current_session_generation() {
+                    return;
+                }
+                let Some(uid) = owner.filter(|u| !u.is_nil()) else {
+                    return;
+                };
+                if norm_origin.is_empty() {
+                    return;
+                }
+                let mut need_idb_merge: Vec<(Uuid, u64, u64)> = Vec::new();
+                let mut immediate_puts: Vec<(Uuid, Vec<oarchat_protocol::notebook::NotebookNoteDto>)> =
+                    Vec::new();
+                WEB_CACHE.with(|cell| {
+                    let mut guard = cell.borrow_mut();
+                    let c = &mut *guard;
+                    let touched = merge_notebook_notes_in_map(
+                        &mut c.notebook_notes,
+                        &mut c.notebook_deleted_notes,
+                        notes,
+                    );
+                    for (ws, list) in touched {
+                        if c.notebook_notes_loaded.contains(&ws) {
+                            immediate_puts.push((ws, list));
+                        } else {
+                            let rgen = c.notebook_notes_replace_gen.get(&ws).copied().unwrap_or(0);
+                            need_idb_merge.push((ws, c.notebook_clear_gen, rgen));
+                        }
+                    }
+                });
+                for (ws, list) in immediate_puts {
+                    web_idb_spawn_put_json_with_owner(
+                        sgen,
+                        uid,
+                        norm_origin.clone(),
+                        format!("nb_notes.{ws}"),
+                        list,
+                    );
+                }
+                for (ws, start_clear_gen, start_rgen) in need_idb_merge {
+                    let origin_c = norm_origin.clone();
+                    spawn_app(async move {
+                        if !idb_ensure_owner(uid, &origin_c, true).await {
+                            return;
+                        }
+                        let existing: Vec<oarchat_protocol::notebook::NotebookNoteDto> =
+                            idb_get_str(&format!("nb_notes.{ws}"))
+                                .await
+                                .and_then(|raw| serde_json::from_str(&raw).ok())
+                                .unwrap_or_default();
+                        if current_session_generation() != sgen {
+                            return;
+                        }
+                        let merged = WEB_CACHE.with(|cell| {
+                            let mut guard = cell.borrow_mut();
+                            let c = &mut *guard;
+                            if c.notebook_clear_gen != start_clear_gen
+                                || c.notebook_notes_replace_gen.get(&ws).copied().unwrap_or(0)
+                                    != start_rgen
+                            {
+                                return None;
+                            }
+                            let already_loaded = c.notebook_notes_loaded.contains(&ws);
+                            let entry = c.notebook_notes.entry(ws).or_default();
+                            if !already_loaded {
+                                for item in existing {
+                                    if !c.notebook_deleted_notes.contains(&item.id) {
+                                        entry.entry(item.id).or_insert(item);
+                                    }
+                                }
+                                c.notebook_notes_loaded.insert(ws);
+                            }
+                            let out = entry.values().cloned().collect::<Vec<_>>();
+                            Some(out)
+                        });
+                        if let Some(merged) = merged {
+                            web_idb_spawn_put_json_with_owner(
+                                sgen,
+                                uid,
+                                origin_c,
+                                format!("nb_notes.{ws}"),
+                                merged,
+                            );
                         }
                     });
                 }
@@ -5328,6 +5528,7 @@ compact_items! {
         dual_target! {
             native => {
                 spawn_native_write_io(sgen, None, move |db, io| {
+                    ensure_pending_notebook_clear_applied(io, db);
                     if seq < io.notebook_clear_seq {
                         return;
                     }
@@ -5409,19 +5610,23 @@ compact_items! {
         let origin = crate::state::normalize_api_origin(&api_base_url);
         dual_target! {
             native => {
-                read_native_user(sgen, Some(user_id), origin, move |db, _io| {
+                read_native_user(sgen, Some(user_id), origin, move |db, mut io| {
+                    ensure_pending_notebook_clear_applied(&mut io, db);
                     db.load_notebook_vault(user_id).ok().flatten()
                 })
                 .await
             },
             web => {
+                let start_clear_gen = WEB_CACHE.with(|cell| cell.borrow().notebook_clear_gen);
                 if !idb_ensure_owner(user_id, &origin, false).await
                     || current_session_generation() != sgen
                 {
                     return None;
                 }
                 let raw = idb_get_str(&format!("nb_vault.{user_id}")).await?;
-                if current_session_generation() != sgen {
+                if current_session_generation() != sgen
+                    || WEB_CACHE.with(|cell| cell.borrow().notebook_clear_gen != start_clear_gen)
+                {
                     return None;
                 }
                 serde_json::from_str(&raw).ok()
@@ -5438,7 +5643,8 @@ compact_items! {
         let origin = crate::state::normalize_api_origin(&api_base_url);
         dual_target! {
             native => {
-                read_native_user(sgen, user_id, origin, move |db, _io| {
+                read_native_user(sgen, user_id, origin, move |db, mut io| {
+                    ensure_pending_notebook_clear_applied(&mut io, db);
                     db.list_notebook_notes(workspace_id).ok().unwrap_or_default()
                 })
                 .await
@@ -5507,6 +5713,7 @@ compact_items! {
         dual_target! {
             native => {
                 spawn_native_write_io(sgen, None, move |db, io| {
+                    ensure_pending_notebook_clear_applied(io, db);
                     if seq < io.notebook_clear_seq
                         || io.notebook_note_seq.get(&note_id).copied().unwrap_or(0) > seq
                     {
@@ -5584,19 +5791,21 @@ compact_items! {
                                     .copied()
                                     .unwrap_or(0)
                                     != start_rgen
-                                || c.notebook_notes_loaded.contains(&workspace_id)
                             {
                                 return None;
                             }
+                            let already_loaded = c.notebook_notes_loaded.contains(&workspace_id);
                             let entry = c.notebook_notes.entry(workspace_id).or_default();
-                            for item in existing {
-                                if !c.notebook_deleted_notes.contains(&item.id) {
-                                    entry.entry(item.id).or_insert(item);
+                            if !already_loaded {
+                                for item in existing {
+                                    if !c.notebook_deleted_notes.contains(&item.id) {
+                                        entry.entry(item.id).or_insert(item);
+                                    }
                                 }
+                                c.notebook_notes_loaded.insert(workspace_id);
                             }
                             entry.remove(&note_id);
                             let out = entry.values().cloned().collect::<Vec<_>>();
-                            c.notebook_notes_loaded.insert(workspace_id);
                             Some(out)
                         });
                         if let Some(merged) = merged {
@@ -5623,6 +5832,7 @@ compact_items! {
         dual_target! {
             native => {
                 spawn_native_write_io(sgen, None, move |db, io| {
+                    ensure_pending_notebook_clear_applied(io, db);
                     if seq < io.notebook_clear_seq {
                         return;
                     }
@@ -5711,18 +5921,20 @@ compact_items! {
                                     .copied()
                                     .unwrap_or(0)
                                     != start_rgen
-                                || c.notebook_folders_loaded.contains(&ws)
                             {
                                 return None;
                             }
+                            let already_loaded = c.notebook_folders_loaded.contains(&ws);
                             let entry = c.notebook_folders.entry(ws).or_default();
-                            for item in existing {
-                                if !c.notebook_deleted_folders.contains(&item.id) {
-                                    entry.entry(item.id).or_insert(item);
+                            if !already_loaded {
+                                for item in existing {
+                                    if !c.notebook_deleted_folders.contains(&item.id) {
+                                        entry.entry(item.id).or_insert(item);
+                                    }
                                 }
+                                c.notebook_folders_loaded.insert(ws);
                             }
                             let out = entry.values().cloned().collect::<Vec<_>>();
-                            c.notebook_folders_loaded.insert(ws);
                             Some(out)
                         });
                         if let Some(merged) = merged {
@@ -5743,7 +5955,8 @@ compact_items! {
         let origin = crate::state::normalize_api_origin(&api_base_url);
         dual_target! {
             native => {
-                read_native_user(sgen, user_id, origin, move |db, _io| {
+                read_native_user(sgen, user_id, origin, move |db, mut io| {
+                    ensure_pending_notebook_clear_applied(&mut io, db);
                     db.list_notebook_folders(workspace_id)
                         .ok()
                         .unwrap_or_default()
@@ -5814,6 +6027,7 @@ compact_items! {
         dual_target! {
             native => {
                 spawn_native_write_io(sgen, None, move |db, io| {
+                    ensure_pending_notebook_clear_applied(io, db);
                     if seq < io.notebook_clear_seq
                         || io.notebook_folder_seq.get(&folder_id).copied().unwrap_or(0) > seq
                     {
@@ -5891,19 +6105,21 @@ compact_items! {
                                     .copied()
                                     .unwrap_or(0)
                                     != start_rgen
-                                || c.notebook_folders_loaded.contains(&workspace_id)
                             {
                                 return None;
                             }
+                            let already_loaded = c.notebook_folders_loaded.contains(&workspace_id);
                             let entry = c.notebook_folders.entry(workspace_id).or_default();
-                            for item in existing {
-                                if !c.notebook_deleted_folders.contains(&item.id) {
-                                    entry.entry(item.id).or_insert(item);
+                            if !already_loaded {
+                                for item in existing {
+                                    if !c.notebook_deleted_folders.contains(&item.id) {
+                                        entry.entry(item.id).or_insert(item);
+                                    }
                                 }
+                                c.notebook_folders_loaded.insert(workspace_id);
                             }
                             entry.remove(&folder_id);
                             let out = entry.values().cloned().collect::<Vec<_>>();
-                            c.notebook_folders_loaded.insert(workspace_id);
                             Some(out)
                         });
                         if let Some(merged) = merged {
@@ -5933,6 +6149,7 @@ compact_items! {
         dual_target! {
             native => {
                 spawn_native_write_io(sgen, None, move |db, io| {
+                    ensure_pending_notebook_clear_applied(io, db);
                     if seq < io.notebook_clear_seq
                         || io
                             .notebook_ws_folders_replace_seq
@@ -5979,19 +6196,9 @@ compact_items! {
         dual_target! {
             native => {
                 let _ = workspace_id;
+                PENDING_NOTEBOOK_CLEAR_SEQ.fetch_max(seq, Ordering::SeqCst);
                 spawn_native_write_io(sgen, user_id, move |db, io| {
-                    if seq < io.notebook_clear_seq {
-                        return;
-                    }
-                    io.notebook_clear_seq = seq;
-                    io.notebook_vault_seq.clear();
-                    io.notebook_ws_notes_replace_seq.clear();
-                    io.notebook_ws_notes_latest_seq.clear();
-                    io.notebook_ws_folders_replace_seq.clear();
-                    io.notebook_ws_folders_latest_seq.clear();
-                    io.notebook_note_seq.clear();
-                    io.notebook_folder_seq.clear();
-                    let _ = db.clear_notebook_cache();
+                    ensure_pending_notebook_clear_applied(io, db);
                 });
             },
             web => {
@@ -8093,5 +8300,117 @@ mod tests {
         db.replace_notebook_folders_cache(ws, &[]).unwrap();
         assert_eq!(db.list_notebook_notes(ws).unwrap().len(), 1);
         assert!(db.list_notebook_folders(ws).unwrap().is_empty());
+    }
+
+    #[test]
+    fn wave2b_native_workspace_purge_and_pending_notebook_clear_barrier() {
+        use oarchat_protocol::notebook::{NotebookFolderDto, NotebookNoteDto, NotebookVaultDto};
+
+        let db = SqliteLocalStore::open_in_memory().expect("in-memory sqlite");
+        let mut io = fresh_io_state();
+        let ws = Uuid::new_v4();
+        let owner = Uuid::new_v4();
+        let now = chrono::Utc::now();
+
+        let mk_note = |id: Uuid, ver: i64| NotebookNoteDto {
+            id,
+            workspace_id: ws,
+            owner_id: owner,
+            scope: "private".into(),
+            channel_id: None,
+            archived_channel_id: None,
+            folder_id: None,
+            is_pinned: false,
+            is_starred: false,
+            is_locked: false,
+            key_epoch: 1,
+            cipher_alg: "xchacha20poly1305-v1".into(),
+            ciphertext_b64: format!("ct_{ver}"),
+            ciphertext_nonce_b64: "nonce".into(),
+            content_size_bytes: 16,
+            version: ver,
+            trashed_at: None,
+            created_at: now,
+            updated_at: now,
+            member_count: 1,
+            envelope: None,
+        };
+        let mk_folder = |id: Uuid| NotebookFolderDto {
+            id,
+            workspace_id: ws,
+            owner_id: owner,
+            parent_folder_id: None,
+            sort_order: 0,
+            cipher_alg: "xchacha20poly1305-v1".into(),
+            ciphertext_b64: "fct".into(),
+            ciphertext_nonce_b64: "fnonce".into(),
+            version: 1,
+            created_at: now,
+            updated_at: now,
+        };
+
+        // W2b-03: `apply_native_workspace_purge` advances all 4 notebook workspace seq maps
+        // so pre-revocation writes at seq < purge_seq are rejected.
+        let n1 = Uuid::new_v4();
+        let f1 = Uuid::new_v4();
+        db.replace_notebook_workspace_cache(ws, &[mk_note(n1, 1)], &[mk_folder(f1)])
+            .unwrap();
+        assert!(apply_native_workspace_purge(&mut io, &db, ws, 50));
+        assert!(db.list_notebook_notes(ws).unwrap().is_empty());
+        assert!(db.list_notebook_folders(ws).unwrap().is_empty());
+        assert_eq!(io.notebook_ws_notes_replace_seq.get(&ws).copied(), Some(50));
+        assert_eq!(io.notebook_ws_notes_latest_seq.get(&ws).copied(), Some(50));
+        assert_eq!(
+            io.notebook_ws_folders_replace_seq.get(&ws).copied(),
+            Some(50)
+        );
+        assert_eq!(
+            io.notebook_ws_folders_latest_seq.get(&ws).copied(),
+            Some(50)
+        );
+
+        // W2b-05: Out-of-order `clear_notebook_cache` (seq=100) vs newer `save_notebook_vault`
+        // (seq=101): applying pending clear barrier (100) before write (101) clears stale rows,
+        // lets write (101) succeed, and turns the delayed clear (100) into a safe no-op!
+        let old_vault = NotebookVaultDto {
+            user_id: owner,
+            kdf_algorithm: "argon2id".into(),
+            kdf_salt_b64: "old_salt".into(),
+            kdf_mem_kib: 65_536,
+            kdf_iters: 3,
+            kdf_parallelism: 1,
+            wrapped_master_key_b64: "old_mk".into(),
+            wrapped_master_key_nonce_b64: "old_n".into(),
+            has_recovery_code: false,
+            recovery_wrapped_master_key_b64: None,
+            recovery_wrapped_master_key_nonce_b64: None,
+            x25519_public_key_b64: "old_pk".into(),
+            wrapped_x25519_private_key_b64: "old_sk".into(),
+            wrapped_x25519_private_key_nonce_b64: "old_skn".into(),
+            key_fingerprint: "old_fp".into(),
+            vault_version: 1,
+            updated_at: now,
+        };
+        let mut new_vault = old_vault.clone();
+        new_vault.key_fingerprint = "new_fp".into();
+        new_vault.vault_version = 2;
+
+        db.save_notebook_vault(owner, &old_vault).unwrap();
+        // Simulate `clear_notebook_cache_async` setting pending barrier = 100,
+        // and `save_notebook_vault_async(seq=101)` winning the lock first:
+        ensure_pending_notebook_clear_applied_with(&mut io, &db, 100);
+        assert!(db.load_notebook_vault(owner).unwrap().is_none());
+        assert!(101 >= io.notebook_clear_seq);
+        io.notebook_vault_seq.insert(owner, 101);
+        db.save_notebook_vault(owner, &new_vault).unwrap();
+        // Now the delayed clear task for seq=100 acquires the lock:
+        ensure_pending_notebook_clear_applied_with(&mut io, &db, 100);
+        assert_eq!(
+            db.load_notebook_vault(owner)
+                .unwrap()
+                .map(|v| v.key_fingerprint),
+            Some("new_fp".to_string()),
+            "delayed clear (seq=100) must NOT wipe newer vault written at seq=101"
+        );
     }
 }

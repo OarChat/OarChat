@@ -184,7 +184,8 @@ pub fn remove_block_from_note(store: ClientStore, note_id: Uuid, block_id: &str)
                         map.remove(&im.blob_id.to_string());
                     }
                 });
-                if !still_referenced_blobs.contains(&im.blob_id) {
+                let borrowed_from_other_note = im.owner_note_id.is_some_and(|oid| oid != note_id);
+                if !still_referenced_blobs.contains(&im.blob_id) && !borrowed_from_other_note {
                     nb.decrypted_image_uris
                         .retain_with(|k, _| *k != im.blob_id, |_| {});
                     nb.full_image_uris
@@ -193,6 +194,7 @@ pub fn remove_block_from_note(store: ClientStore, note_id: Uuid, block_id: &str)
                 }
                 if let Some(tid) = im.thumb_blob_id
                     && !still_referenced_blobs.contains(&tid)
+                    && !borrowed_from_other_note
                 {
                     nb.decrypted_image_uris
                         .retain_with(|k, _| *k != tid, |_| {});

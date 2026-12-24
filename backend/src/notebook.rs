@@ -836,6 +836,16 @@ pub async fn list_channel_member_keys(
     if !db::is_channel_member(pool, channel_id, actor_id).await? {
         return Err(ApiError::NotChannelMember);
     }
+    let ch_kind: String = sqlx::query_scalar("SELECT kind FROM channels WHERE id = $1")
+        .bind(channel_id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or(ApiError::NotChannelMember)?;
+    req(
+        ch_kind != "direct",
+        "dm_channel_not_supported",
+        "私聊会话不支持频道共享笔记",
+    )?;
     let rows = sqlx::query(
         r#"SELECT u.id AS user_id,
                   u.display_name,
@@ -1762,10 +1772,12 @@ async fn validate_channel_scope_tx(
             // Acquire `FOR KEY SHARE` on `channels` BEFORE taking `sync_seq`
             // so FK checks on INSERT/UPDATE never invert against `channels` locks,
             // and reject DM channels (`kind == 'direct'`) from channel notebook scope.
-            let ch_kind: String = sqlx::query_scalar("SELECT kind FROM channels WHERE id = $1 FOR KEY SHARE")
-                .bind(ch_id)
-                .fetch_one(&mut **tx)
-                .await?;
+            let ch_kind: String =
+                sqlx::query_scalar("SELECT kind FROM channels WHERE id = $1 FOR KEY SHARE")
+                    .bind(ch_id)
+                    .fetch_optional(&mut **tx)
+                    .await?
+                    .ok_or(ApiError::NotChannelMember)?;
             req(
                 ch_kind != "direct",
                 "dm_channel_not_supported",

@@ -6039,8 +6039,8 @@ mod cases {
             nb.in_flight_trash_ops.with(|s| {
                 s.insert(orig_note_id);
             });
-            nb.in_flight_note_folder_moves.with(|s| {
-                s.insert(orig_note_id);
+            nb.in_flight_note_folder_moves.with(|m| {
+                m.insert(orig_note_id, 1);
             });
             nb.lock_flushed_while_saving.with(|s| {
                 s.insert(orig_note_id);
@@ -6049,6 +6049,12 @@ mod cases {
             nb.wipe_decrypted_memory(crate::notebook_state::NotebookVaultStage::NewDeviceUnlock);
             assert!(!nb.change_pw_expanded.get_untracked());
             assert!(nb.share_selected_channel_id.get_untracked().is_none());
+            // W2b-12: lock_flushed_while_saving survives lock/workspace-switch so
+            // in-flight PATCHes still preserve newer snapshots until logout.
+            assert!(
+                nb.lock_flushed_while_saving
+                    .with(|s| s.contains(&orig_note_id))
+            );
 
             nb.pw_input.set("secret-pw-2".into());
             nb.folder_editor_name.set("Personal".into());
@@ -6060,12 +6066,17 @@ mod cases {
             assert!(!nb.change_pw_expanded.get_untracked());
             assert!(nb.share_selected_channel_id.get_untracked().is_none());
             assert!(nb.in_flight_trash_ops.with(|s| s.is_empty()));
-            assert!(nb.in_flight_note_folder_moves.with(|s| s.is_empty()));
-            assert!(nb.lock_flushed_while_saving.with(|s| s.is_empty()));
+            assert!(nb.in_flight_note_folder_moves.with(|m| m.is_empty()));
+            assert!(
+                nb.lock_flushed_while_saving
+                    .with(|s| s.contains(&orig_note_id))
+            );
 
             nb.focus_mode.set(true);
             nb.reset_for_logout();
             assert!(!nb.focus_mode.get_untracked());
+            assert!(nb.lock_flushed_while_saving.with(|s| s.is_empty()));
+            assert!(nb.in_flight_lock_patches.with(|s| s.is_empty()));
 
             view().test_id("wave2-state-ok").size_full()
         }
@@ -6074,5 +6085,190 @@ mod cases {
         let mut app = Headless::start(cfg).expect("start Wave2StateFixture");
         app.wait_for("id:wave2-state-ok")
             .expect("Wave 2 state, conflict, and eviction regressions must pass");
+    }
+
+    #[test]
+    fn wave2b_conflict_blob_reauth_folder_and_last_note_delete_regressions() {
+        use oarchat_core::{NoteBlock, NoteImageItem};
+        use uuid::Uuid;
+
+        #[component]
+        fn Wave2bFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("desktop_light"));
+            let nb = store.notebook;
+            let ws_id = store.active_workspace_id.get_untracked();
+            let uid = Uuid::new_v4();
+            store.current_user_id.set(Some(uid));
+            store
+                .api_base_url
+                .set("https://api.example.test".to_string());
+
+            // 1. W2b-01: upload path helper returns relative path (never full URL).
+            let bid = Uuid::new_v4();
+            let upload_path = crate::notebook_api::notebook_blob_content_upload_path(bid);
+            assert!(
+                upload_path.starts_with("/v1/notebooks/blobs/")
+                    && upload_path.ends_with("/content")
+                    && !upload_path.contains("://"),
+                "put_authed_bytes_with_refresh expects relative path, got {upload_path}"
+            );
+
+            // 2. W2b-10: Removing a borrowed conflict-copy image (`owner_note_id != note_id`)
+            // MUST NOT enqueue the original note's blob into `pending_blob_deletes`.
+            let orig_note_id = nb.notes.with_untracked(|all| all[0].id);
+            let conflict_note_id = Uuid::new_v4();
+            let orig_blob_id = Uuid::new_v4();
+            let orig_thumb_id = Uuid::new_v4();
+            let mut conflict_note = nb.find_any_note(orig_note_id).expect("orig note");
+            conflict_note.id = conflict_note_id;
+            conflict_note.payload.title = "Conflict Copy Image Test".into();
+            conflict_note.payload.blocks = vec![NoteBlock::Images {
+                id: "blk-borrowed-img".into(),
+                layout: "single".into(),
+                items: vec![NoteImageItem {
+                    id: "im-borrowed".into(),
+                    blob_id: orig_blob_id,
+                    thumb_blob_id: Some(orig_thumb_id),
+                    nonce_b64: "n".into(),
+                    thumb_nonce_b64: Some("tn".into()),
+                    dek_b64: "k".into(),
+                    caption: "shared.png".into(),
+                    width: 400,
+                    height: 300,
+                    size_bytes: 1024,
+                    mime: "image/png".into(),
+                    local_preview_b64: None,
+                    owner_note_id: Some(orig_note_id),
+                }],
+            }];
+            nb.notes.update(|all| all.push(conflict_note));
+            store.live_mode.set(true);
+            crate::notebook_api::remove_image_from_block(
+                store,
+                conflict_note_id,
+                "blk-borrowed-img",
+                "im-borrowed",
+            );
+            assert!(
+                nb.pending_blob_deletes
+                    .with(|m| m.get(&conflict_note_id).is_none_or(Vec::is_empty)),
+                "removing un-reencrypted conflict-copy image must NOT schedule remote DELETE of original note's blob"
+            );
+
+            // 3. W2b-07 / W2b-18: Chained offline note folder moves record initial original
+            // folder in `pending_note_folder_move_prev` so permanent error rolls back to original.
+            let folder_a = Uuid::new_v4();
+            let folder_b = Uuid::new_v4();
+            let folder_c = Uuid::new_v4();
+            nb.notes.update(|all| {
+                if let Some(n) = all.iter_mut().find(|n| n.id == orig_note_id) {
+                    n.folder_id = Some(folder_a);
+                }
+            });
+            nb.pending_folder_creates.with(|s| {
+                s.insert(folder_b);
+                s.insert(folder_c);
+            });
+            crate::notebook_api::move_note_to_folder(store, orig_note_id, Some(folder_b));
+            crate::notebook_api::move_note_to_folder(store, orig_note_id, Some(folder_c));
+            assert_eq!(
+                nb.pending_note_folder_move_prev
+                    .with(|m| m.get(&orig_note_id).copied()),
+                Some(Some(folder_a)),
+                "chained queued moves must retain original pre-move folder_a for rollback"
+            );
+            assert_eq!(
+                nb.pending_note_folder_moves
+                    .with(|m| m.get(&orig_note_id).copied()),
+                Some(Some(folder_c))
+            );
+            // Reset folder_id back to None for subsequent checks.
+            nb.pending_folder_creates.with(|s| s.clear());
+            nb.pending_note_folder_moves.with(|m| m.clear());
+            nb.pending_note_folder_move_prev.with(|m| m.clear());
+
+            // 4. W2b-22: Deleting the LAST visible active note in a filtered scope MUST
+            // clear `md_source_draft`, `md_source_dirty_note`, and `md_preserved_images`.
+            let sole_folder = Uuid::new_v4();
+            nb.notes.update(|all| {
+                if let Some(n) = all.iter_mut().find(|n| n.id == conflict_note_id) {
+                    n.folder_id = Some(sole_folder);
+                }
+            });
+            nb.scope_filter
+                .set(crate::notebook_state::NotebookScopeFilter::Folder(
+                    sole_folder,
+                ));
+            nb.active_note_id.set(Some(conflict_note_id));
+            nb.md_source_draft.set("SENSITIVE_LAST_NOTE_MD".into());
+            nb.md_source_dirty_note.replace(Some(conflict_note_id));
+            nb.md_preserved_images.with(|m| {
+                m.insert(
+                    "im-secret".into(),
+                    NoteImageItem {
+                        id: "im-secret".into(),
+                        blob_id: Uuid::new_v4(),
+                        thumb_blob_id: None,
+                        nonce_b64: "n".into(),
+                        thumb_nonce_b64: None,
+                        dek_b64: "TOP_SECRET_DEK".into(),
+                        caption: String::new(),
+                        width: 10,
+                        height: 10,
+                        size_bytes: 10,
+                        mime: "image/png".into(),
+                        local_preview_b64: None,
+                        owner_note_id: None,
+                    },
+                );
+            });
+            crate::notebook_api::handle_ws_note_deleted(store, ws_id, conflict_note_id);
+            assert!(nb.active_note_id.get_untracked().is_none());
+            assert!(
+                nb.md_source_draft.get_untracked().is_empty(),
+                "deleting last visible active note must clear md_source_draft"
+            );
+            assert!(nb.md_source_dirty_note.get().is_none());
+            assert!(nb.md_preserved_images.with(|m| m.is_empty()));
+
+            // 5. W2b-15: `flush_dirty_notes_for_reauth` encrypts dirty note, persists
+            // offline queue, and returns DTOs for post-bump_session_generation upsert.
+            nb.scope_filter
+                .set(crate::notebook_state::NotebookScopeFilter::All);
+            nb.active_note_id.set(Some(orig_note_id));
+            nb.notes.update(|all| {
+                if let Some(n) = all.iter_mut().find(|n| n.id == orig_note_id) {
+                    n.dek = Some([0x42u8; 32]);
+                    n.payload.title = "Dirty Reauth Title".into();
+                }
+            });
+            nb.save_debounce_gen.with(|m| {
+                m.insert(orig_note_id, 7);
+            });
+            let reauth_dtos = crate::notebook_api::flush_dirty_notes_for_reauth(store);
+            assert_eq!(reauth_dtos.len(), 1);
+            assert_eq!(reauth_dtos[0].id, orig_note_id);
+            let persisted_q = crate::notebook_state::load_persisted_notebook_offline_queue(
+                uid,
+                "https://api.example.test",
+                ws_id,
+            );
+            assert!(
+                persisted_q.pending_note_saves.contains(&orig_note_id),
+                "reauth flush must persist pending_note_saves into durable offline queue"
+            );
+            // Clean up test storage key.
+            crate::notebook_state::clear_persisted_notebook_offline_queues_for_account(
+                uid,
+                "https://api.example.test",
+            );
+
+            view().test_id("wave2b-ok").size_full()
+        }
+
+        let cfg = EngineConfig::new(windowed_root::<Wave2bFixture>());
+        let mut app = Headless::start(cfg).expect("start Wave2bFixture");
+        app.wait_for("id:wave2b-ok")
+            .expect("all Wave 2b regressions must pass");
     }
 }

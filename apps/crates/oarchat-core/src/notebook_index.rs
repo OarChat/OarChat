@@ -324,22 +324,42 @@ impl NotebookSearchIndex {
         expected_epoch: u64,
         items: &[(Uuid, NotePlaintextPayload, Option<String>)],
     ) -> bool {
+        let rebuild_seq = self.next_op_seq();
+        self.replace_all_checked_sequenced(expected_epoch, rebuild_seq, items)
+    }
+
+    /// Epoch- and sequence-guarded full rebuild (`W2b-02`): clears only rows
+    /// whose `note_op_seq <= rebuild_seq`, preserving any concurrent higher-seq
+    /// deletes, single-note relocks, or edits within the same epoch.
+    pub fn replace_all_checked_sequenced(
+        &self,
+        expected_epoch: u64,
+        rebuild_seq: u64,
+        items: &[(Uuid, NotePlaintextPayload, Option<String>)],
+    ) -> bool {
         if self.current_epoch() != expected_epoch {
             return false;
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
             if let Ok(mut guard) = self.inner.lock() {
-                if self.current_epoch() != expected_epoch {
+                let cur = self.state.load(Ordering::Acquire);
+                if unpack_gen(cur) != expected_epoch {
+                    self.clear_if_currently_wiped(&mut guard);
                     return false;
                 }
-                let _ = guard.conn.execute_batch("DELETE FROM notes_fts;");
-                guard.note_op_seq.clear();
-                guard.cleared_through_gen = guard.cleared_through_gen.max(expected_epoch);
+                Self::prepare_replace_native(&mut guard, cur, expected_epoch, rebuild_seq);
                 for (note_id, payload, folder_name) in items {
                     if self.current_epoch() != expected_epoch {
                         self.clear_if_currently_wiped(&mut guard);
                         return false;
+                    }
+                    if guard
+                        .note_op_seq
+                        .get(note_id)
+                        .is_some_and(|&prev| prev > rebuild_seq)
+                    {
+                        continue;
                     }
                     let title_idx = index_text(&payload.title);
                     let tags_joined = match folder_name
@@ -354,6 +374,10 @@ impl NotebookSearchIndex {
                     let tags_idx = index_text(&tags_joined);
                     let body_idx = index_text(&payload.searchable_body());
                     let id_str = note_id.to_string();
+                    guard.note_op_seq.insert(*note_id, rebuild_seq);
+                    let _ = guard
+                        .conn
+                        .execute("DELETE FROM notes_fts WHERE note_id = ?1", [&id_str]);
                     let _ = guard.conn.execute(
                         "INSERT INTO notes_fts(note_id, title, tags, body) VALUES(?1, ?2, ?3, ?4)",
                         rusqlite::params![id_str, title_idx, tags_idx, body_idx],
@@ -369,16 +393,23 @@ impl NotebookSearchIndex {
         #[cfg(target_arch = "wasm32")]
         {
             if let Ok(mut guard) = self.inner.write() {
-                if self.current_epoch() != expected_epoch {
+                let cur = self.state.load(Ordering::Acquire);
+                if unpack_gen(cur) != expected_epoch {
+                    self.clear_if_currently_wiped(&mut guard);
                     return false;
                 }
-                guard.entries.clear();
-                guard.note_op_seq.clear();
-                guard.cleared_through_gen = guard.cleared_through_gen.max(expected_epoch);
+                Self::prepare_replace_wasm(&mut guard, cur, expected_epoch, rebuild_seq);
                 for (note_id, payload, folder_name) in items {
                     if self.current_epoch() != expected_epoch {
                         self.clear_if_currently_wiped(&mut guard);
                         return false;
+                    }
+                    if guard
+                        .note_op_seq
+                        .get(note_id)
+                        .is_some_and(|&prev| prev > rebuild_seq)
+                    {
+                        continue;
                     }
                     let title_idx = index_text(&payload.title);
                     let tags_joined = match folder_name
@@ -392,6 +423,7 @@ impl NotebookSearchIndex {
                     };
                     let tags_idx = index_text(&tags_joined);
                     let body_idx = index_text(&payload.searchable_body());
+                    guard.note_op_seq.insert(*note_id, rebuild_seq);
                     guard.entries.insert(
                         *note_id,
                         format!("{title_idx}\n{tags_idx}\n{body_idx}").to_lowercase(),
@@ -406,21 +438,91 @@ impl NotebookSearchIndex {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn prepare_replace_native(
+        guard: &mut NativeIndexInner,
+        cur_state: u64,
+        expected_epoch: u64,
+        rebuild_seq: u64,
+    ) {
+        if is_wiped_state(cur_state) && guard.cleared_through_gen < expected_epoch {
+            let _ = guard.conn.execute_batch("DELETE FROM notes_fts;");
+            guard.note_op_seq.clear();
+            guard.cleared_through_gen = expected_epoch;
+            return;
+        }
+        let preserve: std::collections::HashSet<String> = guard
+            .note_op_seq
+            .iter()
+            .filter(|&(_, &seq)| seq > rebuild_seq)
+            .map(|(id, _)| id.to_string())
+            .collect();
+        if preserve.is_empty() {
+            let _ = guard.conn.execute_batch("DELETE FROM notes_fts;");
+        } else {
+            let stale_ids: Vec<String> = guard
+                .conn
+                .prepare("SELECT DISTINCT note_id FROM notes_fts")
+                .and_then(|mut stmt| {
+                    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                    Ok(rows
+                        .flatten()
+                        .filter(|id| !preserve.contains(id))
+                        .collect::<Vec<_>>())
+                })
+                .unwrap_or_default();
+            for stale_id in stale_ids {
+                let _ = guard
+                    .conn
+                    .execute("DELETE FROM notes_fts WHERE note_id = ?1", [&stale_id]);
+            }
+        }
+        guard.note_op_seq.retain(|_, seq| *seq > rebuild_seq);
+        guard.cleared_through_gen = guard.cleared_through_gen.max(expected_epoch);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn prepare_replace_wasm(
+        guard: &mut WasmIndexInner,
+        cur_state: u64,
+        expected_epoch: u64,
+        rebuild_seq: u64,
+    ) {
+        if is_wiped_state(cur_state) && guard.cleared_through_gen < expected_epoch {
+            guard.entries.clear();
+            guard.note_op_seq.clear();
+            guard.cleared_through_gen = expected_epoch;
+            return;
+        }
+        guard.note_op_seq.retain(|_, seq| *seq > rebuild_seq);
+        guard
+            .entries
+            .retain(|nid, _| guard.note_op_seq.contains_key(nid));
+        guard.cleared_through_gen = guard.cleared_through_gen.max(expected_epoch);
+    }
+
     /// Starts an epoch-checked incremental index rebuild (used on WebAssembly so
     /// full-text indexing yields cooperatively within the 4ms frame budget).
     pub fn begin_replace_checked(&self, expected_epoch: u64) -> bool {
+        let rebuild_seq = self.next_op_seq();
+        self.begin_replace_checked_sequenced(expected_epoch, rebuild_seq)
+    }
+
+    /// Sequence-aware start of an incremental index rebuild (`W2b-02`): keeps
+    /// any note whose `note_op_seq > rebuild_seq` intact.
+    pub fn begin_replace_checked_sequenced(&self, expected_epoch: u64, rebuild_seq: u64) -> bool {
         if self.current_epoch() != expected_epoch {
             return false;
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
             if let Ok(mut guard) = self.inner.lock() {
-                if self.current_epoch() != expected_epoch {
+                let cur = self.state.load(Ordering::Acquire);
+                if unpack_gen(cur) != expected_epoch {
+                    self.clear_if_currently_wiped(&mut guard);
                     return false;
                 }
-                let _ = guard.conn.execute_batch("DELETE FROM notes_fts;");
-                guard.note_op_seq.clear();
-                guard.cleared_through_gen = guard.cleared_through_gen.max(expected_epoch);
+                Self::prepare_replace_native(&mut guard, cur, expected_epoch, rebuild_seq);
                 return self.current_epoch() == expected_epoch;
             }
             false
@@ -428,12 +530,12 @@ impl NotebookSearchIndex {
         #[cfg(target_arch = "wasm32")]
         {
             if let Ok(mut guard) = self.inner.write() {
-                if self.current_epoch() != expected_epoch {
+                let cur = self.state.load(Ordering::Acquire);
+                if unpack_gen(cur) != expected_epoch {
+                    self.clear_if_currently_wiped(&mut guard);
                     return false;
                 }
-                guard.entries.clear();
-                guard.note_op_seq.clear();
-                guard.cleared_through_gen = guard.cleared_through_gen.max(expected_epoch);
+                Self::prepare_replace_wasm(&mut guard, cur, expected_epoch, rebuild_seq);
                 return self.current_epoch() == expected_epoch;
             }
             false
@@ -447,6 +549,27 @@ impl NotebookSearchIndex {
     pub fn append_index_entry_checked(
         &self,
         expected_epoch: u64,
+        note_id: Uuid,
+        payload: &NotePlaintextPayload,
+        folder_name: Option<&str>,
+    ) -> bool {
+        let rebuild_seq = self.next_op_seq();
+        self.append_index_entry_checked_sequenced(
+            expected_epoch,
+            rebuild_seq,
+            note_id,
+            payload,
+            folder_name,
+        )
+    }
+
+    /// Sequence-aware incremental rebuild append (`W2b-02`): skips notes that
+    /// have already received a newer `op_seq > rebuild_seq` (e.g. concurrent
+    /// delete, single-note lock, or newer edit) and prevents duplicate FTS rows.
+    pub fn append_index_entry_checked_sequenced(
+        &self,
+        expected_epoch: u64,
+        rebuild_seq: u64,
         note_id: Uuid,
         payload: &NotePlaintextPayload,
         folder_name: Option<&str>,
@@ -469,7 +592,18 @@ impl NotebookSearchIndex {
                     self.clear_if_currently_wiped(&mut guard);
                     return false;
                 }
+                if guard
+                    .note_op_seq
+                    .get(&note_id)
+                    .is_some_and(|&prev| prev > rebuild_seq)
+                {
+                    return true;
+                }
+                guard.note_op_seq.insert(note_id, rebuild_seq);
                 let id_str = note_id.to_string();
+                let _ = guard
+                    .conn
+                    .execute("DELETE FROM notes_fts WHERE note_id = ?1", [&id_str]);
                 let _ = guard.conn.execute(
                     "INSERT INTO notes_fts(note_id, title, tags, body) VALUES(?1, ?2, ?3, ?4)",
                     rusqlite::params![id_str, title_idx, tags_idx, body_idx],
@@ -488,6 +622,14 @@ impl NotebookSearchIndex {
                     self.clear_if_currently_wiped(&mut guard);
                     return false;
                 }
+                if guard
+                    .note_op_seq
+                    .get(&note_id)
+                    .is_some_and(|&prev| prev > rebuild_seq)
+                {
+                    return true;
+                }
+                guard.note_op_seq.insert(note_id, rebuild_seq);
                 guard.entries.insert(
                     note_id,
                     format!("{title_idx}\n{tags_idx}\n{body_idx}").to_lowercase(),
@@ -545,6 +687,9 @@ impl NotebookSearchIndex {
 
     /// Epoch- and sequence-guarded remove: prevents an out-of-order background
     /// delete from wiping a note that was subsequently restored/unlocked/reindexed.
+    /// Also advances `cleared_through_gen` when running on a wiped epoch (`W2b-16`)
+    /// so a delayed `clear_storage_for_epoch` cannot erase this `note_op_seq`
+    /// tombstone and let an older `upsert` resurrect the deleted note.
     pub fn remove_sequenced(&self, expected_epoch: u64, op_seq: u64, note_id: Uuid) -> bool {
         if self.current_epoch() != expected_epoch {
             return false;
@@ -552,8 +697,15 @@ impl NotebookSearchIndex {
         #[cfg(not(target_arch = "wasm32"))]
         {
             if let Ok(mut guard) = self.inner.lock() {
-                if self.current_epoch() != expected_epoch {
+                let cur = self.state.load(Ordering::Acquire);
+                if unpack_gen(cur) != expected_epoch {
+                    self.clear_if_currently_wiped(&mut guard);
                     return false;
+                }
+                if is_wiped_state(cur) && guard.cleared_through_gen < expected_epoch {
+                    let _ = guard.conn.execute_batch("DELETE FROM notes_fts;");
+                    guard.note_op_seq.clear();
+                    guard.cleared_through_gen = expected_epoch;
                 }
                 if guard
                     .note_op_seq
@@ -574,8 +726,15 @@ impl NotebookSearchIndex {
         #[cfg(target_arch = "wasm32")]
         {
             if let Ok(mut guard) = self.inner.write() {
-                if self.current_epoch() != expected_epoch {
+                let cur = self.state.load(Ordering::Acquire);
+                if unpack_gen(cur) != expected_epoch {
+                    self.clear_if_currently_wiped(&mut guard);
                     return false;
+                }
+                if is_wiped_state(cur) && guard.cleared_through_gen < expected_epoch {
+                    guard.entries.clear();
+                    guard.note_op_seq.clear();
+                    guard.cleared_through_gen = expected_epoch;
                 }
                 if guard
                     .note_op_seq
@@ -890,5 +1049,98 @@ mod tests {
             vec![title_id, tags_id, body_id],
             "BM25 weights (0.0, 4.0, 2.0, 1.0) must rank title > tags > body"
         );
+    }
+
+    #[test]
+    fn wave2b_rebuild_respects_higher_seq_delete_and_wiped_remove_survives_delayed_clear() {
+        let idx = NotebookSearchIndex::new();
+        let kept_id = Uuid::new_v4();
+        let deleted_id = Uuid::new_v4();
+        let edited_id = Uuid::new_v4();
+
+        let mk_note = |title: &str| NotePlaintextPayload {
+            title: title.into(),
+            tags: vec![],
+            blocks: vec![],
+        };
+
+        // W2b-02 (full rebuild): snapshot at rebuild_seq, then a higher-seq delete
+        // and higher-seq edit land BEFORE replace_all_checked_sequenced executes.
+        let ep = idx.bump_epoch();
+        let rebuild_seq = idx.next_op_seq();
+        let del_seq = idx.next_op_seq();
+        let edit_seq = idx.next_op_seq();
+
+        assert!(idx.remove_sequenced(ep, del_seq, deleted_id));
+        assert!(idx.upsert_with_folder_sequenced(
+            ep,
+            edit_seq,
+            edited_id,
+            &mk_note("Wave2bFreshEditedTitle"),
+            None,
+        ));
+
+        let stale_snapshot = vec![
+            (kept_id, mk_note("Wave2bKeptNote"), None),
+            (deleted_id, mk_note("Wave2bDeletedSecret"), None),
+            (edited_id, mk_note("Wave2bStaleOldTitle"), None),
+        ];
+        assert!(idx.replace_all_checked_sequenced(ep, rebuild_seq, &stale_snapshot));
+        assert_eq!(idx.search("Wave2bKeptNote", 10), vec![kept_id]);
+        assert!(
+            idx.search("Wave2bDeletedSecret", 10).is_empty(),
+            "full rebuild must NEVER resurrect a higher-seq deleted/relocked note"
+        );
+        assert!(
+            idx.search("Wave2bStaleOldTitle", 10).is_empty(),
+            "full rebuild must NEVER overwrite a higher-seq newer edit"
+        );
+        assert_eq!(idx.search("Wave2bFreshEditedTitle", 10), vec![edited_id]);
+
+        // W2b-02 (incremental sliced rebuild): mid-slice remove prevents subsequent append.
+        let ep2 = idx.bump_epoch();
+        let slice_rebuild_seq = idx.next_op_seq();
+        assert!(idx.begin_replace_checked_sequenced(ep2, slice_rebuild_seq));
+        assert!(idx.append_index_entry_checked_sequenced(
+            ep2,
+            slice_rebuild_seq,
+            kept_id,
+            &mk_note("Wave2bSliceKept"),
+            None,
+        ));
+        let mid_slice_del_seq = idx.next_op_seq();
+        assert!(idx.remove_sequenced(ep2, mid_slice_del_seq, deleted_id));
+        // Appending the concurrently-deleted note returns true (rebuild continues)
+        // while skipping the deleted note.
+        assert!(idx.append_index_entry_checked_sequenced(
+            ep2,
+            slice_rebuild_seq,
+            deleted_id,
+            &mk_note("Wave2bSliceDeletedSecret"),
+            None,
+        ));
+        assert!(idx.finish_replace_checked(ep2));
+        assert_eq!(idx.search("Wave2bSliceKept", 10), vec![kept_id]);
+        assert!(idx.search("Wave2bSliceDeletedSecret", 10).is_empty());
+
+        // W2b-16: remove_sequenced on a wiped epoch advances `cleared_through_gen`
+        // so a delayed `clear_storage_for_epoch(wiped_ep)` does NOT erase its
+        // `note_op_seq` tombstone and let an older `upsert_with_folder_sequenced`
+        // resurrect the deleted note.
+        let wiped_ep = idx.invalidate_for_clear();
+        let older_upsert_seq = idx.next_op_seq();
+        let newer_remove_seq = idx.next_op_seq();
+        assert!(idx.remove_sequenced(wiped_ep, newer_remove_seq, deleted_id));
+        // Delayed clear from `invalidate_for_clear()` runs AFTER `remove_sequenced`:
+        idx.clear_storage_for_epoch(wiped_ep);
+        // Out-of-order older upsert MUST be rejected because `note_op_seq` survived:
+        assert!(!idx.upsert_with_folder_sequenced(
+            wiped_ep,
+            older_upsert_seq,
+            deleted_id,
+            &mk_note("Wave2bResurrectedAfterWipe"),
+            None,
+        ));
+        assert!(idx.search("Wave2bResurrectedAfterWipe", 10).is_empty());
     }
 }

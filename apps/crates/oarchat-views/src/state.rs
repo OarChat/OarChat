@@ -6808,11 +6808,13 @@ compact_items! {
         /// account recovers local work (while a different account automatically resets
         /// SQLite via `reset_for_owner`).
         pub fn reauth_preserving_local_data(self) -> u64 {
-            // Flush any debounced/in-flight notebook edits and Markdown source draft
-            // into encrypted local cache + persisted offline queue BEFORE wiping memory
-            // and clearing `current_user_id` (#027).
-            crate::notebook_api::flush_dirty_notes_before_lock(self);
+            // Capture account identity and encrypt any dirty notebook notes + persist
+            // the offline sync queue BEFORE wiping memory and clearing `current_user_id`.
+            // Defer the SQLite/IDB note snapshot write until AFTER `bump_session_generation()`
+            // so the async disk write runs under `next_gen` instead of being deterministically
+            // dropped as a stale session generation (#027, W2b-15).
             let prev_account = self.capture_keychain_account_for_wipe();
+            let reauth_notes = crate::notebook_api::flush_dirty_notes_for_reauth(self);
             let next_gen = crate::local_cache::bump_session_generation();
             batch(|| {
                 self.session_generation.set(next_gen);
@@ -6840,9 +6842,20 @@ compact_items! {
                 crate::local_cache::clear_unsynced_credential_write_marker();
                 nsh_core::storage::Storage::remove_item("oarchat.session.v1");
                 clear_all_boot_snapshots();
-                self.wipe_user_scoped_memory_for_account(prev_account, false, true, false);
+                self.wipe_user_scoped_memory_for_account(prev_account.clone(), false, true, false);
                 self.auth_stage.set(AuthStage::SignIn);
             });
+            if !reauth_notes.is_empty()
+                && let Some((uid, origin)) = prev_account
+                && !uid.is_nil()
+            {
+                crate::local_cache::upsert_notebook_notes_for_owner_async(
+                    next_gen,
+                    Some(uid),
+                    origin,
+                    reauth_notes,
+                );
+            }
             next_gen
         }
         fn merge_updated_into_slot(slot: &mut ChatMessageItem, updated: &ChatMessageItem, saved: bool) {

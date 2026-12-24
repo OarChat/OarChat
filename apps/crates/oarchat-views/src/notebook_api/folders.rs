@@ -1,5 +1,241 @@
 use super::*;
 
+struct FolderOpGuard {
+    nb: NotebookClientState,
+    fid: Uuid,
+    token: u64,
+    is_delete: bool,
+    released: bool,
+}
+
+impl FolderOpGuard {
+    fn try_acquire(nb: NotebookClientState, fid: Uuid, is_delete: bool) -> Option<Self> {
+        let token = nb.folder_op_token_seq.with(|seq| {
+            *seq = seq.wrapping_add(1).max(1);
+            *seq
+        });
+        let acquired = nb.in_flight_folder_ops.with(|ops| {
+            if let std::collections::hash_map::Entry::Vacant(e) = ops.entry(fid) {
+                e.insert(token);
+                true
+            } else {
+                false
+            }
+        });
+        if !acquired {
+            return None;
+        }
+        if is_delete {
+            nb.in_flight_folder_deletes.with(|dels| {
+                dels.insert(fid, token);
+            });
+        }
+        Some(Self {
+            nb,
+            fid,
+            token,
+            is_delete,
+            released: false,
+        })
+    }
+
+    fn release(mut self) {
+        self.release_inner();
+    }
+
+    fn release_inner(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        self.nb.in_flight_folder_ops.with(|ops| {
+            if ops.get(&self.fid).copied() == Some(self.token) {
+                ops.remove(&self.fid);
+            }
+        });
+        if self.is_delete {
+            self.nb.in_flight_folder_deletes.with(|dels| {
+                if dels.get(&self.fid).copied() == Some(self.token) {
+                    dels.remove(&self.fid);
+                }
+            });
+        }
+    }
+}
+
+impl Drop for FolderOpGuard {
+    fn drop(&mut self) {
+        self.release_inner();
+    }
+}
+
+struct NoteMoveGuard {
+    nb: NotebookClientState,
+    nid: Uuid,
+    token: u64,
+    released: bool,
+}
+
+impl NoteMoveGuard {
+    fn try_acquire(nb: NotebookClientState, nid: Uuid) -> Option<Self> {
+        let token = nb.folder_op_token_seq.with(|seq| {
+            *seq = seq.wrapping_add(1).max(1);
+            *seq
+        });
+        let acquired = nb.in_flight_note_folder_moves.with(|moves| {
+            if let std::collections::hash_map::Entry::Vacant(e) = moves.entry(nid) {
+                e.insert(token);
+                true
+            } else {
+                false
+            }
+        });
+        if !acquired {
+            return None;
+        }
+        Some(Self {
+            nb,
+            nid,
+            token,
+            released: false,
+        })
+    }
+
+    fn release(mut self) {
+        self.release_inner();
+    }
+
+    fn release_inner(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        self.nb.in_flight_note_folder_moves.with(|moves| {
+            if moves.get(&self.nid).copied() == Some(self.token) {
+                moves.remove(&self.nid);
+            }
+        });
+    }
+}
+
+impl Drop for NoteMoveGuard {
+    fn drop(&mut self) {
+        self.release_inner();
+    }
+}
+
+fn is_folder_op_context_valid(store: ClientStore, sgen: u64, ws_id: Uuid, ugen: u64) -> bool {
+    store.session_generation.get_untracked() == sgen
+        && store.active_workspace_id.get_untracked() == ws_id
+        && store.notebook.unlock_gen.get() == ugen
+}
+
+fn has_pending_folder_queues(nb: NotebookClientState) -> bool {
+    nb.pending_folder_deletes.with(|s| !s.is_empty())
+        || nb.pending_folder_creates.with(|s| !s.is_empty())
+        || nb.pending_folder_updates.with(|s| !s.is_empty())
+        || nb.pending_note_folder_moves.with(|m| !m.is_empty())
+        || nb.in_flight_folder_ops.with(|m| !m.is_empty())
+        || nb.in_flight_folder_deletes.with(|m| !m.is_empty())
+        || nb.in_flight_note_folder_moves.with(|m| !m.is_empty())
+}
+
+fn finish_folder_op_and_wake(store: ClientStore, wake_notes: bool) {
+    let nb = store.notebook;
+    if has_pending_folder_queues(nb) {
+        nb.sync_status.set(if has_live_session(store) {
+            NotebookSyncStatus::Syncing
+        } else {
+            NotebookSyncStatus::OfflineSaved
+        });
+        if wake_notes {
+            flush_pending_offline_saves(store);
+        } else {
+            flush_pending_folder_ops(store);
+        }
+    } else {
+        nb.sync_status.set(NotebookSyncStatus::Synced);
+        if wake_notes {
+            flush_pending_offline_saves(store);
+        }
+    }
+}
+
+fn cleanup_failed_new_folder_references(
+    store: ClientStore,
+    folder_id: Uuid,
+    auto_move_snapshot: Option<(Uuid, Option<Uuid>)>,
+) -> bool {
+    let nb = store.notebook;
+    nb.pending_folder_creates.with(|s| {
+        s.remove(&folder_id);
+    });
+    nb.pending_folder_updates.with(|s| {
+        s.remove(&folder_id);
+    });
+    nb.pending_folder_deletes.with(|s| {
+        s.remove(&folder_id);
+    });
+
+    let mut rollback_snaps: Vec<(Uuid, Option<Uuid>, Option<Uuid>)> = Vec::new();
+    let mut needs_full_reconcile = false;
+
+    if let Some((nid, prev_fid)) = auto_move_snapshot {
+        nb.pending_note_folder_moves.with(|m| {
+            if m.get(&nid).copied() == Some(Some(folder_id)) {
+                m.remove(&nid);
+            }
+        });
+        nb.pending_note_folder_move_prev.with(|m| {
+            m.remove(&nid);
+        });
+        rollback_snaps.push((nid, Some(folder_id), prev_fid));
+    }
+
+    let queued_nids: Vec<Uuid> = nb.pending_note_folder_moves.with(|m| {
+        m.iter()
+            .filter_map(|(&nid, &target)| (target == Some(folder_id)).then_some(nid))
+            .collect()
+    });
+    for nid in queued_nids {
+        nb.pending_note_folder_moves.with(|m| {
+            if m.get(&nid).copied() == Some(Some(folder_id)) {
+                m.remove(&nid);
+            }
+        });
+        if let Some(prev_fid) = nb.pending_note_folder_move_prev.with(|m| m.remove(&nid)) {
+            if !rollback_snaps.iter().any(|(id, _, _)| *id == nid) {
+                rollback_snaps.push((nid, Some(folder_id), prev_fid));
+            }
+        } else {
+            needs_full_reconcile = true;
+            if !rollback_snaps.iter().any(|(id, _, _)| *id == nid) {
+                rollback_snaps.push((nid, Some(folder_id), None));
+            }
+        }
+    }
+
+    // Also catch any note optimistically pointing at this failed folder without a queue entry.
+    let stray_nids: Vec<Uuid> = nb.notes.with_untracked(|all| {
+        all.iter()
+            .filter_map(|n| (n.folder_id == Some(folder_id)).then_some(n.id))
+            .collect()
+    });
+    for nid in stray_nids {
+        if !rollback_snaps.iter().any(|(id, _, _)| *id == nid) {
+            if let Some(prev_fid) = nb.pending_note_folder_move_prev.with(|m| m.remove(&nid)) {
+                rollback_snaps.push((nid, Some(folder_id), prev_fid));
+            } else {
+                needs_full_reconcile = true;
+                rollback_snaps.push((nid, Some(folder_id), None));
+            }
+        }
+    }
+
+    rollback_note_folder_assignments(store, &rollback_snaps);
+    needs_full_reconcile
+}
+
 fn rollback_note_folder_assignments(
     store: ClientStore,
     snapshots: &[(Uuid, Option<Uuid>, Option<Uuid>)],
@@ -41,21 +277,28 @@ fn rollback_note_folder_assignments(
     nb.sync_active_note_to_filtered();
 }
 
+/// Fetches authoritative server folder versions after a folder DELETE promotes
+/// children so queued child PATCHes send the exact new `expected_version`
+/// without overwriting pending local ciphertext/parent changes (#006, W2b-08).
+///
+/// Returns `true` when folder versions are reconciled (or no reconciliation was
+/// needed), and `false` when an offline delete could not fetch server versions
+/// transiently (caller MUST keep the delete barrier / defer Step 3).
 async fn reconcile_folder_versions_after_delete(
     store: ClientStore,
     ws_id: Uuid,
     sgen: u64,
+    ugen: u64,
     promoted_child_ids: &[Uuid],
-) {
+    always_fetch: bool,
+) -> bool {
     let nb = store.notebook;
-    let needs_server_versions =
-        nb.pending_folder_updates.with(|s| !s.is_empty()) || !promoted_child_ids.is_empty();
+    let needs_server_versions = always_fetch
+        || nb.pending_folder_updates.with(|s| !s.is_empty())
+        || !promoted_child_ids.is_empty();
     if !needs_server_versions {
-        return;
+        return true;
     }
-    // Fetch authoritative server folder versions after DELETE promotes children
-    // so queued child PATCHes send the exact new `expected_version` without
-    // overwriting pending local ciphertext/parent changes (#006).
     let fetched = authed_request_typed::<oarchat_protocol::notebook::NotebookFoldersListResponse>(
         store,
         "GET",
@@ -63,10 +306,8 @@ async fn reconcile_folder_versions_after_delete(
         None,
     )
     .await;
-    if store.session_generation.get_untracked() != sgen
-        || store.active_workspace_id.get_untracked() != ws_id
-    {
-        return;
+    if !is_folder_op_context_valid(store, sgen, ws_id, ugen) {
+        return false;
     }
     if let Ok(resp) = fetched {
         let ver_by_id: std::collections::HashMap<Uuid, i64> =
@@ -94,9 +335,10 @@ async fn reconcile_folder_versions_after_delete(
                 }
             }
         });
+        true
     } else if !promoted_child_ids.is_empty() {
         // Fallback when server list request fails transiently right after a
-        // confirmed DELETE: bump known promoted children by +1 to match server.
+        // confirmed online DELETE: bump known promoted children by +1 to match server.
         let mut updated_raws = Vec::new();
         nb.raw_encrypted_folders.with(|all| {
             for f in all.iter_mut() {
@@ -116,6 +358,11 @@ async fn reconcile_folder_versions_after_delete(
                 }
             }
         });
+        true
+    } else {
+        // Offline delete reconciliation could not determine which children were
+        // promoted on the server: fail closed so Step 3 does not fire 409 PATCHes.
+        false
     }
 }
 
@@ -147,6 +394,7 @@ pub fn create_encrypted_folder(
     let ws_id = store.active_workspace_id.get_untracked();
     let owner_id = notebook_owner_uid(store);
     let sgen = store.session_generation.get_untracked();
+    let ugen = nb.unlock_gen.get();
     let folder_id = Uuid::new_v4();
     let now = Utc::now();
     let sort_order = nb.folders.with_untracked(|fs| {
@@ -229,13 +477,18 @@ pub fn create_encrypted_folder(
     }
     let parent_not_ready = parent_folder_id.is_some_and(|pid| {
         nb.pending_folder_creates.with(|s| s.contains(&pid))
-            || nb.in_flight_folder_ops.with(|s| s.contains(&pid))
+            || nb.in_flight_folder_ops.with(|m| m.contains_key(&pid))
+            || nb.pending_folder_deletes.with(|s| s.contains(&pid))
+            || nb.in_flight_folder_deletes.with(|m| m.contains_key(&pid))
     });
     if !has_live_session(store) || parent_not_ready {
         nb.pending_folder_creates.with(|s| {
             s.insert(folder_id);
         });
         if moved_locally && let Some(nid) = auto_move_note_id {
+            nb.pending_note_folder_move_prev.with(|m| {
+                m.entry(nid).or_insert(prev_auto_move_folder);
+            });
             nb.pending_note_folder_moves.with(|m| {
                 m.insert(nid, Some(folder_id));
             });
@@ -248,31 +501,61 @@ pub fn create_encrypted_folder(
         });
         return Some(folder_id);
     }
-    nb.in_flight_folder_ops.with(|s| {
-        s.insert(folder_id);
-    });
+    let Some(op_guard) = FolderOpGuard::try_acquire(nb, folder_id, false) else {
+        nb.pending_folder_creates.with(|s| {
+            s.insert(folder_id);
+        });
+        if moved_locally && let Some(nid) = auto_move_note_id {
+            nb.pending_note_folder_move_prev.with(|m| {
+                m.entry(nid).or_insert(prev_auto_move_folder);
+            });
+            nb.pending_note_folder_moves.with(|m| {
+                m.insert(nid, Some(folder_id));
+            });
+        }
+        persist_offline_queue(store, ws_id);
+        return Some(folder_id);
+    };
     spawn_app(async move {
         let enc = run_cpu_task(move || {
             notebook_crypto::encrypt_folder_payload(&payload, &fctx, &secrets)
         })
         .await;
         let Ok(mat) = enc else {
-            nb.in_flight_folder_ops.with(|s| {
-                s.remove(&folder_id);
-            });
-            if store.session_generation.get_untracked() == sgen
-                && (ws_id.is_nil() || store.active_workspace_id.get_untracked() == ws_id)
-            {
-                nb.pending_folder_creates.with(|s| {
-                    s.insert(folder_id);
-                });
-                if moved_locally && let Some(nid) = auto_move_note_id {
-                    nb.pending_note_folder_moves.with(|m| {
-                        m.insert(nid, Some(folder_id));
+            op_guard.release();
+            if is_folder_op_context_valid(store, sgen, ws_id, ugen) {
+                let deleted_while_in_flight =
+                    nb.pending_folder_deletes.with(|s| s.contains(&folder_id));
+                if !deleted_while_in_flight {
+                    nb.pending_folder_creates.with(|s| {
+                        s.insert(folder_id);
                     });
+                    if moved_locally
+                        && let Some(nid) = auto_move_note_id
+                        && nb
+                            .note_folder_move_gen
+                            .with(|m| m.get(&nid).copied().unwrap_or(0) == auto_move_gen)
+                        && nb
+                            .find_any_note(nid)
+                            .is_some_and(|n| n.folder_id == Some(folder_id))
+                    {
+                        nb.pending_note_folder_move_prev.with(|m| {
+                            m.entry(nid).or_insert(prev_auto_move_folder);
+                        });
+                        nb.pending_note_folder_moves.with(|m| {
+                            m.insert(nid, Some(folder_id));
+                        });
+                    }
+                    persist_offline_queue(store, ws_id);
+                    nb.sync_status.set(NotebookSyncStatus::OfflineSaved);
+                } else {
+                    // Folder was deleted before it ever reached the server.
+                    nb.pending_folder_deletes.with(|s| {
+                        s.remove(&folder_id);
+                    });
+                    persist_offline_queue(store, ws_id);
+                    finish_folder_op_and_wake(store, true);
                 }
-                persist_offline_queue(store, ws_id);
-                nb.sync_status.set(NotebookSyncStatus::OfflineSaved);
             }
             return;
         };
@@ -291,14 +574,12 @@ pub fn create_encrypted_folder(
             Some(json!(req)),
         )
         .await;
-        nb.in_flight_folder_ops.with(|s| {
-            s.remove(&folder_id);
-        });
+        op_guard.release();
+        if !is_folder_op_context_valid(store, sgen, ws_id, ugen) {
+            return;
+        }
         match post_res {
-            Ok(saved)
-                if store.session_generation.get_untracked() == sgen
-                    && store.active_workspace_id.get_untracked() == ws_id =>
-            {
+            Ok(saved) => {
                 nb.pending_folder_creates.with(|s| {
                     s.remove(&folder_id);
                 });
@@ -315,13 +596,19 @@ pub fn create_encrypted_folder(
                 }
                 if updated_while_in_flight {
                     // User edited this folder while POST was in flight: preserve
-                    // the newer local ciphertext and only advance confirmed version.
+                    // the newer local ciphertext, advance confirmed version, AND
+                    // persist the bumped version to local_cache (W2b-20).
+                    let mut updated_raw = None;
                     nb.raw_encrypted_folders.with(|all| {
                         if let Some(f) = all.iter_mut().find(|f| f.id == folder_id) {
                             f.version = saved.version;
                             f.created_at = saved.created_at;
+                            updated_raw = Some(f.clone());
                         }
                     });
+                    if let Some(dto) = updated_raw {
+                        crate::local_cache::upsert_notebook_folders_async(vec![dto]);
+                    }
                     nb.folders.update(|all| {
                         if let Some(f) = all.iter_mut().find(|f| f.id == folder_id) {
                             f.version = saved.version;
@@ -352,13 +639,18 @@ pub fn create_encrypted_folder(
                         let note_not_ready = nb.pending_offline_creates.with(|s| s.contains(&nid))
                             || nb.in_flight_creates.with(|s| s.contains(&nid))
                             || nb.pending_offline_deletes.with(|s| s.contains(&nid))
-                            || nb.in_flight_note_folder_moves.with(|s| s.contains(&nid));
+                            || nb
+                                .in_flight_note_folder_moves
+                                .with(|m| m.contains_key(&nid));
                         if note_not_ready {
+                            nb.pending_note_folder_move_prev.with(|m| {
+                                m.entry(nid).or_insert(prev_auto_move_folder);
+                            });
                             nb.pending_note_folder_moves.with(|m| {
                                 m.insert(nid, Some(folder_id));
                             });
                             persist_offline_queue(store, ws_id);
-                        } else if nb.in_flight_note_folder_moves.with(|s| s.insert(nid)) {
+                        } else if let Some(move_guard) = NoteMoveGuard::try_acquire(nb, nid) {
                             sync_note_folder_http(
                                 store,
                                 nid,
@@ -367,92 +659,89 @@ pub fn create_encrypted_folder(
                                 auto_move_gen,
                                 ws_id,
                                 sgen,
+                                ugen,
+                                move_guard,
                             )
                             .await;
                         }
                     }
-                } else if !updated_while_in_flight {
-                    nb.sync_status.set(NotebookSyncStatus::Synced);
                 }
-                flush_pending_offline_saves(store);
+                finish_folder_op_and_wake(store, true);
             }
-            Ok(_) => {}
-            Err(err)
-                if store.session_generation.get_untracked() == sgen
-                    && store.active_workspace_id.get_untracked() == ws_id
-                    && (err.status == 409 || err.code == "version_conflict") =>
-            {
-                nb.pending_folder_creates.with(|s| {
-                    s.remove(&folder_id);
-                });
-                if moved_locally && let Some(nid) = auto_move_note_id {
-                    nb.pending_note_folder_moves.with(|m| {
-                        if m.get(&nid).copied() == Some(Some(folder_id)) {
-                            m.remove(&nid);
-                        }
-                    });
-                    rollback_note_folder_assignments(
-                        store,
-                        &[(nid, Some(folder_id), prev_auto_move_folder)],
-                    );
-                }
+            Err(err) if err.status == 409 || err.code == "version_conflict" => {
+                let auto_snap = moved_locally
+                    .then_some(auto_move_note_id)
+                    .flatten()
+                    .map(|nid| (nid, prev_auto_move_folder));
+                let needs_full = cleanup_failed_new_folder_references(store, folder_id, auto_snap);
                 persist_offline_queue(store, ws_id);
-                nb.sync_status.set(NotebookSyncStatus::Synced);
                 store.show_toast(
                     err.localized(store.locale.get_untracked()),
                     OpsToastTone::Warning,
                 );
-                handle_ws_folders_updated(store, ws_id);
-            }
-            Err(err)
-                if store.session_generation.get_untracked() == sgen
-                    && store.active_workspace_id.get_untracked() == ws_id
-                    && is_transient_sync_error(&err) =>
-            {
-                nb.pending_folder_creates.with(|s| {
-                    s.insert(folder_id);
-                });
-                if moved_locally && let Some(nid) = auto_move_note_id {
-                    nb.pending_note_folder_moves.with(|m| {
-                        m.insert(nid, Some(folder_id));
-                    });
+                if needs_full {
+                    force_full_notebook_reconcile(store, ws_id);
+                } else {
+                    handle_ws_folders_updated(store, ws_id);
                 }
-                persist_offline_queue(store, ws_id);
-                nb.sync_status.set(NotebookSyncStatus::OfflineSaved);
+                finish_folder_op_and_wake(store, true);
             }
-            Err(err)
-                if store.session_generation.get_untracked() == sgen
-                    && store.active_workspace_id.get_untracked() == ws_id =>
-            {
-                nb.pending_folder_creates.with(|s| {
-                    s.remove(&folder_id);
-                });
-                nb.pending_folder_updates.with(|s| {
-                    s.remove(&folder_id);
-                });
-                nb.pending_folder_deletes.with(|s| {
-                    s.remove(&folder_id);
-                });
-                if moved_locally && let Some(nid) = auto_move_note_id {
-                    nb.pending_note_folder_moves.with(|m| {
-                        if m.get(&nid).copied() == Some(Some(folder_id)) {
-                            m.remove(&nid);
-                        }
+            Err(err) if is_transient_sync_error(&err) => {
+                let deleted_while_in_flight =
+                    nb.pending_folder_deletes.with(|s| s.contains(&folder_id));
+                if !deleted_while_in_flight {
+                    nb.pending_folder_creates.with(|s| {
+                        s.insert(folder_id);
                     });
-                    rollback_note_folder_assignments(
-                        store,
-                        &[(nid, Some(folder_id), prev_auto_move_folder)],
-                    );
+                    if moved_locally
+                        && let Some(nid) = auto_move_note_id
+                        && nb
+                            .note_folder_move_gen
+                            .with(|m| m.get(&nid).copied().unwrap_or(0) == auto_move_gen)
+                        && nb
+                            .find_any_note(nid)
+                            .is_some_and(|n| n.folder_id == Some(folder_id))
+                    {
+                        nb.pending_note_folder_move_prev.with(|m| {
+                            m.entry(nid).or_insert(prev_auto_move_folder);
+                        });
+                        nb.pending_note_folder_moves.with(|m| {
+                            m.insert(nid, Some(folder_id));
+                        });
+                    }
+                    persist_offline_queue(store, ws_id);
+                    nb.sync_status.set(NotebookSyncStatus::OfflineSaved);
+                } else {
+                    // User deleted this never-created folder while POST was in flight;
+                    // drop both create & delete cleanly (W2b-19).
+                    nb.pending_folder_creates.with(|s| {
+                        s.remove(&folder_id);
+                    });
+                    nb.pending_folder_deletes.with(|s| {
+                        s.remove(&folder_id);
+                    });
+                    persist_offline_queue(store, ws_id);
+                    finish_folder_op_and_wake(store, true);
                 }
+            }
+            Err(err) => {
+                let auto_snap = moved_locally
+                    .then_some(auto_move_note_id)
+                    .flatten()
+                    .map(|nid| (nid, prev_auto_move_folder));
+                let needs_full = cleanup_failed_new_folder_references(store, folder_id, auto_snap);
                 persist_offline_queue(store, ws_id);
-                nb.sync_status.set(NotebookSyncStatus::Synced);
                 store.show_toast(
                     err.localized(store.locale.get_untracked()),
                     OpsToastTone::Error,
                 );
-                handle_ws_folders_updated(store, ws_id);
+                if needs_full {
+                    force_full_notebook_reconcile(store, ws_id);
+                } else {
+                    handle_ws_folders_updated(store, ws_id);
+                }
+                finish_folder_op_and_wake(store, true);
             }
-            Err(_) => {}
         }
     });
     Some(folder_id)
@@ -489,6 +778,7 @@ pub fn update_encrypted_folder(
     let live = store.live_mode.get_untracked();
     let ws_id = existing.workspace_id;
     let sgen = store.session_generation.get_untracked();
+    let ugen = nb.unlock_gen.get();
     let payload = FolderPlaintextPayload {
         name: trimmed.clone(),
         color,
@@ -546,7 +836,7 @@ pub fn update_encrypted_folder(
         return true;
     }
     let self_pending_create = nb.pending_folder_creates.with(|s| s.contains(&folder_id));
-    let self_in_flight = nb.in_flight_folder_ops.with(|s| s.contains(&folder_id));
+    let self_in_flight = nb.in_flight_folder_ops.with(|m| m.contains_key(&folder_id));
     if self_pending_create {
         if self_in_flight {
             // An offline POST for this folder is ALREADY in flight with the old
@@ -567,10 +857,13 @@ pub fn update_encrypted_folder(
     }
     let parent_not_ready = parent_folder_id.is_some_and(|pid| {
         nb.pending_folder_creates.with(|s| s.contains(&pid))
-            || nb.in_flight_folder_ops.with(|s| s.contains(&pid))
+            || nb.in_flight_folder_ops.with(|m| m.contains_key(&pid))
+            || nb.pending_folder_deletes.with(|s| s.contains(&pid))
+            || nb.in_flight_folder_deletes.with(|m| m.contains_key(&pid))
     });
-    let deletes_pending = nb.pending_folder_deletes.with(|s| !s.is_empty());
-    if !has_live_session(store) || self_in_flight || parent_not_ready || deletes_pending {
+    let deletes_active = nb.pending_folder_deletes.with(|s| !s.is_empty())
+        || nb.in_flight_folder_deletes.with(|m| !m.is_empty());
+    if !has_live_session(store) || self_in_flight || parent_not_ready || deletes_active {
         nb.pending_folder_updates.with(|s| {
             s.insert(folder_id);
         });
@@ -580,26 +873,26 @@ pub fn update_encrypted_folder(
         } else {
             NotebookSyncStatus::OfflineSaved
         });
-        if has_live_session(store) && deletes_pending && !self_in_flight {
+        if has_live_session(store) && deletes_active && !self_in_flight {
             flush_pending_folder_ops(store);
         }
         return true;
     }
-    nb.in_flight_folder_ops.with(|s| {
-        s.insert(folder_id);
-    });
+    let Some(op_guard) = FolderOpGuard::try_acquire(nb, folder_id, false) else {
+        nb.pending_folder_updates.with(|s| {
+            s.insert(folder_id);
+        });
+        persist_offline_queue(store, ws_id);
+        return true;
+    };
     spawn_app(async move {
         let enc = run_cpu_task(move || {
             notebook_crypto::encrypt_folder_payload(&payload, &fctx, &secrets)
         })
         .await;
         let Ok(mat) = enc else {
-            nb.in_flight_folder_ops.with(|s| {
-                s.remove(&folder_id);
-            });
-            if store.session_generation.get_untracked() == sgen
-                && (ws_id.is_nil() || store.active_workspace_id.get_untracked() == ws_id)
-            {
+            op_guard.release();
+            if is_folder_op_context_valid(store, sgen, ws_id, ugen) {
                 nb.pending_folder_updates.with(|s| {
                     s.insert(folder_id);
                 });
@@ -622,14 +915,12 @@ pub fn update_encrypted_folder(
             Some(json!(req)),
         )
         .await;
-        nb.in_flight_folder_ops.with(|s| {
-            s.remove(&folder_id);
-        });
+        op_guard.release();
+        if !is_folder_op_context_valid(store, sgen, ws_id, ugen) {
+            return;
+        }
         match res {
-            Ok(saved)
-                if store.session_generation.get_untracked() == sgen
-                    && store.active_workspace_id.get_untracked() == ws_id =>
-            {
+            Ok(saved) => {
                 let deleted_while_in_flight =
                     nb.pending_folder_deletes.with(|s| s.contains(&folder_id));
                 let edited_again_while_in_flight =
@@ -639,13 +930,18 @@ pub fn update_encrypted_folder(
                     return;
                 }
                 if edited_again_while_in_flight {
-                    // Preserve newer local edit ciphertext; only bump confirmed
-                    // version and immediately replay the queued follow-up PATCH (#005).
+                    // Preserve newer local edit ciphertext, bump confirmed version,
+                    // AND persist bumped version to local_cache before replaying PATCH (W2b-20).
+                    let mut updated_raw = None;
                     nb.raw_encrypted_folders.with(|all| {
                         if let Some(f) = all.iter_mut().find(|f| f.id == folder_id) {
                             f.version = saved.version;
+                            updated_raw = Some(f.clone());
                         }
                     });
+                    if let Some(dto) = updated_raw {
+                        crate::local_cache::upsert_notebook_folders_async(vec![dto]);
+                    }
                     nb.folders.update(|all| {
                         if let Some(f) = all.iter_mut().find(|f| f.id == folder_id) {
                             f.version = saved.version;
@@ -663,53 +959,39 @@ pub fn update_encrypted_folder(
                         f.updated_at = saved.updated_at;
                     }
                 });
-                nb.sync_status.set(NotebookSyncStatus::Synced);
-                flush_pending_folder_ops(store);
+                finish_folder_op_and_wake(store, false);
             }
-            Ok(_) => {}
-            Err(err)
-                if store.session_generation.get_untracked() == sgen
-                    && store.active_workspace_id.get_untracked() == ws_id
-                    && (err.status == 409 || err.code == "version_conflict") =>
-            {
+            Err(err) if err.status == 409 || err.code == "version_conflict" => {
                 nb.pending_folder_updates.with(|s| {
                     s.remove(&folder_id);
                 });
                 persist_offline_queue(store, ws_id);
-                nb.sync_status.set(NotebookSyncStatus::Synced);
                 store.show_toast(
                     err.localized(store.locale.get_untracked()),
                     OpsToastTone::Warning,
                 );
                 handle_ws_folders_updated(store, ws_id);
+                finish_folder_op_and_wake(store, false);
             }
-            Err(err)
-                if store.session_generation.get_untracked() == sgen
-                    && store.active_workspace_id.get_untracked() == ws_id
-                    && is_transient_sync_error(&err) =>
-            {
+            Err(err) if is_transient_sync_error(&err) => {
                 nb.pending_folder_updates.with(|s| {
                     s.insert(folder_id);
                 });
                 persist_offline_queue(store, ws_id);
                 nb.sync_status.set(NotebookSyncStatus::OfflineSaved);
             }
-            Err(err)
-                if store.session_generation.get_untracked() == sgen
-                    && store.active_workspace_id.get_untracked() == ws_id =>
-            {
+            Err(err) => {
                 nb.pending_folder_updates.with(|s| {
                     s.remove(&folder_id);
                 });
                 persist_offline_queue(store, ws_id);
-                nb.sync_status.set(NotebookSyncStatus::Synced);
                 store.show_toast(
                     err.localized(store.locale.get_untracked()),
                     OpsToastTone::Error,
                 );
                 handle_ws_folders_updated(store, ws_id);
+                finish_folder_op_and_wake(store, false);
             }
-            Err(_) => {}
         }
     });
     true
@@ -725,6 +1007,7 @@ pub fn delete_encrypted_folder(store: ClientStore, folder_id: Uuid) {
     let live = store.live_mode.get_untracked();
     let ws_id = target.workspace_id;
     let sgen = store.session_generation.get_untracked();
+    let ugen = nb.unlock_gen.get();
     let parent_id = target.parent_folder_id;
     let fname = target.payload.name.clone();
 
@@ -817,7 +1100,7 @@ pub fn delete_encrypted_folder(store: ClientStore, folder_id: Uuid) {
             }
         }
     });
-    let self_in_flight = nb.in_flight_folder_ops.with(|s| s.contains(&folder_id));
+    let self_in_flight = nb.in_flight_folder_ops.with(|m| m.contains_key(&folder_id));
     if self_in_flight {
         // An online POST or PATCH for this folder is currently in flight: queue
         // DELETE instead of racing a 404 DELETE ahead of POST (#005).
@@ -831,7 +1114,7 @@ pub fn delete_encrypted_folder(store: ClientStore, folder_id: Uuid) {
     if nb.pending_folder_creates.with(|s| s.remove(&folder_id)) {
         // Folder was created offline and never reached the server.
         persist_offline_queue(store, ws_id);
-        nb.sync_status.set(NotebookSyncStatus::Synced);
+        finish_folder_op_and_wake(store, false);
         return;
     }
     if !has_live_session(store) {
@@ -842,9 +1125,13 @@ pub fn delete_encrypted_folder(store: ClientStore, folder_id: Uuid) {
         nb.sync_status.set(NotebookSyncStatus::OfflineSaved);
         return;
     }
-    nb.in_flight_folder_ops.with(|s| {
-        s.insert(folder_id);
-    });
+    let Some(op_guard) = FolderOpGuard::try_acquire(nb, folder_id, true) else {
+        nb.pending_folder_deletes.with(|s| {
+            s.insert(folder_id);
+        });
+        persist_offline_queue(store, ws_id);
+        return;
+    };
     spawn_app(async move {
         let res = authed_request_typed::<serde_json::Value>(
             store,
@@ -853,34 +1140,72 @@ pub fn delete_encrypted_folder(store: ClientStore, folder_id: Uuid) {
             None,
         )
         .await;
-        nb.in_flight_folder_ops.with(|s| {
-            s.remove(&folder_id);
-        });
-        if store.session_generation.get_untracked() != sgen
-            || store.active_workspace_id.get_untracked() != ws_id
-        {
+        if !is_folder_op_context_valid(store, sgen, ws_id, ugen) {
+            op_guard.release();
             return;
         }
         match res {
             Ok(_) => {
-                nb.pending_folder_deletes.with(|s| {
-                    s.remove(&folder_id);
-                });
-                persist_offline_queue(store, ws_id);
-                reconcile_folder_versions_after_delete(store, ws_id, sgen, &promoted_child_ids)
-                    .await;
-                nb.sync_status.set(NotebookSyncStatus::Synced);
-                flush_pending_folder_ops(store);
+                // Keep `op_guard` (and `in_flight_folder_deletes`) held across
+                // `reconcile_folder_versions_after_delete` so concurrent child
+                // PATCHes never fire with stale versions (W2b-08).
+                let reconciled = reconcile_folder_versions_after_delete(
+                    store,
+                    ws_id,
+                    sgen,
+                    ugen,
+                    &promoted_child_ids,
+                    false,
+                )
+                .await;
+                op_guard.release();
+                if !is_folder_op_context_valid(store, sgen, ws_id, ugen) {
+                    return;
+                }
+                if reconciled {
+                    nb.pending_folder_deletes.with(|s| {
+                        s.remove(&folder_id);
+                    });
+                    persist_offline_queue(store, ws_id);
+                    finish_folder_op_and_wake(store, false);
+                } else {
+                    nb.pending_folder_deletes.with(|s| {
+                        s.insert(folder_id);
+                    });
+                    persist_offline_queue(store, ws_id);
+                    nb.sync_status.set(NotebookSyncStatus::OfflineSaved);
+                }
             }
             Err(err) if err.status == 404 => {
-                nb.pending_folder_deletes.with(|s| {
-                    s.remove(&folder_id);
-                });
-                persist_offline_queue(store, ws_id);
-                nb.sync_status.set(NotebookSyncStatus::Synced);
-                flush_pending_folder_ops(store);
+                let reconciled = reconcile_folder_versions_after_delete(
+                    store,
+                    ws_id,
+                    sgen,
+                    ugen,
+                    &promoted_child_ids,
+                    false,
+                )
+                .await;
+                op_guard.release();
+                if !is_folder_op_context_valid(store, sgen, ws_id, ugen) {
+                    return;
+                }
+                if reconciled {
+                    nb.pending_folder_deletes.with(|s| {
+                        s.remove(&folder_id);
+                    });
+                    persist_offline_queue(store, ws_id);
+                    finish_folder_op_and_wake(store, false);
+                } else {
+                    nb.pending_folder_deletes.with(|s| {
+                        s.insert(folder_id);
+                    });
+                    persist_offline_queue(store, ws_id);
+                    nb.sync_status.set(NotebookSyncStatus::OfflineSaved);
+                }
             }
             Err(err) if is_transient_sync_error(&err) => {
+                op_guard.release();
                 nb.pending_folder_deletes.with(|s| {
                     s.insert(folder_id);
                 });
@@ -888,11 +1213,11 @@ pub fn delete_encrypted_folder(store: ClientStore, folder_id: Uuid) {
                 nb.sync_status.set(NotebookSyncStatus::OfflineSaved);
             }
             Err(err) => {
+                op_guard.release();
                 nb.pending_folder_deletes.with(|s| {
                     s.remove(&folder_id);
                 });
                 persist_offline_queue(store, ws_id);
-                nb.sync_status.set(NotebookSyncStatus::Synced);
                 store.show_toast(
                     err.localized(store.locale.get_untracked()),
                     OpsToastTone::Error,
@@ -900,6 +1225,7 @@ pub fn delete_encrypted_folder(store: ClientStore, folder_id: Uuid) {
                 // Roll back optimistically unfiled notes AND restore server folders (#045).
                 rollback_note_folder_assignments(store, &unfiled_note_snapshots);
                 handle_ws_folders_updated(store, ws_id);
+                finish_folder_op_and_wake(store, false);
             }
         }
     });
@@ -958,7 +1284,8 @@ pub(super) fn apply_local_note_folder_move(
     true
 }
 
-pub(super) async fn sync_note_folder_http(
+#[allow(clippy::too_many_arguments)]
+async fn sync_note_folder_http(
     store: ClientStore,
     note_id: Uuid,
     target_folder_id: Option<Uuid>,
@@ -966,6 +1293,8 @@ pub(super) async fn sync_note_folder_http(
     move_gen: u64,
     ws_id: Uuid,
     sgen: u64,
+    ugen: u64,
+    move_guard: NoteMoveGuard,
 ) {
     let nb = store.notebook;
     let req = SetNotebookNoteFolderRequest {
@@ -978,12 +1307,8 @@ pub(super) async fn sync_note_folder_http(
         Some(json!(req)),
     )
     .await;
-    nb.in_flight_note_folder_moves.with(|s| {
-        s.remove(&note_id);
-    });
-    if store.session_generation.get_untracked() != sgen
-        || store.active_workspace_id.get_untracked() != ws_id
-    {
+    move_guard.release();
+    if !is_folder_op_context_valid(store, sgen, ws_id, ugen) {
         return;
     }
     let is_current_gen = nb
@@ -997,6 +1322,9 @@ pub(super) async fn sync_note_folder_http(
                         m.remove(&note_id);
                     }
                 });
+                nb.pending_note_folder_move_prev.with(|m| {
+                    m.remove(&note_id);
+                });
                 persist_offline_queue(store, ws_id);
                 crate::local_cache::upsert_notebook_notes_async(vec![saved.clone()]);
                 nb.raw_encrypted_notes.with(|all| {
@@ -1004,9 +1332,8 @@ pub(super) async fn sync_note_folder_http(
                         n.folder_id = saved.folder_id;
                     }
                 });
-                nb.sync_status.set(NotebookSyncStatus::Synced);
-            }
-            if nb
+                finish_folder_op_and_wake(store, false);
+            } else if nb
                 .pending_note_folder_moves
                 .with(|m| m.contains_key(&note_id))
             {
@@ -1015,6 +1342,11 @@ pub(super) async fn sync_note_folder_http(
         }
         Err(err) if is_transient_sync_error(&err) => {
             if is_current_gen {
+                if let Some(prev) = prev_folder_id {
+                    nb.pending_note_folder_move_prev.with(|m| {
+                        m.entry(note_id).or_insert(prev);
+                    });
+                }
                 nb.pending_note_folder_moves.with(|m| {
                     m.insert(note_id, target_folder_id);
                 });
@@ -1029,17 +1361,29 @@ pub(super) async fn sync_note_folder_http(
                         m.remove(&note_id);
                     }
                 });
+                let recorded_prev = prev_folder_id.or_else(|| {
+                    nb.pending_note_folder_move_prev
+                        .with(|m| m.remove(&note_id))
+                });
+                if prev_folder_id.is_some() {
+                    nb.pending_note_folder_move_prev.with(|m| {
+                        m.remove(&note_id);
+                    });
+                }
                 persist_offline_queue(store, ws_id);
-                nb.sync_status.set(NotebookSyncStatus::Synced);
                 store.show_toast(
                     err.localized(store.locale.get_untracked()),
                     OpsToastTone::Error,
                 );
-                if let Some(prev) = prev_folder_id {
+                if let Some(prev) = recorded_prev {
                     rollback_note_folder_assignments(store, &[(note_id, target_folder_id, prev)]);
                 } else {
-                    hydrate_notebook(store);
+                    // Replayed after restart without an in-memory `prev_folder_id`:
+                    // force a full server snapshot (`since_version = None`) so the
+                    // authoritative `folder_id` is restored (W2b-07).
+                    force_full_notebook_reconcile(store, ws_id);
                 }
+                finish_folder_op_and_wake(store, false);
             } else if nb
                 .pending_note_folder_moves
                 .with(|m| m.contains_key(&note_id))
@@ -1068,17 +1412,22 @@ pub fn move_note_to_folder(store: ClientStore, note_id: Uuid, target_folder_id: 
         *g
     });
     let ws_id = store.active_workspace_id.get_untracked();
+    let ugen = nb.unlock_gen.get();
     let target_not_ready = target_folder_id.is_some_and(|fid| {
         nb.pending_folder_creates.with(|s| s.contains(&fid))
-            || nb.in_flight_folder_ops.with(|s| s.contains(&fid))
+            || nb.in_flight_folder_ops.with(|m| m.contains_key(&fid))
             || nb.pending_folder_deletes.with(|s| s.contains(&fid))
+            || nb.in_flight_folder_deletes.with(|m| m.contains_key(&fid))
     });
     let note_not_ready = nb.pending_offline_creates.with(|s| s.contains(&note_id))
         || nb.in_flight_creates.with(|s| s.contains(&note_id))
         || nb
             .in_flight_note_folder_moves
-            .with(|s| s.contains(&note_id));
+            .with(|m| m.contains_key(&note_id));
     if !has_live_session(store) || target_not_ready || note_not_ready {
+        nb.pending_note_folder_move_prev.with(|m| {
+            m.entry(note_id).or_insert(prev_folder_id);
+        });
         nb.pending_note_folder_moves.with(|m| {
             m.insert(note_id, target_folder_id);
         });
@@ -1090,9 +1439,16 @@ pub fn move_note_to_folder(store: ClientStore, note_id: Uuid, target_folder_id: 
         });
         return;
     }
-    nb.in_flight_note_folder_moves.with(|s| {
-        s.insert(note_id);
-    });
+    let Some(move_guard) = NoteMoveGuard::try_acquire(nb, note_id) else {
+        nb.pending_note_folder_move_prev.with(|m| {
+            m.entry(note_id).or_insert(prev_folder_id);
+        });
+        nb.pending_note_folder_moves.with(|m| {
+            m.insert(note_id, target_folder_id);
+        });
+        persist_offline_queue(store, ws_id);
+        return;
+    };
     let sgen = store.session_generation.get_untracked();
     spawn_app(async move {
         sync_note_folder_http(
@@ -1103,13 +1459,15 @@ pub fn move_note_to_folder(store: ClientStore, note_id: Uuid, target_folder_id: 
             move_gen,
             ws_id,
             sgen,
+            ugen,
+            move_guard,
         )
         .await;
     });
 }
 
 /// Replays persisted offline folder deletes, creates, updates, and note folder
-/// moves once connectivity returns in dependency-safe order (#005, #006).
+/// moves once connectivity returns in dependency-safe order (#005, #006, W2b-06..08).
 pub(super) fn flush_pending_folder_ops(store: ClientStore) {
     if !has_live_session(store) {
         return;
@@ -1120,16 +1478,17 @@ pub(super) fn flush_pending_folder_ops(store: ClientStore) {
         return;
     }
     let sgen = store.session_generation.get_untracked();
+    let ugen = nb.unlock_gen.get();
 
-    // 1. Flush pending folder DELETES first so promoted children get their
-    //    server-bumped versions reconciled BEFORE any pending child PATCH runs (#006).
+    // 1. Flush pending folder DELETES first, holding `in_flight_folder_deletes`
+    //    until server versions are reconciled BEFORE any pending child PATCH runs (W2b-08).
     let pending_deletes: Vec<Uuid> = nb
         .pending_folder_deletes
         .with(|s| s.iter().copied().collect());
     for fid in pending_deletes {
-        if !nb.in_flight_folder_ops.with(|s| s.insert(fid)) {
+        let Some(op_guard) = FolderOpGuard::try_acquire(nb, fid, true) else {
             continue;
-        }
+        };
         spawn_app(async move {
             let res = authed_request_typed::<serde_json::Value>(
                 store,
@@ -1138,35 +1497,55 @@ pub(super) fn flush_pending_folder_ops(store: ClientStore) {
                 None,
             )
             .await;
-            nb.in_flight_folder_ops.with(|s| {
-                s.remove(&fid);
-            });
-            if store.session_generation.get_untracked() != sgen
-                || store.active_workspace_id.get_untracked() != ws_id
-            {
+            if !is_folder_op_context_valid(store, sgen, ws_id, ugen) {
+                op_guard.release();
                 return;
             }
             match res {
                 Ok(_) => {
-                    nb.pending_folder_deletes.with(|s| {
-                        s.remove(&fid);
-                    });
-                    persist_offline_queue(store, ws_id);
-                    reconcile_folder_versions_after_delete(store, ws_id, sgen, &[]).await;
-                    nb.sync_status.set(NotebookSyncStatus::Synced);
-                    flush_pending_folder_ops(store);
+                    // Always fetch authoritative server folder versions after an
+                    // offline DELETE before releasing the delete barrier (W2b-08).
+                    let reconciled =
+                        reconcile_folder_versions_after_delete(store, ws_id, sgen, ugen, &[], true)
+                            .await;
+                    op_guard.release();
+                    if !is_folder_op_context_valid(store, sgen, ws_id, ugen) {
+                        return;
+                    }
+                    if reconciled {
+                        nb.pending_folder_deletes.with(|s| {
+                            s.remove(&fid);
+                        });
+                        persist_offline_queue(store, ws_id);
+                        finish_folder_op_and_wake(store, false);
+                    } else {
+                        nb.sync_status.set(NotebookSyncStatus::OfflineSaved);
+                    }
                 }
                 Err(err) if err.status == 404 => {
-                    nb.pending_folder_deletes.with(|s| {
-                        s.remove(&fid);
-                    });
-                    persist_offline_queue(store, ws_id);
-                    flush_pending_folder_ops(store);
+                    let reconciled =
+                        reconcile_folder_versions_after_delete(store, ws_id, sgen, ugen, &[], true)
+                            .await;
+                    op_guard.release();
+                    if !is_folder_op_context_valid(store, sgen, ws_id, ugen) {
+                        return;
+                    }
+                    if reconciled {
+                        nb.pending_folder_deletes.with(|s| {
+                            s.remove(&fid);
+                        });
+                        persist_offline_queue(store, ws_id);
+                        finish_folder_op_and_wake(store, false);
+                    } else {
+                        nb.sync_status.set(NotebookSyncStatus::OfflineSaved);
+                    }
                 }
                 Err(err) if is_transient_sync_error(&err) => {
+                    op_guard.release();
                     nb.sync_status.set(NotebookSyncStatus::OfflineSaved);
                 }
                 Err(err) => {
+                    op_guard.release();
                     nb.pending_folder_deletes.with(|s| {
                         s.remove(&fid);
                     });
@@ -1175,7 +1554,10 @@ pub(super) fn flush_pending_folder_ops(store: ClientStore) {
                         err.localized(store.locale.get_untracked()),
                         OpsToastTone::Error,
                     );
-                    hydrate_notebook(store);
+                    // Force full server snapshot (`since_version = None`) so notes
+                    // optimistically unfiled while offline regain their real `folder_id` (W2b-07).
+                    force_full_notebook_reconcile(store, ws_id);
+                    finish_folder_op_and_wake(store, false);
                 }
             }
         });
@@ -1189,16 +1571,14 @@ pub(super) fn flush_pending_folder_ops(store: ClientStore) {
         if nb.pending_folder_deletes.with(|s| s.contains(&fid)) {
             continue;
         }
-        if !nb.in_flight_folder_ops.with(|s| s.insert(fid)) {
+        let Some(op_guard) = FolderOpGuard::try_acquire(nb, fid, false) else {
             continue;
-        }
+        };
         let dto_opt = nb
             .raw_encrypted_folders
             .with(|all| all.iter().find(|f| f.id == fid).cloned());
         let Some(dto) = dto_opt else {
-            nb.in_flight_folder_ops.with(|s| {
-                s.remove(&fid);
-            });
+            op_guard.release();
             nb.pending_folder_creates.with(|s| {
                 s.remove(&fid);
             });
@@ -1207,12 +1587,11 @@ pub(super) fn flush_pending_folder_ops(store: ClientStore) {
         };
         if dto.parent_folder_id.is_some_and(|pid| {
             nb.pending_folder_creates.with(|s| s.contains(&pid))
-                || nb.in_flight_folder_ops.with(|s| s.contains(&pid))
+                || nb.in_flight_folder_ops.with(|m| m.contains_key(&pid))
                 || nb.pending_folder_deletes.with(|s| s.contains(&pid))
+                || nb.in_flight_folder_deletes.with(|m| m.contains_key(&pid))
         }) {
-            nb.in_flight_folder_ops.with(|s| {
-                s.remove(&fid);
-            });
+            op_guard.release();
             continue;
         }
         spawn_app(async move {
@@ -1231,12 +1610,8 @@ pub(super) fn flush_pending_folder_ops(store: ClientStore) {
                 Some(json!(req)),
             )
             .await;
-            nb.in_flight_folder_ops.with(|s| {
-                s.remove(&fid);
-            });
-            if store.session_generation.get_untracked() != sgen
-                || store.active_workspace_id.get_untracked() != ws_id
-            {
+            op_guard.release();
+            if !is_folder_op_context_valid(store, sgen, ws_id, ugen) {
                 return;
             }
             match res {
@@ -1254,12 +1629,17 @@ pub(super) fn flush_pending_folder_ops(store: ClientStore) {
                         return;
                     }
                     if updated_while_in_flight {
+                        let mut updated_raw = None;
                         nb.raw_encrypted_folders.with(|all| {
                             if let Some(f) = all.iter_mut().find(|f| f.id == fid) {
                                 f.version = saved.version;
                                 f.created_at = saved.created_at;
+                                updated_raw = Some(f.clone());
                             }
                         });
+                        if let Some(dto) = updated_raw {
+                            crate::local_cache::upsert_notebook_folders_async(vec![dto]);
+                        }
                         nb.folders.update(|all| {
                             if let Some(f) = all.iter_mut().find(|f| f.id == fid) {
                                 f.version = saved.version;
@@ -1278,7 +1658,7 @@ pub(super) fn flush_pending_folder_ops(store: ClientStore) {
                     }
                     persist_offline_queue(store, ws_id);
                     // Unblock any child folder creates, queued updates/deletes, waiting notes, or note moves (#005/#006).
-                    flush_pending_offline_saves(store);
+                    finish_folder_op_and_wake(store, true);
                 }
                 Err(err) if err.status == 409 => {
                     nb.pending_folder_creates.with(|s| {
@@ -1290,49 +1670,49 @@ pub(super) fn flush_pending_folder_ops(store: ClientStore) {
                         OpsToastTone::Warning,
                     );
                     handle_ws_folders_updated(store, ws_id);
+                    finish_folder_op_and_wake(store, true);
                 }
                 Err(err) if is_transient_sync_error(&err) => {
                     nb.sync_status.set(NotebookSyncStatus::OfflineSaved);
                 }
                 Err(err) => {
-                    nb.pending_folder_creates.with(|s| {
-                        s.remove(&fid);
-                    });
-                    nb.pending_folder_updates.with(|s| {
-                        s.remove(&fid);
-                    });
+                    let needs_full = cleanup_failed_new_folder_references(store, fid, None);
                     persist_offline_queue(store, ws_id);
                     store.show_toast(
                         err.localized(store.locale.get_untracked()),
                         OpsToastTone::Error,
                     );
-                    handle_ws_folders_updated(store, ws_id);
+                    if needs_full {
+                        force_full_notebook_reconcile(store, ws_id);
+                    } else {
+                        handle_ws_folders_updated(store, ws_id);
+                    }
+                    finish_folder_op_and_wake(store, true);
                 }
             }
         });
     }
 
-    // 3. Flush pending folder updates ONLY after all pending folder deletes have
-    //    finished (preventing child PATCH from racing parent DELETE) and once the
-    //    target `parent_folder_id` exists on the server (#006).
-    let has_pending_deletes = nb.pending_folder_deletes.with(|s| !s.is_empty());
-    if !has_pending_deletes {
+    // 3. Flush pending folder updates ONLY after all pending AND in-flight
+    //    folder deletes (including version reconciliation) have finished (W2b-08).
+    let deletes_active = nb.pending_folder_deletes.with(|s| !s.is_empty())
+        || nb.in_flight_folder_deletes.with(|m| !m.is_empty());
+    if !deletes_active {
         let pending_updates: Vec<Uuid> = nb
             .pending_folder_updates
             .with(|s| s.iter().copied().collect());
         for fid in pending_updates {
-            if nb.pending_folder_creates.with(|s| s.contains(&fid))
-                || !nb.in_flight_folder_ops.with(|s| s.insert(fid))
-            {
+            if nb.pending_folder_creates.with(|s| s.contains(&fid)) {
                 continue;
             }
+            let Some(op_guard) = FolderOpGuard::try_acquire(nb, fid, false) else {
+                continue;
+            };
             let dto_opt = nb
                 .raw_encrypted_folders
                 .with(|all| all.iter().find(|f| f.id == fid).cloned());
             let Some(dto) = dto_opt else {
-                nb.in_flight_folder_ops.with(|s| {
-                    s.remove(&fid);
-                });
+                op_guard.release();
                 nb.pending_folder_updates.with(|s| {
                     s.remove(&fid);
                 });
@@ -1341,12 +1721,11 @@ pub(super) fn flush_pending_folder_ops(store: ClientStore) {
             };
             if dto.parent_folder_id.is_some_and(|pid| {
                 nb.pending_folder_creates.with(|s| s.contains(&pid))
-                    || nb.in_flight_folder_ops.with(|s| s.contains(&pid))
+                    || nb.in_flight_folder_ops.with(|m| m.contains_key(&pid))
                     || nb.pending_folder_deletes.with(|s| s.contains(&pid))
+                    || nb.in_flight_folder_deletes.with(|m| m.contains_key(&pid))
             }) {
-                nb.in_flight_folder_ops.with(|s| {
-                    s.remove(&fid);
-                });
+                op_guard.release();
                 continue;
             }
             let sent_ct = dto.ciphertext_b64.clone();
@@ -1366,12 +1745,8 @@ pub(super) fn flush_pending_folder_ops(store: ClientStore) {
                     Some(json!(req)),
                 )
                 .await;
-                nb.in_flight_folder_ops.with(|s| {
-                    s.remove(&fid);
-                });
-                if store.session_generation.get_untracked() != sgen
-                    || store.active_workspace_id.get_untracked() != ws_id
-                {
+                op_guard.release();
+                if !is_folder_op_context_valid(store, sgen, ws_id, ugen) {
                     return;
                 }
                 match res {
@@ -1388,11 +1763,16 @@ pub(super) fn flush_pending_folder_ops(store: ClientStore) {
                             })
                         });
                         if edited_while_in_flight {
+                            let mut updated_raw = None;
                             nb.raw_encrypted_folders.with(|all| {
                                 if let Some(f) = all.iter_mut().find(|f| f.id == fid) {
                                     f.version = saved.version;
+                                    updated_raw = Some(f.clone());
                                 }
                             });
+                            if let Some(dto) = updated_raw {
+                                crate::local_cache::upsert_notebook_folders_async(vec![dto]);
+                            }
                             nb.folders.update(|all| {
                                 if let Some(f) = all.iter_mut().find(|f| f.id == fid) {
                                     f.version = saved.version;
@@ -1413,8 +1793,7 @@ pub(super) fn flush_pending_folder_ops(store: ClientStore) {
                                 f.updated_at = saved.updated_at;
                             }
                         });
-                        nb.sync_status.set(NotebookSyncStatus::Synced);
-                        flush_pending_folder_ops(store);
+                        finish_folder_op_and_wake(store, false);
                     }
                     Err(err) if is_transient_sync_error(&err) => {
                         nb.sync_status.set(NotebookSyncStatus::OfflineSaved);
@@ -1429,6 +1808,7 @@ pub(super) fn flush_pending_folder_ops(store: ClientStore) {
                             OpsToastTone::Error,
                         );
                         handle_ws_folders_updated(store, ws_id);
+                        finish_folder_op_and_wake(store, false);
                     }
                 }
             });
@@ -1446,18 +1826,27 @@ pub(super) fn flush_pending_folder_ops(store: ClientStore) {
             || nb.pending_offline_deletes.with(|s| s.contains(&nid))
             || target_fid.is_some_and(|fid| {
                 nb.pending_folder_creates.with(|s| s.contains(&fid))
-                    || nb.in_flight_folder_ops.with(|s| s.contains(&fid))
+                    || nb.in_flight_folder_ops.with(|m| m.contains_key(&fid))
                     || nb.pending_folder_deletes.with(|s| s.contains(&fid))
+                    || nb.in_flight_folder_deletes.with(|m| m.contains_key(&fid))
             })
-            || !nb.in_flight_note_folder_moves.with(|s| s.insert(nid))
         {
             continue;
         }
+        let Some(move_guard) = NoteMoveGuard::try_acquire(nb, nid) else {
+            continue;
+        };
         let move_gen = nb
             .note_folder_move_gen
             .with(|m| m.get(&nid).copied().unwrap_or(0));
+        let prev_opt = nb
+            .pending_note_folder_move_prev
+            .with(|m| m.get(&nid).copied());
         spawn_app(async move {
-            sync_note_folder_http(store, nid, target_fid, None, move_gen, ws_id, sgen).await;
+            sync_note_folder_http(
+                store, nid, target_fid, prev_opt, move_gen, ws_id, sgen, ugen, move_guard,
+            )
+            .await;
         });
     }
 }

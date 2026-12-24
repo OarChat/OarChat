@@ -338,10 +338,15 @@ pub struct NotebookClientState {
     pub in_flight_shares: Stored<HashSet<Uuid>>,
     pub in_flight_deletes: Stored<HashSet<Uuid>>,
     pub in_flight_trash_ops: Stored<HashSet<Uuid>>,
-    pub in_flight_folder_ops: Stored<HashSet<Uuid>>,
-    pub in_flight_note_folder_moves: Stored<HashSet<Uuid>>,
+    pub in_flight_folder_ops: Stored<HashMap<Uuid, u64>>,
+    pub in_flight_folder_deletes: Stored<HashMap<Uuid, u64>>,
+    pub in_flight_note_folder_moves: Stored<HashMap<Uuid, u64>>,
+    pub folder_op_token_seq: Stored<u64>,
     pub note_folder_move_gen: Stored<HashMap<Uuid, u64>>,
+    pub pending_note_folder_move_prev: Stored<HashMap<Uuid, Option<Uuid>>>,
     pub lock_flushed_while_saving: Stored<HashSet<Uuid>>,
+    pub in_flight_lock_patches: Stored<HashSet<Uuid>>,
+    pub unlock_gen: Stored<u64>,
     pub pending_save_after_create: Stored<HashSet<Uuid>>,
     pub pending_resave_after_save: Stored<HashSet<Uuid>>,
     pub pending_blob_deletes: Stored<HashMap<Uuid, Vec<Uuid>>>,
@@ -354,6 +359,7 @@ pub struct NotebookClientState {
     pub pending_folder_deletes: Stored<HashSet<Uuid>>,
     pub pending_note_folder_moves: Stored<HashMap<Uuid, Option<Uuid>>>,
     pub in_flight_image_fetches: Stored<HashSet<Uuid>>,
+    pub in_flight_conflict_reencrypts: Stored<HashSet<Uuid>>,
     pub notebook_md_cache_keys: Stored<HashMap<Uuid, HashSet<(u64, u64)>>>,
     pub md_evict_gen: Stored<u64>,
     pub parsed_markdown_cache:
@@ -761,10 +767,15 @@ impl NotebookClientState {
             in_flight_shares: stored(HashSet::new()),
             in_flight_deletes: stored(HashSet::new()),
             in_flight_trash_ops: stored(HashSet::new()),
-            in_flight_folder_ops: stored(HashSet::new()),
-            in_flight_note_folder_moves: stored(HashSet::new()),
+            in_flight_folder_ops: stored(HashMap::new()),
+            in_flight_folder_deletes: stored(HashMap::new()),
+            in_flight_note_folder_moves: stored(HashMap::new()),
+            folder_op_token_seq: stored(0),
             note_folder_move_gen: stored(HashMap::new()),
+            pending_note_folder_move_prev: stored(HashMap::new()),
             lock_flushed_while_saving: stored(HashSet::new()),
+            in_flight_lock_patches: stored(HashSet::new()),
+            unlock_gen: stored(0),
             pending_save_after_create: stored(HashSet::new()),
             pending_resave_after_save: stored(HashSet::new()),
             pending_blob_deletes: stored(HashMap::new()),
@@ -777,6 +788,7 @@ impl NotebookClientState {
             pending_folder_deletes: stored(HashSet::new()),
             pending_note_folder_moves: stored(HashMap::new()),
             in_flight_image_fetches: stored(HashSet::new()),
+            in_flight_conflict_reencrypts: stored(HashSet::new()),
             notebook_md_cache_keys: stored(HashMap::new()),
             md_evict_gen: stored(0),
             parsed_markdown_cache: stored(None),
@@ -1771,10 +1783,15 @@ impl NotebookClientState {
         self.in_flight_shares.with(|s| s.clear());
         self.in_flight_deletes.with(|s| s.clear());
         self.in_flight_trash_ops.with(|s| s.clear());
-        self.in_flight_folder_ops.with(|s| s.clear());
-        self.in_flight_note_folder_moves.with(|s| s.clear());
+        self.in_flight_folder_ops.with(|m| m.clear());
+        self.in_flight_folder_deletes.with(|m| m.clear());
+        self.in_flight_note_folder_moves.with(|m| m.clear());
         self.note_folder_move_gen.with(|m| m.clear());
-        self.lock_flushed_while_saving.with(|s| s.clear());
+        self.pending_note_folder_move_prev.with(|m| m.clear());
+        self.unlock_gen.with(|g| *g = g.wrapping_add(1));
+        // NOTE: `lock_flushed_while_saving` and `in_flight_lock_patches` are
+        // intentionally preserved across lock/workspace-switch so in-flight
+        // saves and lock-time PATCHes stay coordinated (W2b-12).
         self.pending_save_after_create.with(|s| s.clear());
         self.pending_resave_after_save.with(|s| s.clear());
         self.pending_blob_deletes.with(|m| m.clear());
@@ -1782,6 +1799,7 @@ impl NotebookClientState {
         // across lock/auto-lock so offline work still flushes on unlock/reconnect;
         // `reset_for_logout` and `reset_for_workspace_switch` clear in-memory sets explicitly.
         self.in_flight_image_fetches.with(|s| s.clear());
+        self.in_flight_conflict_reencrypts.with(|s| s.clear());
         self.auto_lock_gen.with(|g| *g = g.wrapping_add(1));
         self.auto_lock_deadline_ms.replace(0);
         self.auto_lock_worker_id.replace(0);
@@ -1861,10 +1879,15 @@ impl NotebookClientState {
         self.in_flight_shares.with(|s| s.clear());
         self.in_flight_deletes.with(|s| s.clear());
         self.in_flight_trash_ops.with(|s| s.clear());
-        self.in_flight_folder_ops.with(|s| s.clear());
-        self.in_flight_note_folder_moves.with(|s| s.clear());
+        self.in_flight_folder_ops.with(|m| m.clear());
+        self.in_flight_folder_deletes.with(|m| m.clear());
+        self.in_flight_note_folder_moves.with(|m| m.clear());
         self.note_folder_move_gen.with(|m| m.clear());
-        self.lock_flushed_while_saving.with(|s| s.clear());
+        self.pending_note_folder_move_prev.with(|m| m.clear());
+        self.unlock_gen.with(|g| *g = g.wrapping_add(1));
+        // NOTE: `lock_flushed_while_saving` and `in_flight_lock_patches` are
+        // intentionally preserved across lock/workspace-switch so in-flight
+        // saves and lock-time PATCHes stay coordinated (W2b-12).
         self.pending_save_after_create.with(|s| s.clear());
         self.pending_resave_after_save.with(|s| s.clear());
         self.pending_blob_deletes.with(|m| m.clear());
@@ -1877,6 +1900,7 @@ impl NotebookClientState {
         self.pending_folder_deletes.with(|s| s.clear());
         self.pending_note_folder_moves.with(|m| m.clear());
         self.in_flight_image_fetches.with(|s| s.clear());
+        self.in_flight_conflict_reencrypts.with(|s| s.clear());
         self.evict_all_notebook_markdown_cache();
         self.decrypted_image_uris.clear();
         self.full_image_uris.clear();
@@ -1961,6 +1985,9 @@ impl NotebookClientState {
         self.pending_folder_updates.with(|s| s.clear());
         self.pending_folder_deletes.with(|s| s.clear());
         self.pending_note_folder_moves.with(|m| m.clear());
+        self.pending_note_folder_move_prev.with(|m| m.clear());
+        self.lock_flushed_while_saving.with(|s| s.clear());
+        self.in_flight_lock_patches.with(|s| s.clear());
         self.vault_dto.set(None);
         self.has_recovery_code.set(false);
         self.key_fingerprint.set(String::new());
@@ -2124,25 +2151,27 @@ impl NotebookClientState {
         };
         let idx = self.search_index.with(|i| i.clone());
         let expected_epoch = idx.bump_epoch();
+        let rebuild_seq = idx.next_op_seq();
         crate::live_api::spawn_app(async move {
             #[cfg(not(target_arch = "wasm32"))]
             let updated = nsh_core::prelude::blocking(move || {
-                idx.replace_all_checked(expected_epoch, &items)
+                idx.replace_all_checked_sequenced(expected_epoch, rebuild_seq, &items)
             })
             .await
             .unwrap_or(false);
             #[cfg(target_arch = "wasm32")]
             let updated = {
                 nsh_core::prelude::next_frame().await;
-                if !idx.begin_replace_checked(expected_epoch) {
+                if !idx.begin_replace_checked_sequenced(expected_epoch, rebuild_seq) {
                     false
                 } else {
                     let perf = web_sys::window().and_then(|w| w.performance());
                     let mut slice_start = perf.as_ref().map_or(0.0, |p| p.now());
                     let mut ok = true;
                     for (note_id, payload, folder_name) in &items {
-                        if !idx.append_index_entry_checked(
+                        if !idx.append_index_entry_checked_sequenced(
                             expected_epoch,
+                            rebuild_seq,
                             *note_id,
                             payload,
                             folder_name.as_deref(),
