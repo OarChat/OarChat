@@ -33,6 +33,21 @@ export const CHANGELOG_DATA: Record<Locale, ChangelogPageData> = {
       'Follow every milestone across OarChat’s 100% Pure Rust clients (longbridge/nsh), single-binary Rust/Axum + PostgreSQL 16 backend, Slack importer, EU GDPR infrastructure, and AgentReady discovery endpoints. Subscribe via RSS 2.0 (/rss.xml) or read in plain Markdown (/changelog.md).',
     entries: [
       {
+        id: 'v1-0-3',
+        version: 'v1.0.3',
+        date: '2026-12-24',
+        rfc822Date: 'Thu, 24 Dec 2026 02:30:00 GMT',
+        category: 'Clients & Security',
+        title: 'Pinyin @ Mentions, Native Mobile OAuth/SSO & Media Picker, Windows .exe Installers & Offline Demo',
+        summary:
+          'Shipped all-platform v1.0.3 Pure Rust native clients (macOS Retina DMG, Windows x64/ARM64 Inno Setup .exe, Linux x64/ARM64, Android signed APK, iOS 120Hz TestFlight, and Web Client) with Pinyin @ mention search, native mobile OAuth/SSO & photo/video pickers, instant pure-memory offline demo mode, and SQLite/Ops Console hardening.',
+        highlights: [
+          'Added full Pinyin & initials search inside the @ mention picker alongside Markdown rendering, rich composer, and link preview refinements.',
+          'Shipped native mobile OAuth/SSO sessions, native photo/video media pickers, 120Hz ProMotion frame-rate support on iOS, and actionable inline auth validation.',
+          'Shipped Quiet Precision Windows native .exe installers (x64 & ARM64, zero-UAC per-user, oarchat:// protocol, 8 MB zstd delta auto-update support) and instant local offline demo mode.',
+        ],
+      },
+      {
         id: 'v1-0-2',
         version: 'v1.0.2',
         date: '2026-12-21',
@@ -115,6 +130,21 @@ export const CHANGELOG_DATA: Record<Locale, ChangelogPageData> = {
     verdict:
       '记录 OarChat 100% Pure Rust 六端客户端（longbridge/nsh）、单二进制 Rust/Axum + PostgreSQL 16 服务端、Slack 无损搬家工具、欧盟 GDPR 合规架构与 AgentReady 开放接口的每一次核心演进。支持 RSS 2.0（/rss.xml）与纯 Markdown（/changelog.md）订阅。',
     entries: [
+      {
+        id: 'v1-0-3',
+        version: 'v1.0.3',
+        date: '2026-12-24',
+        rfc822Date: 'Thu, 24 Dec 2026 02:30:00 GMT',
+        category: '六端客户端与安全',
+        title: '拼音 @ 提及检索、移动端原生 OAuth/SSO 与相册选择器、Windows .exe 安装程序与离线演示模式',
+        summary:
+          '正式发布全平台 v1.0.3 Pure Rust 原生客户端（macOS Retina .dmg、Windows x64/ARM64 原生 .exe 安装程序、Linux x64/ARM64、Android 官方签名 APK、iOS 120Hz TestFlight 及 Web 端），新增中文拼音 @ 补全、移动端原生 OAuth/SSO 与媒体选择、纯本地离线演示工作区，以及本地缓存与 Ops 后台安全加固。',
+        highlights: [
+          '@ 提及选择器新增中文全拼与首字母拼音检索，同步精修 Markdown 渲染、富文本编辑器与链接预览。',
+          'iOS 与 Android 新增原生应用内 OAuth/SSO 登录会话与图片/视频选择器，iOS 开启 120Hz ProMotion 高刷新率，并强化登录注册内联校验体验。',
+          '提供 Windows x64 & ARM64 原生 .exe 安装向导（免管理员权限、自动注册 oarchat:// 协议、兼容 8 MB zstd 增量自动更新）与零写入本地离线演示工作区。',
+        ],
+      },
       {
         id: 'v1-0-2',
         version: 'v1.0.2',
