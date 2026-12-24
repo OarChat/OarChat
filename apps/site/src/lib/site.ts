@@ -26,7 +26,7 @@ export const GITHUB_URL = (
 export const SITE_NAME = 'OarChat';
 export const SUPPORT_EMAIL = 'admin@oarchat.com';
 export const SUPPORT_MAILTO = `mailto:${SUPPORT_EMAIL}`;
-export const SITE_LAST_MODIFIED = '2026-12-24';
+export const SITE_LAST_MODIFIED = '2026-12-25';
 
 export type Locale = 'en' | 'zh';
 

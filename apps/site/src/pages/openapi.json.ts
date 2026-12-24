@@ -13,7 +13,7 @@ export const GET: APIRoute = ({ site }) => {
     openapi: '3.1.0',
     info: {
       title: 'OarChat Public Discovery & Workspace REST API',
-      version: '1.0.3',
+      version: '1.0.4',
       summary: 'Machine-readable catalog endpoints and OarChat single-binary Rust/Axum Workspace REST API v1 & SCIM 2.0.',
       description:
         'Documents both the public static AgentReady knowledge endpoints on oarchat.com and the core REST v1, SSO/SAML 2.0, SCIM 2.0, Magic Link Guests, Waffo Billing, and Multi-Platform Migration endpoints exposed by `oarchat-server` (`backend/src/api.rs`).',

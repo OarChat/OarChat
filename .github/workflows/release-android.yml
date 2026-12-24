@@ -31,7 +31,7 @@ jobs:
   package-android:
     name: Build & Upload Signed Android APK
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 75
     steps:
       - name: Resolve release tag
         id: resolve

@@ -33,6 +33,21 @@ export const CHANGELOG_DATA: Record<Locale, ChangelogPageData> = {
       'Follow every milestone across OarChat’s 100% Pure Rust clients (longbridge/nsh), single-binary Rust/Axum + PostgreSQL 16 backend, Slack importer, EU GDPR infrastructure, and AgentReady discovery endpoints. Subscribe via RSS 2.0 (/rss.xml) or read in plain Markdown (/changelog.md).',
     entries: [
       {
+        id: 'v1-0-4',
+        version: 'v1.0.4',
+        date: '2026-12-25',
+        rfc822Date: 'Fri, 25 Dec 2026 03:30:00 GMT',
+        category: 'E2EE Notebook & Auth',
+        title: 'End-to-End Encrypted Notebook, 6-Digit Email OTP Flows & Cross-Platform In-App Updater',
+        summary:
+          'Shipped all-platform v1.0.4 featuring a Zero-Knowledge End-to-End Encrypted Notebook (Argon2id + XChaCha20-Poly1305 + X25519 channel envelopes, encrypted folders & images, Face ID quick unlock, local FTS5 search), unified 6-digit email OTP verification/reset flows, Android self-update manifests, live upload progress, and cooperative Web KDF/media slicing.',
+        highlights: [
+          'Launched Zero-Knowledge Encrypted Notebook for private and channel-shared notes with client-side Argon2id + XChaCha20-Poly1305 encryption, X25519 member envelopes, encrypted nested folders, encrypted image attachments, and conflict-safe offline sync.',
+          'Unified email verification and password reset onto instant 6-digit single-use email OTP codes across desktop, mobile, and Web clients.',
+          'Added Ed25519-signed Android in-app update manifests, live composer/thread upload progress indicators, and cooperative time-sliced Web KDF & media decoding.',
+        ],
+      },
+      {
         id: 'v1-0-3',
         version: 'v1.0.3',
         date: '2026-12-24',
@@ -130,6 +145,21 @@ export const CHANGELOG_DATA: Record<Locale, ChangelogPageData> = {
     verdict:
       '记录 OarChat 100% Pure Rust 六端客户端（longbridge/nsh）、单二进制 Rust/Axum + PostgreSQL 16 服务端、Slack 无损搬家工具、欧盟 GDPR 合规架构与 AgentReady 开放接口的每一次核心演进。支持 RSS 2.0（/rss.xml）与纯 Markdown（/changelog.md）订阅。',
     entries: [
+      {
+        id: 'v1-0-4',
+        version: 'v1.0.4',
+        date: '2026-12-25',
+        rfc822Date: 'Fri, 25 Dec 2026 03:30:00 GMT',
+        category: '加密笔记与安全更新',
+        title: '端到端加密笔记本、统一 6 位邮箱验证码与跨端应用内自动更新',
+        summary:
+          '正式发布全平台 v1.0.4，推出零知识端到端加密笔记本（Argon2id + XChaCha20-Poly1305 + X25519 成员信封、加密多级文件夹与加密图片、Face ID 快捷解锁、本地 FTS5 检索与离线同步），统一 6 位邮箱验证码验证与重置密码流程，并新增 Android Ed25519 验签自更新清单、实时上传进度与 Web 协作时间片优化。',
+        highlights: [
+          '上线零知识端到端加密笔记本，支持个人与频道共享加密笔记、加密文件夹与加密图片附件，客户端完成加解密且支持离线冲突安全同步。',
+          '邮箱验证与密码重置全面升级为 6 位单次邮箱验证码，桌面端、移动端与 Web 端均可应用内一步完成。',
+          '新增经 Ed25519 签名的 Android 应用内自更新清单、主输入框/话题串实时上传进度条，以及 Web 端时间片协作式 KDF 与媒体解码。',
+        ],
+      },
       {
         id: 'v1-0-3',
         version: 'v1.0.3',

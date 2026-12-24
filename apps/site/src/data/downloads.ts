@@ -1,9 +1,9 @@
 import { GITHUB_URL, type Locale } from '../lib/site';
 import type { FaqItem } from '../lib/seo';
 
-export const LATEST_VERSION = '1.0.3';
+export const LATEST_VERSION = '1.0.4';
 export const LATEST_TAG = `v${LATEST_VERSION}`;
-export const LATEST_RELEASE_DATE = '2026-12-24';
+export const LATEST_RELEASE_DATE = '2026-12-25';
 export const RELEASES_BASE_URL = `${GITHUB_URL}/releases`;
 export const LATEST_RELEASE_PAGE = `${RELEASES_BASE_URL}/latest`;
 export const LATEST_DOWNLOAD_BASE = `${RELEASES_BASE_URL}/download/${LATEST_TAG}`;
@@ -51,7 +51,7 @@ export const RELEASE_ASSETS: Record<AssetKind, DownloadAsset> = {
     sublabel: 'M1–M4 · arm64',
     url: `${LATEST_DOWNLOAD_BASE}/OarChat-${LATEST_VERSION}-macos-arm64.dmg`,
     filename: `OarChat-${LATEST_VERSION}-macos-arm64.dmg`,
-    size: '24.7 MB',
+    size: '27.5 MB',
     format: '.dmg',
     published: true,
     tag: LATEST_TAG,
@@ -63,7 +63,7 @@ export const RELEASE_ASSETS: Record<AssetKind, DownloadAsset> = {
     sublabel: 'x86_64',
     url: `${LATEST_DOWNLOAD_BASE}/OarChat-${LATEST_VERSION}-macos-x86_64.dmg`,
     filename: `OarChat-${LATEST_VERSION}-macos-x86_64.dmg`,
-    size: '26.9 MB',
+    size: '30.0 MB',
     format: '.dmg',
     published: true,
     tag: LATEST_TAG,
@@ -75,7 +75,7 @@ export const RELEASE_ASSETS: Record<AssetKind, DownloadAsset> = {
     sublabel: 'Apple Silicon + Intel',
     url: `${LATEST_DOWNLOAD_BASE}/OarChat-${LATEST_VERSION}-macos-universal.dmg`,
     filename: `OarChat-${LATEST_VERSION}-macos-universal.dmg`,
-    size: '51.0 MB',
+    size: '56.9 MB',
     format: '.dmg',
     published: true,
     tag: LATEST_TAG,
@@ -87,7 +87,7 @@ export const RELEASE_ASSETS: Record<AssetKind, DownloadAsset> = {
     sublabel: 'Intel / AMD · 64-bit',
     url: `${LATEST_DOWNLOAD_BASE}/OarChat-${LATEST_VERSION}-windows-x86_64-setup.exe`,
     filename: `OarChat-${LATEST_VERSION}-windows-x86_64-setup.exe`,
-    size: '27.8 MB',
+    size: '30.0 MB',
     format: '.exe',
     published: true,
     tag: LATEST_TAG,
@@ -99,7 +99,7 @@ export const RELEASE_ASSETS: Record<AssetKind, DownloadAsset> = {
     sublabel: 'Snapdragon X · Surface ARM',
     url: `${LATEST_DOWNLOAD_BASE}/OarChat-${LATEST_VERSION}-windows-aarch64-setup.exe`,
     filename: `OarChat-${LATEST_VERSION}-windows-aarch64-setup.exe`,
-    size: '26.0 MB',
+    size: '28.0 MB',
     format: '.exe',
     published: true,
     tag: LATEST_TAG,
@@ -111,7 +111,7 @@ export const RELEASE_ASSETS: Record<AssetKind, DownloadAsset> = {
     sublabel: 'x86_64 · GTK 4',
     url: `${LATEST_DOWNLOAD_BASE}/OarChat-${LATEST_VERSION}-linux-x86_64.tar.gz`,
     filename: `OarChat-${LATEST_VERSION}-linux-x86_64.tar.gz`,
-    size: '27.0 MB',
+    size: '30.1 MB',
     format: '.tar.gz',
     published: true,
     tag: LATEST_TAG,
@@ -123,7 +123,7 @@ export const RELEASE_ASSETS: Record<AssetKind, DownloadAsset> = {
     sublabel: 'aarch64 · Pi / ARM Desktop',
     url: `${LATEST_DOWNLOAD_BASE}/OarChat-${LATEST_VERSION}-linux-aarch64.tar.gz`,
     filename: `OarChat-${LATEST_VERSION}-linux-aarch64.tar.gz`,
-    size: '25.4 MB',
+    size: '28.4 MB',
     format: '.tar.gz',
     published: true,
     tag: LATEST_TAG,
@@ -135,7 +135,7 @@ export const RELEASE_ASSETS: Record<AssetKind, DownloadAsset> = {
     sublabel: 'Android 8.0+ · arm64 / x86_64',
     url: `${LATEST_DOWNLOAD_BASE}/OarChat-${LATEST_TAG}-android.apk`,
     filename: `OarChat-${LATEST_TAG}-android.apk`,
-    size: '46.0 MB',
+    size: '51.9 MB',
     format: '.apk',
     published: true,
     tag: LATEST_TAG,
