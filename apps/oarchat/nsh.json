@@ -1,7 +1,7 @@
 {
   "name": "OarChat",
   "id": "com.omachat.omachatApp",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "icon": "assets/brand/oarchat-app-icon.svg",
   "rust": ".",
   "root": "OarChatRoot",
