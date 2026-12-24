@@ -1,12 +1,23 @@
 use super::*;
 
-pub fn clear_keychain_for_account(uid: Uuid, origin: &str) {
+/// Clears ONLY the OS Keychain / RAM master key for `(uid, origin)` while
+/// preserving persisted offline sync queues (`oarchat.nb_queue.v1.*`), used by
+/// `reauth_preserving_local_data` so re-signing into the same account recovers
+/// offline notebook edits.
+pub fn clear_keychain_only_for_account(uid: Uuid, origin: &str) {
     if uid.is_nil() {
         return;
     }
     let scope = keychain_scope_for_account(uid, origin);
     oarchat_nshm::clear_all_ram_notebook_keys();
     clear_keychain_key_serialized_async(scope);
+}
+
+pub fn clear_keychain_for_account(uid: Uuid, origin: &str) {
+    if uid.is_nil() {
+        return;
+    }
+    clear_keychain_only_for_account(uid, origin);
     clear_offline_queues_for_account(uid, origin);
 }
 
@@ -127,7 +138,8 @@ pub fn touch_auto_lock_timer(store: ClientStore) {
                     nb.auto_lock_worker_id.replace(0);
                     nb.auto_lock_worker_session.replace(None);
                     nb.auto_lock_deadline_ms.replace(0);
-                    if store.session_generation.get_untracked() == sgen && nb.is_unlocked_untracked()
+                    if store.session_generation.get_untracked() == sgen
+                        && nb.is_unlocked_untracked()
                     {
                         lock_vault_now(store);
                     }
@@ -227,9 +239,7 @@ pub fn submit_vault_setup(store: ClientStore) {
             return;
         }
         let derived = match kek_res {
-            Ok(Some(kek)) => {
-                notebook_crypto::setup_vault_with_kek(uid, salt, params, kek, false)
-            }
+            Ok(Some(kek)) => notebook_crypto::setup_vault_with_kek(uid, salt, params, kek, false),
             Ok(None) => return,
             Err(err) => Err(err),
         };
@@ -673,10 +683,10 @@ pub fn submit_change_vault_password(store: ClientStore) {
                 )
                 .await
                 {
-                    Ok(Some(old_kek)) => {
-                        notebook_crypto::unlock_vault_with_kek(&vault, &old_salt, old_params, old_kek)
-                            .is_ok()
-                    }
+                    Ok(Some(old_kek)) => notebook_crypto::unlock_vault_with_kek(
+                        &vault, &old_salt, old_params, old_kek,
+                    )
+                    .is_ok(),
                     Ok(None) => return,
                     Err(_) => false,
                 }
@@ -699,25 +709,23 @@ pub fn submit_change_vault_password(store: ClientStore) {
                 .set(Some(store.tr("notebookSecurityOldPwWrong")));
             return;
         };
-        let new_kek = match derive_password_kek_cooperative(
-            new_pw,
-            new_salt.to_vec(),
-            params,
-            move || store.session_generation.get_untracked() == sgen,
-        )
-        .await
-        {
-            Ok(Some(k)) => k,
-            Ok(None) => return,
-            Err(_) => {
-                if store.session_generation.get_untracked() == sgen {
-                    nb.busy.set(false);
-                    nb.error_text
-                        .set(Some(store.tr("notebookSecurityOldPwWrong")));
+        let new_kek =
+            match derive_password_kek_cooperative(new_pw, new_salt.to_vec(), params, move || {
+                store.session_generation.get_untracked() == sgen
+            })
+            .await
+            {
+                Ok(Some(k)) => k,
+                Ok(None) => return,
+                Err(_) => {
+                    if store.session_generation.get_untracked() == sgen {
+                        nb.busy.set(false);
+                        nb.error_text
+                            .set(Some(store.tr("notebookSecurityOldPwWrong")));
+                    }
+                    return;
                 }
-                return;
-            }
-        };
+            };
         if store.session_generation.get_untracked() != sgen {
             return;
         }

@@ -1849,6 +1849,7 @@ mod cases {
                                     size_bytes: 2048,
                                     mime: "image/png".into(),
                                     local_preview_b64: None,
+                                    owner_note_id: None,
                                 },
                                 oarchat_core::NoteImageItem {
                                     id: "im-2".into(),
@@ -1863,6 +1864,7 @@ mod cases {
                                     size_bytes: 1024,
                                     mime: "image/png".into(),
                                     local_preview_b64: None,
+                                    owner_note_id: None,
                                 },
                             ],
                         },
@@ -2035,6 +2037,7 @@ mod cases {
                                 size_bytes: 4096,
                                 mime: "image/png".into(),
                                 local_preview_b64: None,
+                                owner_note_id: None,
                             },
                             oarchat_core::NoteImageItem {
                                 id: "img-item-2".into(),
@@ -2049,6 +2052,7 @@ mod cases {
                                 size_bytes: 2048,
                                 mime: "image/png".into(),
                                 local_preview_b64: None,
+                                owner_note_id: None,
                             },
                         ],
                     });
@@ -2278,6 +2282,7 @@ mod cases {
                     size_bytes: 245_760,
                     mime: "image/png".into(),
                     local_preview_b64: None,
+                    owner_note_id: None,
                 };
                 crate::notebook_api::open_notebook_image_lightbox(store, &[item], 0);
             })
@@ -4968,6 +4973,7 @@ mod cases {
                             size_bytes: 10,
                             caption: "cap".into(),
                             local_preview_b64: None,
+                            owner_note_id: None,
                         }],
                     });
                 }
@@ -5320,6 +5326,7 @@ mod cases {
                 local_preview_b64: Some(
                     "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==".into(),
                 ),
+                owner_note_id: None,
             };
                 crate::notebook_api::open_notebook_image_lightbox(store, &[item], 0);
                 view()
@@ -5504,6 +5511,7 @@ mod cases {
                             size_bytes: 10,
                             caption: String::new(),
                             local_preview_b64: None,
+                            owner_note_id: None,
                         }],
                     }],
                 };
@@ -5578,7 +5586,10 @@ mod cases {
                 nb.scope_filter
                     .set(crate::notebook_state::NotebookScopeFilter::Channel(ch_a));
                 crate::notebook_api::create_encrypted_note_in_channel(store, "meeting", ch_b);
-                let created_b_id = nb.active_note_id.get_untracked().expect("created ch B note");
+                let created_b_id = nb
+                    .active_note_id
+                    .get_untracked()
+                    .expect("created ch B note");
                 let created_b = nb.find_any_note(created_b_id).expect("ch B note in store");
                 assert_eq!(
                     created_b.channel_id,
@@ -5592,10 +5603,8 @@ mod cases {
 
                 // 7d. H3: lock_vault_now flushes latest debounced edit into raw_encrypted_notes
                 //     BEFORE wiping plaintext & DEK from RAM.
-                let saved_secret_before_lock = nb
-                    .secrets
-                    .with(|s| s.clone())
-                    .expect("unlocked secrets");
+                let saved_secret_before_lock =
+                    nb.secrets.with(|s| s.clone()).expect("unlocked secrets");
                 let owner_uid_for_check = created_b.owner_id;
                 let edited_title = "Edited Right Before Instant Lock";
                 nb.notes.update(|all| {
@@ -5714,7 +5723,8 @@ mod cases {
                 store.current_user_id.set(Some(foreign_uid));
                 crate::notebook_api::move_note_to_trash(store, created_b_id);
                 assert!(
-                    nb.find_any_note(created_b_id).is_some_and(|n| !n.is_trashed()),
+                    nb.find_any_note(created_b_id)
+                        .is_some_and(|n| !n.is_trashed()),
                     "#7: non-owner must not be able to trash another owner's note"
                 );
                 store.current_user_id.set(prev_uid);
@@ -5735,9 +5745,7 @@ mod cases {
                 });
                 nb.busy.set(true);
                 let cache_key2 = ClientStore::markdown_content_key("vault secret body");
-                store
-                    .parsed_markdown_cache
-                    .insert(cache_key2, entry, 64);
+                store.parsed_markdown_cache.insert(cache_key2, entry, 64);
                 nb.record_notebook_md_cache_key(first_id, cache_key2);
                 nb.scope_filter
                     .set(crate::notebook_state::NotebookScopeFilter::Starred);
@@ -5866,8 +5874,7 @@ mod cases {
             // Open directory drawer and verify Escape dismisses it
             app.wait_for("id:nb-dir-drawer-btn")
                 .expect("drawer toggle visible below 900pt");
-            app.press("id:nb-dir-drawer-btn")
-                .expect("open dir drawer");
+            app.press("id:nb-dir-drawer-btn").expect("open dir drawer");
             app.wait_for("id:nb-dir-drawer-backdrop")
                 .expect("dir drawer opened");
             app.press_key("Escape").expect("press Escape");
@@ -5911,5 +5918,161 @@ mod cases {
             app.wait_for("id:nb-mobile-new-btn")
                 .expect("BookVertical right pane (~416pt) must use compact notebook shell");
         }
+    }
+
+    #[test]
+    fn wave2_notebook_sync_state_and_conflict_regressions() {
+        use oarchat_core::{NoteBlock, NoteImageItem};
+        use uuid::Uuid;
+
+        #[component]
+        fn Wave2StateFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("desktop_light"));
+            let nb = store.notebook;
+            let ws_id = store.active_workspace_id.get_untracked();
+
+            // 1. #013: Conflict copy image preserves `owner_note_id` and never hijacks original
+            // note's blob crypto context even if conflict copy precedes original in `nb.notes`.
+            let orig_note_id = nb.notes.with_untracked(|all| all[0].id);
+            let conflict_note_id = Uuid::new_v4();
+            let shared_blob_id = Uuid::new_v4();
+            let orig_img = NoteImageItem {
+                id: "im-orig".into(),
+                blob_id: shared_blob_id,
+                thumb_blob_id: None,
+                nonce_b64: "n".into(),
+                thumb_nonce_b64: None,
+                dek_b64: "k".into(),
+                caption: "orig.png".into(),
+                width: 400,
+                height: 300,
+                size_bytes: 1024,
+                mime: "image/png".into(),
+                local_preview_b64: None,
+                owner_note_id: None,
+            };
+            let mut conflict_img = orig_img.clone();
+            conflict_img.owner_note_id = Some(orig_note_id);
+            let mut conflict_note = nb.find_any_note(orig_note_id).expect("orig note");
+            conflict_note.id = conflict_note_id;
+            conflict_note.payload.title = "Conflict Copy".into();
+            conflict_note.payload.blocks = vec![NoteBlock::Images {
+                id: "b-img-conflict".into(),
+                layout: "single".into(),
+                items: vec![conflict_img.clone()],
+            }];
+            nb.notes.update(|all| {
+                if let Some(orig) = all.iter_mut().find(|n| n.id == orig_note_id) {
+                    orig.payload.blocks.push(NoteBlock::Images {
+                        id: "b-img-orig".into(),
+                        layout: "single".into(),
+                        items: vec![orig_img.clone()],
+                    });
+                }
+                // Insert conflict copy BEFORE original to prove scan skips copies.
+                all.insert(0, conflict_note);
+            });
+            let ctx_from_copy = crate::notebook_api::resolve_blob_owner_context_for_item(
+                store,
+                Some(&conflict_img),
+                shared_blob_id,
+                "original",
+            );
+            assert_eq!(
+                ctx_from_copy.note_id, orig_note_id,
+                "explicit owner_note_id on conflict copy image must bind AAD to original note"
+            );
+            let ctx_from_scan = crate::notebook_api::resolve_blob_owner_context_for_item(
+                store,
+                None,
+                shared_blob_id,
+                "original",
+            );
+            assert_eq!(
+                ctx_from_scan.note_id, orig_note_id,
+                "blob owner scan must prefer true original note over preceding conflict copy"
+            );
+
+            // 2. #054 & #028: Deleting a non-active note leaves active_note_id & md_source_draft
+            // untouched; WS note deletion of active note cleans queues and selects filtered fallback.
+            nb.active_note_id.set(Some(orig_note_id));
+            nb.md_source_draft.set("KEEP_MY_DRAFT".into());
+            nb.pending_offline_saves.with(|s| {
+                s.insert(conflict_note_id);
+            });
+            crate::notebook_api::handle_ws_note_deleted(store, ws_id, conflict_note_id);
+            assert_eq!(
+                nb.active_note_id.get_untracked(),
+                Some(orig_note_id),
+                "deleting non-active note must NOT disrupt active_note_id"
+            );
+            assert_eq!(
+                nb.md_source_draft.get_untracked(),
+                "KEEP_MY_DRAFT",
+                "deleting non-active note must NOT overwrite md_source_draft"
+            );
+            assert!(
+                !nb.pending_offline_saves
+                    .with(|s| s.contains(&conflict_note_id)),
+                "handle_ws_note_deleted must purge deleted note from offline queues"
+            );
+
+            // 3. #093: Markdown cache eviction increments md_evict_gen monotonically.
+            let g0 = nb.current_md_evict_gen();
+            nb.evict_note_markdown_cache(orig_note_id);
+            let g1 = nb.current_md_evict_gen();
+            assert!(g1 > g0, "evict_note_markdown_cache must bump md_evict_gen");
+            nb.evict_all_notebook_markdown_cache();
+            let g2 = nb.current_md_evict_gen();
+            assert!(
+                g2 > g1,
+                "evict_all_notebook_markdown_cache must bump md_evict_gen"
+            );
+
+            // 4. #063: wipe_decrypted_memory, reset_for_workspace_switch, and reset_for_logout
+            // clear all Wave 2 tracked UI/sync fields.
+            nb.change_pw_expanded.set(true);
+            nb.share_selected_channel_id.set(Some(Uuid::new_v4()));
+            nb.pw_input.set("secret-pw".into());
+            nb.folder_editor_name.set("Work".into());
+            nb.focus_mode.set(true);
+            nb.in_flight_trash_ops.with(|s| {
+                s.insert(orig_note_id);
+            });
+            nb.in_flight_note_folder_moves.with(|s| {
+                s.insert(orig_note_id);
+            });
+            nb.lock_flushed_while_saving.with(|s| {
+                s.insert(orig_note_id);
+            });
+
+            nb.wipe_decrypted_memory(crate::notebook_state::NotebookVaultStage::NewDeviceUnlock);
+            assert!(!nb.change_pw_expanded.get_untracked());
+            assert!(nb.share_selected_channel_id.get_untracked().is_none());
+
+            nb.pw_input.set("secret-pw-2".into());
+            nb.folder_editor_name.set("Personal".into());
+            nb.change_pw_expanded.set(true);
+            nb.share_selected_channel_id.set(Some(Uuid::new_v4()));
+            nb.reset_for_workspace_switch();
+            assert!(nb.pw_input.get_untracked().is_empty());
+            assert!(nb.folder_editor_name.get_untracked().is_empty());
+            assert!(!nb.change_pw_expanded.get_untracked());
+            assert!(nb.share_selected_channel_id.get_untracked().is_none());
+            assert!(nb.in_flight_trash_ops.with(|s| s.is_empty()));
+            assert!(nb.in_flight_note_folder_moves.with(|s| s.is_empty()));
+            assert!(nb.lock_flushed_while_saving.with(|s| s.is_empty()));
+
+            nb.focus_mode.set(true);
+            nb.reset_for_logout();
+            assert!(!nb.focus_mode.get_untracked());
+
+            view().test_id("wave2-state-ok").size_full()
+        }
+
+        let cfg = EngineConfig::new(windowed_root::<Wave2StateFixture>());
+        let mut app = Headless::start(cfg).expect("start Wave2StateFixture");
+        app.wait_for("id:wave2-state-ok")
+            .expect("Wave 2 state, conflict, and eviction regressions must pass");
     }
 }

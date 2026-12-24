@@ -342,6 +342,59 @@ impl LocalStore for SqliteLocalStore {
             prep(tx, "DELETE FROM notebook_folders_cache WHERE workspace_id=?1")?.execute(params![&ws_s]).map_err(se)?;
             Ok(())
         });
+        fn replace_notebook_workspace_cache(
+            &self,
+            ws: Uuid,
+            notes: &[NotebookNoteDto],
+            folders: &[NotebookFolderDto],
+        ) -> CoreResult<()> => self.with_tx(|tx| {
+            let ws_s = ws.to_string();
+            prep(tx, "DELETE FROM notebook_notes_cache WHERE workspace_id=?1")?.execute(params![&ws_s]).map_err(se)?;
+            prep(tx, "DELETE FROM notebook_folders_cache WHERE workspace_id=?1")?.execute(params![&ws_s]).map_err(se)?;
+            if !notes.is_empty() {
+                let mut st = prep(tx, S_UP_NB_NOTE)?;
+                for n in notes {
+                    st.execute(params![n.id.to_string(), n.workspace_id.to_string(), n.updated_at.to_rfc3339(), to_json(n)?]).map_err(se)?;
+                }
+            }
+            if !folders.is_empty() {
+                let mut st = prep(tx, S_UP_NB_FOLDER)?;
+                for f in folders {
+                    st.execute(params![f.id.to_string(), f.workspace_id.to_string(), f.sort_order.to_string(), to_json(f)?]).map_err(se)?;
+                }
+            }
+            Ok(())
+        });
+        fn replace_notebook_notes_cache(
+            &self,
+            ws: Uuid,
+            notes: &[NotebookNoteDto],
+        ) -> CoreResult<()> => self.with_tx(|tx| {
+            let ws_s = ws.to_string();
+            prep(tx, "DELETE FROM notebook_notes_cache WHERE workspace_id=?1")?.execute(params![&ws_s]).map_err(se)?;
+            if !notes.is_empty() {
+                let mut st = prep(tx, S_UP_NB_NOTE)?;
+                for n in notes {
+                    st.execute(params![n.id.to_string(), n.workspace_id.to_string(), n.updated_at.to_rfc3339(), to_json(n)?]).map_err(se)?;
+                }
+            }
+            Ok(())
+        });
+        fn replace_notebook_folders_cache(
+            &self,
+            ws: Uuid,
+            folders: &[NotebookFolderDto],
+        ) -> CoreResult<()> => self.with_tx(|tx| {
+            let ws_s = ws.to_string();
+            prep(tx, "DELETE FROM notebook_folders_cache WHERE workspace_id=?1")?.execute(params![&ws_s]).map_err(se)?;
+            if !folders.is_empty() {
+                let mut st = prep(tx, S_UP_NB_FOLDER)?;
+                for f in folders {
+                    st.execute(params![f.id.to_string(), f.workspace_id.to_string(), f.sort_order.to_string(), to_json(f)?]).map_err(se)?;
+                }
+            }
+            Ok(())
+        });
         fn clear_notebook_cache(&self) -> CoreResult<()> => self.with_tx(|tx| tx.execute_batch(S_CLEAR_NB).map_err(se));
         fn search_local_messages(&self, q: &str, lim: usize) -> CoreResult<Vec<MessageDto>> => {
             let t = q.trim();

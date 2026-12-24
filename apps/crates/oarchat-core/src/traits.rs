@@ -183,6 +183,59 @@ pub trait LocalStore {
     fn purge_workspace_notebook_cache(&self, _workspace_id: Uuid) -> CoreResult<()> {
         Ok(())
     }
+    /// Atomically replaces all cached notebook notes & folders for `workspace_id`
+    /// in a single transaction so partial writes cannot leave a torn cache on crash.
+    fn replace_notebook_workspace_cache(
+        &self,
+        workspace_id: Uuid,
+        notes: &[NotebookNoteDto],
+        folders: &[NotebookFolderDto],
+    ) -> CoreResult<()> {
+        self.purge_workspace_notebook_cache(workspace_id)?;
+        if !notes.is_empty() {
+            self.upsert_notebook_notes(notes)?;
+        }
+        if !folders.is_empty() {
+            self.upsert_notebook_folders(folders)?;
+        }
+        Ok(())
+    }
+    /// Atomically replaces all cached notebook notes for `workspace_id`
+    /// in a single transaction.
+    fn replace_notebook_notes_cache(
+        &self,
+        workspace_id: Uuid,
+        notes: &[NotebookNoteDto],
+    ) -> CoreResult<()> {
+        let keep: std::collections::HashSet<Uuid> = notes.iter().map(|n| n.id).collect();
+        for old in self.list_notebook_notes(workspace_id)? {
+            if !keep.contains(&old.id) {
+                self.delete_notebook_note(old.id)?;
+            }
+        }
+        if !notes.is_empty() {
+            self.upsert_notebook_notes(notes)?;
+        }
+        Ok(())
+    }
+    /// Atomically replaces all cached notebook folders for `workspace_id`
+    /// in a single transaction.
+    fn replace_notebook_folders_cache(
+        &self,
+        workspace_id: Uuid,
+        folders: &[NotebookFolderDto],
+    ) -> CoreResult<()> {
+        let keep: std::collections::HashSet<Uuid> = folders.iter().map(|f| f.id).collect();
+        for old in self.list_notebook_folders(workspace_id)? {
+            if !keep.contains(&old.id) {
+                self.delete_notebook_folder(old.id)?;
+            }
+        }
+        if !folders.is_empty() {
+            self.upsert_notebook_folders(folders)?;
+        }
+        Ok(())
+    }
     fn clear_notebook_cache(&self) -> CoreResult<()> {
         Ok(())
     }

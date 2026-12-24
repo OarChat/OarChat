@@ -1760,11 +1760,17 @@ async fn validate_channel_scope_tx(
                 "频道不属于当前工作区",
             )?;
             // Acquire `FOR KEY SHARE` on `channels` BEFORE taking `sync_seq`
-            // so FK checks on INSERT/UPDATE never invert against `channels` locks.
-            sqlx::query("SELECT 1 FROM channels WHERE id = $1 FOR KEY SHARE")
+            // so FK checks on INSERT/UPDATE never invert against `channels` locks,
+            // and reject DM channels (`kind == 'direct'`) from channel notebook scope.
+            let ch_kind: String = sqlx::query_scalar("SELECT kind FROM channels WHERE id = $1 FOR KEY SHARE")
                 .bind(ch_id)
-                .execute(&mut **tx)
+                .fetch_one(&mut **tx)
                 .await?;
+            req(
+                ch_kind != "direct",
+                "dm_channel_not_supported",
+                "私聊会话不支持频道共享笔记",
+            )?;
             Ok(())
         }
         _ => Err(ApiError::bad_request("invalid_scope", "无效的笔记作用域")),

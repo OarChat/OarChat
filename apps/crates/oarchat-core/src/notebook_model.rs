@@ -152,6 +152,11 @@ pub struct NoteImageItem {
     /// unsynced local fixtures before server blob upload completes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_preview_b64: Option<String>,
+    /// Optional original owning `note_id` whose AEAD AAD binds `blob_id` /
+    /// `thumb_blob_id` (populated as a backward-compatible fallback on conflict
+    /// copies if an image could not yet be re-encrypted under the copy's ID).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_note_id: Option<Uuid>,
 }
 
 impl std::fmt::Debug for NoteImageItem {
@@ -1206,6 +1211,7 @@ mod tests {
                         size_bytes: 4096,
                         mime: "image/png".into(),
                         local_preview_b64: None,
+                        owner_note_id: None,
                     }],
                 },
                 NoteBlock::Divider { id: "d1".into() },
@@ -1301,6 +1307,7 @@ mod tests {
             size_bytes: 2048,
             mime: "image/png".into(),
             local_preview_b64: None,
+            owner_note_id: None,
         };
         let mut vault = std::collections::HashMap::new();
         vault.insert(im.id.clone(), im.clone());
@@ -1387,6 +1394,7 @@ mod tests {
             size_bytes: 1024,
             mime: "image/png".into(),
             local_preview_b64: Some("data:image/png;base64,SECRET".into()),
+            owner_note_id: None,
         };
         // Debug redacts DEK and preview bytes
         let dbg = format!("{im:?}");

@@ -6978,6 +6978,7 @@ compact_items! {
             let ws_id = store.active_workspace_id.get_untracked();
             if !ws_id.is_nil() {
                 refresh_workspace_members_and_presence(store, ws_id);
+                crate::notebook_api::catch_up_notebook_after_reconnect(store, ws_id);
             }
             let active_ch = store.active_channel_id.get_untracked();
             // Evict inactive cached channels from RAM so switching back re-fetches fresh state

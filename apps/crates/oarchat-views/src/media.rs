@@ -1842,6 +1842,15 @@ pub async fn transcode_notebook_image_web_async(
     max_orig_edge: u32,
     max_thumb_edge: u32,
 ) -> Option<(Vec<u8>, u32, u32, Vec<u8>, u32, u32)> {
+    if bytes.is_empty() {
+        return None;
+    }
+    // Pre-check compressed header dimensions BEFORE calling browser
+    // `createImageBitmap` so a small decompression-bomb PNG/WebP cannot force
+    // >1 GiB bitmap allocation and OOM the WebAssembly tab.
+    if let Some((w, h)) = probe_image_dimensions(bytes) {
+        check_bounds(w as u32, h as u32)?;
+    }
     if let Some(res) =
         web_avatar::transcode_notebook_image_web_canvas(bytes, max_orig_edge, max_thumb_edge).await
     {

@@ -337,7 +337,11 @@ pub struct NotebookClientState {
     pub in_flight_saves: Stored<HashSet<Uuid>>,
     pub in_flight_shares: Stored<HashSet<Uuid>>,
     pub in_flight_deletes: Stored<HashSet<Uuid>>,
+    pub in_flight_trash_ops: Stored<HashSet<Uuid>>,
     pub in_flight_folder_ops: Stored<HashSet<Uuid>>,
+    pub in_flight_note_folder_moves: Stored<HashSet<Uuid>>,
+    pub note_folder_move_gen: Stored<HashMap<Uuid, u64>>,
+    pub lock_flushed_while_saving: Stored<HashSet<Uuid>>,
     pub pending_save_after_create: Stored<HashSet<Uuid>>,
     pub pending_resave_after_save: Stored<HashSet<Uuid>>,
     pub pending_blob_deletes: Stored<HashMap<Uuid, Vec<Uuid>>>,
@@ -351,10 +355,12 @@ pub struct NotebookClientState {
     pub pending_note_folder_moves: Stored<HashMap<Uuid, Option<Uuid>>>,
     pub in_flight_image_fetches: Stored<HashSet<Uuid>>,
     pub notebook_md_cache_keys: Stored<HashMap<Uuid, HashSet<(u64, u64)>>>,
+    pub md_evict_gen: Stored<u64>,
     pub parsed_markdown_cache:
         Stored<Option<crate::state::PerKeyLru<(u64, u64), crate::state::CachedMarkdownEntry>>>,
     pub last_sync_seq: Stored<i64>,
     pub hydrated_workspace: Stored<Option<Uuid>>,
+    pub hydrate_gen: Stored<u64>,
     pub search_fts_hits: Signal<Option<(String, Arc<HashSet<Uuid>>)>>,
     pub search_index_rev: Signal<u64>,
     pub search_query_gen: Stored<u64>,
@@ -406,7 +412,11 @@ impl NotebookOfflineQueue {
 
 fn nb_offline_queue_acct_tag(uid: Uuid, origin: &str) -> String {
     let norm = crate::state::normalize_api_origin(origin);
-    let src = if norm.is_empty() { origin } else { norm.as_str() };
+    let src = if norm.is_empty() {
+        origin
+    } else {
+        norm.as_str()
+    };
     let mut h: u64 = 0xcbf29ce484222325;
     for b in src.as_bytes() {
         h ^= *b as u64;
@@ -416,11 +426,17 @@ fn nb_offline_queue_acct_tag(uid: Uuid, origin: &str) -> String {
 }
 
 fn nb_offline_queue_key(uid: Uuid, origin: &str, ws_id: Uuid) -> String {
-    format!("{NB_OFFLINE_QUEUE_PREFIX}{}.{ws_id}", nb_offline_queue_acct_tag(uid, origin))
+    format!(
+        "{NB_OFFLINE_QUEUE_PREFIX}{}.{ws_id}",
+        nb_offline_queue_acct_tag(uid, origin)
+    )
 }
 
 fn nb_offline_queue_idx_key(uid: Uuid, origin: &str) -> String {
-    format!("{NB_OFFLINE_QUEUE_IDX_PREFIX}{}", nb_offline_queue_acct_tag(uid, origin))
+    format!(
+        "{NB_OFFLINE_QUEUE_IDX_PREFIX}{}",
+        nb_offline_queue_acct_tag(uid, origin)
+    )
 }
 
 pub fn load_persisted_notebook_offline_queue(
@@ -467,6 +483,27 @@ pub fn save_persisted_notebook_offline_queue(
                 let _ = nsh_core::storage::Storage::set_item(&idx_key, &idx_json);
             }
         }
+    }
+}
+
+pub fn clear_persisted_notebook_offline_queue_for_workspace(uid: Uuid, origin: &str, ws_id: Uuid) {
+    save_persisted_notebook_offline_queue(uid, origin, ws_id, &NotebookOfflineQueue::default());
+}
+
+pub fn remove_note_from_persisted_notebook_offline_queue(
+    uid: Uuid,
+    origin: &str,
+    ws_id: Uuid,
+    note_id: Uuid,
+) {
+    let mut q = load_persisted_notebook_offline_queue(uid, origin, ws_id);
+    let changed = q.pending_note_creates.remove(&note_id)
+        | q.pending_note_saves.remove(&note_id)
+        | q.pending_note_deletes.remove(&note_id)
+        | q.pending_note_trash_ops.remove(&note_id).is_some()
+        | q.pending_note_folder_moves.remove(&note_id).is_some();
+    if changed {
+        save_persisted_notebook_offline_queue(uid, origin, ws_id, &q);
     }
 }
 
@@ -723,7 +760,11 @@ impl NotebookClientState {
             in_flight_saves: stored(HashSet::new()),
             in_flight_shares: stored(HashSet::new()),
             in_flight_deletes: stored(HashSet::new()),
+            in_flight_trash_ops: stored(HashSet::new()),
             in_flight_folder_ops: stored(HashSet::new()),
+            in_flight_note_folder_moves: stored(HashSet::new()),
+            note_folder_move_gen: stored(HashMap::new()),
+            lock_flushed_while_saving: stored(HashSet::new()),
             pending_save_after_create: stored(HashSet::new()),
             pending_resave_after_save: stored(HashSet::new()),
             pending_blob_deletes: stored(HashMap::new()),
@@ -737,9 +778,11 @@ impl NotebookClientState {
             pending_note_folder_moves: stored(HashMap::new()),
             in_flight_image_fetches: stored(HashSet::new()),
             notebook_md_cache_keys: stored(HashMap::new()),
+            md_evict_gen: stored(0),
             parsed_markdown_cache: stored(None),
             last_sync_seq: stored(0),
             hydrated_workspace: stored(None),
+            hydrate_gen: stored(0),
             search_fts_hits,
             search_index_rev: signal(0u64),
             search_query_gen: stored(0),
@@ -762,6 +805,10 @@ impl NotebookClientState {
         );
     }
 
+    pub fn current_md_evict_gen(self) -> u64 {
+        self.md_evict_gen.with(|g| *g)
+    }
+
     pub fn record_notebook_md_cache_key(self, note_id: Uuid, key: (u64, u64)) {
         self.notebook_md_cache_keys.with(|map| {
             map.entry(note_id).or_default().insert(key);
@@ -769,6 +816,7 @@ impl NotebookClientState {
     }
 
     pub fn evict_note_markdown_cache(self, note_id: Uuid) {
+        self.md_evict_gen.with(|g| *g = g.wrapping_add(1));
         let removed = self.notebook_md_cache_keys.with(|map| map.remove(&note_id));
         if let Some(keys) = removed
             && !keys.is_empty()
@@ -779,6 +827,7 @@ impl NotebookClientState {
     }
 
     pub fn evict_all_notebook_markdown_cache(self) {
+        self.md_evict_gen.with(|g| *g = g.wrapping_add(1));
         let mut all_keys: HashSet<(u64, u64)> = HashSet::new();
         self.notebook_md_cache_keys.with(|map| {
             for (_, ks) in map.drain() {
@@ -889,6 +938,7 @@ impl NotebookClientState {
             };
             if self.search_query_gen.with(|g| *g) == next_gen {
                 self.search_fts_hits.set(Some((trimmed, Arc::new(hits))));
+                self.sync_active_note_to_filtered();
             }
         });
     }
@@ -1720,7 +1770,11 @@ impl NotebookClientState {
         self.in_flight_saves.with(|s| s.clear());
         self.in_flight_shares.with(|s| s.clear());
         self.in_flight_deletes.with(|s| s.clear());
+        self.in_flight_trash_ops.with(|s| s.clear());
         self.in_flight_folder_ops.with(|s| s.clear());
+        self.in_flight_note_folder_moves.with(|s| s.clear());
+        self.note_folder_move_gen.with(|m| m.clear());
+        self.lock_flushed_while_saving.with(|s| s.clear());
         self.pending_save_after_create.with(|s| s.clear());
         self.pending_resave_after_save.with(|s| s.clear());
         self.pending_blob_deletes.with(|m| m.clear());
@@ -1772,6 +1826,9 @@ impl NotebookClientState {
             self.block_drop_target.set(None);
             self.mobile_drag.set(None);
             self.drag_hover.set(false);
+            self.change_pw_expanded.set(false);
+            self.share_selected_scope.set("private".to_string());
+            self.share_selected_channel_id.set(None);
             self.share_send_card.set(true);
             self.channel_member_keys.set(Vec::new());
             self.channel_member_keys_loading.set(false);
@@ -1781,6 +1838,7 @@ impl NotebookClientState {
             self.active_block_id.set(None);
             self.focus_block_req.set(None);
             self.editor_mode.set(NotebookEditorMode::RichBlocks);
+            self.sync_status.set(NotebookSyncStatus::Synced);
             self.bump_structure();
             self.close_popovers();
             self.clear_inputs();
@@ -1795,13 +1853,18 @@ impl NotebookClientState {
         self.raw_encrypted_notes.replace(Vec::new());
         self.raw_encrypted_folders.replace(Vec::new());
         self.hydrated_workspace.replace(None);
+        self.hydrate_gen.with(|g| *g = g.wrapping_add(1));
         self.last_sync_seq.replace(0);
         self.save_debounce_gen.with(|m| m.clear());
         self.in_flight_creates.with(|s| s.clear());
         self.in_flight_saves.with(|s| s.clear());
         self.in_flight_shares.with(|s| s.clear());
         self.in_flight_deletes.with(|s| s.clear());
+        self.in_flight_trash_ops.with(|s| s.clear());
         self.in_flight_folder_ops.with(|s| s.clear());
+        self.in_flight_note_folder_moves.with(|s| s.clear());
+        self.note_folder_move_gen.with(|m| m.clear());
+        self.lock_flushed_while_saving.with(|s| s.clear());
         self.pending_save_after_create.with(|s| s.clear());
         self.pending_resave_after_save.with(|s| s.clear());
         self.pending_blob_deletes.with(|m| m.clear());
@@ -1826,6 +1889,11 @@ impl NotebookClientState {
         self.mobile_reorder_rects.with(|m| m.clear());
         self.search_query_gen.with(|g| *g = g.wrapping_add(1));
         self.clear_search_index_async();
+        let in_recovery_optional =
+            self.vault_stage.get_untracked() == NotebookVaultStage::RecoveryOptional;
+        if !in_recovery_optional {
+            self.pending_recovery_req.replace(None);
+        }
         batch(|| {
             self.busy.set(false);
             self.notes.set(Vec::new());
@@ -1840,6 +1908,23 @@ impl NotebookClientState {
             self.mobile_active_folder_id.set(None);
             self.mobile_editing.set(false);
             self.mobile_reordering.set(false);
+            self.dragging_note_id.set(None);
+            self.drag_hover_folder.set(None);
+            self.folder_picker_popover_open.set(false);
+            self.folder_editor_name.set(String::new());
+            self.folder_editor_parent.set(None);
+            self.folder_editor_color.set(NotebookFolderColor::Tide);
+            self.folder_editor_error.set(None);
+            self.mobile_selection.set(None);
+            self.block_drop_target.set(None);
+            self.mobile_drag.set(None);
+            self.drag_hover.set(false);
+            self.share_selected_scope.set("private".to_string());
+            self.share_selected_channel_id.set(None);
+            self.change_pw_expanded.set(false);
+            if !in_recovery_optional {
+                self.pending_recovery_code.set(None);
+            }
             self.search_query.set(String::new());
             self.search_fts_hits.set(None);
             self.tag_filter.set(None);
@@ -1849,12 +1934,14 @@ impl NotebookClientState {
             self.focus_block_req.set(None);
             self.channel_member_keys.set(Vec::new());
             self.channel_member_keys_loading.set(false);
+            self.sync_status.set(NotebookSyncStatus::Synced);
             if matches!(
                 self.scope_filter.get_untracked(),
                 NotebookScopeFilter::Folder(_) | NotebookScopeFilter::Channel(_)
             ) {
                 self.scope_filter.set(NotebookScopeFilter::All);
             }
+            self.clear_inputs();
             self.close_popovers();
             self.bump_structure();
         });
@@ -1864,6 +1951,7 @@ impl NotebookClientState {
         self.raw_encrypted_notes.replace(Vec::new());
         self.raw_encrypted_folders.replace(Vec::new());
         self.hydrated_workspace.replace(None);
+        self.hydrate_gen.with(|g| *g = g.wrapping_add(1));
         self.last_sync_seq.replace(0);
         self.pending_offline_creates.with(|s| s.clear());
         self.pending_offline_saves.with(|s| s.clear());
@@ -1879,6 +1967,7 @@ impl NotebookClientState {
         self.active_note_id.set(None);
         self.failed_attempts.set(0);
         self.pending_vault_reset.set(false);
+        self.focus_mode.set(false);
         self.scope_filter.set(NotebookScopeFilter::All);
         self.wipe_decrypted_memory(NotebookVaultStage::Loading);
         oarchat_nshm::clear_all_ram_notebook_keys();
@@ -1930,6 +2019,7 @@ impl NotebookClientState {
     pub fn index_decrypted_note_async(self, note: &DecryptedNotebookNote) {
         let idx = self.search_index.with(|i| i.clone());
         let expected_epoch = idx.current_epoch();
+        let op_seq = idx.next_op_seq();
         let note_id = note.id;
         let skip = note.is_trashed() || note.is_locked_hidden();
         let payload = (!skip).then(|| note.payload.clone());
@@ -1944,10 +2034,15 @@ impl NotebookClientState {
             #[cfg(not(target_arch = "wasm32"))]
             let updated = nsh_core::prelude::blocking(move || {
                 if let Some(p) = payload {
-                    idx.upsert_with_folder_checked(expected_epoch, note_id, &p, folder_name.as_deref())
+                    idx.upsert_with_folder_sequenced(
+                        expected_epoch,
+                        op_seq,
+                        note_id,
+                        &p,
+                        folder_name.as_deref(),
+                    )
                 } else {
-                    idx.remove(note_id);
-                    idx.current_epoch() == expected_epoch
+                    idx.remove_sequenced(expected_epoch, op_seq, note_id)
                 }
             })
             .await
@@ -1956,10 +2051,15 @@ impl NotebookClientState {
             let updated = {
                 nsh_core::prelude::next_frame().await;
                 if let Some(p) = payload {
-                    idx.upsert_with_folder_checked(expected_epoch, note_id, &p, folder_name.as_deref())
+                    idx.upsert_with_folder_sequenced(
+                        expected_epoch,
+                        op_seq,
+                        note_id,
+                        &p,
+                        folder_name.as_deref(),
+                    )
                 } else {
-                    idx.remove(note_id);
-                    idx.current_epoch() == expected_epoch
+                    idx.remove_sequenced(expected_epoch, op_seq, note_id)
                 }
             };
             if !updated {
@@ -1976,16 +2076,29 @@ impl NotebookClientState {
 
     pub fn remove_note_from_index_async(self, note_id: Uuid) {
         let idx = self.search_index.with(|i| i.clone());
+        let expected_epoch = idx.current_epoch();
+        let op_seq = idx.next_op_seq();
         crate::live_api::spawn_app(async move {
             #[cfg(not(target_arch = "wasm32"))]
-            let _ = nsh_core::prelude::blocking(move || idx.remove(note_id)).await;
+            let removed = nsh_core::prelude::blocking(move || {
+                idx.remove_sequenced(expected_epoch, op_seq, note_id)
+            })
+            .await
+            .unwrap_or(false);
             #[cfg(target_arch = "wasm32")]
-            {
+            let removed = {
                 nsh_core::prelude::next_frame().await;
-                idx.remove(note_id);
+                idx.remove_sequenced(expected_epoch, op_seq, note_id)
+            };
+            if !removed {
+                return;
             }
             self.search_index_rev
                 .set(self.search_index_rev.get_untracked().wrapping_add(1));
+            let active_q = self.search_query.get_untracked();
+            if !active_q.trim().is_empty() {
+                self.set_search_query(active_q);
+            }
         });
     }
 
@@ -2021,7 +2134,33 @@ impl NotebookClientState {
             #[cfg(target_arch = "wasm32")]
             let updated = {
                 nsh_core::prelude::next_frame().await;
-                idx.replace_all_checked(expected_epoch, &items)
+                if !idx.begin_replace_checked(expected_epoch) {
+                    false
+                } else {
+                    let perf = web_sys::window().and_then(|w| w.performance());
+                    let mut slice_start = perf.as_ref().map_or(0.0, |p| p.now());
+                    let mut ok = true;
+                    for (note_id, payload, folder_name) in &items {
+                        if !idx.append_index_entry_checked(
+                            expected_epoch,
+                            *note_id,
+                            payload,
+                            folder_name.as_deref(),
+                        ) {
+                            ok = false;
+                            break;
+                        }
+                        if perf.as_ref().is_some_and(|p| p.now() - slice_start >= 3.5) {
+                            nsh_core::prelude::next_frame().await;
+                            if idx.current_epoch() != expected_epoch {
+                                ok = false;
+                                break;
+                            }
+                            slice_start = perf.as_ref().map_or(0.0, |p| p.now());
+                        }
+                    }
+                    ok && idx.finish_replace_checked(expected_epoch)
+                }
             };
             if !updated {
                 return;
@@ -2062,5 +2201,6 @@ pub fn new_image_item_placeholder(
         size_bytes,
         mime: "image/png".to_string(),
         local_preview_b64,
+        owner_note_id: None,
     }
 }

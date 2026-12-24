@@ -1110,6 +1110,7 @@ fn render_thread_msg_card(
             },
         ));
     col = col.child(ms::render_meeting_card_el(s, stable_key, &m.body, touch));
+    col = col.child(crate::notebook_view::render_notebook_card_el(s, stable_key, touch));
     if !m.attachments.is_empty() {
         col = col.child(att::render_message_attachments_with_origin(
             s,

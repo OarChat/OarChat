@@ -15,9 +15,10 @@ use crate::notebook_state::{
     DecryptedNotebookFolder, DecryptedNotebookNote, NB_FOCUS_MD_SOURCE, NB_FOCUS_QUICK_TODO,
     NB_FOCUS_TAG_ADD, NB_FOCUS_TITLE, NotebookClientState, NotebookEditorMode,
     NotebookOfflineQueue, NotebookScopeFilter, NotebookSyncStatus, NotebookTextFieldKind,
-    NotebookVaultStage, clear_persisted_notebook_offline_queues_for_account,
-    is_focusable_notebook_block, load_persisted_notebook_offline_queue, new_image_item_placeholder,
-    save_persisted_notebook_offline_queue,
+    NotebookVaultStage, clear_persisted_notebook_offline_queue_for_workspace,
+    clear_persisted_notebook_offline_queues_for_account, is_focusable_notebook_block,
+    load_persisted_notebook_offline_queue, new_image_item_placeholder,
+    remove_note_from_persisted_notebook_offline_queue, save_persisted_notebook_offline_queue,
 };
 use crate::state::ClientStore;
 use chrono::Utc;
@@ -300,8 +301,7 @@ pub(super) async fn derive_password_kek_cooperative(
     password: String,
     salt: Vec<u8>,
     params: KdfParams,
-    #[cfg_attr(not(target_arch = "wasm32"), allow(unused_variables))]
-    should_continue: impl Fn() -> bool,
+    #[cfg_attr(not(target_arch = "wasm32"), allow(unused_variables))] should_continue: impl Fn() -> bool,
 ) -> Result<Option<[u8; 32]>, oarchat_core::NotebookCryptoError> {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -341,8 +341,7 @@ pub(super) async fn derive_password_kek_cooperative(
 pub(super) async fn run_cpu_sliced_vec<I, O>(
     items: Vec<I>,
     mut process: impl FnMut(I) -> Option<O> + Send + 'static,
-    #[cfg_attr(not(target_arch = "wasm32"), allow(unused_variables))]
-    should_continue: impl Fn() -> bool,
+    #[cfg_attr(not(target_arch = "wasm32"), allow(unused_variables))] should_continue: impl Fn() -> bool,
 ) -> Option<Vec<O>>
 where
     I: Send + 'static,
@@ -461,6 +460,26 @@ pub(super) fn decrypt_raw_notes_into_store_async(
     secrets: VaultSecrets,
     ws_id: Uuid,
     sgen: u64,
+) {
+    decrypt_raw_notes_into_store_async_with_continuation(
+        store,
+        raw_notes,
+        raw_folders,
+        secrets,
+        ws_id,
+        sgen,
+        None,
+    );
+}
+
+pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
+    store: ClientStore,
+    raw_notes: Vec<NotebookNoteDto>,
+    raw_folders: Vec<NotebookFolderDto>,
+    secrets: VaultSecrets,
+    ws_id: Uuid,
+    sgen: u64,
+    continuation_cursor: Option<i64>,
 ) {
     let nb = store.notebook;
     let current_uid = notebook_owner_uid(store);
@@ -674,6 +693,11 @@ pub(super) fn decrypt_raw_notes_into_store_async(
         nb.sync_md_source_draft_for_active();
         touch_auto_lock_timer(store);
         flush_pending_offline_saves(store);
+        // Serialize page 51+ continuation AFTER pages 1..=50 have committed so
+        // concurrent continuation deltas are never wiped by `nb.notes.set` (#011).
+        if let Some(next_cur) = continuation_cursor {
+            continue_paginated_notebook_hydration(store, ws_id, sgen, next_cur);
+        }
     });
 }
 

@@ -697,25 +697,43 @@ pub fn ingest_raw_images_into_note(
     });
 }
 
-pub(super) fn resolve_blob_owner_context(
+pub(crate) fn resolve_blob_owner_context_for_item(
     store: ClientStore,
+    item: Option<&NoteImageItem>,
     blob_id: Uuid,
     kind: &'static str,
 ) -> BlobCryptoContext<'static> {
     let nb = store.notebook;
+    if let Some(im) = item
+        && let Some(explicit_owner) = im.owner_note_id
+    {
+        return BlobCryptoContext {
+            workspace_id: store.active_workspace_id.get_untracked(),
+            note_id: explicit_owner,
+            blob_id,
+            kind,
+        };
+    }
     let found = nb.notes.with_untracked(|all| {
+        let mut fallback: Option<(Uuid, Uuid)> = None;
         for n in all {
             for b in &n.payload.blocks {
-                if let NoteBlock::Images { items, .. } = b
-                    && items
-                        .iter()
-                        .any(|im| im.blob_id == blob_id || im.thumb_blob_id == Some(blob_id))
-                {
-                    return Some((n.workspace_id, n.id));
+                if let NoteBlock::Images { items, .. } = b {
+                    for im in items {
+                        if im.blob_id == blob_id || im.thumb_blob_id == Some(blob_id) {
+                            if im.owner_note_id.is_none() {
+                                // Prefer the true original owning note over conflict copies (#013).
+                                return Some((n.workspace_id, n.id));
+                            }
+                            if fallback.is_none() {
+                                fallback = Some((n.workspace_id, im.owner_note_id.unwrap_or(n.id)));
+                            }
+                        }
+                    }
                 }
             }
         }
-        None
+        fallback
     });
     let (workspace_id, note_id) = found.unwrap_or_else(|| {
         (
@@ -729,6 +747,284 @@ pub(super) fn resolve_blob_owner_context(
         blob_id,
         kind,
     }
+}
+
+/// Re-encrypts and uploads independent blobs for any images cloned into a
+/// private Conflict Copy (`owner_note_id != conflict_note_id`), decoupling the
+/// conflict copy's images from the original note's AEAD AAD & blob lifecycle (#013).
+pub(super) fn reencrypt_cloned_conflict_images_async(
+    store: ClientStore,
+    conflict_note_id: Uuid,
+    ws_id: Uuid,
+    sgen: u64,
+) {
+    let nb = store.notebook;
+    if !has_live_session(store) || !nb.is_unlocked_untracked() {
+        return;
+    }
+    let cloned_items: Vec<(NoteImageItem, Uuid)> = nb.notes.with_untracked(|all| {
+        let Some(note) = all.iter().find(|n| n.id == conflict_note_id) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for b in &note.payload.blocks {
+            if let NoteBlock::Images { items, .. } = b {
+                for im in items {
+                    if let Some(oid) = im.owner_note_id
+                        && oid != conflict_note_id
+                    {
+                        out.push((im.clone(), oid));
+                    }
+                }
+            }
+        }
+        out
+    });
+    if cloned_items.is_empty() {
+        return;
+    }
+    let base = store.api_base_url.get_untracked();
+    spawn_app(async move {
+        let mut replaced_any = false;
+        for (item, orig_owner_id) in cloned_items {
+            if store.session_generation.get_untracked() != sgen
+                || store.active_workspace_id.get_untracked() != ws_id
+                || !nb.is_unlocked_untracked()
+            {
+                return;
+            }
+            // 1. Acquire decrypted original bytes (from RAM full cache, inline preview, or server).
+            let cached_full = nb
+                .full_image_uris
+                .get_untracked(&item.blob_id)
+                .or_else(|| item.local_preview_b64.clone().map(SharedString::from));
+            let orig_plain: Option<Vec<u8>> = if let Some(uri_str) = cached_full {
+                let owned = uri_str.to_string();
+                run_cpu_task(move || {
+                    let (_, b64) = owned.split_once("base64,")?;
+                    use base64::Engine as _;
+                    base64::engine::general_purpose::STANDARD
+                        .decode(b64.trim())
+                        .ok()
+                })
+                .await
+            } else {
+                let url = format!(
+                    "{}/v1/notebooks/blobs/{}/content",
+                    base.trim_end_matches('/'),
+                    item.blob_id
+                );
+                match fetch_authed_bytes_bounded_with_refresh(
+                    store,
+                    &base,
+                    url,
+                    HttpCache::NoStore,
+                    MAX_NOTEBOOK_IMAGE_BYTES,
+                )
+                .await
+                {
+                    Ok(ct) => {
+                        let nonce = item.nonce_b64.clone();
+                        let dek = item.dek_b64.clone();
+                        let bctx = BlobCryptoContext {
+                            workspace_id: ws_id,
+                            note_id: orig_owner_id,
+                            blob_id: item.blob_id,
+                            kind: "original",
+                        };
+                        run_cpu_task(move || {
+                            notebook_crypto::decrypt_blob_bytes(&ct, &nonce, &dek, &bctx).ok()
+                        })
+                        .await
+                    }
+                    Err(_) => None,
+                }
+            };
+            let Some(orig_bytes) = orig_plain else {
+                continue;
+            };
+            let thumb_bytes: Option<Vec<u8>> = if let Some(tid) = item.thumb_blob_id
+                && let Some(ref tnonce) = item.thumb_nonce_b64
+            {
+                let url = format!(
+                    "{}/v1/notebooks/blobs/{tid}/content",
+                    base.trim_end_matches('/')
+                );
+                match fetch_authed_bytes_bounded_with_refresh(
+                    store,
+                    &base,
+                    url,
+                    HttpCache::NoStore,
+                    MAX_NOTEBOOK_IMAGE_BYTES,
+                )
+                .await
+                {
+                    Ok(ct) => {
+                        let tnonce_c = tnonce.clone();
+                        let dek = item.dek_b64.clone();
+                        let bctx = BlobCryptoContext {
+                            workspace_id: ws_id,
+                            note_id: orig_owner_id,
+                            blob_id: tid,
+                            kind: "thumbnail",
+                        };
+                        run_cpu_task(move || {
+                            notebook_crypto::decrypt_blob_bytes(&ct, &tnonce_c, &dek, &bctx).ok()
+                        })
+                        .await
+                    }
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+
+            let new_blob_id = Uuid::new_v4();
+            let new_thumb_id = thumb_bytes.as_ref().map(|_| Uuid::new_v4());
+            let encrypted = run_cpu_task(move || {
+                let dek = notebook_crypto::generate_blob_dek().ok()?;
+                let orig_ctx = BlobCryptoContext {
+                    workspace_id: ws_id,
+                    note_id: conflict_note_id,
+                    blob_id: new_blob_id,
+                    kind: "original",
+                };
+                let orig_enc =
+                    notebook_crypto::encrypt_blob_bytes(&orig_bytes, &dek, &orig_ctx).ok()?;
+                let thumb_enc = if let (Some(tb), Some(tid)) = (thumb_bytes, new_thumb_id) {
+                    let tctx = BlobCryptoContext {
+                        workspace_id: ws_id,
+                        note_id: conflict_note_id,
+                        blob_id: tid,
+                        kind: "thumbnail",
+                    };
+                    Some((
+                        tid,
+                        notebook_crypto::encrypt_blob_bytes(&tb, &dek, &tctx).ok()?,
+                    ))
+                } else {
+                    None
+                };
+                Some((orig_enc, thumb_enc))
+            })
+            .await;
+            let Some((orig_enc, thumb_enc)) = encrypted else {
+                continue;
+            };
+            if store.session_generation.get_untracked() != sgen
+                || store.active_workspace_id.get_untracked() != ws_id
+                || !nb.is_unlocked_untracked()
+            {
+                return;
+            }
+            let create_orig = CreateNotebookBlobRequest {
+                id: Some(new_blob_id),
+                kind: "original".to_string(),
+                size_bytes: orig_enc.ciphertext.len() as i64,
+                sha256_hex: orig_enc.sha256_hex.clone(),
+                width: Some(item.width as i32),
+                height: Some(item.height as i32),
+                nonce_b64: orig_enc.nonce_b64.clone(),
+            };
+            if authed_request_typed::<NotebookBlobDto>(
+                store,
+                "POST",
+                &format!("/v1/notebooks/{conflict_note_id}/blobs"),
+                Some(json!(create_orig)),
+            )
+            .await
+            .is_err()
+            {
+                continue;
+            }
+            if put_authed_bytes_with_refresh(
+                store,
+                &base,
+                &format!(
+                    "{}/v1/notebooks/blobs/{new_blob_id}/content",
+                    base.trim_end_matches('/')
+                ),
+                orig_enc.ciphertext.clone(),
+            )
+            .await
+            .is_err()
+            {
+                continue;
+            }
+            let mut uploaded_thumb: Option<(Uuid, String)> = None;
+            if let Some((tid, t_enc)) = thumb_enc {
+                let create_thumb = CreateNotebookBlobRequest {
+                    id: Some(tid),
+                    kind: "thumbnail".to_string(),
+                    size_bytes: t_enc.ciphertext.len() as i64,
+                    sha256_hex: t_enc.sha256_hex.clone(),
+                    width: Some(item.width.min(NOTEBOOK_THUMB_EDGE) as i32),
+                    height: Some(item.height.min(NOTEBOOK_THUMB_EDGE) as i32),
+                    nonce_b64: t_enc.nonce_b64.clone(),
+                };
+                if authed_request_typed::<NotebookBlobDto>(
+                    store,
+                    "POST",
+                    &format!("/v1/notebooks/{conflict_note_id}/blobs"),
+                    Some(json!(create_thumb)),
+                )
+                .await
+                .is_ok()
+                    && put_authed_bytes_with_refresh(
+                        store,
+                        &base,
+                        &format!(
+                            "{}/v1/notebooks/blobs/{tid}/content",
+                            base.trim_end_matches('/')
+                        ),
+                        t_enc.ciphertext.clone(),
+                    )
+                    .await
+                    .is_ok()
+                {
+                    uploaded_thumb = Some((tid, t_enc.nonce_b64.clone()));
+                }
+            }
+            if store.session_generation.get_untracked() != sgen
+                || store.active_workspace_id.get_untracked() != ws_id
+                || !nb.is_unlocked_untracked()
+            {
+                return;
+            }
+            let old_item_id = item.id.clone();
+            let new_dek_b64 = orig_enc.dek_b64.clone();
+            let new_nonce_b64 = orig_enc.nonce_b64.clone();
+            let new_size = orig_enc.ciphertext.len() as u64;
+            nb.notes.update(|all| {
+                if let Some(n) = all.iter_mut().find(|n| n.id == conflict_note_id) {
+                    for b in &mut n.payload.blocks {
+                        if let NoteBlock::Images { items, .. } = b {
+                            for im in items.iter_mut() {
+                                if im.id == old_item_id {
+                                    im.blob_id = new_blob_id;
+                                    im.nonce_b64 = new_nonce_b64.clone();
+                                    im.dek_b64 = new_dek_b64.clone();
+                                    im.size_bytes = new_size;
+                                    im.thumb_blob_id = uploaded_thumb.as_ref().map(|(id, _)| *id);
+                                    im.thumb_nonce_b64 =
+                                        uploaded_thumb.as_ref().map(|(_, n)| n.clone());
+                                    im.owner_note_id = None;
+                                    replaced_any = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        if replaced_any
+            && store.session_generation.get_untracked() == sgen
+            && store.active_workspace_id.get_untracked() == ws_id
+        {
+            nb.bump_structure();
+            schedule_note_save(store, conflict_note_id);
+        }
+    });
 }
 
 pub fn ensure_notebook_image_decrypted(store: ClientStore, item: &NoteImageItem) {
@@ -766,8 +1062,9 @@ pub fn ensure_notebook_image_decrypted(store: ClientStore, item: &NoteImageItem)
     let dek = item.dek_b64.clone();
     let mime = item.mime.clone();
     let orig_id = item.blob_id;
-    let bctx = resolve_blob_owner_context(
+    let bctx = resolve_blob_owner_context_for_item(
         store,
+        Some(item),
         target_id,
         if is_thumb { "thumbnail" } else { "original" },
     );
@@ -800,9 +1097,18 @@ pub fn ensure_notebook_image_decrypted(store: ClientStore, item: &NoteImageItem)
             s.remove(&target_id);
         });
         let note_still_readable = owner_note_id.is_nil()
-            || nb
-                .find_any_note(owner_note_id)
-                .is_some_and(|n| !n.is_locked_hidden());
+            || nb.notes.with_untracked(|all| {
+                all.iter().any(|n| {
+                    !n.is_locked_hidden()
+                        && (n.id == owner_note_id
+                            || n.payload.blocks.iter().any(|b| match b {
+                                NoteBlock::Images { items, .. } => items.iter().any(|im| {
+                                    im.blob_id == orig_id || im.thumb_blob_id == Some(target_id)
+                                }),
+                                _ => false,
+                            }))
+                })
+            });
         if let Some(uri_str) = decrypted
             && store.session_generation.get_untracked() == sgen
             && nb.is_unlocked_untracked()
@@ -846,7 +1152,7 @@ pub fn ensure_notebook_image_full_decrypted(store: ClientStore, item: &NoteImage
     let nonce = item.nonce_b64.clone();
     let dek = item.dek_b64.clone();
     let mime = item.mime.clone();
-    let bctx = resolve_blob_owner_context(store, orig_id, "original");
+    let bctx = resolve_blob_owner_context_for_item(store, Some(item), orig_id, "original");
     let owner_note_id = bctx.note_id;
 
     spawn_app(async move {
@@ -876,9 +1182,18 @@ pub fn ensure_notebook_image_full_decrypted(store: ClientStore, item: &NoteImage
             s.remove(&orig_id);
         });
         let note_still_readable = owner_note_id.is_nil()
-            || nb
-                .find_any_note(owner_note_id)
-                .is_some_and(|n| !n.is_locked_hidden());
+            || nb.notes.with_untracked(|all| {
+                all.iter().any(|n| {
+                    !n.is_locked_hidden()
+                        && (n.id == owner_note_id
+                            || n.payload.blocks.iter().any(|b| match b {
+                                NoteBlock::Images { items, .. } => items.iter().any(|im| {
+                                    im.blob_id == orig_id || im.thumb_blob_id == Some(orig_id)
+                                }),
+                                _ => false,
+                            }))
+                })
+            });
         if let Some(uri_str) = decrypted
             && store.session_generation.get_untracked() == sgen
             && nb.is_unlocked_untracked()
@@ -1066,7 +1381,7 @@ pub fn save_notebook_image_to_device(store: ClientStore, item: NoteImageItem) {
         .full_image_uris
         .get_untracked(&item.blob_id)
         .or_else(|| item.local_preview_b64.clone().map(SharedString::from));
-    let bctx = resolve_blob_owner_context(store, item.blob_id, "original");
+    let bctx = resolve_blob_owner_context_for_item(store, Some(&item), item.blob_id, "original");
     let base = store.api_base_url.get_untracked();
     let live = has_live_session(store);
 

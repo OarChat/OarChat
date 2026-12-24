@@ -1027,10 +1027,9 @@ pub fn import_markdown_text_as_note(store: ClientStore, filename: &str, md_text:
                 key_epoch: 1,
                 is_locked: false,
             };
-            let enc = notebook_crypto::encrypt_note_payload_with_dek(
-                &payload, dek, &nctx, &secrets, &[],
-            )
-            .ok()?;
+            let enc =
+                notebook_crypto::encrypt_note_payload_with_dek(&payload, dek, &nctx, &secrets, &[])
+                    .ok()?;
             Some((payload, dek, enc))
         })
         .await;
@@ -1981,7 +1980,11 @@ pub(super) fn write_text_field_value(
                 update_markdown_source_text(store, nid, next);
             }
         }
-        NotebookTextFieldKind::Search => nb.set_search_query(next),
+        NotebookTextFieldKind::Search => {
+            flush_markdown_source_if_active(store, None);
+            nb.set_search_query(next);
+            nb.sync_active_note_to_filtered();
+        }
         NotebookTextFieldKind::TagDraft => nb.tag_draft_input.set(next),
         NotebookTextFieldKind::QuickTodo => nb.quick_todo_draft.set(next),
     }

@@ -6032,6 +6032,7 @@ compact_items! {
             self.discard_all_stashed_attachment_drafts(true);
             self.clear_active_channel_ephemeral_state(None);
             self.close_workspace_scoped_overlay();
+            self.notebook.reset_for_workspace_switch();
         }
         fn clear_sensitive_auth_inputs_inner(self, preserve_deep_link_auth: bool) {
             if !preserve_deep_link_auth {
@@ -6164,7 +6165,11 @@ compact_items! {
                 && let Some((uid, origin)) = prev_keychain_account
                 && !uid.is_nil()
             {
-                crate::notebook_api::clear_keychain_for_account(uid, &origin);
+                if purge_disk_media_cache {
+                    crate::notebook_api::clear_keychain_for_account(uid, &origin);
+                } else {
+                    crate::notebook_api::clear_keychain_only_for_account(uid, &origin);
+                }
             }
             self.notebook.reset_for_logout();
             batch(|| {
@@ -6803,6 +6808,10 @@ compact_items! {
         /// account recovers local work (while a different account automatically resets
         /// SQLite via `reset_for_owner`).
         pub fn reauth_preserving_local_data(self) -> u64 {
+            // Flush any debounced/in-flight notebook edits and Markdown source draft
+            // into encrypted local cache + persisted offline queue BEFORE wiping memory
+            // and clearing `current_user_id` (#027).
+            crate::notebook_api::flush_dirty_notes_before_lock(self);
             let prev_account = self.capture_keychain_account_for_wipe();
             let next_gen = crate::local_cache::bump_session_generation();
             batch(|| {
@@ -8082,13 +8091,18 @@ compact_items! {
                     let seq = crate::local_cache::next_cache_op_seq();
                     self.mark_workspace_revoked(workspace_id, seq);
                     crate::local_cache::purge_workspace_channels_at(workspace_id, seq);
+                    if let Some(uid) = self.current_user_id.get_untracked().filter(|u| !u.is_nil()) {
+                        crate::notebook_state::clear_persisted_notebook_offline_queue_for_workspace(
+                            uid,
+                            &self.api_base_url.get_untracked(),
+                            workspace_id,
+                        );
+                    }
                     let was_active = self.active_workspace_id.get_untracked() == workspace_id;
                     let mut next_first = None;
                     self.workspaces.update(|list| { list.retain(|w| w.id != workspace_id); next_first = list.first().cloned(); });
                     if was_active {
                         self.clear_active_workspace_view_state();
-                        self.close_notebook_overlays();
-                        self.notebook.reset_for_workspace_switch();
                         if let Some(first) = next_first {
                             self.active_workspace_id.set(first.id);
                             self.rename_workspace_input.set(first.name);
@@ -8170,45 +8184,7 @@ compact_items! {
                     note_id,
                     ..
                 } => {
-                    crate::local_cache::delete_notebook_note_async(workspace_id, note_id);
-                    if self.active_workspace_id.get_untracked() == workspace_id {
-                        if let Some(old_note) = self.notebook.find_any_note(note_id) {
-                            self.notebook.purge_note_image_ram_caches(&old_note);
-                        }
-                        self.notebook.evict_note_markdown_cache(note_id);
-                        self.notebook
-                            .notes
-                            .update(|list| list.retain(|n| n.id != note_id));
-                        self.notebook.remove_note_from_index_async(note_id);
-                        self.notebook
-                            .raw_encrypted_notes
-                            .with(|list| list.retain(|n| n.id != note_id));
-                        self.notebook.pending_offline_creates.with(|s| {
-                            s.remove(&note_id);
-                        });
-                        self.notebook.pending_offline_saves.with(|s| {
-                            s.remove(&note_id);
-                        });
-                        if self
-                            .notebook
-                            .panel_preview_note
-                            .get_untracked()
-                            .is_some_and(|(_, pid)| pid == note_id)
-                        {
-                            self.notebook.panel_preview_note.set(None);
-                            self.notebook.panel_editing.set(false);
-                        }
-                        if self.notebook.active_note_id.get_untracked() == Some(note_id) {
-                            let next_id = self.notebook.notes.with_untracked(|list| {
-                                list.iter().find(|n| !n.is_trashed()).map(|n| n.id)
-                            });
-                            self.notebook.active_note_id.set(next_id);
-                            self.notebook.mobile_detail_open.set(false);
-                            self.notebook.mobile_editing.set(false);
-                            self.notebook.sync_md_source_draft_for_active();
-                        }
-                        self.notebook.bump_structure();
-                    }
+                    crate::notebook_api::handle_ws_note_deleted(self, workspace_id, note_id);
                 }
                 WsServerEvent::Error { code, message, .. } => self.show_toast(api_error_text(locale, &code, Some(&message)), OpsToastTone::Error),
                 WsServerEvent::SessionRevoked { target_user_id, reason, .. } => {
@@ -9501,7 +9477,7 @@ compact_items! {
                 | ActiveOverlay::QuietHourPicker { .. }
                 | ActiveOverlay::CustomStatusSheet | ActiveOverlay::MobileFocusSheet | ActiveOverlay::ConfirmSignOut | ActiveOverlay::ConfirmClearCache | ActiveOverlay::CreateWorkspace
             ))) {
-                self.overlay.set(None);
+                self.close_overlay();
                 if self.file_preview_content.with_untracked(Option::is_some) { self.file_preview_content.set(None); }
             }
         }
@@ -10539,8 +10515,6 @@ compact_items! {
                 crate::local_cache::load_local_draft(self, seeded_ch);
             }
             live_api::hydrate_active_workspace(self);
-            self.close_notebook_overlays();
-            self.notebook.reset_for_workspace_switch();
             if self.live_mode.get_untracked()
                 && (self.rail_view.get_untracked() == RailView::Notebook
                     || self.right_panel.get_untracked() == RightPanel::ChannelNotebook

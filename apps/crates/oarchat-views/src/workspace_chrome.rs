@@ -2755,7 +2755,11 @@ fn render_island_more_pop(
         );
         col = col.child([r_mem, r_pin, r_nt, mk_sep()]);
     }
-    let col = col.child([r_th, r_fl, r_nb, mk_sep(), r_ex, r_st]);
+    col = col.child([r_th, r_fl]);
+    if !is_dm {
+        col = col.child(r_nb);
+    }
+    let col = col.child([mk_sep(), r_ex, r_st]);
     anchored_end_popover(
         store,
         anch,
@@ -2919,7 +2923,14 @@ pub fn channel_island_header(store: ClientStore) -> View {
         "notebookChannelPanelTitle",
     );
     let notebook_btn = when(
-        move || !compact_hdr_memo.get() && !store.viewport_flags_memo.get().is_narrow_header,
+        move || {
+            !compact_hdr_memo.get()
+                && !store.viewport_flags_memo.get().is_narrow_header
+                && !store
+                    .active_channel_meta_memo
+                    .get()
+                    .is_some_and(|m| m.kind == "dm")
+        },
         move || {
             let nb_cb = move || {
                 more_open.set(false);
@@ -3940,7 +3951,7 @@ fn render_mobile_chat_more_pop(
     });
     let i4 = more_item("mobile-more-files", I::Folder, "railFiles", 0, c4);
     let c_nb = Box::new(move || {
-        store.right_panel.set(RP::ChannelNotebook);
+        store.set_right_panel_adaptive(RP::ChannelNotebook);
         crate::notebook_api::hydrate_notebook(store);
     });
     let i_nb = more_item(
@@ -3982,7 +3993,11 @@ fn render_mobile_chat_more_pop(
     if !is_dm || is_group_dm {
         col = col.child(i2);
     }
-    let col = col.child([i3, i4, i_nb, sep, i6, i5]);
+    col = col.child([i3, i4]);
+    if !is_dm {
+        col = col.child(i_nb);
+    }
+    let col = col.child([sep, i6, i5]);
     anchored_end_popover(
         store,
         anch,

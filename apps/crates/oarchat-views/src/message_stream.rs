@@ -1769,16 +1769,26 @@ ms_fns! {
     ) => {
         if unparsed.is_empty() { return; }
         let sgen = store.session_generation.get_untracked();
+        let evict_gen = store.notebook.current_md_evict_gen();
         let is_notebook_still_readable = move || {
             let Some(nid) = require_notebook_note_id else {
                 return true;
             };
             store.session_generation.get_untracked() == sgen
+                && store.notebook.current_md_evict_gen() == evict_gen
                 && store.notebook.is_unlocked_untracked()
-                && store
-                    .notebook
-                    .find_any_note(nid)
-                    .is_some_and(|n| !n.is_locked_hidden())
+                && store.notebook.notes.with_untracked(|all| {
+                    all.iter()
+                        .find(|n| n.id == nid)
+                        .is_some_and(|n| !n.is_locked_hidden())
+                })
+        };
+        let record_batch_keys = move |batch: &[((u64, u64), crate::state::CachedMarkdownEntry)]| {
+            if let Some(nid) = require_notebook_note_id {
+                for (k, _) in batch {
+                    store.notebook.record_notebook_md_cache_key(nid, *k);
+                }
+            }
         };
         crate::live_api::spawn_app(async move {
             #[cfg(not(target_arch = "wasm32"))]
@@ -1793,6 +1803,7 @@ ms_fns! {
                 } else {
                     Vec::new()
                 };
+                record_batch_keys(&batch);
                 store.insert_parsed_markdown_batch(batch);
                 for u in urls {
                     crate::live_api_ext::unfurl_link(store, u);
@@ -1816,6 +1827,7 @@ ms_fns! {
                         } else {
                             Vec::new()
                         };
+                        record_batch_keys(&out);
                         store.insert_parsed_markdown_batch(std::mem::take(&mut out));
                         for u in urls {
                             crate::live_api_ext::unfurl_link(store, u);
@@ -1833,6 +1845,7 @@ ms_fns! {
                     } else {
                         Vec::new()
                     };
+                    record_batch_keys(&out);
                     store.insert_parsed_markdown_batch(out);
                     for u in urls {
                         crate::live_api_ext::unfurl_link(store, u);
