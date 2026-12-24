@@ -1675,7 +1675,12 @@ mod web_avatar {
         t0: &mut f64,
     ) -> Option<Vec<u8>> {
         use std::io::Write as _;
-        let (sw, sh, dw, dh) = (src_w as usize, src_h as usize, dst_w as usize, dst_h as usize);
+        let (sw, sh, dw, dh) = (
+            src_w as usize,
+            src_h as usize,
+            dst_w as usize,
+            dst_h as usize,
+        );
         if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
             return None;
         }
@@ -1771,10 +1776,8 @@ mod web_avatar {
                 .ok()??
                 .dyn_into::<web_sys::CanvasRenderingContext2d>()
                 .ok()?;
-            ctx.draw_image_with_image_bitmap_and_dw_and_dh(
-                &bitmap.0, 0.0, 0.0, w as f64, h as f64,
-            )
-            .ok()?;
+            ctx.draw_image_with_image_bitmap_and_dw_and_dh(&bitmap.0, 0.0, 0.0, w as f64, h as f64)
+                .ok()?;
             // `canvas.toBlob("image/png")` encodes off the main thread and strips 100% of EXIF/GPS.
             canvas_to_png_bytes(&canvas).await
         };
@@ -1849,7 +1852,10 @@ pub async fn transcode_notebook_image_web_async(
     // `createImageBitmap` so a decompression-bomb or malformed/oversized header
     // cannot bypass dimension bounds and OOM the WebAssembly tab.
     let sz = imagesize::blob_size(bytes).ok()?;
-    let (w, h) = (u32::try_from(sz.width).ok()?, u32::try_from(sz.height).ok()?);
+    let (w, h) = (
+        u32::try_from(sz.width).ok()?,
+        u32::try_from(sz.height).ok()?,
+    );
     check_bounds(w, h)?;
     if let Some(res) =
         web_avatar::transcode_notebook_image_web_canvas(bytes, max_orig_edge, max_thumb_edge).await

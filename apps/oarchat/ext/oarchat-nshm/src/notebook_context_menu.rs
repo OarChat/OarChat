@@ -538,7 +538,10 @@ mod tests {
             ("nb-code-lang-k_2", "nb-code-lang-k_2"),
             ("nb-img-cap-im_9", "nb-img-cap-im_9"),
         ] {
-            assert!(is_notebook_editor_context_id(raw), "expected match for {raw}");
+            assert!(
+                is_notebook_editor_context_id(raw),
+                "expected match for {raw}"
+            );
             assert_eq!(normalize_notebook_field_id(raw), expected_bid);
         }
         assert!(!is_notebook_editor_context_id("nb-p-live-md-p_42"));

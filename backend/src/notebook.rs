@@ -1067,7 +1067,8 @@ pub async fn list_workspace_notes(
     .await?;
 
     let mut selected_ids: Vec<Uuid> = Vec::with_capacity(meta_rows.len().min(page_limit as usize));
-    let mut selected_seqs: HashMap<Uuid, i64> = HashMap::with_capacity(meta_rows.len().min(page_limit as usize));
+    let mut selected_seqs: HashMap<Uuid, i64> =
+        HashMap::with_capacity(meta_rows.len().min(page_limit as usize));
     let mut accumulated_bytes = 0usize;
     let mut last_sync_seq = since_seq;
     let mut notes_has_more = false;
@@ -2302,12 +2303,11 @@ pub async fn share_note(
     validate_nonce_b64(&body.ciphertext_nonce_b64, "invalid_nonce")?;
     req(body.key_epoch >= 1, "invalid_key_epoch", "密钥纪元无效")?;
 
-    let peek_ws: Uuid =
-        sqlx::query_scalar("SELECT workspace_id FROM notebook_notes WHERE id = $1")
-            .bind(note_id)
-            .fetch_optional(&state.db)
-            .await?
-            .ok_or(ApiError::NotFound)?;
+    let peek_ws: Uuid = sqlx::query_scalar("SELECT workspace_id FROM notebook_notes WHERE id = $1")
+        .bind(note_id)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or(ApiError::NotFound)?;
     files::ensure_workspace_member(&state.db, peek_ws, user_id).await?;
 
     let snap = state.runtime.load();
@@ -2435,8 +2435,15 @@ pub async fn share_note(
         // Fan out per-user tombstones BEFORE removing old envelopes so former
         // channel members and envelope holders still receive the revocation
         // even if they leave the channel or the channel is later deleted.
-        record_channel_note_tombstones_tx(&mut tx, workspace_id, note_id, prev_ch, None, Some(owner_id))
-            .await?;
+        record_channel_note_tombstones_tx(
+            &mut tx,
+            workspace_id,
+            note_id,
+            prev_ch,
+            None,
+            Some(owner_id),
+        )
+        .await?;
     }
     upsert_envelopes_tx(&mut tx, note_id, &body.envelopes).await?;
     let dto = fetch_note_for_user(&mut tx, note_id, user_id).await?;
@@ -2510,8 +2517,15 @@ pub async fn delete_note_forever(
     enqueue_blobs_deletion_tx(&mut tx, &blobs).await?;
 
     if let Some(ch_id) = channel_id {
-        record_channel_note_tombstones_tx(&mut tx, workspace_id, note_id, ch_id, Some(owner_id), None)
-            .await?;
+        record_channel_note_tombstones_tx(
+            &mut tx,
+            workspace_id,
+            note_id,
+            ch_id,
+            Some(owner_id),
+            None,
+        )
+        .await?;
     } else {
         record_note_tombstone_tx(&mut tx, workspace_id, note_id, Some(owner_id), None).await?;
     }
@@ -2529,10 +2543,7 @@ pub async fn delete_note_forever(
 /// encrypted blobs for storage reclamation and recording incremental-sync
 /// tombstones in bounded batches with deterministic lock order (`notebook_notes`
 /// -> `notebook_blobs` -> `oarchat_nb_sync_seq`).
-pub async fn purge_expired_trashed_notes(
-    pool: &PgPool,
-    retention_days: i32,
-) -> ApiResult<usize> {
+pub async fn purge_expired_trashed_notes(pool: &PgPool, retention_days: i32) -> ApiResult<usize> {
     let days = retention_days.max(1);
     let mut tx = pool.begin().await?;
     let rows = sqlx::query(
@@ -2633,10 +2644,18 @@ pub async fn create_blob(
         "SHA-256 校验和格式无效",
     )?;
     if let Some(w) = body.width {
-        req(w > 0 && w <= 65_536, "invalid_blob_dimensions", "图片宽度无效")?;
+        req(
+            w > 0 && w <= 65_536,
+            "invalid_blob_dimensions",
+            "图片宽度无效",
+        )?;
     }
     if let Some(h) = body.height {
-        req(h > 0 && h <= 65_536, "invalid_blob_dimensions", "图片高度无效")?;
+        req(
+            h > 0 && h <= 65_536,
+            "invalid_blob_dimensions",
+            "图片高度无效",
+        )?;
     }
     validate_nonce_b64(&body.nonce_b64, "invalid_nonce")?;
 
@@ -2685,9 +2704,15 @@ pub async fn create_blob(
         pre_owner == user_id
     };
     if !pre_allowed {
-        return Err(ApiError::forbidden("notebook_forbidden", "无权操作此加密笔记"));
+        return Err(ApiError::forbidden(
+            "notebook_forbidden",
+            "无权操作此加密笔记",
+        ));
     }
-    if precheck.get::<Option<DateTime<Utc>>, _>("trashed_at").is_some() {
+    if precheck
+        .get::<Option<DateTime<Utc>>, _>("trashed_at")
+        .is_some()
+    {
         return Err(ApiError::bad_request(
             "notebook_trashed",
             "废纸篓中的笔记不可上传图片",
@@ -2708,12 +2733,10 @@ pub async fn create_blob(
     )
     .await?;
 
-    sqlx::query(
-        "SELECT pg_advisory_xact_lock(hashtext('oarchat_nb_blob_ws'), hashtext($1::text))",
-    )
-    .bind(peek_ws_id)
-    .execute(&mut *tx)
-    .await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('oarchat_nb_blob_ws'), hashtext($1::text))")
+        .bind(peek_ws_id)
+        .execute(&mut *tx)
+        .await?;
 
     let (workspace_id, _owner, _scope, _ch, _epoch, _ver, trashed_at) =
         assert_note_write_access_tx(&mut tx, note_id, user_id, false).await?;

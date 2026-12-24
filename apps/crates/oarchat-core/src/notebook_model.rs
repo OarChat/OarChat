@@ -754,7 +754,9 @@ impl NotePlaintextPayload {
                         };
 
                         if let Some((tier, body)) = candidate
-                            && best.as_ref().is_none_or(|(best_tier, _, _)| tier < *best_tier)
+                            && best
+                                .as_ref()
+                                .is_none_or(|(best_tier, _, _)| tier < *best_tier)
                         {
                             best = Some((tier, q_idx, body));
                             if tier == 0 {
@@ -946,27 +948,28 @@ fn strip_inline_markdown_for_snippet(raw: &str) -> String {
     let mut out_chars = 0usize;
     let mut pending_space = false;
 
-    let push_normalized = |c: char, out: &mut String, out_chars: &mut usize, pending_space: &mut bool| {
-        if *out_chars >= MAX_OUT_CHARS {
-            return;
-        }
-        if c.is_whitespace() {
-            if !out.is_empty() {
-                *pending_space = true;
-            }
-            return;
-        }
-        if *pending_space {
-            if *out_chars + 1 >= MAX_OUT_CHARS {
+    let push_normalized =
+        |c: char, out: &mut String, out_chars: &mut usize, pending_space: &mut bool| {
+            if *out_chars >= MAX_OUT_CHARS {
                 return;
             }
-            out.push(' ');
+            if c.is_whitespace() {
+                if !out.is_empty() {
+                    *pending_space = true;
+                }
+                return;
+            }
+            if *pending_space {
+                if *out_chars + 1 >= MAX_OUT_CHARS {
+                    return;
+                }
+                out.push(' ');
+                *out_chars += 1;
+                *pending_space = false;
+            }
+            out.push(c);
             *out_chars += 1;
-            *pending_space = false;
-        }
-        out.push(c);
-        *out_chars += 1;
-    };
+        };
 
     let bytes = raw.as_bytes();
     let mut pos = 0usize;
@@ -1518,11 +1521,17 @@ mod tests {
         };
 
         let md = original.to_editable_markdown();
-        assert!(md.contains("> Alice (#general · 10:00): Line one\n>\n> # Not a heading\n> - [ ] Not a todo\n"));
+        assert!(md.contains(
+            "> Alice (#general · 10:00): Line one\n>\n> # Not a heading\n> - [ ] Not a todo\n"
+        ));
         assert!(md.contains("> Alice (#general · 10:05): Second message\n> with second line"));
 
         let parsed = NotePlaintextPayload::from_markdown_preserving_images(&md, Some(&original));
-        assert_eq!(parsed.blocks.len(), 2, "must not split multiline quote into extra blocks");
+        assert_eq!(
+            parsed.blocks.len(),
+            2,
+            "must not split multiline quote into extra blocks"
+        );
         match (&parsed.blocks[0], &parsed.blocks[1]) {
             (
                 NoteBlock::Quote {

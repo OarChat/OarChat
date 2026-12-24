@@ -1540,7 +1540,10 @@ async fn notebook_security_hardening_rbac_oracle_card_and_unauth_blob_dos() {
         .await
         .unwrap();
     let put1 = http
-        .put(format!("{base}/v1/notebooks/blobs/{}/content", good_blob.id))
+        .put(format!(
+            "{base}/v1/notebooks/blobs/{}/content",
+            good_blob.id
+        ))
         .bearer_auth(&alice_tok)
         .body(blob_payload.clone())
         .send()
@@ -1548,7 +1551,10 @@ async fn notebook_security_hardening_rbac_oracle_card_and_unauth_blob_dos() {
         .unwrap();
     assert_eq!(put1.status(), StatusCode::OK);
     let put2 = http
-        .put(format!("{base}/v1/notebooks/blobs/{}/content", good_blob.id))
+        .put(format!(
+            "{base}/v1/notebooks/blobs/{}/content",
+            good_blob.id
+        ))
         .bearer_auth(&alice_tok)
         .body(blob_payload.clone())
         .send()
@@ -1556,22 +1562,31 @@ async fn notebook_security_hardening_rbac_oracle_card_and_unauth_blob_dos() {
         .unwrap();
     assert_eq!(put2.status(), StatusCode::CONFLICT);
     let dl = http
-        .get(format!("{base}/v1/notebooks/blobs/{}/content", good_blob.id))
+        .get(format!(
+            "{base}/v1/notebooks/blobs/{}/content",
+            good_blob.id
+        ))
         .bearer_auth(&bob_tok)
         .send()
         .await
         .unwrap();
     assert_eq!(dl.status(), StatusCode::OK);
     assert_eq!(
-        dl.headers().get("x-content-type-options").and_then(|v| v.to_str().ok()),
+        dl.headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
         Some("nosniff")
     );
     assert_eq!(
-        dl.headers().get("content-security-policy").and_then(|v| v.to_str().ok()),
+        dl.headers()
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok()),
         Some("default-src 'none'; sandbox")
     );
     assert_eq!(
-        dl.headers().get("content-disposition").and_then(|v| v.to_str().ok()),
+        dl.headers()
+            .get("content-disposition")
+            .and_then(|v| v.to_str().ok()),
         Some("attachment")
     );
     assert_eq!(dl.bytes().await.unwrap().as_ref(), blob_payload.as_slice());
@@ -1595,11 +1610,13 @@ async fn notebook_security_hardening_rbac_oracle_card_and_unauth_blob_dos() {
         .json()
         .await
         .unwrap();
-    sqlx::query("UPDATE notebook_blobs SET presign_expires_at = now() - interval '1 minute' WHERE id = $1")
-        .bind(exp_blob.id)
-        .execute(&tdb.pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE notebook_blobs SET presign_expires_at = now() - interval '1 minute' WHERE id = $1",
+    )
+    .bind(exp_blob.id)
+    .execute(&tdb.pool)
+    .await
+    .unwrap();
     let exp_put = http
         .put(format!("{base}/v1/notebooks/blobs/{}/content", exp_blob.id))
         .bearer_auth(&alice_tok)
@@ -1641,7 +1658,9 @@ async fn notebook_security_hardening_rbac_oracle_card_and_unauth_blob_dos() {
     // P1 #4 & #6: Removing note OWNER Alice from channel revokes ALL access
     // (edit, share/steal back, delete, blob download, set_folder) and emits tombstone!
     let alice_pre_kick: NotebookListResponse = http
-        .get(format!("{base}/v1/workspaces/{ws_id}/notebooks?include_trashed=true"))
+        .get(format!(
+            "{base}/v1/workspaces/{ws_id}/notebooks?include_trashed=true"
+        ))
         .bearer_auth(&alice_tok)
         .send()
         .await
@@ -1657,7 +1676,10 @@ async fn notebook_security_hardening_rbac_oracle_card_and_unauth_blob_dos() {
         .unwrap();
 
     let kicked_dl = http
-        .get(format!("{base}/v1/notebooks/blobs/{}/content", good_blob.id))
+        .get(format!(
+            "{base}/v1/notebooks/blobs/{}/content",
+            good_blob.id
+        ))
         .bearer_auth(&alice_tok)
         .send()
         .await
@@ -1788,7 +1810,9 @@ async fn notebook_security_hardening_rbac_oracle_card_and_unauth_blob_dos() {
     // P3: Unshare fan-out — when Alice unshares `shared_note` back to private, Bob's
     // incremental sync must receive a deletion tombstone for `shared_note.id`.
     let bob_pre_unshare: NotebookListResponse = http
-        .get(format!("{base}/v1/workspaces/{ws_id}/notebooks?include_trashed=true"))
+        .get(format!(
+            "{base}/v1/workspaces/{ws_id}/notebooks?include_trashed=true"
+        ))
         .bearer_auth(&bob_tok)
         .send()
         .await
@@ -1804,12 +1828,14 @@ async fn notebook_security_hardening_rbac_oracle_card_and_unauth_blob_dos() {
         .version;
     // Wave 1 #033: A channel member without a current key_epoch envelope MUST
     // be blocked (403) from overwriting ciphertext, creating/downloading/deleting blobs.
-    sqlx::query("DELETE FROM notebook_note_envelopes WHERE note_id = $1 AND recipient_user_id = $2")
-        .bind(shared_note.id)
-        .bind(bob_id)
-        .execute(&tdb.pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "DELETE FROM notebook_note_envelopes WHERE note_id = $1 AND recipient_user_id = $2",
+    )
+    .bind(shared_note.id)
+    .bind(bob_id)
+    .execute(&tdb.pool)
+    .await
+    .unwrap();
     let unkeyed_patch = http
         .patch(format!("{base}/v1/notebooks/{}", shared_note.id))
         .bearer_auth(&bob_tok)
@@ -1852,7 +1878,10 @@ async fn notebook_security_hardening_rbac_oracle_card_and_unauth_blob_dos() {
         "channel member without current key_epoch envelope must not create blobs"
     );
     let unkeyed_dl_blob = http
-        .get(format!("{base}/v1/notebooks/blobs/{}/content", good_blob.id))
+        .get(format!(
+            "{base}/v1/notebooks/blobs/{}/content",
+            good_blob.id
+        ))
         .bearer_auth(&bob_tok)
         .send()
         .await
@@ -1916,7 +1945,9 @@ async fn notebook_security_hardening_rbac_oracle_card_and_unauth_blob_dos() {
     // P3: >500 tombstones pagination — page 1 caps at 500 tombstones with `has_more = Some(true)`
     // and filters out notes with `sync_seq > max_tomb_seq`; page 2 delivers the rest + the newer note.
     let alice_pre_bulk: NotebookListResponse = http
-        .get(format!("{base}/v1/workspaces/{ws_id}/notebooks?include_trashed=true"))
+        .get(format!(
+            "{base}/v1/workspaces/{ws_id}/notebooks?include_trashed=true"
+        ))
         .bearer_auth(&alice_tok)
         .send()
         .await
@@ -2045,7 +2076,8 @@ async fn notebook_security_hardening_rbac_oracle_card_and_unauth_blob_dos() {
         }
     };
     let old_trashed = make_private_note(b"old_trashed_note_31_days_valid_aead_tag", 0x82).await;
-    let recent_trashed = make_private_note(b"recent_trashed_note_29_days_valid_aead_tag", 0x86).await;
+    let recent_trashed =
+        make_private_note(b"recent_trashed_note_29_days_valid_aead_tag", 0x86).await;
 
     // Attach a blob to `old_trashed` to verify purge enqueues storage deletion.
     let old_blob: NotebookBlobDto = http
@@ -2082,7 +2114,10 @@ async fn notebook_security_hardening_rbac_oracle_card_and_unauth_blob_dos() {
     let purged_count = oarchat_server::notebook::purge_expired_trashed_notes(&tdb.pool, 30)
         .await
         .unwrap();
-    assert_eq!(purged_count, 1, "only the 31-day-old trashed note must be purged");
+    assert_eq!(
+        purged_count, 1,
+        "only the 31-day-old trashed note must be purged"
+    );
 
     let remaining_recent: i64 =
         sqlx::query_scalar("SELECT count(*) FROM notebook_notes WHERE id = $1")
@@ -2090,16 +2125,21 @@ async fn notebook_security_hardening_rbac_oracle_card_and_unauth_blob_dos() {
             .fetch_one(&tdb.pool)
             .await
             .unwrap();
-    assert_eq!(remaining_recent, 1, "29-day-old trashed note must remain in Trash");
+    assert_eq!(
+        remaining_recent, 1,
+        "29-day-old trashed note must remain in Trash"
+    );
 
-    let blob_enqueued: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM deleted_storage_objects WHERE object_key = $1",
-    )
-    .bind(format!("nb-{}", old_blob.id))
-    .fetch_one(&tdb.pool)
-    .await
-    .unwrap();
-    assert_eq!(blob_enqueued, 1, "purged trashed note blob must be enqueued for storage GC");
+    let blob_enqueued: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM deleted_storage_objects WHERE object_key = $1")
+            .bind(format!("nb-{}", old_blob.id))
+            .fetch_one(&tdb.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        blob_enqueued, 1,
+        "purged trashed note blob must be enqueued for storage GC"
+    );
 
     let post_purge_sync: NotebookListResponse = http
         .get(format!(

@@ -1340,9 +1340,8 @@ pub async fn ensure_demo_sandbox_seeded(pool: &PgPool) -> anyhow::Result<Uuid> {
         sqlx::query_scalar("SELECT id FROM workspaces WHERE slug = 'acme-studio'")
             .fetch_all(&mut *tx)
             .await?;
-    let _ =
-        crate::notebook::enqueue_workspace_notebook_blobs_deletion_tx(&mut tx, &stale_ws_ids)
-            .await?;
+    let _ = crate::notebook::enqueue_workspace_notebook_blobs_deletion_tx(&mut tx, &stale_ws_ids)
+        .await?;
     q_exec! { &mut *tx, "DELETE FROM workspaces WHERE slug = 'acme-studio'" }?;
     let ws_id = populate_demo_sandbox_workspace_in_tx(&mut tx).await?;
     tx.commit().await?;

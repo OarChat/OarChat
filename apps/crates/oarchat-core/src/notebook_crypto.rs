@@ -342,7 +342,8 @@ impl VaultSecrets {
         let aad = aad_vault_x25519_priv(vault.user_id, &expected_pub);
         let priv_plain = Zeroizing::new(aead_decrypt(&master_key, &priv_nonce, &priv_ct, &aad)?);
         let x25519_secret = Zeroizing::new(
-            <[u8; 32]>::try_from(priv_plain.as_slice()).map_err(|_| NotebookCryptoError::Decrypt)?,
+            <[u8; 32]>::try_from(priv_plain.as_slice())
+                .map_err(|_| NotebookCryptoError::Decrypt)?,
         );
         let secret_obj = StaticSecret::from(*x25519_secret);
         let derived_pub = PublicKey::from(&secret_obj).to_bytes();
@@ -764,7 +765,11 @@ impl Argon2idStepper {
         block
     }
 
-    pub fn new(password: &str, salt: &[u8], params: KdfParams) -> Result<Self, NotebookCryptoError> {
+    pub fn new(
+        password: &str,
+        salt: &[u8],
+        params: KdfParams,
+    ) -> Result<Self, NotebookCryptoError> {
         params.validate()?;
         if !(16..=64).contains(&salt.len()) {
             return Err(NotebookCryptoError::InvalidKdfParams(format!(
@@ -1552,7 +1557,8 @@ pub fn encrypt_folder_payload(
     ctx: &FolderCryptoContext,
     secrets: &VaultSecrets,
 ) -> Result<EncryptedFolderMaterials, NotebookCryptoError> {
-    let plain = Zeroizing::new(serde_json::to_vec(payload).map_err(|_| NotebookCryptoError::Encrypt)?);
+    let plain =
+        Zeroizing::new(serde_json::to_vec(payload).map_err(|_| NotebookCryptoError::Encrypt)?);
     let key = derive_folder_key(&secrets.master_key)?;
     let aad = aad_folder_ciphertext(ctx);
     let (ct, nonce) = aead_encrypt(&key, &plain, &aad)?;
