@@ -33,6 +33,21 @@ export const CHANGELOG_DATA: Record<Locale, ChangelogPageData> = {
       'Follow every milestone across OarChat’s 100% Pure Rust clients (longbridge/nsh), single-binary Rust/Axum + PostgreSQL 16 backend, Slack importer, EU GDPR infrastructure, and AgentReady discovery endpoints. Subscribe via RSS 2.0 (/rss.xml) or read in plain Markdown (/changelog.md).',
     entries: [
       {
+        id: 'v1-0-5',
+        version: 'v1.0.5',
+        date: '2026-12-25',
+        rfc822Date: 'Fri, 25 Dec 2026 05:00:00 GMT',
+        category: 'Native Engine & Rich Media',
+        title: 'NSH 0.11.0 Upgrade, Native LaTeX Math, Code Editor, Data Tables & Privacy Window Protection',
+        summary:
+          'Shipped all-platform v1.0.5 powered by longbridge/nsh 0.11.0 across macOS, Windows, Linux, iOS, Android, Web, and the isolated Ops Console, adding native LaTeX math rendering (ratex), an enhanced Notebook code editor, virtualized Data Tables in Audit Logs & Ops Console, OS-level screenshot privacy protection, a native shortcut recorder, OS mediaSession controls, and ABI-aware Android self-update manifests.',
+        highlights: [
+          'Upgraded all 6 native platforms and the isolated Ops Console to longbridge/nsh 0.11.0 with faster native rendering and updated Web runtime bindings.',
+          'Added native LaTeX math rendering (ratex) in messages and Notebook blocks, an enhanced syntax-highlighted Notebook code editor, and high-density virtualized Data Tables in Audit Logs & Ops Console.',
+          'Added OS-level privacy window protection when viewing encrypted Notebook secrets, a native global shortcut recorder, OS mediaSession controls, and ABI-aware Android Ed25519-signed self-update manifests.',
+        ],
+      },
+      {
         id: 'v1-0-4',
         version: 'v1.0.4',
         date: '2026-12-25',
@@ -145,6 +160,21 @@ export const CHANGELOG_DATA: Record<Locale, ChangelogPageData> = {
     verdict:
       '记录 OarChat 100% Pure Rust 六端客户端（longbridge/nsh）、单二进制 Rust/Axum + PostgreSQL 16 服务端、Slack 无损搬家工具、欧盟 GDPR 合规架构与 AgentReady 开放接口的每一次核心演进。支持 RSS 2.0（/rss.xml）与纯 Markdown（/changelog.md）订阅。',
     entries: [
+      {
+        id: 'v1-0-5',
+        version: 'v1.0.5',
+        date: '2026-12-25',
+        rfc822Date: 'Fri, 25 Dec 2026 05:00:00 GMT',
+        category: '原生引擎与富文本能力',
+        title: 'NSH 0.11.0 引擎升级、原生 LaTeX 公式、代码编辑器、数据表格与防截屏隐私保护',
+        summary:
+          '正式发布全平台 v1.0.5，六端客户端与独立 Ops 运维后台全面升级至 longbridge/nsh 0.11.0，新增原生 LaTeX 数学公式渲染（ratex）、笔记本代码块编辑器、审计日志与 Ops 后台高性能数据表格、端到端加密笔记本系统级防截屏隐私窗口保护、原生快捷键录制器、系统媒体会话控制与 Android 分架构验签自更新清单。',
+        highlights: [
+          '六端客户端（macOS、Windows、Linux、iOS、Android、Web）与独立 Ops 运维后台统一升级至 longbridge/nsh 0.11.0。',
+          '消息流与加密笔记本新增原生 LaTeX 数学公式渲染（ratex），升级笔记本代码块编辑器，并在审计日志与 Ops 后台接入高性能原生数据表格。',
+          '新增加密笔记本系统级防截屏/录屏隐私窗口保护、原生快捷键录制器、系统级音视频媒体会话控制（mediaSession）及 Android 分架构 Ed25519 自更新清单。',
+        ],
+      },
       {
         id: 'v1-0-4',
         version: 'v1.0.4',
