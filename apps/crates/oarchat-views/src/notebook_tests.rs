@@ -6779,4 +6779,295 @@ mod cases {
         app.wait_for("id:notebook-setup-pw-mismatch")
             .expect("#083: live password mismatch hint must render during vault setup");
     }
+
+    #[test]
+    fn wave4b_critical_md_sync_regen_confirm_mobile_tag_and_w4a_regressions() {
+        use oarchat_core::{NoteBlock, NotePlaintextPayload};
+        use std::sync::{Arc, Mutex, OnceLock};
+        use std::time::Duration;
+        use uuid::Uuid;
+
+        // ---- Part 1: #001 (Critical MarkdownSource sync), #024 (Recovery Regen Confirm),
+        // #075 (Hide biometric switch when unavailable), #078 (Share DM guard + preserve send_card),
+        // W4a-F03 (RecoveryOptional guard), and #071/#081 (O(F+N) recursive folder counts). ----
+        #[derive(Default)]
+        struct DesktopCheck {
+            regen_pending_before_confirm: Option<String>,
+            share_sel_ch: Option<Uuid>,
+            share_send_card: bool,
+        }
+        static DESKTOP_CHECK: OnceLock<Mutex<Option<Arc<Mutex<DesktopCheck>>>>> = OnceLock::new();
+        let dcheck = Arc::new(Mutex::new(DesktopCheck::default()));
+        *DESKTOP_CHECK
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap() = Some(Arc::clone(&dcheck));
+
+        #[component]
+        fn Wave4bDesktopFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("desktop_light"));
+            let nb = store.notebook;
+            let ws_id = store.active_workspace_id.get_untracked();
+            let uid = store
+                .current_user_id
+                .get_untracked()
+                .unwrap_or_else(Uuid::new_v4);
+            nb.seed_demo_vault_and_notes(ws_id, None, uid);
+
+            // 1. #071/#081: Verify single-pass O(F+N) folder_recursive_counts_in matches per-folder count.
+            let (all_f, all_n) = (nb.folders.get_untracked(), nb.notes.get_untracked());
+            let fast_counts =
+                crate::notebook_state::NotebookClientState::folder_recursive_counts_in(
+                    &all_f, &all_n,
+                );
+            for f in &all_f {
+                let slow = crate::notebook_state::NotebookClientState::folder_note_count_in(
+                    &all_f, &all_n, f.id, true,
+                );
+                assert_eq!(
+                    fast_counts.get(&f.id).copied().unwrap_or(0),
+                    slow,
+                    "O(F+N) folder_recursive_counts_in must match recursive count for folder {}",
+                    f.id
+                );
+            }
+
+            // 2. #001 (Critical): Starred filter + MarkdownSource edit on A -> unstar A ->
+            // A's edit is flushed, active_note_id moves to B, md_source_draft syncs to B.
+            let (note_a, note_b) = nb.notes.with_untracked(|all| (all[0].id, all[1].id));
+            nb.notes.update(|all| {
+                for n in all.iter_mut() {
+                    n.is_starred = n.id == note_a || n.id == note_b;
+                    if n.id == note_a {
+                        n.is_locked = false;
+                        n.unlocked_in_session = true;
+                        n.payload = NotePlaintextPayload {
+                            title: "Starred A".into(),
+                            tags: Vec::new(),
+                            blocks: vec![NoteBlock::Paragraph {
+                                id: "pa".into(),
+                                text: "Original A".into(),
+                            }],
+                        };
+                    } else if n.id == note_b {
+                        n.is_locked = false;
+                        n.unlocked_in_session = true;
+                        n.payload = NotePlaintextPayload {
+                            title: "Starred B".into(),
+                            tags: Vec::new(),
+                            blocks: vec![NoteBlock::Paragraph {
+                                id: "pb".into(),
+                                text: "Distinct Body B".into(),
+                            }],
+                        };
+                    }
+                }
+            });
+            nb.bump_structure();
+            nb.scope_filter
+                .set(crate::notebook_state::NotebookScopeFilter::Starred);
+            nb.active_note_id.set(Some(note_a));
+            nb.editor_mode
+                .set(crate::notebook_state::NotebookEditorMode::MarkdownSource);
+            nb.sync_md_source_draft_for_active();
+            nb.md_source_draft.set("Edited A In Source".to_string());
+            nb.md_source_dirty_note.replace(Some(note_a));
+
+            crate::notebook_api::toggle_note_star(store, note_a);
+
+            let flushed_a = nb.find_any_note(note_a).expect("note A exists");
+            assert!(
+                flushed_a
+                    .payload
+                    .blocks
+                    .iter()
+                    .any(|b| matches!(b, NoteBlock::Paragraph { text, .. } if text.contains("Edited A In Source"))),
+                "#001: unstarring active note in MarkdownSource must flush pending edits to note A"
+            );
+            assert_eq!(
+                nb.active_note_id.get_untracked(),
+                Some(note_b),
+                "#001: unstarring note A under Starred filter must advance active_note_id to B"
+            );
+            let draft_now = nb.md_source_draft.get_untracked();
+            assert!(
+                draft_now.contains("Distinct Body B") && !draft_now.contains("Edited A In Source"),
+                "#001: md_source_draft must sync to note B, got: {draft_now:?}"
+            );
+
+            // 3. W4a-F03: RecoveryOptional stage must NOT be overwritten by hydrate_notebook.
+            nb.vault_stage
+                .set(crate::notebook_state::NotebookVaultStage::RecoveryOptional);
+            nb.pending_recovery_code
+                .set(Some("W4A-KEEP-REC-CODE".to_string()));
+            crate::notebook_api::hydrate_notebook(store);
+            assert_eq!(
+                nb.vault_stage.get_untracked(),
+                crate::notebook_state::NotebookVaultStage::RecoveryOptional,
+                "W4a-F03: hydrate_notebook must not bypass RecoveryOptional stage"
+            );
+            assert_eq!(
+                nb.pending_recovery_code.get_untracked().as_deref(),
+                Some("W4A-KEEP-REC-CODE"),
+                "W4a-F03: hydrate_notebook must not wipe pending_recovery_code"
+            );
+
+            // Reset to Unlocked with has_recovery_code = true & biometric_available = false
+            // and open NotebookSecurity overlay to verify #024 + #075.
+            nb.pending_recovery_code.set(None);
+            nb.vault_stage
+                .set(crate::notebook_state::NotebookVaultStage::Unlocked);
+            nb.has_recovery_code.set(true);
+            nb.biometric_available.set(false);
+            store
+                .overlay
+                .set(Some(crate::state::ActiveOverlay::NotebookSecurity));
+
+            // 4. #078: Keep ONLY a DM channel in store.channels so when NotebookShare opens,
+            // it never falls back to DM or Uuid::nil() and preserves share_send_card = false.
+            let dm_id = Uuid::new_v4();
+            store.channels.update(|chs| {
+                let mut ch = chs.remove(0);
+                ch.id = dm_id;
+                ch.name = "Alice DM".to_string();
+                ch.kind = "dm".to_string();
+                chs.clear();
+                chs.push(ch);
+            });
+            store.active_channel_id.set(dm_id);
+            nb.share_send_card.set(false);
+            nb.share_selected_channel_id.set(Some(dm_id));
+
+            effect(move || {
+                let p = nb.pending_recovery_code.get();
+                let sc = nb.share_selected_channel_id.get();
+                let send = nb.share_send_card.get();
+                if let Some(arc) = DESKTOP_CHECK.get().and_then(|m| m.lock().unwrap().clone()) {
+                    let mut s = arc.lock().unwrap();
+                    s.regen_pending_before_confirm = p;
+                    s.share_sel_ch = sc;
+                    s.share_send_card = send;
+                }
+            });
+
+            view()
+                .size_full()
+                .relative()
+                .child(
+                    oarchat_ui::ui_pressable("w4b-open-share", move || {
+                        store
+                            .overlay
+                            .set(Some(crate::state::ActiveOverlay::NotebookShare(note_b)));
+                    })
+                    .w(px(40.0))
+                    .h(px(40.0)),
+                )
+                .child(crate::panels::active_overlay_layer(store))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<Wave4bDesktopFixture>());
+        cfg.viewport = Size::new(Points(1280.0), Points(820.0));
+        let mut app = Headless::start(cfg).expect("start Wave4bDesktopFixture");
+        let gone = Duration::from_secs(3);
+
+        app.wait_for("id:nb-security-dialog")
+            .expect("security dialog mounted");
+        // #075: biometric switch hidden when biometric_available == false.
+        assert!(
+            app.screen()
+                .layout("id:nb-sec-bio-switch")
+                .unwrap()
+                .is_none(),
+            "#075: biometric switch must not render when biometric_available is false"
+        );
+        // #024: clicking regen when has_recovery_code == true opens centered destructive confirm dialog.
+        app.press("id:nb-sec-regen-rec")
+            .expect("click regen recovery code");
+        app.wait_for("id:nb-confirm-regen-recovery").expect(
+            "#024: destructive confirmation dialog must appear before rotating recovery code",
+        );
+        assert!(
+            dcheck
+                .lock()
+                .unwrap()
+                .regen_pending_before_confirm
+                .is_none(),
+            "#024: recovery code must NOT rotate before user confirms"
+        );
+        // Dismiss confirm + security dialog, then open share dialog to verify #078.
+        app.press("id:nb-confirm-regen-recovery-cancel")
+            .expect("cancel regen confirm");
+        app.wait_for_gone("id:nb-confirm-regen-recovery", gone)
+            .expect("regen confirm dismissed");
+        app.press("id:nb-sec-done").expect("close security dialog");
+        app.wait_for_gone("id:nb-security-dialog", gone)
+            .expect("security dialog closed");
+        app.press("id:w4b-open-share").expect("open share dialog");
+        app.wait_for("id:nb-share-dialog")
+            .expect("share dialog mounted");
+        {
+            let snap = dcheck.lock().unwrap();
+            assert_eq!(
+                snap.share_sel_ch, None,
+                "#078: share dialog must NOT fall back to DM channel or Uuid::nil()"
+            );
+            assert!(
+                !snap.share_send_card,
+                "#078: rendering share dialog must NOT silently reset share_send_card to true"
+            );
+        }
+
+        // ---- Part 2: #025 (Mobile All chip clears tag_filter & renders clearable tag chip) ----
+        type TagSnapSlot = OnceLock<Mutex<Option<Arc<Mutex<Option<String>>>>>>;
+        static TAG_SNAP: TagSnapSlot = OnceLock::new();
+        let tag_snap = Arc::new(Mutex::new(Some("#work".to_string())));
+        *TAG_SNAP.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(Arc::clone(&tag_snap));
+
+        #[component]
+        fn Wave4bMobileTagFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("mobile_light"));
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 375.0,
+                is_touch: true,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: oarchat_ui::WindowChromeInsets::default(),
+            });
+            let nb = store.notebook;
+            let ws_id = store.active_workspace_id.get_untracked();
+            let uid = store
+                .current_user_id
+                .get_untracked()
+                .unwrap_or_else(Uuid::new_v4);
+            nb.seed_demo_vault_and_notes(ws_id, None, uid);
+            nb.scope_filter
+                .set(crate::notebook_state::NotebookScopeFilter::All);
+            nb.tag_filter.set(Some("#work".to_string()));
+            effect(move || {
+                let tf = nb.tag_filter.get();
+                if let Some(arc) = TAG_SNAP.get().and_then(|m| m.lock().unwrap().clone()) {
+                    *arc.lock().unwrap() = tf;
+                }
+            });
+            view()
+                .size_full()
+                .child(crate::notebook_view::notebook_mobile_root_screen(store))
+        }
+
+        let mut mcfg = EngineConfig::new(windowed_root::<Wave4bMobileTagFixture>());
+        mcfg.environment.os = nsh_core::platform::Os::Ios;
+        mcfg.viewport = Size::new(Points(375.0), Points(760.0));
+        let mut mapp = Headless::start(mcfg).expect("start Wave4bMobileTagFixture");
+        mapp.wait_for("id:nb-m-active-tag-chip")
+            .expect("#025: clearable active tag chip must render in mobile list");
+        mapp.press("id:nb-ms-all")
+            .expect("#025: tapping All chip clears active tag_filter");
+        mapp.wait_for_gone("id:nb-m-active-tag-chip", gone)
+            .expect("#025: active tag chip must disappear after tapping All");
+        assert_eq!(
+            *tag_snap.lock().unwrap(),
+            None,
+            "#025: tag_filter must be None after tapping All chip"
+        );
+    }
 }

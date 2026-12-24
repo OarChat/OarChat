@@ -352,6 +352,10 @@ pub struct NotebookClientState {
     /// single-note unlock so `reset_for_workspace_switch()` clears it without
     /// clobbering an in-flight user-scoped vault operation (W3-F3).
     pub single_note_unlock_busy: Stored<bool>,
+    /// Tracks the last single-note lock gate target ID so switching locked notes
+    /// via any path (channel switch, chat card, expand, list) clears stale
+    /// password/error state (W4a-F09).
+    pub single_lock_gate_note_id: Stored<Option<Uuid>>,
     /// Tracks which `note_id` currently owns `md_preserved_images` /
     /// `md_preserved_quotes` so same-note re-renders merge incrementally
     /// instead of wiping cut image/quote metadata (#023).
@@ -787,6 +791,7 @@ impl NotebookClientState {
             unlock_gen: stored(0),
             vault_op_gen: stored(0),
             single_note_unlock_busy: stored(false),
+            single_lock_gate_note_id: stored(None),
             md_preserved_assets_note_id: stored(None),
             pending_save_after_create: stored(HashSet::new()),
             pending_resave_after_save: stored(HashSet::new()),
@@ -1636,6 +1641,43 @@ impl NotebookClientState {
         });
     }
 
+    /// Computes recursive non-trashed note counts for ALL folders in a single
+    /// O(F + N) pass by walking each note's ancestor chain (depth <= 3) instead
+    /// of running O(F) BFS scans per folder (#071, #081).
+    pub fn folder_recursive_counts_in(
+        folders: &[DecryptedNotebookFolder],
+        notes: &[DecryptedNotebookNote],
+    ) -> HashMap<Uuid, usize> {
+        let mut parent_of: HashMap<Uuid, Option<Uuid>> = HashMap::with_capacity(folders.len());
+        for f in folders {
+            parent_of.insert(f.id, f.parent_folder_id);
+        }
+        let mut counts: HashMap<Uuid, usize> = HashMap::with_capacity(folders.len());
+        for n in notes {
+            if n.is_trashed() {
+                continue;
+            }
+            let Some(mut cur) = n.folder_id else {
+                continue;
+            };
+            let mut visited = [Uuid::nil(); NOTEBOOK_FOLDER_MAX_DEPTH + 2];
+            let mut depth = 0usize;
+            while depth < visited.len() {
+                if !parent_of.contains_key(&cur) || visited[..depth].contains(&cur) {
+                    break;
+                }
+                visited[depth] = cur;
+                depth += 1;
+                *counts.entry(cur).or_insert(0) += 1;
+                match parent_of.get(&cur).copied().flatten() {
+                    Some(parent) => cur = parent,
+                    None => break,
+                }
+            }
+        }
+        counts
+    }
+
     pub fn folder_note_count_in(
         folders: &[DecryptedNotebookFolder],
         notes: &[DecryptedNotebookNote],
@@ -1870,6 +1912,7 @@ impl NotebookClientState {
         self.md_preserved_images.with(|m| m.clear());
         self.md_preserved_quotes.with(|q| q.clear());
         self.single_note_unlock_busy.replace(false);
+        self.single_lock_gate_note_id.replace(None);
         self.pending_focus_block_id.replace(None);
         self.block_selections.with(|m| m.clear());
         self.mobile_reorder_rects.with(|m| m.clear());
@@ -1987,6 +2030,7 @@ impl NotebookClientState {
         // Only clear `busy` if a workspace-scoped single-note unlock owned it;
         // preserve `busy` for in-flight user-scoped vault ops (W3-F3).
         let clear_single_note_busy = self.single_note_unlock_busy.replace(false);
+        self.single_lock_gate_note_id.replace(None);
         batch(|| {
             if clear_single_note_busy {
                 self.busy.set(false);

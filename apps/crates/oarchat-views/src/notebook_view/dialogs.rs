@@ -1,4 +1,5 @@
 use super::*;
+use oarchat_ui::oarchat_rich_dialog_reactive;
 
 pub(crate) fn render_notebook_overlay(store: ClientStore, ov: &Ov) -> Option<View> {
     let vp = store.viewport.get_untracked();
@@ -189,6 +190,12 @@ pub(super) fn render_security_dialog(
     let row_px = if compact { 12.0 } else { 14.0 };
     let row_py = if touch { 11.0 } else { 10.0 };
     let privacy_open = signal(false);
+    let confirm_regen_open = signal(false);
+    let guarded_close = move || {
+        if !nb.busy.get_untracked() {
+            close();
+        }
+    };
 
     let hbg = row_hover_wash();
     let pbg = row_press_wash();
@@ -227,6 +234,9 @@ pub(super) fn render_security_dialog(
     let pw_header_row = interactive_row(
         "nb-sec-toggle-chpw",
         Box::new(move || {
+            if nb.busy.get_untracked() {
+                return;
+            }
             store.trigger_haptic(nsh_core::Haptic::Selection);
             let next = !nb.change_pw_expanded.get_untracked();
             if !next {
@@ -295,8 +305,22 @@ pub(super) fn render_security_dialog(
         if !nb.change_pw_expanded.get() {
             return view();
         }
-        let submit_pw = move || notebook_api::submit_change_vault_password(store);
+        let old_ref = element_ref();
+        let new_ref = element_ref();
+        let new2_ref = element_ref();
+        let submit_pw = move || {
+            if nb.busy.get_untracked() {
+                return;
+            }
+            old_ref.commit_composition();
+            new_ref.commit_composition();
+            new2_ref.commit_composition();
+            notebook_api::submit_change_vault_password(store);
+        };
         let cancel_pw = move || {
+            if nb.busy.get_untracked() {
+                return;
+            }
             nb.error_text.set(None);
             nb.pw_old_input.set(String::new());
             nb.pw_input.set(String::new());
@@ -314,7 +338,7 @@ pub(super) fn render_security_dialog(
             .child(oarchat_dialog_field(
                 store.tr("notebookSecurityOldPw"),
                 None,
-                nb_password_field(
+                nb_password_field_with_ref(
                     "nb-sec-old-pw",
                     "nb-sec-old-pw-eye",
                     store,
@@ -323,13 +347,14 @@ pub(super) fn render_security_dialog(
                     vp,
                     !touch,
                     nb.error_text,
+                    old_ref,
                     submit_pw,
                 ),
             ))
             .child(oarchat_dialog_field(
                 store.tr("notebookSecurityNewPw"),
                 None,
-                nb_password_field(
+                nb_password_field_with_ref(
                     "nb-sec-new-pw",
                     "nb-sec-new-pw-eye",
                     store,
@@ -338,13 +363,14 @@ pub(super) fn render_security_dialog(
                     vp,
                     false,
                     nb.error_text,
+                    new_ref,
                     submit_pw,
                 ),
             ))
             .child(oarchat_dialog_field(
                 store.tr("notebookPasswordConfirmLabel"),
                 None,
-                nb_password_field(
+                nb_password_field_with_ref(
                     "nb-sec-new-pw2",
                     "nb-sec-new-pw2-eye",
                     store,
@@ -353,6 +379,7 @@ pub(super) fn render_security_dialog(
                     vp,
                     false,
                     nb.error_text,
+                    new2_ref,
                     submit_pw,
                 ),
             ))
@@ -361,65 +388,89 @@ pub(super) fn render_security_dialog(
                 tc(store.t("notebookSecurityChangeHint"), micro_sz, P::ink3())
                     .line_height(px(T::scaled_line_height(16.0, vp.text_scale))),
             )
-            .child(
+            .child(dynamic(move || {
+                let busy = nb.busy.get();
                 ui_row(8.0)
                     .w_full()
                     .justify_end()
                     .pt(px(2.0))
-                    .child(oarchat_button(
+                    .child(oarchat_action_button(
                         "nb-sec-cancel-pw",
+                        None,
                         store.tr("cancel"),
                         OarChatButtonVariant::Ghost,
                         vp,
+                        !busy,
+                        false,
+                        false,
                         cancel_pw,
                     ))
-                    .child(oarchat_button(
+                    .child(oarchat_action_button(
                         "nb-sec-save-pw",
-                        store.tr("save"),
+                        None,
+                        store.tr(if busy {
+                            "notebookPasswordDeriving"
+                        } else {
+                            "save"
+                        }),
                         OarChatButtonVariant::Primary,
                         vp,
+                        !busy,
+                        false,
+                        false,
                         submit_pw,
-                    )),
-            )
+                    ))
+            }))
     });
 
-    let biometric_row = ui_row(10.0)
-        .w_full()
-        .min_h(px(row_min_h))
-        .px(px(row_px))
-        .py(px(row_py))
-        .items_center()
-        .justify_between()
-        .child(
-            ui_row(10.0)
-                .flex_1()
-                .min_w(px(0.0))
-                .items_center()
-                .child(row_icon(I::Fingerprint, P::ink2()))
-                .child(
-                    ui_col(2.0)
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .child(
-                            tm(store.t("notebookSecurityBiometric"), row_title_sz, P::ink())
-                                .line_height(px(row_title_lh))
-                                .truncate(),
-                        )
-                        .child(
-                            tc(
-                                store.t("notebookSecurityBiometricSub"),
-                                row_sub_sz,
-                                P::ink3(),
-                            )
-                            .line_height(px(row_sub_lh)),
-                        ),
-                ),
-        )
-        .child(oarchat_switch(
-            "nb-sec-bio-switch",
-            nb.touch_id_enabled,
-            move |next| notebook_api::set_touch_id_enabled(store, next),
-        ));
+    let biometric_section = when(
+        move || nb.biometric_available.get(),
+        move || {
+            ui_col(0.0).w_full().child(ui_divider()).child(
+                ui_row(10.0)
+                    .w_full()
+                    .min_h(px(row_min_h))
+                    .px(px(row_px))
+                    .py(px(row_py))
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        ui_row(10.0)
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .items_center()
+                            .child(row_icon(I::Fingerprint, P::ink2()))
+                            .child(
+                                ui_col(2.0)
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .child(
+                                        tm(
+                                            store.t("notebookSecurityBiometric"),
+                                            row_title_sz,
+                                            P::ink(),
+                                        )
+                                        .line_height(px(row_title_lh))
+                                        .truncate(),
+                                    )
+                                    .child(
+                                        tc(
+                                            store.t("notebookSecurityBiometricSub"),
+                                            row_sub_sz,
+                                            P::ink3(),
+                                        )
+                                        .line_height(px(row_sub_lh)),
+                                    ),
+                            ),
+                    )
+                    .child(oarchat_switch(
+                        "nb-sec-bio-switch",
+                        nb.touch_id_enabled,
+                        move |next| notebook_api::set_touch_id_enabled(store, next),
+                    )),
+            )
+        },
+    );
 
     let auto_lock_seg = dynamic(move || {
         let cur = nb.auto_lock_minutes.get();
@@ -525,8 +576,17 @@ pub(super) fn render_security_dialog(
     let recovery_row = interactive_row(
         "nb-sec-regen-rec",
         Box::new(move || {
+            if nb.busy.get_untracked() {
+                return;
+            }
             store.trigger_haptic(nsh_core::Haptic::Selection);
-            notebook_api::regenerate_recovery_code(store);
+            if nb.has_recovery_code.get_untracked()
+                || nb.pending_recovery_code.with_untracked(Option::is_some)
+            {
+                confirm_regen_open.set(true);
+            } else {
+                notebook_api::regenerate_recovery_code(store);
+            }
         }),
     )
     .child(
@@ -672,8 +732,7 @@ pub(super) fn render_security_dialog(
                 .overflow_hidden()
                 .child(pw_header_row)
                 .child(change_pw_section)
-                .child(ui_divider())
-                .child(biometric_row)
+                .child(biometric_section)
                 .child(ui_divider())
                 .child(auto_lock_row)
                 .child(ui_divider())
@@ -847,22 +906,29 @@ pub(super) fn render_security_dialog(
         .child(access_group)
         .child(privacy_group);
 
-    let lock_btn = oarchat_action_button(
-        "nb-sec-lock-now",
-        Some(I::Lock),
-        store.tr("notebookSecurityLockNow"),
-        OarChatButtonVariant::Secondary,
-        vp,
-        true,
-        compact,
-        false,
-        move || {
-            close();
-            notebook_api::lock_vault_now(store);
-        },
-    );
+    let lock_btn = dynamic(move || {
+        let busy = nb.busy.get();
+        oarchat_action_button(
+            "nb-sec-lock-now",
+            Some(I::Lock),
+            store.tr("notebookSecurityLockNow"),
+            OarChatButtonVariant::Secondary,
+            vp,
+            !busy,
+            compact,
+            false,
+            move || {
+                if nb.busy.get_untracked() {
+                    return;
+                }
+                guarded_close();
+                notebook_api::lock_vault_now(store);
+            },
+        )
+    });
     let done_btn = dynamic(move || {
         let pw_open = nb.change_pw_expanded.get();
+        let busy = nb.busy.get();
         oarchat_action_button(
             "nb-sec-done",
             None,
@@ -873,10 +939,10 @@ pub(super) fn render_security_dialog(
                 OarChatButtonVariant::Primary
             },
             vp,
-            true,
+            !busy,
             compact,
             false,
-            close,
+            guarded_close,
         )
     });
 
@@ -897,19 +963,38 @@ pub(super) fn render_security_dialog(
         )
         .into_element();
 
-    oarchat_rich_dialog(
+    let sec_dialog = oarchat_rich_dialog_reactive(
         "nb-security-dialog",
         Some((I::Shield, OarChatDialogIconTone::Accent)),
         store.tr("notebookSecurityTitle"),
         Some(header_sub),
         468.0,
         vp,
-        true,
-        close,
+        move || !nb.busy.get() && !confirm_regen_open.get(),
+        guarded_close,
         body,
         Some(lock_btn.into_element()),
         done_btn,
-    )
+    );
+    view().absolute().inset_0().child(sec_dialog).child(when(
+        move || confirm_regen_open.get(),
+        move || {
+            oarchat_confirm_dialog(
+                "nb-confirm-regen-recovery",
+                store.t("notebookSecurityRegenConfirmTitle"),
+                store.t("notebookSecurityRegenConfirmBody"),
+                store.t("cancel"),
+                store.t("notebookSecurityRecoveryRegenShort"),
+                true,
+                vp,
+                move || confirm_regen_open.set(false),
+                move || {
+                    confirm_regen_open.set(false);
+                    notebook_api::regenerate_recovery_code(store);
+                },
+            )
+        },
+    ))
 }
 
 pub(super) fn render_forgot_dialog(
@@ -918,6 +1003,45 @@ pub(super) fn render_forgot_dialog(
     close: impl Fn() + Copy + 'static,
 ) -> View {
     let nb = store.notebook;
+    let guarded_close = move || {
+        if !nb.busy.get_untracked() {
+            close();
+        }
+    };
+    let rec_ref = element_ref();
+    let rec_composing = signal(false);
+    let submit_recovery = move || {
+        if nb.busy.get_untracked() {
+            return;
+        }
+        rec_ref.commit_composition();
+        notebook_api::submit_recovery_code_unlock(store);
+    };
+    let rec_input_el = oarchat_input(
+        "nb-forgot-code-input",
+        nb.rec_input,
+        store.t("notebookForgotCodePlaceholder"),
+        vp,
+        false,
+    )
+    .element_ref(&rec_ref)
+    .auto_correct(false)
+    .auto_capitalize(AutoCapitalize::None)
+    .submit_behavior(SubmitBehavior::Submit)
+    .on_composition_change(move |c: &Composition| rec_composing.set(c.composing))
+    .on_change(move |s: &str| {
+        nb.rec_input.set(s.to_string());
+        if nb.error_text.with_untracked(Option::is_some) {
+            nb.error_text.set(None);
+        }
+    })
+    .on_submit(move |_: &str| {
+        if rec_composing.get_untracked() {
+            return;
+        }
+        submit_recovery();
+    });
+
     let body = ui_col(12.0)
         .w_full()
         .child(dynamic(move || {
@@ -935,20 +1059,25 @@ pub(super) fn render_forgot_dialog(
                 .border_1()
                 .border_color(P::line())
                 .child(tb(store.t("notebookForgotCodeTitle"), T::SUBHEAD, P::ink()))
-                .child(oarchat_input(
-                    "nb-forgot-code-input",
-                    nb.rec_input,
-                    store.t("notebookForgotCodePlaceholder"),
-                    vp,
-                    false,
-                ))
-                .child(oarchat_button(
-                    "nb-forgot-code-submit",
-                    store.tr("notebookForgotCodeSubmit"),
-                    OarChatButtonVariant::Primary,
-                    vp,
-                    move || notebook_api::submit_recovery_code_unlock(store),
-                )),
+                .child(rec_input_el)
+                .child(dynamic(move || {
+                    let busy = nb.busy.get();
+                    oarchat_action_button(
+                        "nb-forgot-code-submit",
+                        None,
+                        store.tr(if busy {
+                            "notebookPasswordDeriving"
+                        } else {
+                            "notebookForgotCodeSubmit"
+                        }),
+                        OarChatButtonVariant::Primary,
+                        vp,
+                        !busy,
+                        false,
+                        false,
+                        submit_recovery,
+                    )
+                })),
         )
         .child(
             ui_col(8.0)
@@ -967,32 +1096,50 @@ pub(super) fn render_forgot_dialog(
                     tc(store.t("notebookForgotResetSub"), T::CAPTION, P::ink2())
                         .line_height(px(18.0)),
                 )
-                .child(oarchat_button(
-                    "nb-forgot-reset-btn",
-                    store.tr("notebookForgotResetBtn"),
-                    OarChatButtonVariant::DangerSoft,
-                    vp,
-                    move || store.overlay.set(Some(Ov::ConfirmResetNotebookVault)),
-                )),
+                .child(dynamic(move || {
+                    let busy = nb.busy.get();
+                    oarchat_action_button(
+                        "nb-forgot-reset-btn",
+                        None,
+                        store.tr("notebookForgotResetBtn"),
+                        OarChatButtonVariant::DangerSoft,
+                        vp,
+                        !busy,
+                        false,
+                        false,
+                        move || {
+                            if !nb.busy.get_untracked() {
+                                store.overlay.set(Some(Ov::ConfirmResetNotebookVault));
+                            }
+                        },
+                    )
+                })),
         );
 
-    let footer = ui_row(8.0).w_full().justify_end().child(oarchat_button(
-        "nb-forgot-close",
-        store.tr("cancel"),
-        OarChatButtonVariant::Secondary,
-        vp,
-        close,
-    ));
+    let footer = ui_row(8.0).w_full().justify_end().child(dynamic(move || {
+        let busy = nb.busy.get();
+        oarchat_action_button(
+            "nb-forgot-close",
+            None,
+            store.tr("cancel"),
+            OarChatButtonVariant::Secondary,
+            vp,
+            !busy,
+            false,
+            false,
+            guarded_close,
+        )
+    }));
 
-    oarchat_rich_dialog(
+    oarchat_rich_dialog_reactive(
         "nb-forgot-dialog",
         Some((I::KeyRound, OarChatDialogIconTone::Neutral)),
         store.tr("notebookForgotTitle"),
         None,
         460.0,
         vp,
-        true,
-        close,
+        move || !nb.busy.get(),
+        guarded_close,
         body,
         None,
         footer,
@@ -1015,7 +1162,9 @@ pub(super) fn render_share_dialog(
     });
     if !is_owner
         || note_snap.as_ref().is_none_or(|n| {
-            n.is_locked_hidden() || (store.live_mode.get_untracked() && n.dek.is_none())
+            n.is_trashed()
+                || n.is_locked_hidden()
+                || (store.live_mode.get_untracked() && n.dek.is_none())
         })
     {
         nsh_core::element::after_answer(close);
@@ -1033,14 +1182,15 @@ pub(super) fn render_share_dialog(
 
     let avail_channels: Vec<(Uuid, String)> = store.channels.with_untracked(|chs| {
         chs.iter()
-            .filter(|c| c.kind != "dm")
+            .filter(|c| c.kind != "dm" && c.kind != "direct")
             .map(|c| (c.id, c.name.clone()))
             .collect()
     });
-    let initial_ch_id = nb
+    let has_avail_channels = !avail_channels.is_empty();
+    let initial_ch_id: Option<Uuid> = nb
         .share_selected_channel_id
         .get_untracked()
-        .filter(|cid| avail_channels.is_empty() || avail_channels.iter().any(|(id, _)| id == cid))
+        .filter(|cid| avail_channels.iter().any(|(id, _)| id == cid))
         .or_else(|| {
             let active = store.active_channel_id.get_untracked();
             avail_channels
@@ -1048,25 +1198,34 @@ pub(super) fn render_share_dialog(
                 .find(|(id, _)| *id == active)
                 .map(|(id, _)| *id)
         })
-        .or_else(|| avail_channels.first().map(|(id, _)| *id))
-        .unwrap_or_else(|| store.active_channel_id.get_untracked());
+        .or_else(|| avail_channels.first().map(|(id, _)| *id));
     nsh_core::element::after_answer(move || {
-        nb.share_selected_channel_id.set(Some(initial_ch_id));
-        nb.share_send_card.set(true);
-        notebook_api::fetch_channel_member_keys(store, initial_ch_id);
+        nb.share_selected_channel_id.set(initial_ch_id);
+        if !has_avail_channels && nb.share_selected_scope.get_untracked() == "channel" {
+            nb.share_selected_scope.set("private".to_string());
+        }
+        if let Some(cid) = initial_ch_id {
+            notebook_api::fetch_channel_member_keys(store, cid);
+        }
     });
 
     let channel_name_of = move |cid: Option<Uuid>| -> String {
         cid.and_then(|id| {
-            store
-                .channels
-                .with_untracked(|chs| chs.iter().find(|c| c.id == id).map(|c| c.name.clone()))
+            store.channels.with_untracked(|chs| {
+                chs.iter()
+                    .find(|c| c.id == id && c.kind != "dm" && c.kind != "direct")
+                    .map(|c| c.name.clone())
+            })
         })
-        .unwrap_or_else(|| "general".to_string())
+        .unwrap_or_default()
     };
     let cur_status_text = if orig_scope == "channel" {
         let cname = channel_name_of(orig_ch_id);
-        store.tr_args("notebookShareCurrentChannel", &[("channel", &cname)])
+        if cname.is_empty() {
+            store.tr("notebookShareChannelGeneric")
+        } else {
+            store.tr_args("notebookShareCurrentChannel", &[("channel", &cname)])
+        }
     } else {
         store.tr("notebookShareCurrentPrivate")
     };
@@ -1080,88 +1239,104 @@ pub(super) fn render_share_dialog(
     .truncate()
     .into_element();
 
-    let make_opt_card =
-        move |id: &'static str, scope_val: &'static str, title_el: View, desc: String| {
-            let sel = computed(move || nb.share_selected_scope.get() == scope_val);
-            let radio = center_v(
-                view()
-                    .flex_shrink_0()
-                    .w(px(18.0))
-                    .h(px(18.0))
-                    .mt(px(2.0))
-                    .rounded(px(R::FULL))
-                    .border(px(1.5))
-                    .bg(move || {
-                        if sel.get() {
-                            P::brand_surface()
-                        } else {
-                            P::surface()
-                        }
-                    })
-                    .border_color(move || {
-                        if sel.get() {
-                            P::brand_surface()
-                        } else {
-                            P::line_strong()
-                        }
-                    }),
-            )
-            .child(when(
-                move || sel.get(),
-                move || tide_icon(I::Check, 11.0, P::on_brand()),
-            ));
-            ui_pressable(id, move || {
-                store.trigger_haptic(nsh_core::Haptic::Selection);
-                nb.share_selected_scope.set(scope_val.to_string());
-            })
-            .w_full()
-            .min_h(px(if vp.is_touch { 56.0 } else { 48.0 }))
-            .p(px(12.0))
-            .rounded(px(R::MD))
-            .cursor(Cursor::Pointer)
-            .bg(move || {
-                if sel.get() {
-                    P::accent_soft()
-                } else {
-                    P::subtle()
-                }
-            })
-            .border_1()
-            .border_color(move || {
-                if sel.get() {
-                    P::accent_border()
-                } else {
-                    P::line()
-                }
-            })
-            .hover(move |s| {
-                s.border_color(move || {
+    let make_opt_card = move |id: &'static str,
+                              scope_val: &'static str,
+                              enabled: bool,
+                              title_el: View,
+                              desc: String| {
+        let sel = computed(move || enabled && nb.share_selected_scope.get() == scope_val);
+        let radio = center_v(
+            view()
+                .flex_shrink_0()
+                .w(px(18.0))
+                .h(px(18.0))
+                .mt(px(2.0))
+                .rounded(px(R::FULL))
+                .border(px(1.5))
+                .bg(move || {
                     if sel.get() {
-                        P::accent_border()
+                        P::brand_surface()
+                    } else {
+                        P::surface()
+                    }
+                })
+                .border_color(move || {
+                    if sel.get() {
+                        P::brand_surface()
                     } else {
                         P::line_strong()
                     }
+                }),
+        )
+        .child(when(
+            move || sel.get(),
+            move || tide_icon(I::Check, 11.0, P::on_brand()),
+        ));
+        let mut card = ui_pressable(id, move || {
+            if !enabled {
+                return;
+            }
+            store.trigger_haptic(nsh_core::Haptic::Selection);
+            nb.share_selected_scope.set(scope_val.to_string());
+        })
+        .w_full()
+        .min_h(px(if vp.is_touch { 56.0 } else { 48.0 }))
+        .p(px(12.0))
+        .rounded(px(R::MD))
+        .cursor(if enabled {
+            Cursor::Pointer
+        } else {
+            Cursor::Default
+        })
+        .bg(move || {
+            if sel.get() {
+                P::accent_soft()
+            } else {
+                P::subtle()
+            }
+        })
+        .border_1()
+        .border_color(move || {
+            if sel.get() {
+                P::accent_border()
+            } else {
+                P::line()
+            }
+        })
+        .flex_row()
+        .items_start()
+        .gap(px(10.0))
+        .child(radio)
+        .child(
+            ui_col(3.0)
+                .flex_1()
+                .min_w(px(0.0))
+                .child(title_el)
+                .child(tc(desc, T::CAPTION, P::ink2()).line_height(px(18.0))),
+        );
+        if enabled {
+            card = card
+                .hover(move |s| {
+                    s.border_color(move || {
+                        if sel.get() {
+                            P::accent_border()
+                        } else {
+                            P::line_strong()
+                        }
+                    })
                 })
-            })
-            .active(|s| s.opacity(0.86))
-            .flex_row()
-            .items_start()
-            .gap(px(10.0))
-            .child(radio)
-            .child(
-                ui_col(3.0)
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .child(title_el)
-                    .child(tc(desc, T::CAPTION, P::ink2()).line_height(px(18.0))),
-            )
-        };
+                .active(|s| s.opacity(0.86));
+        } else {
+            card = card.opacity(0.5);
+        }
+        card
+    };
 
     let private_title = view().child(tb(store.tr("notebookSharePrivate"), T::SUBHEAD, P::ink()));
     let channel_title = view().child(dynamic(move || {
         let sel_cid = nb.share_selected_channel_id.get();
-        let lbl = if sel_cid.is_some() {
-            let cname = channel_name_of(sel_cid);
+        let cname = channel_name_of(sel_cid);
+        let lbl = if !cname.is_empty() {
             store.tr_args("notebookShareChannel", &[("channel", &cname)])
         } else {
             store.tr("notebookShareChannelGeneric")
@@ -1428,25 +1603,29 @@ pub(super) fn render_share_dialog(
         .child(make_opt_card(
             "nb-share-opt-private",
             "private",
+            true,
             private_title,
             store.tr("notebookSharePrivateDesc"),
         ))
         .child(make_opt_card(
             "nb-share-opt-channel",
             "channel",
+            has_avail_channels,
             channel_title,
             store.tr("notebookShareChannelDesc"),
         ))
         .child(channel_section);
 
     let orig_scope_footer = orig_scope;
+    let stack_footer = vp.width <= 380.0 || vp.text_scale > 1.1;
     let footer = dynamic(move || {
         let is_ch = nb.share_selected_scope.get() == "channel";
         let sel_cid = nb.share_selected_channel_id.get();
         let want_send = nb.share_send_card.get();
         let cname = channel_name_of(sel_cid);
+        let can_save = !is_ch || (has_avail_channels && sel_cid.is_some() && !cname.is_empty());
         let primary_label = if is_ch {
-            if want_send {
+            if want_send && !cname.is_empty() {
                 store.tr_args("notebookShareSendCard", &[("channel", &cname)])
             } else {
                 store.tr("notebookShareSaveOnly")
@@ -1457,39 +1636,56 @@ pub(super) fn render_share_dialog(
             store.tr("done")
         };
         let is_noop_private = !is_ch && orig_scope_footer == "private";
-        ui_row(8.0)
-            .w_full()
-            .justify_end()
-            .child(oarchat_button(
-                "nb-share-cancel",
-                store.tr("cancel"),
-                OarChatButtonVariant::Secondary,
-                vp,
-                close,
-            ))
-            .child(oarchat_button(
-                "nb-share-save",
-                primary_label,
-                OarChatButtonVariant::Primary,
-                vp,
-                move || {
-                    if is_noop_private {
-                        close();
-                        return;
-                    }
-                    notebook_api::share_note_and_send_card(
-                        store,
-                        note_id,
-                        if is_ch {
-                            "channel".to_string()
-                        } else {
-                            "private".to_string()
-                        },
-                        if is_ch { sel_cid } else { None },
-                        is_ch && want_send,
-                    );
-                },
-            ))
+        let cancel_btn = oarchat_action_button(
+            "nb-share-cancel",
+            None,
+            store.tr("cancel"),
+            OarChatButtonVariant::Secondary,
+            vp,
+            true,
+            stack_footer,
+            false,
+            close,
+        );
+        let save_btn = oarchat_action_button(
+            "nb-share-save",
+            None,
+            primary_label,
+            OarChatButtonVariant::Primary,
+            vp,
+            can_save,
+            stack_footer,
+            false,
+            move || {
+                if !can_save {
+                    return;
+                }
+                if is_noop_private {
+                    close();
+                    return;
+                }
+                notebook_api::share_note_and_send_card(
+                    store,
+                    note_id,
+                    if is_ch {
+                        "channel".to_string()
+                    } else {
+                        "private".to_string()
+                    },
+                    if is_ch { sel_cid } else { None },
+                    is_ch && want_send,
+                );
+            },
+        );
+        if stack_footer {
+            ui_col(8.0).w_full().child(save_btn).child(cancel_btn)
+        } else {
+            ui_row(8.0)
+                .w_full()
+                .justify_end()
+                .child(cancel_btn)
+                .child(view().min_w(px(0.0)).max_w(px(280.0)).child(save_btn))
+        }
     });
 
     oarchat_rich_dialog(
@@ -1622,17 +1818,32 @@ pub(super) fn render_folder_editor_dialog(
             )),
     );
 
-    let all_folders = nb.folders.get_untracked();
-    let ordered = collect_ordered_folders(&all_folders);
-    let valid_parents: Vec<(DecryptedNotebookFolder, usize)> = ordered
-        .into_iter()
-        .filter(|(f, _)| {
-            NotebookClientState::can_assign_folder_parent(&all_folders, editing_id, Some(f.id))
-        })
-        .collect();
-
-    let parent_list = {
-        let row_h = if touch { 42.0 } else { 34.0 };
+    let parent_list = dynamic(move || {
+        let all_folders = nb.folders.get();
+        if editing_id.is_some_and(|eid| !all_folders.iter().any(|f| f.id == eid)) {
+            nsh_core::element::after_answer(move || {
+                close();
+                store.show_toast(store.tr("errNotFound"), OpsToastTone::Warning);
+            });
+            return view();
+        }
+        let ordered = collect_ordered_folders(&all_folders);
+        let valid_parents: Vec<(DecryptedNotebookFolder, usize)> = ordered
+            .into_iter()
+            .filter(|(f, _)| {
+                NotebookClientState::can_assign_folder_parent(&all_folders, editing_id, Some(f.id))
+            })
+            .collect();
+        if nb
+            .folder_editor_parent
+            .get_untracked()
+            .is_some_and(|pid| !valid_parents.iter().any(|(f, _)| f.id == pid))
+        {
+            nsh_core::element::after_answer(move || {
+                nb.folder_editor_parent.set(None);
+            });
+        }
+        let row_h = if touch { 44.0 } else { 34.0 };
         let has_choices = !valid_parents.is_empty();
         if !has_choices {
             // Sole option (creating first folder or no eligible parent): render a calm,
@@ -1818,12 +2029,12 @@ pub(super) fn render_folder_editor_dialog(
                     ),
             )
         }
-    };
+    });
 
     let color_picker = {
-        let swatch_h = if touch { 38.0 } else { 34.0 };
+        let swatch_h = if touch { 44.0 } else { 34.0 };
         let swatch_px = if touch { 6.0 } else { 8.0 };
-        let swatch_fs = if touch { 11.5 } else { 12.5 };
+        let swatch_fs = T::scaled(if touch { 12.0 } else { 12.5 }, vp.text_scale);
         let make_swatch = |idx: usize, color: NotebookFolderColor| {
             let sel = computed(move || nb.folder_editor_color.get() == color);
             let tint = nb_ctx::folder_color_adaptive(color);
@@ -1836,7 +2047,7 @@ pub(super) fn render_folder_editor_dialog(
             })
             .flex_1()
             .min_w(px(0.0))
-            .h(px(swatch_h))
+            .min_h(px(swatch_h))
             .px(px(swatch_px))
             .rounded(px(R::SM))
             .bg(move || if sel.get() { P::surface() } else { P::subtle() })
@@ -1942,225 +2153,264 @@ pub(super) fn render_move_to_folder_overlay(
     close: impl Fn() + Copy + 'static,
 ) -> View {
     let nb = store.notebook;
-    let Some(note) = nb.find_any_note(note_id) else {
+    let Some(initial_note) = nb.find_any_note(note_id).filter(|n| !n.is_trashed()) else {
         nsh_core::element::after_answer(close);
         return view();
     };
-    let current_folder = note.folder_id;
-    let note_title = if note.payload.title.trim().is_empty() {
+    let initial_title = if initial_note.payload.title.trim().is_empty() {
         store.tr("notebookUntitled")
     } else {
-        note.payload.title.clone()
+        initial_note.payload.title.clone()
     };
-    let all_folders = nb.folders.get_untracked();
-    let all_notes = nb.notes.get_untracked();
-    let ordered = collect_ordered_folders(&all_folders);
 
     if vp.is_compact_overlay() || vp.is_touch {
-        let mut rows = vec![
-            SheetRow::action(
-                "nb-mv-unfiled",
-                I::Inbox,
-                store.tr("notebookFolderMoveRemove"),
-                move || {
-                    close();
-                    notebook_api::move_note_to_folder(store, note_id, None);
-                },
-            )
-            .with_selected(current_folder.is_none()),
-        ];
-
-        for (f, depth) in ordered {
-            let fid = f.id;
-            let prefix = if depth == 0 {
-                String::new()
-            } else {
-                format!("{}\u{2514} ", "  ".repeat(depth))
+        return view().absolute().inset_0().child(dynamic(move || {
+            let _ = nb.struct_rev.get();
+            let _ = nb.notes.with(Vec::len);
+            let all_folders = nb.folders.get();
+            let Some(note) = nb.find_any_note(note_id).filter(|n| !n.is_trashed()) else {
+                nsh_core::element::after_answer(close);
+                return view();
             };
-            let cnt =
-                NotebookClientState::folder_note_count_in(&all_folders, &all_notes, fid, true);
-            rows.push(
+            let current_folder = note.folder_id;
+            let note_title = if note.payload.title.trim().is_empty() {
+                store.tr("notebookUntitled")
+            } else {
+                note.payload.title.clone()
+            };
+            let ordered = collect_ordered_folders(&all_folders);
+            let counts = nb.notes.with_untracked(|ns| {
+                NotebookClientState::folder_recursive_counts_in(&all_folders, ns)
+            });
+
+            let mut rows = vec![
                 SheetRow::action(
-                    format!("nb-mv-folder-{fid}"),
-                    I::Folder,
-                    format!("{prefix}{}", f.payload.name),
+                    "nb-mv-unfiled",
+                    I::Inbox,
+                    store.tr("notebookFolderMoveRemove"),
                     move || {
                         close();
-                        notebook_api::move_note_to_folder(store, note_id, Some(fid));
+                        notebook_api::move_note_to_folder(store, note_id, None);
                     },
                 )
-                .with_selected(current_folder == Some(fid))
-                .with_trailing(cnt.to_string()),
-            );
-        }
+                .with_selected(current_folder.is_none()),
+            ];
 
-        let spec = BottomSheetSpec::new("nb-move-folder-sheet")
-            .header(SheetHeader {
-                thumb: None,
-                icon: Some((I::Folder, SheetBadgeTone::Accent)),
-                title: store.tr("notebookFolderMoveTitle"),
-                subtitle: Some(note_title),
-                close_id: Some("nb-move-folder-sheet-close".to_string()),
-                close_label: store.tr("close"),
-            })
-            .group(rows)
-            .group(vec![SheetRow::action(
-                "nb-mv-create-new",
-                I::Plus,
-                store.tr("notebookFolderMoveNewBtn"),
-                move || {
-                    close();
-                    nb_ctx::open_folder_editor_overlay(store, None, None, Some(note_id));
-                },
-            )])
-            .footnote(store.tr("notebookFolderE2eeFootnote"));
+            for (f, depth) in ordered {
+                let fid = f.id;
+                let prefix = if depth == 0 {
+                    String::new()
+                } else {
+                    format!("{}\u{2514} ", "  ".repeat(depth))
+                };
+                let cnt = counts.get(&fid).copied().unwrap_or(0);
+                rows.push(
+                    SheetRow::action(
+                        format!("nb-mv-folder-{fid}"),
+                        I::Folder,
+                        format!("{prefix}{}", f.payload.name),
+                        move || {
+                            if nb.find_folder_untracked(fid).is_none() {
+                                store.show_toast(store.tr("errNotFound"), OpsToastTone::Warning);
+                                return;
+                            }
+                            close();
+                            notebook_api::move_note_to_folder(store, note_id, Some(fid));
+                        },
+                    )
+                    .with_selected(current_folder == Some(fid))
+                    .with_trailing(cnt.to_string()),
+                );
+            }
 
-        let safe_insets = move || {
-            let c = store.viewport_chrome_memo.get();
-            (c.safe_left, c.safe_right, c.safe_bottom)
-        };
-        return oarchat_bottom_sheet_overlay(
-            Some("nb-move-folder-sheet-backdrop"),
-            Some("nb-move-folder-sheet-scrim"),
-            spec,
-            vp,
-            safe_insets,
-            close,
-        );
+            let spec = BottomSheetSpec::new("nb-move-folder-sheet")
+                .header(SheetHeader {
+                    thumb: None,
+                    icon: Some((I::Folder, SheetBadgeTone::Accent)),
+                    title: store.tr("notebookFolderMoveTitle"),
+                    subtitle: Some(note_title),
+                    close_id: Some("nb-move-folder-sheet-close".to_string()),
+                    close_label: store.tr("close"),
+                })
+                .group(rows)
+                .group(vec![SheetRow::action(
+                    "nb-mv-create-new",
+                    I::Plus,
+                    store.tr("notebookFolderMoveNewBtn"),
+                    move || {
+                        close();
+                        nb_ctx::open_folder_editor_overlay(store, None, None, Some(note_id));
+                    },
+                )])
+                .footnote(store.tr("notebookFolderE2eeFootnote"));
+
+            let safe_insets = move || {
+                let c = store.viewport_chrome_memo.get();
+                (c.safe_left, c.safe_right, c.safe_bottom)
+            };
+            oarchat_bottom_sheet_overlay(
+                Some("nb-move-folder-sheet-backdrop"),
+                Some("nb-move-folder-sheet-scrim"),
+                spec,
+                vp,
+                safe_insets,
+                close,
+            )
+        }));
     }
 
-    // Desktop centered compact dialog (when triggered from card context menu / More menu):
+    // Desktop centered compact dialog (reactive to remote folder/note updates):
     let pbg = row_press_wash();
-    let mut list = ui_col(0.0).w_full();
-    let unfiled_active = current_folder.is_none();
-    list = list.child(
-        ui_pressable("nb-mv-unfiled", move || {
-            close();
-            notebook_api::move_note_to_folder(store, note_id, None);
-        })
-        .w_full()
-        .min_h(px(36.0))
-        .px(px(12.0))
-        .bg(if unfiled_active {
-            P::accent_soft()
-        } else {
-            P::transparent()
-        })
-        .hover(move |s| {
-            s.bg(if unfiled_active {
-                P::accent_soft_hover()
-            } else {
-                P::subtle()
+    let reactive_list = dynamic(move || {
+        let _ = nb.struct_rev.get();
+        let _ = nb.notes.with(Vec::len);
+        let all_folders = nb.folders.get();
+        let Some(note) = nb.find_any_note(note_id).filter(|n| !n.is_trashed()) else {
+            nsh_core::element::after_answer(close);
+            return view();
+        };
+        let current_folder = note.folder_id;
+        let ordered = collect_ordered_folders(&all_folders);
+        let counts = nb
+            .notes
+            .with_untracked(|ns| NotebookClientState::folder_recursive_counts_in(&all_folders, ns));
+
+        let mut list = ui_col(0.0).w_full();
+        let unfiled_active = current_folder.is_none();
+        list = list.child(
+            ui_pressable("nb-mv-unfiled", move || {
+                close();
+                notebook_api::move_note_to_folder(store, note_id, None);
             })
-        })
-        .active(move |s| s.opacity(1.0).bg(pbg))
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(8.0))
-        .child(
-            ui_row(8.0)
-                .flex_1()
-                .min_w(px(0.0))
-                .items_center()
-                .child(tide_icon(
-                    I::Inbox,
-                    14.0,
-                    if unfiled_active {
-                        P::accent()
-                    } else {
-                        P::ink3()
-                    },
-                ))
-                .child(
-                    ui_txt(
-                        store.t("notebookFolderMoveRemove"),
-                        13.0,
-                        if unfiled_active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        },
+            .w_full()
+            .min_h(px(36.0))
+            .px(px(12.0))
+            .bg(if unfiled_active {
+                P::accent_soft()
+            } else {
+                P::transparent()
+            })
+            .hover(move |s| {
+                s.bg(if unfiled_active {
+                    P::accent_soft_hover()
+                } else {
+                    P::subtle()
+                })
+            })
+            .active(move |s| s.opacity(1.0).bg(pbg))
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                ui_row(8.0)
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .items_center()
+                    .child(tide_icon(
+                        I::Inbox,
+                        14.0,
                         if unfiled_active {
                             P::accent()
                         } else {
-                            P::ink()
+                            P::ink3()
                         },
-                    )
-                    .truncate(),
-                ),
-        )
-        .child(when(
-            move || unfiled_active,
-            move || tide_icon(I::Check, 14.0, P::accent()),
-        )),
-    );
+                    ))
+                    .child(
+                        ui_txt(
+                            store.t("notebookFolderMoveRemove"),
+                            13.0,
+                            if unfiled_active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            },
+                            if unfiled_active {
+                                P::accent()
+                            } else {
+                                P::ink()
+                            },
+                        )
+                        .truncate(),
+                    ),
+            )
+            .child(when(
+                move || unfiled_active,
+                move || tide_icon(I::Check, 14.0, P::accent()),
+            )),
+        );
 
-    for (f, depth) in ordered {
-        let fid = f.id;
-        let is_cur = current_folder == Some(fid);
-        let fcol = nb_ctx::folder_color_adaptive(f.payload.color);
-        let cnt = NotebookClientState::folder_note_count_in(&all_folders, &all_notes, fid, true);
-        list = list
-            .child(view().w_full().pl(px(12.0)).child(ui_divider()))
-            .child(
-                ui_pressable(&format!("nb-mv-folder-{fid}"), move || {
-                    close();
-                    notebook_api::move_note_to_folder(store, note_id, Some(fid));
-                })
-                .w_full()
-                .min_h(px(36.0))
-                .pl(px(12.0 + (depth as f32) * 16.0))
-                .pr(px(12.0))
-                .bg(if is_cur {
-                    P::accent_soft()
-                } else {
-                    P::transparent()
-                })
-                .hover(move |s| {
-                    s.bg(if is_cur {
-                        P::accent_soft_hover()
-                    } else {
-                        P::subtle()
+        for (f, depth) in ordered {
+            let fid = f.id;
+            let is_cur = current_folder == Some(fid);
+            let fcol = nb_ctx::folder_color_adaptive(f.payload.color);
+            let cnt = counts.get(&fid).copied().unwrap_or(0);
+            list = list
+                .child(view().w_full().pl(px(12.0)).child(ui_divider()))
+                .child(
+                    ui_pressable(&format!("nb-mv-folder-{fid}"), move || {
+                        if nb.find_folder_untracked(fid).is_none() {
+                            store.show_toast(store.tr("errNotFound"), OpsToastTone::Warning);
+                            return;
+                        }
+                        close();
+                        notebook_api::move_note_to_folder(store, note_id, Some(fid));
                     })
-                })
-                .active(move |s| s.opacity(1.0).bg(pbg))
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    ui_row(8.0)
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .items_center()
-                        .child(tide_icon(I::Folder, 14.0, fcol))
-                        .child(
-                            ui_txt(
-                                f.payload.name,
-                                13.0,
-                                if is_cur {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                },
-                                if is_cur { P::accent() } else { P::ink() },
-                            )
-                            .truncate(),
-                        ),
-                )
-                .child(
-                    ui_row(6.0)
-                        .flex_shrink_0()
-                        .items_center()
-                        .child(tm(cnt.to_string(), T::MICRO, P::ink3()).tabular_nums())
-                        .child(when(
-                            move || is_cur,
-                            move || tide_icon(I::Check, 14.0, P::accent()),
-                        )),
-                ),
-            );
-    }
+                    .w_full()
+                    .min_h(px(36.0))
+                    .pl(px(12.0 + (depth as f32) * 16.0))
+                    .pr(px(12.0))
+                    .bg(if is_cur {
+                        P::accent_soft()
+                    } else {
+                        P::transparent()
+                    })
+                    .hover(move |s| {
+                        s.bg(if is_cur {
+                            P::accent_soft_hover()
+                        } else {
+                            P::subtle()
+                        })
+                    })
+                    .active(move |s| s.opacity(1.0).bg(pbg))
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        ui_row(8.0)
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .items_center()
+                            .child(tide_icon(I::Folder, 14.0, fcol))
+                            .child(
+                                ui_txt(
+                                    f.payload.name,
+                                    13.0,
+                                    if is_cur {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    },
+                                    if is_cur { P::accent() } else { P::ink() },
+                                )
+                                .truncate(),
+                            ),
+                    )
+                    .child(
+                        ui_row(6.0)
+                            .flex_shrink_0()
+                            .items_center()
+                            .child(tm(cnt.to_string(), T::MICRO, P::ink3()).tabular_nums())
+                            .child(when(
+                                move || is_cur,
+                                move || tide_icon(I::Check, 14.0, P::accent()),
+                            )),
+                    ),
+                );
+        }
+        list
+    });
 
     let body = ui_col(10.0)
         .w_full()
@@ -2178,7 +2428,7 @@ pub(super) fn render_move_to_folder_overlay(
                         .w_full()
                         .max_h(px(258.0))
                         .bounces(false)
-                        .child(list),
+                        .child(reactive_list),
                 ),
         )
         .child(
@@ -2223,7 +2473,7 @@ pub(super) fn render_move_to_folder_overlay(
         "nb-move-folder-dialog",
         Some((I::Folder, OarChatDialogIconTone::Accent)),
         store.tr("notebookFolderMoveTitle"),
-        Some(tc(note_title, T::CAPTION, P::ink3()).into_element()),
+        Some(tc(initial_title, T::CAPTION, P::ink3()).into_element()),
         420.0,
         vp,
         true,
@@ -2401,6 +2651,7 @@ pub(super) fn render_notebook_image_lightbox(
                 .flex_1()
                 .w_full()
                 .min_h(px(0.0))
+                .overflow_hidden()
                 .px(px(if is_touch { 12.0 } else { 24.0 })),
         )
         .child(
@@ -2450,26 +2701,27 @@ pub(super) fn render_notebook_image_lightbox(
                 let base_w =
                     (vp_now.width - if is_touch { 24.0 } else { 88.0 }).clamp(220.0, 760.0);
                 let base_h = (vp_h - 196.0).clamp(180.0, 520.0);
+                let rot = rot_deg.get();
+                let quarter_turn = rot.rem_euclid(180) == 90;
+                let (frame_w, frame_h) = if quarter_turn {
+                    (base_h, base_w)
+                } else {
+                    (base_w, base_h)
+                };
                 let scale = zoom_pct.get() as f32 / 100.0;
-                let max_w = (base_w * scale).min(vp_now.width.max(220.0));
-                let max_h = (base_h * scale).min((vp_h - 140.0).max(180.0));
                 match uri_opt {
                     Some(uri) => view()
                         .test_id("nb-lb-img-frame")
                         .relative()
-                        .w(px(max_w))
-                        .h(px(max_h))
-                        .rounded(px(R::MD))
-                        .overflow_hidden()
+                        .w(px(frame_w))
+                        .h(px(frame_h))
+                        .scale(scale)
+                        .rotate(deg(rot as f32))
                         .child(
-                            view()
+                            image(ImageSrc::from(uri))
                                 .size_full()
-                                .rotate(move || deg(rot_deg.get() as f32))
-                                .child(
-                                    image(ImageSrc::from(uri))
-                                        .size_full()
-                                        .object_fit(ResizeMode::Contain),
-                                ),
+                                .rounded(px(R::MD))
+                                .object_fit(ResizeMode::Contain),
                         ),
                     None => center_v(view().w(px(200.0)).h(px(160.0))).child(tide_icon(
                         I::Image,

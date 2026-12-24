@@ -190,6 +190,7 @@ pub(super) fn render_mobile_tag_sheet(store: ClientStore, note_id: Uuid) -> View
                 let label = tag.trim_start_matches('#').to_string();
                 chips = chips.child(
                     ui_pressable(&format!("nb-m-tag-suggest-{idx}"), move || {
+                        tag_ref.commit_composition();
                         notebook_api::add_tag_to_note(store, note_id, &add_tag);
                         store.trigger_haptic(Haptic::Selection);
                     })
@@ -427,6 +428,7 @@ pub(crate) fn render_responsive_note_more_overlay(
                     nb.share_selected_scope.set(scope_cur.clone());
                     nb.share_selected_channel_id
                         .set(ch_cur.or_else(|| Some(store.active_channel_id.get_untracked())));
+                    nb.share_send_card.set(true);
                     store.overlay.set(Some(Ov::NotebookShare(note_id)));
                 },
             ));
@@ -1087,6 +1089,7 @@ pub(super) fn render_mobile_context_sheet(
                             nb.share_selected_channel_id.set(
                                 ch_cur.or_else(|| Some(store.active_channel_id.get_untracked())),
                             );
+                            nb.share_send_card.set(true);
                             store.overlay.set(Some(Ov::NotebookShare(note_id)));
                         },
                     ));

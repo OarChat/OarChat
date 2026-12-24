@@ -781,8 +781,11 @@ pub fn update_encrypted_folder(
         return false;
     };
     let Some(existing) = nb.find_folder_untracked(folder_id) else {
+        // Folder was deleted remotely while the editor dialog was open (#102).
+        nb.folder_editor_error.set(Some(store.tr("errNotFound")));
         return false;
     };
+    let parent_folder_id = parent_folder_id.filter(|pid| nb.find_folder_untracked(*pid).is_some());
     let valid_parent = nb.folders.with_untracked(|fs| {
         NotebookClientState::can_assign_folder_parent(fs, Some(folder_id), parent_folder_id)
     });

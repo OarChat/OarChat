@@ -28,6 +28,11 @@ pub(super) fn desktop_rail_close_btn(store: ClientStore) -> View {
 
 pub(super) fn render_desktop_notebook_surface(store: ClientStore) -> View {
     let nb = store.notebook;
+    // Ensure any stale mobile folder drill-in ID is cleared when entering the
+    // desktop layout so desktop New Note / Import always follow `scope_filter` (#070).
+    if nb.mobile_active_folder_id.with_untracked(Option::is_some) {
+        nsh_core::element::after_answer(move || nb.mobile_active_folder_id.set(None));
+    }
     let is_three_pane = computed(move || {
         let vp = store.viewport.get();
         let fold = store.fold_geometry.get();
@@ -93,17 +98,103 @@ pub(super) fn render_desktop_notebook_surface(store: ClientStore) -> View {
         .child(dir_drawer_overlay)
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct DesktopDirStats {
+    all: usize,
+    unfiled: usize,
+    private: usize,
+    channel_all: usize,
+    starred: usize,
+    locked: usize,
+    trash: usize,
+    folder_counts: std::collections::HashMap<Uuid, usize>,
+    linked_channels: Vec<(Uuid, String, usize)>,
+    all_tags: Vec<String>,
+}
+
 pub(super) fn render_desktop_directory_pane(store: ClientStore) -> View {
     let nb = store.notebook;
     let dir_hover_gate = new_scroll_hover_gate();
+
+    // Single structural O(F + N) memo for directory counts, folder counts,
+    // linked channels, and tags: subscribes ONLY to `struct_rev`, `notes.len()`,
+    // `folders`, and `store.channels` — never re-scans or clones on keystrokes (#071).
+    let dir_stats_memo = computed(move || {
+        let _rev = nb.struct_rev.get();
+        let _nlen = nb.notes.with(Vec::len);
+        let chs = store.channels.get();
+        nb.folders.with(|fs| {
+            nb.notes.with_untracked(|notes| {
+                let mut all = 0usize;
+                let mut unfiled = 0usize;
+                let mut private = 0usize;
+                let mut channel_all = 0usize;
+                let mut starred = 0usize;
+                let mut locked = 0usize;
+                let mut trash = 0usize;
+                let mut ch_counts: std::collections::HashMap<Uuid, usize> =
+                    std::collections::HashMap::new();
+                let mut tags_set = std::collections::BTreeSet::new();
+
+                for n in notes {
+                    if n.is_trashed() {
+                        trash += 1;
+                        continue;
+                    }
+                    all += 1;
+                    if n.folder_id.is_none() {
+                        unfiled += 1;
+                    }
+                    if n.scope == "private" {
+                        private += 1;
+                    } else if n.scope == "channel" {
+                        channel_all += 1;
+                        if let Some(cid) = n.channel_id {
+                            *ch_counts.entry(cid).or_insert(0) += 1;
+                        }
+                    }
+                    if n.is_starred {
+                        starred += 1;
+                    }
+                    if n.is_locked {
+                        locked += 1;
+                    }
+                    for t in &n.payload.tags {
+                        tags_set.insert(t.clone());
+                    }
+                }
+                let folder_counts = NotebookClientState::folder_recursive_counts_in(fs, notes);
+                let linked_channels = chs
+                    .iter()
+                    .filter(|c| c.kind != "dm")
+                    .filter_map(|c| {
+                        let cnt = ch_counts.get(&c.id).copied().unwrap_or(0);
+                        (cnt > 0).then(|| (c.id, c.name.clone(), cnt))
+                    })
+                    .collect();
+                DesktopDirStats {
+                    all,
+                    unfiled,
+                    private,
+                    channel_all,
+                    starred,
+                    locked,
+                    trash,
+                    folder_counts,
+                    linked_channels,
+                    all_tags: tags_set.into_iter().collect(),
+                }
+            })
+        })
+    });
 
     let dir_row = move |id: &'static str,
                         ic: I,
                         lbl_key: &'static str,
                         target: NotebookScopeFilter,
-                        count_fn: fn(&[DecryptedNotebookNote]) -> usize| {
+                        count_fn: fn(&DesktopDirStats) -> usize| {
         let touch = store.viewport.get_untracked().is_touch;
-        let row_h = if touch { 40.0 } else { 32.0 };
+        let row_h = if touch { 44.0 } else { 32.0 };
         let active = computed(move || {
             nb.scope_filter.get() == target && nb.tag_filter.with(Option::is_none)
         });
@@ -126,7 +217,8 @@ pub(super) fn render_desktop_directory_pane(store: ClientStore) -> View {
             },
         );
         let btn = ui_pressable(id, move || {
-            notebook_api::flush_markdown_source_if_active(store, nb.active_note_id.get_untracked());
+            notebook_api::flush_markdown_source_if_active(store, None);
+            nb.mobile_active_folder_id.set(None);
             nb.scope_filter.set(target);
             nb.tag_filter.set(None);
             nb.desktop_dir_drawer_open.set(false);
@@ -159,7 +251,7 @@ pub(super) fn render_desktop_directory_pane(store: ClientStore) -> View {
         .items_center()
         .justify_between();
 
-        let cnt_txt = move || nb.notes.with(|all| count_fn(all)).to_string();
+        let cnt_txt = move || dir_stats_memo.with(count_fn).to_string();
         let label_el = view().flex_1().min_w(px(0.0)).child(dynamic(move || {
             let a = active.get() as usize;
             ui_txt(
@@ -196,11 +288,7 @@ pub(super) fn render_desktop_directory_pane(store: ClientStore) -> View {
             I::Inbox,
             "notebookScopeUnfiled",
             NotebookScopeFilter::Unfiled,
-            |all| {
-                all.iter()
-                    .filter(|n| !n.is_trashed() && n.folder_id.is_none())
-                    .count()
-            },
+            |s| s.unfiled,
         );
         let drop_hl = when(
             move || nb.drag_hover_folder.get() == Some(None),
@@ -253,7 +341,7 @@ pub(super) fn render_desktop_directory_pane(store: ClientStore) -> View {
             I::BookOpen,
             "notebookScopeAll",
             NotebookScopeFilter::All,
-            |all| all.iter().filter(|n| !n.is_trashed()).count(),
+            |s| s.all,
         ))
         .child(unfiled_row)
         .child(dir_row(
@@ -261,70 +349,40 @@ pub(super) fn render_desktop_directory_pane(store: ClientStore) -> View {
             I::Lock,
             "notebookScopePrivate",
             NotebookScopeFilter::Private,
-            |all| {
-                all.iter()
-                    .filter(|n| !n.is_trashed() && n.scope == "private")
-                    .count()
-            },
+            |s| s.private,
         ))
         .child(dir_row(
             "nb-scope-channel",
             I::Users,
             "notebookScopeChannel",
             NotebookScopeFilter::ChannelAll,
-            |all| {
-                all.iter()
-                    .filter(|n| !n.is_trashed() && n.scope == "channel")
-                    .count()
-            },
+            |s| s.channel_all,
         ))
         .child(dir_row(
             "nb-scope-starred",
             I::Star,
             "notebookScopeStarred",
             NotebookScopeFilter::Starred,
-            |all| {
-                all.iter()
-                    .filter(|n| !n.is_trashed() && n.is_starred)
-                    .count()
-            },
+            |s| s.starred,
         ))
         .child(dir_row(
             "nb-scope-locked",
             I::KeyRound,
             "notebookScopeLocked",
             NotebookScopeFilter::Locked,
-            |all| {
-                all.iter()
-                    .filter(|n| !n.is_trashed() && n.is_locked)
-                    .count()
-            },
+            |s| s.locked,
         ))
         .child(dir_row(
             "nb-scope-trash",
             I::Trash,
             "notebookScopeTrash",
             NotebookScopeFilter::Trash,
-            |all| all.iter().filter(|n| n.is_trashed()).count(),
+            |s| s.trash,
         ));
 
-    let folders_section = render_desktop_folders_section(store, dir_hover_gate);
+    let folders_section = render_desktop_folders_section(store, dir_hover_gate, dir_stats_memo);
 
-    let linked_channels_memo = computed(move || {
-        let chs = store.channels.get();
-        nb.notes.with(|notes| {
-            chs.iter()
-                .filter(|c| c.kind != "dm")
-                .filter_map(|c| {
-                    let cnt = notes
-                        .iter()
-                        .filter(|n| !n.is_trashed() && n.channel_id == Some(c.id))
-                        .count();
-                    (cnt > 0).then(|| (c.id, c.name.clone(), cnt))
-                })
-                .collect::<Vec<(Uuid, String, usize)>>()
-        })
-    });
+    let linked_channels_memo = computed(move || dir_stats_memo.with(|s| s.linked_channels.clone()));
     let channels_section = dynamic(move || {
         let linked = linked_channels_memo.get();
         if linked.is_empty() {
@@ -340,7 +398,7 @@ pub(super) fn render_desktop_directory_pane(store: ClientStore) -> View {
                     P::ink3(),
                 )));
         let touch = store.viewport.get_untracked().is_touch;
-        let row_h = if touch { 40.0 } else { 32.0 };
+        let row_h = if touch { 44.0 } else { 32.0 };
         for (cid, cname, cnt) in linked {
             let active = computed(move || {
                 nb.scope_filter.get() == NotebookScopeFilter::Channel(cid)
@@ -349,10 +407,8 @@ pub(super) fn render_desktop_directory_pane(store: ClientStore) -> View {
             let hov = signal(false);
             let row_uid = Uuid::new_v4();
             let row = ui_pressable(&format!("nb-dir-ch-{cid}"), move || {
-                notebook_api::flush_markdown_source_if_active(
-                    store,
-                    nb.active_note_id.get_untracked(),
-                );
+                notebook_api::flush_markdown_source_if_active(store, None);
+                nb.mobile_active_folder_id.set(None);
                 nb.scope_filter.set(NotebookScopeFilter::Channel(cid));
                 nb.tag_filter.set(None);
                 nb.desktop_dir_drawer_open.set(false);
@@ -425,17 +481,7 @@ pub(super) fn render_desktop_directory_pane(store: ClientStore) -> View {
         col
     });
 
-    let all_tags_memo = computed(move || {
-        let mut tags = std::collections::BTreeSet::new();
-        nb.notes.with(|all| {
-            for n in all.iter().filter(|n| !n.is_trashed()) {
-                for t in &n.payload.tags {
-                    tags.insert(t.clone());
-                }
-            }
-        });
-        tags.into_iter().collect::<Vec<String>>()
-    });
+    let all_tags_memo = computed(move || dir_stats_memo.with(|s| s.all_tags.clone()));
     let tags_section = dynamic(move || {
         let tags = all_tags_memo.get();
         if tags.is_empty() {
@@ -461,10 +507,8 @@ pub(super) fn render_desktop_directory_pane(store: ClientStore) -> View {
                 let t_lbl = tag.clone();
                 wrap.child(
                     ui_pressable(&format!("nb-tag-{tag}"), move || {
-                        notebook_api::flush_markdown_source_if_active(
-                            store,
-                            nb.active_note_id.get_untracked(),
-                        );
+                        notebook_api::flush_markdown_source_if_active(store, None);
+                        nb.mobile_active_folder_id.set(None);
                         let next =
                             if nb.tag_filter.get_untracked().as_deref() == Some(t_click.as_str()) {
                                 None
@@ -645,12 +689,14 @@ pub(super) fn render_desktop_directory_pane(store: ClientStore) -> View {
 pub(super) fn render_desktop_folders_section(
     store: ClientStore,
     dir_hover_gate: StreamHoverGate,
+    dir_stats_memo: Memo<DesktopDirStats>,
 ) -> View {
     let nb = store.notebook;
+    let touch_hdr = store.viewport.get_untracked().is_touch;
     let header = ui_row(6.0)
         .w_full()
         .pl(px(10.0))
-        .pr(px(4.0))
+        .pr(px(if touch_hdr { 2.0 } else { 4.0 }))
         .pb(px(4.0))
         .items_center()
         .justify_between()
@@ -661,8 +707,8 @@ pub(super) fn render_desktop_folders_section(
                     nb.desktop_dir_drawer_open.set(false);
                     nb_ctx::open_folder_editor_overlay(store, None, None, None);
                 })
-                .w(px(22.0))
-                .h(px(22.0))
+                .w(px(if touch_hdr { 44.0 } else { 22.0 }))
+                .h(px(if touch_hdr { 44.0 } else { 22.0 }))
                 .rounded(px(R::XS))
                 .cursor(Cursor::Pointer)
                 .bg(P::transparent())
@@ -670,19 +716,24 @@ pub(super) fn render_desktop_folders_section(
                 .active(|s| s.opacity(0.80))
                 .tooltip(oarchat_tooltip(store.tr("notebookFolderCreateTitle"))),
             )
-            .child(tide_icon(I::Plus, 13.0, P::ink3())),
+            .child(tide_icon(
+                I::Plus,
+                if touch_hdr { 16.0 } else { 13.0 },
+                P::ink3(),
+            )),
         );
 
     let tree_body = dynamic(move || {
         let all_folders = nb.folders.get();
         let expanded = nb.expanded_folder_ids.get();
+        let touch = store.viewport.get_untracked().is_touch;
         if all_folders.is_empty() {
             return ui_pressable("nb-dir-empty-folder-btn", move || {
                 nb.desktop_dir_drawer_open.set(false);
                 nb_ctx::open_folder_editor_overlay(store, None, None, None);
             })
             .w_full()
-            .h(px(32.0))
+            .h(px(if touch { 44.0 } else { 32.0 }))
             .px(px(10.0))
             .rounded(px(8.5))
             .border_1()
@@ -698,8 +749,7 @@ pub(super) fn render_desktop_folders_section(
         }
         let flat = NotebookClientState::visible_folders_with_depth(&all_folders, &expanded);
 
-        let touch = store.viewport.get_untracked().is_touch;
-        let row_h = if touch { 40.0 } else { 32.0 };
+        let row_h = if touch { 44.0 } else { 32.0 };
         let mut col = ui_col(2.0).w_full();
         for (folder, depth, has_children) in flat {
             let fid = folder.id;
@@ -750,8 +800,8 @@ pub(super) fn render_desktop_folders_section(
                         nb.toggle_folder_expanded(fid);
                     })
                     .flex_shrink_0()
-                    .w(px(16.0))
-                    .h(px(22.0))
+                    .w(px(if touch { 44.0 } else { 16.0 }))
+                    .h(px(if touch { 44.0 } else { 22.0 }))
                     .rounded(px(4.0))
                     .cursor(Cursor::Pointer)
                     .hover(|s| s.bg(P::well())),
@@ -762,7 +812,7 @@ pub(super) fn render_desktop_folders_section(
                     } else {
                         I::ChevronRight
                     },
-                    11.0,
+                    if touch { 14.0 } else { 11.0 },
                     P::ink3(),
                 ))
             } else {
@@ -770,57 +820,83 @@ pub(super) fn render_desktop_folders_section(
             };
 
             let count_txt = move || {
-                let fs = nb.folders.get();
-                nb.notes
-                    .with(|ns| NotebookClientState::folder_note_count_in(&fs, ns, fid, true))
+                dir_stats_memo
+                    .with(|s| s.folder_counts.get(&fid).copied().unwrap_or(0))
                     .to_string()
             };
 
-            let show_more = move || hov.get() || nb_ctx::is_folder_ctx_target(nb, fid);
-            let more_btn = view()
-                .test_id(&format!("nb-folder-more-{fid}"))
-                .absolute()
-                .inset_0()
-                .rounded(px(5.0))
-                .cursor(Cursor::Pointer)
-                .items_center()
-                .justify_center()
-                .hover(|s| s.bg(P::well()))
-                .opacity(move || if show_more() { 1.0_f32 } else { 0.0_f32 })
-                .on_press(move |ev: &PressEvent| {
-                    nb.open_context_menu(
-                        NotebookContextTarget::Folder { folder_id: fid },
-                        ev.page_position.x.0,
-                        ev.page_position.y.0 + 6.0,
-                        false,
-                    );
-                })
-                .child(tide_icon(I::MoreHoriz, 13.0, P::ink3()));
-            let trailing_slot = view()
-                .relative()
-                .flex_shrink_0()
-                .w(px(24.0))
-                .h(px(22.0))
-                .items_center()
-                .justify_center()
-                .child(
-                    view()
-                        .opacity(move || if show_more() { 0.0_f32 } else { 1.0_f32 })
-                        .pointer_events(PointerEvents::None)
-                        .child(
-                            tm(count_txt, T::MICRO, move || {
-                                [P::ink3(), P::ink2()][active.get() as usize]
+            // Touch tablets have no mouse hover: render an always-visible >=44pt
+            // action button opening the folder actions sheet, plus long-press support (#072).
+            let trailing_slot = if touch {
+                ui_row(4.0)
+                    .flex_shrink_0()
+                    .items_center()
+                    .child(
+                        tm(count_txt, T::MICRO, move || {
+                            [P::ink3(), P::ink2()][active.get() as usize]
+                        })
+                        .tabular_nums(),
+                    )
+                    .child(
+                        view()
+                            .test_id(&format!("nb-folder-more-{fid}"))
+                            .w(px(44.0))
+                            .h(px(44.0))
+                            .rounded(px(R::SM))
+                            .items_center()
+                            .justify_center()
+                            .active(|s| s.bg(P::well()))
+                            .on_press(move |_: &PressEvent| {
+                                store.trigger_haptic(nsh_core::Haptic::Selection);
+                                store.overlay.set(Some(Ov::NotebookFolderActionsSheet(fid)));
                             })
-                            .tabular_nums(),
-                        ),
-                )
-                .child(more_btn);
+                            .child(tide_icon(I::MoreHoriz, 16.0, P::ink3())),
+                    )
+            } else {
+                let show_more = move || hov.get() || nb_ctx::is_folder_ctx_target(nb, fid);
+                let more_btn = view()
+                    .test_id(&format!("nb-folder-more-{fid}"))
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(5.0))
+                    .cursor(Cursor::Pointer)
+                    .items_center()
+                    .justify_center()
+                    .hover(|s| s.bg(P::well()))
+                    .opacity(move || if show_more() { 1.0_f32 } else { 0.0_f32 })
+                    .on_press(move |ev: &PressEvent| {
+                        nb.open_context_menu(
+                            NotebookContextTarget::Folder { folder_id: fid },
+                            ev.page_position.x.0,
+                            ev.page_position.y.0 + 6.0,
+                            false,
+                        );
+                    })
+                    .child(tide_icon(I::MoreHoriz, 13.0, P::ink3()));
+                view()
+                    .relative()
+                    .flex_shrink_0()
+                    .w(px(24.0))
+                    .h(px(22.0))
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        view()
+                            .opacity(move || if show_more() { 0.0_f32 } else { 1.0_f32 })
+                            .pointer_events(PointerEvents::None)
+                            .child(
+                                tm(count_txt, T::MICRO, move || {
+                                    [P::ink3(), P::ink2()][active.get() as usize]
+                                })
+                                .tabular_nums(),
+                            ),
+                    )
+                    .child(more_btn)
+            };
 
-            let row = ui_pressable(&format!("nb-folder-row-{fid}"), move || {
-                notebook_api::flush_markdown_source_if_active(
-                    store,
-                    nb.active_note_id.get_untracked(),
-                );
+            let mut row = ui_pressable(&format!("nb-folder-row-{fid}"), move || {
+                notebook_api::flush_markdown_source_if_active(store, None);
+                nb.mobile_active_folder_id.set(None);
                 nb.scope_filter.set(NotebookScopeFilter::Folder(fid));
                 nb.tag_filter.set(None);
                 if has_children {
@@ -834,7 +910,7 @@ pub(super) fn render_desktop_folders_section(
             .w_full()
             .h(px(row_h))
             .pl(px(indent_l))
-            .pr(px(6.0))
+            .pr(px(if touch { 2.0 } else { 6.0 }))
             .rounded(px(8.5))
             .bg(move || {
                 let ctx_hit = nb_ctx::is_folder_ctx_target(nb, fid);
@@ -863,59 +939,68 @@ pub(super) fn render_desktop_folders_section(
                     ev.page_position.y.0,
                     false,
                 );
-            })
-            .can_drop(CanDrop::new(|val: &DragValue| {
-                val.downcast_ref::<nb_ctx::NotebookNoteDragPayload>()
-                    .is_some()
-            }))
-            .on_drag_over(move |ev: &DragEvent| {
-                if ev
-                    .value
-                    .downcast_ref::<nb_ctx::NotebookNoteDragPayload>()
-                    .is_some()
-                    && nb.drag_hover_folder.get_untracked() != Some(Some(fid))
-                {
-                    nb.drag_hover_folder.set(Some(Some(fid)));
-                }
-            })
-            .on_drag_leave(move |_: &DragEvent| {
-                if nb.drag_hover_folder.get_untracked() == Some(Some(fid)) {
+            });
+            if touch {
+                row = row.on_long_press(move |_: &PressEvent| {
+                    store.trigger_haptic(nsh_core::Haptic::Impact(nsh_core::HapticImpact::Medium));
+                    store.overlay.set(Some(Ov::NotebookFolderActionsSheet(fid)));
+                });
+            }
+            let row = row
+                .can_drop(CanDrop::new(|val: &DragValue| {
+                    val.downcast_ref::<nb_ctx::NotebookNoteDragPayload>()
+                        .is_some()
+                }))
+                .on_drag_over(move |ev: &DragEvent| {
+                    if ev
+                        .value
+                        .downcast_ref::<nb_ctx::NotebookNoteDragPayload>()
+                        .is_some()
+                        && nb.drag_hover_folder.get_untracked() != Some(Some(fid))
+                    {
+                        nb.drag_hover_folder.set(Some(Some(fid)));
+                    }
+                })
+                .on_drag_leave(move |_: &DragEvent| {
+                    if nb.drag_hover_folder.get_untracked() == Some(Some(fid)) {
+                        nb.drag_hover_folder.set(None);
+                    }
+                })
+                .on_drop(move |ev: &DragEvent| {
                     nb.drag_hover_folder.set(None);
-                }
-            })
-            .on_drop(move |ev: &DragEvent| {
-                nb.drag_hover_folder.set(None);
-                nb.dragging_note_id.set(None);
-                if let Some(payload) = ev.value.downcast_ref::<nb_ctx::NotebookNoteDragPayload>() {
-                    notebook_api::move_note_to_folder(store, payload.note_id, Some(fid));
-                }
-            })
-            .active(|s| s.opacity(0.86))
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(4.0))
-            .child(pill)
-            .child(drop_hl)
-            .child(
-                ui_row(5.0)
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .items_center()
-                    .child(chevron)
-                    .child(tide_icon(I::Folder, 14.0, folder_color))
-                    .child(view().flex_1().min_w(px(0.0)).child(dynamic(move || {
-                        let a = active.get() as usize;
-                        ui_txt(
-                            folder_name.clone(),
-                            T::SUBHEAD,
-                            [FontWeight::NORMAL, FontWeight::SEMIBOLD][a],
-                            [P::ink2(), P::ink()][a],
-                        )
-                        .truncate()
-                    }))),
-            )
-            .child(trailing_slot);
+                    nb.dragging_note_id.set(None);
+                    if let Some(payload) =
+                        ev.value.downcast_ref::<nb_ctx::NotebookNoteDragPayload>()
+                    {
+                        notebook_api::move_note_to_folder(store, payload.note_id, Some(fid));
+                    }
+                })
+                .active(|s| s.opacity(0.86))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(4.0))
+                .child(pill)
+                .child(drop_hl)
+                .child(
+                    ui_row(5.0)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .items_center()
+                        .child(chevron)
+                        .child(tide_icon(I::Folder, 14.0, folder_color))
+                        .child(view().flex_1().min_w(px(0.0)).child(dynamic(move || {
+                            let a = active.get() as usize;
+                            ui_txt(
+                                folder_name.clone(),
+                                T::SUBHEAD,
+                                [FontWeight::NORMAL, FontWeight::SEMIBOLD][a],
+                                [P::ink2(), P::ink()][a],
+                            )
+                            .truncate()
+                        }))),
+                )
+                .child(trailing_slot);
             col = col.child(row);
         }
         col
@@ -933,8 +1018,8 @@ pub(super) fn render_desktop_list_pane(store: ClientStore) -> View {
     let nb = store.notebook;
     let list_hover_gate = new_scroll_hover_gate();
     let active_locked_memo = computed(move || {
-        nb.active_note_id
-            .get()
+        let _rev = nb.struct_rev.get();
+        nb.visible_active_note_id()
             .and_then(|id| nb.find_any_note(id))
             .is_some_and(|n| n.is_locked_hidden())
     });
@@ -944,10 +1029,7 @@ pub(super) fn render_desktop_list_pane(store: ClientStore) -> View {
         move || {
             center_v(
                 ui_pressable("nb-search-clear-btn", move || {
-                    notebook_api::flush_markdown_source_if_active(
-                        store,
-                        nb.active_note_id.get_untracked(),
-                    );
+                    notebook_api::flush_markdown_source_if_active(store, None);
                     nb.set_search_query(String::new());
                     nb.sync_active_note_to_filtered();
                 })
@@ -989,10 +1071,7 @@ pub(super) fn render_desktop_list_pane(store: ClientStore) -> View {
                 .text_size(px(12.5))
                 .text_color(P::ink())
                 .on_change(move |next: &str| {
-                    notebook_api::flush_markdown_source_if_active(
-                        store,
-                        nb.active_note_id.get_untracked(),
-                    );
+                    notebook_api::flush_markdown_source_if_active(store, None);
                     nb.set_search_query(next.to_string());
                     nb.sync_active_note_to_filtered();
                 })
@@ -1100,21 +1179,38 @@ pub(super) fn render_desktop_list_pane(store: ClientStore) -> View {
             view().flex_shrink_0().child(new_btn_wrap).child(new_menu)
         });
 
-    let card_snaps_memo = computed(move || {
-        let items = nb.filtered_notes();
-        items
-            .iter()
-            .map(|n| snapshot_note_list_card(store, n))
-            .collect::<Vec<NotebookListCardSnap>>()
+    // Structural list-order memo: ONLY updates when filtered IDs or `struct_rev`
+    // change (never on plain text keystrokes), eliminating full-list cloning and
+    // N-card DOM rebuilds per keystroke (#071).
+    let list_order_memo = computed(move || {
+        let ids = nb.filtered_note_ids();
+        let _rev = nb.struct_rev.get();
+        nb.notes.with_untracked(|all| {
+            let mut by_id: std::collections::HashMap<Uuid, bool> =
+                std::collections::HashMap::with_capacity(all.len());
+            for n in all {
+                by_id.insert(n.id, n.is_pinned);
+            }
+            let mut pinned = Vec::new();
+            let mut recent = Vec::new();
+            for &id in ids.iter() {
+                if let Some(&is_pinned) = by_id.get(&id) {
+                    if is_pinned {
+                        pinned.push(id);
+                    } else {
+                        recent.push(id);
+                    }
+                }
+            }
+            (pinned, recent)
+        })
     });
     let list_body = dynamic(move || {
-        let items = card_snaps_memo.get();
-        if items.is_empty() {
+        let (pinned, recent) = list_order_memo.get();
+        if pinned.is_empty() && recent.is_empty() {
             return render_desktop_list_empty_whisper(store);
         }
-        let pinned: Vec<_> = items.iter().filter(|n| n.is_pinned).cloned().collect();
         let has_pinned = !pinned.is_empty();
-        let recent: Vec<_> = items.iter().filter(|n| !n.is_pinned).cloned().collect();
         let mut col = ui_col(4.0).w_full().px(px(8.0)).py(px(10.0));
         if has_pinned {
             let hdr = store.tr_args(
@@ -1127,10 +1223,11 @@ pub(super) fn render_desktop_list_pane(store: ClientStore) -> View {
                 FontWeight::SEMIBOLD,
                 P::ink3(),
             )));
-            for n in pinned {
-                let k = format!("nb-card-{}", n.id);
-                col =
-                    col.child(render_note_list_card(store, n, false, Some(list_hover_gate)).key(k));
+            for nid in pinned {
+                let k = format!("nb-card-{nid}");
+                col = col.child(
+                    render_note_list_card_reactive(store, nid, false, Some(list_hover_gate)).key(k),
+                );
             }
         }
         if !recent.is_empty() {
@@ -1145,10 +1242,11 @@ pub(super) fn render_desktop_list_pane(store: ClientStore) -> View {
                     .pb(px(4.0))
                     .child(ui_txt(hdr, 11.0, FontWeight::SEMIBOLD, P::ink3())),
             );
-            for n in recent {
-                let k = format!("nb-card-{}", n.id);
-                col =
-                    col.child(render_note_list_card(store, n, false, Some(list_hover_gate)).key(k));
+            for nid in recent {
+                let k = format!("nb-card-{nid}");
+                col = col.child(
+                    render_note_list_card_reactive(store, nid, false, Some(list_hover_gate)).key(k),
+                );
             }
         }
         col
@@ -1213,6 +1311,8 @@ pub(super) fn render_desktop_list_pane(store: ClientStore) -> View {
             } else {
                 crumb_row = crumb_row.child(
                     ui_pressable(&format!("nb-list-crumb-{sid}"), move || {
+                        notebook_api::flush_markdown_source_if_active(store, None);
+                        nb.mobile_active_folder_id.set(None);
                         nb.scope_filter.set(NotebookScopeFilter::Folder(sid));
                         nb.sync_active_note_to_filtered();
                     })
@@ -1225,27 +1325,39 @@ pub(super) fn render_desktop_list_pane(store: ClientStore) -> View {
                 );
             }
         }
+        let touch_banner = store.viewport.get_untracked().is_touch;
         let more_btn = view()
             .test_id("nb-list-folder-more")
             .flex_shrink_0()
-            .w(px(24.0))
-            .h(px(24.0))
+            .w(px(if touch_banner { 44.0 } else { 24.0 }))
+            .h(px(if touch_banner { 44.0 } else { 24.0 }))
             .rounded(px(R::XS))
             .cursor(Cursor::Pointer)
             .items_center()
             .justify_center()
             .hover(|s| s.bg(P::subtle()))
             .on_press(move |ev: &PressEvent| {
-                nb.open_context_menu(
-                    NotebookContextTarget::Folder {
-                        folder_id: cur_folder.id,
-                    },
-                    ev.page_position.x.0,
-                    ev.page_position.y.0 + 6.0,
-                    false,
-                );
+                if touch_banner {
+                    store.trigger_haptic(nsh_core::Haptic::Selection);
+                    store
+                        .overlay
+                        .set(Some(Ov::NotebookFolderActionsSheet(cur_folder.id)));
+                } else {
+                    nb.open_context_menu(
+                        NotebookContextTarget::Folder {
+                            folder_id: cur_folder.id,
+                        },
+                        ev.page_position.x.0,
+                        ev.page_position.y.0 + 6.0,
+                        false,
+                    );
+                }
             })
-            .child(tide_icon(I::MoreHoriz, 13.5, P::ink3()));
+            .child(tide_icon(
+                I::MoreHoriz,
+                if touch_banner { 16.0 } else { 13.5 },
+                P::ink3(),
+            ));
 
         let mut wrap = ui_col(6.0)
             .test_id("nb-list-folder-banner")
@@ -1271,6 +1383,8 @@ pub(super) fn render_desktop_list_pane(store: ClientStore) -> View {
                     let sf_col = nb_ctx::folder_color_adaptive(sf.payload.color);
                     row.child(
                         ui_pressable(&format!("nb-list-sub-{sf_id}"), move || {
+                            notebook_api::flush_markdown_source_if_active(store, None);
+                            nb.mobile_active_folder_id.set(None);
                             nb.ensure_folder_expanded(fid);
                             nb.scope_filter.set(NotebookScopeFilter::Folder(sf_id));
                             nb.sync_active_note_to_filtered();
@@ -1325,6 +1439,33 @@ pub(super) fn render_desktop_list_pane(store: ClientStore) -> View {
         .child(sc)
 }
 
+/// Per-card reactive wrapper: only rebuilds the single edited card when its
+/// own `NotebookListCardSnap` changes (zero full-list cloning or N-card DOM
+/// rebuilds on keystrokes, #071, #081).
+pub(super) fn render_note_list_card_reactive(
+    store: ClientStore,
+    nid: Uuid,
+    is_mobile: bool,
+    hover_gate: Option<StreamHoverGate>,
+) -> View {
+    let nb = store.notebook;
+    let snap_memo = computed(move || {
+        let _rev = nb.struct_rev.get();
+        let _f = nb.folders.with(Vec::len);
+        nb.notes.with(|all| {
+            all.iter()
+                .find(|n| n.id == nid)
+                .map(|n| snapshot_note_list_card(store, n))
+        })
+    });
+    view().w_full().child(dynamic(move || {
+        let Some(snap) = snap_memo.get() else {
+            return view();
+        };
+        render_note_list_card(store, snap, is_mobile, hover_gate)
+    }))
+}
+
 pub(super) fn render_note_list_card(
     store: ClientStore,
     note: NotebookListCardSnap,
@@ -1348,7 +1489,7 @@ pub(super) fn render_note_list_card(
     let mut btn = ui_pressable(&format!("nb-card-{nid}"), move || {
         let prev_id = nb.active_note_id.get_untracked();
         if prev_id != Some(nid) {
-            notebook_api::flush_markdown_source_if_active(store, prev_id);
+            notebook_api::flush_markdown_source_if_active(store, None);
             // Clear stale single-note lock input/error and drag drop targets
             // when switching to a different note (#059, #066).
             nb.single_lock_pw_input.set(String::new());
@@ -1755,12 +1896,12 @@ pub(super) fn run_notebook_empty_action(store: ClientStore, action: NotebookEmpt
     let nb = store.notebook;
     match action {
         NotebookEmptyAction::ClearSearch => {
-            notebook_api::flush_markdown_source_if_active(store, nb.active_note_id.get_untracked());
+            notebook_api::flush_markdown_source_if_active(store, None);
             nb.set_search_query(String::new());
             nb.sync_active_note_to_filtered();
         }
         NotebookEmptyAction::ClearTag => {
-            notebook_api::flush_markdown_source_if_active(store, nb.active_note_id.get_untracked());
+            notebook_api::flush_markdown_source_if_active(store, None);
             nb.tag_filter.set(None);
             nb.sync_active_note_to_filtered();
         }
@@ -1883,6 +2024,23 @@ pub(super) fn render_desktop_editor_pane(store: ClientStore) -> View {
     // or `struct_rev`, preserving input focus, caret, and CJK IME composition
     // with < 0.5ms frame time, while ensuring an empty scope/filter never
     // leaves a stale note from another folder on screen.
+    // Keep `active_note_id` and `md_source_draft` strictly synchronized with
+    // `visible_active_note_id()` whenever filtering/search/unstarring shifts
+    // the visible note, flushing any outgoing dirty Markdown draft first (#001).
+    effect(move || {
+        let vis_id = nb.visible_active_note_id();
+        let cur_id = nb.active_note_id.get_untracked();
+        if vis_id != cur_id {
+            notebook_api::flush_markdown_source_if_active(store, None);
+            batch(|| {
+                nb.active_note_id.set(vis_id);
+                nb.single_lock_pw_input.set(String::new());
+                nb.single_lock_error.set(None);
+                nb.block_drop_target.set(None);
+            });
+            nb.sync_md_source_draft_for_active();
+        }
+    });
     let struct_key = computed(move || {
         (
             nb.visible_active_note_id(),
@@ -1900,6 +2058,14 @@ pub(super) fn render_desktop_editor_pane(store: ClientStore) -> View {
         .bg(P::surface())
         .child(dynamic(move || {
             let (active_id, _mode, _rev) = struct_key.get();
+            // Guard against `dynamic` running before the sync `effect` on the
+            // same reactive tick so `render_markdown_source_canvas` NEVER reads
+            // a stale/empty `md_source_draft` from another note (#001).
+            if nb.active_note_id.get_untracked() != active_id {
+                notebook_api::flush_markdown_source_if_active(store, None);
+                nb.active_note_id.set(active_id);
+                nb.sync_md_source_draft_for_active();
+            }
             let Some(note) = active_id.and_then(|id| {
                 nb.notes
                     .with_untracked(|all| all.iter().find(|n| n.id == id).cloned())
@@ -2040,6 +2206,7 @@ pub(super) fn render_desktop_editor_for_note(
                 nb.share_selected_scope.set(crumb_scope.clone());
                 nb.share_selected_channel_id
                     .set(crumb_ch.or_else(|| Some(store.active_channel_id.get_untracked())));
+                nb.share_send_card.set(true);
                 store.overlay.set(Some(Ov::NotebookShare(nid)));
             })
             .min_w(px(0.0))
@@ -2076,8 +2243,15 @@ pub(super) fn render_desktop_editor_for_note(
             }
             _ => {
                 let rail_w = if flags.is_compact_shell { 0.0 } else { 60.0 };
-                let rp_w = if rp != RP::None && vp.width >= oarchat_ui::K_THREE_PANE_BREAKPOINT {
-                    340.0
+                // Match `desktop_island.rs:331-342` exact docked right-panel widths
+                // starting at `Expanded` (`>= 1024pt`, `!right_panel_as_overlay`) (#074).
+                let rp_w = if rp != RP::None && !flags.right_panel_as_overlay {
+                    match rp {
+                        RP::Pinned => 372.0,
+                        RP::ChannelNotebook => 408.0,
+                        RP::ChannelSettings => 352.0,
+                        _ => 328.0,
+                    }
                 } else {
                     0.0
                 };
@@ -2098,12 +2272,13 @@ pub(super) fn render_desktop_editor_for_note(
             } else {
                 0.0
             };
-            let list_w = if is_book {
-                0.0
-            } else if vp.width < oarchat_ui::K_EXPANDED_SHELL_BREAKPOINT {
-                236.0
-            } else {
-                272.0
+            // Match `render_desktop_list_pane` exact width including `BookVertical` (#074).
+            let list_w = match fold.posture {
+                oarchat_ui::FoldPosture::BookVertical { hinge_left, .. } if hinge_left >= 220.0 => {
+                    (hinge_left - 64.0).clamp(220.0, 320.0)
+                }
+                _ if vp.width < oarchat_ui::K_EXPANDED_SHELL_BREAKPOINT => 236.0,
+                _ => 272.0,
             };
             (host_w - dir_w - list_w - win_extra).max(0.0)
         }
@@ -2332,6 +2507,7 @@ pub(super) fn render_desktop_editor_for_note(
                 nb.share_selected_scope.set(share_scope.clone());
                 nb.share_selected_channel_id
                     .set(share_ch.or_else(|| Some(store.active_channel_id.get_untracked())));
+                nb.share_send_card.set(true);
                 store.overlay.set(Some(Ov::NotebookShare(nid)));
             })
             .flex_shrink_0()

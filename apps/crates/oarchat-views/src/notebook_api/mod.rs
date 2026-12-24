@@ -537,6 +537,11 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
     let prev_folder_ids: std::collections::HashSet<Uuid> = nb
         .folders
         .with_untracked(|all| all.iter().map(|f| f.id).collect());
+    // Snapshot `note_folder_move_gen` before async decryption so completed
+    // `PUT /folder` moves (which do not bump `note.version`) survive full
+    // hydration commits (W4a-F04).
+    let prev_move_gens: std::collections::HashMap<Uuid, u64> =
+        nb.note_folder_move_gen.with(|m| m.clone());
     let idx = nb.search_index.with(|i| i.clone());
     let expected_epoch = idx.bump_epoch();
     let rebuild_seq = idx.next_op_seq();
@@ -713,12 +718,14 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
         if ws_switched || idx.current_epoch() != expected_epoch {
             // If we exited early ONLY because the user switched workspaces while
             // `nb.secrets` is already installed and vault was not yet marked
-            // Unlocked, converge to Unlocked + start auto-lock + hydrate the new
-            // workspace so secrets never strand without auto-lock (W3-F4).
-            if ws_switched && !nb.is_unlocked_untracked() {
+            // Unlocked (and NOT in RecoveryOptional, W4a-F03), converge to
+            // Unlocked + start auto-lock + hydrate the new workspace (W3-F4).
+            if ws_switched
+                && !nb.is_unlocked_untracked()
+                && nb.vault_stage.get_untracked() != NotebookVaultStage::RecoveryOptional
+            {
                 batch(|| {
                     nb.vault_stage.set(NotebookVaultStage::Unlocked);
-                    nb.busy.set(false);
                     nb.error_text.set(None);
                     nb.failed_attempts.set(0);
                 });
@@ -726,8 +733,6 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
                 if store.live_mode.get_untracked() && has_live_session(store) {
                     hydrate_notebook(store);
                 }
-            } else if !ws_switched && nb.busy.get_untracked() && !nb.single_note_unlock_busy.get() {
-                // Keep `busy` accurate only when no newer decrypt owns it.
             }
             return;
         }
@@ -736,9 +741,11 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
         let mut raw_folders = raw_folders;
 
         // Preserve any concurrent active edits, debounced typing, in-flight
-        // creates/saves/shares, offline queues, completed higher-version edits,
-        // newly created notes/folders, and newly unlocked single-locked notes
-        // that occurred while this full decryption ran asynchronously (#010, W3-F5).
+        // creates/saves/shares, offline queues, completed higher-version edits
+        // (including PATCHes that landed on `raw_encrypted_notes` while
+        // `nb.notes` was still empty, W4a-F01), completed folder moves
+        // (W4a-F04), newly created notes/folders, and newly unlocked
+        // single-locked notes (#010, W3-F5).
         let mut dirty_note_ids: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
         nb.save_debounce_gen
             .with(|m| dirty_note_ids.extend(m.keys().copied()));
@@ -770,6 +777,7 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
 
         let live_notes = nb.notes.get_untracked();
         let live_raws = nb.raw_encrypted_notes.with(|r| r.clone());
+        let mut live_merged_ids: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
         for live_n in &live_notes {
             let nid = live_n.id;
             if deleting_notes.contains(&nid) {
@@ -797,6 +805,7 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
                 keep_live_note = true;
             }
             if keep_live_note {
+                live_merged_ids.insert(nid);
                 nb.index_decrypted_note_async(live_n);
                 if let Some(live_r) = live_raws.iter().find(|r| r.id == nid) {
                     if let Some(raw_slot) = raw_notes.iter_mut().find(|r| r.id == nid) {
@@ -806,6 +815,110 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
                     } else {
                         raw_notes.push(live_r.clone());
                     }
+                }
+            }
+        }
+        // W4a-F01: An in-flight PATCH may complete while `nb.notes` is still
+        // empty (right after unlock/hydration start), advancing ONLY
+        // `nb.raw_encrypted_notes`. Merge higher-version `live_raws` entries
+        // so we never regress version/ciphertext and trigger false 409s.
+        let mut redecrypt_newer_raws: Vec<NotebookNoteDto> = Vec::new();
+        for live_r in &live_raws {
+            let nid = live_r.id;
+            if deleting_notes.contains(&nid) || live_merged_ids.contains(&nid) {
+                continue;
+            }
+            if let Some(raw_slot) = raw_notes.iter_mut().find(|r| r.id == nid)
+                && live_r.version > raw_slot.version
+            {
+                let same_ct = live_r.ciphertext_b64 == raw_slot.ciphertext_b64
+                    && live_r.ciphertext_nonce_b64 == raw_slot.ciphertext_nonce_b64;
+                *raw_slot = live_r.clone();
+                if same_ct {
+                    if let Some(slot) = decrypted.iter_mut().find(|n| n.id == nid) {
+                        slot.version = live_r.version;
+                        slot.updated_at = live_r.updated_at;
+                        slot.is_pinned = live_r.is_pinned;
+                        slot.is_starred = live_r.is_starred;
+                        slot.is_locked = live_r.is_locked;
+                        slot.folder_id = live_r.folder_id;
+                        slot.trashed_at = live_r.trashed_at;
+                    }
+                } else {
+                    redecrypt_newer_raws.push(live_r.clone());
+                }
+            }
+        }
+        if !redecrypt_newer_raws.is_empty()
+            && let Some(sec_now) = nb.secrets.with(|s| s.clone())
+        {
+            let redec = run_cpu_task(move || {
+                let mut out = Vec::with_capacity(redecrypt_newer_raws.len());
+                for dto in redecrypt_newer_raws {
+                    if dto.is_locked {
+                        out.push(DecryptedNotebookNote {
+                            id: dto.id,
+                            workspace_id: dto.workspace_id,
+                            owner_id: dto.owner_id,
+                            scope: dto.scope,
+                            channel_id: dto.channel_id,
+                            archived_channel_id: dto.archived_channel_id,
+                            folder_id: dto.folder_id,
+                            is_pinned: dto.is_pinned,
+                            is_starred: dto.is_starred,
+                            is_locked: true,
+                            unlocked_in_session: false,
+                            key_epoch: dto.key_epoch,
+                            version: dto.version,
+                            trashed_at: dto.trashed_at,
+                            created_at: dto.created_at,
+                            updated_at: dto.updated_at,
+                            member_count: dto.member_count,
+                            payload: NotePlaintextPayload::default(),
+                            dek: None,
+                        });
+                    } else if let Ok((payload, dek)) =
+                        notebook_crypto::decrypt_note_payload(&dto, &sec_now, current_uid)
+                    {
+                        out.push(DecryptedNotebookNote {
+                            id: dto.id,
+                            workspace_id: dto.workspace_id,
+                            owner_id: dto.owner_id,
+                            scope: dto.scope,
+                            channel_id: dto.channel_id,
+                            archived_channel_id: dto.archived_channel_id,
+                            folder_id: dto.folder_id,
+                            is_pinned: dto.is_pinned,
+                            is_starred: dto.is_starred,
+                            is_locked: false,
+                            unlocked_in_session: false,
+                            key_epoch: dto.key_epoch,
+                            version: dto.version,
+                            trashed_at: dto.trashed_at,
+                            created_at: dto.created_at,
+                            updated_at: dto.updated_at,
+                            member_count: dto.member_count,
+                            payload,
+                            dek: Some(dek),
+                        });
+                    }
+                }
+                out
+            })
+            .await;
+            if store.session_generation.get_untracked() != sgen
+                || (!ws_id.is_nil() && store.active_workspace_id.get_untracked() != ws_id)
+                || nb.secrets.with(|s| s.is_none())
+                || idx.current_epoch() != expected_epoch
+            {
+                return;
+            }
+            for n in redec {
+                nb.index_decrypted_note_async(&n);
+                if let Some(slot) = decrypted.iter_mut().find(|x| x.id == n.id) {
+                    *slot = n;
+                } else {
+                    decrypted.push(n);
                 }
             }
         }
@@ -831,23 +944,42 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
         let in_flight_moves: std::collections::HashSet<Uuid> = nb
             .in_flight_note_folder_moves
             .with(|m| m.keys().copied().collect());
-        if !pending_moves.is_empty() || !in_flight_moves.is_empty() {
+        let cur_move_gens = nb.note_folder_move_gen.with(|m| m.clone());
+        let has_completed_moves = cur_move_gens
+            .iter()
+            .any(|(nid, g)| prev_move_gens.get(nid) != Some(g));
+        if !pending_moves.is_empty() || !in_flight_moves.is_empty() || has_completed_moves {
             for n in &mut decrypted {
+                let move_gen_changed = cur_move_gens.get(&n.id) != prev_move_gens.get(&n.id);
                 if let Some(&target_fid) = pending_moves.get(&n.id) {
-                    n.folder_id = target_fid;
-                } else if in_flight_moves.contains(&n.id)
-                    && let Some(live_n) = live_notes.iter().find(|x| x.id == n.id)
+                    if n.folder_id != target_fid {
+                        n.folder_id = target_fid;
+                        nb.index_decrypted_note_async(n);
+                    }
+                } else if (in_flight_moves.contains(&n.id) || move_gen_changed)
+                    && let Some(new_fid) = live_notes
+                        .iter()
+                        .find(|x| x.id == n.id)
+                        .map(|x| x.folder_id)
+                        .or_else(|| live_raws.iter().find(|x| x.id == n.id).map(|x| x.folder_id))
+                    && n.folder_id != new_fid
                 {
-                    n.folder_id = live_n.folder_id;
+                    n.folder_id = new_fid;
+                    nb.index_decrypted_note_async(n);
                 }
             }
             for r in &mut raw_notes {
+                let move_gen_changed = cur_move_gens.get(&r.id) != prev_move_gens.get(&r.id);
                 if let Some(&target_fid) = pending_moves.get(&r.id) {
                     r.folder_id = target_fid;
-                } else if in_flight_moves.contains(&r.id)
-                    && let Some(live_n) = live_notes.iter().find(|x| x.id == r.id)
+                } else if (in_flight_moves.contains(&r.id) || move_gen_changed)
+                    && let Some(new_fid) = live_notes
+                        .iter()
+                        .find(|x| x.id == r.id)
+                        .map(|x| x.folder_id)
+                        .or_else(|| live_raws.iter().find(|x| x.id == r.id).map(|x| x.folder_id))
                 {
-                    r.folder_id = live_n.folder_id;
+                    r.folder_id = new_fid;
                 }
             }
         }
@@ -953,9 +1085,13 @@ pub(super) fn decrypt_raw_notes_into_store_async_with_continuation(
             nb.folders.set(decrypted_folders);
             nb.notes.set(decrypted);
             nb.active_note_id.set(next_active);
-            nb.vault_stage.set(NotebookVaultStage::Unlocked);
+            // Never overwrite `RecoveryOptional` (preserve recovery confirmation
+            // screen & prevent leaking unuploaded `pending_recovery_code`, W4a-F03),
+            // and never unconditionally clear `nb.busy` (vault ops own `busy`, W4a-F02).
+            if nb.vault_stage.get_untracked() != NotebookVaultStage::RecoveryOptional {
+                nb.vault_stage.set(NotebookVaultStage::Unlocked);
+            }
             nb.sync_status.set(NotebookSyncStatus::Synced);
-            nb.busy.set(false);
             nb.error_text.set(None);
             nb.failed_attempts.set(0);
             nb.bump_structure();

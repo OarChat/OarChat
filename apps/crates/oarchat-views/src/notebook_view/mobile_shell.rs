@@ -121,7 +121,9 @@ pub(super) fn render_mobile_list_screen(store: ClientStore) -> View {
     );
 
     let scope_counts_memo = computed(move || {
-        nb.notes.with(|all| {
+        let _rev = nb.struct_rev.get();
+        let _nlen = nb.notes.with(Vec::len);
+        nb.notes.with_untracked(|all| {
             let mut counts = (0usize, 0, 0, 0, 0, 0, 0);
             for n in all {
                 if n.is_trashed() {
@@ -149,6 +151,7 @@ pub(super) fn render_mobile_list_screen(store: ClientStore) -> View {
     });
     let scopes = dynamic(move || {
         let cur = nb.scope_filter.get();
+        let has_tag_filter = nb.tag_filter.with(Option::is_some);
         let (all_c, unfiled_c, priv_c, ch_c, star_c, lock_c, trash_c) = scope_counts_memo.get();
         let mut pills = vec![
             (
@@ -199,13 +202,15 @@ pub(super) fn render_mobile_list_screen(store: ClientStore) -> View {
         let row = pills.into_iter().fold(
             ui_row(6.0).px(px(14.0)).py(px(2.0)),
             |r, (id, lbl, cnt, target)| {
-                r.child(nb_filter_chip(id, lbl, cnt, cur == target, vp, move || {
-                    if nb.scope_filter.get_untracked() != target {
+                // Only highlight a scope chip when no tag filter is active, and
+                // allow tapping "All" (or any scope) to clear an active tag filter (#025).
+                let is_active = cur == target && !has_tag_filter;
+                r.child(nb_filter_chip(id, lbl, cnt, is_active, vp, move || {
+                    if nb.scope_filter.get_untracked() != target
+                        || nb.tag_filter.with_untracked(Option::is_some)
+                    {
                         store.trigger_haptic(nsh_core::Haptic::Selection);
-                        notebook_api::flush_markdown_source_if_active(
-                            store,
-                            nb.active_note_id.get_untracked(),
-                        );
+                        notebook_api::flush_markdown_source_if_active(store, None);
                         nb.scope_filter.set(target);
                         nb.tag_filter.set(None);
                         nb.sync_active_note_to_filtered();
@@ -219,6 +224,46 @@ pub(super) fn render_mobile_list_screen(store: ClientStore) -> View {
             .bounces(false)
             .scrollbar(ScrollbarSetting::Hidden)
             .child(row)
+    });
+
+    // Clearable active tag filter bar on mobile so users tapping a tag in read
+    // mode always see why the list is filtered and can dismiss it in one tap (#025).
+    let active_tag_bar = dynamic(move || {
+        let Some(tag) = nb.tag_filter.get() else {
+            return view();
+        };
+        let display = tag.trim_start_matches('#').to_string();
+        view().w_full().px(px(14.0)).child(
+            ui_pressable("nb-m-active-tag-chip", move || {
+                store.trigger_haptic(nsh_core::Haptic::Selection);
+                notebook_api::flush_markdown_source_if_active(store, None);
+                nb.tag_filter.set(None);
+                nb.sync_active_note_to_filtered();
+            })
+            .min_h(px(44.0))
+            .pl(px(12.0))
+            .pr(px(10.0))
+            .py(px(6.0))
+            .rounded(px(R::FULL))
+            .bg(P::accent_soft())
+            .border_1()
+            .border_color(P::accent_border())
+            .active(|s| s.opacity(0.82))
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(tide_icon(I::Hash, 13.0, P::accent()))
+            .child(
+                ui_txt(
+                    display,
+                    T::scaled(13.5, vp.text_scale),
+                    FontWeight::SEMIBOLD,
+                    P::accent(),
+                )
+                .truncate(),
+            )
+            .child(tide_icon(I::Close, 14.0, P::accent())),
+        )
     });
 
     let pbg_sec = row_press_wash();
@@ -271,8 +316,14 @@ pub(super) fn render_mobile_list_screen(store: ClientStore) -> View {
         if !show {
             return view();
         }
+        // Subscribe only to structural changes (never keystrokes) and compute
+        // folder counts in a single O(F + N) pass without cloning `nb.notes` (#081).
+        let _rev = nb.struct_rev.get();
+        let _nlen = nb.notes.with(Vec::len);
         let all_folders = nb.folders.get();
-        let all_notes = nb.notes.get();
+        let folder_counts = nb
+            .notes
+            .with_untracked(|ns| NotebookClientState::folder_recursive_counts_in(&all_folders, ns));
         let mut roots: Vec<_> = all_folders
             .iter()
             .filter(|f| f.parent_folder_id.is_none())
@@ -381,8 +432,7 @@ pub(super) fn render_mobile_list_screen(store: ClientStore) -> View {
                     .iter()
                     .filter(|c| c.parent_folder_id == Some(fid))
                     .count();
-                let rec_cnt =
-                    NotebookClientState::folder_note_count_in(&all_folders, &all_notes, fid, true);
+                let rec_cnt = folder_counts.get(&fid).copied().unwrap_or(0);
                 let fcol = nb_ctx::folder_color_adaptive(f.payload.color);
                 let mut text_col = ui_col(2.0).flex_1().min_w(px(0.0)).child(
                     tm(f.payload.name, 15.0, P::ink())
@@ -464,23 +514,21 @@ pub(super) fn render_mobile_list_screen(store: ClientStore) -> View {
             .child(inset)
     });
 
-    let mobile_cards_memo = computed(move || {
-        let items = nb.filtered_notes();
-        items
-            .iter()
-            .map(|n| snapshot_note_list_card(store, n))
-            .collect::<Vec<NotebookListCardSnap>>()
+    // Structural note-ID memo + per-card reactive rendering so underlying mobile
+    // nav-stack pages never clone `nb.notes` or rebuild all cards per keystroke (#081).
+    let mobile_card_ids_memo = computed(move || {
+        let _rev = nb.struct_rev.get();
+        nb.filtered_note_ids()
     });
     let cards = dynamic(move || {
-        let items = mobile_cards_memo.get();
-        if items.is_empty() {
+        let ids = mobile_card_ids_memo.get();
+        if ids.is_empty() {
             return render_notebook_empty_canvas(store, true);
         }
-        items
-            .into_iter()
-            .fold(ui_col(8.0).w_full().px(px(14.0)).pb(px(28.0)), |c, n| {
-                let k = format!("nb-m-card-{}", n.id);
-                c.child(render_note_list_card(store, n, true, None).key(k))
+        ids.iter()
+            .fold(ui_col(8.0).w_full().px(px(14.0)).pb(px(28.0)), |c, &nid| {
+                let k = format!("nb-m-card-{nid}");
+                c.child(render_note_list_card_reactive(store, nid, true, None).key(k))
             })
     });
 
@@ -501,6 +549,7 @@ pub(super) fn render_mobile_list_screen(store: ClientStore) -> View {
                         .w_full()
                         .child(search)
                         .child(scopes)
+                        .child(active_tag_bar)
                         .child(sec_banner)
                         .child(folders_card)
                         .child(cards),
@@ -555,8 +604,12 @@ pub(super) fn render_mobile_folders_screen(store: ClientStore) -> View {
     );
 
     let body = dynamic(move || {
+        let _rev = nb.struct_rev.get();
+        let _nlen = nb.notes.with(Vec::len);
         let all_folders = nb.folders.get();
-        let all_notes = nb.notes.get();
+        let folder_counts = nb
+            .notes
+            .with_untracked(|ns| NotebookClientState::folder_recursive_counts_in(&all_folders, ns));
         let flat = NotebookClientState::ordered_folders_with_depth(&all_folders);
 
         if flat.is_empty() {
@@ -623,8 +676,7 @@ pub(super) fn render_mobile_folders_screen(store: ClientStore) -> View {
             }
             let fid = f.id;
             let fcol = nb_ctx::folder_color_adaptive(f.payload.color);
-            let rec_cnt =
-                NotebookClientState::folder_note_count_in(&all_folders, &all_notes, fid, true);
+            let rec_cnt = folder_counts.get(&fid).copied().unwrap_or(0);
 
             let open_row = ui_pressable(&format!("nb-m-tree-folder-{fid}"), move || {
                 store.trigger_haptic(nsh_core::Haptic::Selection);
@@ -800,20 +852,22 @@ pub(super) fn render_mobile_folder_screen(store: ClientStore, folder_id: Uuid) -
     );
 
     let body = dynamic(move || {
+        let _rev = nb.struct_rev.get();
+        let _nlen = nb.notes.with(Vec::len);
         let all_folders = nb.folders.get();
-        let all_notes = nb.notes.get();
+        let (folder_counts, direct_note_ids) = nb.notes.with_untracked(|all_notes| {
+            let counts = NotebookClientState::folder_recursive_counts_in(&all_folders, all_notes);
+            let mut direct: Vec<(Uuid, bool, chrono::DateTime<chrono::Utc>)> = all_notes
+                .iter()
+                .filter(|n| !n.is_trashed() && n.folder_id == Some(folder_id))
+                .map(|n| (n.id, n.is_pinned, n.updated_at))
+                .collect();
+            direct.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+            let ids: Vec<Uuid> = direct.into_iter().map(|(id, _, _)| id).collect();
+            (counts, ids)
+        });
         let path = NotebookClientState::folder_path_in(&all_folders, folder_id);
         let subfolders = nb.folder_children(Some(folder_id), true);
-        let mut direct_notes: Vec<_> = all_notes
-            .iter()
-            .filter(|n| !n.is_trashed() && n.folder_id == Some(folder_id))
-            .cloned()
-            .collect();
-        direct_notes.sort_by(|a, b| {
-            b.is_pinned
-                .cmp(&a.is_pinned)
-                .then_with(|| b.updated_at.cmp(&a.updated_at))
-        });
 
         let mut col = ui_col(12.0).w_full().px(px(14.0)).pt(px(12.0)).pb(px(32.0));
 
@@ -892,8 +946,7 @@ pub(super) fn render_mobile_folder_screen(store: ClientStore, folder_id: Uuid) -
                 }
                 let sfid = sf.id;
                 let fcol = nb_ctx::folder_color_adaptive(sf.payload.color);
-                let cnt =
-                    NotebookClientState::folder_note_count_in(&all_folders, &all_notes, sfid, true);
+                let cnt = folder_counts.get(&sfid).copied().unwrap_or(0);
                 sub_card = sub_card.child(
                     ui_pressable(&format!("nb-m-sub-row-{sfid}"), move || {
                         store.trigger_haptic(nsh_core::Haptic::Selection);
@@ -960,7 +1013,7 @@ pub(super) fn render_mobile_folder_screen(store: ClientStore, folder_id: Uuid) -
             );
         }
 
-        if direct_notes.is_empty() {
+        if direct_note_ids.is_empty() {
             if subfolders.is_empty() {
                 col = col.child(
                     center_v(view().w_full().px(px(16.0)).py(px(48.0))).child(
@@ -1019,15 +1072,15 @@ pub(super) fn render_mobile_folder_screen(store: ClientStore, folder_id: Uuid) -
             let mut notes_col = ui_col(8.0).w_full().child(view().px(px(2.0)).child(tm(
                 store.tr_args(
                     "notebookFolderDirectNotes",
-                    &[("count", &direct_notes.len().to_string())],
+                    &[("count", &direct_note_ids.len().to_string())],
                 ),
                 12.5,
                 P::ink3(),
             )));
-            for n in direct_notes {
-                let snap = snapshot_note_list_card(store, &n);
-                let k = format!("nb-mf-card-{}", snap.id);
-                notes_col = notes_col.child(render_note_list_card(store, snap, true, None).key(k));
+            for nid in direct_note_ids {
+                let k = format!("nb-mf-card-{nid}");
+                notes_col =
+                    notes_col.child(render_note_list_card_reactive(store, nid, true, None).key(k));
             }
             col = col.child(notes_col);
         }
@@ -1063,8 +1116,11 @@ pub(super) fn render_mobile_reorder_screen(store: ClientStore) -> View {
     view().size_full().flex_col().child(dynamic(move || {
         let (active_id, _rev) = struct_key.get();
         let Some(note) = active_id.and_then(|id| {
-            nb.notes
-                .with_untracked(|all| all.iter().find(|n| n.id == id).cloned())
+            nb.notes.with_untracked(|all| {
+                all.iter()
+                    .find(|n| n.id == id && !n.is_trashed() && !n.is_locked_hidden())
+                    .cloned()
+            })
         }) else {
             nsh_core::element::after_answer(move || {
                 nb.mobile_reordering.set(false);
@@ -1130,8 +1186,11 @@ pub(super) fn render_mobile_detail_screen(store: ClientStore) -> View {
     view().size_full().flex_col().child(dynamic(move || {
         let (active_id, editing_flag, cur_mode, _rev) = struct_key.get();
         let Some(note) = active_id.and_then(|id| {
-            nb.notes
-                .with_untracked(|all| all.iter().find(|n| n.id == id).cloned())
+            nb.notes.with_untracked(|all| {
+                all.iter()
+                    .find(|n| n.id == id && !n.is_trashed() && !n.is_locked_hidden())
+                    .cloned()
+            })
         }) else {
             nsh_core::element::after_answer(move || {
                 nb.mobile_detail_open.set(false);
@@ -1175,7 +1234,12 @@ pub(super) fn render_mobile_detail_screen(store: ClientStore) -> View {
                 ui_pressable("nb-m-edit-toggle", move || {
                     store.trigger_haptic(nsh_core::Haptic::Selection);
                     let next = !nb.mobile_editing.get_untracked();
-                    if !next {
+                    if next {
+                        // Refresh MarkdownSource draft from latest `note.payload`
+                        // before re-entering edit mode so read-mode todo toggles
+                        // or remote updates are never rolled back (#082).
+                        nb.sync_md_source_draft_for_active();
+                    } else {
                         notebook_api::flush_markdown_source_if_active(store, Some(nid));
                     }
                     nb.mobile_editing.set(next);
@@ -1231,6 +1295,7 @@ pub(super) fn render_mobile_detail_screen(store: ClientStore) -> View {
                             let snip = store.tr(snippet_key);
                             notebook_api::append_markdown_source_snippet(store, nid, &snip);
                         })
+                        .min_w(px(44.0))
                         .min_h(px(44.0))
                         .px(px(12.0))
                         .rounded(px(R::SM))

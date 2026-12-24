@@ -2993,6 +2993,8 @@
   "notebookSecurityRecoveryRegenShort": "重新生成",
   "notebookSecurityRecoverySetSub": "已生成 · 仅在生成时展示一次",
   "notebookSecurityRecoveryUnsetSub": "未生成（不强制）· 可随时在此生成备用",
+  "notebookSecurityRegenConfirmBody": "原有恢复码将立即失效。生成后请务必妥善保存新的恢复码，关闭后将无法再次查看。",
+  "notebookSecurityRegenConfirmTitle": "重新生成恢复码？",
   "notebookSecuritySectionAccess": "密码与解锁",
   "notebookSecurityServerHiddenList": "标题、正文、待办、标签、图片原图/缩略图/文件名及你的笔记本密码",
   "notebookSecurityServerHiddenTitle": "服务器看不到",

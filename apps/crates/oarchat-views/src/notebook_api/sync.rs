@@ -657,15 +657,16 @@ fn hydrate_notebook_inner(store: ClientStore, force_full: bool) {
                         || !active_in_flight_folders.is_empty()
                         || !active_in_flight_folder_deletes.is_empty();
                     if has_local_overrides {
-                        // Load disk-cached encrypted DTOs too (in-RAM raw vectors are empty
-                        // right after restart or workspace switch!).
-                        let disk_notes = crate::local_cache::load_notebook_notes_async(
+                        // Load folders first, then notes, so any concurrent PATCH
+                        // converging into local_cache during folder load is reflected
+                        // in `disk_notes` (W4a-F01).
+                        let disk_folders = crate::local_cache::load_notebook_folders_async(
                             ws_id,
                             uid,
                             base_url.clone(),
                         )
                         .await;
-                        let disk_folders = crate::local_cache::load_notebook_folders_async(
+                        let disk_notes = crate::local_cache::load_notebook_notes_async(
                             ws_id,
                             uid,
                             base_url.clone(),
@@ -674,13 +675,21 @@ fn hydrate_notebook_inner(store: ClientStore, force_full: bool) {
                         if !is_still_current() {
                             return;
                         }
+                        // Re-read persisted queue after async disk loads so PATCHes
+                        // that converged while loading are no longer treated as
+                        // pending stale saves (W4a-F01).
+                        let fresh_queue = uid
+                            .map(|u| load_persisted_notebook_offline_queue(u, &base_url, ws_id))
+                            .unwrap_or_default();
                         let mut local_raw_notes = disk_notes;
                         nb.raw_encrypted_notes.with(|ram| {
                             for n in ram {
                                 if let Some(slot) =
                                     local_raw_notes.iter_mut().find(|x| x.id == n.id)
                                 {
-                                    *slot = n.clone();
+                                    if n.version >= slot.version {
+                                        *slot = n.clone();
+                                    }
                                 } else {
                                     local_raw_notes.push(n.clone());
                                 }
@@ -692,7 +701,9 @@ fn hydrate_notebook_inner(store: ClientStore, force_full: bool) {
                                 if let Some(slot) =
                                     local_raw_folders.iter_mut().find(|x| x.id == f.id)
                                 {
-                                    *slot = f.clone();
+                                    if f.version >= slot.version {
+                                        *slot = f.clone();
+                                    }
                                 } else {
                                     local_raw_folders.push(f.clone());
                                 }
@@ -701,14 +712,21 @@ fn hydrate_notebook_inner(store: ClientStore, force_full: bool) {
 
                         // ALWAYS preserve local unsynced/dirty note DTOs (even when server
                         // version is newer!) so unlocking triggers PATCH -> 409 -> Conflict Copy
-                        // instead of silently overwriting local offline/active edits (#4, #011).
-                        let mut preserve_note_ids = queue.pending_note_saves.clone();
-                        preserve_note_ids.extend(queue.pending_note_creates.iter().copied());
+                        // instead of silently overwriting local offline/active edits (#4, #011),
+                        // while never downgrading version when ciphertext is identical (W4a-F01).
+                        let mut preserve_note_ids = fresh_queue.pending_note_saves.clone();
+                        preserve_note_ids.extend(fresh_queue.pending_note_creates.iter().copied());
                         preserve_note_ids.extend(active_dirty_notes.iter().copied());
                         for pid in &preserve_note_ids {
                             if let Some(local_dto) = local_raw_notes.iter().find(|n| n.id == *pid) {
                                 if let Some(slot) = server_notes.iter_mut().find(|n| n.id == *pid) {
-                                    *slot = local_dto.clone();
+                                    if !(local_dto.version < slot.version
+                                        && local_dto.ciphertext_b64 == slot.ciphertext_b64
+                                        && local_dto.ciphertext_nonce_b64
+                                            == slot.ciphertext_nonce_b64)
+                                    {
+                                        *slot = local_dto.clone();
+                                    }
                                 } else {
                                     server_notes.push(local_dto.clone());
                                 }
@@ -797,6 +815,11 @@ fn hydrate_notebook_inner(store: ClientStore, force_full: bool) {
         nb.raw_encrypted_folders.replace(fetched_folders.clone());
         nb.hydrated_workspace.replace(Some(ws_id));
 
+        // Do NOT auto-decrypt and override `RecoveryOptional` while the user is
+        // still on the one-time recovery code confirmation screen (W4a-F03).
+        if nb.vault_stage.get_untracked() == NotebookVaultStage::RecoveryOptional {
+            return;
+        }
         if let Some(sec) = nb.secrets.with(|s| s.clone()) {
             // Pass `continuation_cursor` + `hgen` so page 51+ continuation starts
             // ONLY after pages 1..=50 commit and aborts on any re-hydration (#011, W2b-11).
@@ -4527,6 +4550,10 @@ pub fn toggle_note_pin(store: ClientStore, note_id: Uuid) {
 
 pub fn toggle_note_star(store: ClientStore, note_id: Uuid) {
     let nb = store.notebook;
+    // Flush dirty Markdown source BEFORE mutating `is_starred` and re-sync
+    // `active_note_id` / `md_source_draft` afterward so unstarring in Starred
+    // view never leaves a stale source draft on the next visible note (#001).
+    flush_markdown_source_if_active(store, Some(note_id));
     nb.notes.update(|all| {
         if let Some(n) = all.iter_mut().find(|n| n.id == note_id && !n.is_trashed()) {
             n.is_starred = !n.is_starred;
@@ -4534,6 +4561,7 @@ pub fn toggle_note_star(store: ClientStore, note_id: Uuid) {
         }
     });
     nb.bump_structure();
+    nb.sync_active_note_to_filtered();
     schedule_note_save(store, note_id);
 }
 

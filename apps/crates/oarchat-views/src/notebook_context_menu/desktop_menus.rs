@@ -475,6 +475,7 @@ pub(crate) fn render_desktop_tag_picker_popover(
                 let tag_toggle = tag.clone();
                 let display = tag.trim_start_matches('#').to_string();
                 let mut row = ui_pressable(&format!("nb-tag-opt-{idx}"), move || {
+                    iref.commit_composition();
                     notebook_api::toggle_tag_on_note(store, note_id, &tag_toggle);
                 })
                 .w_full()
@@ -733,6 +734,7 @@ pub(super) fn build_desktop_note_more_spec(
                 nb.share_selected_scope.set(scope_cur.clone());
                 nb.share_selected_channel_id
                     .set(ch_cur.or_else(|| Some(store.active_channel_id.get_untracked())));
+                nb.share_send_card.set(true);
                 store.overlay.set(Some(Ov::NotebookShare(note_id)));
             },
         ));
@@ -783,6 +785,7 @@ pub(super) fn build_desktop_note_more_spec(
                 store.tr("notebookActionImportMd"),
                 move || {
                     close();
+                    store.notebook.mobile_active_folder_id.set(None);
                     notebook_api::pick_and_import_markdown_file(store);
                 },
             ),
@@ -860,6 +863,7 @@ pub(super) fn build_desktop_new_note_spec(
                 store.tr("notebookTemplateBlank"),
                 move || {
                     close();
+                    store.notebook.mobile_active_folder_id.set(None);
                     notebook_api::create_encrypted_note(store, "blank");
                 },
             ),
@@ -869,6 +873,7 @@ pub(super) fn build_desktop_new_note_spec(
                 store.tr("notebookTemplateMeeting"),
                 move || {
                     close();
+                    store.notebook.mobile_active_folder_id.set(None);
                     notebook_api::create_encrypted_note(store, "meeting");
                 },
             ),
@@ -878,6 +883,7 @@ pub(super) fn build_desktop_new_note_spec(
                 store.tr("notebookTemplateSecret"),
                 move || {
                     close();
+                    store.notebook.mobile_active_folder_id.set(None);
                     notebook_api::create_encrypted_note(store, "secret");
                 },
             ),
@@ -888,6 +894,7 @@ pub(super) fn build_desktop_new_note_spec(
             store.tr("notebookActionImportMd"),
             move || {
                 close();
+                store.notebook.mobile_active_folder_id.set(None);
                 notebook_api::pick_and_import_markdown_file(store);
             },
         )]))
@@ -1445,6 +1452,7 @@ pub(crate) fn build_desktop_context_spec(
                             nb.share_selected_channel_id.set(
                                 ch_cur.or_else(|| Some(store.active_channel_id.get_untracked())),
                             );
+                            nb.share_send_card.set(true);
                             store.overlay.set(Some(Ov::NotebookShare(nid)));
                         },
                     ));

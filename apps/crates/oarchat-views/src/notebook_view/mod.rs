@@ -414,6 +414,13 @@ pub fn notebook_pane_view(store: ClientStore) -> View {
         };
         flags.is_compact_shell || pane_width < oarchat_ui::K_FOLDABLE_DUAL_PANE_BREAKPOINT
     });
+    // Clear stale mobile folder drill-in ID whenever transitioning from compact
+    // mobile layout back to desktop layout (W4a-F05, #070).
+    effect(move || {
+        if !is_compact.get() {
+            store.notebook.mobile_active_folder_id.set(None);
+        }
+    });
 
     view()
         .test_id("notebook-pane-root")

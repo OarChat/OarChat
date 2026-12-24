@@ -12,9 +12,35 @@ pub(super) fn nb_password_field(
     has_err: Signal<Option<String>>,
     on_submit: impl Fn() + 'static,
 ) -> View {
+    nb_password_field_with_ref(
+        id,
+        eye_id,
+        store,
+        val,
+        ph,
+        vp,
+        auto_focus,
+        has_err,
+        element_ref(),
+        on_submit,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn nb_password_field_with_ref(
+    id: &str,
+    eye_id: &str,
+    store: ClientStore,
+    val: Signal<String>,
+    ph: &str,
+    vp: oarchat_ui::ViewportProfile,
+    auto_focus: bool,
+    has_err: Signal<Option<String>>,
+    iref: ElementRef,
+    on_submit: impl Fn() + 'static,
+) -> View {
     let vis = signal(false);
     let composing = signal(false);
-    let iref = element_ref();
     let touch = vp.is_touch;
     let fh = if touch { 46.0 } else { 40.0 };
     let fr = if touch { 11.0 } else { R::MD };
@@ -370,8 +396,14 @@ pub(super) fn render_setup_password_card(store: ClientStore) -> View {
                 let pw = nb.pw_input.get_untracked();
                 let pw2 = nb.pw_confirm_input.get_untracked();
                 if pw != pw2 {
-                    nb.error_text
-                        .set(Some(store.tr("notebookPasswordMismatch")));
+                    // When `pw2` is non-empty, `pw_mismatch_hint` is already
+                    // shown live right below `pw2_field`; only write
+                    // `nb.error_text` when `pw2` is empty so two identical
+                    // error lines never stack (W4a-F11).
+                    if pw2.is_empty() {
+                        nb.error_text
+                            .set(Some(store.tr("notebookPasswordMismatch")));
+                    }
                     return;
                 }
                 if nb.pw_ack.get_untracked()
@@ -386,7 +418,7 @@ pub(super) fn render_setup_password_card(store: ClientStore) -> View {
     let pw_mismatch_hint = when(
         move || {
             let pw2 = nb.pw_confirm_input.get();
-            !pw2.is_empty() && nb.pw_input.get() != pw2
+            !pw2.is_empty() && nb.pw_input.get() != pw2 && nb.error_text.with(Option::is_none)
         },
         move || {
             ui_row(5.0)

@@ -79,6 +79,18 @@ pub(super) fn render_single_note_lock_gate(
     let nb = store.notebook;
     let vp = store.viewport.get_untracked();
     let nid = note.id;
+    // Clear stale single-note password/error whenever the lock gate switches
+    // from one locked note to another via any entry point (W4a-F09).
+    if nb
+        .single_lock_gate_note_id
+        .replace(Some(nid))
+        .is_some_and(|prev| prev != nid)
+    {
+        nsh_core::element::after_answer(move || {
+            nb.single_lock_pw_input.set(String::new());
+            nb.single_lock_error.set(None);
+        });
+    }
     let trashed = note.is_trashed();
     let title = if note.payload.title.trim().is_empty() {
         store.tr("notebookLockedBadge")
@@ -98,7 +110,7 @@ pub(super) fn render_single_note_lock_gate(
                     vp,
                     !busy,
                     true,
-                    busy,
+                    false,
                     move || {
                         if !nb.busy.get_untracked() {
                             notebook_api::trigger_biometric_single_note_unlock(store, nid);
@@ -148,7 +160,7 @@ pub(super) fn render_single_note_lock_gate(
                 vp,
                 !busy,
                 false,
-                busy,
+                false,
                 move || {
                     if !nb.busy.get_untracked() {
                         notebook_api::verify_and_unlock_single_note(store, nid);
@@ -2088,8 +2100,9 @@ pub(super) fn render_note_block_inner(
                 .child(
                     ui_row(8.0)
                         .w_full()
-                        .h(px(32.0))
+                        .min_h(px(if is_mobile { 48.0 } else { 32.0 }))
                         .px(px(12.0))
+                        .py(px(if is_mobile { 2.0 } else { 0.0 }))
                         .bg(P::sheet_bg())
                         .border_b_1()
                         .border_color(P::line())

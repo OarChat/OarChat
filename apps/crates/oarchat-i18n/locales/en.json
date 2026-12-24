@@ -2993,6 +2993,8 @@
   "notebookSecurityRecoveryRegenShort": "Regenerate",
   "notebookSecurityRecoverySetSub": "Configured · Shown once when generated",
   "notebookSecurityRecoveryUnsetSub": "Not configured (optional) · Generate one anytime",
+  "notebookSecurityRegenConfirmBody": "Your existing recovery code will be invalidated immediately. Make sure you save the new code right after generating it.",
+  "notebookSecurityRegenConfirmTitle": "Replace Recovery Code?",
   "notebookSecuritySectionAccess": "Access & Lock",
   "notebookSecurityServerHiddenList": "Titles, body, todos, tags, image originals/thumbnails/filenames, and your Notebook Password",
   "notebookSecurityServerHiddenTitle": "Server CANNOT see",

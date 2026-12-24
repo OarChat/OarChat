@@ -88,6 +88,7 @@ fn finish_vault_unlock_transition(
     // in RAM without an active auto-lock timer (W3-F4).
     batch(|| {
         nb.vault_stage.set(NotebookVaultStage::Unlocked);
+        nb.busy.set(false);
         nb.error_text.set(None);
         nb.failed_attempts.set(0);
     });

@@ -77,6 +77,11 @@ pub fn channel_notebook_panel(store: ClientStore) -> View {
                 if !visible_under_scope {
                     nb.scope_filter.set(NotebookScopeFilter::All);
                 }
+                if nb.active_note_id.get_untracked() != Some(n.id) {
+                    nb.single_lock_pw_input.set(String::new());
+                    nb.single_lock_error.set(None);
+                    nb.block_drop_target.set(None);
+                }
                 nb.active_note_id.set(Some(n.id));
                 nb.sync_md_source_draft_for_active();
                 nb.mobile_detail_open.set(true);
@@ -337,7 +342,7 @@ pub fn channel_notebook_panel(store: ClientStore) -> View {
                             vp,
                             !busy,
                             true,
-                            busy,
+                            false,
                             move || {
                                 if !nb.busy.get_untracked() {
                                     notebook_api::trigger_biometric_vault_unlock(store);
@@ -387,7 +392,7 @@ pub fn channel_notebook_panel(store: ClientStore) -> View {
                             vp,
                             !busy,
                             true,
-                            busy,
+                            false,
                             move || {
                                 if !nb.busy.get_untracked() {
                                     notebook_api::submit_vault_unlock_password(store);
@@ -831,7 +836,13 @@ pub(super) fn render_notebook_card_view(
             store.trigger_haptic(nsh_core::Haptic::Selection);
         }
         let cur_ch = store.active_channel_id.get_untracked();
+        let prev_preview = nb.panel_preview_note.get_untracked();
         batch(|| {
+            if prev_preview.map(|(_, pid)| pid) != Some(nid) {
+                nb.single_lock_pw_input.set(String::new());
+                nb.single_lock_error.set(None);
+                nb.block_drop_target.set(None);
+            }
             nb.panel_preview_note.set(Some((cur_ch, nid)));
             nb.panel_editing.set(false);
         });
