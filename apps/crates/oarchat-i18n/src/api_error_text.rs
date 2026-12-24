@@ -105,6 +105,7 @@ pub fn api_error_text(locale: Locale, code: &str, fallback_message: Option<&str>
             "untrusted_redirect" => ("已拦截不安全的跨源重定向地址", "Blocked an unsafe redirect URL."),
             "download_empty" => ("下载的文件内容为空或不可用", "Downloaded file content is empty or unavailable."),
             "download_failed" => ("文件下载失败，请稍后重试", "Failed to download file. Please try again."),
+            "web_file_too_large" => ("该文件体积过大，浏览器无法直接缓冲处理，请使用桌面端或直链下载", "This file is too large for in-browser handling; use the desktop app or direct download."),
             "export_in_progress" => ("当前已有正在进行的工作区导出任务，请等待完成后再试", "A workspace export is already in progress. Please wait for it to finish."),
             "export_too_large" => ("导出内容超过 512 MB 单包流式上限，请缩小时间范围或分批导出", "Export payload exceeded the 512 MB streaming archive ceiling. Narrow the date range or split the export."),
             "export_remind_cooldown" => ("每 24 小时仅可提醒一次未授权成员", "Consent reminders can only be sent once every 24 hours."),

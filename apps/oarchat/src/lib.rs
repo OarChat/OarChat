@@ -190,10 +190,15 @@ fn platform_window_attributes() -> nsh_core::desktop::WindowAttributes {
             px(oarchat_ui::K_DESKTOP_MIN_WINDOW_HEIGHT),
         )));
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "windows",
+        all(target_os = "linux", not(target_env = "ohos"))
+    ))]
     {
-        // macOS HIG: closing the main window hides it into the Dock & menu bar
-        // while keeping WebSocket, notifications, and live unread badges active.
+        // macOS HIG hides the main window on close; Windows/Linux persist boot state in
+        // `on_close_press` before explicitly closing so root `on_last_window_closed` can
+        // finish any staged desktop update cleanly.
         attrs.close_on_press = Some(false);
     }
     attrs
@@ -519,7 +524,7 @@ fn build_desktop_status_menu(
     snap: &DesktopTraySnapshot,
     include_quit: bool,
 ) -> Vec<nsh_core::element::desktop::MenuItem> {
-    use nsh_core::element::desktop::{MenuItem as MI, quit};
+    use nsh_core::element::desktop::MenuItem as MI;
 
     let authed = snap.authenticated;
     let status_header = if !authed {
@@ -624,7 +629,10 @@ fn build_desktop_status_menu(
     );
     if include_quit {
         items.push(MI::separator());
-        items.push(MI::new(store.tr("trayQuitApp")).on_select(quit));
+        items.push(
+            MI::new(store.tr("trayQuitApp"))
+                .on_select(oarchat_views::desktop_updater::finish_staged_and_quit),
+        );
     }
     items
 }
@@ -731,10 +739,12 @@ fn handle_deep_link(store: ClientStore, parsed: Link) -> bool {
             server_origin,
         } => {
             let switched = apply_origin(store, server_origin);
-            store.join_invite_code_input.set(code.clone());
             if store.auth_stage.get() == AuthStage::Authenticated {
+                store.close_overlay();
+                store.join_invite_code_input.set(code);
                 store.overlay.set(Some(AO::JoinWorkspace));
             } else {
+                store.join_invite_code_input.set(code.clone());
                 store.auth_status_banner.set(Some(
                     store.tr_args("nshAuthInviteRecognized", &[("code", &code)]),
                 ));
@@ -746,8 +756,47 @@ fn handle_deep_link(store: ClientStore, parsed: Link) -> bool {
             server_origin,
         } => {
             let switched = apply_origin(store, server_origin);
-            store.verify_code_input.set(token);
-            store.overlay.set(Some(AO::VerifyEmail));
+            if store.email_verify_busy.get_untracked() {
+                return switched;
+            }
+            let stage = store.auth_stage.get_untracked();
+            let is_signed_in = stage == AuthStage::Authenticated;
+            let is_long_link = oarchat_views::auth::is_long_recovery_link_token(&token);
+            if is_signed_in || is_long_link || !store.live_mode.get_untracked() {
+                store.close_overlay();
+                batch(|| {
+                    store.pending_email_verify_refresh.set(false);
+                    store.reopen_change_password_after_verify.set(false);
+                    store.email_verify_feedback.set(None);
+                    store.verify_code_input.set(token);
+                    store.overlay.set(Some(AO::VerifyEmail));
+                });
+            } else if stage == AuthStage::Restoring {
+                // Cold-start session restore is still in flight: do not clobber `Restoring`
+                // into `SignIn`; queue the short OTP so either restore completion or subsequent
+                // sign-in opens the VerifyEmail dialog seamlessly.
+                batch(|| {
+                    store
+                        .auth_status_banner
+                        .set(Some(store.tr("nshVerifySignInRequired")));
+                    store.auth_status_banner_is_error.set(false);
+                    store.set_pending_post_auth_action(Some(PendingPostAuthAction::VerifyEmail {
+                        token,
+                    }));
+                });
+            } else {
+                store.close_overlay();
+                batch(|| {
+                    store
+                        .auth_status_banner
+                        .set(Some(store.tr("nshVerifySignInRequired")));
+                    store.auth_status_banner_is_error.set(false);
+                    store.set_pending_post_auth_action(Some(PendingPostAuthAction::VerifyEmail {
+                        token,
+                    }));
+                    store.auth_stage.set(AuthStage::SignIn);
+                });
+            }
             switched
         }
         Link::ResetPassword {
@@ -755,8 +804,34 @@ fn handle_deep_link(store: ClientStore, parsed: Link) -> bool {
             server_origin,
         } => {
             let switched = apply_origin(store, server_origin);
-            store.auth_reset_token.set(token);
-            store.overlay.set(Some(AO::ForgotPassword));
+            if store.forgot_reset_busy.get_untracked() || store.forgot_reset_sending.get_untracked()
+            {
+                return switched;
+            }
+            if store.auth_stage.get_untracked() == AuthStage::Authenticated {
+                store.close_overlay();
+                store.open_settings_section_direct(SettingsSection::Account);
+                store.show_toast(
+                    store.tr("nshResetPwSignedInHint"),
+                    oarchat_theme::OpsToastTone::Info,
+                );
+                return switched;
+            }
+            store.close_overlay();
+            batch(|| {
+                store
+                    .forgot_reset_req_seq
+                    .set(store.forgot_reset_req_seq.get_untracked().wrapping_add(1));
+                store.forgot_reset_feedback.set(None);
+                store.forgot_reset_go_register.set(false);
+                store.password_new_input.set(String::new());
+                store.forgot_reset_confirm_pw.set(String::new());
+                store.forgot_reset_show_pw.set(false);
+                store.forgot_reset_show_confirm.set(false);
+                store.forgot_reset_step.set(2);
+                store.auth_reset_token.set(token);
+                store.overlay.set(Some(AO::ForgotPassword));
+            });
             switched
         }
         Link::OAuthCallback {
@@ -925,6 +1000,22 @@ fn wire_live_runtime(
                     store.desktop_window_focused.set(false);
                     close_win.hide();
                 }
+            });
+        }
+        #[cfg(any(
+            target_os = "windows",
+            all(target_os = "linux", not(target_env = "ohos"))
+        ))]
+        {
+            // Persist boot snapshot before closing the window; `QuitMode::Explicit` and
+            // `on_last_window_closed(finish_staged_and_quit)` are registered on the root
+            // `OarChatRoot` owner so they survive the window's content owner teardown.
+            let close_win = main_win.clone();
+            main_win.on_close_press(move |_reason| {
+                if store.auth_stage.get_untracked() == AuthStage::Authenticated {
+                    store.persist_boot_snapshot();
+                }
+                close_win.close();
             });
         }
         let focus_cb_win = main_win.clone();
@@ -1463,7 +1554,7 @@ fn desktop_caption_buttons(b: ChromeBrightness, maximized: bool) -> View {
             P::lightbox_ink(),
             P::lightbox_chrome_hover(),
         ),
-        ChromeBrightness::Auto => (P::ink2(), P::ink(), P::subtle()),
+        ChromeBrightness::Auto => (P::ink2(), P::ink(), P::well()),
     };
     let close_hfg = AdaptiveColor::new(white(), white());
     let max_glyph = if maximized {
@@ -1906,6 +1997,27 @@ fn native(registry: &mut Registry) {
 
 #[component]
 pub fn OarChatRoot() -> impl IntoElement {
+    // Register quit & last-window-closed hooks on the root component Owner (OUTSIDE
+    // `window().content(...)`), because closing the main window disposes the window
+    // content's child Owner BEFORE `Core::flush_windows()` fires `last_window_closed()`.
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "windows",
+        all(target_os = "linux", not(target_env = "ohos"))
+    ))]
+    {
+        oarchat_views::desktop_updater::register_root_quit_hooks();
+    }
+    #[cfg(any(
+        target_os = "windows",
+        all(target_os = "linux", not(target_env = "ohos"))
+    ))]
+    {
+        nsh_core::element::desktop::set_quit_mode(nsh_core::desktop::QuitMode::Explicit);
+        nsh_core::element::desktop::on_last_window_closed(
+            oarchat_views::desktop_updater::finish_staged_and_quit,
+        );
+    }
     st!(nsh_core::element::desktop::window(); id("main"), attributes(platform_window_attributes()),
         content(|| oarchat_root_with_scenario(read_screenshot_scenario().as_deref())))
 }
@@ -6876,15 +6988,34 @@ mod tests {
                 "auth screen must hide the light/dark theme toggle button"
             );
 
-            // 2. Desktop workspace & Settings: caption buttons stay mounted and Settings ESC pill
-            //    sits cleanly below the 32pt title bar band.
+            // 2. Desktop workspace & Settings: caption buttons sit cleanly inside the 32pt
+            //    `desktop-window-titlebar` above the rounded floating island (zero corner slice),
+            //    and Settings ESC pill sits cleanly below the 32pt title bar band.
             let mut dcfg = EngineConfig::new(windowed_root::<DesktopAppFixture>());
             dcfg.viewport = Size::new(Points(1280.0), Points(800.0));
             let mut dapp = Headless::start(dcfg).expect("start DesktopAppFixture");
             dapp.wait_for("id:windows-caption-buttons")
                 .expect("self-drawn caption buttons must mount on Desktop Workspace");
-            dapp.wait_for("id:channel-header-win-caption-spacer")
-                .expect("channel header must reserve 138x32 clearance for caption buttons");
+            dapp.wait_for("id:desktop-window-titlebar")
+                .expect("Windows/Linux desktop workspace must render seamless 32pt top titlebar");
+            let d_cap = dapp
+                .screen()
+                .layout("id:windows-caption-buttons")
+                .unwrap()
+                .expect("desktop caption buttons bounds")
+                .bounds;
+            let d_isl = dapp
+                .screen()
+                .layout("id:desktop-floating-island")
+                .unwrap()
+                .expect("desktop floating island bounds")
+                .bounds;
+            assert!(
+                d_isl.origin.y.0 >= d_cap.origin.y.0 + d_cap.size.height.0 - 0.5,
+                "rounded floating island ({:?}) must start cleanly below 32pt Windows caption buttons ({:?})",
+                d_isl,
+                d_cap
+            );
             dapp.press("id:rail-open-settings")
                 .expect("open desktop settings");
             dapp.wait_for("id:settings-window-titlebar")
@@ -7568,7 +7699,9 @@ mod tests {
     ))]
     #[test]
     fn desktop_updater_sidebar_card_rail_dialog_settings_and_cmdk_end_to_end() {
-        use oarchat_views::{DesktopUpdateChannel, DesktopUpdateInfo, DesktopUpdateState};
+        use oarchat_views::{
+            DesktopUpdateChannel, DesktopUpdateInfo, DesktopUpdateState, InstallBlockedReason,
+        };
 
         #[component]
         fn DesktopUpdaterFixture() -> impl IntoElement {
@@ -7585,12 +7718,18 @@ mod tests {
                 parsed_notes: None,
                 url: "https://github.com/OarChat/OarChat/releases/tag/v1.1.0".to_string(),
                 can_install: true,
+                blocked_reason: InstallBlockedReason::None,
                 is_signed: true,
                 is_delta: true,
                 download_size: Some(4_200_000),
                 platform_label: "macOS arm64".to_string(),
             };
             let info_avail = sample_info.clone();
+            let info_readonly = DesktopUpdateInfo {
+                can_install: false,
+                blocked_reason: InstallBlockedReason::ReadOnlyVolume,
+                ..sample_info.clone()
+            };
             let info_dl = sample_info.clone();
             let info_ready = sample_info.clone();
 
@@ -7613,6 +7752,19 @@ mod tests {
                                     store
                                         .desktop_update_state
                                         .set(DesktopUpdateState::Available(info_avail.clone()));
+                                }),
+                        )
+                        .child(
+                            view()
+                                .test_id("upd-set-readonly")
+                                .role(AccessibilityRole::Button)
+                                .w(px(16.0))
+                                .h(px(16.0))
+                                .on_press(move |_: &()| {
+                                    store.desktop_update_sidebar_dismissed.set(false);
+                                    store
+                                        .desktop_update_state
+                                        .set(DesktopUpdateState::Available(info_readonly.clone()));
                                 }),
                         )
                         .child(
@@ -7765,22 +7917,14 @@ mod tests {
             .expect("open update dialog from rail");
         app.wait_for("id:dialog-desktop-update")
             .expect("centered update dialog mounted");
-        app.wait_for("id:updater-badge-source")
-            .expect("GitHub Releases badge shown");
+        app.wait_for("id:updater-meta-strip")
+            .expect("clean metadata strip shown");
         app.wait_for("id:updater-badge-signed")
             .expect("Ed25519 verified badge shown");
         app.wait_for("id:updater-badge-size")
             .expect("zstd delta size badge shown");
-
-        // Toggle auto-download checkbox: saves quietly with zero toast.
-        app.press("id:desktop-update-auto-checkbox")
-            .expect("toggle auto-download off");
-        assert!(
-            app.screen()
-                .texts()
-                .iter()
-                .any(|t| t.contains("upd-meta:auto=false|ch=Stable|skipped=None|toast="))
-        );
+        app.wait_for("id:desktop-update-dialog-ready")
+            .expect("emerald ready banner shown");
 
         // Click "Install on quit": closes dialog and displays centered toast.
         app.press("id:desktop-update-secondary-btn")
@@ -7840,11 +7984,19 @@ mod tests {
         app.press("id:cmd-open-about-updates")
             .expect("jump straight to Settings -> About");
 
-        // 5. Settings -> About renders Software Updates card + nav dot + channel switcher.
+        // 5. Settings -> About renders Software Updates card + nav dot + auto switch + channel switcher.
         app.wait_for("id:about-software-updates-card")
             .expect("Software Updates card rendered in Settings -> About");
         app.wait_for("id:settings-about-update-dot")
             .expect("Settings nav dot shown for ready update");
+        app.press("id:about-update-auto-switch")
+            .expect("toggle auto-download off in Settings");
+        assert!(
+            app.screen()
+                .texts()
+                .iter()
+                .any(|t| t.contains("upd-meta:auto=false|ch=Stable|"))
+        );
         app.wait_for("id:about-update-channel-beta")
             .expect("Beta channel option rendered when declared");
         app.press("id:about-update-channel-beta")
@@ -7855,6 +8007,18 @@ mod tests {
                 .iter()
                 .any(|t| t.contains(&format!("ch={:?}", DesktopUpdateChannel::Beta)))
         );
+
+        // 5b. ReadOnlyVolume surfaces amber explanation banner inside Settings card & dialog.
+        app.press("id:upd-set-readonly")
+            .expect("set read-only volume state");
+        app.wait_for("id:about-update-blocked-banner")
+            .expect("read-only amber notice rendered in Settings card");
+        app.press("id:about-update-notes-btn")
+            .expect("open release dialog from Settings");
+        app.wait_for("id:desktop-update-dialog-blocked")
+            .expect("read-only amber notice rendered in release dialog");
+        app.press("id:desktop-update-secondary-btn")
+            .expect("close read-only release dialog");
 
         // 6. Failed state shows GitHub fallback & Retry buttons cleanly in Settings.
         app.press("id:upd-set-failed").expect("set failed state");
@@ -7869,31 +8033,49 @@ mod tests {
     ))]
     #[test]
     fn desktop_updater_chrome_does_not_leak_onto_mobile_shell() {
-        use oarchat_views::{DesktopUpdateInfo, DesktopUpdateState};
+        use oarchat_views::{DesktopUpdateInfo, DesktopUpdateState, InstallBlockedReason};
 
         #[component]
         fn MobileUpdaterCheckFixture() -> impl IntoElement {
             let store = ClientStore::init_with_fixture(Some("mobile_light"));
+            let win = window();
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: if win.width.0 > 0.0 {
+                    win.width.0
+                } else {
+                    390.0
+                },
+                is_touch: true,
+                text_scale: nsh_core::prelude::font_scale(),
+                reduce_motion: nsh_core::prelude::reduce_motion(),
+                chrome: Default::default(),
+            });
             store
                 .desktop_update_state
                 .set(DesktopUpdateState::ReadyToRestart(DesktopUpdateInfo {
                     version: "1.1.0".to_string(),
                     current_version: "1.0.0".to_string(),
-                    notes: None,
+                    notes: Some("- Mobile performance polish".to_string()),
                     parsed_notes: None,
                     url: "https://github.com/OarChat/OarChat/releases".to_string(),
                     can_install: true,
+                    blocked_reason: InstallBlockedReason::None,
                     is_signed: true,
                     is_delta: false,
-                    download_size: None,
-                    platform_label: "macOS arm64".to_string(),
+                    download_size: Some(28_400_000),
+                    platform_label: "Android".to_string(),
                 }));
             store.open_settings_section_direct(oarchat_views::SettingsSection::About);
-            mobile_hub_shell(store)
+            view()
+                .size_full()
+                .relative()
+                .child(mobile_hub_shell(store))
+                .child(active_overlay_layer(store))
         }
 
         let mut cfg = EngineConfig::new(windowed_root::<MobileUpdaterCheckFixture>());
         cfg.environment.os = nsh_core::platform::Os::Ios;
+        cfg.environment.reduce_motion = true;
         cfg.viewport = Size::new(Points(390.0), Points(844.0));
         let mut app = Headless::start(cfg).expect("start mobile updater check fixture");
         app.wait_for("id:about-version-row")
@@ -7911,6 +8093,90 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        // Touch-native mobile software updates card renders with >= 44pt targets.
+        app.wait_for("id:mobile-software-updates-card")
+            .expect("mobile software updates card rendered");
+        let card_box = app
+            .screen()
+            .layout("id:mobile-software-updates-card")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        assert!(card_box.size.width.0 <= 390.0);
+        app.wait_for("id:mobile-update-primary-btn")
+            .expect("mobile full-width primary CTA rendered");
+        let pri_box = app
+            .screen()
+            .layout("id:mobile-update-primary-btn")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        assert!(
+            pri_box.size.height.0 >= 44.0 - 0.5,
+            "mobile primary CTA must meet >= 44pt touch target, got {}",
+            pri_box.size.height.0
+        );
+        // Tapping the mobile hero row opens the compact release notes dialog with >= 44pt buttons.
+        app.settle();
+        app.press("id:mobile-update-status-row")
+            .expect("open compact update dialog from mobile row");
+        app.wait_for("id:dialog-desktop-update")
+            .expect("compact update dialog opened on mobile");
+        let dlg_box = app
+            .screen()
+            .layout("id:dialog-desktop-update")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        assert!(dlg_box.size.width.0 <= 390.0);
+        app.wait_for("id:desktop-update-primary-btn")
+            .expect("mobile dialog primary button");
+        let dlg_pri = app
+            .screen()
+            .layout("id:desktop-update-primary-btn")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        assert!(
+            dlg_pri.size.height.0 >= 44.0 - 0.5,
+            "mobile dialog primary CTA must meet >= 44pt touch target, got {}",
+            dlg_pri.size.height.0
+        );
+        app.press("id:desktop-update-secondary-btn")
+            .expect("dismiss mobile update dialog");
+
+        // Verify compact 320px @ 130% text scale renders cleanly without horizontal overflow.
+        let mut narrow_cfg = EngineConfig::new(windowed_root::<MobileUpdaterCheckFixture>());
+        narrow_cfg.environment.os = nsh_core::platform::Os::Android;
+        narrow_cfg.environment.reduce_motion = true;
+        narrow_cfg.environment.font_scale = 1.3;
+        narrow_cfg.viewport = Size::new(Points(320.0), Points(568.0));
+        let mut narrow_app = Headless::start(narrow_cfg).expect("start 320px 130% mobile fixture");
+        narrow_app
+            .wait_for("id:mobile-software-updates-card")
+            .expect("mobile card rendered at 320px 130%");
+        let narrow_card = narrow_app
+            .screen()
+            .layout("id:mobile-software-updates-card")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        assert!(
+            narrow_card.origin.x.0 >= 0.0
+                && narrow_card.origin.x.0 + narrow_card.size.width.0 <= 320.5,
+            "mobile update card must not overflow 320px width: {:?}",
+            narrow_card
+        );
+        narrow_app
+            .wait_for("id:mobile-update-primary-btn")
+            .expect("mobile primary CTA at 320px 130%");
+        let narrow_pri = narrow_app
+            .screen()
+            .layout("id:mobile-update-primary-btn")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        assert!(narrow_pri.size.height.0 >= 44.0 - 0.5);
     }
 
     #[test]
@@ -8521,8 +8787,8 @@ mod tests {
             img_b.size.height.0
         );
         assert!(
-            (vid_b.size.width.0 - 82.0).abs() <= 0.5 && (vid_b.size.height.0 - 64.0).abs() <= 0.5,
-            "desktop staged video poster tile must be 82x64pt, got {}x{}",
+            vid_b.size.width.0 >= 140.0 && (vid_b.size.height.0 - 62.0).abs() <= 1.5,
+            "desktop staged video card must render rich horizontal media card (>=140x62pt inner), got {}x{}",
             vid_b.size.width.0,
             vid_b.size.height.0
         );
@@ -8674,8 +8940,8 @@ mod tests {
             m_img.size.height.0
         );
         assert!(
-            (m_vid.size.width.0 - 88.0).abs() <= 0.5 && (m_vid.size.height.0 - 68.0).abs() <= 0.5,
-            "mobile staged video tile must be 88x68pt, got {}x{}",
+            m_vid.size.width.0 >= 140.0 && (m_vid.size.height.0 - 66.0).abs() <= 1.5,
+            "mobile staged video card must render rich horizontal media card (>=140x66pt inner), got {}x{}",
             m_vid.size.width.0,
             m_vid.size.height.0
         );
@@ -10233,7 +10499,9 @@ mod tests {
             "560pt desktop must render centered Desktop Command Palette with keyboard hints",
         );
 
-        // 3. Windows/Linux 520x680 minimum width keeps 138px trailing caption clearance with zero overlap.
+        // 3. Windows/Linux 520x680 minimum width AND 1280x800 wide desktop (with docked right panel):
+        //    dedicated 32pt `desktop-window-titlebar` keeps rounded islands & headers 100% below
+        //    `138x32` caption buttons (zero corner overlap, zero 138px dead gap, flush header parity!).
         #[component]
         fn WinMinDesktopFixture() -> impl IntoElement {
             let store = ClientStore::init_with_fixture(Some("chat_light"));
@@ -10244,14 +10512,42 @@ mod tests {
                 reduce_motion: true,
                 chrome: oarchat_ui::WindowChromeInsets::windows_app_controls(),
             });
-            desktop_island_shell(store)
+            view()
+                .relative()
+                .size_full()
+                .child(desktop_island_shell(store))
+                .child(
+                    view()
+                        .absolute()
+                        .top(px(0.0))
+                        .right(px(0.0))
+                        .child(desktop_caption_buttons(ChromeBrightness::Auto, false)),
+                )
         }
 
         let mut wcfg = EngineConfig::new(windowed_root::<WinMinDesktopFixture>());
         wcfg.viewport = Size::new(Points(520.0), Points(680.0));
         let mut wapp = Headless::start(wcfg).expect("start WinMinDesktopFixture");
-        wapp.wait_for("id:channel-header-win-caption-spacer")
-            .expect("520pt Windows header reserves 138px caption spacer");
+        wapp.wait_for("id:desktop-window-titlebar")
+            .expect("520pt Windows desktop must render dedicated 32pt window titlebar");
+        let w_tb = wapp
+            .screen()
+            .layout("id:desktop-window-titlebar")
+            .unwrap()
+            .expect("Windows titlebar bounds")
+            .bounds;
+        let w_cap = wapp
+            .screen()
+            .layout("id:windows-caption-buttons")
+            .unwrap()
+            .expect("Windows caption buttons bounds")
+            .bounds;
+        let w_isl = wapp
+            .screen()
+            .layout("id:desktop-floating-island")
+            .unwrap()
+            .expect("520pt Windows floating island bounds")
+            .bounds;
         let more_bounds = wapp
             .screen()
             .layout("id:header-btn-ch-settings")
@@ -10259,8 +10555,94 @@ mod tests {
             .expect("More button bounds on 520pt Windows")
             .bounds;
         assert!(
-            more_bounds.origin.x.0 + more_bounds.size.width.0 <= 520.0 - 138.0 + 1.0,
-            "More button on 520pt Windows must stay completely clear of 138px caption buttons (more={more_bounds:?})"
+            (w_tb.size.height.0 - 32.0).abs() <= 0.5,
+            "Windows desktop titlebar must be 32pt tall, got {w_tb:?}"
+        );
+        assert!(
+            w_isl.origin.y.0 >= w_cap.origin.y.0 + w_cap.size.height.0 - 0.5,
+            "520pt Windows rounded island must sit strictly below 32pt caption bar (island={w_isl:?}, cap={w_cap:?})"
+        );
+        assert!(
+            more_bounds.origin.y.0 >= w_cap.origin.y.0 + w_cap.size.height.0 - 0.5
+                && more_bounds.origin.x.0 + more_bounds.size.width.0 <= 520.0,
+            "More button on 520pt Windows must sit cleanly below caption bar and use full island width (more={more_bounds:?}, cap={w_cap:?})"
+        );
+
+        #[component]
+        fn WinWideDesktopAlignmentFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            store.viewport.set(oarchat_ui::ViewportProfile {
+                width: 1280.0,
+                is_touch: false,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: oarchat_ui::WindowChromeInsets::windows_app_controls(),
+            });
+            store.right_panel.set(RightPanel::Members);
+            view()
+                .relative()
+                .size_full()
+                .child(desktop_island_shell(store))
+                .child(
+                    view()
+                        .absolute()
+                        .top(px(0.0))
+                        .right(px(0.0))
+                        .child(desktop_caption_buttons(ChromeBrightness::Auto, false)),
+                )
+        }
+
+        let mut wwcfg = EngineConfig::new(windowed_root::<WinWideDesktopAlignmentFixture>());
+        wwcfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut wwapp = Headless::start(wwcfg).expect("start WinWideDesktopAlignmentFixture");
+        wwapp
+            .wait_for("id:desktop-window-titlebar")
+            .expect("1280pt Windows renders seamless 32pt top titlebar");
+        let ww_cap = wwapp
+            .screen()
+            .layout("id:windows-caption-buttons")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        let ww_isl = wwapp
+            .screen()
+            .layout("id:desktop-floating-island")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        let ww_ch_hdr = wwapp
+            .screen()
+            .layout("id:channel-island-header")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        let ww_more = wwapp
+            .screen()
+            .layout("id:header-btn-ch-settings")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        let ww_rp_close = wwapp
+            .screen()
+            .layout("id:right-panel-close")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        assert!(
+            ww_isl.origin.y.0 >= ww_cap.origin.y.0 + ww_cap.size.height.0 - 0.5,
+            "1280pt Windows island ({ww_isl:?}) must clear caption buttons ({ww_cap:?})"
+        );
+        // Channel header and Right Inspector header align vertically on the exact same baseline!
+        let more_cy = ww_more.origin.y.0 + ww_more.size.height.0 * 0.5;
+        let close_cy = ww_rp_close.origin.y.0 + ww_rp_close.size.height.0 * 0.5;
+        assert!(
+            (close_cy - more_cy).abs() <= 1.5,
+            "Windows channel header ({ww_ch_hdr:?}, more_cy={more_cy:.1}) and docked right inspector close (close_cy={close_cy:.1}) must share exact vertical baseline"
+        );
+        // Right inspector close button clears caption buttons vertically (no overlap even at top-right)!
+        assert!(
+            ww_rp_close.origin.y.0 >= ww_cap.origin.y.0 + ww_cap.size.height.0 - 0.5,
+            "docked right inspector close button ({ww_rp_close:?}) must sit cleanly below Windows caption buttons ({ww_cap:?})"
         );
     }
 

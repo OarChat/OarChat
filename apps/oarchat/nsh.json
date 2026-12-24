@@ -35,7 +35,10 @@
   },
   "android": {
     "id": "com.omachat.omachat_app",
-    "minSdk": 26
+    "minSdk": 26,
+    "permissions": [
+      "android.permission.REQUEST_INSTALL_PACKAGES"
+    ]
   },
   "window": {
     "title": "OarChat",

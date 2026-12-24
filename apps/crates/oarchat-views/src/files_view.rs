@@ -13,7 +13,7 @@ use crate::live_api_ext;
 use crate::mentions_view::{format_relative_day, format_triage_channel_label};
 use crate::state::{
     ActiveOverlay as Ov, ClientStore, FilesSortOrder, FilesViewMode, MediaVariant, RailView as RV,
-    RightPanel as RP, WorkspaceFileItem,
+    WorkspaceFileItem,
 };
 use crate::{with_icon_btn_feedback, with_icon_btn_feedback_store, with_row_press_feedback_touch};
 use chrono::Utc;
@@ -631,20 +631,11 @@ fn render_files_header(
         },
     );
 
-    let win_sp = when(
-        move || {
-            store.viewport_flags_memo.get().win_trailing_controls
-                && store.right_panel.get() == RP::None
-        },
-        move || view().w(px(138.0)).h(px(32.0)),
-    );
-
     let right = ui_row(if compact { 4.0 } else { 6.0 })
         .flex_shrink_0()
         .child(mode_toggle)
         .child(refresh_btn)
-        .child(close_desktop)
-        .child(win_sp);
+        .child(close_desktop);
 
     let hdr = ui_row(if compact { 4.0 } else { 8.0 })
         .test_id("files-pane-header")

@@ -33,7 +33,7 @@ pub fn windows_caption_buttons(
 ) -> View {
     let (fg, hbg) = match b {
         ChromeBrightness::DarkOverlay => (AdaptiveColor::new(white(), white()), P::line_strong()),
-        ChromeBrightness::Auto => (P::ink2(), P::subtle()),
+        ChromeBrightness::Auto => (P::ink2(), P::well()),
     };
     let row = ui_row(0.0)
         .test_id("windows-caption-buttons")

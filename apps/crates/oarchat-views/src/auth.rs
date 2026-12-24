@@ -9,7 +9,6 @@ use nsh_core::element::{screen, stack};
 use nsh_core::geometry::relative;
 use nsh_core::prelude::*;
 use nsh_core::{AutoCapitalize, AutoFill, KeyboardType, PointerEvents};
-use oarchat_core::{ParsedOarChatLink, parse_oarchat_link};
 use oarchat_theme::{OpsToastTone, TideFontFamilies, TideRadius as R, TideTypography as T};
 use oarchat_ui::{
     OarChatButtonVariant, TideAdaptivePalette as P, TideIcon, ViewportProfile, google_brand_mark,
@@ -21,12 +20,10 @@ use oarchat_ui::{
 struct AuthCtx {
     st: ClientStore,
     vp: ViewportProfile,
-    desk: bool,
     touch: bool,
     fh: f32,
     fr: f32,
     bsz: f32,
-    handoff: Signal<bool>,
 }
 
 struct FieldOpt<'a> {
@@ -55,7 +52,7 @@ fn toast(st: ClientStore, key: &'static str, tone: OpsToastTone) {
 }
 
 /// 0 = Empty, 1 = Weak, 2 = Fair, 3 = Strong
-fn eval_strength(pwd: &str) -> usize {
+pub(crate) fn eval_password_strength(pwd: &str) -> usize {
     if pwd.is_empty() {
         return 0;
     }
@@ -68,6 +65,89 @@ fn eval_strength(pwd: &str) -> usize {
         2 => 2,
         _ => 3,
     }
+}
+
+/// Returns `true` when the token looks like a high-entropy link / recovery token
+/// (e.g. 64-char hex or deep-link URL) rather than a 6-digit email OTP.
+pub fn is_long_recovery_link_token(raw: &str) -> bool {
+    let t = raw.trim();
+    t.contains("://") || t.contains("token=") || t.len() >= 32
+}
+
+/// Controls visibility of the bottom "Try demo workspace" floor pill on the auth screen:
+/// strictly hidden in Production Release builds (`!is_debug_build`) unless the connected
+/// backend explicitly opts into demo mode (`demo_sandbox_mode` or `demo_enabled`).
+pub(crate) fn should_show_auth_demo_entry(
+    is_debug_build: bool,
+    live_mode: bool,
+    demo_enabled: bool,
+    demo_sandbox_mode: bool,
+) -> bool {
+    is_debug_build || demo_sandbox_mode || (live_mode && demo_enabled)
+}
+
+/// Shared Quiet Precision v5.0 6-digit ceramic OTP grid used across Registration,
+/// Forgot Password, and Verify Email flows.
+pub(crate) fn email_otp_tiles(
+    tile_prefix: &'static str,
+    input_id: &'static str,
+    code_sig: Signal<String>,
+    vp: ViewportProfile,
+    disabled: impl IntoReactive<bool> + Copy + 'static,
+    on_submit: impl Fn() + 'static,
+) -> View {
+    let foc = signal(false);
+    let touch = vp.is_touch || vp.is_compact_overlay();
+    let th = [46.0, 48.0][touch as usize];
+    let gap = [7.0, 5.0][(vp.width < 360.0) as usize];
+    let rad = [R::MD, 11.0][touch as usize];
+    let row = view().w_full().h_full().pointer_events(PointerEvents::None);
+    let mut row = row.flex_row().gap(px(gap));
+    for idx in 0..6usize {
+        let ch = text(move || {
+            let c = code_sig.get();
+            c.chars()
+                .nth(idx)
+                .map(|x| x.to_string())
+                .unwrap_or_default()
+        });
+        let ch = ch.font_family(TideFontFamilies::MONO).text_size(px(18.0));
+        let ch = ch.font_weight(FontWeight::SEMIBOLD).tabular_nums();
+        let ch = ch.text_color(P::ink());
+        let bg = move || {
+            let has = idx < code_sig.with(|c| c.chars().count());
+            [P::surface(), P::subtle()][has as usize]
+        };
+        let bc = move || {
+            let n = code_sig.with(|c| c.chars().count());
+            if foc.get() && idx == n.min(5) {
+                P::accent()
+            } else {
+                [P::line_strong(), P::accent_border()][(idx < n) as usize]
+            }
+        };
+        let tid = format!("{tile_prefix}-{idx}");
+        let cell = view().test_id(&tid).flex_1().min_w(px(0.0)).h_full();
+        let cell = cell.rounded(px(rad)).bg(bg).border_1().border_color(bc);
+        row = row.child(cell.items_center().justify_center().child(ch));
+    }
+    let i = input().test_id(input_id).absolute();
+    let i = i.inset_0().size_full().bg(P::transparent());
+    let i = i.text_color(P::transparent()).caret(false);
+    let i = i.cursor(Cursor::Text).keyboard_type(KeyboardType::Number);
+    let i = i.auto_fill(AutoFill::OneTimeCode).auto_correct(false);
+    // Allow pasting formatted codes like "123 456" or "123-456" without pre-truncating digit 6.
+    let i = i.auto_capitalize(AutoCapitalize::None).max_length(16);
+    let i = i.disabled(disabled);
+    let i = i.value(move || code_sig.get());
+    let i = i.on_focus(move |_: &()| foc.set(true));
+    let i = i.on_blur(move |_: &()| foc.set(false));
+    let i = i.on_change(move |s: &str| {
+        let d: String = s.chars().filter(char::is_ascii_digit).take(6).collect();
+        code_sig.set(d);
+    });
+    let i = i.on_submit(move |_: &str| on_submit());
+    view().relative().w_full().h(px(th)).child(row).child(i)
 }
 
 fn raw_field_with_ime(
@@ -337,97 +417,6 @@ fn status_banner(st: ClientStore, touch: bool) -> impl IntoElement {
                     }
                 });
             b.child(row)
-        },
-    )
-}
-
-fn handoff_drawer(ctx: AuthCtx) -> impl IntoElement {
-    let (st, show) = (ctx.st, ctx.handoff);
-    when(
-        move || show.get() || !st.auth_handoff_input.get().is_empty(),
-        move || {
-            let set_b = move |s: String| {
-                batch(|| {
-                    st.auth_status_banner.set(Some(s));
-                    st.auth_status_banner_is_error.set(false);
-                    st.auth_status_banner_go_signin.set(false);
-                });
-            };
-            let parse_cb = move || match parse_oarchat_link(&st.auth_handoff_input.get()) {
-                Some(ParsedOarChatLink::Invite { code, .. }) => {
-                    st.auth_handoff_input.set(String::new());
-                    st.join_invite_code_input.set(code.clone());
-                    set_b(st.tr_args("nshAuthInviteRecognized", &[("code", &code)]));
-                    if st.auth_stage.get() == AuthStage::Authenticated {
-                        st.overlay.set(Some(ActiveOverlay::JoinWorkspace));
-                    }
-                }
-                Some(ParsedOarChatLink::VerifyEmail { token, .. }) => {
-                    st.auth_handoff_input.set(String::new());
-                    st.verify_code_input.set(token);
-                    set_b(st.t("nshAuthVerifyRecognized").to_string());
-                    st.overlay.set(Some(ActiveOverlay::VerifyEmail));
-                }
-                Some(ParsedOarChatLink::ResetPassword { token, .. }) => {
-                    st.auth_handoff_input.set(String::new());
-                    st.auth_reset_token.set(token);
-                    set_b(st.t("nshAuthResetRecognized").to_string());
-                    st.overlay.set(Some(ActiveOverlay::ForgotPassword));
-                }
-                Some(ParsedOarChatLink::OAuthCallback { code, state, .. }) => {
-                    st.auth_handoff_input.set(String::new());
-                    set_b(st.t("nshAuthOauthRecognized").to_string());
-                    crate::live_api_ext::complete_oauth_callback(st, code, state);
-                }
-                Some(ParsedOarChatLink::OAuthError { error, state, .. }) => {
-                    st.auth_handoff_input.set(String::new());
-                    crate::live_api_ext::handle_oauth_error(st, error, state);
-                }
-                Some(ParsedOarChatLink::MagicLink { token, .. }) => {
-                    st.auth_handoff_input.set(String::new());
-                    set_b(st.t("nshAuthMagicLinkRecognized").to_string());
-                    crate::live_api_ext::preview_magic_link(st, token);
-                }
-                Some(ParsedOarChatLink::SsoCallback { code, state, .. }) => {
-                    st.auth_handoff_input.set(String::new());
-                    set_b(st.t("nshAuthSsoRecognized").to_string());
-                    crate::live_api_ext::complete_sso_callback(st, code, state);
-                }
-                Some(ParsedOarChatLink::SsoError { error, state, .. }) => {
-                    st.auth_handoff_input.set(String::new());
-                    crate::live_api_ext::handle_sso_error(st, error, state);
-                }
-                Some(ParsedOarChatLink::Register { .. }) => {
-                    st.auth_handoff_input.set(String::new());
-                    st.auth_register_step.set(1);
-                    st.auth_stage.set(AuthStage::Register);
-                }
-                Some(ParsedOarChatLink::OpenBilling { checkout, .. }) => {
-                    st.auth_handoff_input.set(String::new());
-                    st.set_pending_post_auth_action(Some(
-                        crate::state::PendingPostAuthAction::OpenBilling { checkout },
-                    ));
-                    if st.auth_stage.get() == AuthStage::Authenticated {
-                        st.consume_pending_post_auth_action();
-                    }
-                }
-                None => toast(st, "nshAuthLinkUnrecognized", OpsToastTone::Warning),
-            };
-            let ph = st.t("nshAuthHandoffShortPlaceholder");
-            let sig = st.auth_handoff_input;
-            let inp = oarchat_input("auth-paste-handoff", sig, ph, ctx.vp, false);
-            let var = OarChatButtonVariant::Secondary;
-            let lbl = st.t("nshAuthHandoffContinue");
-            let btn = oarchat_button("auth-parse-handoff-btn", lbl, var, ctx.vp, parse_cb);
-            let c = view().mt(px(14.0)).w_full().p(px(10.0)).rounded(px(R::MD));
-            let c = c.bg(P::subtle()).border_1().border_color(P::line());
-            let c = c.gap(px(8.0));
-            if ctx.desk {
-                let w = view().flex_1().min_w(px(0.0)).child(inp);
-                c.flex_row().items_center().child(w).child(btn)
-            } else {
-                c.flex_col().child(view().w_full().child(inp)).child(btn)
-            }
         },
     )
 }
@@ -761,7 +750,6 @@ fn oauth_auth_shell(ctx: AuthCtx, step1: bool, form: View) -> View {
                     if !is_safe_sso_launch_url(&u) {
                         return;
                     }
-                    ctx.handoff.set(true);
                     crate::live_api_ext::start_enterprise_sso_login(st, u);
                 },
             )
@@ -797,57 +785,18 @@ fn oauth_auth_shell(ctx: AuthCtx, step1: bool, form: View) -> View {
         .child(g)
         .child(sso_btn);
     let v = v.child(div).child(form);
-    v.child(handoff_drawer(ctx)).child(sw)
+    v.child(sw)
 }
 
 fn otp_tiles(ctx: AuthCtx, on_submit: impl Fn() + 'static) -> View {
-    let (st, foc) = (ctx.st, signal(false));
-    let th = [46.0, 48.0][ctx.touch as usize];
-    let gap = [7.0, 5.0][(ctx.vp.width < 360.0) as usize];
-    let rad = [R::MD, 11.0][ctx.touch as usize];
-    let row = view().w_full().h_full().pointer_events(PointerEvents::None);
-    let mut row = row.flex_row().gap(px(gap));
-    for idx in 0..6usize {
-        let ch = text(move || {
-            let c = st.auth_register_code.get();
-            let b = c.as_bytes().get(idx).copied();
-            b.map(|x| (x as char).to_string()).unwrap_or_default()
-        });
-        let ch = ch.font_family(TideFontFamilies::MONO).text_size(px(18.0));
-        let ch = ch.font_weight(FontWeight::SEMIBOLD).tabular_nums();
-        let ch = ch.text_color(P::ink());
-        let bg = move || {
-            let has = idx < st.auth_register_code.get().len();
-            [P::surface(), P::subtle()][has as usize]
-        };
-        let bc = move || {
-            let n = st.auth_register_code.get().len();
-            if foc.get() && idx == n.min(5) {
-                P::accent()
-            } else {
-                [P::line_strong(), P::accent_border()][(idx < n) as usize]
-            }
-        };
-        let tid = format!("auth-otp-tile-{idx}");
-        let cell = view().test_id(&tid).flex_1().min_w(px(0.0)).h_full();
-        let cell = cell.rounded(px(rad)).bg(bg).border_1().border_color(bc);
-        row = row.child(cell.items_center().justify_center().child(ch));
-    }
-    let i = input().test_id("auth-register-code-input").absolute();
-    let i = i.inset_0().size_full().bg(P::transparent());
-    let i = i.text_color(P::transparent()).caret(false);
-    let i = i.cursor(Cursor::Text).keyboard_type(KeyboardType::Number);
-    let i = i.auto_fill(AutoFill::OneTimeCode).auto_correct(false);
-    let i = i.auto_capitalize(AutoCapitalize::None).max_length(6);
-    let i = i.value(move || st.auth_register_code.get());
-    let i = i.on_focus(move |_: &()| foc.set(true));
-    let i = i.on_blur(move |_: &()| foc.set(false));
-    let i = i.on_change(move |s: &str| {
-        let d: String = s.chars().filter(char::is_ascii_digit).take(6).collect();
-        st.auth_register_code.set(d);
-    });
-    let i = i.on_submit(move |_: &str| on_submit());
-    view().relative().w_full().h(px(th)).child(row).child(i)
+    email_otp_tiles(
+        "auth-otp-tile",
+        "auth-register-code-input",
+        ctx.st.auth_register_code,
+        ctx.vp,
+        move || ctx.st.auth_loading.get(),
+        on_submit,
+    )
 }
 
 fn do_sign_in(st: ClientStore) {
@@ -956,7 +905,7 @@ fn render_reg_step2(ctx: AuthCtx) -> View {
     let send = move || live_api::send_register_email_code(st, st.auth_email.get());
     let sbar = move |i: u8| {
         view().flex_1().h(px(2.5)).rounded(px(R::FULL)).bg(move || {
-            match (eval_strength(&st.auth_password.get()), i) {
+            match (eval_password_strength(&st.auth_password.get()), i) {
                 (1, 0) => P::red(),
                 (2, 0 | 1) => P::amber_text(),
                 (3, _) => P::green(),
@@ -1062,7 +1011,7 @@ fn render_reg_step2(ctx: AuthCtx) -> View {
         "nshAuthPwdStrengthStrong",
     ];
     let ph = tm(
-        move || st.t(sk[eval_strength(&st.auth_password.get())]),
+        move || st.t(sk[eval_password_strength(&st.auth_password.get())]),
         11.5,
         P::ink3(),
     );
@@ -1117,7 +1066,7 @@ fn render_reg_step2(ctx: AuthCtx) -> View {
         .text_color(P::ink3());
     let v = view().w_full().flex_col().child(top).child(t);
     let v = v.child(s).child(pill).child(status_banner(st, ctx.touch));
-    v.child(form).child(handoff_drawer(ctx))
+    v.child(form)
 }
 
 pub fn auth_screen(store: ClientStore) -> View {
@@ -1125,56 +1074,97 @@ pub fn auth_screen(store: ClientStore) -> View {
     let vf = store.viewport_flags_memo.get_untracked();
     let desk = !vf.is_compact_shell;
     let touch = vf.is_touch || !desk;
-    let handoff = signal(false);
     let (t, d) = (touch as usize, desk as usize);
     let ctx = AuthCtx {
         st: store,
         vp,
-        desk,
         touch,
         fh: [44.0, 48.0][t],
         fr: [R::MD, 12.0][t],
         bsz: [T::BODY_DESKTOP, T::BODY_MOBILE][t],
-        handoff,
     };
 
     let mk_floor = move || {
-        let fbtn = |id: &str, k: &'static str, cb: Box<dyn Fn()>| {
-            let b = ui_pressable(id, cb).px(px(8.0)).py(px(4.0));
-            let b = b.min_h(px([28.0, 44.0][t])).rounded(px(R::XS));
-            let b = b.hover(|s| s.bg(P::subtle())).active(|s| s.opacity(0.78));
-            let b = b.items_center().justify_center();
-            b.child(tm(store.t(k), T::CAPTION, P::ink3()))
-        };
-        let demo = move || {
-            if !store.auth_loading.get() {
-                if store.demo_sandbox_mode.get() {
-                    live_api::submit_demo_sandbox_login(store);
-                } else if store.live_mode.get() && store.demo_enabled.get() {
-                    let (e, p) = ("demo@oarchat.com".to_string(), "oarchat-demo".to_string());
-                    store.auth_email.set(e.clone());
-                    store.auth_password.set(p.clone());
-                    live_api::submit_live_auth(store, false, e, p, String::new(), None);
-                } else if store.live_mode.get() {
-                    store.enter_local_demo();
-                    toast(store, "nshAuthEnteredDemo", OpsToastTone::Success);
-                } else {
-                    batch(|| {
-                        store.auth_loading.set(false);
-                        store.auth_register_sending_code.set(false);
-                        store.magic_link_busy.set(false);
-                        store.auth_stage.set(AuthStage::Authenticated);
-                    });
-                    toast(store, "nshAuthEnteredDemo", OpsToastTone::Success);
-                }
-            }
-        };
-        let fb1 = fbtn("auth-enter-demo-btn", "nshAuthFloorDemo", Box::new(demo));
-        let tog_h = Box::new(move || handoff.set(!handoff.get()));
-        let fb2 = fbtn("auth-toggle-handoff-link", "nshAuthFloorHandoff", tog_h);
-        let floor = ui_row(10.0).mt(px([18.0, 20.0][d])).w_full();
-        let floor = floor.max_w(px(416.0)).flex_wrap().justify_center();
-        floor.child(fb1).child(dot(3.0, P::ink4())).child(fb2)
+        when(
+            move || {
+                should_show_auth_demo_entry(
+                    cfg!(debug_assertions),
+                    store.live_mode.get(),
+                    store.demo_enabled.get(),
+                    store.demo_sandbox_mode.get(),
+                )
+            },
+            move || {
+                let demo = move || {
+                    if !store.auth_loading.get() {
+                        if store.demo_sandbox_mode.get() {
+                            live_api::submit_demo_sandbox_login(store);
+                        } else if store.live_mode.get() && store.demo_enabled.get() {
+                            let (e, p) =
+                                ("demo@oarchat.com".to_string(), "oarchat-demo".to_string());
+                            store.auth_email.set(e.clone());
+                            store.auth_password.set(p.clone());
+                            live_api::submit_live_auth(store, false, e, p, String::new(), None);
+                        } else if store.live_mode.get() {
+                            store.enter_local_demo();
+                            toast(store, "nshAuthEnteredDemo", OpsToastTone::Success);
+                        } else {
+                            batch(|| {
+                                store.auth_loading.set(false);
+                                store.auth_register_sending_code.set(false);
+                                store.magic_link_busy.set(false);
+                                store.auth_stage.set(AuthStage::Authenticated);
+                            });
+                            toast(store, "nshAuthEnteredDemo", OpsToastTone::Success);
+                        }
+                    }
+                };
+                let show_dev_badge = move || {
+                    cfg!(debug_assertions)
+                        && !store.demo_sandbox_mode.get()
+                        && !(store.live_mode.get() && store.demo_enabled.get())
+                };
+                let dev_tag = when(show_dev_badge, move || {
+                    view()
+                        .test_id("auth-dev-demo-badge")
+                        .px(px(5.5))
+                        .py(px(2.0))
+                        .rounded(px(5.0))
+                        .bg(P::well())
+                        .child(
+                            text(store.t("nshAuthDevBadge"))
+                                .font_family(TideFontFamilies::MONO)
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(P::ink2()),
+                        )
+                });
+                let pill = ui_pressable("auth-enter-demo-btn", demo)
+                    .pl(px(if touch { 10.0 } else { 8.0 }))
+                    .pr(px(if touch { 14.0 } else { 12.0 }))
+                    .py(px(if touch { 8.0 } else { 6.0 }))
+                    .min_h(px([30.0, 44.0][t]))
+                    .rounded(px(R::FULL))
+                    .bg(P::subtle())
+                    .border_1()
+                    .border_color(P::line())
+                    .hover(|s| s.bg(P::surface()).border_color(P::line_strong()))
+                    .active(|s| s.opacity(0.80))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(7.0))
+                    .child(dev_tag)
+                    .child(tm(store.t("nshAuthFloorDemoClean"), T::CAPTION, P::ink2()))
+                    .child(tide_icon(TideIcon::ArrowUpRight, 12.0, P::ink3()));
+                view()
+                    .mt(px([18.0, 20.0][d]))
+                    .w_full()
+                    .max_w(px(416.0))
+                    .items_center()
+                    .justify_center()
+                    .child(pill)
+            },
+        )
     };
 
     let mk_wash = move || {

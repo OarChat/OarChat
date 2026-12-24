@@ -7,9 +7,11 @@ const MONO: &str =
     "ui-monospace,SFMono-Regular,'SF Mono',Menlo,Monaco,Consolas,'Liberation Mono',monospace";
 const FT_SEC: &str = "OarChat 安全团队自动发送 · 请勿直接回复";
 const FT_SYS: &str = "OarChat 系统自动发送 · 请勿直接回复";
-const OTP_SPECS: [&str; 2] = [
+const OTP_SPECS: [&str; 4] = [
     "&#128274;|确认修改登录密码|目标账号|如非本人操作，请立即忽略此邮件，并在设置中检查登录设备。|安全验证|1",
     "&#9993;|验证你的注册邮箱|注册邮箱|如非本人注册，请安全忽略此邮件，无需任何操作。|账号注册|0",
+    "&#128273;|重置你的登录密码|目标账号|未申请重置？可安全忽略此邮件，你的现有密码不会被修改。|密码找回|1",
+    "&#9993;|验证你的邮箱地址|验证邮箱|如非本人操作，请安全忽略此邮件，无需任何操作。|账号验证|0",
 ];
 const LINK_SPECS: [&str; 3] = [
     "&#9993;||验证你的邮箱地址|验证我的邮箱|验证邮箱|链接时效||账号验证|0",
@@ -45,6 +47,8 @@ fwd! {
     fn fallback(url: &str) -> String => format!("<p style=\"margin:8px 0 0 0;font-family:{SANS};font-size:12px;line-height:18px;color:#8A8882;word-break:break-all;\">如果按钮无法点击，请复制以下链接到浏览器打开：<br><a href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer\" style=\"color:{COLOR_TIDE_SLATE};text-decoration:underline;\">{}</a></p>", safe_href(url), escape_html(url.trim()));
     pub fn render_password_change_otp(n: &str, em: &str, c: &str, ttl: i64, txt: String) -> RenderedMail => otp_mail(0, &intro_or(&txt, c, &format!("{}，你正在修改 OarChat 登录密码。请在应用内输入以下 6 位验证码完成身份核验：", escape_html(n))), c, ttl, em, &format!("你的 OarChat 修改密码验证码为 {c}，{ttl} 分钟内单次有效。"), txt);
     pub fn render_register_otp(em: &str, c: &str, ttl: i64) -> RenderedMail => otp_mail(1, "你正在使用此邮箱创建 OarChat 账户。请在应用内输入以下 6 位验证码完成验证：", c, ttl, em, &format!("你的 OarChat 注册邮箱验证码为 {c}，{ttl} 分钟内单次有效。"), format!("欢迎注册 OarChat！你的 6 位注册邮箱验证码为：{c}（{ttl} 分钟内单次有效，请勿转发给他人）。"));
+    pub fn render_password_reset_otp(em: &str, c: &str, ttl: i64, txt: String) -> RenderedMail => otp_mail(2, &intro_or(&txt, c, "我们收到了你的密码重置请求。请在 OarChat 应用内输入以下 6 位邮箱验证码完成身份核验："), c, ttl, em, &format!("你的 OarChat 密码重置验证码为 {c}，{ttl} 分钟内单次有效。"), txt);
+    pub fn render_verify_email_otp(n: &str, em: &str, c: &str, ttl: i64, txt: String) -> RenderedMail => otp_mail(3, &intro_or(&txt, c, &format!("你好 {}，请在 OarChat 应用内输入以下 6 位邮箱验证码，完成后即可启用修改密码与安全找回功能：", escape_html(n))), c, ttl, em, &format!("你的 OarChat 邮箱验证码为 {c}，{ttl} 分钟内单次有效。"), txt);
     pub fn render_verify_email(n: &str, em: &str, url: &str, ttl_h: i64, txt: String) -> RenderedMail => link_mail(0, &intro_or(&txt, url, &format!("你好 {}，完成邮箱验证即可启用修改密码验证与账号安全找回功能。", escape_html(n))), url, em, &format!("{ttl_h} 小时内有效"), &format!("点击链接验证你的 OarChat 邮箱（{ttl_h} 小时内有效）。"), txt);
     pub fn render_password_reset(em: &str, url: &str, ttl: i64, txt: String) -> RenderedMail => link_mail(1, &intro_or(&txt, url, "我们收到了你的密码重置请求。点击下方按钮即可设置新密码："), url, em, &format!("{ttl} 分钟 · 单次有效"), &format!("点击下方单次链接重置你的 OarChat 登录密码（{ttl} 分钟内有效）。"), txt);
     pub fn render_official_recovery(em: &str, url: &str, ttl: i64, txt: String) -> RenderedMail => link_mail(2, &intro_or(&txt, url, "OarChat 官方支持团队已核验你的身份工单，请通过下方单次链接重置密码并恢复访问："), url, em, &format!("{ttl} 分钟 · 单次使用"), &format!("OarChat 官方支持团队已核验你的工单，请在 {ttl} 分钟内恢复账号访问。"), txt);
@@ -670,6 +674,36 @@ mod tests {
         assert!(rendered.html.contains("&lt;b&gt;1&lt;/b&gt;"));
         for d in ['7', '3', '9', '2', '0', '5'] {
             assert!(rendered.html.contains(&format!(">{d}</div>")));
+        }
+    }
+
+    #[test]
+    fn password_reset_and_verify_email_otps_render_six_ceramic_tiles() {
+        let reset = render_password_reset_otp(
+            "alice@acme.io",
+            "591428",
+            15,
+            "你正在重置 OarChat 登录密码。验证码：\n591428".to_string(),
+        );
+        assert!(reset.text.contains("591428"));
+        assert!(reset.html.contains("重置你的登录密码"));
+        assert!(reset.html.contains("密码找回"));
+        for d in ['5', '9', '1', '4', '2', '8'] {
+            assert!(reset.html.contains(&format!(">{d}</div>")));
+        }
+
+        let verify = render_verify_email_otp(
+            "Alice",
+            "alice@acme.io",
+            "830619",
+            15,
+            "你好 Alice，验证码：\n830619".to_string(),
+        );
+        assert!(verify.text.contains("830619"));
+        assert!(verify.html.contains("验证你的邮箱地址"));
+        assert!(verify.html.contains("账号验证"));
+        for d in ['8', '3', '0', '6', '1', '9'] {
+            assert!(verify.html.contains(&format!(">{d}</div>")));
         }
     }
 

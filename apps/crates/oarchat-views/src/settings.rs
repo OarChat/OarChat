@@ -886,7 +886,21 @@ fn render_mobile_index(store: ClientStore, vp: ViewportProfile) -> View {
         let t = t.flex_1().min_w(px(0.0)).truncate();
         let l = ui_row(12.0).flex_1().min_w(px(0.0)).overflow_hidden();
         let l = l.child(icon_tile(ic, 30.0, true)).child(t);
-        let r = view().flex_shrink_0();
+        let mut r = ui_row(0.0).flex_shrink_0().items_center();
+        if sec == S::About {
+            r = r.child(when(
+                move || {
+                    store
+                        .desktop_update_state
+                        .with(|st| st.shows_settings_dot())
+                },
+                move || {
+                    view()
+                        .pr(px(8.0))
+                        .child(crate::desktop_updater::desktop_updater_nav_dot(store))
+                },
+            ));
+        }
         b.child(l)
             .child(r.child(tide_icon(I::ChevronRight, 15.0, P::ink3())))
     };
@@ -5539,8 +5553,15 @@ fn about_section(store: ClientStore) -> View {
         }),
     );
 
-    let cache_bytes = store.local_cache_size_bytes.get();
-    let cache_size_label = cache_bytes.map(format_local_cache_bytes);
+    let cache_size_slot = move |sz_pt: f32| {
+        dynamic(move || match store.local_cache_size_bytes.get() {
+            Some(bytes) => tm(format_local_cache_bytes(bytes), sz_pt, P::ink3())
+                .test_id("about-cache-size-label")
+                .tabular_nums()
+                .into_element(),
+            None => view().into_element(),
+        })
+    };
     let r_clear = {
         let btn_vp = if touch {
             ViewportProfile {
@@ -5565,22 +5586,19 @@ fn about_section(store: ClientStore) -> View {
             }),
         );
         if compact {
-            let mut title_row = ui_row(8.0).w_full().items_center().child(
-                tm(
-                    store.tr("settingsAdvancedClearCacheTitle"),
-                    title_sz,
-                    P::ink(),
+            let title_row = ui_row(8.0)
+                .w_full()
+                .items_center()
+                .child(
+                    tm(
+                        store.tr("settingsAdvancedClearCacheTitle"),
+                        title_sz,
+                        P::ink(),
+                    )
+                    .line_height(px(22.0))
+                    .flex_1(),
                 )
-                .line_height(px(22.0))
-                .flex_1(),
-            );
-            if let Some(sz) = cache_size_label {
-                title_row = title_row.child(
-                    tm(sz, 12.0, P::ink3())
-                        .test_id("about-cache-size-label")
-                        .tabular_nums(),
-                );
-            }
+                .child(cache_size_slot(12.0));
             ui_col(12.0)
                 .test_id("about-clear-cache-row")
                 .w_full()
@@ -5598,15 +5616,10 @@ fn about_section(store: ClientStore) -> View {
                 )
                 .child(btn)
         } else {
-            let mut trailing = ui_row(10.0).items_center();
-            if let Some(sz) = cache_size_label {
-                trailing = trailing.child(
-                    tm(sz, 12.5, P::ink3())
-                        .test_id("about-cache-size-label")
-                        .tabular_nums(),
-                );
-            }
-            trailing = trailing.child(btn);
+            let trailing = ui_row(10.0)
+                .items_center()
+                .child(cache_size_slot(12.5))
+                .child(btn);
             notif_settings_row(
                 "about-clear-cache-row",
                 store.tr("settingsAdvancedClearCacheTitle"),
@@ -5628,6 +5641,10 @@ fn about_section(store: ClientStore) -> View {
     if crate::desktop_updater::is_desktop_updater_active() && !vp.is_touch {
         root = root.child(crate::desktop_updater::desktop_updater_settings_card(
             store, narrow_row, compact,
+        ));
+    } else if crate::desktop_updater::is_mobile_updater_active() {
+        root = root.child(crate::desktop_updater::mobile_updater_settings_card(
+            store, narrow_row,
         ));
     }
     root = root.child(conn_card).child(data_card);

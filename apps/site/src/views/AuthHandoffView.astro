@@ -63,18 +63,19 @@ const COPY = {
       eyebrow: 'Account Security',
       heading: 'Reset your password',
       introApi: 'After setting a new password, existing sign-in sessions on other devices will be revoked immediately.',
-      introNoApi: 'Copy your reset token below, then choose "Use existing reset token" on the OarChat sign-in screen.',
-      tokenLabel: 'Reset token',
+      introNoApi: 'Click "Open in OarChat" to set your new password directly, or open "Forgot password?" in OarChat to request a 6-digit email verification code.',
+      noTokenNoApi: 'No recovery credential found in this link. Open "Forgot password?" in OarChat to request a 6-digit email verification code.',
+      tokenLabel: 'Recovery credential',
       passwordLabel: 'New password (at least 8 characters)',
       passwordPlaceholder: 'Enter new password',
       submitBtn: 'Confirm password reset',
       openApp: 'Open in OarChat',
-      copyBtn: 'Copy reset token',
+      copyBtn: 'Copy recovery credential',
       copiedBtn: 'Copied ✓',
-      manualCopy: 'Please manually copy the selected reset token.',
+      manualCopy: 'Please manually copy the selected recovery credential.',
       success: 'Password updated! Open OarChat and sign in with your new password.',
       failed: 'Reset failed. Please check that the link has not expired and your password meets requirements.',
-      networkErr: 'Unable to reach the API directly. Copy the token and choose "Use existing reset token" in OarChat.',
+      networkErr: 'Unable to reach the API directly. Click "Open in OarChat" or use "Forgot password?" in OarChat to request a 6-digit email code.',
     },
     zh: {
       pageTitle: '重置密码 — OarChat',
@@ -82,18 +83,19 @@ const COPY = {
       eyebrow: '账户安全',
       heading: '重置登录密码',
       introApi: '设置新密码后，旧设备上的登录会话将立即失效。',
-      introNoApi: '请复制重置凭证，在 OarChat 登录页选择「已有重置 token」完成修改。',
-      tokenLabel: '重置凭证（Token）',
+      introNoApi: '请点击「在 OarChat 中打开」直接设置新密码，或在 OarChat 登录页点击「忘记密码?」获取 6 位邮箱验证码完成重置。',
+      noTokenNoApi: '当前链接未包含安全恢复凭证。请在 OarChat 登录页点击「忘记密码?」获取 6 位邮箱验证码完成重置。',
+      tokenLabel: '安全恢复凭证',
       passwordLabel: '新密码（至少 8 位）',
       passwordPlaceholder: '输入新密码',
       submitBtn: '确认重置密码',
       openApp: '在 OarChat 中打开',
-      copyBtn: '复制重置凭证',
+      copyBtn: '复制恢复凭证',
       copiedBtn: '已复制 ✓',
-      manualCopy: '请手动复制已选中的重置凭证。',
+      manualCopy: '请手动复制已选中的恢复凭证。',
       success: '密码已重置！请打开 OarChat 客户端使用新密码登录。',
       failed: '重置失败，请确认链接未过期且密码符合要求。',
-      networkErr: '无法直连 API，请复制 Token 打开 OarChat 登录页选择「已有重置 token」完成修改。',
+      networkErr: '无法直连 API，请点击「在 OarChat 中打开」，或在客户端登录页点击「忘记密码?」使用 6 位邮箱验证码重置。',
     },
   },
   invite: {
@@ -539,6 +541,7 @@ const c = COPY[kind][locale];
           if (rCopy) rCopy.textContent = copiedState ? d.copiedBtn : d.copyBtn;
           if (rStatus) {
             if (statusKey === 'initial') rStatus.textContent = hasApi ? d.introApi : d.introNoApi;
+            else if (statusKey === 'noToken') rStatus.textContent = d.noTokenNoApi;
             else if (statusKey === 'manualCopy') rStatus.textContent = d.manualCopy;
             else if (statusKey === 'success') rStatus.textContent = d.success;
             else if (statusKey === 'failed') rStatus.textContent = customErrorMsg || d.failed;
@@ -720,6 +723,16 @@ const c = COPY[kind][locale];
           var rSrv = hasApi ? '&server=' + encodeURIComponent(apiBase) : '';
           rOpenBtn.setAttribute('href', 'oarchat://reset#token=' + encodeURIComponent(verifyToken) + rSrv);
           rOpenBtn.hidden = false;
+        } else if (!verifyToken && !hasApi) {
+          statusKey = 'noToken';
+        }
+        if (rCopyBtn && !verifyToken) {
+          rCopyBtn.disabled = true;
+        }
+        if (tokenInput && rCopyBtn) {
+          tokenInput.addEventListener('input', function () {
+            rCopyBtn.disabled = !tokenInput.value.trim();
+          });
         }
 
         if (rCopyBtn) {

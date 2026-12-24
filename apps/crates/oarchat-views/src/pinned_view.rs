@@ -18,7 +18,8 @@ use crate::mentions_view::{
     resolve_sender_display, triage_message_preview,
 };
 use crate::message_stream::{
-    render_pinned_markdown_preview, render_sender_title_badge, schedule_markdown_parse,
+    format_edited_tooltip, render_compact_edited_tag, render_pinned_markdown_preview,
+    render_sender_title_badge, schedule_markdown_parse,
 };
 use crate::state::{
     ActiveOverlay as Ov, AttachmentItem, ChatMessageItem, ClientStore, MediaVariant,
@@ -578,7 +579,8 @@ fn render_pinned_card_inner(
     let time_sz = T::scaled(11.0, text_scale);
     let time_lh = T::scaled_line_height(15.0, text_scale);
 
-    let mut author_line = ui_row(5.0).w_full().min_w(px(0.0)).overflow_hidden().child(
+    let is_touch = store.viewport.get_untracked().is_touch;
+    let mut author_line = ui_row(5.0).w_full().min_w(px(0.0)).flex_wrap().child(
         tsb(sender, sender_sz, P::ink())
             .line_height(px(sender_lh))
             .min_w(px(0.0))
@@ -596,6 +598,15 @@ fn render_pinned_card_inner(
             .flex_shrink_0()
             .tabular_nums(),
     );
+    if msg.edited {
+        author_line = author_line.child(render_compact_edited_tag(
+            store,
+            &format!("pinned-edited-{mid}"),
+            msg.edited_at,
+            text_scale,
+            is_touch,
+        ));
+    }
 
     let submeta_line = ui_row(4.0)
         .w_full()
@@ -940,7 +951,7 @@ pub(crate) fn overlay_pinned_action_sheet(store: ClientStore, message_id: Uuid) 
         &[("sender", &sender), ("time", &time_str)],
     );
 
-    let spec = BottomSheetSpec::new("pinned-action-sheet")
+    let mut spec = BottomSheetSpec::new("pinned-action-sheet")
         .header(SheetHeader::with_thumb(
             ctx_av,
             sender,
@@ -992,6 +1003,9 @@ pub(crate) fn overlay_pinned_action_sheet(store: ClientStore, message_id: Uuid) 
                 store.unpin_message(message_id);
             },
         )]);
+    if msg.edited {
+        spec = spec.footnote(format_edited_tooltip(store, msg.edited_at));
+    }
 
     oarchat_bottom_sheet_overlay(
         Some("pinned-action-sheet-backdrop"),

@@ -275,13 +275,20 @@ dto! {
         #[serde(default, skip_serializing_if = "Option::is_none")] device_name: Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] platform: Option<String>,
     }
     struct PasswordResetSendRequest { email: String }
-    struct PasswordResetRequest { token: String, password: String }
+    struct PasswordResetRequest {
+        token: String,
+        password: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        email: Option<String>,
+    }
     struct ChangePasswordRequest {
         current_password: String, new_password: String, #[serde(default)] verification_code: String,
         #[serde(default, skip_serializing_if = "Option::is_none")] device_name: Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] platform: Option<String>,
     }
     struct PasswordChangeCodeResponse [PartialEq] { ok: bool, email: String, expires_in_seconds: i64, cooldown_seconds: i64 }
-    struct EmailVerifyRequest { token: String }
+    struct EmailVerifyRequest {
+        token: String,
+    }
     struct AttachmentRequest [PartialEq] { file_id: Uuid, name: String, mime: String, size: i64 }
     struct SendMessageRequest [Default] {
         #[serde(default)] text: String, #[serde(default, skip_serializing_if = "Option::is_none")] attachments: Option<Vec<AttachmentRequest>>,

@@ -2323,6 +2323,7 @@ pub fn overlay_confirm_remove_avatar(s: ClientStore, p: ViewportProfile) -> View
 
 pub fn overlay_verify_email(s: ClientStore, p: ViewportProfile) -> View {
     let compact = p.is_compact_overlay();
+    let touch = p.is_touch || compact;
     let on_close = move || {
         if !s.email_verify_busy.get_untracked() {
             s.close_overlay();
@@ -2342,27 +2343,147 @@ pub fn overlay_verify_email(s: ClientStore, p: ViewportProfile) -> View {
         }
     };
 
-    let field = oarchat_dialog_field(
-        s.t("verificationToken"),
-        None,
-        icon_text_field(
-            "verify-code-input",
-            s.verify_code_input,
-            s.tr("resetTokenHint"),
-            Some(I::KeyRound),
-            p,
-            false,
-            true,
-            move || s.email_verify_busy.get() || s.pending_email_verify_refresh.get(),
-            move || {
-                s.email_verify_feedback
-                    .with(|fb| fb.as_ref().is_some_and(|(_, err)| *err))
-                    || s.pending_email_verify_refresh.get()
-            },
-            move |_| {},
-            on_submit,
-        ),
+    let sub = Some(
+        txt(s.t("nshVerifyEmailOtpSub"), 12.5, P::ink3())
+            .line_height(px(18.0))
+            .into_element(),
     );
+
+    let email_pill = when(
+        move || !s.live_mode.get() || s.is_live_connected(),
+        move || {
+            let send_btn = dynamic(move || {
+                let busy = s.email_verify_busy.get();
+                let awaiting_refresh = s.pending_email_verify_refresh.get();
+                let cooldown = s.email_verify_cooldown_secs.get();
+                let can_send = !busy && !awaiting_refresh && cooldown == 0;
+                let lbl = if cooldown > 0 {
+                    s.tr_args(
+                        "nshAuthResendCountdown",
+                        &[("seconds", &cooldown.to_string())],
+                    )
+                } else {
+                    s.tr("settingsAccountSendVerificationCode")
+                };
+                let b = ui_pressable("resend-verify-code", move || {
+                    if !s.email_verify_busy.get_untracked()
+                        && !s.pending_email_verify_refresh.get_untracked()
+                        && s.email_verify_cooldown_secs.get_untracked() == 0
+                    {
+                        ext::send_email_verify_code(s);
+                    }
+                })
+                .flex_shrink_0()
+                .px(px(8.0))
+                .min_h(px(if touch { 44.0 } else { 26.0 }))
+                .rounded(px(R::XS))
+                .cursor(if can_send {
+                    Cursor::Pointer
+                } else {
+                    Cursor::Default
+                })
+                .hover(move |st| {
+                    st.bg(if can_send {
+                        P::accent_soft()
+                    } else {
+                        P::transparent()
+                    })
+                })
+                .active(|st| st.opacity(0.76))
+                .items_center()
+                .justify_center();
+                b.child(
+                    ui_txt(
+                        lbl,
+                        T::CAPTION,
+                        FontWeight::MEDIUM,
+                        if can_send { P::accent() } else { P::ink3() },
+                    )
+                    .tabular_nums(),
+                )
+            });
+            let em_left = ui_row(8.0)
+                .flex_1()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .child(
+                    view()
+                        .flex_shrink_0()
+                        .w(px(7.0))
+                        .h(px(7.0))
+                        .rounded(px(R::FULL))
+                        .bg(move || {
+                            if s.email_verify_cooldown_secs.get() > 0 {
+                                P::green_dot()
+                            } else {
+                                P::amber()
+                            }
+                        }),
+                )
+                .child(
+                    ui_txt(
+                        move || s.current_user_email.get(),
+                        12.5,
+                        FontWeight::SEMIBOLD,
+                        P::ink(),
+                    )
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate(),
+                );
+            ui_row(8.0)
+                .w_full()
+                .px(px(12.0))
+                .py(px(if touch { 4.0 } else { 8.0 }))
+                .rounded(px(R::MD))
+                .bg(P::subtle())
+                .border_1()
+                .border_color(P::line())
+                .justify_between()
+                .child(em_left)
+                .child(send_btn)
+        },
+    );
+
+    let is_legacy_link = computed(move || {
+        s.verify_code_input
+            .with(|v| crate::auth::is_long_recovery_link_token(v))
+    });
+    let code_section = dynamic(move || {
+        if is_legacy_link.get() {
+            oarchat_dialog_banner(
+                "verify-email-link-loaded",
+                s.tr("nshVerifyEmailLinkLoaded"),
+                BTone::Success,
+            )
+            .key("verify-legacy-link")
+        } else {
+            let full = move || s.verify_code_input.with(|c| c.len() == 6);
+            let hint_k = ["nshVerifyOtpHint", "nshAuthEmailCodeFilled"];
+            let hint = ui_txt(
+                move || s.t(hint_k[full() as usize]),
+                11.5,
+                FontWeight::MEDIUM,
+                P::ink3(),
+            )
+            .text_color(move || [P::ink3(), P::green()][full() as usize]);
+            let tiles = crate::auth::email_otp_tiles(
+                "verify-otp-tile",
+                "verify-code-input",
+                s.verify_code_input,
+                p,
+                move || s.email_verify_busy.get() || s.pending_email_verify_refresh.get(),
+                on_submit,
+            );
+            oarchat_dialog_field(
+                s.t("nshAuthEmailCodeLabel"),
+                Some(view().child(hint).into_element()),
+                tiles,
+            )
+            .key("verify-otp-grid")
+        }
+    });
+
     let feedback_slot = dynamic(move || {
         let awaiting_refresh = s.pending_email_verify_refresh.get();
         let eff_msg = s
@@ -2370,45 +2491,27 @@ pub fn overlay_verify_email(s: ClientStore, p: ViewportProfile) -> View {
             .get()
             .or_else(|| awaiting_refresh.then(|| (s.tr("emailVerifyRefreshPending"), true)));
         eff_msg.map_or_else(view, |(msg, err)| {
-            view().w_full().pt(px(12.0)).child(oarchat_dialog_banner(
+            view().w_full().child(oarchat_dialog_banner(
                 "verify-email-feedback",
                 msg,
                 if err { BTone::Error } else { BTone::Success },
             ))
         })
     });
-    let body = ui_col(0.0).w_full().child(field).child(feedback_slot);
+    let body = ui_col(12.0)
+        .w_full()
+        .child(email_pill)
+        .child(code_section)
+        .child(feedback_slot);
 
-    let lead = Some(dynamic(move || {
-        let busy = s.email_verify_busy.get();
-        let awaiting_refresh = s.pending_email_verify_refresh.get();
-        let cooldown = s.email_verify_cooldown_secs.get();
-        let can_send = !busy && !awaiting_refresh && cooldown == 0;
-        let send_lbl = if cooldown > 0 {
-            s.tr_args(
-                "emailVerificationCooldown",
-                &[("seconds", &cooldown.to_string())],
-            )
-        } else {
-            s.tr("sendVerificationEmail")
-        };
-        oarchat_action_button(
-            "resend-verify-code",
-            None,
-            send_lbl,
-            V::Ghost,
-            p,
-            can_send,
-            compact,
-            false,
-            move || ext::send_email_verify_code(s),
-        )
-    }));
     let footer = dynamic(move || {
         let busy = s.email_verify_busy.get();
         let awaiting_refresh = s.pending_email_verify_refresh.get();
-        let can_submit =
-            !busy && (awaiting_refresh || s.verify_code_input.with(|v| !v.trim().is_empty()));
+        let code_ready = s.verify_code_input.with(|v| {
+            crate::auth::is_long_recovery_link_token(v)
+                || v.chars().filter(char::is_ascii_digit).count() == 6
+        });
+        let can_submit = !busy && (awaiting_refresh || code_ready);
         let submit_lbl = if awaiting_refresh {
             s.t("retryRefreshStatus")
         } else {
@@ -2442,13 +2545,636 @@ pub fn overlay_verify_email(s: ClientStore, p: ViewportProfile) -> View {
         "dialog-verify-email",
         Some((I::Mail, ITone::Neutral)),
         s.t("verifyEmail"),
-        None,
+        sub,
         448.0,
         p,
         move || !s.email_verify_busy.get(),
         on_close,
         body,
-        lead,
+        None,
+        footer,
+    )
+}
+
+/// Centered two-step 6-digit email OTP password reset dialog (+ direct recovery link mode).
+pub fn overlay_forgot_password(s: ClientStore, p: ViewportProfile) -> View {
+    let compact = p.is_compact_overlay();
+    let touch = p.is_touch || compact;
+    let fh = if touch { 46.0 } else { 42.0 };
+    let fr = if touch { 11.0 } else { R::MD };
+    let bsz = if touch {
+        T::BODY_MOBILE
+    } else {
+        T::BODY_DESKTOP
+    };
+
+    let on_close = move || {
+        if !s.forgot_reset_busy.get_untracked() && !s.forgot_reset_sending.get_untracked() {
+            s.close_overlay();
+        }
+    };
+    let on_send_code = move || {
+        ext::send_password_reset_code(s, s.auth_email.get_untracked());
+    };
+    let on_submit_reset = move || {
+        ext::confirm_password_reset(
+            s,
+            s.auth_reset_token.get_untracked(),
+            s.password_new_input.get_untracked(),
+            s.forgot_reset_confirm_pw.get_untracked(),
+        );
+    };
+
+    let mode_memo = computed(move || {
+        let is_recovery = s
+            .auth_reset_token
+            .with(|t| crate::auth::is_long_recovery_link_token(t));
+        if is_recovery {
+            2u8 // recovery link direct mode
+        } else if s.forgot_reset_step.get() >= 2 {
+            1u8 // step 2: 6-digit OTP + new password + confirm
+        } else {
+            0u8 // step 1: enter email
+        }
+    });
+
+    let feedback_slot = move || {
+        dynamic(move || {
+            s.forgot_reset_feedback
+                .get()
+                .map_or_else(view, |(msg, is_err)| {
+                    let go_reg = when(
+                        move || s.forgot_reset_go_register.get(),
+                        move || {
+                            let b = ui_pressable("forgot-go-register-btn", move || {
+                                s.close_overlay();
+                                batch(|| {
+                                    s.auth_status_banner.set(None);
+                                    s.auth_status_banner_is_error.set(false);
+                                    s.auth_status_banner_go_signin.set(false);
+                                    s.auth_register_step.set(1);
+                                    s.auth_stage.set(crate::state::AuthStage::Register);
+                                });
+                            })
+                            .flex_shrink_0()
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .min_h(px(if touch { 44.0 } else { 26.0 }))
+                            .rounded(px(R::XS))
+                            .bg(P::surface())
+                            .border_1()
+                            .border_color(P::line_strong())
+                            .hover(|st| st.bg(P::subtle()))
+                            .active(|st| st.opacity(0.76))
+                            .items_center()
+                            .justify_center();
+                            b.child(ui_txt(
+                                s.t("nshAuthGoRegisterNow"),
+                                T::CAPTION,
+                                FontWeight::SEMIBOLD,
+                                P::accent(),
+                            ))
+                        },
+                    );
+                    let row = ui_row(8.0)
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            text(msg)
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(px(T::CAPTION))
+                                .line_height(px(18.0))
+                                .text_color(if is_err { P::red() } else { P::green() }),
+                        )
+                        .child(go_reg);
+                    view()
+                        .test_id("forgot-reset-feedback")
+                        .w_full()
+                        .px(px(12.0))
+                        .py(px(9.0))
+                        .rounded(px(R::MD))
+                        .bg(if is_err {
+                            P::red_soft()
+                        } else {
+                            P::green_soft()
+                        })
+                        .border_1()
+                        .border_color(if is_err {
+                            P::danger_border()
+                        } else {
+                            P::green_border()
+                        })
+                        .child(row)
+                })
+        })
+    };
+
+    let pwd_eye = move |id: &'static str, vis: Signal<bool>| {
+        let sz = if touch { 44.0 } else { 28.0 };
+        let tip = oarchat_tooltip(move || {
+            SharedString::from(s.tr(["nshAuthShow", "nshAuthHide"][vis.get() as usize]))
+        });
+        let ic = dynamic(move || {
+            let icon = [I::Eye, I::EyeOff][vis.get() as usize];
+            tide_icon(icon, 15.0, P::ink3())
+        });
+        ui_pressable(id, move || vis.set(!vis.get()))
+            .w(px(sz))
+            .h(px(sz))
+            .rounded(px(R::XS))
+            .tooltip(tip)
+            .hover(|st| st.bg(P::subtle()))
+            .active(|st| st.opacity(0.76))
+            .items_center()
+            .justify_center()
+            .child(ic)
+    };
+
+    let pwd_pair = move || {
+        let sbar = move |i: u8| {
+            view().flex_1().h(px(2.5)).rounded(px(R::FULL)).bg(move || {
+                match (
+                    crate::auth::eval_password_strength(&s.password_new_input.get()),
+                    i,
+                ) {
+                    (1, 0) => P::red(),
+                    (2, 0 | 1) => P::amber_text(),
+                    (3, _) => P::green(),
+                    _ => P::well(),
+                }
+            })
+        };
+        let sk = [
+            "nshAuthPwdMinHint",
+            "nshAuthPwdStrengthWeak",
+            "nshAuthPwdStrengthFair",
+            "nshAuthPwdStrengthStrong",
+        ];
+        let str_hint = ui_txt(
+            move || s.t(sk[crate::auth::eval_password_strength(&s.password_new_input.get())]),
+            11.5,
+            FontWeight::MEDIUM,
+            P::ink3(),
+        );
+        let new_in = input()
+            .test_id("forgot-new-pw-input")
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
+            .bg(P::transparent())
+            .value(move || s.password_new_input.get())
+            .placeholder(s.tr("nshNewPwHint"))
+            .masked(move || !s.forgot_reset_show_pw.get())
+            .auto_fill(nsh_core::AutoFill::NewPassword)
+            .auto_correct(false)
+            .auto_capitalize(nsh_core::AutoCapitalize::None)
+            .text_size(px(bsz))
+            .text_color(P::ink())
+            .disabled(move || s.forgot_reset_busy.get() || s.forgot_reset_sending.get())
+            .on_change(move |v: &str| s.password_new_input.set(v.to_string()))
+            .on_submit(move |_: &str| on_submit_reset());
+        let new_shell = ui_row(8.0)
+            .w_full()
+            .h(px(fh))
+            .px(px(12.0))
+            .rounded(px(fr))
+            .bg(P::surface())
+            .border_1()
+            .border_color(P::line_strong())
+            .focus_within(|st| st.border_color(P::accent()))
+            .child(new_in)
+            .child(pwd_eye("forgot-toggle-new-pw", s.forgot_reset_show_pw));
+        let bars = view()
+            .w_full()
+            .flex_row()
+            .gap(px(4.0))
+            .child(sbar(0))
+            .child(sbar(1))
+            .child(sbar(2));
+        let new_field = oarchat_dialog_field(
+            s.t("nshNewPwHint"),
+            Some(view().child(str_hint).into_element()),
+            ui_col(6.0).w_full().child(new_shell).child(bars),
+        );
+
+        let cs = move || {
+            let (a, b) = (s.password_new_input.get(), s.forgot_reset_confirm_pw.get());
+            [0, [2, 1][(a == b) as usize]][(!b.is_empty()) as usize]
+        };
+        let mk = ["nshAuthPwdMatchOk", "nshAuthPwdMatchMismatch"];
+        let cfm_hint = ui_txt(
+            move || if cs() == 0 { "" } else { s.t(mk[cs() - 1]) },
+            11.5,
+            FontWeight::MEDIUM,
+            P::ink3(),
+        )
+        .text_color(move || [P::ink3(), P::green(), P::red()][cs()]);
+        let cfm_in = input()
+            .test_id("forgot-confirm-pw-input")
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
+            .bg(P::transparent())
+            .value(move || s.forgot_reset_confirm_pw.get())
+            .placeholder(s.tr("nshAuthConfirmPasswordPlaceholder"))
+            .masked(move || !s.forgot_reset_show_confirm.get())
+            .auto_fill(nsh_core::AutoFill::NewPassword)
+            .auto_correct(false)
+            .auto_capitalize(nsh_core::AutoCapitalize::None)
+            .text_size(px(bsz))
+            .text_color(P::ink())
+            .disabled(move || s.forgot_reset_busy.get() || s.forgot_reset_sending.get())
+            .on_change(move |v: &str| s.forgot_reset_confirm_pw.set(v.to_string()))
+            .on_submit(move |_: &str| on_submit_reset());
+        let cfm_shell = ui_row(8.0)
+            .w_full()
+            .h(px(fh))
+            .px(px(12.0))
+            .rounded(px(fr))
+            .bg(P::surface())
+            .border_1()
+            .border_color(move || [P::line_strong(), P::green(), P::red()][cs()])
+            .focus_within(|st| st.border_color(P::accent()))
+            .child(cfm_in)
+            .child(pwd_eye(
+                "forgot-toggle-confirm-pw",
+                s.forgot_reset_show_confirm,
+            ));
+        let cfm_field = oarchat_dialog_field(
+            s.t("nshAuthConfirmPasswordLabel"),
+            Some(view().child(cfm_hint).into_element()),
+            cfm_shell,
+        );
+        ui_col(12.0).w_full().child(new_field).child(cfm_field)
+    };
+
+    let sub = Some(
+        dynamic(move || {
+            let k = match mode_memo.get() {
+                2 => "nshResetPwRecoverySub",
+                1 => "nshResetPwStep2Sub",
+                _ => "nshResetPwStep1Sub",
+            };
+            txt(s.t(k), 12.5, P::ink3()).line_height(px(18.0))
+        })
+        .into_element(),
+    );
+
+    let body = dynamic(move || match mode_memo.get() {
+        0 => {
+            let em_in = input()
+                .test_id("forgot-email-input")
+                .flex_1()
+                .min_w(px(0.0))
+                .h_full()
+                .bg(P::transparent())
+                .value(move || s.auth_email.get())
+                .placeholder("name@company.com".to_string())
+                .keyboard_type(nsh_core::KeyboardType::Email)
+                .auto_fill(nsh_core::AutoFill::Email)
+                .auto_capitalize(nsh_core::AutoCapitalize::None)
+                .auto_correct(false)
+                .text_size(px(bsz))
+                .text_color(P::ink())
+                .disabled(move || s.forgot_reset_sending.get() || s.forgot_reset_busy.get())
+                .on_change(move |v: &str| {
+                    s.auth_email.set(v.to_string());
+                    if s.forgot_reset_feedback.with_untracked(Option::is_some) {
+                        batch(|| {
+                            s.forgot_reset_feedback.set(None);
+                            s.forgot_reset_go_register.set(false);
+                        });
+                    }
+                })
+                .on_submit(move |_: &str| on_send_code());
+            let em_shell = ui_row(8.0)
+                .w_full()
+                .h(px(fh))
+                .px(px(12.0))
+                .rounded(px(fr))
+                .bg(P::surface())
+                .border_1()
+                .border_color(P::line_strong())
+                .focus_within(|st| st.border_color(P::accent()))
+                .child(em_in);
+            let em_field = oarchat_dialog_field(s.t("nshAuthWorkEmail"), None, em_shell);
+            let have_code_row = {
+                let b = ui_pressable("forgot-have-code-btn", move || {
+                    if s.forgot_reset_sending.get_untracked() || s.forgot_reset_busy.get_untracked()
+                    {
+                        return;
+                    }
+                    let em = s.auth_email.get_untracked().trim().to_string();
+                    if em.is_empty() {
+                        s.forgot_reset_feedback
+                            .set(Some((s.tr("nshAuthNeedEmail"), true)));
+                        return;
+                    }
+                    if !crate::live_api::is_valid_lookup_email(&em) {
+                        s.forgot_reset_feedback
+                            .set(Some((s.tr("nshAuthNeedValidEmail"), true)));
+                        return;
+                    }
+                    batch(|| {
+                        s.forgot_reset_feedback.set(None);
+                        s.forgot_reset_go_register.set(false);
+                        s.forgot_reset_step.set(2);
+                    });
+                })
+                .px(px(8.0))
+                .ml(px(-8.0))
+                .min_h(px(if touch { 44.0 } else { 28.0 }))
+                .rounded(px(R::XS))
+                .hover(|st| st.bg(P::accent_soft()))
+                .active(|st| st.opacity(0.76))
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .child(ui_txt(
+                    s.t("nshResetPwHaveCode"),
+                    T::CAPTION,
+                    FontWeight::MEDIUM,
+                    P::accent(),
+                ));
+                view().w_full().flex_row().items_center().child(b)
+            };
+            ui_col(12.0)
+                .w_full()
+                .child(em_field)
+                .child(have_code_row)
+                .child(feedback_slot())
+                .key("forgot-step-1")
+        }
+        1 => {
+            let back = ui_pressable("forgot-back-btn", move || {
+                if !s.forgot_reset_busy.get_untracked() && !s.forgot_reset_sending.get_untracked() {
+                    batch(|| {
+                        s.forgot_reset_req_seq
+                            .set(s.forgot_reset_req_seq.get_untracked().wrapping_add(1));
+                        s.forgot_reset_feedback.set(None);
+                        s.forgot_reset_go_register.set(false);
+                        s.auth_reset_token.set(String::new());
+                        s.forgot_reset_step.set(1);
+                    });
+                }
+            })
+            .ml(px(-6.0))
+            .px(px(6.0))
+            .min_h(px(if touch { 44.0 } else { 26.0 }))
+            .rounded(px(R::XS))
+            .hover(|st| st.bg(P::subtle()))
+            .active(|st| st.opacity(0.76))
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .child(tide_icon(I::ArrowLeft, 14.0, P::ink2()))
+            .child(ui_txt(
+                s.t("nshAuthChangeEmail"),
+                12.5,
+                FontWeight::MEDIUM,
+                P::ink2(),
+            ));
+            let steps = ui_row(6.0)
+                .child(
+                    ui_row(4.0)
+                        .child(
+                            view()
+                                .w(px(18.0))
+                                .h(px(3.0))
+                                .rounded(px(R::FULL))
+                                .bg(P::accent_border()),
+                        )
+                        .child(
+                            view()
+                                .w(px(18.0))
+                                .h(px(3.0))
+                                .rounded(px(R::FULL))
+                                .bg(P::accent()),
+                        ),
+                )
+                .child(ui_txt("2 / 2", 11.5, FontWeight::MEDIUM, P::ink3()).tabular_nums());
+            let top_nav = ui_row(8.0)
+                .w_full()
+                .justify_between()
+                .child(back)
+                .child(steps);
+
+            let resend_btn = dynamic(move || {
+                let sending = s.forgot_reset_sending.get();
+                let busy = s.forgot_reset_busy.get();
+                let cur_em = s.auth_email.get().trim().to_ascii_lowercase();
+                let cd_em = s.forgot_reset_cooldown_email.get();
+                let raw_cd = s.forgot_reset_cooldown_secs.get();
+                let cd = if raw_cd > 0 && (cd_em.is_empty() || cd_em == cur_em) {
+                    raw_cd
+                } else {
+                    0
+                };
+                let can_send = !sending && !busy && cd == 0;
+                let lbl = if sending {
+                    s.tr("nshAuthSendingCode")
+                } else if cd > 0 {
+                    s.tr_args("nshAuthResendCountdown", &[("seconds", &cd.to_string())])
+                } else {
+                    s.tr("nshAuthResendCode")
+                };
+                ui_pressable("forgot-send-btn", move || {
+                    let cur_em_u = s.auth_email.get_untracked().trim().to_ascii_lowercase();
+                    let cd_em_u = s.forgot_reset_cooldown_email.get_untracked();
+                    let cd_active = s.forgot_reset_cooldown_secs.get_untracked() > 0
+                        && (cd_em_u.is_empty() || cd_em_u == cur_em_u);
+                    if !s.forgot_reset_sending.get_untracked()
+                        && !s.forgot_reset_busy.get_untracked()
+                        && !cd_active
+                    {
+                        on_send_code();
+                    }
+                })
+                .flex_shrink_0()
+                .px(px(8.0))
+                .min_h(px(if touch { 44.0 } else { 26.0 }))
+                .rounded(px(R::XS))
+                .cursor(if can_send {
+                    Cursor::Pointer
+                } else {
+                    Cursor::Default
+                })
+                .hover(move |st| {
+                    st.bg(if can_send {
+                        P::accent_soft()
+                    } else {
+                        P::transparent()
+                    })
+                })
+                .active(|st| st.opacity(0.76))
+                .items_center()
+                .justify_center()
+                .child(
+                    ui_txt(
+                        lbl,
+                        T::CAPTION,
+                        FontWeight::MEDIUM,
+                        if can_send { P::accent() } else { P::ink3() },
+                    )
+                    .tabular_nums(),
+                )
+            });
+            let email_pill = ui_row(8.0)
+                .w_full()
+                .px(px(12.0))
+                .py(px(if touch { 4.0 } else { 8.0 }))
+                .rounded(px(R::MD))
+                .bg(P::subtle())
+                .border_1()
+                .border_color(P::line())
+                .justify_between()
+                .child(
+                    ui_row(8.0)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .child(
+                            view()
+                                .flex_shrink_0()
+                                .w(px(7.0))
+                                .h(px(7.0))
+                                .rounded(px(R::FULL))
+                                .bg(P::green_dot()),
+                        )
+                        .child(
+                            ui_txt(
+                                move || s.auth_email.get(),
+                                12.5,
+                                FontWeight::SEMIBOLD,
+                                P::ink(),
+                            )
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate(),
+                        ),
+                )
+                .child(resend_btn);
+
+            let full = move || s.auth_reset_token.with(|c| c.len() == 6);
+            let hint_k = ["nshVerifyOtpHint", "nshAuthEmailCodeFilled"];
+            let otp_hint = ui_txt(
+                move || s.t(hint_k[full() as usize]),
+                11.5,
+                FontWeight::MEDIUM,
+                P::ink3(),
+            )
+            .text_color(move || [P::ink3(), P::green()][full() as usize]);
+            let otp_tiles = crate::auth::email_otp_tiles(
+                "forgot-otp-tile",
+                "forgot-token-input",
+                s.auth_reset_token,
+                p,
+                move || s.forgot_reset_busy.get() || s.forgot_reset_sending.get(),
+                on_submit_reset,
+            );
+            let otp_field = oarchat_dialog_field(
+                s.t("nshAuthEmailCodeLabel"),
+                Some(view().child(otp_hint).into_element()),
+                otp_tiles,
+            );
+
+            ui_col(12.0)
+                .w_full()
+                .child(top_nav)
+                .child(email_pill)
+                .child(otp_field)
+                .child(pwd_pair())
+                .child(feedback_slot())
+                .key("forgot-step-2")
+        }
+        _ => ui_col(12.0)
+            .w_full()
+            .child(oarchat_dialog_banner(
+                "forgot-recovery-banner",
+                s.tr("nshResetPwRecoveryBanner"),
+                BTone::Success,
+            ))
+            .child(pwd_pair())
+            .child(feedback_slot())
+            .key("forgot-recovery"),
+    });
+
+    let footer = dynamic(move || {
+        let mode = mode_memo.get();
+        let sending = s.forgot_reset_sending.get();
+        let busy = s.forgot_reset_busy.get();
+        let cur_em = s.auth_email.get().trim().to_ascii_lowercase();
+        let cd_em = s.forgot_reset_cooldown_email.get();
+        let raw_cd = s.forgot_reset_cooldown_secs.get();
+        let cd = if raw_cd > 0 && (cd_em.is_empty() || cd_em == cur_em) {
+            raw_cd
+        } else {
+            0
+        };
+        let cancel_b = oarchat_action_button(
+            "forgot-cancel",
+            None,
+            s.t("cancel"),
+            V::Secondary,
+            p,
+            !sending && !busy,
+            compact,
+            false,
+            on_close,
+        );
+        let primary_b = if mode == 0 {
+            let lbl = if sending {
+                s.tr("nshAuthSendingCode")
+            } else if cd > 0 {
+                s.tr_args("nshAuthResendCountdown", &[("seconds", &cd.to_string())])
+            } else {
+                s.tr("nshSendResetCode")
+            };
+            oarchat_action_button(
+                "forgot-send-btn",
+                None,
+                lbl,
+                V::Primary,
+                p,
+                !sending && !busy && cd == 0,
+                compact,
+                false,
+                on_send_code,
+            )
+        } else {
+            let lbl = if mode == 2 {
+                s.t("resetPassword")
+            } else {
+                s.t("nshResetPwSubmit")
+            };
+            oarchat_action_button(
+                "forgot-submit",
+                None,
+                lbl,
+                V::Primary,
+                p,
+                !sending && !busy,
+                compact,
+                false,
+                on_submit_reset,
+            )
+        };
+        footer_pair(p, cancel_b, primary_b)
+    });
+
+    oarchat_rich_dialog_reactive(
+        "dialog-forgot-password",
+        Some((I::KeyRound, ITone::Neutral)),
+        s.t("nshResetPwTitle"),
+        sub,
+        448.0,
+        p,
+        move || !s.forgot_reset_busy.get() && !s.forgot_reset_sending.get(),
+        on_close,
+        body,
+        None,
         footer,
     )
 }

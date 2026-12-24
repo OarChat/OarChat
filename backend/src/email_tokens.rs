@@ -102,7 +102,13 @@ const E_UNVER: ErrPair = ("email_not_verified", "请先验证你的邮箱后再�
 const E_Q_FULL: ErrPair = ("mail_queue_full", "邮件投递队列暂时已满，请稍后重试");
 
 pub const VERIFY_TTL_HOURS: i64 = 24;
+pub const VERIFY_EMAIL_OTP_TTL_MINUTES: i64 = 15;
+pub const VERIFY_EMAIL_OTP_COOLDOWN_SECONDS: i64 = 60;
+pub const VERIFY_EMAIL_OTP_HOURLY_LIMIT: i64 = 5;
+pub const VERIFY_EMAIL_OTP_MAX_ATTEMPTS: i32 = 5;
 pub const RESET_TTL_MINUTES: i64 = 30;
+pub const PASSWORD_RESET_OTP_MAX_TTL_MINUTES: i64 = 60;
+pub const PASSWORD_RESET_OTP_MAX_ATTEMPTS: i32 = 5;
 pub const PASSWORD_CHANGE_OTP_TTL_MINUTES: i64 = 10;
 pub const PASSWORD_CHANGE_OTP_COOLDOWN_SECONDS: i64 = 60;
 pub const PASSWORD_CHANGE_OTP_MAX_ATTEMPTS: i32 = 5;
@@ -132,6 +138,7 @@ fn jstr<'a>(v: &'a Option<Value>, k: &str) -> Option<&'a str> {
 pub struct MailDeliveryPolicy {
     pub app_base_url_override: OptStr,
     pub verify_ttl_hours: i64,
+    pub verify_ttl_minutes: i64,
     pub reset_ttl_minutes: i64,
     pub password_change_ttl_minutes: i64,
     pub batch_size: i64,
@@ -160,15 +167,16 @@ impl Default for MailDeliveryPolicy {
         Self {
             app_base_url_override: None,
             verify_ttl_hours: VERIFY_TTL_HOURS,
+            verify_ttl_minutes: VERIFY_EMAIL_OTP_TTL_MINUTES,
             reset_ttl_minutes: RESET_TTL_MINUTES,
             password_change_ttl_minutes: PASSWORD_CHANGE_OTP_TTL_MINUTES,
             batch_size: MAIL_BATCH_SIZE,
             max_attempts: MAIL_MAX_ATTEMPTS,
             subject_prefix: String::new(),
-            verify_subject: "Verify your OarChat email".into(),
-            verify_body: "Verify your OarChat email: {{action_url}}".into(),
-            reset_subject: "OarChat password reset".into(),
-            reset_body: "Reset your OarChat password: {{action_url}}".into(),
+            verify_subject: "验证你的 OarChat 邮箱".into(),
+            verify_body: "你好 {{display_name}}，请在应用内输入以下 6 位邮箱验证码完成验证（{{ttl_minutes}} 分钟内有效）：\n{{code}}".into(),
+            reset_subject: "重置你的 OarChat 密码".into(),
+            reset_body: "你正在重置 OarChat 登录密码。请在应用内输入以下 6 位邮箱验证码（{{ttl_minutes}} 分钟内有效）：\n{{code}}".into(),
             password_change_subject: "修改密码安全验证码".into(),
             password_change_body: pcb.into(),
         }
@@ -343,7 +351,6 @@ pub struct RegisterCodeResult {
 }
 
 struct LockedTok {
-    id: Uuid,
     uid: Uuid,
     kind: String,
     em: OptStr,
@@ -367,11 +374,6 @@ struct MailUser {
 }
 impl MailUser {
     fwd! { fn blocked_no_rec(&self) -> bool => self.email_reset_blocked && self.recovery_email_lower.as_deref() != Some(self.email_lower.as_str()); }
-    async fn mint(&self, tx: &mut Tx<'_>, k: &str, d: Duration) -> Res<String> {
-        mint_tok(tx, self.id, k, d, &self.email_lower, self.email_version)
-            .await
-            .map(|(t, _)| t)
-    }
 }
 const MAIL_USER_SQL: &str = "SELECT u.id, u.email, lower(u.email) AS email_lower, u.display_name, u.email_version, u.password_hash, u.email_verified, lower(u.recovery_email) AS recovery_email_lower, (u.email_reset_blocked OR (u.email_version = 1 AND u.password_hash = '!oauth' AND EXISTS (SELECT 1 FROM oauth_identities oi WHERE oi.user_id = u.id AND oi.provider = 'github') AND NOT EXISTS (SELECT 1 FROM oauth_identities oi WHERE oi.user_id = u.id AND oi.provider = 'google'))) AS email_reset_blocked FROM users u";
 const CLAIM_SQL: &str = "UPDATE mail_outbox SET attempts = attempts + 1, claim_lease = gen_random_uuid(), next_attempt_at = now() + interval '5 minutes' WHERE id = (SELECT id FROM mail_outbox WHERE sent_at IS NULL AND abandoned_at IS NULL AND next_attempt_at <= now() ORDER BY next_attempt_at ASC LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id, kind, email, user_id, base_url, attempts, claim_lease, invite_id, payload";
@@ -379,7 +381,7 @@ const RENEW_SQL: &str = "UPDATE mail_outbox SET next_attempt_at = now() + interv
 const FIND_USER_SQL: &str = "SELECT id, email, display_name, email_verified, avatar_file_id, title, profile_version FROM users WHERE lower(email) = lower($1) AND deactivated_at IS NULL";
 const PURGE_OUTBOX_SQL: &str = "DELETE FROM mail_outbox WHERE (sent_at IS NOT NULL OR abandoned_at IS NOT NULL) AND COALESCE(sent_at, abandoned_at) < now() - interval '7 days'";
 const PURGE_EXPIRED_REGISTER_OTPS_BATCH_SQL: &str = "DELETE FROM registration_email_otps WHERE id IN (SELECT id FROM registration_email_otps WHERE expires_at <= now() ORDER BY expires_at ASC LIMIT $1 FOR UPDATE SKIP LOCKED)";
-const PURGE_EXPIRED_EMAIL_TOKENS_BATCH_SQL: &str = "DELETE FROM email_tokens WHERE id IN (SELECT id FROM email_tokens WHERE expires_at <= now() AND created_at <= now() - interval '2 minutes' ORDER BY expires_at ASC LIMIT $1 FOR UPDATE SKIP LOCKED)";
+const PURGE_EXPIRED_EMAIL_TOKENS_BATCH_SQL: &str = "DELETE FROM email_tokens WHERE id IN (SELECT id FROM email_tokens WHERE expires_at <= now() AND created_at <= now() - interval '1 hour' ORDER BY expires_at ASC LIMIT $1 FOR UPDATE SKIP LOCKED)";
 const PASSWORD_RESET_COOLDOWN_SECONDS: i64 = 60;
 const COUNT_OUTBOX_SQL: &str =
     "SELECT count(*) FROM mail_outbox WHERE sent_at IS NULL AND abandoned_at IS NULL";
@@ -412,6 +414,38 @@ fwd! {
     fn bad(e: ErrPair) -> ApiError => ApiError::bad_request(e.0, e.1);
     fn render_tpl(tpl: &str, name: &str, k: &str, v: &str, tk: &str, ttl: i64) -> String => { let mut o = tpl.replace("{{display_name}}", name).replace(k, v).replace(&format!("{{{{{tk}}}}}"), &ttl.to_string()); if !o.contains(v) { o.push('\n'); o.push_str(v); } o };
     pub fn format_mail_otp_body(tpl: &str, name: &str, code: &str, ttl_m: i64) -> String => render_tpl(tpl, name, "{{code}}", code, "ttl_minutes", ttl_m);
+    pub fn format_mail_otp_body_compat(tpl: &str, name: &str, code: &str, ttl_m: i64, is_reset: bool) -> String => {
+        let is_legacy = tpl.contains("{{ttl_hours}}")
+            || tpl.contains("打开以下单次链接重置密码")
+            || tpl.starts_with("Reset your OarChat password:")
+            || tpl.contains("请打开以下链接验证邮箱")
+            || tpl.starts_with("Verify your OarChat email:");
+        if is_legacy {
+            if is_reset {
+                format_mail_otp_body(
+                    "你正在重置 OarChat 登录密码。请在应用内输入以下 6 位邮箱验证码（{{ttl_minutes}} 分钟内有效）：\n{{code}}",
+                    name,
+                    code,
+                    ttl_m,
+                )
+            } else {
+                format_mail_otp_body(
+                    "你好 {{display_name}}，请在应用内输入以下 6 位邮箱验证码完成验证（{{ttl_minutes}} 分钟内有效）：\n{{code}}",
+                    name,
+                    code,
+                    ttl_m,
+                )
+            }
+        } else if tpl.contains("{{code}}") {
+            format_mail_otp_body(tpl, name, code, ttl_m)
+        } else {
+            let clean = tpl
+                .replace("{{display_name}}", name)
+                .replace("{{action_url}}", code)
+                .replace("{{ttl_minutes}}", &ttl_m.to_string());
+            if clean.contains(code) { clean } else { format!("{clean}\n{code}") }
+        }
+    };
     pub fn format_mail_body(tpl: &str, name: &str, url: &str, ttl: i64, tk: &str) -> String => render_tpl(tpl, name, "{{action_url}}", url, tk, ttl);
     pub fn format_mail_subject(pfx: &str, subj: &str) -> String => { let (p, s) = (sanitize_mail_header_text(pfx), sanitize_mail_header_text(subj)); if p.is_empty() || s.starts_with(&p) || p.strip_suffix(']').is_some_and(|x| !x.is_empty() && s.starts_with(x)) { s } else { format!("{p} {s}") } };
     pub fn extract_raw_or_url_token(inp: &str) -> String => { let t = inp.trim(); t.find("token=").map(|i| t[i + 6..].split(['&', '#', ' ', '\n', '\r', '\t']).next().unwrap_or("").trim()).filter(|p| !p.is_empty()).unwrap_or(t).into() };
@@ -444,11 +478,14 @@ fwd! {
     fn hash_token(tok: &str) -> String => format!("{:x}", Sha256::digest(tok.as_bytes()));
     fn hash_salted_otp(pfx: &[u8], tid: Uuid, subj: &[u8], code: &str) -> String => { let mut h = Sha256::new(); for p in [pfx, tid.as_bytes(), b":", subj, b":", code.as_bytes()] { h.update(p); } format!("{:x}", h.finalize()) };
     fn hash_otp(tid: Uuid, uid: Uuid, code: &str) -> String => hash_salted_otp(b"oarchat:pwd_otp:v1:", tid, uid.as_bytes(), code);
+    fn hash_reset_otp(tid: Uuid, uid: Uuid, code: &str) -> String => hash_salted_otp(b"oarchat:reset_otp:v1:", tid, uid.as_bytes(), code);
+    fn hash_verify_otp(tid: Uuid, uid: Uuid, code: &str) -> String => hash_salted_otp(b"oarchat:verify_otp:v1:", tid, uid.as_bytes(), code);
     fn hash_register_otp(tid: Uuid, em: &str, code: &str) -> String => hash_salted_otp(b"oarchat:reg_otp:v1:", tid, em.as_bytes(), code);
     fn constant_time_eq_hex(a: &str, b: &str) -> bool => a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0;
     fn random_token() -> String => { let mut b = [0u8; 32]; rand::rngs::OsRng.fill_bytes(&mut b); b.iter().map(|x| format!("{x:02x}")).collect() };
     fn rand_otp() -> String => { let lim = (u32::MAX / 1_000_000) * 1_000_000; loop { let mut b = [0u8; 4]; rand::rngs::OsRng.fill_bytes(&mut b); let v = u32::from_be_bytes(b); if v < lim { return format!("{:06}", v % 1_000_000); } } };
     pub fn normalize_otp_code(raw: &str) -> String => raw.chars().filter(|c| !c.is_whitespace() && *c != '-' && *c != '·').collect();
+    pub fn looks_like_otp(raw: &str) -> bool => { let t = raw.trim(); if t.contains("://") || t.contains("token=") { return false; } let n = normalize_otp_code(t); n.len() == 6 && n.bytes().all(|b| b.is_ascii_digit()) };
     pub fn validate_otp_format(raw: &str) -> Res<String> => { let n = normalize_otp_code(raw); req!(!n.is_empty(), E_OTP_REQ); req!(n.len() == 6 && n.bytes().all(|b| b.is_ascii_digit()), E_OTP_FMT); Ok(n) };
     fn check_cooldown(last: OptDT, secs: i64) -> Res => { if let Some(at) = last { let el = (Utc::now() - at).num_seconds(); if el < secs { return Err(ApiError::bad_request("verification_code_cooldown", format!("验证码发送过于频繁，请 {} 秒后再试", (secs - el).max(1)))); } } Ok(()) };
     fn check_fresh(used: OptDT, exp: DT) -> Res => { req!(used.is_none(), E_TOK_INV); req!(exp > Utc::now(), E_TOK_EXP); Ok(()) };
@@ -721,18 +758,12 @@ pub(crate) async fn issue_recovery_token_in_tx(
 }
 
 async fn lock_tok(tx: &mut Tx<'_>, tok: &str, kinds: &[&str]) -> Res<LockedTok> {
-    type R = (Uuid, Uuid, String, OptStr, Option<i32>, DT, OptDT);
-    let sql = "SELECT id, user_id, kind, lower(target_email), email_version, expires_at, used_at FROM email_tokens WHERE token_hash = $1 AND kind = ANY($2) FOR UPDATE";
-    let (id, uid, kind, em, ev, exp, used): R =
+    type R = (Uuid, String, OptStr, Option<i32>, DT, OptDT);
+    let sql = "SELECT user_id, kind, lower(target_email), email_version, expires_at, used_at FROM email_tokens WHERE token_hash = $1 AND kind = ANY($2) FOR UPDATE";
+    let (uid, kind, em, ev, exp, used): R =
         qas_opt!(&mut **tx, sql, hash_token(tok.trim()), kinds)?.ok_or_else(|| bad(E_TOK_INV))?;
     check_fresh(used, exp)?;
-    Ok(LockedTok {
-        id,
-        uid,
-        kind,
-        em,
-        ev,
-    })
+    Ok(LockedTok { uid, kind, em, ev })
 }
 
 pub async fn preflight_password_reset_send(p: &Pool, raw_email: &str) -> Res<String> {
@@ -789,7 +820,7 @@ pub async fn preflight_password_reset_send(p: &Pool, raw_email: &str) -> Res<Str
     }
     let last_reset: OptDT = qsc_opt!(
         &mut *tx,
-        "SELECT created_at FROM email_tokens WHERE user_id = $1 AND kind = 'reset' ORDER BY created_at DESC LIMIT 1",
+        "SELECT created_at FROM email_tokens WHERE user_id = $1 AND kind IN ('reset', 'reset_otp') ORDER BY created_at DESC LIMIT 1",
         uid
     )?;
     check_cooldown(last_reset, PASSWORD_RESET_COOLDOWN_SECONDS)?;
@@ -797,7 +828,7 @@ pub async fn preflight_password_reset_send(p: &Pool, raw_email: &str) -> Res<Str
     Ok(norm)
 }
 
-pub async fn request_password_reset(p: &Pool, m: &dyn Mailer, b: &str, e: &str) -> Res {
+pub async fn request_password_reset(p: &Pool, m: &dyn Mailer, _b: &str, e: &str) -> Res {
     let mut tx = p.begin().await?;
     let Some(u) = lock_mu_em(&mut tx, e).await? else {
         tx.commit().await?;
@@ -818,7 +849,7 @@ pub async fn request_password_reset(p: &Pool, m: &dyn Mailer, b: &str, e: &str) 
     }
     let last_reset: OptDT = qsc_opt!(
         &mut *tx,
-        "SELECT created_at FROM email_tokens WHERE user_id = $1 AND kind = 'reset' ORDER BY created_at DESC LIMIT 1",
+        "SELECT created_at FROM email_tokens WHERE user_id = $1 AND kind IN ('reset', 'reset_otp') ORDER BY created_at DESC LIMIT 1",
         u.id
     )?;
     if let Some(at) = last_reset
@@ -829,21 +860,33 @@ pub async fn request_password_reset(p: &Pool, m: &dyn Mailer, b: &str, e: &str) 
     }
     qexec!(
         &mut *tx,
-        "UPDATE email_tokens SET used_at = now() WHERE user_id = $1 AND kind = 'reset' AND used_at IS NULL",
+        "UPDATE email_tokens SET used_at = now() WHERE user_id = $1 AND kind IN ('reset', 'reset_otp') AND used_at IS NULL",
         u.id
     )?;
     let pol = m.delivery_policy();
-    let ttl = pol.reset_ttl_minutes.clamp(5, 1440);
-    let tok = u.mint(&mut tx, "reset", Duration::minutes(ttl)).await?;
+    let ttl = pol
+        .reset_ttl_minutes
+        .clamp(5, PASSWORD_RESET_OTP_MAX_TTL_MINUTES);
+    let (tid, code) = (Uuid::new_v4(), rand_otp());
+    let th = hash_reset_otp(tid, u.id, &code);
+    let exp = Utc::now() + Duration::minutes(ttl);
+    qexec!(
+        &mut *tx,
+        "INSERT INTO email_tokens (id, user_id, kind, token_hash, expires_at, target_email, email_version, attempts) VALUES ($1, $2, 'reset_otp', $3, $4, lower($5), $6, 0)",
+        tid,
+        u.id,
+        th,
+        exp,
+        &u.email_lower,
+        u.email_version
+    )?;
     tx.commit().await?;
-    let link = format!("{}/#/reset?token={tok}", pol.base(b));
     let subj = format_mail_subject(&pol.subject_prefix, &pol.reset_subject);
-    let body = format_mail_body(&pol.reset_body, &u.display_name, &link, ttl, "ttl_minutes");
-    let rd = mt::render_password_reset(&u.email, &link, ttl, body);
+    let body = format_mail_otp_body_compat(&pol.reset_body, &u.display_name, &code, ttl, true);
+    let rd = mt::render_password_reset_otp(&u.email, &code, ttl, body);
     if let Err(err) = m.send_html(&u.email, &subj, &rd.text, &rd.html).await {
-        let th = hash_token(&tok);
-        let _ = sqlx::query("DELETE FROM email_tokens WHERE token_hash = $1")
-            .bind(th)
+        let _ = sqlx::query("DELETE FROM email_tokens WHERE id = $1")
+            .bind(tid)
             .execute(p)
             .await;
         return Err(ApiError::Internal(err));
@@ -851,7 +894,45 @@ pub async fn request_password_reset(p: &Pool, m: &dyn Mailer, b: &str, e: &str) 
     Ok(())
 }
 
-pub async fn request_email_verification(p: &Pool, m: &dyn Mailer, b: &str, uid: Uuid) -> Res<bool> {
+pub async fn preflight_email_verification_send(p: &Pool, uid: Uuid) -> Res {
+    let mut tx = p.begin().await?;
+    let email_version: Option<i32> = qsc_opt!(
+        &mut *tx,
+        "SELECT email_version FROM users WHERE id = $1",
+        uid
+    )?;
+    let Some(email_version) = email_version else {
+        tx.commit().await?;
+        return Ok(());
+    };
+    let last_verify: OptDT = qsc_opt!(
+        &mut *tx,
+        "SELECT created_at FROM email_tokens WHERE user_id = $1 AND email_version = $2 AND kind IN ('verify', 'verify_otp') ORDER BY created_at DESC LIMIT 1",
+        uid,
+        email_version
+    )?;
+    check_cooldown(last_verify, VERIFY_EMAIL_OTP_COOLDOWN_SECONDS)?;
+    let hourly_count: i64 = qsc!(
+        &mut *tx,
+        "SELECT count(*) FROM email_tokens WHERE user_id = $1 AND kind IN ('verify', 'verify_otp') AND created_at > now() - interval '1 hour'",
+        uid
+    )?;
+    if hourly_count >= VERIFY_EMAIL_OTP_HOURLY_LIMIT {
+        return Err(ApiError::bad_request(
+            "verification_code_cooldown",
+            "邮箱验证码发送过于频繁，请 1 小时后再试",
+        ));
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn request_email_verification(
+    p: &Pool,
+    m: &dyn Mailer,
+    _b: &str,
+    uid: Uuid,
+) -> Res<bool> {
     let mut tx = p.begin().await?;
     let Some(u) = lock_mu_id(&mut tx, uid).await? else {
         tx.commit().await?;
@@ -865,18 +946,54 @@ pub async fn request_email_verification(p: &Pool, m: &dyn Mailer, b: &str, uid: 
         tx.commit().await?;
         return Ok(true);
     }
+    let last_verify: OptDT = qsc_opt!(
+        &mut *tx,
+        "SELECT created_at FROM email_tokens WHERE user_id = $1 AND email_version = $2 AND kind IN ('verify', 'verify_otp') ORDER BY created_at DESC LIMIT 1",
+        uid,
+        u.email_version
+    )?;
+    if let Some(at) = last_verify
+        && (Utc::now() - at).num_seconds() < VERIFY_EMAIL_OTP_COOLDOWN_SECONDS
+    {
+        tx.commit().await?;
+        return Ok(false);
+    }
+    let hourly_count: i64 = qsc!(
+        &mut *tx,
+        "SELECT count(*) FROM email_tokens WHERE user_id = $1 AND kind IN ('verify', 'verify_otp') AND created_at > now() - interval '1 hour'",
+        uid
+    )?;
+    if hourly_count >= VERIFY_EMAIL_OTP_HOURLY_LIMIT {
+        tx.commit().await?;
+        return Ok(false);
+    }
+    qexec!(
+        &mut *tx,
+        "UPDATE email_tokens SET used_at = now() WHERE user_id = $1 AND kind IN ('verify', 'verify_otp') AND used_at IS NULL",
+        uid
+    )?;
     let pol = m.delivery_policy();
-    let ttl = pol.verify_ttl_hours.clamp(1, 168);
-    let tok = u.mint(&mut tx, "verify", Duration::hours(ttl)).await?;
+    let ttl = pol.verify_ttl_minutes.clamp(3, 60);
+    let (tid, code) = (Uuid::new_v4(), rand_otp());
+    let th = hash_verify_otp(tid, uid, &code);
+    let exp = Utc::now() + Duration::minutes(ttl);
+    qexec!(
+        &mut *tx,
+        "INSERT INTO email_tokens (id, user_id, kind, token_hash, expires_at, target_email, email_version, attempts) VALUES ($1, $2, 'verify_otp', $3, $4, lower($5), $6, 0)",
+        tid,
+        uid,
+        th,
+        exp,
+        &u.email_lower,
+        u.email_version
+    )?;
     tx.commit().await?;
-    let link = format!("{}/#/verify?token={tok}", pol.base(b));
     let subj = format_mail_subject(&pol.subject_prefix, &pol.verify_subject);
-    let body = format_mail_body(&pol.verify_body, &u.display_name, &link, ttl, "ttl_hours");
-    let rd = mt::render_verify_email(&u.display_name, &u.email, &link, ttl, body);
+    let body = format_mail_otp_body_compat(&pol.verify_body, &u.display_name, &code, ttl, false);
+    let rd = mt::render_verify_email_otp(&u.display_name, &u.email, &code, ttl, body);
     if let Err(err) = m.send_html(&u.email, &subj, &rd.text, &rd.html).await {
-        let th = hash_token(&tok);
-        let _ = sqlx::query("DELETE FROM email_tokens WHERE token_hash = $1")
-            .bind(th)
+        let _ = sqlx::query("DELETE FROM email_tokens WHERE id = $1")
+            .bind(tid)
             .execute(p)
             .await;
         return Err(ApiError::Internal(err));
@@ -972,9 +1089,16 @@ async fn reset_with_hash(p: &Pool, tok: &str, uid: Uuid, ph: &str) -> Res<Uuid> 
     let upd = "UPDATE users SET password_hash = $2, token_version = token_version + 1, email_reset_blocked = $3 WHERE id = $1";
     qexec!(&mut *tx, upd, uid, ph, nblk)?;
     let ks: &[&str] = if lk.kind == "recovery" && nblk {
-        &["reset", "recovery", "verify", "password_change"]
+        &[
+            "reset",
+            "reset_otp",
+            "recovery",
+            "verify",
+            "verify_otp",
+            "password_change",
+        ]
     } else {
-        &["reset", "recovery", "password_change"]
+        &["reset", "reset_otp", "recovery", "password_change"]
     };
     let rev = "UPDATE email_tokens SET used_at = now() WHERE user_id = $1 AND kind = ANY($2) AND used_at IS NULL";
     qexec!(&mut *tx, rev, uid, ks)?;
@@ -988,6 +1112,188 @@ async fn reset_with_hash(p: &Pool, tok: &str, uid: Uuid, ph: &str) -> Res<Uuid> 
     Ok(uid)
 }
 
+async fn precheck_password_reset_otp(p: &Pool, email: &str, raw_code: &str) -> Res<(Uuid, Uuid)> {
+    let code = validate_otp_format(raw_code)?;
+    let norm = crate::auth::normalize_lookup_email(email).ok_or_else(|| bad(E_OTP_INV))?;
+    let mut tx = p.begin().await?;
+    let uid: Uuid = qsc_opt!(
+        &mut *tx,
+        "SELECT id FROM users WHERE lower(email) = lower($1) AND deactivated_at IS NULL AND platform_deactivated_at IS NULL",
+        &norm
+    )?
+    .ok_or_else(|| bad(E_OTP_INV))?;
+    let st = lock_active_user_auth_state(&mut tx, uid).await?;
+    let sblk = st.email_reset_blocked || (st.password_hash == "!oauth" && !st.email_verified);
+    req!(!sblk, E_OTP_INV);
+    let (tid, sh, exp, em, ev, att): PcPreRow = qas_opt!(
+        &mut *tx,
+        "SELECT id, token_hash, expires_at, target_email, email_version, attempts FROM email_tokens WHERE user_id = $1 AND kind = 'reset_otp' AND used_at IS NULL ORDER BY created_at DESC LIMIT 1 FOR UPDATE",
+        uid
+    )?
+    .ok_or_else(|| bad(E_OTP_INV))?;
+    let ok = em.as_deref() == Some(st.email_lower.as_str()) && ev == Some(st.email_version);
+    if exp <= Utc::now() || !ok {
+        qexec!(
+            &mut *tx,
+            "UPDATE email_tokens SET used_at = now() WHERE id = $1",
+            tid
+        )?;
+        tx.commit().await?;
+        return ebad(E_OTP_INV);
+    }
+    let eq = constant_time_eq_hex(&hash_reset_otp(tid, uid, &code), &sh);
+    if !eq {
+        let next = att.saturating_add(1);
+        let col = if next >= PASSWORD_RESET_OTP_MAX_ATTEMPTS {
+            ", used_at = now()"
+        } else {
+            ""
+        };
+        let sql = format!("UPDATE email_tokens SET attempts = $2{col} WHERE id = $1");
+        qexec!(&mut *tx, sqlx::AssertSqlSafe(sql), tid, next)?;
+        tx.commit().await?;
+        return ebad(E_OTP_INV);
+    }
+    if crate::sso::is_local_password_blocked_for_user_in_tx(
+        &mut tx,
+        uid,
+        &st.email_lower,
+        &st.password_hash,
+    )
+    .await?
+    {
+        tx.commit().await?;
+        return Err(ApiError::forbidden(
+            "sso_enforced",
+            "该企业账号受企业 SSO 策略保护，无法通过密码找回设置本地密码",
+        ));
+    }
+    tx.commit().await?;
+    Ok((uid, tid))
+}
+
+async fn reset_with_otp_hash(
+    p: &Pool,
+    uid: Uuid,
+    tid: Uuid,
+    raw_code: &str,
+    ph: &str,
+) -> Res<Uuid> {
+    let code = validate_otp_format(raw_code)?;
+    let mut tx = p.begin().await?;
+    let st = lock_active_user_auth_state(&mut tx, uid).await?;
+    let sblk = st.email_reset_blocked || (st.password_hash == "!oauth" && !st.email_verified);
+    req!(!sblk, E_OTP_INV);
+    let (sh, exp, used, em, ev): PcConRow = qas_opt!(
+        &mut *tx,
+        "SELECT token_hash, expires_at, used_at, target_email, email_version FROM email_tokens WHERE id = $1 AND user_id = $2 AND kind = 'reset_otp' FOR UPDATE",
+        tid,
+        uid
+    )?
+    .ok_or_else(|| bad(E_OTP_INV))?;
+    let ok = em.as_deref() == Some(st.email_lower.as_str()) && ev == Some(st.email_version);
+    if used.is_some()
+        || exp <= Utc::now()
+        || !ok
+        || !constant_time_eq_hex(&hash_reset_otp(tid, uid, &code), &sh)
+    {
+        return ebad(E_OTP_INV);
+    }
+    if crate::sso::is_local_password_blocked_for_user_in_tx(
+        &mut tx,
+        uid,
+        &st.email_lower,
+        &st.password_hash,
+    )
+    .await?
+    {
+        return Err(ApiError::forbidden(
+            "sso_enforced",
+            "该企业账号受企业 SSO 策略保护，无法通过密码找回设置本地密码",
+        ));
+    }
+    let upd =
+        "UPDATE users SET password_hash = $2, token_version = token_version + 1 WHERE id = $1";
+    qexec!(&mut *tx, upd, uid, ph)?;
+    let ks: &[&str] = &["reset", "reset_otp", "recovery", "password_change"];
+    let rev = "UPDATE email_tokens SET used_at = now() WHERE user_id = $1 AND kind = ANY($2) AND used_at IS NULL";
+    qexec!(&mut *tx, rev, uid, ks)?;
+    qexec!(
+        &mut *tx,
+        "DELETE FROM oauth_identities WHERE user_id = $1",
+        uid
+    )?;
+    crate::auth::revoke_all_user_sessions_in_tx(&mut tx, uid).await?;
+    tx.commit().await?;
+    Ok(uid)
+}
+
+pub async fn reset_password_with_otp_for_state(
+    s: &AppState,
+    email: &str,
+    raw_code: &str,
+    pw: &str,
+    mc: usize,
+    bw: bool,
+) -> Res<Uuid> {
+    crate::auth::validate_password_with_policy(pw, mc, bw)?;
+    let (uid, tid) = precheck_password_reset_otp(&s.db, email, raw_code).await?;
+    let ph = crate::auth::hash_password_for_state(s, pw).await?;
+    reset_with_otp_hash(&s.db, uid, tid, raw_code, &ph).await
+}
+
+#[allow(dead_code)]
+pub async fn reset_password_with_otp(p: &Pool, email: &str, raw_code: &str, pw: &str) -> Res<Uuid> {
+    let c = qsc_opt!(
+        p,
+        "SELECT config_public FROM platform_settings WHERE domain = 'auth'"
+    )?
+    .and_then(|v: Value| serde_json::from_value::<AuthDomainConfig>(v).ok());
+    let (mc, bw) = c.map_or((8, false), |x| {
+        (x.min_password_chars, x.block_weak_passwords)
+    });
+    crate::auth::validate_password_with_policy(pw, mc, bw)?;
+    let (uid, tid) = precheck_password_reset_otp(p, email, raw_code).await?;
+    let ph = crate::auth::hash_password_limited(pw).await?;
+    reset_with_otp_hash(p, uid, tid, raw_code, &ph).await
+}
+
+pub async fn verify_email_otp(p: &Pool, uid: Uuid, raw_code: &str) -> Res<Uuid> {
+    let code = validate_otp_format(raw_code)?;
+    let mut tx = p.begin().await?;
+    let st = lock_active_user_auth_state(&mut tx, uid).await?;
+    let rec = st.is_approved_recovery_email();
+    req!(!st.email_reset_blocked || rec, E_REC_REQ);
+    let (tid, sh, exp, em, ev, att): PcPreRow = qas_opt!(
+        &mut *tx,
+        "SELECT id, token_hash, expires_at, target_email, email_version, attempts FROM email_tokens WHERE user_id = $1 AND kind = 'verify_otp' AND used_at IS NULL ORDER BY created_at DESC LIMIT 1 FOR UPDATE",
+        uid
+    )?
+    .ok_or_else(|| bad(E_OTP_INV))?;
+    let ok = em.as_deref() == Some(st.email_lower.as_str()) && ev == Some(st.email_version);
+    let eq = constant_time_eq_hex(&hash_verify_otp(tid, uid, &code), &sh);
+    let check = precheck_otp(
+        &mut tx,
+        "email_tokens",
+        (tid, exp, ok, att, VERIFY_EMAIL_OTP_MAX_ATTEMPTS),
+        eq,
+    )
+    .await;
+    if let Err(err) = check {
+        tx.commit().await?;
+        return Err(err);
+    }
+    qexec!(
+        &mut *tx,
+        "UPDATE email_tokens SET used_at = now() WHERE user_id = $1 AND kind IN ('verify', 'verify_otp') AND used_at IS NULL",
+        uid
+    )?;
+    let upd = "UPDATE users SET email_verified = true, email_reset_blocked = $2, recovery_email = NULL WHERE id = $1";
+    qexec!(&mut *tx, upd, uid, st.email_reset_blocked && !rec)?;
+    tx.commit().await?;
+    Ok(uid)
+}
+
 pub async fn verify_email_token(p: &Pool, tok: &str) -> Res<Uuid> {
     let clean = extract_raw_or_url_token(tok);
     let uid = token_user(p, &clean, "verify").await?;
@@ -997,8 +1303,11 @@ pub async fn verify_email_token(p: &Pool, tok: &str) -> Res<Uuid> {
     let rec = st.is_approved_recovery_email();
     let ok = lk.matches(uid, &st) && (!st.email_reset_blocked || rec);
     req!(ok, E_TOK_INV);
-    let mark = "UPDATE email_tokens SET used_at = now() WHERE id = $1";
-    qexec!(&mut *tx, mark, lk.id)?;
+    qexec!(
+        &mut *tx,
+        "UPDATE email_tokens SET used_at = now() WHERE user_id = $1 AND kind IN ('verify', 'verify_otp') AND used_at IS NULL",
+        uid
+    )?;
     let upd = "UPDATE users SET email_verified = true, email_reset_blocked = $2, recovery_email = NULL WHERE id = $1";
     qexec!(&mut *tx, upd, uid, st.email_reset_blocked && !rec)?;
     tx.commit().await?;
@@ -1130,13 +1439,15 @@ async fn send_pwd_notice(p: &Pool, m: &dyn Mailer, uid: Uuid, b: &str, pay: Opti
     let sql = "SELECT email, lower(email), display_name, email_verified, email_reset_blocked, lower(recovery_email) FROM users WHERE id = $1 AND deactivated_at IS NULL";
     let (em, em_l, name, ver, blk, rec_l): R = some_or!(qas_opt!(p, sql, uid)?, Ok(()));
     let mth = jstr(&pay, "method").unwrap_or("email_otp");
-    if (blk && rec_l.as_deref() != Some(em_l.as_str())) || (!ver && mth != "password_reset") {
+    if (blk && rec_l.as_deref() != Some(em_l.as_str()))
+        || (!ver && !matches!(mth, "password_reset" | "password_reset_otp"))
+    {
         return Ok(());
     }
-    let ml = if mth == "password_reset" {
-        "邮件重置链接"
-    } else {
-        "邮箱验证码修改"
+    let ml = match mth {
+        "password_reset_otp" => "邮箱验证码重置",
+        "password_reset" => "邮件重置链接",
+        _ => "邮箱验证码修改",
     };
     let dev = jstr(&pay, "device").unwrap_or("OarChat 客户端");
     let ts = jstr(&pay, "changed_at")
@@ -2046,6 +2357,84 @@ mod tests {
         let t2 = Uuid::new_v4();
         assert_ne!(hash_otp(t1, u1, "482916"), hash_otp(t2, u1, "482916"));
         assert_ne!(hash_otp(t1, u1, "482916"), hash_otp(t1, u2, "482916"));
+        assert_ne!(
+            hash_otp(t1, u1, "482916"),
+            hash_reset_otp(t1, u1, "482916"),
+            "password_change and reset_otp hashes must be domain-separated"
+        );
+        assert_ne!(
+            hash_reset_otp(t1, u1, "482916"),
+            hash_verify_otp(t1, u1, "482916"),
+            "reset_otp and verify_otp hashes must be domain-separated"
+        );
+        assert!(looks_like_otp("591428"));
+        assert!(looks_like_otp("591-428"));
+        assert!(looks_like_otp(" 591 428 "));
+        assert!(!looks_like_otp("59142"));
+        assert!(!looks_like_otp("https://oarchat.com/#/reset?token=591428"));
+        assert!(!looks_like_otp(&"a".repeat(64)));
+        assert!(
+            format_mail_otp_body_compat(
+                "请在 {{ttl_minutes}} 分钟内输入：{{code}}",
+                "Alice",
+                "591428",
+                15,
+                true
+            )
+            .contains("591428")
+        );
+        let legacy_verify_upgraded = format_mail_otp_body_compat(
+            "你好 {{display_name}}，请打开以下链接验证邮箱（{{ttl_hours}} 小时内有效）：\n{{action_url}}",
+            "Alice",
+            "830619",
+            15,
+            false,
+        );
+        assert!(legacy_verify_upgraded.contains("830619"));
+        assert!(legacy_verify_upgraded.contains("15 分钟"));
+        assert!(!legacy_verify_upgraded.contains("打开以下链接"));
+        // Verify template mentioning "密码" + `{{ttl_hours}}` must NOT be misclassified as password reset.
+        let legacy_verify_mentioning_pw = format_mail_otp_body_compat(
+            "请验证邮箱以保障账号与密码安全（{{ttl_hours}} 小时内有效）：{{action_url}}",
+            "Alice",
+            "830619",
+            15,
+            false,
+        );
+        assert!(legacy_verify_mentioning_pw.contains("830619"));
+        assert!(legacy_verify_mentioning_pw.contains("完成验证"));
+        assert!(!legacy_verify_mentioning_pw.contains("重置 OarChat 登录密码"));
+        let legacy_reset_upgraded = format_mail_otp_body_compat(
+            "请在 {{ttl_minutes}} 分钟内打开以下单次链接重置密码：\n{{action_url}}",
+            "Alice",
+            "591428",
+            30,
+            true,
+        );
+        assert!(legacy_reset_upgraded.contains("591428"));
+        assert!(!legacy_reset_upgraded.contains("单次链接"));
+        let legacy_hours_custom = format_mail_otp_body_compat(
+            "Legacy template: {{action_url}} ({{ttl_hours}} 小时)",
+            "Alice",
+            "830619",
+            15,
+            false,
+        );
+        assert!(legacy_hours_custom.contains("830619"));
+        assert!(legacy_hours_custom.contains("15 分钟"));
+        assert!(!legacy_hours_custom.contains("15 小时"));
+        assert!(!legacy_hours_custom.contains("{{ttl_hours}}"));
+        let mixed_code_hours = format_mail_otp_body_compat(
+            "重置密码验证码 {{code}}（{{ttl_hours}} 小时内有效）",
+            "Alice",
+            "591428",
+            15,
+            true,
+        );
+        assert!(mixed_code_hours.contains("591428"));
+        assert!(mixed_code_hours.contains("15 分钟"));
+        assert!(!mixed_code_hours.contains("15 小时"));
+        assert!(!mixed_code_hours.contains("{{ttl_hours}}"));
         assert_ne!(
             hash_register_otp(t1, "a@example.com", "482916"),
             hash_register_otp(t1, "b@example.com", "482916")
