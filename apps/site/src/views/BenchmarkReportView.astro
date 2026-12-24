@@ -1,6 +1,7 @@
 ---
 import BaseLayout from '../layouts/BaseLayout.astro';
 import BenchmarkVisualBars from '../components/BenchmarkVisualBars.astro';
+import CopyCodeBlock from '../components/CopyCodeBlock.astro';
 import QuietIllustration from '../components/QuietIllustration.astro';
 import QuietSpotArt from '../components/QuietSpotArt.astro';
 import { BENCHMARK_PAGE } from '../data/growthPages';
@@ -13,7 +14,7 @@ import {
   buildTechArticleNode,
   wrapJsonLdGraph,
 } from '../lib/seo';
-import { SITE_URL, appRegisterUrl, localizePath, type Locale } from '../lib/site';
+import { SITE_LAST_MODIFIED, SITE_URL, appRegisterUrl, localizePath, type Locale } from '../lib/site';
 
 interface Props {
   locale: Locale;
@@ -63,7 +64,9 @@ const jsonLd = wrapJsonLdGraph([
           <span style="color: var(--ink);">{isZh ? '2026 内存与速度实测' : '2026 Benchmarks'}</span>
         </nav>
 
-        <div class="section-kicker hero-enter hero-enter-1">{data.eyebrow}</div>
+        <div class="section-kicker hero-enter hero-enter-1">
+          {data.eyebrow} · <span class="mono" style="opacity: 0.78;">Last verified {SITE_LAST_MODIFIED}</span>
+        </div>
         <h1 class="page-title hero-enter hero-enter-2" style="text-wrap: balance;">{data.h1}</h1>
 
         <aside class="verdict-box hero-enter hero-enter-3" style="margin-top: 24px;" aria-label={copy.common.verdict}>
@@ -180,6 +183,19 @@ const jsonLd = wrapJsonLdGraph([
             </ul>
           </div>
         </div>
+
+        {
+          data.reproCommand && (
+            <div style="margin-top: 22px;">
+              <CopyCodeBlock
+                code={data.reproCommand}
+                label="Verify Total Desktop Process RSS Locally (macOS & Linux)"
+                copyLabel={copy.common.copyCommand}
+                copiedLabel={copy.common.copied}
+              />
+            </div>
+          )
+        }
       </div>
     </section>
 

@@ -4,6 +4,7 @@ import {
   LATEST_RELEASE_PAGE,
   LATEST_TAG,
   LATEST_VERSION,
+  MOBILE_STORE_STATUS,
   RELEASE_ASSETS,
 } from '../data/downloads';
 import { localizePath, type Locale } from '../lib/site';
@@ -174,9 +175,24 @@ const downloadPageHref = localizePath('/download/', locale);
             <span>{hs.androidDirectShort}</span>
             <span aria-hidden="true">↓</span>
           </a>
-          <a href={`${downloadPageHref}#android`} class="dl-sub-link">
-            {isZh ? 'Google Play 审核中 →' : 'Google Play in review →'}
-          </a>
+          {
+            MOBILE_STORE_STATUS.googlePlayLive && MOBILE_STORE_STATUS.googlePlayUrl ? (
+              <a
+                href={MOBILE_STORE_STATUS.googlePlayUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                class="dl-sub-link"
+                data-track-event="download_click"
+                data-track-label="home-google-play"
+              >
+                Google Play ↗
+              </a>
+            ) : (
+              <a href={`${downloadPageHref}#android`} class="dl-sub-link">
+                {isZh ? 'Google Play 审核中 →' : 'Google Play in review →'}
+              </a>
+            )
+          }
         </div>
       </article>
 
@@ -193,12 +209,28 @@ const downloadPageHref = localizePath('/download/', locale);
           <span class="dl-rec-tag" data-dl-rec-badge hidden>{hs.detectedPrefix}</span>
         </div>
         <h3 class="dl-card-title">iOS &amp; iPadOS</h3>
-        <p class="dl-card-meta">iOS 16+</p>
+        <p class="dl-card-meta">iOS 15+</p>
         <div class="dl-card-actions">
-          <a href={`${downloadPageHref}#ios`} class="dl-home-btn">
-            <span>{hs.iosStatusShort}</span>
-            <span aria-hidden="true">→</span>
-          </a>
+          {
+            MOBILE_STORE_STATUS.iosAppStoreLive && MOBILE_STORE_STATUS.iosAppStoreUrl ? (
+              <a
+                href={MOBILE_STORE_STATUS.iosAppStoreUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                class="dl-home-btn"
+                data-track-event="download_click"
+                data-track-label="home-ios-app-store"
+              >
+                <span>App Store</span>
+                <span aria-hidden="true">↗</span>
+              </a>
+            ) : (
+              <a href={`${downloadPageHref}#ios`} class="dl-home-btn">
+                <span>{hs.iosStatusShort}</span>
+                <span aria-hidden="true">→</span>
+              </a>
+            )
+          }
           <a
             href={LATEST_RELEASE_PAGE}
             target="_blank"
@@ -216,7 +248,6 @@ const downloadPageHref = localizePath('/download/', locale);
 <script
   is:inline
   define:vars={{
-    isZhClient: isZh,
     initialTag: LATEST_TAG,
     initialAssets: {
       'macos-arm64': { url: RELEASE_ASSETS['macos-arm64'].url, published: RELEASE_ASSETS['macos-arm64'].published, tag: RELEASE_ASSETS['macos-arm64'].tag },
@@ -293,9 +324,7 @@ const downloadPageHref = localizePath('/download/', locale);
       var badgeText =
         deskTags.length > 1 || (androidTag && androidTag !== deskTag)
           ? androidTag
-            ? isZhClient
-              ? '桌面端 ' + deskSummary + ' · Android ' + androidTag
-              : 'Desktop ' + deskSummary + ' · Android ' + androidTag
+            ? 'Desktop ' + deskSummary + ' · Android ' + androidTag
             : deskSummary
           : deskTag;
       document.querySelectorAll('[data-dl-version-badge]').forEach(function (el) {

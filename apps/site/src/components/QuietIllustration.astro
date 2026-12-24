@@ -37,7 +37,7 @@ const entry = MAP[variant];
 ---
 
 <figure class="quiet-illus-wrap quiet-illus-editorial">
-  <DualEditorialArt name={entry.art} className="quiet-illus-art" />
+  <DualEditorialArt name={entry.art} alt={isZh ? entry.captionZh : entry.captionEn} className="quiet-illus-art" />
   <figcaption class="quiet-illus-caption mono">
     {isZh ? entry.captionZh : entry.captionEn}
   </figcaption>

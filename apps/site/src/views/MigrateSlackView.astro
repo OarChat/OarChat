@@ -12,7 +12,7 @@ import {
   buildTechArticleNode,
   wrapJsonLdGraph,
 } from '../lib/seo';
-import { SITE_URL, appRegisterUrl, localizePath, type Locale } from '../lib/site';
+import { SITE_LAST_MODIFIED, SITE_URL, appRegisterUrl, localizePath, type Locale } from '../lib/site';
 
 interface Props {
   locale: Locale;
@@ -67,7 +67,9 @@ const jsonLd = wrapJsonLdGraph([
           <span style="color: var(--ink);">{isZh ? '从 Slack 搬家指南' : 'Migrate From Slack'}</span>
         </nav>
 
-        <div class="section-kicker hero-enter hero-enter-1">{data.eyebrow}</div>
+        <div class="section-kicker hero-enter hero-enter-1">
+          {data.eyebrow} · <span class="mono" style="opacity: 0.78;">Last verified {SITE_LAST_MODIFIED}</span>
+        </div>
         <h1 class="page-title hero-enter hero-enter-2" style="text-wrap: balance;">{data.h1}</h1>
 
         <aside class="verdict-box hero-enter hero-enter-3" style="margin-top: 24px;" aria-label={copy.common.verdict}>
@@ -110,6 +112,39 @@ const jsonLd = wrapJsonLdGraph([
             </tbody>
           </table>
         </div>
+
+        {
+          data.importers && data.importers.length > 0 && (
+            <div style="margin-top: 36px;">
+              <div class="section-kicker">6-PLATFORM NATIVE IMPORTER</div>
+              <h2 class="section-heading" style="margin-bottom: 16px;">
+                Supported migration sources (UI &amp; CLI)
+              </h2>
+              <div class="table-wrap">
+                <table class="spec-table">
+                  <thead>
+                    <tr>
+                      <th>Source Platform</th>
+                      <th>Archive Format</th>
+                      <th>CLI Flag</th>
+                      <th>What Imports Cleanly</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {data.importers.map((imp) => (
+                      <tr>
+                        <td><strong>{imp.platform}</strong></td>
+                        <td>{imp.format}</td>
+                        <td class="mono col-oarchat">{imp.cliFlag}</td>
+                        <td>{imp.notes}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )
+        }
       </div>
     </section>
 
@@ -145,10 +180,35 @@ const jsonLd = wrapJsonLdGraph([
         </div>
 
         <aside class="verdict-box" style="margin-top: 28px;">
-          <div class="verdict-label">{isZh ? '零平台锁定承诺' : 'ZERO LOCK-IN GUARANTEE'}</div>
+          <div class="verdict-label">{isZh ? '零平台锁定承诺' : 'ZERO LOCK-IN & ZERO-PEEK EXPORT RULES'}</div>
           <h3 style="margin: 4px 0 8px; font-size: 17px;">{data.lockinTitle}</h3>
           <p style="margin: 0; font-size: 14.5px; color: var(--ink-2); line-height: 1.68;">{data.lockinBody}</p>
         </aside>
+
+        {
+          data.exportRules && data.exportRules.length > 0 && (
+            <div class="table-wrap" style="margin-top: 20px;">
+              <table class="spec-table">
+                <thead>
+                  <tr>
+                    <th>Export Scope</th>
+                    <th>Zero-Peek Policy</th>
+                    <th>Portability &amp; Privacy Guarantee</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {data.exportRules.map((er) => (
+                    <tr>
+                      <td><strong>{er.scope}</strong></td>
+                      <td class="col-oarchat"><strong>{er.policy}</strong></td>
+                      <td>{er.guarantee}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )
+        }
       </div>
     </section>
 
@@ -178,7 +238,7 @@ const jsonLd = wrapJsonLdGraph([
     <section class="band-ruled cta-band">
       <div class="shell" data-reveal>
         <h2 class="section-heading" style="margin-bottom: 12px;">
-          {isZh ? '现在把你们的 Slack 历史永久留在自己手里' : 'Keep your team history forever—starting today'}
+          {isZh ? '现在把你们的 Slack 历史永久留在自己手里' : 'Keep your team history forever, starting today'}
         </h2>
         <div style="display: flex; justify-content: center; gap: 10px; flex-wrap: wrap; margin-top: 22px;">
           <a

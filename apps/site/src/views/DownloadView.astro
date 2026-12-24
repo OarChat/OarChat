@@ -8,6 +8,7 @@ import {
   LATEST_RELEASE_PAGE,
   LATEST_TAG,
   LATEST_VERSION,
+  MOBILE_STORE_STATUS,
   RELEASE_ASSETS,
   UPDATER_PUBLIC_KEY,
 } from '../data/downloads';
@@ -411,15 +412,31 @@ const mastheadRest = data.masthead.startsWith(LATEST_TAG)
               </span>
             </a>
 
-            <div class="dl-arch-row is-upcoming is-static" role="status">
-              <span class="dl-arch-name">Google Play</span>
-              <span class="dl-arch-status">{isZh ? '审核上架中' : 'In review'}</span>
-            </div>
+            {
+              MOBILE_STORE_STATUS.googlePlayLive && MOBILE_STORE_STATUS.googlePlayUrl ? (
+                <a
+                  href={MOBILE_STORE_STATUS.googlePlayUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="dl-arch-row"
+                  data-track-event="download_click"
+                  data-track-label="page-google-play"
+                >
+                  <span class="dl-arch-name">Google Play</span>
+                  <span class="dl-arch-arrow" aria-hidden="true">↗</span>
+                </a>
+              ) : (
+                <div class="dl-arch-row is-upcoming is-static" role="status">
+                  <span class="dl-arch-name">Google Play</span>
+                  <span class="dl-arch-status">{isZh ? '审核上架中' : 'In review'}</span>
+                </div>
+              )
+            }
           </div>
 
           <div class="dl-card-foot">
             <p class="dl-status-footnote">
-              {isZh ? '支持 Android 8.0 及以上 · 官方正式签名' : 'Requires Android 8.0+ · Officially signed'}
+              {isZh ? '支持 Android 8.0 及以上 · 官方正式签名' : 'Requires Android 8.0+ (API 26+) · Officially signed'}
             </p>
           </div>
         </article>
@@ -443,10 +460,26 @@ const mastheadRest = data.masthead.startsWith(LATEST_TAG)
           </div>
 
           <div class="dl-arch-list">
-            <div class="dl-arch-row is-upcoming is-static" role="status">
-              <span class="dl-arch-name">App Store</span>
-              <span class="dl-arch-status">{isZh ? '审核上架中' : 'In review'}</span>
-            </div>
+            {
+              MOBILE_STORE_STATUS.iosAppStoreLive && MOBILE_STORE_STATUS.iosAppStoreUrl ? (
+                <a
+                  href={MOBILE_STORE_STATUS.iosAppStoreUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="dl-arch-row"
+                  data-track-event="download_click"
+                  data-track-label="page-ios-app-store"
+                >
+                  <span class="dl-arch-name">App Store</span>
+                  <span class="dl-arch-arrow" aria-hidden="true">↗</span>
+                </a>
+              ) : (
+                <div class="dl-arch-row is-upcoming is-static" role="status">
+                  <span class="dl-arch-name">App Store</span>
+                  <span class="dl-arch-status">{isZh ? '审核上架中' : 'In review'}</span>
+                </div>
+              )
+            }
 
             <a
               href={appRegisterUrl('free')}
@@ -460,7 +493,7 @@ const mastheadRest = data.masthead.startsWith(LATEST_TAG)
 
           <div class="dl-card-foot">
             <p class="dl-status-footnote">
-              {isZh ? '支持 iOS 16 / iPadOS 16 及以上 · 适配 iPhone 与 iPad' : 'Requires iOS 16 / iPadOS 16+ · iPhone & iPad'}
+              {isZh ? '支持 iOS 15 / iPadOS 15 及以上 · 适配 iPhone 与 iPad' : 'Requires iOS 15 / iPadOS 15+ · iPhone & iPad'}
             </p>
           </div>
         </article>
@@ -595,7 +628,11 @@ const mastheadRest = data.masthead.startsWith(LATEST_TAG)
   <section class="band-ruled cta-band cta-band-editorial">
     <div class="shell">
       <div class="cta-editorial-art">
-        <DualEditorialArt name="oar-team" className="cta-art-img" />
+        <DualEditorialArt
+          name="oar-team"
+          alt="OarChat teammates rowing together — download native apps or start Cloud Free"
+          className="cta-art-img"
+        />
       </div>
       <h2 class="cta-editorial-title">{data.closingTitle}</h2>
       <p class="cta-editorial-sub">{data.closingSub}</p>
@@ -619,9 +656,9 @@ const mastheadRest = data.masthead.startsWith(LATEST_TAG)
 <script
   is:inline
   define:vars={{
-    isZhClient: isZh,
     initialTag: LATEST_TAG,
     initialReleaseDate: LATEST_RELEASE_DATE,
+    mobileStores: MOBILE_STORE_STATUS,
     initialAssets: {
       'macos-arm64': { url: RELEASE_ASSETS['macos-arm64'].url, published: RELEASE_ASSETS['macos-arm64'].published, tag: RELEASE_ASSETS['macos-arm64'].tag },
       'macos-x64': { url: RELEASE_ASSETS['macos-x64'].url, published: RELEASE_ASSETS['macos-x64'].published, tag: RELEASE_ASSETS['macos-x64'].tag },
@@ -697,9 +734,7 @@ const mastheadRest = data.masthead.startsWith(LATEST_TAG)
       var androidTag = getPlatformTag('android');
       if (deskTags.length > 1 || (androidTag && androidTag !== deskTag)) {
         if (androidTag) {
-          return isZhClient
-            ? '桌面端 ' + deskSummary + ' · Android ' + androidTag
-            : 'Desktop ' + deskSummary + ' · Android ' + androidTag;
+          return 'Desktop ' + deskSummary + ' · Android ' + androidTag;
         }
         return deskSummary;
       }
@@ -799,41 +834,25 @@ const mastheadRest = data.masthead.startsWith(LATEST_TAG)
       var statusNote = document.getElementById('dl-hero-status-note');
       if (!btn || !lbl || !meta) return;
 
-      var labels = isZhClient
-        ? {
-            'macos-arm64': '下载 macOS 版 (Apple Silicon)',
-            'macos-x64': '下载 macOS 版 (Intel)',
-            'macos-universal': '下载 macOS 通用版 (Apple Silicon + Intel)',
-            'macos-choose': '下载 macOS 版（选择芯片）',
-            'windows-x64': '下载 Windows 版 (x64)',
-            'windows-arm64': '下载 Windows 版 (ARM64)',
-            'windows-arm64-upcoming': '选择 Windows 安装包（ARM64 尚未发布）',
-            'windows-choose': '下载 Windows 版（选择架构）',
-            'linux-x64': '下载 Linux 版 (x64)',
-            'linux-arm64': '下载 Linux 版 (ARM64)',
-            'linux-arm64-upcoming': '查看 Linux ARM64 状态（手动选择）',
-            'linux-choose': '下载 Linux 版（选择架构）',
-            'android-apk': '下载 Android 客户端',
-            'android-choose': '查看 Android 下载状态',
-            ios: '查看 iOS & iPadOS 上架状态',
-          }
-        : {
-            'macos-arm64': 'Download for macOS (Apple Silicon)',
-            'macos-x64': 'Download for macOS (Intel)',
-            'macos-universal': 'Download for macOS (Universal)',
-            'macos-choose': 'Download for macOS (Choose Chip)',
-            'windows-x64': 'Download for Windows (x64)',
-            'windows-arm64': 'Download for Windows (ARM64)',
-            'windows-arm64-upcoming': 'Choose Windows Build (ARM64 Not Yet Published)',
-            'windows-choose': 'Download for Windows (Choose Architecture)',
-            'linux-x64': 'Download for Linux (x64)',
-            'linux-arm64': 'Download for Linux (ARM64)',
-            'linux-arm64-upcoming': 'Choose Linux Build (ARM64 Not Yet Published)',
-            'linux-choose': 'Download for Linux (Choose Architecture)',
-            'android-apk': 'Download for Android',
-            'android-choose': 'View Android Download Status',
-            ios: 'View iOS & iPadOS Status',
-          };
+      var labels = {
+        'macos-arm64': 'Download for macOS (Apple Silicon)',
+        'macos-x64': 'Download for macOS (Intel)',
+        'macos-universal': 'Download for macOS (Universal)',
+        'macos-choose': 'Download for macOS (Choose Chip)',
+        'windows-x64': 'Download for Windows (x64)',
+        'windows-arm64': 'Download for Windows (ARM64)',
+        'windows-arm64-upcoming': 'Choose Windows Build (ARM64 Not Yet Published)',
+        'windows-choose': 'Download for Windows (Choose Architecture)',
+        'linux-x64': 'Download for Linux (x64)',
+        'linux-arm64': 'Download for Linux (ARM64)',
+        'linux-arm64-upcoming': 'Choose Linux Build (ARM64 Not Yet Published)',
+        'linux-choose': 'Download for Linux (Choose Architecture)',
+        'android-apk': 'Download for Android',
+        'android-play': 'Get it on Google Play',
+        'android-choose': 'View Android Download Status',
+        ios: 'View iOS & iPadOS Status',
+        'ios-store': 'Download on the App Store',
+      };
 
       document.querySelectorAll('.dl-arch-row.is-primary-arch').forEach(function (el) {
         el.classList.remove('is-primary-arch');
@@ -844,10 +863,34 @@ const mastheadRest = data.masthead.startsWith(LATEST_TAG)
       }
 
       if (state.platform === 'ios') {
-        btn.setAttribute('href', '#ios');
-        lbl.textContent = labels.ios;
-        if (arrow) arrow.textContent = '→';
-        meta.textContent = formatCombinedVersionSummary();
+        if (mobileStores && mobileStores.iosAppStoreLive && mobileStores.iosAppStoreUrl) {
+          btn.setAttribute('href', mobileStores.iosAppStoreUrl);
+          btn.setAttribute('target', '_blank');
+          btn.setAttribute('rel', 'noopener noreferrer');
+          lbl.textContent = labels['ios-store'];
+          if (arrow) arrow.textContent = '↗';
+          meta.textContent = formatCombinedVersionSummary();
+        } else {
+          btn.setAttribute('href', '#ios');
+          lbl.textContent = labels.ios;
+          if (arrow) arrow.textContent = '→';
+          meta.textContent = 'In review';
+        }
+        return;
+      }
+
+      if (
+        state.platform === 'android' &&
+        mobileStores &&
+        mobileStores.googlePlayLive &&
+        mobileStores.googlePlayUrl
+      ) {
+        btn.setAttribute('href', mobileStores.googlePlayUrl);
+        btn.setAttribute('target', '_blank');
+        btn.setAttribute('rel', 'noopener noreferrer');
+        lbl.textContent = labels['android-play'];
+        if (arrow) arrow.textContent = '↗';
+        meta.textContent = getPlatformTag('android') || state.latestTag;
         return;
       }
 
@@ -868,13 +911,11 @@ const mastheadRest = data.masthead.startsWith(LATEST_TAG)
           }
           if (statusNote) {
             if (requestedKey === 'linux-arm64') {
-              statusNote.textContent = isZhClient
-                ? '检测到 Linux ARM64：当前版本（' + platformTag + '）暂未发布 Linux ARM64 安装包（未回退到不兼容的 x64 包）。请在下方手动选择架构或前往 GitHub Releases 查看发布状态。'
-                : 'Detected Linux ARM64: no ARM64 package is published for ' + platformTag + ' yet (x64 fallback is disabled to avoid incompatible binaries). Choose a build manually below or track status on GitHub Releases.';
+              statusNote.textContent =
+                'Detected Linux ARM64: no ARM64 package is published for ' + platformTag + ' yet (x64 fallback is disabled to avoid incompatible binaries). Choose a build manually below or track status on GitHub Releases.';
             } else if (requestedKey === 'windows-arm64') {
-              statusNote.textContent = isZhClient
-                ? '检测到 Windows ARM64：当前版本（' + platformTag + '）暂未发布原生 ARM64 安装包。请在下方手动选择或前往 GitHub Releases 查看发布状态。'
-                : 'Detected Windows ARM64: no native ARM64 package is published for ' + platformTag + ' yet. Choose a build manually below or track status on GitHub Releases.';
+              statusNote.textContent =
+                'Detected Windows ARM64: no native ARM64 package is published for ' + platformTag + ' yet. Choose a build manually below or track status on GitHub Releases.';
             }
             if (statusNote.textContent) statusNote.hidden = false;
           }
@@ -1013,7 +1054,7 @@ const mastheadRest = data.masthead.startsWith(LATEST_TAG)
         if (key === 'macos-universal') {
           var ulbl = document.querySelector('[data-dl-universal-label]');
           if (ulbl) {
-            ulbl.textContent = isZhClient ? '下载通用版（Apple Silicon + Intel）' : 'Download Universal (Apple Silicon + Intel)';
+            ulbl.textContent = 'Download Universal (Apple Silicon + Intel)';
           }
         }
       });
