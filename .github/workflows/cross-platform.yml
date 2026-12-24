@@ -41,8 +41,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: macOS x86_64
-            os: macos-15-intel
+          - label: macOS arm64
+            os: macos-15
           - label: Windows x86_64
             os: windows-latest
     steps:

@@ -61,4 +61,5 @@ stopwords = [
     "tok-1234567890",
     "oar_siem_0123456789abcdef",
     "f66add886a22d33030605495ce3e8f79",
+    "XChaCha20-Poly1305",
 ]
