@@ -3,33 +3,28 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/brand/oarchat-lockup-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="docs/brand/oarchat-lockup-light.svg" />
-  <img src="docs/brand/oarchat-lockup-light.svg" alt="OarChat — 55 MB Open-Source Slack Alternative in Pure Rust" width="200" />
+  <img src="docs/brand/oarchat-lockup-light.svg" alt="OarChat — Open-Source Slack Alternative" width="220" />
 </picture>
 
-<h1 align="center">OarChat</h1>
-
 <p align="center">
-  <strong>The 55 MB open-source Slack, Teams &amp; Discord alternative built in 100% Pure Rust.</strong><br />
-  0ms local-first switching · Unlimited members &amp; history · $0/seat · EU GDPR ready.
+  <strong>Open-source Slack alternative. Flat pricing. Unlimited seats.</strong><br />
+  AGPLv3 self-host (<code>$0</code> forever, 2 containers) or EU GDPR Cloud · Unlimited history · 6-platform import · ~55 MB native Rust apps.
 </p>
 
 <p align="center">
   <a href="https://oarchat.com"><strong>Website</strong></a> ·
   <a href="https://oarchat.com/pricing/"><strong>Pricing</strong></a> ·
-  <a href="https://demo.oarchat.com"><strong>Live Sandbox</strong></a> ·
+  <a href="https://oarchat.com/download/"><strong>Download</strong></a> ·
+  <a href="https://app.oarchat.com"><strong>Web App</strong></a> ·
   <a href="https://oarchat.com/docs/"><strong>Self-Host Docs</strong></a> ·
   <a href="https://oarchat.com/tools/slack-cost-calculator/"><strong>Slack Calculator</strong></a>
 </p>
 
 <p align="center">
-  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
-</p>
-
-<p align="center">
   <a href="https://github.com/OarChat/OarChat/actions/workflows/ci.yml"><img src="https://github.com/OarChat/OarChat/actions/workflows/ci.yml/badge.svg" alt="CI Status" /></a>
+  <a href="https://github.com/OarChat/OarChat/releases/latest"><img src="https://img.shields.io/github/v/release/OarChat/OarChat?style=flat-square&color=2B5B84&label=Release" alt="Latest Release" /></a>
+  <a href="https://github.com/OarChat/OarChat/pkgs/container/oarchat"><img src="https://img.shields.io/badge/GHCR-amd64%20%2B%20arm64-1C1C1B?style=flat-square&logo=docker&logoColor=white" alt="Multi-arch Docker Image on GHCR" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPLv3-2B5B84?style=flat-square" alt="AGPL-3.0-only License" /></a>
-  <img src="https://img.shields.io/badge/Desktop%20RAM-~55%20MB-2B5B84?style=flat-square" alt="~55 MB Desktop RAM" />
-  <img src="https://img.shields.io/badge/Channel%20Switch-0ms%20SQLite-1C1C1B?style=flat-square" alt="0ms Local-First Channel Switching" />
   <img src="https://img.shields.io/badge/Pricing-%240%2Fseat%20%C2%B7%20Unlimited-16794C?style=flat-square" alt="$0/seat Unlimited Members & History" />
 </p>
 
@@ -38,61 +33,38 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/en/desktop-dark.png" />
   <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/en/desktop-light.png" />
-  <img src="docs/screenshots/en/desktop-light.png" alt="OarChat Desktop App — 100% Pure Rust Quiet Precision Workspace (Adapts to Light & Dark Mode)" width="960" />
+  <img src="docs/screenshots/en/desktop-light.png" alt="OarChat Desktop Showcase — Open-Source Slack Alternative with Flat Pricing and Unlimited Seats (Adapts to Light & Dark Mode)" width="960" />
 </picture>
 
-<p><sub><strong>Real OarChat Desktop App (100% Pure Rust via <code>longbridge/nsh</code>)</strong> · Automatically adapts between Alabaster Light &amp; Obsidian Dark.</sub></p>
-
-</div>
-
----
-
-**OarChat** is a fast, calm, **AGPLv3 open-source team chat platform**—built as a lightweight alternative to **Slack, Microsoft Teams, Discord for work, Mattermost, Zulip, and Rocket.Chat**. Instead of wrapping Chromium/Electron (`590–1,240 MB` RAM) or charging `$8.75–$15/person/month` with a 90-day history cutoff, OarChat compiles **100% Pure Rust native apps** (`~55 MB` RAM across macOS, Windows, Linux, iOS, Android, and Web) paired with local **SQLite WAL + FTS5** (`0ms` offline switching) and a **2-container Rust/Axum + PostgreSQL 16** server.
+<p><sub><strong>OarChat Desktop (100% Pure Rust via <code>longbridge/nsh</code>)</strong> · Automatically adapts between Alabaster Light and Obsidian Dark.</sub></p>
 
 <table>
   <tr>
-    <td width="50%" valign="top">
-      <strong>22× Lighter (~55 MB RAM)</strong><br />
-      Compiled natively to AppKit, Win32/Direct2D, GTK 4.14+, UIKit, Android Views &amp; WASM—zero Electron, zero laptop fan noise.
+    <td align="center" width="25%">
+      <img src="docs/screenshots/en/mobile-01-hub-light.png" alt="OarChat Mobile — Open-Source Calm Team Chat (Alabaster Light)" width="220" />
+      <br />
+      <sub><strong>Workspace Hub</strong><br />Alabaster Light</sub>
     </td>
-    <td width="50%" valign="top">
-      <strong>0ms Local-First &amp; Offline Ready</strong><br />
-      Embedded SQLite WAL + FTS5 opens channels instantly and searches full history offline; unsent replies sync automatically on reconnect.
+    <td align="center" width="25%">
+      <img src="docs/screenshots/en/mobile-02-chat-dark.png" alt="OarChat Mobile — Crisp Channels Built for Code (Obsidian Dark)" width="220" />
+      <br />
+      <sub><strong>Channels &amp; Code</strong><br />Obsidian Dark</sub>
     </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <strong>Unlimited Members &amp; History ($0/seat)</strong><br />
-      Self-host under AGPLv3 for <code>$0</code> forever, start on permanent <code>$0</code> Cloud Free (5 GB EU R2), or pick flat EU Cloud (<code>$24</code> / <code>$79</code>/mo).
+    <td align="center" width="25%">
+      <img src="docs/screenshots/en/mobile-03-focus-light.png" alt="OarChat Mobile — Guard Focus and Own Your Data (Alabaster Light)" width="220" />
+      <br />
+      <sub><strong>Focus &amp; Zero-Peek</strong><br />Cloud or Self-Host</sub>
     </td>
-    <td width="50%" valign="top">
-      <strong>Zero-Peek Privacy &amp; EU GDPR</strong><br />
-      Isolated Pure Rust Admin Console cannot read private DMs or drafts. Official Cloud runs in Germany/EU ISO 27001 data centers + R2 EU.
+    <td align="center" width="25%">
+      <img src="docs/screenshots/en/mobile-04-search-dark.png" alt="OarChat Mobile — Instant Search That Works Offline (Obsidian Dark)" width="220" />
+      <br />
+      <sub><strong>0ms Offline Search</strong><br />Local SQLite FTS5</sub>
     </td>
   </tr>
 </table>
 
----
+<p><sub><strong>OarChat Mobile (iOS &amp; Android · <code>92%+</code> shared Pure Rust codebase)</strong> · Native Alabaster Light &amp; Obsidian Dark surfaces with <code>>= 14.1:1</code> AAA contrast.</sub></p>
 
-## Native Mobile & Theme Showcase
-
-Real screenshots captured directly from the compiled **100% Pure Rust `longbridge/nsh`** client—featuring a floating Liquid Glass 4-tab capsule dock on iOS/Android and native Alabaster Light &amp; Obsidian Dark surfaces:
-
-<div align="center">
-  <table>
-    <tr>
-      <td align="center" width="50%">
-        <img src="docs/screenshots/en/mobile-hub-light.png" alt="OarChat Mobile Hub in Alabaster Light with Floating Liquid Glass 4-Tab Capsule Dock" width="290" />
-        <br />
-        <sub><strong>Mobile Hub (Alabaster Light)</strong> · Floating Liquid Glass Dock</sub>
-      </td>
-      <td align="center" width="50%">
-        <img src="docs/screenshots/en/mobile-chat-dark.png" alt="OarChat Mobile Channel Stream in Obsidian Dark with Rust Syntax Highlighting" width="290" />
-        <br />
-        <sub><strong>Channel Stream (Obsidian Dark)</strong> · Native Touch &amp; Threads</sub>
-      </td>
-    </tr>
-  </table>
 </div>
 
 <details>
@@ -102,11 +74,11 @@ Real screenshots captured directly from the compiled **100% Pure Rust `longbridg
   <table>
     <tr>
       <td align="center" width="50%">
-        <img src="docs/screenshots/en/desktop-light.png" alt="OarChat Desktop in Alabaster Light" width="460" />
+        <img src="docs/screenshots/en/desktop-light.png" alt="OarChat Desktop Showcase in Alabaster Light" width="460" />
         <br /><sub><strong>Alabaster Light</strong> · Warm ceramic canvas</sub>
       </td>
       <td align="center" width="50%">
-        <img src="docs/screenshots/en/desktop-dark.png" alt="OarChat Desktop in Obsidian Dark" width="460" />
+        <img src="docs/screenshots/en/desktop-dark.png" alt="OarChat Desktop Showcase in Obsidian Dark" width="460" />
         <br /><sub><strong>Obsidian Dark</strong> · 14.1:1 AAA text contrast</sub>
       </td>
     </tr>
@@ -116,45 +88,63 @@ Real screenshots captured directly from the compiled **100% Pure Rust `longbridg
 
 ---
 
-## Measured Desktop Benchmarks
+**OarChat** is an **AGPLv3 open-source team chat platform** built to replace **Slack, Microsoft Teams, Discord for work, Mattermost, Zulip, and Rocket.Chat**. Instead of charging `$8.75–$15/person/month`, hiding history after 90 days, or locking SAML SSO behind enterprise contracts, OarChat pairs **flat workspace pricing (`$0/seat`)** with **uncapped 2-container self-hosting** (`oarchat-server` + PostgreSQL 16), **6-platform lossless imports**, and fast native Rust apps (`~55 MB` idle RAM, `0ms` offline SQLite switching).
 
-*Measured on macOS Apple Silicon (1 active workspace, 24 channels, 10,000 locally cached messages · [Full 2026 Methodology →](https://oarchat.com/benchmarks/team-chat-ram-2026/)):*
-
-| Desktop Client | Rendering Architecture | Idle RAM | Cold Start | Channel Switch |
-| :--- | :--- | ---: | ---: | ---: |
-| **OarChat** | **100% Pure Rust (`longbridge/nsh`) + SQLite WAL** | **55 MB** *(22× lighter)* | **180 ms** *(17× faster)* | **0 ms** *(instant)* |
-| Zulip Desktop | Electron browser wrapper | 590 MB | 1,900 ms | 190 ms |
-| Mattermost Desktop | Electron browser wrapper | 680 MB | 2,400 ms | 240 ms |
-| Rocket.Chat Desktop | Electron browser wrapper | 740 MB | 2,700 ms | 290 ms |
-| Microsoft Teams | WebView2 / Chromium web shell | 1,080 MB | 3,600 ms | 420 ms |
-| Slack Desktop | Electron browser wrapper | 1,240 MB | 3,200 ms | 380 ms |
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>Flat Pricing &amp; Unlimited Seats ($0/seat)</strong><br />
+      Self-host free forever under AGPLv3, start on permanent <code>$0</code> Cloud Free (5 GB EU R2, no card), or pick flat EU Cloud (<code>$24/mo</code> Team or <code>$79/mo</code> Business with SAML/OIDC SSO &amp; SCIM included).
+    </td>
+    <td width="50%" valign="top">
+      <strong>Uncapped AGPLv3 Self-Hosting (2 Containers)</strong><br />
+      Pull our multi-arch GHCR image (<code>linux/amd64</code> + <code>linux/arm64</code>) alongside standard PostgreSQL 16. Zero seat caps, zero 10k-message limits, and <strong>1,500 free monthly</strong> ID-Only mobile push alerts included.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>6-Platform Lossless Import &amp; Zero Lock-In</strong><br />
+      Import channels, 1-level threads, reactions, and files from Slack, Mattermost, Zulip, Rocket.Chat, Discord, and OarChat archives. Export a Slack-compatible ZIP anytime, including on Cloud Free.
+    </td>
+    <td width="50%" valign="top">
+      <strong>Fast Native Rust Apps (~55 MB) &amp; Zero-Peek Privacy</strong><br />
+      Compiled natively across macOS, Windows, Linux, iOS, Android, and Web with <code>0ms</code> offline SQLite switching. Isolated Ops Console cannot read private DMs; Official Cloud runs in Germany/EU ISO 27001 data centers.
+    </td>
+  </tr>
+</table>
 
 ---
 
-## 1-Command Self-Hosting & 1-Click Cloud (AGPLv3 · `$0` Forever)
+## 30-Second Self-Hosting & 1-Click Cloud Deploy (AGPLv3 · `$0` Forever)
 
-Run the full **2-container stack (`oarchat-server` + standard PostgreSQL 16)** on any Linux VPS, NAS, or PaaS—with zero proprietary cloud database lock-in:
+Run the full **2-container stack (`ghcr.io/oarchat/oarchat:latest` + PostgreSQL 16)** on any Linux VPS, ARM64 server, homelab, or PaaS with zero proprietary database lock-in:
 
 ```bash
-# Interactive 1-line installer: auto-generates secrets + Caddy Auto-HTTPS or zero-port Cloudflare Tunnel
+# Interactive 1-line installer: pulls prebuilt multi-arch GHCR image + Caddy Auto-HTTPS or Cloudflare Tunnel
 curl -fsSL https://oarchat.com/install.sh | sh
 ```
 
-| Deployment Path | How to Launch | Highlights | Docs |
+| Deployment Path | How to Launch | Highlights | Guide |
 | :--- | :--- | :--- | :--- |
-| **1-Line VPS Installer** | `curl -fsSL https://oarchat.com/install.sh \| sh` | Auto secrets (`chmod 600`), **Caddy Let's Encrypt TLS 1.3** or zero-open-port **Cloudflare Tunnel** (`--mode tunnel`) | [`scripts/install.sh`](scripts/install.sh) |
-| **Railway (1-Click)** | [![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/new/github?repo=https://github.com/OarChat/OarChat) | Auto-detects [`railway.toml`](railway.toml) + Managed PostgreSQL 16 + `/data/files` Volume (or R2) + Auto-HTTPS | [`deploy/railway/README.md`](deploy/railway/README.md) |
-| **Coolify (1-Click)** | Public Repo → `/deploy/coolify/docker-compose.yml` | Zero manual secrets via Coolify magic vars (`SERVICE_URL_OARCHAT_8091`, `SERVICE_PASSWORD_64_JWT`) | [`deploy/coolify/README.md`](deploy/coolify/README.md) |
+| **1-Line Linux Installer** | `curl -fsSL https://oarchat.com/install.sh \| sh` | Pulls `ghcr.io/oarchat/oarchat:latest` (30s startup, auto source fallback), auto secrets (`chmod 600`), **Caddy TLS 1.3** or zero-port **Cloudflare Tunnel** (`--mode tunnel`) | [`scripts/install.sh`](scripts/install.sh) |
+| **Docker Compose** | `docker compose pull && docker compose up -d --no-build` | Official `linux/amd64` + `linux/arm64` image with SLSA provenance + standard PostgreSQL 16 | [`docker-compose.yml`](docker-compose.yml) |
+| **Render (1-Click)** | [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/OarChat/OarChat) | EU Frankfurt Blueprint (`render.yaml`), prebuilt GHCR pull, Managed PostgreSQL 16, auto `JWT_SECRET`, `/readyz` health checks | [`deploy/render/README.md`](deploy/render/README.md) |
+| **Railway (1-Click)** | [![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/new/github?repo=https://github.com/OarChat/OarChat) | Auto-detects [`railway.toml`](railway.toml) + Managed PostgreSQL 16 + `/data/files` Volume or R2 + Auto-HTTPS | [`deploy/railway/README.md`](deploy/railway/README.md) |
+| **Coolify (1-Click)** | Public Repo → `/deploy/coolify/docker-compose.yml` | Prebuilt multi-arch pull (`amd64` + `arm64`) + zero manual secrets via Coolify magic vars (`SERVICE_URL_OARCHAT_8091`, `SERVICE_PASSWORD_64_JWT`) | [`deploy/coolify/README.md`](deploy/coolify/README.md) |
+| **Dokploy** | Compose Path → `deploy/dokploy/docker-compose.yml` | Prebuilt multi-arch pull + Traefik HTTPS + blueprint [`template.toml`](deploy/dokploy/template.toml) & [`meta.json`](deploy/dokploy/meta.json) | [`deploy/dokploy/README.md`](deploy/dokploy/README.md) |
+| **Zeabur** | `npx zeabur template deploy -f deploy/zeabur/template.yaml` | 1-click prebuilt template with Managed PostgreSQL 16, persistent `/data/files`, and automatic HTTPS domain binding | [`deploy/zeabur/README.md`](deploy/zeabur/README.md) |
+
+Full deployment index and SLSA image verification commands: **[`deploy/README.md`](deploy/README.md)**.
 
 <details>
 <summary><strong>Manual 2-Container Docker Compose &amp; 1-Command Slack / Mattermost / Zulip / Discord Import</strong></summary>
 
 ```bash
-# Manual Docker Compose
+# Fast start with official multi-arch prebuilt image (linux/amd64 + linux/arm64)
 git clone https://github.com/OarChat/OarChat.git && cd OarChat
 cp backend/.env.docker.example .env
 # Set POSTGRES_PASSWORD, JWT_SECRET (`openssl rand -hex 32`), APP_BASE_URL & mail config
-docker compose up -d
+docker compose pull && docker compose up -d --no-build
 # API: http://127.0.0.1:8091 (/readyz) · Zero-Peek Ops Console: http://127.0.0.1:9091 · Metrics: /metrics
 
 # 1-command lossless import (also supports --import-mattermost, --import-zulip, --import-rocketchat, --import-discord)
@@ -169,7 +159,7 @@ Full 4-step migration walkthrough: [oarchat.com/migrate/from-slack/](https://oar
 
 ## Simple 4-Tier Flat Pricing (`$0/seat` Everywhere)
 
-Unlimited members, unlimited channels, and permanent searchable history on every tier—no 90-day cutoff and no expiry lockout on Cloud Free. All USD prices are net excluding VAT/GST (30-day unconditional first-purchase refund on paid plans · [Full Pricing & Calculator →](https://oarchat.com/pricing/)).
+Unlimited members, unlimited channels, and permanent searchable history on every tier, with no 90-day cutoff and no expiry lockout on Cloud Free. All USD prices are net excluding VAT/GST, backed by a 30-day unconditional first-purchase refund on paid plans ([Full Pricing & Calculator →](https://oarchat.com/pricing/)).
 
 | Tier | Flat Price (Net USD) | Storage & Push | Core Capabilities |
 | :--- | :--- | :--- | :--- |
@@ -186,14 +176,29 @@ Unlimited members, unlimited channels, and permanent searchable history on every
 
 | Dimension | **OarChat** | [Slack](https://oarchat.com/compare/slack/) | [Teams](https://oarchat.com/compare/microsoft-teams/) | [Discord (Work)](https://oarchat.com/compare/discord/) | [Mattermost](https://oarchat.com/compare/mattermost/) | [Zulip](https://oarchat.com/compare/zulip/) | [Rocket.Chat](https://oarchat.com/compare/rocketchat/) |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Desktop RAM** | **~55 MB** (Pure Rust) | ~1,240 MB | ~1,080 MB | ~620 MB | ~680 MB | ~590 MB | ~740 MB |
-| **Switch & Offline** | **0ms SQLite** · Offline | ~380ms | ~420ms | Online-only | ~240ms | ~190ms | ~290ms |
 | **100-Seat Cost (SSO)** | **`$0`** (OSS) / **`$948/yr`** (Biz) | `$15k–$18k/yr` | `$4.8k–$15k/yr` | No SAML SSO | `$12,000+/yr` | `$8k–$9.6k/yr` | `$8,400+/yr` |
 | **Data Sovereignty** | **AGPLv3 Self-Host / EU Cloud** | US SaaS only | US SaaS only | US consumer cloud | Self-host (paid gates) | Self-host (6 services) | Self-host (Mongo RS) |
 | **Admin DM Privacy** | **Zero-Peek Ops Console** | Corporate export | Purview audit | Personal accounts | Shared admin | Standard admin | Shared admin |
+| **Desktop RAM** | **~55 MB** (Pure Rust) | ~1,240 MB | ~1,080 MB | ~620 MB | ~680 MB | ~590 MB | ~740 MB |
+| **Switch & Offline** | **0ms SQLite** · Offline | ~380ms | ~420ms | Online-only | ~240ms | ~190ms | ~290ms |
 
-- **Honest Trade-Offs**: Choose **OarChat** for a calm, instant (`~55 MB`) workspace with `$0` AGPLv3 self-hosting or flat EU Cloud pricing and 1-click portability. Stick with **Slack / Mattermost** if you depend daily on cross-company Slack Connect, closed-source Slack Marketplace apps, or built-in 1,000-person video webinars.
+- **Honest Trade-Offs**: Choose **OarChat** for flat workspace pricing, uncapped AGPLv3 self-hosting or EU Cloud sovereignty, 6-platform portability, and a fast `~55 MB` native client. Stick with **Slack / Mattermost** if you depend daily on cross-company Slack Connect, closed-source Slack Marketplace apps, or built-in 1,000-person video webinars.
 - **1v1 Guides & Machine-Readable Markdown (`.md`)**: [vs Slack](https://oarchat.com/compare/slack/) ([`.md`](https://oarchat.com/compare/slack.md)) · [vs Teams](https://oarchat.com/compare/microsoft-teams/) ([`.md`](https://oarchat.com/compare/microsoft-teams.md)) · [vs Discord](https://oarchat.com/compare/discord/) ([`.md`](https://oarchat.com/compare/discord.md)) · [vs Mattermost](https://oarchat.com/compare/mattermost/) ([`.md`](https://oarchat.com/compare/mattermost.md)) · [vs Zulip](https://oarchat.com/compare/zulip/) ([`.md`](https://oarchat.com/compare/zulip.md)) · [vs Rocket.Chat](https://oarchat.com/compare/rocketchat/) ([`.md`](https://oarchat.com/compare/rocketchat.md)) · [vs Pumble](https://oarchat.com/compare/pumble/) ([`.md`](https://oarchat.com/compare/pumble.md)) · [vs Campfire](https://oarchat.com/compare/campfire/) ([`.md`](https://oarchat.com/compare/campfire.md)) · [2026 Buyer's Guide](https://oarchat.com/guides/open-source-slack-alternatives-2026/) · [Todoist Comms & Twist Guide](https://oarchat.com/guides/twist-alternatives-2027/) · [Agency Guest Pricing](https://oarchat.com/guides/slack-guest-pricing-for-agencies/) · [Nonprofit Guide](https://oarchat.com/guides/slack-alternatives-for-nonprofits/) · [Security & EU GDPR](https://oarchat.com/security/) · [`llms.txt`](https://oarchat.com/llms.txt) · [`llms-full.txt`](https://oarchat.com/llms-full.txt)
+
+---
+
+## Measured Desktop Benchmarks
+
+*Measured on macOS Apple Silicon (1 active workspace, 24 channels, 10,000 locally cached messages · [Full 2026 Methodology →](https://oarchat.com/benchmarks/team-chat-ram-2026/)):*
+
+| Desktop Client | Rendering Architecture | Idle RAM | Cold Start | Channel Switch |
+| :--- | :--- | ---: | ---: | ---: |
+| **OarChat** | **100% Pure Rust (`longbridge/nsh`) + SQLite WAL** | **55 MB** *(22× lighter)* | **180 ms** *(17× faster)* | **0 ms** *(instant)* |
+| Zulip Desktop | Electron browser wrapper | 590 MB | 1,900 ms | 190 ms |
+| Mattermost Desktop | Electron browser wrapper | 680 MB | 2,400 ms | 240 ms |
+| Rocket.Chat Desktop | Electron browser wrapper | 740 MB | 2,700 ms | 290 ms |
+| Microsoft Teams | WebView2 / Chromium web shell | 1,080 MB | 3,600 ms | 420 ms |
+| Slack Desktop | Electron browser wrapper | 1,240 MB | 3,200 ms | 380 ms |
 
 ---
 
@@ -252,7 +257,8 @@ flowchart LR
 | [`crates/oarchat-license/`](crates/oarchat-license/) | Local Ed25519 offline `.oar-license` verification for optional push relay pack & commercial exemptions. |
 | [`crates/oarchat-design-guard/`](crates/oarchat-design-guard/) | Static guard enforcing Quiet Precision tokens, symmetrical i18n, and client/ops isolation. |
 | [`crates/xtask/`](crates/xtask/) | Build & verification tasks (`site-build`, `verify-seo`, `ops-manifest`, `ops-verify`, `visual-check`). |
-| [`scripts/install.sh`](scripts/install.sh) & [`deploy/`](deploy/) | 1-line VPS installer (Caddy / Cloudflare Tunnel), [`railway.toml`](railway.toml) & Coolify 1-click Compose templates. |
+| [`scripts/install.sh`](scripts/install.sh) & [`deploy/`](deploy/) | 1-line VPS installer (prebuilt GHCR + Caddy / Cloudflare Tunnel), [`render.yaml`](render.yaml), [`railway.toml`](railway.toml), Coolify, Dokploy, and Zeabur templates. |
+| [`.github/workflows/release-docker.yml`](.github/workflows/release-docker.yml) | Native `linux/amd64` + `linux/arm64` GHCR multi-arch release pipeline with SBOM and SLSA provenance attestations. |
 | [`contracts/`](contracts/) & [`tests/visual_baselines/`](tests/visual_baselines/) | Snapshot-tested wire contracts & 2× Retina NSH visual baselines. |
 
 </details>
@@ -297,25 +303,25 @@ make fmt-check && make lint && make test-nsh && make test-contract && make site-
 <details>
 <summary><strong>How do self-hosted teams get reliable iOS &amp; Android lock-screen push without building custom apps?</strong></summary>
 
-Teammates install the official OarChat Pure Rust native mobile clients (signed Android APK available today; iOS App Store &amp; Google Play currently in store review). Self-hosted servers receive **1,500 free monthly** ID-Only zero-payload push-relay pings (UTC reset), plus free VAPID Web Push and Android UnifiedPush (ntfy). Higher-volume teams can optionally subscribe to the **`$9/mo` (`$90/yr`) Official Push Relay Pack** for 500,000 alerts/month—message text and attachments never leave your server.
+Teammates install the official OarChat Pure Rust native mobile clients (signed Android APK available today; iOS App Store &amp; Google Play currently in store review). Self-hosted servers receive **1,500 free monthly** ID-Only zero-payload push-relay pings (UTC reset), plus free VAPID Web Push and Android UnifiedPush (ntfy). Higher-volume teams can optionally subscribe to the **`$9/mo` (`$90/yr`) Official Push Relay Pack** for 500,000 alerts/month. Message text and attachments never leave your server.
 </details>
 
 <details>
-<summary><strong>Can I deploy behind Cloudflare Tunnel with zero open ports—without locking data into Cloudflare?</strong></summary>
+<summary><strong>Can I deploy behind Cloudflare Tunnel with zero open ports without locking data into Cloudflare?</strong></summary>
 
-Yes. Run `curl -fsSL https://oarchat.com/install.sh | sh` and choose **Cloudflare Tunnel** (`--mode tunnel`). Your server exposes zero inbound ports while keeping standard **PostgreSQL 16** and your files 100% on your own hardware (never locked into proprietary serverless databases).
+Yes. Run `curl -fsSL https://oarchat.com/install.sh | sh` and choose **Cloudflare Tunnel** (`--mode tunnel`). Your server exposes zero inbound ports while keeping standard **PostgreSQL 16** and your files 100% on your own hardware, never locked into proprietary serverless databases.
 </details>
 
 <details>
 <summary><strong>Can we import our Slack history and stay EU GDPR compliant with zero lock-in?</strong></summary>
 
-Yes. Import archives natively from **6 platforms** (Slack, Mattermost, Zulip, Rocket.Chat, DiscordChatExporter &amp; OarChat—preserving channels, 1-level threads, reactions, files, and timestamps) to escape Slack's 90-day hide and 1-year free deletion. Official Managed Cloud runs in **Germany/EU ISO 27001** data centers with **Cloudflare R2 EU** storage and a standard GDPR DPA, and every workspace—including Cloud Free—can export a Slack-compatible ZIP archive anytime (public &amp; workspace channels plus DMs with unanimous `export_dm_consent`).
+Yes. Import archives natively from **6 platforms** (Slack, Mattermost, Zulip, Rocket.Chat, DiscordChatExporter, and OarChat, preserving channels, 1-level threads, reactions, files, and timestamps) to escape Slack's 90-day hide and 1-year free deletion. Official Managed Cloud runs in **Germany/EU ISO 27001** data centers with **Cloudflare R2 EU** storage and a standard GDPR DPA, and every workspace (including Cloud Free) can export a Slack-compatible ZIP archive anytime (public and workspace channels plus DMs with unanimous `export_dm_consent`).
 </details>
 
 <details>
 <summary><strong>Can workspace admins or employers read employees' private DMs?</strong></summary>
 
-No. OarChat isolates its Pure Rust Ops Console (`apps/ops_console`) at both the Cargo crate boundary and API layer—administrators manage SSO, quotas, and audit logs without any API capability to read private DM or unsent draft bodies.
+No. OarChat isolates its Pure Rust Ops Console (`apps/ops_console`) at both the Cargo crate boundary and API layer, so administrators manage SSO, quotas, and audit logs without any API capability to read private DM or unsent draft bodies.
 </details>
 
 ---
