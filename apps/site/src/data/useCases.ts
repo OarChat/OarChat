@@ -203,7 +203,7 @@ export const USE_CASES: Record<
         },
         {
           title: 'ID-Only zero-payload mobile push relay',
-          body: 'Your team installs the official Pure Rust clients (signed Android APK live today; iOS App Store & Google Play currently in store review) with no custom builds needed. Get free VAPID Web Push, Android UnifiedPush (ntfy), 1,500 free/mo official ID-Only alerts, and an optional $9/mo ($90/yr) 500k/mo pack.',
+          body: 'Your team installs the official Pure Rust clients (Google Play & signed Android APK live today; iOS App Store in review) with no custom builds needed. Get free VAPID Web Push, Android UnifiedPush (ntfy), 1,500 free/mo official ID-Only alerts, and an optional $9/mo ($90/yr) 500k/mo pack.',
         },
         {
           title: 'Isolated Zero-Peek Pure Rust Ops Console',

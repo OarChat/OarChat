@@ -1,18 +1,20 @@
 # Deploy OarChat on Railway (1-Click Managed PostgreSQL + Auto-HTTPS)
 
-Deploy **OarChat AGPLv3 Self-Hosted ($0 forever)** on [Railway](https://railway.com/) with zero manual server administration—Railway automatically builds [`backend/Dockerfile`](../../backend/Dockerfile), provisions PostgreSQL 16, attaches persistent storage, and terminates TLS 1.3 HTTPS.
+Deploy **OarChat AGPLv3 Self-Hosted ($0 forever)** on [Railway](https://railway.com/deploy/oarchat) with zero manual server administration. Our official Railway Marketplace template pulls the prebuilt multi-arch GHCR image (`ghcr.io/oarchat/oarchat`), provisions Managed PostgreSQL over Railway's private network, attaches a persistent `/data/files` volume, generates a 64-character `JWT_SECRET`, and terminates TLS 1.3 HTTPS automatically.
 
-[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/new/github?repo=https://github.com/OarChat/OarChat)
+[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy/oarchat)
 
 ---
 
-## Quick Setup (2 Services, ~2 Minutes)
+## Quick Setup (Official 1-Click Template, ~60 Seconds)
 
-1. Click **Deploy on Railway** above (or create a new project from `https://github.com/OarChat/OarChat`). Railway automatically reads the root [`railway.toml`](../../railway.toml).
-2. Add a **PostgreSQL** service inside the same Railway project (`+ Create -> Database -> Add PostgreSQL`).
-3. On the **OarChat** service, attach a persistent **Volume** mounted at `/data/files` *(or skip the volume and configure Cloudflare R2 / S3 below)*.
-4. Generate a Public Domain under **Settings -> Networking -> Generate Domain** (or attach your custom domain such as `chat.yourcompany.com`).
-5. Set the required environment variables on the **OarChat** service:
+1. Click **Deploy on Railway** above (`https://railway.com/deploy/oarchat`) to launch the pre-wired 2-service template (OarChat + Managed PostgreSQL + `/data/files` Volume + `/readyz` healthcheck).
+2. Click **Deploy Now**. Railway automatically generates `JWT_SECRET`, links `${{Postgres.DATABASE_URL}}`, mounts `/data/files`, and assigns a public HTTPS domain.
+3. Optional: attach a custom domain under **Settings -> Networking**, or switch storage from the attached Railway Volume to Cloudflare R2 / S3 below.
+
+### Manual Repo Deploy (Alternative via `railway.toml`)
+
+If deploying directly from the GitHub repository instead of the Marketplace template, set these environment variables on the **OarChat** service:
 
 | Variable | Value | Notes |
 | :--- | :--- | :--- |
@@ -26,7 +28,7 @@ Deploy **OarChat AGPLv3 Self-Hosted ($0 forever)** on [Railway](https://railway.
 | `TRUST_PROXY_HEADERS` | `true` | Reads real client IP from Railway's edge proxy |
 | `TRUSTED_PROXY_CIDRS` | `100.64.0.0/10,10.0.0.0/8,172.16.0.0/12,127.0.0.1/32` | Railway internal proxy ranges |
 | `FILES_DIR` | `/data/files` | Matches the attached Railway Volume mount path |
-| `RAILWAY_RUN_UID` | `10001` | Required when mounting a Railway Volume at `/data/files` so UID `10001` (`USER oarchat`) can write uploads |
+| `RAILWAY_RUN_UID` | `0` | Required when mounting a Railway Volume at `/data/files` so container writes succeed on Railway's root-owned volume mount |
 | `OARCHAT_ADMIN_BIND` | `127.0.0.1:9091` | Keeps the Zero-Peek Ops Console isolated on loopback |
 
 ### Optional: Cloudflare R2 / S3 Object Storage (Zero Egress)
