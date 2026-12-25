@@ -4,7 +4,7 @@ Production-grade, zero-magic daily backup & restore-drill tooling for PostgreSQL
 
 ## Contents
 
-- `oarchat-backup.sh` — Runs `pg_dump --format=custom`, optionally bundles local attachments, encrypts locally with OpenSSL **AES-256-CBC + PBKDF2-SHA256 (600,000 iterations)** without exposing secrets in process arguments, generates `.sha256` + `.manifest.json`, uploads to R2/S3 via `awscli` or `rclone`, enforces 30-day daily + 12-month monthly retention, and alerts an OarChat Incoming Webhook or admin email on failure.
+- `oarchat-backup.sh` — Runs `pg_dump --format=custom`, optionally bundles local attachments, encrypts locally with OpenSSL **AES-256-CBC + PBKDF2-SHA256 (600,000 iterations)** without exposing secrets in process arguments, generates `.sha256` + `.manifest.json`, uploads to R2/S3 via `awscli` or `rclone`, enforces 30-day daily + 30-day monthly retention (within the 35-day user deletion window), and alerts an OarChat Incoming Webhook or admin email on failure.
 - `oarchat-restore-verify.sh` — Pulls the latest (or specified) encrypted archive, verifies SHA-256 integrity, decrypts inside a private `0700` temp directory, runs `pg_restore --list` integrity checks, and optionally restores into a target PostgreSQL database.
 - `oarchat-backup.service` & `oarchat-backup.timer` — Hardened systemd unit firing daily at `03:00 UTC` with 15-minute randomized jitter.
 - `backup.env.example` — Complete environment template.
@@ -35,7 +35,7 @@ sudo systemctl enable --now oarchat-backup.timer
 
 Create a dedicated R2 bucket in the **EU jurisdiction** with **Object Lifecycle Rules** mirroring local retention:
 - Prefix `daily/`: expire after `30` days.
-- Prefix `monthly/`: expire after `365` days.
+- Prefix `monthly/`: expire after `30` days.
 
 ## Monthly Restore Verification Drill SOP
 

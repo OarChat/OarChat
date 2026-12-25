@@ -145,19 +145,29 @@ async fn try_run_cli() -> Result<bool> {
             }
         }
         Some("--create-admin") => {
+            use std::io::{IsTerminal, Read};
             let (mut email, mut name, mut role, mut pwd) = (
                 None,
                 None,
                 "owner".to_string(),
-                std::env::var("ADMIN_BOOTSTRAP_PASSWORD").ok(),
+                env_trimmed("ADMIN_BOOTSTRAP_PASSWORD"),
             );
+            let mut password_stdin = false;
             while let Some(arg) = args.next() {
                 match arg.as_str() {
                     "--email" => email = Some(next_arg(&mut args, "missing value after --email")?),
                     "--name" => name = Some(next_arg(&mut args, "missing value after --name")?),
                     "--password" => {
-                        pwd = Some(next_arg(&mut args, "missing value after --password")?)
+                        bail!(
+                            "passing --password on the command line is disabled because process arguments are exposed to local observers; set ADMIN_BOOTSTRAP_PASSWORD in the environment or pipe the password via --password-stdin"
+                        );
                     }
+                    s if s.starts_with("--password=") => {
+                        bail!(
+                            "passing --password on the command line is disabled because process arguments are exposed to local observers; set ADMIN_BOOTSTRAP_PASSWORD in the environment or pipe the password via --password-stdin"
+                        );
+                    }
+                    "--password-stdin" => password_stdin = true,
                     "--role" => role = next_arg(&mut args, "missing value after --role")?,
                     s if !s.starts_with("--") && email.is_none() => email = Some(s.into()),
                     s if !s.starts_with("--") && name.is_none() => name = Some(s.into()),
@@ -165,10 +175,29 @@ async fn try_run_cli() -> Result<bool> {
                 }
             }
             let email = email.context("missing email for --create-admin (pass --email <addr>)")?;
-            let (generated, pwd) = (
-                pwd.is_none(),
-                pwd.unwrap_or_else(|| dynamic_config::generate_random_hex(16)),
-            );
+            if password_stdin || (pwd.is_none() && !std::io::stdin().is_terminal()) {
+                let mut stdin_buf = String::new();
+                std::io::stdin()
+                    .read_to_string(&mut stdin_buf)
+                    .context("failed to read admin password from stdin")?;
+                let from_stdin = stdin_buf.trim_end_matches(['\r', '\n']).to_string();
+                if from_stdin.is_empty() {
+                    if password_stdin {
+                        bail!(
+                            "--password-stdin was specified but stdin did not provide a password"
+                        );
+                    }
+                } else {
+                    pwd = Some(from_stdin);
+                }
+            }
+            let generated = pwd.is_none();
+            if generated && !std::io::stdout().is_terminal() {
+                bail!(
+                    "refusing to generate and print an admin password when stdout is not a TTY; set ADMIN_BOOTSTRAP_PASSWORD in the environment or pipe the password via --password-stdin"
+                );
+            }
+            let pwd = pwd.unwrap_or_else(|| dynamic_config::generate_random_hex(16));
             let pool = connect_cli_pool().await?;
             sqlx::migrate!("./migrations")
                 .run(&pool)
@@ -176,7 +205,7 @@ async fn try_run_cli() -> Result<bool> {
                 .context("failed to run migrations")?;
             let id = call_fn! { ops_web::upsert_admin_operator { &pool, &email, name.as_deref().unwrap_or("Official Admin"), &pwd, &role } }.await.context("failed to create or update admin operator")?;
             println!("admin_operator_id: {id}\nemail: {email}\nrole: {role}");
-            if generated {
+            if generated && std::io::stdout().is_terminal() {
                 println!("generated_password: {pwd}");
             }
         }
@@ -565,6 +594,7 @@ async fn main() -> Result<()> {
             log_sweep! { oarchat_server::notebook::purge_expired_trashed_notes(&purge_state.db, 30).await => purged; "purged expired trashed notebook notes", "expired trashed notebook notes purge tick failed" }
             log_sweep! { exports::purge_expired_exports(&purge_state).await => purged; "purged expired data export archives", "expired data export purge tick failed" }
             log_sweep! { imports::purge_stale_staged_imports(&purge_state).await => purged; "purged stale staged import previews", "stale staged import purge tick failed" }
+            log_sweep! { oarchat_server::ee::sync_pending_relay_revocations(&purge_state).await => synced; "synced pending revoked license JTIs to push relay", "pending license revocation relay sync failed" }
             match oarchat_server::billing::run_billing_lifecycle_sweep_for_state(&purge_state).await
             {
                 Ok(out) => {

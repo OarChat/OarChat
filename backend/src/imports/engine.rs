@@ -12,6 +12,7 @@ use oarchat_protocol::imports::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -26,8 +27,8 @@ use crate::state::AppState;
 use crate::storage::Storage;
 
 use super::parsers::{
-    NormalizedArchive, NormalizedChannel, ParseOptions, is_forbidden_ip, parse_source_archive,
-    validate_remote_attachment_url,
+    MAX_REMOTE_ATTACHMENT_URL_BYTES, NormalizedArchive, NormalizedChannel, NormalizedMessage,
+    ParseOptions, is_forbidden_ip, parse_source_archive, validate_remote_attachment_url,
 };
 
 pub const MAX_UPLOAD_ARCHIVE_BYTES: usize = 128 * 1024 * 1024;
@@ -125,9 +126,22 @@ async fn require_import_permission(
     actor_id: Uuid,
     source: &str,
 ) -> ApiResult<String> {
-    let role = db::workspace_role(pool, workspace_id, actor_id)
-        .await?
-        .ok_or(ApiError::Forbidden)?;
+    let role: Option<String> = sqlx::query_scalar(
+        "SELECT m.role
+         FROM memberships m
+         JOIN workspaces w ON w.id = m.workspace_id
+         JOIN users u ON u.id = m.user_id
+         WHERE m.workspace_id = $1
+           AND m.user_id = $2
+           AND m.deactivated_at IS NULL
+           AND w.suspended_at IS NULL
+           AND u.deactivated_at IS NULL",
+    )
+    .bind(workspace_id)
+    .bind(actor_id)
+    .fetch_optional(pool)
+    .await?;
+    let role = role.ok_or(ApiError::Forbidden)?;
     if source == "oarchat" {
         if role != "owner" {
             return Err(ApiError::Forbidden);
@@ -136,6 +150,65 @@ async fn require_import_permission(
         return Err(ApiError::Forbidden);
     }
     Ok(role)
+}
+
+async fn require_import_permission_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    workspace_id: Uuid,
+    actor_id: Uuid,
+    source: &str,
+    include_direct_messages: bool,
+) -> ApiResult<String> {
+    let role: Option<String> = sqlx::query_scalar(
+        "SELECT m.role
+         FROM memberships m
+         JOIN workspaces w ON w.id = m.workspace_id
+         JOIN users u ON u.id = m.user_id
+         WHERE m.workspace_id = $1
+           AND m.user_id = $2
+           AND m.deactivated_at IS NULL
+           AND w.suspended_at IS NULL
+           AND u.deactivated_at IS NULL",
+    )
+    .bind(workspace_id)
+    .bind(actor_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let role = role.ok_or(ApiError::Forbidden)?;
+    if source == "oarchat" || include_direct_messages {
+        if role != "owner" {
+            return Err(ApiError::Forbidden);
+        }
+    } else if !matches!(role.as_str(), "owner" | "admin") {
+        return Err(ApiError::Forbidden);
+    }
+    Ok(role)
+}
+
+fn job_includes_dms(options_json: &Value) -> bool {
+    options_json
+        .get("include_direct_messages")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn preview_has_dms(preview_json: Option<&Value>) -> bool {
+    let Some(pv) = preview_json else {
+        return false;
+    };
+    if pv
+        .get("has_direct_messages")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    pv.get("channels")
+        .and_then(Value::as_array)
+        .is_some_and(|chs| {
+            chs.iter()
+                .any(|c| c.get("kind").and_then(Value::as_str) == Some("direct"))
+        })
 }
 
 // ============================================================================
@@ -206,7 +279,7 @@ async fn authorize_import_job(
     Value,
 )> {
     let row = sqlx::query(
-        "SELECT j.id, j.workspace_id, j.requested_by, COALESCE(u.display_name, 'Member') AS requester_name, j.source, j.file_name, j.file_size_bytes, j.status, j.progress_pct, j.stage, j.progress_detail, j.total_channels, j.imported_channels, j.merged_channels, j.total_users, j.matched_users, j.placeholder_users, j.total_messages, j.imported_messages, j.imported_threads, j.total_files, j.imported_files, j.skipped_files, j.warnings, j.error_message, j.rollback_expires_at, j.created_at, j.completed_at, j.rolled_back_at, j.object_key, j.storage_backend, j.storage_endpoint, j.storage_bucket, j.options_json FROM data_import_jobs j LEFT JOIN users u ON u.id = j.requested_by WHERE j.id = $1",
+        "SELECT j.id, j.workspace_id, j.requested_by, COALESCE(u.display_name, 'Member') AS requester_name, j.source, j.file_name, j.file_size_bytes, j.status, j.progress_pct, j.stage, j.progress_detail, j.total_channels, j.imported_channels, j.merged_channels, j.total_users, j.matched_users, j.placeholder_users, j.total_messages, j.imported_messages, j.imported_threads, j.total_files, j.imported_files, j.skipped_files, j.warnings, j.error_message, j.rollback_expires_at, j.created_at, j.completed_at, j.rolled_back_at, j.object_key, j.storage_backend, j.storage_endpoint, j.storage_bucket, j.options_json, j.preview_json FROM data_import_jobs j LEFT JOIN users u ON u.id = j.requested_by WHERE j.id = $1",
     )
     .bind(job_id)
     .fetch_optional(pool)
@@ -224,6 +297,15 @@ async fn authorize_import_job(
     let opts: Value = row
         .get::<Option<Value>, _>("options_json")
         .unwrap_or_else(|| json!({}));
+    let preview_json: Option<Value> = row.get("preview_json");
+    // F-7bad8f7478: require owner role whenever DM import is enabled, or when inspecting/acting
+    // on another manager's DM-bearing archive (protects owner-only DM metadata & history).
+    if job_includes_dms(&opts) && role != "owner" {
+        return Err(ApiError::Forbidden);
+    }
+    if preview_has_dms(preview_json.as_ref()) && role != "owner" && job.requested_by != actor_id {
+        return Err(ApiError::Forbidden);
+    }
     Ok((job, okey, loc, role, opts))
 }
 
@@ -244,13 +326,35 @@ pub async fn list_workspace_imports(
             can_import_oarchat: false,
         });
     }
-    let sql = format!(
-        "{SQL_SELECT_IMPORT_JOB} WHERE j.workspace_id = $1 AND j.status != 'staging' ORDER BY j.created_at DESC LIMIT 30"
-    );
-    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
-        .bind(workspace_id)
-        .fetch_all(pool)
-        .await?;
+    let rows = if is_owner {
+        let sql = format!(
+            "{SQL_SELECT_IMPORT_JOB} WHERE j.workspace_id = $1 AND j.status != 'staging' ORDER BY j.created_at DESC LIMIT 30"
+        );
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(workspace_id)
+            .fetch_all(pool)
+            .await?
+    } else {
+        // F-7bad8f7478: non-owner admins do not see owner-only OarChat migrations, DM-enabled
+        // imports, or other managers' DM-bearing preview archives.
+        let sql = format!(
+            "{SQL_SELECT_IMPORT_JOB}
+             WHERE j.workspace_id = $1
+               AND j.status != 'staging'
+               AND j.source <> 'oarchat'
+               AND (j.options_json -> 'include_direct_messages') IS DISTINCT FROM 'true'::jsonb
+               AND (
+                   j.requested_by = $2
+                   OR (j.preview_json -> 'has_direct_messages') IS DISTINCT FROM 'true'::jsonb
+               )
+             ORDER BY j.created_at DESC LIMIT 30"
+        );
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(workspace_id)
+            .bind(actor_id)
+            .fetch_all(pool)
+            .await?
+    };
     Ok(WorkspaceImportsResponse {
         jobs: rows.iter().map(row_to_import_job).collect(),
         can_import_external: is_admin,
@@ -327,6 +431,50 @@ pub async fn get_import_report(
 // Dry-Run Preview Builder (STRICTLY ZERO WRITES TO WORKSPACE TABLES)
 // ============================================================================
 
+fn estimate_preview_dto_bytes(archive: &NormalizedArchive) -> u64 {
+    let ch_bytes: u64 = archive
+        .channels
+        .iter()
+        .map(|c| {
+            224u64
+                .saturating_add(c.source_id.len() as u64)
+                .saturating_add(c.name.len() as u64)
+                .saturating_add(c.kind.len() as u64)
+                .saturating_add(c.category_name.as_deref().map_or(0, str::len) as u64)
+        })
+        .sum();
+    let mem_bytes: u64 = archive
+        .users
+        .iter()
+        .map(|u| {
+            224u64
+                .saturating_add(u.source_id.len() as u64)
+                .saturating_add(u.username.len() as u64)
+                .saturating_add(u.display_name.len() as u64)
+                .saturating_add(u.email.as_deref().map_or(0, str::len) as u64)
+        })
+        .sum();
+    let team_bytes: u64 = archive
+        .teams
+        .iter()
+        .map(|t| {
+            96u64
+                .saturating_add(t.name.len() as u64)
+                .saturating_add(t.display_name.len() as u64)
+        })
+        .sum();
+    let warn_bytes: u64 = archive
+        .warnings
+        .iter()
+        .map(|w| 48u64.saturating_add(w.len() as u64))
+        .sum();
+    ch_bytes
+        .saturating_add(mem_bytes)
+        .saturating_add(team_bytes)
+        .saturating_add(warn_bytes)
+        .saturating_add(4096)
+}
+
 async fn build_dry_run_preview(
     pool: &PgPool,
     workspace_id: Uuid,
@@ -335,7 +483,25 @@ async fn build_dry_run_preview(
     team_filter: Option<String>,
     zulip_topic_mode: Option<String>,
     quota: Option<&ImportQuotaPolicy>,
-) -> ApiResult<ImportPreviewResponse> {
+) -> ApiResult<(
+    ImportPreviewResponse,
+    Option<crate::state::SpoolReservation>,
+)> {
+    // X-86e3548259: reserve preview DTO footprint in `import_memory_budget` BEFORE cloning
+    // channel/user/team/warning metadata out of the parsed archive.
+    let dto_est_bytes = estimate_preview_dto_bytes(archive);
+    let preview_mem_guard = if let Some(budget) = quota.and_then(|q| q.memory_budget.as_ref()) {
+        let g = budget.try_reserve(dto_est_bytes).ok_or_else(|| {
+            ApiError::service_unavailable(
+                "import_memory_budget_exceeded",
+                "当前服务器导入预检内存预算已满，请稍后重试或改用 CLI 导入",
+                10,
+            )
+        })?;
+        Some(g)
+    } else {
+        None
+    };
     // Load existing non-DM channels in target workspace with kind for visibility-safe conflict detection (#05).
     let existing_ch_rows = sqlx::query(
         "SELECT id, name, kind FROM channels WHERE workspace_id = $1 AND kind != 'direct'",
@@ -563,21 +729,24 @@ async fn build_dry_run_preview(
         }
     }
 
-    Ok(ImportPreviewResponse {
-        job,
-        teams,
-        channels,
-        members,
-        total_messages: archive.messages.len() as i64,
-        total_threads: thread_count,
-        total_files: archive.files.len() as i64,
-        estimated_attachment_bytes,
-        has_direct_messages,
-        encrypted: archive.encrypted,
-        team_filter,
-        zulip_topic_mode,
-        warnings,
-    })
+    Ok((
+        ImportPreviewResponse {
+            job,
+            teams,
+            channels,
+            members,
+            total_messages: archive.messages.len() as i64,
+            total_threads: thread_count,
+            total_files: archive.files.len() as i64,
+            estimated_attachment_bytes,
+            has_direct_messages,
+            encrypted: archive.encrypted,
+            team_filter,
+            zulip_topic_mode,
+            warnings,
+        },
+        preview_mem_guard,
+    ))
 }
 
 async fn check_staging_quota_inner(
@@ -912,6 +1081,7 @@ pub async fn upload_and_preview_import(
         slot_guard.release_now().await;
         return Err(err.into());
     }
+    drop(raw_bytes);
 
     let init_opts = json!({
         "team_filter": team_filter_c,
@@ -957,7 +1127,7 @@ pub async fn upload_and_preview_import(
     job.stage = "parsing".to_string();
     job.progress_detail = Some("previewed".to_string());
     let quota = ImportQuotaPolicy::from_state(&state);
-    let preview = match build_dry_run_preview(
+    let (preview, preview_dto_guard) = match build_dry_run_preview(
         &state.db,
         workspace_id,
         job,
@@ -974,19 +1144,54 @@ pub async fn upload_and_preview_import(
             return Err(err);
         }
     };
-    let preview_val = serde_json::to_value(&preview).unwrap_or_else(|_| json!({}));
+    // Release parsed `NormalizedArchive` and its SpoolBudget guards BEFORE serializing preview JSON
+    // and reserve the serialized JSON payload explicitly (X-86e3548259).
+    drop(archive);
+    let est_json_bytes = preview_dto_guard
+        .as_ref()
+        .map_or(4096, |g| g.reserved_bytes())
+        .saturating_mul(2)
+        .max(4096);
+    let mut json_mem_guard = match state.import_memory_budget.try_reserve(est_json_bytes) {
+        Some(g) => g,
+        None => {
+            slot_guard.release_now().await;
+            return Err(ApiError::service_unavailable(
+                "import_memory_budget_exceeded",
+                "当前服务器导入预检内存预算已满，请稍后重试或改用 CLI 导入",
+                10,
+            ));
+        }
+    };
+    let preview_json_str = serde_json::to_string(&preview).unwrap_or_else(|_| "{}".into());
+    let warnings_json_str =
+        serde_json::to_string(&preview.warnings).unwrap_or_else(|_| "[]".into());
+    let actual_json_bytes = (preview_json_str.len() + warnings_json_str.len()) as u64;
+    if actual_json_bytes > est_json_bytes
+        && !json_mem_guard.try_grow(actual_json_bytes - est_json_bytes)
+    {
+        drop(preview_json_str);
+        drop(warnings_json_str);
+        drop(json_mem_guard);
+        slot_guard.release_now().await;
+        return Err(ApiError::service_unavailable(
+            "import_memory_budget_exceeded",
+            "当前服务器导入预检内存预算已满，请稍后重试或改用 CLI 导入",
+            10,
+        ));
+    }
     match sqlx::query(
         "UPDATE data_import_jobs
          SET status = 'previewed',
              stage = 'parsing',
              progress_detail = 'previewed',
-             preview_json = $2,
-             warnings = $3
+             preview_json = $2::jsonb,
+             warnings = $3::jsonb
          WHERE id = $1 AND status = 'staging'",
     )
     .bind(job_id)
-    .bind(preview_val)
-    .bind(json!(preview.warnings))
+    .bind(&preview_json_str)
+    .bind(&warnings_json_str)
     .execute(&state.db)
     .await
     {
@@ -994,6 +1199,9 @@ pub async fn upload_and_preview_import(
             slot_guard.disarm();
         }
         Ok(_) => {
+            drop(preview_json_str);
+            drop(warnings_json_str);
+            drop(json_mem_guard);
             slot_guard.release_now().await;
             return Err(ApiError::conflict(
                 "import_staging_expired",
@@ -1001,10 +1209,17 @@ pub async fn upload_and_preview_import(
             ));
         }
         Err(err) => {
+            drop(preview_json_str);
+            drop(warnings_json_str);
+            drop(json_mem_guard);
             slot_guard.release_now().await;
             return Err(err.into());
         }
     }
+    drop(preview_json_str);
+    drop(warnings_json_str);
+    drop(json_mem_guard);
+    drop(preview_dto_guard);
 
     audit::log(
         &state.db,
@@ -1034,7 +1249,8 @@ pub async fn repreview_import(
     actor_id: Uuid,
     req: PreviewImportRequest,
 ) -> ApiResult<ImportPreviewResponse> {
-    let (job, okey, loc, _, saved_opts) = authorize_import_job(&state.db, job_id, actor_id).await?;
+    let (mut job, okey, loc, _, saved_opts) =
+        authorize_import_job(&state.db, job_id, actor_id).await?;
     if job.status != "previewed" {
         return Err(ApiError::conflict(
             "import_already_started",
@@ -1061,7 +1277,7 @@ pub async fn repreview_import(
         .flatten()
         .map(|h| h.size)
         .unwrap_or_else(|| job.file_size_bytes.max(1) as u64);
-    let _mem_guard = state
+    let mem_guard = state
         .import_memory_budget
         .try_reserve(expected_sz.max(1))
         .ok_or_else(|| {
@@ -1116,43 +1332,93 @@ pub async fn repreview_import(
                 }
             })?;
 
+    let total_channels = archive.channels.len() as i64;
+    let total_users = archive.users.len() as i64;
+    let total_messages = archive.messages.len() as i64;
+    let total_files = archive.files.len() as i64;
+    job.total_channels = total_channels;
+    job.total_users = total_users;
+    job.total_messages = total_messages;
+    job.total_files = total_files;
+    job.warnings = archive.warnings.clone();
+
     let preview_opts = json!({
         "team_filter": team_filter_c,
         "zulip_topic_mode": zulip_mode_c,
     });
-    sqlx::query(
-        "UPDATE data_import_jobs SET total_channels = $2, total_users = $3, total_messages = $4, total_files = $5, warnings = $6, options_json = $7 WHERE id = $1",
-    )
-    .bind(job_id)
-    .bind(archive.channels.len() as i64)
-    .bind(archive.users.len() as i64)
-    .bind(archive.messages.len() as i64)
-    .bind(archive.files.len() as i64)
-    .bind(json!(archive.warnings))
-    .bind(preview_opts)
-    .execute(&state.db)
-    .await?;
-
-    let fresh = get_import_job_raw(&state.db, job_id)
-        .await?
-        .ok_or(ApiError::NotFound)?;
+    let workspace_id = job.workspace_id;
     let quota = ImportQuotaPolicy::from_state(state);
-    let preview = build_dry_run_preview(
+    let (preview, preview_dto_guard) = build_dry_run_preview(
         &state.db,
-        job.workspace_id,
-        fresh,
+        workspace_id,
+        job,
         &archive,
         team_filter_c,
         zulip_mode_c,
         Some(&quota),
     )
     .await?;
-    sqlx::query("UPDATE data_import_jobs SET preview_json = $2, warnings = $3 WHERE id = $1")
-        .bind(job_id)
-        .bind(serde_json::to_value(&preview).unwrap_or_else(|_| json!({})))
-        .bind(json!(preview.warnings))
-        .execute(&state.db)
-        .await?;
+    drop(archive);
+    drop(mem_guard);
+    let est_json_bytes = preview_dto_guard
+        .as_ref()
+        .map_or(4096, |g| g.reserved_bytes())
+        .saturating_mul(2)
+        .max(4096);
+    let mut json_mem_guard = state
+        .import_memory_budget
+        .try_reserve(est_json_bytes)
+        .ok_or_else(|| {
+            ApiError::service_unavailable(
+                "import_memory_budget_exceeded",
+                "当前服务器导入预检内存预算已满，请稍后重试或改用 CLI 导入",
+                10,
+            )
+        })?;
+    let preview_json_str = serde_json::to_string(&preview).unwrap_or_else(|_| "{}".into());
+    let warnings_json_str =
+        serde_json::to_string(&preview.warnings).unwrap_or_else(|_| "[]".into());
+    let actual_json_bytes = (preview_json_str.len() + warnings_json_str.len()) as u64;
+    if actual_json_bytes > est_json_bytes
+        && !json_mem_guard.try_grow(actual_json_bytes - est_json_bytes)
+    {
+        return Err(ApiError::service_unavailable(
+            "import_memory_budget_exceeded",
+            "当前服务器导入预检内存预算已满，请稍后重试或改用 CLI 导入",
+            10,
+        ));
+    }
+    let upd = sqlx::query(
+        "UPDATE data_import_jobs
+         SET total_channels = $2,
+             total_users = $3,
+             total_messages = $4,
+             total_files = $5,
+             options_json = $6,
+             preview_json = $7::jsonb,
+             warnings = $8::jsonb
+         WHERE id = $1 AND status = 'previewed'",
+    )
+    .bind(job_id)
+    .bind(total_channels)
+    .bind(total_users)
+    .bind(total_messages)
+    .bind(total_files)
+    .bind(&preview_opts)
+    .bind(&preview_json_str)
+    .bind(&warnings_json_str)
+    .execute(&state.db)
+    .await?;
+    drop(preview_json_str);
+    drop(warnings_json_str);
+    drop(json_mem_guard);
+    drop(preview_dto_guard);
+    if upd.rows_affected() == 0 {
+        return Err(ApiError::conflict(
+            "import_already_started",
+            "该导入任务已开始执行或已结束，无法重新预检",
+        ));
+    }
     Ok(preview)
 }
 
@@ -1217,6 +1483,28 @@ pub async fn start_import_job(
             .ok_or(ApiError::NotFound)?;
     if ws_suspended.is_some() {
         return Err(ApiError::Forbidden);
+    }
+    // X-0419acb4f7 & X-28c82daa66: re-verify workspace writable and actor role + DM/OarChat
+    // owner restriction under workspace lock immediately before claiming the job.
+    crate::billing::ensure_workspace_writable_in_tx(&mut tx, job.workspace_id).await?;
+    let locked_role = require_import_permission_in_tx(
+        &mut tx,
+        job.workspace_id,
+        actor_id,
+        &job.source,
+        req.include_direct_messages,
+    )
+    .await?;
+    if locked_role != "owner" && job.requested_by != actor_id {
+        let locked_preview: Option<Value> =
+            sqlx::query_scalar("SELECT preview_json FROM data_import_jobs WHERE id = $1")
+                .bind(job_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .flatten();
+        if preview_has_dms(locked_preview.as_ref()) {
+            return Err(ApiError::Forbidden);
+        }
     }
     let active: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM data_import_jobs WHERE workspace_id = $1 AND status IN ('queued', 'running')",
@@ -1386,7 +1674,8 @@ async fn fetch_remote_attachment_ssrf_safe(
     slack_token: Option<&str>,
     max_file_bytes: i64,
     remaining_budget: &mut i64,
-) -> Result<Vec<u8>> {
+    memory_budget: Option<&Arc<crate::state::SpoolBudget>>,
+) -> Result<(Vec<u8>, Option<crate::state::SpoolReservation>)> {
     const MAX_REDIRECT_HOPS: usize = 5;
     let effective_limit = max_file_bytes.min(*remaining_budget).max(0);
     ensure!(
@@ -1441,9 +1730,13 @@ async fn fetch_remote_attachment_ssrf_safe(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .context("remote attachment redirect missing Location header")?;
+            ensure!(
+                loc.len() <= MAX_REMOTE_ATTACHMENT_URL_BYTES,
+                "remote attachment redirect Location exceeds maximum allowed length"
+            );
             let next_url = cur_url
                 .join(loc)
-                .with_context(|| format!("invalid redirect Location `{loc}`"))?;
+                .map_err(|_| anyhow::anyhow!("invalid redirect Location"))?;
             cur_url = validate_remote_attachment_url(next_url.as_str())?;
             continue;
         }
@@ -1457,24 +1750,97 @@ async fn fetch_remote_attachment_ssrf_safe(
     }
 
     let mut resp = final_resp.context("remote attachment redirect loop terminated unexpectedly")?;
+    let mut mem_guard = match memory_budget {
+        Some(b) => Some(
+            b.try_reserve(0)
+                .ok_or_else(|| anyhow::anyhow!("import_memory_budget_exceeded"))?,
+        ),
+        None => None,
+    };
+    let effective_limit_usize = usize::try_from(effective_limit).unwrap_or(usize::MAX);
+    let mut reserved_bytes: usize = 0;
+    let mut out = Vec::new();
     if let Some(cl) = resp.content_length() {
         ensure!(
             cl as i64 <= effective_limit,
             "remote attachment exceeds allowed byte limit"
         );
+        let cl_usize = usize::try_from(cl).context("remote attachment size overflow")?;
+        if cl_usize > 0 {
+            if let Some(ref mut g) = mem_guard {
+                ensure!(g.try_grow(cl), "import_memory_budget_exceeded");
+            }
+            reserved_bytes = cl_usize;
+            out.try_reserve_exact(cl_usize)
+                .map_err(|_| anyhow::anyhow!("import_memory_budget_exceeded"))?;
+            let actual_cap = out.capacity();
+            if actual_cap > reserved_bytes {
+                let delta = (actual_cap - reserved_bytes) as u64;
+                if let Some(ref mut g) = mem_guard {
+                    ensure!(g.try_grow(delta), "import_memory_budget_exceeded");
+                }
+                reserved_bytes = actual_cap;
+            }
+        }
     }
-    // Stream chunks with strict cumulative limit so missing Content-Length cannot OOM (#21),
-    // and debit the total remote fetch budget per chunk so failed or oversized streams still count.
-    let mut out = Vec::new();
+    // Stream chunks with strict cumulative limit AND reserve BOTH `out.capacity()` and any
+    // transient `old_cap + new_cap` reallocation peak in `import_memory_budget` BEFORE growing
+    // `out`, so `Vec` capacity slack and realloc copies never bypass the shared budget (F-250b752d8b).
     while let Some(chunk) = resp.chunk().await? {
         *remaining_budget = (*remaining_budget).saturating_sub(chunk.len() as i64);
+        let next_len = out
+            .len()
+            .checked_add(chunk.len())
+            .context("remote attachment size overflow")?;
         ensure!(
-            (out.len() + chunk.len()) as i64 <= effective_limit,
+            next_len as i64 <= effective_limit,
             "remote attachment exceeded allowed byte limit while streaming"
         );
+        if next_len > out.capacity() {
+            let old_cap = out.capacity();
+            let target_cap = if old_cap == 0 {
+                next_len.max(64 * 1024).min(effective_limit_usize)
+            } else {
+                old_cap
+                    .saturating_add(old_cap / 2)
+                    .max(next_len)
+                    .min(effective_limit_usize)
+            };
+            let peak_bytes = old_cap.saturating_add(target_cap);
+            if peak_bytes > reserved_bytes {
+                let delta = (peak_bytes - reserved_bytes) as u64;
+                if let Some(ref mut g) = mem_guard {
+                    ensure!(g.try_grow(delta), "import_memory_budget_exceeded");
+                }
+                reserved_bytes = peak_bytes;
+            }
+            out.try_reserve_exact(target_cap.saturating_sub(out.len()))
+                .map_err(|_| anyhow::anyhow!("import_memory_budget_exceeded"))?;
+            let actual_cap = out.capacity();
+            if actual_cap > reserved_bytes {
+                let delta = (actual_cap - reserved_bytes) as u64;
+                if let Some(ref mut g) = mem_guard {
+                    ensure!(g.try_grow(delta), "import_memory_budget_exceeded");
+                }
+                reserved_bytes = actual_cap;
+            } else if actual_cap < reserved_bytes {
+                if let Some(ref mut g) = mem_guard {
+                    g.shrink_to(actual_cap as u64);
+                }
+                reserved_bytes = actual_cap;
+            }
+        }
         out.extend_from_slice(&chunk);
     }
-    Ok(out)
+    // Keep `mem_guard` matched to actual allocated `out.capacity()` (not `out.len()`) until
+    // the buffer is dropped so retained capacity slack remains charged to the shared budget.
+    if let Some(ref mut g) = mem_guard {
+        let cap_u64 = out.capacity() as u64;
+        if cap_u64 < g.reserved_bytes() {
+            g.shrink_to(cap_u64);
+        }
+    }
+    Ok((out, mem_guard))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1632,6 +1998,252 @@ fn deterministic_id(workspace_id: Uuid, source: &str, kind: &str, key: &str) -> 
     Uuid::from_bytes(b)
 }
 
+fn estimate_json_value_bytes_engine(v: &Value) -> u64 {
+    match v {
+        Value::Null | Value::Bool(_) | Value::Number(_) => 48,
+        Value::String(s) => 72u64.saturating_add(s.len() as u64),
+        Value::Array(xs) => xs.iter().fold(72u64, |acc, x| {
+            acc.saturating_add(estimate_json_value_bytes_engine(x))
+        }),
+        Value::Object(m) => m.iter().fold(112u64, |acc, (k, val)| {
+            acc.saturating_add(112)
+                .saturating_add(k.len() as u64)
+                .saturating_add(estimate_json_value_bytes_engine(val))
+        }),
+    }
+}
+
+fn estimate_setup_maps_bytes(archive: &NormalizedArchive) -> u64 {
+    // Borrowed-key HashMap table overhead + cloned mime strings (X-60e585ee87).
+    let users_map = (archive.users.len() as u64).saturating_mul(128);
+    let chs_map = (archive.channels.len() as u64).saturating_mul(128);
+    let cats_map = (archive.categories.len() as u64).saturating_mul(96);
+    let files_map = (archive.files.len() as u64).saturating_mul(224);
+    users_map
+        .saturating_add(chs_map)
+        .saturating_add(cats_map)
+        .saturating_add(files_map)
+}
+
+fn estimate_message_clone_bytes(
+    m: &NormalizedMessage,
+    file_id_map: &HashMap<&str, (Uuid, Cow<'_, str>, String, i64)>,
+    preserve_rxs: bool,
+) -> u64 {
+    let extra_bytes: u64 = m.extra_body.as_ref().map_or(0, |map| {
+        map.iter().fold(96u64, |acc, (k, v)| {
+            acc.saturating_add(112)
+                .saturating_add(k.len() as u64)
+                .saturating_add(estimate_json_value_bytes_engine(v))
+        })
+    });
+    let att_bytes: u64 = m
+        .attachments
+        .iter()
+        .filter_map(|a| file_id_map.get(a.file_source_id.as_str()))
+        .map(|(_, name, mime, _)| {
+            256u64
+                .saturating_add(name.len() as u64)
+                .saturating_add(mime.len() as u64)
+        })
+        .sum();
+    let mention_bytes = (m.mention_source_user_ids.len() as u64).saturating_mul(48);
+    let rx_bytes: u64 = if preserve_rxs {
+        m.reactions
+            .iter()
+            .map(|r| 80u64.saturating_add(r.emoji.len() as u64))
+            .sum()
+    } else {
+        0
+    };
+    let raw = 384u64
+        .saturating_add(m.text.len() as u64)
+        .saturating_add(extra_bytes)
+        .saturating_add(att_bytes)
+        .saturating_add(mention_bytes)
+        .saturating_add(rx_bytes);
+    // Cover both `ins_bodies` Values and SQLx JSONB serialization buffer.
+    raw.saturating_mul(2)
+}
+
+enum BudgetReserveOutcome {
+    Reserved(Option<crate::state::SpoolReservation>),
+    Canceled,
+}
+
+async fn reserve_import_budget_with_retry(
+    pool: &PgPool,
+    job_id: Uuid,
+    budget: Option<&Arc<crate::state::SpoolBudget>>,
+    bytes: u64,
+) -> Result<BudgetReserveOutcome> {
+    let Some(b) = budget else {
+        return Ok(BudgetReserveOutcome::Reserved(None));
+    };
+    if bytes == 0 {
+        return Ok(BudgetReserveOutcome::Reserved(None));
+    }
+    for attempt in 0..10 {
+        if let Some(g) = b.try_reserve(bytes) {
+            return Ok(BudgetReserveOutcome::Reserved(Some(g)));
+        }
+        if is_import_canceled(pool, job_id).await? {
+            return Ok(BudgetReserveOutcome::Canceled);
+        }
+        if attempt < 9 {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+    anyhow::bail!("import_memory_budget_exceeded: execution memory budget exhausted")
+}
+
+/// Computes remaining workspace storage quota and effective per-file size limit under
+/// serialized workspace locking BEFORE fetching remote attachments or writing blobs (F-6a81e210d9).
+async fn compute_remaining_workspace_storage_budget(
+    pool: &PgPool,
+    workspace_id: Uuid,
+    qp: &ImportQuotaPolicy,
+) -> Result<(i64, i64)> {
+    let mut tx = pool.begin().await?;
+    files::lock_workspace_for_storage_quota_tx(&mut tx, workspace_id)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let q_row = sqlx::query(
+        "SELECT plan_tier, storage_quota_bytes, max_upload_bytes, extra_storage_packs, lifecycle_status
+         FROM workspace_quotas WHERE workspace_id = $1",
+    )
+    .bind(workspace_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let eff = match q_row {
+        Some(r) => crate::billing::effective_workspace_quota_limits(
+            &r.get::<String, _>("plan_tier"),
+            &r.get::<String, _>("lifecycle_status"),
+            &qp.plans,
+            None,
+            r.get::<Option<i64>, _>("storage_quota_bytes"),
+            r.get::<Option<i64>, _>("max_upload_bytes"),
+            None,
+            r.get::<i32, _>("extra_storage_packs").max(0),
+            qp.extra_storage_pack_gb,
+            qp.global_max_file_bytes,
+        ),
+        None => crate::billing::effective_workspace_quota_limits(
+            "free",
+            "active",
+            &qp.plans,
+            None,
+            None,
+            None,
+            None,
+            0,
+            qp.extra_storage_pack_gb,
+            qp.global_max_file_bytes,
+        ),
+    };
+    let used: i64 = sqlx::query_scalar(
+        "SELECT ((SELECT COALESCE(SUM(size), 0)::bigint FROM files WHERE workspace_id = $1 AND (uploaded_at IS NOT NULL OR presign_expires_at > now() OR (upload_started_at IS NOT NULL AND upload_started_at > now() - interval '15 minutes'))) + (SELECT COALESCE(SUM(size_bytes), 0)::bigint FROM notebook_blobs WHERE workspace_id = $1 AND (uploaded_at IS NOT NULL OR presign_expires_at > now())) + (SELECT COALESCE(SUM(content_size_bytes), 0)::bigint FROM notebook_notes WHERE workspace_id = $1))::bigint",
+    )
+    .bind(workspace_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    let remaining = eff.storage_quota_bytes.saturating_sub(used).max(0);
+    let max_file = eff.max_upload_bytes.min(qp.global_max_file_bytes);
+    Ok((remaining, max_file))
+}
+
+const IMPORT_CLEANUP_INTENT_TTL_SECS: u64 = 1800;
+const IMPORT_CLEANUP_HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Heartbeats pending write-ahead `deleted_storage_objects` cleanup leases for an in-flight
+/// import so long attachment uploads never expire into `flush_deleted_storage_objects` before
+/// Phase A commits. Only extends intents that still have >5 minutes of lease headroom so rows
+/// already claimed by the background flusher are never resurrected.
+async fn extend_import_cleanup_intents(pool: &PgPool, intent_ids: &[Uuid]) -> Result<()> {
+    if intent_ids.is_empty() {
+        return Ok(());
+    }
+    for chunk in intent_ids.chunks(500) {
+        sqlx::query(
+            "UPDATE deleted_storage_objects
+             SET not_before = clock_timestamp() + interval '30 minutes'
+             WHERE id = ANY($1)
+               AND completed_at IS NULL
+               AND not_before > clock_timestamp() + interval '5 minutes'",
+        )
+        .bind(chunk)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn cleanup_uploaded_import_keys(
+    pool: &PgPool,
+    storage: &dyn Storage,
+    keys: Vec<(String, Option<Uuid>)>,
+) {
+    for (k, intent_id) in keys {
+        if storage.delete(&k).await.is_ok() {
+            if let Some(iid) = intent_id {
+                let _ = sqlx::query(
+                    "DELETE FROM deleted_storage_objects WHERE id = $1 AND completed_at IS NULL",
+                )
+                .bind(iid)
+                .execute(pool)
+                .await;
+            }
+        } else if let Some(iid) = intent_id {
+            let _ = sqlx::query(
+                "UPDATE deleted_storage_objects SET not_before = now() WHERE id = $1 AND completed_at IS NULL",
+            )
+            .bind(iid)
+            .execute(pool)
+            .await;
+        }
+    }
+}
+
+/// Cleans up newly uploaded import blobs after Phase A already committed and rollback ran:
+/// skips any key still referenced by a surviving `files` row (e.g. referenced by a live
+/// post-import message or avatar), and marks matching pending `deleted_storage_objects` rows
+/// completed once deleted from storage.
+async fn cleanup_post_commit_import_keys(
+    pool: &PgPool,
+    storage: &dyn Storage,
+    keys: Vec<(String, Option<Uuid>)>,
+) {
+    if keys.is_empty() {
+        return;
+    }
+    let key_names: Vec<String> = keys.iter().map(|(k, _)| k.clone()).collect();
+    let live_keys: HashSet<String> = match sqlx::query_scalar::<_, String>(
+        "SELECT object_key FROM files WHERE object_key = ANY($1)",
+    )
+    .bind(&key_names)
+    .fetch_all(pool)
+    .await
+    {
+        Ok(rows) => rows.into_iter().collect(),
+        Err(_) => return,
+    };
+    for (k, _) in keys {
+        if live_keys.contains(&k) {
+            continue;
+        }
+        let thumb_k = files::thumbnail_object_key(&k);
+        if storage.delete(&k).await.is_ok() && storage.delete(&thumb_k).await.is_ok() {
+            let _ = sqlx::query(
+                "UPDATE deleted_storage_objects SET completed_at = now() WHERE object_key = $1 AND completed_at IS NULL",
+            )
+            .bind(&k)
+            .execute(pool)
+            .await;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_normalized_import(
     pool: &PgPool,
@@ -1645,6 +2257,17 @@ pub async fn execute_normalized_import(
     quota: Option<&ImportQuotaPolicy>,
     finalize_job_in_tx: bool,
 ) -> Result<ImportExecutionStats> {
+    let enforce_actor_auth = quota.is_some();
+    if enforce_actor_auth {
+        let role = require_import_permission(pool, workspace_id, actor_id, &archive.source)
+            .await
+            .map_err(|_| anyhow::anyhow!("import actor lost required workspace access"))?;
+        ensure!(
+            !req.include_direct_messages || role == "owner",
+            "import actor lost owner role required for DM import"
+        );
+    }
+
     let mut stats = ImportExecutionStats {
         total_channels: archive.channels.len() as i64,
         total_users: archive.users.len() as i64,
@@ -1703,70 +2326,10 @@ pub async fn execute_normalized_import(
         }
     }
 
-    // 1. Pre-fetch remote attachments OUTSIDE the DB transaction with streaming per-file,
-    // count, wall-clock, CDN host allowlist, and cancellation checks (#02, #6, #21).
+    // 1. Pre-check workspace storage quota, then stream-fetch (if remote), hash, record a
+    // write-ahead `deleted_storage_objects` crash-cleanup intent, and upload ONE attachment
+    // at a time OUTSIDE the DB transaction (F-250b752d8b, F-6a81e210d9, #02, #6, #7, #21).
     let _ = update_import_stage(pool, job_id, 15, "syncing_files", "fetching_remote_files").await;
-    let max_file_bytes = quota
-        .map(|q| q.global_max_file_bytes)
-        .unwrap_or(MAX_SINGLE_IMPORT_FILE_BYTES);
-    let mut remaining_remote_budget = MAX_TOTAL_REMOTE_IMPORT_BYTES;
-    let mut prefetched_remote: HashMap<String, Result<Arc<[u8]>, String>> = HashMap::new();
-    let mut _prefetch_mem_guards: Vec<crate::state::SpoolReservation> = Vec::new();
-    let mut remote_fetched_count = 0usize;
-    let remote_deadline =
-        tokio::time::Instant::now() + std::time::Duration::from_secs(MAX_REMOTE_FETCH_TOTAL_SECS);
-    for f in &archive.files {
-        if !needed_file_ids.contains(f.source_id.as_str()) || f.bytes.is_some() {
-            continue;
-        }
-        if is_import_canceled(pool, job_id).await? {
-            return Ok(stats);
-        }
-        if let Some(ref url) = f.remote_url {
-            if remote_fetched_count >= MAX_REMOTE_IMPORT_FILES {
-                prefetched_remote.insert(
-                    f.source_id.clone(),
-                    Err("remote_attachment_count_limit_exceeded".into()),
-                );
-                continue;
-            }
-            if tokio::time::Instant::now() >= remote_deadline {
-                prefetched_remote.insert(
-                    f.source_id.clone(),
-                    Err("remote_attachment_time_budget_exceeded".into()),
-                );
-                continue;
-            }
-            remote_fetched_count += 1;
-            let res = match fetch_remote_attachment_ssrf_safe(
-                &archive.source,
-                url,
-                req.slack_token.as_deref(),
-                max_file_bytes,
-                &mut remaining_remote_budget,
-            )
-            .await
-            {
-                Ok(bytes) => {
-                    if let Some(budget) = quota.and_then(|q| q.memory_budget.as_ref()) {
-                        if let Some(guard) = budget.try_reserve(bytes.len().max(1) as u64) {
-                            _prefetch_mem_guards.push(guard);
-                            Ok(Arc::<[u8]>::from(bytes))
-                        } else {
-                            Err("import_memory_budget_exceeded".into())
-                        }
-                    } else {
-                        Ok(Arc::<[u8]>::from(bytes))
-                    }
-                }
-                Err(e) => Err(e.to_string()),
-            };
-            prefetched_remote.insert(f.source_id.clone(), res);
-        }
-    }
-
-    // 1b. Pre-hash (on spawn_blocking) and upload new attachment blobs OUTSIDE the DB transaction
-    // so long-running object storage network I/O & SHA-256 never hold workspace/channel row locks (#7).
     let candidate_fids: Vec<Uuid> = archive
         .files
         .iter()
@@ -1784,55 +2347,142 @@ pub async fn execute_normalized_import(
             .collect()
     };
 
-    let mut uploaded_new_keys: Vec<String> = Vec::new();
-    let mut staged_file_uploads: HashMap<String, (Uuid, String, String, i64)> = HashMap::new();
-    let mut pre_skipped_files: HashMap<String, String> = HashMap::new();
+    let (mut remaining_ws_storage, max_file_bytes) = if let Some(qp) = quota {
+        compute_remaining_workspace_storage_budget(pool, workspace_id, qp).await?
+    } else {
+        (i64::MAX, MAX_SINGLE_IMPORT_FILE_BYTES)
+    };
+    let mut remaining_remote_budget = MAX_TOTAL_REMOTE_IMPORT_BYTES;
+    let mut remote_fetched_count = 0usize;
+    let remote_deadline =
+        tokio::time::Instant::now() + std::time::Duration::from_secs(MAX_REMOTE_FETCH_TOTAL_SECS);
+    let cleanup_loc = storage_loc.cloned().unwrap_or(FileStorageLocation {
+        backend: None,
+        endpoint: None,
+        bucket: None,
+    });
+
+    let mut uploaded_new_keys: Vec<(String, Option<Uuid>)> = Vec::new();
+    let mut pending_intent_ids: Vec<Uuid> = Vec::new();
+    let mut last_intent_heartbeat = tokio::time::Instant::now();
+    let mut staged_file_uploads: HashMap<&str, (Uuid, String, String, i64, Option<Uuid>)> =
+        HashMap::new();
+    let mut pre_skipped_files: HashMap<&str, String> = HashMap::new();
     for f in &archive.files {
-        if !needed_file_ids.contains(f.source_id.as_str())
-            || staged_file_uploads.contains_key(&f.source_id)
-            || pre_skipped_files.contains_key(&f.source_id)
+        let f_sid = f.source_id.as_str();
+        if !needed_file_ids.contains(f_sid)
+            || staged_file_uploads.contains_key(f_sid)
+            || pre_skipped_files.contains_key(f_sid)
         {
             continue;
         }
         match is_import_canceled(pool, job_id).await {
             Ok(true) => {
-                for k in uploaded_new_keys {
-                    let _ = storage.delete(&k).await;
-                }
+                cleanup_uploaded_import_keys(pool, storage, uploaded_new_keys).await;
                 return Ok(stats);
             }
             Ok(false) => {}
             Err(err) => {
-                for k in uploaded_new_keys {
-                    let _ = storage.delete(&k).await;
-                }
+                cleanup_uploaded_import_keys(pool, storage, uploaded_new_keys).await;
                 return Err(err);
             }
         }
-        let new_fid = deterministic_id(workspace_id, &source_scope, "file", &f.source_id);
+        if !pending_intent_ids.is_empty()
+            && last_intent_heartbeat.elapsed() >= IMPORT_CLEANUP_HEARTBEAT_INTERVAL
+        {
+            if let Err(err) = extend_import_cleanup_intents(pool, &pending_intent_ids).await {
+                cleanup_uploaded_import_keys(pool, storage, uploaded_new_keys).await;
+                return Err(err);
+            }
+            last_intent_heartbeat = tokio::time::Instant::now();
+        }
+        let new_fid = deterministic_id(workspace_id, &source_scope, "file", f_sid);
         if pre_existing_fids.contains(&new_fid) {
             continue;
         }
-        let maybe_blob: Option<Arc<[u8]>> = if let Some(ref b) = f.bytes {
-            if b.len() as i64 > max_file_bytes {
-                pre_skipped_files.insert(f.source_id.clone(), "exceeds_max_file_size".into());
-                None
-            } else {
-                Some(Arc::clone(b))
-            }
-        } else if let Some(res) = prefetched_remote.get(&f.source_id) {
-            match res {
-                Ok(b) => Some(Arc::clone(b)),
-                Err(err_msg) => {
-                    pre_skipped_files.insert(f.source_id.clone(), err_msg.clone());
-                    None
+
+        // Enforce remaining workspace storage quota BEFORE remote fetch and BEFORE storage.put (F-6a81e210d9).
+        if quota.is_some() && remaining_ws_storage <= 0 {
+            pre_skipped_files.insert(f_sid, "storage_quota_exceeded".into());
+            continue;
+        }
+
+        #[derive(Clone)]
+        enum StagedImportBlob {
+            Shared(Arc<[u8]>),
+            // Zero-copy wrapper over fetched `Vec<u8>` (avoids `Arc::<[u8]>::from(vec)` buffer
+            // duplication AND enables zero-copy `Storage::put_bytes` on S3, F-250b752d8b).
+            Owned(axum::body::Bytes),
+        }
+        impl StagedImportBlob {
+            fn as_slice(&self) -> &[u8] {
+                match self {
+                    Self::Shared(b) => b.as_ref(),
+                    Self::Owned(b) => b.as_ref(),
                 }
             }
-        } else {
-            pre_skipped_files.insert(f.source_id.clone(), "missing_attachment_binary".into());
-            None
-        };
-        let Some(blob) = maybe_blob else { continue };
+            fn len(&self) -> usize {
+                self.as_slice().len()
+            }
+        }
+
+        let (blob, remote_mem_guard): (StagedImportBlob, Option<crate::state::SpoolReservation>) =
+            if let Some(ref b) = f.bytes {
+                let b_sz = b.len() as i64;
+                if b_sz > max_file_bytes {
+                    pre_skipped_files.insert(f_sid, "exceeds_max_file_size".into());
+                    continue;
+                }
+                if quota.is_some() && b_sz > remaining_ws_storage {
+                    pre_skipped_files.insert(f_sid, "storage_quota_exceeded".into());
+                    continue;
+                }
+                (StagedImportBlob::Shared(Arc::clone(b)), None)
+            } else if let Some(ref url) = f.remote_url {
+                if quota.is_some() && f.size > remaining_ws_storage {
+                    pre_skipped_files.insert(f_sid, "storage_quota_exceeded".into());
+                    continue;
+                }
+                if remote_fetched_count >= MAX_REMOTE_IMPORT_FILES {
+                    pre_skipped_files
+                        .insert(f_sid, "remote_attachment_count_limit_exceeded".into());
+                    continue;
+                }
+                if tokio::time::Instant::now() >= remote_deadline {
+                    pre_skipped_files
+                        .insert(f_sid, "remote_attachment_time_budget_exceeded".into());
+                    continue;
+                }
+                remote_fetched_count += 1;
+                let fetch_cap = if quota.is_some() {
+                    max_file_bytes.min(remaining_ws_storage)
+                } else {
+                    max_file_bytes
+                };
+                match fetch_remote_attachment_ssrf_safe(
+                    &archive.source,
+                    url,
+                    req.slack_token.as_deref(),
+                    fetch_cap,
+                    &mut remaining_remote_budget,
+                    quota.and_then(|q| q.memory_budget.as_ref()),
+                )
+                .await
+                {
+                    Ok((bytes, guard)) => (
+                        StagedImportBlob::Owned(axum::body::Bytes::from(bytes)),
+                        guard,
+                    ),
+                    Err(e) => {
+                        pre_skipped_files.insert(f_sid, e.to_string());
+                        continue;
+                    }
+                }
+            } else {
+                pre_skipped_files.insert(f_sid, "missing_attachment_binary".into());
+                continue;
+            };
+
         let blob_sz = blob.len() as i64;
         if let Some(qp) = quota
             && let Err(e) = files::validate_file_with_policy(
@@ -1843,28 +2493,70 @@ pub async fn execute_normalized_import(
                 &qp.blocked_extensions,
             )
         {
-            pre_skipped_files.insert(f.source_id.clone(), format!("file_policy_blocked: {e}"));
+            drop(blob);
+            drop(remote_mem_guard);
+            pre_skipped_files.insert(f_sid, format!("file_policy_blocked: {e}"));
             continue;
         }
+        if quota.is_some() && blob_sz > remaining_ws_storage {
+            drop(blob);
+            drop(remote_mem_guard);
+            pre_skipped_files.insert(f_sid, "storage_quota_exceeded".into());
+            continue;
+        }
+
         let okey = imported_file_object_key(job_id, new_fid);
-        let blob_for_hash = Arc::clone(&blob);
-        let checksum = match tokio::task::spawn_blocking(move || sha256_hex(&blob_for_hash)).await {
-            Ok(c) => c,
-            Err(e) => {
-                for k in uploaded_new_keys {
-                    let _ = storage.delete(&k).await;
+        let blob_for_hash = blob.clone();
+        let checksum =
+            match tokio::task::spawn_blocking(move || sha256_hex(blob_for_hash.as_slice())).await {
+                Ok(c) => c,
+                Err(e) => {
+                    drop(blob);
+                    drop(remote_mem_guard);
+                    cleanup_uploaded_import_keys(pool, storage, uploaded_new_keys).await;
+                    return Err(e.into());
                 }
-                return Err(e.into());
+            };
+
+        // Write-ahead crash-safety intent row BEFORE writing the object blob (F-6a81e210d9).
+        let intent_id = match files::enqueue_storage_object_cleanup(
+            pool,
+            new_fid,
+            &okey,
+            &cleanup_loc,
+            std::time::Duration::from_secs(IMPORT_CLEANUP_INTENT_TTL_SECS),
+        )
+        .await
+        {
+            Ok(iid) => Some(iid),
+            Err(e) => {
+                drop(blob);
+                drop(remote_mem_guard);
+                cleanup_uploaded_import_keys(pool, storage, uploaded_new_keys).await;
+                return Err(anyhow::anyhow!("{e}"));
             }
         };
-        if let Err(e) = storage.put(&okey, &blob).await {
-            for k in uploaded_new_keys {
-                let _ = storage.delete(&k).await;
-            }
+
+        let put_res = match blob {
+            StagedImportBlob::Owned(b) => storage.put_bytes(&okey, b).await,
+            StagedImportBlob::Shared(b) => storage.put(&okey, &b).await,
+        };
+        // Drop fetched blob (moved into `put_bytes` / dropped above) and its `import_memory_budget`
+        // guard IMMEDIATELY after upload (F-250b752d8b).
+        drop(remote_mem_guard);
+        if let Err(e) = put_res {
+            uploaded_new_keys.push((okey, intent_id));
+            cleanup_uploaded_import_keys(pool, storage, uploaded_new_keys).await;
             return Err(e);
         }
-        uploaded_new_keys.push(okey.clone());
-        staged_file_uploads.insert(f.source_id.clone(), (new_fid, okey, checksum, blob_sz));
+        if quota.is_some() {
+            remaining_ws_storage = remaining_ws_storage.saturating_sub(blob_sz);
+        }
+        if let Some(iid) = intent_id {
+            pending_intent_ids.push(iid);
+        }
+        uploaded_new_keys.push((okey.clone(), intent_id));
+        staged_file_uploads.insert(f_sid, (new_fid, okey, checksum, blob_sz, intent_id));
     }
 
     // 2. Map & provision users strictly within target workspace (#1, #7, #14, #15, #16).
@@ -1878,29 +2570,50 @@ pub async fn execute_normalized_import(
     {
         Ok(h) => h,
         Err(e) => {
-            for k in uploaded_new_keys {
-                let _ = storage.delete(&k).await;
-            }
+            cleanup_uploaded_import_keys(pool, storage, uploaded_new_keys).await;
             return Err(anyhow::anyhow!("{e}"));
         }
     };
 
-    let mut unused_uploaded_keys: Vec<String> = Vec::new();
+    // Reserve lookup-map table & setup metadata bytes in `import_memory_budget` (X-60e585ee87).
+    let setup_mem_guard = match reserve_import_budget_with_retry(
+        pool,
+        job_id,
+        quota.and_then(|q| q.memory_budget.as_ref()),
+        estimate_setup_maps_bytes(archive),
+    )
+    .await
+    {
+        Ok(BudgetReserveOutcome::Reserved(g)) => g,
+        Ok(BudgetReserveOutcome::Canceled) => {
+            cleanup_uploaded_import_keys(pool, storage, uploaded_new_keys).await;
+            return Ok(stats);
+        }
+        Err(err) => {
+            cleanup_uploaded_import_keys(pool, storage, uploaded_new_keys).await;
+            return Err(err);
+        }
+    };
+
+    // Refresh all pending write-ahead cleanup leases immediately before starting Phase A.
+    if let Err(err) = extend_import_cleanup_intents(pool, &pending_intent_ids).await {
+        cleanup_uploaded_import_keys(pool, storage, uploaded_new_keys).await;
+        return Err(err);
+    }
+
+    let mut unused_uploaded_keys: Vec<(String, Option<Uuid>)> = Vec::new();
     let mut tx = match pool.begin().await {
         Ok(tx) => tx,
         Err(e) => {
-            for k in uploaded_new_keys {
-                let _ = storage.delete(&k).await;
-            }
+            cleanup_uploaded_import_keys(pool, storage, uploaded_new_keys).await;
             return Err(e.into());
         }
     };
 
-    struct ImportSetupState {
-        user_id_map: HashMap<String, Uuid>,
-        ch_id_map: HashMap<String, Uuid>,
-        file_id_map: HashMap<String, (Uuid, String, String, i64)>,
-        ch_members_cache: HashMap<Uuid, Vec<Uuid>>,
+    struct ImportSetupState<'a> {
+        user_id_map: HashMap<&'a str, Uuid>,
+        ch_id_map: HashMap<&'a str, Uuid>,
+        file_id_map: HashMap<&'a str, (Uuid, Cow<'a, str>, String, i64)>,
     }
 
     // Phase A (short setup transaction): provision users/memberships, categories,
@@ -1908,7 +2621,16 @@ pub async fn execute_normalized_import(
     // neither `channels FOR UPDATE` row locks nor a single long-lived XID are held
     // across up to 200,000 imported messages (which would block live chat and freeze
     // PostgreSQL `pg_snapshot_xmin` for cross-tenant SIEM streaming).
-    let setup_outcome: Result<Option<ImportSetupState>> = async {
+    let setup_outcome: Result<Option<ImportSetupState<'_>>> = async {
+        // Canonical lock order (`workspaces -> data_import_jobs`): lock target workspace row
+        // with FOR NO KEY UPDATE BEFORE locking `data_import_jobs` FOR SHARE so concurrent
+        // `start_import_job` / workspace offboarding transactions never AB-BA deadlock.
+        let ws_suspended: Option<chrono::DateTime<Utc>> = sqlx::query_scalar(
+            "SELECT suspended_at FROM workspaces WHERE id = $1 FOR NO KEY UPDATE",
+        )
+        .bind(workspace_id)
+        .fetch_one(&mut *tx)
+        .await?;
         if finalize_job_in_tx {
             let cur_status: Option<String> =
                 sqlx::query_scalar("SELECT status FROM data_import_jobs WHERE id = $1 FOR SHARE")
@@ -1919,15 +2641,23 @@ pub async fn execute_normalized_import(
                 return Ok(None);
             }
         }
-        // Lock target workspace row with FOR NO KEY UPDATE (never blocks FK child inserts)
-        // and verify workspace has not been suspended while queued (#7).
-        let ws_suspended: Option<chrono::DateTime<Utc>> = sqlx::query_scalar(
-            "SELECT suspended_at FROM workspaces WHERE id = $1 FOR NO KEY UPDATE",
-        )
-        .bind(workspace_id)
-        .fetch_one(&mut *tx)
-        .await?;
+        // Verify workspace is neither suspended nor read_only_frozen, and actor still
+        // holds the required role (X-0419acb4f7, X-28c82daa66, #7).
         ensure!(ws_suspended.is_none(), "workspace is suspended");
+        crate::billing::ensure_workspace_writable_in_tx(&mut tx, workspace_id)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        if enforce_actor_auth {
+            require_import_permission_in_tx(
+                &mut tx,
+                workspace_id,
+                actor_id,
+                &archive.source,
+                req.include_direct_messages,
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("import actor lost required workspace access"))?;
+        }
 
         // Scope user auto-matching & explicit target_user_id strictly to TARGET WORKSPACE members (#14)!
         let ws_existing_users = sqlx::query(
@@ -1948,7 +2678,7 @@ pub async fn execute_normalized_import(
             ws_member_uid_set.insert(id);
         }
 
-        let mut user_id_map: HashMap<String, Uuid> = HashMap::new();
+        let mut user_id_map: HashMap<&str, Uuid> = HashMap::with_capacity(archive.users.len());
         for u in &archive.users {
             let ov = mem_overrides.get(u.source_id.as_str()).copied();
             let ov_action = ov.map(|o| o.action.as_str());
@@ -2060,9 +2790,9 @@ pub async fn execute_normalized_import(
                 new_uid
             };
 
-            user_id_map.insert(u.source_id.clone(), uid);
+            user_id_map.insert(u.source_id.as_str(), uid);
             if !u.username.is_empty() {
-                user_id_map.entry(u.username.clone()).or_insert(uid);
+                user_id_map.entry(u.username.as_str()).or_insert(uid);
             }
         }
 
@@ -2077,7 +2807,8 @@ pub async fn execute_normalized_import(
             "creating_channels",
         )
         .await?;
-        let mut category_id_by_name: HashMap<String, Uuid> = HashMap::new();
+        let mut category_id_by_name: HashMap<&str, Uuid> =
+            HashMap::with_capacity(archive.categories.len());
         for (idx, cat) in archive.categories.iter().enumerate() {
             let existing_cat: Option<Uuid> = sqlx::query_scalar(
                 "SELECT id FROM channel_categories WHERE user_id = $1 AND workspace_id = $2 AND name = $3",
@@ -2113,7 +2844,7 @@ pub async fn execute_normalized_import(
                 }
                 id
             };
-            category_id_by_name.insert(cat.name.clone(), cid);
+            category_id_by_name.insert(cat.name.as_str(), cid);
         }
 
         // 4. Create / Merge Channels with strict visibility matching, workspace-scoped IDs,
@@ -2143,13 +2874,20 @@ pub async fn execute_normalized_import(
         }
 
         let ws_active_members: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT user_id FROM memberships WHERE workspace_id = $1 AND deactivated_at IS NULL",
+            "SELECT m.user_id
+             FROM memberships m
+             JOIN users u ON u.id = m.user_id
+             WHERE m.workspace_id = $1
+               AND m.role <> 'guest'
+               AND m.deactivated_at IS NULL
+               AND u.deactivated_at IS NULL",
         )
         .bind(workspace_id)
         .fetch_all(&mut *tx)
         .await?;
+        let ws_active_member_set: HashSet<Uuid> = ws_active_members.iter().copied().collect();
 
-        let mut ch_id_map: HashMap<String, Uuid> = HashMap::new();
+        let mut ch_id_map: HashMap<&str, Uuid> = HashMap::with_capacity(archive.channels.len());
         let mut newly_created_channels: HashSet<Uuid> = HashSet::new();
         let mut batch_added_ch_members: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
         for c in &archive.channels {
@@ -2174,7 +2912,7 @@ pub async fn execute_normalized_import(
             // Resolve explicit mapped participants; NEVER fallback-add actor_id to private/DM channels with 0 participants (#17)!
             let mut resolved_participants: Vec<Uuid> = Vec::new();
             for msrc in &c.member_source_ids {
-                if let Some(&uid) = user_id_map.get(msrc)
+                if let Some(&uid) = user_id_map.get(msrc.as_str())
                     && !resolved_participants.contains(&uid)
                 {
                     resolved_participants.push(uid);
@@ -2242,7 +2980,7 @@ pub async fn execute_normalized_import(
                         true
                     };
                     if can_merge {
-                        ch_id_map.insert(c.source_id.clone(), target_cid);
+                        ch_id_map.insert(c.source_id.as_str(), target_cid);
                         stats.merged_channels += 1;
                         stats.merged_channel_ids.push(target_cid);
                         for &uid in &resolved_participants {
@@ -2305,7 +3043,7 @@ pub async fn execute_normalized_import(
             if let Some(ref dmk) = canonical_dm_key
                 && let Some(&existing_dm_cid) = dm_by_key.get(dmk)
             {
-                ch_id_map.insert(c.source_id.clone(), existing_dm_cid);
+                ch_id_map.insert(c.source_id.as_str(), existing_dm_cid);
                 stats.merged_channels += 1;
                 stats.merged_channel_ids.push(existing_dm_cid);
                 for &uid in &resolved_participants {
@@ -2425,11 +3163,11 @@ pub async fn execute_normalized_import(
             } else {
                 ch_by_lower.insert(final_lower, (new_cid, kind_db.to_string()));
             }
-            ch_id_map.insert(c.source_id.clone(), new_cid);
+            ch_id_map.insert(c.source_id.as_str(), new_cid);
 
             // Link Discord / source category
             if let Some(ref cat_name) = c.category_name
-                && let Some(&cat_id) = category_id_by_name.get(cat_name)
+                && let Some(&cat_id) = category_id_by_name.get(cat_name.as_str())
             {
                 sqlx::query(
                     "INSERT INTO channel_category_items (category_id, channel_id, sort_order) VALUES ($1, $2, 0) ON CONFLICT DO NOTHING",
@@ -2440,7 +3178,7 @@ pub async fn execute_normalized_import(
                 .await?;
             }
 
-            // Populate channel_members strictly (Zero-Peek for DMs/private; NEVER fallback-add actor_id!)
+            // Populate channel_members strictly (Zero-Peek for DMs/private; NEVER insert an inactive/removed actor_id!)
             for &uid in &resolved_participants {
                 sqlx::query("INSERT INTO channel_members (channel_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
                     .bind(new_cid)
@@ -2456,25 +3194,27 @@ pub async fn execute_normalized_import(
                         .execute(&mut *tx)
                         .await?;
                 }
-                sqlx::query("INSERT INTO channel_members (channel_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
-                    .bind(new_cid)
-                    .bind(actor_id)
-                    .execute(&mut *tx)
-                    .await?;
+                if ws_active_member_set.contains(&actor_id) {
+                    sqlx::query("INSERT INTO channel_members (channel_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+                        .bind(new_cid)
+                        .bind(actor_id)
+                        .execute(&mut *tx)
+                        .await?;
+                }
             }
         }
 
         // 5. Commit metadata for pre-uploaded attachments with in-tx quota enforcement (#7, #10, #15)
         update_import_stage(&mut *tx, job_id, 55, "syncing_files", "syncing_files").await?;
-        let mut file_id_map: HashMap<String, (Uuid, String, String, i64)> = HashMap::new();
+        let mut file_id_map: HashMap<&str, (Uuid, Cow<'_, str>, String, i64)> =
+            HashMap::with_capacity(archive.files.len());
         let mut seen_tx_file_ids: HashSet<&str> = HashSet::new();
         for f in &archive.files {
-            if !needed_file_ids.contains(f.source_id.as_str())
-                || !seen_tx_file_ids.insert(f.source_id.as_str())
-            {
+            let f_sid = f.source_id.as_str();
+            if !needed_file_ids.contains(f_sid) || !seen_tx_file_ids.insert(f_sid) {
                 continue;
             }
-            let new_fid = deterministic_id(workspace_id, &source_scope, "file", &f.source_id);
+            let new_fid = deterministic_id(workspace_id, &source_scope, "file", f_sid);
             let existing_file: Option<(Uuid, String, String, i64)> =
                 sqlx::query_as("SELECT workspace_id, name, mime, size FROM files WHERE id = $1")
                     .bind(new_fid)
@@ -2485,13 +3225,13 @@ pub async fn execute_normalized_import(
                     ex_ws == workspace_id,
                     "refusing cross-workspace file ID collision on `{new_fid}`"
                 );
-                if let Some((_, okey, _, _)) = staged_file_uploads.remove(&f.source_id) {
-                    unused_uploaded_keys.push(okey);
+                if let Some((_, okey, _, _, intent_id)) = staged_file_uploads.remove(f_sid) {
+                    unused_uploaded_keys.push((okey, intent_id));
                 }
-                file_id_map.insert(f.source_id.clone(), (new_fid, ex_name, ex_mime, ex_size));
+                file_id_map.insert(f_sid, (new_fid, Cow::Owned(ex_name), ex_mime, ex_size));
                 continue;
             }
-            if let Some(reason) = pre_skipped_files.get(&f.source_id) {
+            if let Some(reason) = pre_skipped_files.get(f_sid) {
                 stats.skipped_files += 1;
                 stats.skipped_items.push(ImportSkippedItemDto {
                     kind: "file".into(),
@@ -2500,7 +3240,8 @@ pub async fn execute_normalized_import(
                 });
                 continue;
             }
-            let Some((_, okey, checksum, blob_sz)) = staged_file_uploads.remove(&f.source_id) else {
+            let Some((_, okey, checksum, blob_sz, intent_id)) = staged_file_uploads.remove(f_sid)
+            else {
                 continue;
             };
             if let Some(qp) = quota
@@ -2514,14 +3255,18 @@ pub async fn execute_normalized_import(
                 )
                 .await
             {
-                stats.skipped_files += 1;
-                stats.skipped_items.push(ImportSkippedItemDto {
-                    kind: "file".into(),
-                    name: f.name.clone(),
-                    reason: format!("storage_quota_exceeded: {e}"),
-                });
-                unused_uploaded_keys.push(okey);
-                continue;
+                // X-0419acb4f7: NEVER swallow frozen/suspended/DB errors as a per-file skip!
+                if matches!(e, ApiError::BadRequest { .. } | ApiError::PayloadTooLarge) {
+                    stats.skipped_files += 1;
+                    stats.skipped_items.push(ImportSkippedItemDto {
+                        kind: "file".into(),
+                        name: f.name.clone(),
+                        reason: format!("storage_quota_exceeded: {e}"),
+                    });
+                    unused_uploaded_keys.push((okey, intent_id));
+                    continue;
+                }
+                return Err(anyhow::anyhow!("{e}"));
             }
 
             let uploader = f
@@ -2555,14 +3300,37 @@ pub async fn execute_normalized_import(
             .await?;
             if fres.rows_affected() > 0 {
                 record_batch_item(&mut tx, job_id, "file", Some(new_fid), Some(&okey)).await?;
+                if let Some(iid) = intent_id {
+                    let cancel_res = sqlx::query(
+                        "DELETE FROM deleted_storage_objects
+                         WHERE id = $1
+                           AND completed_at IS NULL
+                           AND not_before > GREATEST(now(), clock_timestamp()) + interval '5 minutes'",
+                    )
+                    .bind(iid)
+                    .execute(&mut *tx)
+                    .await?;
+                    ensure!(
+                        cancel_res.rows_affected() == 1,
+                        "uploaded import attachment cleanup lease expired before commit (file_id={new_fid})"
+                    );
+                }
                 stats.imported_files += 1;
             } else {
-                unused_uploaded_keys.push(okey);
+                unused_uploaded_keys.push((okey, intent_id));
             }
             file_id_map.insert(
-                f.source_id.clone(),
-                (new_fid, f.name.clone(), normalized_mime, blob_sz),
+                f_sid,
+                (
+                    new_fid,
+                    Cow::Borrowed(f.name.as_str()),
+                    normalized_mime,
+                    blob_sz,
+                ),
             );
+        }
+        for (_, (_, okey, _, _, intent_id)) in staged_file_uploads.drain() {
+            unused_uploaded_keys.push((okey, intent_id));
         }
 
         // For silent imports into merged channels, initialize newly added members'
@@ -2589,27 +3357,11 @@ pub async fn execute_normalized_import(
         }
 
         let _ = newly_created_channels;
-        let mut ch_members_cache: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
-        let mut touched_cids: Vec<Uuid> = ch_id_map.values().copied().collect();
-        touched_cids.sort();
-        touched_cids.dedup();
-        if !touched_cids.is_empty() {
-            let member_rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
-                "SELECT channel_id, user_id FROM channel_members WHERE channel_id = ANY($1)",
-            )
-            .bind(&touched_cids)
-            .fetch_all(&mut *tx)
-            .await?;
-            for (cid, uid) in member_rows {
-                ch_members_cache.entry(cid).or_default().push(uid);
-            }
-        }
 
         Ok(Some(ImportSetupState {
             user_id_map,
             ch_id_map,
             file_id_map,
-            ch_members_cache,
         }))
     }
     .await;
@@ -2618,42 +3370,89 @@ pub async fn execute_normalized_import(
         user_id_map,
         ch_id_map,
         file_id_map,
-        ch_members_cache,
     } = match setup_outcome {
         Ok(Some(setup_data)) => {
             if let Err(err) = tx.commit().await {
-                for k in uploaded_new_keys {
-                    let _ = storage.delete(&k).await;
-                }
+                cleanup_uploaded_import_keys(pool, storage, uploaded_new_keys).await;
                 return Err(err.into());
+            }
+            // Delete any skipped/duplicate pre-uploaded objects immediately after Phase A commits.
+            if !unused_uploaded_keys.is_empty() {
+                let unused_set: HashSet<&str> = unused_uploaded_keys
+                    .iter()
+                    .map(|(k, _)| k.as_str())
+                    .collect();
+                uploaded_new_keys.retain(|(k, _)| !unused_set.contains(k.as_str()));
+                cleanup_uploaded_import_keys(pool, storage, unused_uploaded_keys).await;
             }
             setup_data
         }
         Ok(None) => {
             let _ = tx.rollback().await;
-            for k in uploaded_new_keys {
-                let _ = storage.delete(&k).await;
-            }
+            cleanup_uploaded_import_keys(pool, storage, uploaded_new_keys).await;
             return Ok(stats);
         }
         Err(err) => {
             let _ = tx.rollback().await;
-            for k in uploaded_new_keys {
-                let _ = storage.delete(&k).await;
-            }
+            cleanup_uploaded_import_keys(pool, storage, uploaded_new_keys).await;
             return Err(err);
         }
     };
 
     // Phase B (chunked short transactions): write messages chronologically (parents before
-    // replies) in 1,000-row transactions so each `channels FOR UPDATE` lock and write XID is
+    // replies) in budget-bounded transactions so each `channels FOR UPDATE` lock and write XID is
     // held only for a few milliseconds, allowing live chat writes and cross-tenant SIEM
     // `pg_snapshot_xmin` to advance continuously (#6).
     let _ = update_import_stage(pool, job_id, 75, "writing_messages", "writing_messages").await;
 
-    // Order messages chronologically with ancestor-before-descendant guarantee (#29):
-    // compute each message's top-level root timestamp & chain depth so flattened replies
-    // preserve chronological `seq` order rather than grouping all depth-2 replies after depth-1.
+    // Reserve `msg_lookup`, `msgs_sorted`, and borrowed-key `msg_thread_root` table overhead
+    // in `import_memory_budget` BEFORE allocating or sorting them (X-61ff9b1188).
+    let index_table_bytes = (archive.messages.len() as u64).saturating_mul(96);
+    let phase_b_index_guard = match reserve_import_budget_with_retry(
+        pool,
+        job_id,
+        quota.and_then(|q| q.memory_budget.as_ref()),
+        index_table_bytes,
+    )
+    .await
+    {
+        Ok(BudgetReserveOutcome::Reserved(g)) => g,
+        Ok(BudgetReserveOutcome::Canceled) => {
+            if let Ok(mut rb_tx) = pool.begin().await {
+                let _ = sqlx::query("SELECT id FROM workspaces WHERE id = $1 FOR UPDATE")
+                    .bind(workspace_id)
+                    .fetch_optional(&mut *rb_tx)
+                    .await;
+                let _ = sqlx::query("SELECT id FROM data_import_jobs WHERE id = $1 FOR UPDATE")
+                    .bind(job_id)
+                    .fetch_optional(&mut *rb_tx)
+                    .await;
+                let _ = rollback_batch_entities_tx(&mut rb_tx, job_id).await;
+                let _ = rb_tx.commit().await;
+            }
+            cleanup_post_commit_import_keys(pool, storage, uploaded_new_keys).await;
+            return Ok(stats);
+        }
+        Err(err) => {
+            if let Ok(mut rb_tx) = pool.begin().await {
+                let _ = sqlx::query("SELECT id FROM workspaces WHERE id = $1 FOR UPDATE")
+                    .bind(workspace_id)
+                    .fetch_optional(&mut *rb_tx)
+                    .await;
+                let _ = sqlx::query("SELECT id FROM data_import_jobs WHERE id = $1 FOR UPDATE")
+                    .bind(job_id)
+                    .fetch_optional(&mut *rb_tx)
+                    .await;
+                let _ = rollback_batch_entities_tx(&mut rb_tx, job_id).await;
+                let _ = rb_tx.commit().await;
+            }
+            cleanup_post_commit_import_keys(pool, storage, uploaded_new_keys).await;
+            return Err(err);
+        }
+    };
+
+    // Order message REFERENCES chronologically with ancestor-before-descendant guarantee (#29, F-0f1f058e78):
+    // sorting `Vec<&NormalizedMessage>` avoids cloning `archive.messages` outside the import budget!
     let msg_lookup: HashMap<&str, (Option<&str>, chrono::DateTime<Utc>)> = archive
         .messages
         .iter()
@@ -2682,7 +3481,7 @@ pub async fn execute_normalized_import(
             }
             (root_ts, depth)
         };
-    let mut msgs_sorted = archive.messages.clone();
+    let mut msgs_sorted: Vec<&NormalizedMessage> = archive.messages.iter().collect();
     msgs_sorted.sort_by_key(|m| {
         let (root_ts, depth) = chain_meta(&m.source_id, m.created_at);
         (
@@ -2692,21 +3491,61 @@ pub async fn execute_normalized_import(
             m.created_at,
         )
     });
+    drop(msg_lookup);
 
-    // Map source_id -> (channel_id, top_level_root_message_id) for 1-level flat thread flattening (M2).
-    let mut msg_thread_root: HashMap<String, (Uuid, Uuid)> = HashMap::new();
+    // Map borrowed source_id -> (channel_id, top_level_root_message_id) for 1-level flat thread flattening (M2, X-61ff9b1188).
+    let mut msg_thread_root: HashMap<&str, (Uuid, Uuid)> =
+        HashMap::with_capacity(msgs_sorted.len().min(65_536));
     const MSG_BATCH_SIZE: usize = 1000;
-    let total_chunks = msgs_sorted.len().div_ceil(MSG_BATCH_SIZE);
+    const MAX_CHUNK_CLONE_BYTES: u64 = 16 * 1024 * 1024;
+    const MAX_MENTION_ALL_PER_CHUNK: usize = 50;
+    let total_msgs = msgs_sorted.len();
 
     let post_setup_outcome: Result<bool> = async {
-        for (chunk_idx, chunk) in msgs_sorted.chunks(MSG_BATCH_SIZE).enumerate() {
+        let mut cursor = 0usize;
+        let mut chunk_idx = 0usize;
+        while cursor < msgs_sorted.len() {
             if chunk_idx > 0 && is_import_canceled(pool, job_id).await? {
                 return Ok(false);
             }
 
+            // Build a sub-chunk bounded by message count (<= 1,000), estimated cloned
+            // JSONB/attachment/reaction payload bytes (<= 16 MiB), AND `mention_all` fanout
+            // count (<= 50) so `channels FOR UPDATE` lock duration and SQL work stay bounded (X-71a3bed94a).
+            let mut end = cursor;
+            let mut chunk_est_bytes = 0u64;
+            let mut chunk_mention_all_count = 0usize;
+            while end < msgs_sorted.len() && (end - cursor) < MSG_BATCH_SIZE {
+                let m = msgs_sorted[end];
+                let in_selected_ch = ch_id_map.contains_key(m.channel_source_id.as_str());
+                let m_bytes = if in_selected_ch {
+                    estimate_message_clone_bytes(
+                        m,
+                        &file_id_map,
+                        req.preserve_threads_reactions_pins,
+                    )
+                } else {
+                    0
+                };
+                let adds_mention_all = usize::from(in_selected_ch && m.mention_all);
+                if end > cursor
+                    && (chunk_est_bytes.saturating_add(m_bytes) > MAX_CHUNK_CLONE_BYTES
+                        || chunk_mention_all_count.saturating_add(adds_mention_all)
+                            > MAX_MENTION_ALL_PER_CHUNK)
+                {
+                    break;
+                }
+                chunk_est_bytes = chunk_est_bytes.saturating_add(m_bytes);
+                chunk_mention_all_count = chunk_mention_all_count.saturating_add(adds_mention_all);
+                end += 1;
+            }
+            let chunk = &msgs_sorted[cursor..end];
+            cursor = end;
+            chunk_idx += 1;
+
             let mut chunk_cids: Vec<Uuid> = chunk
                 .iter()
-                .filter_map(|m| ch_id_map.get(&m.channel_source_id).copied())
+                .filter_map(|m| ch_id_map.get(m.channel_source_id.as_str()).copied())
                 .collect();
             if chunk_cids.is_empty() {
                 continue;
@@ -2714,9 +3553,32 @@ pub async fn execute_normalized_import(
             chunk_cids.sort();
             chunk_cids.dedup();
 
+            // Reserve estimated chunk clone footprint in `import_memory_budget` BEFORE constructing
+            // `ins_bodies`, `react_emojis`, etc., and release immediately after chunk commit (X-71a3bed94a).
+            let chunk_mem_guard = match reserve_import_budget_with_retry(
+                pool,
+                job_id,
+                quota.and_then(|q| q.memory_budget.as_ref()),
+                chunk_est_bytes,
+            )
+            .await?
+            {
+                BudgetReserveOutcome::Reserved(g) => g,
+                BudgetReserveOutcome::Canceled => return Ok(false),
+            };
+
             let mut chunk_tx = pool.begin().await?;
-            // Lock order across import/cancel/rollback is strictly:
-            // `data_import_jobs` (FOR SHARE/UPDATE) -> `channels` (ORDER BY id FOR UPDATE).
+            // Canonical lock order across import/cancel/rollback/chat is strictly:
+            // `workspaces -> data_import_jobs -> channel_members -> channels`.
+            // Taking `FOR KEY SHARE` on `workspaces` BEFORE `data_import_jobs` serializes
+            // cleanly against `workspaces FOR UPDATE` offboarding/channel-delete transactions
+            // while remaining compatible with concurrent live messaging (`FOR KEY SHARE`).
+            let ws_suspended: Option<chrono::DateTime<Utc>> = sqlx::query_scalar(
+                "SELECT suspended_at FROM workspaces WHERE id = $1 FOR KEY SHARE",
+            )
+            .bind(workspace_id)
+            .fetch_one(&mut *chunk_tx)
+            .await?;
             if finalize_job_in_tx {
                 let cur_status: Option<String> = sqlx::query_scalar(
                     "SELECT status FROM data_import_jobs WHERE id = $1 FOR SHARE",
@@ -2729,14 +3591,44 @@ pub async fn execute_normalized_import(
                     return Ok(false);
                 }
             }
-            let ws_suspended: Option<chrono::DateTime<Utc>> =
-                sqlx::query_scalar("SELECT suspended_at FROM workspaces WHERE id = $1")
-                    .bind(workspace_id)
-                    .fetch_one(&mut *chunk_tx)
-                    .await?;
             ensure!(ws_suspended.is_none(), "workspace is suspended");
+            // X-0419acb4f7 & X-28c82daa66: re-verify workspace writable and actor authorization
+            // inside every message chunk transaction.
+            crate::billing::ensure_workspace_writable_in_tx(&mut chunk_tx, workspace_id)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            if enforce_actor_auth {
+                require_import_permission_in_tx(
+                    &mut chunk_tx,
+                    workspace_id,
+                    actor_id,
+                    &archive.source,
+                    req.include_direct_messages,
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("import actor lost required workspace access"))?;
+            }
 
-            // Lock ONLY the channels touched by this 1,000-message chunk for the ~10ms batch.
+            // Pre-lock existing `channel_members` rows in deterministic order BEFORE locking
+            // `channels FOR UPDATE` when `silent_import` will advance `last_read_seq`, matching
+            // the canonical `channel_members -> channels` lock hierarchy in `db.rs`/`messages.rs`.
+            let mut silent_locked_by_ch: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+            if req.silent_import {
+                let locked_cm: Vec<(Uuid, Uuid)> = sqlx::query_as(
+                    "SELECT channel_id, user_id FROM channel_members
+                     WHERE channel_id = ANY($1)
+                     ORDER BY channel_id ASC, user_id ASC
+                     FOR NO KEY UPDATE",
+                )
+                .bind(&chunk_cids)
+                .fetch_all(&mut *chunk_tx)
+                .await?;
+                for (cid, uid) in locked_cm {
+                    silent_locked_by_ch.entry(cid).or_default().push(uid);
+                }
+            }
+
+            // Lock ONLY the channels touched by this sub-chunk for the ~10ms batch.
             let locked_rows: Vec<(Uuid, i64)> = sqlx::query_as(
                 "SELECT id, last_seq FROM channels WHERE id = ANY($1) ORDER BY id FOR UPDATE",
             )
@@ -2762,7 +3654,7 @@ pub async fn execute_normalized_import(
             // Prefetch idempotency check for the entire batch in one SQL round-trip.
             let chunk_mids: Vec<Uuid> = chunk
                 .iter()
-                .filter(|m| ch_id_map.contains_key(&m.channel_source_id))
+                .filter(|m| ch_id_map.contains_key(m.channel_source_id.as_str()))
                 .map(|m| deterministic_id(workspace_id, &source_scope, "msg", &m.source_id))
                 .collect();
             let existing_map: HashMap<Uuid, (Uuid, Option<Uuid>)> = if chunk_mids.is_empty() {
@@ -2801,12 +3693,12 @@ pub async fn execute_normalized_import(
             let mut pin_mids: Vec<Uuid> = Vec::new();
             let mut pin_uids: Vec<Uuid> = Vec::new();
 
-            for m in chunk {
-                let Some(&cid) = ch_id_map.get(&m.channel_source_id) else {
+            for &m in chunk {
+                let Some(&cid) = ch_id_map.get(m.channel_source_id.as_str()) else {
                     continue;
                 };
                 let sender_uid = user_id_map
-                    .get(&m.sender_source_id)
+                    .get(m.sender_source_id.as_str())
                     .copied()
                     .unwrap_or(actor_id);
                 let new_mid = deterministic_id(workspace_id, &source_scope, "msg", &m.source_id);
@@ -2843,7 +3735,7 @@ pub async fn execute_normalized_import(
                         }
                         let mut explicit_mention_ids: Vec<Uuid> = Vec::new();
                         for src_u in &m.mention_source_user_ids {
-                            if let Some(&uid) = user_id_map.get(src_u)
+                            if let Some(&uid) = user_id_map.get(src_u.as_str())
                                 && !explicit_mention_ids.contains(&uid)
                             {
                                 explicit_mention_ids.push(uid);
@@ -2853,9 +3745,9 @@ pub async fn execute_normalized_import(
                         let mapped_atts: Vec<Value> = m
                             .attachments
                             .iter()
-                            .filter_map(|a| file_id_map.get(&a.file_source_id))
+                            .filter_map(|a| file_id_map.get(a.file_source_id.as_str()))
                             .map(|(fid, name, mime, size)| {
-                                json!({ "file_id": fid, "name": name, "mime": mime, "size": size })
+                                json!({ "file_id": fid, "name": name.as_ref(), "mime": mime, "size": size })
                             })
                             .collect();
                         if !mapped_atts.is_empty() {
@@ -2896,12 +3788,12 @@ pub async fn execute_normalized_import(
                     } else {
                         (cid, parent_id.unwrap_or(new_mid))
                     };
-                msg_thread_root.insert(m.source_id.clone(), (effective_cid, effective_root));
+                msg_thread_root.insert(m.source_id.as_str(), (effective_cid, effective_root));
 
                 if req.preserve_threads_reactions_pins {
                     for r in &m.reactions {
                         let ruid = user_id_map
-                            .get(&r.user_source_id)
+                            .get(r.user_source_id.as_str())
                             .copied()
                             .unwrap_or(actor_id);
                         react_mids.push(new_mid);
@@ -2970,7 +3862,10 @@ pub async fn execute_normalized_import(
                     .execute(&mut *chunk_tx)
                     .await?;
 
-                    let mut mention_dedup: HashMap<(Uuid, Uuid), bool> = HashMap::new();
+                    let mut direct_dedup: HashSet<(Uuid, Uuid)> = HashSet::new();
+                    let mut mention_all_mids: Vec<Uuid> = Vec::new();
+                    let mut mention_all_cids: Vec<Uuid> = Vec::new();
+                    let mut mention_all_senders: Vec<Uuid> = Vec::new();
                     for mid in &inserted_ids {
                         chunk_imported_msgs += 1;
                         if let Some((cid, sender_uid, is_reply, explicit_ids, mention_all)) =
@@ -2980,45 +3875,58 @@ pub async fn execute_normalized_import(
                                 chunk_imported_threads += 1;
                             }
                             for &uid in explicit_ids {
-                                mention_dedup
-                                    .entry((*mid, uid))
-                                    .and_modify(|d| *d = true)
-                                    .or_insert(true);
+                                direct_dedup.insert((*mid, uid));
                             }
-                            if *mention_all
-                                && let Some(members) = ch_members_cache.get(cid)
-                            {
-                                for &uid in members {
-                                    if uid != *sender_uid {
-                                        mention_dedup.entry((*mid, uid)).or_insert(false);
-                                    }
-                                }
+                            if *mention_all {
+                                mention_all_mids.push(*mid);
+                                mention_all_cids.push(*cid);
+                                mention_all_senders.push(*sender_uid);
                             }
                         }
                     }
-                    if !mention_dedup.is_empty() {
-                        let mut mn_mids = Vec::with_capacity(mention_dedup.len());
-                        let mut mn_uids = Vec::with_capacity(mention_dedup.len());
-                        let mut mn_direct = Vec::with_capacity(mention_dedup.len());
-                        for ((mid, uid), is_direct) in mention_dedup {
+                    if !direct_dedup.is_empty() {
+                        let mut mn_mids = Vec::with_capacity(direct_dedup.len());
+                        let mut mn_uids = Vec::with_capacity(direct_dedup.len());
+                        for (mid, uid) in direct_dedup {
                             mn_mids.push(mid);
                             mn_uids.push(uid);
-                            mn_direct.push(is_direct);
                         }
                         for idx in (0..mn_mids.len()).step_by(2000) {
                             let end = (idx + 2000).min(mn_mids.len());
                             sqlx::query(
                                 "INSERT INTO mentions (message_id, user_id, is_direct)
-                                 SELECT t.mid, t.uid, t.is_direct
-                                 FROM UNNEST($1::uuid[], $2::uuid[], $3::boolean[]) AS t(mid, uid, is_direct)
-                                 ON CONFLICT (message_id, user_id) DO UPDATE SET is_direct = EXCLUDED.is_direct",
+                                 SELECT t.mid, t.uid, true
+                                 FROM UNNEST($1::uuid[], $2::uuid[]) AS t(mid, uid)
+                                 ON CONFLICT (message_id, user_id) DO UPDATE SET is_direct = true",
                             )
                             .bind(&mn_mids[idx..end])
                             .bind(&mn_uids[idx..end])
-                            .bind(&mn_direct[idx..end])
                             .execute(&mut *chunk_tx)
                             .await?;
                         }
+                    }
+                    if !mention_all_mids.is_empty() {
+                        sqlx::query(
+                            "INSERT INTO mentions (message_id, user_id, is_direct)
+                             SELECT t.mid, cm.user_id, false
+                             FROM UNNEST($1::uuid[], $2::uuid[], $3::uuid[]) AS t(mid, cid, sender_id)
+                             JOIN channel_members cm
+                               ON cm.channel_id = t.cid AND cm.user_id <> t.sender_id
+                             JOIN memberships m
+                               ON m.workspace_id = $4
+                              AND m.user_id = cm.user_id
+                              AND m.deactivated_at IS NULL
+                             JOIN users u
+                               ON u.id = cm.user_id
+                              AND u.deactivated_at IS NULL
+                             ON CONFLICT (message_id, user_id) DO NOTHING",
+                        )
+                        .bind(&mention_all_mids)
+                        .bind(&mention_all_cids)
+                        .bind(&mention_all_senders)
+                        .bind(workspace_id)
+                        .execute(&mut *chunk_tx)
+                        .await?;
                     }
                 }
             }
@@ -3098,32 +4006,40 @@ pub async fn execute_normalized_import(
                     .bind(seq)
                     .execute(&mut *chunk_tx)
                     .await?;
-                if req.silent_import {
+                if req.silent_import
+                    && let Some(uids) = silent_locked_by_ch.get(&cid)
+                    && !uids.is_empty()
+                {
                     sqlx::query(
-                        "UPDATE channel_members SET last_read_seq = GREATEST(last_read_seq, $2) WHERE channel_id = $1 AND last_read_seq >= $3",
+                        "UPDATE channel_members
+                         SET last_read_seq = GREATEST(last_read_seq, $2)
+                         WHERE channel_id = $1 AND user_id = ANY($4) AND last_read_seq >= $3",
                     )
                     .bind(cid)
                     .bind(seq)
                     .bind(pre)
+                    .bind(uids)
                     .execute(&mut *chunk_tx)
                     .await?;
                 }
             }
 
             chunk_tx.commit().await?;
+            drop(chunk_mem_guard);
             stats.imported_messages += chunk_imported_msgs;
             stats.imported_threads += chunk_imported_threads;
 
-            if total_chunks > 1 && (chunk_idx + 1) % 5 == 0 {
-                let pct = 75 + (((chunk_idx + 1) * 20) / total_chunks).min(20) as i32;
+            if total_msgs > MSG_BATCH_SIZE && chunk_idx.is_multiple_of(5) {
+                let pct = 75 + ((cursor * 20) / total_msgs.max(1)).min(20) as i32;
                 let _ =
                     update_import_stage(pool, job_id, pct, "writing_messages", "writing_messages")
                         .await;
             }
         }
 
-        // Phase C (short finalization transaction): verify job wasn't canceled concurrently
-        // and transition job row to `completed` with final report and 24h rollback window.
+        // Phase C (short finalization transaction): verify job wasn't canceled concurrently,
+        // workspace is still writable, and actor still has required permissions, then
+        // transition job row to `completed` with final report and 24h rollback window.
         if finalize_job_in_tx {
             let mut final_tx = pool.begin().await?;
             let cur_status: Option<String> =
@@ -3134,6 +4050,20 @@ pub async fn execute_normalized_import(
             if !matches!(cur_status.as_deref(), Some("queued" | "running")) {
                 let _ = final_tx.rollback().await;
                 return Ok(false);
+            }
+            crate::billing::ensure_workspace_writable_in_tx(&mut final_tx, workspace_id)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            if enforce_actor_auth {
+                require_import_permission_in_tx(
+                    &mut final_tx,
+                    workspace_id,
+                    actor_id,
+                    &archive.source,
+                    req.include_direct_messages,
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("import actor lost required workspace access"))?;
             }
 
             let rollback_exp = Utc::now() + ChronoDuration::hours(ROLLBACK_WINDOW_HOURS);
@@ -3178,33 +4108,43 @@ pub async fn execute_normalized_import(
     }
     .await;
 
+    drop(phase_b_index_guard);
+    drop(setup_mem_guard);
+
     match post_setup_outcome {
-        Ok(true) => {
-            for k in unused_uploaded_keys {
-                let _ = storage.delete(&k).await;
-            }
-            Ok(stats)
-        }
+        Ok(true) => Ok(stats),
         Ok(false) => {
             // Canceled mid-import: run compensating rollback of any already-committed chunks
-            // and clean up newly uploaded storage objects.
+            // and clean up unreferenced newly uploaded storage objects.
             if let Ok(mut rb_tx) = pool.begin().await {
+                let _ = sqlx::query("SELECT id FROM workspaces WHERE id = $1 FOR UPDATE")
+                    .bind(workspace_id)
+                    .fetch_optional(&mut *rb_tx)
+                    .await;
+                let _ = sqlx::query("SELECT id FROM data_import_jobs WHERE id = $1 FOR UPDATE")
+                    .bind(job_id)
+                    .fetch_optional(&mut *rb_tx)
+                    .await;
                 let _ = rollback_batch_entities_tx(&mut rb_tx, job_id).await;
                 let _ = rb_tx.commit().await;
             }
-            for k in uploaded_new_keys {
-                let _ = storage.delete(&k).await;
-            }
+            cleanup_post_commit_import_keys(pool, storage, uploaded_new_keys).await;
             Ok(stats)
         }
         Err(err) => {
             if let Ok(mut rb_tx) = pool.begin().await {
+                let _ = sqlx::query("SELECT id FROM workspaces WHERE id = $1 FOR UPDATE")
+                    .bind(workspace_id)
+                    .fetch_optional(&mut *rb_tx)
+                    .await;
+                let _ = sqlx::query("SELECT id FROM data_import_jobs WHERE id = $1 FOR UPDATE")
+                    .bind(job_id)
+                    .fetch_optional(&mut *rb_tx)
+                    .await;
                 let _ = rollback_batch_entities_tx(&mut rb_tx, job_id).await;
                 let _ = rb_tx.commit().await;
             }
-            for k in uploaded_new_keys {
-                let _ = storage.delete(&k).await;
-            }
+            cleanup_post_commit_import_keys(pool, storage, uploaded_new_keys).await;
             Err(err)
         }
     }
@@ -3233,34 +4173,158 @@ async fn record_batch_item(
 // Cancel & 24-Hour Precision Batch Rollback
 // ============================================================================
 
+const SQL_NO_NEWER_SINGLE_BATCH_ITEM: &str = "AND NOT EXISTS (
+    SELECT 1 FROM data_import_batch_items newer
+    WHERE newer.job_id <> b.job_id
+      AND newer.entity_type = b.entity_type
+      AND newer.entity_id IS NOT NULL
+      AND newer.entity_id = b.entity_id
+      AND (newer.created_at > b.created_at OR (newer.created_at = b.created_at AND newer.id > b.id))
+)";
+
+const SQL_NO_NEWER_COMPOSITE_BATCH_ITEM: &str = "AND NOT EXISTS (
+    SELECT 1 FROM data_import_batch_items newer
+    WHERE newer.job_id <> b.job_id
+      AND newer.entity_type = b.entity_type
+      AND newer.entity_id IS NOT NULL
+      AND newer.entity_id = b.entity_id
+      AND newer.composite_key IS NOT DISTINCT FROM b.composite_key
+      AND (newer.created_at > b.created_at OR (newer.created_at = b.created_at AND newer.id > b.id))
+)";
+
 async fn rollback_batch_entities_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     job_id: Uuid,
 ) -> Result<usize> {
-    // Collect & lock ALL channels touched by this batch in deterministic order to serialize concurrent chat writes (#03).
-    let msg_ids: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT entity_id FROM data_import_batch_items WHERE job_id = $1 AND entity_type = 'message' AND entity_id IS NOT NULL",
-    )
-    .bind(job_id)
-    .fetch_all(&mut **tx)
-    .await?;
-    let ch_ids: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT entity_id FROM data_import_batch_items WHERE job_id = $1 AND entity_type = 'channel' AND entity_id IS NOT NULL",
-    )
-    .bind(job_id)
-    .fetch_all(&mut **tx)
-    .await?;
+    // Collect ALL batch entities touching `channel_members` and `channels` FIRST, then acquire
+    // row locks strictly in canonical `channel_members -> channels` order (callers hold
+    // `workspaces FOR UPDATE` -> `data_import_jobs FOR UPDATE`) so ON DELETE CASCADE on
+    // `channels` and Step 6 `DELETE FROM channel_members` never AB-BA deadlock with live chat
+    // writes, leaves, hides, or deletes (#03).
+    // X-0e17425001: exclude any entity subsequently claimed by a newer import batch (`newer.job_id <> b.job_id`).
+    let msg_sql = format!(
+        "SELECT b.entity_id FROM data_import_batch_items b WHERE b.job_id = $1 AND b.entity_type = 'message' AND b.entity_id IS NOT NULL {SQL_NO_NEWER_SINGLE_BATCH_ITEM}"
+    );
+    let msg_ids: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(msg_sql))
+        .bind(job_id)
+        .fetch_all(&mut **tx)
+        .await?;
+    let ch_sql = format!(
+        "SELECT b.entity_id FROM data_import_batch_items b WHERE b.job_id = $1 AND b.entity_type = 'channel' AND b.entity_id IS NOT NULL {SQL_NO_NEWER_SINGLE_BATCH_ITEM}"
+    );
+    let ch_ids: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(ch_sql))
+        .bind(job_id)
+        .fetch_all(&mut **tx)
+        .await?;
+    let cm_sql = format!(
+        "SELECT b.entity_id, b.composite_key FROM data_import_batch_items b WHERE b.job_id = $1 AND b.entity_type = 'channel_member' AND b.entity_id IS NOT NULL {SQL_NO_NEWER_COMPOSITE_BATCH_ITEM}"
+    );
+    let cm_rows = sqlx::query(sqlx::AssertSqlSafe(cm_sql))
+        .bind(job_id)
+        .fetch_all(&mut **tx)
+        .await?;
+    let mut cm_pairs: Vec<(Uuid, Uuid)> = cm_rows
+        .into_iter()
+        .filter_map(|r| {
+            let cid: Uuid = r.get("entity_id");
+            let uid = r
+                .get::<Option<String>, _>("composite_key")
+                .and_then(|s| Uuid::parse_str(&s).ok())?;
+            Some((cid, uid))
+        })
+        .collect();
+    cm_pairs.sort();
+    cm_pairs.dedup();
+
+    let pin_sql = format!(
+        "SELECT b.entity_id, b.composite_key FROM data_import_batch_items b WHERE b.job_id = $1 AND b.entity_type = 'pin' AND b.entity_id IS NOT NULL {SQL_NO_NEWER_COMPOSITE_BATCH_ITEM}"
+    );
+    let pin_rows = sqlx::query(sqlx::AssertSqlSafe(pin_sql))
+        .bind(job_id)
+        .fetch_all(&mut **tx)
+        .await?;
+    let mut pin_entries: Vec<(Option<Uuid>, Uuid)> = pin_rows
+        .into_iter()
+        .map(|r| {
+            let mid: Uuid = r.get("entity_id");
+            let cid = r
+                .get::<Option<String>, _>("composite_key")
+                .and_then(|s| Uuid::parse_str(&s).ok());
+            (cid, mid)
+        })
+        .collect();
+    // Deterministic `(channel_id, message_id)` PK order for `pinned_messages` deletion.
+    pin_entries.sort();
+    pin_entries.dedup();
+
+    let rx_sql = format!(
+        "SELECT b.entity_id, b.composite_key FROM data_import_batch_items b WHERE b.job_id = $1 AND b.entity_type = 'reaction' AND b.entity_id IS NOT NULL {SQL_NO_NEWER_COMPOSITE_BATCH_ITEM}"
+    );
+    let rx_rows = sqlx::query(sqlx::AssertSqlSafe(rx_sql))
+        .bind(job_id)
+        .fetch_all(&mut **tx)
+        .await?;
+    let mut rx_entries: Vec<(Uuid, Option<(Uuid, String)>)> = rx_rows
+        .into_iter()
+        .map(|r| {
+            let mid: Uuid = r.get("entity_id");
+            let parsed = r.get::<Option<String>, _>("composite_key").and_then(|ck| {
+                let (uid_s, emoji) = ck.split_once(':')?;
+                let uid = Uuid::parse_str(uid_s).ok()?;
+                Some((uid, emoji.to_string()))
+            });
+            (mid, parsed)
+        })
+        .collect();
+    rx_entries.sort();
+    rx_entries.dedup();
+
     let mut touched_channels: Vec<Uuid> = ch_ids.clone();
-    if !msg_ids.is_empty() {
+    let mut lookup_mids: Vec<Uuid> = msg_ids.clone();
+    for &(cid_opt, mid) in &pin_entries {
+        if let Some(cid) = cid_opt {
+            touched_channels.push(cid);
+        } else {
+            lookup_mids.push(mid);
+        }
+    }
+    for (mid, _) in &rx_entries {
+        lookup_mids.push(*mid);
+    }
+    lookup_mids.sort();
+    lookup_mids.dedup();
+    if !lookup_mids.is_empty() {
         let msg_chs: Vec<Uuid> =
             sqlx::query_scalar("SELECT DISTINCT channel_id FROM messages WHERE id = ANY($1)")
-                .bind(&msg_ids)
+                .bind(&lookup_mids)
                 .fetch_all(&mut **tx)
                 .await?;
         touched_channels.extend(msg_chs);
     }
     touched_channels.sort();
     touched_channels.dedup();
+
+    // Lock `channel_members FOR UPDATE` across ALL `touched_channels` (newly created `ch_ids`
+    // AND merged channels touched by `message`/`pin`/`reaction` batch items) plus `cm_pairs`
+    // BEFORE locking `channels` so live chat writes/deletes/reactions/pins on merged channels
+    // serialize at `channel_members` and cannot AB-BA deadlock against rollback Steps 1-6.
+    if !touched_channels.is_empty() || !cm_pairs.is_empty() {
+        let cm_cids: Vec<Uuid> = cm_pairs.iter().map(|(c, _)| *c).collect();
+        let cm_uids: Vec<Uuid> = cm_pairs.iter().map(|(_, u)| *u).collect();
+        sqlx::query(
+            "SELECT channel_id, user_id FROM channel_members
+             WHERE channel_id = ANY($1)
+                OR (channel_id, user_id) IN (SELECT * FROM UNNEST($2::uuid[], $3::uuid[]))
+             ORDER BY channel_id ASC, user_id ASC
+             FOR UPDATE",
+        )
+        .bind(&touched_channels)
+        .bind(&cm_cids)
+        .bind(&cm_uids)
+        .fetch_all(&mut **tx)
+        .await?;
+    }
+
     if !touched_channels.is_empty() {
         sqlx::query("SELECT id FROM channels WHERE id = ANY($1) ORDER BY id FOR UPDATE")
             .bind(&touched_channels)
@@ -3268,19 +4332,9 @@ async fn rollback_batch_entities_tx(
             .await?;
     }
 
-    // 1. Delete ONLY pinned_messages added by this batch using composite_key (`channel_id`) (M1).
-    let pin_rows = sqlx::query(
-        "SELECT entity_id, composite_key FROM data_import_batch_items WHERE job_id = $1 AND entity_type = 'pin' AND entity_id IS NOT NULL",
-    )
-    .bind(job_id)
-    .fetch_all(&mut **tx)
-    .await?;
-    for r in pin_rows {
-        let mid: Uuid = r.get("entity_id");
-        if let Some(cid) = r
-            .get::<Option<String>, _>("composite_key")
-            .and_then(|s| Uuid::parse_str(&s).ok())
-        {
+    // 1. Delete ONLY pinned_messages added by this batch in deterministic `(channel_id, message_id)` order (M1).
+    for (cid_opt, mid) in pin_entries {
+        if let Some(cid) = cid_opt {
             sqlx::query("DELETE FROM pinned_messages WHERE channel_id = $1 AND message_id = $2")
                 .bind(cid)
                 .bind(mid)
@@ -3296,24 +4350,14 @@ async fn rollback_batch_entities_tx(
 
     // 2. Delete ONLY reactions added by this batch using composite_key (`user_id:emoji`) so
     // live reactions added by real members on existing/merged messages are preserved (M1).
-    let rx_rows = sqlx::query(
-        "SELECT entity_id, composite_key FROM data_import_batch_items WHERE job_id = $1 AND entity_type = 'reaction' AND entity_id IS NOT NULL",
-    )
-    .bind(job_id)
-    .fetch_all(&mut **tx)
-    .await?;
-    for r in rx_rows {
-        let mid: Uuid = r.get("entity_id");
-        if let Some(ck) = r.get::<Option<String>, _>("composite_key")
-            && let Some((uid_s, emoji)) = ck.split_once(':')
-            && let Ok(uid) = Uuid::parse_str(uid_s)
-        {
+    for (mid, parsed) in rx_entries {
+        if let Some((uid, emoji)) = parsed {
             sqlx::query(
                 "DELETE FROM reactions WHERE message_id = $1 AND user_id = $2 AND emoji = $3",
             )
             .bind(mid)
             .bind(uid)
-            .bind(emoji)
+            .bind(&emoji)
             .execute(&mut **tx)
             .await?;
         } else {
@@ -3349,12 +4393,13 @@ async fn rollback_batch_entities_tx(
     // 4. Delete files inserted by this batch ONLY after locking each file row and confirming
     // zero surviving messages or avatars still reference it, then enqueue durable deletion
     // on the file's OWN storage location so both primary blob & `-thumb` derivative are removed (#22).
-    let file_rows = sqlx::query(
-        "SELECT entity_id, composite_key FROM data_import_batch_items WHERE job_id = $1 AND entity_type = 'file' AND entity_id IS NOT NULL ORDER BY entity_id ASC",
-    )
-    .bind(job_id)
-    .fetch_all(&mut **tx)
-    .await?;
+    let file_sql = format!(
+        "SELECT b.entity_id, b.composite_key FROM data_import_batch_items b WHERE b.job_id = $1 AND b.entity_type = 'file' AND b.entity_id IS NOT NULL {SQL_NO_NEWER_SINGLE_BATCH_ITEM} ORDER BY b.entity_id ASC"
+    );
+    let file_rows = sqlx::query(sqlx::AssertSqlSafe(file_sql))
+        .bind(job_id)
+        .fetch_all(&mut **tx)
+        .await?;
     for r in &file_rows {
         let fid: Uuid = r.get("entity_id");
         let fallback_okey: Option<String> = r.get("composite_key");
@@ -3424,35 +4469,24 @@ async fn rollback_batch_entities_tx(
         }
     }
 
-    // 6. Revoke channel_members added to merged channels by this batch (#05)
-    let cm_rows = sqlx::query(
-        "SELECT entity_id, composite_key FROM data_import_batch_items WHERE job_id = $1 AND entity_type = 'channel_member' AND entity_id IS NOT NULL",
-    )
-    .bind(job_id)
-    .fetch_all(&mut **tx)
-    .await?;
-    for r in cm_rows {
-        let cid: Uuid = r.get("entity_id");
+    // 6. Revoke pre-locked channel_members added to merged channels by this batch (#05)
+    for (cid, uid) in cm_pairs {
         if deleted_channels.contains(&cid) {
             continue;
         }
-        if let Some(uid_s) = r.get::<Option<String>, _>("composite_key")
-            && let Ok(uid) = Uuid::parse_str(&uid_s)
-        {
-            let has_msg: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM messages WHERE channel_id = $1 AND sender_id = $2)",
-            )
-            .bind(cid)
-            .bind(uid)
-            .fetch_one(&mut **tx)
-            .await?;
-            if !has_msg {
-                sqlx::query("DELETE FROM channel_members WHERE channel_id = $1 AND user_id = $2")
-                    .bind(cid)
-                    .bind(uid)
-                    .execute(&mut **tx)
-                    .await?;
-            }
+        let has_msg: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE channel_id = $1 AND sender_id = $2)",
+        )
+        .bind(cid)
+        .bind(uid)
+        .fetch_one(&mut **tx)
+        .await?;
+        if !has_msg {
+            sqlx::query("DELETE FROM channel_members WHERE channel_id = $1 AND user_id = $2")
+                .bind(cid)
+                .bind(uid)
+                .execute(&mut **tx)
+                .await?;
         }
     }
 
@@ -3472,12 +4506,13 @@ async fn rollback_batch_entities_tx(
     }
 
     // 8. Delete newly created categories (only if empty)
-    let cat_ids: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT entity_id FROM data_import_batch_items WHERE job_id = $1 AND entity_type = 'category' AND entity_id IS NOT NULL",
-    )
-    .bind(job_id)
-    .fetch_all(&mut **tx)
-    .await?;
+    let cat_sql = format!(
+        "SELECT b.entity_id FROM data_import_batch_items b WHERE b.job_id = $1 AND b.entity_type = 'category' AND b.entity_id IS NOT NULL {SQL_NO_NEWER_SINGLE_BATCH_ITEM}"
+    );
+    let cat_ids: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(cat_sql))
+        .bind(job_id)
+        .fetch_all(&mut **tx)
+        .await?;
     for cat_id in cat_ids {
         let has_chs: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM channel_category_items WHERE category_id = $1)",
@@ -3494,12 +4529,13 @@ async fn rollback_batch_entities_tx(
     }
 
     // 9. Remove placeholder memberships created by this batch (if user has no remaining messages)
-    let mem_rows = sqlx::query(
-        "SELECT entity_id, composite_key FROM data_import_batch_items WHERE job_id = $1 AND entity_type = 'membership' AND entity_id IS NOT NULL",
-    )
-    .bind(job_id)
-    .fetch_all(&mut **tx)
-    .await?;
+    let mem_sql = format!(
+        "SELECT b.entity_id, b.composite_key FROM data_import_batch_items b WHERE b.job_id = $1 AND b.entity_type = 'membership' AND b.entity_id IS NOT NULL {SQL_NO_NEWER_COMPOSITE_BATCH_ITEM}"
+    );
+    let mem_rows = sqlx::query(sqlx::AssertSqlSafe(mem_sql))
+        .bind(job_id)
+        .fetch_all(&mut **tx)
+        .await?;
     for r in mem_rows {
         let uid: Uuid = r.get("entity_id");
         if let Some(ws_str) = r.get::<Option<String>, _>("composite_key")
@@ -3521,12 +4557,13 @@ async fn rollback_batch_entities_tx(
     }
 
     // 10. Clean up placeholder/departed `users` rows created by this batch when no references remain (#1).
-    let user_ids: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT entity_id FROM data_import_batch_items WHERE job_id = $1 AND entity_type = 'user' AND entity_id IS NOT NULL",
-    )
-    .bind(job_id)
-    .fetch_all(&mut **tx)
-    .await?;
+    let user_sql = format!(
+        "SELECT b.entity_id FROM data_import_batch_items b WHERE b.job_id = $1 AND b.entity_type = 'user' AND b.entity_id IS NOT NULL {SQL_NO_NEWER_SINGLE_BATCH_ITEM}"
+    );
+    let user_ids: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(user_sql))
+        .bind(job_id)
+        .fetch_all(&mut **tx)
+        .await?;
     for uid in user_ids {
         let del = sqlx::query(
             "DELETE FROM users u
@@ -3550,6 +4587,13 @@ async fn rollback_batch_entities_tx(
         }
     }
 
+    // X-0e17425001: clear batch items after rolling back so this job's rollback is strictly one-time
+    // and can never act as a lingering rollback handle over a future re-import's deterministic IDs.
+    sqlx::query("DELETE FROM data_import_batch_items WHERE job_id = $1")
+        .bind(job_id)
+        .execute(&mut **tx)
+        .await?;
+
     Ok(removed_count)
 }
 
@@ -3559,34 +4603,94 @@ pub async fn cancel_import_job(
     actor_id: Uuid,
     ip: Option<String>,
 ) -> ApiResult<ImportJobDto> {
-    let (job, _, _, _, _) = authorize_import_job(&state.db, job_id, actor_id).await?;
+    let (job, _, _, _, saved_opts) = authorize_import_job(&state.db, job_id, actor_id).await?;
 
-    // Atomically claim cancelable state FIRST before touching storage or rolling back!
-    // Prevents racing with execute_normalized_import's finalization commit and accidentally
-    // overwriting or rolling back an already-completed import batch.
-    let claimed = sqlx::query(
-        "UPDATE data_import_jobs
-         SET status = 'canceled', stage = 'failed', progress_detail = 'canceled', completed_at = now()
-         WHERE id = $1 AND status IN ('previewed', 'queued', 'running')
-         RETURNING object_key, storage_backend, storage_endpoint, storage_bucket",
+    // Atomically lock workspace -> job row, re-verify suspension and actor/DM authorization
+    // inside ONE transaction, claim cancelable status, and roll back any committed batch
+    // entities in canonical `workspaces -> data_import_jobs -> channel_members -> channels -> files`
+    // lock order before touching object storage (closes TOCTOU bypasses & propagates rollback errors).
+    let mut tx = state.db.begin().await?;
+    let ws_suspended: Option<chrono::DateTime<Utc>> =
+        sqlx::query_scalar("SELECT suspended_at FROM workspaces WHERE id = $1 FOR UPDATE")
+            .bind(job.workspace_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(ApiError::NotFound)?;
+    if ws_suspended.is_some() {
+        return Err(ApiError::Forbidden);
+    }
+
+    let locked_job = sqlx::query(
+        "SELECT status, options_json, preview_json, requested_by,
+                object_key, storage_backend, storage_endpoint, storage_bucket
+         FROM data_import_jobs
+         WHERE id = $1
+         FOR UPDATE",
     )
     .bind(job_id)
-    .fetch_optional(&state.db)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(ApiError::NotFound)?;
+
+    let locked_opts: Value = locked_job
+        .get::<Option<Value>, _>("options_json")
+        .unwrap_or(saved_opts);
+    let locked_preview: Option<Value> = locked_job.get("preview_json");
+    let locked_requested_by: Uuid = locked_job.get("requested_by");
+    let locked_role = require_import_permission_in_tx(
+        &mut tx,
+        job.workspace_id,
+        actor_id,
+        &job.source,
+        job_includes_dms(&locked_opts),
+    )
     .await?;
-    let Some(claimed_row) = claimed else {
+    if locked_role != "owner"
+        && locked_requested_by != actor_id
+        && preview_has_dms(locked_preview.as_ref())
+    {
+        return Err(ApiError::Forbidden);
+    }
+
+    let status: String = locked_job.get("status");
+    if !matches!(status.as_str(), "previewed" | "queued" | "running") {
         return Err(ApiError::conflict(
             "import_cannot_cancel",
             "仅预检中或执行中的导入任务可取消",
         ));
+    }
+
+    let okey: Option<String> = locked_job.get("object_key");
+    let loc = FileStorageLocation {
+        backend: locked_job.get("storage_backend"),
+        endpoint: locked_job.get("storage_endpoint"),
+        bucket: locked_job.get("storage_bucket"),
     };
 
-    let okey: Option<String> = claimed_row.get("object_key");
-    let loc = FileStorageLocation {
-        backend: claimed_row.get("storage_backend"),
-        endpoint: claimed_row.get("storage_endpoint"),
-        bucket: claimed_row.get("storage_bucket"),
+    sqlx::query(
+        "UPDATE data_import_jobs
+         SET status = 'canceled', stage = 'failed', progress_detail = 'canceled', completed_at = now()
+         WHERE id = $1",
+    )
+    .bind(job_id)
+    .execute(&mut *tx)
+    .await?;
+
+    let has_batch_items: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM data_import_batch_items WHERE job_id = $1)",
+    )
+    .bind(job_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let did_rollback = if has_batch_items {
+        rollback_batch_entities_tx(&mut tx, job_id).await?;
+        true
+    } else {
+        false
     };
-    // Preserve object_key if storage delete fails so stale sweeper retries (#19).
+    tx.commit().await?;
+
+    // Delete staged archive object after commit; preserve object_key on failure so stale sweeper retries (#19).
     if let Some(key) = okey {
         let deleted = match state.resolve_storage_for_location(&loc).await {
             Ok(storage) => match storage.delete(&key).await {
@@ -3602,17 +4706,7 @@ pub async fn cancel_import_job(
                 .await;
         }
     }
-
-    let has_batch_items: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM data_import_batch_items WHERE job_id = $1)",
-    )
-    .bind(job_id)
-    .fetch_one(&state.db)
-    .await?;
-    if has_batch_items {
-        let mut tx = state.db.begin().await?;
-        let _ = rollback_batch_entities_tx(&mut tx, job_id).await;
-        let _ = tx.commit().await;
+    if did_rollback {
         let _ = files::flush_deleted_storage_objects(state, 256).await;
     }
 
@@ -3639,20 +4733,57 @@ pub async fn rollback_import_job(
     actor_id: Uuid,
     ip: Option<String>,
 ) -> ApiResult<ImportJobDto> {
-    let (job, _, _, _, _) = authorize_import_job(&state.db, job_id, actor_id).await?;
+    let (job, _, _, _, saved_opts) = authorize_import_job(&state.db, job_id, actor_id).await?;
 
-    // Atomically lock job row, verify rollback eligibility, roll back batch entities,
-    // and transition status to `rolled_back` in ONE transaction (#22).
+    // Atomically lock workspace (`FOR UPDATE`) -> job row (`FOR UPDATE`), re-verify workspace
+    // suspension, `read_only_frozen` writability, actor permissions, and rollback eligibility,
+    // then roll back batch entities and transition status to `rolled_back` in ONE transaction
+    // preserving canonical `workspaces -> data_import_jobs -> channel_members -> channels -> files`
+    // lock order (#22, X-0e17425001).
     let mut tx = state.db.begin().await?;
+    let ws_suspended: Option<chrono::DateTime<Utc>> =
+        sqlx::query_scalar("SELECT suspended_at FROM workspaces WHERE id = $1 FOR UPDATE")
+            .bind(job.workspace_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(ApiError::NotFound)?;
+    if ws_suspended.is_some() {
+        return Err(ApiError::Forbidden);
+    }
+    crate::billing::ensure_workspace_writable_in_tx(&mut tx, job.workspace_id).await?;
+
     let locked_job = sqlx::query(
-        "SELECT status, rollback_expires_at FROM data_import_jobs WHERE id = $1 FOR UPDATE",
+        "SELECT status, rollback_expires_at, completed_at, created_at, options_json, preview_json, requested_by
+         FROM data_import_jobs WHERE id = $1 FOR UPDATE",
     )
     .bind(job_id)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(ApiError::NotFound)?;
+    let locked_opts: Value = locked_job
+        .get::<Option<Value>, _>("options_json")
+        .unwrap_or(saved_opts);
+    let locked_preview: Option<Value> = locked_job.get("preview_json");
+    let locked_requested_by: Uuid = locked_job.get("requested_by");
+    let locked_role = require_import_permission_in_tx(
+        &mut tx,
+        job.workspace_id,
+        actor_id,
+        &job.source,
+        job_includes_dms(&locked_opts),
+    )
+    .await?;
+    if locked_role != "owner"
+        && locked_requested_by != actor_id
+        && preview_has_dms(locked_preview.as_ref())
+    {
+        return Err(ApiError::Forbidden);
+    }
+
     let status: String = locked_job.get("status");
     let rollback_exp: Option<chrono::DateTime<Utc>> = locked_job.get("rollback_expires_at");
+    let completed_at: Option<chrono::DateTime<Utc>> = locked_job.get("completed_at");
+    let created_at: chrono::DateTime<Utc> = locked_job.get("created_at");
     let has_batch_items: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM data_import_batch_items WHERE job_id = $1)",
     )
@@ -3667,7 +4798,16 @@ pub async fn rollback_import_job(
             "仅已完成或包含已提交批次的导入任务可执行撤销回滚",
         ));
     }
-    if status == "completed" && !rollback_exp.is_some_and(|exp| exp > Utc::now()) {
+    // Enforce the 24-hour rollback expiry window on completed, failed, AND canceled jobs (X-0e17425001).
+    let now = Utc::now();
+    let effective_exp = if status == "completed" {
+        rollback_exp
+    } else {
+        Some(rollback_exp.unwrap_or_else(|| {
+            completed_at.unwrap_or(created_at) + ChronoDuration::hours(ROLLBACK_WINDOW_HOURS)
+        }))
+    };
+    if !effective_exp.is_some_and(|exp| exp > now) {
         return Err(ApiError::conflict(
             "import_rollback_expired",
             "该导入批次已超过 24 小时安全回滚期",

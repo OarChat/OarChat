@@ -22,19 +22,23 @@ OUT_DMG=""
 VOLUME_NAME="OarChat"
 SIGN_IDENTITY=""
 DO_NOTARIZE="false"
+ALLOW_UNSIGNED="false"
 BG_1X="${REPO_ROOT}/apps/oarchat/assets/installer/macos/dmg-background.png"
 BG_2X="${REPO_ROOT}/apps/oarchat/assets/installer/macos/dmg-background@2x.png"
 
 usage() {
   cat <<'EOF'
-Usage: scripts/package_macos_dmg.sh --app <OarChat.app> --out <output.dmg> [options]
+Usage: scripts/package_macos_dmg.sh --app <OarChat.app> --out <output.dmg> --sign <identity> [options]
 
 Options:
   --app <path>          Path to packaged OarChat.app bundle (required)
   --out <path>          Destination .dmg path (required)
   --volume-name <name>  Mounted DMG volume title (default: "OarChat")
-  --sign <identity>     Code signing identity for the .dmg (optional; skipped if empty or "-")
+  --sign <identity>     Developer ID code signing identity for the .dmg (required unless --allow-unsigned)
+  --allow-unsigned      Explicitly allow an unsigned local development DMG (never use for releases)
   --notarize            Submit the signed .dmg to Apple notarytool, staple, and spctl-verify
+                        (uses APPLE_API_KEY_*, APPLE_NOTARY_KEYCHAIN_PROFILE, or ephemeral keychain
+                        populated via notarytool store-credentials for APPLE_ID/APPLE_TEAM_ID/APPLE_APP_SPECIFIC_PASSWORD)
   --bg-1x <path>        Override @1x 660x440 background PNG
   --bg-2x <path>        Override @2x 1320x880 background PNG
 EOF
@@ -46,6 +50,7 @@ while [ "$#" -gt 0 ]; do
     --out) OUT_DMG="$2"; shift 2 ;;
     --volume-name) VOLUME_NAME="$2"; shift 2 ;;
     --sign) SIGN_IDENTITY="$2"; shift 2 ;;
+    --allow-unsigned) ALLOW_UNSIGNED="true"; shift ;;
     --notarize) DO_NOTARIZE="true"; shift ;;
     --bg-1x) BG_1X="$2"; shift 2 ;;
     --bg-2x) BG_2X="$2"; shift 2 ;;
@@ -66,6 +71,25 @@ if [ -z "${OUT_DMG}" ]; then
   echo "ERROR: --out path is required." >&2
   exit 1
 fi
+if [ -z "${SIGN_IDENTITY}" ] || [ "${SIGN_IDENTITY}" = "-" ]; then
+  if [ "${DO_NOTARIZE}" = "true" ]; then
+    echo "ERROR: --notarize requires a valid Developer ID --sign identity (ad-hoc '-' is not allowed)." >&2
+    exit 1
+  fi
+  if [ "${ALLOW_UNSIGNED}" != "true" ]; then
+    echo "ERROR: --sign <Developer ID identity> is required for release DMG packaging (pass --allow-unsigned only for local development builds)." >&2
+    exit 1
+  fi
+  echo "WARNING: --allow-unsigned explicitly set; building unsigned local development DMG." >&2
+fi
+if [ "${DO_NOTARIZE}" = "true" ]; then
+  if ! { [ -n "${APPLE_API_KEY_BASE64:-}" ] && [ -n "${APPLE_API_KEY_ID:-}" ] && [ -n "${APPLE_API_ISSUER_ID:-}" ]; } \
+    && ! [ -n "${APPLE_NOTARY_KEYCHAIN_PROFILE:-}" ] \
+    && ! { [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ] && [ -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" ]; }; then
+    echo "ERROR: --notarize requires APPLE_API_KEY_*, APPLE_NOTARY_KEYCHAIN_PROFILE, or APPLE_ID/APPLE_TEAM_ID/APPLE_APP_SPECIFIC_PASSWORD." >&2
+    exit 1
+  fi
+fi
 if [ ! -f "${BG_1X}" ] || [ ! -f "${BG_2X}" ]; then
   echo "ERROR: Missing Retina DMG backgrounds (${BG_1X} / ${BG_2X}). Run: node scripts/generate_macos_dmg_background.mjs" >&2
   exit 1
@@ -76,11 +100,13 @@ mkdir -p "$(dirname "${OUT_DMG}")"
 OUT_DMG_ABS="$(cd "$(dirname "${OUT_DMG}")" && pwd)/$(basename "${OUT_DMG}")"
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/oarchat-dmg.XXXXXX")"
+chmod 700 "${WORK_DIR}"
 STAGE_DIR="${WORK_DIR}/stage"
 RW_DMG="${WORK_DIR}/rw.dmg"
 MOUNT_POINT=""
 ATTACHED_DEV=""
 API_KEY_FILE=""
+NOTARY_KEYCHAIN=""
 
 cleanup() {
   if [ -n "${ATTACHED_DEV}" ]; then
@@ -88,12 +114,103 @@ cleanup() {
       || hdiutil detach "${ATTACHED_DEV}" -force -quiet >/dev/null 2>&1 \
       || true
   fi
+  if [ -n "${NOTARY_KEYCHAIN}" ] && [ -f "${NOTARY_KEYCHAIN}" ]; then
+    security delete-keychain "${NOTARY_KEYCHAIN}" >/dev/null 2>&1 || true
+  fi
   if [ -n "${API_KEY_FILE}" ] && [ -f "${API_KEY_FILE}" ]; then
     rm -f "${API_KEY_FILE}" || true
   fi
   rm -rf "${WORK_DIR}" || true
 }
 trap cleanup EXIT
+
+store_ephemeral_notary_profile() {
+  local keychain_path="$1"
+  local profile_name="$2"
+  # Create an ephemeral keychain via `security -i` stdin and store Apple ID credentials
+  # via `notarytool store-credentials` over a private PTY so neither keychain password
+  # nor APPLE_APP_SPECIFIC_PASSWORD ever appears in process argv.
+  NOTARY_KEYCHAIN_PATH="${keychain_path}" \
+  NOTARY_PROFILE_NAME="${profile_name}" \
+  python3 - <<'PY'
+import os, pty, secrets, select, signal, subprocess, sys, time
+
+kc = os.environ["NOTARY_KEYCHAIN_PATH"]
+profile = os.environ["NOTARY_PROFILE_NAME"]
+apple_id = os.environ["APPLE_ID"]
+team_id = os.environ["APPLE_TEAM_ID"]
+app_pw = os.environ["APPLE_APP_SPECIFIC_PASSWORD"]
+
+kc_pw = secrets.token_hex(24)
+sec_cmds = (
+    f'create-keychain -p "{kc_pw}" "{kc}"\n'
+    f'set-keychain-settings -lut 3600 "{kc}"\n'
+    f'unlock-keychain -p "{kc_pw}" "{kc}"\n'
+)
+res = subprocess.run(["security", "-i"], input=sec_cmds, text=True, capture_output=True)
+if res.returncode != 0:
+    sys.stderr.write(f"ERROR: failed to create ephemeral notary keychain (rc={res.returncode})\n")
+    sys.exit(1)
+
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp("xcrun", [
+        "xcrun", "notarytool", "store-credentials", profile,
+        "--apple-id", apple_id,
+        "--team-id", team_id,
+        "--keychain", kc,
+        "--no-validate",
+    ])
+
+buf = b""
+sent = False
+eof = False
+status = None
+deadline = time.time() + 30
+try:
+    while time.time() < deadline:
+        if not eof:
+            r, _, _ = select.select([fd], [], [], 0.2)
+            if r:
+                try:
+                    chunk = os.read(fd, 4096)
+                except OSError:
+                    eof = True
+                    chunk = b""
+                if not chunk:
+                    eof = True
+                else:
+                    buf += chunk
+                    if not sent and b"password" in buf.lower():
+                        os.write(fd, (app_pw + "\n").encode("utf-8"))
+                        sent = True
+        else:
+            time.sleep(0.05)
+        wpid, st = os.waitpid(pid, os.WNOHANG)
+        if wpid == pid:
+            status = st
+            break
+    if status is None:
+        wpid, st = os.waitpid(pid, os.WNOHANG)
+        if wpid == pid:
+            status = st
+    if status is None:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        _, status = os.waitpid(pid, 0)
+        sys.stderr.write("ERROR: notarytool store-credentials timed out\n")
+        sys.exit(1)
+finally:
+    os.close(fd)
+
+rc = os.waitstatus_to_exitcode(status)
+if rc != 0:
+    sys.stderr.write(f"ERROR: notarytool store-credentials failed (rc={rc})\n")
+    sys.exit(1)
+PY
+}
 
 mkdir -p "${STAGE_DIR}/.background"
 
@@ -245,7 +362,7 @@ hdiutil convert "${RW_DMG}" \
   -imagekey zlib-level=9 \
   -o "${OUT_DMG_ABS}" >/dev/null
 
-# 9. Optional Developer ID code signing + Apple notarization & stapling
+# 9. Developer ID code signing + Apple notarization & stapling
 if [ -n "${SIGN_IDENTITY}" ] && [ "${SIGN_IDENTITY}" != "-" ]; then
   codesign --force --sign "${SIGN_IDENTITY}" --timestamp "${OUT_DMG_ABS}"
   codesign --verify --verbose=2 "${OUT_DMG_ABS}"
@@ -260,14 +377,23 @@ if [ -n "${SIGN_IDENTITY}" ] && [ "${SIGN_IDENTITY}" != "-" ]; then
         --key-id "${APPLE_API_KEY_ID}" \
         --issuer "${APPLE_API_ISSUER_ID}" \
         --wait
+    elif [ -n "${APPLE_NOTARY_KEYCHAIN_PROFILE:-}" ]; then
+      NOTARY_ARGS=(--keychain-profile "${APPLE_NOTARY_KEYCHAIN_PROFILE}")
+      if [ -n "${APPLE_NOTARY_KEYCHAIN:-}" ]; then
+        NOTARY_ARGS+=(--keychain "${APPLE_NOTARY_KEYCHAIN}")
+      fi
+      xcrun notarytool submit "${OUT_DMG_ABS}" "${NOTARY_ARGS[@]}" --wait
     elif [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ] && [ -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" ]; then
+      NOTARY_KEYCHAIN="${WORK_DIR}/notary.keychain-db"
+      NOTARY_PROFILE="oarchat-notary-$$"
+      umask 077
+      store_ephemeral_notary_profile "${NOTARY_KEYCHAIN}" "${NOTARY_PROFILE}"
       xcrun notarytool submit "${OUT_DMG_ABS}" \
-        --apple-id "${APPLE_ID}" \
-        --team-id "${APPLE_TEAM_ID}" \
-        --password "${APPLE_APP_SPECIFIC_PASSWORD}" \
+        --keychain-profile "${NOTARY_PROFILE}" \
+        --keychain "${NOTARY_KEYCHAIN}" \
         --wait
     else
-      echo "ERROR: --notarize requires APPLE_API_KEY_* or APPLE_ID/APPLE_TEAM_ID/APPLE_APP_SPECIFIC_PASSWORD." >&2
+      echo "ERROR: --notarize requires APPLE_API_KEY_*, APPLE_NOTARY_KEYCHAIN_PROFILE, or APPLE_ID/APPLE_TEAM_ID/APPLE_APP_SPECIFIC_PASSWORD." >&2
       exit 1
     fi
 

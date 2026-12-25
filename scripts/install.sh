@@ -11,12 +11,17 @@
 # Non-interactive examples:
 #   curl -fsSL https://oarchat.com/install.sh | sh -s -- \
 #     --mode caddy --domain chat.example.com --non-interactive
-#   curl -fsSL https://oarchat.com/install.sh | sh -s -- \
-#     --mode tunnel --domain chat.example.com --tunnel-token "<CF_TOKEN>" --non-interactive
+#   curl -fsSL https://oarchat.com/install.sh | OARCHAT_TUNNEL_TOKEN="<CF_TOKEN>" sh -s -- \
+#     --mode tunnel --domain chat.example.com --non-interactive
+#   # Or supply secrets from private (chmod 600) files via --tunnel-token-file / --resend-key-file / --admin-password-file
 #
 # Source & Docs: https://oarchat.com/docs/ · https://github.com/OarChat/OarChat
 
 set -eu
+
+NL='
+'
+CR="$(printf '\r')"
 
 REPO_URL="${OARCHAT_REPO_URL:-https://github.com/OarChat/OarChat.git}"
 REPO_BRANCH="${OARCHAT_BRANCH:-main}"
@@ -38,6 +43,10 @@ ADMIN_NAME="${OARCHAT_ADMIN_NAME:-Workspace Owner}"
 NON_INTERACTIVE="${OARCHAT_NON_INTERACTIVE:-0}"
 DRY_RUN="${OARCHAT_DRY_RUN:-0}"
 SKIP_CLONE="${OARCHAT_SKIP_CLONE:-0}"
+PROXY_SUBNET="${OARCHAT_PROXY_SUBNET:-172.30.240.0/28}"
+PROXY_IP="${OARCHAT_PROXY_IP:-}"
+BACKEND_PROXY_IP="${OARCHAT_BACKEND_PROXY_IP:-}"
+PROXY_GATEWAY=""
 
 CADDY_IMAGE="caddy:2-alpine"
 CLOUDFLARED_IMAGE="cloudflare/cloudflared:latest"
@@ -65,6 +74,49 @@ ok()    { printf '%s[  ok   ]%s %s\n' "$C_GREEN$C_BOLD" "$C_RESET" "$*"; }
 warn()  { printf '%s[ warn  ]%s %s\n' "$C_YELLOW$C_BOLD" "$C_RESET" "$*" >&2; }
 die()   { printf '%s[ error ]%s %s\n' "$C_RED$C_BOLD" "$C_RESET" "$*" >&2; exit 1; }
 
+has_crlf() {
+  case "$1" in
+    *"$NL"*|*"$CR"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+has_ctrl() {
+  if has_crlf "$1"; then
+    return 0
+  fi
+  _hc_clean="$(printf '%s' "$1" | tr -d '\001-\037\177')"
+  [ "$_hc_clean" != "$1" ]
+}
+
+validate_single_line() {
+  _vsl_name="$1"
+  _vsl_val="$2"
+  if has_crlf "$_vsl_val"; then
+    die "$_vsl_name must not contain newline or carriage return characters."
+  fi
+}
+
+read_secret_file() {
+  _rsf_flag="$1"
+  _rsf_path="$2"
+  [ -n "$_rsf_path" ] || die "$_rsf_flag requires a file path"
+  if [ "$_rsf_path" = "-" ]; then
+    _rsf_raw="$(cat; printf 'x')"
+  else
+    [ -f "$_rsf_path" ] && [ -r "$_rsf_path" ] || die "$_rsf_flag: unreadable file '$_rsf_path'"
+    _rsf_raw="$(cat "$_rsf_path"; printf 'x')"
+  fi
+  _rsf_raw="${_rsf_raw%x}"
+  # Strip a single trailing LF or CRLF
+  _rsf_raw="${_rsf_raw%"$NL"}"
+  _rsf_raw="${_rsf_raw%"$CR"}"
+  if has_crlf "$_rsf_raw"; then
+    die "$_rsf_flag: secret value must be a single line without embedded newlines."
+  fi
+  _SECRET_VALUE="$_rsf_raw"
+}
+
 usage() {
   cat <<'EOF'
 OarChat One-Line Self-Hosting Installer (AGPLv3 · $0 Forever)
@@ -74,47 +126,56 @@ Usage:
   sh install.sh [OPTIONS]
 
 Options:
-  --dir <path>              Target install directory (default: /opt/oarchat if root, else ./oarchat)
-  --mode <caddy|tunnel|local>
-                            Exposure mode:
-                              caddy  = Automatic Let's Encrypt HTTPS via Caddy (ports 80/443)
-                              tunnel = Cloudflare Tunnel via cloudflared (zero open inbound ports)
-                              local  = 2-container stack on 127.0.0.1:8091 (existing proxy or eval)
-  --domain <host>           Public domain without scheme (e.g. chat.example.com)
-  --tunnel-token <token>    Cloudflare Tunnel token (required for --mode tunnel)
-  --resend-key <key>        Optional Resend API key for transactional email
-  --mail-from <addr>        Optional sender header (e.g. "OarChat <noreply@example.com>")
-  --admin-email <email>     Optional initial Ops Console owner email to bootstrap
-  --admin-password <pass>   Optional initial Ops Console owner password (min 12 chars)
-  --branch <name>           Git branch to clone (default: main)
-  --image <ref>             Prebuilt container image to pull (default: ghcr.io/oarchat/oarchat:latest)
-  --build-from-source       Build backend/Dockerfile locally instead of pulling the prebuilt GHCR image
-  --skip-clone              Use existing repository inside --dir without git clone/pull
-  --non-interactive         Fail instead of prompting if required values are missing
-  --dry-run                 Generate .env / Caddyfile / override compose & validate config without starting containers
-  -h, --help                Show this help message
+  --dir <path>                    Target install directory (default: /opt/oarchat if root, else ./oarchat)
+  --mode <caddy|tunnel|local>     Exposure mode:
+                                    caddy  = Automatic Let's Encrypt HTTPS via Caddy (ports 80/443)
+                                    tunnel = Cloudflare Tunnel via cloudflared (zero open inbound ports)
+                                    local  = 2-container stack on 127.0.0.1:8091 (existing proxy or eval)
+  --domain <host>                 Public domain without scheme (e.g. chat.example.com)
+  --tunnel-token-file <path>      Read Cloudflare Tunnel token from a private file or '-' for stdin
+                                  (or set OARCHAT_TUNNEL_TOKEN env var / use interactive masked prompt)
+  --resend-key-file <path>        Read optional Resend API key from a private file or '-' for stdin
+                                  (or set OARCHAT_RESEND_API_KEY env var / use interactive masked prompt)
+  --mail-from <addr>              Optional sender header (e.g. "OarChat <noreply@example.com>")
+  --admin-email <email>           Optional initial Ops Console owner email to bootstrap
+  --admin-password-file <path>    Read initial Ops Console owner password (min 12 chars) from a private
+                                  file or '-' for stdin (or set OARCHAT_ADMIN_PASSWORD env var)
+  --admin-name <name>             Optional initial Ops Console owner display name
+  --branch <name>                 Git branch to clone (default: main)
+  --image <ref>                   Prebuilt container image to pull (default: ghcr.io/oarchat/oarchat:latest)
+  --build-from-source             Build backend/Dockerfile locally instead of pulling the prebuilt GHCR image
+  --skip-clone                    Use existing repository inside --dir without git clone/pull
+  --non-interactive               Fail instead of prompting if required values are missing
+  --dry-run                       Generate .env / Caddyfile / override compose & validate config without starting containers
+  -h, --help                      Show this help message
 EOF
 }
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --dir)              [ $# -ge 2 ] || die "--dir requires a value"; INSTALL_DIR="$2"; shift 2 ;;
-    --mode)             [ $# -ge 2 ] || die "--mode requires a value"; MODE="$2"; shift 2 ;;
-    --domain)           [ $# -ge 2 ] || die "--domain requires a value"; DOMAIN="$2"; shift 2 ;;
-    --tunnel-token)     [ $# -ge 2 ] || die "--tunnel-token requires a value"; TUNNEL_TOKEN="$2"; shift 2 ;;
-    --resend-key)       [ $# -ge 2 ] || die "--resend-key requires a value"; RESEND_KEY="$2"; shift 2 ;;
-    --mail-from)        [ $# -ge 2 ] || die "--mail-from requires a value"; MAIL_FROM="$2"; shift 2 ;;
-    --admin-email)      [ $# -ge 2 ] || die "--admin-email requires a value"; ADMIN_EMAIL="$2"; shift 2 ;;
-    --admin-password)   [ $# -ge 2 ] || die "--admin-password requires a value"; ADMIN_PASSWORD="$2"; shift 2 ;;
-    --admin-name)       [ $# -ge 2 ] || die "--admin-name requires a value"; ADMIN_NAME="$2"; shift 2 ;;
-    --branch)           [ $# -ge 2 ] || die "--branch requires a value"; REPO_BRANCH="$2"; shift 2 ;;
-    --image)            [ $# -ge 2 ] || die "--image requires a value"; OARCHAT_IMAGE="$2"; OARCHAT_IMAGE_EXPLICIT=1; shift 2 ;;
-    --build-from-source) BUILD_FROM_SOURCE=1; shift ;;
-    --skip-clone)       SKIP_CLONE=1; shift ;;
-    --non-interactive)  NON_INTERACTIVE=1; shift ;;
-    --dry-run)          DRY_RUN=1; shift ;;
-    -h|--help)          usage; exit 0 ;;
-    *)                  die "Unknown option: $1 (run with --help for usage)" ;;
+    --dir)                 [ $# -ge 2 ] || die "--dir requires a value"; INSTALL_DIR="$2"; shift 2 ;;
+    --mode)                [ $# -ge 2 ] || die "--mode requires a value"; MODE="$2"; shift 2 ;;
+    --domain)              [ $# -ge 2 ] || die "--domain requires a value"; DOMAIN="$2"; shift 2 ;;
+    --tunnel-token|--tunnel-token=*)
+                           die "--tunnel-token is not accepted on the command line (argv leaks secrets to ps / /proc). Use --tunnel-token-file <path>, the OARCHAT_TUNNEL_TOKEN environment variable, or the interactive masked prompt." ;;
+    --tunnel-token-file)   [ $# -ge 2 ] || die "--tunnel-token-file requires a path"; read_secret_file --tunnel-token-file "$2"; TUNNEL_TOKEN="$_SECRET_VALUE"; shift 2 ;;
+    --resend-key|--resend-key=*)
+                           die "--resend-key is not accepted on the command line (argv leaks secrets to ps / /proc). Use --resend-key-file <path>, the OARCHAT_RESEND_API_KEY environment variable, or the interactive masked prompt." ;;
+    --resend-key-file)     [ $# -ge 2 ] || die "--resend-key-file requires a path"; read_secret_file --resend-key-file "$2"; RESEND_KEY="$_SECRET_VALUE"; shift 2 ;;
+    --mail-from)           [ $# -ge 2 ] || die "--mail-from requires a value"; MAIL_FROM="$2"; shift 2 ;;
+    --admin-email)         [ $# -ge 2 ] || die "--admin-email requires a value"; ADMIN_EMAIL="$2"; shift 2 ;;
+    --admin-password|--admin-password=*)
+                           die "--admin-password is not accepted on the command line (argv leaks secrets to ps / /proc). Use --admin-password-file <path> or the OARCHAT_ADMIN_PASSWORD environment variable." ;;
+    --admin-password-file) [ $# -ge 2 ] || die "--admin-password-file requires a path"; read_secret_file --admin-password-file "$2"; ADMIN_PASSWORD="$_SECRET_VALUE"; shift 2 ;;
+    --admin-name)          [ $# -ge 2 ] || die "--admin-name requires a value"; ADMIN_NAME="$2"; shift 2 ;;
+    --branch)              [ $# -ge 2 ] || die "--branch requires a value"; REPO_BRANCH="$2"; shift 2 ;;
+    --image)               [ $# -ge 2 ] || die "--image requires a value"; OARCHAT_IMAGE="$2"; OARCHAT_IMAGE_EXPLICIT=1; shift 2 ;;
+    --build-from-source)   BUILD_FROM_SOURCE=1; shift ;;
+    --skip-clone)          SKIP_CLONE=1; shift ;;
+    --non-interactive)     NON_INTERACTIVE=1; shift ;;
+    --dry-run)             DRY_RUN=1; shift ;;
+    -h|--help)             usage; exit 0 ;;
+    *)                     die "Unknown option: $1 (run with --help for usage)" ;;
   esac
 done
 
@@ -155,9 +216,14 @@ prompt_secret() {
   fi
   printf '%s: ' "$_ps_msg" >/dev/tty
   if has_cmd stty; then
+    _ps_old_stty="$(stty -g </dev/tty 2>/dev/null || true)"
     stty -echo </dev/tty 2>/dev/null || true
     IFS= read -r _ps_ans </dev/tty || _ps_ans=""
-    stty echo </dev/tty 2>/dev/null || true
+    if [ -n "$_ps_old_stty" ]; then
+      stty "$_ps_old_stty" </dev/tty 2>/dev/null || stty echo </dev/tty 2>/dev/null || true
+    else
+      stty echo </dev/tty 2>/dev/null || true
+    fi
     printf '\n' >/dev/tty
   else
     IFS= read -r _ps_ans </dev/tty || _ps_ans=""
@@ -186,7 +252,10 @@ strip_scheme() {
 
 validate_domain() {
   _d="$1"
-  # Reject empty values, whitespace/newlines, Caddy/env metacharacters, and invalid labels
+  # Reject empty values, CR/LF, whitespace, Caddy/env metacharacters, and invalid labels
+  if has_crlf "$_d"; then
+    return 1
+  fi
   case "$_d" in
     ""|.*|*.|*..*|-*|*-|*.-*|*-.*)
       return 1
@@ -202,14 +271,149 @@ validate_domain() {
       ;;
   esac
   case "$_d" in
-    *.*) return 0 ;;
-    *)   return 1 ;;
+    *.*)
+      [ "${#_d}" -le 253 ] || return 1
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
   esac
+}
+
+validate_ipv4() {
+  _ip="$1"
+  if has_crlf "$_ip"; then
+    return 1
+  fi
+  case "$_ip" in
+    *[!0-9.]*|""|.*|*.|*..*) return 1 ;;
+  esac
+  _old_ifs="$IFS"
+  IFS='.'
+  # shellcheck disable=SC2086
+  set -- $_ip
+  IFS="$_old_ifs"
+  [ $# -eq 4 ] || return 1
+  for _oct in "$1" "$2" "$3" "$4"; do
+    [ -n "$_oct" ] || return 1
+    [ "${#_oct}" -le 3 ] || return 1
+    case "$_oct" in
+      0?*) return 1 ;;
+    esac
+    [ "$_oct" -ge 0 ] && [ "$_oct" -le 255 ] || return 1
+  done
+  return 0
+}
+
+validate_ipv4_cidr() {
+  _cidr="$1"
+  if has_crlf "$_cidr"; then
+    return 1
+  fi
+  case "$_cidr" in
+    */*/*) return 1 ;;
+    */*) ;;
+    *) return 1 ;;
+  esac
+  _c_ip="${_cidr%/*}"
+  _c_pfx="${_cidr#*/}"
+  validate_ipv4 "$_c_ip" || return 1
+  case "$_c_pfx" in
+    ""|*[!0-9]*|0?*) return 1 ;;
+  esac
+  [ "$_c_pfx" -ge 0 ] && [ "$_c_pfx" -le 32 ] || return 1
+  return 0
+}
+
+ipv4_to_hilo() {
+  # Splits a validated IPv4 address into two 16-bit integers (_IPV4_HI, _IPV4_LO)
+  # so subnet arithmetic never overflows 32-bit POSIX shells.
+  _old_ifs="$IFS"
+  IFS='.'
+  # shellcheck disable=SC2086
+  set -- $1
+  IFS="$_old_ifs"
+  _IPV4_HI=$(( ($1 * 256) + $2 ))
+  _IPV4_LO=$(( ($3 * 256) + $4 ))
+}
+
+hilo_to_ipv4() {
+  printf '%d.%d.%d.%d' $(( $1 >> 8 )) $(( $1 & 255 )) $(( $2 >> 8 )) $(( $2 & 255 ))
+}
+
+resolve_proxy_network_ips() {
+  validate_ipv4_cidr "$PROXY_SUBNET" || die "Invalid OARCHAT_PROXY_SUBNET: '$PROXY_SUBNET'"
+  _net_ip="${PROXY_SUBNET%/*}"
+  _net_pfx="${PROXY_SUBNET#*/}"
+  if [ "$_net_pfx" -lt 1 ] || [ "$_net_pfx" -gt 29 ]; then
+    die "OARCHAT_PROXY_SUBNET prefix must be between /1 and /29 to fit gateway, proxy, and backend IPs (got '$PROXY_SUBNET')."
+  fi
+
+  if [ "$_net_pfx" -le 16 ]; then
+    _hi_inv=$(( (1 << (16 - _net_pfx)) - 1 ))
+    _hi_mask=$(( 65535 - _hi_inv ))
+    _lo_inv=65535
+    _lo_mask=0
+  else
+    _hi_inv=0
+    _hi_mask=65535
+    _lo_inv=$(( (1 << (32 - _net_pfx)) - 1 ))
+    _lo_mask=$(( 65535 - _lo_inv ))
+  fi
+
+  ipv4_to_hilo "$_net_ip"
+  _sub_hi=$(( _IPV4_HI & _hi_mask ))
+  _sub_lo=$(( _IPV4_LO & _lo_mask ))
+  if [ "$_IPV4_HI" -ne "$_sub_hi" ] || [ "$_IPV4_LO" -ne "$_sub_lo" ]; then
+    die "OARCHAT_PROXY_SUBNET must use a canonical network address (expected '$(hilo_to_ipv4 "$_sub_hi" "$_sub_lo")/$_net_pfx', got '$PROXY_SUBNET')."
+  fi
+
+  _bcast_hi=$(( _sub_hi | _hi_inv ))
+  _bcast_lo=$(( _sub_lo | _lo_inv ))
+  PROXY_GATEWAY="$(hilo_to_ipv4 "$_sub_hi" $(( _sub_lo + 1 )))"
+  _host2_ip="$(hilo_to_ipv4 "$_sub_hi" $(( _sub_lo + 2 )))"
+  _host3_ip="$(hilo_to_ipv4 "$_sub_hi" $(( _sub_lo + 3 )))"
+
+  if [ -z "$PROXY_IP" ]; then
+    PROXY_IP="$_host2_ip"
+  fi
+  validate_ipv4 "$PROXY_IP" || die "Invalid OARCHAT_PROXY_IP: '$PROXY_IP'"
+  ipv4_to_hilo "$PROXY_IP"
+  if [ $(( _IPV4_HI & _hi_mask )) -ne "$_sub_hi" ] || [ $(( _IPV4_LO & _lo_mask )) -ne "$_sub_lo" ]; then
+    die "OARCHAT_PROXY_IP ('$PROXY_IP') is outside OARCHAT_PROXY_SUBNET ('$PROXY_SUBNET')."
+  fi
+  if { [ "$_IPV4_HI" -eq "$_sub_hi" ] && [ "$_IPV4_LO" -eq "$_sub_lo" ]; } \
+    || { [ "$_IPV4_HI" -eq "$_bcast_hi" ] && [ "$_IPV4_LO" -eq "$_bcast_lo" ]; } \
+    || [ "$PROXY_IP" = "$PROXY_GATEWAY" ]; then
+    die "OARCHAT_PROXY_IP ('$PROXY_IP') must be a usable host IP distinct from network, broadcast, and gateway ('$PROXY_GATEWAY')."
+  fi
+
+  if [ -z "$BACKEND_PROXY_IP" ]; then
+    if [ "$PROXY_IP" != "$_host2_ip" ]; then
+      BACKEND_PROXY_IP="$_host2_ip"
+    else
+      BACKEND_PROXY_IP="$_host3_ip"
+    fi
+  fi
+  validate_ipv4 "$BACKEND_PROXY_IP" || die "Invalid OARCHAT_BACKEND_PROXY_IP: '$BACKEND_PROXY_IP'"
+  ipv4_to_hilo "$BACKEND_PROXY_IP"
+  if [ $(( _IPV4_HI & _hi_mask )) -ne "$_sub_hi" ] || [ $(( _IPV4_LO & _lo_mask )) -ne "$_sub_lo" ]; then
+    die "OARCHAT_BACKEND_PROXY_IP ('$BACKEND_PROXY_IP') is outside OARCHAT_PROXY_SUBNET ('$PROXY_SUBNET')."
+  fi
+  if { [ "$_IPV4_HI" -eq "$_sub_hi" ] && [ "$_IPV4_LO" -eq "$_sub_lo" ]; } \
+    || { [ "$_IPV4_HI" -eq "$_bcast_hi" ] && [ "$_IPV4_LO" -eq "$_bcast_lo" ]; } \
+    || [ "$BACKEND_PROXY_IP" = "$PROXY_GATEWAY" ]; then
+    die "OARCHAT_BACKEND_PROXY_IP ('$BACKEND_PROXY_IP') must be a usable host IP distinct from network, broadcast, and gateway ('$PROXY_GATEWAY')."
+  fi
+  if [ "$BACKEND_PROXY_IP" = "$PROXY_IP" ]; then
+    die "OARCHAT_BACKEND_PROXY_IP ('$BACKEND_PROXY_IP') must be distinct from OARCHAT_PROXY_IP ('$PROXY_IP')."
+  fi
 }
 
 validate_image_ref() {
   _img="$1"
-  if [ -z "$_img" ]; then
+  if [ -z "$_img" ] || has_crlf "$_img"; then
     return 1
   fi
   if [ "$(printf '%s\n' "$_img" | wc -l | tr -d '[:space:]')" != "1" ]; then
@@ -242,8 +446,12 @@ read_existing_env() {
 }
 
 quote_env_val() {
-  # Escape backslashes and double quotes for safe .env double-quoted values
-  printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+  # Reject CR/LF and control characters to prevent .env line injection;
+  # escape backslashes and double quotes for safe .env double-quoted values.
+  if has_ctrl "$1"; then
+    die "Refusing to write control or newline characters (CR/LF) into .env."
+  fi
+  printf '%s' "$1" | tr -d '\r\n' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
 }
 
 # --- Banner & prerequisite check ---------------------------------------------
@@ -302,12 +510,16 @@ esac
 # --- Gather domain / tunnel token / optional mail ----------------------------
 
 if [ -n "$DOMAIN" ]; then
+  validate_single_line "DOMAIN" "$DOMAIN"
   DOMAIN="$(strip_scheme "$DOMAIN")"
+  validate_domain "$DOMAIN" || die "Invalid domain '$DOMAIN' (expected a valid hostname such as chat.example.com)."
 fi
 
 if [ "$MODE" = "caddy" ] || [ "$MODE" = "tunnel" ]; then
   if [ -z "$DOMAIN" ]; then
-    DOMAIN="$(strip_scheme "$(prompt_read "Public domain (e.g. chat.example.com)" "")")"
+    _raw_domain="$(prompt_read "Public domain (e.g. chat.example.com)" "")"
+    validate_single_line "DOMAIN" "$_raw_domain"
+    DOMAIN="$(strip_scheme "$_raw_domain")"
   fi
   validate_domain "$DOMAIN" || die "A valid public domain (e.g. chat.example.com) is required for --mode $MODE."
 fi
@@ -320,18 +532,20 @@ if [ "$MODE" = "tunnel" ]; then
     info "  2) Add a Public Hostname: https://$DOMAIN -> Service: http://omachat:8091"
     TUNNEL_TOKEN="$(prompt_secret "Cloudflare Tunnel token")"
   fi
-  [ -n "$TUNNEL_TOKEN" ] || die "--tunnel-token is required for --mode tunnel."
+  [ -n "$TUNNEL_TOKEN" ] || die "A Cloudflare Tunnel token is required for --mode tunnel (use --tunnel-token-file <path>, OARCHAT_TUNNEL_TOKEN, or interactive prompt)."
 fi
 
 if [ "$MODE" = "local" ] && [ -z "$DOMAIN" ] && can_prompt; then
-  DOMAIN="$(strip_scheme "$(prompt_read "Public HTTPS domain if behind an existing reverse proxy (leave blank for local http://127.0.0.1:8091)" "")")"
-  if [ -n "$DOMAIN" ]; then
+  _raw_domain="$(prompt_read "Public HTTPS domain if behind an existing reverse proxy (leave blank for local http://127.0.0.1:8091)" "")"
+  if [ -n "$_raw_domain" ]; then
+    validate_single_line "DOMAIN" "$_raw_domain"
+    DOMAIN="$(strip_scheme "$_raw_domain")"
     validate_domain "$DOMAIN" || die "Invalid domain: $DOMAIN"
   fi
 fi
 
 if [ -z "$RESEND_KEY" ] && can_prompt && [ "$MODE" != "local" ]; then
-  RESEND_KEY="$(prompt_read "Optional Resend API key for email verification/Magic Links (press Enter to configure later in Ops Console)" "")"
+  RESEND_KEY="$(prompt_secret "Optional Resend API key for email verification/Magic Links (press Enter to configure later in Ops Console)")"
   if [ -n "$RESEND_KEY" ] && [ -z "$MAIL_FROM" ]; then
     MAIL_FROM="$(prompt_read "Sender address (MAIL_FROM)" "OarChat <noreply@$DOMAIN>")"
   fi
@@ -391,7 +605,7 @@ if [ -n "$RESEND_KEY" ] && [ -z "$MAIL_FROM" ]; then
   if [ -n "$DOMAIN" ]; then
     MAIL_FROM="OarChat <noreply@$DOMAIN>"
   else
-    die "--mail-from is required when --resend-key is configured without --domain (e.g. --mail-from 'OarChat <noreply@example.com>')."
+    die "--mail-from is required when a Resend API key is configured without --domain (e.g. --mail-from 'OarChat <noreply@example.com>')."
   fi
 fi
 
@@ -402,6 +616,7 @@ else
 fi
 
 if [ -n "$DOMAIN" ]; then
+  validate_domain "$DOMAIN" || die "Invalid domain '$DOMAIN'."
   APP_ENV="production"
   APP_BASE_URL="https://$DOMAIN"
 else
@@ -410,16 +625,70 @@ else
 fi
 
 if [ "$MODE" = "caddy" ] || [ "$MODE" = "tunnel" ]; then
+  resolve_proxy_network_ips
   TRUST_PROXY_HEADERS="true"
-  # Docker bridge / internal container network CIDRs (Caddy or cloudflared sidecar -> omachat:8091)
-  TRUSTED_PROXY_CIDRS="172.16.0.0/12,10.0.0.0/8,192.168.0.0/16,127.0.0.1/32"
+  # Trust ONLY the single pinned /32 IP of the Caddy or cloudflared sidecar container on the
+  # dedicated oarchat-proxy Docker network (port 8091 is not published to the host in proxy modes).
+  TRUSTED_PROXY_CIDRS="${PROXY_IP}/32"
 else
   TRUST_PROXY_HEADERS="false"
   TRUSTED_PROXY_CIDRS=""
 fi
 
+# Strictly validate every value destined for .env to block CR/LF or control-char injection
+for _env_check in \
+  "APP_ENV:$APP_ENV" \
+  "OARCHAT_IMAGE:$OARCHAT_IMAGE" \
+  "POSTGRES_PASSWORD:$POSTGRES_PASSWORD" \
+  "JWT_SECRET:$JWT_SECRET" \
+  "APP_BASE_URL:$APP_BASE_URL" \
+  "TRUST_PROXY_HEADERS:$TRUST_PROXY_HEADERS" \
+  "TRUSTED_PROXY_CIDRS:$TRUSTED_PROXY_CIDRS" \
+  "RESEND_API_KEY:$RESEND_KEY" \
+  "MAIL_FROM:$MAIL_FROM" \
+  "CLOUDFLARE_TUNNEL_TOKEN:$TUNNEL_TOKEN" \
+  "ADMIN_EMAIL:$ADMIN_EMAIL" \
+  "ADMIN_NAME:$ADMIN_NAME" \
+  "ADMIN_PASSWORD:$ADMIN_PASSWORD"
+do
+  _chk_name="${_env_check%%:*}"
+  _chk_val="${_env_check#*:}"
+  if has_ctrl "$_chk_val"; then
+    die "$_chk_name must not contain newline, carriage return, or control characters."
+  fi
+done
+
+case "$RESEND_KEY" in
+  *[[:space:]]*) die "RESEND_API_KEY must not contain whitespace." ;;
+esac
+case "$TUNNEL_TOKEN" in
+  *[[:space:]]*) die "CLOUDFLARE_TUNNEL_TOKEN must not contain whitespace." ;;
+esac
+
+QUOTED_MAIL_FROM="$(quote_env_val "$MAIL_FROM")" || exit 1
+
+_old_umask="$(umask)"
 umask 077
-cat > "$ENV_FILE" <<EOF
+ENV_TMP=""
+cleanup_env_tmp() {
+  if [ -n "${ENV_TMP:-}" ] && [ -f "$ENV_TMP" ]; then
+    rm -f "$ENV_TMP"
+  fi
+}
+trap cleanup_env_tmp EXIT
+trap 'cleanup_env_tmp; exit 129' HUP
+trap 'cleanup_env_tmp; exit 130' INT
+trap 'cleanup_env_tmp; exit 143' TERM
+if has_cmd mktemp; then
+  ENV_TMP="$(mktemp "$INSTALL_DIR/.env.tmp.XXXXXX")"
+else
+  ENV_TMP="$INSTALL_DIR/.env.tmp.$$"
+  rm -f "$ENV_TMP"
+  (set -C; : > "$ENV_TMP")
+fi
+chmod 600 "$ENV_TMP"
+
+cat > "$ENV_TMP" <<EOF
 # Generated by OarChat install.sh (AGPLv3 Self-Hosted · \$0 Forever)
 # Keep this file private (chmod 600). Back up POSTGRES_PASSWORD and JWT_SECRET safely.
 
@@ -444,15 +713,19 @@ TRUSTED_PROXY_CIDRS=$TRUSTED_PROXY_CIDRS
 
 STORAGE_BACKEND=local
 RESEND_API_KEY=$RESEND_KEY
-MAIL_FROM="$(quote_env_val "$MAIL_FROM")"
+MAIL_FROM="$QUOTED_MAIL_FROM"
 EOF
 
 if [ "$MODE" = "tunnel" ]; then
-  printf 'CLOUDFLARE_TUNNEL_TOKEN=%s\n' "$TUNNEL_TOKEN" >> "$ENV_FILE"
+  printf 'CLOUDFLARE_TUNNEL_TOKEN=%s\n' "$TUNNEL_TOKEN" >> "$ENV_TMP"
 fi
+chmod 600 "$ENV_TMP"
+mv -f "$ENV_TMP" "$ENV_FILE"
+ENV_TMP=""
+trap - EXIT HUP INT TERM
 chmod 600 "$ENV_FILE"
-umask 022
-ok "Wrote $ENV_FILE (mode 600)."
+umask "$_old_umask"
+ok "Wrote $ENV_FILE atomically (mode 600)."
 
 # --- Write mode-specific overlay (Caddy / Cloudflare Tunnel / clean local) ---
 
@@ -476,7 +749,15 @@ EOF
 
   cat > "$OVERRIDE_FILE" <<EOF
 # Generated by OarChat install.sh (--mode caddy)
+# Backend port 8091 is NOT published on the host; traffic enters solely through the pinned Caddy sidecar ($PROXY_IP).
 services:
+  omachat:
+    ports: !reset []
+    networks:
+      default: {}
+      oarchat-proxy:
+        ipv4_address: $BACKEND_PROXY_IP
+
   caddy:
     image: $CADDY_IMAGE
     restart: unless-stopped
@@ -490,19 +771,38 @@ services:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - oarchat-caddy-data:/data
       - oarchat-caddy-config:/config
+    networks:
+      oarchat-proxy:
+        ipv4_address: $PROXY_IP
+
+networks:
+  oarchat-proxy:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: $PROXY_SUBNET
+          gateway: $PROXY_GATEWAY
 
 volumes:
   oarchat-caddy-data:
   oarchat-caddy-config:
 EOF
-  ok "Configured Caddy automatic HTTPS ($CADDY_FILE + $OVERRIDE_FILE)."
+  ok "Configured Caddy automatic HTTPS ($CADDY_FILE + $OVERRIDE_FILE, pinned proxy IP $PROXY_IP/32, backend IP $BACKEND_PROXY_IP)."
 
 elif [ "$MODE" = "tunnel" ]; then
   rm -f "$CADDY_FILE"
   cat > "$OVERRIDE_FILE" <<EOF
 # Generated by OarChat install.sh (--mode tunnel)
-# Zero open inbound ports — point Cloudflare Tunnel Public Hostname to http://omachat:8091
+# Zero open inbound ports — backend port 8091 is NOT published on the host; traffic enters solely
+# through the pinned cloudflared sidecar ($PROXY_IP) targeting http://omachat:8091.
 services:
+  omachat:
+    ports: !reset []
+    networks:
+      default: {}
+      oarchat-proxy:
+        ipv4_address: $BACKEND_PROXY_IP
+
   cloudflared:
     image: $CLOUDFLARED_IMAGE
     restart: unless-stopped
@@ -511,8 +811,19 @@ services:
     environment:
       TUNNEL_TOKEN: \${CLOUDFLARE_TUNNEL_TOKEN}
     command: tunnel --no-autoupdate run
+    networks:
+      oarchat-proxy:
+        ipv4_address: $PROXY_IP
+
+networks:
+  oarchat-proxy:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: $PROXY_SUBNET
+          gateway: $PROXY_GATEWAY
 EOF
-  ok "Configured Cloudflare Tunnel sidecar ($OVERRIDE_FILE — zero open inbound ports)."
+  ok "Configured Cloudflare Tunnel sidecar ($OVERRIDE_FILE — zero open inbound ports, pinned proxy IP $PROXY_IP/32, backend IP $BACKEND_PROXY_IP)."
 
 else
   rm -f "$OVERRIDE_FILE" "$CADDY_FILE"
@@ -567,11 +878,15 @@ fi
 
 if [ -n "$ADMIN_EMAIL" ] && [ -n "$ADMIN_PASSWORD" ]; then
   info "Bootstrapping initial Ops Console owner ($ADMIN_EMAIL)..."
-  docker compose exec -T omachat oarchat-server --create-admin \
-    --email "$ADMIN_EMAIL" \
-    --password "$ADMIN_PASSWORD" \
-    --name "$ADMIN_NAME" \
-    --role owner && ok "Created Ops Console owner: $ADMIN_EMAIL" || warn "Admin bootstrap returned non-zero (account may already exist)."
+  if ADMIN_BOOTSTRAP_PASSWORD="$ADMIN_PASSWORD" \
+    docker compose exec -T -e ADMIN_BOOTSTRAP_PASSWORD omachat oarchat-server --create-admin \
+      --email "$ADMIN_EMAIL" \
+      --name "$ADMIN_NAME" \
+      --role owner; then
+    ok "Created Ops Console owner: $ADMIN_EMAIL"
+  else
+    warn "Admin bootstrap returned non-zero (account may already exist)."
+  fi
 fi
 
 # --- Final summary -----------------------------------------------------------
@@ -582,7 +897,11 @@ printf '%s====================================================================%s
 printf '  Workspace URL : %s%s%s\n' "$C_BOLD" "$APP_BASE_URL" "$C_RESET"
 printf '  Install Dir   : %s\n' "$INSTALL_DIR"
 printf '  Exposure Mode : %s\n' "$MODE"
-printf '  Health Check  : http://127.0.0.1:8091/healthz\n'
+if [ "$MODE" = "local" ]; then
+  printf '  Health Check  : http://127.0.0.1:8091/healthz\n'
+else
+  printf '  Health Check  : docker compose exec -T omachat curl -fsS http://127.0.0.1:8091/healthz\n'
+fi
 printf '  Ops Console   : Container loopback 127.0.0.1:9091 (Zero-Peek isolated; publish via OARCHAT_ADMIN_BIND=0.0.0.0:9091 + ADMIN_ALLOWED_CIDRS or tunnel into container)\n'
 printf '  Push Relay    : 1,500/mo free official ID-Only mobile push enabled by default (optional $9/mo 500k/mo pack)\n'
 printf '  R2 / S3 Tip   : Set ALLOWED_STORAGE_ENDPOINT_HOSTS in .env before configuring R2/S3 in Ops Console\n\n'
@@ -595,8 +914,10 @@ fi
 
 if [ -z "$ADMIN_EMAIL" ]; then
   printf '%sNext step — create your first Zero-Peek Ops Console owner:%s\n' "$C_BOLD" "$C_RESET"
-  printf '  cd %s && docker compose exec omachat oarchat-server --create-admin \\\n' "$INSTALL_DIR"
-  printf '    --email ops@%s --password "<strong-password>" --name "Official Owner" --role owner\n\n' "${DOMAIN:-example.com}"
+  printf '  cd %s && stty -echo && printf "Admin password: " && IFS= read -r ADMIN_BOOTSTRAP_PASSWORD && stty echo && echo && \\\n' "$INSTALL_DIR"
+  printf '    ADMIN_BOOTSTRAP_PASSWORD="$ADMIN_BOOTSTRAP_PASSWORD" \\\n'
+  printf '    docker compose exec -e ADMIN_BOOTSTRAP_PASSWORD omachat oarchat-server --create-admin \\\n'
+  printf '    --email ops@%s --name "Official Owner" --role owner\n\n' "${DOMAIN:-example.com}"
 fi
 
 printf '%sUseful commands:%s\n' "$C_BOLD" "$C_RESET"

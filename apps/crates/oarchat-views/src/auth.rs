@@ -729,10 +729,11 @@ fn oauth_auth_shell(ctx: AuthCtx, step1: bool, form: View) -> View {
 
     let sso_btn = view().w_full().child(dynamic(move || {
         let sso_disc = st.sso_discover_result.get();
+        let api_base = st.api_base_url.get();
         if let Some(ref disc) = sso_disc
             && disc.sso_enabled
             && let Some(ref auth_url) = disc.authorize_url
-            && is_safe_sso_launch_url(auth_url)
+            && is_allowed_sso_launch_url(auth_url, &api_base)
         {
             let proto_lbl = disc
                 .protocol
@@ -747,7 +748,8 @@ fn oauth_auth_shell(ctx: AuthCtx, step1: bool, form: View) -> View {
                 ctx.vp,
                 move || {
                     let u = u_open.clone();
-                    if !is_safe_sso_launch_url(&u) {
+                    let base = st.api_base_url.get_untracked();
+                    if !is_allowed_sso_launch_url(&u, &base) {
                         return;
                     }
                     crate::live_api_ext::start_enterprise_sso_login(st, u);
@@ -1380,28 +1382,35 @@ pub fn auth_screen(store: ClientStore) -> View {
     }
 }
 
-fn is_safe_sso_launch_url(raw: &str) -> bool {
+pub(crate) fn is_safe_sso_launch_url(raw: &str) -> bool {
     let u = raw.trim();
-    if u.is_empty() || u.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    if u.is_empty() || !oarchat_markdown::is_safe_link_url(u) {
         return false;
     }
-    if let Some(rest) = u.strip_prefix("https://") {
-        return !rest.is_empty() && !rest.starts_with('/');
+    let Some((scheme, host, _port)) = crate::live_api_ext::parse_scheme_host_port(u) else {
+        return false;
+    };
+    match scheme.as_str() {
+        "https" => {
+            host == "127.0.0.1"
+                || host == "localhost"
+                || !crate::live_api_ext::is_private_or_loopback_host(&host)
+        }
+        "http" => host == "127.0.0.1" || host == "localhost",
+        _ => false,
     }
-    if let Some(rest) = u.strip_prefix("http://") {
-        return rest == "127.0.0.1"
-            || rest.starts_with("127.0.0.1:")
-            || rest.starts_with("127.0.0.1/")
-            || rest == "localhost"
-            || rest.starts_with("localhost:")
-            || rest.starts_with("localhost/");
-    }
-    false
+}
+
+pub(crate) fn is_allowed_sso_launch_url(raw: &str, api_base_url: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && (is_safe_sso_launch_url(trimmed)
+            || crate::live_api_ext::is_allowed_external_url(trimmed, api_base_url))
 }
 
 #[cfg(test)]
 mod sso_url_tests {
-    use super::is_safe_sso_launch_url;
+    use super::{is_allowed_sso_launch_url, is_safe_sso_launch_url};
 
     #[test]
     fn allows_https_and_dev_loopback_and_rejects_unsafe_schemes() {
@@ -1410,11 +1419,55 @@ mod sso_url_tests {
         ));
         assert!(is_safe_sso_launch_url("http://127.0.0.1:8080/v1/auth/sso"));
         assert!(is_safe_sso_launch_url("http://localhost:3000/v1/auth/sso"));
+        assert!(is_safe_sso_launch_url("https://127.0.0.1:8443/v1/auth/sso"));
+        assert!(is_safe_sso_launch_url("https://localhost:8443/v1/auth/sso"));
         assert!(!is_safe_sso_launch_url("javascript:alert(1)"));
         assert!(!is_safe_sso_launch_url("file:///etc/passwd"));
         assert!(!is_safe_sso_launch_url("http://evil.example.com/sso"));
         assert!(!is_safe_sso_launch_url("http://localhost.evil.com/sso"));
+        // F-0a510c2c0d: reject URL userinfo spoofing loopback prefix and private/non-canonical hosts
+        assert!(!is_safe_sso_launch_url(
+            "http://127.0.0.1:8080@evil.example/sso"
+        ));
+        assert!(!is_safe_sso_launch_url(
+            "http://localhost:3000@evil.example/sso"
+        ));
+        assert!(!is_safe_sso_launch_url(
+            "https://user:pass@chat.acme.eu/sso"
+        ));
+        assert!(!is_safe_sso_launch_url("https://0177.0.0.1/sso"));
+        assert!(!is_safe_sso_launch_url("https://169.254.169.254/sso"));
         assert!(!is_safe_sso_launch_url("https://"));
         assert!(!is_safe_sso_launch_url(""));
+
+        // Self-hosted private/LAN/.internal/.local origins are permitted ONLY when matching api_base_url.
+        assert!(is_allowed_sso_launch_url(
+            "https://chat.internal/v1/auth/sso/acme/oidc/login",
+            "https://chat.internal"
+        ));
+        assert!(is_allowed_sso_launch_url(
+            "https://192.168.10.25:8443/v1/auth/sso/acme/saml/login",
+            "https://192.168.10.25:8443"
+        ));
+        assert!(is_allowed_sso_launch_url(
+            "https://oarchat.local/v1/auth/sso/acme/oidc/login",
+            "https://oarchat.local"
+        ));
+        assert!(is_allowed_sso_launch_url(
+            "https://localhost:8443/v1/auth/sso/acme/oidc/login",
+            "https://api.oarchat.com"
+        ));
+        assert!(!is_allowed_sso_launch_url(
+            "https://chat.internal/v1/auth/sso/acme/oidc/login",
+            "https://api.oarchat.com"
+        ));
+        assert!(!is_allowed_sso_launch_url(
+            "https://192.168.10.25/v1/auth/sso/acme/saml/login",
+            "https://api.oarchat.com"
+        ));
+        assert!(!is_allowed_sso_launch_url(
+            "https://169.254.169.254/latest/meta-data/",
+            "https://chat.internal"
+        ));
     }
 }

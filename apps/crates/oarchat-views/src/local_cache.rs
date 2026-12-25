@@ -329,7 +329,7 @@ compact_items! {
 
 cfg_items! {
     native => {
-        use oarchat_core::{LocalStore, store::SqliteLocalStore};
+        use oarchat_core::{KEYCHAIN_UNSYNCED_REFRESH_PREF_KEY, LocalStore, store::SqliteLocalStore};
         use oarchat_protocol::models::ReactionDto;
         use std::collections::{BTreeMap, BTreeSet};
         use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -353,7 +353,6 @@ cfg_items! {
         const CACHE_OWNER_PREF_KEY: &str = "oarchat.cache_owner_user_id";
         const CACHE_ORIGIN_PREF_KEY: &str = "oarchat.cache_owner_origin";
         const LEGACY_OUTBOX_ADOPTED_KEY: &str = "oarchat.nsh_legacy_outbox_adopted_v1";
-        const KEYCHAIN_UNSYNCED_REFRESH_PREF_KEY: &str = "oarchat.cred_keychain_unsynced_v1";
         const MAX_SQLITE_MESSAGES_PER_CHANNEL: usize = 1000;
         fn persist_unsynced_cred_marker(dirty: bool) {
             UNSYNCED_CRED_WRITE_MEM.store(dirty, Ordering::SeqCst);
@@ -387,6 +386,7 @@ cfg_items! {
             owner: None,
             origin: None,
         });
+        #[derive(Default)]
         struct LocalDbIoState {
             last_gen: u64,
             last_wiped_gen: u64,
@@ -752,6 +752,10 @@ cfg_items! {
         fn is_channel_write_superseded(io: &LocalDbIoState, channel_id: Uuid, seq: u64) -> bool {
             io.channel_purge_seq.get(&channel_id).copied().unwrap_or(0) > seq
         }
+        fn is_channel_currently_purged(io: &LocalDbIoState, channel_id: Uuid) -> bool {
+            let p = io.channel_purge_seq.get(&channel_id).copied().unwrap_or(0);
+            p > 0 && p > io.channel_live_seq.get(&channel_id).copied().unwrap_or(0)
+        }
         fn is_channel_purge_superseded(io: &LocalDbIoState, channel_id: Uuid, seq: u64) -> bool {
             io.channel_live_seq.get(&channel_id).copied().unwrap_or(0) > seq
                 || io.channel_purge_seq.get(&channel_id).copied().unwrap_or(0) > seq
@@ -816,8 +820,115 @@ cfg_items! {
                 let pinned_key = format!("oarchat.pinned.{cid}");
                 let _ = db.set_preference(&pinned_key, "");
                 io.tracked_summary_pref_keys.remove(&pinned_key);
+                purge_channel_from_native_summary_prefs(io, db, cid);
             }
             true
+        }
+        /// Filters every persisted workspace summary preference (`oarchat.{threads,mentions,
+        /// saved,later,files}.<ws>`) in SQLite so a revoked/removed channel cannot leak via
+        /// workspace rail snapshots or cached file metadata (F-6c591bc095).
+        fn purge_channel_from_native_summary_prefs<S: LocalStore>(
+            io: &mut LocalDbIoState,
+            db: &S,
+            channel_id: Uuid,
+        ) {
+            let mut keys: BTreeSet<String> = io.tracked_summary_pref_keys.clone();
+            if let Ok(Some(raw_idx)) = db.get_preference(SUMMARY_CACHE_KEYS_PREF_KEY)
+                && let Ok(parsed) = serde_json::from_str::<Vec<String>>(&raw_idx)
+            {
+                for k in parsed {
+                    if is_clearable_summary_pref_key(&k) {
+                        keys.insert(k);
+                    }
+                }
+            }
+            for key in keys {
+                let Ok(Some(raw)) = db.get_preference(&key) else {
+                    continue;
+                };
+                if raw.trim().is_empty() {
+                    continue;
+                }
+                let updated: Option<String> = if key.starts_with("oarchat.threads.") {
+                    serde_json::from_str::<Vec<ThreadSummaryDto>>(&raw)
+                        .ok()
+                        .and_then(|mut list| {
+                            let before = list.len();
+                            list.retain(|d| d.parent.channel_id != channel_id);
+                            (list.len() != before).then(|| {
+                                if list.is_empty() {
+                                    String::new()
+                                } else {
+                                    serde_json::to_string(&list).unwrap_or_default()
+                                }
+                            })
+                        })
+                } else if key.starts_with("oarchat.mentions.") {
+                    serde_json::from_str::<Vec<MentionDto>>(&raw)
+                        .ok()
+                        .and_then(|mut list| {
+                            let before = list.len();
+                            list.retain(|d| d.message.channel_id != channel_id);
+                            (list.len() != before).then(|| {
+                                if list.is_empty() {
+                                    String::new()
+                                } else {
+                                    serde_json::to_string(&list).unwrap_or_default()
+                                }
+                            })
+                        })
+                } else if key.starts_with("oarchat.saved.") {
+                    serde_json::from_str::<Vec<SavedItemDto>>(&raw)
+                        .ok()
+                        .and_then(|mut list| {
+                            let before = list.len();
+                            list.retain(|d| d.message.channel_id != channel_id);
+                            (list.len() != before).then(|| {
+                                if list.is_empty() {
+                                    String::new()
+                                } else {
+                                    serde_json::to_string(&list).unwrap_or_default()
+                                }
+                            })
+                        })
+                } else if key.starts_with("oarchat.later.") {
+                    serde_json::from_str::<Vec<LaterItemDto>>(&raw)
+                        .ok()
+                        .and_then(|mut list| {
+                            let before = list.len();
+                            list.retain(|d| d.message.channel_id != channel_id);
+                            (list.len() != before).then(|| {
+                                if list.is_empty() {
+                                    String::new()
+                                } else {
+                                    serde_json::to_string(&list).unwrap_or_default()
+                                }
+                            })
+                        })
+                } else if key.starts_with("oarchat.files.") {
+                    serde_json::from_str::<Vec<FileDto>>(&raw)
+                        .ok()
+                        .and_then(|mut list| {
+                            let before = list.len();
+                            list.retain(|d| d.channel_id != Some(channel_id));
+                            (list.len() != before).then(|| {
+                                if list.is_empty() {
+                                    String::new()
+                                } else {
+                                    serde_json::to_string(&list).unwrap_or_default()
+                                }
+                            })
+                        })
+                } else {
+                    None
+                };
+                if let Some(next_json) = updated {
+                    let _ = db.set_preference(&key, &next_json);
+                    if next_json.is_empty() {
+                        io.tracked_summary_pref_keys.remove(&key);
+                    }
+                }
+            }
         }
         fn apply_native_workspace_purge<S: LocalStore>(
             io: &mut LocalDbIoState,
@@ -876,6 +987,7 @@ cfg_items! {
             let pinned_key = format!("oarchat.pinned.{channel_id}");
             let _ = db.set_preference(&pinned_key, "");
             io.tracked_summary_pref_keys.remove(&pinned_key);
+            purge_channel_from_native_summary_prefs(io, db, channel_id);
             db.purge_channel(channel_id).is_ok()
         }
         fn apply_native_channel_hide<S: LocalStore>(
@@ -1163,6 +1275,10 @@ cfg_items! {
             fn write_superseded(&self, channel_id: Uuid, seq: u64) -> bool {
                 self.channel_purge_seq.get(&channel_id).copied().unwrap_or(0) > seq
             }
+            fn is_channel_purged(&self, channel_id: Uuid) -> bool {
+                let p = self.channel_purge_seq.get(&channel_id).copied().unwrap_or(0);
+                p > 0 && p > self.channel_live_seq.get(&channel_id).copied().unwrap_or(0)
+            }
             fn insert_channel_messages(&mut self, channel_id: Uuid, items: Vec<ChatMessageItem>, seq: u64) {
                 if self.write_superseded(channel_id, seq) { return; }
                 self.mark_live(channel_id, seq);
@@ -1325,13 +1441,135 @@ cfg_items! {
                     list.retain(|m| m.seq > max_seq);
                 }
             }
-            fn purge_channel_entries(&mut self, channel_id: Uuid) {
-                self.channels.remove(&channel_id);
-                self.channel_dtos.remove(&channel_id);
+            fn purge_channel_entries(&mut self, channel_id: Uuid) -> WebChannelPurgeDelta {
+                let mut removed_thread_roots: HashSet<Uuid> = HashSet::new();
+                if let Some(msgs) = self.channels.remove(&channel_id) {
+                    for m in msgs {
+                        removed_thread_roots.insert(m.id);
+                    }
+                }
+                if let Some(dtos) = self.channel_dtos.remove(&channel_id) {
+                    for d in dtos {
+                        removed_thread_roots.insert(d.id);
+                    }
+                }
+                for (&root_id, replies) in &self.thread_replies {
+                    if replies.iter().any(|m| m.channel_id == channel_id) {
+                        removed_thread_roots.insert(root_id);
+                    }
+                }
+                let mut updated_threads = Vec::new();
+                let mut empty_threads = Vec::new();
+                for (&ws_id, list) in self.workspace_threads.iter_mut() {
+                    let before = list.len();
+                    for t in list.iter() {
+                        if t.parent.channel_id == channel_id {
+                            removed_thread_roots.insert(t.parent.id);
+                        }
+                    }
+                    list.retain(|t| t.parent.channel_id != channel_id);
+                    if list.len() != before {
+                        if list.is_empty() {
+                            empty_threads.push(ws_id);
+                            updated_threads.push((ws_id, None));
+                        } else {
+                            updated_threads.push((ws_id, Some(list.clone())));
+                        }
+                    }
+                }
+                for ws_id in empty_threads {
+                    self.workspace_threads.remove(&ws_id);
+                }
+                for root_id in &removed_thread_roots {
+                    self.thread_replies.remove(root_id);
+                }
+                self.thread_lru.retain(|id| !removed_thread_roots.contains(id));
+
+                let mut updated_mentions = Vec::new();
+                let mut empty_mentions = Vec::new();
+                for (&ws_id, list) in self.workspace_mentions.iter_mut() {
+                    let before = list.len();
+                    list.retain(|m| m.message.channel_id != channel_id);
+                    if list.len() != before {
+                        if list.is_empty() {
+                            empty_mentions.push(ws_id);
+                            updated_mentions.push((ws_id, None));
+                        } else {
+                            updated_mentions.push((ws_id, Some(list.clone())));
+                        }
+                    }
+                }
+                for ws_id in empty_mentions {
+                    self.workspace_mentions.remove(&ws_id);
+                }
+
+                let mut updated_saved = Vec::new();
+                let mut empty_saved = Vec::new();
+                for (&ws_id, list) in self.workspace_saved.iter_mut() {
+                    let before = list.len();
+                    list.retain(|s| s.message.channel_id != channel_id);
+                    if list.len() != before {
+                        if list.is_empty() {
+                            empty_saved.push(ws_id);
+                            updated_saved.push((ws_id, None));
+                        } else {
+                            updated_saved.push((ws_id, Some(list.clone())));
+                        }
+                    }
+                }
+                for ws_id in empty_saved {
+                    self.workspace_saved.remove(&ws_id);
+                }
+
+                let mut updated_later = Vec::new();
+                let mut empty_later = Vec::new();
+                for (&ws_id, list) in self.workspace_later.iter_mut() {
+                    let before = list.len();
+                    list.retain(|l| l.message.channel_id != channel_id);
+                    if list.len() != before {
+                        if list.is_empty() {
+                            empty_later.push(ws_id);
+                            updated_later.push((ws_id, None));
+                        } else {
+                            updated_later.push((ws_id, Some(list.clone())));
+                        }
+                    }
+                }
+                for ws_id in empty_later {
+                    self.workspace_later.remove(&ws_id);
+                }
+
+                let mut updated_files = Vec::new();
+                let mut empty_files = Vec::new();
+                for (&ws_id, list) in self.workspace_files.iter_mut() {
+                    let before = list.len();
+                    list.retain(|f| f.channel_id != Some(channel_id));
+                    if list.len() != before {
+                        if list.is_empty() {
+                            empty_files.push(ws_id);
+                            updated_files.push((ws_id, None));
+                        } else {
+                            updated_files.push((ws_id, Some(list.clone())));
+                        }
+                    }
+                }
+                for ws_id in empty_files {
+                    self.workspace_files.remove(&ws_id);
+                }
+
                 self.channel_pinned.remove(&channel_id);
                 self.channel_lru.retain(|&id| id != channel_id);
                 self.drafts.remove(&channel_id);
                 self.outbox.retain(|e| e.channel_id != channel_id);
+
+                WebChannelPurgeDelta {
+                    removed_thread_roots: removed_thread_roots.into_iter().collect(),
+                    updated_threads,
+                    updated_mentions,
+                    updated_saved,
+                    updated_later,
+                    updated_files,
+                }
             }
             fn hide_channel(
                 &mut self,
@@ -1382,14 +1620,14 @@ cfg_items! {
                 &mut self,
                 channel_id: Uuid,
                 seq: u64,
-            ) -> ChannelRemovalCacheUpdates {
+            ) -> (ChannelRemovalCacheUpdates, WebChannelPurgeDelta) {
                 if self.channel_live_seq.get(&channel_id).copied().unwrap_or(0) > seq
                     || self.channel_purge_seq.get(&channel_id).copied().unwrap_or(0) > seq
                 {
-                    return (Vec::new(), Vec::new());
+                    return ((Vec::new(), Vec::new()), WebChannelPurgeDelta::default());
                 }
                 self.channel_purge_seq.insert(channel_id, seq);
-                self.purge_channel_entries(channel_id);
+                let delta = self.purge_channel_entries(channel_id);
                 self.workspace_channels.retain(|_, list| {
                     list.retain(|ch| ch.id != channel_id);
                     !list.is_empty()
@@ -1425,7 +1663,7 @@ cfg_items! {
                         updated_cats.push((ws_id, cats.clone()));
                     }
                 }
-                (updated_ws_dtos, updated_cats)
+                ((updated_ws_dtos, updated_cats), delta)
             }
             fn matches_session(&self, uid: Option<Uuid>, origin: Option<&str>) -> bool {
                 let user_ok = self.owner_user_id.is_none() || self.owner_user_id == uid;
@@ -1436,6 +1674,15 @@ cfg_items! {
                 };
                 user_ok && origin_ok
             }
+        }
+        #[derive(Default)]
+        struct WebChannelPurgeDelta {
+            removed_thread_roots: Vec<Uuid>,
+            updated_threads: Vec<(Uuid, Option<Vec<ThreadSummaryDto>>)>,
+            updated_mentions: Vec<(Uuid, Option<Vec<MentionDto>>)>,
+            updated_saved: Vec<(Uuid, Option<Vec<SavedItemDto>>)>,
+            updated_later: Vec<(Uuid, Option<Vec<LaterItemDto>>)>,
+            updated_files: Vec<(Uuid, Option<Vec<FileDto>>)>,
         }
         #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
         struct WebIdbOwner {
@@ -1568,85 +1815,351 @@ cfg_items! {
                     let _ = db.create_object_store(WEB_IDB_STORE);
                 }
             });
+            struct OpenUpgradeGuard {
+                req: web_sys::IdbOpenDbRequest,
+                _cb: Closure<dyn FnMut(web_sys::Event)>,
+            }
+            impl Drop for OpenUpgradeGuard {
+                fn drop(&mut self) {
+                    self.req.set_onupgradeneeded(None);
+                }
+            }
             open_req.set_onupgradeneeded(Some(on_upgrade.as_ref().unchecked_ref()));
+            let _upgrade_guard = OpenUpgradeGuard {
+                req: open_req.clone(),
+                _cb: on_upgrade,
+            };
             let req_base: web_sys::IdbRequest = open_req.clone().unchecked_into();
             let res = idb_await_request(req_base).await;
-            open_req.set_onupgradeneeded(None);
-            drop(on_upgrade);
+            drop(_upgrade_guard);
             let db: web_sys::IdbDatabase = res?.dyn_into().ok()?;
             WEB_IDB_DB.with(|cell| *cell.borrow_mut() = Some(db.clone()));
             Some(db)
         }
 
-        async fn idb_get_str(key: &str) -> Option<String> {
+        async fn idb_await_tx(tx: web_sys::IdbTransaction) -> bool {
+            use std::cell::RefCell;
+            use std::future::Future;
+            use std::pin::Pin;
+            use std::rc::Rc;
+            use std::task::{Context, Poll, Waker};
+            use wasm_bindgen::JsCast as _;
+            use wasm_bindgen::closure::Closure;
+
+            type TxCbs = (
+                Closure<dyn FnMut(web_sys::Event)>,
+                Closure<dyn FnMut(web_sys::Event)>,
+                Closure<dyn FnMut(web_sys::Event)>,
+            );
+            struct TxState {
+                done: Option<bool>,
+                waker: Option<Waker>,
+                cbs: Option<TxCbs>,
+                tx: web_sys::IdbTransaction,
+            }
+            struct TxFut(Rc<RefCell<TxState>>);
+            impl Future for TxFut {
+                type Output = bool;
+                fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+                    let mut st = self.0.borrow_mut();
+                    if let Some(ok) = st.done.take() {
+                        st.tx.set_oncomplete(None);
+                        st.tx.set_onerror(None);
+                        st.tx.set_onabort(None);
+                        st.cbs = None;
+                        Poll::Ready(ok)
+                    } else {
+                        st.waker = Some(cx.waker().clone());
+                        Poll::Pending
+                    }
+                }
+            }
+            impl Drop for TxFut {
+                fn drop(&mut self) {
+                    let mut st = self.0.borrow_mut();
+                    st.tx.set_oncomplete(None);
+                    st.tx.set_onerror(None);
+                    st.tx.set_onabort(None);
+                    st.cbs = None;
+                }
+            }
+
+            let state = Rc::new(RefCell::new(TxState {
+                done: None,
+                waker: None,
+                cbs: None,
+                tx: tx.clone(),
+            }));
+            let finish = |st_rc: &Rc<RefCell<TxState>>, ok: bool| {
+                let mut st = st_rc.borrow_mut();
+                if st.done.is_none() {
+                    st.done = Some(ok);
+                    if let Some(w) = st.waker.take() {
+                        w.wake();
+                    }
+                }
+            };
+            let st_ok = Rc::clone(&state);
+            let on_complete = Closure::<dyn FnMut(web_sys::Event)>::new(move |_ev: web_sys::Event| {
+                finish(&st_ok, true);
+            });
+            let st_err = Rc::clone(&state);
+            let on_error = Closure::<dyn FnMut(web_sys::Event)>::new(move |_ev: web_sys::Event| {
+                finish(&st_err, false);
+            });
+            let st_abort = Rc::clone(&state);
+            let on_abort = Closure::<dyn FnMut(web_sys::Event)>::new(move |_ev: web_sys::Event| {
+                finish(&st_abort, false);
+            });
+            tx.set_oncomplete(Some(on_complete.as_ref().unchecked_ref()));
+            tx.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+            tx.set_onabort(Some(on_abort.as_ref().unchecked_ref()));
+            state.borrow_mut().cbs = Some((on_complete, on_error, on_abort));
+            TxFut(state).await
+        }
+
+        fn idb_owner_matches_js(val: &wasm_bindgen::JsValue, expected: &WebIdbOwner) -> bool {
+            val.as_string()
+                .and_then(|raw| serde_json::from_str::<WebIdbOwner>(&raw).ok())
+                .is_some_and(|stored| {
+                    stored.user_id == expected.user_id
+                        && crate::state::normalize_api_origin(&stored.origin) == expected.origin
+                })
+        }
+
+        /// Reads a value only if `WEB_IDB_OWNER_KEY` matches the active tab's bound
+        /// `(uid, origin)` inside the SAME snapshot-isolated `Readonly` IndexedDB transaction,
+        /// preventing cross-tab stale-owner reads (F-ef9e49ee8d).
+        async fn idb_get_str_for_owner(uid: Uuid, origin: &str, key: &str) -> Option<String> {
+            let norm = crate::state::normalize_api_origin(origin);
+            if uid.is_nil() || norm.is_empty() {
+                return None;
+            }
+            let expected = WebIdbOwner {
+                user_id: uid,
+                origin: norm,
+            };
             let db = idb_open().await?;
             let tx = db
                 .transaction_with_str_and_mode(WEB_IDB_STORE, web_sys::IdbTransactionMode::Readonly)
                 .ok()?;
             let store = tx.object_store(WEB_IDB_STORE).ok()?;
-            let req = store.get(&wasm_bindgen::JsValue::from_str(key)).ok()?;
-            let val = idb_await_request(req).await?;
-            val.as_string()
+            let owner_req = store
+                .get(&wasm_bindgen::JsValue::from_str(WEB_IDB_OWNER_KEY))
+                .ok()?;
+            let val_req = store.get(&wasm_bindgen::JsValue::from_str(key)).ok()?;
+            if !idb_await_tx(tx).await {
+                return None;
+            }
+            let owner_val = owner_req.result().ok()?;
+            if !idb_owner_matches_js(&owner_val, &expected) {
+                WEB_IDB_OWNER.with(|cell| *cell.borrow_mut() = None);
+                return None;
+            }
+            val_req.result().ok().and_then(|v| v.as_string())
         }
 
-        async fn idb_put_str(key: &str, value: &str) {
-            let Some(db) = idb_open().await else { return };
-            let Ok(tx) = db.transaction_with_str_and_mode(
-                WEB_IDB_STORE,
-                web_sys::IdbTransactionMode::Readwrite,
-            ) else {
-                return;
-            };
-            let Ok(store) = tx.object_store(WEB_IDB_STORE) else { return };
-            if let Ok(req) = store.put_with_key(
-                &wasm_bindgen::JsValue::from_str(value),
-                &wasm_bindgen::JsValue::from_str(key),
-            ) {
-                let _ = idb_await_request(req).await;
-            }
+        async fn idb_get_str(key: &str) -> Option<String> {
+            let (uid, origin) = WEB_OWNER_PAIR.with(|cell| cell.borrow().clone())?;
+            idb_get_str_for_owner(uid, &origin, key).await
         }
 
-        async fn idb_delete(key: &str) {
-            let Some(db) = idb_open().await else { return };
-            let Ok(tx) = db.transaction_with_str_and_mode(
-                WEB_IDB_STORE,
-                web_sys::IdbTransactionMode::Readwrite,
-            ) else {
-                return;
-            };
-            let Ok(store) = tx.object_store(WEB_IDB_STORE) else { return };
-            if let Ok(req) = store.delete(&wasm_bindgen::JsValue::from_str(key)) {
-                let _ = idb_await_request(req).await;
-            }
+        /// RAII guard that detaches JS event handlers from `IdbRequest` handles BEFORE
+        /// dropping the backing `Closure` values, keeping async IndexedDB helpers
+        /// cancellation-safe if their future is dropped mid-transaction.
+        struct IdbRequestCallbacksGuard {
+            reqs: Vec<web_sys::IdbRequest>,
+            _closures: Vec<wasm_bindgen::closure::Closure<dyn FnMut(web_sys::Event)>>,
         }
-
-        async fn idb_put_batch(entries: &[(String, String)]) {
-            if entries.is_empty() {
-                return;
-            }
-            let Some(db) = idb_open().await else { return };
-            let Ok(tx) = db.transaction_with_str_and_mode(
-                WEB_IDB_STORE,
-                web_sys::IdbTransactionMode::Readwrite,
-            ) else {
-                return;
-            };
-            let Ok(store) = tx.object_store(WEB_IDB_STORE) else { return };
-            let mut last_req = None;
-            for (k, v) in entries {
-                if let Ok(req) = store.put_with_key(
-                    &wasm_bindgen::JsValue::from_str(v),
-                    &wasm_bindgen::JsValue::from_str(k),
-                ) {
-                    last_req = Some(req);
+        impl IdbRequestCallbacksGuard {
+            fn new() -> Self {
+                Self {
+                    reqs: Vec::new(),
+                    _closures: Vec::new(),
                 }
             }
-            if let Some(req) = last_req {
-                let _ = idb_await_request(req).await;
+            fn attach_success_and_error(
+                &mut self,
+                req: web_sys::IdbRequest,
+                on_ok: wasm_bindgen::closure::Closure<dyn FnMut(web_sys::Event)>,
+                on_err: wasm_bindgen::closure::Closure<dyn FnMut(web_sys::Event)>,
+            ) {
+                use wasm_bindgen::JsCast as _;
+                req.set_onsuccess(Some(on_ok.as_ref().unchecked_ref()));
+                req.set_onerror(Some(on_err.as_ref().unchecked_ref()));
+                self.reqs.push(req);
+                self._closures.push(on_ok);
+                self._closures.push(on_err);
+            }
+            fn attach_keys_and_owner_err(
+                &mut self,
+                keys_req: web_sys::IdbRequest,
+                owner_req: web_sys::IdbRequest,
+                on_keys_ok: wasm_bindgen::closure::Closure<dyn FnMut(web_sys::Event)>,
+                on_err: wasm_bindgen::closure::Closure<dyn FnMut(web_sys::Event)>,
+            ) {
+                use wasm_bindgen::JsCast as _;
+                keys_req.set_onsuccess(Some(on_keys_ok.as_ref().unchecked_ref()));
+                keys_req.set_onerror(Some(on_err.as_ref().unchecked_ref()));
+                owner_req.set_onerror(Some(on_err.as_ref().unchecked_ref()));
+                self.reqs.push(keys_req);
+                self.reqs.push(owner_req);
+                self._closures.push(on_keys_ok);
+                self._closures.push(on_err);
+            }
+        }
+        impl Drop for IdbRequestCallbacksGuard {
+            fn drop(&mut self) {
+                for req in &self.reqs {
+                    req.set_onsuccess(None);
+                    req.set_onerror(None);
+                }
             }
         }
 
-        async fn idb_clear_all_for_wipe(max_sgen: Option<u64>) {
+        /// Atomically verifies persisted `WEB_IDB_OWNER_KEY` inside a single `Readwrite`
+        /// IndexedDB transaction before writing `entries`, aborting the transaction if
+        /// another tab switched accounts, and verifying `tx.oncomplete` (F-ef9e49ee8d, F-48e62c76cb).
+        async fn idb_put_batch_for_owner(
+            uid: Uuid,
+            origin: &str,
+            entries: &[(String, String)],
+        ) -> bool {
+            use std::cell::Cell;
+            use std::rc::Rc;
+            use wasm_bindgen::closure::Closure;
+
+            if entries.is_empty() {
+                return true;
+            }
+            let norm = crate::state::normalize_api_origin(origin);
+            if uid.is_nil() || norm.is_empty() {
+                return false;
+            }
+            let expected = WebIdbOwner {
+                user_id: uid,
+                origin: norm,
+            };
+            let Some(db) = idb_open().await else { return false };
+            let Ok(tx) = db.transaction_with_str_and_mode(
+                WEB_IDB_STORE,
+                web_sys::IdbTransactionMode::Readwrite,
+            ) else {
+                return false;
+            };
+            let Ok(store) = tx.object_store(WEB_IDB_STORE) else { return false };
+            let Ok(owner_req) = store.get(&wasm_bindgen::JsValue::from_str(WEB_IDB_OWNER_KEY)) else {
+                return false;
+            };
+            let entries_owned: Vec<(String, String)> = entries.to_vec();
+            let write_failed = Rc::new(Cell::new(false));
+            let wf_cb = Rc::clone(&write_failed);
+            let tx_cb = tx.clone();
+            let store_cb = store.clone();
+            let owner_req_cb = owner_req.clone();
+            let on_owner_ok = Closure::<dyn FnMut(web_sys::Event)>::new(move |_ev: web_sys::Event| {
+                let matches = owner_req_cb
+                    .result()
+                    .ok()
+                    .is_some_and(|v| idb_owner_matches_js(&v, &expected));
+                if !matches {
+                    WEB_IDB_OWNER.with(|cell| *cell.borrow_mut() = None);
+                    wf_cb.set(true);
+                    let _ = tx_cb.abort();
+                    return;
+                }
+                for (k, v) in &entries_owned {
+                    if store_cb
+                        .put_with_key(
+                            &wasm_bindgen::JsValue::from_str(v),
+                            &wasm_bindgen::JsValue::from_str(k),
+                        )
+                        .is_err()
+                    {
+                        wf_cb.set(true);
+                        let _ = tx_cb.abort();
+                        return;
+                    }
+                }
+            });
+            let wf_err = Rc::clone(&write_failed);
+            let tx_err = tx.clone();
+            let on_owner_err = Closure::<dyn FnMut(web_sys::Event)>::new(move |_ev: web_sys::Event| {
+                wf_err.set(true);
+                let _ = tx_err.abort();
+            });
+            let mut cb_guard = IdbRequestCallbacksGuard::new();
+            cb_guard.attach_success_and_error(owner_req, on_owner_ok, on_owner_err);
+            let committed = idb_await_tx(tx).await;
+            drop(cb_guard);
+            committed && !write_failed.get()
+        }
+
+        /// Atomically verifies persisted `WEB_IDB_OWNER_KEY` inside a single `Readwrite`
+        /// transaction before deleting `key`, checking `tx.oncomplete` (F-ef9e49ee8d, F-48e62c76cb).
+        async fn idb_delete_for_owner(uid: Uuid, origin: &str, key: &str) -> bool {
+            use std::cell::Cell;
+            use std::rc::Rc;
+            use wasm_bindgen::closure::Closure;
+
+            let norm = crate::state::normalize_api_origin(origin);
+            if uid.is_nil() || norm.is_empty() {
+                return false;
+            }
+            let expected = WebIdbOwner {
+                user_id: uid,
+                origin: norm,
+            };
+            let Some(db) = idb_open().await else { return false };
+            let Ok(tx) = db.transaction_with_str_and_mode(
+                WEB_IDB_STORE,
+                web_sys::IdbTransactionMode::Readwrite,
+            ) else {
+                return false;
+            };
+            let Ok(store) = tx.object_store(WEB_IDB_STORE) else { return false };
+            let Ok(owner_req) = store.get(&wasm_bindgen::JsValue::from_str(WEB_IDB_OWNER_KEY)) else {
+                return false;
+            };
+            let key_owned = key.to_string();
+            let failed = Rc::new(Cell::new(false));
+            let f_cb = Rc::clone(&failed);
+            let tx_cb = tx.clone();
+            let store_cb = store.clone();
+            let owner_req_cb = owner_req.clone();
+            let on_owner_ok = Closure::<dyn FnMut(web_sys::Event)>::new(move |_ev: web_sys::Event| {
+                let matches = owner_req_cb
+                    .result()
+                    .ok()
+                    .is_some_and(|v| idb_owner_matches_js(&v, &expected));
+                if !matches {
+                    WEB_IDB_OWNER.with(|cell| *cell.borrow_mut() = None);
+                    f_cb.set(true);
+                    let _ = tx_cb.abort();
+                    return;
+                }
+                if store_cb
+                    .delete(&wasm_bindgen::JsValue::from_str(&key_owned))
+                    .is_err()
+                {
+                    f_cb.set(true);
+                    let _ = tx_cb.abort();
+                }
+            });
+            let f_err = Rc::clone(&failed);
+            let tx_err = tx.clone();
+            let on_owner_err = Closure::<dyn FnMut(web_sys::Event)>::new(move |_ev: web_sys::Event| {
+                f_err.set(true);
+                let _ = tx_err.abort();
+            });
+            let mut cb_guard = IdbRequestCallbacksGuard::new();
+            cb_guard.attach_success_and_error(owner_req, on_owner_ok, on_owner_err);
+            let committed = idb_await_tx(tx).await;
+            drop(cb_guard);
+            committed && !failed.get()
+        }
+
+        async fn idb_clear_all_for_wipe(max_sgen: Option<u64>) -> bool {
             WEB_IDB_PENDING_PUTS.with(|cell| {
                 let mut map = cell.borrow_mut();
                 match max_sgen {
@@ -1660,48 +2173,7 @@ cfg_items! {
             // while older records can never match newer higher `enqueued_gen` writes.
             WEB_IDB_FLUSHED_KEY_GENS.with(|cell| cell.borrow_mut().clear());
             WEB_IDB_OWNER.with(|cell| *cell.borrow_mut() = None);
-            let Some(db) = idb_open().await else { return };
-            let Ok(tx) = db.transaction_with_str_and_mode(
-                WEB_IDB_STORE,
-                web_sys::IdbTransactionMode::Readwrite,
-            ) else {
-                return;
-            };
-            let Ok(store) = tx.object_store(WEB_IDB_STORE) else { return };
-            if let Ok(req) = store.clear() {
-                let _ = idb_await_request(req).await;
-            }
-        }
-
-        async fn idb_delete_matching_keys(sgen: u64, pred: impl Fn(&str) -> bool) -> bool {
             let Some(db) = idb_open().await else { return false };
-            if current_session_generation() != sgen {
-                return false;
-            }
-            let Ok(read_tx) = db.transaction_with_str_and_mode(
-                WEB_IDB_STORE,
-                web_sys::IdbTransactionMode::Readonly,
-            ) else {
-                return false;
-            };
-            let Ok(read_store) = read_tx.object_store(WEB_IDB_STORE) else { return false };
-            let Ok(keys_req) = read_store.get_all_keys() else { return false };
-            let Some(keys_val) = idb_await_request(keys_req).await else { return false };
-            if current_session_generation() != sgen {
-                return false;
-            }
-            let arr = js_sys::Array::from(&keys_val);
-            let mut to_delete: Vec<String> = Vec::new();
-            for item in arr.iter() {
-                if let Some(k) = item.as_string()
-                    && pred(&k)
-                {
-                    to_delete.push(k);
-                }
-            }
-            if to_delete.is_empty() {
-                return true;
-            }
             let Ok(tx) = db.transaction_with_str_and_mode(
                 WEB_IDB_STORE,
                 web_sys::IdbTransactionMode::Readwrite,
@@ -1709,26 +2181,120 @@ cfg_items! {
                 return false;
             };
             let Ok(store) = tx.object_store(WEB_IDB_STORE) else { return false };
-            let mut last_req = None;
-            for k in &to_delete {
-                if let Ok(req) = store.delete(&wasm_bindgen::JsValue::from_str(k)) {
-                    last_req = Some(req);
-                }
+            if store.clear().is_err() {
+                let _ = tx.abort();
+                return false;
             }
-            if let Some(req) = last_req {
-                let _ = idb_await_request(req).await;
-            }
-            current_session_generation() == sgen
+            idb_await_tx(tx).await
         }
 
-        async fn web_apply_pending_wipe_under_gate() {
+        async fn idb_delete_matching_keys(
+            sgen: u64,
+            pred: impl Fn(&str) -> bool + 'static,
+        ) -> bool {
+            use std::cell::Cell;
+            use std::rc::Rc;
+            use wasm_bindgen::closure::Closure;
+
+            let Some((uid, origin)) = WEB_OWNER_PAIR.with(|cell| cell.borrow().clone()) else {
+                return false;
+            };
+            let norm = crate::state::normalize_api_origin(&origin);
+            if uid.is_nil() || norm.is_empty() {
+                return false;
+            }
+            let expected = WebIdbOwner {
+                user_id: uid,
+                origin: norm,
+            };
+            let Some(db) = idb_open().await else { return false };
+            if current_session_generation() != sgen {
+                return false;
+            }
+            // Read keys + verify owner in one Readwrite transaction, then delete matching keys
+            // synchronously inside `onsuccess` and await full transaction commit (F-48e62c76cb,
+            // F-ef9e49ee8d).
+            let Ok(tx) = db.transaction_with_str_and_mode(
+                WEB_IDB_STORE,
+                web_sys::IdbTransactionMode::Readwrite,
+            ) else {
+                return false;
+            };
+            let Ok(store) = tx.object_store(WEB_IDB_STORE) else { return false };
+            let Ok(owner_req) = store.get(&wasm_bindgen::JsValue::from_str(WEB_IDB_OWNER_KEY)) else {
+                return false;
+            };
+            let Ok(keys_req) = store.get_all_keys() else { return false };
+            let failed = Rc::new(Cell::new(false));
+            let f_cb = Rc::clone(&failed);
+            let tx_cb = tx.clone();
+            let store_cb = store.clone();
+            let owner_req_cb = owner_req.clone();
+            let keys_req_cb = keys_req.clone();
+            let pred_rc: Rc<dyn Fn(&str) -> bool> = Rc::new(pred);
+            // Note: IndexedDB guarantees requests queued on the same transaction fire their
+            // `onsuccess` handlers in exact FIFO submission order (`owner_req` then `keys_req`).
+            let on_keys_ok = Closure::<dyn FnMut(web_sys::Event)>::new(move |_ev: web_sys::Event| {
+                if current_session_generation() != sgen {
+                    f_cb.set(true);
+                    let _ = tx_cb.abort();
+                    return;
+                }
+                let matches = owner_req_cb
+                    .result()
+                    .ok()
+                    .is_some_and(|v| idb_owner_matches_js(&v, &expected));
+                if !matches {
+                    WEB_IDB_OWNER.with(|cell| *cell.borrow_mut() = None);
+                    f_cb.set(true);
+                    let _ = tx_cb.abort();
+                    return;
+                }
+                let Ok(keys_val) = keys_req_cb.result() else {
+                    f_cb.set(true);
+                    let _ = tx_cb.abort();
+                    return;
+                };
+                let arr = js_sys::Array::from(&keys_val);
+                for item in arr.iter() {
+                    if let Some(k) = item.as_string()
+                        && k != WEB_IDB_OWNER_KEY
+                        && pred_rc(&k)
+                        && store_cb
+                            .delete(&wasm_bindgen::JsValue::from_str(&k))
+                            .is_err()
+                    {
+                        f_cb.set(true);
+                        let _ = tx_cb.abort();
+                        return;
+                    }
+                }
+            });
+            let f_err = Rc::clone(&failed);
+            let tx_err = tx.clone();
+            let on_err = Closure::<dyn FnMut(web_sys::Event)>::new(move |_ev: web_sys::Event| {
+                f_err.set(true);
+                let _ = tx_err.abort();
+            });
+            let mut cb_guard = IdbRequestCallbacksGuard::new();
+            cb_guard.attach_keys_and_owner_err(keys_req, owner_req, on_keys_ok, on_err);
+            let committed = idb_await_tx(tx).await;
+            drop(cb_guard);
+            committed && !failed.get() && current_session_generation() == sgen
+        }
+
+        async fn web_apply_pending_wipe_under_gate() -> bool {
             loop {
                 let pending = WEB_PENDING_WIPE_GEN.with(|c| c.get());
                 let last = WEB_LAST_WIPED_GEN.with(|c| c.get());
                 if last >= pending {
-                    return;
+                    return true;
                 }
-                idb_clear_all_for_wipe(Some(pending)).await;
+                // Fail closed: do NOT advance `WEB_LAST_WIPED_GEN` if IndexedDB clear/commit
+                // fails transiently (F-48e62c76cb).
+                if !idb_clear_all_for_wipe(Some(pending)).await {
+                    return false;
+                }
                 crate::live_api_ext::web_media_cache_purge().await;
                 WEB_LAST_WIPED_GEN.with(|c| c.set(c.get().max(pending)));
             }
@@ -1770,6 +2336,10 @@ cfg_items! {
         }
 
         async fn idb_ensure_owner(uid: Uuid, origin: &str, write: bool) -> bool {
+            use std::cell::Cell;
+            use std::rc::Rc;
+            use wasm_bindgen::closure::Closure;
+
             let norm = crate::state::normalize_api_origin(origin);
             if uid.is_nil() || norm.is_empty() {
                 return false;
@@ -1778,13 +2348,13 @@ cfg_items! {
                 user_id: uid,
                 origin: norm.clone(),
             };
-            if WEB_LAST_WIPED_GEN.with(|c| c.get()) >= WEB_PENDING_WIPE_GEN.with(|c| c.get())
-                && WEB_IDB_OWNER.with(|cell| cell.borrow().as_ref() == Some(&expected))
-            {
-                return true;
-            }
+            // Always verify against IndexedDB (never trust stale thread-local `WEB_IDB_OWNER`
+            // across tabs) and fail closed on any wipe or transaction error (F-ef9e49ee8d,
+            // F-48e62c76cb).
             let _gate = acquire_idb_owner_gate().await;
-            web_apply_pending_wipe_under_gate().await;
+            if !web_apply_pending_wipe_under_gate().await {
+                return false;
+            }
             let current_pair_matches = WEB_OWNER_PAIR.with(|cell| {
                 cell.borrow()
                     .as_ref()
@@ -1793,41 +2363,111 @@ cfg_items! {
             if write && !current_pair_matches {
                 return false;
             }
-            if WEB_IDB_OWNER.with(|cell| cell.borrow().as_ref() == Some(&expected)) {
-                return true;
-            }
-            if let Some(raw) = idb_get_str(WEB_IDB_OWNER_KEY).await {
-                if let Ok(stored) = serde_json::from_str::<WebIdbOwner>(&raw)
-                    && stored.user_id == expected.user_id
-                    && crate::state::normalize_api_origin(&stored.origin) == expected.origin
-                {
-                    WEB_IDB_OWNER.with(|cell| *cell.borrow_mut() = Some(expected));
-                    return true;
-                }
-                idb_clear_all_for_wipe(Some(current_session_generation().saturating_sub(1))).await;
-                crate::live_api_ext::web_media_cache_purge().await;
-            } else if !write {
-                return false;
-            } else {
-                idb_clear_all_for_wipe(Some(current_session_generation().saturating_sub(1))).await;
-            }
+            let Some(db) = idb_open().await else { return false };
             if !write {
-                return false;
+                let Ok(tx) = db.transaction_with_str_and_mode(
+                    WEB_IDB_STORE,
+                    web_sys::IdbTransactionMode::Readonly,
+                ) else {
+                    return false;
+                };
+                let Ok(store) = tx.object_store(WEB_IDB_STORE) else { return false };
+                let Ok(req) = store.get(&wasm_bindgen::JsValue::from_str(WEB_IDB_OWNER_KEY)) else {
+                    return false;
+                };
+                if !idb_await_tx(tx).await {
+                    return false;
+                }
+                let ok = req
+                    .result()
+                    .ok()
+                    .is_some_and(|v| idb_owner_matches_js(&v, &expected));
+                if ok {
+                    WEB_IDB_OWNER.with(|cell| *cell.borrow_mut() = Some(expected));
+                } else {
+                    WEB_IDB_OWNER.with(|cell| *cell.borrow_mut() = None);
+                }
+                return ok;
             }
-            let still_matches = WEB_OWNER_PAIR.with(|cell| {
-                cell.borrow()
-                    .as_ref()
-                    .is_some_and(|(u, o)| *u == uid && crate::state::normalize_api_origin(o) == norm)
+            // Write ownership check + atomic clear & claim in a single exclusive Readwrite
+            // transaction so concurrent tabs cannot race ownership or observe half-wiped data.
+            let Ok(owner_json) = serde_json::to_string(&expected) else {
+                return false;
+            };
+            let Ok(tx) = db.transaction_with_str_and_mode(
+                WEB_IDB_STORE,
+                web_sys::IdbTransactionMode::Readwrite,
+            ) else {
+                return false;
+            };
+            let Ok(store) = tx.object_store(WEB_IDB_STORE) else { return false };
+            let Ok(owner_req) = store.get(&wasm_bindgen::JsValue::from_str(WEB_IDB_OWNER_KEY)) else {
+                return false;
+            };
+            let expected_cb = expected.clone();
+            let cleared_other_owner = Rc::new(Cell::new(false));
+            let failed = Rc::new(Cell::new(false));
+            let co_cb = Rc::clone(&cleared_other_owner);
+            let f_cb = Rc::clone(&failed);
+            let tx_cb = tx.clone();
+            let store_cb = store.clone();
+            let owner_req_cb = owner_req.clone();
+            let on_owner_ok = Closure::<dyn FnMut(web_sys::Event)>::new(move |_ev: web_sys::Event| {
+                let matches = owner_req_cb
+                    .result()
+                    .ok()
+                    .is_some_and(|v| idb_owner_matches_js(&v, &expected_cb));
+                if matches {
+                    return;
+                }
+                let still_matches = WEB_OWNER_PAIR.with(|cell| {
+                    cell.borrow().as_ref().is_some_and(|(u, o)| {
+                        *u == expected_cb.user_id
+                            && crate::state::normalize_api_origin(o) == expected_cb.origin
+                    })
+                });
+                if !still_matches {
+                    f_cb.set(true);
+                    let _ = tx_cb.abort();
+                    return;
+                }
+                co_cb.set(true);
+                if store_cb.clear().is_err()
+                    || store_cb
+                        .put_with_key(
+                            &wasm_bindgen::JsValue::from_str(&owner_json),
+                            &wasm_bindgen::JsValue::from_str(WEB_IDB_OWNER_KEY),
+                        )
+                        .is_err()
+                {
+                    f_cb.set(true);
+                    let _ = tx_cb.abort();
+                }
             });
-            if !still_matches {
+            let f_err = Rc::clone(&failed);
+            let tx_err = tx.clone();
+            let on_owner_err = Closure::<dyn FnMut(web_sys::Event)>::new(move |_ev: web_sys::Event| {
+                f_err.set(true);
+                let _ = tx_err.abort();
+            });
+            let mut cb_guard = IdbRequestCallbacksGuard::new();
+            cb_guard.attach_success_and_error(owner_req, on_owner_ok, on_owner_err);
+            let committed = idb_await_tx(tx).await;
+            drop(cb_guard);
+            if !committed || failed.get() {
+                WEB_IDB_OWNER.with(|cell| *cell.borrow_mut() = None);
                 return false;
             }
-            if let Ok(json) = serde_json::to_string(&expected) {
-                idb_put_str(WEB_IDB_OWNER_KEY, &json).await;
-                WEB_IDB_OWNER.with(|cell| *cell.borrow_mut() = Some(expected));
-                return true;
+            if cleared_other_owner.get() {
+                let limit = current_session_generation().saturating_sub(1);
+                WEB_IDB_PENDING_PUTS.with(|cell| {
+                    cell.borrow_mut().retain(|_, p| p.sgen > limit);
+                });
+                WEB_IDB_FLUSHED_KEY_GENS.with(|cell| cell.borrow_mut().clear());
+                crate::live_api_ext::web_media_cache_purge().await;
             }
-            false
+            WEB_IDB_OWNER.with(|cell| *cell.borrow_mut() = Some(expected));
+            true
         }
 
         fn web_idb_spawn_put_json<T: Serialize + 'static>(key: String, val: T) {
@@ -1928,10 +2568,10 @@ cfg_items! {
                             }
                             if !ready.is_empty() && current_session_generation() == cur_sgen {
                                 let _gate = acquire_idb_owner_gate().await;
-                                web_apply_pending_wipe_under_gate().await;
-                                let owner_still_valid = current_session_generation() == cur_sgen
-                                    && WEB_IDB_OWNER.with(|c| c.borrow().is_some());
-                                if owner_still_valid {
+                                if web_apply_pending_wipe_under_gate().await
+                                    && current_session_generation() == cur_sgen
+                                    && let Some((batch_uid, batch_origin)) = owner_ok.clone()
+                                {
                                     let clear_gen = WEB_IDB_CACHE_CLEAR_GEN.with(|c| c.get());
                                     let nb_clear_gen = WEB_IDB_NOTEBOOK_CLEAR_GEN.with(|c| c.get());
                                     let surviving: Vec<(String, u64, String)> =
@@ -1955,18 +2595,25 @@ cfg_items! {
                                             .iter()
                                             .map(|(k, _, json)| (k.clone(), json.clone()))
                                             .collect();
-                                        idb_put_batch(&pairs).await;
-                                        WEB_IDB_FLUSHED_KEY_GENS.with(|cell| {
-                                            let mut map = cell.borrow_mut();
-                                            for (k, eg, _) in surviving {
-                                                record_web_idb_deleted_key_gen(
-                                                    &mut map,
-                                                    k,
-                                                    eg,
-                                                    clear_gen,
-                                                );
-                                            }
-                                        });
+                                        if idb_put_batch_for_owner(
+                                            batch_uid,
+                                            &batch_origin,
+                                            &pairs,
+                                        )
+                                        .await
+                                        {
+                                            WEB_IDB_FLUSHED_KEY_GENS.with(|cell| {
+                                                let mut map = cell.borrow_mut();
+                                                for (k, eg, _) in surviving {
+                                                    record_web_idb_deleted_key_gen(
+                                                        &mut map,
+                                                        k,
+                                                        eg,
+                                                        clear_gen,
+                                                    );
+                                                }
+                                            });
+                                        }
                                     }
                                 }
                             }
@@ -2026,12 +2673,16 @@ cfg_items! {
                 cell.borrow_mut().remove(&key);
             });
             let sgen = current_session_generation();
+            let owner = WEB_OWNER_PAIR.with(|cell| cell.borrow().clone());
             spawn_app(async move {
                 let _gate = acquire_idb_owner_gate().await;
-                web_apply_pending_wipe_under_gate().await;
+                if !web_apply_pending_wipe_under_gate().await {
+                    return;
+                }
                 if current_session_generation() != sgen {
                     return;
                 }
+                let Some((uid, origin)) = owner else { return };
                 let superseded_by_flushed_put = WEB_IDB_FLUSHED_KEY_GENS.with(|cell| {
                     cell.borrow()
                         .get(&key)
@@ -2041,7 +2692,241 @@ cfg_items! {
                 if superseded_by_flushed_put {
                     return;
                 }
-                idb_delete(&key).await;
+                let _ = idb_delete_for_owner(uid, &origin, &key).await;
+            });
+        }
+
+        fn web_idb_spawn_put_json_superseding<T: Serialize + 'static>(key: String, val: T) {
+            // Record a mutation generation in `WEB_IDB_DELETED_KEY_GENS` BEFORE enqueuing the
+            // scrubbed put so any already-drained older in-flight debounced flush for `key` is
+            // dropped rather than overwriting IndexedDB with stale pre-purge data.
+            let mut_gen = next_web_idb_mutation_gen();
+            let clear_gen = WEB_IDB_CACHE_CLEAR_GEN.with(|c| c.get());
+            WEB_IDB_DELETED_KEY_GENS.with(|cell| {
+                record_web_idb_deleted_key_gen(
+                    &mut cell.borrow_mut(),
+                    key.clone(),
+                    mut_gen,
+                    clear_gen,
+                );
+            });
+            web_idb_spawn_put_json(key, val);
+        }
+
+        fn web_idb_apply_channel_purge_delta(
+            channel_id: Uuid,
+            seq: u64,
+            delta: WebChannelPurgeDelta,
+        ) {
+            for root_id in delta.removed_thread_roots {
+                web_idb_spawn_delete(format!("thread_replies:{root_id}"));
+            }
+            for (ws_id, opt) in delta.updated_threads {
+                match opt {
+                    Some(v) => web_idb_spawn_put_json_superseding(format!("ws_threads:{ws_id}"), v),
+                    None => web_idb_spawn_delete(format!("ws_threads:{ws_id}")),
+                }
+            }
+            for (ws_id, opt) in delta.updated_mentions {
+                match opt {
+                    Some(v) => web_idb_spawn_put_json_superseding(format!("ws_mentions:{ws_id}"), v),
+                    None => web_idb_spawn_delete(format!("ws_mentions:{ws_id}")),
+                }
+            }
+            for (ws_id, opt) in delta.updated_saved {
+                match opt {
+                    Some(v) => web_idb_spawn_put_json_superseding(format!("ws_saved:{ws_id}"), v),
+                    None => web_idb_spawn_delete(format!("ws_saved:{ws_id}")),
+                }
+            }
+            for (ws_id, opt) in delta.updated_later {
+                match opt {
+                    Some(v) => web_idb_spawn_put_json_superseding(format!("ws_later:{ws_id}"), v),
+                    None => web_idb_spawn_delete(format!("ws_later:{ws_id}")),
+                }
+            }
+            for (ws_id, opt) in delta.updated_files {
+                match opt {
+                    Some(v) => web_idb_spawn_put_json_superseding(format!("ws_files:{ws_id}"), v),
+                    None => web_idb_spawn_delete(format!("ws_files:{ws_id}")),
+                }
+            }
+            // Also scrub any persisted IndexedDB summary/thread_replies records for workspaces
+            // not currently loaded in `WEB_CACHE` RAM (e.g. after page reload) (F-6c591bc095).
+            let scrub_gen = next_web_idb_mutation_gen();
+            let sgen = current_session_generation();
+            let owner = WEB_OWNER_PAIR.with(|cell| cell.borrow().clone());
+            spawn_app(async move {
+                let Some((uid, origin)) = owner else { return };
+                let still_purged = || {
+                    current_session_generation() == sgen
+                        && WEB_CACHE.with(|cell| {
+                            let c = cell.borrow();
+                            c.is_channel_purged(channel_id)
+                                && c.channel_live_seq.get(&channel_id).copied().unwrap_or(0) <= seq
+                        })
+                };
+                let key_superseded = |k: &str| {
+                    let clear_gen = WEB_IDB_CACHE_CLEAR_GEN.with(|c| c.get());
+                    let nb_clear_gen = WEB_IDB_NOTEBOOK_CLEAR_GEN.with(|c| c.get());
+                    let dropped_by_clear_or_del = WEB_IDB_DELETED_KEY_GENS.with(|del_cell| {
+                        should_drop_staged_web_idb_write_with_nb(
+                            k,
+                            scrub_gen,
+                            clear_gen,
+                            nb_clear_gen,
+                            &del_cell.borrow(),
+                        )
+                    });
+                    let superseded_by_flushed = WEB_IDB_FLUSHED_KEY_GENS.with(|cell| {
+                        cell.borrow()
+                            .get(k)
+                            .copied()
+                            .is_some_and(|fg| fg > scrub_gen)
+                    });
+                    let superseded_by_pending = WEB_IDB_PENDING_PUTS.with(|cell| {
+                        cell.borrow()
+                            .get(k)
+                            .is_some_and(|p| p.enqueued_gen > scrub_gen)
+                    });
+                    dropped_by_clear_or_del || superseded_by_flushed || superseded_by_pending
+                };
+                let _gate = acquire_idb_owner_gate().await;
+                if !web_apply_pending_wipe_under_gate().await || !still_purged() {
+                    return;
+                }
+                let Some(db) = idb_open().await else { return };
+                let Ok(read_tx) = db.transaction_with_str_and_mode(
+                    WEB_IDB_STORE,
+                    web_sys::IdbTransactionMode::Readonly,
+                ) else {
+                    return;
+                };
+                let Ok(store) = read_tx.object_store(WEB_IDB_STORE) else { return };
+                let Ok(keys_req) = store.get_all_keys() else { return };
+                let Some(keys_val) = idb_await_request(keys_req).await else { return };
+                if !still_purged() {
+                    return;
+                }
+                let arr = js_sys::Array::from(&keys_val);
+                let mut target_keys: Vec<String> = Vec::new();
+                for item in arr.iter() {
+                    if let Some(k) = item.as_string()
+                        && (k.starts_with("ws_threads:")
+                            || k.starts_with("ws_mentions:")
+                            || k.starts_with("ws_saved:")
+                            || k.starts_with("ws_later:")
+                            || k.starts_with("ws_files:")
+                            || k.starts_with("thread_replies:"))
+                    {
+                        target_keys.push(k);
+                    }
+                }
+                let mut puts: Vec<(String, String)> = Vec::new();
+                let mut deletes: Vec<String> = Vec::new();
+                for k in target_keys {
+                    if !still_purged() {
+                        return;
+                    }
+                    if key_superseded(&k) {
+                        continue;
+                    }
+                    let Some(raw) = idb_get_str_for_owner(uid, &origin, &k).await else {
+                        continue;
+                    };
+                    if !still_purged() {
+                        return;
+                    }
+                    if key_superseded(&k) {
+                        continue;
+                    }
+                    if k.starts_with("thread_replies:") {
+                        if let Ok(list) = serde_json::from_str::<Vec<MessageDto>>(&raw)
+                            && list.iter().any(|m| m.channel_id == channel_id)
+                        {
+                            deletes.push(k);
+                        }
+                    } else if k.starts_with("ws_threads:") {
+                        if let Ok(mut list) = serde_json::from_str::<Vec<ThreadSummaryDto>>(&raw) {
+                            let before = list.len();
+                            list.retain(|d| d.parent.channel_id != channel_id);
+                            if list.len() != before {
+                                if list.is_empty() {
+                                    deletes.push(k);
+                                } else if let Ok(json) = serde_json::to_string(&list) {
+                                    puts.push((k, json));
+                                }
+                            }
+                        }
+                    } else if k.starts_with("ws_mentions:") {
+                        if let Ok(mut list) = serde_json::from_str::<Vec<MentionDto>>(&raw) {
+                            let before = list.len();
+                            list.retain(|d| d.message.channel_id != channel_id);
+                            if list.len() != before {
+                                if list.is_empty() {
+                                    deletes.push(k);
+                                } else if let Ok(json) = serde_json::to_string(&list) {
+                                    puts.push((k, json));
+                                }
+                            }
+                        }
+                    } else if k.starts_with("ws_saved:") {
+                        if let Ok(mut list) = serde_json::from_str::<Vec<SavedItemDto>>(&raw) {
+                            let before = list.len();
+                            list.retain(|d| d.message.channel_id != channel_id);
+                            if list.len() != before {
+                                if list.is_empty() {
+                                    deletes.push(k);
+                                } else if let Ok(json) = serde_json::to_string(&list) {
+                                    puts.push((k, json));
+                                }
+                            }
+                        }
+                    } else if k.starts_with("ws_later:") {
+                        if let Ok(mut list) = serde_json::from_str::<Vec<LaterItemDto>>(&raw) {
+                            let before = list.len();
+                            list.retain(|d| d.message.channel_id != channel_id);
+                            if list.len() != before {
+                                if list.is_empty() {
+                                    deletes.push(k);
+                                } else if let Ok(json) = serde_json::to_string(&list) {
+                                    puts.push((k, json));
+                                }
+                            }
+                        }
+                    } else if k.starts_with("ws_files:")
+                        && let Ok(mut list) = serde_json::from_str::<Vec<FileDto>>(&raw)
+                    {
+                        let before = list.len();
+                        list.retain(|d| d.channel_id != Some(channel_id));
+                        if list.len() != before {
+                            if list.is_empty() {
+                                deletes.push(k);
+                            } else if let Ok(json) = serde_json::to_string(&list) {
+                                puts.push((k, json));
+                            }
+                        }
+                    }
+                }
+                if !still_purged() {
+                    return;
+                }
+                let puts: Vec<(String, String)> = puts
+                    .into_iter()
+                    .filter(|(k, _)| !key_superseded(k))
+                    .collect();
+                if !puts.is_empty() {
+                    let _ = idb_put_batch_for_owner(uid, &origin, &puts).await;
+                }
+                for dk in deletes {
+                    if !still_purged() {
+                        return;
+                    }
+                    if key_superseded(&dk) {
+                        continue;
+                    }
+                    let _ = idb_delete_for_owner(uid, &origin, &dk).await;
+                }
             });
         }
     }
@@ -2274,7 +3159,9 @@ pub async fn clear_message_cache_async() -> Result<(), String> {
         },
         web => {
             let _gate = acquire_idb_owner_gate().await;
-            web_apply_pending_wipe_under_gate().await;
+            if !web_apply_pending_wipe_under_gate().await {
+                return Err("local cache wipe failed".to_string());
+            }
             if current_session_generation() != sgen {
                 return Err("local cache session state unavailable".to_string());
             }
@@ -2345,7 +3232,7 @@ pub fn clear_all_local_data() {
             nsh_core::storage::Storage::remove_item("oarchat.outbox.v1");
             spawn_app(async move {
                 let _gate = acquire_idb_owner_gate().await;
-                web_apply_pending_wipe_under_gate().await;
+                let _ = web_apply_pending_wipe_under_gate().await;
             });
         }
     }
@@ -2405,12 +3292,13 @@ fn cache_workspace_channels_with_policy_at(
                     }
                 }
                 for cid in removed {
-                    c.purge_channel_entries(cid);
+                    let delta = c.purge_channel_entries(cid);
                     let e = c.channel_purge_seq.entry(cid).or_insert(0);
                     *e = (*e).max(seq);
                     web_idb_spawn_delete(format!("ch_msgs:{cid}"));
                     web_idb_spawn_delete(format!("ch_pinned:{cid}"));
                     web_idb_spawn_delete(format!("draft:{cid}"));
+                    web_idb_apply_channel_purge_delta(cid, seq, delta);
                 }
             }
             c.workspace_channels_seq.insert(workspace_id, seq);
@@ -2467,12 +3355,13 @@ pub fn purge_workspace_channels_at(workspace_id: Uuid, seq: u64) {
                     if !c.write_superseded(ch.id, seq)
                         && c.channel_live_seq.get(&ch.id).copied().unwrap_or(0) <= seq
                     {
-                        c.purge_channel_entries(ch.id);
+                        let delta = c.purge_channel_entries(ch.id);
                         let e = c.channel_purge_seq.entry(ch.id).or_insert(0);
                         *e = (*e).max(seq);
                         web_idb_spawn_delete(format!("ch_msgs:{}", ch.id));
                         web_idb_spawn_delete(format!("ch_pinned:{}", ch.id));
                         web_idb_spawn_delete(format!("draft:{}", ch.id));
+                        web_idb_apply_channel_purge_delta(ch.id, seq, delta);
                     }
                 }
             }
@@ -2998,9 +3887,14 @@ pub fn cache_workspace_threads(workspace_id: Uuid, mut dtos: Vec<ThreadSummaryDt
     if dtos.len() > 60 {
         dtos.truncate(60);
     }
+    let seq = next_cache_op_seq();
     cache_write! {
         owner: None,
         native |db, io| {
+            dtos.retain(|d| {
+                !is_channel_write_superseded(io, d.parent.channel_id, seq)
+                    && !is_channel_currently_purged(io, d.parent.channel_id)
+            });
             let key = format!("oarchat.threads.{workspace_id}");
             if let Ok(json) = serde_json::to_string(&dtos) {
                 let _ = db.set_preference(&key, &json);
@@ -3008,6 +3902,10 @@ pub fn cache_workspace_threads(workspace_id: Uuid, mut dtos: Vec<ThreadSummaryDt
             }
         },
         web |c| {
+            dtos.retain(|d| {
+                !c.write_superseded(d.parent.channel_id, seq)
+                    && !c.is_channel_purged(d.parent.channel_id)
+            });
             c.workspace_threads.insert(workspace_id, dtos.clone());
             web_idb_spawn_put_json(format!("ws_threads:{workspace_id}"), dtos);
         }
@@ -3020,9 +3918,14 @@ pub fn cache_workspace_mentions(workspace_id: Uuid, mut dtos: Vec<MentionDto>) {
     if dtos.len() > 60 {
         dtos.truncate(60);
     }
+    let seq = next_cache_op_seq();
     cache_write! {
         owner: None,
         native |db, io| {
+            dtos.retain(|d| {
+                !is_channel_write_superseded(io, d.message.channel_id, seq)
+                    && !is_channel_currently_purged(io, d.message.channel_id)
+            });
             let key = format!("oarchat.mentions.{workspace_id}");
             if let Ok(json) = serde_json::to_string(&dtos) {
                 let _ = db.set_preference(&key, &json);
@@ -3030,6 +3933,10 @@ pub fn cache_workspace_mentions(workspace_id: Uuid, mut dtos: Vec<MentionDto>) {
             }
         },
         web |c| {
+            dtos.retain(|d| {
+                !c.write_superseded(d.message.channel_id, seq)
+                    && !c.is_channel_purged(d.message.channel_id)
+            });
             c.workspace_mentions.insert(workspace_id, dtos.clone());
             web_idb_spawn_put_json(format!("ws_mentions:{workspace_id}"), dtos);
         }
@@ -3042,9 +3949,14 @@ pub fn cache_workspace_saved(workspace_id: Uuid, mut dtos: Vec<SavedItemDto>) {
     if dtos.len() > 60 {
         dtos.truncate(60);
     }
+    let seq = next_cache_op_seq();
     cache_write! {
         owner: None,
         native |db, io| {
+            dtos.retain(|d| {
+                !is_channel_write_superseded(io, d.message.channel_id, seq)
+                    && !is_channel_currently_purged(io, d.message.channel_id)
+            });
             let key = format!("oarchat.saved.{workspace_id}");
             if let Ok(json) = serde_json::to_string(&dtos) {
                 let _ = db.set_preference(&key, &json);
@@ -3052,6 +3964,10 @@ pub fn cache_workspace_saved(workspace_id: Uuid, mut dtos: Vec<SavedItemDto>) {
             }
         },
         web |c| {
+            dtos.retain(|d| {
+                !c.write_superseded(d.message.channel_id, seq)
+                    && !c.is_channel_purged(d.message.channel_id)
+            });
             c.workspace_saved.insert(workspace_id, dtos.clone());
             web_idb_spawn_put_json(format!("ws_saved:{workspace_id}"), dtos);
         }
@@ -3064,9 +3980,14 @@ pub fn cache_workspace_later(workspace_id: Uuid, mut dtos: Vec<LaterItemDto>) {
     if dtos.len() > 60 {
         dtos.truncate(60);
     }
+    let seq = next_cache_op_seq();
     cache_write! {
         owner: None,
         native |db, io| {
+            dtos.retain(|d| {
+                !is_channel_write_superseded(io, d.message.channel_id, seq)
+                    && !is_channel_currently_purged(io, d.message.channel_id)
+            });
             let key = format!("oarchat.later.{workspace_id}");
             if let Ok(json) = serde_json::to_string(&dtos) {
                 let _ = db.set_preference(&key, &json);
@@ -3074,6 +3995,10 @@ pub fn cache_workspace_later(workspace_id: Uuid, mut dtos: Vec<LaterItemDto>) {
             }
         },
         web |c| {
+            dtos.retain(|d| {
+                !c.write_superseded(d.message.channel_id, seq)
+                    && !c.is_channel_purged(d.message.channel_id)
+            });
             c.workspace_later.insert(workspace_id, dtos.clone());
             web_idb_spawn_put_json(format!("ws_later:{workspace_id}"), dtos);
         }
@@ -3155,9 +4080,16 @@ pub fn cache_workspace_files(workspace_id: Uuid, mut dtos: Vec<FileDto>) {
     if dtos.len() > 50 {
         dtos.truncate(50);
     }
+    let seq = next_cache_op_seq();
     cache_write! {
         owner: None,
         native |db, io| {
+            dtos.retain(|d| {
+                !d.channel_id.is_some_and(|cid| {
+                    is_channel_write_superseded(io, cid, seq)
+                        || is_channel_currently_purged(io, cid)
+                })
+            });
             let key = format!("oarchat.files.{workspace_id}");
             if let Ok(json) = serde_json::to_string(&dtos) {
                 let _ = db.set_preference(&key, &json);
@@ -3165,6 +4097,10 @@ pub fn cache_workspace_files(workspace_id: Uuid, mut dtos: Vec<FileDto>) {
             }
         },
         web |c| {
+            dtos.retain(|d| {
+                !d.channel_id
+                    .is_some_and(|cid| c.write_superseded(cid, seq) || c.is_channel_purged(cid))
+            });
             c.workspace_files.insert(workspace_id, dtos.clone());
             web_idb_spawn_put_json(format!("ws_files:{workspace_id}"), dtos);
         }
@@ -3195,9 +4131,15 @@ pub fn cache_channel_pinned(channel_id: Uuid, mut dtos: Vec<PinnedMessageDto>) {
     if dtos.len() > 50 {
         dtos.truncate(50);
     }
+    let seq = next_cache_op_seq();
     cache_write! {
         owner: None,
         native |db, io| {
+            if is_channel_write_superseded(io, channel_id, seq)
+                || is_channel_currently_purged(io, channel_id)
+            {
+                return;
+            }
             let key = format!("oarchat.pinned.{channel_id}");
             if let Ok(json) = serde_json::to_string(&dtos) {
                 let _ = db.set_preference(&key, &json);
@@ -3205,6 +4147,9 @@ pub fn cache_channel_pinned(channel_id: Uuid, mut dtos: Vec<PinnedMessageDto>) {
             }
         },
         web |c| {
+            if c.write_superseded(channel_id, seq) || c.is_channel_purged(channel_id) {
+                return;
+            }
             c.channel_pinned.insert(channel_id, dtos.clone());
             web_idb_spawn_put_json(format!("ch_pinned:{channel_id}"), dtos);
         }
@@ -3354,13 +4299,24 @@ pub fn hydrate_cached_workspace_rail_snapshots(store: ClientStore, workspace_id:
             )
         },
         then |tuple| {
-            let (threads, mentions, saved, later, files, billing) = tuple;
+            let (mut threads, mut mentions, mut saved, mut later, mut files, billing) = tuple;
             if store.current_user_id.get_untracked() != uid
                 || store.active_workspace_id.get_untracked() != workspace_id
                 || store.is_workspace_revoked_since(workspace_id, req_seq)
             {
                 return;
             }
+            let ch_allowed = |cid: Uuid| {
+                !store.is_channel_purged_untracked(cid)
+                    && store
+                        .channel_purge_seq
+                        .with(|m| m.get(&cid).copied().unwrap_or(0) <= req_seq)
+            };
+            threads.retain(|t| ch_allowed(t.parent.channel_id));
+            mentions.retain(|m| ch_allowed(m.message.channel_id));
+            saved.retain(|s| ch_allowed(s.message.channel_id));
+            later.retain(|l| ch_allowed(l.message.channel_id));
+            files.retain(|f| f.channel_id.is_none_or(ch_allowed));
             let now = Utc::now();
             batch(|| {
                 if !threads.is_empty() && store.threads_list.with_untracked(Vec::is_empty) {
@@ -3399,28 +4355,33 @@ pub fn hydrate_cached_workspace_rail_snapshots(store: ClientStore, workspace_id:
             if !idb_ensure_owner(me_uid, &origin, false).await {
                 return;
             }
-            let threads: Vec<ThreadSummaryDto> = idb_get_str(&format!("ws_threads:{workspace_id}"))
-                .await
-                .and_then(|r| serde_json::from_str(&r).ok())
-                .unwrap_or_default();
-            let mentions: Vec<MentionDto> = idb_get_str(&format!("ws_mentions:{workspace_id}"))
-                .await
-                .and_then(|r| serde_json::from_str(&r).ok())
-                .unwrap_or_default();
-            let saved: Vec<SavedItemDto> = idb_get_str(&format!("ws_saved:{workspace_id}"))
-                .await
-                .and_then(|r| serde_json::from_str(&r).ok())
-                .unwrap_or_default();
-            let later: Vec<LaterItemDto> = idb_get_str(&format!("ws_later:{workspace_id}"))
-                .await
-                .and_then(|r| serde_json::from_str(&r).ok())
-                .unwrap_or_default();
-            let files: Vec<FileDto> = idb_get_str(&format!("ws_files:{workspace_id}"))
-                .await
-                .and_then(|r| serde_json::from_str(&r).ok())
-                .unwrap_or_default();
+            let mut threads: Vec<ThreadSummaryDto> =
+                idb_get_str_for_owner(me_uid, &origin, &format!("ws_threads:{workspace_id}"))
+                    .await
+                    .and_then(|r| serde_json::from_str(&r).ok())
+                    .unwrap_or_default();
+            let mut mentions: Vec<MentionDto> =
+                idb_get_str_for_owner(me_uid, &origin, &format!("ws_mentions:{workspace_id}"))
+                    .await
+                    .and_then(|r| serde_json::from_str(&r).ok())
+                    .unwrap_or_default();
+            let mut saved: Vec<SavedItemDto> =
+                idb_get_str_for_owner(me_uid, &origin, &format!("ws_saved:{workspace_id}"))
+                    .await
+                    .and_then(|r| serde_json::from_str(&r).ok())
+                    .unwrap_or_default();
+            let mut later: Vec<LaterItemDto> =
+                idb_get_str_for_owner(me_uid, &origin, &format!("ws_later:{workspace_id}"))
+                    .await
+                    .and_then(|r| serde_json::from_str(&r).ok())
+                    .unwrap_or_default();
+            let mut files: Vec<FileDto> =
+                idb_get_str_for_owner(me_uid, &origin, &format!("ws_files:{workspace_id}"))
+                    .await
+                    .and_then(|r| serde_json::from_str(&r).ok())
+                    .unwrap_or_default();
             let billing: Option<WorkspaceBillingDto> =
-                idb_get_str(&format!("ws_billing:{workspace_id}"))
+                idb_get_str_for_owner(me_uid, &origin, &format!("ws_billing:{workspace_id}"))
                     .await
                     .and_then(|r| serde_json::from_str(&r).ok());
             if current_session_generation() != sgen
@@ -3430,6 +4391,17 @@ pub fn hydrate_cached_workspace_rail_snapshots(store: ClientStore, workspace_id:
             {
                 return;
             }
+            let ch_allowed = |cid: Uuid| {
+                !store.is_channel_purged_untracked(cid)
+                    && store
+                        .channel_purge_seq
+                        .with(|m| m.get(&cid).copied().unwrap_or(0) <= req_seq)
+            };
+            threads.retain(|t| ch_allowed(t.parent.channel_id));
+            mentions.retain(|m| ch_allowed(m.message.channel_id));
+            saved.retain(|s| ch_allowed(s.message.channel_id));
+            later.retain(|l| ch_allowed(l.message.channel_id));
+            files.retain(|f| f.channel_id.is_none_or(ch_allowed));
             WEB_CACHE.with(|cell| {
                 let mut c = cell.borrow_mut();
                 if !threads.is_empty() {
@@ -3763,7 +4735,7 @@ pub fn purge_cached_channel_at(channel_id: Uuid, seq: u64) {
         owner: None,
         native |db, io| { let _ = apply_native_channel_purge(io, db, channel_id, seq); },
         web |c| {
-            let (ws_updates, cat_updates) = c.purge_channel(channel_id, seq);
+            let ((ws_updates, cat_updates), delta) = c.purge_channel(channel_id, seq);
             for (ws_id, dtos_opt) in ws_updates {
                 match dtos_opt {
                     Some(dtos) => web_idb_spawn_put_json(format!("ws_channels:{ws_id}"), dtos),
@@ -3776,6 +4748,7 @@ pub fn purge_cached_channel_at(channel_id: Uuid, seq: u64) {
             web_idb_spawn_delete(format!("ch_msgs:{channel_id}"));
             web_idb_spawn_delete(format!("ch_pinned:{channel_id}"));
             web_idb_spawn_delete(format!("draft:{channel_id}"));
+            web_idb_apply_channel_purge_delta(channel_id, seq, delta);
         }
     }
 }
@@ -6228,11 +7201,13 @@ compact_items! {
                 });
                 spawn_app(async move {
                     let _gate = acquire_idb_owner_gate().await;
-                    web_apply_pending_wipe_under_gate().await;
+                    if !web_apply_pending_wipe_under_gate().await {
+                        return;
+                    }
                     if current_session_generation() != sgen {
                         return;
                     }
-                    let _ = idb_delete_matching_keys(sgen, |k| {
+                    if idb_delete_matching_keys(sgen, move |k| {
                         if !is_web_notebook_cache_idb_key(k) {
                             return false;
                         }
@@ -6243,11 +7218,14 @@ compact_items! {
                                 .is_none_or(|fg| fg <= clear_gen)
                         })
                     })
-                    .await;
-                    WEB_IDB_FLUSHED_KEY_GENS.with(|cell| {
-                        cell.borrow_mut()
-                            .retain(|k, g| !(is_web_notebook_cache_idb_key(k) && *g <= clear_gen));
-                    });
+                    .await
+                    {
+                        WEB_IDB_FLUSHED_KEY_GENS.with(|cell| {
+                            cell.borrow_mut().retain(|k, g| {
+                                !(is_web_notebook_cache_idb_key(k) && *g <= clear_gen)
+                            });
+                        });
+                    }
                 });
             }
         }
@@ -8412,5 +9390,141 @@ mod tests {
             Some("new_fp".to_string()),
             "delayed clear (seq=100) must NOT wipe newer vault written at seq=101"
         );
+    }
+
+    #[test]
+    fn f6c591bc095_native_channel_purge_scrubs_cached_workspace_files_and_summaries() {
+        use oarchat_core::LocalStore;
+        let db = SqliteLocalStore::open_in_memory().expect("sqlite");
+        let mut io = LocalDbIoState::default();
+        let ws = Uuid::from_u128(0xF601);
+        let ch_revoked = Uuid::from_u128(0xF602);
+        let ch_keep = Uuid::from_u128(0xF603);
+        let now = Utc::now();
+
+        let mk_msg = |cid: Uuid, text: &str| MessageDto {
+            id: Uuid::new_v4(),
+            channel_id: cid,
+            parent_id: None,
+            sender_id: Uuid::new_v4(),
+            sender_name: "Alice".into(),
+            webhook: false,
+            seq: 1,
+            body: serde_json::json!({"text": text}),
+            client_msg_id: Uuid::new_v4(),
+            created_at: now,
+            edited_at: None,
+            reactions: Vec::new(),
+            mentions: Vec::new(),
+            reply_count: 0,
+            rank: None,
+            pinned: false,
+            saved: false,
+        };
+
+        let files_key = format!("oarchat.files.{ws}");
+        let threads_key = format!("oarchat.threads.{ws}");
+        let mentions_key = format!("oarchat.mentions.{ws}");
+        let saved_key = format!("oarchat.saved.{ws}");
+        let later_key = format!("oarchat.later.{ws}");
+
+        let files = vec![
+            FileDto {
+                id: Uuid::new_v4(),
+                name: "secret.pdf".into(),
+                mime: "application/pdf".into(),
+                size: 123,
+                created_at: now,
+                uploader_id: Uuid::new_v4(),
+                uploader_name: "Alice".into(),
+                uploader_avatar_file_id: None,
+                channel_id: Some(ch_revoked),
+                channel_kind: Some("private".into()),
+                channel_name: Some("secret".into()),
+                message_id: None,
+                parent_id: None,
+            },
+            FileDto {
+                id: Uuid::new_v4(),
+                name: "public.pdf".into(),
+                mime: "application/pdf".into(),
+                size: 456,
+                created_at: now,
+                uploader_id: Uuid::new_v4(),
+                uploader_name: "Bob".into(),
+                uploader_avatar_file_id: None,
+                channel_id: Some(ch_keep),
+                channel_kind: Some("public".into()),
+                channel_name: Some("general".into()),
+                message_id: None,
+                parent_id: None,
+            },
+        ];
+        db.set_preference(&files_key, &serde_json::to_string(&files).unwrap())
+            .unwrap();
+        record_native_summary_pref_key(&mut io, &db, &files_key);
+
+        let threads = vec![ThreadSummaryDto {
+            parent: mk_msg(ch_revoked, "revoked root"),
+            channel_name: "secret".into(),
+            last_reply_text: "secret reply".into(),
+            last_reply_sender_name: "Alice".into(),
+            last_reply_sender_id: None,
+            last_reply_attachment_kind: None,
+            last_reply_seq: 2,
+            last_reply_id: None,
+            last_reply_at: now,
+            unread_reply_count: 1,
+            following: true,
+            participant_ids: Vec::new(),
+            participant_names: Vec::new(),
+        }];
+        db.set_preference(&threads_key, &serde_json::to_string(&threads).unwrap())
+            .unwrap();
+        record_native_summary_pref_key(&mut io, &db, &threads_key);
+
+        let mentions = vec![MentionDto {
+            message: mk_msg(ch_revoked, "@victim secret"),
+            channel_name: "secret".into(),
+            unread: true,
+        }];
+        db.set_preference(&mentions_key, &serde_json::to_string(&mentions).unwrap())
+            .unwrap();
+        record_native_summary_pref_key(&mut io, &db, &mentions_key);
+
+        let saved = vec![SavedItemDto {
+            message: mk_msg(ch_revoked, "saved secret"),
+            channel_name: "secret".into(),
+            saved_at: now,
+        }];
+        db.set_preference(&saved_key, &serde_json::to_string(&saved).unwrap())
+            .unwrap();
+        record_native_summary_pref_key(&mut io, &db, &saved_key);
+
+        let later = vec![LaterItemDto {
+            message: mk_msg(ch_revoked, "later secret"),
+            channel_name: "secret".into(),
+            saved_at: now,
+        }];
+        db.set_preference(&later_key, &serde_json::to_string(&later).unwrap())
+            .unwrap();
+        record_native_summary_pref_key(&mut io, &db, &later_key);
+
+        assert!(apply_native_channel_purge(&mut io, &db, ch_revoked, 10));
+
+        let remaining_files: Vec<FileDto> =
+            serde_json::from_str(&db.get_preference(&files_key).unwrap().unwrap()).unwrap();
+        assert_eq!(remaining_files.len(), 1);
+        assert_eq!(remaining_files[0].name, "public.pdf");
+        assert_eq!(
+            db.get_preference(&threads_key).unwrap().as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            db.get_preference(&mentions_key).unwrap().as_deref(),
+            Some("")
+        );
+        assert_eq!(db.get_preference(&saved_key).unwrap().as_deref(), Some(""));
+        assert_eq!(db.get_preference(&later_key).unwrap().as_deref(), Some(""));
     }
 }

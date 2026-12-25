@@ -35,6 +35,25 @@ pub const MAX_ONLINE_CHANNELS: usize = 10_000;
 pub const MAX_ONLINE_FILES: usize = 50_000;
 const MAX_JSON_NESTING_DEPTH: usize = 64;
 const BUDGET_BATCH_BYTES: u64 = 64 * 1024;
+pub const MAX_REMOTE_ATTACHMENT_URL_BYTES: usize = 2048;
+const MAX_EMOJI_SHORTCODE_BYTES: usize = 128;
+const MAX_REACTIONS_PER_MESSAGE: usize = 1_000;
+const MAX_USERS_PER_REACTION: usize = 500;
+const MAX_SLACK_MENTION_NAME_BYTES: usize = 128;
+const MAX_SLACK_MRKDWN_TOKENS: usize = 4_096;
+const MAX_SLACK_MRKDWN_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SOURCE_INSTANCE_ID_BYTES: usize = 128;
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
 
 #[derive(Clone)]
 pub struct ArchiveReadLimits {
@@ -221,6 +240,44 @@ impl MemoryAccountant {
             pending: 0,
             guards: Vec::new(),
         }
+    }
+
+    fn used_local_bytes(&self) -> u64 {
+        self.charged_total.saturating_add(self.retained_blob_bytes)
+    }
+
+    fn global_remaining_bytes(&self) -> Option<u64> {
+        self.budget.as_ref().map(|b| {
+            b.max_bytes()
+                .saturating_sub(b.used_bytes().saturating_add(self.pending))
+        })
+    }
+
+    /// Checks live retained-byte cap and `SpoolBudget` headroom BEFORE allocating per-record
+    /// sub-structures (e.g., reaction arrays or map keys) without double-charging.
+    fn ensure_headroom(&self, additional: u64) -> Result<()> {
+        if additional == 0 {
+            return Ok(());
+        }
+        let projected = self
+            .charged_total
+            .saturating_add(self.retained_blob_bytes)
+            .saturating_add(additional);
+        if projected > self.max_bytes {
+            bail!(
+                "import_archive_too_large_for_online: parsed archive memory ({projected} bytes) exceeded online limit ({} bytes)",
+                self.max_bytes
+            );
+        }
+        if let Some(ref b) = self.budget {
+            let used = b.used_bytes().saturating_add(self.pending);
+            if used.saturating_add(additional) > b.max_bytes() {
+                bail!(
+                    "import_memory_budget_exceeded: parsed archive exceeded process memory budget"
+                );
+            }
+        }
+        Ok(())
     }
 
     fn charge(&mut self, bytes: u64) -> Result<()> {
@@ -485,6 +542,48 @@ fn estimate_json_value_bytes(v: &Value) -> u64 {
     }
 }
 
+fn estimate_team_bytes(t: &NormalizedTeam) -> u64 {
+    (std::mem::size_of::<NormalizedTeam>() as u64)
+        .saturating_add(64)
+        .saturating_add(t.name.len() as u64)
+        .saturating_add(t.display_name.len() as u64)
+}
+
+fn estimate_category_bytes(c: &NormalizedCategory) -> u64 {
+    (std::mem::size_of::<NormalizedCategory>() as u64)
+        .saturating_add(64)
+        .saturating_add(c.source_id.len() as u64)
+        .saturating_add(c.name.len() as u64)
+}
+
+/// Caps reaction count and checks retained/process memory headroom BEFORE cloning the emoji
+/// or user identifier for each reaction user (F-46e7e3abff).
+fn push_reaction_budgeted(
+    reactions: &mut Vec<NormalizedReaction>,
+    user_id: &str,
+    emoji: &str,
+    created_at: DateTime<Utc>,
+    rx_bytes_acc: &mut u64,
+    retained_acc: &MemoryAccountant,
+) -> Result<bool> {
+    if emoji.is_empty() || reactions.len() >= MAX_REACTIONS_PER_MESSAGE {
+        return Ok(false);
+    }
+    let entry_bytes = (std::mem::size_of::<NormalizedReaction>() as u64)
+        .saturating_add(48)
+        .saturating_add(user_id.len() as u64)
+        .saturating_add(emoji.len() as u64);
+    let next_bytes = rx_bytes_acc.saturating_add(entry_bytes);
+    retained_acc.ensure_headroom(next_bytes)?;
+    *rx_bytes_acc = next_bytes;
+    reactions.push(NormalizedReaction {
+        user_source_id: user_id.to_string(),
+        emoji: emoji.to_string(),
+        created_at,
+    });
+    Ok(true)
+}
+
 fn estimate_user_bytes(u: &NormalizedUser) -> u64 {
     (std::mem::size_of::<NormalizedUser>() as u64)
         .saturating_add(128)
@@ -705,6 +804,56 @@ impl NormalizedArchive {
         Ok(())
     }
 
+    fn push_team_budgeted(
+        &mut self,
+        team: NormalizedTeam,
+        limits: &ArchiveReadLimits,
+        acc: &mut MemoryAccountant,
+    ) -> Result<()> {
+        ensure!(
+            self.teams.len() < limits.max_channels,
+            "import_archive_too_large_for_online: archive team count exceeded online limit ({})",
+            limits.max_channels
+        );
+        acc.charge(estimate_team_bytes(&team))?;
+        self.teams.push(team);
+        Ok(())
+    }
+
+    fn push_category_budgeted(
+        &mut self,
+        category: NormalizedCategory,
+        limits: &ArchiveReadLimits,
+        acc: &mut MemoryAccountant,
+    ) -> Result<()> {
+        ensure!(
+            self.categories.len() < limits.max_channels,
+            "import_archive_too_large_for_online: archive category count exceeded online limit ({})",
+            limits.max_channels
+        );
+        acc.charge(estimate_category_bytes(&category))?;
+        self.categories.push(category);
+        Ok(())
+    }
+
+    /// Stores a bounded, memory-budgeted `source_instance_id`, hashing oversized attacker-supplied
+    /// identifiers into a fixed-length deterministic digest (F-dc922e1330).
+    fn set_source_instance_id_budgeted(
+        &mut self,
+        raw: String,
+        acc: &mut MemoryAccountant,
+    ) -> Result<()> {
+        let bounded = if raw.len() <= MAX_SOURCE_INSTANCE_ID_BYTES {
+            raw
+        } else {
+            let digest = hex::encode(Sha256::digest(raw.as_bytes()));
+            format!("h:{}", &digest[..32])
+        };
+        acc.charge(32u64.saturating_add(bounded.len() as u64))?;
+        self.source_instance_id = bounded;
+        Ok(())
+    }
+
     fn push_user_budgeted(
         &mut self,
         user: NormalizedUser,
@@ -828,8 +977,13 @@ pub fn is_forbidden_ip(ip: IpAddr) -> bool {
 /// against SSRF: enforces HTTPS on port 443 only, blocks credentials, blocks
 /// localhost/internal hostnames, and blocks all private/loopback/link-local/NAT64/metadata IPs.
 pub fn validate_remote_attachment_url(raw_url: &str) -> Result<reqwest::Url> {
-    let url = reqwest::Url::parse(raw_url.trim())
-        .with_context(|| format!("invalid attachment URL `{raw_url}`"))?;
+    let trimmed = raw_url.trim();
+    ensure!(
+        !trimmed.is_empty() && trimmed.len() <= MAX_REMOTE_ATTACHMENT_URL_BYTES,
+        "attachment URL exceeds maximum allowed length ({MAX_REMOTE_ATTACHMENT_URL_BYTES} bytes)"
+    );
+    let url =
+        reqwest::Url::parse(trimmed).map_err(|_| anyhow::anyhow!("invalid attachment URL"))?;
     ensure!(
         url.scheme() == "https",
         "SSRF policy blocks non-HTTPS attachment URL scheme `{}`",
@@ -1465,11 +1619,16 @@ fn guess_mime(filename: &str) -> String {
 }
 
 pub fn slack_emoji_to_unicode(shortcode: &str) -> String {
-    let clean = shortcode
+    let raw_clean = shortcode
         .trim_matches(':')
         .split("::")
         .next()
-        .unwrap_or(shortcode);
+        .unwrap_or("")
+        .trim();
+    let clean = truncate_utf8_bytes(raw_clean, MAX_EMOJI_SHORTCODE_BYTES);
+    if clean.is_empty() {
+        return String::new();
+    }
     match clean {
         "+1" | "thumbsup" => "👍".into(),
         "-1" | "thumbsdown" => "👎".into(),
@@ -1494,6 +1653,203 @@ pub fn slack_emoji_to_unicode(shortcode: &str) -> String {
     }
 }
 
+fn push_str_bounded(
+    out: &mut String,
+    s: &str,
+    max_out_bytes: usize,
+    global_budget_rem: Option<u64>,
+) -> Result<()> {
+    let next = out.len().saturating_add(s.len());
+    if next > max_out_bytes {
+        bail!(
+            "import_archive_too_large_for_online: expanded Slack message exceeded output byte limit ({max_out_bytes} bytes)"
+        );
+    }
+    if let Some(rem) = global_budget_rem
+        && (next as u64) > rem
+    {
+        bail!(
+            "import_memory_budget_exceeded: expanded Slack message exceeded process memory budget"
+        );
+    }
+    out.push_str(s);
+    Ok(())
+}
+
+/// Single-pass O(n) HTML entity decoder (`&lt;`, `&gt;`, `&amp;` without double-unescaping
+/// `&amp;lt;`) that checks `max_out_bytes` and `global_budget_rem` BEFORE every push.
+fn push_unescaped_bounded(
+    out: &mut String,
+    s: &str,
+    max_out_bytes: usize,
+    global_budget_rem: Option<u64>,
+) -> Result<()> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut lit_start = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            let rest = &s[i..];
+            let replacement = if rest.starts_with("&lt;") {
+                Some(("<", 4usize))
+            } else if rest.starts_with("&gt;") {
+                Some((">", 4usize))
+            } else if rest.starts_with("&amp;") {
+                Some(("&", 5usize))
+            } else {
+                None
+            };
+            if let Some((rep, skip)) = replacement {
+                if i > lit_start {
+                    push_str_bounded(out, &s[lit_start..i], max_out_bytes, global_budget_rem)?;
+                }
+                push_str_bounded(out, rep, max_out_bytes, global_budget_rem)?;
+                i += skip;
+                lit_start = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if lit_start < bytes.len() {
+        push_str_bounded(out, &s[lit_start..], max_out_bytes, global_budget_rem)?;
+    }
+    Ok(())
+}
+
+/// Converts Slack `mrkdwn` tokens (`<@U123>`, `<#C123|name>`, `<!here>`, `<url|label>`,
+/// HTML entities) into standard OarChat Markdown + mention user list in a single O(n) pass
+/// with bounded mention/channel display names, `HashSet` deduplication, bounded token count,
+/// and strict output byte cap checked before every append (F-8de1c0e44a, F-a6f8002f38).
+fn convert_slack_mrkdwn_bounded(
+    raw: &str,
+    user_names: &HashMap<String, String>,
+    channel_names: &HashMap<String, String>,
+    max_out_bytes: usize,
+    global_budget_rem: Option<u64>,
+) -> Result<(String, Vec<String>, bool)> {
+    let init_cap = raw
+        .len()
+        .min(max_out_bytes)
+        .min(global_budget_rem.unwrap_or(u64::MAX) as usize)
+        .min(4096);
+    let mut out = String::with_capacity(init_cap);
+    let mut mentioned_users: Vec<String> = Vec::new();
+    let mut seen_mentions: HashSet<&str> = HashSet::new();
+    let mut mention_all = false;
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    let mut lit_start = 0usize;
+    // Monotonic `>` cursor ensures every byte of `raw` is scanned at most once (O(n)).
+    let mut next_gt: Option<usize> = bytes.iter().position(|&b| b == b'>');
+    let mut token_count = 0usize;
+
+    while i < bytes.len() {
+        if token_count >= MAX_SLACK_MRKDWN_TOKENS {
+            break;
+        }
+        if bytes[i] == b'<' {
+            while let Some(gt) = next_gt {
+                if gt > i {
+                    break;
+                }
+                next_gt = bytes[i + 1..]
+                    .iter()
+                    .position(|&b| b == b'>')
+                    .map(|rel| i + 1 + rel);
+            }
+            if let Some(gt) = next_gt {
+                if i > lit_start {
+                    push_unescaped_bounded(
+                        &mut out,
+                        &raw[lit_start..i],
+                        max_out_bytes,
+                        global_budget_rem,
+                    )?;
+                }
+                token_count += 1;
+                let token = &raw[i + 1..gt];
+                if let Some(rest) = token.strip_prefix('@') {
+                    let (uid, explicit_name) = rest
+                        .split_once('|')
+                        .map(|(a, b)| (a, Some(b)))
+                        .unwrap_or((rest, None));
+                    let display_raw: &str = explicit_name
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| user_names.get(uid).map(String::as_str))
+                        .unwrap_or(uid);
+                    let display = truncate_utf8_bytes(display_raw, MAX_SLACK_MENTION_NAME_BYTES);
+                    if !uid.is_empty()
+                        && mentioned_users.len() < MAX_SLACK_MRKDWN_TOKENS
+                        && seen_mentions.insert(uid)
+                    {
+                        mentioned_users.push(
+                            truncate_utf8_bytes(uid, MAX_SLACK_MENTION_NAME_BYTES).to_string(),
+                        );
+                    }
+                    push_str_bounded(&mut out, "@", max_out_bytes, global_budget_rem)?;
+                    push_unescaped_bounded(&mut out, display, max_out_bytes, global_budget_rem)?;
+                } else if let Some(rest) = token.strip_prefix('#') {
+                    let (cid, cname) = rest
+                        .split_once('|')
+                        .map(|(a, b)| (a, Some(b)))
+                        .unwrap_or((rest, None));
+                    let display_raw: &str = cname
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| channel_names.get(cid).map(String::as_str))
+                        .unwrap_or(cid);
+                    let display = truncate_utf8_bytes(display_raw, MAX_SLACK_MENTION_NAME_BYTES);
+                    push_str_bounded(&mut out, "#", max_out_bytes, global_budget_rem)?;
+                    push_unescaped_bounded(&mut out, display, max_out_bytes, global_budget_rem)?;
+                } else if let Some(rest) = token.strip_prefix('!') {
+                    let cmd = rest.split('|').next().unwrap_or(rest);
+                    if matches!(cmd, "here" | "channel" | "everyone") {
+                        mention_all = true;
+                        push_str_bounded(&mut out, "@all", max_out_bytes, global_budget_rem)?;
+                    } else {
+                        push_str_bounded(&mut out, "@", max_out_bytes, global_budget_rem)?;
+                        push_unescaped_bounded(
+                            &mut out,
+                            truncate_utf8_bytes(cmd, MAX_SLACK_MENTION_NAME_BYTES),
+                            max_out_bytes,
+                            global_budget_rem,
+                        )?;
+                    }
+                } else if let Some((url, label)) = token.split_once('|') {
+                    if url.starts_with("http://") || url.starts_with("https://") {
+                        push_str_bounded(&mut out, "[", max_out_bytes, global_budget_rem)?;
+                        push_unescaped_bounded(&mut out, label, max_out_bytes, global_budget_rem)?;
+                        push_str_bounded(&mut out, "](", max_out_bytes, global_budget_rem)?;
+                        push_unescaped_bounded(&mut out, url, max_out_bytes, global_budget_rem)?;
+                        push_str_bounded(&mut out, ")", max_out_bytes, global_budget_rem)?;
+                    } else if let Some(email) = url.strip_prefix("mailto:") {
+                        push_unescaped_bounded(&mut out, email, max_out_bytes, global_budget_rem)?;
+                    } else {
+                        push_unescaped_bounded(&mut out, label, max_out_bytes, global_budget_rem)?;
+                    }
+                } else {
+                    push_unescaped_bounded(&mut out, token, max_out_bytes, global_budget_rem)?;
+                }
+                i = gt + 1;
+                lit_start = i;
+                continue;
+            } else {
+                break;
+            }
+        }
+        i += 1;
+    }
+    if lit_start < bytes.len() {
+        push_unescaped_bounded(
+            &mut out,
+            &raw[lit_start..],
+            max_out_bytes,
+            global_budget_rem,
+        )?;
+    }
+    Ok((out, mentioned_users, mention_all))
+}
+
 /// Converts Slack `mrkdwn` tokens (`<@U123>`, `<#C123|name>`, `<!here>`, `<url|label>`,
 /// HTML entities) into standard OarChat Markdown + mention user list.
 pub fn convert_slack_mrkdwn(
@@ -1501,79 +1857,12 @@ pub fn convert_slack_mrkdwn(
     user_names: &HashMap<String, String>,
     channel_names: &HashMap<String, String>,
 ) -> (String, Vec<String>, bool) {
-    let mut out = String::with_capacity(raw.len() + 16);
-    let mut mentioned_users = Vec::new();
-    let mut mention_all = false;
-    let bytes = raw.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'<'
-            && let Some(rel_end) = raw[i + 1..].find('>')
-        {
-            let token = &raw[i + 1..i + 1 + rel_end];
-            if let Some(rest) = token.strip_prefix('@') {
-                let (uid, explicit_name) = rest
-                    .split_once('|')
-                    .map(|(a, b)| (a, Some(b)))
-                    .unwrap_or((rest, None));
-                let display = explicit_name
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .or_else(|| user_names.get(uid).cloned())
-                    .unwrap_or_else(|| uid.to_string());
-                if !mentioned_users.iter().any(|u| u == uid) {
-                    mentioned_users.push(uid.to_string());
-                }
-                out.push('@');
-                out.push_str(&display);
-            } else if let Some(rest) = token.strip_prefix('#') {
-                let (cid, cname) = rest
-                    .split_once('|')
-                    .map(|(a, b)| (a, Some(b)))
-                    .unwrap_or((rest, None));
-                let display = cname
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .or_else(|| channel_names.get(cid).cloned())
-                    .unwrap_or_else(|| cid.to_string());
-                out.push('#');
-                out.push_str(&display);
-            } else if let Some(rest) = token.strip_prefix('!') {
-                let cmd = rest.split('|').next().unwrap_or(rest);
-                if matches!(cmd, "here" | "channel" | "everyone") {
-                    mention_all = true;
-                    out.push_str("@all");
-                } else {
-                    out.push('@');
-                    out.push_str(cmd);
-                }
-            } else if let Some((url, label)) = token.split_once('|') {
-                if url.starts_with("http://") || url.starts_with("https://") {
-                    out.push('[');
-                    out.push_str(label);
-                    out.push_str("](");
-                    out.push_str(url);
-                    out.push(')');
-                } else if let Some(email) = url.strip_prefix("mailto:") {
-                    out.push_str(email);
-                } else {
-                    out.push_str(label);
-                }
-            } else {
-                out.push_str(token);
-            }
-            i = i + 1 + rel_end + 1;
-            continue;
-        }
-        let ch = raw[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    let unescaped = out
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&");
-    (unescaped, mentioned_users, mention_all)
+    let cap = raw
+        .len()
+        .saturating_mul(4)
+        .clamp(64 * 1024, MAX_SLACK_MRKDWN_OUTPUT_BYTES);
+    convert_slack_mrkdwn_bounded(raw, user_names, channel_names, cap, None)
+        .unwrap_or_else(|_| (truncate_utf8_bytes(raw, cap).to_string(), Vec::new(), false))
 }
 
 fn parse_csv_rows_budgeted(
@@ -1860,7 +2149,10 @@ pub fn parse_slack_zip_with_limits(
             let is_owner = u.get("is_owner").and_then(Value::as_bool).unwrap_or(false);
             let is_admin = u.get("is_admin").and_then(Value::as_bool).unwrap_or(false);
             let deleted = u.get("deleted").and_then(Value::as_bool).unwrap_or(false);
-            user_names.insert(id.to_string(), display.clone());
+            user_names.insert(
+                id.to_string(),
+                truncate_utf8_bytes(&display, MAX_SLACK_MENTION_NAME_BYTES).to_string(),
+            );
             archive.push_user_budgeted(
                 NormalizedUser {
                     source_id: id.to_string(),
@@ -1961,7 +2253,10 @@ pub fn parse_slack_zip_with_limits(
             channel_dir_to_id.insert(id.to_string(), id.to_string());
             channel_dir_to_id.insert(dir_key, id.to_string());
             channel_dir_to_id.insert(raw_name.clone(), id.to_string());
-            channel_names.insert(id.to_string(), raw_name.clone());
+            channel_names.insert(
+                id.to_string(),
+                truncate_utf8_bytes(&raw_name, MAX_SLACK_MENTION_NAME_BYTES).to_string(),
+            );
             archive.push_channel_budgeted(
                 NormalizedChannel {
                     source_id: id.to_string(),
@@ -2033,8 +2328,18 @@ pub fn parse_slack_zip_with_limits(
                 .unwrap_or("slack_system")
                 .to_string();
             let raw_text = m.get("text").and_then(Value::as_str).unwrap_or("");
-            let (text, mentions, mention_all) =
-                convert_slack_mrkdwn(raw_text, &user_names, &channel_names);
+            let max_msg_out = limits
+                .max_retained_bytes
+                .saturating_sub(retained_acc.used_local_bytes())
+                .min(limits.max_single_entry_bytes)
+                .min(MAX_SLACK_MRKDWN_OUTPUT_BYTES as u64) as usize;
+            let (text, mentions, mention_all) = convert_slack_mrkdwn_bounded(
+                raw_text,
+                &user_names,
+                &channel_names,
+                max_msg_out,
+                retained_acc.global_remaining_bytes(),
+            )?;
             let thread_ts = m.get("thread_ts").and_then(Value::as_str);
             let parent_source_id = thread_ts
                 .filter(|t| *t != ts)
@@ -2074,6 +2379,8 @@ pub fn parse_slack_zip_with_limits(
                         .get("url_private_download")
                         .or_else(|| f.get("url_private"))
                         .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && s.len() <= MAX_REMOTE_ATTACHMENT_URL_BYTES)
                         .map(str::to_string);
                     let offline = entries
                         .get(&format!("{dir}/attachments/{fid}-{fname}"))
@@ -2114,19 +2421,35 @@ pub fn parse_slack_zip_with_limits(
             }
 
             let mut reactions = Vec::new();
+            let mut rx_bytes_acc = 0u64;
             if let Some(rx) = m.get("reactions").and_then(Value::as_array) {
                 for r in rx {
+                    if reactions.len() >= MAX_REACTIONS_PER_MESSAGE {
+                        break;
+                    }
                     let Some(ename) = r.get("name").and_then(Value::as_str) else {
                         continue;
                     };
                     let emoji = slack_emoji_to_unicode(ename);
+                    if emoji.is_empty() {
+                        continue;
+                    }
                     if let Some(uids) = r.get("users").and_then(Value::as_array) {
-                        for u in uids.iter().filter_map(Value::as_str) {
-                            reactions.push(NormalizedReaction {
-                                user_source_id: u.to_string(),
-                                emoji: emoji.clone(),
+                        for u in uids
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .take(MAX_USERS_PER_REACTION)
+                        {
+                            if !push_reaction_budgeted(
+                                &mut reactions,
+                                u,
+                                &emoji,
                                 created_at,
-                            });
+                                &mut rx_bytes_acc,
+                                &retained_acc,
+                            )? {
+                                break;
+                            }
                         }
                     }
                 }
@@ -2162,8 +2485,8 @@ pub fn parse_slack_zip_with_limits(
     }
 
     if archive.source_instance_id.is_empty() {
-        archive.source_instance_id =
-            slack_team_id.unwrap_or_else(|| compute_archive_instance_fingerprint(&archive));
+        let inst = slack_team_id.unwrap_or_else(|| compute_archive_instance_fingerprint(&archive));
+        archive.set_source_instance_id_budgeted(inst, &mut retained_acc)?;
     }
 
     drop(entries);
@@ -2201,6 +2524,48 @@ fn compute_archive_instance_fingerprint(archive: &NormalizedArchive) -> String {
 // 2. Mattermost `mmctl` Bulk Export ZIP Parser (`import.jsonl` + `data/`)
 // ============================================================================
 
+#[allow(clippy::too_many_arguments)]
+fn add_mm_channel_member(
+    ch_members_by_cid: &mut HashMap<String, HashSet<String>>,
+    total_memberships: &mut usize,
+    team: &str,
+    ch: &str,
+    user: &str,
+    max_member_channels: usize,
+    max_members_per_ch: usize,
+    max_total_memberships: usize,
+    retained_acc: &mut MemoryAccountant,
+) -> Result<()> {
+    let key_bytes = 96u64
+        .saturating_add(team.len() as u64)
+        .saturating_add(1)
+        .saturating_add(ch.len() as u64);
+    retained_acc.ensure_headroom(key_bytes)?;
+    let cid_key = format!("{team}/{ch}");
+    let cur_ch_count = ch_members_by_cid.len();
+    let set = match ch_members_by_cid.entry(cid_key) {
+        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+        std::collections::hash_map::Entry::Vacant(e) => {
+            ensure!(
+                cur_ch_count < max_member_channels,
+                "import_archive_too_large_for_online: Mattermost channel membership map exceeded online limit"
+            );
+            retained_acc.charge(key_bytes)?;
+            e.insert(HashSet::new())
+        }
+    };
+    if !set.contains(user) {
+        ensure!(
+            set.len() < max_members_per_ch && *total_memberships < max_total_memberships,
+            "import_archive_too_large_for_online: Mattermost channel member count exceeded online limit"
+        );
+        retained_acc.charge(80u64.saturating_add(user.len() as u64))?;
+        set.insert(user.to_string());
+        *total_memberships += 1;
+    }
+    Ok(())
+}
+
 pub fn parse_mattermost_zip(bytes: &[u8], team_filter: Option<&str>) -> Result<NormalizedArchive> {
     parse_mattermost_zip_with_limits(bytes, team_filter, &ArchiveReadLimits::default())
 }
@@ -2232,7 +2597,15 @@ pub fn parse_mattermost_zip_with_limits(
     let mut seen_users: HashSet<String> = HashSet::new();
     let mut seen_channels: HashSet<String> = HashSet::new();
     let mut seen_files: HashSet<String> = HashSet::new();
-    let mut ch_members_by_cid: HashMap<String, Vec<String>> = HashMap::new();
+    let mut ch_members_by_cid: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut total_ch_memberships: usize = 0;
+    let max_member_channels = limits.max_channels.saturating_mul(2);
+    let max_members_per_ch = limits.max_users;
+    let max_total_ch_memberships = if limits.max_users == usize::MAX {
+        usize::MAX
+    } else {
+        200_000
+    };
     let mut msg_occ_counter: HashMap<String, u32> = HashMap::new();
 
     let stable_mm_id = |prefix: &str, parts: &[&str]| -> String {
@@ -2288,10 +2661,14 @@ pub fn parse_mattermost_zip_with_limits(
                         .and_then(Value::as_str)
                         .unwrap_or(name)
                         .to_string();
-                    archive.teams.push(NormalizedTeam {
-                        name: name.to_string(),
-                        display_name: display,
-                    });
+                    archive.push_team_budgeted(
+                        NormalizedTeam {
+                            name: name.to_string(),
+                            display_name: display,
+                        },
+                        limits,
+                        &mut retained_acc,
+                    )?;
                 }
             }
             "user" => {
@@ -2343,15 +2720,25 @@ pub fn parse_mattermost_zip_with_limits(
                             let Some(tname) = tm.get("name").and_then(Value::as_str) else {
                                 continue;
                             };
+                            if let Some(f) = filter_norm
+                                && tname != f
+                            {
+                                continue;
+                            }
                             if let Some(chs_arr) = tm.get("channels").and_then(Value::as_array) {
                                 for ch in chs_arr {
                                     if let Some(cname) = ch.get("name").and_then(Value::as_str) {
-                                        let entry = ch_members_by_cid
-                                            .entry(format!("{tname}/{cname}"))
-                                            .or_default();
-                                        if !entry.iter().any(|x| x == uname) {
-                                            entry.push(uname.to_string());
-                                        }
+                                        add_mm_channel_member(
+                                            &mut ch_members_by_cid,
+                                            &mut total_ch_memberships,
+                                            tname,
+                                            cname,
+                                            uname,
+                                            max_member_channels,
+                                            max_members_per_ch,
+                                            max_total_ch_memberships,
+                                            &mut retained_acc,
+                                        )?;
                                     }
                                 }
                             }
@@ -2366,12 +2753,19 @@ pub fn parse_mattermost_zip_with_limits(
                         cm.get("channel").and_then(Value::as_str),
                         cm.get("user").and_then(Value::as_str),
                     )
+                    && filter_norm.is_none_or(|f| team == f)
                 {
-                    let entry = ch_members_by_cid.entry(format!("{team}/{ch}")).or_default();
-                    if !entry.iter().any(|x| x == user) {
-                        retained_acc.charge(64u64.saturating_add(user.len() as u64))?;
-                        entry.push(user.to_string());
-                    }
+                    add_mm_channel_member(
+                        &mut ch_members_by_cid,
+                        &mut total_ch_memberships,
+                        team,
+                        ch,
+                        user,
+                        max_member_channels,
+                        max_members_per_ch,
+                        max_total_ch_memberships,
+                        &mut retained_acc,
+                    )?;
                 }
             }
             "channel" => {
@@ -2601,22 +2995,35 @@ pub fn parse_mattermost_zip_with_limits(
                     }
 
                     let mut reactions = Vec::new();
+                    let mut rx_bytes_acc = 0u64;
                     if let Some(rxs) = post_val.get("reactions").and_then(Value::as_array) {
                         for r in rxs {
+                            if reactions.len() >= MAX_REACTIONS_PER_MESSAGE {
+                                break;
+                            }
                             if let (Some(u), Some(e)) = (
                                 r.get("user").and_then(Value::as_str),
                                 r.get("emoji_name").and_then(Value::as_str),
                             ) {
+                                let emoji = slack_emoji_to_unicode(e);
+                                if emoji.is_empty() {
+                                    continue;
+                                }
                                 let rdt = r
                                     .get("create_at")
                                     .and_then(Value::as_i64)
                                     .map(parse_epoch_ms)
                                     .unwrap_or(created_at);
-                                reactions.push(NormalizedReaction {
-                                    user_source_id: u.to_string(),
-                                    emoji: slack_emoji_to_unicode(e),
-                                    created_at: rdt,
-                                });
+                                if !push_reaction_budgeted(
+                                    &mut reactions,
+                                    u,
+                                    &emoji,
+                                    rdt,
+                                    &mut rx_bytes_acc,
+                                    &retained_acc,
+                                )? {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -2656,14 +3063,16 @@ pub fn parse_mattermost_zip_with_limits(
     }
 
     for ch in &mut archive.channels {
-        if let Some(ms) = ch_members_by_cid.get(&ch.source_id) {
-            for u in ms {
-                if !ch.member_source_ids.iter().any(|x| x == u) {
-                    ch.member_source_ids.push(u.clone());
+        if let Some(mut ms_set) = ch_members_by_cid.remove(&ch.source_id) {
+            if ch.member_source_ids.is_empty() {
+                ch.member_source_ids = ms_set.into_iter().collect();
+            } else {
+                for existing in ch.member_source_ids.drain(..) {
+                    ms_set.insert(existing);
                 }
+                ch.member_source_ids = ms_set.into_iter().collect();
             }
             ch.member_source_ids.sort();
-            ch.member_source_ids.dedup();
         }
     }
 
@@ -2694,7 +3103,10 @@ pub fn parse_mattermost_zip_with_limits(
         h.update(t.as_bytes());
         h.update(b"\n");
     }
-    archive.source_instance_id = hex::encode(h.finalize())[..20].to_string();
+    archive.set_source_instance_id_budgeted(
+        hex::encode(h.finalize())[..20].to_string(),
+        &mut retained_acc,
+    )?;
     drop(entries);
     archive.finish_budget(retained_acc, mem_guards)
 }
@@ -2736,10 +3148,12 @@ pub fn parse_zulip_targz_with_limits(
         .unwrap_or_default();
     let mut archive = NormalizedArchive {
         source: "zulip".into(),
-        source_instance_id: realm_ident,
         ..Default::default()
     };
     let mut retained_acc = limits.new_retained_accountant();
+    if !realm_ident.is_empty() {
+        archive.set_source_instance_id_budgeted(realm_ident, &mut retained_acc)?;
+    }
     let use_thread_mode = topic_mode != "flat";
 
     // Users (`zerver_userprofile`)
@@ -2943,15 +3357,19 @@ pub fn parse_zulip_targz_with_limits(
                     r.get("emoji_name").and_then(Value::as_str),
                 ) {
                     let emoji = slack_emoji_to_unicode(ename);
+                    if emoji.is_empty() {
+                        continue;
+                    }
+                    let entry = reactions_by_msg.entry(mid).or_default();
+                    if entry.len() >= MAX_REACTIONS_PER_MESSAGE {
+                        continue;
+                    }
                     staging_msg_acc.charge(64u64.saturating_add(emoji.len() as u64))?;
-                    reactions_by_msg
-                        .entry(mid)
-                        .or_default()
-                        .push(NormalizedReaction {
-                            user_source_id: uid.to_string(),
-                            emoji,
-                            created_at: Utc::now(),
-                        });
+                    entry.push(NormalizedReaction {
+                        user_source_id: uid.to_string(),
+                        emoji,
+                        created_at: Utc::now(),
+                    });
                 }
             }
         }
@@ -3181,7 +3599,8 @@ pub fn parse_zulip_targz_with_limits(
         "Zulip realm.json contained no streams or channels"
     );
     if archive.source_instance_id.is_empty() {
-        archive.source_instance_id = compute_archive_instance_fingerprint(&archive);
+        let inst = compute_archive_instance_fingerprint(&archive);
+        archive.set_source_instance_id_budgeted(inst, &mut retained_acc)?;
     }
     drop(entries);
     archive.finish_budget(retained_acc, mem_guards)
@@ -3418,7 +3837,8 @@ fn parse_rocketchat_csv(
         "Rocket.Chat CSV ZIP contained no channels"
     );
     if archive.source_instance_id.is_empty() {
-        archive.source_instance_id = compute_archive_instance_fingerprint(&archive);
+        let inst = compute_archive_instance_fingerprint(&archive);
+        archive.set_source_instance_id_budgeted(inst, &mut retained_acc)?;
     }
     Ok((archive, retained_acc))
 }
@@ -3591,16 +4011,32 @@ fn parse_rocketchat_json(
             let pinned = m.get("pinned").and_then(Value::as_bool).unwrap_or(false);
 
             let mut reactions = Vec::new();
+            let mut rx_bytes_acc = 0u64;
             if let Some(rmap) = m.get("reactions").and_then(Value::as_object) {
                 for (emoji_key, val) in rmap {
+                    if reactions.len() >= MAX_REACTIONS_PER_MESSAGE {
+                        break;
+                    }
                     let em = slack_emoji_to_unicode(emoji_key);
+                    if em.is_empty() {
+                        continue;
+                    }
                     if let Some(us) = val.get("usernames").and_then(Value::as_array) {
-                        for u in us.iter().filter_map(Value::as_str) {
-                            reactions.push(NormalizedReaction {
-                                user_source_id: u.to_string(),
-                                emoji: em.clone(),
+                        for u in us
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .take(MAX_USERS_PER_REACTION)
+                        {
+                            if !push_reaction_budgeted(
+                                &mut reactions,
+                                u,
+                                &em,
                                 created_at,
-                            });
+                                &mut rx_bytes_acc,
+                                &retained_acc,
+                            )? {
+                                break;
+                            }
                         }
                     }
                 }
@@ -3674,7 +4110,8 @@ fn parse_rocketchat_json(
         }
     }
     if archive.source_instance_id.is_empty() {
-        archive.source_instance_id = compute_archive_instance_fingerprint(&archive);
+        let inst = compute_archive_instance_fingerprint(&archive);
+        archive.set_source_instance_id_budgeted(inst, &mut retained_acc)?;
     }
     Ok((archive, retained_acc))
 }
@@ -3768,8 +4205,10 @@ pub fn parse_discord_archive_with_limits(
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty() && *s != "0");
-        if let Some(gid) = guild_id {
-            seen_guilds.insert(gid.to_string());
+        if let Some(gid) = guild_id
+            && seen_guilds.len() < 64
+        {
+            seen_guilds.insert(truncate_utf8_bytes(gid, MAX_SOURCE_INSTANCE_ID_BYTES).to_string());
         }
         let ch_kind_opt: Option<&'static str> = match ch.get("type") {
             Some(Value::String(s)) => match s.as_str() {
@@ -3835,14 +4274,18 @@ pub fn parse_discord_archive_with_limits(
         if let Some(ref cat_name) = category
             && seen_cats.insert(cat_name.clone())
         {
-            archive.categories.push(NormalizedCategory {
-                source_id: ch
-                    .get("categoryId")
-                    .and_then(Value::as_str)
-                    .unwrap_or(cat_name)
-                    .to_string(),
-                name: cat_name.clone(),
-            });
+            archive.push_category_budgeted(
+                NormalizedCategory {
+                    source_id: ch
+                        .get("categoryId")
+                        .and_then(Value::as_str)
+                        .unwrap_or(cat_name)
+                        .to_string(),
+                    name: cat_name.clone(),
+                },
+                limits,
+                &mut retained_acc,
+            )?;
         }
 
         let mut ch_members = Vec::new();
@@ -3950,8 +4393,10 @@ pub fn parse_discord_archive_with_limits(
                                 })
                             })
                             .cloned();
-                        let remote_url = (url.starts_with("https://") && local_blob.is_none())
-                            .then(|| url.to_string());
+                        let remote_url = (url.starts_with("https://")
+                            && url.len() <= MAX_REMOTE_ATTACHMENT_URL_BYTES
+                            && local_blob.is_none())
+                        .then(|| url.to_string());
                         att_refs.push(NormalizedAttachmentRef {
                             file_source_id: fid.clone(),
                             name: fname.clone(),
@@ -3979,8 +4424,12 @@ pub fn parse_discord_archive_with_limits(
                 }
 
                 let mut reactions = Vec::new();
+                let mut rx_bytes_acc = 0u64;
                 if let Some(rxs) = m.get("reactions").and_then(Value::as_array) {
                     for r in rxs {
+                        if reactions.len() >= MAX_REACTIONS_PER_MESSAGE {
+                            break;
+                        }
                         let emoji = r
                             .get("emoji")
                             .and_then(|e| e.get("name"))
@@ -3991,21 +4440,29 @@ pub fn parse_discord_archive_with_limits(
                             continue;
                         }
                         if let Some(us) = r.get("users").and_then(Value::as_array) {
-                            for u in us {
-                                if let Some(uid) = u.get("id").and_then(Value::as_str) {
-                                    reactions.push(NormalizedReaction {
-                                        user_source_id: uid.to_string(),
-                                        emoji: emoji.clone(),
+                            for u in us.iter().take(MAX_USERS_PER_REACTION) {
+                                if let Some(uid) = u.get("id").and_then(Value::as_str)
+                                    && !push_reaction_budgeted(
+                                        &mut reactions,
+                                        uid,
+                                        &emoji,
                                         created_at,
-                                    });
+                                        &mut rx_bytes_acc,
+                                        &retained_acc,
+                                    )?
+                                {
+                                    break;
                                 }
                             }
                         } else {
-                            reactions.push(NormalizedReaction {
-                                user_source_id: aid.clone(),
-                                emoji,
+                            let _ = push_reaction_budgeted(
+                                &mut reactions,
+                                &aid,
+                                &emoji,
                                 created_at,
-                            });
+                                &mut rx_bytes_acc,
+                                &retained_acc,
+                            )?;
                         }
                     }
                 }
@@ -4074,13 +4531,14 @@ pub fn parse_discord_archive_with_limits(
         !archive.channels.is_empty(),
         "Discord archive contained no supported channels with verifiable visibility"
     );
-    if !seen_guilds.is_empty() {
+    let inst_id = if !seen_guilds.is_empty() {
         let mut gids: Vec<String> = seen_guilds.into_iter().collect();
         gids.sort();
-        archive.source_instance_id = format!("guild:{}", gids.join(","));
+        format!("guild:{}", gids.join(","))
     } else {
-        archive.source_instance_id = compute_archive_instance_fingerprint(&archive);
-    }
+        compute_archive_instance_fingerprint(&archive)
+    };
+    archive.set_source_instance_id_budgeted(inst_id, &mut retained_acc)?;
 
     archive.finish_budget(retained_acc, mem_guards)
 }
@@ -4304,14 +4762,19 @@ pub fn parse_oarchat_archive_with_limits(
 
     let mut rx_by_msg: HashMap<uuid::Uuid, Vec<NormalizedReaction>> = HashMap::new();
     for r in reactions {
-        rx_by_msg
-            .entry(r.message_id)
-            .or_default()
-            .push(NormalizedReaction {
-                user_source_id: r.user_id.to_string(),
-                emoji: r.emoji,
-                created_at: r.created_at,
-            });
+        let emoji = truncate_utf8_bytes(&r.emoji, MAX_EMOJI_SHORTCODE_BYTES).to_string();
+        if emoji.is_empty() {
+            continue;
+        }
+        let entry = rx_by_msg.entry(r.message_id).or_default();
+        if entry.len() >= MAX_REACTIONS_PER_MESSAGE {
+            continue;
+        }
+        entry.push(NormalizedReaction {
+            user_source_id: r.user_id.to_string(),
+            emoji,
+            created_at: r.created_at,
+        });
     }
     let mut pin_by_msg: HashMap<uuid::Uuid, uuid::Uuid> = HashMap::new();
     for p in pins {
@@ -4325,11 +4788,13 @@ pub fn parse_oarchat_archive_with_limits(
         .unwrap_or_default();
     let mut archive = NormalizedArchive {
         source: "oarchat".into(),
-        source_instance_id: oar_instance,
         encrypted,
         ..Default::default()
     };
     let mut retained_acc = limits.new_retained_accountant();
+    if !oar_instance.is_empty() {
+        archive.set_source_instance_id_budgeted(oar_instance, &mut retained_acc)?;
+    }
 
     for u in users {
         archive.push_user_budgeted(
@@ -4954,5 +5419,63 @@ mod review_regression_tests {
             "{err}"
         );
         assert!(!is_online_limit_err_msg(&err.to_string()));
+    }
+
+    #[test]
+    fn mattermost_team_filter_excludes_other_teams_from_membership_limits_and_budget() {
+        let mut lines = vec![
+            r#"{"type":"team","team":{"name":"target-team","display_name":"Target"}}"#.to_string(),
+            r#"{"type":"team","team":{"name":"excluded-team","display_name":"Excluded"}}"#
+                .to_string(),
+            r#"{"type":"channel","channel":{"team":"target-team","name":"general","type":"O"}}"#
+                .to_string(),
+        ];
+        // User belongs to 1 channel in `target-team` and 10 channels in `excluded-team`
+        // via nested `user.teams[].channels[]`, plus 10 standalone `channel_member` rows in `excluded-team`.
+        let excluded_user_channels: Vec<String> = (0..10)
+            .map(|i| format!(r#"{{"name":"ex-user-ch-{i}"}}"#))
+            .collect();
+        lines.push(format!(
+            r#"{{"type":"user","user":{{"username":"alice","email":"alice@example.com","teams":[{{"name":"target-team","channels":[{{"name":"general"}}]}},{{"name":"excluded-team","channels":[{}]}}]}}}}"#,
+            excluded_user_channels.join(",")
+        ));
+        for i in 0..10 {
+            lines.push(format!(
+                r#"{{"type":"channel_member","channel_member":{{"team":"excluded-team","channel":"ex-cm-ch-{i}","user":"alice"}}}}"#
+            ));
+        }
+        lines.push(
+            r#"{"type":"post","post":{"team":"target-team","channel":"general","user":"alice","message":"hello","create_at":1735689600000}}"#
+                .to_string(),
+        );
+        let jsonl = lines.join("\n");
+        let zip = build_stored_zip(&[("import.jsonl", jsonl.as_bytes())]);
+
+        // Set `max_channels = 2` (so `max_member_channels = 4`), which 20 excluded-team channels
+        // would immediately exceed if `team_filter` did not filter memberships before accounting.
+        let budget = Arc::new(crate::state::SpoolBudget::new(4 * 1024 * 1024));
+        let mut limits = ArchiveReadLimits::online(budget.clone());
+        limits.max_channels = 2;
+        limits.max_retained_bytes = 64 * 1024;
+
+        let filtered = parse_mattermost_zip_with_limits(&zip, Some("target-team"), &limits)
+            .expect("excluded team memberships must not trip online limits or retained budget");
+        assert_eq!(filtered.channels.len(), 1);
+        assert_eq!(filtered.channels[0].source_id, "target-team/general");
+        assert_eq!(filtered.channels[0].member_source_ids, vec!["alice"]);
+        assert_eq!(filtered.messages.len(), 1);
+        let retained_bytes = budget.used_bytes();
+        assert!(
+            retained_bytes < 16 * 1024,
+            "retained memory should only cover target team (got {retained_bytes} bytes)"
+        );
+        drop(filtered);
+        assert_eq!(budget.used_bytes(), 0);
+
+        // Without `team_filter`, the same archive exceeds `max_member_channels = 4`.
+        let err = parse_mattermost_zip_with_limits(&zip, None, &limits)
+            .expect_err("unfiltered parse must enforce membership channel limit");
+        assert!(is_online_limit_err_msg(&err.to_string()), "{err}");
+        assert_eq!(budget.used_bytes(), 0);
     }
 }

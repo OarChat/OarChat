@@ -288,9 +288,9 @@ pub(crate) async fn begin_login_for_request(
         ApiError::rate_limited(60)
     );
 
-    // Fair-share capacity control (X-de4a97c258): NEVER deny a fresh within-quota source IP when
-    // other IPs fill the table. When active rows reach `soft_cap`, evict the oldest unstarted
-    // attempts from the heaviest other source IP(s) first while preserving `callback_started = true`.
+    // Fair-share capacity control (X-de4a97c258 & F-089fd6e448): NEVER deny a fresh within-quota
+    // source IP when other IPs fill the table. Exempt ONLY attempts whose provider exchange
+    // already succeeded (`handoff_hash IS NOT NULL`), never failed or stalled callbacks.
     let global_cnt: i64 = qsc!(
         &mut *tx,
         "SELECT count(*) FROM oauth_login_attempts WHERE expires_at > now()"
@@ -300,14 +300,14 @@ pub(crate) async fn begin_login_for_request(
         let evict_sql = "WITH ip_load AS (
                 SELECT COALESCE(client_ip, 'unknown') AS ip, count(*)::bigint AS cnt
                 FROM oauth_login_attempts
-                WHERE expires_at > now() AND NOT callback_started
+                WHERE expires_at > now() AND handoff_hash IS NULL
                 GROUP BY COALESCE(client_ip, 'unknown')
             ), victims AS (
                 SELECT a.id
                 FROM oauth_login_attempts a
                 JOIN ip_load l ON l.ip = COALESCE(a.client_ip, 'unknown')
                 WHERE a.expires_at > now()
-                  AND NOT a.callback_started
+                  AND a.handoff_hash IS NULL
                   AND COALESCE(a.client_ip, 'unknown') <> $1
                 ORDER BY l.cnt DESC, a.expires_at ASC
                 LIMIT $2
@@ -339,8 +339,56 @@ pub(crate) async fn begin_login_for_request(
     })
 }
 
-afwd! {
-    pub(crate) async fn authorize_handoff(s: &AppState, prov: &str, id: Uuid, code: &str) -> Res<(String, String, Option<String>)> => { let key = prov.trim().to_ascii_lowercase(); let (redir, ver, kind, ret_origin): (String, String, String, Option<String>) = qas_opt!(&s.db, "UPDATE oauth_login_attempts SET callback_started = true WHERE id = $1 AND provider = $2 AND expires_at > now() AND NOT callback_started RETURNING redirect_uri, provider_verifier, client_kind, return_origin", id, &key)?.ok_or_else(inv_state)?; let ident = exchange_oauth_code(&s.http, &s.runtime.load().resolved_oauth, &key, code, &redir, &ver).await?; let ho = Uuid::new_v4().simple().to_string(); req!(qexec!(&s.db, "UPDATE oauth_login_attempts SET handoff_hash = $2, identity = $3, provider_verifier = NULL WHERE id = $1 AND expires_at > now()", id, token_sha256(&ho), Json(&ident))?.rows_affected() > 0, inv_state()); Ok((ho, kind, ret_origin)) };
+pub(crate) async fn authorize_handoff(
+    s: &AppState,
+    prov: &str,
+    id: Uuid,
+    code: &str,
+) -> Res<(String, String, Option<String>)> {
+    let key = prov.trim().to_ascii_lowercase();
+    let (redir, ver, kind, ret_origin): (String, String, String, Option<String>) = qas_opt!(
+        &s.db,
+        "UPDATE oauth_login_attempts SET callback_started = true WHERE id = $1 AND provider = $2 AND expires_at > now() AND NOT callback_started RETURNING redirect_uri, provider_verifier, client_kind, return_origin",
+        id,
+        &key
+    )?
+    .ok_or_else(inv_state)?;
+    let ident = match exchange_oauth_code(
+        &s.http,
+        &s.runtime.load().resolved_oauth,
+        &key,
+        code,
+        &redir,
+        &ver,
+    )
+    .await
+    {
+        Ok(ident) => ident,
+        Err(err) => {
+            // Security (F-089fd6e448): Immediately remove failed callback attempts so an attacker
+            // cannot pin rows in `oauth_login_attempts` using invalid authorization codes.
+            let _ = qexec!(
+                &s.db,
+                "DELETE FROM oauth_login_attempts WHERE id = $1 AND handoff_hash IS NULL",
+                id
+            );
+            return Err(err);
+        }
+    };
+    let ho = Uuid::new_v4().simple().to_string();
+    req!(
+        qexec!(
+            &s.db,
+            "UPDATE oauth_login_attempts SET handoff_hash = $2, identity = $3, provider_verifier = NULL WHERE id = $1 AND expires_at > now()",
+            id,
+            token_sha256(&ho),
+            Json(&ident)
+        )?
+        .rows_affected()
+            > 0,
+        inv_state()
+    );
+    Ok((ho, kind, ret_origin))
 }
 
 pub(crate) async fn redeem_handoff(
@@ -373,9 +421,10 @@ pub(crate) async fn redeem_handoff(
         String,
         Option<Json<ExternalIdentity>>,
         i32,
+        chrono::DateTime<chrono::Utc>,
     );
-    let sel = "SELECT invite_code, handoff_hash, client_challenge, identity, failed_attempts FROM oauth_login_attempts WHERE id = $1 AND provider = $2 AND expires_at > now() FOR UPDATE";
-    let Some((inv, Some(hh), cc, Some(Json(id)), fails)): Option<R> =
+    let sel = "SELECT invite_code, handoff_hash, client_challenge, identity, failed_attempts, created_at FROM oauth_login_attempts WHERE id = $1 AND provider = $2 AND expires_at > now() FOR UPDATE";
+    let Some((inv, Some(hh), cc, Some(Json(id)), fails, attempt_created_at)): Option<R> =
         qas_opt!(&mut *tx, sel, b.state, &key)?
     else {
         return Err(inv_state());
@@ -394,8 +443,14 @@ pub(crate) async fn redeem_handoff(
         tx.commit().await?;
         return Err(inv_state());
     }
+    // Durably consume the single-use handoff BEFORE authenticating in a separate transaction so
+    // any downstream auth rejection (e.g. `oauth_identity_revoked` after password reset,
+    // `sso_enforced`, or `recovery_email_required`) can never roll back the DELETE and allow
+    // replaying the same handoff later.
     let del = "DELETE FROM oauth_login_attempts WHERE id = $1";
     qexec!(&mut *tx, del, b.state)?;
+    tx.commit().await?;
+
     let jwt = if snap.active_jwt_secret.is_empty() {
         s.jwt_secret.as_ref()
     } else {
@@ -412,9 +467,18 @@ pub(crate) async fn redeem_handoff(
         default_channel_name: &snap.auth.default_channel_name,
         plans: &snap.plans,
     };
-    let (resp, acc, ev) =
-        authenticate_external_identity_in_tx(&mut tx, jwt, &id, inv.as_deref(), &adm, meta).await?;
-    tx.commit().await?;
+    let mut auth_tx = s.db.begin().await?;
+    let (resp, acc, ev) = authenticate_external_identity_in_tx(
+        &mut auth_tx,
+        jwt,
+        &id,
+        inv.as_deref(),
+        &adm,
+        meta,
+        Some(attempt_created_at),
+    )
+    .await?;
+    auth_tx.commit().await?;
     crate::auth::publish_evicted_sessions(s, resp.user.id, &ev).await;
     Ok((resp, acc))
 }
@@ -498,6 +562,7 @@ pub(crate) async fn authenticate_external_identity_for_test(
         invite_code,
         &admission,
         &meta,
+        None,
     )
     .await?;
     Ok((auth_resp, accepted_invite))
@@ -535,6 +600,7 @@ async fn authenticate_external_identity(
         invite_code,
         &admission,
         &meta,
+        None,
     )
     .await?;
     tx.commit().await?;
@@ -551,6 +617,7 @@ async fn authenticate_external_identity_in_tx(
     invite_code: Option<&str>,
     admission: &OAuthAdmissionPolicy<'_>,
     meta: &SessionMetadata,
+    attempt_created_at: Option<chrono::DateTime<chrono::Utc>>,
 ) -> ApiResult<(AuthResponse, Option<(WorkspaceDto, bool)>, Vec<Uuid>)> {
     // Lock the provider subject even on first sign-in when no identity row exists.
     // The next transaction then resolves the committed binding before using email.
@@ -603,6 +670,24 @@ async fn authenticate_external_identity_in_tx(
         let (user, linked_existing) = if let Some(row) = existing {
             let user = oauth_user_from_row(&row);
             let email_reset_blocked: bool = row.get("effective_email_reset_blocked");
+            // Security (F-36d9989c81): Never auto-link a second provider subject for the same
+            // provider onto an existing user (prevents Workspace mailbox reassignment takeover).
+            let has_same_provider: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                     SELECT 1 FROM oauth_identities
+                     WHERE user_id = $1 AND provider = $2
+                 )",
+            )
+            .bind(user.id)
+            .bind(&identity.provider)
+            .fetch_one(&mut **tx)
+            .await?;
+            if has_same_provider {
+                return Err(ApiError::conflict(
+                    "oauth_provider_already_linked",
+                    "该邮箱对应的账号已绑定其他第三方身份，拒绝自动替换绑定以防账号接管",
+                ));
+            }
             // Never take over an account whose email has not been verified in
             // OarChat or whose email reset is blocked (including all legacy
             // GitHub-only accounts, even if historically verified, since
@@ -682,6 +767,40 @@ async fn authenticate_external_identity_in_tx(
         None
     };
     let locked_auth = db::lock_active_user_auth_state(tx, user.id).await?;
+    // Security (X-9d6fa0b90b & X-2fef711017): Reject ANY OAuth attempt created before a
+    // password reset, password change, recovery email rebind, or forced revocation — closing
+    // both in-flight OAuth callback windows and the two-transaction handoff window (preventing
+    // stale attempts from minting sessions OR auto-relinking the unlinked OAuth identity).
+    if let (Some(att_at), Some(rev_at)) = (attempt_created_at, locked_auth.auth_revoked_at)
+        && att_at <= rev_at
+    {
+        return Err(ApiError::unauthorized(
+            "oauth_identity_revoked",
+            "第三方登录绑定已失效或被重置，请重新登录",
+        ));
+    }
+    // Security (X-9d6fa0b90b & X-2fef711017): When logging in via an already-linked identity,
+    // re-verify the `oauth_identities` row under the user lock (`FOR SHARE`) so a concurrent
+    // password reset, password change, or recovery rebind that deleted the link rejects login.
+    if pending_link_email.is_none() {
+        let still_linked: Option<Uuid> = sqlx::query_scalar(
+            "SELECT user_id
+             FROM oauth_identities
+             WHERE provider = $1 AND provider_user_id = $2 AND user_id = $3
+             FOR SHARE",
+        )
+        .bind(&identity.provider)
+        .bind(&identity.provider_user_id)
+        .bind(user.id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        if still_linked.is_none() {
+            return Err(ApiError::unauthorized(
+                "oauth_identity_revoked",
+                "第三方登录绑定已失效或被重置，请重新登录",
+            ));
+        }
+    }
     // Security (P0-3 & P1): Enforce workspace `enforce_sso` policy on third-party OAuth sign-in
     // ONLY when the workspace holds live `sso_scim` capability AND (in multi-tenant Cloud) the
     // domain is DNS-verified, preventing dual-lockout if DNS verification lapses.
@@ -706,6 +825,24 @@ async fn authenticate_external_identity_in_tx(
                 "该邮箱关联的本地账号状态已变更或尚未验证，请先使用邮箱和密码登录",
             ));
         }
+        // Recheck under the user lock so concurrent OAuth links for the same `(user_id, provider)`
+        // cannot race past the pre-lock check (F-36d9989c81).
+        let already_linked_provider: Option<String> = sqlx::query_scalar(
+            "SELECT provider_user_id
+             FROM oauth_identities
+             WHERE user_id = $1 AND provider = $2
+             FOR SHARE",
+        )
+        .bind(user.id)
+        .bind(&identity.provider)
+        .fetch_optional(&mut **tx)
+        .await?;
+        if already_linked_provider.is_some() {
+            return Err(ApiError::conflict(
+                "oauth_provider_already_linked",
+                "该邮箱对应的账号已绑定其他第三方身份，拒绝自动替换绑定以防账号接管",
+            ));
+        }
     }
     let token_version = locked_auth.token_version;
     let user = crate::models::UserDto {
@@ -719,7 +856,7 @@ async fn authenticate_external_identity_in_tx(
     };
 
     if let Some(email) = pending_link_email {
-        sqlx::query(
+        let insert_res = sqlx::query(
             "INSERT INTO oauth_identities (provider, provider_user_id, user_id, email)
              VALUES ($1, $2, $3, $4)",
         )
@@ -728,7 +865,19 @@ async fn authenticate_external_identity_in_tx(
         .bind(user.id)
         .bind(&email)
         .execute(&mut **tx)
-        .await?;
+        .await;
+        if let Err(err) = insert_res {
+            if let sqlx::Error::Database(ref db_err) = err
+                && (db_err.constraint() == Some("oauth_identities_user_provider_uniq")
+                    || db_err.code().as_deref() == Some("23505"))
+            {
+                return Err(ApiError::conflict(
+                    "oauth_provider_already_linked",
+                    "该邮箱对应的账号已绑定其他第三方身份，拒绝自动替换绑定以防账号接管",
+                ));
+            }
+            return Err(err.into());
+        }
     }
 
     let mut workspaces = db::workspaces_for_user(&mut **tx, user.id).await?;

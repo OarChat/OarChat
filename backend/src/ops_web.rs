@@ -1242,16 +1242,20 @@ fn detect_trust_boundary_changes(
                 serde_json::from_value::<crate::dynamic_config::PushDomainConfig>(next_public.clone()),
             ) {
                 (Ok(p), Ok(n)) => {
-                    if norm_url_str(&p.relay_url, "") != norm_url_str(&n.relay_url, "")
-                        || p.relay_instance_id.trim() != n.relay_instance_id.trim()
-                    {
+                    let url_changed = norm_url_str(&p.relay_url, "") != norm_url_str(&n.relay_url, "");
+                    let inst_changed = p.relay_instance_id.trim() != n.relay_instance_id.trim();
+                    if url_changed || inst_changed {
                         requires_trust = true;
                         drop_secrets.push("relay_auth_secret");
+                    }
+                    if inst_changed {
+                        drop_secrets.push("relay_ed25519_pkcs8");
                     }
                 }
                 _ => {
                     requires_trust = true;
                     drop_secrets.push("relay_auth_secret");
+                    drop_secrets.push("relay_ed25519_pkcs8");
                 }
             }
             if prev_public != next_public
@@ -1259,6 +1263,7 @@ fn detect_trust_boundary_changes(
                 || secret_map_updates_key(incoming_secrets, "apns_sandbox_p8_key")
                 || secret_map_updates_key(incoming_secrets, "fcm_service_account_json")
                 || secret_map_updates_key(incoming_secrets, "relay_auth_secret")
+                || secret_map_updates_key(incoming_secrets, "relay_ed25519_pkcs8")
                 || secret_map_updates_key(incoming_secrets, "vapid_private_key_pkcs8")
             {
                 requires_trust = true;
@@ -1594,6 +1599,24 @@ ops_ep! { test_push_apns(st, auth, POST, Some("cfg"); body: Option<Json<TestPush
     let snap = st.runtime.load();
     let req = body.map(|Json(v)| v).unwrap_or_default();
     check_apns_probe_trust_permission(&auth.operator.role, req.config_public.as_ref(), req.secrets.as_ref())?;
+    // Security (F-b76f710b8c): Gate raw device_token targeting behind `cfg_trust` and user email
+    // lookup / device-list push behind `user_read` or `user` so cfg-only SRE operators cannot
+    // enumerate users or target arbitrary iOS devices.
+    let perms = role_permissions(&auth.operator.role);
+    let raw_token = req.device_token.trim().to_ascii_lowercase();
+    if !raw_token.is_empty() && !perms.contains(&"cfg_trust") {
+        return Err(ApiError::forbidden(
+            "cfg_trust_required",
+            "向指定设备 Token 发送 APNs 测试推送仅限 owner 超级管理员执行",
+        ));
+    }
+    let email_raw = req.email.trim();
+    if !email_raw.is_empty() && !perms.contains(&"user_read") && !perms.contains(&"user") {
+        return Err(ApiError::forbidden(
+            "user_permission_required",
+            "按用户邮箱查询设备并发送 APNs 测试推送需要用户管理权限（user_read / user）",
+        ));
+    }
     let candidate_cfg = match req.config_public {
         Some(pub_val) => serde_json::from_value::<crate::dynamic_config::PushDomainConfig>(pub_val).map_err(|e| bad_req("invalid_push_config", e.to_string()))?,
         None => snap.push.clone(),
@@ -1632,7 +1655,6 @@ ops_ep! { test_push_apns(st, auth, POST, Some("cfg"); body: Option<Json<TestPush
     };
 
     let started = Instant::now();
-    let raw_token = req.device_token.trim().to_ascii_lowercase();
     if !raw_token.is_empty() {
         let env_str = if req.environment.trim().eq_ignore_ascii_case("sandbox") { "sandbox" } else { "production" };
         let res = client.send_alert(&crate::push::ApnsSendRequest {
@@ -1649,7 +1671,6 @@ ops_ep! { test_push_apns(st, auth, POST, Some("cfg"); body: Option<Json<TestPush
         };
     }
 
-    let email_raw = req.email.trim();
     if !email_raw.is_empty() {
         let target_email = normalize_email(email_raw).ok_or_else(|| bad_req("invalid_email", "请输入有效的用户邮箱"))?;
         let user_id: Uuid = sql_s!("SELECT id FROM users WHERE lower(email) = $1", &target_email).fetch_optional(&st.db).await?
@@ -2296,13 +2317,16 @@ ops_ep! { suspend_workspace(st, auth, POST, Some("ws"); Path(workspace_id): Path
     let reason = non_empty(&body.reason, "违反官方服务条款，已被官方管理员冻结");
     let require_four_eyes = st.runtime.load().ops_self.require_four_eyes_on_suspend;
     if require_four_eyes {
+        // Security (X-3664e02921): Fail closed with four-eyes approval; permit sole-owner direct
+        // suspend ONLY when the actor is `owner` and fewer than 2 active owner/support operators exist.
+        let mut tx = st.db.begin().await?;
         let active_ws_ops: i64 = sql_s!(
             "SELECT count(*)::bigint FROM admin_operators WHERE deactivated_at IS NULL AND role IN ('owner', 'support')"
-        ).fetch_one(&st.db).await?;
-        if auth.operator.role != "owner" || active_ws_ops >= 2 {
+        ).fetch_one(&mut *tx).await?;
+        let allow_sole_owner_direct = auth.operator.role == "owner" && active_ws_ops < 2;
+        if !allow_sole_owner_direct {
             let approval_id = Uuid::new_v4();
             let expires_at = Utc::now() + Duration::hours(24);
-            let mut tx = st.db.begin().await?;
             let ws_name: String = sql_s!("SELECT name FROM workspaces WHERE id = $1", workspace_id)
                 .fetch_optional(&mut *tx).await?.ok_or(ApiError::NotFound)?;
             let ticket = non_empty(&body.ticket_id, "OPS-SUSPEND");
@@ -2325,6 +2349,10 @@ ops_ep! { suspend_workspace(st, auth, POST, Some("ws"); Path(workspace_id): Path
                 "expires_at": expires_at,
             })));
         }
+        let (member_ids, payload) = execute_workspace_suspend_in_tx(&mut tx, &auth, workspace_id, &body.ticket_id, reason, None).await?;
+        tx.commit().await?;
+        publish_workspace_revoked_to_members(&st, workspace_id, &member_ids).await;
+        return Ok((StatusCode::OK, Json(payload)));
     }
     let payload = execute_workspace_suspend(&st, &auth, workspace_id, &body.ticket_id, reason, None).await?;
     Ok((StatusCode::OK, Json(payload)))
@@ -2354,8 +2382,19 @@ ops_ep! { list_suspend_approvals(st, _auth, GET, Some("ws_read")) -> Json<Value>
 
 ops_ep! { approve_suspend_request(st, auth, POST, Some("ws"); Path(approval_id): Path<Uuid>) -> Json<Value> {
     let mut tx = st.db.begin().await?;
+    // Security (X-bdaf05e308 & X-8c6b63b4a1): Lock requester `admin_operators` row `FOR SHARE`
+    // BEFORE locking `operator_suspend_approvals` `FOR UPDATE` (matching `patch_operator`'s
+    // `admin_operators -> approvals` lock order) and verify requester is still active & authorized.
+    let pre_requested_by: Uuid = sql_s!(
+        "SELECT requested_by FROM operator_suspend_approvals WHERE id = $1",
+        approval_id,
+    ).fetch_optional(&mut *tx).await?.ok_or(ApiError::NotFound)?;
+    let req_op_row = sql_q!(
+        "SELECT role, deactivated_at FROM admin_operators WHERE id = $1 FOR SHARE",
+        pre_requested_by,
+    ).fetch_optional(&mut *tx).await?;
     let row = sql_q!(
-        "SELECT a.workspace_id, a.ticket_id, a.reason, a.requested_by, a.requested_by_email, req_op.role AS requester_role, a.status, a.expires_at FROM operator_suspend_approvals a JOIN admin_operators req_op ON req_op.id = a.requested_by WHERE a.id = $1 FOR UPDATE OF a",
+        "SELECT a.workspace_id, a.ticket_id, a.reason, a.requested_by, a.requested_by_email, a.status, a.expires_at FROM operator_suspend_approvals a WHERE a.id = $1 FOR UPDATE OF a",
         approval_id,
     ).fetch_optional(&mut *tx).await?.ok_or(ApiError::NotFound)?;
     let status: String = row.get("status");
@@ -2368,11 +2407,22 @@ ops_ep! { approve_suspend_request(st, auth, POST, Some("ws"); Path(approval_id):
         tx.commit().await?;
         return Err(bad_req("approval_expired", "该工作区冻结四眼审批单已过期，请重新发起申请"));
     }
+    let Some(req_op_row) = req_op_row else {
+        sql_q!("UPDATE operator_suspend_approvals SET status = 'rejected', decided_at = now() WHERE id = $1", approval_id).execute(&mut *tx).await?;
+        tx.commit().await?;
+        return Err(ApiError::forbidden("requester_no_longer_authorized", "该审批单的申请人已失效，审批单已自动作废"));
+    };
+    let requester_role: String = req_op_row.get("role");
+    let requester_deactivated: Option<DateTime<Utc>> = req_op_row.get("deactivated_at");
+    if requester_deactivated.is_some() || !role_permissions(&requester_role).contains(&"ws") {
+        sql_q!("UPDATE operator_suspend_approvals SET status = 'rejected', decided_at = now() WHERE id = $1", approval_id).execute(&mut *tx).await?;
+        tx.commit().await?;
+        return Err(ApiError::forbidden("requester_no_longer_authorized", "该审批单的申请人已被停用或不再具备工作区管理权限，审批单已自动作废"));
+    }
     let requested_by: Uuid = row.get("requested_by");
     if requested_by == auth.operator.id {
         return Err(ApiError::forbidden("four_eyes_distinct_operator_required", "四眼审批禁止申请人自行批准自己的工作区冻结请求"));
     }
-    let requester_role: String = row.get("requester_role");
     if requester_role != "owner" && auth.operator.role != "owner" {
         return Err(ApiError::forbidden("owner_approval_required", "由 support 发起的工作区冻结申请必须由 owner 超级管理员复核批准"));
     }
@@ -2434,7 +2484,7 @@ struct UserSearchQuery {
     q: Option<String>,
 }
 
-const LIST_USERS_SQL: &str = "SELECT u.id, u.email, u.display_name, u.email_verified, u.email_version, u.email_reset_blocked, u.recovery_email, u.deactivated_at, u.created_at, (u.password_hash <> '!oauth') AS has_password, ARRAY(SELECT oi.provider FROM oauth_identities oi WHERE oi.user_id = u.id ORDER BY oi.provider) AS oauth_providers, (SELECT count(*)::bigint FROM memberships m WHERE m.user_id = u.id AND m.deactivated_at IS NULL) AS workspace_count FROM users u WHERE ($1::text IS NULL OR lower(u.email) LIKE $1 OR lower(u.display_name) LIKE $1 OR u.id::text LIKE $1) AND ($2 = 'all' OR ($2 = 'active' AND NOT u.email_reset_blocked AND u.deactivated_at IS NULL) OR ($2 = 'locked' AND u.email_reset_blocked AND u.deactivated_at IS NULL) OR ($2 = 'github' AND EXISTS (SELECT 1 FROM oauth_identities oi WHERE oi.user_id = u.id AND oi.provider = 'github')) OR ($2 = 'deactivated' AND u.deactivated_at IS NOT NULL)) ORDER BY u.email_reset_blocked DESC, u.created_at DESC LIMIT 200";
+const LIST_USERS_SQL: &str = "SELECT u.id, u.email, u.display_name, u.email_verified, u.email_version, u.email_reset_blocked, u.recovery_email, u.deactivated_at, u.created_at, (u.password_hash NOT IN ('!oauth', '!recovery')) AS has_password, ARRAY(SELECT oi.provider FROM oauth_identities oi WHERE oi.user_id = u.id ORDER BY oi.provider) AS oauth_providers, (SELECT count(*)::bigint FROM memberships m WHERE m.user_id = u.id AND m.deactivated_at IS NULL) AS workspace_count FROM users u WHERE ($1::text IS NULL OR lower(u.email) LIKE $1 OR lower(u.display_name) LIKE $1 OR u.id::text LIKE $1) AND ($2 = 'all' OR ($2 = 'active' AND NOT u.email_reset_blocked AND u.deactivated_at IS NULL) OR ($2 = 'locked' AND u.email_reset_blocked AND u.deactivated_at IS NULL) OR ($2 = 'github' AND EXISTS (SELECT 1 FROM oauth_identities oi WHERE oi.user_id = u.id AND oi.provider = 'github')) OR ($2 = 'deactivated' AND u.deactivated_at IS NOT NULL)) ORDER BY u.email_reset_blocked DESC, u.created_at DESC LIMIT 200";
 
 fn normalize_user_list_filter(raw: Option<&str>) -> &'static str {
     match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
@@ -2587,7 +2637,17 @@ async fn execute_and_deliver_recovery(
     let (user, token, expires_at, updated_ver, email_status) = issue_recovery_in_tx(
         &mut tx, auth, user_id, new_email, clamped_ttl, ticket_id, reason, audit_action, extra_audit,
     ).await?;
+    let bumped_tv: Option<i32> = if new_email.is_some() {
+        sql_s!("SELECT token_version FROM users WHERE id = $1", user_id)
+            .fetch_optional(&mut *tx)
+            .await?
+    } else {
+        None
+    };
     tx.commit().await?;
+    if let Some(min_tv) = bumped_tv {
+        publish_realtime_event(st, json!({ "type": "session.revoked", "target_user_id": user_id, "min_token_version": min_tv, "reason": "recovery_email_rebound" })).await;
+    }
     Ok(deliver_recovery_email(st, &snap, clamped_ttl, user, token, expires_at, updated_ver, email_status).await)
 }
 
@@ -2672,8 +2732,19 @@ ops_ep! { list_recovery_approvals(st, _auth, GET, Some("user_read")) -> Json<Val
 
 ops_ep! { approve_recovery_request(st, auth, POST, Some("user"); Path(approval_id): Path<Uuid>) -> Json<Value> {
     let mut tx = st.db.begin().await?;
+    // Security (X-bdaf05e308 & X-8c6b63b4a1): Lock requester `admin_operators` row `FOR SHARE`
+    // BEFORE locking `operator_recovery_approvals` `FOR UPDATE` (matching `patch_operator`'s
+    // `admin_operators -> approvals` lock order) and verify requester is still active & authorized.
+    let pre_requested_by: Uuid = sql_s!(
+        "SELECT requested_by FROM operator_recovery_approvals WHERE id = $1",
+        approval_id,
+    ).fetch_optional(&mut *tx).await?.ok_or(ApiError::NotFound)?;
+    let req_op_row = sql_q!(
+        "SELECT role, deactivated_at FROM admin_operators WHERE id = $1 FOR SHARE",
+        pre_requested_by,
+    ).fetch_optional(&mut *tx).await?;
     let row = sql_q!(
-        "SELECT a.target_user_id, a.new_email, a.ticket_id, a.reason, a.requested_by, a.requested_by_email, req_op.role AS requester_role, a.status, a.expires_at FROM operator_recovery_approvals a JOIN admin_operators req_op ON req_op.id = a.requested_by WHERE a.id = $1 FOR UPDATE OF a",
+        "SELECT a.target_user_id, a.new_email, a.ticket_id, a.reason, a.requested_by, a.requested_by_email, a.status, a.expires_at FROM operator_recovery_approvals a WHERE a.id = $1 FOR UPDATE OF a",
         approval_id,
     ).fetch_optional(&mut *tx).await?.ok_or(ApiError::NotFound)?;
     let status: String = row.get("status");
@@ -2686,11 +2757,22 @@ ops_ep! { approve_recovery_request(st, auth, POST, Some("user"); Path(approval_i
         tx.commit().await?;
         return Err(bad_req("approval_expired", "该四眼审批单已过期，请重新发起申请"));
     }
+    let Some(req_op_row) = req_op_row else {
+        sql_q!("UPDATE operator_recovery_approvals SET status = 'rejected', decided_at = now() WHERE id = $1", approval_id).execute(&mut *tx).await?;
+        tx.commit().await?;
+        return Err(ApiError::forbidden("requester_no_longer_authorized", "该审批单的申请人已失效，审批单已自动作废"));
+    };
+    let requester_role: String = req_op_row.get("role");
+    let requester_deactivated: Option<DateTime<Utc>> = req_op_row.get("deactivated_at");
+    if requester_deactivated.is_some() || !role_permissions(&requester_role).contains(&"user") {
+        sql_q!("UPDATE operator_recovery_approvals SET status = 'rejected', decided_at = now() WHERE id = $1", approval_id).execute(&mut *tx).await?;
+        tx.commit().await?;
+        return Err(ApiError::forbidden("requester_no_longer_authorized", "该审批单的申请人已被停用或不再具备用户恢复权限，审批单已自动作废"));
+    }
     let requested_by: Uuid = row.get("requested_by");
     if requested_by == auth.operator.id {
         return Err(ApiError::forbidden("four_eyes_distinct_operator_required", "四眼审批禁止申请人自行批准自己的邮箱换绑救援请求"));
     }
-    let requester_role: String = row.get("requester_role");
     if requester_role != "owner" && auth.operator.role != "owner" {
         return Err(ApiError::forbidden("owner_approval_required", "由 support 发起的主邮箱换绑救援申请必须由 owner 超级管理员复核批准"));
     }
@@ -2717,7 +2799,17 @@ ops_ep! { approve_recovery_request(st, auth, POST, Some("user"); Path(approval_i
         "user.recovery_token.approved_and_issued",
         Some(("approval_id", approval_id, &requested_by_email)),
     ).await?;
+    let bumped_tv: Option<i32> = if new_email.is_some() {
+        sql_s!("SELECT token_version FROM users WHERE id = $1", target_user_id)
+            .fetch_optional(&mut *tx)
+            .await?
+    } else {
+        None
+    };
     tx.commit().await?;
+    if let Some(min_tv) = bumped_tv {
+        publish_realtime_event(&st, json!({ "type": "session.revoked", "target_user_id": target_user_id, "min_token_version": min_tv, "reason": "recovery_email_rebound" })).await;
+    }
 
     let payload = deliver_recovery_email(
         &st,
@@ -2748,7 +2840,15 @@ ops_ep! { reject_recovery_request(st, auth, POST, Some("user"); Path(approval_id
 
 ops_ep! { revoke_user_sessions(st, auth, POST, Some("user"); Path(user_id): Path<Uuid>) -> Json<Value> {
     let mut tx = st.db.begin().await?;
-    let next_ver: i32 = sql_s!("UPDATE users SET token_version = token_version + 1 WHERE id = $1 RETURNING token_version", user_id).fetch_optional(&mut *tx).await?.ok_or(ApiError::NotFound)?;
+    let Some((next_ver, email_lower)): Option<(i32, String)> = sqlx::query_as(
+        "UPDATE users SET token_version = token_version + 1, auth_revoked_at = clock_timestamp() WHERE id = $1 RETURNING token_version, lower(email)",
+    )
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await? else {
+        return Err(ApiError::NotFound);
+    };
+    sql_q!("DELETE FROM oauth_login_attempts WHERE lower(identity->'email'->>'address') = $1", &email_lower).execute(&mut *tx).await?;
     crate::auth::revoke_all_user_sessions_in_tx(&mut tx, user_id).await?;
     op_audit!(&mut *tx, &auth, "SEC-SESS-REVOKE", "user.sessions.revoked_all", "user", &user_id.to_string(), "官方管理员强制吊销该用户全部已签发 JWT 并断开活跃 WebSocket", json!({ "new_token_version": next_ver }));
     tx.commit().await?;
@@ -2768,12 +2868,54 @@ struct UserDeactivationRequest {
 ops_ep! { set_user_deactivation(st, auth, POST, Some("user"); Path(user_id): Path<Uuid>, Json(body): Json<UserDeactivationRequest>) -> Json<Value> {
     let mut tx = st.db.begin().await?;
     let next_ver: i32 = if body.deactivated {
-        let ver = sql_s!("UPDATE users SET platform_deactivated_at = COALESCE(platform_deactivated_at, now()), deactivated_at = COALESCE(deactivated_at, now()), token_version = token_version + 1 WHERE id = $1 RETURNING token_version", user_id).fetch_optional(&mut *tx).await?.ok_or(ApiError::NotFound)?;
+        // Canonical lock order (`workspace_invites -> siem_audit_tokens -> guest_magic_links ->
+        // data_export_jobs -> data_import_jobs -> users -> email_tokens -> oauth_login_attempts ->
+        // user_sessions`, strictly matching `db.rs` and `scim.rs`) to eliminate AB-BA deadlocks
+        // with member removal/deactivation, invite acceptance, guest redemption, SCIM offboarding,
+        // personal exports, and active import jobs (REG-ops-deact-deadlock).
+        let Some(pre_email): Option<String> = sql_s!("SELECT lower(email) FROM users WHERE id = $1", user_id).fetch_optional(&mut *tx).await? else {
+            return Err(ApiError::NotFound);
+        };
+        // Security (X-e3cc81a690 & X-03740e0111): Durably revoke workspace invites, SIEM tokens,
+        // unconsumed guest magic links, active personal exports, and active imports BEFORE locking
+        // `users` (any error rolls back cleanly).
         sql_q!("UPDATE workspace_invites SET revoked_at = now() WHERE created_by = $1 AND revoked_at IS NULL", user_id).execute(&mut *tx).await?;
+        sql_q!("UPDATE siem_audit_tokens SET revoked_at = now() WHERE created_by = $1 AND revoked_at IS NULL", user_id).execute(&mut *tx).await?;
+        sql_q!(
+            "UPDATE guest_magic_links SET revoked_at = now() WHERE consumed_at IS NULL AND revoked_at IS NULL AND (created_by = $1 OR user_id = $1 OR lower(email) = $2)",
+            user_id, &pre_email,
+        ).execute(&mut *tx).await?;
+        sql_q!(
+            "UPDATE data_export_jobs SET status = 'canceled', error_message = COALESCE(error_message, 'account_deactivated'), completed_at = COALESCE(completed_at, now()) WHERE scope = 'personal' AND requested_by = $1 AND status IN ('queued', 'running', 'ready')",
+            user_id
+        ).execute(&mut *tx).await?;
+        sql_q!(
+            "UPDATE data_import_jobs SET status = 'canceled', stage = 'failed', progress_detail = 'user_deactivated', completed_at = COALESCE(completed_at, now()) WHERE requested_by = $1 AND status IN ('previewed', 'queued', 'running')",
+            user_id
+        ).execute(&mut *tx).await?;
+        let Some((ver, locked_email)): Option<(i32, String)> = sqlx::query_as(
+            "UPDATE users SET platform_deactivated_at = COALESCE(platform_deactivated_at, now()), deactivated_at = COALESCE(deactivated_at, now()), token_version = token_version + 1, auth_revoked_at = clock_timestamp() WHERE id = $1 RETURNING token_version, lower(email)",
+        )
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await? else {
+            return Err(ApiError::NotFound);
+        };
+        if locked_email != pre_email {
+            return Err(ApiError::conflict(
+                "user_email_changed_concurrently",
+                "用户邮箱在停用操作期间发生并发变更，请重试",
+            ));
+        }
+        sql_q!("UPDATE email_tokens SET used_at = now() WHERE user_id = $1 AND used_at IS NULL", user_id).execute(&mut *tx).await?;
+        sql_q!("DELETE FROM oauth_login_attempts WHERE lower(identity->'email'->>'address') = $1", &locked_email).execute(&mut *tx).await?;
         crate::auth::revoke_all_user_sessions_in_tx(&mut tx, user_id).await?;
         ver
     } else {
-        sql_s!("UPDATE users SET platform_deactivated_at = NULL, deactivated_at = NULL WHERE id = $1 RETURNING token_version", user_id).fetch_optional(&mut *tx).await?.ok_or(ApiError::NotFound)?
+        let ver = sql_s!("UPDATE users SET platform_deactivated_at = NULL, deactivated_at = NULL WHERE id = $1 RETURNING token_version", user_id).fetch_optional(&mut *tx).await?.ok_or(ApiError::NotFound)?;
+        // Security (X-03740e0111): Also invalidate any pre-existing unused email tokens on reactivation.
+        sql_q!("UPDATE email_tokens SET used_at = now() WHERE user_id = $1 AND used_at IS NULL", user_id).execute(&mut *tx).await?;
+        ver
     };
     op_audit!(
         &mut *tx, &auth, &body.ticket_id, if body.deactivated { "user.deactivated" } else { "user.reactivated" },
@@ -3115,6 +3257,26 @@ ops_ep! { patch_operator(st, auth, PATCH, Some("staff"); Path(target_id): Path<U
         } else {
             sql_q!("UPDATE admin_operators SET deactivated_at = NULL WHERE id = $1", target_id).execute(&mut *tx).await?;
         }
+    }
+    // Security (X-bdaf05e308 & X-8c6b63b4a1): Immediately reject pending four-eyes approvals
+    // requested by an operator who is deactivated, demoted from owner, or stripped of permission.
+    let lost_owner = current_role == "owner" && next_role != "owner";
+    let next_perms = role_permissions(&next_role);
+    if !next_active || lost_owner || !next_perms.contains(&"ws") {
+        sql_q!(
+            "UPDATE operator_suspend_approvals
+             SET status = 'rejected', approved_by = $2, approved_by_email = $3, decided_at = now()
+             WHERE requested_by = $1 AND status = 'pending'",
+            target_id, auth.operator.id, &auth.operator.email,
+        ).execute(&mut *tx).await?;
+    }
+    if !next_active || lost_owner || !next_perms.contains(&"user") {
+        sql_q!(
+            "UPDATE operator_recovery_approvals
+             SET status = 'rejected', approved_by = $2, approved_by_email = $3, decided_at = now()
+             WHERE requested_by = $1 AND status = 'pending'",
+            target_id, auth.operator.id, &auth.operator.email,
+        ).execute(&mut *tx).await?;
     }
     op_audit!(
         &mut *tx, &auth, "SEC-STAFF-EDIT", "admin_operator.updated", "admin_operator", &target_id.to_string(), "变更官方内部管理员角色或启用状态",

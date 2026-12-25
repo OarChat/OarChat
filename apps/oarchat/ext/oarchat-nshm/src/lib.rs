@@ -17,9 +17,11 @@ pub use notebook_vault_key::{
     save_notebook_master_key,
 };
 pub use share::{
-    AndroidApkInstallOutcome, NativeShareResult, copy_image_bytes_to_clipboard,
-    copy_local_image_to_clipboard, export_document_to_user, launch_android_apk_installer,
-    save_media_to_photos, share_local_file, validate_android_apk_path,
+    AndroidApkInstallOutcome, NativeShareResult, VerifiedGalleryMedia,
+    copy_image_bytes_to_clipboard, copy_local_image_to_clipboard,
+    detect_verified_gallery_media_from_bytes, export_document_to_user,
+    launch_android_apk_installer, probe_verified_gallery_media_file, save_media_to_photos,
+    share_local_file, validate_android_apk_path,
 };
 
 use oarchat_core::{

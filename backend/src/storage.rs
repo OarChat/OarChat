@@ -84,8 +84,36 @@ fns! {
             )
             || base.ends_with("+xml");
         let active_ext = filename
-            .map(|name| name.trim_end_matches(|c: char| c == '.' || c.is_whitespace()))
-            .and_then(|name| name.rsplit_once('.').map(|(_, ext)| ext.trim().to_ascii_lowercase()))
+            .map(|name| {
+                name.chars()
+                    .filter(|&c| {
+                        !c.is_control()
+                            && !matches!(
+                                c,
+                                '\u{00AD}'
+                                    | '\u{034F}'
+                                    | '\u{061C}'
+                                    | '\u{115F}'..='\u{1160}'
+                                    | '\u{17B4}'..='\u{17B5}'
+                                    | '\u{180E}'
+                                    | '\u{200B}'..='\u{200F}'
+                                    | '\u{202A}'..='\u{202E}'
+                                    | '\u{2060}'..='\u{206F}'
+                                    | '\u{3164}'
+                                    | '\u{FEFF}'
+                                    | '\u{FFA0}'
+                                    | '\u{FFF0}'..='\u{FFFF}'
+                                    | '\u{E0000}'..='\u{E007F}'
+                            )
+                    })
+                    .collect::<String>()
+            })
+            .and_then(|clean| {
+                let trimmed = clean.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+                trimmed
+                    .rsplit_once('.')
+                    .map(|(_, ext)| ext.trim().to_ascii_lowercase())
+            })
             .is_some_and(|ext| {
                 matches!(
                     ext.as_str(),
@@ -184,6 +212,9 @@ fn reader_stream<R: AsyncRead + Unpin + Send + 'static>(r: R, cb: Prog) -> ByteS
 #[async_trait]
 pub trait Storage: Send + Sync {
     async fn put(&self, k: &str, b: &[u8]) -> Res<()>;
+    async fn put_bytes(&self, k: &str, b: Bytes) -> Res<()> {
+        self.put(k, &b).await
+    }
     async fn put_file(&self, k: &str, p: &Path, _s: u64, _h: &str) -> Res<()> {
         self.put(k, &fs::read(p).await?).await
     }
@@ -641,14 +672,101 @@ impl S3Storage {
     }
 }
 
+const MAX_S3_BUFFERED_GET_BYTES: usize = 512 * 1024 * 1024;
+const S3_PUT_STREAM_THRESHOLD_BYTES: usize = 256 * 1024;
+
+async fn read_s3_response_bounded(resp: Response, max_bytes: usize) -> Res<Vec<u8>> {
+    use futures_util::StreamExt as _;
+    if let Some(cl) = resp.content_length()
+        && cl > max_bytes as u64
+    {
+        bail!("S3 GET Content-Length {cl} exceeds cap of {max_bytes} bytes");
+    }
+    let init_cap = resp
+        .content_length()
+        .and_then(|cl| usize::try_from(cl).ok())
+        .unwrap_or(0)
+        .min(max_bytes);
+    let mut out = Vec::new();
+    out.try_reserve_exact(init_cap)
+        .map_err(|e| anyhow!("S3 GET buffer allocation failed: {e}"))?;
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res?;
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            bail!("S3 GET response exceeded cap of {max_bytes} bytes");
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
 storage_impl!(S3Storage {
-    async fn put(&self, k: &str, b: &[u8]) -> Res<()> => ensure_ok(self.req(Method::PUT, k, &hex_sha256(b), &[])?.body(b.to_vec()).send().await?, "PUT").map(|_| ());
+    async fn put(&self, k: &str, b: &[u8]) -> Res<()> => {
+        let hash = hex_sha256(b);
+        if b.len() <= S3_PUT_STREAM_THRESHOLD_BYTES {
+            return ensure_ok(
+                self.req(Method::PUT, k, &hash, &[])?
+                    .body(Bytes::copy_from_slice(b))
+                    .send()
+                    .await?,
+                "PUT",
+            )
+            .map(|_| ());
+        }
+        let total_len = b.len() as u64;
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+        let body_stream = futures_util::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        let req = self
+            .req(Method::PUT, k, &hash, &[])?
+            .timeout(Duration::from_secs(60u64.saturating_add(total_len / (128 * 1024))))
+            .header("content-length", total_len)
+            .body(reqwest::Body::wrap_stream(body_stream));
+        let send_fut = async move {
+            for chunk in b.chunks(65536) {
+                if tx.send(Ok(Bytes::copy_from_slice(chunk))).await.is_err() {
+                    break;
+                }
+            }
+            drop(tx);
+        };
+        let req_fut = req.send();
+        tokio::pin!(send_fut);
+        tokio::pin!(req_fut);
+        let mut send_done = false;
+        let resp_res = loop {
+            tokio::select! {
+                res = &mut req_fut => break res,
+                () = &mut send_fut, if !send_done => { send_done = true; }
+            }
+        };
+        ensure_ok(resp_res?, "PUT").map(|_| ())
+    };
+    async fn put_bytes(&self, k: &str, b: Bytes) -> Res<()> => {
+        let hash = hex_sha256(&b);
+        let total_len = b.len() as u64;
+        ensure_ok(
+            self.req(Method::PUT, k, &hash, &[])?
+                .timeout(Duration::from_secs(60u64.saturating_add(total_len / (128 * 1024))))
+                .header("content-length", total_len)
+                .body(reqwest::Body::from(b))
+                .send()
+                .await?,
+            "PUT",
+        )
+        .map(|_| ())
+    };
     async fn put_file(&self, k: &str, p: &Path, s: u64, h: &str) -> Res<()> => self.put_file_with_progress(k, p, s, h, None).await;
     async fn put_file_with_progress(&self, k: &str, p: &Path, s: u64, h: &str, c: Prog) -> Res<()> => {
         let body = reqwest::Body::wrap_stream(reader_stream(fs::File::open(p).await?, c));
         ensure_ok(self.req(Method::PUT, k, h, &[])?.timeout(Duration::from_secs(60u64.saturating_add(s / (128 * 1024)))).header("content-length", s).body(body).send().await?, "PUT").map(|_| ())
     };
-    async fn get(&self, k: &str) -> Res<Vec<u8>> => Ok(ensure_ok(self.send(Method::GET, k, &[]).await?, "GET")?.bytes().await?.to_vec());
+    async fn get(&self, k: &str) -> Res<Vec<u8>> => {
+        let resp = ensure_ok(self.send(Method::GET, k, &[]).await?, "GET")?;
+        read_s3_response_bounded(resp, MAX_S3_BUFFERED_GET_BYTES).await
+    };
     async fn get_stream(&self, k: &str) -> Res<ByteStream> => Ok(resp_stream(ensure_ok(self.req(Method::GET, k, EMPTY_SHA, &[])?.timeout(Duration::from_secs(3600)).send().await?, "GET")?));
     async fn get_range_stream(&self, k: &str, a: u64, b: u64) -> Res<ByteStream> => {
         chk! { b >= a => "invalid byte range"; }

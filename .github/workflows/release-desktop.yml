@@ -118,6 +118,60 @@ jobs:
             echo "prerelease=${IS_PRE}"
           } >> "${GITHUB_OUTPUT}"
 
+      - name: Enforce release signing and notarization secrets (fail closed)
+        shell: bash
+        env:
+          NSH_UPDATER_SECRET_KEY: ${{ secrets.NSH_UPDATER_SECRET_KEY }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          MISSING=0
+
+          if [ -z "${NSH_UPDATER_SECRET_KEY}" ]; then
+            echo "::error::Missing required NSH_UPDATER_SECRET_KEY secret."
+            MISSING=1
+          fi
+          if [ -z "${MACOS_SIGN_IDENTITY}" ] || [ "${MACOS_SIGN_IDENTITY}" = "-" ]; then
+            echo "::error::MACOS_SIGN_IDENTITY must be set to a valid Developer ID identity (ad-hoc '-' or empty is forbidden for releases)."
+            MISSING=1
+          fi
+          if [ -z "${MACOS_CERTIFICATE_P12_BASE64}" ] || [ -z "${MACOS_CERTIFICATE_PASSWORD}" ]; then
+            echo "::error::Missing required MACOS_CERTIFICATE_P12_BASE64 or MACOS_CERTIFICATE_PASSWORD secret."
+            MISSING=1
+          fi
+          HAS_APPLE_API_KEY=0
+          if [ -n "${APPLE_API_KEY_BASE64}" ] && [ -n "${APPLE_API_KEY_ID}" ] && [ -n "${APPLE_API_ISSUER_ID}" ]; then
+            HAS_APPLE_API_KEY=1
+          fi
+          HAS_APPLE_ID_CREDS=0
+          if [ -n "${APPLE_ID}" ] && [ -n "${APPLE_TEAM_ID}" ] && [ -n "${APPLE_APP_SPECIFIC_PASSWORD}" ]; then
+            HAS_APPLE_ID_CREDS=1
+          fi
+          if [ "${HAS_APPLE_API_KEY}" -eq 0 ] && [ "${HAS_APPLE_ID_CREDS}" -eq 0 ]; then
+            echo "::error::Missing required Apple notarization secrets (configure APPLE_API_KEY_BASE64 + APPLE_API_KEY_ID + APPLE_API_ISSUER_ID, or APPLE_ID + APPLE_TEAM_ID + APPLE_APP_SPECIFIC_PASSWORD)."
+            MISSING=1
+          fi
+          if [ -z "${WINDOWS_CERT_PFX_BASE64}" ] || [ -z "${WINDOWS_CERT_PASSWORD}" ]; then
+            echo "::error::Missing required WINDOWS_CERT_PFX_BASE64 or WINDOWS_CERT_PASSWORD secret; refusing to publish unsigned Windows installers."
+            MISSING=1
+          fi
+
+          if [ "${MISSING}" -ne 0 ]; then
+            echo "::error::Release signing gate failed. Configure all required signing/notarization secrets before releasing."
+            exit 1
+          fi
+          echo "Release signing and notarization configuration verified."
+
   package-desktop:
     name: Package (${{ matrix.label }})
     needs: prepare-release
@@ -217,12 +271,12 @@ jobs:
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
         run: |
           set -euo pipefail
-          if [ -z "${MACOS_SIGN_IDENTITY}" ]; then
-            echo "::warning::MACOS_SIGN_IDENTITY is unset; macOS app will fall back to ad-hoc signing (`-`) and will NOT pass Gatekeeper or preserve Keychain ACL across updates."
-            exit 0
+          if [ -z "${MACOS_SIGN_IDENTITY}" ] || [ "${MACOS_SIGN_IDENTITY}" = "-" ]; then
+            echo "::error::MACOS_SIGN_IDENTITY must be configured to a Developer ID Application identity; refusing ad-hoc signing for release builds."
+            exit 1
           fi
           if [ -z "${MACOS_CERTIFICATE_P12_BASE64}" ] || [ -z "${MACOS_CERTIFICATE_PASSWORD}" ]; then
-            echo "::error::MACOS_SIGN_IDENTITY is set but MACOS_CERTIFICATE_P12_BASE64 or MACOS_CERTIFICATE_PASSWORD secret is missing."
+            echo "::error::MACOS_CERTIFICATE_P12_BASE64 and MACOS_CERTIFICATE_PASSWORD secrets are required for macOS release signing."
             exit 1
           fi
 
@@ -265,8 +319,11 @@ jobs:
             ARGS+=(--arch "${MATRIX_ARCH}")
           fi
           if [ "${MATRIX_TARGET}" = "macos" ]; then
-            SIGN_ID="${MACOS_SIGN_IDENTITY:--}"
-            ARGS+=(--sign "${SIGN_ID}")
+            if [ -z "${MACOS_SIGN_IDENTITY}" ] || [ "${MACOS_SIGN_IDENTITY}" = "-" ]; then
+              echo "::error::MACOS_SIGN_IDENTITY must be set to a Developer ID identity; refusing ad-hoc release build."
+              exit 1
+            fi
+            ARGS+=(--sign "${MACOS_SIGN_IDENTITY}")
           fi
           nsh package "${ARGS[@]}" .
           ls -la "${OUT_DIR}"
@@ -287,9 +344,9 @@ jobs:
           set -euo pipefail
           OUT_DIR="${RUNNER_TEMP}/oarchat-dist"
           APP_BUNDLE="${OUT_DIR}/OarChat.app"
-          if [ -z "${MACOS_SIGN_IDENTITY}" ]; then
-            echo "Skipping Apple notarization for ad-hoc signed build."
-            exit 0
+          if [ -z "${MACOS_SIGN_IDENTITY}" ] || [ "${MACOS_SIGN_IDENTITY}" = "-" ]; then
+            echo "::error::MACOS_SIGN_IDENTITY is required; refusing to skip Apple notarization on release builds."
+            exit 1
           fi
           if [ ! -d "${APP_BUNDLE}" ]; then
             echo "::error::Expected packaged macOS app bundle at ${APP_BUNDLE}"
@@ -298,7 +355,9 @@ jobs:
 
           SUBMIT_ZIP="${RUNNER_TEMP}/OarChat-notarize.zip"
           API_KEY_FILE="${RUNNER_TEMP}/AuthKey.p8"
-          trap 'rm -f "${SUBMIT_ZIP}" "${API_KEY_FILE}"' EXIT
+          NOTARY_KEYCHAIN="${RUNNER_TEMP}/oarchat-notary-app.keychain-db"
+          NOTARY_PROFILE="oarchat-notary-app-$$"
+          trap 'rm -f "${SUBMIT_ZIP}" "${API_KEY_FILE}"; if [ -f "${NOTARY_KEYCHAIN}" ]; then security delete-keychain "${NOTARY_KEYCHAIN}" >/dev/null 2>&1 || true; fi' EXIT
           ditto -c -k --keepParent "${APP_BUNDLE}" "${SUBMIT_ZIP}"
 
           if [ -n "${APPLE_API_KEY_BASE64}" ] && [ -n "${APPLE_API_KEY_ID}" ] && [ -n "${APPLE_API_ISSUER_ID}" ]; then
@@ -310,13 +369,93 @@ jobs:
               --issuer "${APPLE_API_ISSUER_ID}" \
               --wait
           elif [ -n "${APPLE_ID}" ] && [ -n "${APPLE_TEAM_ID}" ] && [ -n "${APPLE_APP_SPECIFIC_PASSWORD}" ]; then
+            umask 077
+            NOTARY_KEYCHAIN_PATH="${NOTARY_KEYCHAIN}" \
+            NOTARY_PROFILE_NAME="${NOTARY_PROFILE}" \
+            python3 - <<'PY'
+          import os, pty, secrets, select, signal, subprocess, sys, time
+
+          kc = os.environ["NOTARY_KEYCHAIN_PATH"]
+          profile = os.environ["NOTARY_PROFILE_NAME"]
+          apple_id = os.environ["APPLE_ID"]
+          team_id = os.environ["APPLE_TEAM_ID"]
+          app_pw = os.environ["APPLE_APP_SPECIFIC_PASSWORD"]
+
+          kc_pw = secrets.token_hex(24)
+          sec_cmds = (
+              f'create-keychain -p "{kc_pw}" "{kc}"\n'
+              f'set-keychain-settings -lut 3600 "{kc}"\n'
+              f'unlock-keychain -p "{kc_pw}" "{kc}"\n'
+          )
+          res = subprocess.run(["security", "-i"], input=sec_cmds, text=True, capture_output=True)
+          if res.returncode != 0:
+              sys.stderr.write(f"ERROR: failed to create ephemeral notary keychain (rc={res.returncode})\n")
+              sys.exit(1)
+
+          pid, fd = pty.fork()
+          if pid == 0:
+              os.execvp("xcrun", [
+                  "xcrun", "notarytool", "store-credentials", profile,
+                  "--apple-id", apple_id,
+                  "--team-id", team_id,
+                  "--keychain", kc,
+                  "--no-validate",
+              ])
+
+          buf = b""
+          sent = False
+          eof = False
+          status = None
+          deadline = time.time() + 30
+          try:
+              while time.time() < deadline:
+                  if not eof:
+                      r, _, _ = select.select([fd], [], [], 0.2)
+                      if r:
+                          try:
+                              chunk = os.read(fd, 4096)
+                          except OSError:
+                              eof = True
+                              chunk = b""
+                          if not chunk:
+                              eof = True
+                          else:
+                              buf += chunk
+                              if not sent and b"password" in buf.lower():
+                                  os.write(fd, (app_pw + "\n").encode("utf-8"))
+                                  sent = True
+                  else:
+                      time.sleep(0.05)
+                  wpid, st = os.waitpid(pid, os.WNOHANG)
+                  if wpid == pid:
+                      status = st
+                      break
+              if status is None:
+                  wpid, st = os.waitpid(pid, os.WNOHANG)
+                  if wpid == pid:
+                      status = st
+              if status is None:
+                  try:
+                      os.kill(pid, signal.SIGKILL)
+                  except ProcessLookupError:
+                      pass
+                  _, status = os.waitpid(pid, 0)
+                  sys.stderr.write("ERROR: notarytool store-credentials timed out\n")
+                  sys.exit(1)
+          finally:
+              os.close(fd)
+
+          rc = os.waitstatus_to_exitcode(status)
+          if rc != 0:
+              sys.stderr.write(f"ERROR: notarytool store-credentials failed (rc={rc})\n")
+              sys.exit(1)
+          PY
             xcrun notarytool submit "${SUBMIT_ZIP}" \
-              --apple-id "${APPLE_ID}" \
-              --team-id "${APPLE_TEAM_ID}" \
-              --password "${APPLE_APP_SPECIFIC_PASSWORD}" \
+              --keychain-profile "${NOTARY_PROFILE}" \
+              --keychain "${NOTARY_KEYCHAIN}" \
               --wait
           else
-            echo "::error::MACOS_SIGN_IDENTITY is set, but Apple notarization credentials (APPLE_API_KEY_* or APPLE_ID/APPLE_TEAM_ID/APPLE_APP_SPECIFIC_PASSWORD) are missing."
+            echo "::error::Apple notarization credentials (APPLE_API_KEY_* or APPLE_ID/APPLE_TEAM_ID/APPLE_APP_SPECIFIC_PASSWORD) are missing."
             exit 1
           fi
 
@@ -352,6 +491,10 @@ jobs:
           APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
         run: |
           set -euo pipefail
+          if [ -z "${MACOS_SIGN_IDENTITY}" ] || [ "${MACOS_SIGN_IDENTITY}" = "-" ]; then
+            echo "::error::MACOS_SIGN_IDENTITY is required to sign and notarize release DMG installers."
+            exit 1
+          fi
           OUT_DIR="${RUNNER_TEMP}/oarchat-dist"
           DMG_DIR="${RUNNER_TEMP}/oarchat-dmg"
           mkdir -p "${DMG_DIR}"
@@ -360,10 +503,9 @@ jobs:
             --app "${OUT_DIR}/OarChat.app"
             --out "${DMG_OUT}"
             --volume-name "OarChat ${RELEASE_VERSION}"
+            --sign "${MACOS_SIGN_IDENTITY}"
+            --notarize
           )
-          if [ -n "${MACOS_SIGN_IDENTITY}" ]; then
-            ARGS+=(--sign "${MACOS_SIGN_IDENTITY}" --notarize)
-          fi
           bash scripts/package_macos_dmg.sh "${ARGS[@]}"
           ls -lh "${DMG_OUT}"
 
@@ -376,6 +518,9 @@ jobs:
           WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
           WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
         run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PFX_BASE64) -or [string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PASSWORD)) {
+            throw 'WINDOWS_CERT_PFX_BASE64 and WINDOWS_CERT_PASSWORD secrets are required for Windows release packaging.'
+          }
           $outDir = Join-Path $env:RUNNER_TEMP 'oarchat-dist'
           $exeDir = Join-Path $env:RUNNER_TEMP 'oarchat-win-exe'
           New-Item -ItemType Directory -Force -Path $exeDir | Out-Null
@@ -388,6 +533,15 @@ jobs:
             -Version $env:RELEASE_VERSION `
             -Arch $env:WIN_ARCH `
             -UpdaterZipPath $zipFile
+          if ($LASTEXITCODE -ne 0) {
+            throw "package_windows_exe.ps1 failed with exit code $LASTEXITCODE"
+          }
+          foreach ($signedBin in @((Join-Path $appDir 'OarChat.exe'), $exeOut)) {
+            $sig = Get-AuthenticodeSignature -FilePath $signedBin
+            if ($sig.Status -ne 'Valid') {
+              throw "Refusing to upload unsigned or invalidly signed Windows binary: $signedBin (Status=$($sig.Status))"
+            }
+          }
           Get-Item $exeOut | Format-Table Name, Length
 
       - name: Clean up temporary macOS Keychain

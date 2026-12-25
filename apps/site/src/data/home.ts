@@ -174,7 +174,7 @@ curl -fsSL https://oarchat.com/install.sh | sh
 
 # Headless Auto-HTTPS (Caddy) or zero-port Cloudflare Tunnel:
 #   curl -fsSL https://oarchat.com/install.sh | sh -s -- --mode caddy --domain chat.example.com --non-interactive
-#   curl -fsSL https://oarchat.com/install.sh | sh -s -- --mode tunnel --domain chat.example.com --tunnel-token <TOKEN> --non-interactive`,
+#   curl -fsSL https://oarchat.com/install.sh | OARCHAT_TUNNEL_TOKEN="<TOKEN>" sh -s -- --mode tunnel --domain chat.example.com --non-interactive`,
     metrics: [
       {
         value: '0 ms',
@@ -364,7 +364,7 @@ curl -fsSL https://oarchat.com/install.sh | sh
 
 # 无交互自动 HTTPS（Caddy）或零端口 Cloudflare Tunnel：
 #   curl -fsSL https://oarchat.com/install.sh | sh -s -- --mode caddy --domain chat.example.com --non-interactive
-#   curl -fsSL https://oarchat.com/install.sh | sh -s -- --mode tunnel --domain chat.example.com --tunnel-token <TOKEN> --non-interactive`,
+#   curl -fsSL https://oarchat.com/install.sh | OARCHAT_TUNNEL_TOKEN="<TOKEN>" sh -s -- --mode tunnel --domain chat.example.com --non-interactive`,
     metrics: [
       {
         value: '0 ms',
