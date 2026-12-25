@@ -1,21 +1,21 @@
 # Deploy OarChat on Coolify (1-Click Docker Compose + Auto-HTTPS)
 
-Deploy **OarChat AGPLv3 Self-Hosted ($0 forever)** on your own [Coolify](https://coolify.io/) server (Hetzner, DigitalOcean, homelab, or bare metal) with zero manual secret generation and automatic Let's Encrypt HTTPS.
+Deploy **OarChat AGPLv3 Self-Hosted ($0 forever)** on your own [Coolify](https://coolify.io/) server (Hetzner x86_64 or ARM64, DigitalOcean, homelab, or bare metal) with zero manual secret generation, instant prebuilt multi-arch GHCR pulls (`ghcr.io/oarchat/oarchat:latest`), and automatic Let's Encrypt HTTPS.
 
 ## 30-Second Coolify Setup
 
-1. In your Coolify dashboard, open a project and click **+ New -> Public Repository**.
+1. In your Coolify dashboard, open a project and click **+ New -> Public Repository** *(or **Docker Compose Empty** and paste [`docker-compose.yml`](docker-compose.yml) directly)*.
 2. Enter the repository URL:
    ```text
    https://github.com/OarChat/OarChat
    ```
-3. Configure the build settings:
+3. Configure the deployment settings:
    - **Branch**: `main`
    - **Build Pack**: `Docker Compose`
-   - **Base Directory**: `/` *(keep repository root default so `context: ../..` resolves to the monorepo root)*
    - **Docker Compose Location**: `/deploy/coolify/docker-compose.yml`
+   - *(Optional)* Pin a specific release tag by setting `OARCHAT_TAG=v1.0.4` in Environment Variables (defaults to `latest`).
 4. Under **Domains** for the `oarchat` service, set your HTTPS domain (for example `https://chat.yourcompany.com:8091` — Coolify maps Traefik/Caddy TLS automatically to internal port `8091`).
-5. Click **Deploy**.
+5. Click **Deploy**. Coolify pulls `ghcr.io/oarchat/oarchat:latest` (`linux/amd64` + `linux/arm64`) directly with no Rust compilation on the host.
 
 ### What Coolify Auto-Provisions for You
 
@@ -52,4 +52,4 @@ S3_ACCESS_KEY_ID=<r2-access-key>
 S3_SECRET_ACCESS_KEY=<r2-secret-key>
 ```
 
-> **Note for Coolify Official Service Catalog PRs (`coollabsio/coolify`)**: Once prebuilt images are published to `ghcr.io/oarchat/oarchat:latest`, replace `build:` in `docker-compose.yml` with `image: ghcr.io/oarchat/oarchat:latest` for instant image pulls without building Rust on the host.
+> **Coolify Official Service Catalog (`coollabsio/coolify`)**: [`deploy/coolify/docker-compose.yml`](docker-compose.yml) already uses the prebuilt multi-arch `ghcr.io/oarchat/oarchat:latest` image and Coolify catalog metadata headers (`# documentation`, `# slogan`, `# category: messaging`, `# tags`, `# port: 8091`) so it can be submitted directly as `templates/compose/oarchat.yaml`.

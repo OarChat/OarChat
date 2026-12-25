@@ -1,0 +1,20 @@
+{
+  "id": "oarchat",
+  "name": "OarChat",
+  "version": "1.0.4",
+  "description": "Open-source Slack alternative written in Rust with flat pricing, unlimited members and history when self-hosted (AGPLv3), PostgreSQL 16 storage, 6-platform lossless imports, and a Zero-Peek Ops Console.",
+  "logo": "oarchat.png",
+  "links": {
+    "github": "https://github.com/OarChat/OarChat",
+    "website": "https://oarchat.com/",
+    "docs": "https://oarchat.com/docs/"
+  },
+  "tags": [
+    "chat",
+    "slack-alternative",
+    "self-hosted",
+    "rust"
+  ],
+  "seoTitle": "Self-Host OarChat on Dokploy in Minutes",
+  "seoDescription": "Deploy OarChat, the open-source Rust Slack alternative with unlimited members and PostgreSQL 16 storage, on Dokploy in one click."
+}

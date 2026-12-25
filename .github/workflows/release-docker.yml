@@ -1,0 +1,241 @@
+name: Release Docker Image (GHCR Multi-Arch)
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'backend/**'
+      - 'crates/oarchat-protocol/**'
+      - 'crates/oarchat-license/**'
+      - 'crates/oarchat-push-relay/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.dockerignore'
+      - '.github/workflows/release-docker.yml'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional SemVer tag to publish (e.g. v1.0.4 or 1.0.4)'
+        required: false
+        default: ''
+        type: string
+      push_latest:
+        description: 'Also update ghcr.io/oarchat/oarchat:latest'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-docker-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ghcr.io/oarchat/oarchat
+
+jobs:
+  # Native split build (zero QEMU emulation):
+  # - linux/amd64 builds natively on ubuntu-24.04
+  # - linux/arm64 builds natively on ubuntu-24.04-arm (Cobalt 100)
+  build:
+    name: Build Native Image (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract OCI metadata labels
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE_NAME }}
+          labels: |
+            org.opencontainers.image.title=OarChat Server
+            org.opencontainers.image.description=Open-source Rust/Axum team chat server (AGPLv3, flat pricing / $0 self-hosted)
+            org.opencontainers.image.url=https://oarchat.com
+            org.opencontainers.image.documentation=https://oarchat.com/docs/
+            org.opencontainers.image.source=https://github.com/OarChat/OarChat
+            org.opencontainers.image.licenses=AGPL-3.0-only
+            org.opencontainers.image.vendor=OarChat
+
+      - name: Build and push single-arch image by digest
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: backend/Dockerfile
+          platforms: ${{ matrix.platform }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha,scope=backend-docker-${{ matrix.arch }}
+          cache-to: type=gha,scope=backend-docker-${{ matrix.arch }},mode=max
+
+      - name: Export pushed digest marker
+        env:
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${IMAGE_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Unexpected image digest: ${IMAGE_DIGEST}"
+            exit 1
+          fi
+          mkdir -p /tmp/digests
+          touch "/tmp/digests/${IMAGE_DIGEST#sha256:}"
+
+      - name: Upload digest artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digests-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    name: Merge Multi-Arch Manifest & Attest Provenance
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download platform digest markers
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: /tmp/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and push multi-arch OCI manifest list
+        id: merge
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          GIT_SHA: ${{ github.sha }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PUSH_LATEST: ${{ inputs.push_latest }}
+        run: |
+          set -euo pipefail
+
+          mapfile -t DIGEST_FILES < <(find /tmp/digests -maxdepth 1 -type f -printf '%f\n' | sort)
+          if [ "${#DIGEST_FILES[@]}" -ne 2 ]; then
+            echo "::error::Expected 2 platform digests (amd64 + arm64), found ${#DIGEST_FILES[@]}"
+            exit 1
+          fi
+
+          SOURCES=()
+          for d in "${DIGEST_FILES[@]}"; do
+            SOURCES+=("${IMAGE_NAME}@sha256:${d}")
+          done
+
+          SHORT_SHA="${GIT_SHA:0:7}"
+          TAGS=("${IMAGE_NAME}:sha-${SHORT_SHA}")
+
+          RAW_VERSION=""
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ -n "${INPUT_TAG}" ]; then
+            RAW_VERSION="${INPUT_TAG}"
+          fi
+
+          IS_PRERELEASE="false"
+          if [ -n "${RAW_VERSION}" ]; then
+            CLEAN_VER="${RAW_VERSION#v}"
+            if [[ ! "${CLEAN_VER}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$ ]]; then
+              echo "::error::Invalid SemVer tag '${RAW_VERSION}' (expected e.g. v1.0.4 or 1.0.4)"
+              exit 1
+            fi
+            MAJOR="${BASH_REMATCH[1]}"
+            MINOR="${BASH_REMATCH[2]}"
+            PRERELEASE="${BASH_REMATCH[4]:-}"
+            TAGS+=("${IMAGE_NAME}:v${CLEAN_VER}" "${IMAGE_NAME}:${CLEAN_VER}")
+            if [ -n "${PRERELEASE}" ]; then
+              IS_PRERELEASE="true"
+            else
+              TAGS+=("${IMAGE_NAME}:${MAJOR}.${MINOR}" "${IMAGE_NAME}:${MAJOR}")
+            fi
+          fi
+
+          PUSH_LATEST="false"
+          if [ "${EVENT_NAME}" = "push" ] && [ "${REF_NAME}" = "main" ]; then
+            PUSH_LATEST="true"
+          elif [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${INPUT_PUSH_LATEST}" = "true" ] && [ "${IS_PRERELEASE}" = "false" ]; then
+            PUSH_LATEST="true"
+          fi
+
+          if [ "${PUSH_LATEST}" = "true" ]; then
+            TAGS+=("${IMAGE_NAME}:latest")
+          fi
+
+          TAG_ARGS=()
+          for t in "${TAGS[@]}"; do
+            TAG_ARGS+=(-t "${t}")
+          done
+
+          echo "Creating multi-arch manifest list for tags:"
+          printf '  - %s\n' "${TAGS[@]}"
+          docker buildx imagetools create "${TAG_ARGS[@]}" "${SOURCES[@]}"
+
+          PRIMARY_TAG="${TAGS[0]}"
+          INSPECT_OUT="$(docker buildx imagetools inspect "${PRIMARY_TAG}")"
+          echo "${INSPECT_OUT}"
+
+          if ! grep -q "linux/amd64" <<<"${INSPECT_OUT}" || ! grep -q "linux/arm64" <<<"${INSPECT_OUT}"; then
+            echo "::error::Merged manifest list is missing linux/amd64 or linux/arm64"
+            exit 1
+          fi
+
+          INDEX_DIGEST="$(docker buildx imagetools inspect "${PRIMARY_TAG}" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          if [[ ! "${INDEX_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Failed to resolve merged manifest index digest: ${INDEX_DIGEST}"
+            exit 1
+          fi
+          echo "digest=${INDEX_DIGEST}" >> "${GITHUB_OUTPUT}"
+
+      - name: Attest build provenance (SLSA)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.merge.outputs.digest }}
+          push-to-registry: true

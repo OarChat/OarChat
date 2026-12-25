@@ -1,0 +1,52 @@
+# Render One-Click Blueprint for OarChat (AGPLv3 · $0 Forever)
+# Click "Deploy to Render" or import https://github.com/OarChat/OarChat as a Render Blueprint.
+# Full guide: deploy/render/README.md · https://oarchat.com/docs/
+#
+# Notes:
+# - DB_MANAGED_CONFIG=true allows zero-prompt initial boot before you bind your custom HTTPS
+#   domain or Render *.onrender.com URL (set APP_BASE_URL in Render env vars or Zero-Peek Ops Console).
+# - OarChat runs as hardened non-root UID 10001; configure Cloudflare R2 or S3 in Ops Console
+#   (or env vars) for permanent zero-egress file attachments instead of Render's root-owned disks.
+
+services:
+  - type: web
+    name: oarchat
+    runtime: image
+    image:
+      url: ghcr.io/oarchat/oarchat:latest
+    plan: starter
+    region: frankfurt
+    healthCheckPath: /readyz
+    envVars:
+      - key: PORT
+        value: "8091"
+      - key: APP_ENV
+        value: production
+      - key: OARCHAT_SELF_HOSTED
+        value: "true"
+      - key: DB_MANAGED_CONFIG
+        value: "true"
+      - key: JWT_SECRET
+        generateValue: true
+      - key: DATABASE_URL
+        fromDatabase:
+          name: oarchat-db
+          property: connectionString
+      - key: OARCHAT_ADMIN_BIND
+        value: 127.0.0.1:9091
+      - key: TRUST_PROXY_HEADERS
+        value: "true"
+      - key: TRUSTED_PROXY_CIDRS
+        value: 100.64.0.0/10,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.1/32
+      - key: STORAGE_BACKEND
+        value: local
+      - key: FILES_DIR
+        value: /data/files
+
+databases:
+  - name: oarchat-db
+    databaseName: oarchat
+    user: oarchat
+    plan: basic-256mb
+    region: frankfurt
+    postgresMajorVersion: "16"
