@@ -32,9 +32,10 @@ use crate::models::{
     SsoDiscoverQuery, SsoDiscoverResponse, SsoDomainVerifyResponse, SsoExchangeRequest,
     TestPushDeviceRequest, TestPushDeviceResponse, ThreadReadReceiptDto, ThreadSummaryDto,
     UnregisterPushDeviceRequest, UpdateGuestChannelsRequest, UpdateWorkspaceSsoConfigRequest,
-    UserDto, UserSessionDto, VapidPublicKeyResponse, WebRefreshResponse, WebSessionCookieRequest,
-    WebhookDto, WorkspaceDto, WorkspaceFilterQuery, WorkspaceGuestDto, WorkspaceInviteDto,
-    WorkspaceMemberDto, WorkspaceRoleRequest, WorkspaceSsoConfigDto, WsClientMessage, WsQuery,
+    UploadFileThumbnailResponse, UserDto, UserSessionDto, VapidPublicKeyResponse,
+    WebRefreshResponse, WebSessionCookieRequest, WebhookDto, WorkspaceDto, WorkspaceFilterQuery,
+    WorkspaceGuestDto, WorkspaceInviteDto, WorkspaceMemberDto, WorkspaceRoleRequest,
+    WorkspaceSsoConfigDto, WsClientMessage, WsQuery,
 };
 use crate::state::AppState;
 use crate::{
@@ -244,7 +245,8 @@ pub fn router(state: AppState) -> Router {
         "/v1/files/{file_id}/complete" => post(complete_file_upload),
         "/v1/files/{file_id}/content" => put(upload_file).layer(DefaultBodyLimit::disable()),
         "/v1/files/{file_id}" => get(download_file).delete(delete_file),
-        "/v1/files/{file_id}/download-url" => get(get_file_download_url), "/v1/files/{file_id}/thumbnail" => get(download_thumbnail),
+        "/v1/files/{file_id}/download-url" => get(get_file_download_url),
+        "/v1/files/{file_id}/thumbnail" => get(download_thumbnail).put(upload_file_thumbnail).layer(DefaultBodyLimit::max(files::MAX_UPLOADED_THUMBNAIL_BYTES)),
         // E2EE Notebook (Zero-Knowledge Vault, Notes, Channel Member Keys, Encrypted Blobs)
         "/v1/me/notebook/vault" => get(get_notebook_vault).put(setup_notebook_vault),
         "/v1/me/notebook/vault/password" => patch(rotate_notebook_vault_password),
@@ -2163,17 +2165,33 @@ user_ep! { threads(st, uid; Query(q): Query<WorkspaceFilterQuery>) -> Json<Vec<T
 } }
 
 user_ep! { mark_thread_read(st, uid; Path(root_id): Path<Uuid>, Json(body): Json<ReadRequest>) -> Json<ThreadReadReceiptDto> {
-    Ok(Json(messages::mark_thread_read(&st.db, root_id, uid, body.seq).await?))
+    let r = messages::mark_thread_read(&st.db, root_id, uid, body.seq).await?;
+    publish_event(&st, json!({
+        "type": "thread.read",
+        "root_message_id": r.root_message_id,
+        "user_id": r.user_id,
+        "last_read_seq": r.last_read_seq,
+    })).await;
+    Ok(Json(r))
 } }
 
 user_ep! { mark_all_threads_read(st, uid; Json(body): Json<MarkAllThreadsReadRequest>) -> Json<MarkAllThreadsReadResponse> {
     if body.root_message_ids.as_ref().is_some_and(|ids| ids.len() > 500) || body.cursors.as_ref().is_some_and(|cs| cs.len() > 500) {
         return Err(bad_req("too_many_thread_ids", "单次最多标记 500 个话题串为已读"));
     }
-    Ok(Json(messages::mark_all_threads_read(
+    let res = messages::mark_all_threads_read(
         &st.db, uid, body.workspace_id, body.root_message_ids.as_deref(),
         body.cursors.as_deref(), body.include_unlisted, body.unlisted_before,
-    ).await?))
+    ).await?;
+    for c in &res.cursors {
+        publish_event(&st, json!({
+            "type": "thread.read",
+            "root_message_id": c.root_message_id,
+            "user_id": uid,
+            "last_read_seq": c.last_read_seq,
+        })).await;
+    }
+    Ok(Json(res))
 } }
 
 user_ep! { workspace_files(st, uid; Query(q): Query<FileListQuery>) -> Json<Vec<FileDto>> {
@@ -2211,6 +2229,42 @@ user_ep! { presign_file(st, uid, headers; Json(body): Json<PresignFileRequest>) 
         None => files::default_workspace_for_user(&st.db, uid).await?,
     };
     let loc = st.upload_storage_location_for_request(&headers);
+    if body.allow_instant_reuse
+        && !checksum.is_empty()
+        && let Ok(storage) = st.resolve_storage_for_location(&loc).await
+        && let Some(reused) = files::try_instant_reuse_file_with_quota(
+            &st.db,
+            storage.as_ref(),
+            workspace_id,
+            uid,
+            &body.name,
+            &body.mime,
+            body.size,
+            &checksum,
+            &snap.plans,
+            global_max,
+            max_avatar,
+            snap.billing.extra_storage_pack_gb,
+            &snap.storage.blocked_extensions,
+            &loc,
+            purpose,
+        )
+        .await?
+    {
+        return Ok(Json(PresignFileResponse {
+            file_id: reused.file.id,
+            upload_url: format!("/v1/files/{}/content", reused.file.id),
+            expires_at: reused.file.presign_expires_at,
+            direct_upload_url: None,
+            direct_upload_lease: None,
+            direct_upload_headers: None,
+            instant_reused: true,
+            width: reused.width,
+            height: reused.height,
+            thumbhash: reused.thumbhash,
+            has_thumbnail: reused.has_thumbnail,
+        }));
+    }
     let file = files::create_file_with_quota(
         &st.db, workspace_id, uid, &body.name, &body.mime, body.size, &checksum, &snap.plans,
         global_max, max_avatar, snap.billing.extra_storage_pack_gb, &snap.storage.blocked_extensions,
@@ -2247,6 +2301,7 @@ user_ep! { presign_file(st, uid, headers; Json(body): Json<PresignFileRequest>) 
     Ok(Json(PresignFileResponse {
         file_id: file.id, upload_url: format!("/v1/files/{}/content", file.id),
         expires_at, direct_upload_url, direct_upload_lease, direct_upload_headers,
+        instant_reused: false, width: None, height: None, thumbhash: None, has_thumbnail: false,
     }))
 } }
 
@@ -2381,6 +2436,8 @@ user_ep! { complete_file_upload(state, user_id, headers; Path(file_id): Path<Uui
         } else {
             client_dims
         }
+    } else if files::is_video_thumbnail_mime(&file.mime) {
+        files::sanitize_client_image_dimensions(body.width, body.height)
     } else {
         None
     };
@@ -2715,7 +2772,9 @@ user_ep! { get_file_download_url(state, user_id, headers; Path(file_id): Path<Uu
     let (mut direct_url, mut expires_at) = (None, None);
     if storage.backend_kind() == "s3" && state.is_same_region_storage(&headers, &file.storage_location) {
         let target_key = if variant == "thumbnail" {
-            if files::is_raster_thumbnail_mime(&file.mime) && file.size <= 64 * 1024 * 1024 {
+            let allow_thumb = (files::is_raster_thumbnail_mime(&file.mime) && file.size <= 64 * 1024 * 1024)
+                || files::is_video_thumbnail_mime(&file.mime);
+            if allow_thumb {
                 let tk = files::thumbnail_object_key(&file.object_key);
                 storage.exists(&tk).await.unwrap_or(false).then_some(tk)
             } else {
@@ -2803,10 +2862,81 @@ fn bytes_range_file_response(
     resp
 }
 
+user_ep! { upload_file_thumbnail(state, user_id, _headers; Path(file_id): Path<Uuid>, body: Bytes) -> Json<UploadFileThumbnailResponse> {
+    if state.demo_sandbox_mode {
+        return Err(ApiError::forbidden(
+            "demo_sandbox_upload_disabled",
+            "在线演示沙盒已禁用文件上传，如需体验完整附件功能请开启 14 天免费试用",
+        ));
+    }
+    let snap = state.runtime.load();
+    enforce_rate(&state, "upload", &user_id.to_string(), snap.ratelimit.upload_per_user_min, 60).await?;
+    let file = files::file_for_thumbnail_upload(&state.db, file_id, user_id).await?;
+    if body.is_empty() {
+        return Err(bad_req("file_empty", "缩略图不能为空"));
+    }
+    if body.len() > files::MAX_UPLOADED_THUMBNAIL_BYTES {
+        return Err(ApiError::PayloadTooLarge);
+    }
+    let permit = state
+        .runtime
+        .load()
+        .thumbnail_semaphore
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| internal_err(anyhow::anyhow!("thumbnail semaphore closed")))?;
+    let analysis = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        files::analyze_raster_image_and_thumbnail(&body, files::DEFAULT_THUMBNAIL_MAX_DIM)
+    })
+    .await
+    .map_err(|err| internal_err(anyhow::anyhow!(err)))?
+    .ok_or_else(|| bad_req("invalid_thumbnail_image", "缩略图必须为有效的图片格式"))?;
+
+    let storage = state.resolve_storage_for_location(&file.storage_location).await?;
+    let thumb_key = files::thumbnail_object_key(&file.object_key);
+    persist_raster_thumbnail_bytes_checked(
+        &state,
+        &storage,
+        file_id,
+        &file.storage_location,
+        &thumb_key,
+        &analysis.thumbnail_bytes,
+    )
+    .await?;
+    let meta = analysis.metadata();
+    files::backfill_image_metadata(&state.db, file_id, &meta).await;
+    files::backfill_image_metadata_for_object_key(
+        &state.db,
+        file.workspace_id,
+        &file.object_key,
+        &file.storage_location,
+        &file.mime,
+        &meta,
+    )
+    .await;
+
+    let (width, height) = if analysis.width > 0 && analysis.height > 0 {
+        (Some(analysis.width), Some(analysis.height))
+    } else {
+        (None, None)
+    };
+    let thumbhash = analysis.thumbhash.filter(|s| !s.is_empty());
+    Ok(Json(UploadFileThumbnailResponse { ok: true, file_id, width, height, thumbhash }))
+} }
+
 user_ep! { download_thumbnail(state, user_id, headers; Path(file_id): Path<Uuid>) -> Response {
     let file = files::file_for_download(&state.db, file_id, user_id).await?;
     let storage = state.resolve_storage_for_location(&file.storage_location).await?;
     let range_hdr = headers.get(RANGE).and_then(|v| v.to_str().ok());
+    if files::is_video_thumbnail_mime(&file.mime) {
+        let thumb_key = files::thumbnail_object_key(&file.object_key);
+        if let Ok(cached) = storage.get(&thumb_key).await {
+            return Ok(bytes_range_file_response(Bytes::from(cached), "image/webp", Some("cached"), range_hdr, None));
+        }
+        return Err(ApiError::NotFound);
+    }
     if files::is_raster_thumbnail_mime(&file.mime) && file.size <= 64 * 1024 * 1024 {
         let thumb_key = files::thumbnail_object_key(&file.object_key);
         if let Ok(cached) = storage.get(&thumb_key).await {
@@ -2874,9 +3004,48 @@ async fn transcode_and_persist_thumbnail(
         let _permit = permit;
         files::analyze_raster_image_and_thumbnail(&source, files::DEFAULT_THUMBNAIL_MAX_DIM)
     }).await.ok().flatten()?;
-    files::backfill_image_metadata(&state.db, file_id, &analysis.metadata()).await;
+    let meta = analysis.metadata();
+    files::backfill_image_metadata(&state.db, file_id, &meta).await;
     persist_raster_thumbnail_bytes(state, storage, file_id, loc, thumb_key, &analysis.thumbnail_bytes).await;
     Some((analysis.thumbnail_bytes, analysis.thumbnail_mime))
+}
+
+async fn persist_raster_thumbnail_bytes_checked(
+    state: &AppState,
+    storage: &Arc<dyn crate::storage::Storage>,
+    file_id: Uuid,
+    storage_location: &files::FileStorageLocation,
+    thumb_key: &str,
+    thumb_bytes: &[u8],
+) -> ApiResult<()> {
+    let base_key = thumb_key.strip_suffix("-thumb").unwrap_or(thumb_key);
+    let file_exists = || async {
+        sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM files WHERE id = $1)").bind(file_id).fetch_one(&state.db).await.unwrap_or(false)
+    };
+    let object_exists = || async {
+        files::is_object_key_referenced_in_files(&state.db, base_key, storage_location)
+            .await
+            .unwrap_or(false)
+    };
+    if !file_exists().await {
+        return Err(ApiError::NotFound);
+    }
+    let intent_id = files::enqueue_storage_object_cleanup(&state.db, file_id, thumb_key, storage_location, files::THUMBNAIL_CLEANUP_INTENT_DELAY).await?;
+    storage.put(thumb_key, thumb_bytes).await.map_err(ApiError::Internal)?;
+    if file_exists().await {
+        let _ = files::cancel_storage_object_cleanup(&state.db, intent_id).await;
+        Ok(())
+    } else if object_exists().await {
+        // Another deduplicated `files` row still references this shared object_key:
+        // keep the thumbnail intact and cancel cleanup, while returning NotFound for the deleted row.
+        let _ = files::cancel_storage_object_cleanup(&state.db, intent_id).await;
+        Err(ApiError::NotFound)
+    } else {
+        if storage.delete(thumb_key).await.is_err() {
+            let _ = files::enqueue_storage_object_cleanup(&state.db, file_id, thumb_key, storage_location, Duration::ZERO).await;
+        }
+        Err(ApiError::NotFound)
+    }
 }
 
 async fn persist_raster_thumbnail_bytes(
@@ -2887,19 +3056,15 @@ async fn persist_raster_thumbnail_bytes(
     thumb_key: &str,
     thumb_bytes: &[u8],
 ) {
-    let file_exists = || async {
-        sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM files WHERE id = $1)").bind(file_id).fetch_one(&state.db).await.unwrap_or(false)
-    };
-    if !file_exists().await {
-        return;
-    }
-    let Ok(intent_id) = files::enqueue_storage_object_cleanup(&state.db, file_id, thumb_key, storage_location, files::THUMBNAIL_CLEANUP_INTENT_DELAY).await else { return };
-    let _ = storage.put(thumb_key, thumb_bytes).await;
-    if file_exists().await {
-        let _ = files::cancel_storage_object_cleanup(&state.db, intent_id).await;
-    } else if storage.delete(thumb_key).await.is_err() {
-        let _ = files::enqueue_storage_object_cleanup(&state.db, file_id, thumb_key, storage_location, Duration::ZERO).await;
-    }
+    let _ = persist_raster_thumbnail_bytes_checked(
+        state,
+        storage,
+        file_id,
+        storage_location,
+        thumb_key,
+        thumb_bytes,
+    )
+    .await;
 }
 
 fn spawn_raster_thumbnail_prewarm(
@@ -3275,10 +3440,11 @@ async fn invite_landing_page(State(state): St, headers: HeaderMap, Path(code): P
     let (status, body_html) = match preview {
         Ok(info) => {
             let (ws_name, inviter, code_esc) = (html_escape(&info.workspace_name), html_escape(info.inviter_name.as_deref().unwrap_or("团队成员")), html_escape(&info.code));
+            let code_disp = html_escape(&invites::format_display_code(&info.code));
             let role_label = if info.role == "admin" { "管理员" } else { "成员" };
             let web_link = format!("{}/invite/#code={code_esc}", html_escape(&app_base_url));
             let restricted = if info.email_restricted { r#"<p class="note">此邀请仅限受邀邮箱账号接受。</p>"# } else { "" };
-            (StatusCode::OK, format!(r#"<div class="badge">OarChat 工作区邀请</div><h1>加入「{ws_name}」</h1><p class="meta">{inviter} 邀请你以 <strong>{role_label}</strong> 身份加入 · 当前 {} 位成员</p>{restricted}<div class="actions"><a class="btn-primary" href="oarchat://invite/{code_esc}">在 OarChat 中打开</a><a class="btn-secondary" href="{web_link}">在网页端继续</a></div><div class="code-box"><span class="code-label">邀请码</span><code class="code-value">{code_esc}</code></div>"#, info.member_count))
+            (StatusCode::OK, format!(r#"<div class="badge">OarChat 工作区邀请</div><h1>加入「{ws_name}」</h1><p class="meta">{inviter} 邀请你以 <strong>{role_label}</strong> 身份加入 · 当前 {} 位成员</p>{restricted}<div class="actions"><a class="btn-primary" href="oarchat://invite/{code_esc}">在 OarChat 中打开</a><a class="btn-secondary" href="{web_link}">在网页端继续</a></div><div class="code-box"><span class="code-label">邀请码</span><code class="code-value">{code_disp}</code></div>"#, info.member_count))
         }
         Err(err) => {
             let (st, msg) = match &err {
@@ -4689,7 +4855,7 @@ async fn publish_user_profile_updated(state: &AppState, user: &UserDto) {
 fn targeted_user_id(event: &Value) -> Option<Uuid> {
     let parse_field = |k: &str| event.get(k).and_then(Value::as_str).and_then(|v| Uuid::parse_str(v).ok());
     parse_field("target_user_id").or_else(|| {
-        matches!(event.get("type").and_then(Value::as_str), Some("channel.revoked" | "channel.read")).then(|| parse_field("user_id")).flatten()
+        matches!(event.get("type").and_then(Value::as_str), Some("channel.revoked" | "channel.read" | "thread.read")).then(|| parse_field("user_id")).flatten()
     })
 }
 

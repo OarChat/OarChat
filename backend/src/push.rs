@@ -414,6 +414,17 @@ impl FcmClient {
         Ok(tok)
     }
 
+    pub fn client_email(&self) -> &str {
+        &self.client_email
+    }
+
+    /// Performs a live RS256 JWT assertion + Google OAuth2 access-token exchange
+    /// against `token_uri` to verify Service Account credentials without sending
+    /// any notification.
+    pub async fn probe_oauth_token(&self) -> Result<(), String> {
+        self.bearer_token().await.map(|_| ()).map_err(|(_, msg)| msg)
+    }
+
     pub async fn send_alert(
         &self,
         device_token: &str,
@@ -457,6 +468,10 @@ impl FcmClient {
                 "android": {
                     "priority": "HIGH",
                     "collapse_key": format!("msg-{msg_id}"),
+                    "notification": {
+                        "channel_id": "oarchat_messages",
+                        "sound": "default",
+                    },
                 }
             }
         });
@@ -925,14 +940,14 @@ impl ApnsClient {
     }
 }
 
-async fn compute_actionable_badge_counts<'e, E: sqlx::PgExecutor<'e>>(
+pub(crate) async fn compute_actionable_badge_counts<'e, E: sqlx::PgExecutor<'e>>(
     exec: E,
     uids: &[Uuid],
 ) -> Res<HashMap<Uuid, i64>> {
     if uids.is_empty() {
         return Ok(HashMap::new());
     }
-    let sql = "WITH target_users AS (SELECT u.id AS user_id FROM users u WHERE u.id = ANY($1::uuid[]) AND u.deactivated_at IS NULL), active_channels AS (SELECT cm.user_id, c.id AS channel_id, c.kind, cm.notify_level, cm.last_read_seq, cm.cleared_before_seq FROM target_users tu JOIN channel_members cm ON cm.user_id = tu.user_id JOIN channels c ON c.id = cm.channel_id JOIN memberships wm ON wm.workspace_id = c.workspace_id AND wm.user_id = cm.user_id JOIN workspaces w ON w.id = c.workspace_id WHERE wm.deactivated_at IS NULL AND w.suspended_at IS NULL AND cm.notify_level <> 'none'), badge_messages AS (SELECT ac.user_id, m.id AS message_id FROM active_channels ac JOIN messages m ON m.channel_id = ac.channel_id WHERE m.seq > GREATEST(ac.last_read_seq, ac.cleared_before_seq) AND m.deleted_at IS NULL AND NOT (m.body @> '{\"imported_silent\":true}'::jsonb) AND ((m.parent_id IS NULL AND (ac.kind = 'direct' OR ac.notify_level <> 'mentions') AND (m.sender_id <> ac.user_id OR (m.body ? 'sender_name'))) OR ((m.parent_id IS NULL OR EXISTS (SELECT 1 FROM messages pm WHERE pm.id = m.parent_id AND pm.deleted_at IS NULL AND pm.seq > ac.cleared_before_seq)) AND EXISTS (SELECT 1 FROM mentions mn WHERE mn.message_id = m.id AND mn.user_id = ac.user_id)) OR (m.parent_id IS NOT NULL AND (m.sender_id <> ac.user_id OR (m.body ? 'sender_name')) AND EXISTS (SELECT 1 FROM messages pm WHERE pm.id = m.parent_id AND pm.deleted_at IS NULL AND pm.seq > ac.cleared_before_seq) AND EXISTS (SELECT 1 FROM thread_follows tf WHERE tf.user_id = ac.user_id AND tf.root_message_id = m.parent_id)))) SELECT tu.user_id, COUNT(DISTINCT bm.message_id)::bigint AS badge_count FROM target_users tu LEFT JOIN badge_messages bm ON bm.user_id = tu.user_id GROUP BY tu.user_id";
+    let sql = "WITH target_users AS (SELECT u.id AS user_id FROM users u WHERE u.id = ANY($1::uuid[]) AND u.deactivated_at IS NULL), active_channels AS (SELECT cm.user_id, c.id AS channel_id, c.kind, cm.notify_level, cm.last_read_seq, cm.cleared_before_seq FROM target_users tu JOIN channel_members cm ON cm.user_id = tu.user_id JOIN channels c ON c.id = cm.channel_id JOIN memberships wm ON wm.workspace_id = c.workspace_id AND wm.user_id = cm.user_id JOIN workspaces w ON w.id = c.workspace_id WHERE wm.deactivated_at IS NULL AND w.suspended_at IS NULL AND cm.notify_level <> 'none'), badge_messages AS (SELECT ac.user_id, m.id AS message_id FROM active_channels ac JOIN messages m ON m.channel_id = ac.channel_id LEFT JOIN thread_reads tr ON tr.user_id = ac.user_id AND tr.root_message_id = m.parent_id WHERE m.seq > GREATEST(ac.last_read_seq, ac.cleared_before_seq, CASE WHEN m.parent_id IS NOT NULL THEN COALESCE(tr.last_read_seq, 0) ELSE 0 END) AND m.deleted_at IS NULL AND NOT (m.body @> '{\"imported_silent\":true}'::jsonb) AND ((m.parent_id IS NULL AND (ac.kind = 'direct' OR ac.notify_level <> 'mentions') AND (m.sender_id <> ac.user_id OR (m.body ? 'sender_name'))) OR ((m.parent_id IS NULL OR EXISTS (SELECT 1 FROM messages pm WHERE pm.id = m.parent_id AND pm.deleted_at IS NULL AND pm.seq > ac.cleared_before_seq)) AND EXISTS (SELECT 1 FROM mentions mn WHERE mn.message_id = m.id AND mn.user_id = ac.user_id)) OR (m.parent_id IS NOT NULL AND (m.sender_id <> ac.user_id OR (m.body ? 'sender_name')) AND EXISTS (SELECT 1 FROM messages pm WHERE pm.id = m.parent_id AND pm.deleted_at IS NULL AND pm.seq > ac.cleared_before_seq) AND EXISTS (SELECT 1 FROM thread_follows tf WHERE tf.user_id = ac.user_id AND tf.root_message_id = m.parent_id)))) SELECT tu.user_id, COUNT(DISTINCT bm.message_id)::bigint AS badge_count FROM target_users tu LEFT JOIN badge_messages bm ON bm.user_id = tu.user_id GROUP BY tu.user_id";
     Ok(sqlx::query_as::<_, (Uuid, i64)>(sql)
         .bind(uids)
         .fetch_all(exec)
@@ -1077,6 +1092,7 @@ afns! {
     pub async fn process_push_outbox_batch(p: &PgPool, c: &ApnsClient, rt: &RtSwap) -> Res<usize> => process_push_outbox_batch_inner(p, rt, Some(c), None).await;
     async fn delete_device_if_unchanged(pool: &PgPool, j: &PgRow) -> bool => qb!(sqlx::query("DELETE FROM push_devices WHERE id = $1 AND user_id = $2 AND token = $3 AND environment = $4 AND bundle_id = $5 AND updated_at = $6"), j.get::<Uuid, _>(1), j.get::<Uuid, _>(2), j.get::<String, _>(9), j.get::<String, _>(10), j.get::<String, _>(11), j.get::<UtcDt, _>(12)).execute(pool).await.is_ok_and(|r| r.rows_affected() > 0);
     pub async fn list_user_apns_devices(p: &PgPool, uid: Uuid, kids: &[String]) -> ApiResult<Vec<StoredApnsDevice>> => Ok(qa!(p, sqlx::AssertSqlSafe(format!("SELECT pd.id, pd.user_id, pd.token, pd.environment, pd.bundle_id, pd.locale, pd.device_name FROM push_devices pd JOIN users u ON u.id = pd.user_id LEFT JOIN user_sessions us ON us.id = pd.session_id WHERE pd.user_id = $1 AND pd.provider = 'apns' AND u.deactivated_at IS NULL AND {} ORDER BY pd.last_seen_at DESC", live_pd_sql("$2"))), uid, kids)?.into_iter().map(|r| from_row!(r => StoredApnsDevice { id: 0, user_id: 1, token: 2, environment: 3, bundle_id: 4, locale: 5, device_name: 6 })).collect());
+    pub async fn list_user_fcm_devices(p: &PgPool, uid: Uuid, kids: &[String]) -> ApiResult<Vec<StoredApnsDevice>> => Ok(qa!(p, sqlx::AssertSqlSafe(format!("SELECT pd.id, pd.user_id, pd.token, pd.environment, pd.bundle_id, pd.locale, pd.device_name FROM push_devices pd JOIN users u ON u.id = pd.user_id LEFT JOIN user_sessions us ON us.id = pd.session_id WHERE pd.user_id = $1 AND pd.provider = 'fcm' AND u.deactivated_at IS NULL AND {} ORDER BY pd.last_seen_at DESC", live_pd_sql("$2"))), uid, kids)?.into_iter().map(|r| from_row!(r => StoredApnsDevice { id: 0, user_id: 1, token: 2, environment: 3, bundle_id: 4, locale: 5, device_name: 6 })).collect());
     pub async fn list_user_push_devices(p: &PgPool, uid: Uuid, kids: &[String]) -> ApiResult<Vec<PushDeviceDto>> => Ok(qa!(p, sqlx::AssertSqlSafe(format!("SELECT pd.id, pd.platform, pd.provider, pd.environment, pd.locale, pd.updated_at, pd.endpoint FROM push_devices pd JOIN users u ON u.id = pd.user_id LEFT JOIN user_sessions us ON us.id = pd.session_id WHERE pd.user_id = $1 AND u.deactivated_at IS NULL AND {} ORDER BY pd.last_seen_at DESC", live_pd_sql("$2"))), uid, kids)?.into_iter().map(|r| from_row!(r => PushDeviceDto { id: 0, platform: 1, provider: 2, environment: 3, locale: 4, updated_at: 5, endpoint: 6 })).collect());
     pub async fn test_push_device(state: &AppState, sess: &AuthSession, req: &TestPushDeviceRequest) -> ApiResult<TestPushDeviceResponse> => {
         let snap = state.runtime.load();

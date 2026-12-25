@@ -123,69 +123,67 @@ pub(super) fn render_desktop_directory_pane(store: ClientStore) -> View {
     let dir_stats_memo = computed(move || {
         let _rev = nb.struct_rev.get();
         let _nlen = nb.notes_len_memo.get();
-        store.channels.with(|chs| {
-            nb.folders.with(|fs| {
-                nb.notes.with_untracked(|notes| {
-                    let mut all = 0usize;
-                    let mut unfiled = 0usize;
-                    let mut private = 0usize;
-                    let mut channel_all = 0usize;
-                    let mut starred = 0usize;
-                    let mut locked = 0usize;
-                    let mut trash = 0usize;
-                    let mut ch_counts: std::collections::HashMap<Uuid, usize> =
-                        std::collections::HashMap::new();
-                    let mut tags_set = std::collections::BTreeSet::new();
+        let ordered_reg_chs = store.ordered_regular_channels();
+        nb.folders.with(|fs| {
+            nb.notes.with_untracked(|notes| {
+                let mut all = 0usize;
+                let mut unfiled = 0usize;
+                let mut private = 0usize;
+                let mut channel_all = 0usize;
+                let mut starred = 0usize;
+                let mut locked = 0usize;
+                let mut trash = 0usize;
+                let mut ch_counts: std::collections::HashMap<Uuid, usize> =
+                    std::collections::HashMap::new();
+                let mut tags_set = std::collections::BTreeSet::new();
 
-                    for n in notes {
-                        if n.is_trashed() {
-                            trash += 1;
-                            continue;
-                        }
-                        all += 1;
-                        if n.folder_id.is_none() {
-                            unfiled += 1;
-                        }
-                        if n.scope == "private" {
-                            private += 1;
-                        } else if n.scope == "channel" {
-                            channel_all += 1;
-                            if let Some(cid) = n.channel_id {
-                                *ch_counts.entry(cid).or_insert(0) += 1;
-                            }
-                        }
-                        if n.is_starred {
-                            starred += 1;
-                        }
-                        if n.is_locked {
-                            locked += 1;
-                        }
-                        for t in &n.payload.tags {
-                            tags_set.insert(t.clone());
+                for n in notes {
+                    if n.is_trashed() {
+                        trash += 1;
+                        continue;
+                    }
+                    all += 1;
+                    if n.folder_id.is_none() {
+                        unfiled += 1;
+                    }
+                    if n.scope == "private" {
+                        private += 1;
+                    } else if n.scope == "channel" {
+                        channel_all += 1;
+                        if let Some(cid) = n.channel_id {
+                            *ch_counts.entry(cid).or_insert(0) += 1;
                         }
                     }
-                    let folder_counts = NotebookClientState::folder_recursive_counts_in(fs, notes);
-                    let linked_channels = chs
-                        .iter()
-                        .filter(|c| c.kind != "dm" && c.kind != "direct")
-                        .filter_map(|c| {
-                            let cnt = ch_counts.get(&c.id).copied().unwrap_or(0);
-                            (cnt > 0).then(|| (c.id, c.name.clone(), cnt))
-                        })
-                        .collect();
-                    DesktopDirStats {
-                        all,
-                        unfiled,
-                        private,
-                        channel_all,
-                        starred,
-                        locked,
-                        trash,
-                        folder_counts,
-                        linked_channels,
-                        all_tags: tags_set.into_iter().collect(),
+                    if n.is_starred {
+                        starred += 1;
                     }
-                })
+                    if n.is_locked {
+                        locked += 1;
+                    }
+                    for t in &n.payload.tags {
+                        tags_set.insert(t.clone());
+                    }
+                }
+                let folder_counts = NotebookClientState::folder_recursive_counts_in(fs, notes);
+                let linked_channels = ordered_reg_chs
+                    .iter()
+                    .filter_map(|c| {
+                        let cnt = ch_counts.get(&c.id).copied().unwrap_or(0);
+                        (cnt > 0).then(|| (c.id, c.name.clone(), cnt))
+                    })
+                    .collect();
+                DesktopDirStats {
+                    all,
+                    unfiled,
+                    private,
+                    channel_all,
+                    starred,
+                    locked,
+                    trash,
+                    folder_counts,
+                    linked_channels,
+                    all_tags: tags_set.into_iter().collect(),
+                }
             })
         })
     });
@@ -620,6 +618,8 @@ pub(super) fn render_desktop_directory_pane(store: ClientStore) -> View {
                 .size_full()
                 .bg(P::canvas())
                 .bounces(false)
+                .oarchat_vertical_scroll(false)
+                .fading_edge_length(|| vertical_feed_fade(K_COMPACT_VERTICAL_FADE_PT))
                 .on_scroll(move |ev: &ScrollEvent| {
                     dir_hover_gate.on_scroll_offset(ev.offset.y.0);
                 })
@@ -746,8 +746,14 @@ pub(super) fn render_desktop_folders_section(
             .flex_row()
             .items_center()
             .gap(px(7.0))
+            .overflow_hidden()
             .child(tide_icon(I::Plus, 13.0, P::ink3()))
-            .child(tc(store.t("notebookFolderEmptyCreate"), T::CAPTION, P::ink3()).truncate());
+            .child(
+                tc(store.t("notebookFolderEmptyCreate"), T::CAPTION, P::ink3())
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate(),
+            );
         }
         let flat = NotebookClientState::visible_folders_with_depth(&all_folders, &expanded);
 
@@ -990,6 +996,7 @@ pub(super) fn render_desktop_folders_section(
                     ui_row(5.0)
                         .flex_1()
                         .min_w(px(0.0))
+                        .overflow_hidden()
                         .items_center()
                         .child(chevron)
                         .child(tide_icon(I::Folder, 14.0, folder_color))
@@ -1273,6 +1280,8 @@ pub(super) fn render_desktop_list_pane(store: ClientStore) -> View {
                 .size_full()
                 .bg(P::sheet_bg())
                 .bounces(false)
+                .oarchat_vertical_scroll(false)
+                .fading_edge_length(|| vertical_feed_fade(K_COMPACT_VERTICAL_FADE_PT))
                 .on_scroll(move |ev: &ScrollEvent| {
                     list_hover_gate.on_scroll_offset(ev.offset.y.0);
                 })
@@ -1304,7 +1313,9 @@ pub(super) fn render_desktop_list_pane(store: ClientStore) -> View {
             if is_last {
                 crumb_row = crumb_row.child(
                     ui_row(5.0)
+                        .flex_1()
                         .min_w(px(0.0))
+                        .overflow_hidden()
                         .items_center()
                         .child(tide_icon(I::Folder, 13.0, seg_color))
                         .child(
@@ -1314,6 +1325,8 @@ pub(super) fn render_desktop_list_pane(store: ClientStore) -> View {
                                 FontWeight::SEMIBOLD,
                                 P::ink(),
                             )
+                            .flex_1()
+                            .min_w(px(0.0))
                             .truncate(),
                         ),
                 );
@@ -1325,12 +1338,20 @@ pub(super) fn render_desktop_list_pane(store: ClientStore) -> View {
                         nb.scope_filter.set(NotebookScopeFilter::Folder(sid));
                         nb.sync_active_note_to_filtered();
                     })
+                    .flex_shrink(1.0)
+                    .min_w(px(0.0))
+                    .max_w(px(92.0))
+                    .overflow_hidden()
                     .px(px(4.0))
                     .py(px(2.0))
                     .rounded(px(R::XS))
                     .cursor(Cursor::Pointer)
                     .hover(|s| s.bg(P::subtle()))
-                    .child(tm(seg.payload.name.clone(), 12.0, P::ink3()).truncate()),
+                    .child(
+                        tm(seg.payload.name.clone(), 12.0, P::ink3())
+                            .min_w(px(0.0))
+                            .truncate(),
+                    ),
                 );
             }
         }
@@ -1532,6 +1553,8 @@ pub(super) fn render_note_list_card(
     })
     .relative()
     .w_full()
+    .min_w(px(0.0))
+    .overflow_hidden()
     .min_h(px(if is_mobile { 70.0 } else { 60.0 }))
     .px(px(if is_mobile { 14.0 } else { 12.0 }))
     .py(px(if is_mobile { 12.0 } else { 10.0 }))
@@ -1642,40 +1665,50 @@ pub(super) fn render_note_list_card(
     let meta_fs = if is_mobile { 12.0 } else { 11.5 };
 
     // Whisper-quiet borderless inline metadata (zero box-in-box pill clutter).
-    let mut meta = ui_row(10.0).w_full().pt(px(2.0)).items_center().child(
-        ui_row(3.5)
-            .min_w(px(0.0))
-            .items_center()
-            .child(tide_icon(
-                if is_locked_note {
-                    I::Lock
-                } else if is_ch_scope {
-                    I::Hash
-                } else {
-                    I::Lock
-                },
-                10.5,
-                if is_locked_note {
-                    P::amber_text()
-                } else if is_ch_scope {
-                    P::accent()
-                } else {
-                    P::ink4()
-                },
-            ))
-            .child(
-                tm(
-                    scope_label,
-                    meta_fs,
+    let mut meta = ui_row(10.0)
+        .w_full()
+        .min_w(px(0.0))
+        .overflow_hidden()
+        .pt(px(2.0))
+        .items_center()
+        .child(
+            ui_row(3.5)
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .items_center()
+                .child(tide_icon(
+                    if is_locked_note {
+                        I::Lock
+                    } else if is_ch_scope {
+                        I::Hash
+                    } else {
+                        I::Lock
+                    },
+                    10.5,
                     if is_locked_note {
                         P::amber_text()
+                    } else if is_ch_scope {
+                        P::accent()
                     } else {
-                        P::ink3()
+                        P::ink4()
                     },
-                )
-                .truncate(),
-            ),
-    );
+                ))
+                .child(
+                    tm(
+                        scope_label,
+                        meta_fs,
+                        if is_locked_note {
+                            P::amber_text()
+                        } else {
+                            P::ink3()
+                        },
+                    )
+                    .flex_shrink(1.0)
+                    .min_w(px(0.0))
+                    .truncate(),
+                ),
+        );
     let show_inline_folder = note.folder_id.is_some_and(|fid| {
         if is_mobile {
             nb.mobile_active_folder_id.get_untracked() != Some(fid)
@@ -1689,11 +1722,18 @@ pub(super) fn render_note_list_card(
             .map_or_else(P::ink4, nb_ctx::folder_color_adaptive);
         meta = meta.child(
             ui_row(3.5)
+                .flex_shrink(1.0)
                 .min_w(px(0.0))
                 .max_w(px(116.0))
+                .overflow_hidden()
                 .items_center()
                 .child(tide_icon(I::Folder, 10.5, fcol))
-                .child(tc(fname.clone(), meta_fs, P::ink3()).truncate()),
+                .child(
+                    tc(fname.clone(), meta_fs, P::ink3())
+                        .flex_shrink(1.0)
+                        .min_w(px(0.0))
+                        .truncate(),
+                ),
         );
     }
     if let Some((done, total)) = prog {
@@ -1726,12 +1766,14 @@ pub(super) fn render_note_list_card(
         .child(
             ui_row(8.0)
                 .w_full()
+                .min_w(px(0.0))
                 .items_center()
                 .justify_between()
                 .child(
                     ui_row(5.0)
                         .flex_1()
                         .min_w(px(0.0))
+                        .overflow_hidden()
                         .items_center()
                         .child(when(
                             move || note.is_locked,
@@ -1749,12 +1791,16 @@ pub(super) fn render_note_list_card(
                         ))
                         .child(
                             tb(title, title_sz, P::ink())
+                                .test_id(&format!("nb-card-title-{nid}"))
+                                .flex_1()
+                                .min_w(px(0.0))
                                 .line_height(px(title_lh))
                                 .truncate(),
                         ),
                 )
                 .child(
                     ui_row(5.0)
+                        .test_id(&format!("nb-card-time-{nid}"))
                         .flex_shrink_0()
                         .items_center()
                         .child(when(
@@ -1770,6 +1816,8 @@ pub(super) fn render_note_list_card(
                 move || has_snippet,
                 move || {
                     tc(snippet.clone(), snippet_sz, P::ink2())
+                        .w_full()
+                        .min_w(px(0.0))
                         .line_height(px(snippet_lh))
                         .truncate()
                 },
@@ -2206,6 +2254,7 @@ pub(super) fn render_desktop_editor_for_note(
         let crumb_ch = note.channel_id;
         let inner = ui_row(5.0)
             .min_w(px(0.0))
+            .overflow_hidden()
             .items_center()
             .child(tide_icon(
                 if is_ch_scope { I::Hash } else { I::Lock },
@@ -2215,7 +2264,7 @@ pub(super) fn render_desktop_editor_for_note(
             .child(
                 ui_txt(
                     scope_name,
-                    13.5,
+                    13.0,
                     if is_ch_scope {
                         FontWeight::SEMIBOLD
                     } else {
@@ -2223,6 +2272,9 @@ pub(super) fn render_desktop_editor_for_note(
                     },
                     if is_ch_scope { P::ink() } else { P::ink2() },
                 )
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
+                .line_height(px(18.0))
                 .truncate(),
             );
         if !trashed && !locked_hidden && is_owner {
@@ -2234,19 +2286,24 @@ pub(super) fn render_desktop_editor_for_note(
                 store.overlay.set(Some(Ov::NotebookShare(nid)));
             })
             .min_w(px(0.0))
+            .max_w(px(184.0))
             .h(px(30.0))
-            .px(px(6.0))
+            .px(px(8.0))
             .rounded(px(R::SM))
             .bg(P::transparent())
             .hover(|s| s.bg(P::subtle()))
             .active(|s| s.opacity(0.84))
+            .flex_row()
             .items_center()
             .child(inner)
         } else {
             view()
+                .test_id("nb-ed-scope-crumb")
                 .min_w(px(0.0))
+                .max_w(px(184.0))
                 .h(px(30.0))
-                .px(px(4.0))
+                .px(px(6.0))
+                .flex_row()
                 .items_center()
                 .child(inner)
         }
@@ -2308,36 +2365,19 @@ pub(super) fn render_desktop_editor_for_note(
         }
     });
 
-    let show_e2ee_text = computed(move || editor_avail_w.get() >= 600.0);
-    let e2ee_tip = e2ee_label.clone();
-    let e2ee_btn = if locked_hidden {
+    let locked_topbar_badge = if locked_hidden {
+        let e2ee_tip = e2ee_label.clone();
         ui_pressable("nb-ed-e2ee-pill", move || {
             store.overlay.set(Some(Ov::NotebookSecurity));
         })
         .flex_shrink_0()
         .hover(|s| s.opacity(0.86))
         .tooltip(oarchat_tooltip(e2ee_tip))
-        .child(e2ee_badge_pill(e2ee_label, true))
-    } else {
-        ui_pressable("nb-ed-e2ee-pill", move || {
-            store.overlay.set(Some(Ov::NotebookSecurity));
-        })
-        .min_w(px(0.0))
-        .h(px(26.0))
-        .px(px(6.0))
-        .rounded(px(R::SM))
-        .bg(P::transparent())
-        .hover(|s| s.bg(P::subtle()))
-        .active(|s| s.opacity(0.82))
-        .tooltip(oarchat_tooltip(e2ee_tip))
         .flex_row()
         .items_center()
-        .gap(px(5.0))
-        .child(tide_icon(I::Shield, 12.5, P::green()))
-        .child(when(
-            move || show_e2ee_text.get(),
-            move || tc(e2ee_label.clone(), T::CAPTION, P::ink3()).truncate(),
-        ))
+        .child(e2ee_badge_pill(e2ee_label, true))
+    } else {
+        view()
     };
 
     let make_vsep = || {
@@ -2349,85 +2389,57 @@ pub(super) fn render_desktop_editor_for_note(
             .bg(P::line())
     };
 
-    let mut right_actions = ui_row(2.0).flex_shrink_0().items_center();
+    let mut right_actions = ui_row(4.0).flex_shrink_0().items_center();
 
-    let show_mode_seg = computed(move || editor_avail_w.get() >= 480.0);
+    let show_mode_trigger = computed(move || editor_avail_w.get() >= 340.0);
     let show_secondary_icons = computed(move || editor_avail_w.get() >= 360.0);
 
+    let mode_btn_ref = element_ref();
     let cur_mode = nb.editor_mode.get_untracked();
     if !trashed && !locked_hidden {
-        let mode_pill = move |id: &'static str, lbl_key: &'static str, mode: NotebookEditorMode| {
-            let active = cur_mode == mode;
-            let mut pill = ui_pressable(id, move || {
-                notebook_api::set_notebook_editor_mode(store, nid, mode);
-            })
-            .h(px(24.0))
-            .px(px(8.0))
-            .rounded(px(R::XS))
-            .bg(if active {
-                P::active_pill()
-            } else {
-                P::transparent()
-            })
-            .border_1()
-            .border_color(if active { P::line() } else { P::transparent() })
-            .hover(move |s| {
-                if active {
-                    s.bg(P::active_pill())
-                } else {
-                    s.bg(row_hover_wash())
-                }
-            })
-            .active(|s| s.opacity(0.86))
-            .items_center()
-            .justify_center()
-            .child(ui_txt(
-                store.t(lbl_key),
-                11.5,
-                if active {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                },
-                if active { P::ink() } else { P::ink3() },
-            ));
-            if active {
-                pill = pill.shadow_2xs();
-            }
-            pill
+        let (mode_ic, mode_lbl_key) = match cur_mode {
+            NotebookEditorMode::RichBlocks => (I::LayoutGrid, "notebookModeRich"),
+            NotebookEditorMode::MarkdownSource => (I::Code, "notebookModeSource"),
+            NotebookEditorMode::ReadPreview => (I::Eye, "notebookModePreview"),
         };
         right_actions = right_actions.child(when(
-            move || show_mode_seg.get(),
+            move || show_mode_trigger.get(),
             move || {
-                let mode_seg = ui_row(2.0)
-                    .test_id("nb-editor-mode-switcher")
-                    .h(px(30.0))
-                    .p(px(2.0))
-                    .rounded(px(R::SM))
-                    .bg(P::subtle())
-                    .border_1()
-                    .border_color(P::line())
-                    .items_center()
-                    .child(mode_pill(
-                        "nb-mode-rich",
-                        "notebookModeRich",
-                        NotebookEditorMode::RichBlocks,
-                    ))
-                    .child(mode_pill(
-                        "nb-mode-source",
-                        "notebookModeSource",
-                        NotebookEditorMode::MarkdownSource,
-                    ))
-                    .child(mode_pill(
-                        "nb-mode-preview",
-                        "notebookModePreview",
-                        NotebookEditorMode::ReadPreview,
-                    ));
-                ui_row(2.0)
-                    .flex_shrink_0()
-                    .items_center()
-                    .child(mode_seg)
-                    .child(make_vsep())
+                ui_pressable("nb-editor-mode-switcher", move || {
+                    let next = !nb.mode_popover_open.get_untracked();
+                    nb.close_popovers();
+                    nb.mode_popover_open.set(next);
+                })
+                .element_ref(&mode_btn_ref)
+                .flex_shrink_0()
+                .h(px(30.0))
+                .px(px(9.0))
+                .rounded(px(R::SM))
+                .border_1()
+                .bg(move || [P::subtle(), P::accent_soft()][nb.mode_popover_open.get() as usize])
+                .border_color(move || {
+                    [P::transparent(), P::accent_border()][nb.mode_popover_open.get() as usize]
+                })
+                .hover(move |s| {
+                    s.bg(move || [P::well(), P::accent_soft()][nb.mode_popover_open.get() as usize])
+                })
+                .active(|s| s.opacity(0.84))
+                .tooltip(oarchat_tooltip(store.tr("notebookModeMenuTitle")))
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .child(tide_icon(mode_ic, 13.5, move || {
+                    [P::ink2(), P::accent()][nb.mode_popover_open.get() as usize]
+                }))
+                .child(
+                    tm(store.t(mode_lbl_key), 12.0, move || {
+                        [P::ink2(), P::accent()][nb.mode_popover_open.get() as usize]
+                    })
+                    .line_height(px(16.0)),
+                )
+                .child(tide_icon(I::ChevronDown, 11.5, move || {
+                    [P::ink3(), P::accent()][nb.mode_popover_open.get() as usize]
+                }))
             },
         ));
     }
@@ -2436,7 +2448,7 @@ pub(super) fn render_desktop_editor_for_note(
     if !trashed {
         let note_starred = note.is_starred;
         let note_locked_now = note.is_locked;
-        let show_lock_btn = !locked_hidden && (note_locked_now || is_owner);
+        let show_locked_pill = !locked_hidden && note_locked_now;
         right_actions = right_actions.child(when(
             move || show_secondary_icons.get(),
             move || {
@@ -2489,35 +2501,33 @@ pub(super) fn render_desktop_editor_for_note(
                         if note_starred { P::amber() } else { P::ink2() },
                     )));
 
-                if show_lock_btn {
-                    let lock_tip = store.tr(if note_locked_now {
-                        "notebookActionRelockNow"
-                    } else {
-                        "notebookActionLockOn"
-                    });
-                    let lock_btn = with_icon_btn_feedback_store(
-                        ui_pressable("nb-ed-lock-btn", move || {
-                            if note_locked_now {
-                                notebook_api::relock_single_note(store, nid);
-                            } else {
-                                notebook_api::toggle_note_lock(store, nid);
-                            }
-                        })
-                        .w(px(30.0))
-                        .h(px(30.0))
-                        .rounded(px(R::SM))
-                        .tooltip(oarchat_tooltip(lock_tip)),
-                        store,
+                if show_locked_pill {
+                    let lock_btn = ui_pressable("nb-ed-lock-btn", move || {
+                        notebook_api::relock_single_note(store, nid);
+                    })
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded(px(R::SM))
+                    .bg(P::amber_soft())
+                    .border_1()
+                    .border_color(P::amber_border())
+                    .hover(|s| s.opacity(0.86))
+                    .active(|s| s.opacity(0.80))
+                    .tooltip(oarchat_tooltip(store.tr("notebookActionRelockNow")))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(tide_icon(I::Lock, 13.0, P::amber_text()))
+                    .child(
+                        ui_txt(
+                            store.t("notebookScopeLocked"),
+                            11.5,
+                            FontWeight::SEMIBOLD,
+                            P::amber_text(),
+                        )
+                        .line_height(px(15.0)),
                     );
-                    grp = grp.child(center_v(lock_btn).child(tide_icon(
-                        if note_locked_now { I::Lock } else { I::Unlock },
-                        15.5,
-                        if note_locked_now {
-                            P::amber_text()
-                        } else {
-                            P::ink2()
-                        },
-                    )));
+                    grp = grp.child(lock_btn);
                 }
                 grp.child(make_vsep())
             },
@@ -2526,6 +2536,11 @@ pub(super) fn render_desktop_editor_for_note(
         if !locked_hidden && is_owner {
             let share_scope = note.scope.clone();
             let share_ch = note.channel_id;
+            let share_member_cnt = if is_ch_scope && note.member_count > 0 {
+                Some(note.member_count)
+            } else {
+                None
+            };
             let show_share_text = computed(move || editor_avail_w.get() >= 420.0);
             let share_btn = ui_pressable("nb-ed-share-btn", move || {
                 nb.share_selected_scope.set(share_scope.clone());
@@ -2536,12 +2551,12 @@ pub(super) fn render_desktop_editor_for_note(
             })
             .flex_shrink_0()
             .h(px(30.0))
-            .px(px(9.0))
+            .px(px(10.0))
             .rounded(px(R::SM))
             .bg(P::surface())
             .border_1()
-            .border_color(P::line())
-            .hover(|s| s.bg(P::subtle()).border_color(P::line_strong()))
+            .border_color(P::line_strong())
+            .hover(|s| s.bg(P::subtle()))
             .active(|s| s.opacity(0.86).scale(0.98))
             .tooltip(oarchat_tooltip(store.tr("notebookShareBtn")))
             .flex_row()
@@ -2550,7 +2565,21 @@ pub(super) fn render_desktop_editor_for_note(
             .child(tide_icon(I::Share, 13.5, P::ink2()))
             .child(when(
                 move || show_share_text.get(),
-                move || tm(store.t("notebookShareBtn"), 12.5, P::ink()),
+                move || {
+                    let mut lbl_row = ui_row(4.0).items_center().child(tm(
+                        store.t("notebookShareBtn"),
+                        12.5,
+                        P::ink(),
+                    ));
+                    if let Some(cnt) = share_member_cnt {
+                        lbl_row = lbl_row.child(
+                            tc(cnt.to_string(), 11.0, P::ink3())
+                                .tabular_nums()
+                                .line_height(px(15.0)),
+                        );
+                    }
+                    lbl_row
+                },
             ));
             right_actions = right_actions.child(share_btn);
         }
@@ -2588,14 +2617,31 @@ pub(super) fn render_desktop_editor_for_note(
     let folder_btn_ref = element_ref();
     let folder_crumb_view = if !trashed {
         let note_folder_id = note.folder_id;
-        let folder_info = note_folder_id.and_then(|fid| nb.find_folder_untracked(fid));
-        let (lbl, icon_color, is_filed) = match folder_info {
-            Some(ref f) => (
-                f.payload.name.clone(),
-                nb_ctx::folder_color_adaptive(f.payload.color),
-                true,
+        let folder_path = note_folder_id.map(|fid| {
+            nb.folders
+                .with_untracked(|fs| NotebookClientState::folder_path_in(fs, fid))
+        });
+        let (lbl, tip, icon_color, is_filed) = match folder_path {
+            Some(ref path) if !path.is_empty() => {
+                let leaf = path.last().unwrap();
+                let full_path = path
+                    .iter()
+                    .map(|f| f.payload.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" / ");
+                (
+                    leaf.payload.name.clone(),
+                    full_path,
+                    nb_ctx::folder_color_adaptive(leaf.payload.color),
+                    true,
+                )
+            }
+            _ => (
+                store.tr("notebookFolderFileHint"),
+                store.tr("notebookFolderMoveTitle"),
+                P::ink3(),
+                false,
             ),
-            None => (store.tr("notebookFolderFileHint"), P::ink3(), false),
         };
         let btn = ui_pressable("nb-ed-folder-crumb", move || {
             let next = !nb.folder_picker_popover_open.get_untracked();
@@ -2604,7 +2650,8 @@ pub(super) fn render_desktop_editor_for_note(
         })
         .element_ref(&folder_btn_ref)
         .min_w(px(0.0))
-        .max_w(px(156.0))
+        .max_w(px(168.0))
+        .overflow_hidden()
         .h(px(30.0))
         .px(px(7.0))
         .rounded(px(R::SM))
@@ -2633,7 +2680,7 @@ pub(super) fn render_desktop_editor_for_note(
             })
         })
         .active(|s| s.opacity(0.84))
-        .tooltip(oarchat_tooltip(store.tr("notebookFolderMoveTitle")))
+        .tooltip(oarchat_tooltip(tip))
         .flex_row()
         .items_center()
         .gap(px(5.0))
@@ -2647,21 +2694,22 @@ pub(super) fn render_desktop_editor_for_note(
                 } else {
                     FontWeight::NORMAL
                 },
-                if is_filed { P::ink() } else { P::ink3() },
+                if is_filed { P::ink2() } else { P::ink3() },
             )
+            .flex_shrink(1.0)
+            .min_w(px(0.0))
+            .line_height(px(18.0))
             .truncate(),
         )
-        .child(tide_icon(I::ChevronDown, 11.0, P::ink3()));
-        ui_row(4.0)
+        .child(tide_icon(I::ChevronDown, 11.5, P::ink3()));
+        ui_row(2.0)
             .min_w(px(0.0))
             .items_center()
+            .child(tc("/", 13.0, P::ink4()).px(px(2.0)))
             .child(btn)
-            .child(view().flex_shrink_0().w(px(1.0)).h(px(14.0)).bg(P::line()))
     } else {
         view()
     };
-
-    let left_vsep = view().flex_shrink_0().w(px(1.0)).h(px(14.0)).bg(P::line());
 
     let topbar = ui_row(12.0)
         .test_id("nb-editor-topbar")
@@ -2676,16 +2724,15 @@ pub(super) fn render_desktop_editor_for_note(
         .items_center()
         .justify_between()
         .child(
-            ui_row(6.0)
+            ui_row(4.0)
                 .flex_1()
                 .min_w(px(0.0))
                 .overflow_hidden()
                 .items_center()
                 .child(focus_btn)
-                .child(folder_crumb_view)
                 .child(scope_crumb_view)
-                .child(left_vsep)
-                .child(e2ee_btn),
+                .child(folder_crumb_view)
+                .child(locked_topbar_badge),
         )
         .child(right_actions);
 
@@ -2856,6 +2903,7 @@ pub(super) fn render_desktop_editor_for_note(
                         .w_full()
                         .horizontal()
                         .bounces(false)
+                        .oarchat_horizontal_scroll()
                         .scrollbar(ScrollbarSetting::Hidden)
                         .child(
                             ui_row(6.0)
@@ -2905,10 +2953,11 @@ pub(super) fn render_desktop_editor_for_note(
                 .h(px(28.0))
                 .px(px(8.0))
                 .rounded(px(R::SM))
-                .bg(P::surface())
+                .bg(P::transparent())
                 .border_1()
-                .border_color(P::line())
-                .hover(|s| s.bg(P::subtle()).border_color(P::line_strong()))
+                .border_color(P::transparent())
+                .hover(|s| s.bg(P::surface()).border_color(P::line()))
+                .active(|s| s.opacity(0.84))
                 .flex_row()
                 .items_center()
                 .gap(px(5.0))
@@ -2918,7 +2967,7 @@ pub(super) fn render_desktop_editor_for_note(
         ui_row(8.0)
             .test_id("nb-editor-footbar")
             .w_full()
-            .h(px(44.0))
+            .h(px(42.0))
             .px(px(16.0))
             .border_t_1()
             .border_color(P::line())
@@ -2932,9 +2981,10 @@ pub(super) fn render_desktop_editor_for_note(
                         .w_full()
                         .horizontal()
                         .bounces(false)
+                        .oarchat_horizontal_scroll()
                         .scrollbar(ScrollbarSetting::Hidden)
                         .child(
-                            ui_row(6.0)
+                            ui_row(3.0)
                                 .items_center()
                                 .child(
                                     ui_pressable("nb-ins-slash", move || {
@@ -3103,7 +3153,13 @@ pub(super) fn render_desktop_editor_for_note(
                         })
                         .flex_row()
                         .items_center()
-                        .child(tm(htxt, T::CAPTION, P::ink()).truncate()),
+                        .overflow_hidden()
+                        .child(
+                            tm(htxt, T::CAPTION, P::ink())
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate(),
+                        ),
                     );
                 }
             }
@@ -3145,6 +3201,7 @@ pub(super) fn render_desktop_editor_for_note(
                         .w_full()
                         .max_h(px(250.0))
                         .bounces(false)
+                        .oarchat_vertical_scroll(false)
                         .on_scroll(move |ev: &ScrollEvent| {
                             toc_hover_gate.on_scroll_offset(ev.offset.y.0);
                         })
@@ -3309,6 +3366,75 @@ pub(super) fn render_desktop_editor_for_note(
         move || nb_ctx::render_desktop_note_folder_picker_popover(store, nid, &folder_btn_ref),
     );
 
+    let mode_popover = when(
+        move || nb.mode_popover_open.get() && !trashed && !locked_hidden,
+        move || {
+            let vp = store.viewport.get_untracked();
+            let close = move || nb.mode_popover_open.set(false);
+            let spec = ContextMenuSpec::new("nb-editor-mode-popover", 214.0)
+                .header(ContextMenuHeader {
+                    thumb: None,
+                    icon: None,
+                    title: store.tr("notebookModeMenuTitle"),
+                    subtitle: None,
+                })
+                .group(ContextMenuGroup::unnamed(vec![
+                    ContextMenuRow::action(
+                        "nb-mode-rich",
+                        I::LayoutGrid,
+                        store.tr("notebookModeRich"),
+                        move || {
+                            close();
+                            notebook_api::set_notebook_editor_mode(
+                                store,
+                                nid,
+                                NotebookEditorMode::RichBlocks,
+                            );
+                        },
+                    )
+                    .with_selected(cur_mode == NotebookEditorMode::RichBlocks),
+                    ContextMenuRow::action(
+                        "nb-mode-source",
+                        I::Code,
+                        store.tr("notebookModeSource"),
+                        move || {
+                            close();
+                            notebook_api::set_notebook_editor_mode(
+                                store,
+                                nid,
+                                NotebookEditorMode::MarkdownSource,
+                            );
+                        },
+                    )
+                    .with_selected(cur_mode == NotebookEditorMode::MarkdownSource),
+                    ContextMenuRow::action(
+                        "nb-mode-preview",
+                        I::Eye,
+                        store.tr("notebookModePreview"),
+                        move || {
+                            close();
+                            notebook_api::set_notebook_editor_mode(
+                                store,
+                                nid,
+                                NotebookEditorMode::ReadPreview,
+                            );
+                        },
+                    )
+                    .with_selected(cur_mode == NotebookEditorMode::ReadPreview),
+                ]));
+            let card = oarchat_context_menu_card(spec, vp.reduce_motion, false);
+            overlay()
+                .anchor(&mode_btn_ref)
+                .placement(Placement::Bottom)
+                .align(Align::End)
+                .offset(Points(6.0))
+                .margin(Points(10.0))
+                .on_press_outside(move |_: &Point<Points>| close())
+                .on_cancel(move |_: &()| close())
+                .child(card)
+        },
+    );
+
     let more_popover = when(
         move || nb.more_popover_open.get(),
         move || nb_ctx::render_desktop_note_more_menu(store, &more_btn_ref, nid),
@@ -3324,6 +3450,7 @@ pub(super) fn render_desktop_editor_for_note(
         .child(body)
         .child(footbar)
         .child(folder_picker_popover)
+        .child(mode_popover)
         .child(toc_popover)
         .child(more_popover)
         .child(slash_popover)

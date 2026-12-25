@@ -550,7 +550,7 @@ async fn build_dry_run_preview(
         }
         let storage_limit = eff.storage_quota_bytes;
         let used_bytes: i64 = sqlx::query_scalar(
-            "SELECT ((SELECT COALESCE(SUM(size), 0)::bigint FROM files WHERE workspace_id = $1 AND uploaded_at IS NOT NULL) + (SELECT COALESCE(SUM(size_bytes), 0)::bigint FROM notebook_blobs WHERE workspace_id = $1 AND uploaded_at IS NOT NULL) + (SELECT COALESCE(SUM(content_size_bytes), 0)::bigint FROM notebook_notes WHERE workspace_id = $1))::bigint",
+            "SELECT ((SELECT COALESCE(SUM(obj_size), 0)::bigint FROM (SELECT MAX(size) AS obj_size FROM files WHERE workspace_id = $1 AND uploaded_at IS NOT NULL GROUP BY object_key, COALESCE(storage_backend, ''), COALESCE(storage_endpoint, ''), COALESCE(storage_bucket, '')) dedup_files) + (SELECT COALESCE(SUM(size_bytes), 0)::bigint FROM notebook_blobs WHERE workspace_id = $1 AND uploaded_at IS NOT NULL) + (SELECT COALESCE(SUM(content_size_bytes), 0)::bigint FROM notebook_notes WHERE workspace_id = $1))::bigint",
         )
         .bind(workspace_id)
         .fetch_one(pool)
@@ -632,7 +632,7 @@ async fn check_staging_quota_inner(
     )
     .storage_quota_bytes;
     let committed_bytes: i64 = sqlx::query_scalar(
-        "SELECT ((SELECT COALESCE(SUM(size), 0)::bigint FROM files WHERE workspace_id = $1 AND uploaded_at IS NOT NULL) + (SELECT COALESCE(SUM(size_bytes), 0)::bigint FROM notebook_blobs WHERE workspace_id = $1 AND uploaded_at IS NOT NULL) + (SELECT COALESCE(SUM(content_size_bytes), 0)::bigint FROM notebook_notes WHERE workspace_id = $1))::bigint",
+        "SELECT ((SELECT COALESCE(SUM(obj_size), 0)::bigint FROM (SELECT MAX(size) AS obj_size FROM files WHERE workspace_id = $1 AND uploaded_at IS NOT NULL GROUP BY object_key, COALESCE(storage_backend, ''), COALESCE(storage_endpoint, ''), COALESCE(storage_bucket, '')) dedup_files) + (SELECT COALESCE(SUM(size_bytes), 0)::bigint FROM notebook_blobs WHERE workspace_id = $1 AND uploaded_at IS NOT NULL) + (SELECT COALESCE(SUM(content_size_bytes), 0)::bigint FROM notebook_notes WHERE workspace_id = $1))::bigint",
     )
     .bind(workspace_id)
     .fetch_one(&mut *conn)
@@ -3376,19 +3376,29 @@ async fn rollback_batch_entities_tx(
         let s_backend: Option<String> = frow.get("storage_backend");
         let s_endpoint: Option<String> = frow.get("storage_endpoint");
         let s_bucket: Option<String> = frow.get("storage_bucket");
+        let loc = files::FileStorageLocation {
+            backend: s_backend.clone(),
+            endpoint: s_endpoint.clone(),
+            bucket: s_bucket.clone(),
+        };
+        let key = if !db_okey.is_empty() {
+            db_okey
+        } else {
+            fallback_okey.unwrap_or_default()
+        };
+        if !key.is_empty() {
+            files::lock_storage_object_ref_tx(tx, &key, &loc).await?;
+        }
         let del = sqlx::query("DELETE FROM files WHERE id = $1")
             .bind(fid)
             .execute(&mut **tx)
             .await?;
         if del.rows_affected() > 0 {
             removed_count += 1;
-            let key = if !db_okey.is_empty() {
-                db_okey
-            } else if let Some(k) = fallback_okey {
-                k
-            } else {
+            if key.is_empty() || files::is_object_key_referenced_in_files_tx(tx, &key, &loc).await?
+            {
                 continue;
-            };
+            }
             sqlx::query(
                 "INSERT INTO deleted_storage_objects (id, file_id, object_key, storage_backend, storage_endpoint, storage_bucket)
                  VALUES ($1, $2, $3, $4, $5, $6)",

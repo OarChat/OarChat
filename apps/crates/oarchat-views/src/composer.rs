@@ -4,7 +4,7 @@ use crate::composer_editor::{
 };
 use crate::state::{
     ActiveOverlay, AttachmentItem, ClientStore, ComposerEditorAction, ComposerScope, DraftMention,
-    MAX_ATTACHMENTS_PER_MSG, MAX_UPLOAD_BYTES,
+    MAX_ATTACHMENTS_PER_MSG,
 };
 use nsh_core::file_dialog::FileFilter;
 use nsh_core::{
@@ -16,8 +16,9 @@ use oarchat_markdown::{ALL_FORMATTING_MODES, MarkdownMode, apply_markdown};
 use oarchat_protocol::Utf16Offset;
 use oarchat_theme::{OpsToastTone, TideFontFamilies, TideRadius as R};
 use oarchat_ui::{
-    TideAdaptivePalette as P, TideIcon as I, ViewportProfile, enter_bar_up, enter_popover,
-    enter_surface_fade, oarchat_tooltip, tide_icon, ui_col, ui_pressable, ui_row, ui_txt,
+    OarChatScrollExt, TideAdaptivePalette as P, TideIcon as I, ViewportProfile, enter_bar_up,
+    enter_popover, enter_surface_fade, oarchat_tooltip, tide_icon, ui_col, ui_pressable, ui_row,
+    ui_txt,
 };
 use std::{rc::Rc, sync::Arc};
 use uuid::Uuid;
@@ -652,17 +653,27 @@ comp_fns! {
             store.composer_selection.set((new_caret, new_caret));
         });
     };
-    fn picked_files_to_candidates(picked: Vec<nsh_core::picker::PickedFile>) -> Vec<crate::live_api_ext::PendingUploadCandidate> => {
+    fn picked_files_to_candidates(
+        picked: Vec<nsh_core::picker::PickedFile>,
+        max_upload_bytes: u64,
+    ) -> Vec<crate::live_api_ext::PendingUploadCandidate> => {
         use crate::live_api_ext::PendingUploadCandidate as Cand;
         picked.into_iter().map(|f| match f.status {
             nsh_core::picker::PickedStatus::TooLarge => Cand::TooLarge {
                 name: f.name,
-                limit_bytes: MAX_UPLOAD_BYTES,
+                size_bytes: (f.len > 0).then_some(f.len),
+                limit_bytes: max_upload_bytes,
             },
             nsh_core::picker::PickedStatus::Read => {
                 let bytes = f.data.bytes().to_vec();
                 if bytes.is_empty() {
                     Cand::Empty { name: f.name }
+                } else if bytes.len() as u64 > max_upload_bytes {
+                    Cand::TooLarge {
+                        name: f.name,
+                        size_bytes: Some(bytes.len() as u64),
+                        limit_bytes: max_upload_bytes,
+                    }
                 } else {
                     Cand::Valid { name: f.name, mime: f.mime, bytes }
                 }
@@ -671,25 +682,40 @@ comp_fns! {
         }).collect()
     };
     #[cfg(target_os = "ios")]
-    fn native_media_to_candidates(items: Vec<oarchat_nshm::NativePickedMedia>) -> Vec<crate::live_api_ext::PendingUploadCandidate> => {
+    fn native_media_to_candidates(
+        items: Vec<oarchat_nshm::NativePickedMedia>,
+        max_upload_bytes: u64,
+    ) -> Vec<crate::live_api_ext::PendingUploadCandidate> => {
         use crate::live_api_ext::PendingUploadCandidate as Cand;
         items.into_iter().map(|item| match item {
-            oarchat_nshm::NativePickedMedia::TooLarge { name, .. } => Cand::TooLarge {
+            oarchat_nshm::NativePickedMedia::TooLarge { name, size } => Cand::TooLarge {
                 name,
-                limit_bytes: MAX_UPLOAD_BYTES,
+                size_bytes: (size > 0).then_some(size),
+                limit_bytes: max_upload_bytes,
             },
             oarchat_nshm::NativePickedMedia::Read { name, mime, bytes } => {
                 if bytes.is_empty() {
                     Cand::Empty { name }
-                } else if bytes.len() as u64 > MAX_UPLOAD_BYTES {
-                    Cand::TooLarge { name, limit_bytes: MAX_UPLOAD_BYTES }
+                } else if bytes.len() as u64 > max_upload_bytes {
+                    Cand::TooLarge {
+                        name,
+                        size_bytes: Some(bytes.len() as u64),
+                        limit_bytes: max_upload_bytes,
+                    }
                 } else {
                     Cand::Valid { name, mime, bytes }
                 }
             }
         }).collect()
     };
+    #[cfg(test)]
     pub(crate) fn pasted_files_to_candidates(files: &[PastedAttachmentInput<'_>]) -> Vec<crate::live_api_ext::PendingUploadCandidate> => {
+        pasted_files_to_candidates_with_limit(files, crate::state::MAX_UPLOAD_BYTES)
+    };
+    pub(crate) fn pasted_files_to_candidates_with_limit(
+        files: &[PastedAttachmentInput<'_>],
+        max_upload_bytes: u64,
+    ) -> Vec<crate::live_api_ext::PendingUploadCandidate> => {
         use crate::live_api_ext::PendingUploadCandidate as Cand;
         files.iter().map(|f| {
             let mime = crate::media::normalize_upload_mime(f.mime, f.name, f.data);
@@ -701,19 +727,38 @@ comp_fns! {
             };
             if f.data.is_empty() {
                 Cand::Empty { name }
-            } else if f.data.len() as u64 > MAX_UPLOAD_BYTES {
-                Cand::TooLarge { name, limit_bytes: MAX_UPLOAD_BYTES }
+            } else if f.data.len() as u64 > max_upload_bytes {
+                Cand::TooLarge {
+                    name,
+                    size_bytes: Some(f.data.len() as u64),
+                    limit_bytes: max_upload_bytes,
+                }
             } else {
                 Cand::Valid { name, mime, bytes: f.data.to_vec() }
             }
         }).collect()
     };
+    #[cfg(test)]
     pub(crate) fn handle_pasted_attachments_for_scope(
         store: ClientStore,
         scope: ComposerScope,
         files: &[PastedAttachmentInput<'_>],
         uris: &[String],
         has_too_large: bool,
+    ) => {
+        let too_large = if has_too_large {
+            vec![(String::new(), None)]
+        } else {
+            Vec::new()
+        };
+        handle_pasted_attachments_with_too_large(store, scope, files, uris, &too_large);
+    };
+    pub(crate) fn handle_pasted_attachments_with_too_large(
+        store: ClientStore,
+        scope: ComposerScope,
+        files: &[PastedAttachmentInput<'_>],
+        uris: &[String],
+        too_large: &[(String, Option<u64>)],
     ) => {
         let in_edit_mode = match scope {
             ComposerScope::Main => store.editing_message_id.get_untracked().is_some(),
@@ -722,20 +767,43 @@ comp_fns! {
         if in_edit_mode {
             return;
         }
-        if has_too_large {
-            let lim = crate::billing_view::format_upload_limit_label(MAX_UPLOAD_BYTES as i64);
-            store.show_toast(store.tr_args("fileTooLarge", &[("limit", &lim)]), OpsToastTone::Warning);
-        }
-        if files.is_empty() && uris.is_empty() {
+        if files.is_empty() && uris.is_empty() && too_large.is_empty() {
             return;
         }
+        let max_bytes = store.effective_max_upload_bytes_untracked();
         if !store.is_live_connected_untracked() {
-            store.show_toast(store.tr("toastCannotUploadOffline"), OpsToastTone::Warning);
+            if !too_large.is_empty() {
+                let rejected: Vec<crate::state::RejectedUploadFile> = too_large
+                    .iter()
+                    .map(|(nm, sz)| crate::state::RejectedUploadFile {
+                        name: nm.clone(),
+                        size_bytes: *sz,
+                        reason: crate::state::UploadQuotaBlockReason::SingleFileLimitExceeded,
+                    })
+                    .collect();
+                store.present_upload_quota_blocked(
+                    crate::state::UploadQuotaSource::ChatAttachment,
+                    crate::state::UploadQuotaBlockReason::SingleFileLimitExceeded,
+                    rejected,
+                    0,
+                    max_bytes,
+                    None,
+                );
+            } else {
+                store.show_toast(store.tr("toastCannotUploadOffline"), OpsToastTone::Warning);
+            }
             return;
         }
         let Some(target) = crate::live_api_ext::AttachmentUploadTarget::capture_for_scope(store, scope) else { return };
-        if !files.is_empty() {
-            let cands = pasted_files_to_candidates(files);
+        if !files.is_empty() || !too_large.is_empty() {
+            let mut cands = pasted_files_to_candidates_with_limit(files, max_bytes);
+            for (nm, sz) in too_large {
+                cands.push(crate::live_api_ext::PendingUploadCandidate::TooLarge {
+                    name: nm.clone(),
+                    size_bytes: *sz,
+                    limit_bytes: max_bytes,
+                });
+            }
             crate::live_api_ext::ingest_composer_upload_candidates(store, target, cands);
             return;
         }
@@ -744,6 +812,34 @@ comp_fns! {
             let pairs: Vec<(String, String)> = uris.iter().map(|u| (u.clone(), String::new())).collect();
             request_confirm_local_file_uris(store, scope, &pairs);
         }
+    };
+    fn check_workspace_upload_preconditions(store: ClientStore) -> Option<u64> => {
+        let max_bytes = store.effective_max_upload_bytes_untracked();
+        if let Some(q) = store.workspace_storage_quota_snapshot_untracked() {
+            if q.is_frozen {
+                store.present_upload_quota_blocked(
+                    crate::state::UploadQuotaSource::ChatAttachment,
+                    crate::state::UploadQuotaBlockReason::WorkspaceFrozen,
+                    Vec::new(),
+                    0,
+                    max_bytes,
+                    None,
+                );
+                return None;
+            }
+            if q.quota_bytes > 0 && q.remaining_bytes == 0 {
+                store.present_upload_quota_blocked(
+                    crate::state::UploadQuotaSource::ChatAttachment,
+                    crate::state::UploadQuotaBlockReason::WorkspaceStorageExceeded,
+                    Vec::new(),
+                    0,
+                    max_bytes,
+                    None,
+                );
+                return None;
+            }
+        }
+        Some(max_bytes)
     };
     pub fn trigger_composer_pick_files_for_scope(store: ClientStore, scope: ComposerScope) => {
         let in_edit_mode = match scope {
@@ -757,6 +853,7 @@ comp_fns! {
             store.show_toast(store.tr("toastCannotUploadOffline"), OpsToastTone::Warning);
             return;
         }
+        let Some(max_bytes) = check_workspace_upload_preconditions(store) else { return };
         let remaining = store.remaining_attachment_slots_untracked(scope);
         if remaining == 0 {
             let max_s = MAX_ATTACHMENTS_PER_MSG.to_string();
@@ -766,7 +863,7 @@ comp_fns! {
         let Some(target) = crate::live_api_ext::AttachmentUploadTarget::capture_for_scope(store, scope) else { return };
         // Dispatch pick synchronously inside the click handler so browser user activation is preserved.
         let req = nsh_core::picker::FilePickRequest::new(true, remaining as u32)
-            .max_size(MAX_UPLOAD_BYTES);
+            .max_size(max_bytes);
         let pick_fut = nsh_core::prelude::pick_files(req);
         crate::live_api::spawn_app(async move {
             let picked = pick_fut.await;
@@ -775,7 +872,11 @@ comp_fns! {
                 ComposerScope::Thread => store.thread_editing_message_id.get_untracked().is_some(),
             };
             if in_edit_now || !target.matches_store(store) || picked.is_empty() { return; }
-            crate::live_api_ext::ingest_composer_upload_candidates(store, target, picked_files_to_candidates(picked));
+            crate::live_api_ext::ingest_composer_upload_candidates(
+                store,
+                target,
+                picked_files_to_candidates(picked, max_bytes),
+            );
         });
     };
     pub fn trigger_composer_pick_media_for_scope(store: ClientStore, scope: ComposerScope) => {
@@ -790,6 +891,7 @@ comp_fns! {
             store.show_toast(store.tr("toastCannotUploadOffline"), OpsToastTone::Warning);
             return;
         }
+        let Some(max_bytes) = check_workspace_upload_preconditions(store) else { return };
         let remaining = store.remaining_attachment_slots_untracked(scope);
         if remaining == 0 {
             let max_s = MAX_ATTACHMENTS_PER_MSG.to_string();
@@ -801,7 +903,7 @@ comp_fns! {
         #[cfg(target_os = "ios")]
         {
             let (tx, rx) = tokio::sync::oneshot::channel();
-            oarchat_nshm::pick_native_media(remaining as u32, MAX_UPLOAD_BYTES, move |res| {
+            oarchat_nshm::pick_native_media(remaining as u32, max_bytes, move |res| {
                 let _ = tx.send(res);
             });
             crate::live_api::spawn_app(async move {
@@ -815,17 +917,21 @@ comp_fns! {
                         crate::live_api_ext::ingest_composer_upload_candidates(
                             store,
                             target,
-                            native_media_to_candidates(native_items),
+                            native_media_to_candidates(native_items, max_bytes),
                         );
                     }
                     None => {
                         if in_edit_now() || !target.matches_store(store) { return; }
                         let req = nsh_core::picker::FilePickRequest::new(true, remaining as u32)
-                            .max_size(MAX_UPLOAD_BYTES)
+                            .max_size(max_bytes)
                             .filter(FileFilter::new(filter_label, MEDIA_PICK_EXTS.iter().copied()));
                         let picked = nsh_core::prelude::pick_files(req).await;
                         if in_edit_now() || !target.matches_store(store) || picked.is_empty() { return; }
-                        crate::live_api_ext::ingest_composer_upload_candidates(store, target, picked_files_to_candidates(picked));
+                        crate::live_api_ext::ingest_composer_upload_candidates(
+                            store,
+                            target,
+                            picked_files_to_candidates(picked, max_bytes),
+                        );
                     }
                 }
             });
@@ -836,7 +942,7 @@ comp_fns! {
             // and on Android uses `ACTION_OPEN_DOCUMENT` with image + video filters instead of
             // `pick_images` which hides videos).
             let req = nsh_core::picker::FilePickRequest::new(true, remaining as u32)
-                .max_size(MAX_UPLOAD_BYTES)
+                .max_size(max_bytes)
                 .filter(FileFilter::new(filter_label, MEDIA_PICK_EXTS.iter().copied()));
             let pick_fut = nsh_core::prelude::pick_files(req);
             crate::live_api::spawn_app(async move {
@@ -846,7 +952,11 @@ comp_fns! {
                     ComposerScope::Thread => store.thread_editing_message_id.get_untracked().is_some(),
                 };
                 if in_edit_now || !target.matches_store(store) || picked.is_empty() { return; }
-                crate::live_api_ext::ingest_composer_upload_candidates(store, target, picked_files_to_candidates(picked));
+                crate::live_api_ext::ingest_composer_upload_candidates(
+                    store,
+                    target,
+                    picked_files_to_candidates(picked, max_bytes),
+                );
             });
         }
     };
@@ -1370,7 +1480,7 @@ comp_fns! {
                     s.composer_preview_mode.set(!s.composer_preview_mode.get_untracked());
                 }),
             ));
-            let sc = scroll().horizontal().bounces(false).w_full().fading_edge_length(|| nsh_core::FadingEdge::both(px(16.0))).child(row);
+            let sc = scroll().horizontal().bounces(false).oarchat_horizontal_scroll().w_full().fading_edge_length(|| nsh_core::FadingEdge::both(px(16.0))).child(row);
             let strip = view().test_id("mobile-composer-format-strip").w_full().px(px(7.0)).pb(px(2.0)).border_t_1().border_color(P::line()).child(sc);
             enter_bar_up(strip, s.viewport.get_untracked().reduce_motion)
         })
@@ -1496,7 +1606,8 @@ comp_fns! {
         cur.to_string()
     };
     fn convert_large_paste_to_attachment(store: ClientStore, pasted: String) => {
-        convert_large_paste_to_attachment_with_limit(store, pasted, MAX_UPLOAD_BYTES);
+        let max_bytes = store.effective_max_upload_bytes_untracked();
+        convert_large_paste_to_attachment_with_limit(store, pasted, max_bytes);
     };
     fn convert_large_paste_to_attachment_with_limit(
         store: ClientStore,
@@ -1510,11 +1621,51 @@ comp_fns! {
         if size_bytes == 0 {
             return;
         }
+        let filename = oarchat_markdown::suggest_code_filename(&pasted);
+        if let Some(q) = store.workspace_storage_quota_snapshot_untracked() {
+            if q.is_frozen {
+                store.present_upload_quota_blocked(
+                    crate::state::UploadQuotaSource::ChatAttachment,
+                    crate::state::UploadQuotaBlockReason::WorkspaceFrozen,
+                    vec![crate::state::RejectedUploadFile {
+                        name: filename,
+                        size_bytes: Some(size_bytes),
+                        reason: crate::state::UploadQuotaBlockReason::WorkspaceFrozen,
+                    }],
+                    0,
+                    max_upload_bytes,
+                    Some(size_bytes),
+                );
+                return;
+            }
+            if q.quota_bytes > 0 && size_bytes > q.remaining_bytes {
+                store.present_upload_quota_blocked(
+                    crate::state::UploadQuotaSource::ChatAttachment,
+                    crate::state::UploadQuotaBlockReason::WorkspaceStorageExceeded,
+                    vec![crate::state::RejectedUploadFile {
+                        name: filename,
+                        size_bytes: Some(size_bytes),
+                        reason: crate::state::UploadQuotaBlockReason::WorkspaceStorageExceeded,
+                    }],
+                    0,
+                    max_upload_bytes,
+                    Some(size_bytes),
+                );
+                return;
+            }
+        }
         if size_bytes > max_upload_bytes {
-            let lim = crate::billing_view::format_upload_limit_label(max_upload_bytes as i64);
-            store.show_toast(
-                store.tr_args("fileTooLarge", &[("limit", &lim)]),
-                OpsToastTone::Error,
+            store.present_upload_quota_blocked(
+                crate::state::UploadQuotaSource::ChatAttachment,
+                crate::state::UploadQuotaBlockReason::SingleFileLimitExceeded,
+                vec![crate::state::RejectedUploadFile {
+                    name: filename,
+                    size_bytes: Some(size_bytes),
+                    reason: crate::state::UploadQuotaBlockReason::SingleFileLimitExceeded,
+                }],
+                0,
+                max_upload_bytes,
+                Some(size_bytes),
             );
             return;
         }
@@ -1536,7 +1687,6 @@ comp_fns! {
             None
         };
 
-        let filename = oarchat_markdown::suggest_code_filename(&pasted);
         // Strip the pasted block from draft cleanly in both WYSIWYG and Source modes
         let cur = store.composer_draft.get_untracked();
         let stripped = strip_pasted_from_draft(&cur, &pasted);
@@ -1844,7 +1994,7 @@ comp_fns! {
             .w_full().min_h(px([44.0, 34.0][is_compact as usize])).max_h(px([220.0, 148.0][is_compact as usize]))
             .bg(P::transparent()).font_family(TideFontFamilies::MONO)
             .text_size(px((body_size - 0.5).max(13.0))).line_height(px(body_lh)).text_color(P::ink())
-            .paste_max_size(crate::state::MAX_UPLOAD_BYTES)
+            .paste_max_size(move || store.effective_max_upload_bytes())
             .value(move || store.composer_draft.get())
             .selected_range(move || controlled_sel.get())
             .placeholder(ph)
@@ -1918,12 +2068,17 @@ comp_fns! {
                         data: &f.data,
                     })
                     .collect();
-                handle_pasted_attachments_for_scope(
+                let too_large: Vec<(String, Option<u64>)> = ev
+                    .too_large
+                    .iter()
+                    .map(|f| (f.name.clone(), (f.len > 0).then_some(f.len)))
+                    .collect();
+                handle_pasted_attachments_with_too_large(
                     store,
                     ComposerScope::Main,
                     &pasted,
                     &ev.uris,
-                    !ev.too_large.is_empty(),
+                    &too_large,
                 );
                 let sel = store.composer_selection.get_untracked();
                 let cur = store.composer_draft.get_untracked();
@@ -2166,7 +2321,7 @@ comp_fns! {
         });
         let mh = [220.0, 148.0][compact as usize];
         view().test_id("composer-markdown-preview").w_full().min_h(px([44.0, 34.0][compact as usize])).max_h(px(mh))
-            .child(scroll().max_h(px(mh)).bounces(false).child(dynamic(move || {
+            .child(scroll().max_h(px(mh)).bounces(false).oarchat_vertical_scroll(false).child(dynamic(move || {
                 if let Some(p) = parsed_sig.get() {
                     let has_at = s.composer_draft.with_untracked(|d| d.contains('@'));
                     crate::message_stream::render_markdown_blocks(s, Uuid::nil(), &p.blocks, body_sz, body_lh, has_at)
@@ -2184,6 +2339,9 @@ comp_fns! {
         uris_with_mimes: &[(String, String)],
     ) => {
         use crate::live_api_ext::AttachmentUploadTarget;
+        use crate::state::{
+            RejectedUploadFile, UploadQuotaBlockReason as QReason, UploadQuotaSource as QSource,
+        };
         let Some(target) = AttachmentUploadTarget::capture_for_scope(s, scope) else { return };
         let resolved: Vec<(String, String)> = uris_with_mimes
             .iter()
@@ -2197,11 +2355,178 @@ comp_fns! {
         if resolved.is_empty() {
             return;
         }
-        s.overlay.set(Some(crate::state::ActiveOverlay::ConfirmLocalFileUpload {
-            scope,
-            channel_id: target.channel_id,
-            paths: resolved,
-        }));
+        let max_bytes = s.effective_max_upload_bytes_untracked();
+        let quota_snap = s.workspace_storage_quota_snapshot_untracked();
+        if quota_snap.as_ref().is_some_and(|q| q.is_frozen) {
+            s.present_upload_quota_blocked(
+                QSource::ChatAttachment,
+                QReason::WorkspaceFrozen,
+                Vec::new(),
+                0,
+                max_bytes,
+                None,
+            );
+            return;
+        }
+        enum LocalStatCheck {
+            Valid { path: String, mime: String, size: u64 },
+            Empty { name: String },
+            Directory { name: String },
+            TooLarge { name: String, size: u64 },
+            ReadFailed,
+        }
+        crate::live_api::spawn_app(async move {
+            let checks = blocking(move || {
+                resolved
+                    .into_iter()
+                    .map(|(raw_path, mime)| {
+                        let p = std::path::PathBuf::from(&raw_path);
+                        if !is_safe_local_file_path(&p) {
+                            return LocalStatCheck::ReadFailed;
+                        }
+                        let nm = p
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("attachment.bin")
+                            .to_string();
+                        let Ok(meta) = std::fs::metadata(&p) else {
+                            return LocalStatCheck::ReadFailed;
+                        };
+                        let ext = crate::attachments::file_extension_lower(&nm);
+                        if meta.is_dir() || APPLE_PACKAGE_EXTS.contains(&ext.as_str()) {
+                            return LocalStatCheck::Directory { name: nm };
+                        }
+                        if !meta.is_file() {
+                            return LocalStatCheck::ReadFailed;
+                        }
+                        let sz = meta.len();
+                        if sz == 0 {
+                            return LocalStatCheck::Empty { name: nm };
+                        }
+                        if sz > max_bytes {
+                            return LocalStatCheck::TooLarge { name: nm, size: sz };
+                        }
+                        LocalStatCheck::Valid {
+                            path: raw_path,
+                            mime,
+                            size: sz,
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .unwrap_or_default();
+            let in_edit_now = match scope {
+                ComposerScope::Main => s.editing_message_id.get_untracked().is_some(),
+                ComposerScope::Thread => s.thread_editing_message_id.get_untracked().is_some(),
+            };
+            if in_edit_now || !target.matches_store(s) {
+                return;
+            }
+            let live_snap = s.workspace_storage_quota_snapshot_untracked();
+            let mut rem_storage = live_snap
+                .as_ref()
+                .filter(|q| q.quota_bytes > 0)
+                .map(|q| q.remaining_bytes);
+            let mut valid_paths: Vec<(String, String)> = Vec::new();
+            let mut valid_sizes: Vec<u64> = Vec::new();
+            let mut quota_rejected: Vec<RejectedUploadFile> = Vec::new();
+            let mut storage_required = 0u64;
+            for item in checks {
+                match item {
+                    LocalStatCheck::Valid { path, mime, size } => {
+                        if let Some(ref mut rem) = rem_storage {
+                            if size > *rem {
+                                let nm = std::path::Path::new(&path)
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("attachment.bin")
+                                    .to_string();
+                                storage_required = storage_required.saturating_add(size);
+                                quota_rejected.push(RejectedUploadFile {
+                                    name: nm,
+                                    size_bytes: Some(size),
+                                    reason: QReason::WorkspaceStorageExceeded,
+                                });
+                                continue;
+                            }
+                            *rem = rem.saturating_sub(size);
+                        }
+                        valid_paths.push((path, mime));
+                        valid_sizes.push(size);
+                    }
+                    LocalStatCheck::TooLarge { name, size } => {
+                        quota_rejected.push(RejectedUploadFile {
+                            name,
+                            size_bytes: Some(size),
+                            reason: QReason::SingleFileLimitExceeded,
+                        });
+                    }
+                    LocalStatCheck::Empty { name } => {
+                        s.show_toast(
+                            s.tr_args("uploadIssueEmptyNamed", &[("name", name.trim())]),
+                            OpsToastTone::Error,
+                        );
+                    }
+                    LocalStatCheck::Directory { name } => {
+                        s.show_toast(
+                            s.tr_args(
+                                "uploadIssueDirectoryUnsupportedNamed",
+                                &[("name", name.trim())],
+                            ),
+                            OpsToastTone::Error,
+                        );
+                    }
+                    LocalStatCheck::ReadFailed => {
+                        s.show_toast(s.tr("errFileReadFailed"), OpsToastTone::Error);
+                    }
+                }
+            }
+            if !valid_paths.is_empty() {
+                if !quota_rejected.is_empty() {
+                    let lim = crate::billing_view::format_upload_limit_label(max_bytes as i64);
+                    let first = &quota_rejected[0];
+                    let msg = match first.reason {
+                        QReason::WorkspaceStorageExceeded => oarchat_i18n::api_error_text::api_error_text(
+                            s.locale.get_untracked(),
+                            "storage_quota_exceeded",
+                            None,
+                        ),
+                        _ => s.tr_args(
+                            "uploadIssueTooLargeNamed",
+                            &[("name", first.name.trim()), ("limit", &lim)],
+                        ),
+                    };
+                    s.show_toast(msg, OpsToastTone::Warning);
+                }
+                s.overlay.set(Some(crate::state::ActiveOverlay::ConfirmLocalFileUpload {
+                    scope,
+                    channel_id: target.channel_id,
+                    paths: valid_paths,
+                    file_sizes: valid_sizes,
+                }));
+            } else if !quota_rejected.is_empty() {
+                let has_storage = quota_rejected
+                    .iter()
+                    .any(|f| f.reason == QReason::WorkspaceStorageExceeded);
+                let has_single = quota_rejected
+                    .iter()
+                    .any(|f| f.reason == QReason::SingleFileLimitExceeded);
+                let primary = if has_storage && !has_single {
+                    QReason::WorkspaceStorageExceeded
+                } else {
+                    QReason::SingleFileLimitExceeded
+                };
+                s.present_upload_quota_blocked(
+                    QSource::ChatAttachment,
+                    primary,
+                    quota_rejected,
+                    0,
+                    max_bytes,
+                    (storage_required > 0).then_some(storage_required),
+                );
+            }
+        });
     };
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn execute_confirmed_local_file_upload(
@@ -2226,6 +2551,7 @@ comp_fns! {
         if target.channel_id != channel_id {
             return;
         }
+        let max_bytes = s.effective_max_upload_bytes_untracked();
         crate::live_api::spawn_app(async move {
             let res = blocking(move || paths.into_iter().map(|(raw_path, mime)| {
                 let p = std::path::PathBuf::from(&raw_path);
@@ -2239,11 +2565,16 @@ comp_fns! {
                     return Ok(Cand::DirectoryUnsupported { name: nm });
                 }
                 if !meta.is_file() { return Err(()); }
-                if meta.len() == 0 {
+                let sz = meta.len();
+                if sz == 0 {
                     return Ok(Cand::Empty { name: nm });
                 }
-                if meta.len() > MAX_UPLOAD_BYTES {
-                    return Ok(Cand::TooLarge { name: nm, limit_bytes: MAX_UPLOAD_BYTES });
+                if sz > max_bytes {
+                    return Ok(Cand::TooLarge {
+                        name: nm,
+                        size_bytes: Some(sz),
+                        limit_bytes: max_bytes,
+                    });
                 }
                 let b = std::fs::read(&p).map_err(|_| ())?;
                 let norm = crate::media::normalize_upload_mime(&mime, &nm, &b);
@@ -2285,8 +2616,9 @@ comp_fns! {
             return;
         }
         let Some(target) = AttachmentUploadTarget::capture_for_scope(s, scope) else { return };
+        let max_bytes = s.effective_max_upload_bytes_untracked();
         if !ev.files.is_empty() {
-            let cands = picked_files_to_candidates(ev.files.clone());
+            let cands = picked_files_to_candidates(ev.files.clone(), max_bytes);
             crate::live_api_ext::ingest_composer_upload_candidates(s, target, cands);
             return;
         }
@@ -2649,7 +2981,7 @@ comp_fns! {
                 }));
             let send_btn = crate::attachments::render_composer_send_button_ext("composer-send-btn", store, has_c, is_up, is_editing, true, trigger_send);
             ui_row(0.0).w_full().pl(px(7.0)).pr(px(4.0)).pb(px(4.0)).justify_between()
-                .child(scroll().horizontal().bounces(false).flex_1().min_w(px(0.0)).fading_edge_length(|| nsh_core::FadingEdge::both(px(14.0))).child(strip))
+                .child(scroll().horizontal().bounces(false).oarchat_horizontal_scroll().flex_1().min_w(px(0.0)).fading_edge_length(|| nsh_core::FadingEdge::both(px(14.0))).child(strip))
                 .child(send_btn)
         } else {
             let mk_attach = move || if touch {
@@ -2840,7 +3172,9 @@ comp_fns! {
         move || {
             let is_mac = nsh_core::prelude::try_apple_keys().unwrap_or(cfg!(target_os = "macos"));
             let (kbd_paste, kbd_upload) = if is_mac { ("⌘V", "⌘U") } else { ("Ctrl+V", "Ctrl+U") };
-            let limit_lbl = crate::billing_view::format_upload_limit_label(MAX_UPLOAD_BYTES as i64);
+            let limit_lbl = crate::billing_view::format_upload_limit_label(
+                store.effective_max_upload_bytes() as i64,
+            );
             let max_s = MAX_ATTACHMENTS_PER_MSG.to_string();
             let mk_row = |id: &str,
                           icon_el: View,
@@ -3019,7 +3353,9 @@ comp_fns! {
                         Some(c) => format!("#{}", c.name),
                         None => store.tr("dropFilesTitle"),
                     });
-                    let limit_lbl = crate::billing_view::format_upload_limit_label(MAX_UPLOAD_BYTES as i64);
+                    let limit_lbl = crate::billing_view::format_upload_limit_label(
+                        store.effective_max_upload_bytes() as i64,
+                    );
                     let max_s = MAX_ATTACHMENTS_PER_MSG.to_string();
                     let mk_chip = |lbl: String| {
                         view()
@@ -3340,9 +3676,10 @@ mod tests {
                 Some(OpsToastTone::Error)
             );
 
-            // 4. Oversized paste (> max_upload_bytes): must show error toast and leave draft untouched
+            // 4. Oversized paste (> max_upload_bytes): must open UploadQuotaBlocked dialog and leave draft untouched
             store.live_mode.set(false);
             store.toast.set(None);
+            store.overlay.set(None);
             store.composer_draft.set(sample_paste.clone());
             store.composer_large_paste.set(Some(sample_paste.clone()));
             convert_large_paste_to_attachment_with_limit(store, sample_paste.clone(), 8);
@@ -3351,9 +3688,14 @@ mod tests {
                 store.composer_large_paste.get_untracked(),
                 Some(sample_paste)
             );
-            assert_eq!(
-                store.toast.get_untracked().map(|(_, tone)| tone),
-                Some(OpsToastTone::Error)
+            assert!(
+                matches!(
+                    store.overlay.get_untracked(),
+                    Some(ActiveOverlay::UploadQuotaBlocked(ref info))
+                        if info.primary_reason
+                            == crate::state::UploadQuotaBlockReason::SingleFileLimitExceeded
+                ),
+                "oversized large paste must open UploadQuotaBlocked dialog"
             );
 
             view().child(text("u5-large-paste-ok"))

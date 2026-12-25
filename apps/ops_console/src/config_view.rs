@@ -101,6 +101,9 @@ cfg_domains! {
         str(push_team_id, "cfg-push-team", "Apple Team ID", "TEAMID1234", "apns_team_id", false),
         str(push_apns_key_id, "cfg-push-key-id", "APNs Key ID", "KEYID12345", "apns_key_id", false),
         secret(secret_apns_p8_key, "cfg-secret-apns", "APNs .p8 私钥", "-----BEGIN PRIVATE KEY-----", "apns_p8_key"),
+        bool(push_fcm_enabled, "cfg-push-fcm-en", "启用直连 Google FCM 推送", "fcm_enabled"),
+        str(push_fcm_project_id, "cfg-push-fcm-project", "Firebase Project ID", "oarchat-518516", "fcm_project_id", false),
+        secret(secret_fcm_service_account_json, "cfg-secret-fcm", "Firebase Service Account JSON", "{\"type\":\"service_account\",...}", "fcm_service_account_json"),
     ];
     "storage" => [
         str(storage_backend, "cfg-storage-backend", "存储后端", "local", "backend", false),
@@ -862,6 +865,38 @@ fn render_domain_sections(s: OpsConsoleState, dom: &str) -> View {
                         true,
                     ),
                 ]),
+            ))
+            .child(fieldset_card(
+                "Google FCM 直连凭据（Android / Google Play）",
+                "配置 Firebase Admin SDK 服务账号 JSON 后，服务端通过 FCM HTTP v1 直连推送至 Android 设备；「探测 FCM 凭据」将执行实时 OAuth2 令牌交换校验",
+                field_grid(vec![
+                    switch_row(
+                        "cfg-push-fcm-en",
+                        "启用直连 Google FCM 推送",
+                        "fcm_enabled",
+                        "开启后将校验 Service Account JSON 并向 Android FCM 设备直连投递",
+                        s.push_fcm_enabled,
+                    ),
+                    labeled_field(
+                        "Firebase Project ID",
+                        "fcm_project_id",
+                        "cfg-push-fcm-project",
+                        s.push_fcm_project_id,
+                        "oarchat-518516（留空默认取 JSON 中 project_id）",
+                        true,
+                        false,
+                        false,
+                    ),
+                    secret_field(
+                        "Firebase Service Account JSON",
+                        "fcm_service_account_json",
+                        "cfg-secret-fcm",
+                        s.secret_fcm_service_account_json,
+                        "{\"type\":\"service_account\",...}（留空保持不变）",
+                        secret_configured(s, "push", "fcm_service_account_json"),
+                        true,
+                    ),
+                ]),
             )),
         "auth" => ui_col(14.0).child(fieldset_card(
             "注册与会话令牌策略",
@@ -1599,14 +1634,23 @@ fn render_domain_header_action(state: OpsConsoleState, dom: &str) -> View {
             true,
             move || state.run_mail_probe(),
         ),
-        "push" => icon_action_btn(
-            "btnTestPush",
-            TideIcon::Bell,
-            "探测 APNs 凭据",
-            V::Secondary,
-            true,
-            move || state.run_push_probe(),
-        ),
+        "push" => ui_row(8.0)
+            .child(icon_action_btn(
+                "btnTestPush",
+                TideIcon::Bell,
+                "探测 APNs 凭据",
+                V::Secondary,
+                true,
+                move || state.run_push_probe(),
+            ))
+            .child(icon_action_btn(
+                "btnTestFcm",
+                TideIcon::Bell,
+                "探测 FCM 凭据",
+                V::Secondary,
+                true,
+                move || state.run_fcm_probe(),
+            )),
         "storage" => icon_action_btn(
             "btnProbeStorage",
             TideIcon::Folder,

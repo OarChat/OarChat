@@ -4382,15 +4382,21 @@ async fn workspace_invites_store_hashes_and_require_management_role() {
         .await
         .unwrap();
     assert_eq!(code.len(), invites::INVITE_CODE_LEN);
-    assert!(
-        code.len() >= 26,
-        "invite code must provide >=128-bit entropy"
+    assert_eq!(
+        code.len(),
+        8,
+        "invite code must be a crisp 8-char unambiguous short code"
     );
     assert!(
         code.chars()
             .all(|value| b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789".contains(&(value as u8))),
         "code must avoid ambiguous characters: {code}"
     );
+    // Dashed/spaced display form (XXXX-XXXX) must normalize cleanly to the canonical hash.
+    let formatted = invites::format_display_code(&code);
+    assert_eq!(formatted.len(), 9);
+    assert_eq!(invites::normalize_code(&formatted), code);
+    assert_eq!(invites::code_hash(&formatted), invites::code_hash(&code));
 
     let row: (String, i32, i32) = sqlx::query_as(
         "SELECT code_hash, used_count, max_uses FROM workspace_invites WHERE id = $1",
@@ -17160,6 +17166,192 @@ async fn mark_all_threads_read_persists_without_clearing_channel_top_level_unrea
         ch_still_unread.unread_mention_count,
         ch_before.unread_mention_count
     );
+}
+
+#[tokio::test]
+async fn mark_thread_read_clears_push_badge_channel_mentions_and_list_mentions() {
+    let _test_db = crate::test_db::TestDb::new().await;
+    let pool = _test_db.pool.clone();
+    let fx = setup(&pool, true).await;
+
+    // 1. User1 posts a root message (auto-followed) and reads through it.
+    let (root1, _) = messages::create_message(
+        &pool,
+        fx.channel,
+        fx.user1,
+        Uuid::new_v4(),
+        json!({ "text": "Thread root 1" }),
+        None,
+    )
+    .await
+    .unwrap();
+    let (root2, _) = messages::create_message(
+        &pool,
+        fx.channel,
+        fx.user1,
+        Uuid::new_v4(),
+        json!({ "text": "Thread root 2" }),
+        None,
+    )
+    .await
+    .unwrap();
+    db::mark_read(&pool, fx.channel, fx.user1, root2.seq)
+        .await
+        .unwrap();
+
+    // 2. User2 posts:
+    //    - 1 unread top-level channel message with @Alice (stays unread across thread reads)
+    //    - 1 unread thread reply under root1 with @Alice
+    //    - 1 unread plain followed-thread reply under root1 (no mention)
+    //    - 1 unread thread reply under root2 with @Alice
+    let (top_mention, _) = messages::create_message(
+        &pool,
+        fx.channel,
+        fx.user2,
+        Uuid::new_v4(),
+        json!({
+            "text": "@Alice top-level ping",
+            "mention_user_ids": [fx.user1]
+        }),
+        None,
+    )
+    .await
+    .unwrap();
+    let (r1_mention, _) = messages::create_message(
+        &pool,
+        fx.channel,
+        fx.user2,
+        Uuid::new_v4(),
+        json!({
+            "text": "@Alice thread1 ping",
+            "mention_user_ids": [fx.user1]
+        }),
+        Some(root1.id),
+    )
+    .await
+    .unwrap();
+    let (r1_plain, _) = messages::create_message(
+        &pool,
+        fx.channel,
+        fx.user2,
+        Uuid::new_v4(),
+        json!({ "text": "thread1 plain follow-up" }),
+        Some(root1.id),
+    )
+    .await
+    .unwrap();
+    let (r2_mention, _) = messages::create_message(
+        &pool,
+        fx.channel,
+        fx.user2,
+        Uuid::new_v4(),
+        json!({
+            "text": "@Alice thread2 ping",
+            "mention_user_ids": [fx.user1]
+        }),
+        Some(root2.id),
+    )
+    .await
+    .unwrap();
+
+    // Before reading any thread:
+    // - Push badge = 4 (top_mention + r1_mention + r1_plain + r2_mention)
+    // - Channel unread_count = 1 (root-only), unread_mention_count = 3
+    // - list_mentions(unread_only = true) returns all 3 mentions as unread
+    let badge_before = crate::push::compute_actionable_badge_counts(&pool, &[fx.user1])
+        .await
+        .unwrap();
+    assert_eq!(badge_before.get(&fx.user1).copied().unwrap_or(0), 4);
+    let ch_before = db::channels_for_user(&pool, fx.workspace, fx.user1)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|c| c.id == fx.channel)
+        .unwrap();
+    assert_eq!(ch_before.unread_count, 1);
+    assert_eq!(ch_before.unread_mention_count, 3);
+    let mentions_before =
+        messages::list_mentions_in_workspace(&pool, fx.user1, true, Some(fx.workspace))
+            .await
+            .unwrap();
+    assert_eq!(mentions_before.len(), 3);
+    assert!(mentions_before.iter().all(|m| m.unread));
+
+    // 3. Mark thread root1 read through r1_plain.seq:
+    //    r1_mention AND r1_plain must drop from push badge, unread_mention_count,
+    //    and list_mentions, while top_mention and r2_mention remain unread!
+    messages::mark_thread_read(&pool, root1.id, fx.user1, r1_plain.seq)
+        .await
+        .unwrap();
+
+    let badge_after_t1 = crate::push::compute_actionable_badge_counts(&pool, &[fx.user1])
+        .await
+        .unwrap();
+    assert_eq!(
+        badge_after_t1.get(&fx.user1).copied().unwrap_or(0),
+        2,
+        "mark_thread_read must clear both followed thread reply and thread @mention from push badge"
+    );
+    let ch_after_t1 = db::channels_for_user(&pool, fx.workspace, fx.user1)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|c| c.id == fx.channel)
+        .unwrap();
+    assert_eq!(ch_after_t1.unread_count, 1, "top-level unread stays intact");
+    assert_eq!(
+        ch_after_t1.unread_mention_count, 2,
+        "thread1 @mention cleared, top-level + thread2 @mentions remain"
+    );
+    let mentions_after_t1 =
+        messages::list_mentions_in_workspace(&pool, fx.user1, false, Some(fx.workspace))
+            .await
+            .unwrap();
+    let find_unread = |id: Uuid| {
+        mentions_after_t1
+            .iter()
+            .find(|m| m.message.id == id)
+            .expect("mention present")
+            .unread
+    };
+    assert!(find_unread(top_mention.id));
+    assert!(!find_unread(r1_mention.id), "thread1 @mention must now be read");
+    assert!(find_unread(r2_mention.id));
+
+    let unread_only_t1 =
+        messages::list_mentions_in_workspace(&pool, fx.user1, true, Some(fx.workspace))
+            .await
+            .unwrap();
+    assert_eq!(unread_only_t1.len(), 2);
+    assert!(unread_only_t1.iter().all(|m| m.message.id != r1_mention.id));
+
+    // 4. Mark all remaining threads read -> r2_mention clears too, leaving only top_mention!
+    messages::mark_all_threads_read(&pool, fx.user1, Some(fx.workspace), None, None, false, None)
+        .await
+        .unwrap();
+
+    let badge_after_all = crate::push::compute_actionable_badge_counts(&pool, &[fx.user1])
+        .await
+        .unwrap();
+    assert_eq!(
+        badge_after_all.get(&fx.user1).copied().unwrap_or(0),
+        1,
+        "only unread top-level channel mention should remain in push badge"
+    );
+    let ch_after_all = db::channels_for_user(&pool, fx.workspace, fx.user1)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|c| c.id == fx.channel)
+        .unwrap();
+    assert_eq!(ch_after_all.unread_count, 1);
+    assert_eq!(ch_after_all.unread_mention_count, 1);
+    let unread_only_final =
+        messages::list_mentions_in_workspace(&pool, fx.user1, true, Some(fx.workspace))
+            .await
+            .unwrap();
+    assert_eq!(unread_only_final.len(), 1);
+    assert_eq!(unread_only_final[0].message.id, top_mention.id);
 }
 
 #[tokio::test]

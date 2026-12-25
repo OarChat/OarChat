@@ -1580,28 +1580,29 @@ fn_defs! {
                     }
                 };
                 if cfg.fcm_enabled && cfg.delivery_mode == "direct" {
-                    if cfg.fcm_project_id.is_empty() {
-                        return Err(ApiError::bad_request(
-                            "fcm_project_id_required",
-                            "启用 Android FCM 直连推送必须提供有效的 FCM Project ID",
-                        ));
-                    }
                     if raw_fcm_sa.trim().is_empty() {
                         return Err(ApiError::bad_request(
                             "fcm_service_account_missing",
                             "启用 Android FCM 直连推送必须提供 Service Account JSON 私钥",
                         ));
                     }
-                    crate::push::FcmClient::from_service_account_json_for_env(
+                    let proj_ov = (!cfg.fcm_project_id.is_empty()).then_some(cfg.fcm_project_id.as_str());
+                    let client = crate::push::FcmClient::from_service_account_json_for_env(
                         &raw_fcm_sa,
-                        Some(&cfg.fcm_project_id),
+                        proj_ov,
                         app_env,
                     )
                     .map_err(|msg| ApiError::bad_request("invalid_fcm_service_account", msg))?;
+                    if cfg.fcm_project_id.is_empty() {
+                        cfg.fcm_project_id = client.project_id().to_string();
+                    }
                 } else if !raw_fcm_sa.trim().is_empty() {
                     let proj_ov = (!cfg.fcm_project_id.is_empty()).then_some(cfg.fcm_project_id.as_str());
-                    crate::push::FcmClient::from_service_account_json_for_env(&raw_fcm_sa, proj_ov, app_env)
+                    let client = crate::push::FcmClient::from_service_account_json_for_env(&raw_fcm_sa, proj_ov, app_env)
                         .map_err(|msg| ApiError::bad_request("invalid_fcm_service_account", msg))?;
+                    if cfg.fcm_project_id.is_empty() {
+                        cfg.fcm_project_id = client.project_id().to_string();
+                    }
                 }
                 to_domain_val(cfg)
             }
@@ -1951,6 +1952,18 @@ mod tests {
         });
         assert_eq!(
             validate_domain_config("push", &missing_creds, &Map::new(), "production")
+                .unwrap_err()
+                .code(),
+            "fcm_service_account_missing"
+        );
+
+        let missing_creds_blank_proj = json!({
+            "delivery_mode": "direct",
+            "fcm_enabled": true,
+            "fcm_project_id": ""
+        });
+        assert_eq!(
+            validate_domain_config("push", &missing_creds_blank_proj, &Map::new(), "production")
                 .unwrap_err()
                 .code(),
             "fcm_service_account_missing"

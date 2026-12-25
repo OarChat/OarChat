@@ -10,9 +10,9 @@ use oarchat_i18n::formatters::format_local_date;
 use oarchat_protocol::billing::{BillingOfferDto, WorkspaceBillingDto};
 use oarchat_theme::TideRadius as R;
 use oarchat_ui::{
-    OarChatButtonVariant as BVar, TideAdaptivePalette as P, TideIcon as I, ViewportProfile,
-    oarchat_action_button, skeleton_pulse, tide_icon, ui_col, ui_divider, ui_pressable, ui_row,
-    ui_txt,
+    OarChatButtonVariant as BVar, OarChatScrollExt, TideAdaptivePalette as P, TideIcon as I,
+    ViewportProfile, oarchat_action_button, skeleton_pulse, tide_icon, ui_col, ui_divider,
+    ui_pressable, ui_row, ui_txt,
 };
 
 fn tm(s: impl IntoReactive<SharedString>, sz: f32, c: AdaptiveColor) -> Text {
@@ -2383,13 +2383,18 @@ fn build_issued_licenses_card(
                     )),
             )
             .child(
-                scroll().horizontal().w_full().bounces(false).child(
-                    text(lic.license_blob.clone())
-                        .font_family(oarchat_theme::TideFontFamilies::MONO)
-                        .text_size(px(11.5))
-                        .line_height(px(16.0))
-                        .text_color(P::ink2()),
-                ),
+                scroll()
+                    .horizontal()
+                    .bounces(false)
+                    .oarchat_horizontal_scroll()
+                    .w_full()
+                    .child(
+                        text(lic.license_blob.clone())
+                            .font_family(oarchat_theme::TideFontFamilies::MONO)
+                            .text_size(px(11.5))
+                            .line_height(px(16.0))
+                            .text_color(P::ink2()),
+                    ),
             );
         body = body.child(row);
     }

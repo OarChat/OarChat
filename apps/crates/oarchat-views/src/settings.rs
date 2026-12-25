@@ -16,14 +16,15 @@ use oarchat_core::{FocusModeState, QuietHours};
 use oarchat_i18n::formatters::format_local_short_datetime;
 use oarchat_theme::{TideFontFamilies as F, TidePalette, TideRadius as R, TideTypography as T};
 use oarchat_ui::{
-    BottomSheetSpec, K_MOBILE_TOP_BAR_HEIGHT, OarChatButtonVariant as BVar,
-    OarChatDialogBannerTone as BTone, OarChatDialogIconTone as ITone, SheetBadgeTone, SheetHeader,
-    SheetRow, SheetSurfaceTone, TideAdaptivePalette as P, TideIcon as I, ViewportProfile,
-    enter_surface_fade, oarchat_action_button, oarchat_bottom_sheet_overlay, oarchat_brand_mark,
-    oarchat_button, oarchat_dialog_banner, oarchat_dialog_field, oarchat_icon_badge,
-    oarchat_rich_dialog, oarchat_sheet_inset_card, oarchat_sheet_inset_divider,
-    oarchat_sheet_row_view, oarchat_switch_visual, oarchat_tooltip, tide_icon, ui_col, ui_divider,
-    ui_pressable, ui_row, ui_txt,
+    BottomSheetSpec, K_COMPACT_VERTICAL_FADE_PT, K_MOBILE_TOP_BAR_HEIGHT, K_VERTICAL_FEED_FADE_PT,
+    OarChatButtonVariant as BVar, OarChatDialogBannerTone as BTone, OarChatDialogIconTone as ITone,
+    OarChatScrollExt, SheetBadgeTone, SheetHeader, SheetRow, SheetSurfaceTone,
+    TideAdaptivePalette as P, TideIcon as I, ViewportProfile, enter_surface_fade,
+    oarchat_action_button, oarchat_bottom_sheet_overlay, oarchat_brand_mark, oarchat_button,
+    oarchat_dialog_banner, oarchat_dialog_field, oarchat_icon_badge, oarchat_rich_dialog,
+    oarchat_sheet_inset_card, oarchat_sheet_inset_divider, oarchat_sheet_row_view,
+    oarchat_switch_visual, oarchat_tooltip, tide_icon, ui_col, ui_divider, ui_pressable, ui_row,
+    ui_txt, vertical_feed_fade,
 };
 use std::sync::OnceLock;
 
@@ -482,7 +483,11 @@ fn render_desktop_settings(store: ClientStore) -> View {
     );
     let nav_sc = scroll()
         .flex_1()
+        .min_h(px(0.0))
+        .w_full()
         .bounces(false)
+        .oarchat_vertical_scroll(false)
+        .fading_edge_length(|| vertical_feed_fade(K_COMPACT_VERTICAL_FADE_PT))
         .child(view().flex_col().child(g1).child(g2));
     let nav_drag = view()
         .w_full()
@@ -779,8 +784,12 @@ fn render_desktop_settings(store: ClientStore) -> View {
         });
     let sc = scroll()
         .flex_1()
+        .min_h(px(0.0))
+        .w_full()
         .bounces(false)
+        .oarchat_vertical_scroll(true)
         .keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)
+        .fading_edge_length(|| vertical_feed_fade(K_VERTICAL_FEED_FADE_PT))
         .child(pad.items_center().child(content));
     let body_wrap = view()
         .relative()
@@ -962,7 +971,14 @@ fn render_mobile_index(store: ClientStore, vp: ViewportProfile) -> View {
             56.0,
         ));
     }
-    let sc = scroll().flex_1().bounces(false).child(list.child(out));
+    let sc = scroll()
+        .flex_1()
+        .min_h(px(0.0))
+        .w_full()
+        .bounces(false)
+        .oarchat_vertical_scroll(true)
+        .fading_edge_length(|| vertical_feed_fade(K_VERTICAL_FEED_FADE_PT))
+        .child(list.child(out));
     view().size_full().flex_col().child(hdr).child(sc)
 }
 
@@ -1024,8 +1040,11 @@ fn render_mobile_detail(store: ClientStore) -> View {
     let sc = scroll()
         .flex_1()
         .min_h(px(0.0))
+        .w_full()
         .bounces(false)
+        .oarchat_vertical_scroll(true)
         .keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)
+        .fading_edge_length(|| vertical_feed_fade(K_VERTICAL_FEED_FADE_PT))
         .child(wrap.child(detail_body));
     view()
         .key("settings-mobile-detail")
@@ -2499,10 +2518,20 @@ fn render_notify_exception_row(
     vp: ViewportProfile,
     narrow_row: bool,
     open_ch: Signal<Option<uuid::Uuid>>,
-    cid: uuid::Uuid,
-    ch_name: String,
-    cur: String,
+    ch: &crate::state::ChannelItem,
 ) -> View {
+    let cid = ch.id;
+    let is_dm = ch.is_direct();
+    let is_group = ch.is_group_direct();
+    let is_priv = ch.kind == "private";
+    let ch_name = if is_dm && ch.name.trim().is_empty() {
+        store.tr("directMessages")
+    } else if !is_dm && ch.name.trim().is_empty() {
+        store.tr("channelFallback")
+    } else {
+        ch.name.clone()
+    };
+    let cur = ch.notify_level.clone();
     let touch = vp.is_touch || vp.is_compact_overlay();
     let lbl = notify_level_label(store, &cur);
     let tref = element_ref();
@@ -2585,9 +2614,53 @@ fn render_notify_exception_row(
         },
     );
 
+    let av_sz = if narrow_row { 28.0 } else { 24.0 };
+    let leading = if is_group {
+        center_v(
+            view()
+                .w(px(av_sz))
+                .h(px(av_sz))
+                .rounded(px(R::XS))
+                .bg(P::subtle())
+                .border_1()
+                .border_color(P::line()),
+        )
+        .child(tide_icon(
+            I::Users,
+            if narrow_row { 14.0 } else { 13.0 },
+            P::ink2(),
+        ))
+    } else if is_dm {
+        let (pid, av) = store.dm_peer_avatar_info(ch);
+        view().child(reactive_avatar(
+            store,
+            &ch_name,
+            av.as_deref(),
+            av_sz,
+            true,
+            pid,
+        ))
+    } else {
+        center_v(
+            view()
+                .w(px(av_sz))
+                .h(px(av_sz))
+                .rounded(px(R::XS))
+                .bg(P::subtle())
+                .border_1()
+                .border_color(P::line()),
+        )
+        .child(tide_icon(
+            if is_priv { I::Lock } else { I::Hash },
+            if narrow_row { 14.0 } else { 13.0 },
+            P::ink2(),
+        ))
+    };
+
     let trailing = view().child(trig).child(pop);
-    notif_settings_row(
+    notif_settings_row_with_leading(
         &format!("settings-notify-exception-{cid}"),
+        Some(leading),
         ch_name,
         None,
         trailing,
@@ -2970,27 +3043,30 @@ fn notifications_section(store: ClientStore) -> View {
         narrow_row,
     );
 
-    // 5. Channel & DM Exceptions Card
+    // 5. Channel & DM Exceptions Card (Channels strictly above DMs, following sidebar order)
     let open_ch: Signal<Option<uuid::Uuid>> = signal(None);
-    let overrides: Vec<(uuid::Uuid, String, String)> = store.channels.with(|chs| {
-        chs.iter()
-            .filter(|c| {
-                matches!(
-                    c.notify_level.as_str(),
-                    "none" | "mute" | "muted" | "mentions" | "all"
-                )
-            })
-            .map(|c| {
-                let title = if c.kind == "dm" && c.name.trim().is_empty() {
-                    store.tr("directMessages")
-                } else {
-                    c.name.clone()
-                };
-                (c.id, title, c.notify_level.clone())
-            })
-            .collect()
-    });
-    let exc_rows = if overrides.is_empty() {
+    let is_override = |c: &crate::state::ChannelItem| {
+        matches!(
+            c.notify_level.as_str(),
+            "none" | "mute" | "muted" | "mentions" | "all"
+        )
+    };
+    let (reg_chs, dm_chs) = store.ordered_channels_and_dms();
+    let reg_overrides: Vec<crate::state::ChannelItem> =
+        reg_chs.into_iter().filter(is_override).collect();
+    let dm_overrides: Vec<crate::state::ChannelItem> =
+        dm_chs.into_iter().filter(is_override).collect();
+    let show_sec_hdrs = !reg_overrides.is_empty() && !dm_overrides.is_empty();
+    let mk_exc_sec_hdr = |id: &str, title: String| {
+        view()
+            .test_id(id)
+            .w_full()
+            .px(px(16.0))
+            .py(px(7.0))
+            .bg(P::sheet_bg())
+            .child(tsb(title, 11.5, P::ink3()).line_height(px(16.0)))
+    };
+    let exc_rows = if reg_overrides.is_empty() && dm_overrides.is_empty() {
         vec![
             view().w_full().p(px(16.0)).child(
                 tc(
@@ -3002,12 +3078,36 @@ fn notifications_section(store: ClientStore) -> View {
             ),
         ]
     } else {
-        overrides
-            .into_iter()
-            .map(|(cid, nm, cur)| {
-                render_notify_exception_row(store, vp, narrow_row, open_ch, cid, nm, cur)
-            })
-            .collect()
+        let mut rows = Vec::with_capacity(
+            reg_overrides.len() + dm_overrides.len() + usize::from(show_sec_hdrs) * 2,
+        );
+        if !reg_overrides.is_empty() {
+            if show_sec_hdrs {
+                rows.push(mk_exc_sec_hdr(
+                    "settings-notify-exc-sec-channels",
+                    store.tr("sectionChannels"),
+                ));
+            }
+            for ch in &reg_overrides {
+                rows.push(render_notify_exception_row(
+                    store, vp, narrow_row, open_ch, ch,
+                ));
+            }
+        }
+        if !dm_overrides.is_empty() {
+            if show_sec_hdrs {
+                rows.push(mk_exc_sec_hdr(
+                    "settings-notify-exc-sec-dms",
+                    store.tr("directMessages"),
+                ));
+            }
+            for ch in &dm_overrides {
+                rows.push(render_notify_exception_row(
+                    store, vp, narrow_row, open_ch, ch,
+                ));
+            }
+        }
+        rows
     };
     let card5 = notif_group_card(
         Some(store.t("settingsNotificationsExceptionsTitle")),
@@ -6387,7 +6487,13 @@ fn workspace_sso_scim_card(store: ClientStore, vp: ViewportProfile, touch: bool)
                             .border_color(P::line())
                             .items_center()
                             .justify_between()
-                            .child(tmono(meta_url, 12.0, P::ink2()).truncate())
+                            .overflow_hidden()
+                            .child(
+                                tmono(meta_url, 12.0, P::ink2())
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate(),
+                            )
                             .child(
                                 surf_btn(
                                     "sso-copy-metadata",
@@ -6424,7 +6530,13 @@ fn workspace_sso_scim_card(store: ClientStore, vp: ViewportProfile, touch: bool)
                             .border_color(P::line())
                             .items_center()
                             .justify_between()
-                            .child(tmono(acs_url, 12.0, P::ink2()).truncate())
+                            .overflow_hidden()
+                            .child(
+                                tmono(acs_url, 12.0, P::ink2())
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate(),
+                            )
                             .child(
                                 surf_btn(
                                     "sso-copy-acs",

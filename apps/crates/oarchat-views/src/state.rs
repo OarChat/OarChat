@@ -54,8 +54,30 @@ pub_consts! {
     MAX_THUMBHASH_QUEUE: usize = 256;
     MAX_ATTACHMENTS_PER_MSG: usize = 10;
     MAX_UPLOAD_BYTES: u64 = 500 * 1024 * 1024;
+    MAX_SERVER_CONFIGURED_UPLOAD_BYTES: u64 = 2048 * 1024 * 1024;
+    MAX_AVATAR_UPLOAD_BYTES: u64 = 2 * 1024 * 1024;
+    MAX_AVATAR_SOURCE_BYTES: u64 = 40 * 1024 * 1024;
+    MAX_IMPORT_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
+    IMPORT_STAGING_FLOOR_BYTES: u64 = 1024 * 1024;
+    MAX_NOTEBOOK_MD_IMPORT_BYTES: u64 = 4 * 1024 * 1024;
     LOCAL_DEFAULT_CHANNELS_CATEGORY_ID: Uuid = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0001);
     LOCAL_DEFAULT_DIRECT_CATEGORY_ID: Uuid = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0002);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UploadQuotaBlockReason {
+    SingleFileLimitExceeded,
+    WorkspaceStorageExceeded,
+    WorkspaceFrozen,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UploadQuotaSource {
+    ChatAttachment,
+    NotebookImage,
+    NotebookMarkdown,
+    AvatarPhoto,
+    ImportArchive,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -137,8 +159,9 @@ impl ComposerUploadItem {
     }
 
     pub fn is_image_upload(&self) -> bool {
-        self.preview_uri.is_some()
-            || crate::attachments::is_raster_image_attachment(&self.name, &self.mime)
+        !crate::attachments::is_video_attachment(&self.name, &self.mime)
+            && (self.preview_uri.is_some()
+                || crate::attachments::is_raster_image_attachment(&self.name, &self.mime))
     }
 }
 
@@ -349,7 +372,13 @@ define_types! {
             FilesChannelPickerSheet,
             FilesSortPickerSheet,
             LinkActionSheet { url: String, collapse_key: Option<String>, collapsed: bool },
-            ConfirmLocalFileUpload { scope: ComposerScope, channel_id: Uuid, paths: Vec<(String, String)> },
+            ConfirmLocalFileUpload {
+                scope: ComposerScope,
+                channel_id: Uuid,
+                paths: Vec<(String, String)>,
+                file_sizes: Vec<u64>,
+            },
+            UploadQuotaBlocked(Box<UploadQuotaBlockState>),
             DesktopUpdateDialog,
             NotebookSecurity,
             NotebookForgotPassword,
@@ -398,6 +427,40 @@ define_types! {
         }
     }
     @eq_structs {
+        RejectedUploadFile {
+            name: String,
+            size_bytes: Option<u64>,
+            reason: UploadQuotaBlockReason,
+        }
+        UploadQuotaBlockState {
+            source: UploadQuotaSource,
+            primary_reason: UploadQuotaBlockReason,
+            rejected_files: Vec<RejectedUploadFile>,
+            accepted_count: usize,
+            limit_bytes: u64,
+            required_bytes: Option<u64>,
+            storage_used_bytes: Option<u64>,
+            storage_quota_bytes: Option<u64>,
+            remaining_storage_bytes: Option<u64>,
+            plan_tier: Option<String>,
+            next_upgrade_max_file_bytes: Option<u64>,
+            can_manage_billing: bool,
+            self_hosted_unrestricted: bool,
+            billing_enabled: bool,
+        }
+        WorkspaceStorageSnapshot {
+            used_bytes: u64,
+            reserved_bytes: u64,
+            quota_bytes: u64,
+            remaining_bytes: u64,
+            max_upload_bytes: u64,
+            is_frozen: bool,
+            plan_tier: String,
+            next_upgrade_max_file_bytes: Option<u64>,
+            can_manage_billing: bool,
+            self_hosted_unrestricted: bool,
+            billing_enabled: bool,
+        }
         OrphanFileDeleteRecord { file_id: Uuid, session_gen: u64, attempts: u32, status: OrphanFileDeleteStatus, last_error: Option<String> }
         ChannelNotifySyncState { in_flight: bool, pending_level: Option<String>, confirmed_level: String, seq: u64 }
         ActiveChannelMeta { id: Uuid, name: String, topic: String, kind: String, is_default: bool, can_manage: bool, pinned_count: u32, notify_level: String }
@@ -1135,8 +1198,11 @@ compact_items! {
                 is_group_dm: false,
             }
         }
+        pub fn is_direct(&self) -> bool {
+            self.kind == "dm" || self.kind == "direct"
+        }
         pub fn is_group_direct(&self) -> bool {
-            self.kind == "dm" && (self.is_group_dm || self.participants.len() >= 3)
+            self.is_direct() && (self.is_group_dm || self.participants.len() >= 3)
         }
     }
     impl AttachmentItem {
@@ -1325,6 +1391,9 @@ compact_items! {
         viewport_sig: Signal<ViewportProfile>, viewport_height_sig: Signal<f32>,
         fold_geometry_sig: Signal<oarchat_ui::FoldGeometry>, focus_mode_sig: Signal<FocusModeState>,
         thread_unread_counts_sig: Signal<HashMap<Uuid, u32>>, overlay_sig: Signal<Option<ActiveOverlay>>,
+        mentions_list_sig: Signal<Vec<ChatMessageItem>>, mentions_meta_sig: Signal<HashMap<Uuid, MentionMeta>>,
+        threads_list_sig: Signal<Vec<ChatMessageItem>>, threads_meta_sig: Signal<HashMap<Uuid, ThreadSummaryMeta>>,
+        followed_thread_ids_sig: Signal<HashSet<Uuid>>,
         channels_sig: Signal<Vec<ChannelItem>>, active_channel_id_sig: Signal<Uuid>,
         messages_sig: Signal<Vec<ChatMessageItem>>, online_user_ids_sig: Signal<HashSet<Uuid>>,
         members_sig: Signal<Vec<MemberItem>>, current_user_name_sig: Signal<String>,
@@ -1621,7 +1690,7 @@ define_client_store! {
         mentions_unread_only: bool, mentions_loading: bool, mentions_fetch_seq: u64,
         mentions_channel_filter: Option<Uuid>, mobile_dms_unread_only: bool,
         channel_drafts: HashMap<Uuid, ChannelDraftPreview>,
-        mentions_meta: HashMap<Uuid, MentionMeta>, later_loading: bool, later_fetch_seq: u64,
+        later_loading: bool, later_fetch_seq: u64,
         later_meta: HashMap<Uuid, LaterMeta>, saved_loading: bool, saved_fetch_seq: u64,
         saved_meta: HashMap<Uuid, SavedMeta>, pinned_loading: bool, pinned_fetch_seq: u64,
         pinned_meta: HashMap<Uuid, PinnedMeta>, threads_loading: bool, threads_marking_all_read: bool,
@@ -1629,8 +1698,7 @@ define_client_store! {
         thread_open_seq: u64, thread_send_seq: u64, thread_scroll_to_bottom_seq: u64,
         thread_scroll_to_bottom_animate: bool, thread_show_scroll_to_bottom: bool,
         thread_unread_below_count: u32, thread_scroll_to_message_request: Option<Uuid>,
-        threads_fetch_seq: u64, threads_meta: HashMap<Uuid, ThreadSummaryMeta>,
-        followed_thread_ids: HashSet<Uuid>, threads_channel_filter: Option<Uuid>,
+        threads_fetch_seq: u64, threads_channel_filter: Option<Uuid>,
         threads_search_query: String, threads_mobile_search_open: bool, channel_notify_menu_open: bool,
         files_loading: bool, files_loading_more: bool, files_has_more: bool, files_load_error: Option<String>,
         files_fetch_seq: u64, files_search_seq: u64,
@@ -1645,6 +1713,7 @@ define_client_store! {
         highlighted_message_id: Option<Uuid>, scroll_to_message_request: Option<Uuid>,
         jump_context_loading: Option<Uuid>, channel_has_newer_gap: Option<Uuid>, scroll_to_bottom_seq: u64,
         scroll_to_bottom_animate: bool, channel_send_seq: u64,
+        channel_page_scroll_req: (i8, u64), mobile_tab_scroll_top_req: (u8, u64),
         channel_open_seq: u64, channel_scroll_anchors: HashMap<Uuid, Uuid>,
         inline_editing_message_id: Option<Uuid>, inline_edit_draft: String, inline_edit_original_body: String, inline_edit_composing: bool, inline_edit_in_thread: bool,
         insert_link_text: String, insert_link_url: String, emoji_search_query: String, emoji_category: usize,
@@ -1699,6 +1768,7 @@ define_client_store! {
         multi_select_ids: HashSet<Uuid>, show_scroll_to_bottom: bool, typing_indicator: Option<String>,
         composer_draft: String, composer_composing: bool, composer_popup_open: bool, composer_mentions: Vec<DraftMention>,
         formatting_bar_open: bool, pending_attachments: Vec<AttachmentItem>, uploading_files: Vec<(Uuid, String)>,
+        instant_reused_file_ids: HashSet<Uuid>,
         upload_items: Vec<ComposerUploadItem>,
         channel_attachment_drafts: HashMap<Uuid, ChannelAttachmentDraft>,
         thread_attachment_drafts: HashMap<Uuid, ChannelAttachmentDraft>,
@@ -1790,6 +1860,7 @@ define_client_store! {
         pub message_edit_confirmed_base: HashMap<Uuid, (u64, MessageEditSnapshot, bool)>,
         pub message_edit_last_confirmed_ver: HashMap<Uuid, u64>,
         pub channel_read_sync: HashMap<Uuid, ChannelReadSyncState>,
+        pub thread_read_sync: HashMap<Uuid, ChannelReadSyncState>,
         pub pin_mut_seq: u64, pub pin_sync: HashMap<Uuid, PinSyncState>,
         pub ws_pin_state_seq: HashMap<Uuid, (Uuid, u64, bool)>,
         pub orphan_file_deletes: HashMap<Uuid, OrphanFileDeleteRecord>,
@@ -1797,6 +1868,8 @@ define_client_store! {
         pub orphan_file_delete_draining: bool,
         pub active_upload_remote_files: HashMap<Uuid, (Uuid, u64)>,
         pub active_upload_cancels: HashMap<Uuid, std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        pub known_workspace_file_hashes: HashSet<(Uuid, String, u64)>,
+        pub known_workspace_file_sizes: HashSet<(Uuid, u64)>,
         pub dm_consent_gen: u64, pub dm_consent_inflight: bool, pub dm_consent_inflight_sgen: Option<u64>,
         pub dm_consent_desired: Option<bool>, pub dm_consent_confirmed: Option<bool>,
         pub file_url_inflight: HashSet<(Uuid, MediaVariant)>, pub media_active_count: usize,
@@ -1848,6 +1921,8 @@ define_client_store! {
         pub media_retry_epoch: Signal<u64> = signal(0),
         pub file_url_negative_cache: Stored<TtlKeySet<(Uuid, MediaVariant)>> = stored(TtlKeySet::new(MAX_MEDIA_NEGATIVE_CACHE)),
         pub thumbhash_srcs: PerKeyLru<Uuid, ImageSrc> = PerKeyLru::new(MAX_THUMBHASH_URI_CACHE, MAX_THUMBHASH_BYTES),
+        pub resolved_media_dimensions: PerKeyLru<Uuid, (u32, u32)> = PerKeyLru::new(MAX_THUMBHASH_URI_CACHE, 64 * 1024),
+        pub video_poster_settled: PerKeyLru<Uuid, bool> = PerKeyLru::new(MAX_MEDIA_NEGATIVE_CACHE, 64 * 1024),
         pub thumbhash_negative_cache: Stored<FifoSet<Uuid>> = stored(FifoSet::new(MAX_MEDIA_NEGATIVE_CACHE)),
         pub saved_items: Signal<Vec<ChatMessageItem>> = signal(c.seed.saved_items),
         pub later_items: Signal<Vec<ChatMessageItem>> = signal(c.seed.later_items),
@@ -1903,8 +1978,11 @@ define_client_store! {
         pub messages: Signal<Vec<ChatMessageItem>> = c.messages_sig,
         pub members: Signal<Vec<MemberItem>> = c.members_sig,
         pub audit_logs: Signal<Vec<AuditLogItem>> = signal(c.seed.audit_logs),
-        pub mentions_list: Signal<Vec<ChatMessageItem>> = signal(c.seed.mentions_list),
-        pub threads_list: Signal<Vec<ChatMessageItem>> = signal(c.seed.threads_list),
+        pub mentions_list: Signal<Vec<ChatMessageItem>> = c.mentions_list_sig,
+        pub mentions_meta: Signal<HashMap<Uuid, MentionMeta>> = c.mentions_meta_sig,
+        pub threads_list: Signal<Vec<ChatMessageItem>> = c.threads_list_sig,
+        pub threads_meta: Signal<HashMap<Uuid, ThreadSummaryMeta>> = c.threads_meta_sig,
+        pub followed_thread_ids: Signal<HashSet<Uuid>> = c.followed_thread_ids_sig,
         pub later_ids: Signal<HashSet<Uuid>> = signal(c.seed.later_ids),
         pub saved_ids: Signal<HashSet<Uuid>> = signal(c.seed.saved_ids),
         pub workspace_files: Signal<Vec<WorkspaceFileItem>> = signal(c.seed.workspace_files),
@@ -2441,6 +2519,267 @@ impl_store_inlines! {
     }
     pub fn insert_thumbhash_src(self, file_id: Uuid, src: ImageSrc) { self.thumbhash_srcs.insert(file_id, src, 4096); }
     pub fn insert_thumbhash_batch(self, entries: Vec<(Uuid, ImageSrc)>) { self.thumbhash_srcs.insert_batch(entries.into_iter().map(|(id, s)| (id, s, 4096)).collect()); }
+    pub fn insert_media_dimensions(self, file_id: Uuid, width: u32, height: u32) {
+        if width > 0 && height > 0 {
+            self.resolved_media_dimensions.insert(file_id, (width, height), 16);
+        }
+    }
+    pub fn mark_video_poster_settled(self, file_id: Uuid) {
+        self.video_poster_settled.insert(file_id, true, 16);
+    }
+    pub fn clear_video_poster_settled(self, file_id: Uuid) {
+        self.video_poster_settled.retain_with(|fid, _| *fid != file_id, |_| {});
+    }
+
+    fn effective_max_upload_bytes_from_billing(
+        billing: Option<&WorkspaceBillingState>,
+    ) -> u64 {
+        billing
+            .map(|b| b.usage.max_upload_bytes)
+            .filter(|&v| v > 0)
+            .map(|v| (v as u64).clamp(1024, MAX_SERVER_CONFIGURED_UPLOAD_BYTES))
+            .unwrap_or(MAX_UPLOAD_BYTES)
+    }
+
+    // Reactive effective single-file upload limit for the active workspace plan.
+    // Falls back to `MAX_UPLOAD_BYTES` (500 MB) only when billing metadata has not loaded.
+    pub fn effective_max_upload_bytes(self) -> u64 {
+        self.workspace_billing
+            .with(|b| Self::effective_max_upload_bytes_from_billing(b.as_ref()))
+    }
+
+    // Non-reactive effective single-file upload limit for the active workspace plan.
+    pub fn effective_max_upload_bytes_untracked(self) -> u64 {
+        self.workspace_billing
+            .with_untracked(|b| Self::effective_max_upload_bytes_from_billing(b.as_ref()))
+    }
+
+    // Effective single-image ceiling for End-to-End Encrypted Notebook uploads:
+    // bounded by both the Notebook 50 MB blob ceiling and the workspace plan single-file limit.
+    pub fn effective_notebook_image_max_bytes_untracked(self) -> u64 {
+        (crate::notebook_api::MAX_NOTEBOOK_IMAGE_BYTES as u64)
+            .min(self.effective_max_upload_bytes_untracked())
+    }
+
+    // Total bytes currently in flight across main & thread composer upload queues
+    // (mirrors server-side pending-upload quota reservation).
+    pub fn in_flight_reserved_upload_bytes_untracked(self) -> u64 {
+        let sum_active = |sig: Signal<Vec<ComposerUploadItem>>| -> u64 {
+            sig.with_untracked(|items| {
+                items
+                    .iter()
+                    .filter(|u| u.phase != ComposerUploadPhase::Failed)
+                    .fold(0u64, |acc, u| acc.saturating_add(u.size_bytes))
+            })
+        };
+        sum_active(self.upload_items_signal(ComposerScope::Main))
+            .saturating_add(sum_active(self.upload_items_signal(ComposerScope::Thread)))
+    }
+
+    // Returns whether the active workspace is currently frozen in read-only lifecycle state.
+    pub fn is_workspace_read_only_frozen_untracked(self) -> bool {
+        self.workspace_billing.with_untracked(|b| {
+            b.as_ref()
+                .is_some_and(|dto| dto.lifecycle_status == "read_only_frozen")
+        })
+    }
+
+    // Captures the active workspace's live storage & plan upload quota snapshot.
+    pub fn workspace_storage_quota_snapshot_untracked(self) -> Option<WorkspaceStorageSnapshot> {
+        let reserved_bytes = self.in_flight_reserved_upload_bytes_untracked();
+        self.workspace_billing.with_untracked(|b| {
+            let dto = b.as_ref()?;
+            let max_upload_bytes = Self::effective_max_upload_bytes_from_billing(Some(dto));
+            let quota_bytes = dto.usage.storage_quota_bytes.max(0) as u64;
+            let raw_used = dto.usage.storage_used_bytes.max(0) as u64;
+            let used_bytes = raw_used.saturating_add(reserved_bytes);
+            let remaining_bytes = quota_bytes.saturating_sub(used_bytes);
+            let next_upgrade_max_file_bytes = if dto.self_hosted_unrestricted {
+                None
+            } else {
+                dto.offers
+                    .iter()
+                    .filter_map(|o| o.max_file_mb)
+                    .filter(|&mb| mb > 0)
+                    .map(|mb| (mb as u64).saturating_mul(1024 * 1024))
+                    .filter(|&b| b > max_upload_bytes)
+                    .max()
+            };
+            let tier = if !dto.raw_plan_tier.trim().is_empty() {
+                dto.raw_plan_tier.clone()
+            } else {
+                dto.plan_tier.clone()
+            };
+            Some(WorkspaceStorageSnapshot {
+                used_bytes,
+                reserved_bytes,
+                quota_bytes,
+                remaining_bytes,
+                max_upload_bytes,
+                is_frozen: dto.lifecycle_status == "read_only_frozen",
+                plan_tier: tier,
+                next_upgrade_max_file_bytes,
+                can_manage_billing: dto.can_manage_billing,
+                self_hosted_unrestricted: dto.self_hosted_unrestricted,
+                billing_enabled: dto.billing_enabled,
+            })
+        })
+    }
+
+    // Marks a staged composer attachment file ID as fulfilled via server-side instant reuse.
+    pub fn mark_instant_reused_file(self, file_id: Uuid) {
+        self.instant_reused_file_ids.update(|s| {
+            s.insert(file_id);
+        });
+    }
+
+    // Removes a file ID from the staged instant-reuse indicator set (after discard or send).
+    pub fn unmark_instant_reused_file(self, file_id: Uuid) {
+        if self.instant_reused_file_ids.with_untracked(|s| s.contains(&file_id)) {
+            self.instant_reused_file_ids.update(|s| {
+                s.remove(&file_id);
+            });
+        }
+    }
+
+    // Returns whether a currently staged attachment file ID completed via instant reuse.
+    pub fn is_instant_reused_file(self, file_id: Uuid) -> bool {
+        self.instant_reused_file_ids.with(|s| s.contains(&file_id))
+    }
+
+    // Records a committed `(workspace_id, sha256_hex, size_bytes)` fingerprint so re-sending
+    // the exact same file in this workspace can bypass tight local storage pre-checks (delta = 0).
+    pub fn remember_workspace_file_hash(self, workspace_id: Uuid, checksum: &str, size_bytes: u64) {
+        let cs = checksum.trim().to_ascii_lowercase();
+        if workspace_id.is_nil() || cs.len() != 64 || size_bytes == 0 {
+            return;
+        }
+        self.known_workspace_file_hashes.with(|set| {
+            if set.len() >= 1024 && !set.contains(&(workspace_id, cs.clone(), size_bytes)) {
+                set.clear();
+                self.known_workspace_file_sizes.with(HashSet::clear);
+            }
+            set.insert((workspace_id, cs, size_bytes));
+        });
+        self.known_workspace_file_sizes.with(|sizes| {
+            sizes.insert((workspace_id, size_bytes));
+        });
+    }
+
+    // Fast O(1) size pre-filter + SHA-256 verification checking whether `bytes` matches an
+    // already-known file in `workspace_id` that will instant-reuse with zero storage delta.
+    pub fn is_known_workspace_file_bytes(self, workspace_id: Uuid, bytes: &[u8]) -> bool {
+        let sz = bytes.len() as u64;
+        if workspace_id.is_nil() || sz == 0 {
+            return false;
+        }
+        let size_hit = self
+            .known_workspace_file_sizes
+            .with(|sizes| sizes.contains(&(workspace_id, sz)));
+        if !size_hit {
+            return false;
+        }
+        let cs = crate::media::sha256_hex(bytes);
+        self.known_workspace_file_hashes
+            .with(|set| set.contains(&(workspace_id, cs, sz)))
+    }
+
+    // Optimistically adjusts cached workspace storage usage after an upload succeeds
+    // (`delta > 0`) or a file is deleted (`delta < 0`) so back-to-back pre-upload checks
+    // stay accurate immediately without waiting for a manual billing refresh.
+    pub fn adjust_local_storage_used_bytes(self, delta: i64) {
+        if delta == 0 {
+            return;
+        }
+        let updated = self.workspace_billing.with_untracked(|cur| {
+            let dto = cur.as_ref()?;
+            let mut next = (**dto).clone();
+            next.usage.storage_used_bytes =
+                next.usage.storage_used_bytes.saturating_add(delta).max(0);
+            Some(next)
+        });
+        if let Some(next_dto) = updated {
+            let ws_id = next_dto.workspace_id;
+            let used_mb = (next_dto.usage.storage_used_bytes.max(0) as u64) / (1024 * 1024);
+            batch(|| {
+                self.workspace_billing.set(Some(next_dto.clone().into()));
+                self.billing_summary.update(|s| s.storage_used_mb = used_mb);
+            });
+            crate::local_cache::cache_workspace_billing(ws_id, next_dto);
+        }
+    }
+
+    // Opens the structured Quiet Precision upload-quota rejection dialog before any
+    // blocked file bytes are transmitted.
+    pub fn present_upload_quota_blocked(
+        self,
+        source: UploadQuotaSource,
+        primary_reason: UploadQuotaBlockReason,
+        rejected_files: Vec<RejectedUploadFile>,
+        accepted_count: usize,
+        limit_bytes: u64,
+        required_bytes: Option<u64>,
+    ) {
+        let snap = self.workspace_storage_quota_snapshot_untracked();
+        let state = UploadQuotaBlockState {
+            source,
+            primary_reason,
+            rejected_files,
+            accepted_count,
+            limit_bytes: limit_bytes.max(1024),
+            required_bytes,
+            storage_used_bytes: snap.as_ref().map(|s| s.used_bytes),
+            storage_quota_bytes: snap
+                .as_ref()
+                .filter(|s| s.quota_bytes > 0)
+                .map(|s| s.quota_bytes),
+            remaining_storage_bytes: snap
+                .as_ref()
+                .filter(|s| s.quota_bytes > 0)
+                .map(|s| s.remaining_bytes),
+            plan_tier: snap.as_ref().map(|s| s.plan_tier.clone()),
+            next_upgrade_max_file_bytes: snap
+                .as_ref()
+                .and_then(|s| s.next_upgrade_max_file_bytes),
+            can_manage_billing: snap.as_ref().is_some_and(|s| s.can_manage_billing),
+            self_hosted_unrestricted: snap
+                .as_ref()
+                .is_some_and(|s| s.self_hosted_unrestricted),
+            billing_enabled: snap.as_ref().is_some_and(|s| s.billing_enabled),
+        };
+        self.trigger_haptic(nsh_core::Haptic::Notification(
+            nsh_core::HapticNotification::Warning,
+        ));
+        self.overlay
+            .set(Some(ActiveOverlay::UploadQuotaBlocked(Box::new(state))));
+    }
+    pub fn is_file_uploaded_by_current_user_untracked(self, file_id: Uuid) -> bool {
+        let Some(me_uid) = self.effective_current_user_id_untracked() else {
+            return false;
+        };
+        if self.workspace_files.with_untracked(|fs| {
+            fs.iter()
+                .any(|f| f.id == file_id && f.uploader_id == Some(me_uid))
+        }) {
+            return true;
+        }
+        [
+            self.messages,
+            self.threads_list,
+            self.pinned_items,
+            self.saved_items,
+            self.later_items,
+            self.mentions_list,
+        ]
+        .into_iter()
+        .any(|sig| {
+            sig.with_untracked(|ms| {
+                ms.iter().any(|m| {
+                    m.sender_id == Some(me_uid) && m.attachments.iter().any(|a| a.id == file_id)
+                })
+            })
+        })
+    }
     pub fn insert_parsed_markdown_batch(self, entries: Vec<((u64, u64), CachedMarkdownEntry)>) { self.parsed_markdown_cache.insert_batch(entries.into_iter().map(|(k, v)| (k, v, 1)).collect()); }
     pub fn insert_link_preview(self, preview: LinkPreviewItem) { self.insert_link_preview_with_bytes(preview, 0); }
     pub fn resolved_avatar_shared(self, raw: Option<&str>) -> Option<SharedString> {
@@ -2656,9 +2995,26 @@ impl_store_inlines! {
     pub fn unread_mentions_count(self) -> u32 { self.unread_summary_memo.get().unread_mentions }
     pub fn unread_threads_count(self) -> u32 { self.unread_summary_memo.get().unread_threads }
     pub fn mobile_messages_unread(self) -> u32 { self.unread_summary_memo.get().mobile_messages_unread }
+    // Canonical per-channel actionable badge count matching backend `push.rs::fetch_user_badge_counts`:
+    // - `none`/`mute`/`muted`: 0 (suppresses even @mentions)
+    // - `mentions` (non-DM): `mention_count` only
+    // - default/`all` or DM: `unread_count.max(mention_count)` (includes thread-only @mentions)
+    pub(crate) fn actionable_channel_badge_count(
+        kind: &str,
+        notify_level: &str,
+        unread_count: u32,
+        mention_count: u32,
+    ) -> u32 {
+        let is_dm = kind == "dm" || kind == "direct";
+        match notify_level {
+            "none" | "mute" | "muted" => 0,
+            "mentions" if !is_dm => mention_count,
+            _ => unread_count.max(mention_count),
+        }
+    }
     // Returns up to `limit` top actionable unread conversations for desktop tray & Dock menus,
-    // prioritized by direct @mentions, then DMs, then most recent activity, excluding muted
-    // channels that have no direct @mentions.
+    // prioritized by direct @mentions, then DMs, then most recent activity, matching
+    // `desktop_badge_count` and backend push badge rules.
     pub fn desktop_unread_conversations(self, limit: usize) -> Vec<DesktopUnreadConversation> {
         if limit == 0 || self.focus_mode.with(|f| f.active) {
             return Vec::new();
@@ -2667,12 +3023,12 @@ impl_store_inlines! {
             self.channels.with(|chs| {
                 chs.iter()
                     .filter_map(|c| {
-                        let muted = matches!(c.notify_level.as_str(), "none" | "mute" | "muted");
-                        let actionable = if muted {
-                            c.mention_count
-                        } else {
-                            c.unread_count.max(c.mention_count)
-                        };
+                        let actionable = Self::actionable_channel_badge_count(
+                            c.kind.as_str(),
+                            c.notify_level.as_str(),
+                            c.unread_count,
+                            c.mention_count,
+                        );
                         if actionable == 0 {
                             return None;
                         }
@@ -2747,6 +3103,207 @@ impl_store_inlines! {
         });
         self.select_channel(channel_id);
     }
+    // Returns `true` in live mode when a channel has messages whose read cursor
+    // has neither been confirmed by the server nor is currently covered by an
+    // in-flight `PUT /v1/channels/{id}/read`.
+    pub(crate) fn channel_read_unconfirmed(self, channel_id: Uuid, last_seq: i64) -> bool {
+        if !self.is_live_connected_untracked() || last_seq <= 0 {
+            return false;
+        }
+        self.channel_read_sync.with(|m| {
+            m.get(&channel_id)
+                .is_some_and(|st| st.confirmed_seq < last_seq && st.inflight_seq < last_seq)
+        })
+    }
+    // Returns `true` when `channel_id` has local unread/mention badges, a local
+    // read cursor behind `last_seq`, or an unconfirmed/failed server read cursor
+    // that still needs `PUT /v1/channels/{id}/read`.
+    pub(crate) fn needs_channel_read_sync(self, channel_id: Uuid) -> bool {
+        let ch_state = self.channels.with_untracked(|chs| {
+            chs.iter()
+                .find(|c| c.id == channel_id)
+                .map(|c| (c.unread_count, c.mention_count, c.last_seq, c.last_read_seq))
+        });
+        let Some((unread, mentions, last_seq, last_read_seq)) = ch_state else {
+            return false;
+        };
+        unread > 0
+            || mentions > 0
+            || (last_seq > 0
+                && (last_read_seq < last_seq || self.channel_read_unconfirmed(channel_id, last_seq)))
+    }
+    // Returns `true` when thread `root_id` has local unread replies or an
+    // unconfirmed/failed thread read PUT that still needs syncing to the server.
+    pub(crate) fn needs_thread_read_sync(self, root_id: Uuid) -> bool {
+        if self
+            .thread_unread_counts
+            .with_untracked(|m| m.get(&root_id).copied().unwrap_or(0) > 0)
+        {
+            return true;
+        }
+        if !self.is_live_connected_untracked() {
+            return false;
+        }
+        let latest_seq = self
+            .threads_meta
+            .with_untracked(|m| m.get(&root_id).map(|t| t.last_reply_seq).unwrap_or(0))
+            .max(self.messages.with_untracked(|msgs| {
+                msgs.iter()
+                    .filter(|m| m.id == root_id || m.parent_id == Some(root_id))
+                    .map(|m| m.seq)
+                    .max()
+                    .unwrap_or(0)
+            }));
+        self.thread_read_sync.with(|m| {
+            m.get(&root_id).is_some_and(|st| {
+                let target = latest_seq.max(st.failed_seq);
+                target > 0 && st.confirmed_seq < target && st.inflight_seq < target
+            })
+        })
+    }
+    // Keeps local sidebar snapshot and SQLite/IDB channel cache aligned with a
+    // server-confirmed channel read watermark so workspace switches or restarts
+    // never flash resurrected unread counts.
+    pub(crate) fn clear_channel_threads_read_local(
+        self,
+        channel_id: Uuid,
+        read_seq: i64,
+        is_full_read: bool,
+    ) {
+        if channel_id.is_nil() {
+            return;
+        }
+        let mut candidate_roots: HashSet<Uuid> = self.threads_list.with_untracked(|tl| {
+            tl.iter()
+                .filter(|m| m.channel_id == channel_id)
+                .map(|m| m.id)
+                .collect()
+        });
+        self.messages.with_untracked(|all| {
+            for m in all {
+                if m.channel_id == channel_id {
+                    if let Some(pid) = m.parent_id {
+                        candidate_roots.insert(pid);
+                    } else {
+                        candidate_roots.insert(m.id);
+                    }
+                }
+            }
+        });
+        self.mentions_list.with_untracked(|ml| {
+            for m in ml {
+                if m.channel_id == channel_id
+                    && let Some(pid) = m.parent_id
+                {
+                    candidate_roots.insert(pid);
+                }
+            }
+        });
+        if candidate_roots.is_empty() {
+            return;
+        }
+        let mut covered_roots: Vec<Uuid> = Vec::new();
+        self.thread_unread_counts.with_untracked(|counts| {
+            for &rid in &candidate_roots {
+                if counts.get(&rid).copied().unwrap_or(0) == 0 {
+                    continue;
+                }
+                let last_reply_seq = self
+                    .threads_meta
+                    .with_untracked(|meta| meta.get(&rid).map_or(0, |t| t.last_reply_seq))
+                    .max(self.messages.with_untracked(|all| {
+                        all.iter()
+                            .filter(|m| m.parent_id == Some(rid))
+                            .map(|m| m.seq)
+                            .max()
+                            .unwrap_or(0)
+                    }));
+                if is_full_read || (read_seq > 0 && last_reply_seq > 0 && last_reply_seq <= read_seq) {
+                    covered_roots.push(rid);
+                }
+            }
+        });
+        if !covered_roots.is_empty() {
+            self.thread_unread_counts.update(|counts| {
+                for &rid in &covered_roots {
+                    counts.remove(&rid);
+                }
+            });
+            if let Some(active_rid) = self.active_thread_root_id.get_untracked()
+                && covered_roots.contains(&active_rid)
+                && self.thread_unread_below_count.get_untracked() != 0
+            {
+                self.thread_unread_below_count.set(0);
+            }
+        }
+    }
+    pub(crate) fn clear_thread_reply_mentions_up_to_local(
+        self,
+        root_filter: Option<Uuid>,
+        max_seq: Option<i64>,
+    ) -> bool {
+        let cleared_thread_mentions: Vec<(Uuid, Uuid)> = self.mentions_list.with_untracked(|list| {
+            list.iter()
+                .filter(|m| {
+                    let parent_matches = match root_filter {
+                        Some(rid) => m.parent_id == Some(rid),
+                        None => m.parent_id.is_some(),
+                    };
+                    let seq_matches = max_seq.is_none_or(|cap| m.seq <= 0 || m.seq <= cap);
+                    parent_matches && seq_matches && self.mention_is_unread(m)
+                })
+                .map(|m| (m.id, m.channel_id))
+                .collect()
+        });
+        if cleared_thread_mentions.is_empty() {
+            return false;
+        }
+        let mut per_ch: HashMap<Uuid, u32> = HashMap::new();
+        self.mentions_meta.update(|meta| {
+            for &(mid, cid) in &cleared_thread_mentions {
+                *per_ch.entry(cid).or_insert(0) += 1;
+                if let Some(entry) = meta.get_mut(&mid) {
+                    entry.unread = false;
+                } else {
+                    let ch_name = self.channels.with_untracked(|chs| {
+                        chs.iter()
+                            .find(|c| c.id == cid)
+                            .map(|c| c.name.clone())
+                            .unwrap_or_default()
+                    });
+                    meta.insert(
+                        mid,
+                        MentionMeta {
+                            channel_name: ch_name,
+                            unread: false,
+                        },
+                    );
+                }
+            }
+        });
+        for (cid, dec) in per_ch {
+            update_vec_item(self.channels, |c| c.id == cid, |ch| {
+                ch.mention_count = ch.mention_count.saturating_sub(dec);
+            });
+        }
+        true
+    }
+    pub(crate) fn persist_confirmed_channel_read_in_caches(
+        self,
+        channel_id: Uuid,
+        confirmed_read_seq: i64,
+    ) {
+        if channel_id.is_nil() || confirmed_read_seq <= 0 || self.local_demo_active.get_untracked()
+        {
+            return;
+        }
+        let ws_id = self.active_workspace_id.get_untracked();
+        if ws_id.is_nil() {
+            return;
+        }
+        update_channel_read_in_sidebar_snapshot(ws_id, channel_id, confirmed_read_seq);
+        crate::local_cache::update_cached_channel_read_seq(ws_id, channel_id, confirmed_read_seq);
+    }
     // Marks all unread channels, DMs, mentions, and threads as read. Returns `true` if any
     // unread item existed and was cleared.
     pub fn mark_all_conversations_read(self) -> bool {
@@ -2755,7 +3312,13 @@ impl_store_inlines! {
         }
         let unread_cids: Vec<Uuid> = self.channels.with_untracked(|chs| {
             chs.iter()
-                .filter(|c| c.unread_count > 0 || c.mention_count > 0)
+                .filter(|c| {
+                    c.unread_count > 0
+                        || c.mention_count > 0
+                        || (c.last_seq > 0
+                            && (c.last_read_seq < c.last_seq
+                                || self.channel_read_unconfirmed(c.id, c.last_seq)))
+                })
                 .map(|c| c.id)
                 .collect()
         });
@@ -2768,11 +3331,11 @@ impl_store_inlines! {
         if unread_cids.is_empty() && !has_unread_threads && !has_unread_mentions {
             return false;
         }
-        if !unread_cids.is_empty() {
-            crate::live_api_ext::mark_channels_read_bulk(self, unread_cids);
-        }
         if has_unread_threads {
             crate::live_api_ext::mark_all_threads_read(self);
+        }
+        if !unread_cids.is_empty() {
+            crate::live_api_ext::mark_channels_read_bulk(self, unread_cids);
         }
         if has_unread_mentions {
             crate::live_api_ext::mark_all_mentions_read(self);
@@ -2788,6 +3351,15 @@ impl_store_inlines! {
         {
             return;
         }
+        let thread_visible = self.right_panel.get_untracked() == RightPanel::Thread
+            || self.rail_view.get_untracked() == RailView::Threads;
+        if thread_visible
+            && !self.thread_show_scroll_to_bottom.get_untracked()
+            && let Some(pid) = self.active_thread_root_id.get_untracked()
+            && self.needs_thread_read_sync(pid)
+        {
+            crate::live_api_ext::mark_thread_read(self, pid);
+        }
         let is_compact = self.viewport_flags_memo.get_untracked().is_compact_shell;
         if self.rail_view.get_untracked() == RailView::Home
             && (!is_compact || self.mobile_chat_open.get_untracked())
@@ -2796,26 +3368,10 @@ impl_store_inlines! {
             let active_id = self.active_channel_id.get_untracked();
             if !active_id.is_nil()
                 && self.channel_has_newer_gap.get_untracked() != Some(active_id)
+                && self.needs_channel_read_sync(active_id)
             {
-                let has_unread = self.channels.with_untracked(|chs| {
-                    chs.iter()
-                        .find(|c| c.id == active_id)
-                        .is_some_and(|c| c.unread_count > 0 || c.mention_count > 0)
-                });
-                if has_unread {
-                    crate::live_api_ext::mark_channel_read_live(self, active_id);
-                }
+                crate::live_api_ext::mark_channel_read_live(self, active_id);
             }
-        }
-        let thread_visible = self.right_panel.get_untracked() == RightPanel::Thread
-            || self.rail_view.get_untracked() == RailView::Threads;
-        if thread_visible
-            && let Some(pid) = self.active_thread_root_id.get_untracked()
-            && self
-                .thread_unread_counts
-                .with_untracked(|m| m.get(&pid).copied().unwrap_or(0) > 0)
-        {
-            crate::live_api_ext::mark_thread_read(self, pid);
         }
     }
     pub fn active_channel(self) -> Option<ChannelItem> { let id = self.active_channel_id.get(); self.channels.with(|chs| chs.iter().find(|c| c.id == id).cloned()) }
@@ -3776,7 +4332,7 @@ impl_store_inlines! {
             .with_untracked(|all| all.iter().find(|m| m.id == msg_id).and_then(|m| m.parent_id));
         let mut deleted_meta: (Option<Uuid>, Vec<Uuid>) = (None, Vec::new());
         batch(|| {
-            deleted_meta = self.remove_deleted_message_local(msg_id, None, None, false, !live_connected);
+            deleted_meta = self.remove_deleted_message_local(None, msg_id, None, None, false, !live_connected);
             set_defaults!(self.overlay, self.context_menu_message_id, self.image_context_menu_key, self.link_context_menu_key, self.hovered_message_id, self.hover_menu_open);
         });
         self.toast_info("deleteMessage");
@@ -4069,6 +4625,8 @@ impl_store_inlines! {
             self.media_queue.with(VecDeque::clear);
             self.pending_live_media_resolutions.with(HashMap::clear);
             self.thumbhash_srcs.clear();
+            self.resolved_media_dimensions.clear();
+            self.video_poster_settled.clear();
             self.thumbhash_inflight.with(HashSet::clear);
             self.thumbhash_negative_cache.with(FifoSet::clear);
             self.thumbhash_queue.with(VecDeque::clear);
@@ -4523,18 +5081,50 @@ impl_store_inlines! {
                 self.thread_scroll_to_message_request.set(Some(message_id));
                 self.trigger_message_highlight(message_id);
             });
+        } else if message_id.is_nil() {
+            batch(|| {
+                set_defaults!(
+                    self.overlay,
+                    self.command_palette_open,
+                    self.settings_open,
+                    self.mobile_settings_detail_open,
+                    self.mobile_settings_direct_detail,
+                    self.workspace_menu_open,
+                    self.channel_notify_menu_open,
+                    self.pad_sidebar_drawer_open,
+                    self.context_menu_message_id,
+                    self.image_context_menu_key,
+                    self.link_context_menu_key,
+                    self.composer_emoji_open,
+                    self.thread_emoji_open,
+                );
+                self.rail_view.set(RailView::Home);
+                self.select_channel_for_jump(channel_id);
+                if self.viewport_flags_memo.get_untracked().is_compact_shell {
+                    self.mobile_chat_open.set(true);
+                }
+            });
+            crate::live_api_ext::mark_channel_read_live(self, channel_id);
         } else {
             self.jump_to_message(channel_id, message_id);
         }
     }
     pub(crate) fn consume_pending_notification_jump_if_ready(self) -> bool {
-        let cur_ws = self.active_workspace_id.get_untracked();
-        let candidate = self
-            .pending_notification_jump
-            .with(|slot| slot.filter(|(ws_id, _, _, _)| *ws_id == cur_ws));
-        let Some((_, channel_id, parent_id, message_id)) = candidate else {
+        let Some((target_ws_id, channel_id, parent_id, message_id)) =
+            self.pending_notification_jump.with(|slot| *slot)
+        else {
             return false;
         };
+        let cur_ws = self.active_workspace_id.get_untracked();
+        if !target_ws_id.is_nil() && cur_ws != target_ws_id {
+            let ws_exists = self
+                .workspaces
+                .with_untracked(|ws| ws.iter().any(|w| w.id == target_ws_id));
+            if ws_exists {
+                self.switch_workspace_auto(target_ws_id);
+            }
+            return false;
+        }
         if !self
             .channels
             .with_untracked(|chs| chs.iter().any(|c| c.id == channel_id))
@@ -4543,6 +5133,61 @@ impl_store_inlines! {
         }
         self.pending_notification_jump.with(|slot| *slot = None);
         self.navigate_to_notification_target(channel_id, parent_id, message_id);
+        true
+    }
+    // Routes a push notification tap (Android FCM / iOS APNs) directly to the
+    // target `(workspace_id, channel_id, optional message_id)`. When invoked on
+    // cold start before auth or workspace hydration finishes, queues the jump in
+    // `pending_notification_jump` so `consume_pending_notification_jump_if_ready`
+    // completes navigation as soon as the workspace and channel list load.
+    pub fn handle_push_deep_link(
+        self,
+        workspace_id: Uuid,
+        channel_id: Uuid,
+        message_id: Option<Uuid>,
+    ) -> bool {
+        if workspace_id.is_nil() || channel_id.is_nil() {
+            return false;
+        }
+        let msg_id = message_id.unwrap_or_else(Uuid::nil);
+        if self.auth_stage.get_untracked() != AuthStage::Authenticated {
+            self.pending_notification_jump
+                .replace(Some((workspace_id, channel_id, None, msg_id)));
+            return true;
+        }
+        let cur_ws = self.active_workspace_id.get_untracked();
+        if cur_ws != workspace_id {
+            let ws_exists = self
+                .workspaces
+                .with_untracked(|ws| ws.iter().any(|w| w.id == workspace_id));
+            if !ws_exists {
+                self.pending_notification_jump
+                    .replace(Some((workspace_id, channel_id, None, msg_id)));
+                return true;
+            }
+            self.switch_workspace_auto(workspace_id);
+            if self
+                .channels
+                .with_untracked(|chs| chs.iter().any(|c| c.id == channel_id))
+            {
+                self.pending_notification_jump.replace(None);
+                self.navigate_to_notification_target(channel_id, None, msg_id);
+            } else {
+                self.pending_notification_jump
+                    .replace(Some((workspace_id, channel_id, None, msg_id)));
+            }
+            return true;
+        }
+        if !self
+            .channels
+            .with_untracked(|chs| chs.iter().any(|c| c.id == channel_id))
+        {
+            self.pending_notification_jump
+                .replace(Some((workspace_id, channel_id, None, msg_id)));
+            return true;
+        }
+        self.pending_notification_jump.replace(None);
+        self.navigate_to_notification_target(channel_id, None, msg_id);
         true
     }
     pub fn handle_notification_press(self, notif_id: &str) -> bool {
@@ -4638,7 +5283,7 @@ compact_items! {
     pub(crate) fn retain_vec_if<T: Clone + 'static>(sig: Signal<Vec<T>>, mut keep: impl FnMut(&T) -> bool) {
         if sig.with_untracked(|l| l.iter().any(|x| !keep(x))) { sig.update(|l| l.retain(&mut keep)); }
     }
-    fn spawn_delayed(ms: u64, f: impl FnOnce() + 'static) {
+    pub(crate) fn spawn_delayed(ms: u64, f: impl FnOnce() + 'static) {
         live_api::spawn_app(async move { timer(Duration::from_millis(ms)).await; f(); });
     }
     #[inline]
@@ -5036,6 +5681,11 @@ compact_items! {
                 signal(FocusModeState::default()),
             );
             let (thread_unread_counts_sig, overlay_sig) = (signal(HashMap::new()), signal(None));
+            let mentions_list_sig = signal(seed.mentions_list.clone());
+            let mentions_meta_sig: Signal<HashMap<Uuid, MentionMeta>> = signal(HashMap::new());
+            let threads_list_sig = signal(seed.threads_list.clone());
+            let threads_meta_sig: Signal<HashMap<Uuid, ThreadSummaryMeta>> = signal(HashMap::new());
+            let followed_thread_ids_sig: Signal<HashSet<Uuid>> = signal(HashSet::new());
             let active_channel_id_sig = signal(seed.ch_design);
             let online_user_ids_sig = signal(seed.members.iter().filter(|m| m.online).map(|m| m.id).collect());
             let (channels_sig, messages_sig, members_sig) = (signal(seed.channels.clone()), signal(seed.messages.clone()), signal(seed.members.clone()));
@@ -5096,29 +5746,183 @@ compact_items! {
             });
             let unread_summary_memo = computed(move || {
                 if focus_mode_sig.with(|f| f.active) { return UnreadSummary::default(); }
-                let (total_unread, channel_unread, dm_unread, unread_mentions, badge_channels) = channels_sig.with(|chs| {
-                    chs.iter().fold((0u32, 0u32, 0u32, 0u32, 0u32), |(t, ch, dm, m, b), c| {
-                        let (ch, dm) = if c.kind == "dm" { (ch, dm.saturating_add(c.unread_count)) } else { (ch.saturating_add(c.unread_count), dm) };
-                        let muted = matches!(c.notify_level.as_str(), "none" | "mute" | "muted");
-                        let badge_add = if muted { c.mention_count } else { c.unread_count };
-                        (
-                            t.saturating_add(c.unread_count),
-                            ch,
-                            dm,
-                            m.saturating_add(c.mention_count),
-                            b.saturating_add(badge_add),
-                        )
-                    })
+                // 1. Collect per-channel muted/read metadata for thread & mention filtering.
+                let (ch_muted_map, ch_read_floor_map): (HashMap<Uuid, bool>, HashMap<Uuid, i64>) =
+                    channels_sig.with(|chs| {
+                        let mut muted = HashMap::with_capacity(chs.len());
+                        let mut floors = HashMap::with_capacity(chs.len());
+                        for c in chs {
+                            muted.insert(
+                                c.id,
+                                matches!(c.notify_level.as_str(), "none" | "mute" | "muted"),
+                            );
+                            floors.insert(c.id, c.last_read_seq.max(c.cleared_before_seq));
+                        }
+                        (muted, floors)
+                    });
+                let mut root_channel_map: HashMap<Uuid, Uuid> = threads_list_sig.with(|tl| {
+                    tl.iter().map(|m| (m.id, m.channel_id)).collect()
                 });
-                let unread_threads = thread_unread_counts_sig.with(|m| m.values().copied().sum());
-                let desktop_badge_count = badge_channels.saturating_add(unread_threads);
+                mentions_list_sig.with(|mlist| {
+                    for m in mlist {
+                        if let Some(pid) = m.parent_id {
+                            root_channel_map.entry(pid).or_insert(m.channel_id);
+                        }
+                    }
+                });
+                // 2. Partition thread unreads:
+                //    - Threads inside muted channels are excluded from all badges (parity with backend push.rs).
+                //    - Threads explicitly known as unfollowed (`following == false`) are excluded from
+                //      `desktop_badge_count` (matching backend `EXISTS thread_follows`), while still
+                //      appearing in the Threads view list.
+                let mut unread_threads = 0u32;
+                let mut actionable_thread_unread_by_ch: HashMap<Uuid, u32> = HashMap::new();
+                let mut actionable_thread_roots: HashSet<Uuid> = HashSet::new();
+                let mut orphan_actionable_thread_unread = 0u32;
+                thread_unread_counts_sig.with(|counts| {
+                    if counts.is_empty() {
+                        return;
+                    }
+                    followed_thread_ids_sig.with(|followed| {
+                        threads_meta_sig.with(|tmeta| {
+                            for (&rid, &cnt) in counts {
+                                if cnt == 0 {
+                                    continue;
+                                }
+                                let cid_opt = root_channel_map.get(&rid).copied();
+                                if cid_opt.is_some_and(|cid| {
+                                    ch_muted_map.get(&cid).copied().unwrap_or(false)
+                                }) {
+                                    continue;
+                                }
+                                unread_threads = unread_threads.saturating_add(cnt);
+                                let is_followed = followed.contains(&rid)
+                                    || tmeta.get(&rid).map_or(
+                                        // Unknown/orphan thread key before `threads_meta` loads:
+                                        // include only when not explicitly marked unfollowed.
+                                        cid_opt.is_none(),
+                                        |m| m.following,
+                                    );
+                                if is_followed {
+                                    actionable_thread_roots.insert(rid);
+                                    if let Some(cid) = cid_opt {
+                                        let e = actionable_thread_unread_by_ch
+                                            .entry(cid)
+                                            .or_insert(0);
+                                        *e = e.saturating_add(cnt);
+                                    } else {
+                                        orphan_actionable_thread_unread =
+                                            orphan_actionable_thread_unread.saturating_add(cnt);
+                                    }
+                                }
+                            }
+                        });
+                    });
+                });
+                // 3. Measure overlap between unread thread-reply @mentions and actionable tracked
+                //    threads so `mentions`-only channels never double-count a thread @mention.
+                let mut overlap_thread_mentions_by_ch: HashMap<Uuid, u32> = HashMap::new();
+                if !actionable_thread_roots.is_empty() {
+                    mentions_list_sig.with(|mlist| {
+                        mentions_meta_sig.with(|mmeta| {
+                            for m in mlist {
+                                let Some(pid) = m.parent_id else { continue; };
+                                if !actionable_thread_roots.contains(&pid) {
+                                    continue;
+                                }
+                                let is_unread = mmeta.get(&m.id).map_or_else(
+                                    || {
+                                        let floor = ch_read_floor_map
+                                            .get(&m.channel_id)
+                                            .copied()
+                                            .unwrap_or(0);
+                                        m.seq > floor
+                                    },
+                                    |e| e.unread,
+                                );
+                                if is_unread {
+                                    let e = overlap_thread_mentions_by_ch
+                                        .entry(m.channel_id)
+                                        .or_insert(0);
+                                    *e = e.saturating_add(1);
+                                }
+                            }
+                        });
+                    });
+                }
+                let (
+                    total_unread,
+                    channel_unread,
+                    dm_unread,
+                    unread_mentions,
+                    mobile_messages_unread,
+                    badge_channels,
+                ) = channels_sig.with(|chs| {
+                    chs.iter().fold(
+                        (0u32, 0u32, 0u32, 0u32, 0u32, 0u32),
+                        |(t, ch, dm, m, mob, b), c| {
+                            let is_muted =
+                                matches!(c.notify_level.as_str(), "none" | "mute" | "muted");
+                            if is_muted {
+                                return (t, ch, dm, m, mob, b);
+                            }
+                            let is_dm = c.kind == "dm";
+                            let dm_eff = c.unread_count.max(c.mention_count);
+                            let (ch, dm, t_add) = if is_dm {
+                                (ch, dm.saturating_add(dm_eff), dm_eff)
+                            } else {
+                                (
+                                    ch.saturating_add(c.unread_count),
+                                    dm,
+                                    c.unread_count,
+                                )
+                            };
+                            // Avoid double-counting @mentions inside DMs on the mobile
+                            // Messages tab badge: a DM @mention is already counted in
+                            // `dm.unread_count` unless it is a thread-only DM mention.
+                            let mob_add = if is_dm { dm_eff } else { c.mention_count };
+                            let t_u = actionable_thread_unread_by_ch
+                                .get(&c.id)
+                                .copied()
+                                .unwrap_or(0);
+                            // Deduplicate thread-reply @mentions between `c.mention_count` and
+                            // `thread_unread_counts` so a single thread @mention counts as 1
+                            // (matching backend `push.rs` `COUNT(DISTINCT message_id)`).
+                            let badge_add = if !is_dm && c.notify_level == "mentions" {
+                                let overlap = overlap_thread_mentions_by_ch
+                                    .get(&c.id)
+                                    .copied()
+                                    .unwrap_or(0)
+                                    .min(t_u)
+                                    .min(c.mention_count);
+                                c.mention_count
+                                    .saturating_sub(overlap)
+                                    .saturating_add(t_u)
+                            } else {
+                                c.unread_count
+                                    .saturating_add(t_u)
+                                    .max(c.mention_count)
+                            };
+                            (
+                                t.saturating_add(t_add),
+                                ch,
+                                dm,
+                                m.saturating_add(c.mention_count),
+                                mob.saturating_add(mob_add),
+                                b.saturating_add(badge_add),
+                            )
+                        },
+                    )
+                });
+                let desktop_badge_count =
+                    badge_channels.saturating_add(orphan_actionable_thread_unread);
                 UnreadSummary {
                     total_unread,
                     channel_unread,
                     dm_unread,
                     unread_mentions,
                     unread_threads,
-                    mobile_messages_unread: dm_unread.saturating_add(unread_mentions),
+                    mobile_messages_unread,
                     desktop_badge_count,
                 }
             });
@@ -5136,7 +5940,9 @@ compact_items! {
                 live_mode, base_url, initial_locale_pref, initial_locale, initial_theme, initial_density, initial_auth,
                 initial_settings_open: matches!(scenario, Some("settings_light")),
                 initial_mobile_chat: matches!(scenario, Some("mobile_chat_dark")),
-                seed, viewport_sig, viewport_height_sig, fold_geometry_sig, focus_mode_sig, thread_unread_counts_sig, overlay_sig, channels_sig,
+                seed, viewport_sig, viewport_height_sig, fold_geometry_sig, focus_mode_sig, thread_unread_counts_sig, overlay_sig,
+                mentions_list_sig, mentions_meta_sig, threads_list_sig, threads_meta_sig, followed_thread_ids_sig,
+                channels_sig,
                 active_channel_id_sig, messages_sig, online_user_ids_sig, members_sig, current_user_name_sig, meeting_cards_sig,
                 notebook_cards_sig, notebook,
                 initial_md_cache, active_channel_messages_memo, member_index_memo, mention_names_memo,
@@ -5472,7 +6278,8 @@ compact_items! {
                         self.close_overlay();
                     }
                 }
-                ActiveOverlay::ConfirmLocalFileUpload { .. } => {
+                ActiveOverlay::ConfirmLocalFileUpload { .. }
+                | ActiveOverlay::UploadQuotaBlocked(_) => {
                     self.close_overlay();
                 }
                 ActiveOverlay::DesktopUpdateDialog => {
@@ -6024,6 +6831,9 @@ compact_items! {
             self.message_edit_versions.with(HashMap::clear);
             self.message_edit_confirmed_base.with(HashMap::clear);
             self.message_edit_last_confirmed_ver.with(HashMap::clear);
+            self.known_workspace_file_hashes.with(HashSet::clear);
+            self.known_workspace_file_sizes.with(HashSet::clear);
+            self.instant_reused_file_ids.set(HashSet::new());
             self.export_poll_gen.set(self.export_poll_gen.get_untracked().wrapping_add(1));
             self.import_poll_gen.set(self.import_poll_gen.get_untracked().wrapping_add(1));
             self.import_wizard_upload_seq.set(self.import_wizard_upload_seq.get_untracked().wrapping_add(1));
@@ -6109,6 +6919,8 @@ compact_items! {
             self.media_queue.with(VecDeque::clear);
             self.pending_live_media_resolutions.with(HashMap::clear);
             self.thumbhash_srcs.clear();
+            self.resolved_media_dimensions.clear();
+            self.video_poster_settled.clear();
             self.thumbhash_inflight.with(HashSet::clear);
             self.thumbhash_negative_cache.with(FifoSet::clear);
             self.thumbhash_queue.with(VecDeque::clear);
@@ -6135,6 +6947,7 @@ compact_items! {
             self.channel_notify_sync.with(HashMap::clear);
             self.channel_notify_inflight_token.with(HashMap::clear);
             self.channel_read_sync.with(HashMap::clear);
+            self.thread_read_sync.with(HashMap::clear);
             self.pin_sync.with(HashMap::clear);
             self.ws_pin_state_seq.with(HashMap::clear);
             self.latest_channel_nav_seq.replace(0);
@@ -6389,6 +7202,7 @@ compact_items! {
                 self.message_edit_confirmed_base.with(HashMap::clear);
                 self.message_edit_last_confirmed_ver.with(HashMap::clear);
                 self.channel_read_sync.with(HashMap::clear);
+                self.thread_read_sync.with(HashMap::clear);
                 self.pin_sync.with(HashMap::clear);
                 self.ws_pin_state_seq.with(HashMap::clear);
                 self.orphan_file_deletes.with(HashMap::clear);
@@ -6708,7 +7522,9 @@ compact_items! {
                     self.ws_connected,
                     self.ws_connecting,
                     self.auth_loading,
-                    self.auth_status_banner
+                    self.auth_status_banner,
+                    self.auth_status_banner_is_error,
+                    self.auth_status_banner_go_signin
                 );
                 self.wipe_user_scoped_memory_inner(false, false, false);
                 self.density.set(prev_density);
@@ -6789,6 +7605,8 @@ compact_items! {
                     self.ws_connecting,
                     self.auth_loading,
                     self.auth_status_banner,
+                    self.auth_status_banner_is_error,
+                    self.auth_status_banner_go_signin,
                     self.auth_email,
                     self.rename_workspace_input
                 );
@@ -7067,17 +7885,19 @@ compact_items! {
         }
         fn remove_deleted_message_local(
             self,
+            channel_hint: Option<Uuid>,
             message_id: Uuid,
             parent_override: Option<Uuid>,
             parent_reply_count: Option<i64>,
             close_deleted_overlays: bool,
             persist_tombstone: bool,
         ) -> (Option<Uuid>, Vec<Uuid>) {
-            let (removed_ids, deleted_keys, existing_meta) = self.messages.with_untracked(|all| {
-                let (mut ids, mut keys, mut meta) = (HashSet::from([message_id]), vec![message_id], None);
+            let (removed_ids, deleted_keys, existing_meta, deleted_msg_snap) = self.messages.with_untracked(|all| {
+                let (mut ids, mut keys, mut meta, mut snap) = (HashSet::from([message_id]), vec![message_id], None, None);
                 for m in all {
                     if m.id == message_id {
                         meta = Some((m.channel_id, m.pinned, m.parent_id));
+                        snap = Some((m.channel_id, m.seq, m.parent_id, m.sender_id, m.is_webhook));
                         if let Some(ck) = m.client_key { keys.push(ck); }
                     } else if m.parent_id == Some(message_id) {
                         ids.insert(m.id);
@@ -7085,7 +7905,42 @@ compact_items! {
                         if let Some(ck) = m.client_key { keys.push(ck); }
                     }
                 }
-                (ids, keys, meta)
+                (ids, keys, meta, snap)
+            });
+            let eff_cid = channel_hint
+                .filter(|id| !id.is_nil())
+                .or_else(|| existing_meta.map(|(cid, _, _)| cid))
+                .or_else(|| {
+                    self.mentions_list.with_untracked(|list| {
+                        list.iter()
+                            .find(|m| m.id == message_id)
+                            .map(|m| m.channel_id)
+                    })
+                });
+            let deleted_unread_mentions: u32 = self.mentions_list.with_untracked(|list| {
+                list.iter()
+                    .filter(|m| {
+                        (m.id == message_id || m.parent_id == Some(message_id))
+                            && self.mention_is_unread(m)
+                    })
+                    .count() as u32
+            });
+            let eff_parent_pre = parent_override.or_else(|| existing_meta.and_then(|(_, _, p)| p));
+            let me_uid = self.current_user_id.get_untracked();
+            let deleted_from_other = deleted_msg_snap
+                .is_some_and(|(_, _, _, sid, wh)| wh || me_uid.is_none_or(|me| sid != Some(me)));
+            let ch_read_floor = eff_cid.map_or(0, |cid| {
+                self.channels.with_untracked(|chs| {
+                    chs.iter()
+                        .find(|c| c.id == cid)
+                        .map_or(0, |c| c.last_read_seq.max(c.cleared_before_seq))
+                })
+            });
+            let deleted_unread_root = deleted_msg_snap.is_some_and(|(_, seq, par, _, _)| {
+                par.is_none() && deleted_from_other && seq > ch_read_floor
+            });
+            let deleted_unread_reply_seq = deleted_msg_snap.and_then(|(_, seq, par, _, _)| {
+                (par.is_some() && deleted_from_other && seq > 0).then_some(seq)
             });
             self.recently_deleted_message_ids.with(|d| {
                 for &id in &deleted_keys {
@@ -7204,6 +8059,92 @@ compact_items! {
             }
             if let Some(cid) = was_pinned_ch {
                 update_vec_item(self.channels, |c| c.id == cid, |ch| ch.pinned_count = ch.pinned_count.saturating_sub(1));
+            }
+            // Reconcile channel, scroll-below, and thread unread counts when an unread
+            // message/reply is deleted so ghost unread badges never remain.
+            if let Some(cid) = eff_cid {
+                if deleted_unread_root || deleted_unread_mentions > 0 {
+                    update_vec_item(self.channels, |c| c.id == cid, |ch| {
+                        if deleted_unread_root {
+                            ch.unread_count = ch.unread_count.saturating_sub(1);
+                        }
+                        if deleted_unread_mentions > 0 {
+                            ch.mention_count = ch.mention_count.saturating_sub(deleted_unread_mentions);
+                        }
+                    });
+                }
+                if self.active_channel_id.get_untracked() == cid {
+                    if deleted_unread_root && self.unread_below_count.get_untracked() > 0 {
+                        self.unread_below_count.set(
+                            self.unread_below_count.get_untracked().saturating_sub(1),
+                        );
+                    }
+                    if self.first_unread_message_id.get_untracked() == Some(message_id) {
+                        let next_first = self.messages.with_untracked(|all| {
+                            all.iter()
+                                .filter(|m| {
+                                    m.channel_id == cid
+                                        && m.parent_id.is_none()
+                                        && m.seq > ch_read_floor
+                                })
+                                .min_by_key(|m| m.seq)
+                                .map(|m| m.id)
+                        });
+                        self.first_unread_message_id.set(next_first);
+                    }
+                }
+                if !existed && self.is_live_connected_untracked() {
+                    let has_ch_unreads = self.channels.with_untracked(|chs| {
+                        chs.iter()
+                            .find(|c| c.id == cid)
+                            .is_some_and(|c| c.unread_count > 0 || c.mention_count > 0)
+                    });
+                    if has_ch_unreads {
+                        crate::live_api_ext::schedule_coalesced_channel_counts_refresh(
+                            self,
+                            self.active_workspace_id.get_untracked(),
+                        );
+                    }
+                }
+            }
+            if let Some(pid) = eff_parent_pre {
+                let had_thread_unread = self
+                    .thread_unread_counts
+                    .with_untracked(|m| m.get(&pid).copied().unwrap_or(0));
+                if parent_reply_count == Some(0) {
+                    if had_thread_unread > 0 {
+                        self.thread_unread_counts.update(|m| {
+                            m.remove(&pid);
+                        });
+                    }
+                } else if had_thread_unread > 0 {
+                    if let Some(r_seq) = deleted_unread_reply_seq {
+                        let thread_floor = self
+                            .thread_read_sync
+                            .with(|sync| sync.get(&pid).map_or(0, |st| st.confirmed_seq))
+                            .max(ch_read_floor);
+                        if r_seq > thread_floor {
+                            self.thread_unread_counts.update(|m| {
+                                if let Some(cnt) = m.get_mut(&pid) {
+                                    *cnt = cnt.saturating_sub(1);
+                                    if *cnt == 0 {
+                                        m.remove(&pid);
+                                    }
+                                }
+                            });
+                        }
+                    } else if !existed && self.is_live_connected_untracked() {
+                        crate::live_api::fetch_threads(self);
+                    }
+                }
+                if deleted_unread_reply_seq.is_some()
+                    && self.active_thread_root_id.get_untracked() == Some(pid)
+                    && self.thread_unread_below_count.get_untracked() > 0
+                {
+                    self.thread_unread_below_count.set(
+                        self.thread_unread_below_count.get_untracked().saturating_sub(1),
+                    );
+                }
             }
             (existing_meta.map(|(cid, _, _)| cid), deleted_keys)
         }
@@ -7594,6 +8535,23 @@ compact_items! {
             let desktop_window_focused = self.desktop_window_focused.get_untracked();
             let viewing_active_root = is_active_ch
                 && self.incoming_message_is_focused(true, None, app_active, desktop_window_focused);
+            let scrolled_up_or_gap = is_active_ch
+                && (self.show_scroll_to_bottom.get_untracked()
+                    || self.channel_has_newer_gap.get_untracked() == Some(channel_id));
+            let viewing_active_root_tail = viewing_active_root && !scrolled_up_or_gap;
+            let viewing_thread_now = app_active
+                && desktop_window_focused
+                && !self.settings_open.get_untracked()
+                && is_open_reply
+                && (self.right_panel.get_untracked() == RightPanel::Thread
+                    || self.rail_view.get_untracked() == RailView::Threads);
+            let viewing_thread_tail =
+                viewing_thread_now && !self.thread_show_scroll_to_bottom.get_untracked();
+            let prev_thread_last_reply_seq = parent.map_or(0, |pid| {
+                self.threads_meta
+                    .with_untracked(|meta| meta.get(&pid).map_or(0, |e| e.last_reply_seq))
+            });
+            let is_unseen_thread_reply = parent.is_some() && msg_seq > prev_thread_last_reply_seq;
             if should_update_ch {
                 update_vec_item(self.channels, |c| c.id == channel_id, |ch| {
                     let is_unseen_seq = msg_seq > ch.last_seq.max(ch.last_read_seq);
@@ -7610,19 +8568,35 @@ compact_items! {
                             attachment_count: next_att_cnt,
                         });
                     }
-                    if is_unseen_seq && !viewing_active_root && !is_mine && parent.is_none() {
+                    if is_unseen_seq && !viewing_active_root_tail && !is_mine && parent.is_none() {
                         ch.unread_count = ch.unread_count.saturating_add(1);
                         if is_mention { ch.mention_count = ch.mention_count.saturating_add(1); }
+                    } else if parent.is_some()
+                        && is_mention
+                        && !is_mine
+                        && !viewing_thread_tail
+                        && is_unseen_thread_reply
+                        && msg_seq > ch.last_read_seq
+                    {
+                        // Backend `CHANNEL_METRICS_COLS` includes unread thread-reply @mentions
+                        // in `unread_mention_count` while keeping `unread_count` root-only.
+                        ch.mention_count = ch.mention_count.saturating_add(1);
                     }
                 });
+            }
+            if found_ch && viewing_active_root_tail && parent.is_none() && msg_seq > 0 {
+                crate::live_api_ext::mark_channel_read_up_to_live(self, channel_id, Some(msg_seq));
             }
             if is_active_ch && !is_mine && parent.is_none() && self.show_scroll_to_bottom.get_untracked() {
                 if self.first_unread_message_id.get_untracked().is_none() { self.first_unread_message_id.set(Some(msg_id)); }
                 self.unread_below_count.set(self.unread_below_count.get_untracked().saturating_add(1));
             }
             if let Some(m_item) = mention_snap {
-                let mention_unread =
-                    !viewing_active_root || self.show_scroll_to_bottom.get_untracked();
+                let mention_unread = if parent.is_some() {
+                    !viewing_thread_tail
+                } else {
+                    !viewing_active_root_tail
+                };
                 self.mentions_list.update(|list| {
                     list.retain(|x| x.id != m_item.id);
                     list.insert(0, m_item);
@@ -7637,10 +8611,7 @@ compact_items! {
                 let already_in_threads = self
                     .threads_list
                     .with_untracked(|tl| tl.iter().any(|m| m.id == pid));
-                let prev_last_reply_seq = self
-                    .threads_meta
-                    .with_untracked(|meta| meta.get(&pid).map_or(0, |e| e.last_reply_seq));
-                let is_unseen_reply = r_seq > prev_last_reply_seq;
+                let is_unseen_reply = r_seq > prev_thread_last_reply_seq;
                 let should_track_thread = was_following || is_mention || already_in_threads || is_open_reply;
                 if should_track_thread && (already_in_threads || is_unseen_reply) {
                     let root_opt = self.messages.with_untracked(|all| all.iter().find(|m| m.id == pid).cloned())
@@ -7692,12 +8663,6 @@ compact_items! {
                         }
                     });
                 }
-                let viewing_thread_now = app_active
-                    && desktop_window_focused
-                    && !self.settings_open.get_untracked()
-                    && is_open_reply
-                    && (self.right_panel.get_untracked() == RightPanel::Thread
-                        || self.rail_view.get_untracked() == RailView::Threads);
                 if !is_mine {
                     if viewing_thread_now {
                         if self.thread_show_scroll_to_bottom.get_untracked() {
@@ -7706,8 +8671,15 @@ compact_items! {
                                     .get_untracked()
                                     .saturating_add(1),
                             );
+                            if is_unseen_reply && should_track_thread {
+                                self.thread_unread_counts.update(|counts| {
+                                    let e = counts.entry(pid).or_insert(0);
+                                    *e = e.saturating_add(1);
+                                });
+                            }
+                        } else {
+                            crate::live_api_ext::mark_thread_read(self, pid);
                         }
-                        crate::live_api_ext::mark_thread_read(self, pid);
                     } else if is_unseen_reply && should_track_thread {
                         self.thread_unread_counts.update(|counts| {
                             let e = counts.entry(pid).or_insert(0);
@@ -8090,8 +9062,8 @@ compact_items! {
             match event {
                 WsServerEvent::MessageCreated { channel_id, message, direct_mentions, parent_reply_count } => self.ws_on_msg_created(locale, channel_id, *message, direct_mentions, parent_reply_count),
                 WsServerEvent::MessageUpdated { message, .. } => self.ws_on_msg_updated(locale, *message),
-                WsServerEvent::MessageDeleted { message_id, parent_id, parent_reply_count, .. } => {
-                    let _ = self.remove_deleted_message_local(message_id, parent_id, parent_reply_count, true, true);
+                WsServerEvent::MessageDeleted { channel_id, message_id, parent_id, parent_reply_count } => {
+                    let _ = self.remove_deleted_message_local(Some(channel_id), message_id, parent_id, parent_reply_count, true, true);
                 }
                 WsServerEvent::ReactionUpdated { message_id, reactions, user_id, emoji, active, .. } => self.ws_on_reaction_updated(message_id, reactions, user_id, emoji, active),
                 WsServerEvent::PresenceUpdate { user_id, status, .. } => self.set_user_online(user_id, status.eq_ignore_ascii_case("online")),
@@ -8110,6 +9082,7 @@ compact_items! {
                 }
                 WsServerEvent::MessageAck { client_msg_id, message_id, seq, .. } => {
                     crate::local_cache::remove_outbox_entry(client_msg_id);
+                    let mut acked_root_channel: Option<Uuid> = None;
                     if self.messages.with_untracked(|all| {
                         all.iter().any(|m| {
                             (m.id == client_msg_id || m.client_key == Some(client_msg_id))
@@ -8121,6 +9094,9 @@ compact_items! {
                                 m.id == client_msg_id || m.client_key == Some(client_msg_id)
                             }) {
                                 let mut m = all[idx].clone();
+                                if m.parent_id.is_none() {
+                                    acked_root_channel = Some(m.channel_id);
+                                }
                                 m.client_key = m.client_key.or(Some(client_msg_id));
                                 m.id = message_id;
                                 m.seq = seq;
@@ -8137,8 +9113,36 @@ compact_items! {
                                 }
                             }
                         });
+                    } else if seq > 0 {
+                        acked_root_channel = self.messages.with_untracked(|all| {
+                            all.iter()
+                                .find(|m| {
+                                    (m.id == message_id
+                                        || m.id == client_msg_id
+                                        || m.client_key == Some(client_msg_id))
+                                        && m.parent_id.is_none()
+                                })
+                                .map(|m| m.channel_id)
+                        });
                     }
                     self.remap_optimistic_message_refs(client_msg_id, message_id);
+                    if let Some(ch_id) = acked_root_channel
+                        && seq > 0
+                    {
+                        update_vec_item(self.channels, |c| c.id == ch_id, |ch| {
+                            ch.last_seq = ch.last_seq.max(seq);
+                        });
+                        if self.active_channel_id.get_untracked() == ch_id
+                            && !self.show_scroll_to_bottom.get_untracked()
+                            && self.channel_has_newer_gap.get_untracked() != Some(ch_id)
+                        {
+                            crate::live_api_ext::mark_channel_read_up_to_live(
+                                self,
+                                ch_id,
+                                Some(seq),
+                            );
+                        }
+                    }
                 }
                 WsServerEvent::ChannelRead { channel_id, last_read_seq, .. } => {
                     self.channel_read_sync.with(|m| {
@@ -8151,16 +9155,155 @@ compact_items! {
                             e.failed_seq = 0;
                         }
                     });
+                    let mut needs_partial_refresh = false;
+                    let mut is_full_read = false;
+                    let mut effective_read_seq = last_read_seq;
+                    if let Some((cur_last_seq, cur_read_seq)) = self.channels.with_untracked(|chs| {
+                        chs.iter()
+                            .find(|c| c.id == channel_id)
+                            .map(|c| (c.last_seq, c.last_read_seq))
+                    }) {
+                        effective_read_seq = cur_read_seq.max(last_read_seq);
+                        is_full_read = effective_read_seq >= cur_last_seq;
+                    }
                     if self.channels.with_untracked(|chs| chs.iter().find(|c| c.id == channel_id).is_some_and(|c| {
                         let nr = c.last_read_seq.max(last_read_seq);
-                        nr != c.last_read_seq || (nr >= c.last_seq && (c.unread_count > 0 || c.mention_count > 0))
+                        let cap = (c.last_seq - nr).max(0) as u32;
+                        nr != c.last_read_seq
+                            || (nr >= c.last_seq && (c.unread_count > 0 || c.mention_count > 0))
+                            || c.unread_count > cap
+                            || c.mention_count > cap
                     })) {
                         update_vec_item(self.channels, |c| c.id == channel_id, |c| {
+                            let prev_read = c.last_read_seq;
                             c.last_read_seq = c.last_read_seq.max(last_read_seq);
-                            if c.last_read_seq >= c.last_seq { c.unread_count = 0; c.mention_count = 0; }
+                            if c.last_read_seq >= c.last_seq {
+                                c.unread_count = 0;
+                                c.mention_count = 0;
+                            } else {
+                                let remaining_cap = (c.last_seq - c.last_read_seq).max(0) as u32;
+                                c.unread_count = c.unread_count.min(remaining_cap);
+                                c.mention_count = c.mention_count.min(remaining_cap);
+                                if c.last_read_seq > prev_read
+                                    && (c.unread_count > 0 || c.mention_count > 0)
+                                {
+                                    needs_partial_refresh = true;
+                                }
+                            }
                         });
                     }
-                    self.mark_channel_mentions_read_local(channel_id, last_read_seq);
+                    self.mark_channel_mentions_read_local(channel_id, effective_read_seq);
+                    self.clear_channel_threads_read_local(
+                        channel_id,
+                        effective_read_seq,
+                        is_full_read,
+                    );
+                    if self.active_channel_id.get_untracked() == channel_id {
+                        if is_full_read {
+                            if self.unread_below_count.get_untracked() != 0 {
+                                self.unread_below_count.set(0);
+                            }
+                            if self.first_unread_message_id.get_untracked().is_some() {
+                                self.first_unread_message_id.set(None);
+                            }
+                        } else {
+                            let me_uid = self.current_user_id.get_untracked();
+                            let (remaining_in_ram, next_first) =
+                                self.messages.with_untracked(|all| {
+                                    let mut count = 0u32;
+                                    let mut first: Option<(i64, Uuid)> = None;
+                                    for m in all {
+                                        if m.channel_id == channel_id
+                                            && m.parent_id.is_none()
+                                            && m.seq > effective_read_seq
+                                            && (m.is_webhook
+                                                || me_uid.is_none_or(|me| m.sender_id != Some(me)))
+                                        {
+                                            count = count.saturating_add(1);
+                                            if first.is_none_or(|(s, _)| m.seq < s) {
+                                                first = Some((m.seq, m.id));
+                                            }
+                                        }
+                                    }
+                                    (count, first.map(|(_, id)| id))
+                                });
+                            if self.channel_has_newer_gap.get_untracked() != Some(channel_id) {
+                                let cur_below = self.unread_below_count.get_untracked();
+                                if cur_below > remaining_in_ram {
+                                    self.unread_below_count.set(remaining_in_ram);
+                                }
+                            }
+                            if let Some(cur_first) = self.first_unread_message_id.get_untracked() {
+                                let cur_first_covered = self.messages.with_untracked(|all| {
+                                    all.iter()
+                                        .find(|m| m.id == cur_first)
+                                        .is_some_and(|m| m.seq <= effective_read_seq)
+                                });
+                                if cur_first_covered {
+                                    self.first_unread_message_id.set(next_first);
+                                }
+                            }
+                        }
+                    }
+                    self.persist_confirmed_channel_read_in_caches(channel_id, last_read_seq);
+                    if needs_partial_refresh {
+                        crate::live_api_ext::schedule_coalesced_channel_counts_refresh(
+                            self,
+                            self.active_workspace_id.get_untracked(),
+                        );
+                    }
+                }
+                WsServerEvent::ThreadRead { root_message_id, last_read_seq, .. } => {
+                    self.thread_read_sync.with(|m| {
+                        let e = m.entry(root_message_id).or_default();
+                        e.confirmed_seq = e.confirmed_seq.max(last_read_seq);
+                        if e.inflight_seq <= e.confirmed_seq {
+                            e.inflight_seq = 0;
+                        }
+                        if e.failed_seq <= e.confirmed_seq {
+                            e.failed_seq = 0;
+                        }
+                    });
+                    let last_reply_seq = self
+                        .threads_meta
+                        .with_untracked(|meta| {
+                            meta.get(&root_message_id).map_or(0, |t| t.last_reply_seq)
+                        })
+                        .max(self.messages.with_untracked(|all| {
+                            all.iter()
+                                .filter(|m| m.parent_id == Some(root_message_id))
+                                .map(|m| m.seq)
+                                .max()
+                                .unwrap_or(0)
+                        }));
+                    let is_full = last_reply_seq == 0 || last_read_seq >= last_reply_seq;
+                    let had_unread = self
+                        .thread_unread_counts
+                        .with_untracked(|m| m.get(&root_message_id).copied().unwrap_or(0));
+                    if is_full {
+                        if had_unread > 0 {
+                            self.thread_unread_counts.update(|m| {
+                                m.remove(&root_message_id);
+                            });
+                        }
+                        if self.active_thread_root_id.get_untracked() == Some(root_message_id)
+                            && self.thread_unread_below_count.get_untracked() != 0
+                        {
+                            self.thread_unread_below_count.set(0);
+                        }
+                    } else if had_unread > 0 && self.is_live_connected_untracked() {
+                        crate::live_api::fetch_threads(self);
+                    }
+                    let cleared_mentions = self.clear_thread_reply_mentions_up_to_local(
+                        Some(root_message_id),
+                        (!is_full && last_read_seq > 0).then_some(last_read_seq),
+                    );
+                    if (cleared_mentions || !is_full) && self.is_live_connected_untracked() {
+                        crate::live_api_ext::schedule_coalesced_channel_counts_refresh(
+                            self,
+                            self.active_workspace_id.get_untracked(),
+                        );
+                    }
                 }
                 WsServerEvent::ChannelGranted {
                     channel_id,
@@ -8404,6 +9547,22 @@ compact_items! {
                 }
             });
         }
+        pub fn trigger_channel_page_scroll(self, direction: i8) {
+            let dir = direction.signum();
+            if dir == 0 { return; }
+            let next_seq = self.channel_page_scroll_req.get_untracked().1.wrapping_add(1).max(1);
+            self.channel_page_scroll_req.set((dir, next_seq));
+        }
+        pub fn trigger_mobile_tab_scroll_to_top(self, tab: MobileTab) {
+            let idx = match tab {
+                MobileTab::Home => 0,
+                MobileTab::Dms => 1,
+                MobileTab::Threads => 2,
+                MobileTab::Me => 3,
+            };
+            let next_seq = self.mobile_tab_scroll_top_req.get_untracked().1.wrapping_add(1).max(1);
+            self.mobile_tab_scroll_top_req.set((idx, next_seq));
+        }
         pub fn select_channel(self, channel_id: Uuid) {
             self.select_channel_internal(channel_id, true, false);
         }
@@ -8466,20 +9625,33 @@ compact_items! {
                     self.thread_show_scroll_to_bottom, self.thread_unread_below_count,
                     self.thread_scroll_to_message_request, self.thread_scroll_to_bottom_animate,
                 );
-                if self.channels.with_untracked(|list| list.iter().find(|c| c.id == channel_id).is_some_and(|ch| {
-                    ch_found = true; ch_last_seq = ch.last_seq; ch_cleared = ch.cleared_before_seq; ch_pinned = ch.pinned_count;
-                    if ch.unread_count > 0 && ch.last_read_seq < ch.last_seq { prev_read_seq = ch.last_read_seq; had_unread = true; }
-                    ch.unread_count > 0 || ch.mention_count > 0 || ch.last_read_seq != ch.last_seq
-                })) {
-                    update_vec_item(self.channels, |c| c.id == channel_id, |ch| { ch.unread_count = 0; ch.mention_count = 0; ch.last_read_seq = ch.last_seq; });
-                }
-                if ch_found {
-                    self.mark_channel_mentions_read_local(channel_id, ch_last_seq);
-                }
+                self.channels.with_untracked(|list| {
+                    if let Some(ch) = list.iter().find(|c| c.id == channel_id) {
+                        ch_found = true;
+                        ch_last_seq = ch.last_seq;
+                        ch_cleared = ch.cleared_before_seq;
+                        ch_pinned = ch.pinned_count;
+                        if ch.unread_count > 0 && ch.last_read_seq < ch.last_seq {
+                            prev_read_seq = ch.last_read_seq;
+                            had_unread = true;
+                        }
+                    }
+                });
                 let first_unread = (!for_jump && had_unread).then(|| self.messages.with_untracked(|all| {
                     all.iter().filter(|m| m.channel_id == channel_id && m.parent_id.is_none() && m.seq > prev_read_seq).min_by_key(|m| m.seq).map(|m| m.id)
                 }));
                 let first_unread_id = first_unread.flatten();
+                let should_mark_read = ch_found
+                    && !for_jump
+                    && (user_initiated
+                        || !self.viewport_flags_memo.get_untracked().is_compact_shell
+                        || self.mobile_chat_open.get_untracked());
+                if should_mark_read {
+                    // Persist read cursor through `mark_channel_read_live` instead of only
+                    // mutating `ch.last_read_seq = ch.last_seq` locally, so `PUT /read` is
+                    // dispatched with the true `prev_read_seq` and unread counts never resurrect.
+                    crate::live_api_ext::mark_channel_read_live(self, channel_id);
+                }
                 let has_ram_msgs = self.messages.with_untracked(|ms| {
                     ms.iter().any(|m| {
                         m.channel_id == channel_id && m.parent_id.is_none() && !m.pending_outbox
@@ -9149,7 +10321,6 @@ compact_items! {
                 update_vec_item(self.channels, |c| c.id == ch_id, |ch| {
                     if sent_seq > ch.last_seq {
                         ch.last_seq = sent_seq;
-                        ch.last_read_seq = ch.last_read_seq.max(sent_seq);
                     }
                     ch.last_message_at = Some(now);
                     ch.last_message_preview = Some(ChannelLastMessagePreviewItem {
@@ -9162,6 +10333,13 @@ compact_items! {
                     });
                 });
                 self.sync_channel_draft_preview(ch_id, "", now);
+                if !att_reqs.is_empty() && !self.instant_reused_file_ids.with_untracked(HashSet::is_empty) {
+                    self.instant_reused_file_ids.update(|s| {
+                        for req in &att_reqs {
+                            s.remove(&req.file_id);
+                        }
+                    });
+                }
                 set_defaults!(self.composer_draft, self.composer_mentions, self.composer_selection, self.composer_preview_mode, self.composer_emoji_open, self.composer_plus_menu_open, self.composer_drag_hover, self.pending_attachments, self.upload_items, self.composer_large_paste, self.composer_mention_manual_open, self.mention_picker_query, self.mention_picker_online_only, self.mention_picker_multi_select, self.mention_picker_selected_ids);
                 self.unread_below_count.set(0);
                 self.first_unread_message_id.set(None);
@@ -9182,6 +10360,7 @@ compact_items! {
                 self.scroll_to_bottom_animate.set(scrolled_up);
                 self.scroll_to_bottom_seq
                     .set(self.scroll_to_bottom_seq.get_untracked().wrapping_add(1));
+                crate::live_api_ext::mark_channel_read_live(self, ch_id);
                 if had_gap && is_live {
                     live_api::fetch_channel_messages(self, ch_id, None);
                 }
@@ -9326,6 +10505,13 @@ compact_items! {
                         entry.participant_names.push(me_name);
                     }
                 });
+                if !att_reqs.is_empty() && !self.instant_reused_file_ids.with_untracked(HashSet::is_empty) {
+                    self.instant_reused_file_ids.update(|s| {
+                        for req in &att_reqs {
+                            s.remove(&req.file_id);
+                        }
+                    });
+                }
                 set_defaults!(
                     self.thread_reply_draft, self.thread_pending_attachments,
                     self.thread_upload_items, self.thread_emoji_open, self.emoji_picker_for_thread,
@@ -9627,6 +10813,7 @@ compact_items! {
                     | ActiveOverlay::ConfirmClearComposerAttachments { channel_id: cid, .. }
                     | ActiveOverlay::ConfirmLocalFileUpload { channel_id: cid, .. },
                 ) => target_channel_id.map_or(active_channel_closing, |tid| *cid == tid),
+                Some(ActiveOverlay::UploadQuotaBlocked(_)) => active_channel_closing,
                 Some(
                     ActiveOverlay::ConfirmDeleteMessage(mid)
                     | ActiveOverlay::MessageActionSheet(mid)
@@ -9936,6 +11123,10 @@ compact_items! {
                         .with(|m| m.retain(|(fid, _), _| !removed_file_ids.contains(fid)));
                     self.thumbhash_srcs
                         .retain_with(|fid, _| !removed_file_ids.contains(fid), |_| {});
+                    self.resolved_media_dimensions
+                        .retain_with(|fid, _| !removed_file_ids.contains(fid), |_| {});
+                    self.video_poster_settled
+                        .retain_with(|fid, _| !removed_file_ids.contains(fid), |_| {});
                     self.file_url_inflight
                         .with(|s| s.retain(|(fid, _)| !removed_file_ids.contains(fid)));
                     self.media_queue
@@ -9976,6 +11167,11 @@ compact_items! {
                     if self.thread_unread_counts.with_untracked(|m| removed_ids.iter().any(|id| m.contains_key(id))) {
                         self.thread_unread_counts.update(|m| { for id in &removed_ids { m.remove(id); } });
                     }
+                    self.thread_read_sync.with(|m| {
+                        for id in &removed_ids {
+                            m.remove(id);
+                        }
+                    });
                 }
                 if self.channel_categories.with_untracked(|cats| cats.iter().any(|c| c.channel_ids.contains(&channel_id))) {
                     self.channel_categories.update(|cats| { for cat in cats { cat.channel_ids.retain(|id| *id != channel_id); } });
@@ -10154,14 +11350,14 @@ compact_items! {
             });
             if was_active {
                 if is_compact {
+                    batch(|| {
+                        self.right_panel.set(RightPanel::None);
+                        self.pad_sidebar_drawer_open.set(false);
+                        self.mobile_chat_open.set(false);
+                    });
                     if let Some(fid) = next_first {
                         self.select_channel_auto(fid);
                     }
-                    batch(|| {
-                        self.right_panel.set(RightPanel::None);
-                self.pad_sidebar_drawer_open.set(false);
-                        self.mobile_chat_open.set(false);
-                    });
                     self.persist_boot_snapshot();
                 } else if let Some(fid) = next_first {
                     self.select_channel_auto(fid);
@@ -10250,6 +11446,11 @@ compact_items! {
                     if self.thread_unread_counts.with_untracked(|m| removed_ids.iter().any(|id| m.contains_key(id))) {
                         self.thread_unread_counts.update(|m| { for id in &removed_ids { m.remove(id); } });
                     }
+                    self.thread_read_sync.with(|m| {
+                        for id in &removed_ids {
+                            m.remove(id);
+                        }
+                    });
                     self.workspace_files.with_untracked(|list| {
                         for f in list {
                             if f.channel_id == Some(channel_id)
@@ -10357,7 +11558,7 @@ compact_items! {
             let (raw_cats, collapsed_ids, channels_expanded) = (self.channel_categories.get(), self.collapsed_category_ids.get(), self.channels_expanded.get());
             let (mut ch_map, reg_order) = self.channels.with(|all| {
                 let (mut map, mut order) = (HashMap::with_capacity(all.len()), Vec::with_capacity(all.len()));
-                for c in all.iter().filter(|c| c.kind != "dm") {
+                for c in all.iter().filter(|c| !c.is_direct()) {
                     order.push(c.id);
                     map.insert(c.id, (c.id, c.name.clone(), c.kind.clone()));
                 }
@@ -10389,7 +11590,7 @@ compact_items! {
             });
             let (mut dm_map, dm_order) = self.channels.with(|all| {
                 let (mut map, mut order) = (HashMap::new(), Vec::new());
-                for c in all.iter().filter(|c| c.kind == "dm") {
+                for c in all.iter().filter(|c| c.is_direct()) {
                     order.push(c.id);
                     map.insert(c.id, (c.id, c.name.clone(), c.kind.clone()));
                 }
@@ -10403,7 +11604,7 @@ compact_items! {
             let (raw_cats, collapsed_ids, channels_expanded) = (self.channel_categories.get(), self.collapsed_category_ids.get(), self.channels_expanded.get());
             let (mut ch_map, reg_order) = self.channels.with(|all| {
                 let (mut map, mut order) = (HashMap::with_capacity(all.len()), Vec::with_capacity(all.len()));
-                for c in all.iter().filter(|c| c.kind != "dm") { order.push(c.id); map.insert(c.id, c.clone()); }
+                for c in all.iter().filter(|c| !c.is_direct()) { order.push(c.id); map.insert(c.id, c.clone()); }
                 (map, order)
             });
             let mut sections: Vec<ChannelCategoryItem> = raw_cats.into_iter().filter(|c| c.kind != "direct").collect();
@@ -10432,12 +11633,94 @@ compact_items! {
             });
             let (mut dm_map, dm_order) = self.channels.with(|all| {
                 let (mut map, mut order) = (HashMap::new(), Vec::new());
-                for c in all.iter().filter(|c| c.kind == "dm") { order.push(c.id); map.insert(c.id, c.clone()); }
+                for c in all.iter().filter(|c| c.is_direct()) { order.push(c.id); map.insert(c.id, c.clone()); }
                 (map, order)
             });
             let mut ordered = Vec::with_capacity(dm_order.len());
             for cid in direct_ids.into_iter().chain(dm_order) { if let Some(dm) = dm_map.remove(&cid) { ordered.push(dm); } }
             (direct_id, ordered)
+        }
+        /// Regular channels flattened in canonical sidebar category order.
+        pub fn ordered_regular_channels(self) -> Vec<ChannelItem> {
+            self.resolved_regular_channel_sections()
+                .into_iter()
+                .flat_map(|(_, items)| items)
+                .collect()
+        }
+        /// Canonical `(channels, direct_messages)` ordering used across every picker,
+        /// filter menu, search dropdown, and exceptions list: all regular channels
+        /// strictly precede all direct messages, preserving sidebar category order.
+        pub fn ordered_channels_and_dms(self) -> (Vec<ChannelItem>, Vec<ChannelItem>) {
+            let channels = self.ordered_regular_channels();
+            let (_, dms) = self.resolved_dm_section();
+            (channels, dms)
+        }
+        /// Single-list canonical order with every regular channel strictly before every DM.
+        pub fn ordered_channels_then_dms(self) -> Vec<ChannelItem> {
+            let (mut channels, dms) = self.ordered_channels_and_dms();
+            channels.extend(dms);
+            channels
+        }
+        /// Sidebar rank lookup `(group, index)` where regular channels are group `0`
+        /// and direct messages are group `1`, preserving canonical sidebar order.
+        pub(crate) fn channel_sort_ranks(self) -> HashMap<Uuid, (u8, usize)> {
+            let (channels, dms) = self.ordered_channels_and_dms();
+            let mut ranks = HashMap::with_capacity(channels.len() + dms.len());
+            for (idx, c) in channels.into_iter().enumerate() {
+                ranks.insert(c.id, (0u8, idx));
+            }
+            for (idx, c) in dms.into_iter().enumerate() {
+                ranks.insert(c.id, (1u8, idx));
+            }
+            ranks
+        }
+        /// Case-insensitive + Mandarin Pinyin channel/DM matcher (checks name, topic,
+        /// and direct-message participant display names).
+        pub(crate) fn channel_matches_query(ch: &ChannelItem, query_lower: &str) -> bool {
+            if query_lower.is_empty() {
+                return true;
+            }
+            if ch.name.to_lowercase().contains(query_lower)
+                || ch.topic.to_lowercase().contains(query_lower)
+                || oarchat_i18n::pinyin::match_pinyin(&ch.name, query_lower).is_some()
+            {
+                return true;
+            }
+            ch.participants.iter().any(|p| {
+                p.display_name.to_lowercase().contains(query_lower)
+                    || oarchat_i18n::pinyin::match_pinyin(&p.display_name, query_lower).is_some()
+            })
+        }
+        /// Resolves `(peer_user_id, peer_avatar_url)` for a 1:1 direct message channel.
+        pub(crate) fn dm_peer_avatar_info(self, ch: &ChannelItem) -> (Option<Uuid>, Option<String>) {
+            if !ch.is_direct() || ch.is_group_direct() {
+                return (None, None);
+            }
+            let me_id = self.current_user_id.get_untracked();
+            let me_name = self.current_user_name.get_untracked();
+            let is_self = |uid: Uuid, dname: &str| {
+                me_id.is_some_and(|id| id == uid)
+                    || (me_id.is_none()
+                        && !me_name.trim().is_empty()
+                        && dname.trim().eq_ignore_ascii_case(me_name.trim()))
+            };
+            let single_part = ch
+                .participants
+                .iter()
+                .find(|p| !is_self(p.id, &p.display_name))
+                .map(|p| (p.id, p.avatar_url.clone()));
+            let single_id = single_part.as_ref().map(|(id, _)| *id);
+            let mem = self.member_index_memo.with_untracked(|ix| {
+                single_id
+                    .and_then(|id| ix.by_id(id))
+                    .or_else(|| ix.by_name(&ch.name))
+                    .map(|m| (m.id, m.avatar_url.clone()))
+            });
+            let uid = mem.as_ref().map(|m| m.0).or(single_id);
+            let av = mem
+                .and_then(|m| m.1)
+                .or_else(|| single_part.and_then(|(_, a)| a));
+            (uid, av)
         }
         pub fn materialize_channel_categories(self) -> Vec<ChannelCategoryItem> {
             let mut cats: Vec<ChannelCategoryItem> = self.resolved_regular_channel_sections().into_iter().map(|(cat, _)| cat).collect();
@@ -10792,8 +12075,6 @@ compact_items! {
                     self.channel_scroll_anchors.update(|m| {
                         m.remove(&channel_id);
                     });
-                    let ch_seq = self.channels.with_untracked(|chs| chs.iter().find(|c| c.id == channel_id).map_or(msg_seq, |c| c.last_seq.max(msg_seq)));
-                    self.mark_channel_mentions_read_local(channel_id, ch_seq);
                     if parent_root.is_none()
                         && self.right_panel.get_untracked() != RightPanel::None
                         && is_compact
@@ -10834,9 +12115,15 @@ compact_items! {
                 // response can never overwrite this in-RAM jump target.
                 self.invalidate_jump_context_requests();
                 self.jump_context_loading.set(None);
-            }
-            if !need_switch {
-                crate::live_api_ext::mark_channel_read_live(self, channel_id);
+                if self.channel_has_newer_gap.get_untracked() != Some(channel_id) {
+                    crate::live_api_ext::mark_channel_read_live(self, channel_id);
+                } else if msg_seq > 0 {
+                    crate::live_api_ext::mark_channel_read_up_to_live(
+                        self,
+                        channel_id,
+                        Some(msg_seq),
+                    );
+                }
             }
         }
         pub fn effective_current_user_id(self) -> Option<Uuid> {
@@ -11288,6 +12575,8 @@ compact_items! {
             self.direct_url_expiries
                 .with(|m| m.retain(|(fid, _), _| *fid != file_id));
             self.thumbhash_srcs.retain_with(|fid, _| *fid != file_id, |_| {});
+            self.resolved_media_dimensions.retain_with(|fid, _| *fid != file_id, |_| {});
+            self.video_poster_settled.retain_with(|fid, _| *fid != file_id, |_| {});
         }
     }
 
@@ -12252,6 +13541,76 @@ compact_items! {
             if let Some(next) = filter_notify_snap_json_for_channel(&raw, channel_id) {
                 let _ = nsh_core::storage::Storage::set_item(&key, &next);
             }
+        }
+    }
+    /// Advances a channel's cached `last_read_seq` and adjusts `unread_count` /
+    /// `unread_mention_count` in the in-memory + persistent sidebar snapshot so
+    /// switching workspaces or relaunching never flashes stale unread badges.
+    pub(crate) fn update_channel_read_in_sidebar_snapshot(
+        workspace_id: Uuid,
+        channel_id: Uuid,
+        confirmed_read_seq: i64,
+    ) {
+        if workspace_id.is_nil() || channel_id.is_nil() || confirmed_read_seq <= 0 {
+            return;
+        }
+        let apply_dto = |ch: &mut ChannelDto| -> bool {
+            if ch.id != channel_id {
+                return false;
+            }
+            let nr = ch.last_read_seq.max(confirmed_read_seq);
+            let next_unread = if nr >= ch.last_seq {
+                0
+            } else {
+                ch.unread_count.min((ch.last_seq - nr).max(0))
+            };
+            let next_mentions = if nr >= ch.last_seq {
+                0
+            } else {
+                ch.unread_mention_count.min((ch.last_seq - nr).max(0))
+            };
+            if ch.last_read_seq == nr
+                && ch.unread_count == next_unread
+                && ch.unread_mention_count == next_mentions
+            {
+                return false;
+            }
+            ch.last_read_seq = nr;
+            ch.unread_count = next_unread;
+            ch.unread_mention_count = next_mentions;
+            true
+        };
+        let next_persist = SIDEBAR_SNAP_MEM.with(|cell| {
+            let mut mem = cell.borrow_mut();
+            let cgen = mem.clear_gen;
+            if let Some((_, patches)) = mem.pending_loads.get_mut(&workspace_id) {
+                for p in patches.iter_mut() {
+                    if let Some(ref mut chs) = p.channels {
+                        for ch in chs.iter_mut() {
+                            let _ = apply_dto(ch);
+                        }
+                    }
+                }
+            }
+            let mut updated_snap = None;
+            if let Some(snap) = mem.by_ws.get_mut(&workspace_id) {
+                let mut changed = false;
+                for ch in snap.channels.iter_mut() {
+                    if apply_dto(ch) {
+                        changed = true;
+                    }
+                }
+                if changed {
+                    let s = snap.clone();
+                    let rev = mem.revs.entry(workspace_id).or_insert(0);
+                    *rev = rev.wrapping_add(1);
+                    updated_snap = Some((cgen, *rev, s));
+                }
+            }
+            updated_snap
+        });
+        if let Some((cgen_u, rev_u, snap)) = next_persist {
+            persist_sidebar_snap_versioned(workspace_id, cgen_u, rev_u, snap);
         }
     }
     /// Removes a revoked workspace's sidebar snapshot, index entry, and `BootSnapshot`

@@ -1179,6 +1179,10 @@ mod cases {
                 .any(|t| t.contains(&format!("hm:srev={srev_after_first_tail} "))),
             "clicking open canvas when trailing paragraph is already empty must focus without remounting"
         );
+        app.press("id:nb-editor-mode-switcher")
+            .expect("open compact editor mode dropdown");
+        app.wait_for("id:nb-editor-mode-popover")
+            .expect("editor mode popover mounted");
         app.press("id:nb-mode-source")
             .expect("switch to Markdown Source mode");
         app.wait_for("id:nb-md-source-input")
@@ -1235,6 +1239,10 @@ mod cases {
         );
 
         // 4. Switch to Rich Preview Mode -> verify oarchat-markdown renders table & inline markdown
+        app.press("id:nb-editor-mode-switcher")
+            .expect("open compact editor mode dropdown for preview");
+        app.wait_for("id:nb-editor-mode-popover")
+            .expect("editor mode popover mounted for preview");
         app.press("id:nb-mode-preview")
             .expect("switch to Read Preview mode");
         app.wait_for("id:nb-preview-back-edit")
@@ -8041,5 +8049,832 @@ mod cases {
             .expect("press Backspace in empty focused code editor");
         app.wait_for("text:cb:kind=para:srev=1:sel=0,0")
             .expect("Backspace in empty Code block must convert in-place to Paragraph");
+    }
+
+    #[test]
+    fn notebook_redesign_desktop_topbar_alignment_mode_dropdown_and_mobile_liquid_glass_dock() {
+        use crate::notebook_state::DecryptedNotebookNote;
+        use oarchat_core::{NoteBlock, NotePlaintextPayload};
+        use oarchat_ui::ViewportProfile;
+        use uuid::Uuid;
+
+        // 1. Desktop (1280x840): Breadcrumb vertical alignment, Scope-before-Folder,
+        // compact Mode dropdown, unlocked padlock hidden, E2EE pill in document meta strip.
+        #[component]
+        fn DesktopRedesignFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("desktop_light"));
+            store.viewport.set(ViewportProfile {
+                width: 1280.0,
+                is_touch: false,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: Default::default(),
+            });
+            let ch_id = store
+                .channels
+                .with_untracked(|cs| cs.first().map(|c| c.id).unwrap_or_else(Uuid::new_v4));
+            let owner_id = store
+                .current_user_id
+                .get_untracked()
+                .unwrap_or_else(Uuid::new_v4);
+            let nid = Uuid::from_u128(0x9901_0001);
+            let now = chrono::Utc::now();
+            let note = DecryptedNotebookNote {
+                id: nid,
+                workspace_id: store.active_workspace_id.get_untracked(),
+                owner_id,
+                scope: "channel".into(),
+                channel_id: Some(ch_id),
+                archived_channel_id: None,
+                folder_id: None,
+                is_pinned: false,
+                is_starred: false,
+                is_locked: false,
+                unlocked_in_session: true,
+                key_epoch: 1,
+                version: 1,
+                trashed_at: None,
+                created_at: now,
+                updated_at: now,
+                member_count: 5,
+                payload: NotePlaintextPayload {
+                    title: "Q1 Roadmap".into(),
+                    tags: vec![],
+                    blocks: vec![
+                        NoteBlock::Heading {
+                            id: "h1".into(),
+                            level: 2,
+                            text: "Topbar Goals".into(),
+                        },
+                        NoteBlock::Paragraph {
+                            id: "p1".into(),
+                            text: "Quiet Precision v5.0".into(),
+                        },
+                    ],
+                },
+                dek: None,
+            };
+            store.notebook.vault_stage.set(NotebookVaultStage::Unlocked);
+            store.notebook.notes.set(vec![note]);
+            store.notebook.active_note_id.set(Some(nid));
+            store
+                .notebook
+                .editor_mode
+                .set(NotebookEditorMode::RichBlocks);
+
+            let lock_probe_btn = oarchat_ui::ui_pressable("test-toggle-note-locked", move || {
+                store.notebook.notes.update(|ns| {
+                    if let Some(n) = ns.iter_mut().find(|n| n.id == nid) {
+                        n.is_locked = !n.is_locked;
+                        n.unlocked_in_session = true;
+                    }
+                });
+                store.notebook.bump_structure();
+            })
+            .w(px(14.0))
+            .h(px(14.0));
+
+            view()
+                .relative()
+                .size_full()
+                .child(crate::notebook_view::notebook_pane_view(store))
+                .child(
+                    view()
+                        .absolute()
+                        .top(px(2.0))
+                        .left(px(2.0))
+                        .child(lock_probe_btn),
+                )
+        }
+
+        let mut dcfg = EngineConfig::new(windowed_root::<DesktopRedesignFixture>());
+        dcfg.environment.os = nsh_core::platform::Os::MacOs;
+        dcfg.viewport = Size::new(Points(1280.0), Points(840.0));
+        let mut dapp = Headless::start(dcfg).expect("start DesktopRedesignFixture");
+
+        dapp.wait_for("id:nb-ed-scope-crumb")
+            .expect("desktop scope crumb mounted");
+        dapp.wait_for("id:nb-ed-folder-crumb")
+            .expect("desktop folder crumb mounted");
+        dapp.wait_for("id:nb-editor-mode-switcher")
+            .expect("desktop compact mode dropdown mounted");
+        dapp.wait_for("id:nb-ed-e2ee-pill")
+            .expect("E2EE inline badge mounted in metadata strip");
+
+        let scope_b = dapp
+            .screen()
+            .layout("id:nb-ed-scope-crumb")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        let folder_b = dapp
+            .screen()
+            .layout("id:nb-ed-folder-crumb")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        let mode_b = dapp
+            .screen()
+            .layout("id:nb-editor-mode-switcher")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        let meta_b = dapp
+            .screen()
+            .layout("id:nb-meta-tags-row")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        let e2ee_b = dapp
+            .screen()
+            .layout("id:nb-ed-e2ee-pill")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        let topbar_b = dapp
+            .screen()
+            .layout("id:nb-editor-topbar")
+            .unwrap()
+            .unwrap()
+            .bounds;
+
+        // Scope precedes folder AND centers on exact same vertical baseline (fixes floating bug!)
+        let scope_cy = scope_b.origin.y.0 + scope_b.size.height.0 * 0.5;
+        let folder_cy = folder_b.origin.y.0 + folder_b.size.height.0 * 0.5;
+        assert!(
+            scope_b.origin.x.0 < folder_b.origin.x.0,
+            "channel scope crumb must appear before folder crumb (scope_x={}, folder_x={})",
+            scope_b.origin.x.0,
+            folder_b.origin.x.0
+        );
+        assert!(
+            (scope_cy - folder_cy).abs() <= 1.0,
+            "scope and folder crumbs must align vertically (scope_cy={scope_cy}, folder_cy={folder_cy})"
+        );
+
+        // Compact mode dropdown saves >100pt over bulky 230pt 3-segment switcher
+        assert!(
+            mode_b.size.width.0 <= 130.0 && (mode_b.size.height.0 - 30.0).abs() <= 0.5,
+            "compact mode dropdown must be <= 130pt wide and 30pt tall, got {}x{}",
+            mode_b.size.width.0,
+            mode_b.size.height.0
+        );
+
+        // Editorial canvas width & optical H1-vs-Paragraph left/right symmetry:
+        // H1 title and body paragraph must share the exact same left & right text edges
+        // (zero 28pt drag-handle indentation skew, zero 54pt invisible hover-ctrl squeeze)
+        // and exceed the old cramped 680pt cap.
+        let canvas_b = dapp
+            .screen()
+            .layout("id:nb-doc-canvas")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        let title_b = dapp
+            .screen()
+            .layout("id:nb-doc-title-input")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        let para_b = dapp.screen().layout("id:nb-p-p1").unwrap().unwrap().bounds;
+        assert!(
+            canvas_b.size.width.0 > 700.0,
+            "desktop notebook canvas must fill pane beyond old cramped 680pt cap, got {}",
+            canvas_b.size.width.0
+        );
+        assert!(
+            (title_b.origin.x.0 - para_b.origin.x.0).abs() <= 1.5,
+            "H1 title and paragraph text must align flush on left edge (title_x={}, para_x={})",
+            title_b.origin.x.0,
+            para_b.origin.x.0
+        );
+        let title_r = title_b.origin.x.0 + title_b.size.width.0;
+        let para_r = para_b.origin.x.0 + para_b.size.width.0;
+        assert!(
+            (title_r - para_r).abs() <= 1.5,
+            "H1 title and paragraph text must align flush on right edge without hover-control squeeze (title_r={title_r}, para_r={para_r})"
+        );
+
+        // E2EE pill moved out of topbar into document metadata strip
+        assert!(
+            e2ee_b.origin.y.0 >= topbar_b.origin.y.0 + topbar_b.size.height.0 - 0.5
+                && e2ee_b.origin.y.0 >= meta_b.origin.y.0 - 0.5
+                && e2ee_b.origin.y.0 + e2ee_b.size.height.0
+                    <= meta_b.origin.y.0 + meta_b.size.height.0 + 1.0,
+            "E2EE pill must render inside document metadata strip below topbar (e2ee={e2ee_b:?}, meta={meta_b:?})"
+        );
+
+        // Unlocked note must NOT display confusing open-padlock icon in topbar
+        assert!(
+            dapp.screen().layout("id:nb-ed-lock-btn").unwrap().is_none(),
+            "unlocked note must hide topbar lock button"
+        );
+        dapp.press("id:test-toggle-note-locked")
+            .expect("lock note via state");
+        dapp.wait_for("id:nb-ed-lock-btn")
+            .expect("locked note must surface amber locked pill in topbar");
+
+        // Compact mode dropdown opens popover and switches modes cleanly
+        dapp.press("id:nb-editor-mode-switcher")
+            .expect("open mode dropdown");
+        dapp.wait_for("id:nb-editor-mode-popover")
+            .expect("mode dropdown popover shown");
+        dapp.wait_for("id:nb-mode-rich").expect("rich option shown");
+        dapp.wait_for("id:nb-mode-source")
+            .expect("markdown option shown");
+        dapp.wait_for("id:nb-mode-preview")
+            .expect("preview option shown");
+        dapp.press("id:nb-mode-preview")
+            .expect("switch to preview via dropdown");
+        dapp.wait_for("id:nb-preview-back-edit")
+            .expect("preview mode active");
+
+        // 2. Mobile (320x640 narrow touch): Liquid Glass Read Dock + TOC Sheet + Frameless Edit Bar
+        #[component]
+        fn MobileRedesignFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            store.viewport.set(ViewportProfile {
+                width: 320.0,
+                is_touch: true,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: Default::default(),
+            });
+            let ch_id = store
+                .channels
+                .with_untracked(|cs| cs.first().map(|c| c.id).unwrap_or_else(Uuid::new_v4));
+            let owner_id = store
+                .current_user_id
+                .get_untracked()
+                .unwrap_or_else(Uuid::new_v4);
+            let nid = Uuid::from_u128(0x9901_0002);
+            let now = chrono::Utc::now();
+            let note = DecryptedNotebookNote {
+                id: nid,
+                workspace_id: store.active_workspace_id.get_untracked(),
+                owner_id,
+                scope: "channel".into(),
+                channel_id: Some(ch_id),
+                archived_channel_id: None,
+                folder_id: None,
+                is_pinned: false,
+                is_starred: false,
+                is_locked: false,
+                unlocked_in_session: true,
+                key_epoch: 1,
+                version: 1,
+                trashed_at: None,
+                created_at: now,
+                updated_at: now,
+                member_count: 5,
+                payload: NotePlaintextPayload {
+                    title: "Mobile Plan".into(),
+                    tags: vec![],
+                    blocks: vec![
+                        NoteBlock::Heading {
+                            id: "mh1".into(),
+                            level: 2,
+                            text: "Section One".into(),
+                        },
+                        NoteBlock::Paragraph {
+                            id: "mp1".into(),
+                            text: "Liquid glass capsule body".into(),
+                        },
+                    ],
+                },
+                dek: None,
+            };
+            store.notebook.vault_stage.set(NotebookVaultStage::Unlocked);
+            store.notebook.notes.set(vec![note]);
+            store.notebook.active_note_id.set(Some(nid));
+            store.notebook.mobile_detail_open.set(true);
+            store.notebook.mobile_editing.set(false);
+            store
+                .notebook
+                .editor_mode
+                .set(NotebookEditorMode::RichBlocks);
+
+            view()
+                .relative()
+                .size_full()
+                .child(crate::notebook_view::notebook_mobile_detail_screen(store))
+        }
+
+        let mut mcfg = EngineConfig::new(windowed_root::<MobileRedesignFixture>());
+        mcfg.viewport = Size::new(Points(320.0), Points(640.0));
+        let mut mapp = Headless::start(mcfg).expect("start MobileRedesignFixture");
+
+        mapp.wait_for("id:nb-m-read-glass-dock")
+            .expect("mobile Liquid Glass read dock mounted");
+        let dock_b = mapp
+            .screen()
+            .layout("id:nb-m-read-glass-dock")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        assert!(
+            dock_b.origin.x.0 >= -0.5 && dock_b.origin.x.0 + dock_b.size.width.0 <= 320.5,
+            "Liquid Glass read dock must stay inside 320pt narrow viewport (got {dock_b:?})"
+        );
+        for tid in [
+            "nb-m-dock-toc",
+            "nb-m-dock-star",
+            "nb-m-dock-share",
+            "nb-m-edit-toggle",
+        ] {
+            let b = mapp
+                .screen()
+                .layout(&format!("id:{tid}"))
+                .unwrap()
+                .unwrap_or_else(|| panic!("expected {tid} inside Liquid Glass dock"))
+                .bounds;
+            assert!(
+                b.size.height.0 >= 44.0 - 0.5 && b.size.width.0 >= 44.0 - 0.5,
+                "mobile dock target {tid} must be >= 44x44pt, got {}x{}",
+                b.size.width.0,
+                b.size.height.0
+            );
+        }
+
+        // Open Mobile TOC bottom sheet from Liquid Glass dock
+        mapp.press("id:nb-m-dock-toc").expect("tap dock TOC");
+        mapp.wait_for("id:nb-m-toc-sheet")
+            .expect("mobile TOC bottom sheet opened");
+        mapp.wait_for("id:nb-m-toc-item-0")
+            .expect("heading item rendered in mobile TOC sheet");
+        mapp.press("id:nb-m-toc-item-0")
+            .expect("select heading in mobile TOC");
+        mapp.wait_for_gone("id:nb-m-toc-sheet", std::time::Duration::from_millis(600))
+            .expect("mobile TOC sheet closed after selection");
+
+        // Tap Edit CTA in Liquid Glass dock -> switches to frameless keyboard bar & Done button
+        mapp.press("id:nb-m-edit-toggle")
+            .expect("enter edit mode from Liquid Glass dock");
+        mapp.wait_for("id:nb-m-kbd-bar")
+            .expect("frameless mobile keyboard accessory bar mounted");
+        assert!(
+            mapp.screen()
+                .layout("id:nb-m-read-glass-dock")
+                .unwrap()
+                .is_none(),
+            "Liquid Glass read dock must unmount in Edit Mode"
+        );
+        let kbd_b = mapp
+            .screen()
+            .layout("id:nb-m-kbd-bar")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        assert!(
+            kbd_b.origin.x.0 >= -0.5 && kbd_b.origin.x.0 + kbd_b.size.width.0 <= 320.5,
+            "frameless keyboard bar must fit inside 320pt narrow viewport (got {kbd_b:?})"
+        );
+        mapp.press("id:nb-m-edit-toggle")
+            .expect("exit edit mode via Done pill");
+        mapp.wait_for("id:nb-m-read-glass-dock")
+            .expect("Liquid Glass read dock restored after Done");
+    }
+
+    #[test]
+    fn notebook_card_long_title_truncates_without_overlapping_timestamp_desktop_and_mobile() {
+        use crate::notebook_state::DecryptedNotebookNote;
+        use oarchat_core::{NoteBlock, NotePlaintextPayload};
+        use oarchat_ui::ViewportProfile;
+        use uuid::Uuid;
+
+        let nid = Uuid::from_u128(0x9902_0001);
+
+        // 1. Desktop (1280x800): verify card title never overlaps timestamp or overflows card border.
+        #[component]
+        fn DesktopLongTitleCardFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("desktop_light"));
+            store.viewport.set(ViewportProfile {
+                width: 1280.0,
+                is_touch: false,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: Default::default(),
+            });
+            let nid = Uuid::from_u128(0x9902_0001);
+            let ch_id = store
+                .channels
+                .with_untracked(|cs| cs.first().map(|c| c.id).unwrap_or_else(Uuid::new_v4));
+            let owner_id = store
+                .current_user_id
+                .get_untracked()
+                .unwrap_or_else(Uuid::new_v4);
+            let now = chrono::Utc::now();
+            store.notebook.vault_stage.set(NotebookVaultStage::Unlocked);
+            store.notebook.notes.set(vec![DecryptedNotebookNote {
+                id: nid,
+                workspace_id: store.active_workspace_id.get_untracked(),
+                owner_id,
+                scope: "channel".into(),
+                channel_id: Some(ch_id),
+                archived_channel_id: None,
+                folder_id: None,
+                is_pinned: false,
+                is_starred: true,
+                is_locked: false,
+                unlocked_in_session: true,
+                key_epoch: 1,
+                version: 1,
+                trashed_at: None,
+                created_at: now,
+                updated_at: now,
+                member_count: 3,
+                payload: NotePlaintextPayload {
+                    title: "LongNotebookTitleWithoutSpacesABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789OverflowCheck".into(),
+                    tags: vec![],
+                    blocks: vec![NoteBlock::Paragraph {
+                        id: "p1".into(),
+                        text: "Preview snippet line that should also truncate cleanly within the card".into(),
+                    }],
+                },
+                dek: None,
+            }]);
+            store.notebook.active_note_id.set(Some(nid));
+            view()
+                .relative()
+                .size_full()
+                .child(crate::notebook_view::notebook_pane_view(store))
+        }
+
+        let mut dcfg = EngineConfig::new(windowed_root::<DesktopLongTitleCardFixture>());
+        dcfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut dapp = Headless::start(dcfg).expect("start DesktopLongTitleCardFixture");
+        let card_sel = format!("id:nb-card-{nid}");
+        let title_sel = format!("id:nb-card-title-{nid}");
+        let time_sel = format!("id:nb-card-time-{nid}");
+        dapp.wait_for(&title_sel).expect("desktop card title mounted");
+        let card_b = dapp.screen().layout(&card_sel).unwrap().unwrap().bounds;
+        let title_b = dapp.screen().layout(&title_sel).unwrap().unwrap().bounds;
+        let time_b = dapp.screen().layout(&time_sel).unwrap().unwrap().bounds;
+        let card_right = card_b.origin.x.0 + card_b.size.width.0;
+        let title_right = title_b.origin.x.0 + title_b.size.width.0;
+        let time_right = time_b.origin.x.0 + time_b.size.width.0;
+        assert!(
+            title_b.size.width.0 > 40.0 && time_b.size.width.0 > 20.0,
+            "desktop title/time must remain visible (title={title_b:?}, time={time_b:?})"
+        );
+        assert!(
+            title_right <= time_b.origin.x.0 - 4.0,
+            "desktop card title must truncate before timestamp without overlap (title_right={title_right}, time_left={})",
+            time_b.origin.x.0
+        );
+        assert!(
+            title_right <= card_right && time_right <= card_right,
+            "desktop card title and time must stay within card right edge ({card_right}, title_right={title_right}, time_right={time_right})"
+        );
+
+        // 2. Narrow Mobile (320x640, 130% text scale): verify card title never overlaps timestamp or overflows.
+        #[component]
+        fn MobileLongTitleCardFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("desktop_light"));
+            store.viewport.set(ViewportProfile {
+                width: 320.0,
+                is_touch: true,
+                text_scale: 1.3,
+                reduce_motion: true,
+                chrome: Default::default(),
+            });
+            let nid = Uuid::from_u128(0x9902_0001);
+            let ch_id = store
+                .channels
+                .with_untracked(|cs| cs.first().map(|c| c.id).unwrap_or_else(Uuid::new_v4));
+            let owner_id = store
+                .current_user_id
+                .get_untracked()
+                .unwrap_or_else(Uuid::new_v4);
+            let now = chrono::Utc::now();
+            store.notebook.vault_stage.set(NotebookVaultStage::Unlocked);
+            store.notebook.notes.set(vec![DecryptedNotebookNote {
+                id: nid,
+                workspace_id: store.active_workspace_id.get_untracked(),
+                owner_id,
+                scope: "channel".into(),
+                channel_id: Some(ch_id),
+                archived_channel_id: None,
+                folder_id: None,
+                is_pinned: false,
+                is_starred: true,
+                is_locked: false,
+                unlocked_in_session: true,
+                key_epoch: 1,
+                version: 1,
+                trashed_at: None,
+                created_at: now,
+                updated_at: now,
+                member_count: 3,
+                payload: NotePlaintextPayload {
+                    title: "LongNotebookTitleWithoutSpacesABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789OverflowCheck".into(),
+                    tags: vec![],
+                    blocks: vec![NoteBlock::Paragraph {
+                        id: "p1".into(),
+                        text: "Preview snippet line that should also truncate cleanly within the card".into(),
+                    }],
+                },
+                dek: None,
+            }]);
+            store.notebook.mobile_detail_open.set(false);
+            view()
+                .relative()
+                .size_full()
+                .child(crate::notebook_view::notebook_pane_view(store))
+        }
+
+        let mut mcfg = EngineConfig::new(windowed_root::<MobileLongTitleCardFixture>());
+        mcfg.viewport = Size::new(Points(320.0), Points(640.0));
+        let mut mapp = Headless::start(mcfg).expect("start MobileLongTitleCardFixture");
+        mapp.wait_for(&title_sel).expect("mobile card title mounted");
+        let m_card_b = mapp.screen().layout(&card_sel).unwrap().unwrap().bounds;
+        let m_title_b = mapp.screen().layout(&title_sel).unwrap().unwrap().bounds;
+        let m_time_b = mapp.screen().layout(&time_sel).unwrap().unwrap().bounds;
+        let m_card_right = m_card_b.origin.x.0 + m_card_b.size.width.0;
+        let m_title_right = m_title_b.origin.x.0 + m_title_b.size.width.0;
+        let m_time_right = m_time_b.origin.x.0 + m_time_b.size.width.0;
+        assert!(
+            m_title_b.size.width.0 > 40.0 && m_time_b.size.width.0 > 20.0,
+            "mobile title/time must remain visible (title={m_title_b:?}, time={m_time_b:?})"
+        );
+        assert!(
+            m_title_right <= m_time_b.origin.x.0 - 4.0,
+            "mobile card title must truncate before timestamp without overlap (title_right={m_title_right}, time_left={})",
+            m_time_b.origin.x.0
+        );
+        assert!(
+            m_title_right <= m_card_right && m_time_right <= m_card_right && m_card_right <= 320.5,
+            "mobile card title and time must stay within card right edge and 320pt viewport (card_right={m_card_right}, title_right={m_title_right}, time_right={m_time_right})"
+        );
+    }
+
+    #[test]
+    fn notebook_folder_module_polish_desktop_popover_and_mobile_chip_and_see_all() {
+        use crate::notebook_state::{DecryptedNotebookFolder, DecryptedNotebookNote};
+        use oarchat_core::{
+            FolderPlaintextPayload, NoteBlock, NotePlaintextPayload, NotebookFolderColor,
+        };
+        use oarchat_ui::ViewportProfile;
+        use uuid::Uuid;
+
+        let f_child = Uuid::from_u128(0x9903_0002);
+
+        // 1. Mobile (320x640): compact <= 28pt visible folder pill inside >= 44pt touch hit-box,
+        // staying strictly inside 320pt width even for deeply nested long folder path.
+        #[component]
+        fn MobileFolderChipFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("desktop_light"));
+            store.viewport.set(ViewportProfile {
+                width: 320.0,
+                is_touch: true,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: Default::default(),
+            });
+            let f_root = Uuid::from_u128(0x9903_0001);
+            let f_child = Uuid::from_u128(0x9903_0002);
+            let ws_id = store.active_workspace_id.get_untracked();
+            let owner_id = store
+                .current_user_id
+                .get_untracked()
+                .unwrap_or_else(Uuid::new_v4);
+            let now = chrono::Utc::now();
+            let mk_f = |id: Uuid,
+                        parent: Option<Uuid>,
+                        name: &str,
+                        color: NotebookFolderColor,
+                        order: i32| DecryptedNotebookFolder {
+                id,
+                workspace_id: ws_id,
+                owner_id,
+                parent_folder_id: parent,
+                sort_order: order,
+                version: 1,
+                created_at: now,
+                updated_at: now,
+                payload: FolderPlaintextPayload {
+                    name: name.into(),
+                    color,
+                },
+            };
+            let nid = Uuid::from_u128(0x9903_0100);
+            store.notebook.folders.set(vec![
+                mk_f(f_root, None, "ProductSpecs", NotebookFolderColor::Tide, 0),
+                mk_f(
+                    f_child,
+                    Some(f_root),
+                    "VeryLongNestedChildFolderNameABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+                    NotebookFolderColor::Emerald,
+                    0,
+                ),
+                mk_f(
+                    Uuid::from_u128(0x9903_0003),
+                    None,
+                    "Meetings",
+                    NotebookFolderColor::Amber,
+                    1,
+                ),
+                mk_f(
+                    Uuid::from_u128(0x9903_0004),
+                    None,
+                    "Design",
+                    NotebookFolderColor::Violet,
+                    2,
+                ),
+                mk_f(
+                    Uuid::from_u128(0x9903_0005),
+                    None,
+                    "Archive",
+                    NotebookFolderColor::Terracotta,
+                    3,
+                ),
+            ]);
+            store.notebook.notes.set(vec![DecryptedNotebookNote {
+                id: nid,
+                workspace_id: ws_id,
+                owner_id,
+                scope: "private".into(),
+                channel_id: None,
+                archived_channel_id: None,
+                folder_id: Some(f_child),
+                is_pinned: false,
+                is_starred: false,
+                is_locked: false,
+                unlocked_in_session: true,
+                key_epoch: 1,
+                version: 1,
+                trashed_at: None,
+                created_at: now,
+                updated_at: now,
+                member_count: 1,
+                payload: NotePlaintextPayload {
+                    title: "Folder Polish Note".into(),
+                    tags: vec![],
+                    blocks: vec![NoteBlock::Paragraph {
+                        id: "fp1".into(),
+                        text: "Body text".into(),
+                    }],
+                },
+                dek: None,
+            }]);
+            store.notebook.vault_stage.set(NotebookVaultStage::Unlocked);
+            store.notebook.active_note_id.set(Some(nid));
+            store.notebook.mobile_detail_open.set(true);
+            view()
+                .relative()
+                .size_full()
+                .child(crate::notebook_view::notebook_pane_view(store))
+        }
+
+        let mut mcfg = EngineConfig::new(windowed_root::<MobileFolderChipFixture>());
+        mcfg.viewport = Size::new(Points(320.0), Points(640.0));
+        let mut mapp = Headless::start(mcfg).expect("start MobileFolderChipFixture");
+        mapp.wait_for("id:nb-doc-folder-chip-pill")
+            .expect("mobile folder chip pill mounted");
+        let hit_b = mapp
+            .screen()
+            .layout("id:nb-doc-folder-chip")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        let pill_b = mapp
+            .screen()
+            .layout("id:nb-doc-folder-chip-pill")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        assert!(
+            hit_b.size.height.0 >= 44.0 - 0.5,
+            "mobile folder chip outer touch hit-box must be >= 44pt, got {}",
+            hit_b.size.height.0
+        );
+        assert!(
+            pill_b.size.height.0 <= 28.0 + 0.5,
+            "mobile folder chip visible pill must stay compact (<= 28pt), got {}",
+            pill_b.size.height.0
+        );
+        assert!(
+            pill_b.origin.x.0 + pill_b.size.width.0 <= 320.5,
+            "mobile folder chip pill must stay inside 320pt narrow viewport (got {pill_b:?})"
+        );
+
+        // Navigate back to mobile home list -> verify `nb-m-folders-see-all` appears for 4+ root folders
+        mapp.press("id:rail-mobile-back")
+            .expect("back to mobile notebook home");
+        mapp.wait_for("id:nb-m-folders-see-all")
+            .expect("see-all footer row rendered when > 3 root folders exist");
+        mapp.press("id:nb-m-folders-see-all")
+            .expect("open All Folders screen from see-all footer");
+        mapp.wait_for("id:nb-m-folders-screen")
+            .expect("All Folders screen opened");
+
+        // 2. Desktop (1280x800): verify folder popover mounts reactively & truncates long nested folder name cleanly.
+        #[component]
+        fn DesktopFolderPopoverFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("desktop_light"));
+            store.viewport.set(ViewportProfile {
+                width: 1280.0,
+                is_touch: false,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: Default::default(),
+            });
+            let f_root = Uuid::from_u128(0x9903_0001);
+            let f_child = Uuid::from_u128(0x9903_0002);
+            let nid = Uuid::from_u128(0x9903_0100);
+            let ws_id = store.active_workspace_id.get_untracked();
+            let owner_id = store
+                .current_user_id
+                .get_untracked()
+                .unwrap_or_else(Uuid::new_v4);
+            let now = chrono::Utc::now();
+            let mk_f = |id: Uuid,
+                        parent: Option<Uuid>,
+                        name: &str,
+                        color: NotebookFolderColor| DecryptedNotebookFolder {
+                id,
+                workspace_id: ws_id,
+                owner_id,
+                parent_folder_id: parent,
+                sort_order: 0,
+                version: 1,
+                created_at: now,
+                updated_at: now,
+                payload: FolderPlaintextPayload {
+                    name: name.into(),
+                    color,
+                },
+            };
+            store.notebook.folders.set(vec![
+                mk_f(f_root, None, "ProductSpecs", NotebookFolderColor::Tide),
+                mk_f(
+                    f_child,
+                    Some(f_root),
+                    "VeryLongNestedChildFolderNameABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+                    NotebookFolderColor::Emerald,
+                ),
+            ]);
+            store.notebook.notes.set(vec![DecryptedNotebookNote {
+                id: nid,
+                workspace_id: ws_id,
+                owner_id,
+                scope: "private".into(),
+                channel_id: None,
+                archived_channel_id: None,
+                folder_id: Some(f_child),
+                is_pinned: false,
+                is_starred: false,
+                is_locked: false,
+                unlocked_in_session: true,
+                key_epoch: 1,
+                version: 1,
+                trashed_at: None,
+                created_at: now,
+                updated_at: now,
+                member_count: 1,
+                payload: NotePlaintextPayload {
+                    title: "Folder Polish Note".into(),
+                    tags: vec![],
+                    blocks: vec![NoteBlock::Paragraph {
+                        id: "fp1".into(),
+                        text: "Body text".into(),
+                    }],
+                },
+                dek: None,
+            }]);
+            store.notebook.vault_stage.set(NotebookVaultStage::Unlocked);
+            store.notebook.active_note_id.set(Some(nid));
+            view()
+                .relative()
+                .size_full()
+                .child(crate::notebook_view::notebook_pane_view(store))
+        }
+
+        let mut dcfg = EngineConfig::new(windowed_root::<DesktopFolderPopoverFixture>());
+        dcfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut dapp = Headless::start(dcfg).expect("start DesktopFolderPopoverFixture");
+        dapp.wait_for("id:nb-ed-folder-crumb")
+            .expect("desktop folder crumb mounted");
+        dapp.press("id:nb-ed-folder-crumb")
+            .expect("open desktop folder picker popover");
+        dapp.wait_for("id:nb-ed-folder-popover")
+            .expect("desktop folder popover mounted");
+        let pop_b = dapp
+            .screen()
+            .layout("id:nb-ed-folder-popover")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        let child_row_b = dapp
+            .screen()
+            .layout(&format!("id:nb-fp-folder-{f_child}"))
+            .unwrap()
+            .unwrap()
+            .bounds;
+        assert!(
+            child_row_b.origin.x.0 + child_row_b.size.width.0
+                <= pop_b.origin.x.0 + pop_b.size.width.0 + 0.5,
+            "nested long folder row must stay within desktop popover card (row={child_row_b:?}, pop={pop_b:?})"
+        );
     }
 }

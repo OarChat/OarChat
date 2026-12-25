@@ -1,11 +1,26 @@
 //! Pure Rust NSH Native Module (`oarchat-nshm`) consolidating platform glue.
 
+pub mod apns;
 pub mod auth_session;
+pub mod fcm;
 pub mod media_picker;
 pub mod notebook_context_menu;
 pub mod notebook_vault_key;
 pub mod share;
+pub mod video_poster;
+pub use apns::{
+    ApnsDeviceRegistration, current_ios_apns_registration,
+    detect_apns_environment_from_mobileprovision, encode_apns_token_hex,
+    install_ios_push_handlers, is_ios_ws_connected, next_apns_registration,
+    record_apns_registration, set_ios_ws_connected, start_ios_apns_registration,
+};
 pub use auth_session::{NativeAuthSessionResult, start_in_app_auth_session};
+pub use fcm::{
+    FcmDeviceRegistration, PushDeepLinkTarget, current_android_fcm_registration,
+    enqueue_push_deep_link, install_android_push_handlers, next_fcm_registration,
+    next_push_deep_link, parse_push_deep_link_extras, record_fcm_registration,
+    start_android_fcm_registration,
+};
 pub use media_picker::{NativePickedMedia, pick_native_media};
 pub use notebook_context_menu::{
     NativeTextSelection, install_notebook_context_menu_bridge,
@@ -20,6 +35,10 @@ pub use share::{
     AndroidApkInstallOutcome, NativeShareResult, copy_image_bytes_to_clipboard,
     copy_local_image_to_clipboard, export_document_to_user, launch_android_apk_installer,
     save_media_to_photos, share_local_file, validate_android_apk_path,
+};
+pub use video_poster::{
+    ExtractedVideoPoster, extract_video_poster_from_bytes, extract_video_poster_from_path,
+    extract_video_poster_from_url,
 };
 
 use oarchat_core::{
@@ -75,13 +94,6 @@ def_backends! {
     GStreamerOrLibmpv => "GStreamer / libmpv";
     ExoPlayerNative => "ExoPlayer (Native)";
     Html5VideoElement => "HTML5 Video";
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ApnsDeviceRegistration {
-    pub platform: &'static str,
-    pub device_token_hex: String,
-    pub sandbox: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1967,6 +1979,112 @@ pub fn dispatch_native_notification_with_status<F>(
     });
 }
 
+#[cfg(target_os = "macos")]
+const MACOS_NOTIFICATION_SETTINGS_URLS: [&str; 2] = [
+    "x-apple.systempreferences:com.apple.Notifications-Settings.extension",
+    "x-apple.systempreferences:com.apple.preference.notifications",
+];
+
+#[cfg(target_os = "macos")]
+fn open_macos_system_url(url_str: &str) -> bool {
+    use objc2::{
+        msg_send,
+        rc::Retained,
+        runtime::{AnyClass, AnyObject, Bool},
+    };
+    use std::ffi::CString;
+
+    let Ok(c_url) = CString::new(url_str) else {
+        return false;
+    };
+    unsafe {
+        let (Some(ns_str_cls), Some(ns_url_cls), Some(ws_cls)) = (
+            AnyClass::get(c"NSString"),
+            AnyClass::get(c"NSURL"),
+            AnyClass::get(c"NSWorkspace"),
+        ) else {
+            return false;
+        };
+        let ns_str: Option<Retained<AnyObject>> =
+            msg_send![ns_str_cls, stringWithUTF8String: c_url.as_ptr()];
+        let Some(ns_str) = ns_str else {
+            return false;
+        };
+        let ns_url: Option<Retained<AnyObject>> =
+            msg_send![ns_url_cls, URLWithString: &*ns_str];
+        let Some(ns_url) = ns_url else {
+            return false;
+        };
+        let workspace: Option<Retained<AnyObject>> = msg_send![ws_cls, sharedWorkspace];
+        let Some(workspace) = workspace else {
+            return false;
+        };
+        let opened: Bool = msg_send![&*workspace, openURL: &*ns_url];
+        opened.as_bool()
+    }
+}
+
+/// Opens the OS-native notification settings page on desktop platforms where
+/// `nsh_core::prelude::open_app_settings()` is unavailable (`macOS`, `Windows`,
+/// `Linux`). Returns `true` if a system settings target was launched.
+pub fn open_system_notification_settings() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        dispatch2::DispatchQueue::main().exec_async(|| {
+            for url in MACOS_NOTIFICATION_SETTINGS_URLS {
+                if open_macos_system_url(url) {
+                    break;
+                }
+            }
+        });
+        true
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+
+        let verb: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
+        let target: Vec<u16> = OsStr::new("ms-settings:notifications")
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        let res = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+            )
+        };
+        (res as isize) > 32
+    }
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    {
+        for (cmd, args) in [
+            ("gnome-control-center", &["notifications"][..]),
+            ("kcmshell6", &["kcm_notifications"][..]),
+            ("kcmshell5", &["kcm_notifications"][..]),
+        ] {
+            if std::process::Command::new(cmd).args(args).spawn().is_ok() {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "windows",
+        all(target_os = "linux", not(target_env = "ohos"))
+    )))]
+    {
+        false
+    }
+}
+
 /// Applies the platform-native desktop status-bar / system-tray icon, live title runs,
 /// tooltip, and menu across macOS, Windows, and Linux.
 ///
@@ -2536,5 +2654,33 @@ mod tests {
         assert_eq!(dnd_runs.len(), 1);
         assert_eq!(dnd_runs[0].text, " \u{263E}");
         assert!(dnd_runs[0].color.is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_notification_settings_urls_parse_as_valid_nsurl() {
+        use objc2::{
+            msg_send,
+            rc::Retained,
+            runtime::{AnyClass, AnyObject},
+        };
+        use std::ffi::CString;
+
+        for raw in MACOS_NOTIFICATION_SETTINGS_URLS {
+            let c_url = CString::new(raw).expect("valid cstr");
+            unsafe {
+                let ns_str_cls = AnyClass::get(c"NSString").expect("NSString");
+                let ns_url_cls = AnyClass::get(c"NSURL").expect("NSURL");
+                let ns_str: Option<Retained<AnyObject>> =
+                    msg_send![ns_str_cls, stringWithUTF8String: c_url.as_ptr()];
+                let ns_str = ns_str.expect("NSString from URL");
+                let ns_url: Option<Retained<AnyObject>> =
+                    msg_send![ns_url_cls, URLWithString: &*ns_str];
+                assert!(
+                    ns_url.is_some(),
+                    "macOS notification settings URL must parse as NSURL: {raw}"
+                );
+            }
+        }
     }
 }

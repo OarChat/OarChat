@@ -6,7 +6,8 @@
 
 use crate::mentions_view::{
     copy_clip, format_relative_day, format_triage_channel_label, render_sender_avatar,
-    resolve_sender_display, triage_loading_skeleton_with_id, triage_message_preview,
+    render_triage_attachment_chip, resolve_sender_display, triage_loading_skeleton_with_id,
+    triage_message_preview,
 };
 use crate::message_stream::{format_edited_tooltip, render_compact_edited_tag};
 use crate::state::{ActiveOverlay as Ov, ChatMessageItem, ClientStore, RailView as RV};
@@ -17,9 +18,10 @@ use nsh_core::prelude::*;
 use oarchat_theme::{TideRadius as R, TideTypography as T};
 use oarchat_ui::{
     BottomSheetSpec, ContextMenuGroup, ContextMenuRow, ContextMenuSpec, K_MOBILE_TOP_BAR_HEIGHT,
-    PopoverAnimGuard, SheetRow, TideAdaptivePalette as P, TideIcon as I,
-    oarchat_bottom_sheet_overlay, oarchat_context_menu_card, oarchat_tooltip, tide_icon, ui_col,
-    ui_divider, ui_pressable, ui_row, ui_txt,
+    K_VERTICAL_FEED_FADE_PT, OarChatScrollExt, PopoverAnimGuard, SheetRow,
+    TideAdaptivePalette as P, TideIcon as I, oarchat_bottom_sheet_overlay,
+    oarchat_context_menu_card, oarchat_tooltip, tide_icon, ui_col, ui_divider, ui_pressable,
+    ui_row, ui_txt, vertical_feed_fade,
 };
 use std::sync::Arc;
 use uuid::Uuid;
@@ -243,7 +245,8 @@ fn render_later_item_content(
 
     let body_sz: f32 = if compact { 13.0 } else { 12.0 };
     let body_lh: f32 = body_sz * 1.55;
-    let mut center_col = ui_col(3.0).flex_1().min_w(px(0.0)).child(hdr_row);
+    let att_chip = render_triage_attachment_chip(store, msg, "later-att-chip");
+    let mut center_col = ui_col(4.0).flex_1().min_w(px(0.0)).child(hdr_row);
     if !preview.is_empty() {
         center_col = center_col.child(
             view()
@@ -252,6 +255,9 @@ fn render_later_item_content(
                 .overflow_hidden()
                 .child(tc(preview, body_sz, P::ink2()).line_height(px(body_lh))),
         );
+    }
+    if let Some(chip) = att_chip {
+        center_col = center_col.child(chip);
     }
 
     view()
@@ -608,6 +614,7 @@ pub fn later_pane_view(store: ClientStore) -> View {
                 return scroll()
                     .size_full()
                     .bounces(false)
+                    .oarchat_vertical_scroll(true)
                     .child(triage_loading_skeleton_with_id(
                         compact,
                         "later-loading-skeleton",
@@ -630,8 +637,11 @@ pub fn later_pane_view(store: ClientStore) -> View {
                     stack = stack.child(render_mobile_later_card(store, item.clone(), now));
                 }
                 return scroll()
+                    .key("later-mobile-scroll")
                     .size_full()
                     .bounces(false)
+                    .oarchat_vertical_scroll(true)
+                    .fading_edge_length(|| vertical_feed_fade(K_VERTICAL_FEED_FADE_PT))
                     .child(stack)
                     .into_element();
             }
@@ -653,6 +663,8 @@ pub fn later_pane_view(store: ClientStore) -> View {
                 .key_at(move |i| items_k.get(i).map_or_else(Uuid::nil, |m| m.id))
                 .estimated_item_size(px(66.0))
                 .bounces(false)
+                .oarchat_vertical_scroll(true)
+                .fading_edge_length(|| vertical_feed_fade(K_VERTICAL_FEED_FADE_PT))
                 .size_full();
                 view()
                     .test_id("later-desktop-list")
@@ -678,8 +690,11 @@ pub fn later_pane_view(store: ClientStore) -> View {
                     ));
                 }
                 scroll()
+                    .key("later-desktop-scroll")
                     .size_full()
                     .bounces(false)
+                    .oarchat_vertical_scroll(true)
+                    .fading_edge_length(|| vertical_feed_fade(K_VERTICAL_FEED_FADE_PT))
                     .child(stack)
                     .into_element()
             }

@@ -20,10 +20,10 @@ use nsh_core::prelude::*;
 use oarchat_markdown::{InlineNode, MarkdownBlock, inline_nodes_to_plain_text};
 use oarchat_theme::{OpsToastTone, TideRadius as R, TideTypography as T};
 use oarchat_ui::{
-    OarChatButtonVariant as BVar, OarChatDialogIconTone, TideAdaptivePalette as P, TideIcon as I,
-    ViewportProfile, oarchat_action_button, oarchat_brand_mark, oarchat_button,
-    oarchat_rich_dialog_reactive, oarchat_switch, oarchat_tooltip, tide_icon, ui_col, ui_divider,
-    ui_pressable, ui_row, ui_txt,
+    OarChatButtonVariant as BVar, OarChatDialogIconTone, OarChatScrollExt,
+    TideAdaptivePalette as P, TideIcon as I, ViewportProfile, oarchat_action_button,
+    oarchat_brand_mark, oarchat_button, oarchat_rich_dialog_reactive, oarchat_switch,
+    oarchat_tooltip, tide_icon, ui_col, ui_divider, ui_pressable, ui_row, ui_txt,
 };
 
 pub const GITHUB_REPO: &str = "OarChat/OarChat";
@@ -5311,6 +5311,7 @@ fn render_release_notes_box(
                 .w_full()
                 .max_h(px(if compact { 220.0 } else { 252.0 }))
                 .bounces(false)
+                .oarchat_vertical_scroll(false)
                 .child(view().w_full().px(px(16.0)).py(px(14.0)).child(inner)),
         )
 }

@@ -4,6 +4,7 @@ use crate::color::TideAdaptivePalette as P;
 use crate::controls::{ui_col, ui_pressable, ui_row, ui_txt};
 use crate::icons::{TideIcon, tide_icon};
 use crate::motion::{enter_modal_sheet, enter_popover, fade_backdrop};
+use crate::scroll::OarChatScrollExt;
 use crate::viewport_profile::{FoldGeometry, ViewportProfile};
 use nsh_core::ScrollbarSetting;
 use nsh_core::geometry::relative;
@@ -127,6 +128,8 @@ impl SheetQuickTile {
 pub struct SheetRow {
     pub id: String,
     pub icon: Option<TideIcon>,
+    pub icon_color: Option<AdaptiveColor>,
+    pub indent_px: f32,
     pub badge_tone: Option<SheetBadgeTone>,
     pub label: String,
     pub subtitle: Option<String>,
@@ -148,6 +151,8 @@ impl SheetRow {
         Self {
             id: id.into(),
             icon: Some(icon),
+            icon_color: None,
+            indent_px: 0.0,
             badge_tone: None,
             label: label.into(),
             subtitle: None,
@@ -210,6 +215,16 @@ impl SheetRow {
 
     pub fn with_badge_tone(mut self, tone: SheetBadgeTone) -> Self {
         self.badge_tone = Some(tone);
+        self
+    }
+
+    pub fn with_icon_color(mut self, color: AdaptiveColor) -> Self {
+        self.icon_color = Some(color);
+        self
+    }
+
+    pub fn with_indent(mut self, indent_px: f32) -> Self {
+        self.indent_px = indent_px.max(0.0);
         self
     }
 }
@@ -535,7 +550,12 @@ pub fn oarchat_sheet_row_view(row: SheetRow, tone: SheetSurfaceTone, p: Viewport
         );
     }
 
-    let mut left = ui_row(12.0).flex_1().min_w(px(0.0));
+    let effective_ic_fg = if row.disabled || row.danger {
+        ic_fg
+    } else {
+        row.icon_color.unwrap_or(ic_fg)
+    };
+    let mut left = ui_row(12.0).flex_1().min_w(px(0.0)).overflow_hidden();
     if let Some(ic) = row.icon {
         let badge = view()
             .flex_shrink_0()
@@ -545,7 +565,7 @@ pub fn oarchat_sheet_row_view(row: SheetRow, tone: SheetSurfaceTone, p: Viewport
             .bg(ic_bg)
             .items_center()
             .justify_center()
-            .child(tide_icon(ic, 15.5, ic_fg));
+            .child(tide_icon(ic, 15.5, effective_ic_fg));
         left = left.child(badge);
     }
     left = left.child(text_col);
@@ -570,7 +590,8 @@ pub fn oarchat_sheet_row_view(row: SheetRow, tone: SheetSurfaceTone, p: Viewport
     btn = btn
         .w_full()
         .min_h(px(48.0))
-        .px(px(14.0))
+        .pl(px(14.0 + row.indent_px))
+        .pr(px(14.0))
         .py(px(if has_icon { 9.0 } else { 11.0 }))
         .bg(base_bg)
         .flex_row()
@@ -873,7 +894,7 @@ pub fn oarchat_bottom_sheet_panel(
     for group in spec.groups {
         let mut gcol = ui_col(0.0).w_full();
         for (idx, row) in group.into_iter().enumerate() {
-            let inset_left = if row.icon.is_some() { 56.0 } else { 14.0 };
+            let inset_left = if row.icon.is_some() { 56.0 } else { 14.0 } + row.indent_px;
             if idx > 0 {
                 gcol = gcol.child(oarchat_sheet_inset_divider(tone, inset_left));
             }
@@ -901,6 +922,7 @@ pub fn oarchat_bottom_sheet_panel(
         .flex_shrink(1.0)
         .min_h(px(0.0))
         .bounces(false)
+        .oarchat_vertical_scroll(false)
         .keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)
         .scrollbar(ScrollbarSetting::Hidden)
         .child(sections);
@@ -1041,6 +1063,8 @@ pub struct ContextMenuQuickBtn {
 pub struct ContextMenuRow {
     pub id: String,
     pub icon: Option<TideIcon>,
+    pub icon_color: Option<AdaptiveColor>,
+    pub indent_px: f32,
     pub label: String,
     pub shortcut: Option<String>,
     pub trailing: Option<String>,
@@ -1061,6 +1085,8 @@ impl ContextMenuRow {
         Self {
             id: id.into(),
             icon: Some(icon),
+            icon_color: None,
+            indent_px: 0.0,
             label: label.into(),
             shortcut: None,
             trailing: None,
@@ -1117,6 +1143,16 @@ impl ContextMenuRow {
         if disabled {
             self.muted = true;
         }
+        self
+    }
+
+    pub fn with_icon_color(mut self, color: AdaptiveColor) -> Self {
+        self.icon_color = Some(color);
+        self
+    }
+
+    pub fn with_indent(mut self, indent_px: f32) -> Self {
+        self.indent_px = indent_px.max(0.0);
         self
     }
 }
@@ -1659,9 +1695,14 @@ pub fn oarchat_context_menu_card(
                 (P::ink(), P::ink2(), P::transparent(), P::subtle())
             };
 
-            let mut left = ui_row(9.0).flex_1().min_w(px(0.0));
+            let effective_ic_fg = if row.disabled || row.danger {
+                ic_fg
+            } else {
+                row.icon_color.unwrap_or(ic_fg)
+            };
+            let mut left = ui_row(9.0).flex_1().min_w(px(0.0)).overflow_hidden();
             if let Some(ic) = row.icon {
-                left = left.child(tide_icon(ic, 14.5, ic_fg));
+                left = left.child(tide_icon(ic, 14.5, effective_ic_fg));
             }
             left = left.child(
                 ui_txt(
@@ -1674,6 +1715,8 @@ pub fn oarchat_context_menu_card(
                     },
                     fg,
                 )
+                .flex_1()
+                .min_w(px(0.0))
                 .line_height(px(18.0))
                 .truncate(),
             );
@@ -1693,7 +1736,8 @@ pub fn oarchat_context_menu_card(
             btn = btn
                 .w_full()
                 .min_h(px(32.0))
-                .px(px(9.0))
+                .pl(px(9.0 + row.indent_px))
+                .pr(px(9.0))
                 .py(px(5.0))
                 .rounded(px(7.0))
                 .bg(base_bg)
@@ -1707,6 +1751,7 @@ pub fn oarchat_context_menu_card(
                 btn = btn.child(
                     ui_txt(tr, 11.5, FontWeight::NORMAL, sub_fg)
                         .flex_shrink_0()
+                        .tabular_nums()
                         .truncate(),
                 );
             }
@@ -1761,6 +1806,7 @@ pub fn oarchat_context_menu_card(
             scroll()
                 .test_id(&scroll_tid)
                 .bounces(false)
+                .oarchat_vertical_scroll(false)
                 .w_full()
                 .flex_shrink(1.0)
                 .min_h(px(0.0))

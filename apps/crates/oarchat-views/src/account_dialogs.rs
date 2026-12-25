@@ -14,7 +14,7 @@ use oarchat_theme::{
 };
 use oarchat_ui::{
     BottomSheetSpec, OarChatButtonVariant as V, OarChatDialogBannerTone as BTone,
-    OarChatDialogIconTone as ITone, SheetBadgeTone, SheetHeader, SheetRow,
+    OarChatDialogIconTone as ITone, OarChatScrollExt, SheetBadgeTone, SheetHeader, SheetRow,
     TideAdaptivePalette as P, TideIcon as I, ViewportProfile, enter_modal_sheet, fade_backdrop,
     oarchat_action_button, oarchat_bottom_sheet_overlay, oarchat_confirm_dialog,
     oarchat_dialog_banner, oarchat_dialog_esc_hint, oarchat_dialog_field, oarchat_rich_dialog,
@@ -835,10 +835,14 @@ pub fn overlay_custom_status(s: ClientStore, p: ViewportProfile) -> View {
         };
         row = row.child(more_btn);
         if scroll_emoji_bar {
-            view()
-                .w_full()
-                .h(px(tile_h))
-                .child(scroll().horizontal().bounces(false).w_full().child(row))
+            view().w_full().h(px(tile_h)).child(
+                scroll()
+                    .horizontal()
+                    .bounces(false)
+                    .oarchat_horizontal_scroll()
+                    .w_full()
+                    .child(row),
+            )
         } else {
             row
         }
@@ -1292,6 +1296,7 @@ pub fn overlay_custom_status(s: ClientStore, p: ViewportProfile) -> View {
                     .flex_shrink(1.0)
                     .min_h(px(0.0))
                     .bounces(false)
+                    .oarchat_vertical_scroll(false)
                     .keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)
                     .child(
                         view()
@@ -1310,6 +1315,7 @@ pub fn overlay_custom_status(s: ClientStore, p: ViewportProfile) -> View {
                 .flex_shrink(1.0)
                 .min_h(px(0.0))
                 .bounces(false)
+                .oarchat_vertical_scroll(false)
                 .keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)
                 .child(body_inner);
             sheet.child(grabber).child(hdr).child(sc_body).child(ft)
@@ -1450,7 +1456,9 @@ pub fn overlay_custom_status(s: ClientStore, p: ViewportProfile) -> View {
 fn pick_custom_avatar_photo(s: ClientStore) {
     let sgen = crate::local_cache::current_session_generation();
     let me_id = s.current_user_id.get_untracked();
-    let pick_fut = pick_images(nsh_core::picker::PickRequest::default());
+    let mut pick_req = nsh_core::picker::PickRequest::default();
+    pick_req.max_dimension = Some(nsh_core::prelude::DevicePixels(2048));
+    let pick_fut = pick_images(pick_req);
     live_api::spawn_app(async move {
         let picked = pick_fut.await;
         let is_still_open = || {
@@ -1464,12 +1472,24 @@ fn pick_custom_avatar_photo(s: ClientStore) {
         let Some(img) = picked.into_iter().next() else {
             return;
         };
+        if img.status == nsh_core::picker::PickedStatus::TooLarge {
+            let lim = crate::billing_view::format_upload_limit_label(
+                crate::state::MAX_AVATAR_SOURCE_BYTES as i64,
+            );
+            s.avatar_picker_error
+                .set(Some(s.tr_args("fileTooLarge", &[("limit", &lim)])));
+            return;
+        }
         if img.status != nsh_core::picker::PickedStatus::Read {
             return;
         }
         let raw = img.data.bytes().to_vec();
-        if raw.len() > 40 * 1024 * 1024 {
-            s.avatar_picker_error.set(Some(s.tr("avatarDecodeFailed")));
+        if raw.len() as u64 > crate::state::MAX_AVATAR_SOURCE_BYTES {
+            let lim = crate::billing_view::format_upload_limit_label(
+                crate::state::MAX_AVATAR_SOURCE_BYTES as i64,
+            );
+            s.avatar_picker_error
+                .set(Some(s.tr_args("fileTooLarge", &[("limit", &lim)])));
             return;
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -2475,6 +2495,11 @@ pub fn overlay_verify_email(s: ClientStore, p: ViewportProfile) -> View {
                 s.verify_code_input,
                 p,
                 move || s.email_verify_busy.get() || s.pending_email_verify_refresh.get(),
+                move || {
+                    if s.email_verify_feedback.with_untracked(Option::is_some) {
+                        s.email_verify_feedback.set(None);
+                    }
+                },
                 on_submit,
             );
             oarchat_dialog_field(
@@ -2638,25 +2663,48 @@ pub fn overlay_forgot_password(s: ClientStore, p: ViewportProfile) -> View {
                             ))
                         },
                     );
-                    let row = ui_row(8.0)
-                        .w_full()
-                        .items_center()
-                        .justify_between()
+                    let fg_col = if is_err {
+                        P::red_text()
+                    } else {
+                        P::green_text()
+                    };
+                    let icon = if is_err {
+                        I::AlertCircle
+                    } else {
+                        I::CheckCircle
+                    };
+                    let lead = view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .items_start()
+                        .gap(px(8.0))
+                        .child(
+                            view()
+                                .flex_shrink_0()
+                                .pt(px(1.5))
+                                .child(tide_icon(icon, 15.0, fg_col)),
+                        )
                         .child(
                             text(msg)
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .text_size(px(T::CAPTION))
                                 .line_height(px(18.0))
-                                .text_color(if is_err { P::red() } else { P::green() }),
-                        )
+                                .text_color(fg_col),
+                        );
+                    let row = ui_row(8.0)
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .child(lead)
                         .child(go_reg);
                     view()
                         .test_id("forgot-reset-feedback")
                         .w_full()
-                        .px(px(12.0))
-                        .py(px(9.0))
-                        .rounded(px(R::MD))
+                        .px(px(11.0))
+                        .py(px(8.0))
+                        .rounded(px(R::SM))
                         .bg(if is_err {
                             P::red_soft()
                         } else {
@@ -2735,7 +2783,15 @@ pub fn overlay_forgot_password(s: ClientStore, p: ViewportProfile) -> View {
             .text_size(px(bsz))
             .text_color(P::ink())
             .disabled(move || s.forgot_reset_busy.get() || s.forgot_reset_sending.get())
-            .on_change(move |v: &str| s.password_new_input.set(v.to_string()))
+            .on_change(move |v: &str| {
+                s.password_new_input.set(v.to_string());
+                if s.forgot_reset_feedback.with_untracked(Option::is_some) {
+                    batch(|| {
+                        s.forgot_reset_feedback.set(None);
+                        s.forgot_reset_go_register.set(false);
+                    });
+                }
+            })
             .on_submit(move |_: &str| on_submit_reset());
         let new_shell = ui_row(8.0)
             .w_full()
@@ -2788,7 +2844,15 @@ pub fn overlay_forgot_password(s: ClientStore, p: ViewportProfile) -> View {
             .text_size(px(bsz))
             .text_color(P::ink())
             .disabled(move || s.forgot_reset_busy.get() || s.forgot_reset_sending.get())
-            .on_change(move |v: &str| s.forgot_reset_confirm_pw.set(v.to_string()))
+            .on_change(move |v: &str| {
+                s.forgot_reset_confirm_pw.set(v.to_string());
+                if s.forgot_reset_feedback.with_untracked(Option::is_some) {
+                    batch(|| {
+                        s.forgot_reset_feedback.set(None);
+                        s.forgot_reset_go_register.set(false);
+                    });
+                }
+            })
             .on_submit(move |_: &str| on_submit_reset());
         let cfm_shell = ui_row(8.0)
             .w_full()
@@ -3074,6 +3138,14 @@ pub fn overlay_forgot_password(s: ClientStore, p: ViewportProfile) -> View {
                 s.auth_reset_token,
                 p,
                 move || s.forgot_reset_busy.get() || s.forgot_reset_sending.get(),
+                move || {
+                    if s.forgot_reset_feedback.with_untracked(Option::is_some) {
+                        batch(|| {
+                            s.forgot_reset_feedback.set(None);
+                            s.forgot_reset_go_register.set(false);
+                        });
+                    }
+                },
                 on_submit_reset,
             );
             let otp_field = oarchat_dialog_field(

@@ -471,6 +471,7 @@ struct TestNode {
     pub base_url: String,
     pub ws_base_url: String,
     pub pool: sqlx::PgPool,
+    pub state: AppState,
     shutdown_tx: watch::Sender<bool>,
     server_task: JoinHandle<()>,
     _files_dir: TempDir,
@@ -508,7 +509,7 @@ impl TestNode {
             OAuthConfig::default(),
             shutdown_rx,
         );
-        let router = api::router(state);
+        let router = api::router(state.clone());
         let server_task = tokio::spawn(async move {
             let _ = axum::serve(
                 listener,
@@ -522,6 +523,7 @@ impl TestNode {
             base_url,
             ws_base_url,
             pool: db.pool.clone(),
+            state,
             shutdown_tx,
             server_task,
             _files_dir: files_dir,
@@ -2241,4 +2243,841 @@ async fn comm_13_legacy_draft_put_preserves_mentions_while_explicit_empty_clears
         .find(|d| d["channel_id"] == ch.to_string())
         .expect("cleared draft must still be returned");
     assert_eq!(cleared_draft["mentions"], json!([]));
+}
+
+#[tokio::test]
+async fn comm_14_video_thumbnail_upload_auth_serving_and_metadata_enrichment() {
+    let cluster = TestCluster::single_node().await;
+    let node = cluster.node(0);
+    let alice = TestActor::register(node, "alice-vid@test.local", "password123", "Alice").await;
+    let bob = TestActor::register(node, "bob-vid@test.local", "password123", "Bob").await;
+    let outsider =
+        TestActor::register(node, "outsider-vid@test.local", "password123", "Outsider").await;
+
+    let priv_ch: ChannelDto = alice
+        .http
+        .post(format!(
+            "{}/v1/workspaces/{}/channels",
+            alice.base_url, alice.workspace_id
+        ))
+        .bearer_auth(&alice.token)
+        .json(&json!({ "name": "video-review", "kind": "private" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    alice
+        .invite_into_workspace_and_channel(&bob, priv_ch.id)
+        .await;
+    alice
+        .invite_into_workspace_and_channel(&outsider, alice.default_channel_id)
+        .await;
+
+    // 1. Alice uploads an MP4 video (minimal ftyp header payload).
+    let mp4_bytes: Vec<u8> = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp41".to_vec();
+    let mp4_checksum = format!("{:x}", Sha256::digest(&mp4_bytes));
+    let ticket: Value = alice
+        .http
+        .post(format!("{}/v1/files/presign", alice.base_url))
+        .bearer_auth(&alice.token)
+        .json(&json!({
+            "workspace_id": alice.workspace_id,
+            "name": "launch-1080p60.mp4",
+            "mime": "video/mp4",
+            "size": mp4_bytes.len(),
+            "checksum": mp4_checksum,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let video_id = Uuid::parse_str(ticket["file_id"].as_str().unwrap()).unwrap();
+    let upload_url = ticket["upload_url"].as_str().unwrap();
+
+    let put_mp4 = alice
+        .http
+        .put(format!("{}{upload_url}", alice.base_url))
+        .bearer_auth(&alice.token)
+        .header("content-type", "video/mp4")
+        .header("x-checksum-sha256", &mp4_checksum)
+        .body(mp4_bytes.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_mp4.status(), 200);
+
+    // 2. Before poster upload, GET /v1/files/{id}/thumbnail MUST return 404 (never raw MP4 passthrough).
+    let missing_thumb = alice
+        .http
+        .get(format!("{}/v1/files/{video_id}/thumbnail", alice.base_url))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_thumb.status(), 404);
+
+    // Build a valid 1280x720 RGB poster PNG.
+    let mut poster_img = image::RgbImage::new(1280, 720);
+    for (x, y, px) in poster_img.enumerate_pixels_mut() {
+        *px = image::Rgb([((x * 255) / 1280) as u8, ((y * 255) / 720) as u8, 0x6E]);
+    }
+    let mut poster_png = Vec::new();
+    image::DynamicImage::ImageRgb8(poster_img)
+        .write_to(
+            &mut std::io::Cursor::new(&mut poster_png),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+
+    // 3. Non-uploader Bob & Outsider MUST NOT upload or overwrite Alice's video cover (403).
+    let bob_put = bob
+        .http
+        .put(format!("{}/v1/files/{video_id}/thumbnail", bob.base_url))
+        .bearer_auth(&bob.token)
+        .header("content-type", "image/png")
+        .body(poster_png.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_put.status(), 403);
+
+    let outsider_put = outsider
+        .http
+        .put(format!(
+            "{}/v1/files/{video_id}/thumbnail",
+            outsider.base_url
+        ))
+        .bearer_auth(&outsider.token)
+        .header("content-type", "image/png")
+        .body(poster_png.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(outsider_put.status(), 403);
+
+    // 4. Invalid non-image bytes from uploader MUST fail with 400 invalid_thumbnail_image.
+    let bad_img = alice
+        .http
+        .put(format!("{}/v1/files/{video_id}/thumbnail", alice.base_url))
+        .bearer_auth(&alice.token)
+        .header("content-type", "image/jpeg")
+        .body(b"not-a-valid-image-payload".to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_img.status(), 400);
+
+    // 5. Uploader Alice uploads valid 1280x720 poster -> 200 with canonical dims + ThumbHash.
+    let ok_thumb = alice
+        .http
+        .put(format!("{}/v1/files/{video_id}/thumbnail", alice.base_url))
+        .bearer_auth(&alice.token)
+        .header("content-type", "image/png")
+        .body(poster_png.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_thumb.status(), 200);
+    let thumb_resp: oarchat_server::models::UploadFileThumbnailResponse =
+        ok_thumb.json().await.unwrap();
+    assert!(thumb_resp.ok);
+    assert_eq!(thumb_resp.file_id, video_id);
+    assert_eq!(thumb_resp.width, Some(1280));
+    assert_eq!(thumb_resp.height, Some(720));
+    let expected_hash = thumb_resp
+        .thumbhash
+        .clone()
+        .expect("video thumbnail upload must return thumbhash");
+    assert!(!expected_hash.is_empty());
+
+    // 6. Send message referencing video -> server auto-enriches attachment with dims + thumbhash.
+    let mut ws_alice = alice.connect_ws().await;
+    let mut ws_bob = bob.connect_ws().await;
+    ws_alice
+        .send_json(&json!({
+            "type": "message.send",
+            "client_msg_id": Uuid::new_v4(),
+            "channel_id": priv_ch.id,
+            "body": {
+                "text": "new launch video",
+                "attachments": [{
+                    "file_id": video_id,
+                    "name": "launch-1080p60.mp4",
+                    "mime": "video/mp4",
+                    "size": mp4_bytes.len()
+                }]
+            }
+        }))
+        .await;
+    ws_bob
+        .expect_event(
+            "Bob receives video message with server-enriched dimensions & thumbhash",
+            |ev| {
+                matches!(ev, WsServerEvent::MessageCreated { channel_id, message, .. }
+                    if *channel_id == priv_ch.id
+                        && message.body["attachments"][0]["file_id"] == video_id.to_string()
+                        && message.body["attachments"][0]["width"] == 1280
+                        && message.body["attachments"][0]["height"] == 720
+                        && message.body["attachments"][0]["thumbhash"] == expected_hash)
+            },
+        )
+        .await;
+
+    // 7. Channel member Bob fetches cached Retina WebP poster; non-member Outsider gets 403.
+    let bob_thumb = bob
+        .http
+        .get(format!("{}/v1/files/{video_id}/thumbnail", bob.base_url))
+        .bearer_auth(&bob.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_thumb.status(), 200);
+    assert_eq!(
+        bob_thumb
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("image/webp")
+    );
+    assert_eq!(
+        bob_thumb
+            .headers()
+            .get("x-oarchat-thumbnail")
+            .and_then(|v| v.to_str().ok()),
+        Some("cached")
+    );
+    let webp_bytes = bob_thumb.bytes().await.unwrap();
+    let decoded = image::load_from_memory(&webp_bytes).expect("valid webp video poster");
+    assert_eq!(decoded.width(), 960);
+    assert_eq!(decoded.height(), 540);
+
+    let outsider_thumb = outsider
+        .http
+        .get(format!(
+            "{}/v1/files/{video_id}/thumbnail",
+            outsider.base_url
+        ))
+        .bearer_auth(&outsider.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(outsider_thumb.status(), 403);
+
+    // 8. Files Center listing returns FileDto with width, height, and thumbhash populated.
+    let files_resp: Value = bob
+        .http
+        .get(format!(
+            "{}/v1/files?workspace_id={}",
+            bob.base_url, alice.workspace_id
+        ))
+        .bearer_auth(&bob.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let listed = files_resp
+        .as_array()
+        .expect("files array")
+        .iter()
+        .find(|f| f["id"] == video_id.to_string())
+        .expect("video must appear in workspace files list");
+    assert_eq!(listed["width"], 1280);
+    assert_eq!(listed["height"], 720);
+    assert_eq!(listed["thumbhash"], expected_hash);
+
+    // 9. Reject PUT /v1/files/{non_video_id}/thumbnail on non-video files (400).
+    let txt_bytes = b"hello world".to_vec();
+    let txt_checksum = format!("{:x}", Sha256::digest(&txt_bytes));
+    let txt_ticket: Value = alice
+        .http
+        .post(format!("{}/v1/files/presign", alice.base_url))
+        .bearer_auth(&alice.token)
+        .json(&json!({
+            "workspace_id": alice.workspace_id,
+            "name": "notes.txt",
+            "mime": "text/plain",
+            "size": txt_bytes.len(),
+            "checksum": txt_checksum,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let txt_id = Uuid::parse_str(txt_ticket["file_id"].as_str().unwrap()).unwrap();
+    let txt_url = txt_ticket["upload_url"].as_str().unwrap();
+    let txt_put = alice
+        .http
+        .put(format!("{}{txt_url}", alice.base_url))
+        .bearer_auth(&alice.token)
+        .header("content-type", "text/plain")
+        .header("x-checksum-sha256", &txt_checksum)
+        .body(txt_bytes)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(txt_put.status(), 200);
+    let reject_non_video = alice
+        .http
+        .put(format!("{}/v1/files/{txt_id}/thumbnail", alice.base_url))
+        .bearer_auth(&alice.token)
+        .header("content-type", "image/png")
+        .body(poster_png)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reject_non_video.status(), 400);
+
+    ws_alice.close().await;
+    ws_bob.close().await;
+}
+
+/// 15. Content-addressable instant file reuse (WeChat-style "秒传"):
+///     - Same-workspace member reuses committed object + thumbnail metadata with zero PUT bytes
+///     - Legacy clients omitting `allow_instant_reuse` preserve normal upload behavior
+///     - Deduplicated workspace storage quota counts shared physical blobs once and allows
+///       0-delta instant reuse at 100% storage usage while still enforcing single-file plan limits
+///     - Strict multi-tenant isolation (cross-workspace & unauthorized external guest never dedup)
+///     - Reference-counted GC preserves physical object + `-thumb` until the LAST `files` row
+///       pointing to that `object_key` is deleted, then physically reclaims both.
+#[tokio::test]
+async fn comm_15_file_instant_reuse_dedup_refcount_gc_and_isolation() {
+    let cluster = TestCluster::single_node().await;
+    let node = cluster.node(0);
+    let alice = TestActor::register(node, "alice-reuse@test.local", "password123", "Alice").await;
+    let bob = TestActor::register(node, "bob-reuse@test.local", "password123", "Bob").await;
+    let carol = TestActor::register(node, "carol-reuse@test.local", "password123", "Carol").await;
+    let guest =
+        TestActor::register(node, "guest-reuse@test.local", "password123", "GuestDave").await;
+
+    // Create private channel in Alice's workspace, invite Bob as regular member, and add GuestDave
+    // as an external guest in the workspace (initially NOT in `ch_id`).
+    let priv_ch: ChannelDto = alice
+        .http
+        .post(format!(
+            "{}/v1/workspaces/{}/channels",
+            alice.base_url, alice.workspace_id
+        ))
+        .bearer_auth(&alice.token)
+        .json(&json!({ "name": "media-lab", "kind": "private" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ch_id = priv_ch.id;
+    alice.invite_into_workspace_and_channel(&bob, ch_id).await;
+    sqlx::query(
+        "INSERT INTO memberships (workspace_id, user_id, role) VALUES ($1, $2, 'guest') ON CONFLICT DO NOTHING",
+    )
+    .bind(alice.workspace_id)
+    .bind(guest.user_id)
+    .execute(&node.pool)
+    .await
+    .unwrap();
+
+    // 1. Alice uploads a video + poster thumbnail through normal 3-step flow.
+    let video_bytes = vec![0x56u8; 48 * 1024];
+    let video_checksum = format!("{:x}", Sha256::digest(&video_bytes));
+    let mut poster_img = image::RgbaImage::new(640, 360);
+    for px in poster_img.pixels_mut() {
+        *px = image::Rgba([24, 118, 210, 255]);
+    }
+    let mut poster_png = Vec::new();
+    image::DynamicImage::ImageRgba8(poster_img)
+        .write_to(
+            &mut std::io::Cursor::new(&mut poster_png),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+
+    let alice_pre: Value = alice
+        .http
+        .post(format!("{}/v1/files/presign", alice.base_url))
+        .bearer_auth(&alice.token)
+        .json(&json!({
+            "workspace_id": alice.workspace_id,
+            "name": "launch-cut.mp4",
+            "mime": "video/mp4",
+            "size": video_bytes.len(),
+            "checksum": video_checksum,
+            "allow_instant_reuse": true,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(alice_pre.get("instant_reused"), None);
+    let alice_fid = Uuid::parse_str(alice_pre["file_id"].as_str().unwrap()).unwrap();
+    let alice_put = alice
+        .http
+        .put(format!(
+            "{}{}",
+            alice.base_url,
+            alice_pre["upload_url"].as_str().unwrap()
+        ))
+        .bearer_auth(&alice.token)
+        .header("content-type", "video/mp4")
+        .header("x-checksum-sha256", &video_checksum)
+        .body(video_bytes.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(alice_put.status(), 200);
+    let thumb_put: Value = alice
+        .http
+        .put(format!("{}/v1/files/{alice_fid}/thumbnail", alice.base_url))
+        .bearer_auth(&alice.token)
+        .header("content-type", "image/png")
+        .body(poster_png)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let expected_hash = thumb_put["thumbhash"].as_str().unwrap().to_string();
+    assert_eq!(thumb_put["width"], 640);
+    assert_eq!(thumb_put["height"], 360);
+
+    let alice_msg_resp: Value = alice
+        .http
+        .post(format!("{}/v1/channels/{ch_id}/messages", alice.base_url))
+        .bearer_auth(&alice.token)
+        .json(&json!({
+            "text": "original video",
+            "attachments": [{
+                "file_id": alice_fid,
+                "name": "launch-cut.mp4",
+                "mime": "video/mp4",
+                "size": video_bytes.len(),
+            }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let alice_msg_id = Uuid::parse_str(alice_msg_resp["id"].as_str().unwrap()).unwrap();
+    let shared_object_key: String =
+        sqlx::query_scalar("SELECT object_key FROM files WHERE id = $1")
+            .bind(alice_fid)
+            .fetch_one(&node.pool)
+            .await
+            .unwrap();
+
+    // 2. Legacy client (omitting `allow_instant_reuse`) does NOT get instant-reused, preserving PUT flow.
+    let legacy_pre: Value = bob
+        .http
+        .post(format!("{}/v1/files/presign", bob.base_url))
+        .bearer_auth(&bob.token)
+        .json(&json!({
+            "workspace_id": alice.workspace_id,
+            "name": "legacy-client.mp4",
+            "mime": "video/mp4",
+            "size": video_bytes.len(),
+            "checksum": video_checksum,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(legacy_pre.get("instant_reused"), None);
+    let legacy_fid = Uuid::parse_str(legacy_pre["file_id"].as_str().unwrap()).unwrap();
+    // Clean up uncommitted legacy presign row so it doesn't reserve extra quota in step 4.
+    sqlx::query("DELETE FROM files WHERE id = $1")
+        .bind(legacy_fid)
+        .execute(&node.pool)
+        .await
+        .unwrap();
+
+    // 3. Bob (same workspace member) presigns same bytes with `allow_instant_reuse: true` -> instant hit!
+    let bob_pre: Value = bob
+        .http
+        .post(format!("{}/v1/files/presign", bob.base_url))
+        .bearer_auth(&bob.token)
+        .json(&json!({
+            "workspace_id": alice.workspace_id,
+            "name": "launch-cut-reposted.mp4",
+            "mime": "video/mp4",
+            "size": video_bytes.len(),
+            "checksum": video_checksum,
+            "allow_instant_reuse": true,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bob_pre["instant_reused"], true);
+    assert_eq!(bob_pre["has_thumbnail"], true);
+    assert_eq!(bob_pre["width"], 640);
+    assert_eq!(bob_pre["height"], 360);
+    assert_eq!(bob_pre["thumbhash"], expected_hash);
+    assert_eq!(bob_pre.get("direct_upload_url"), None);
+    let bob_fid = Uuid::parse_str(bob_pre["file_id"].as_str().unwrap()).unwrap();
+    assert_ne!(bob_fid, alice_fid);
+    let bob_object_key: String = sqlx::query_scalar("SELECT object_key FROM files WHERE id = $1")
+        .bind(bob_fid)
+        .fetch_one(&node.pool)
+        .await
+        .unwrap();
+    assert_eq!(bob_object_key, shared_object_key);
+
+    // Bob never called PUT /content or PUT /thumbnail — downloads work immediately!
+    let bob_dl = bob
+        .http
+        .get(format!("{}/v1/files/{bob_fid}", bob.base_url))
+        .bearer_auth(&bob.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_dl.status(), 200);
+    assert_eq!(
+        bob_dl.bytes().await.unwrap().as_ref(),
+        video_bytes.as_slice()
+    );
+
+    let bob_thumb = bob
+        .http
+        .get(format!("{}/v1/files/{bob_fid}/thumbnail", bob.base_url))
+        .bearer_auth(&bob.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_thumb.status(), 200);
+    assert_eq!(
+        bob_thumb
+            .headers()
+            .get("x-oarchat-thumbnail")
+            .and_then(|v| v.to_str().ok()),
+        Some("cached")
+    );
+    let bob_msg_resp: Value = bob
+        .http
+        .post(format!("{}/v1/channels/{ch_id}/messages", bob.base_url))
+        .bearer_auth(&bob.token)
+        .json(&json!({
+            "text": "instant reused copy",
+            "attachments": [{
+                "file_id": bob_fid,
+                "name": "launch-cut-reposted.mp4",
+                "mime": "video/mp4",
+                "size": video_bytes.len(),
+            }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bob_msg_id = Uuid::parse_str(bob_msg_resp["id"].as_str().unwrap()).unwrap();
+
+    // 4. Deduplicated workspace storage accounting & 0-delta reuse at 100% storage quota.
+    let billing_before: Value = alice
+        .http
+        .get(format!(
+            "{}/v1/workspaces/{}/billing",
+            alice.base_url, alice.workspace_id
+        ))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        billing_before["usage"]["storage_used_bytes"].as_i64(),
+        Some(video_bytes.len() as i64),
+        "deduplicated physical blob must only be counted once in workspace storage usage"
+    );
+
+    // Tighten workspace storage quota to exact current usage (0 bytes remaining).
+    sqlx::query(
+        "INSERT INTO workspace_quotas (workspace_id, plan_tier, storage_quota_bytes, max_upload_bytes)
+         VALUES ($1, 'free', $2, $3)
+         ON CONFLICT (workspace_id) DO UPDATE SET storage_quota_bytes = $2, max_upload_bytes = $3",
+    )
+    .bind(alice.workspace_id)
+    .bind(video_bytes.len() as i64)
+    .bind(10 * 1024 * 1024i64)
+    .execute(&node.pool)
+    .await
+    .unwrap();
+
+    // Brand-new file fails with storage_quota_exceeded when 0 bytes remain.
+    let new_bytes = b"brand-new-file-payload".to_vec();
+    let new_cs = format!("{:x}", Sha256::digest(&new_bytes));
+    let blocked_new = bob
+        .http
+        .post(format!("{}/v1/files/presign", bob.base_url))
+        .bearer_auth(&bob.token)
+        .json(&json!({
+            "workspace_id": alice.workspace_id,
+            "name": "new.txt",
+            "mime": "text/plain",
+            "size": new_bytes.len(),
+            "checksum": new_cs,
+            "allow_instant_reuse": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked_new.status(), 400);
+    assert_eq!(
+        blocked_new.json::<Value>().await.unwrap()["code"],
+        "storage_quota_exceeded"
+    );
+
+    // Instant reuse STILL succeeds at 0 remaining bytes because physical delta = 0!
+    let bob_zero_delta: Value = bob
+        .http
+        .post(format!("{}/v1/files/presign", bob.base_url))
+        .bearer_auth(&bob.token)
+        .json(&json!({
+            "workspace_id": alice.workspace_id,
+            "name": "zero-delta-copy.mp4",
+            "mime": "video/mp4",
+            "size": video_bytes.len(),
+            "checksum": video_checksum,
+            "allow_instant_reuse": true,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bob_zero_delta["instant_reused"], true);
+    let bob_orphan_fid = Uuid::parse_str(bob_zero_delta["file_id"].as_str().unwrap()).unwrap();
+
+    // Single-file max_upload_bytes plan cap is STILL enforced even for reusable content.
+    sqlx::query("UPDATE workspace_quotas SET max_upload_bytes = $2 WHERE workspace_id = $1")
+        .bind(alice.workspace_id)
+        .bind((video_bytes.len() as i64) - 1)
+        .execute(&node.pool)
+        .await
+        .unwrap();
+    let blocked_single = bob
+        .http
+        .post(format!("{}/v1/files/presign", bob.base_url))
+        .bearer_auth(&bob.token)
+        .json(&json!({
+            "workspace_id": alice.workspace_id,
+            "name": "too-large-plan.mp4",
+            "mime": "video/mp4",
+            "size": video_bytes.len(),
+            "checksum": video_checksum,
+            "allow_instant_reuse": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked_single.status(), 413);
+    // Restore generous quota for remaining isolation & GC tests.
+    sqlx::query(
+        "UPDATE workspace_quotas SET storage_quota_bytes = $2, max_upload_bytes = $3 WHERE workspace_id = $1",
+    )
+    .bind(alice.workspace_id)
+    .bind(500 * 1024 * 1024i64)
+    .bind(100 * 1024 * 1024i64)
+    .execute(&node.pool)
+    .await
+    .unwrap();
+
+    // 5. Cross-workspace isolation: Carol in another workspace MUST NOT dedup against Alice's workspace.
+    let carol_pre: Value = carol
+        .http
+        .post(format!("{}/v1/files/presign", carol.base_url))
+        .bearer_auth(&carol.token)
+        .json(&json!({
+            "workspace_id": carol.workspace_id,
+            "name": "probe-cross-ws.mp4",
+            "mime": "video/mp4",
+            "size": video_bytes.len(),
+            "checksum": video_checksum,
+            "allow_instant_reuse": true,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        carol_pre.get("instant_reused"),
+        None,
+        "cross-workspace presign must NEVER instant-reuse or leak existence"
+    );
+
+    // 6. External guest isolation: GuestDave outside `ch_id` MUST NOT dedup against private channel files.
+    let guest_denied_pre: Value = guest
+        .http
+        .post(format!("{}/v1/files/presign", guest.base_url))
+        .bearer_auth(&guest.token)
+        .json(&json!({
+            "workspace_id": alice.workspace_id,
+            "name": "probe-guest.mp4",
+            "mime": "video/mp4",
+            "size": video_bytes.len(),
+            "checksum": video_checksum,
+            "allow_instant_reuse": true,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        guest_denied_pre.get("instant_reused"),
+        None,
+        "external guest without channel access must NEVER dedup against inaccessible workspace files"
+    );
+    // Once GuestDave is invited into `ch_id`, he legitimately has access and can instant-reuse.
+    sqlx::query(
+        "INSERT INTO channel_members (channel_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+    )
+    .bind(ch_id)
+    .bind(guest.user_id)
+    .execute(&node.pool)
+    .await
+    .unwrap();
+    let guest_allowed_pre: Value = guest
+        .http
+        .post(format!("{}/v1/files/presign", guest.base_url))
+        .bearer_auth(&guest.token)
+        .json(&json!({
+            "workspace_id": alice.workspace_id,
+            "name": "guest-authorized.mp4",
+            "mime": "video/mp4",
+            "size": video_bytes.len(),
+            "checksum": video_checksum,
+            "allow_instant_reuse": true,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(guest_allowed_pre["instant_reused"], true);
+    let guest_fid = Uuid::parse_str(guest_allowed_pre["file_id"].as_str().unwrap()).unwrap();
+
+    // 7. Reference-counted GC safety:
+    //    Deleting Bob's orphan file, Bob's message, and Guest's orphan file MUST keep physical blob
+    //    and thumbnail intact while Alice's message still references `alice_fid`.
+    let del_orphan = bob
+        .http
+        .delete(format!("{}/v1/files/{bob_orphan_fid}", bob.base_url))
+        .bearer_auth(&bob.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_orphan.status(), 200);
+    let del_guest_file = guest
+        .http
+        .delete(format!("{}/v1/files/{guest_fid}", guest.base_url))
+        .bearer_auth(&guest.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_guest_file.status(), 200);
+    let del_bob_msg = bob
+        .http
+        .delete(format!("{}/v1/messages/{bob_msg_id}", bob.base_url))
+        .bearer_auth(&bob.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_bob_msg.status(), 200);
+
+    let pending_del_while_shared: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM deleted_storage_objects WHERE object_key = $1 AND completed_at IS NULL",
+    )
+    .bind(&shared_object_key)
+    .fetch_one(&node.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        pending_del_while_shared, 0,
+        "shared object_key must NOT be enqueued for storage deletion while Alice's row still references it"
+    );
+    let _ = oarchat_server::files::flush_deleted_storage_objects(&node.state, 64)
+        .await
+        .unwrap();
+    let alice_still_ok = alice
+        .http
+        .get(format!("{}/v1/files/{alice_fid}", alice.base_url))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(alice_still_ok.status(), 200);
+    assert_eq!(
+        alice_still_ok.bytes().await.unwrap().as_ref(),
+        video_bytes.as_slice()
+    );
+    let alice_thumb_still_ok = alice
+        .http
+        .get(format!("{}/v1/files/{alice_fid}/thumbnail", alice.base_url))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(alice_thumb_still_ok.status(), 200);
+
+    // Deleting Alice's message removes the LAST reference -> enqueues and physically deletes both blob & `-thumb`!
+    let del_alice_msg = alice
+        .http
+        .delete(format!("{}/v1/messages/{alice_msg_id}", alice.base_url))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_alice_msg.status(), 200);
+
+    let queued_after_last: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM deleted_storage_objects WHERE object_key = $1")
+            .bind(&shared_object_key)
+            .fetch_one(&node.pool)
+            .await
+            .unwrap();
+    assert!(
+        queued_after_last >= 1,
+        "deleting the last files row referencing a shared object must enqueue physical storage deletion"
+    );
+    let _ = oarchat_server::files::flush_deleted_storage_objects(&node.state, 64)
+        .await
+        .unwrap();
+    let storage = node.state.active_storage();
+    assert!(
+        !storage.exists(&shared_object_key).await.unwrap(),
+        "backing blob must be physically removed once the last reference is deleted"
+    );
+    assert!(
+        !storage
+            .exists(&oarchat_server::files::thumbnail_object_key(
+                &shared_object_key
+            ))
+            .await
+            .unwrap(),
+        "shared thumbnail must also be physically removed once the last reference is deleted"
+    );
 }

@@ -175,7 +175,9 @@ pub(super) fn render_single_note_lock_gate(
         .size_full()
         .bg(P::surface())
         .bounces(false)
+        .oarchat_vertical_scroll(true)
         .keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)
+        .fading_edge_length(|| vertical_feed_fade(K_VERTICAL_FEED_FADE_PT))
         .child(
             view()
                 .w_full()
@@ -236,6 +238,29 @@ pub(super) fn render_single_note_lock_gate(
         .bg(P::surface())
         .overflow_hidden()
         .child(sc)
+}
+
+/// Comfortable desktop editorial canvas cap (matches Linear Docs / Apple Notes /
+/// Feishu Docs / Notion comfortable measure — fills normal 3-pane & 2-pane editors
+/// cleanly while preventing eye strain on 27"/32" ultrawide monitors).
+const NOTEBOOK_DESKTOP_CANVAS_MAX_W: f32 = 960.0;
+/// Tablet / unfolded foldable canvas cap.
+const NOTEBOOK_TABLET_CANVAS_MAX_W: f32 = 860.0;
+/// Symmetric desktop editable block gutter (`4pt` row inset + `20pt` handle + `4pt` gap).
+const NOTEBOOK_DESKTOP_GUTTER: f32 = 28.0;
+/// Outer desktop padding in editable mode (`16 + 28 = 44pt` optical side margin).
+const NOTEBOOK_DESKTOP_EDIT_PAD_X: f32 = 16.0;
+/// Outer desktop padding in read-only / Markdown source mode (exact `44pt` parity).
+const NOTEBOOK_DESKTOP_READ_PAD_X: f32 = NOTEBOOK_DESKTOP_EDIT_PAD_X + NOTEBOOK_DESKTOP_GUTTER;
+
+fn notebook_mobile_pad_x(width: f32) -> f32 {
+    if width <= 360.0 {
+        14.0
+    } else if width < 600.0 {
+        16.0
+    } else {
+        28.0
+    }
 }
 
 pub(super) fn render_document_canvas(
@@ -333,10 +358,16 @@ pub(super) fn render_document_canvas(
 
     let todo_prog = note.payload.todo_progress();
     let has_tags_or_add = !note.payload.tags.is_empty() || editable;
+    let is_ch_scope = note.scope == "channel";
+    let e2ee_meta_label = if is_ch_scope {
+        store.tr_plural("notebookE2eeChannelBadge", note.member_count.max(1), &[])
+    } else {
+        store.tr("notebookE2eePrivateBadge")
+    };
     let mut meta_and_tags = view()
         .test_id("nb-meta-tags-row")
         .w_full()
-        .pb(px(12.0))
+        .pb(px(if is_mobile { 4.0 } else { 12.0 }))
         .mb(px(4.0))
         .border_b_1()
         .border_color(P::line())
@@ -345,28 +376,53 @@ pub(super) fn render_document_canvas(
         .flex_wrap()
         .items_center()
         .gap(px(if is_mobile { 6.0 } else { 8.0 }))
-        .child(tc(
-            oarchat_i18n::formatters::format_local_datetime(
-                store.locale.get_untracked(),
-                note.updated_at,
-            ),
-            if is_mobile { 12.0 } else { T::MICRO },
-            P::ink3(),
-        ))
-        .child(when(
-            move || todo_prog.is_some(),
-            move || {
-                let (d, t) = todo_prog.unwrap_or((0, 0));
-                ui_row(4.0)
-                    .px(px(6.5))
-                    .py(px(2.5))
-                    .rounded(px(R::XS))
-                    .bg(P::subtle())
-                    .items_center()
-                    .child(tide_icon(I::CheckCircle, 11.0, P::ink3()))
-                    .child(tc(format!("{d}/{t}"), T::MICRO, P::ink2()))
-            },
-        ));
+        .child(
+            tc(
+                oarchat_i18n::formatters::format_local_datetime(
+                    store.locale.get_untracked(),
+                    note.updated_at,
+                ),
+                if is_mobile { 12.0 } else { T::MICRO },
+                P::ink3(),
+            )
+            .tabular_nums(),
+        );
+    if !is_mobile && !trashed && !note.is_locked_hidden() {
+        let e2ee_tip = e2ee_meta_label.clone();
+        meta_and_tags = meta_and_tags.child(
+            ui_pressable("nb-ed-e2ee-pill", move || {
+                store.overlay.set(Some(Ov::NotebookSecurity));
+            })
+            .h(px(22.0))
+            .px(px(8.0))
+            .rounded(px(R::FULL))
+            .bg(P::green_soft())
+            .border_1()
+            .border_color(P::green_border())
+            .hover(|s| s.opacity(0.86))
+            .active(|s| s.opacity(0.80))
+            .tooltip(oarchat_tooltip(e2ee_tip))
+            .flex_row()
+            .items_center()
+            .gap(px(4.5))
+            .child(tide_icon(I::Shield, 11.5, P::green()))
+            .child(tm(e2ee_meta_label, T::MICRO, P::green_text()).line_height(px(15.0))),
+        );
+    }
+    meta_and_tags = meta_and_tags.child(when(
+        move || todo_prog.is_some(),
+        move || {
+            let (d, t) = todo_prog.unwrap_or((0, 0));
+            ui_row(4.0)
+                .h(px(22.0))
+                .px(px(7.0))
+                .rounded(px(R::XS))
+                .bg(P::subtle())
+                .items_center()
+                .child(tide_icon(I::CheckCircle, 11.0, P::ink3()))
+                .child(tc(format!("{d}/{t}"), T::MICRO, P::ink2()).tabular_nums())
+        },
+    ));
     if is_mobile && !trashed {
         let folder_path_opt = note.folder_id.map(|fid| {
             nb.folders
@@ -390,22 +446,36 @@ pub(super) fn render_document_canvas(
                 store.overlay.set(Some(Ov::NotebookMoveToFolder(nid)));
             })
             .min_h(px(44.0))
-            .px(px(12.0))
-            .rounded(px(R::FULL))
-            .bg(P::subtle())
-            .border_1()
-            .border_color(P::line())
-            .active(|s| s.opacity(0.84))
+            .max_w_full()
             .flex_row()
             .items_center()
-            .gap(px(5.0))
-            .child(tide_icon(I::Folder, 12.5, fcol))
+            .active(|s| s.opacity(0.84))
             .child(
-                tm(flbl, 12.5, if is_filed { P::ink() } else { P::ink3() })
-                    .max_w(px(180.0))
-                    .truncate(),
-            )
-            .child(tide_icon(I::ChevronRight, 11.5, P::ink3())),
+                ui_row(4.5)
+                    .test_id("nb-doc-folder-chip-pill")
+                    .h(px(26.0))
+                    .max_w(px(210.0))
+                    .px(px(9.0))
+                    .rounded(px(R::FULL))
+                    .bg(if is_filed {
+                        P::surface()
+                    } else {
+                        P::transparent()
+                    })
+                    .border_1()
+                    .border_color(if is_filed { P::line_strong() } else { P::line() })
+                    .overflow_hidden()
+                    .items_center()
+                    .child(tide_icon(I::Folder, 12.0, fcol))
+                    .child(
+                        tm(flbl, 12.0, if is_filed { P::ink() } else { P::ink3() })
+                            .flex_shrink(1.0)
+                            .min_w(px(0.0))
+                            .line_height(px(16.0))
+                            .truncate(),
+                    )
+                    .child(tide_icon(I::ChevronDown, 11.0, P::ink3())),
+            ),
         );
     }
     if has_tags_or_add && !is_mobile {
@@ -424,12 +494,72 @@ pub(super) fn render_document_canvas(
         let chip_hov = signal(false);
         let chip_uid = Uuid::new_v4();
 
+        if is_mobile {
+            let mob_tag_hit = ui_pressable(&format!("nb-note-tag-{ti}"), move || {
+                if editable {
+                    store.trigger_haptic(nsh_core::Haptic::Selection);
+                    nb.open_tag_editor(nid);
+                    return;
+                }
+                let next = if nb.tag_filter.get_untracked().as_deref()
+                    == Some(tag_filter_click.as_str())
+                {
+                    None
+                } else {
+                    nb.scope_filter.set(NotebookScopeFilter::All);
+                    Some(tag_filter_click.clone())
+                };
+                nb.tag_filter.set(next);
+                nb.sync_active_note_to_filtered();
+            })
+            .min_h(px(44.0))
+            .flex_row()
+            .items_center()
+            .active(|s| s.opacity(0.84))
+            .child(
+                ui_row(3.5)
+                    .h(px(26.0))
+                    .px(px(9.0))
+                    .rounded(px(R::FULL))
+                    .bg(move || {
+                        if is_active_filter.get() {
+                            P::accent_soft()
+                        } else {
+                            P::subtle()
+                        }
+                    })
+                    .border_1()
+                    .border_color(move || {
+                        if is_active_filter.get() {
+                            P::accent_border()
+                        } else {
+                            P::line()
+                        }
+                    })
+                    .items_center()
+                    .child(tide_icon(I::Hash, 10.5, move || {
+                        if is_active_filter.get() {
+                            P::accent()
+                        } else {
+                            P::ink3()
+                        }
+                    }))
+                    .child(
+                        tm(display_label, 12.0, move || {
+                            if is_active_filter.get() {
+                                P::accent()
+                            } else {
+                                P::ink2()
+                            }
+                        })
+                        .line_height(px(16.0)),
+                    ),
+            );
+            meta_and_tags = meta_and_tags.child(mob_tag_hit);
+            continue;
+        }
+
         let label_press = ui_pressable(&format!("nb-note-tag-{ti}"), move || {
-            if is_mobile && editable {
-                store.trigger_haptic(nsh_core::Haptic::Selection);
-                nb.open_tag_editor(nid);
-                return;
-            }
             let next =
                 if nb.tag_filter.get_untracked().as_deref() == Some(tag_filter_click.as_str()) {
                     None
@@ -440,52 +570,38 @@ pub(super) fn render_document_canvas(
             nb.tag_filter.set(next);
             nb.sync_active_note_to_filtered();
         })
-        .min_h(px(if is_mobile { 44.0 } else { 24.0 }))
-        .pl(px(if is_mobile { 10.0 } else { 8.0 }))
-        .pr(px(if !is_mobile && editable {
-            4.0
-        } else if is_mobile {
-            10.0
-        } else {
-            8.0
-        }))
+        .min_h(px(24.0))
+        .pl(px(8.0))
+        .pr(px(if editable { 4.0 } else { 8.0 }))
         .cursor(Cursor::Pointer)
         .flex_row()
         .items_center()
         .gap(px(3.5))
-        .child(tide_icon(
-            I::Hash,
-            if is_mobile { 11.5 } else { 10.5 },
-            move || {
+        .child(tide_icon(I::Hash, 10.5, move || {
+            if is_active_filter.get() {
+                P::accent()
+            } else {
+                P::ink3()
+            }
+        }))
+        .child(
+            tm(display_label, 12.0, move || {
                 if is_active_filter.get() {
                     P::accent()
                 } else {
-                    P::ink3()
+                    P::ink2()
                 }
-            },
-        ))
-        .child(
-            tm(
-                display_label,
-                if is_mobile { 13.0 } else { 12.0 },
-                move || {
-                    if is_active_filter.get() {
-                        P::accent()
-                    } else {
-                        P::ink2()
-                    }
-                },
-            )
-            .line_height(px(if is_mobile { 18.0 } else { 16.0 })),
+            })
+            .line_height(px(16.0)),
         );
 
         let mut chip = view()
-            .min_h(px(if is_mobile { 44.0 } else { 24.0 }))
+            .min_h(px(24.0))
             .rounded(px(R::FULL))
             .bg(move || {
                 if is_active_filter.get() {
                     P::accent_soft()
-                } else if !is_mobile && chip_hov.get() {
+                } else if chip_hov.get() {
                     P::well()
                 } else {
                     P::subtle()
@@ -495,7 +611,7 @@ pub(super) fn render_document_canvas(
             .border_color(move || {
                 if is_active_filter.get() {
                     P::accent_border()
-                } else if !is_mobile && chip_hov.get() {
+                } else if chip_hov.get() {
                     P::line_strong()
                 } else {
                     P::line()
@@ -549,103 +665,183 @@ pub(super) fn render_document_canvas(
         let tag_anchor = element_ref();
         let is_open = computed(move || nb.tag_editor_note_id.get() == Some(nid));
 
-        let mut add_btn = ui_pressable("nb-tag-add-btn", move || {
-            if is_mobile {
+        if is_mobile {
+            let add_hit = ui_pressable("nb-tag-add-btn", move || {
                 store.trigger_haptic(nsh_core::Haptic::Selection);
-            }
-            if nb.tag_editor_note_id.get_untracked() == Some(nid) {
-                notebook_api::commit_tag_draft_and_close(store, nid);
-            } else {
-                nb.open_tag_editor(nid);
-            }
-        })
-        .element_ref(&tag_anchor)
-        .min_h(px(if is_mobile { 44.0 } else { 24.0 }))
-        .px(px(if is_mobile { 12.0 } else { 8.5 }))
-        .rounded(px(R::FULL))
-        .cursor(Cursor::Pointer)
-        .bg(move || {
-            if is_open.get() {
-                P::accent_soft()
-            } else if !is_mobile && tag_hov.get() {
-                P::subtle()
-            } else {
-                P::transparent()
-            }
-        })
-        .border_1()
-        .border_color(move || {
-            if is_open.get() {
-                P::accent_border()
-            } else if !is_mobile && tag_hov.get() {
-                P::line_strong()
-            } else {
-                P::line()
-            }
-        })
-        .flex_row()
-        .items_center()
-        .gap(px(4.0))
-        .child(tide_icon(
-            I::Plus,
-            if is_mobile { 12.0 } else { 11.0 },
-            move || {
+                if nb.tag_editor_note_id.get_untracked() == Some(nid) {
+                    notebook_api::commit_tag_draft_and_close(store, nid);
+                } else {
+                    nb.open_tag_editor(nid);
+                }
+            })
+            .element_ref(&tag_anchor)
+            .min_h(px(44.0))
+            .flex_row()
+            .items_center()
+            .active(|s| s.opacity(0.84))
+            .child(
+                ui_row(4.0)
+                    .h(px(26.0))
+                    .px(px(9.0))
+                    .rounded(px(R::FULL))
+                    .bg(move || {
+                        if is_open.get() {
+                            P::accent_soft()
+                        } else {
+                            P::transparent()
+                        }
+                    })
+                    .border_1()
+                    .border_color(move || {
+                        if is_open.get() {
+                            P::accent_border()
+                        } else {
+                            P::line()
+                        }
+                    })
+                    .items_center()
+                    .child(tide_icon(I::Plus, 11.5, move || {
+                        if is_open.get() {
+                            P::accent()
+                        } else {
+                            P::ink3()
+                        }
+                    }))
+                    .child(
+                        tm(store.tr("notebookTagPlaceholder"), 12.5, move || {
+                            if is_open.get() {
+                                P::accent()
+                            } else {
+                                P::ink3()
+                            }
+                        })
+                        .line_height(px(17.0)),
+                    ),
+            );
+            meta_and_tags = meta_and_tags.child(add_hit);
+        } else {
+            let mut add_btn = ui_pressable("nb-tag-add-btn", move || {
+                if nb.tag_editor_note_id.get_untracked() == Some(nid) {
+                    notebook_api::commit_tag_draft_and_close(store, nid);
+                } else {
+                    nb.open_tag_editor(nid);
+                }
+            })
+            .element_ref(&tag_anchor)
+            .min_h(px(24.0))
+            .px(px(8.5))
+            .rounded(px(R::FULL))
+            .cursor(Cursor::Pointer)
+            .bg(move || {
+                if is_open.get() {
+                    P::accent_soft()
+                } else if tag_hov.get() {
+                    P::subtle()
+                } else {
+                    P::transparent()
+                }
+            })
+            .border_1()
+            .border_color(move || {
+                if is_open.get() {
+                    P::accent_border()
+                } else if tag_hov.get() {
+                    P::line_strong()
+                } else {
+                    P::line()
+                }
+            })
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .child(tide_icon(I::Plus, 11.0, move || {
                 if is_open.get() {
                     P::accent()
                 } else {
                     P::ink3()
                 }
-            },
-        ))
-        .child(
-            tm(
-                store.tr("notebookTagPlaceholder"),
-                if is_mobile { 13.0 } else { 12.0 },
-                move || {
+            }))
+            .child(
+                tm(store.tr("notebookTagPlaceholder"), 12.0, move || {
                     if is_open.get() {
                         P::accent()
-                    } else if !is_mobile && tag_hov.get() {
+                    } else if tag_hov.get() {
                         P::ink2()
                     } else {
                         P::ink3()
                     }
+                })
+                .line_height(px(16.0)),
+            );
+            if let Some(gate) = hover_gate {
+                add_btn = add_btn
+                    .on_mouse_enter(move |_: &MouseEvent| gate.enter_item(tag_uid, tag_hov))
+                    .on_mouse_leave(move |_: &MouseEvent| gate.leave_item(tag_uid, tag_hov));
+            }
+
+            let picker_overlay = when(
+                move || {
+                    let flags = store.viewport_flags_memo.get();
+                    !(flags.is_touch || flags.is_compact_shell)
+                        && nb.tag_editor_note_id.get() == Some(nid)
                 },
-            )
-            .line_height(px(if is_mobile { 18.0 } else { 16.0 })),
-        );
-        if let Some(gate) = hover_gate {
-            add_btn = add_btn
-                .on_mouse_enter(move |_: &MouseEvent| gate.enter_item(tag_uid, tag_hov))
-                .on_mouse_leave(move |_: &MouseEvent| gate.leave_item(tag_uid, tag_hov));
+                move || nb_ctx::render_desktop_tag_picker_popover(store, &tag_anchor, nid),
+            );
+
+            meta_and_tags = meta_and_tags.child(add_btn).child(picker_overlay);
         }
-
-        let picker_overlay = when(
-            move || {
-                let flags = store.viewport_flags_memo.get();
-                !(flags.is_touch || flags.is_compact_shell)
-                    && nb.tag_editor_note_id.get() == Some(nid)
-            },
-            move || nb_ctx::render_desktop_tag_picker_popover(store, &tag_anchor, nid),
-        );
-
-        meta_and_tags = meta_and_tags.child(add_btn).child(picker_overlay);
     }
 
     let total_blocks = note.payload.blocks.len();
+    let mobile_read_dock_clearance = is_mobile && !editable && !trashed && !note.is_locked_hidden();
+    let desktop_edit_gutter = !is_mobile && editable;
+    let doc_header = {
+        let mut hdr = ui_col(6.0)
+            .w_full()
+            .min_w(px(0.0))
+            .child(when(
+                move || trashed,
+                move || render_trash_banner(store, nid, is_mobile),
+            ))
+            .child(title_el)
+            .child(meta_and_tags);
+        if desktop_edit_gutter {
+            // Align H1 title, metadata strip, and hairline divider flush with editable block
+            // text columns (offset past the 28pt left drag-handle gutter + symmetric right gutter).
+            hdr = hdr
+                .pl(px(NOTEBOOK_DESKTOP_GUTTER + 1.0))
+                .pr(px(NOTEBOOK_DESKTOP_GUTTER));
+        }
+        hdr
+    };
     let mut doc = ui_col(6.0)
         .key(format!("nb-doc-{nid}"))
         .test_id("nb-doc-canvas")
         .w_full()
         .min_w(px(0.0))
-        .max_w(px(680.0))
-        .px(px(if is_mobile { 16.0 } else { 32.0 }))
-        .py(px(if is_mobile { 16.0 } else { 24.0 }))
-        .child(when(
-            move || trashed,
-            move || render_trash_banner(store, nid, is_mobile),
-        ))
-        .child(title_el)
-        .child(meta_and_tags);
+        .max_w(move || {
+            px(if is_mobile {
+                NOTEBOOK_TABLET_CANVAS_MAX_W
+            } else {
+                NOTEBOOK_DESKTOP_CANVAS_MAX_W
+            })
+        })
+        .px(move || {
+            px(if is_mobile {
+                notebook_mobile_pad_x(store.viewport.get().width)
+            } else if desktop_edit_gutter {
+                NOTEBOOK_DESKTOP_EDIT_PAD_X
+            } else {
+                NOTEBOOK_DESKTOP_READ_PAD_X
+            })
+        })
+        .pt(px(if is_mobile { 16.0 } else { 24.0 }))
+        .pb(px(if mobile_read_dock_clearance {
+            116.0
+        } else {
+            24.0
+        }))
+        .child(doc_header);
 
     for (b_idx, block) in note.payload.blocks.iter().enumerate() {
         let show_empty_hint = total_blocks <= 1 || b_idx + 1 == total_blocks;
@@ -706,9 +902,18 @@ pub(super) fn render_document_canvas(
         .test_id("nb-doc-scroll")
         .size_full()
         .bg(P::surface())
-        .bounces(false);
+        .bounces(false)
+        .oarchat_vertical_scroll(true)
+        .fading_edge_length(|| vertical_feed_fade(K_VERTICAL_FEED_FADE_PT));
     if is_mobile {
         sc = sc.keyboard_dismiss_mode(KeyboardDismissMode::OnDrag);
+        if mobile_read_dock_clearance {
+            sc = sc.scrollbar_inset(move || {
+                oarchat_ui::bottom_scrollbar_inset(
+                    56.0 + store.viewport_chrome_memo.get().safe_bottom.max(10.0) + 12.0,
+                )
+            });
+        }
     }
     if let Some(gate) = hover_gate {
         sc = sc.on_scroll(move |ev: &ScrollEvent| {
@@ -862,6 +1067,7 @@ pub(super) fn render_markdown_source_canvas(
                 .w_full()
                 .horizontal()
                 .bounces(false)
+                .oarchat_horizontal_scroll()
                 .scrollbar(ScrollbarSetting::Hidden)
                 .child(row),
         )
@@ -870,13 +1076,28 @@ pub(super) fn render_markdown_source_canvas(
     let doc = ui_col(12.0)
         .w_full()
         .min_w(px(0.0))
-        .max_w(px(740.0))
-        .px(px(if is_mobile { 16.0 } else { 32.0 }))
+        .max_w(px(if is_mobile {
+            NOTEBOOK_TABLET_CANVAS_MAX_W
+        } else {
+            NOTEBOOK_DESKTOP_CANVAS_MAX_W
+        }))
+        .px(move || {
+            px(if is_mobile {
+                notebook_mobile_pad_x(store.viewport.get().width)
+            } else {
+                NOTEBOOK_DESKTOP_READ_PAD_X
+            })
+        })
         .py(px(if is_mobile { 16.0 } else { 24.0 }))
         .child(editor)
         .child(img_strip);
 
-    let mut sc = scroll().size_full().bg(P::surface()).bounces(false);
+    let mut sc = scroll()
+        .size_full()
+        .bg(P::surface())
+        .bounces(false)
+        .oarchat_vertical_scroll(true)
+        .fading_edge_length(|| vertical_feed_fade(K_VERTICAL_FEED_FADE_PT));
     if is_mobile {
         sc = sc.keyboard_dismiss_mode(KeyboardDismissMode::OnDrag);
     }
@@ -1018,6 +1239,58 @@ pub(super) fn block_action_controls(
         })
         .child(add_btn)
         .child(del_btn)
+}
+
+/// Floats desktop block hover actions (`+` / `×`) at the top-right corner of the
+/// hovered block row so they never steal horizontal width from prose or cause line
+/// wrapping shifts. On mobile, returns the inline active-block `⋯` trigger as-is.
+fn desktop_floating_block_controls(
+    store: ClientStore,
+    note_id: Uuid,
+    block_id: String,
+    editable: bool,
+    is_mobile: bool,
+    hovered: Signal<bool>,
+) -> View {
+    if !editable {
+        return view();
+    }
+    if is_mobile {
+        return block_action_controls(store, note_id, block_id, editable, true, hovered);
+    }
+    let nb = store.notebook;
+    let bid_op = block_id.clone();
+    let bid_pe = block_id.clone();
+    let inner = block_action_controls(store, note_id, block_id, true, false, hovered);
+    view()
+        .absolute()
+        .top(px(2.0))
+        .right(px(4.0))
+        .p(px(1.5))
+        .rounded(px(R::SM))
+        .bg(P::surface())
+        .border_1()
+        .border_color(P::line())
+        .shadow_2xs()
+        .opacity(move || {
+            if !nb_ctx::is_any_block_dragging(nb)
+                && (hovered.get() || nb_ctx::is_block_ctx_target(nb, &bid_op))
+            {
+                1.0_f32
+            } else {
+                0.0_f32
+            }
+        })
+        .pointer_events(move || {
+            if !nb_ctx::is_any_block_dragging(nb)
+                && (hovered.get() || nb_ctx::is_block_ctx_target(nb, &bid_pe))
+            {
+                PointerEvents::Auto
+            } else {
+                PointerEvents::None
+            }
+        })
+        .child(inner)
 }
 
 pub(super) fn attach_input_focus_with_ref(
@@ -1267,7 +1540,14 @@ pub(super) fn render_note_block_inner(
             level,
             text: txt,
         } => {
-            let ctrls = block_action_controls(store, note_id, id.clone(), editable, is_mobile, hov);
+            let ctrls = desktop_floating_block_controls(
+                store,
+                note_id,
+                id.clone(),
+                editable,
+                is_mobile,
+                hov,
+            );
             let h_sz = match *level {
                 1 => 21.0,
                 3 => 15.5,
@@ -1349,11 +1629,17 @@ pub(super) fn render_note_block_inner(
                 let bid_bd = bid.clone();
                 let mut row = ui_row(4.0)
                     .test_id(&format!("nb-row-{bid}"))
+                    .relative()
                     .w_full()
                     .min_w(px(0.0))
                     .pt(px(10.0))
                     .pb(px(2.0))
-                    .px(px(if is_mobile { 0.0 } else { 4.0 }))
+                    .pl(px(if is_mobile { 0.0 } else { 4.0 }))
+                    .pr(px(if is_mobile {
+                        0.0
+                    } else {
+                        NOTEBOOK_DESKTOP_GUTTER
+                    }))
                     .rounded(px(R::SM))
                     .border_1()
                     .border_color(move || {
@@ -1411,7 +1697,14 @@ pub(super) fn render_note_block_inner(
             }
         }
         NoteBlock::Paragraph { id, text: txt } => {
-            let ctrls = block_action_controls(store, note_id, id.clone(), editable, is_mobile, hov);
+            let ctrls = desktop_floating_block_controls(
+                store,
+                note_id,
+                id.clone(),
+                editable,
+                is_mobile,
+                hov,
+            );
             let body_sz = if is_mobile {
                 T::BODY_MOBILE
             } else {
@@ -1517,9 +1810,15 @@ pub(super) fn render_note_block_inner(
                 let bid_bd = bid.clone();
                 let mut row = ui_row(4.0)
                     .test_id(&format!("nb-row-{bid}"))
+                    .relative()
                     .w_full()
                     .min_w(px(0.0))
-                    .px(px(if is_mobile { 0.0 } else { 4.0 }))
+                    .pl(px(if is_mobile { 0.0 } else { 4.0 }))
+                    .pr(px(if is_mobile {
+                        0.0
+                    } else {
+                        NOTEBOOK_DESKTOP_GUTTER
+                    }))
                     .py(px(2.0))
                     .rounded(px(R::SM))
                     .border_1()
@@ -1728,15 +2027,30 @@ pub(super) fn render_note_block_inner(
                 )
             };
 
-            let ctrls = block_action_controls(store, note_id, id.clone(), editable, is_mobile, hov);
+            let ctrls = desktop_floating_block_controls(
+                store,
+                note_id,
+                id.clone(),
+                editable,
+                is_mobile,
+                hov,
+            );
             let bid_bg = bid_row.clone();
             let bid_bd = bid_row.clone();
-            let mut row = ui_row(6.0)
+            let mut row = ui_row(4.0)
                 .test_id(&format!("nb-row-{bid_row}"))
+                .relative()
                 .w_full()
                 .min_w(px(0.0))
                 .min_h(px(if is_mobile { 44.0 } else { 30.0 }))
-                .px(px(if is_mobile { 0.0 } else { 4.0 }))
+                .pl(px(if is_mobile { 0.0 } else { 4.0 }))
+                .pr(px(if is_mobile {
+                    0.0
+                } else if editable {
+                    NOTEBOOK_DESKTOP_GUTTER
+                } else {
+                    0.0
+                }))
                 .py(px(2.0))
                 .rounded(px(R::SM))
                 .border_1()
@@ -1748,12 +2062,15 @@ pub(super) fn render_note_block_inner(
                     }
                 })
                 .items_center();
-            if !is_mobile {
+            if !is_mobile && editable {
                 row = row.child(nb_ctx::block_handle_button(
                     store, note_id, block, editable, hov,
                 ));
             }
-            row = row.child(checkbox).child(label_el).child(ctrls);
+            row = row
+                .child(checkbox)
+                .child(view().flex_1().min_w(px(0.0)).pl(px(4.0)).child(label_el))
+                .child(ctrls);
             if editable && let Some(gate) = hover_gate {
                 row = row
                     .bg(move || {
@@ -1913,9 +2230,8 @@ pub(super) fn render_note_block_inner(
                 ))
             };
             let bid_c = id.clone();
-            let mut card = ui_row(10.0)
-                .test_id(&format!("nb-row-{bid_c}"))
-                .w_full()
+            let card = ui_row(10.0)
+                .flex_1()
                 .min_w(px(0.0))
                 .my(px(2.0))
                 .px(px(14.0))
@@ -1930,23 +2246,32 @@ pub(super) fn render_note_block_inner(
                         border
                     }
                 })
-                .items_start();
-            if !is_mobile {
-                card = card.child(nb_ctx::block_handle_button(
-                    store, note_id, block, editable, hov,
-                ));
-            }
-            card = card
+                .items_start()
                 .child(view().pt(px(2.0)).child(tide_icon(ic, 16.0, fg)))
                 .child(content)
                 .child(ctrls);
+            let mut row = if !is_mobile && editable {
+                ui_row(4.0)
+                    .test_id(&format!("nb-row-{id}"))
+                    .w_full()
+                    .min_w(px(0.0))
+                    .pl(px(4.0))
+                    .pr(px(NOTEBOOK_DESKTOP_GUTTER))
+                    .items_start()
+                    .child(view().pt(px(10.0)).child(nb_ctx::block_handle_button(
+                        store, note_id, block, editable, hov,
+                    )))
+                    .child(card)
+            } else {
+                card.test_id(&format!("nb-row-{id}"))
+            };
             if editable && let Some(gate) = hover_gate {
-                card = card
+                row = row
                     .cursor(Cursor::Text)
                     .on_mouse_enter(move |_: &MouseEvent| gate.enter_item(row_uid, hov))
                     .on_mouse_leave(move |_: &MouseEvent| gate.leave_item(row_uid, hov));
             }
-            attach_block_row_context(card, store, note_id, id, is_mobile)
+            attach_block_row_context(row, store, note_id, id, is_mobile)
         }
         NoteBlock::Code { id, lang, code } => {
             if !editable {
@@ -2257,9 +2582,8 @@ pub(super) fn render_note_block_inner(
                     .on_mouse_leave(move |_: &MouseEvent| copy_hov.set(false));
             }
             let bid_code_bd = bid.clone();
-            let mut card = ui_col(0.0)
-                .test_id(&format!("nb-row-{bid}"))
-                .w_full()
+            let card = ui_col(0.0)
+                .flex_1()
                 .min_w(px(0.0))
                 .my(px(2.0))
                 .rounded(px(R::MD))
@@ -2286,18 +2610,7 @@ pub(super) fn render_note_block_inner(
                         .border_color(P::line())
                         .items_center()
                         .justify_between()
-                        .child(
-                            ui_row(4.0)
-                                .items_center()
-                                .child(if !is_mobile {
-                                    nb_ctx::block_handle_button(
-                                        store, note_id, block, editable, hov,
-                                    )
-                                } else {
-                                    view()
-                                })
-                                .child(lang_el),
-                        )
+                        .child(ui_row(4.0).items_center().child(lang_el))
                         .child(
                             ui_row(6.0)
                                 .flex_shrink_0()
@@ -2315,12 +2628,27 @@ pub(super) fn render_note_block_inner(
                         .cursor(Cursor::Text)
                         .child(body_el),
                 );
+            let mut row = if !is_mobile && editable {
+                ui_row(4.0)
+                    .test_id(&format!("nb-row-{bid}"))
+                    .w_full()
+                    .min_w(px(0.0))
+                    .pl(px(4.0))
+                    .pr(px(NOTEBOOK_DESKTOP_GUTTER))
+                    .items_start()
+                    .child(view().pt(px(6.0)).child(nb_ctx::block_handle_button(
+                        store, note_id, block, editable, hov,
+                    )))
+                    .child(card)
+            } else {
+                card.test_id(&format!("nb-row-{bid}"))
+            };
             if let Some(gate) = hover_gate {
-                card = card
+                row = row
                     .on_mouse_enter(move |_: &MouseEvent| gate.enter_item(row_uid, hov))
                     .on_mouse_leave(move |_: &MouseEvent| gate.leave_item(row_uid, hov));
             }
-            attach_block_row_context(card, store, note_id, &bid, is_mobile)
+            attach_block_row_context(row, store, note_id, &bid, is_mobile)
         }
         NoteBlock::Quote {
             id,
@@ -2410,12 +2738,28 @@ pub(super) fn render_note_block_inner(
             if !has_quote_hdr {
                 let bid_q_bg = id.clone();
                 let bid_q_bd = id.clone();
-                let mut qrow = ui_row(8.0)
+                let q_ctrls = desktop_floating_block_controls(
+                    store,
+                    note_id,
+                    id.clone(),
+                    editable,
+                    is_mobile,
+                    hov,
+                );
+                let mut qrow = ui_row(4.0)
                     .test_id(&format!("nb-row-{id}"))
+                    .relative()
                     .w_full()
                     .min_w(px(0.0))
                     .my(px(2.0))
-                    .px(px(if is_mobile { 0.0 } else { 4.0 }))
+                    .pl(px(if is_mobile { 0.0 } else { 4.0 }))
+                    .pr(px(if is_mobile {
+                        0.0
+                    } else if editable {
+                        NOTEBOOK_DESKTOP_GUTTER
+                    } else {
+                        0.0
+                    }))
                     .py(px(4.0))
                     .rounded(px(R::SM))
                     .border_1()
@@ -2427,7 +2771,7 @@ pub(super) fn render_note_block_inner(
                         }
                     })
                     .items_stretch();
-                if !is_mobile {
+                if !is_mobile && editable {
                     qrow = qrow.child(nb_ctx::block_handle_button(
                         store, note_id, block, editable, hov,
                     ));
@@ -2440,8 +2784,15 @@ pub(super) fn render_note_block_inner(
                             .rounded(px(2.0))
                             .bg(P::accent_border()),
                     )
-                    .child(view().flex_1().min_w(px(0.0)).py(px(2.0)).child(quote_body))
-                    .child(ctrls);
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .pl(px(6.0))
+                            .py(px(2.0))
+                            .child(quote_body),
+                    )
+                    .child(q_ctrls);
                 if editable && let Some(gate) = hover_gate {
                     qrow = qrow
                         .cursor(Cursor::Text)
@@ -2547,11 +2898,17 @@ pub(super) fn render_note_block_inner(
                 .test_id(&format!("nb-row-{id}"))
                 .w_full()
                 .min_w(px(0.0))
+                .pl(px(if !is_mobile && editable { 4.0 } else { 0.0 }))
+                .pr(px(if !is_mobile && editable {
+                    NOTEBOOK_DESKTOP_GUTTER
+                } else {
+                    0.0
+                }))
                 .items_start();
             if !is_mobile && editable {
-                qwrap = qwrap.child(nb_ctx::block_handle_button(
+                qwrap = qwrap.child(view().pt(px(10.0)).child(nb_ctx::block_handle_button(
                     store, note_id, block, editable, hov,
-                ));
+                )));
             }
             qwrap = qwrap.child(qcard);
             if editable && let Some(gate) = hover_gate {
@@ -2570,7 +2927,8 @@ pub(super) fn render_note_block_inner(
                     .test_id(&format!("nb-row-{id}"))
                     .w_full()
                     .min_w(px(0.0))
-                    .px(px(4.0))
+                    .pl(px(4.0))
+                    .pr(px(NOTEBOOK_DESKTOP_GUTTER))
                     .py(px(2.0))
                     .rounded(px(R::SM))
                     .items_start()
@@ -2589,16 +2947,31 @@ pub(super) fn render_note_block_inner(
             }
         }
         NoteBlock::Divider { id } => {
-            let ctrls = block_action_controls(store, note_id, id.clone(), editable, is_mobile, hov);
+            let ctrls = desktop_floating_block_controls(
+                store,
+                note_id,
+                id.clone(),
+                editable,
+                is_mobile,
+                hov,
+            );
             let bid_d = id.clone();
-            let mut row = ui_row(8.0)
+            let mut row = ui_row(4.0)
                 .test_id(&format!("nb-row-{id}"))
+                .relative()
                 .w_full()
-                .px(px(if is_mobile { 0.0 } else { 4.0 }))
+                .pl(px(if is_mobile { 0.0 } else { 4.0 }))
+                .pr(px(if is_mobile {
+                    0.0
+                } else if editable {
+                    NOTEBOOK_DESKTOP_GUTTER
+                } else {
+                    0.0
+                }))
                 .py(px(6.0))
                 .rounded(px(R::SM))
                 .items_center();
-            if !is_mobile {
+            if !is_mobile && editable {
                 row = row.child(nb_ctx::block_handle_button(
                     store, note_id, block, editable, hov,
                 ));

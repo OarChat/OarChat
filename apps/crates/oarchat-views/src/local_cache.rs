@@ -1030,6 +1030,12 @@ cfg_items! {
         }
         fn native_store() -> Option<Arc<SqliteLocalStore>> {
             NATIVE_SQLITE.get_or_init(|| {
+                #[cfg(test)]
+                let dir = std::env::temp_dir().join(format!(
+                    "oarchat-nsh-test-cache-{}",
+                    std::process::id()
+                ));
+                #[cfg(not(test))]
                 let dir = oarchat_nshm::platform_app_data_dir()?;
                 #[cfg(unix)]
                 {
@@ -2448,6 +2454,91 @@ fn cache_workspace_channels_with_policy_at(
 }
 pub fn cache_workspace_channels_at(workspace_id: Uuid, dtos: Vec<ChannelDto>, seq: u64) {
     cache_workspace_channels_with_policy_at(workspace_id, dtos, seq, true);
+}
+/// Advances a channel's cached `last_read_seq` and adjusts cached `unread_count` /
+/// `unread_mention_count` off-thread in SQLite/IDB so relaunching or switching
+/// workspaces never flashes stale unread counts after a confirmed `/read`.
+pub fn update_cached_channel_read_seq(
+    workspace_id: Uuid,
+    channel_id: Uuid,
+    confirmed_read_seq: i64,
+) {
+    if workspace_id.is_nil() || channel_id.is_nil() || confirmed_read_seq <= 0 {
+        return;
+    }
+    let apply_dto = move |d: &mut ChannelDto| -> bool {
+        if d.id != channel_id {
+            return false;
+        }
+        let nr = d.last_read_seq.max(confirmed_read_seq);
+        let next_unread = if nr >= d.last_seq {
+            0
+        } else {
+            d.unread_count.min((d.last_seq - nr).max(0))
+        };
+        let next_mentions = if nr >= d.last_seq {
+            0
+        } else {
+            d.unread_mention_count.min((d.last_seq - nr).max(0))
+        };
+        if d.last_read_seq == nr
+            && d.unread_count == next_unread
+            && d.unread_mention_count == next_mentions
+        {
+            return false;
+        }
+        d.last_read_seq = nr;
+        d.unread_count = next_unread;
+        d.unread_mention_count = next_mentions;
+        true
+    };
+    let seq = next_cache_op_seq();
+    cache_write! {
+        owner: None,
+        native |db, io| {
+            if is_channel_write_superseded(io, channel_id, seq) {
+                return;
+            }
+            if let Ok(chs) = db.list_channels(workspace_id)
+                && let Some(mut dto) = chs.into_iter().find(|c| c.id == channel_id)
+                && apply_dto(&mut dto)
+            {
+                let _ = db.upsert_channels(&[dto]);
+            }
+        },
+        web |c| {
+            if c.write_superseded(channel_id, seq) {
+                return;
+            }
+            if let Some(items) = c.workspace_channels.get_mut(&workspace_id) {
+                for ch in items.iter_mut() {
+                    if ch.id == channel_id {
+                        let nr = ch.last_read_seq.max(confirmed_read_seq);
+                        ch.last_read_seq = nr;
+                        if nr >= ch.last_seq {
+                            ch.unread_count = 0;
+                            ch.mention_count = 0;
+                        } else {
+                            let cap = (ch.last_seq - nr).max(0) as u32;
+                            ch.unread_count = ch.unread_count.min(cap);
+                            ch.mention_count = ch.mention_count.min(cap);
+                        }
+                    }
+                }
+            }
+            if let Some(dtos) = c.workspace_channel_dtos.get_mut(&workspace_id) {
+                let mut changed = false;
+                for d in dtos.iter_mut() {
+                    if apply_dto(d) {
+                        changed = true;
+                    }
+                }
+                if changed {
+                    web_idb_spawn_put_json(format!("ws_channels:{workspace_id}"), dtos.clone());
+                }
+            }
+        }
+    }
 }
 pub fn purge_workspace_channels_at(workspace_id: Uuid, seq: u64) {
     if workspace_id.is_nil() {

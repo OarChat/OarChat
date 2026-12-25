@@ -24,11 +24,12 @@ use nsh_core::prelude::*;
 use oarchat_i18n::formatters::{format_chat_time, format_local_date, format_local_short_datetime};
 use oarchat_theme::{TideRadius as R, TideTypography as T};
 use oarchat_ui::{
-    BottomSheetSpec, ContextMenuGroup, ContextMenuRow, ContextMenuSpec, K_MOBILE_TOP_BAR_HEIGHT,
-    OarChatButtonVariant as BVar, PopoverAnimGuard, SheetRow, TideAdaptivePalette as P,
-    TideIcon as I, ViewportProfile, oarchat_action_button, oarchat_bottom_sheet_overlay,
+    BottomSheetSpec, ContextMenuGroup, ContextMenuRow, ContextMenuSpec, K_COMPACT_VERTICAL_FADE_PT,
+    K_MOBILE_TOP_BAR_HEIGHT, K_VERTICAL_FEED_FADE_PT, OarChatButtonVariant as BVar,
+    OarChatScrollExt, PopoverAnimGuard, SheetRow, TideAdaptivePalette as P, TideIcon as I,
+    ViewportProfile, bottom_scrollbar_inset, oarchat_action_button, oarchat_bottom_sheet_overlay,
     oarchat_confirm_dialog, oarchat_context_menu_card, oarchat_tooltip, tide_icon, ui_col,
-    ui_pressable, ui_row, ui_txt,
+    ui_pressable, ui_row, ui_txt, vertical_feed_fade,
 };
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -556,6 +557,19 @@ fn channel_chips_bar(
     if opts.len() <= 1 {
         return view();
     }
+    let ch_ranks = store.channel_sort_ranks();
+    opts.sort_by(|(id_a, lbl_a, _, dm_a), (id_b, lbl_b, _, dm_b)| {
+        let ra = ch_ranks
+            .get(id_a)
+            .copied()
+            .unwrap_or((u8::from(*dm_a), usize::MAX));
+        let rb = ch_ranks
+            .get(id_b)
+            .copied()
+            .unwrap_or((u8::from(*dm_b), usize::MAX));
+        ra.cmp(&rb)
+            .then_with(|| lbl_a.to_lowercase().cmp(&lbl_b.to_lowercase()))
+    });
     let cur = store.threads_channel_filter.get();
     let make_chip = |id: &str, ic: Option<I>, label: String, active: bool, cb: Box<dyn Fn()>| {
         let font_sz = if touch { 13.0 } else { 12.0 };
@@ -661,6 +675,7 @@ fn channel_chips_bar(
         scroll()
             .horizontal()
             .bounces(false)
+            .oarchat_horizontal_scroll()
             .fading_edge_length(|| nsh_core::FadingEdge::both(px(12.0)))
             .child(row),
     )
@@ -1305,11 +1320,13 @@ fn grouped_thread_list(
     master_detail: bool,
     vp: ViewportProfile,
     open_ctx: Option<(Signal<Option<Uuid>>, PopoverAnimGuard<Uuid>)>,
+    scroll_ref: Option<ElementRef>,
 ) -> AnyElement {
     if loading && !has_any_items {
         return scroll()
             .size_full()
             .bounces(false)
+            .oarchat_vertical_scroll(mobile || !master_detail)
             .child(triage_loading_skeleton_with_id(
                 true,
                 "threads-loading-skeleton",
@@ -1376,12 +1393,34 @@ fn grouped_thread_list(
         stack = stack.child(card);
     }
 
-    scroll()
+    let mut sc = scroll()
+        .key(if mobile {
+            "threads-mobile-scroll"
+        } else {
+            "threads-desktop-scroll"
+        })
         .size_full()
         .bounces(false)
+        .oarchat_vertical_scroll(mobile || !master_detail)
         .keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)
-        .child(stack)
-        .into_element()
+        .fading_edge_length(move || {
+            vertical_feed_fade(if mobile {
+                K_VERTICAL_FEED_FADE_PT
+            } else {
+                K_COMPACT_VERTICAL_FADE_PT
+            })
+        });
+    if mobile {
+        sc = sc.scrollbar_inset(move || {
+            bottom_scrollbar_inset(
+                crate::workspace_chrome::mobile_floating_dock_scrollbar_inset(store),
+            )
+        });
+    }
+    if let Some(sref) = scroll_ref {
+        sc = sc.element_ref(&sref);
+    }
+    sc.child(stack).into_element()
 }
 
 fn desktop_empty_detail_placeholder(store: ClientStore) -> View {
@@ -1660,6 +1699,7 @@ pub fn desktop_threads_view(store: ClientStore) -> View {
                 master_detail,
                 vp,
                 Some((open_ctx, ctx_anim)),
+                None,
             )
         }));
 
@@ -1944,6 +1984,8 @@ pub fn mobile_threads_tab_view(store: ClientStore) -> View {
         }
     });
 
+    let threads_scroll_ref = element_ref();
+    crate::workspace_chrome::bind_mobile_tab_scroll_top(store, 2, threads_scroll_ref);
     let body = view()
         .flex_1()
         .min_h(px(0.0))
@@ -1957,7 +1999,17 @@ pub fn mobile_threads_tab_view(store: ClientStore) -> View {
             let all = all_memo.get();
             let vis = visible_memo.get();
             let loading = store.threads_loading.get();
-            grouped_thread_list(store, &vis, !all.is_empty(), loading, true, false, vp, None)
+            grouped_thread_list(
+                store,
+                &vis,
+                !all.is_empty(),
+                loading,
+                true,
+                false,
+                vp,
+                None,
+                Some(threads_scroll_ref),
+            )
         }));
 
     view()

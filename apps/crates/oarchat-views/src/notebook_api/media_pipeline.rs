@@ -224,30 +224,131 @@ pub fn handle_notebook_dropped_entries(
     note_id: Uuid,
     entries: Vec<(String, String, Vec<u8>)>,
 ) {
+    use crate::state::{
+        MAX_NOTEBOOK_MD_IMPORT_BYTES, RejectedUploadFile, UploadQuotaBlockReason as QReason,
+        UploadQuotaSource as QSource,
+    };
     let nb = store.notebook;
     if !nb.is_unlocked_untracked() {
         store.show_toast(store.tr("notebookUnlockPrompt"), OpsToastTone::Info);
         return;
     }
+    let img_max = store.effective_notebook_image_max_bytes_untracked();
+    let quota_snap = store.workspace_storage_quota_snapshot_untracked();
+    if quota_snap.as_ref().is_some_and(|q| q.is_frozen) {
+        store.present_upload_quota_blocked(
+            QSource::NotebookImage,
+            QReason::WorkspaceFrozen,
+            Vec::new(),
+            0,
+            img_max,
+            None,
+        );
+        return;
+    }
+    let mut rem_storage = quota_snap
+        .as_ref()
+        .filter(|q| q.quota_bytes > 0)
+        .map(|q| q.remaining_bytes);
     let mut md_imports: Vec<(String, Vec<u8>)> = Vec::new();
     let mut image_files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut rejected_imgs: Vec<RejectedUploadFile> = Vec::new();
+    let mut rejected_mds: Vec<RejectedUploadFile> = Vec::new();
+    let mut img_storage_needed = 0u64;
+    let mut md_storage_needed = 0u64;
     for (name, mime, bytes) in entries {
         if bytes.is_empty() {
             continue;
         }
-        if is_markdown_import_file(&name, &mime)
-            && bytes.len() <= 4 * 1024 * 1024
-            && md_imports.len() < MAX_NOTEBOOK_MD_IMPORT_BATCH
-        {
-            md_imports.push((name, bytes));
-        } else if crate::attachments::is_raster_image_attachment(&name, &mime)
-            && image_files.len() < MAX_NOTEBOOK_IMAGE_BATCH
-        {
-            image_files.push((name, bytes));
+        let sz = bytes.len() as u64;
+        if is_markdown_import_file(&name, &mime) {
+            if sz > MAX_NOTEBOOK_MD_IMPORT_BYTES {
+                rejected_mds.push(RejectedUploadFile {
+                    name,
+                    size_bytes: Some(sz),
+                    reason: QReason::SingleFileLimitExceeded,
+                });
+                continue;
+            }
+            if let Some(ref mut rem) = rem_storage {
+                if sz > *rem {
+                    md_storage_needed = md_storage_needed.saturating_add(sz);
+                    rejected_mds.push(RejectedUploadFile {
+                        name,
+                        size_bytes: Some(sz),
+                        reason: QReason::WorkspaceStorageExceeded,
+                    });
+                    continue;
+                }
+                *rem = rem.saturating_sub(sz);
+            }
+            if md_imports.len() < MAX_NOTEBOOK_MD_IMPORT_BATCH {
+                md_imports.push((name, bytes));
+            }
+        } else if crate::attachments::is_raster_image_attachment(&name, &mime) {
+            if sz > img_max {
+                rejected_imgs.push(RejectedUploadFile {
+                    name,
+                    size_bytes: Some(sz),
+                    reason: QReason::SingleFileLimitExceeded,
+                });
+                continue;
+            }
+            if let Some(ref mut rem) = rem_storage {
+                if sz > *rem {
+                    img_storage_needed = img_storage_needed.saturating_add(sz);
+                    rejected_imgs.push(RejectedUploadFile {
+                        name,
+                        size_bytes: Some(sz),
+                        reason: QReason::WorkspaceStorageExceeded,
+                    });
+                    continue;
+                }
+                *rem = rem.saturating_sub(sz);
+            }
+            if image_files.len() < MAX_NOTEBOOK_IMAGE_BATCH {
+                image_files.push((name, bytes));
+            }
         }
     }
+    let accepted = image_files.len() + md_imports.len();
     if !image_files.is_empty() {
         ingest_raw_images_into_note(store, note_id, image_files);
+    }
+    if !rejected_imgs.is_empty() {
+        let primary = if rejected_imgs
+            .iter()
+            .all(|f| f.reason == QReason::WorkspaceStorageExceeded)
+        {
+            QReason::WorkspaceStorageExceeded
+        } else {
+            QReason::SingleFileLimitExceeded
+        };
+        store.present_upload_quota_blocked(
+            QSource::NotebookImage,
+            primary,
+            rejected_imgs,
+            accepted,
+            img_max,
+            (img_storage_needed > 0).then_some(img_storage_needed),
+        );
+    } else if !rejected_mds.is_empty() {
+        let primary = if rejected_mds
+            .iter()
+            .all(|f| f.reason == QReason::WorkspaceStorageExceeded)
+        {
+            QReason::WorkspaceStorageExceeded
+        } else {
+            QReason::SingleFileLimitExceeded
+        };
+        store.present_upload_quota_blocked(
+            QSource::NotebookMarkdown,
+            primary,
+            rejected_mds,
+            accepted,
+            MAX_NOTEBOOK_MD_IMPORT_BYTES,
+            (md_storage_needed > 0).then_some(md_storage_needed),
+        );
     }
     if !md_imports.is_empty() {
         let sgen = store.session_generation.get_untracked();
@@ -317,25 +418,64 @@ pub(crate) fn decode_file_uri_to_path(uri: &str) -> String {
 }
 
 pub fn handle_notebook_file_drop(store: ClientStore, note_id: Uuid, ev: &FileDropEvent) {
+    use crate::state::{
+        RejectedUploadFile, UploadQuotaBlockReason as QReason, UploadQuotaSource as QSource,
+    };
     let nb = store.notebook;
     nb.drag_hover.set(false);
     if !nb.is_unlocked_untracked() {
         store.show_toast(store.tr("notebookUnlockPrompt"), OpsToastTone::Info);
         return;
     }
+    let img_max = store.effective_notebook_image_max_bytes_untracked();
+    if store.is_workspace_read_only_frozen_untracked() {
+        store.present_upload_quota_blocked(
+            QSource::NotebookImage,
+            QReason::WorkspaceFrozen,
+            Vec::new(),
+            0,
+            img_max,
+            None,
+        );
+        return;
+    }
     if !ev.files.is_empty() {
-        let entries: Vec<(String, String, Vec<u8>)> = ev
-            .files
-            .iter()
-            .filter(|f| f.status == nsh_core::picker::PickedStatus::Read)
-            .map(|f| (f.name.clone(), f.mime.clone(), f.data.bytes().to_vec()))
-            .collect();
-        handle_notebook_dropped_entries(store, note_id, entries);
+        let mut entries: Vec<(String, String, Vec<u8>)> = Vec::new();
+        let mut too_large: Vec<RejectedUploadFile> = Vec::new();
+        for f in &ev.files {
+            match f.status {
+                nsh_core::picker::PickedStatus::Read => {
+                    entries.push((f.name.clone(), f.mime.clone(), f.data.bytes().to_vec()));
+                }
+                nsh_core::picker::PickedStatus::TooLarge => {
+                    too_large.push(RejectedUploadFile {
+                        name: f.name.clone(),
+                        size_bytes: (f.len > 0).then_some(f.len),
+                        reason: QReason::SingleFileLimitExceeded,
+                    });
+                }
+                _ => {}
+            }
+        }
+        if !entries.is_empty() {
+            handle_notebook_dropped_entries(store, note_id, entries);
+        }
+        if !too_large.is_empty() {
+            store.present_upload_quota_blocked(
+                QSource::NotebookImage,
+                QReason::SingleFileLimitExceeded,
+                too_large,
+                0,
+                img_max,
+                None,
+            );
+        }
         #[cfg(not(target_arch = "wasm32"))]
         return;
     }
     #[cfg(not(target_arch = "wasm32"))]
     if !ev.uris.is_empty() {
+        use crate::state::MAX_NOTEBOOK_MD_IMPORT_BYTES;
         let sgen = store.session_generation.get_untracked();
         let ws_id = store.active_workspace_id.get_untracked();
         let uris: Vec<(String, String)> = ev
@@ -349,9 +489,11 @@ pub fn handle_notebook_file_drop(store: ClientStore, note_id: Uuid, ev: &FileDro
             })
             .collect();
         spawn_app(async move {
-            let (loaded_imgs, loaded_mds) = run_cpu_task(move || {
+            let (loaded_imgs, loaded_mds, overs_imgs, overs_mds) = run_cpu_task(move || {
                 let mut imgs = Vec::new();
                 let mut mds = Vec::new();
+                let mut overs_i = Vec::new();
+                let mut overs_m = Vec::new();
                 for (uri, mime) in uris {
                     let path_str = decode_file_uri_to_path(&uri);
                     let path = std::path::Path::new(&path_str);
@@ -361,29 +503,39 @@ pub fn handle_notebook_file_drop(store: ClientStore, note_id: Uuid, ev: &FileDro
                         .unwrap_or("file")
                         .to_string();
                     if is_markdown_import_file(&name, &mime) {
-                        if let Ok(meta) = std::fs::metadata(path)
-                            && meta.len() > 0
-                            && meta.len() <= 4 * 1024 * 1024
-                            && let Ok(bytes) = std::fs::read(path)
-                            && !bytes.contains(&0)
-                            && let Ok(text) = String::from_utf8(bytes)
-                        {
-                            mds.push((name, text));
+                        if let Ok(meta) = std::fs::metadata(path) {
+                            let sz = meta.len();
+                            if sz > MAX_NOTEBOOK_MD_IMPORT_BYTES {
+                                overs_m.push((name, sz));
+                                continue;
+                            }
+                            if sz > 0
+                                && let Ok(bytes) = std::fs::read(path)
+                                && !bytes.contains(&0)
+                                && let Ok(text) = String::from_utf8(bytes)
+                            {
+                                mds.push((name, text));
+                            }
                         }
                         continue;
                     }
                     if !crate::attachments::is_raster_image_attachment(&name, &mime) {
                         continue;
                     }
-                    if let Ok(meta) = std::fs::metadata(path)
-                        && meta.len() > 0
-                        && meta.len() <= MAX_NOTEBOOK_IMAGE_BYTES as u64
-                        && let Ok(bytes) = std::fs::read(path)
-                    {
-                        imgs.push((name, bytes));
+                    if let Ok(meta) = std::fs::metadata(path) {
+                        let sz = meta.len();
+                        if sz > img_max {
+                            overs_i.push((name, sz));
+                            continue;
+                        }
+                        if sz > 0
+                            && let Ok(bytes) = std::fs::read(path)
+                        {
+                            imgs.push((name, bytes));
+                        }
                     }
                 }
-                (imgs, mds)
+                (imgs, mds, overs_i, overs_m)
             })
             .await;
             if store.session_generation.get_untracked() != sgen
@@ -392,17 +544,56 @@ pub fn handle_notebook_file_drop(store: ClientStore, note_id: Uuid, ev: &FileDro
             {
                 return;
             }
+            let accepted = loaded_imgs.len() + loaded_mds.len();
             if !loaded_imgs.is_empty() {
                 ingest_raw_images_into_note(store, note_id, loaded_imgs);
             }
             for (name, text) in loaded_mds.into_iter().take(MAX_NOTEBOOK_MD_IMPORT_BATCH) {
                 import_markdown_text_as_note(store, &name, &text);
             }
+            if !overs_imgs.is_empty() {
+                let rejected = overs_imgs
+                    .into_iter()
+                    .map(|(name, sz)| RejectedUploadFile {
+                        name,
+                        size_bytes: Some(sz),
+                        reason: QReason::SingleFileLimitExceeded,
+                    })
+                    .collect();
+                store.present_upload_quota_blocked(
+                    QSource::NotebookImage,
+                    QReason::SingleFileLimitExceeded,
+                    rejected,
+                    accepted,
+                    img_max,
+                    None,
+                );
+            } else if !overs_mds.is_empty() {
+                let rejected = overs_mds
+                    .into_iter()
+                    .map(|(name, sz)| RejectedUploadFile {
+                        name,
+                        size_bytes: Some(sz),
+                        reason: QReason::SingleFileLimitExceeded,
+                    })
+                    .collect();
+                store.present_upload_quota_blocked(
+                    QSource::NotebookMarkdown,
+                    QReason::SingleFileLimitExceeded,
+                    rejected,
+                    accepted,
+                    MAX_NOTEBOOK_MD_IMPORT_BYTES,
+                    None,
+                );
+            }
         });
     }
 }
 
 pub fn pick_and_insert_encrypted_images(store: ClientStore, note_id: Uuid) {
+    use crate::state::{
+        RejectedUploadFile, UploadQuotaBlockReason as QReason, UploadQuotaSource as QSource,
+    };
     let nb = store.notebook;
     if !nb.is_unlocked_untracked() {
         store.show_toast(store.tr("notebookUnlockPrompt"), OpsToastTone::Info);
@@ -414,10 +605,35 @@ pub fn pick_and_insert_encrypted_images(store: ClientStore, note_id: Uuid) {
     if note.is_locked_hidden() {
         return;
     }
+    let img_max = store.effective_notebook_image_max_bytes_untracked();
+    if let Some(q) = store.workspace_storage_quota_snapshot_untracked() {
+        if q.is_frozen {
+            store.present_upload_quota_blocked(
+                QSource::NotebookImage,
+                QReason::WorkspaceFrozen,
+                Vec::new(),
+                0,
+                img_max,
+                None,
+            );
+            return;
+        }
+        if q.quota_bytes > 0 && q.remaining_bytes == 0 {
+            store.present_upload_quota_blocked(
+                QSource::NotebookImage,
+                QReason::WorkspaceStorageExceeded,
+                Vec::new(),
+                0,
+                img_max,
+                None,
+            );
+            return;
+        }
+    }
     let sgen = store.session_generation.get_untracked();
     let ws_id = store.active_workspace_id.get_untracked();
     let req = nsh_core::picker::FilePickRequest::new(true, MAX_NOTEBOOK_IMAGE_BATCH as u32)
-        .max_size(MAX_NOTEBOOK_IMAGE_BYTES as u64);
+        .max_size(img_max);
     let fut = nsh_core::prelude::pick_files(req);
     spawn_app(async move {
         let picked = fut.await;
@@ -427,17 +643,48 @@ pub fn pick_and_insert_encrypted_images(store: ClientStore, note_id: Uuid) {
         {
             return;
         }
-        let files: Vec<(String, Vec<u8>)> = picked
-            .into_iter()
-            .filter(|f| {
-                f.status == nsh_core::picker::PickedStatus::Read
-                    && !f.data.bytes().is_empty()
-                    && crate::attachments::is_raster_image_attachment(&f.name, &f.mime)
-            })
-            .map(|f| (f.name, f.data.bytes().to_vec()))
-            .collect();
+        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut rejected: Vec<RejectedUploadFile> = Vec::new();
+        for f in picked {
+            match f.status {
+                nsh_core::picker::PickedStatus::TooLarge => {
+                    rejected.push(RejectedUploadFile {
+                        name: f.name,
+                        size_bytes: (f.len > 0).then_some(f.len),
+                        reason: QReason::SingleFileLimitExceeded,
+                    });
+                }
+                nsh_core::picker::PickedStatus::Read
+                    if !f.data.bytes().is_empty()
+                        && crate::attachments::is_raster_image_attachment(&f.name, &f.mime) =>
+                {
+                    let raw = f.data.bytes().to_vec();
+                    if raw.len() as u64 > img_max {
+                        rejected.push(RejectedUploadFile {
+                            name: f.name,
+                            size_bytes: Some(raw.len() as u64),
+                            reason: QReason::SingleFileLimitExceeded,
+                        });
+                    } else {
+                        files.push((f.name, raw));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let accepted = files.len();
         if !files.is_empty() {
             ingest_raw_images_into_note(store, note_id, files);
+        }
+        if !rejected.is_empty() {
+            store.present_upload_quota_blocked(
+                QSource::NotebookImage,
+                QReason::SingleFileLimitExceeded,
+                rejected,
+                accepted,
+                img_max,
+                None,
+            );
         }
     });
 }
@@ -578,6 +825,87 @@ pub fn ingest_raw_images_into_note(
     let ws_id = note.workspace_id;
     let sgen = store.session_generation.get_untracked();
     let live = store.live_mode.get_untracked();
+    let img_max = store.effective_notebook_image_max_bytes_untracked();
+    let quota_snap = store.workspace_storage_quota_snapshot_untracked();
+    if live && quota_snap.as_ref().is_some_and(|q| q.is_frozen) {
+        let rejected = raw_files
+            .into_iter()
+            .map(|(name, bytes)| crate::state::RejectedUploadFile {
+                name,
+                size_bytes: Some(bytes.len() as u64),
+                reason: crate::state::UploadQuotaBlockReason::WorkspaceFrozen,
+            })
+            .collect();
+        store.present_upload_quota_blocked(
+            crate::state::UploadQuotaSource::NotebookImage,
+            crate::state::UploadQuotaBlockReason::WorkspaceFrozen,
+            rejected,
+            0,
+            img_max,
+            None,
+        );
+        return;
+    }
+    let mut rem_storage = if live {
+        quota_snap
+            .as_ref()
+            .filter(|q| q.quota_bytes > 0)
+            .map(|q| q.remaining_bytes)
+    } else {
+        None
+    };
+    let mut eligible_files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut pre_rejected: Vec<crate::state::RejectedUploadFile> = Vec::new();
+    let mut pre_storage_needed = 0u64;
+    for (name, bytes) in raw_files.into_iter().take(MAX_NOTEBOOK_IMAGE_BATCH) {
+        let sz = bytes.len() as u64;
+        if sz == 0 {
+            continue;
+        }
+        if sz > img_max {
+            pre_rejected.push(crate::state::RejectedUploadFile {
+                name,
+                size_bytes: Some(sz),
+                reason: crate::state::UploadQuotaBlockReason::SingleFileLimitExceeded,
+            });
+            continue;
+        }
+        if let Some(ref mut rem) = rem_storage {
+            if sz > *rem {
+                pre_storage_needed = pre_storage_needed.saturating_add(sz);
+                pre_rejected.push(crate::state::RejectedUploadFile {
+                    name,
+                    size_bytes: Some(sz),
+                    reason: crate::state::UploadQuotaBlockReason::WorkspaceStorageExceeded,
+                });
+                continue;
+            }
+            *rem = rem.saturating_sub(sz);
+        }
+        eligible_files.push((name, bytes));
+    }
+    if !pre_rejected.is_empty() {
+        let primary = if pre_rejected
+            .iter()
+            .all(|f| f.reason == crate::state::UploadQuotaBlockReason::WorkspaceStorageExceeded)
+        {
+            crate::state::UploadQuotaBlockReason::WorkspaceStorageExceeded
+        } else {
+            crate::state::UploadQuotaBlockReason::SingleFileLimitExceeded
+        };
+        store.present_upload_quota_blocked(
+            crate::state::UploadQuotaSource::NotebookImage,
+            primary,
+            pre_rejected,
+            eligible_files.len(),
+            img_max,
+            (pre_storage_needed > 0).then_some(pre_storage_needed),
+        );
+        if eligible_files.is_empty() {
+            return;
+        }
+    }
+    let raw_files = eligible_files;
     nb.sync_status.set(NotebookSyncStatus::Syncing);
 
     struct StagedUploadedImage {
@@ -645,6 +973,40 @@ pub fn ingest_raw_images_into_note(
                     failed_count += 1;
                     continue;
                 }
+                let cipher_len = p.orig_cipher.len() as u64;
+                if cipher_len > img_max {
+                    store.present_upload_quota_blocked(
+                        crate::state::UploadQuotaSource::NotebookImage,
+                        crate::state::UploadQuotaBlockReason::SingleFileLimitExceeded,
+                        vec![crate::state::RejectedUploadFile {
+                            name: p.caption.clone(),
+                            size_bytes: Some(cipher_len),
+                            reason: crate::state::UploadQuotaBlockReason::SingleFileLimitExceeded,
+                        }],
+                        staged.len(),
+                        img_max,
+                        Some(cipher_len),
+                    );
+                    continue;
+                }
+                if let Some(q) = store.workspace_storage_quota_snapshot_untracked()
+                    && q.quota_bytes > 0
+                    && cipher_len > q.remaining_bytes
+                {
+                    store.present_upload_quota_blocked(
+                        crate::state::UploadQuotaSource::NotebookImage,
+                        crate::state::UploadQuotaBlockReason::WorkspaceStorageExceeded,
+                        vec![crate::state::RejectedUploadFile {
+                            name: p.caption.clone(),
+                            size_bytes: Some(cipher_len),
+                            reason: crate::state::UploadQuotaBlockReason::WorkspaceStorageExceeded,
+                        }],
+                        staged.len(),
+                        img_max,
+                        Some(cipher_len),
+                    );
+                    continue;
+                }
                 let created_orig = authed_request_typed::<NotebookBlobDto>(
                     store,
                     "POST",
@@ -652,7 +1014,7 @@ pub fn ingest_raw_images_into_note(
                     Some(json!(CreateNotebookBlobRequest {
                         id: Some(orig_blob_id),
                         kind: "original".into(),
-                        size_bytes: p.orig_cipher.len() as i64,
+                        size_bytes: cipher_len as i64,
                         sha256_hex: p.orig_sha256_hex.clone(),
                         width: Some(p.width as i32),
                         height: Some(p.height as i32),
@@ -660,9 +1022,45 @@ pub fn ingest_raw_images_into_note(
                     })),
                 )
                 .await;
-                let Ok(b_orig) = created_orig else {
-                    failed_count += 1;
-                    continue;
+                let b_orig = match created_orig {
+                    Ok(b) => b,
+                    Err(e)
+                        if matches!(
+                            e.code.as_str(),
+                            "file_too_large"
+                                | "payload_too_large"
+                                | "storage_quota_exceeded"
+                                | "workspace_frozen"
+                        ) =>
+                    {
+                        let reason = match e.code.as_str() {
+                            "storage_quota_exceeded" => {
+                                crate::state::UploadQuotaBlockReason::WorkspaceStorageExceeded
+                            }
+                            "workspace_frozen" => {
+                                crate::state::UploadQuotaBlockReason::WorkspaceFrozen
+                            }
+                            _ => crate::state::UploadQuotaBlockReason::SingleFileLimitExceeded,
+                        };
+                        store.present_upload_quota_blocked(
+                            crate::state::UploadQuotaSource::NotebookImage,
+                            reason,
+                            vec![crate::state::RejectedUploadFile {
+                                name: p.caption.clone(),
+                                size_bytes: Some(cipher_len),
+                                reason,
+                            }],
+                            staged.len(),
+                            img_max,
+                            Some(cipher_len),
+                        );
+                        crate::live_api::fetch_workspace_billing(store);
+                        continue;
+                    }
+                    Err(_) => {
+                        failed_count += 1;
+                        continue;
+                    }
                 };
                 if put_authed_bytes_with_refresh(
                     store,
@@ -682,6 +1080,9 @@ pub fn ingest_raw_images_into_note(
                     .await;
                     failed_count += 1;
                     continue;
+                }
+                if let Ok(delta) = i64::try_from(cipher_len) {
+                    store.adjust_local_storage_used_bytes(delta);
                 }
                 uploaded_blobs.push(b_orig.id);
                 // Thumbnail upload is best-effort; if it fails, omit thumb_blob_id

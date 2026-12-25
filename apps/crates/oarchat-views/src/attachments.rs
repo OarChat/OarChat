@@ -5,10 +5,10 @@ use crate::state::{
 use nsh_core::{element::ImageSrc, prelude::*};
 use oarchat_theme::{TideFontFamilies, TideMotion as M, TideRadius as R};
 use oarchat_ui::{
-    ContextMenuGroup, ContextMenuRow, ContextMenuSpec, TideAdaptivePalette as P, TideIcon as I,
-    ViewportProfile, enter_surface_fade, oarchat_confirm_dialog, oarchat_context_menu_card,
-    oarchat_progress_ring, oarchat_tooltip, skeleton_pulse, tide_icon, ui_col, ui_divider,
-    ui_pressable, ui_row, ui_txt,
+    ContextMenuGroup, ContextMenuRow, ContextMenuSpec, OarChatScrollExt, TideAdaptivePalette as P,
+    TideIcon as I, ViewportProfile, enter_surface_fade, oarchat_confirm_dialog,
+    oarchat_context_menu_card, oarchat_progress_ring, oarchat_tooltip, skeleton_pulse, tide_icon,
+    ui_col, ui_divider, ui_pressable, ui_row, ui_txt,
 };
 use uuid::Uuid;
 
@@ -303,6 +303,15 @@ att_fns! {
     pub fn is_video_attachment(name: &str, mime: &str) -> bool => {
         mime.to_ascii_lowercase().starts_with("video/") || VID_EXTS.contains(&file_extension_lower(name).as_str())
     };
+    pub fn effective_video_mime<'a>(name: &str, mime: &'a str) -> &'a str => {
+        if mime.trim().to_ascii_lowercase().starts_with("video/") {
+            mime.trim()
+        } else if is_video_attachment(name, mime) {
+            "video/mp4"
+        } else {
+            mime
+        }
+    };
     pub fn is_audio_attachment(name: &str, mime: &str) -> bool => {
         mime.to_ascii_lowercase().starts_with("audio/") || AUD_EXTS.contains(&file_extension_lower(name).as_str())
     };
@@ -576,9 +585,6 @@ att_fns! {
         let (gallery, gallery_index) = gallery_ctx;
         let (fid, nm, hov) = (att.id, att.name.clone(), signal(false));
         let att_size = att.size_bytes;
-        let att_w = att.width;
-        let att_h = att.height;
-        let att_th = att.thumbhash.clone();
         let (tile_w, tile_h, fit_mode, show_long) = if hero {
             let (w, h, fit, long) = single_hero_image_frame(att, touch);
             (Some(w), h, fit, long && more == 0)
@@ -758,7 +764,6 @@ att_fns! {
             let gallery_ctx_menu = gallery.clone();
             let nm_ctx = nm.clone();
             let mm_ctx = att.mime.clone();
-            let th_ctx = att_th.clone();
             card = card
                 .on_context_menu(move |ev: &ContextMenuEvent| {
                     // Immediately high-priority pre-warm Original on right-click (strictly within
@@ -797,9 +802,6 @@ att_fns! {
                         };
                         let nm_sv = nm_ctx.clone();
                         let mm_sv = mm_ctx.clone();
-                        let nm_fw = nm_ctx.clone();
-                        let mm_fw = mm_ctx.clone();
-                        let th_fw = th_ctx.clone();
                         let gal_vw = gallery_ctx_menu.clone();
                         let img_rows = vec![
                             ContextMenuRow::action(
@@ -832,28 +834,6 @@ att_fns! {
                                 move || {
                                     close();
                                     open_image_lightbox(s, gal_vw.clone(), gallery_index, origin);
-                                },
-                            ),
-                            ContextMenuRow::action(
-                                "img-ctx-forward",
-                                I::ArrowUpRight,
-                                s.tr("mediaForwardShortLabel"),
-                                move || {
-                                    close();
-                                    let (rn, rm, rsz, rw, rh, rth) = s.resolve_known_file_meta(
-                                        fid,
-                                        (!nm_fw.trim().is_empty()).then_some(nm_fw.as_str()),
-                                        (!mm_fw.trim().is_empty()).then_some(mm_fw.as_str()),
-                                    );
-                                    s.overlay.set(Some(ActiveOverlay::ForwardAttachment {
-                                        file_id: fid,
-                                        name: rn,
-                                        mime: rm,
-                                        size_bytes: if att_size > 0 { att_size } else { rsz },
-                                        width: att_w.or(rw),
-                                        height: att_h.or(rh),
-                                        thumbhash: th_fw.clone().or(rth),
-                                    }));
                                 },
                             ),
                         ];
@@ -1041,65 +1021,177 @@ att_fns! {
         } else {
             badge.short_label.clone()
         };
-        let aspect = att.natural_aspect_ratio().unwrap_or(16.0 / 9.0).clamp(0.68, 1.85);
-        let (max_w, max_h) = ([360.0_f32, 292.0][t], [260.0_f32, 236.0][t]);
-        let mut w = max_w;
-        let mut h = w / aspect;
-        if h > max_h {
-            h = max_h;
-            w = (h * aspect).clamp(150.0, max_w);
-        }
+        let eff_mime = effective_video_mime(&att.name, &att.mime).to_string();
+        let natural_static = att.natural_aspect_ratio();
+        let frame_dims = computed(move || {
+            let live_aspect = s
+                .resolved_media_dimensions
+                .watch(fid)
+                .filter(|&(w, h)| w > 0 && h > 0)
+                .map(|(w, h)| w as f32 / h as f32);
+            let aspect = live_aspect
+                .or(natural_static)
+                .unwrap_or(16.0 / 9.0)
+                .clamp(0.56, 1.95);
+            let (max_w, max_h) = ([360.0_f32, 292.0][t], [300.0_f32, 280.0][t]);
+            let (min_w, min_h) = ([156.0_f32, 150.0][t], [124.0_f32, 120.0][t]);
+            let mut w = max_w;
+            let mut h = w / aspect;
+            if h > max_h {
+                h = max_h;
+                w = h * aspect;
+            }
+            (w.clamp(min_w, max_w), h.clamp(min_h, max_h))
+        });
+        let eff_mime_src = eff_mime.clone();
         let poster_src = computed(move || {
-            s.resolved_file_urls.watch((fid, MediaVariant::Thumbnail))
+            let resolved = s.resolved_file_urls.watch((fid, MediaVariant::Thumbnail));
+            if resolved.is_none() && s.is_live_connected_untracked() {
+                crate::live_api::resolve_file_media_url(s, fid, "thumbnail", &eff_mime_src);
+            }
+            resolved
                 .map(ImageSrc::from)
                 .or_else(|| s.thumbhash_srcs.watch(fid))
         });
         let has_poster = computed(move || poster_src.with(Option::is_some));
+        let poster_settled = computed(move || s.video_poster_settled.watch(fid).unwrap_or(false));
         let backdrop = dynamic(move || {
+            let rm = s.viewport.get_untracked().reduce_motion;
             if has_poster.get() {
-                image(move || poster_src.get().unwrap_or_else(|| ImageSrc::from("")))
-                    .w_full()
-                    .h_full()
-                    .object_fit(ResizeMode::Cover)
-                    .into_element()
+                let loaded = view()
+                    .key("att-vid-poster-loaded")
+                    .test_id(&format!("att-video-poster-{fid}"))
+                    .size_full()
+                    .child(
+                        image(move || poster_src.get().unwrap_or_else(|| ImageSrc::from("")))
+                            .w_full()
+                            .h_full()
+                            .object_fit(ResizeMode::Cover),
+                    );
+                enter_surface_fade(loaded, rm).into_element()
+            } else if s.is_live_connected_untracked() && !poster_settled.get() {
+                let ph = view()
+                    .key("att-vid-poster-loading")
+                    .size_full()
+                    .bg(P::video_poster_bg());
+                skeleton_pulse(ph, rm).into_element()
             } else {
-                view().w_full().h_full().bg(P::video_poster_bg()).into_element()
+                view()
+                    .key("att-vid-poster-fallback")
+                    .size_full()
+                    .bg(P::video_poster_bg())
+                    .child(
+                        view()
+                            .size_full()
+                            .bg_radial()
+                            .gradient_from(P::video_poster_fallback_glow())
+                            .gradient_to(P::transparent()),
+                    )
+                    .into_element()
             }
         });
+        let hov = signal(false);
+        let dur = move || M::duration(M::MICRO_MS, s.reduce_motion_memo.get());
+        let play_sz = [52.0_f32, 50.0][t];
         let play = view()
-            .w(px(48.0))
-            .h(px(48.0))
+            .w(px(play_sz))
+            .h(px(play_sz))
             .rounded(px(R::FULL))
-            .bg(P::media_play_circle_bg())
+            .bg(move || {
+                if !touch && hov.get() {
+                    P::media_play_circle_hover_bg()
+                } else {
+                    P::media_play_circle_bg()
+                }
+            })
+            .backdrop_blur(px(12.0))
             .border(px(1.2))
             .border_color(P::media_play_circle_border())
+            .scale(move || if !touch && hov.get() { 1.06_f32 } else { 1.0_f32 })
+            .transition()
+            .duration(dur)
+            .ease_bezier(
+                M::EASE_OUT_CUBIC[0],
+                M::EASE_OUT_CUBIC[1],
+                M::EASE_OUT_CUBIC[2],
+                M::EASE_OUT_CUBIC[3],
+            )
             .items_center()
             .justify_center()
-            .pl(px(2.0))
-            .child(tide_icon(I::Play, 20.0, P::lightbox_ink()));
-        let dl_sz = [26.0, 44.0][t];
-        let dl_btn = ui_pressable(&format!("download-attachment-{fid}"), move || {
-            s.trigger_haptic(nsh_core::Haptic::Impact(nsh_core::HapticImpact::Light));
-            crate::live_api_ext::open_file_download(s, fid);
-        })
-        .flex_shrink_0()
-        .w(px(dl_sz))
-        .h(px(dl_sz))
-        .rounded(px(7.0))
-        .bg(P::media_badge_bg())
-        .hover(|st| st.bg(P::lightbox_chrome_hover()))
-        .tooltip(oarchat_tooltip(move || SharedString::from(s.tr("download"))))
-        .items_center()
-        .justify_center()
-        .child(tide_icon(I::Download, [13.5, 16.0][t], P::lightbox_ink()));
+            .pl(px(2.5))
+            .child(tide_icon(I::Play, [21.0, 20.0][t], P::lightbox_ink()));
+        let dl_btn = if touch {
+            let visual = view()
+                .w(px(32.0))
+                .h(px(32.0))
+                .rounded(px(R::SM))
+                .bg(P::media_badge_bg())
+                .backdrop_blur(px(8.0))
+                .border_1()
+                .border_color(P::lightbox_border())
+                .items_center()
+                .justify_center()
+                .child(tide_icon(I::Download, 15.0, P::lightbox_ink()));
+            ui_pressable(&format!("download-attachment-{fid}"), move || {
+                s.trigger_haptic(nsh_core::Haptic::Impact(nsh_core::HapticImpact::Light));
+                crate::live_api_ext::open_file_download(s, fid);
+            })
+            .flex_shrink_0()
+            .w(px(44.0))
+            .h(px(44.0))
+            .items_center()
+            .justify_center()
+            .active(|st| st.opacity(0.78))
+            .tooltip(oarchat_tooltip(move || SharedString::from(s.tr("download"))))
+            .child(visual)
+        } else {
+            ui_pressable(&format!("download-attachment-{fid}"), move || {
+                crate::live_api_ext::open_file_download(s, fid);
+            })
+            .flex_shrink_0()
+            .w(px(28.0))
+            .h(px(28.0))
+            .rounded(px(R::SM))
+            .bg(P::media_badge_bg())
+            .backdrop_blur(px(8.0))
+            .border_1()
+            .border_color(P::lightbox_border())
+            .hover(|st| st.bg(P::lightbox_chrome_hover()))
+            .active(|st| st.opacity(0.82))
+            .tooltip(oarchat_tooltip(move || SharedString::from(s.tr("download"))))
+            .items_center()
+            .justify_center()
+            .child(tide_icon(I::Download, 13.5, P::lightbox_ink()))
+        };
+        let top_scrim = view()
+            .pointer_events(PointerEvents::None)
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .right(px(0.0))
+            .h(px(50.0))
+            .bg_linear_to_b()
+            .gradient_from(P::media_scrim_top())
+            .gradient_to(P::transparent());
+        let bottom_scrim = view()
+            .pointer_events(PointerEvents::None)
+            .absolute()
+            .bottom(px(0.0))
+            .left(px(0.0))
+            .right(px(0.0))
+            .h(px(42.0))
+            .bg_linear_to_t()
+            .gradient_from(P::media_scrim_bottom())
+            .gradient_to(P::transparent());
         let top_bar = ui_row(8.0)
             .absolute()
             .top(px(0.0))
             .left(px(0.0))
             .right(px(0.0))
             .pl(px(10.0))
-            .pr(px([6.0, 4.0][t]))
-            .pt(px([6.0, 4.0][t]))
+            .pr(px([7.0, 2.0][t]))
+            .pt(px([7.0, 2.0][t]))
+            .items_center()
             .justify_between()
             .child(
                 ui_txt(att.name.clone(), 12.0, FontWeight::MEDIUM, P::lightbox_ink())
@@ -1109,19 +1201,24 @@ att_fns! {
             )
             .child(dl_btn);
         let pill = view()
+            .pointer_events(PointerEvents::None)
             .absolute()
-            .left(px(8.0))
-            .bottom(px(8.0))
-            .px(px(7.0))
+            .left(px(9.0))
+            .bottom(px(9.0))
+            .px(px(7.5))
             .py(px(3.0))
-            .rounded(px(6.0))
+            .rounded(px(R::XS))
             .bg(P::media_badge_bg())
+            .backdrop_blur(px(8.0))
+            .border_1()
+            .border_color(P::lightbox_border())
             .child(
                 ui_txt(chip_txt, 10.5, FontWeight::MEDIUM, P::lightbox_ink_soft())
                     .tabular_nums()
                     .line_height(px(13.0)),
             );
-        let mut play_hit = ui_pressable("", move || open_media_overlay(s, &att_op, true, origin))
+        let att_play = att_op.clone();
+        let mut play_hit = ui_pressable("", move || open_media_overlay(s, &att_play, true, origin))
             .absolute()
             .inset_0()
             .items_center()
@@ -1136,22 +1233,187 @@ att_fns! {
                 s.overlay.set(Some(ActiveOverlay::MessageActionSheet(resolved_id)));
             });
         }
+        let card_ref = element_ref();
+        let ctx_pos: Signal<Option<Point<Points>>> = signal(None);
         let mut vid_card = view()
+            .element_ref(&card_ref)
             .test_id(&format!("att-video-{fid}"))
             .relative()
-            .w(px(w))
+            .w(move || px(frame_dims.get().0))
             .max_w(relative(1.0))
-            .h(px(h))
+            .h(move || px(frame_dims.get().1))
             .rounded(px(R::MD))
             .bg(P::video_poster_bg())
             .border_1()
             .border_color(P::line())
             .hover(|st| st.border_color(P::line_strong()))
             .overflow_hidden()
+            .on_mouse_enter(move |_: &MouseEvent| {
+                if !touch {
+                    hov.set(true);
+                }
+            })
+            .on_mouse_leave(move |_: &MouseEvent| hov.set(false))
             .child(backdrop)
+            .child(top_scrim)
+            .child(bottom_scrim)
             .child(play_hit)
             .child(top_bar)
             .child(pill);
+        if !touch {
+            static NEXT_VID_CTX_INSTANCE_ID: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(1u64 << 62);
+            let ctx_open_key =
+                NEXT_VID_CTX_INSTANCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let att_ctx_play = att_op.clone();
+            let nm_ctx = att.name.clone();
+            let mm_ctx = eff_mime;
+            if !nm_ctx.is_empty() {
+                let tip_nm = nm_ctx.clone();
+                vid_card = vid_card.tooltip(oarchat_tooltip(move || SharedString::from(tip_nm.clone())));
+            }
+            vid_card = vid_card
+                .on_context_menu(move |ev: &ContextMenuEvent| {
+                    let pt = (ev.pointer_type.is_some()
+                        && (ev.page_position.x.0 > 0.0 || ev.page_position.y.0 > 0.0))
+                    .then_some(ev.page_position);
+                    ctx_pos.set(pt);
+                    batch(|| {
+                        s.dismiss_anchored_reaction_picker();
+                        s.dismiss_link_context_menu();
+                        s.context_menu_message_id.set(None);
+                        s.hover_menu_open.set(false);
+                        s.image_context_menu_key.set(Some(ctx_open_key));
+                    });
+                })
+                .child(when(
+                    move || s.image_context_menu_key.get() == Some(ctx_open_key),
+                    move || {
+                        let close = move || {
+                            if s.image_context_menu_key.get_untracked() == Some(ctx_open_key) {
+                                s.image_context_menu_key.set(None);
+                            }
+                        };
+                        let att_p = att_ctx_play.clone();
+                        let nm_sv = nm_ctx.clone();
+                        let mm_sv = mm_ctx.clone();
+                        let vid_rows = vec![
+                            ContextMenuRow::action(
+                                "vid-ctx-play",
+                                I::Play,
+                                s.tr("mediaPlayVideoAction"),
+                                move || {
+                                    close();
+                                    open_media_overlay(s, &att_p, true, origin);
+                                },
+                            ),
+                            ContextMenuRow::action(
+                                "vid-ctx-save",
+                                I::Download,
+                                s.tr("mediaSaveVideoDesktopAction"),
+                                move || {
+                                    close();
+                                    crate::live_api_ext::save_file_to_device(
+                                        s,
+                                        fid,
+                                        (!nm_sv.trim().is_empty()).then_some(nm_sv.clone()),
+                                        (!mm_sv.trim().is_empty()).then_some(mm_sv.clone()),
+                                    );
+                                },
+                            ),
+                        ];
+                        let mut spec =
+                            ContextMenuSpec::new(format!("video-context-menu-{fid}"), 224.0)
+                                .group(ContextMenuGroup::unnamed(vid_rows));
+                        if let Some(orig) = origin {
+                            let found_msg = resolve_origin_message(s, orig.message_id);
+                            if let Some(msg) = found_msg
+                                && !msg.pending_outbox
+                            {
+                                let mid = msg.id;
+                                let is_sav = s.saved_ids.with_untracked(|ids| ids.contains(&mid));
+                                let can_mod = crate::message_stream::can_modify_message(s, &msg);
+                                let mut msg_rows = Vec::with_capacity(3);
+                                if msg.parent_id.is_none() {
+                                    let qm = msg.clone();
+                                    msg_rows.push(ContextMenuRow::action(
+                                        "vid-ctx-quote",
+                                        I::Reply,
+                                        s.tr("nshCtxQuote"),
+                                        move || {
+                                            close();
+                                            let _ = s.set_reply_target(&qm);
+                                        },
+                                    ));
+                                }
+                                let thread_target = orig
+                                    .parent_id
+                                    .map(|pid| resolve_origin_message_id(s, pid))
+                                    .unwrap_or(mid);
+                                msg_rows.push(ContextMenuRow::action(
+                                    "vid-ctx-thread",
+                                    I::Threads,
+                                    s.tr("nshCtxThread"),
+                                    move || {
+                                        close();
+                                        s.open_thread(thread_target);
+                                    },
+                                ));
+                                msg_rows.push(ContextMenuRow::action(
+                                    "vid-ctx-save-msg",
+                                    I::Saved,
+                                    s.tr(if is_sav { "nshCtxUnsave" } else { "nshCtxSave" }),
+                                    move || {
+                                        close();
+                                        s.toggle_saved(mid);
+                                    },
+                                ));
+                                spec = spec.group(ContextMenuGroup::unnamed(msg_rows));
+                                if can_mod {
+                                    spec = spec.group(ContextMenuGroup::unnamed(vec![
+                                        ContextMenuRow::danger(
+                                            "vid-ctx-delete",
+                                            I::Trash,
+                                            s.tr("nshCtxDelete"),
+                                            move || {
+                                                close();
+                                                s.overlay.set(Some(
+                                                    ActiveOverlay::ConfirmDeleteMessage(mid),
+                                                ));
+                                            },
+                                        ),
+                                    ]));
+                                }
+                            }
+                        }
+                        let card = oarchat_context_menu_card(
+                            spec,
+                            s.viewport.get_untracked().reduce_motion,
+                            false,
+                        );
+                        let ov = if let Some(pt) = ctx_pos.get_untracked() {
+                            overlay()
+                                .anchor_point(move || pt)
+                                .placement(Placement::Bottom)
+                                .align(Align::Start)
+                                .offset(Points(2.0))
+                        } else {
+                            overlay()
+                                .anchor(&card_ref)
+                                .placement(Placement::Bottom)
+                                .align(Align::Start)
+                                .offset(Points(4.0))
+                        };
+                        ov.margin(Points(8.0))
+                            .on_press_outside(move |_: &Point<Points>| close())
+                            .on_cancel(move |_: &()| {
+                                s.mark_escape_consumed();
+                                close();
+                            })
+                            .child(card)
+                    },
+                ));
+        }
         if touch && let Some(orig) = origin {
             let msg_id = orig.message_id;
             vid_card = vid_card.on_long_press(move |_: &()| {
@@ -1554,7 +1816,14 @@ pub(crate) fn format_upload_bytes_progress(uploaded: u64, total: u64) -> String 
     }
 }
 
-fn staged_video_emblem(compact: bool, touch: bool) -> View {
+fn staged_video_emblem(
+    s: ClientStore,
+    fid: Uuid,
+    name: &str,
+    mime: &str,
+    compact: bool,
+    touch: bool,
+) -> View {
     let (ew, eh, er) = if touch {
         (44.0, 44.0, 9.0)
     } else if compact {
@@ -1562,7 +1831,34 @@ fn staged_video_emblem(compact: bool, touch: bool) -> View {
     } else {
         (42.0, 42.0, 8.5)
     };
+    let eff_mime = effective_video_mime(name, mime).to_string();
+    let m_src = computed(move || {
+        let resolved = s.resolved_file_urls.watch((fid, MediaVariant::Thumbnail));
+        if resolved.is_none() && s.is_live_connected_untracked() {
+            crate::live_api::resolve_file_media_url(s, fid, "thumbnail", &eff_mime);
+        }
+        resolved
+            .map(ImageSrc::from)
+            .or_else(|| s.thumbhash_srcs.watch(fid))
+    });
+    let has_src = computed(move || m_src.with(Option::is_some));
+    let play_badge = view()
+        .w(px(if compact { 18.0 } else { 22.0 }))
+        .h(px(if compact { 18.0 } else { 22.0 }))
+        .rounded(px(R::FULL))
+        .bg(P::media_play_circle_bg())
+        .border_1()
+        .border_color(P::media_play_circle_border())
+        .items_center()
+        .justify_center()
+        .pl(px(1.5))
+        .child(tide_icon(
+            I::Play,
+            if compact { 9.0 } else { 10.5 },
+            P::lightbox_ink(),
+        ));
     view()
+        .relative()
         .flex_shrink_0()
         .w(px(ew))
         .h(px(eh))
@@ -1570,14 +1866,25 @@ fn staged_video_emblem(compact: bool, touch: bool) -> View {
         .bg(P::video_poster_bg())
         .border_1()
         .border_color(P::lightbox_border())
-        .items_center()
-        .justify_center()
-        .pl(px(1.5))
-        .child(tide_icon(
-            I::Play,
-            if compact { 13.0 } else { 15.0 },
-            P::lightbox_ink(),
-        ))
+        .overflow_hidden()
+        .child(dynamic(move || {
+            if has_src.get() {
+                image(move || m_src.get().unwrap_or_else(|| ImageSrc::from("")))
+                    .size_full()
+                    .object_fit(ResizeMode::Cover)
+                    .into_element()
+            } else {
+                view().size_full().bg(P::video_poster_bg()).into_element()
+            }
+        }))
+        .child(
+            view()
+                .absolute()
+                .inset_0()
+                .items_center()
+                .justify_center()
+                .child(play_badge),
+        )
 }
 
 fn live_upload_progress_memo(
@@ -1619,8 +1926,10 @@ fn display_pct_for_phase(phase: ComposerUploadPhase, pct_opt: Option<u8>) -> Opt
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn upload_card_emblem(
     is_vid: bool,
+    preview_uri: Option<SharedString>,
     badge: &FileBadgeStyle,
     pct_memo: Memo<Option<u8>>,
     is_queued: bool,
@@ -1685,6 +1994,28 @@ fn upload_card_emblem(
                     ),
             )
     };
+    if is_vid && let Some(uri) = preview_uri {
+        return view()
+            .relative()
+            .flex_shrink_0()
+            .w(px(ew))
+            .h(px(eh))
+            .rounded(px(er))
+            .bg(bg)
+            .border_1()
+            .border_color(border)
+            .overflow_hidden()
+            .child(image(uri).size_full().object_fit(ResizeMode::Cover))
+            .child(
+                view()
+                    .absolute()
+                    .inset_0()
+                    .bg(P::backdrop())
+                    .items_center()
+                    .justify_center()
+                    .child(center),
+            );
+    }
     view()
         .flex_shrink_0()
         .w(px(ew))
@@ -1824,10 +2155,18 @@ fn render_staged_attachment_tile(
         .on_mouse_leave(move |_: &MouseEvent| hov.set(false))
         .tooltip(oarchat_tooltip(move || {
             let base = s.tr_args("composerPreviewAttachmentTooltip", &[("name", &tip_name)]);
-            if tip_sz > 0 {
-                SharedString::from(format!("{base} · {}", format_file_size(tip_sz)))
+            let with_sz = if tip_sz > 0 {
+                format!("{base} · {}", format_file_size(tip_sz))
             } else {
-                SharedString::from(base)
+                base
+            };
+            if s.is_instant_reused_file(id) {
+                SharedString::from(format!(
+                    "{with_sz} · {}",
+                    s.tr("composerAttachmentInstantReused")
+                ))
+            } else {
+                SharedString::from(with_sz)
             }
         }))
         .child(thumb);
@@ -1837,6 +2176,11 @@ fn render_staged_attachment_tile(
             tile = tile.child(staged_media_micro_pill("GIF".into()));
         } else if att.is_long_image() {
             tile = tile.child(staged_media_micro_pill(s.tr("mediaLongImageBadge")));
+        } else if s.is_instant_reused_file(id) {
+            tile = tile.child(
+                staged_media_micro_pill(s.tr("composerAttachmentInstantReused"))
+                    .test_id(&format!("composer-att-instant-badge-{id}")),
+            );
         }
         if !touch {
             tile = tile.child(when(
@@ -1912,7 +2256,7 @@ fn render_staged_attachment_tile(
         (false, false) => String::new(),
     };
     let emblem = if is_vid {
-        staged_video_emblem(compact, touch)
+        staged_video_emblem(s, id, &att.name, &att.mime, compact, touch)
     } else {
         staged_file_emblem(&badge, compact, touch, false)
     };
@@ -1929,14 +2273,41 @@ fn render_staged_attachment_tile(
                 12.5
             },
         ));
-    if !meta.is_empty() {
-        info = info.child(
-            text(meta)
-                .truncate()
-                .text_size(px(if touch { 11.5 } else { 11.0 }))
-                .tabular_nums()
-                .text_color(P::ink3()),
-        );
+    let is_instant_reused = s.is_instant_reused_file(id);
+    if !meta.is_empty() || is_instant_reused {
+        let mut meta_row = ui_row(4.0).items_center().min_w(px(0.0));
+        if !meta.is_empty() {
+            meta_row = meta_row.child(
+                text(meta)
+                    .truncate()
+                    .text_size(px(if touch { 11.5 } else { 11.0 }))
+                    .tabular_nums()
+                    .text_color(P::ink3()),
+            );
+        }
+        if is_instant_reused {
+            let instant_label = s.tr("composerAttachmentInstantReused");
+            let mut pill = view()
+                .test_id(&format!("composer-att-instant-badge-{id}"))
+                .flex_shrink_0()
+                .px(px(5.0))
+                .py(px(1.0))
+                .rounded(px(4.0))
+                .bg(P::green_soft())
+                .border_1()
+                .border_color(P::green_border())
+                .child(
+                    ui_txt(instant_label, 9.5, FontWeight::MEDIUM, P::green_text())
+                        .line_height(px(11.5)),
+                );
+            if !touch {
+                pill = pill.tooltip(oarchat_tooltip(move || {
+                    SharedString::from(s.tr("composerAttachmentInstantReusedTooltip"))
+                }));
+            }
+            meta_row = meta_row.child(pill);
+        }
+        info = info.child(meta_row);
     }
     let att_preview = att.clone();
     let tip_name = att.name.clone();
@@ -2288,7 +2659,14 @@ fn render_upload_item_tile(
     };
 
     let emblem = upload_card_emblem(
-        is_vid, &badge, pct_memo, is_queued, is_failed, compact, touch,
+        is_vid,
+        item.preview_uri.clone(),
+        &badge,
+        pct_memo,
+        is_queued,
+        is_failed,
+        compact,
+        touch,
     );
     let info = ui_col(2.5)
         .flex_1()
@@ -3049,6 +3427,7 @@ fn render_composer_attachment_tray_inner(
     let sc = scroll()
         .horizontal()
         .bounces(false)
+        .oarchat_horizontal_scroll()
         .test_id("composer-attachment-tray")
         .flex_1()
         .min_w(px(0.0))

@@ -11,8 +11,9 @@ use nsh_core::prelude::*;
 use oarchat_protocol::ops::OpsAbuseHitItem;
 use oarchat_theme::{OpsToastTone, TideRadius as R, TideTypography as T};
 use oarchat_ui::{
-    OarChatButtonVariant as V, TideAdaptivePalette as P, TideIcon, ViewportProfile,
-    oarchat_action_button, oarchat_brand_mark, tide_icon, ui_col, ui_pressable, ui_row,
+    OarChatButtonVariant as V, OarChatDialogBannerTone, TideAdaptivePalette as P, TideIcon,
+    ViewportProfile, oarchat_action_button, oarchat_brand_mark, oarchat_dialog_banner, tide_icon,
+    ui_col, ui_pressable, ui_row,
 };
 use serde_json::{Value, json};
 
@@ -129,16 +130,33 @@ pub fn render_auth_gate(state: OpsConsoleState) -> View {
             .get()
             .is_some_and(|b| !b.has_operators && b.allow_dev_setup)
     };
+    let clear_login_err = move || {
+        if state.login_error.with_untracked(Option::is_some) {
+            state.login_error.set(None);
+        }
+    };
     let on_login = move || {
-        let Some((epoch, seq)) = state.begin_auth_request() else {
+        if state.auth_busy.get_untracked() {
             return;
-        };
+        }
         let (base, email, pw, totp) = (
             state.base_url.get_untracked(),
             state.login_email.get_untracked(),
             state.login_password.get_untracked(),
             state.login_totp_code.get_untracked(),
         );
+        if email.trim().is_empty() {
+            state.login_error.set(Some("请输入管理员邮箱".into()));
+            return;
+        }
+        if pw.is_empty() {
+            state.login_error.set(Some("请输入管理员密码".into()));
+            return;
+        }
+        let Some((epoch, seq)) = state.begin_auth_request() else {
+            return;
+        };
+        state.login_error.set(None);
         let (setup, name) = (show_dev(), state.bootstrap_name.get_untracked());
         Owner::detached().run(move || {
             spawn(async move {
@@ -185,6 +203,7 @@ pub fn render_auth_gate(state: OpsConsoleState) -> View {
                             state.bump_route_epoch();
                             crate::replace_browser_path(&state.route_browser_path(first));
                         }
+                        state.login_error.set(None);
                         state.session.set(Some(sess));
                         state.login_password.set(String::new());
                         state.login_totp_code.set(String::new());
@@ -202,7 +221,7 @@ pub fn render_auth_gate(state: OpsConsoleState) -> View {
                         if !state.finish_auth_request(epoch, seq) {
                             return;
                         }
-                        state.show_toast(e.message, OpsToastTone::Error);
+                        state.login_error.set(Some(e.message));
                     }
                 }
             });
@@ -233,6 +252,15 @@ pub fn render_auth_gate(state: OpsConsoleState) -> View {
                 )),
         );
 
+    let login_err_banner = dynamic(move || {
+        state.login_error.get().map_or_else(view, |err| {
+            view().w_full().pb(px(10.0)).child(oarchat_dialog_banner(
+                "ops-login-error-banner",
+                err,
+                OarChatDialogBannerTone::Error,
+            ))
+        })
+    });
     let card = ui_col(12.0)
         .test_id("ops-auth-card")
         .w(px(420.0))
@@ -251,19 +279,37 @@ pub fn render_auth_gate(state: OpsConsoleState) -> View {
                 "管理员显示名称（开发引导）",
                 false,
             )
+            .on_change(move |v: &str| {
+                state.bootstrap_name.set(v.to_string());
+                clear_login_err();
+            })
         }))
-        .child(inp(
-            "ops-login-email",
-            state.login_email,
-            "管理员邮箱 (owner@oarchat.com)",
-            false,
-        ))
-        .child(inp(
-            "ops-login-password",
-            state.login_password,
-            "管理员密码",
-            true,
-        ))
+        .child(
+            inp(
+                "ops-login-email",
+                state.login_email,
+                "管理员邮箱 (owner@oarchat.com)",
+                false,
+            )
+            .on_change(move |v: &str| {
+                state.login_email.set(v.to_string());
+                clear_login_err();
+            })
+            .on_submit(move |_: &str| on_login()),
+        )
+        .child(
+            inp(
+                "ops-login-password",
+                state.login_password,
+                "管理员密码",
+                true,
+            )
+            .on_change(move |v: &str| {
+                state.login_password.set(v.to_string());
+                clear_login_err();
+            })
+            .on_submit(move |_: &str| on_login()),
+        )
         .child(when(
             move || !show_dev(),
             move || {
@@ -273,16 +319,21 @@ pub fn render_auth_gate(state: OpsConsoleState) -> View {
                     "6 位 TOTP 动态验证码（已启用 MFA 时必填）",
                     false,
                 )
+                .on_change(move |v: &str| {
+                    state.login_totp_code.set(v.to_string());
+                    clear_login_err();
+                })
+                .on_submit(move |_: &str| on_login())
             },
         ))
-        .child(busy_btn(
+        .child(ui_col(0.0).w_full().child(login_err_banner).child(busy_btn(
             "btnOpsLogin",
             "安全登录运维台",
             "正在安全登录…",
             V::Primary,
             state.auth_busy,
             on_login,
-        ));
+        )));
 
     view()
         .size_full()
@@ -294,17 +345,26 @@ pub fn render_auth_gate(state: OpsConsoleState) -> View {
 }
 
 fn render_mfa_box(state: OpsConsoleState, standalone: bool) -> View {
+    let clear_totp_err = move || {
+        if state.totp_error.with_untracked(Option::is_some) {
+            state.totp_error.set(None);
+        }
+    };
     let on_setup = move || {
         if state.auth_busy.get_untracked() {
             return;
         }
         let password = state.totp_setup_password.get_untracked();
         if password.is_empty() {
-            return state.show_toast("请先输入当前管理员密码以验证身份", OpsToastTone::Warning);
+            state
+                .totp_error
+                .set(Some("请先输入当前管理员密码以验证身份".into()));
+            return;
         }
         let Some((epoch, seq)) = state.begin_auth_request() else {
             return;
         };
+        state.totp_error.set(None);
         Owner::detached().run(move || {
             spawn(async move {
                 match state
@@ -325,6 +385,7 @@ fn render_mfa_box(state: OpsConsoleState, standalone: bool) -> View {
                         if let Some(uri) = v.get("otpauth_uri").and_then(Value::as_str) {
                             state.totp_setup_uri.set(Some(uri.into()));
                         }
+                        state.totp_error.set(None);
                         state.show_toast(
                             "已生成 TOTP 密钥，请在验证器中添加并输入 6 位验证码完成绑定",
                             OpsToastTone::Info,
@@ -334,7 +395,11 @@ fn render_mfa_box(state: OpsConsoleState, standalone: bool) -> View {
                         if !state.finish_auth_request(epoch, seq) {
                             return;
                         }
-                        state.report_err(e);
+                        if e.status == 401 {
+                            state.report_err(e);
+                        } else {
+                            state.totp_error.set(Some(e.message));
+                        }
                     }
                 }
             });
@@ -346,14 +411,19 @@ fn render_mfa_box(state: OpsConsoleState, standalone: bool) -> View {
         }
         let password = state.totp_setup_password.get_untracked();
         if password.is_empty() {
-            return state.show_toast("请输入当前管理员密码", OpsToastTone::Warning);
+            state.totp_error.set(Some("请输入当前管理员密码".into()));
+            return;
         }
         let Some(code) = normalize_totp_code(&state.totp_verify_code.get_untracked()) else {
-            return state.show_toast("请输入 6 位数字 TOTP 动态验证码", OpsToastTone::Warning);
+            state
+                .totp_error
+                .set(Some("请输入 6 位数字 TOTP 动态验证码".into()));
+            return;
         };
         let Some((epoch, seq)) = state.begin_auth_request() else {
             return;
         };
+        state.totp_error.set(None);
         Owner::detached().run(move || {
             spawn(async move {
                 match state
@@ -376,6 +446,7 @@ fn render_mfa_box(state: OpsConsoleState, standalone: bool) -> View {
                             sess.mfa_enrollment_required = false;
                             state.session.set(Some(sess));
                         }
+                        state.totp_error.set(None);
                         state.totp_setup_password.set(String::new());
                         state.totp_verify_code.set(String::new());
                         state.totp_setup_secret.set(None);
@@ -387,7 +458,11 @@ fn render_mfa_box(state: OpsConsoleState, standalone: bool) -> View {
                         if !state.finish_auth_request(epoch, seq) {
                             return;
                         }
-                        state.report_err(e);
+                        if e.status == 401 {
+                            state.report_err(e);
+                        } else {
+                            state.totp_error.set(Some(e.message));
+                        }
                     }
                 }
             });
@@ -439,7 +514,11 @@ fn render_mfa_box(state: OpsConsoleState, standalone: bool) -> View {
             state.totp_setup_password,
             "确认当前管理员密码",
             true,
-        );
+        )
+        .on_change(move |v: &str| {
+            state.totp_setup_password.set(v.to_string());
+            clear_totp_err();
+        });
         let setup_btn = busy_btn(
             "btnSetupTotp",
             "生成 TOTP 绑定密钥",
@@ -475,12 +554,19 @@ fn render_mfa_box(state: OpsConsoleState, standalone: bool) -> View {
                                     );
                                 },
                             ))
-                            .child(inp(
-                                "ops-totp-verify-code",
-                                state.totp_verify_code,
-                                "输入 6 位验证码",
-                                false,
-                            ))
+                            .child(
+                                inp(
+                                    "ops-totp-verify-code",
+                                    state.totp_verify_code,
+                                    "输入 6 位验证码",
+                                    false,
+                                )
+                                .on_change(move |v: &str| {
+                                    state.totp_verify_code.set(v.to_string());
+                                    clear_totp_err();
+                                })
+                                .on_submit(move |_: &str| on_enable()),
+                            )
                             .child(busy_btn(
                                 "btnEnableTotp",
                                 "验证并启用 TOTP",
@@ -493,6 +579,11 @@ fn render_mfa_box(state: OpsConsoleState, standalone: bool) -> View {
             }
             _ => view(),
         };
+        let totp_err_slot = dynamic(move || {
+            state.totp_error.get().map_or_else(view, |err| {
+                oarchat_dialog_banner("ops-totp-error-banner", err, OarChatDialogBannerTone::Error)
+            })
+        });
         ui_col(12.0)
             .child(
                 ui_row(8.0)
@@ -507,6 +598,7 @@ fn render_mfa_box(state: OpsConsoleState, standalone: bool) -> View {
             ))
             .child(ui_row(8.0).flex_wrap().child(pw_inp).child(setup_btn))
             .child(secret_box)
+            .child(totp_err_slot)
     });
 
     surface_card()
@@ -900,20 +992,31 @@ pub fn render_overview(state: OpsConsoleState) -> View {
             .child(health_cell(
                 "health-push",
                 "推送通知",
-                format!(
-                    "APNs {}",
-                    if cs.apns_env.is_empty() {
-                        "auto"
-                    } else {
-                        cs.apns_env.as_str()
+                match (cs.apns_ready, cs.fcm_ready) {
+                    (true, true) => "APNs + FCM".into(),
+                    (true, false) => format!(
+                        "APNs {}",
+                        if cs.apns_env.is_empty() {
+                            "auto"
+                        } else {
+                            cs.apns_env.as_str()
+                        }
+                    ),
+                    (false, true) => {
+                        if cs.fcm_project_id.is_empty() {
+                            "Google FCM".into()
+                        } else {
+                            format!("FCM · {}", cs.fcm_project_id)
+                        }
                     }
-                ),
-                if cs.apns_ready {
+                    (false, false) => "中继 / Web".into(),
+                },
+                if cs.apns_ready || cs.fcm_ready {
                     "直连就绪"
                 } else {
                     "中继 / Web"
                 },
-                if cs.apns_ready {
+                if cs.apns_ready || cs.fcm_ready {
                     PillTone::Green
                 } else {
                     PillTone::Accent
@@ -4731,8 +4834,18 @@ pub fn render_ops_drawer(state: OpsConsoleState) -> View {
 Centered Modals: Create Operator & Issue License
 ============================================================================ */
 pub fn render_create_operator_modal(state: OpsConsoleState) -> View {
+    let form_err: Signal<Option<String>> = signal(None);
+    effect(move || {
+        let _ = state.new_operator_email.get();
+        let _ = state.new_operator_name.get();
+        let _ = state.new_operator_password.get();
+        if form_err.with_untracked(Option::is_some) {
+            form_err.set(None);
+        }
+    });
     let on_close = move || {
         if !state.mutation_busy.get_untracked() {
+            form_err.set(None);
             state.create_operator_modal_open.set(false);
         }
     };
@@ -4747,8 +4860,10 @@ pub fn render_create_operator_modal(state: OpsConsoleState) -> View {
             role: state.new_operator_role.get_untracked().trim().to_string(),
         };
         if req.email.is_empty() || req.display_name.is_empty() || req.password.len() < 8 {
-            return state.show_toast("请填写邮箱、姓名和至少 8 位初始密码", OpsToastTone::Warning);
+            form_err.set(Some("请填写邮箱、姓名和至少 8 位初始密码".into()));
+            return;
         }
+        form_err.set(None);
         state.mutate_on_ok(
             "POST",
             "/ops/v1/operators",
@@ -4765,6 +4880,15 @@ pub fn render_create_operator_modal(state: OpsConsoleState) -> View {
             })),
         );
     };
+    let err_slot = dynamic(move || {
+        form_err.get().map_or_else(view, |msg| {
+            view().w_full().pb(px(6.0)).child(oarchat_dialog_banner(
+                "ops-create-operator-error-banner",
+                msg,
+                OarChatDialogBannerTone::Error,
+            ))
+        })
+    });
     let role_picker = dynamic(move || {
         let cur = state.new_operator_role.get();
         ui_col(5.0)
@@ -4824,35 +4948,45 @@ pub fn render_create_operator_modal(state: OpsConsoleState) -> View {
             ui_col(5.0)
                 .w_full()
                 .child(txt_m("初始密码（至少 8 位）", T::CAPTION, P::ink()))
-                .child(inp(
-                    "ops-new-op-password",
-                    state.new_operator_password,
-                    "输入至少 8 位初始密码…",
-                    true,
-                )),
+                .child(
+                    inp(
+                        "ops-new-op-password",
+                        state.new_operator_password,
+                        "输入至少 8 位初始密码…",
+                        true,
+                    )
+                    .on_change(move |v: &str| {
+                        state.new_operator_password.set(v.to_string());
+                        if form_err.with_untracked(Option::is_some) {
+                            form_err.set(None);
+                        }
+                    }),
+                ),
         )
         .child(role_picker)
         .child(
-            ui_row(8.0)
-                .w_full()
-                .justify_end()
-                .pt(px(6.0))
-                .child(busy_btn(
-                    "btnCancelCreateOperator",
-                    "取消",
-                    "取消",
-                    V::Secondary,
-                    state.mutation_busy,
-                    on_close,
-                ))
-                .child(busy_btn(
-                    "btnCreateOperator",
-                    "创建运维员账号",
-                    "创建中…",
-                    V::Primary,
-                    state.mutation_busy,
-                    on_create,
-                )),
+            ui_col(0.0).w_full().child(err_slot).child(
+                ui_row(8.0)
+                    .w_full()
+                    .justify_end()
+                    .pt(px(6.0))
+                    .child(busy_btn(
+                        "btnCancelCreateOperator",
+                        "取消",
+                        "取消",
+                        V::Secondary,
+                        state.mutation_busy,
+                        on_close,
+                    ))
+                    .child(busy_btn(
+                        "btnCreateOperator",
+                        "创建运维员账号",
+                        "创建中…",
+                        V::Primary,
+                        state.mutation_busy,
+                        on_create,
+                    )),
+            ),
         );
     let scrim = view()
         .test_id("ops-create-operator-scrim")
@@ -4871,8 +5005,18 @@ pub fn render_create_operator_modal(state: OpsConsoleState) -> View {
 }
 
 pub fn render_issue_license_modal(state: OpsConsoleState) -> View {
+    let form_err: Signal<Option<String>> = signal(None);
+    effect(move || {
+        let _ = state.license_issue_customer_name.get();
+        let _ = state.license_issue_customer_email.get();
+        let _ = state.license_issue_days.get();
+        if form_err.with_untracked(Option::is_some) {
+            form_err.set(None);
+        }
+    });
     let on_close = move || {
         if !state.mutation_busy.get_untracked() {
+            form_err.set(None);
             state.issue_license_modal_open.set(false);
         }
     };
@@ -4881,7 +5025,8 @@ pub fn render_issue_license_modal(state: OpsConsoleState) -> View {
             return;
         }
         if !state.has_perm("cfg_trust") {
-            return state.show_toast("当前角色缺少 cfg_trust 权限", OpsToastTone::Error);
+            form_err.set(Some("当前角色缺少 cfg_trust 权限".into()));
+            return;
         }
         let name = state
             .license_issue_customer_name
@@ -4894,12 +5039,17 @@ pub fn render_issue_license_modal(state: OpsConsoleState) -> View {
             .trim()
             .to_string();
         if name.is_empty() || email.is_empty() {
-            return state.show_toast("请填写客户名称与客户邮箱", OpsToastTone::Warning);
+            form_err.set(Some("请填写客户名称与客户邮箱".into()));
+            return;
         }
         let days = match parse_license_duration_days(&state.license_issue_days.get_untracked()) {
             Ok(d) => d,
-            Err(msg) => return state.show_toast(msg, OpsToastTone::Error),
+            Err(msg) => {
+                form_err.set(Some(msg.into()));
+                return;
+            }
         };
+        form_err.set(None);
         let req = OpsIssueLicenseRequest {
             tier: state.license_issue_tier.get_untracked().trim().to_string(),
             instance_id: state
@@ -5014,26 +5164,39 @@ pub fn render_issue_license_modal(state: OpsConsoleState) -> View {
             state.license_issue_air_gapped,
         ))
         .child(
-            ui_row(8.0)
+            ui_col(0.0)
                 .w_full()
-                .justify_end()
-                .pt(px(6.0))
-                .child(busy_btn(
-                    "btnCancelIssueLicense",
-                    "取消",
-                    "取消",
-                    V::Secondary,
-                    state.mutation_busy,
-                    on_close,
-                ))
-                .child(busy_btn(
-                    "btnIssueLicense",
-                    "签发 .oar-license",
-                    "签发中…",
-                    V::Primary,
-                    state.mutation_busy,
-                    on_issue,
-                )),
+                .child(dynamic(move || {
+                    form_err.get().map_or_else(view, |msg| {
+                        view().w_full().pb(px(6.0)).child(oarchat_dialog_banner(
+                            "ops-issue-license-error-banner",
+                            msg,
+                            OarChatDialogBannerTone::Error,
+                        ))
+                    })
+                }))
+                .child(
+                    ui_row(8.0)
+                        .w_full()
+                        .justify_end()
+                        .pt(px(6.0))
+                        .child(busy_btn(
+                            "btnCancelIssueLicense",
+                            "取消",
+                            "取消",
+                            V::Secondary,
+                            state.mutation_busy,
+                            on_close,
+                        ))
+                        .child(busy_btn(
+                            "btnIssueLicense",
+                            "签发 .oar-license",
+                            "签发中…",
+                            V::Primary,
+                            state.mutation_busy,
+                            on_issue,
+                        )),
+                ),
         );
     let scrim = view()
         .test_id("ops-issue-license-scrim")

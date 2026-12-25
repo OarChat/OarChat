@@ -272,10 +272,10 @@ def_ops_state! {
         mail_probe_to_input, mail_webhook_url_input, maintenance_banner_input,
         live_maintenance_banner, drain_modal_banner_input,
         secret_resend_api_key, secret_google_client_secret,
-        secret_apns_p8_key, secret_push_relay_auth_secret, secret_s3_secret_access_key,
+        secret_apns_p8_key, secret_fcm_service_account_json, secret_push_relay_auth_secret, secret_s3_secret_access_key,
         secret_waffo_private_key, cmd_query, config_search_query, mail_search_query,
         tenants_search_query, audit_search_query,
-        oauth_google_client_id, push_team_id, push_apns_key_id, push_relay_url,
+        oauth_google_client_id, push_team_id, push_apns_key_id, push_fcm_project_id, push_relay_url,
         push_relay_instance_id, license_install_blob_input, license_issue_customer_name,
         license_issue_customer_email, license_issue_instance_id, license_revoke_reason_input,
         license_revoke_ticket_id,
@@ -330,6 +330,7 @@ def_ops_state! {
         issue_license_modal_open = false, config_review_modal_open = false,
         drain_modal_open = false, logout_confirm_open = false, synced_ready = false,
         auth_public_reg = true, oauth_google_enabled = false, push_apns_enabled = false,
+        push_fcm_enabled = false,
         push_vapid_enabled = true, push_unifiedpush_enabled = true,
         license_issue_air_gapped = false,
         plans_cloud_trial_enforced = false,
@@ -344,6 +345,7 @@ def_ops_state! {
         storage_probe_result: String, billing_probe_result: String, overview: OpsOverviewResponse,
         configs: OpsAllConfigsResponse, security: OpsSecurityResponse, active_drawer: OpsDrawer,
         totp_setup_secret: String, totp_setup_uri: String,
+        login_error: String, totp_error: String,
     ];
     vecs: [
         mail_outbox: OpsMailOutboxItem, workspaces: OpsWorkspaceItem,
@@ -602,6 +604,9 @@ impl OpsConsoleState {
                 self.push_team_id.set(String::new());
                 self.push_apns_key_id.set(String::new());
                 self.secret_apns_p8_key.set(String::new());
+                self.push_fcm_enabled.set(false);
+                self.push_fcm_project_id.set(String::new());
+                self.secret_fcm_service_account_json.set(String::new());
             }
             "storage" => {
                 self.storage_backend.set("local".into());
@@ -1518,6 +1523,7 @@ impl OpsConsoleState {
 
     def_probes! {
         run_push_probe("/ops/v1/config/push/test", push_probe_result, "APNs 凭据校验通过", "APNs 探测完成", Info, "APNs 探测失败");
+        run_fcm_probe("/ops/v1/config/push/test-fcm", push_probe_result, "Google FCM OAuth2 凭据校验通过", "FCM 探测通过", Success, "FCM 探测失败");
         run_storage_probe("/ops/v1/config/storage/probe", storage_probe_result, "对象存储连通性探测通过", "对象存储探测通过", Success, "对象存储探测失败");
         run_billing_probe("/ops/v1/config/billing/probe", billing_probe_result, "计费通道 (Waffo) 连通性探测通过", "计费通道探测通过", Success, "计费探测失败");
     }
@@ -2302,8 +2308,10 @@ fn render_sponsor_dialog(s: OpsConsoleState, vp: ViewportProfile) -> View {
             "确认取消赞助"
         };
         let confirm_var = if target { V::Primary } else { V::Danger };
+        let form_err: Signal<Option<String>> = signal(None);
         let on_close = move || {
             if !s.mutation_busy.get_untracked() {
+                form_err.set(None);
                 s.pending_sponsor.set(None);
             }
         };
@@ -2313,9 +2321,10 @@ fn render_sponsor_dialog(s: OpsConsoleState, vp: ViewportProfile) -> View {
             }
             let reason = s.sponsor_reason_input.get_untracked().trim().to_string();
             if reason.chars().count() < 2 {
-                s.show_toast("请填写至少 2 个字的审核备注", OpsToastTone::Warning);
+                form_err.set(Some("请填写至少 2 个字的审核备注".into()));
                 return;
             }
+            form_err.set(None);
             let ticket_id = s.sponsor_ticket_id.get_untracked().trim().to_string();
             let payload = json!({
                 "sponsored": target,
@@ -2350,7 +2359,13 @@ fn render_sponsor_dialog(s: OpsConsoleState, vp: ViewportProfile) -> View {
             "填写审核备注（必填，例如：开源项目 / 公益组织核验通过）",
             vp,
             false,
-        );
+        )
+        .on_change(move |v: &str| {
+            s.sponsor_reason_input.set(v.to_string());
+            if form_err.with_untracked(Option::is_some) {
+                form_err.set(None);
+            }
+        });
         let ticket_inp = oarchat_ui::oarchat_input(
             "ops-sponsor-ticket-input",
             s.sponsor_ticket_id,
@@ -2358,6 +2373,18 @@ fn render_sponsor_dialog(s: OpsConsoleState, vp: ViewportProfile) -> View {
             vp,
             false,
         );
+        let err_slot = dynamic(move || {
+            form_err.get().map_or_else(view, |msg| {
+                view()
+                    .w_full()
+                    .pb(px(6.0))
+                    .child(oarchat_ui::oarchat_dialog_banner(
+                        "ops-sponsor-error-banner",
+                        msg,
+                        oarchat_ui::OarChatDialogBannerTone::Error,
+                    ))
+            })
+        });
         let actions = ui_row(8.0)
             .w_full()
             .justify_end()
@@ -2408,7 +2435,7 @@ fn render_sponsor_dialog(s: OpsConsoleState, vp: ViewportProfile) -> View {
                     )
                     .child(ticket_inp),
             )
-            .child(actions);
+            .child(ui_col(0.0).w_full().child(err_slot).child(actions));
         let scrim = view()
             .test_id("ops-sponsor-scrim")
             .absolute()
@@ -2431,8 +2458,10 @@ fn render_revoke_jti_dialog(s: OpsConsoleState, vp: ViewportProfile) -> View {
             return view();
         };
         let jti_c = jti.clone();
+        let form_err: Signal<Option<String>> = signal(None);
         let on_close = move || {
             if !s.mutation_busy.get_untracked() {
+                form_err.set(None);
                 s.pending_revoke_jti.set(None);
             }
         };
@@ -2442,9 +2471,10 @@ fn render_revoke_jti_dialog(s: OpsConsoleState, vp: ViewportProfile) -> View {
             }
             let reason = s.license_revoke_reason_input.get_untracked().trim().to_string();
             if reason.chars().count() < 2 {
-                s.show_toast("请填写至少 2 个字的吊销原因", OpsToastTone::Warning);
+                form_err.set(Some("请填写至少 2 个字的吊销原因".into()));
                 return;
             }
+            form_err.set(None);
             let ticket_id = s.license_revoke_ticket_id.get_untracked().trim().to_string();
             s.mutate_on_ok(
                 "POST",
@@ -2464,7 +2494,13 @@ fn render_revoke_jti_dialog(s: OpsConsoleState, vp: ViewportProfile) -> View {
             "填写吊销原因（必填，例如：全额退款 / 拒付 / 密钥泄漏）",
             vp,
             false,
-        );
+        )
+        .on_change(move |v: &str| {
+            s.license_revoke_reason_input.set(v.to_string());
+            if form_err.with_untracked(Option::is_some) {
+                form_err.set(None);
+            }
+        });
         let ticket_inp = oarchat_ui::oarchat_input(
             "ops-revoke-jti-ticket-input",
             s.license_revoke_ticket_id,
@@ -2472,6 +2508,18 @@ fn render_revoke_jti_dialog(s: OpsConsoleState, vp: ViewportProfile) -> View {
             vp,
             false,
         );
+        let err_slot = dynamic(move || {
+            form_err.get().map_or_else(view, |msg| {
+                view()
+                    .w_full()
+                    .pb(px(6.0))
+                    .child(oarchat_ui::oarchat_dialog_banner(
+                        "ops-revoke-jti-error-banner",
+                        msg,
+                        oarchat_ui::OarChatDialogBannerTone::Error,
+                    ))
+            })
+        });
         let actions = ui_row(8.0)
             .w_full()
             .justify_end()
@@ -2524,7 +2572,7 @@ fn render_revoke_jti_dialog(s: OpsConsoleState, vp: ViewportProfile) -> View {
                     .child(ui_txt("工单号（可选）", T::MICRO, FontWeight::MEDIUM, P::ink2()).line_height(px(16.0)))
                     .child(ticket_inp),
             )
-            .child(actions);
+            .child(ui_col(0.0).w_full().child(err_slot).child(actions));
         let scrim = view()
             .test_id("ops-revoke-jti-scrim")
             .absolute()
@@ -4094,7 +4142,9 @@ mod tests {
                                 "apns_env": "auto",
                                 "apns_bundle_id": "com.oarchat.app",
                                 "apns_team_id": "",
-                                "apns_key_id": ""
+                                "apns_key_id": "",
+                                "fcm_enabled": false,
+                                "fcm_project_id": ""
                             },
                             "secrets_masked": {}
                         },
@@ -4129,9 +4179,15 @@ mod tests {
                 json_ok(json!({
                     "domain": "push",
                     "version": 2,
-                    "config_public": { "delivery_mode": "direct" },
-                    "secrets_masked": { "relay_auth_secret": "****", "apns_p8_key": "****" }
+                    "config_public": { "delivery_mode": "direct", "fcm_enabled": false, "fcm_project_id": "oarchat-518516" },
+                    "secrets_masked": { "relay_auth_secret": "****", "apns_p8_key": "****", "fcm_service_account_json": "****" }
                 })),
+            ),
+            (
+                "POST http://ops.local/ops/v1/config/push/test-fcm".to_string(),
+                json_ok(
+                    json!({ "ok": true, "mode": "credentials_only", "project_id": "oarchat-518516" }),
+                ),
             ),
             (
                 "PUT http://ops.local/ops/v1/config/mail".to_string(),
@@ -4223,6 +4279,13 @@ mod tests {
             .expect("fill first push secret");
         app.type_text("id:cfg-secret-apns", "-----BEGIN PRIVATE KEY-----abc")
             .expect("fill second push secret");
+        app.type_text("id:cfg-push-fcm-project", "oarchat-518516")
+            .expect("fill fcm project id");
+        app.type_text(
+            "id:cfg-secret-fcm",
+            "{\"type\":\"service_account\",\"project_id\":\"oarchat-518516\"}",
+        )
+        .expect("fill fcm service account secret");
         app.wait_for("id:ops-config-unsaved-bar")
             .expect("push marked dirty");
         app.press("id:btnSaveConfig").expect("save push");
@@ -4232,7 +4295,7 @@ mod tests {
             "id:ops-config-unsaved-bar",
             std::time::Duration::from_secs(3),
         )
-        .expect("BOTH push secret signals must be cleared so push is clean after save");
+        .expect("ALL push secret signals must be cleared so push is clean after save");
 
         let push_req = stub
             .requests()
@@ -4240,11 +4303,24 @@ mod tests {
             .find(|r| r.method == "PUT" && r.url.ends_with("/ops/v1/config/push"))
             .expect("PUT push sent");
         let push_body = body_json(&push_req.body);
+        assert_eq!(
+            push_body["config_public"]["fcm_project_id"],
+            "oarchat-518516"
+        );
         assert_eq!(push_body["secrets"]["relay_auth_secret"], "relay-sec-1");
         assert_eq!(
             push_body["secrets"]["apns_p8_key"],
             "-----BEGIN PRIVATE KEY-----abc"
         );
+        assert_eq!(
+            push_body["secrets"]["fcm_service_account_json"],
+            "{\"type\":\"service_account\",\"project_id\":\"oarchat-518516\"}"
+        );
+
+        // Probe Google FCM OAuth2 credentials directly from Push Config header
+        app.press("id:btnTestFcm").expect("probe FCM credentials");
+        app.wait_for("Google FCM OAuth2 凭据校验通过")
+            .expect("FCM probe success rendered");
 
         // Switch back to `mail` -> unsaved webhook_url draft MUST STILL be intact!
         app.press("id:ops-cfg-tab-mail")
@@ -6843,6 +6919,83 @@ mod tests {
         assert!(
             restored,
             "R2-21: drawerBtnSaveQuota must reactively restore Primary style when modal closes"
+        );
+    }
+
+    #[test]
+    fn ops_login_error_renders_inline_above_submit_and_clears_on_edit() {
+        #[component]
+        fn OpsLoginInlineErrorFixture() -> impl IntoElement {
+            let s = OpsConsoleState::init();
+            s.login_email.set("owner@oarchat.com".into());
+            s.login_password.set(String::new());
+            let toast_probe = dynamic(move || {
+                let st = if s.toast.with(Option::is_some) {
+                    "ops-toast=some"
+                } else {
+                    "ops-toast=none"
+                };
+                text(st)
+            });
+            view()
+                .relative()
+                .size_full()
+                .child(views::render_auth_gate(s))
+                .child(
+                    view()
+                        .absolute()
+                        .top(px(2.0))
+                        .left(px(2.0))
+                        .child(toast_probe),
+                )
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<OpsLoginInlineErrorFixture>());
+        cfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut app = Headless::start(cfg).expect("start OpsLoginInlineErrorFixture");
+        app.wait_for("id:btnOpsLogin")
+            .expect("Ops login CTA mounted");
+
+        app.press("id:btnOpsLogin")
+            .expect("submit Ops login with empty password");
+        app.wait_for("id:ops-login-error-banner")
+            .expect("Ops inline login error banner rendered");
+        app.wait_for("ops-toast=none")
+            .expect("Ops login validation error must not fire floating toast");
+
+        let pw_b = app
+            .screen()
+            .layout("id:ops-login-password")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        let err_b = app
+            .screen()
+            .layout("id:ops-login-error-banner")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        let btn_b = app
+            .screen()
+            .layout("id:btnOpsLogin")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        assert!(
+            pw_b.origin.y.0 + pw_b.size.height.0 <= err_b.origin.y.0 + 1.0
+                && err_b.origin.y.0 + err_b.size.height.0 <= btn_b.origin.y.0 + 1.0,
+            "Ops login error banner must sit below password input and directly above login CTA"
+        );
+
+        app.type_text("id:ops-login-password", "x")
+            .expect("type into Ops password input");
+        app.settle();
+        assert!(
+            app.screen()
+                .layout("id:ops-login-error-banner")
+                .unwrap()
+                .is_none(),
+            "typing into Ops password input must clear stale login error banner"
         );
     }
 }

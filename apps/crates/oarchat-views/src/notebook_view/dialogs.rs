@@ -557,10 +557,13 @@ pub(super) fn render_security_dialog(
     let auto_lock_label = ui_row(10.0)
         .flex_1()
         .min_w(px(0.0))
+        .overflow_hidden()
         .items_center()
         .child(row_icon(I::Clock, P::ink2()))
         .child(
             tm(store.t("notebookSecurityAutoLock"), row_title_sz, P::ink())
+                .flex_1()
+                .min_w(px(0.0))
                 .line_height(px(row_title_lh))
                 .truncate(),
         );
@@ -993,6 +996,8 @@ pub(super) fn render_security_dialog(
         )
         .child(
             tc(store.t("notebookSecurityHeaderSub"), row_sub_sz, P::ink3())
+                .flex_1()
+                .min_w(px(0.0))
                 .line_height(px(row_sub_lh))
                 .truncate(),
         )
@@ -1115,14 +1120,18 @@ pub(super) fn render_forgot_dialog(
         submit_recovery();
     });
 
+    let err_slot = dynamic(move || {
+        let Some(err) = nb.error_text.get() else {
+            return view();
+        };
+        view().w_full().pt(px(8.0)).child(oarchat_dialog_banner(
+            "nb-forgot-err-banner",
+            err,
+            OarChatDialogBannerTone::Error,
+        ))
+    });
     let body = ui_col(12.0)
         .w_full()
-        .child(dynamic(move || {
-            let Some(err) = nb.error_text.get() else {
-                return view();
-            };
-            oarchat_dialog_banner("nb-forgot-err-banner", err, OarChatDialogBannerTone::Error)
-        }))
         .child(
             ui_col(8.0)
                 .w_full()
@@ -1132,7 +1141,7 @@ pub(super) fn render_forgot_dialog(
                 .border_1()
                 .border_color(P::line())
                 .child(tb(store.t("notebookForgotCodeTitle"), T::SUBHEAD, P::ink()))
-                .child(rec_input_el)
+                .child(ui_col(0.0).w_full().child(rec_input_el).child(err_slot))
                 .child(dynamic(move || {
                     let busy = nb.busy.get();
                     oarchat_action_button(
@@ -1279,10 +1288,11 @@ pub(super) fn render_share_dialog(
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| store.tr("notebookUntitled"));
 
-    let avail_channels: Vec<(Uuid, String)> = store.channels.with_untracked(|chs| {
-        chs.iter()
-            .filter(|c| c.kind != "dm" && c.kind != "direct")
-            .map(|c| (c.id, c.name.clone()))
+    let avail_channels: Vec<(Uuid, String)> = untracked(|| {
+        store
+            .ordered_regular_channels()
+            .into_iter()
+            .map(|c| (c.id, c.name))
             .collect()
     });
     let has_avail_channels = !avail_channels.is_empty();
@@ -1981,6 +1991,8 @@ pub(super) fn render_folder_editor_dialog(
                     .child(tide_icon(I::BookOpen, 14.0, P::ink3()))
                     .child(
                         tm(store.t("notebookFolderRootOption"), 13.5, P::ink2())
+                            .flex_1()
+                            .min_w(px(0.0))
                             .line_height(px(18.0))
                             .truncate(),
                     ),
@@ -2025,6 +2037,7 @@ pub(super) fn render_folder_editor_dialog(
                     ui_row(8.0)
                         .flex_1()
                         .min_w(px(0.0))
+                        .overflow_hidden()
                         .items_center()
                         .child(tide_icon(I::BookOpen, 14.0, move || {
                             if root_sel.get() {
@@ -2099,6 +2112,7 @@ pub(super) fn render_folder_editor_dialog(
                             ui_row(8.0)
                                 .flex_1()
                                 .min_w(px(0.0))
+                                .overflow_hidden()
                                 .items_center()
                                 .child(tide_icon(I::Folder, 14.0, ccol))
                                 .child(view().flex_1().min_w(px(0.0)).child(dynamic(move || {
@@ -2142,6 +2156,7 @@ pub(super) fn render_folder_editor_dialog(
                             .w_full()
                             .max_h(px(max_list_h - 2.0))
                             .bounces(false)
+                            .oarchat_vertical_scroll(false)
                             .child(list),
                     ),
             )
@@ -2181,8 +2196,14 @@ pub(super) fn render_folder_editor_dialog(
             .items_center()
             .justify_center()
             .gap(px(4.5))
+            .overflow_hidden()
             .child(tide_icon(I::Folder, 13.5, tint))
-            .child(tm(store.t(lbl_key), swatch_fs, P::ink()).truncate())
+            .child(
+                tm(store.t(lbl_key), swatch_fs, P::ink())
+                    .flex_shrink(1.0)
+                    .min_w(px(0.0))
+                    .truncate(),
+            )
         };
         let row1 = ui_row(6.0)
             .w_full()
@@ -2317,29 +2338,28 @@ pub(super) fn render_move_to_folder_overlay(
 
             for (f, depth) in ordered {
                 let fid = f.id;
-                let prefix = if depth == 0 {
-                    String::new()
-                } else {
-                    format!("{}\u{2514} ", "  ".repeat(depth))
-                };
+                let fcol = nb_ctx::folder_color_adaptive(f.payload.color);
                 let cnt = counts.get(&fid).copied().unwrap_or(0);
-                rows.push(
-                    SheetRow::action(
-                        format!("nb-mv-folder-{fid}"),
-                        I::Folder,
-                        format!("{prefix}{}", f.payload.name),
-                        move || {
-                            if nb.find_folder_untracked(fid).is_none() {
-                                store.show_toast(store.tr("errNotFound"), OpsToastTone::Warning);
-                                return;
-                            }
-                            close();
-                            notebook_api::move_note_to_folder(store, note_id, Some(fid));
-                        },
-                    )
-                    .with_selected(current_folder == Some(fid))
-                    .with_trailing(cnt.to_string()),
-                );
+                let mut row = SheetRow::action(
+                    format!("nb-mv-folder-{fid}"),
+                    I::Folder,
+                    f.payload.name,
+                    move || {
+                        if nb.find_folder_untracked(fid).is_none() {
+                            store.show_toast(store.tr("errNotFound"), OpsToastTone::Warning);
+                            return;
+                        }
+                        close();
+                        notebook_api::move_note_to_folder(store, note_id, Some(fid));
+                    },
+                )
+                .with_icon_color(fcol)
+                .with_indent((depth as f32) * 16.0)
+                .with_selected(current_folder == Some(fid));
+                if cnt > 0 {
+                    row = row.with_trailing(cnt.to_string());
+                }
+                rows.push(row);
             }
 
             let spec = BottomSheetSpec::new("nb-move-folder-sheet")
@@ -2352,15 +2372,18 @@ pub(super) fn render_move_to_folder_overlay(
                     close_label: store.tr("close"),
                 })
                 .group(rows)
-                .group(vec![SheetRow::action(
-                    "nb-mv-create-new",
-                    I::Plus,
-                    store.tr("notebookFolderMoveNewBtn"),
-                    move || {
-                        close();
-                        nb_ctx::open_folder_editor_overlay(store, None, None, Some(note_id));
-                    },
-                )])
+                .group(vec![
+                    SheetRow::action(
+                        "nb-mv-create-new",
+                        I::Plus,
+                        store.tr("notebookFolderMoveNewBtn"),
+                        move || {
+                            close();
+                            nb_ctx::open_folder_editor_overlay(store, None, None, Some(note_id));
+                        },
+                    )
+                    .with_badge_tone(SheetBadgeTone::Accent),
+                ])
                 .footnote(store.tr("notebookFolderE2eeFootnote"));
 
             let safe_insets = move || {
@@ -2427,6 +2450,7 @@ pub(super) fn render_move_to_folder_overlay(
                 ui_row(8.0)
                     .flex_1()
                     .min_w(px(0.0))
+                    .overflow_hidden()
                     .items_center()
                     .child(tide_icon(
                         I::Inbox,
@@ -2452,6 +2476,8 @@ pub(super) fn render_move_to_folder_overlay(
                                 P::ink()
                             },
                         )
+                        .flex_1()
+                        .min_w(px(0.0))
                         .truncate(),
                     ),
             )
@@ -2502,6 +2528,7 @@ pub(super) fn render_move_to_folder_overlay(
                         ui_row(8.0)
                             .flex_1()
                             .min_w(px(0.0))
+                            .overflow_hidden()
                             .items_center()
                             .child(tide_icon(I::Folder, 14.0, fcol))
                             .child(
@@ -2515,6 +2542,8 @@ pub(super) fn render_move_to_folder_overlay(
                                     },
                                     if is_cur { P::accent() } else { P::ink() },
                                 )
+                                .flex_1()
+                                .min_w(px(0.0))
                                 .truncate(),
                             ),
                     )
@@ -2549,6 +2578,7 @@ pub(super) fn render_move_to_folder_overlay(
                         .w_full()
                         .max_h(px(258.0))
                         .bounces(false)
+                        .oarchat_vertical_scroll(false)
                         .child(reactive_list),
                 ),
         )
@@ -2697,6 +2727,8 @@ pub(super) fn render_notebook_image_lightbox(
                                     T::MICRO,
                                     P::lightbox_ink_soft(),
                                 )
+                                .flex_1()
+                                .min_w(px(0.0))
                                 .truncate(),
                             ),
                     ),

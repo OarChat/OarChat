@@ -6,8 +6,9 @@ use oarchat_i18n::emoji_catalog::{
 };
 use oarchat_theme::TideRadius as R;
 use oarchat_ui::{
-    TideAdaptivePalette as P, TideIcon as I, ViewportProfile, enter_modal_sheet, enter_popover,
-    fade_backdrop, oarchat_tooltip, tide_icon, ui_divider, ui_pressable, ui_row, ui_txt,
+    OarChatScrollExt, TideAdaptivePalette as P, TideIcon as I, ViewportProfile, enter_modal_sheet,
+    enter_popover, fade_backdrop, oarchat_tooltip, tide_icon, ui_divider, ui_pressable, ui_row,
+    ui_txt,
 };
 use std::sync::Arc;
 
@@ -47,7 +48,7 @@ ep_fns! {
     fn bdr(v: View, bg: AdaptiveColor, bc: AdaptiveColor) -> View => v.bg(bg).border_1().border_color(bc);
     fn fill_box() -> View => view().flex_1().min_h(px(0.0)).w_full();
     fn hscroll(fade: f32, child: View) -> Scroll => {
-        scroll().horizontal().bounces(false).fading_edge_length(move || nsh_core::FadingEdge::both(px(fade))).child(child)
+        scroll().horizontal().bounces(false).oarchat_horizontal_scroll().fading_edge_length(move || nsh_core::FadingEdge::both(px(fade))).child(child)
     };
     fn dismiss_picker(s: ClientStore) => {
         if s.emoji_picker_for_status.get_untracked() {
@@ -287,7 +288,7 @@ ep_fns! {
                 Some(GridRow::Hdr(k)) => format!("hdr:{k}"),
                 Some(GridRow::Row(p, e)) => format!("{p}:{}", e.first().map_or("", |x| x.glyph.as_str())),
                 None => i.to_string(),
-            })).bounces(false).keyboard_dismiss_mode(KeyboardDismissMode::OnDrag).on_scroll(move |ev: &ScrollEvent| {
+            })).bounces(false).oarchat_vertical_scroll(false).keyboard_dismiss_mode(KeyboardDismissMode::OnDrag).on_scroll(move |ev: &ScrollEvent| {
                 hover_gate.on_scroll_offset(ev.offset.y.0);
             }).size_full().into_element()
         }));

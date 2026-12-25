@@ -87,7 +87,6 @@ jobs:
 
       - name: Package OarChat Android APK
         shell: bash
-        working-directory: apps/oarchat
         env:
           RELEASE_TAG: ${{ steps.resolve.outputs.tag }}
           RELEASE_VERSION: ${{ steps.resolve.outputs.version }}
@@ -97,6 +96,7 @@ jobs:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.ANDROID_GOOGLE_SERVICES_JSON_BASE64 }}
         run: |
           set -euo pipefail
           OUT_DIR="${RUNNER_TEMP}/oarchat-android-dist"
@@ -115,14 +115,6 @@ jobs:
             export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME}"
           fi
 
-          ARGS=(
-            --target android
-            --id com.omachat.omachat_app
-            --app-version "${RELEASE_VERSION}"
-            --format apk
-            -o "${OUT_DIR}"
-          )
-
           KEYSTORE_FILE="${RUNNER_TEMP}/oarchat-release.jks"
           PRIV_DER="${RUNNER_TEMP}/android-updater-priv.der"
           PUB_DER="${RUNNER_TEMP}/android-updater-pub.der"
@@ -132,9 +124,18 @@ jobs:
           umask 077
           printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 -d > "${KEYSTORE_FILE}"
           export NSH_KEYSTORE_PASSWORD="${ANDROID_KEYSTORE_PASSWORD}"
-          ARGS+=(--keystore "${KEYSTORE_FILE}" --key-alias "${ANDROID_KEY_ALIAS}")
 
-          nsh package "${ARGS[@]}" .
+          # Package signed APK (automatically bundles Firebase Cloud Messaging when
+          # ANDROID_GOOGLE_SERVICES_JSON_BASE64 is configured in repository secrets).
+          bash scripts/android/package_android.sh \
+            --format apk \
+            --id com.omachat.omachat_app \
+            --app-version "${RELEASE_VERSION}" \
+            -o "${OUT_DIR}" \
+            --keystore "${KEYSTORE_FILE}" \
+            --key-alias "${ANDROID_KEY_ALIAS}"
+
+          cd apps/oarchat
           # NSH 0.11+ emits the primary multi-ABI APK (`OarChat.apk`) alongside per-ABI
           # updater copies (`OarChat-<ver>-android-<arch>.apk`) when `updater` is configured.
           PRIMARY_APK="${OUT_DIR}/OarChat.apk"

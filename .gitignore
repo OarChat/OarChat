@@ -25,6 +25,9 @@ backend/.data/
 *.keystore
 *.mobileprovision
 *.oar-license
+google-services.json
+*firebase-adminsdk*.json
+android-secrets/
 
 # Local databases
 *.sqlite

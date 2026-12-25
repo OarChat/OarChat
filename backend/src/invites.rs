@@ -23,8 +23,9 @@ type ErrPair = (&'static str, &'static str);
 type UsableMsgs = (&'static str, &'static str, &'static str);
 
 const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-/// 26 characters over a 32-symbol unambiguous alphabet = 130 bits of OS CSPRNG entropy (>128-bit).
-pub const INVITE_CODE_LEN: usize = 26;
+/// 8 characters over a 32-symbol unambiguous alphabet (~1.1 trillion combinations, 40-bit OS CSPRNG),
+/// protected by strict per-IP/per-user rate limiting, short default TTL, and instant reset/revoke.
+pub const INVITE_CODE_LEN: usize = 8;
 const CODE_MSGS: UsableMsgs = ("邀请码已撤销", "邀请码已过期", "邀请码已用尽");
 const EMAIL_MSGS: UsableMsgs = ("邀请已撤销", "邀请已过期", "邀请已被使用");
 const E_NOT_FOUND: ErrPair = ("invite_not_found", "邀请码不存在");
@@ -95,7 +96,8 @@ fwd! {
     fn bad(e: ErrPair) -> ApiError => ApiError::bad_request(e.0, e.1);
     fn not_found() -> ApiError => bad(E_NOT_FOUND);
     pub fn generate_code() -> String => { let mut rng = rand::rngs::OsRng; (0..INVITE_CODE_LEN).map(|_| ALPHABET[rng.gen_range(0..ALPHABET.len())] as char).collect() };
-    pub fn normalize_code(c: &str) -> String => c.trim().to_ascii_uppercase();
+    pub fn normalize_code(c: &str) -> String => c.chars().filter(|ch| !ch.is_whitespace() && !matches!(ch, '-' | '\u{2013}' | '\u{2014}')).collect::<String>().to_ascii_uppercase();
+    pub fn format_display_code(c: &str) -> String => { let n = normalize_code(c); if n.len() == 8 && n.is_ascii() { format!("{}-{}", &n[..4], &n[4..]) } else { n } };
     pub fn code_hash(c: &str) -> String => format!("{:x}", Sha256::digest(normalize_code(c).as_bytes()));
     pub fn build_invite_url(base: &str, c: &str) -> String => format!("{}/invite/{}", base.trim().trim_end_matches('/'), normalize_code(c));
     pub fn invite_crypto_aad(ws: Uuid, id: Uuid) -> String => format!("workspace_invite:{ws}:{id}");
@@ -1230,15 +1232,16 @@ mod tests {
     }
 
     #[test]
-    fn generate_code_provides_at_least_128_bits_of_entropy() {
+    fn generate_code_produces_short_8_char_unambiguous_code_and_normalizes_separators() {
         let a = generate_code();
         let b = generate_code();
         assert_eq!(a.len(), INVITE_CODE_LEN);
-        assert!(
-            a.len() * 5 >= 128,
-            "invite code over 32-char alphabet must provide >= 128 bits of entropy"
-        );
+        assert_eq!(INVITE_CODE_LEN, 8);
         assert!(a.bytes().all(|ch| ALPHABET.contains(&ch)));
         assert_ne!(a, b);
+        assert_eq!(normalize_code(" k7m9-p4x2 "), "K7M9P4X2");
+        assert_eq!(normalize_code("K7M9 P4X2"), "K7M9P4X2");
+        assert_eq!(format_display_code("k7m9p4x2"), "K7M9-P4X2");
+        assert_eq!(format_display_code("K7M9-P4X2"), "K7M9-P4X2");
     }
 }

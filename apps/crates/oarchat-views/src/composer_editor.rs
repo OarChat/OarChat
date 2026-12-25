@@ -31,9 +31,10 @@ use nsh_core::{
 use oarchat_i18n::Locale;
 use oarchat_markdown::{ALL_FORMATTING_MODES, MarkdownMode};
 use oarchat_protocol::Utf16Offset;
-use oarchat_theme::{OpsToastTone, TideFontFamilies, TideRadius as R};
+use oarchat_theme::{TideFontFamilies, TideRadius as R};
 use oarchat_ui::{
-    TideAdaptivePalette as P, TideIcon as I, oarchat_tooltip, tide_icon, ui_pressable, ui_row,
+    OarChatScrollExt, TideAdaptivePalette as P, TideIcon as I, oarchat_tooltip, tide_icon,
+    ui_pressable, ui_row,
 };
 use serde_json::{Value, json};
 use std::{
@@ -1458,7 +1459,7 @@ ce_fns! {
             ]));
             let ed = rich_editor().test_id("composer-input").w_full().min_h(px([44.0, 34.0][c])).max_h(px([220.0, 148.0][c]))
                 .editor(Some(sess)).placeholder(ph_fn).placeholders(blk_ph).include_children(true)
-                .paste_max_size(crate::state::MAX_UPLOAD_BYTES)
+                .paste_max_size(move || store.effective_max_upload_bytes())
                 .styles(build_composer_rich_styles(body_size, body_lh, is_compact))
                 .bubble_menu(bubble).bubble_menu_placement(Placement::Top).bubble_menu_offset(px(8.0))
                 .on_composition_change(move |comp: &bool| store.composer_composing.set(*comp))
@@ -1569,7 +1570,7 @@ ce_fns! {
                     ui_row(8.0).test_id("composer-code-context-bar").w_full()
                         .px(px([12.0, 8.0][draft_override.is_some() as usize])).py(px([5.0, 2.0][touch as usize]))
                         .bg(P::subtle()).border_b_1().border_color(P::line()).justify_between()
-                        .child(scroll().horizontal().bounces(false).flex_1().min_w(px(0.0)).child(chips))
+                        .child(scroll().horizontal().bounces(false).oarchat_horizontal_scroll().flex_1().min_w(px(0.0)).child(chips))
                         .child(exit_btn)
                 },
             ))
@@ -1611,7 +1612,7 @@ ce_fns! {
                     ui_row(0.0).test_id("composer-table-context-bar").w_full()
                         .px(px([12.0, 8.0][draft_override.is_some() as usize])).py(px([5.0, 2.0][touch as usize]))
                         .bg(P::subtle()).border_b_1().border_color(P::line())
-                        .child(scroll().horizontal().bounces(false).w_full().child(bar_row))
+                        .child(scroll().horizontal().bounces(false).oarchat_horizontal_scroll().w_full().child(bar_row))
                 },
             ))
         };
@@ -2070,7 +2071,7 @@ ce_fns! {
                         .w_full().min_h(px(min_h)).max_h(px(max_h)).py(px(4.0))
                         .bg(P::transparent()).font_family(TideFontFamilies::MONO)
                         .text_size(px((bsz - 1.0).max(13.0))).line_height(px(blh)).text_color(P::ink())
-                        .paste_max_size(crate::state::MAX_UPLOAD_BYTES)
+                        .paste_max_size(move || store.effective_max_upload_bytes())
                         .value(move || draft.get())
                         .selected_range(move || controlled_sel.get())
                         .placeholder(ph_src.clone())
@@ -2136,6 +2137,11 @@ ce_fns! {
                             }
                         })
                         .on_paste(move |ev: &PasteEvent| {
+                            let too_large: Vec<(String, Option<u64>)> = ev
+                                .too_large
+                                .iter()
+                                .map(|f| (f.name.clone(), (f.len > 0).then_some(f.len)))
+                                .collect();
                             if let Some(scope) = paste_scope {
                                 let pasted: Vec<crate::composer::PastedAttachmentInput<'_>> = ev
                                     .files
@@ -2146,16 +2152,31 @@ ce_fns! {
                                         data: &f.data,
                                     })
                                     .collect();
-                                crate::composer::handle_pasted_attachments_for_scope(
+                                crate::composer::handle_pasted_attachments_with_too_large(
                                     store,
                                     scope,
                                     &pasted,
                                     &ev.uris,
-                                    !ev.too_large.is_empty(),
+                                    &too_large,
                                 );
-                            } else if !ev.too_large.is_empty() {
-                                let lim = crate::billing_view::format_upload_limit_label(crate::state::MAX_UPLOAD_BYTES as i64);
-                                store.show_toast(store.tr_args("fileTooLarge", &[("limit", &lim)]), OpsToastTone::Warning);
+                            } else if !too_large.is_empty() {
+                                let max_bytes = store.effective_max_upload_bytes_untracked();
+                                let rejected: Vec<crate::state::RejectedUploadFile> = too_large
+                                    .into_iter()
+                                    .map(|(name, size_bytes)| crate::state::RejectedUploadFile {
+                                        name,
+                                        size_bytes,
+                                        reason: crate::state::UploadQuotaBlockReason::SingleFileLimitExceeded,
+                                    })
+                                    .collect();
+                                store.present_upload_quota_blocked(
+                                    crate::state::UploadQuotaSource::ChatAttachment,
+                                    crate::state::UploadQuotaBlockReason::SingleFileLimitExceeded,
+                                    rejected,
+                                    0,
+                                    max_bytes,
+                                    None,
+                                );
                             }
                             let cur = draft.get_untracked();
                             let sel = if has_native_sel.get() {
@@ -2339,7 +2360,7 @@ ce_fns! {
                 let (h_chg, h_sel, sess, ph_t) = (h.clone(), h.clone(), h.session.clone(), ph_rich.clone());
                 let ed = rich_editor().test_id(test_id).w_full().min_h(px(min_h)).max_h(px(max_h))
                     .editor(Some(sess))
-                    .paste_max_size(crate::state::MAX_UPLOAD_BYTES)
+                    .paste_max_size(move || store.effective_max_upload_bytes())
                     .placeholder(move || Some(SharedString::from(ph_t.clone())))
                     .styles(build_composer_rich_styles(bsz, blh, compact))
                     .on_composition_change(move |c: &bool| composing.set(*c))
@@ -2353,6 +2374,11 @@ ce_fns! {
                         }
                     })
                     .on_paste_files(move |ev: &RichEditorPastedFiles| {
+                        let too_large: Vec<(String, Option<u64>)> = ev
+                            .too_large
+                            .iter()
+                            .map(|f| (f.name.clone(), (f.size > 0).then_some(f.size)))
+                            .collect();
                         if let Some(scope) = paste_scope {
                             let pasted: Vec<crate::composer::PastedAttachmentInput<'_>> = ev
                                 .files
@@ -2363,16 +2389,31 @@ ce_fns! {
                                     data: &f.data,
                                 })
                                 .collect();
-                            crate::composer::handle_pasted_attachments_for_scope(
+                            crate::composer::handle_pasted_attachments_with_too_large(
                                 store,
                                 scope,
                                 &pasted,
                                 &ev.uris,
-                                !ev.too_large.is_empty(),
+                                &too_large,
                             );
-                        } else if !ev.too_large.is_empty() {
-                            let lim = crate::billing_view::format_upload_limit_label(crate::state::MAX_UPLOAD_BYTES as i64);
-                            store.show_toast(store.tr_args("fileTooLarge", &[("limit", &lim)]), OpsToastTone::Warning);
+                        } else if !too_large.is_empty() {
+                            let max_bytes = store.effective_max_upload_bytes_untracked();
+                            let rejected: Vec<crate::state::RejectedUploadFile> = too_large
+                                .into_iter()
+                                .map(|(name, size_bytes)| crate::state::RejectedUploadFile {
+                                    name,
+                                    size_bytes,
+                                    reason: crate::state::UploadQuotaBlockReason::SingleFileLimitExceeded,
+                                })
+                                .collect();
+                            store.present_upload_quota_blocked(
+                                crate::state::UploadQuotaSource::ChatAttachment,
+                                crate::state::UploadQuotaBlockReason::SingleFileLimitExceeded,
+                                rejected,
+                                0,
+                                max_bytes,
+                                None,
+                            );
                         }
                     });
                 view().key("compact-editor-rich").element_ref(&box_ref).w_full().flex_col().child(pop).child(code_bar).child(tbl_bar).child(ed)
@@ -2388,12 +2429,17 @@ ce_fns! {
                     data: &f.data,
                 })
                 .collect();
-            crate::composer::handle_pasted_attachments_for_scope(
+            let too_large: Vec<(String, Option<u64>)> = ev
+                .too_large
+                .iter()
+                .map(|f| (f.name.clone(), (f.size > 0).then_some(f.size)))
+                .collect();
+            crate::composer::handle_pasted_attachments_with_too_large(
                 store,
                 crate::state::ComposerScope::Main,
                 &pasted,
                 &ev.uris,
-                !ev.too_large.is_empty(),
+                &too_large,
             );
         };
     }

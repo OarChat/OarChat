@@ -16646,6 +16646,9 @@ mod tests {
                 channel_name: Some("产品设计".into()),
                 message_id: Some(msg_own_id),
                 parent_id: None,
+                width: Some(1280),
+                height: Some(720),
+                thumbhash: None,
             },
             oarchat_protocol::FileDto {
                 id: f_other_id,
@@ -16661,6 +16664,9 @@ mod tests {
                 channel_name: Some("前端开发".into()),
                 message_id: Some(msg_other_id),
                 parent_id: None,
+                width: Some(1920),
+                height: Some(1080),
+                thumbhash: None,
             },
             oarchat_protocol::FileDto {
                 id: f_dm_id,
@@ -16676,6 +16682,9 @@ mod tests {
                 channel_name: Some("林一".into()),
                 message_id: None,
                 parent_id: None,
+                width: None,
+                height: None,
+                thumbhash: None,
             },
         ];
         crate::live_api::apply_file_dtos(store, dtos, false);
@@ -17061,6 +17070,15 @@ mod tests {
             .expect("open desktop More menu on referenced file");
         app.wait_for(&format!("id:files-ctx-menu-{f_json}"))
             .expect("desktop file context menu visible");
+        for absent_id in [
+            format!("id:files-ctx-forward-{f_json}"),
+            format!("id:files-ctx-share-{f_json}"),
+        ] {
+            assert!(
+                app.screen().layout(&absent_id).unwrap().is_none(),
+                "desktop files context menu must omit `{absent_id}`"
+            );
+        }
         app.press(&format!("id:files-ctx-delete-blocked-{f_json}"))
             .expect("press blocked delete item");
         app.wait_for("text:ftoast=该文件仍被一条消息引用，无法永久删除。请先删除或编辑那条消息。")
@@ -18976,20 +18994,27 @@ mod tests {
                 "empty file must surface named empty toast"
             );
 
+            let expected_plan_limit = s.effective_max_upload_bytes_untracked();
             crate::live_api_ext::ingest_composer_upload_candidates(
                 s,
                 tgt,
                 vec![crate::live_api_ext::PendingUploadCandidate::TooLarge {
                     name: "4k-movie.mov".into(),
+                    size_bytes: Some(600 * 1024 * 1024),
                     limit_bytes: crate::state::MAX_UPLOAD_BYTES,
                 }],
             );
             assert!(
-                s.toast
-                    .get_untracked()
-                    .is_some_and(|(m, _)| m.contains("4k-movie.mov") && m.contains("500 MB")),
-                "oversized file must surface 500 MB limit toast"
+                matches!(
+                    s.overlay.get_untracked(),
+                    Some(ActiveOverlay::UploadQuotaBlocked(ref info))
+                        if info.primary_reason == crate::state::UploadQuotaBlockReason::SingleFileLimitExceeded
+                            && info.limit_bytes == expected_plan_limit
+                            && info.rejected_files.iter().any(|f| f.name == "4k-movie.mov")
+                ),
+                "oversized file must open structured UploadQuotaBlocked dialog with active workspace plan limit"
             );
+            s.overlay.set(None);
 
             crate::live_api_ext::ingest_composer_upload_candidates(
                 s,
@@ -20599,20 +20624,26 @@ mod tests {
         app.press("id:lightbox-prev").expect("previous image");
         app.wait_for("1 / 2")
             .expect("gallery counter returns to 1 / 2");
-        app.press("id:lightbox-forward")
-            .expect("open in-app Forward dialog from lightbox dock");
-        app.wait_for("id:dialog-forward-attachment")
-            .expect("forward attachment dialog must mount");
-        app.press("id:forward-attachment-cancel")
-            .expect("close forward attachment dialog");
-        app.wait_for("text:mp:ov=none")
-            .expect("closing forward dialog leaves overlay empty");
-
-        // Re-open and close via ESC pill cleanly
-        app.press("id:att-img-00000000-0000-0000-0000-00000000a002")
-            .expect("re-open gallery lightbox");
-        app.wait_for("id:overlay-image-lightbox")
-            .expect("lightbox re-opens");
+        // Desktop lightbox dock omits Forward & Share actions
+        for absent_id in ["id:lightbox-forward", "id:lightbox-share"] {
+            assert!(
+                app.screen().layout(absent_id).unwrap().is_none(),
+                "desktop lightbox dock must omit `{absent_id}`"
+            );
+        }
+        // Desktop lightbox More menu also omits Forward & Share actions
+        app.press("id:lightbox-more-btn")
+            .expect("open desktop lightbox more menu");
+        app.wait_for("id:lightbox-more-menu")
+            .expect("lightbox more menu opens");
+        for absent_id in ["id:lightbox-more-forward", "id:lightbox-more-share"] {
+            assert!(
+                app.screen().layout(absent_id).unwrap().is_none(),
+                "desktop lightbox more menu must omit `{absent_id}`"
+            );
+        }
+        app.press("id:lightbox-more-btn")
+            .expect("close desktop lightbox more menu");
         app.press("id:lightbox-close").expect("close via ESC pill");
         app.wait_for("text:mp:ov=none")
             .expect("lightbox closes cleanly");
@@ -20644,6 +20675,12 @@ mod tests {
             .expect("file preview modal must mount");
         app.wait_for("id:file-preview-mode-toggle")
             .expect("Markdown preview must expose Preview/Source segmented toggle");
+        for absent_id in ["id:file-preview-forward", "id:file-preview-share"] {
+            assert!(
+                app.screen().layout(absent_id).unwrap().is_none(),
+                "desktop file preview header must omit `{absent_id}`"
+            );
+        }
         let fp_rect = app
             .screen()
             .layout("id:dialog-file-preview")
@@ -20674,6 +20711,12 @@ mod tests {
             .expect("FileInfoCard must show Open with system app CTA");
         app.wait_for("id:file-preview-download-cta")
             .expect("FileInfoCard must show Download secondary CTA");
+        for absent_id in ["id:file-preview-forward-cta", "id:file-preview-share-cta"] {
+            assert!(
+                app.screen().layout(absent_id).unwrap().is_none(),
+                "desktop FileInfoCard must omit `{absent_id}`"
+            );
+        }
         app.press("id:file-preview-close")
             .expect("close PDF preview");
         app.wait_for("text:mp:ov=none").expect("PDF preview closed");
@@ -20685,6 +20728,12 @@ mod tests {
             .expect("video cinema lightbox must open");
         app.wait_for("id:video-preview-dock")
             .expect("desktop video lightbox must render frosted bottom dock");
+        for absent_id in ["id:video-forward", "id:video-share"] {
+            assert!(
+                app.screen().layout(absent_id).unwrap().is_none(),
+                "desktop video lightbox dock must omit `{absent_id}`"
+            );
+        }
         app.wait_for("id:video-speed-toggle")
             .expect("desktop video dock must expose playback speed toggle");
         app.press("id:video-speed-toggle")
@@ -24498,7 +24547,7 @@ mod tests {
         );
         assert_eq!(
             crate::members_view::format_invite_code_spaced("abcd1234"),
-            "ABCD 1234"
+            "ABCD-1234"
         );
         assert_eq!(
             crate::panels::format_invite_code_display("AB中文"),
@@ -24506,7 +24555,11 @@ mod tests {
         );
         assert_eq!(
             crate::panels::format_invite_code_display("abcd1234"),
-            "ABCD 1234"
+            "ABCD-1234"
+        );
+        assert_eq!(
+            crate::panels::format_invite_code_display("abcd-1234"),
+            "ABCD-1234"
         );
 
         // #12 + sibling: nshLoading exists in both catalogs and never returns raw key
@@ -29020,8 +29073,9 @@ mod tests {
                 "sparse own-message seq gap must NOT wipe the 2 remaining unread root messages to 0"
             );
 
-            // 2. Mark thread-reply mention at seq 26 read: mention_count clears to 0 while
-            //    root unread_count stays 3 (thread replies don't belong to root unread_count)!
+            // 2. Mark thread-reply mention at seq 26 read: routes through `thread_reads`
+            //    without advancing channel `last_read_seq` (stays 10), clears mention_count to 0,
+            //    and leaves root unread_count at 3!
             crate::live_api_ext::mark_single_mention_read(
                 store,
                 ch_thread_mention,
@@ -29033,7 +29087,10 @@ mod tests {
                     .cloned()
                     .unwrap()
             });
-            assert_eq!(after_c2.last_read_seq, 26);
+            assert_eq!(
+                after_c2.last_read_seq, 10,
+                "thread-reply mention read must preserve channel last_read_seq"
+            );
             assert_eq!(after_c2.mention_count, 0);
             assert_eq!(
                 after_c2.unread_count, 3,
@@ -30332,8 +30389,9 @@ mod tests {
                 }
             });
 
-            // 1. Partial read on thread-only channel (seq=15) leaves 1 thread mention unread
-            //    and MUST keep root `unread_count == 0` (never fabricate unread root messages!).
+            // 1. Marking a thread-reply @mention (seq=15) read routes through `thread_reads`
+            //    without advancing main-channel `last_read_seq` (10), leaves the newer thread
+            //    mention (seq=25) unread, and keeps root `unread_count == 0`.
             mark_single_mention_read(store, ch_thread_only, tm15_id);
             let after_c1 = store.channels.with_untracked(|chs| {
                 chs.iter()
@@ -30341,7 +30399,10 @@ mod tests {
                     .cloned()
                     .unwrap()
             });
-            assert_eq!(after_c1.last_read_seq, 15);
+            assert_eq!(
+                after_c1.last_read_seq, 10,
+                "thread-reply mention read must preserve channel last_read_seq"
+            );
             assert_eq!(after_c1.mention_count, 1);
             assert_eq!(
                 after_c1.unread_count, 0,
@@ -30361,9 +30422,11 @@ mod tests {
             );
             assert_eq!(after_c2.mention_count, 1);
 
-            // 3. Confirm PUT(15) for ch_thread_only, then deliver a stale older GET /channels
-            //    response (last_read_seq=10, unread_count=0, unread_mention_count=2):
-            //    must NOT zero out mention_count via `.min(item.unread_count)` and must preserve 1!
+            // 3. Advance ch_thread_only via channel partial read to seq=15, confirm PUT(15), then
+            //    deliver a stale older GET /channels response (last_read_seq=10, unread_count=0,
+            //    unread_mention_count=2): must NOT zero out mention_count via `.min(item.unread_count)`
+            //    and must preserve 1!
+            crate::live_api_ext::mark_channel_read_up_to_live(store, ch_thread_only, Some(15));
             let sgen = crate::local_cache::current_session_generation();
             assert!(plan_channel_read_put(store, ch_thread_only, 10, 15, false));
             assert_eq!(
@@ -30827,6 +30890,51 @@ mod tests {
         let (anim_rm, _) = st.begin_scroll_to_bottom(ch_b, true, true, None);
         assert!(!anim_rm);
         assert!(st.stick_active);
+
+        // 5. Upward mouse wheel immediately cancels entry_stick so async row
+        //    measurements never yank the user back to bottom.
+        let mut wheel_st = ChatBottomFollowState::new(ch_a, false);
+        wheel_st.begin_initial_bottom_stick(ch_a, Some((40, Uuid::from_u128(40))));
+        let _ = wheel_st.on_scroll(ch_a, &mk_ev(1600.0, 500.0, 2100.0));
+        assert!(wheel_st.stick_active && wheel_st.entry_stick);
+        wheel_st.on_user_wheel_up();
+        assert!(!wheel_st.stick_active && !wheel_st.entry_stick && wheel_st.user_scrolled_up);
+        assert!(
+            !wheel_st.on_content_size_change(ch_a, 2400.0),
+            "late async measurement after wheel-up must never snap back to bottom"
+        );
+        assert!(
+            !wheel_st.on_scroll_end(ch_a),
+            "scroll_end after wheel-up must never snap back to bottom"
+        );
+
+        // 6. Desktop PageUp/PageDown computes clamped 80% viewport jumps and
+        //    cancels bottom stick on PageUp while ignoring unscrollable channels.
+        let mut pg = ChatBottomFollowState::new(ch_a, false);
+        pg.begin_initial_bottom_stick(ch_a, None);
+        let _ = pg.on_scroll(ch_a, &mk_ev(1600.0, 500.0, 2100.0));
+        let up_y = pg
+            .target_offset_for_page_scroll(ch_a, -1)
+            .expect("PageUp from bottom must return target");
+        assert!(
+            (up_y - 1200.0).abs() <= 0.5,
+            "expected 1600 - 400, got {up_y}"
+        );
+        assert!(!pg.stick_active && pg.user_scrolled_up);
+        let _ = pg.on_scroll(ch_a, &mk_ev(1200.0, 500.0, 2100.0));
+        let down_y = pg
+            .target_offset_for_page_scroll(ch_a, 1)
+            .expect("PageDown must advance back toward bottom");
+        assert!(
+            (down_y - 1600.0).abs() <= 0.5,
+            "expected 1600, got {down_y}"
+        );
+        let mut short = ChatBottomFollowState::new(ch_a, false);
+        let _ = short.on_scroll(ch_a, &mk_ev(0.0, 500.0, 320.0));
+        assert!(
+            short.target_offset_for_page_scroll(ch_a, -1).is_none(),
+            "short unscrollable feed must ignore PageUp"
+        );
     }
 
     #[test]
@@ -39722,7 +39830,6 @@ mod tests {
             "id:img-ctx-copy",
             "id:img-ctx-save",
             "id:img-ctx-view",
-            "id:img-ctx-forward",
             "id:img-ctx-quote",
             "id:img-ctx-thread",
             "id:img-ctx-save-msg",
@@ -39731,6 +39838,10 @@ mod tests {
             app.wait_for(item)
                 .unwrap_or_else(|e| panic!("expected {item} in inline image menu: {e}"));
         }
+        assert!(
+            app.screen().layout("id:img-ctx-forward").unwrap().is_none(),
+            "desktop inline image context menu must omit Forward"
+        );
 
         // 2. Clicking "Copy image" dispatches Command::SetClipboardImage with cached original PNG.
         app.press("id:img-ctx-copy")
@@ -39782,14 +39893,18 @@ mod tests {
         for item in [
             "id:lightbox-ctx-copy",
             "id:lightbox-ctx-save",
-            "id:lightbox-ctx-forward",
-            "id:lightbox-ctx-share",
             "id:lightbox-ctx-rotate",
             "id:lightbox-ctx-open-ext",
             "id:lightbox-ctx-jump",
         ] {
             app.wait_for(item)
                 .unwrap_or_else(|e| panic!("expected {item} in Lightbox context menu: {e}"));
+        }
+        for absent_id in ["id:lightbox-ctx-forward", "id:lightbox-ctx-share"] {
+            assert!(
+                app.screen().layout(absent_id).unwrap().is_none(),
+                "desktop Lightbox context menu must omit `{absent_id}`"
+            );
         }
         let en_lb_text = app.screen().texts().join(" ");
         assert!(
@@ -40714,6 +40829,450 @@ mod tests {
     }
 
     #[test]
+    fn unread_dm_dedup_notify_level_thread_mentions_and_delete_reconciliation() {
+        #[component]
+        fn UnreadAuditFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            let _ = store.mark_all_conversations_read();
+            let me_id = store.current_user_id.get_untracked().unwrap_or_else(|| {
+                let me_name = store.current_user_name.get_untracked();
+                let id = store.members.with_untracked(|ms| {
+                    ms.iter()
+                        .find(|m| m.display_name == me_name)
+                        .or_else(|| ms.first())
+                        .expect("fixture member")
+                        .id
+                });
+                store.current_user_id.set(Some(id));
+                id
+            });
+            let (active_ch, second_ch, dm_ch) = store.channels.with_untracked(|chs| {
+                let active = store.active_channel_id.get_untracked();
+                let second = chs
+                    .iter()
+                    .find(|c| c.id != active && c.kind != "dm")
+                    .expect("secondary channel")
+                    .id;
+                let dm = chs.iter().find(|c| c.kind == "dm").expect("dm channel").id;
+                (active, second, dm)
+            });
+            let other_sender = store.members.with_untracked(|ms| {
+                ms.iter()
+                    .find(|m| m.id != me_id)
+                    .expect("other member")
+                    .id
+            });
+
+            // 1. Mobile DM @mention deduplication: 1 unread DM message with @me
+            //    must contribute 1 (not 2) to `mobile_messages_unread`, while a
+            //    non-DM channel's `mention_count` adds separately.
+            store.set_channel_notify_level(dm_ch, "all");
+            store.set_channel_notify_level(second_ch, "all");
+            store.channels.update(|chs| {
+                if let Some(c) = chs.iter_mut().find(|c| c.id == dm_ch) {
+                    c.unread_count = 1;
+                    c.mention_count = 1;
+                }
+                if let Some(c) = chs.iter_mut().find(|c| c.id == second_ch) {
+                    c.unread_count = 4;
+                    c.mention_count = 2;
+                }
+            });
+            assert_eq!(
+                store.mobile_messages_unread(),
+                3,
+                "DM unread=1 + mention=1 must dedupe to 1, plus channel mentions=2 => 3"
+            );
+
+            // 2. Desktop badge & tray unread-conversation parity with backend policy:
+            //    - `notify_level = "none"` excludes BOTH unreads and mentions (0).
+            //    - `notify_level = "mentions"` on non-DM counts ONLY `mention_count` (2, not 4).
+            //    - DM counts `unread_count.max(mention_count)` (1).
+            store.set_channel_notify_level(second_ch, "mentions");
+            assert_eq!(
+                store.desktop_badge_count(),
+                3,
+                "mentions-only channel must contribute mention_count (2) + DM (1) = 3"
+            );
+            let convs = store.desktop_unread_conversations(5);
+            let sec_row = convs
+                .iter()
+                .find(|c| c.channel_id == second_ch)
+                .expect("mentions-only channel with mentions must appear");
+            assert_eq!(sec_row.unread_count, 2);
+
+            store.set_channel_notify_level(second_ch, "none");
+            assert_eq!(
+                store.desktop_badge_count(),
+                1,
+                "muted channel must contribute 0 even when mention_count > 0"
+            );
+            assert_eq!(
+                store.channel_unread(),
+                0,
+                "muted regular channel must be excluded from mobile Home channel_unread"
+            );
+            assert_eq!(
+                store.unread_mentions_count(),
+                1,
+                "muted channel mentions must be excluded from unread_mentions_count (only DM mention remains)"
+            );
+            assert_eq!(
+                store.mobile_messages_unread(),
+                1,
+                "muted channel mentions must be excluded from mobile_messages_unread"
+            );
+            assert_eq!(
+                store.total_unread(),
+                1,
+                "muted channel unreads must be excluded from desktop rail total_unread"
+            );
+            assert!(
+                store
+                    .desktop_unread_conversations(5)
+                    .iter()
+                    .all(|c| c.channel_id != second_ch),
+                "muted channel must be omitted from desktop_unread_conversations"
+            );
+
+            // Clean slate before live WS thread-mention & deletion checks.
+            store.set_channel_notify_level(second_ch, "all");
+            let _ = store.mark_all_conversations_read();
+            assert_eq!(store.desktop_badge_count(), 0);
+
+            // 3. Thread-reply @mention increments `ch.mention_count` (without root `ch.unread_count`),
+            //    marks the mention unread, and `mark_thread_read` clears both.
+            let root_id = uuid::Uuid::new_v4();
+            let now = chrono::Utc::now();
+            store.apply_ws_event(oarchat_protocol::WsServerEvent::MessageCreated {
+                channel_id: second_ch,
+                message: Box::new(oarchat_protocol::MessageDto {
+                    id: root_id,
+                    channel_id: second_ch,
+                    parent_id: None,
+                    sender_id: me_id,
+                    sender_name: "Me".into(),
+                    webhook: false,
+                    seq: 5000,
+                    body: serde_json::json!({ "text": "Thread root" }),
+                    client_msg_id: uuid::Uuid::new_v4(),
+                    created_at: now,
+                    edited_at: None,
+                    reactions: Vec::new(),
+                    mentions: Vec::new(),
+                    reply_count: 0,
+                    rank: None,
+                    pinned: false,
+                    saved: false,
+                }),
+                parent_reply_count: None,
+                direct_mentions: Vec::new(),
+            });
+            store.followed_thread_ids.update(|s| {
+                s.insert(root_id);
+            });
+            let reply_mention_id = uuid::Uuid::new_v4();
+            store.apply_ws_event(oarchat_protocol::WsServerEvent::MessageCreated {
+                channel_id: second_ch,
+                message: Box::new(oarchat_protocol::MessageDto {
+                    id: reply_mention_id,
+                    channel_id: second_ch,
+                    parent_id: Some(root_id),
+                    sender_id: other_sender,
+                    sender_name: "Peer".into(),
+                    webhook: false,
+                    seq: 5001,
+                    body: serde_json::json!({ "text": "@Me reply ping" }),
+                    client_msg_id: uuid::Uuid::new_v4(),
+                    created_at: chrono::Utc::now(),
+                    edited_at: None,
+                    reactions: Vec::new(),
+                    mentions: vec![me_id],
+                    reply_count: 0,
+                    rank: None,
+                    pinned: false,
+                    saved: false,
+                }),
+                parent_reply_count: Some(1),
+                direct_mentions: vec![me_id],
+            });
+            let (sec_u, sec_m) = store.channels.with_untracked(|chs| {
+                chs.iter()
+                    .find(|c| c.id == second_ch)
+                    .map_or((0, 0), |c| (c.unread_count, c.mention_count))
+            });
+            assert_eq!(sec_u, 0, "thread reply must keep root unread_count at 0");
+            assert_eq!(sec_m, 1, "unread thread reply @mention must increment ch.mention_count");
+            assert!(
+                store
+                    .mentions_meta
+                    .with_untracked(|m| m.get(&reply_mention_id).is_some_and(|e| e.unread)),
+                "thread reply @mention must start unread in mentions_meta"
+            );
+            assert_eq!(
+                store.thread_unread_counts.with_untracked(|m| m.get(&root_id).copied().unwrap_or(0)),
+                1
+            );
+            // Critical deduplication check: 1 single thread-reply @mention must yield
+            // desktop_badge_count == 1 (NOT 2 from mention_count + thread_unread_counts)!
+            assert_eq!(
+                store.desktop_badge_count(),
+                1,
+                "single thread-reply @mention must count as 1 in desktop_badge_count, not 2"
+            );
+            // Same deduplication under `mentions`-only channel policy:
+            store.set_channel_notify_level(second_ch, "mentions");
+            assert_eq!(
+                store.desktop_badge_count(),
+                1,
+                "mentions-only channel thread @mention must also count as 1, not 2"
+            );
+            // Muting the channel suppresses BOTH its mention_count AND its thread unread badge!
+            store.set_channel_notify_level(second_ch, "none");
+            assert_eq!(store.desktop_badge_count(), 0);
+            assert_eq!(store.unread_threads_count(), 0);
+            store.set_channel_notify_level(second_ch, "all");
+            assert_eq!(store.desktop_badge_count(), 1);
+
+            // Multi-device `WsServerEvent::ThreadRead` clears thread unread, mention_count, and mentions_meta!
+            store.apply_ws_event(oarchat_protocol::WsServerEvent::ThreadRead {
+                root_message_id: root_id,
+                user_id: me_id,
+                last_read_seq: 5001,
+            });
+            assert_eq!(
+                store.thread_unread_counts.with_untracked(|m| m.get(&root_id).copied().unwrap_or(0)),
+                0,
+                "WS ThreadRead must clear thread_unread_counts across devices"
+            );
+            let sec_m_after = store.channels.with_untracked(|chs| {
+                chs.iter()
+                    .find(|c| c.id == second_ch)
+                    .map_or(99, |c| c.mention_count)
+            });
+            assert_eq!(sec_m_after, 0, "WS ThreadRead must clear thread reply ch.mention_count");
+            assert!(
+                store
+                    .mentions_meta
+                    .with_untracked(|m| m.get(&reply_mention_id).is_some_and(|e| !e.unread)),
+                "WS ThreadRead must clear mentions_meta unread flag for thread reply"
+            );
+
+            // 3b. Marking a single thread-reply @mention read must NOT advance channel last_read_seq
+            //     or wipe unread main-channel messages in the same channel!
+            let root_top_id = uuid::Uuid::new_v4();
+            let thread_ping2_id = uuid::Uuid::new_v4();
+            store.apply_ws_event(oarchat_protocol::WsServerEvent::MessageCreated {
+                channel_id: second_ch,
+                message: Box::new(oarchat_protocol::MessageDto {
+                    id: root_top_id,
+                    channel_id: second_ch,
+                    parent_id: None,
+                    sender_id: other_sender,
+                    sender_name: "Peer".into(),
+                    webhook: false,
+                    seq: 5010,
+                    body: serde_json::json!({ "text": "unread main channel msg" }),
+                    client_msg_id: uuid::Uuid::new_v4(),
+                    created_at: chrono::Utc::now(),
+                    edited_at: None,
+                    reactions: Vec::new(),
+                    mentions: Vec::new(),
+                    reply_count: 0,
+                    rank: None,
+                    pinned: false,
+                    saved: false,
+                }),
+                parent_reply_count: None,
+                direct_mentions: Vec::new(),
+            });
+            store.apply_ws_event(oarchat_protocol::WsServerEvent::MessageCreated {
+                channel_id: second_ch,
+                message: Box::new(oarchat_protocol::MessageDto {
+                    id: thread_ping2_id,
+                    channel_id: second_ch,
+                    parent_id: Some(root_id),
+                    sender_id: other_sender,
+                    sender_name: "Peer".into(),
+                    webhook: false,
+                    seq: 5011,
+                    body: serde_json::json!({ "text": "@Me later thread reply" }),
+                    client_msg_id: uuid::Uuid::new_v4(),
+                    created_at: chrono::Utc::now(),
+                    edited_at: None,
+                    reactions: Vec::new(),
+                    mentions: vec![me_id],
+                    reply_count: 0,
+                    rank: None,
+                    pinned: false,
+                    saved: false,
+                }),
+                parent_reply_count: Some(2),
+                direct_mentions: vec![me_id],
+            });
+            let prev_read_seq_sec = store.channels.with_untracked(|chs| {
+                chs.iter().find(|c| c.id == second_ch).map_or(0, |c| c.last_read_seq)
+            });
+            crate::live_api_ext::mark_single_mention_read(store, second_ch, thread_ping2_id);
+            let sec_after_tm = store.channels.with_untracked(|chs| {
+                chs.iter().find(|c| c.id == second_ch).cloned().unwrap()
+            });
+            assert_eq!(
+                sec_after_tm.last_read_seq, prev_read_seq_sec,
+                "marking thread-reply mention read must NOT advance channel last_read_seq"
+            );
+            assert_eq!(
+                sec_after_tm.unread_count, 1,
+                "unread top-level channel message must remain unread after marking thread mention read"
+            );
+            assert_eq!(sec_after_tm.mention_count, 0);
+            crate::live_api_ext::mark_channel_read_live(store, second_ch);
+
+            // 4. `WsServerEvent::MessageDeleted` reconciles unread_count, mention_count,
+            //    unread_below_count, first_unread_message_id, and thread_unread_counts.
+            store.show_scroll_to_bottom.set(true);
+            store.first_unread_message_id.set(None);
+            store.unread_below_count.set(0);
+            let msg1_id = uuid::Uuid::new_v4();
+            let msg2_id = uuid::Uuid::new_v4();
+            for (mid, seq, is_m) in [(msg1_id, 6001, true), (msg2_id, 6002, false)] {
+                store.apply_ws_event(oarchat_protocol::WsServerEvent::MessageCreated {
+                    channel_id: active_ch,
+                    message: Box::new(oarchat_protocol::MessageDto {
+                        id: mid,
+                        channel_id: active_ch,
+                        parent_id: None,
+                        sender_id: other_sender,
+                        sender_name: "Peer".into(),
+                        webhook: false,
+                        seq,
+                        body: serde_json::json!({ "text": "scrolled-up unread msg" }),
+                        client_msg_id: uuid::Uuid::new_v4(),
+                        created_at: chrono::Utc::now(),
+                        edited_at: None,
+                        reactions: Vec::new(),
+                        mentions: if is_m { vec![me_id] } else { Vec::new() },
+                        reply_count: 0,
+                        rank: None,
+                        pinned: false,
+                        saved: false,
+                    }),
+                    parent_reply_count: None,
+                    direct_mentions: if is_m { vec![me_id] } else { Vec::new() },
+                });
+            }
+            assert_eq!(store.unread_below_count.get_untracked(), 2);
+            assert_eq!(store.first_unread_message_id.get_untracked(), Some(msg1_id));
+            let (au1, am1) = store.channels.with_untracked(|chs| {
+                chs.iter()
+                    .find(|c| c.id == active_ch)
+                    .map_or((0, 0), |c| (c.unread_count, c.mention_count))
+            });
+            assert_eq!((au1, am1), (2, 1));
+
+            // Delete the first unread @mention -> unread drops to 1, mention drops to 0,
+            // unread_below drops to 1, and first_unread_message_id advances to msg2_id!
+            store.apply_ws_event(oarchat_protocol::WsServerEvent::MessageDeleted {
+                channel_id: active_ch,
+                message_id: msg1_id,
+                parent_id: None,
+                parent_reply_count: None,
+            });
+            let (au2, am2) = store.channels.with_untracked(|chs| {
+                chs.iter()
+                    .find(|c| c.id == active_ch)
+                    .map_or((0, 0), |c| (c.unread_count, c.mention_count))
+            });
+            assert_eq!((au2, am2), (1, 0));
+            assert_eq!(store.unread_below_count.get_untracked(), 1);
+            assert_eq!(store.first_unread_message_id.get_untracked(), Some(msg2_id));
+
+            // Deleting an unread thread reply decrements `thread_unread_counts`.
+            let reply2_id = uuid::Uuid::new_v4();
+            store.apply_ws_event(oarchat_protocol::WsServerEvent::MessageCreated {
+                channel_id: active_ch,
+                message: Box::new(oarchat_protocol::MessageDto {
+                    id: reply2_id,
+                    channel_id: active_ch,
+                    parent_id: Some(msg2_id),
+                    sender_id: other_sender,
+                    sender_name: "Peer".into(),
+                    webhook: false,
+                    seq: 6003,
+                    body: serde_json::json!({ "text": "thread reply to delete" }),
+                    client_msg_id: uuid::Uuid::new_v4(),
+                    created_at: chrono::Utc::now(),
+                    edited_at: None,
+                    reactions: Vec::new(),
+                    mentions: Vec::new(),
+                    reply_count: 0,
+                    rank: None,
+                    pinned: false,
+                    saved: false,
+                }),
+                parent_reply_count: Some(1),
+                direct_mentions: Vec::new(),
+            });
+            store.followed_thread_ids.update(|s| {
+                s.insert(msg2_id);
+            });
+            store.thread_unread_counts.update(|m| {
+                m.insert(msg2_id, 1);
+            });
+            store.apply_ws_event(oarchat_protocol::WsServerEvent::MessageDeleted {
+                channel_id: active_ch,
+                message_id: reply2_id,
+                parent_id: Some(msg2_id),
+                parent_reply_count: Some(0),
+            });
+            assert_eq!(
+                store
+                    .thread_unread_counts
+                    .with_untracked(|m| m.get(&msg2_id).copied().unwrap_or(0)),
+                0,
+                "deleting last unread thread reply must clear thread_unread_counts"
+            );
+
+            // 5. Multi-device `WsServerEvent::ChannelRead` clears active channel unread_below_count,
+            //    first_unread_message_id, AND covered `thread_unread_counts` in that channel!
+            store.thread_unread_counts.update(|m| {
+                m.insert(msg2_id, 2);
+            });
+            store.apply_ws_event(oarchat_protocol::WsServerEvent::ChannelRead {
+                channel_id: active_ch,
+                user_id: me_id,
+                last_read_seq: 6003,
+            });
+            assert_eq!(
+                store.unread_below_count.get_untracked(),
+                0,
+                "multi-device WS ChannelRead covering channel must clear unread_below_count"
+            );
+            assert_eq!(
+                store.first_unread_message_id.get_untracked(),
+                None,
+                "multi-device WS ChannelRead covering channel must clear first_unread_message_id"
+            );
+            assert_eq!(
+                store
+                    .thread_unread_counts
+                    .with_untracked(|m| m.get(&msg2_id).copied().unwrap_or(0)),
+                0,
+                "multi-device WS ChannelRead covering channel must clear covered thread_unread_counts"
+            );
+
+            view().child(text("unread-audit-ok"))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<UnreadAuditFixture>());
+        cfg.environment.os = nsh_core::platform::Os::MacOs;
+        cfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut app = Headless::start(cfg).expect("start UnreadAuditFixture");
+        app.wait_for("unread-audit-ok")
+            .expect("unread audit assertions must pass");
+    }
+
+    #[test]
     fn message_stream_load_older_header_timing_desktop_and_mobile() {
         // 1. Pure scroll-state timing invariants for ChatBottomFollowState::should_auto_load_older
         let cid = uuid::Uuid::new_v4();
@@ -41110,6 +41669,14 @@ mod tests {
             store.channels.set(saved_ws_a_channels);
             store.messages.set(saved_ws_a_messages);
             assert!(store.consume_pending_notification_jump_if_ready());
+            assert_eq!(store.active_channel_id.get_untracked(), ch_a);
+
+            // Push deep-link routing (Android FCM / iOS APNs): rejects nil IDs and navigates cleanly.
+            assert!(!store.handle_push_deep_link(uuid::Uuid::nil(), ch_a, Some(own_msg_id)));
+            assert!(!store.handle_push_deep_link(ws_a, uuid::Uuid::nil(), Some(own_msg_id)));
+            assert!(store.handle_push_deep_link(ws_a, ch_a, None));
+            assert_eq!(store.active_channel_id.get_untracked(), ch_a);
+            assert!(store.handle_push_deep_link(ws_a, ch_a, Some(own_msg_id)));
             assert_eq!(store.active_channel_id.get_untracked(), ch_a);
 
             // #6: Jump context request sequence invalidates stale concurrent jump requests,
@@ -44112,6 +44679,3073 @@ mod tests {
         assert_eq!(priv_meta.title, "OarChat");
         assert!(priv_meta.artist.is_none());
         assert!(priv_meta.album.is_none());
+    }
+
+    #[test]
+    fn video_cover_desktop_mobile_and_all_surfaces_parity() {
+        use crate::state::{ComposerUploadItem, ComposerUploadPhase};
+        use uuid::Uuid;
+
+        let vid_land = Uuid::parse_str("00000000-0000-0000-0000-00000000d101").unwrap();
+        let vid_port = Uuid::parse_str("00000000-0000-0000-0000-00000000d102").unwrap();
+        let poster_uri = SharedString::from("https://cdn.example.com/poster-960.webp");
+
+        // 1. ComposerUploadItem::is_image_upload distinguishes video posters from image uploads
+        let vid_upload = ComposerUploadItem {
+            id: Uuid::new_v4(),
+            name: "launch.mp4".to_string(),
+            mime: "video/mp4".to_string(),
+            size_bytes: 34_500_000,
+            uploaded_bytes: 12_000_000,
+            progress_pct: Some(42),
+            phase: ComposerUploadPhase::Uploading,
+            error_text: None,
+            preview_uri: Some(poster_uri.clone()),
+            retry_bytes: None,
+        };
+        assert!(
+            !vid_upload.is_image_upload(),
+            "uploading video with extracted cover must stay horizontal media card, not square photo"
+        );
+        let img_upload = ComposerUploadItem {
+            name: "photo.png".to_string(),
+            mime: "image/png".to_string(),
+            ..vid_upload.clone()
+        };
+        assert!(img_upload.is_image_upload());
+
+        // 2. Desktop (1280x860 macOS): landscape & legacy portrait posters, aspect adaptation,
+        //    right-click context menu, and VideoPlayer thumbnail-vs-original isolation
+        #[component]
+        fn DesktopVideoCoverFixture() -> impl IntoElement {
+            use crate::state::{AttachmentItem, ChatMessageItem, MediaVariant};
+            use chrono::Utc;
+            use uuid::Uuid;
+
+            let vid_land = Uuid::parse_str("00000000-0000-0000-0000-00000000d101").unwrap();
+            let vid_port = Uuid::parse_str("00000000-0000-0000-0000-00000000d102").unwrap();
+            let poster_uri = SharedString::from("https://cdn.example.com/poster-960.webp");
+            let orig_uri = SharedString::from("https://cdn.example.com/clip-1080p.mp4");
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            store.viewport.set(ViewportProfile {
+                width: 1280.0,
+                is_touch: false,
+                text_scale: 1.0,
+                reduce_motion: true,
+                ..Default::default()
+            });
+            store.locale.set(Locale::En);
+            let ch_id = store.active_channel_id.get_untracked();
+            let now = Utc::now();
+            store.insert_resolved_file_url(vid_land, MediaVariant::Thumbnail, poster_uri.clone());
+            store.insert_resolved_file_url(vid_port, MediaVariant::Thumbnail, poster_uri);
+            store.insert_media_dimensions(vid_port, 720, 1280);
+            store.messages.set(vec![ChatMessageItem {
+                id: Uuid::parse_str("00000000-0000-0000-0000-00000000d201").unwrap(),
+                client_key: None,
+                seq: 1,
+                channel_id: ch_id,
+                parent_id: None,
+                sender_id: None,
+                sender_name: "Alice".to_string(),
+                sender_title: None,
+                sender_avatar_url: None,
+                is_webhook: false,
+                reply_to: None,
+                body: String::new(),
+                created_at: now,
+                date_group: "Today".to_string(),
+                edited: false,
+                edited_at: None,
+                pinned: false,
+                saved: true,
+                pending_outbox: false,
+                reply_count: 0,
+                reactions: Vec::new(),
+                attachments: vec![
+                    AttachmentItem {
+                        id: vid_land,
+                        name: "oarchat-launch-1080p60.mp4".to_string(),
+                        mime: "video/mp4".to_string(),
+                        size_bytes: 34_500_000,
+                        thumbhash: None,
+                        width: Some(1920),
+                        height: Some(1080),
+                    },
+                    AttachmentItem {
+                        id: vid_port,
+                        name: "mobile-reel.mp4".to_string(),
+                        mime: "video/mp4".to_string(),
+                        size_bytes: 6_200_000,
+                        thumbhash: None,
+                        width: None,
+                        height: None,
+                    },
+                ],
+            }]);
+            let inject_orig = oarchat_ui::ui_pressable("vc-inject-original", move || {
+                store.insert_resolved_file_url(vid_land, MediaVariant::Original, orig_uri.clone());
+            })
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .w(px(16.0))
+            .h(px(16.0));
+            view()
+                .relative()
+                .size_full()
+                .flex_col()
+                .child(message_stream(store))
+                .child(active_overlay_layer(store))
+                .child(inject_orig)
+        }
+
+        let mut d_cfg = EngineConfig::new(windowed_root::<DesktopVideoCoverFixture>());
+        d_cfg.environment.os = nsh_core::platform::Os::MacOs;
+        d_cfg.viewport = Size::new(Points(1280.0), Points(860.0));
+        let mut dapp = Headless::start(d_cfg).expect("start DesktopVideoCoverFixture");
+
+        let land_sel = format!("id:att-video-{vid_land}");
+        let land_poster_sel = format!("id:att-video-poster-{vid_land}");
+        let port_sel = format!("id:att-video-{vid_port}");
+        let port_poster_sel = format!("id:att-video-poster-{vid_port}");
+        dapp.wait_for(&land_poster_sel)
+            .expect("desktop landscape video cover image must mount");
+        dapp.wait_for(&port_poster_sel)
+            .expect("desktop legacy portrait video cover image must mount");
+
+        let land_b = dapp.screen().layout(&land_sel).unwrap().unwrap().bounds;
+        let port_b = dapp.screen().layout(&port_sel).unwrap().unwrap().bounds;
+        assert!(
+            land_b.size.width.0 > land_b.size.height.0,
+            "16:9 landscape video card must be wider than tall: {land_b:?}"
+        );
+        assert!(
+            port_b.size.height.0 > port_b.size.width.0,
+            "9:16 portrait video card (from resolved_media_dimensions) must be taller than wide: {port_b:?}"
+        );
+
+        // Desktop right-click context menu on video card exposes Play / Save (no Forward)
+        dapp.right_click(&land_sel)
+            .expect("right-click desktop video card");
+        dapp.wait_for("id:vid-ctx-play")
+            .expect("desktop video context menu shows Play video");
+        dapp.wait_for("id:vid-ctx-save")
+            .expect("desktop video context menu shows Save video");
+        assert!(
+            dapp.screen()
+                .layout("id:vid-ctx-forward")
+                .unwrap()
+                .is_none(),
+            "desktop video context menu must omit Forward"
+        );
+
+        // Click Play video -> opens VideoPlayer in buffering poster state because ONLY Thumbnail is resolved
+        dapp.press("id:vid-ctx-play")
+            .expect("play video from desktop context menu");
+        dapp.wait_for("id:vid-poster-buffering").expect(
+            "VideoPlayer must display poster buffering card when only Thumbnail is resolved",
+        );
+        assert!(
+            dapp.screen().layout("id:vid-live-box").unwrap().is_none(),
+            "VideoPlayer must NEVER pass WebP Thumbnail URL into native video element"
+        );
+        // Once Original resolves, VideoPlayer transitions seamlessly to live native playback
+        dapp.press("id:vc-inject-original")
+            .expect("resolve original video stream URL");
+        dapp.wait_for("id:vid-live-box")
+            .expect("VideoPlayer mounts native player once Original URL is resolved");
+
+        // 3. Mobile (375x812 iOS): portrait & landscape covers fit viewport + >= 44pt download target
+        #[component]
+        fn MobileVideoCoverFixture() -> impl IntoElement {
+            use crate::state::{AttachmentItem, ChatMessageItem, MediaVariant};
+            use chrono::Utc;
+            use uuid::Uuid;
+
+            let vid_land = Uuid::parse_str("00000000-0000-0000-0000-00000000d101").unwrap();
+            let vid_port = Uuid::parse_str("00000000-0000-0000-0000-00000000d102").unwrap();
+            let poster_uri = SharedString::from("https://cdn.example.com/poster-960.webp");
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            store.viewport.set(ViewportProfile {
+                width: 375.0,
+                is_touch: true,
+                text_scale: 1.0,
+                reduce_motion: true,
+                ..Default::default()
+            });
+            store.locale.set(Locale::En);
+            let ch_id = store.active_channel_id.get_untracked();
+            let now = Utc::now();
+            store.insert_resolved_file_url(vid_land, MediaVariant::Thumbnail, poster_uri.clone());
+            store.insert_resolved_file_url(vid_port, MediaVariant::Thumbnail, poster_uri);
+            store.insert_media_dimensions(vid_port, 720, 1280);
+            store.messages.set(vec![ChatMessageItem {
+                id: Uuid::parse_str("00000000-0000-0000-0000-00000000d202").unwrap(),
+                client_key: None,
+                seq: 1,
+                channel_id: ch_id,
+                parent_id: None,
+                sender_id: None,
+                sender_name: "Alice".to_string(),
+                sender_title: None,
+                sender_avatar_url: None,
+                is_webhook: false,
+                reply_to: None,
+                body: String::new(),
+                created_at: now,
+                date_group: "Today".to_string(),
+                edited: false,
+                edited_at: None,
+                pinned: false,
+                saved: false,
+                pending_outbox: false,
+                reply_count: 0,
+                reactions: Vec::new(),
+                attachments: vec![
+                    AttachmentItem {
+                        id: vid_land,
+                        name: "oarchat-launch-1080p60.mp4".to_string(),
+                        mime: "video/mp4".to_string(),
+                        size_bytes: 34_500_000,
+                        thumbhash: None,
+                        width: Some(1920),
+                        height: Some(1080),
+                    },
+                    AttachmentItem {
+                        id: vid_port,
+                        name: "mobile-reel.mp4".to_string(),
+                        mime: "video/mp4".to_string(),
+                        size_bytes: 6_200_000,
+                        thumbhash: None,
+                        width: None,
+                        height: None,
+                    },
+                ],
+            }]);
+            view().size_full().child(message_stream(store))
+        }
+
+        let mut m_cfg = EngineConfig::new(windowed_root::<MobileVideoCoverFixture>());
+        m_cfg.environment.os = nsh_core::platform::Os::Ios;
+        m_cfg.viewport = Size::new(Points(375.0), Points(812.0));
+        let mut mapp = Headless::start(m_cfg).expect("start MobileVideoCoverFixture");
+        mapp.wait_for(&land_poster_sel)
+            .expect("mobile landscape video cover must mount");
+        mapp.wait_for(&port_poster_sel)
+            .expect("mobile portrait video cover must mount");
+        let m_land_b = mapp.screen().layout(&land_sel).unwrap().unwrap().bounds;
+        let m_port_b = mapp.screen().layout(&port_sel).unwrap().unwrap().bounds;
+        assert!(
+            m_land_b.origin.x.0 + m_land_b.size.width.0 <= 375.5
+                && m_port_b.origin.x.0 + m_port_b.size.width.0 <= 375.5,
+            "mobile video cards must fit within 375px: land={m_land_b:?} port={m_port_b:?}"
+        );
+        assert!(
+            m_port_b.size.height.0 > m_port_b.size.width.0,
+            "mobile portrait video must stay vertical: {m_port_b:?}"
+        );
+        let m_dl = mapp
+            .screen()
+            .layout(&format!("id:download-attachment-{vid_land}"))
+            .unwrap()
+            .expect("mobile video download hit-target");
+        assert!(
+            m_dl.bounds.size.width.0 >= 44.0 && m_dl.bounds.size.height.0 >= 44.0,
+            "mobile video download button must meet >= 44pt touch minimum: {:?}",
+            m_dl.bounds.size
+        );
+    }
+
+    #[test]
+    fn pre_upload_quota_gate_desktop_mobile_notebook_and_store_boundary() {
+        use crate::live_api_ext::{AttachmentUploadTarget, PendingUploadCandidate};
+        use crate::state::{
+            ActiveOverlay, ComposerScope, SettingsSection, UploadQuotaBlockReason as QReason,
+            UploadQuotaSource as QSource,
+        };
+        use uuid::Uuid;
+
+        const MIB: i64 = 1024 * 1024;
+        const GIB: i64 = 1024 * MIB;
+
+        // 1. Core quota logic: plan single-file limit, cumulative batch storage, frozen block,
+        //    notebook cap clamping, optimistic storage accounting, and import archive pre-check.
+        #[component]
+        fn QuotaGateLogicFixture() -> impl IntoElement {
+            let s = ClientStore::init_with_fixture(Some("chat_light"));
+            let ws_id = s.active_workspace_id.get_untracked();
+            let ch_id = s.active_channel_id.get_untracked();
+            s.live_mode.set(true);
+            s.access_token.set(Some("tok-quota".into()));
+            s.current_user_id.set(Some(Uuid::new_v4()));
+
+            // Free plan: 20 MB single-file limit, 5 GB storage, 512 MB used
+            let mut dto = crate::state::demo_workspace_billing(ws_id);
+            dto.plan_tier = "free".into();
+            dto.raw_plan_tier = "free".into();
+            dto.lifecycle_status = "active".into();
+            dto.self_hosted_unrestricted = false;
+            dto.can_manage_billing = true;
+            dto.billing_enabled = true;
+            dto.usage.max_upload_bytes = 20 * MIB;
+            dto.usage.base_storage_quota_bytes = 5 * GIB;
+            dto.usage.storage_quota_bytes = 5 * GIB;
+            dto.usage.storage_used_bytes = 512 * MIB;
+            s.workspace_billing.set(Some(dto.clone().into()));
+
+            assert_eq!(s.effective_max_upload_bytes_untracked(), 20 * MIB as u64);
+            assert_eq!(
+                s.effective_notebook_image_max_bytes_untracked(),
+                20 * MIB as u64,
+                "Notebook 50 MB cap must clamp down to Free plan 20 MB single-file quota"
+            );
+
+            // Optimistic local storage adjustment (+2 MB then -2 MB, never underflows)
+            s.adjust_local_storage_used_bytes(2 * MIB);
+            assert_eq!(
+                s.workspace_storage_quota_snapshot_untracked()
+                    .unwrap()
+                    .used_bytes,
+                514 * MIB as u64
+            );
+            s.adjust_local_storage_used_bytes(-(2 * MIB));
+            assert_eq!(
+                s.workspace_storage_quota_snapshot_untracked()
+                    .unwrap()
+                    .used_bytes,
+                512 * MIB as u64
+            );
+
+            // A. Single-file plan limit: 1 MB plan cap rejects 1.5 MB Valid payload BEFORE queueing
+            let mut tight_single = dto.clone();
+            tight_single.usage.max_upload_bytes = MIB;
+            s.workspace_billing.set(Some(tight_single.into()));
+            let tgt = AttachmentUploadTarget::capture(s).expect("capture target");
+            crate::live_api_ext::ingest_composer_upload_candidates(
+                s,
+                tgt,
+                vec![PendingUploadCandidate::Valid {
+                    name: "launch-1080p60.mp4".into(),
+                    mime: "video/mp4".into(),
+                    bytes: vec![0x11; (MIB as usize) + 512 * 1024],
+                }],
+            );
+            assert!(
+                s.upload_items_signal(ComposerScope::Main)
+                    .with_untracked(Vec::is_empty),
+                "oversized video must be rejected BEFORE creating any upload task"
+            );
+            assert!(
+                matches!(
+                    s.overlay.get_untracked(),
+                    Some(ActiveOverlay::UploadQuotaBlocked(ref info))
+                        if info.primary_reason == QReason::SingleFileLimitExceeded
+                            && info.limit_bytes == MIB as u64
+                            && info.accepted_count == 0
+                            && info.rejected_files.len() == 1
+                            && info.rejected_files[0].name == "launch-1080p60.mp4"
+                ),
+                "single-file plan breach must open UploadQuotaBlocked"
+            );
+            s.overlay.set(None);
+
+            // B. Cumulative workspace storage quota: 10 MB total, 9 MB used (1 MB remaining),
+            //    20 MB single-file limit. Batch has 600 KB (accepted) + 700 KB (pushes over 1 MB remaining -> rejected!)
+            let mut tight_storage = dto.clone();
+            tight_storage.usage.max_upload_bytes = 20 * MIB;
+            tight_storage.usage.storage_quota_bytes = 10 * MIB;
+            tight_storage.usage.storage_used_bytes = 9 * MIB;
+            s.workspace_billing.set(Some(tight_storage.into()));
+            let tgt2 = AttachmentUploadTarget::capture(s).expect("capture target");
+            crate::live_api_ext::ingest_composer_upload_candidates(
+                s,
+                tgt2,
+                vec![
+                    PendingUploadCandidate::Valid {
+                        name: "fits.txt".into(),
+                        mime: "text/plain".into(),
+                        bytes: vec![b'a'; 600 * 1024],
+                    },
+                    PendingUploadCandidate::Valid {
+                        name: "overflows-quota.bin".into(),
+                        mime: "application/octet-stream".into(),
+                        bytes: vec![b'b'; 700 * 1024],
+                    },
+                ],
+            );
+            assert_eq!(
+                s.upload_items_signal(ComposerScope::Main)
+                    .with_untracked(Vec::len),
+                1,
+                "only the eligible file within remaining workspace storage may start uploading"
+            );
+            assert!(
+                matches!(
+                    s.overlay.get_untracked(),
+                    Some(ActiveOverlay::UploadQuotaBlocked(ref info))
+                        if info.primary_reason == QReason::WorkspaceStorageExceeded
+                            && info.accepted_count == 1
+                            && info.rejected_files.len() == 1
+                            && info.rejected_files[0].name == "overflows-quota.bin"
+                ),
+                "cumulative batch storage overflow must block second file with accepted_count == 1"
+            );
+            s.upload_items_signal(ComposerScope::Main).set(Vec::new());
+            s.uploading_files.set(Vec::new());
+            s.overlay.set(None);
+
+            // C. Import archive storage pre-check: 2 MB archive (> 1 MiB staging floor, > 1 MB remaining)
+            //    must be rejected BEFORE starting network upload.
+            crate::live_api_ext::upload_import_archive_bytes(
+                s,
+                "slack".into(),
+                "slack-export.zip".into(),
+                vec![0x50; 2 * (MIB as usize)],
+            );
+            assert!(
+                !s.import_wizard_loading.get_untracked(),
+                "over-quota import archive must never enter loading/upload state"
+            );
+            assert!(
+                matches!(
+                    s.overlay.get_untracked(),
+                    Some(ActiveOverlay::UploadQuotaBlocked(ref info))
+                        if info.source == QSource::ImportArchive
+                            && info.primary_reason == QReason::WorkspaceStorageExceeded
+                ),
+                "over-quota import archive must open UploadQuotaBlocked"
+            );
+            s.overlay.set(None);
+
+            // D. Read-only frozen workspace rejects even a 16-byte upload before starting.
+            let mut frozen = dto;
+            frozen.lifecycle_status = "read_only_frozen".into();
+            s.workspace_billing.set(Some(frozen.into()));
+            let _ = ch_id;
+            let tgt3 = AttachmentUploadTarget::capture(s).expect("capture target");
+            crate::live_api_ext::ingest_composer_upload_candidates(
+                s,
+                tgt3,
+                vec![PendingUploadCandidate::Valid {
+                    name: "tiny.txt".into(),
+                    mime: "text/plain".into(),
+                    bytes: b"hello frozen ws!".to_vec(),
+                }],
+            );
+            assert!(
+                s.upload_items_signal(ComposerScope::Main)
+                    .with_untracked(Vec::is_empty)
+            );
+            assert!(
+                matches!(
+                    s.overlay.get_untracked(),
+                    Some(ActiveOverlay::UploadQuotaBlocked(ref info))
+                        if info.primary_reason == QReason::WorkspaceFrozen
+                ),
+                "frozen workspace must reject uploads before starting"
+            );
+
+            view().child(text("quota-logic-ok"))
+        }
+        let mut l_cfg = EngineConfig::new(windowed_root::<QuotaGateLogicFixture>());
+        l_cfg.viewport = Size::new(Points(400.0), Points(200.0));
+        let mut lapp = Headless::start(l_cfg).expect("start QuotaGateLogicFixture");
+        lapp.wait_for("text:quota-logic-ok")
+            .expect("all pre-upload quota logic assertions passed");
+
+        // 2. Desktop (1280x860 macOS, Locale::En): Free plan 20 MB limit dialog + upgrade CTA + zero CJK
+        #[component]
+        fn DesktopQuotaDialogFixture() -> impl IntoElement {
+            let s = ClientStore::init_with_fixture(Some("chat_light"));
+            s.viewport.set(ViewportProfile {
+                width: 1280.0,
+                is_touch: false,
+                text_scale: 1.0,
+                reduce_motion: true,
+                ..Default::default()
+            });
+            s.locale.set(Locale::En);
+            let ws_id = s.active_workspace_id.get_untracked();
+            let mut dto = crate::state::demo_workspace_billing(ws_id);
+            dto.plan_tier = "free".into();
+            dto.raw_plan_tier = "free".into();
+            dto.can_manage_billing = true;
+            dto.billing_enabled = true;
+            dto.self_hosted_unrestricted = false;
+            dto.usage.max_upload_bytes = 20 * 1024 * 1024;
+            s.workspace_billing.set(Some(dto.into()));
+            s.present_upload_quota_blocked(
+                QSource::ChatAttachment,
+                QReason::SingleFileLimitExceeded,
+                vec![crate::state::RejectedUploadFile {
+                    name: "oarchat-launch-1080p60.mp4".into(),
+                    size_bytes: Some(36_175_872),
+                    reason: QReason::SingleFileLimitExceeded,
+                }],
+                0,
+                20 * 1024 * 1024,
+                Some(36_175_872),
+            );
+            view()
+                .relative()
+                .size_full()
+                .child(text(move || {
+                    format!(
+                        "dq:set={}|sec={:?}",
+                        s.settings_open.get(),
+                        s.settings_section.get()
+                    )
+                }))
+                .child(active_overlay_layer(s))
+        }
+        let mut d_cfg = EngineConfig::new(windowed_root::<DesktopQuotaDialogFixture>());
+        d_cfg.environment.os = nsh_core::platform::Os::MacOs;
+        d_cfg.viewport = Size::new(Points(1280.0), Points(860.0));
+        let mut dapp = Headless::start(d_cfg).expect("start DesktopQuotaDialogFixture");
+        dapp.wait_for("id:dialog-upload-quota-blocked")
+            .expect("desktop quota dialog mounted");
+        dapp.wait_for("id:upload-quota-rejected-list")
+            .expect("rejected files card mounted");
+        dapp.wait_for("id:upload-quota-limit-metrics")
+            .expect("single-file plan metric card mounted");
+        dapp.wait_for("20 MB")
+            .expect("dialog displays real 20 MB plan limit, not 500 MB");
+        dapp.wait_for("id:upload-quota-primary-action")
+            .expect("desktop workspace admin sees Upgrade CTA");
+        assert_zero_cjk_on_screen(&dapp, "DesktopUploadQuotaDialog(Locale::En)");
+        dapp.press("id:upload-quota-primary-action")
+            .expect("click Upgrade plan CTA");
+        dapp.wait_for(&format!(
+            "text:dq:set=true|sec={:?}",
+            SettingsSection::Billing
+        ))
+        .expect("Upgrade CTA navigates directly to Billing settings");
+
+        // 3. Mobile (375x812 & 320x568 @ 130% iOS): Mobile Store boundary hides upgrade CTA,
+        //    Mobile "+" sheet shows dynamic 20 MB plan limit, and >= 44pt buttons never overflow!
+        #[component]
+        fn MobileQuotaDialogFixture() -> impl IntoElement {
+            let s = ClientStore::init_with_fixture(Some("chat_light"));
+            s.viewport.set(ViewportProfile {
+                width: 320.0,
+                is_touch: true,
+                text_scale: 1.3,
+                reduce_motion: true,
+                ..Default::default()
+            });
+            s.locale.set(Locale::En);
+            s.mobile_store_compliance_override.set(Some(true));
+            let ws_id = s.active_workspace_id.get_untracked();
+            let mut dto = crate::state::demo_workspace_billing(ws_id);
+            dto.plan_tier = "free".into();
+            dto.raw_plan_tier = "free".into();
+            dto.can_manage_billing = true;
+            dto.billing_enabled = true;
+            dto.self_hosted_unrestricted = false;
+            dto.usage.max_upload_bytes = 20 * 1024 * 1024;
+            dto.usage.storage_quota_bytes = 5 * 1024 * 1024 * 1024;
+            dto.usage.storage_used_bytes = 5 * 1024 * 1024 * 1024 - 10 * 1024 * 1024;
+            s.workspace_billing.set(Some(dto.into()));
+            s.overlay.set(Some(ActiveOverlay::MobileComposerPlusTray));
+
+            let open_single = oarchat_ui::ui_pressable("mq-open-single", move || {
+                s.present_upload_quota_blocked(
+                    QSource::ChatAttachment,
+                    QReason::SingleFileLimitExceeded,
+                    vec![crate::state::RejectedUploadFile {
+                        name: "clip.mp4".into(),
+                        size_bytes: Some(34_500_000),
+                        reason: QReason::SingleFileLimitExceeded,
+                    }],
+                    0,
+                    20 * 1024 * 1024,
+                    Some(34_500_000),
+                );
+            })
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .w(px(14.0))
+            .h(px(14.0));
+            let open_storage = oarchat_ui::ui_pressable("mq-open-storage", move || {
+                s.present_upload_quota_blocked(
+                    QSource::ChatAttachment,
+                    QReason::WorkspaceStorageExceeded,
+                    vec![crate::state::RejectedUploadFile {
+                        name: "backup.zip".into(),
+                        size_bytes: Some(18_000_000),
+                        reason: QReason::WorkspaceStorageExceeded,
+                    }],
+                    1,
+                    20 * 1024 * 1024,
+                    Some(18_000_000),
+                );
+            })
+            .absolute()
+            .top(px(0.0))
+            .left(px(18.0))
+            .w(px(14.0))
+            .h(px(14.0));
+            let _ = ComposerScope::Main;
+            view()
+                .relative()
+                .size_full()
+                .child(active_overlay_layer(s))
+                .child(open_single)
+                .child(open_storage)
+        }
+        let mut m_cfg = EngineConfig::new(windowed_root::<MobileQuotaDialogFixture>());
+        m_cfg.environment.os = nsh_core::platform::Os::Ios;
+        m_cfg.viewport = Size::new(Points(320.0), Points(568.0));
+        let mut mapp = Headless::start(m_cfg).expect("start MobileQuotaDialogFixture");
+
+        // Mobile "+" sheet displays dynamic 20 MB plan limit (NOT hardcoded 500 MB)
+        mapp.wait_for("id:mobile-plus-limit-label")
+            .expect("mobile plus sheet limit label mounted");
+        let plus_texts = mapp.screen().texts().join(" ");
+        assert!(
+            plus_texts.contains("20 MB") && !plus_texts.contains("500 MB"),
+            "mobile '+' sheet must reflect active 20 MB plan limit, got: {plus_texts}"
+        );
+
+        // Single-file limit on iOS store build: NO upgrade CTA, fits inside 320px @ 130%, >= 44pt button
+        mapp.press("id:mq-open-single")
+            .expect("open mobile single-file quota dialog");
+        mapp.wait_for("id:dialog-upload-quota-blocked")
+            .expect("mobile quota dialog mounted");
+        assert!(
+            mapp.screen()
+                .layout("id:upload-quota-primary-action")
+                .unwrap()
+                .is_none(),
+            "iOS mobile store build must NOT render billing upgrade CTA"
+        );
+        let dlg_b = mapp
+            .screen()
+            .layout("id:dialog-upload-quota-blocked")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        assert!(
+            dlg_b.origin.x.0 >= -0.5 && dlg_b.origin.x.0 + dlg_b.size.width.0 <= 321.0,
+            "320px @ 130% mobile quota dialog overflowed horizontally: {dlg_b:?}"
+        );
+        let dismiss_b = mapp
+            .screen()
+            .layout("id:upload-quota-dismiss")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        assert!(
+            dismiss_b.size.height.0 >= 44.0,
+            "mobile quota dismiss CTA must be >= 44pt tall: {dismiss_b:?}"
+        );
+        assert_zero_cjk_on_screen(&mapp, "MobileUploadQuotaSingleFile(Locale::En)");
+
+        // Storage quota exceeded on iOS store build: shows storage bar + accepted banner + Manage files CTA (never Upgrade)
+        mapp.press("id:mq-open-storage")
+            .expect("open mobile storage quota dialog");
+        mapp.wait_for("id:upload-quota-storage-metrics")
+            .expect("mobile storage metric bar mounted");
+        mapp.wait_for("id:upload-quota-accepted-banner")
+            .expect("partial batch accepted banner mounted");
+        mapp.wait_for("id:upload-quota-primary-action")
+            .expect("storage exceeded shows Manage files CTA on mobile");
+        assert!(
+            mapp.screen().texts().contains(&"Manage files"),
+            "iOS storage exceeded CTA must be Manage files (never Upgrade)"
+        );
+        assert_zero_cjk_on_screen(&mapp, "MobileUploadQuotaStorage(Locale::En)");
+    }
+
+    #[test]
+    fn instant_file_reuse_protocol_quota_bypass_and_desktop_mobile_ui() {
+        use crate::live_api_ext::{AttachmentUploadTarget, PendingUploadCandidate};
+        use crate::state::{ActiveOverlay, AttachmentItem, ClientStore, ComposerScope};
+        use oarchat_protocol::models::{PresignFileRequest, PresignFileResponse};
+        use uuid::Uuid;
+
+        // 1. Protocol serde backwards compatibility:
+        //    - `allow_instant_reuse: false` is omitted from JSON (wire-compatible with legacy servers).
+        //    - Legacy server PresignFileResponse JSON without instant-reuse fields defaults cleanly.
+        //    - Instant-reused PresignFileResponse preserves width/height/thumbhash/has_thumbnail.
+        let legacy_req = PresignFileRequest {
+            name: "clip.mp4".into(),
+            mime: "video/mp4".into(),
+            size: 4096,
+            workspace_id: None,
+            checksum: Some("a".repeat(64)),
+            purpose: None,
+            allow_instant_reuse: false,
+        };
+        let legacy_req_json = serde_json::to_value(&legacy_req).unwrap();
+        assert!(legacy_req_json.get("allow_instant_reuse").is_none());
+
+        let reuse_req = PresignFileRequest {
+            allow_instant_reuse: true,
+            ..legacy_req
+        };
+        let reuse_req_json = serde_json::to_value(&reuse_req).unwrap();
+        assert_eq!(reuse_req_json["allow_instant_reuse"], true);
+
+        let fid = Uuid::new_v4();
+        let legacy_resp: PresignFileResponse = serde_json::from_value(serde_json::json!({
+            "file_id": fid,
+            "upload_url": format!("/v1/files/{fid}/content"),
+            "expires_at": "2026-12-25T12:00:00Z",
+        }))
+        .expect("legacy presign response must deserialize with default instant_reused=false");
+        assert!(!legacy_resp.instant_reused);
+        assert!(!legacy_resp.has_thumbnail);
+        assert!(legacy_resp.width.is_none());
+        assert!(legacy_resp.thumbhash.is_none());
+
+        let reuse_resp: PresignFileResponse = serde_json::from_value(serde_json::json!({
+            "file_id": fid,
+            "upload_url": format!("/v1/files/{fid}/content"),
+            "expires_at": "2026-12-25T12:00:00Z",
+            "instant_reused": true,
+            "width": 1920,
+            "height": 1080,
+            "thumbhash": "dGVzdC10aHVtYmhhc2g=",
+            "has_thumbnail": true,
+        }))
+        .expect("instant-reused presign response must deserialize");
+        assert!(reuse_resp.instant_reused);
+        assert!(reuse_resp.has_thumbnail);
+        assert_eq!(reuse_resp.width, Some(1920));
+        assert_eq!(reuse_resp.height, Some(1080));
+        assert_eq!(
+            reuse_resp.thumbhash.as_deref(),
+            Some("dGVzdC10aHVtYmhhc2g=")
+        );
+
+        // 2. Known-workspace file hash cache:
+        //    - Tight workspace storage (remaining < file size) blocks unknown files pre-upload,
+        //      but allows a previously uploaded identical file (delta = 0) to proceed for instant reuse!
+        //    - Cross-workspace hash isolation: known hash in ws A does NOT match ws B.
+        #[component]
+        fn InstantReuseLogicFixture() -> impl IntoElement {
+            let s = ClientStore::init_with_fixture(Some("chat_light"));
+            let ws_id = s.active_workspace_id.get_untracked();
+            let other_ws = Uuid::new_v4();
+            s.live_mode.set(true);
+            s.access_token.set(Some("tok-reuse".into()));
+            s.current_user_id.set(Some(Uuid::new_v4()));
+            let mut dto = crate::state::demo_workspace_billing(ws_id);
+            dto.usage.max_upload_bytes = 20 * 1024 * 1024;
+            dto.usage.storage_quota_bytes = 1_000_000;
+            dto.usage.storage_used_bytes = 950_000; // 50 KB remaining
+            s.workspace_billing.set(Some(dto.into()));
+
+            let known_bytes = vec![0x42u8; 120_000]; // 120 KB > 50 KB remaining
+            let unknown_bytes = vec![0x99u8; 120_000];
+            let known_hash = crate::media::sha256_hex(&known_bytes);
+            s.remember_workspace_file_hash(ws_id, &known_hash, known_bytes.len() as u64);
+
+            assert!(s.is_known_workspace_file_bytes(ws_id, &known_bytes));
+            assert!(!s.is_known_workspace_file_bytes(ws_id, &unknown_bytes));
+            assert!(!s.is_known_workspace_file_bytes(other_ws, &known_bytes));
+
+            // Unknown 120 KB file is blocked pre-upload by WorkspaceStorageExceeded.
+            let tgt = AttachmentUploadTarget::capture(s).expect("capture target");
+            crate::live_api_ext::ingest_composer_upload_candidates(
+                s,
+                tgt,
+                vec![PendingUploadCandidate::Valid {
+                    name: "fresh.bin".into(),
+                    mime: "application/octet-stream".into(),
+                    bytes: unknown_bytes,
+                }],
+            );
+            assert!(
+                matches!(
+                    s.overlay.get_untracked(),
+                    Some(ActiveOverlay::UploadQuotaBlocked(_))
+                ),
+                "unknown over-quota file must still be blocked pre-upload"
+            );
+            s.overlay.set(None);
+
+            // Known identical 120 KB file passes tight storage gate (0 physical delta!).
+            let tgt2 = AttachmentUploadTarget::capture(s).expect("capture target 2");
+            crate::live_api_ext::ingest_composer_upload_candidates(
+                s,
+                tgt2,
+                vec![PendingUploadCandidate::Valid {
+                    name: "known-copy.bin".into(),
+                    mime: "application/octet-stream".into(),
+                    bytes: known_bytes,
+                }],
+            );
+            assert!(
+                s.overlay.get_untracked().is_none(),
+                "known reusable file must bypass tight local storage pre-check"
+            );
+            assert_eq!(
+                s.upload_items_signal(ComposerScope::Main)
+                    .with_untracked(Vec::len),
+                1,
+                "known reusable file should enqueue for instant presign verification"
+            );
+
+            // Instant-reuse indicator lifecycle: mark -> visible -> discard clears mark.
+            let staged_id = Uuid::new_v4();
+            s.mark_instant_reused_file(staged_id);
+            assert!(s.is_instant_reused_file(staged_id));
+            s.pending_attachments.set(vec![AttachmentItem {
+                id: staged_id,
+                name: "demo.mp4".into(),
+                mime: "video/mp4".into(),
+                size_bytes: 34_500_000,
+                thumbhash: None,
+                width: Some(1920),
+                height: Some(1080),
+            }]);
+            crate::live_api_ext::discard_staged_attachment(s, ComposerScope::Main, staged_id);
+            assert!(!s.is_instant_reused_file(staged_id));
+
+            view().child(text("instant-reuse-logic-ok"))
+        }
+        let mut l_cfg = EngineConfig::new(windowed_root::<InstantReuseLogicFixture>());
+        l_cfg.viewport = Size::new(Points(400.0), Points(200.0));
+        let mut lapp = Headless::start(l_cfg).expect("start InstantReuseLogicFixture");
+        lapp.wait_for("text:instant-reuse-logic-ok")
+            .expect("instant-reuse client logic assertions passed");
+
+        // 3. Desktop (1280x860, Locale::En & Locale::ZhCn) + Mobile (320x568 @ 130% iOS)
+        //    staged composer attachment tray renders restrained Quiet Precision instant badge.
+        let vid_id = Uuid::parse_str("aaaaaaaa-1111-4111-8111-111111111111").unwrap();
+        let img_id = Uuid::parse_str("bbbbbbbb-2222-4222-8222-222222222222").unwrap();
+
+        #[component]
+        fn DesktopInstantTrayFixture() -> impl IntoElement {
+            let vid_id = Uuid::parse_str("aaaaaaaa-1111-4111-8111-111111111111").unwrap();
+            let img_id = Uuid::parse_str("bbbbbbbb-2222-4222-8222-222222222222").unwrap();
+            let s = ClientStore::init_with_fixture(Some("chat_light"));
+            s.viewport.set(ViewportProfile {
+                width: 1280.0,
+                is_touch: false,
+                text_scale: 1.0,
+                reduce_motion: true,
+                ..Default::default()
+            });
+            s.locale.set(Locale::En);
+            s.mark_instant_reused_file(vid_id);
+            s.mark_instant_reused_file(img_id);
+            s.pending_attachments.set(vec![
+                AttachmentItem {
+                    id: vid_id,
+                    name: "oarchat-launch-1080p60.mp4".into(),
+                    mime: "video/mp4".into(),
+                    size_bytes: 36_175_872,
+                    thumbhash: None,
+                    width: Some(1920),
+                    height: Some(1080),
+                },
+                AttachmentItem {
+                    id: img_id,
+                    name: "architecture.png".into(),
+                    mime: "image/png".into(),
+                    size_bytes: 245_760,
+                    thumbhash: None,
+                    width: Some(1200),
+                    height: Some(800),
+                },
+            ]);
+            let switch_zh = oarchat_ui::ui_pressable("ir-switch-zh", move || {
+                s.locale.set(Locale::ZhCn);
+            })
+            .w(px(20.0))
+            .h(px(20.0));
+            view()
+                .size_full()
+                .flex_col()
+                .p(px(16.0))
+                .gap(px(8.0))
+                .child(switch_zh)
+                .child(crate::attachments::render_composer_attachment_tray(
+                    s,
+                    ComposerScope::Main,
+                    false,
+                    false,
+                    false,
+                    false,
+                ))
+        }
+        let mut d_cfg = EngineConfig::new(windowed_root::<DesktopInstantTrayFixture>());
+        d_cfg.environment.os = nsh_core::platform::Os::MacOs;
+        d_cfg.viewport = Size::new(Points(1280.0), Points(860.0));
+        let mut dapp = Headless::start(d_cfg).expect("start DesktopInstantTrayFixture");
+        dapp.wait_for(&format!("id:composer-att-instant-badge-{vid_id}"))
+            .expect("desktop video card instant badge mounted");
+        dapp.wait_for(&format!("id:composer-att-instant-badge-{img_id}"))
+            .expect("desktop image tile instant badge mounted");
+        assert!(
+            dapp.screen().texts().contains(&"Instant"),
+            "English desktop composer tray must show localized 'Instant' cue"
+        );
+        assert_zero_cjk_on_screen(&dapp, "DesktopInstantReuseTray(Locale::En)");
+        dapp.press("id:ir-switch-zh").expect("switch to zh-CN");
+        dapp.wait_for("text:秒传")
+            .expect("zh-CN desktop composer tray must show '秒传' cue");
+
+        #[component]
+        fn MobileInstantTrayFixture() -> impl IntoElement {
+            let vid_id = Uuid::parse_str("aaaaaaaa-1111-4111-8111-111111111111").unwrap();
+            let img_id = Uuid::parse_str("bbbbbbbb-2222-4222-8222-222222222222").unwrap();
+            let s = ClientStore::init_with_fixture(Some("chat_light"));
+            s.viewport.set(ViewportProfile {
+                width: 320.0,
+                is_touch: true,
+                text_scale: 1.3,
+                reduce_motion: true,
+                ..Default::default()
+            });
+            s.locale.set(Locale::En);
+            s.mark_instant_reused_file(vid_id);
+            s.mark_instant_reused_file(img_id);
+            s.pending_attachments.set(vec![
+                AttachmentItem {
+                    id: vid_id,
+                    name: "oarchat-launch-1080p60.mp4".into(),
+                    mime: "video/mp4".into(),
+                    size_bytes: 36_175_872,
+                    thumbhash: None,
+                    width: Some(1920),
+                    height: Some(1080),
+                },
+                AttachmentItem {
+                    id: img_id,
+                    name: "architecture.png".into(),
+                    mime: "image/png".into(),
+                    size_bytes: 245_760,
+                    thumbhash: None,
+                    width: Some(1200),
+                    height: Some(800),
+                },
+            ]);
+            view().size_full().flex_col().p(px(8.0)).child(
+                crate::attachments::render_composer_attachment_tray(
+                    s,
+                    ComposerScope::Main,
+                    false,
+                    true,
+                    false,
+                    false,
+                ),
+            )
+        }
+        let mut m_cfg = EngineConfig::new(windowed_root::<MobileInstantTrayFixture>());
+        m_cfg.environment.os = nsh_core::platform::Os::Ios;
+        m_cfg.viewport = Size::new(Points(320.0), Points(568.0));
+        let mut mapp = Headless::start(m_cfg).expect("start MobileInstantTrayFixture");
+        mapp.wait_for(&format!("id:composer-att-instant-badge-{vid_id}"))
+            .expect("mobile video card instant badge mounted");
+        mapp.wait_for(&format!("id:composer-att-instant-badge-{img_id}"))
+            .expect("mobile image tile instant badge mounted");
+        let vid_badge_b = mapp
+            .screen()
+            .layout(&format!("id:composer-att-instant-badge-{vid_id}"))
+            .unwrap()
+            .unwrap()
+            .bounds;
+        assert!(
+            vid_badge_b.origin.x.0 >= 0.0
+                && vid_badge_b.origin.x.0 + vid_badge_b.size.width.0 <= 320.5,
+            "mobile 320px @ 130% instant badge overflowed horizontally: {vid_badge_b:?}"
+        );
+        assert_zero_cjk_on_screen(&mapp, "MobileInstantReuseTray(Locale::En)");
+    }
+
+    #[test]
+    fn auth_password_error_banner_position_clear_on_edit_and_no_duplicate_toast() {
+        #[component]
+        fn AuthInlineErrorPlacementFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("auth_light"));
+            store.live_mode.set(true);
+            store.auth_stage.set(AuthStage::SignIn);
+            store.auth_email.set("demo@oarchat.com".into());
+            store.auth_password.set(String::new());
+            let toast_probe = dynamic(move || {
+                let state = if store.toast.with(Option::is_some) {
+                    "toast=some"
+                } else {
+                    "toast=none"
+                };
+                text(state).test_id("auth-toast-probe")
+            });
+            let to_reg2_btn = oarchat_ui::ui_pressable("test-jump-reg-step2", move || {
+                batch(|| {
+                    store.auth_stage.set(AuthStage::Register);
+                    store.auth_register_step.set(2);
+                    store.auth_email.set("new@oarchat.com".into());
+                    store.auth_register_code.set(String::new());
+                    store.auth_display_name.set(String::new());
+                    store.auth_password.set(String::new());
+                    store.auth_password_confirm.set(String::new());
+                    store.auth_status_banner.set(None);
+                    store.auth_status_banner_is_error.set(false);
+                });
+            })
+            .child(text("jump-reg2"));
+            view()
+                .relative()
+                .size_full()
+                .child(crate::auth::auth_screen(store))
+                .child(crate::panels::active_overlay_layer(store))
+                .child(
+                    view()
+                        .absolute()
+                        .top(px(2.0))
+                        .left(px(2.0))
+                        .child(toast_probe)
+                        .child(to_reg2_btn),
+                )
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<AuthInlineErrorPlacementFixture>());
+        cfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut app = Headless::start(cfg).expect("start AuthInlineErrorPlacementFixture");
+
+        // 1. SignIn empty password submits inline error directly below password & above CTA, with zero toast
+        app.wait_for("id:auth-submit-primary")
+            .expect("SignIn CTA rendered");
+        app.press("id:auth-submit-primary")
+            .expect("submit SignIn with empty password");
+        app.wait_for("id:auth-status-banner")
+            .expect("inline auth error banner rendered");
+        app.wait_for("toast=none")
+            .expect("inline auth validation error must NOT fire duplicate floating toast");
+
+        let google_b = app
+            .screen()
+            .layout("id:auth-oauth-google")
+            .unwrap()
+            .expect("Google OAuth button bounds")
+            .bounds;
+        let pwd_b = app
+            .screen()
+            .layout("id:auth-password-input")
+            .unwrap()
+            .expect("Password input bounds")
+            .bounds;
+        let banner_b = app
+            .screen()
+            .layout("id:auth-status-banner")
+            .unwrap()
+            .expect("Auth error banner bounds")
+            .bounds;
+        let submit_b = app
+            .screen()
+            .layout("id:auth-submit-primary")
+            .unwrap()
+            .expect("Primary submit CTA bounds")
+            .bounds;
+
+        assert!(
+            google_b.origin.y.0 + google_b.size.height.0 < pwd_b.origin.y.0,
+            "Google OAuth button must sit above Password input"
+        );
+        assert!(
+            pwd_b.origin.y.0 + pwd_b.size.height.0 <= banner_b.origin.y.0 + 1.0,
+            "Password error banner (top={}) must sit BELOW password input (bottom={}), not above Google/SSO",
+            banner_b.origin.y.0,
+            pwd_b.origin.y.0 + pwd_b.size.height.0
+        );
+        assert!(
+            banner_b.origin.y.0 + banner_b.size.height.0 <= submit_b.origin.y.0 + 1.0,
+            "Password error banner (bottom={}) must sit directly ABOVE primary submit CTA (top={})",
+            banner_b.origin.y.0 + banner_b.size.height.0,
+            submit_b.origin.y.0
+        );
+
+        // Typing into password field immediately clears stale error banner
+        app.type_text("id:auth-password-input", "secret")
+            .expect("type into password input");
+        app.settle();
+        assert!(
+            app.screen()
+                .layout("id:auth-status-banner")
+                .unwrap()
+                .is_none(),
+            "typing into password input must clear stale auth error banner"
+        );
+
+        // 2. Register Step 1 invalid email renders inline below email & above send CTA, zero toast
+        app.press("id:auth-mode-switch")
+            .expect("switch to Register Step 1");
+        app.wait_for("id:auth-send-register-code")
+            .expect("Register Step 1 rendered");
+        app.clear("id:auth-email-input")
+            .expect("clear email input on RegStep1");
+        app.type_text("id:auth-email-input", "bad-email")
+            .expect("type invalid email");
+        app.press("id:auth-send-register-code")
+            .expect("submit invalid email on RegStep1");
+        app.wait_for("id:auth-status-banner")
+            .expect("RegStep1 inline error banner rendered");
+        app.wait_for("toast=none")
+            .expect("RegStep1 validation error must not fire floating toast");
+        let reg1_email_b = app
+            .screen()
+            .layout("id:auth-email-input")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        let reg1_banner_b = app
+            .screen()
+            .layout("id:auth-status-banner")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        let reg1_cta_b = app
+            .screen()
+            .layout("id:auth-send-register-code")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        assert!(
+            reg1_email_b.origin.y.0 + reg1_email_b.size.height.0 <= reg1_banner_b.origin.y.0 + 1.0
+                && reg1_banner_b.origin.y.0 + reg1_banner_b.size.height.0
+                    <= reg1_cta_b.origin.y.0 + 1.0,
+            "RegStep1 error banner must sit between Email input and Send Code CTA"
+        );
+
+        // 3. Register Step 2 validation renders inline below Confirm Password & clears when editing OTP
+        app.press("id:test-jump-reg-step2")
+            .expect("jump to Register Step 2");
+        app.wait_for("id:auth-register-code-input")
+            .expect("RegStep2 OTP grid rendered");
+        app.press("id:auth-submit-primary")
+            .expect("submit empty RegStep2 form");
+        app.wait_for("id:auth-status-banner")
+            .expect("RegStep2 inline error banner rendered");
+        app.wait_for("toast=none")
+            .expect("RegStep2 validation must not fire duplicate toast");
+        let reg2_cfm_b = app
+            .screen()
+            .layout("id:auth-password-confirm-input")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        let reg2_banner_b = app
+            .screen()
+            .layout("id:auth-status-banner")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        let reg2_cta_b = app
+            .screen()
+            .layout("id:auth-submit-primary")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        assert!(
+            reg2_cfm_b.origin.y.0 + reg2_cfm_b.size.height.0 <= reg2_banner_b.origin.y.0 + 1.0
+                && reg2_banner_b.origin.y.0 + reg2_banner_b.size.height.0
+                    <= reg2_cta_b.origin.y.0 + 1.0,
+            "RegStep2 error banner must sit between Confirm Password and Create CTA"
+        );
+        app.type_text("id:auth-register-code-input", "1")
+            .expect("type digit into RegStep2 OTP input");
+        app.settle();
+        assert!(
+            app.screen()
+                .layout("id:auth-status-banner")
+                .unwrap()
+                .is_none(),
+            "typing into RegStep2 OTP tiles must clear stale auth error banner"
+        );
+
+        // 4. ForgotPassword dialog validation produces inline banner with ZERO duplicate toast & clears on edit
+        app.press("id:auth-register-back")
+            .expect("return to Register Step 1");
+        app.wait_for("id:auth-mode-switch")
+            .expect("mode switch visible");
+        app.press("id:auth-mode-switch").expect("switch to SignIn");
+        app.wait_for("id:auth-forgot-link")
+            .expect("ForgotPassword link visible");
+        app.clear("id:auth-email-input").expect("clear email");
+        app.press("id:auth-forgot-link")
+            .expect("open ForgotPassword dialog");
+        app.wait_for("id:dialog-forgot-password")
+            .expect("ForgotPassword dialog mounted");
+        app.press("id:forgot-send-btn")
+            .expect("trigger ForgotPassword empty email validation");
+        app.wait_for("id:forgot-reset-feedback")
+            .expect("inline forgot-reset-feedback rendered");
+        app.wait_for("toast=none")
+            .expect("ForgotPassword inline error must NOT fire duplicate floating toast");
+    }
+
+    #[test]
+    fn notebook_channel_unlock_and_forgot_error_banner_placement() {
+        #[component]
+        fn NotebookUnlockErrorPlacementFixture() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            store.viewport.set(ViewportProfile {
+                width: 1280.0,
+                is_touch: false,
+                reduce_motion: true,
+                ..Default::default()
+            });
+            store
+                .notebook
+                .vault_stage
+                .set(crate::notebook_state::NotebookVaultStage::NewDeviceUnlock);
+            store
+                .notebook
+                .error_text
+                .set(Some(store.tr("notebookUnlockWrongPassword")));
+            let open_forgot_btn = oarchat_ui::ui_pressable("test-open-nb-forgot", move || {
+                store
+                    .notebook
+                    .error_text
+                    .set(Some(store.tr("notebookForgotCodeError")));
+                store
+                    .overlay
+                    .set(Some(ActiveOverlay::NotebookForgotPassword));
+            })
+            .child(text("open-nb-forgot"));
+            view()
+                .relative()
+                .size_full()
+                .child(
+                    view()
+                        .w(px(380.0))
+                        .h_full()
+                        .child(crate::notebook_view::channel_notebook_panel(store)),
+                )
+                .child(crate::panels::active_overlay_layer(store))
+                .child(
+                    view()
+                        .absolute()
+                        .top(px(2.0))
+                        .right(px(2.0))
+                        .child(open_forgot_btn),
+                )
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<NotebookUnlockErrorPlacementFixture>());
+        cfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut app = Headless::start(cfg).expect("start NotebookUnlockErrorPlacementFixture");
+
+        app.wait_for("id:nb-rnb-unlock-err")
+            .expect("channel notebook unlock error banner visible");
+        let pw_b = app
+            .screen()
+            .layout("id:nb-rnb-unlock-pw")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        let err_b = app
+            .screen()
+            .layout("id:nb-rnb-unlock-err")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        let btn_b = app
+            .screen()
+            .layout("id:nb-rnb-go-unlock")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        assert!(
+            pw_b.origin.y.0 + pw_b.size.height.0 <= err_b.origin.y.0 + 1.0
+                && err_b.origin.y.0 + err_b.size.height.0 <= btn_b.origin.y.0 + 1.0,
+            "channel notebook unlock error must sit below password input and above unlock CTA (pw_bot={}, err_top={}, err_bot={}, btn_top={})",
+            pw_b.origin.y.0 + pw_b.size.height.0,
+            err_b.origin.y.0,
+            err_b.origin.y.0 + err_b.size.height.0,
+            btn_b.origin.y.0
+        );
+
+        // Notebook ForgotPassword dialog: recovery code error sits below code input & above submit button
+        app.press("id:test-open-nb-forgot")
+            .expect("open NotebookForgotPassword dialog");
+        app.wait_for("id:nb-forgot-err-banner")
+            .expect("NotebookForgotPassword error banner rendered");
+        let code_b = app
+            .screen()
+            .layout("id:nb-forgot-code-input")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        let ferr_b = app
+            .screen()
+            .layout("id:nb-forgot-err-banner")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        let fbtn_b = app
+            .screen()
+            .layout("id:nb-forgot-code-submit")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        assert!(
+            code_b.origin.y.0 + code_b.size.height.0 <= ferr_b.origin.y.0 + 1.0
+                && ferr_b.origin.y.0 + ferr_b.size.height.0 <= fbtn_b.origin.y.0 + 1.0,
+            "NotebookForgotPassword error banner must sit below recovery code input and above submit CTA"
+        );
+    }
+
+    #[test]
+    fn channel_first_dm_second_ordering_across_desktop_and_mobile_pickers() {
+        use crate::state::{
+            ActiveOverlay as AO, ChannelCategoryItem, ChannelItem, ChatMessageItem, ClientStore,
+            SettingsSection, WorkspaceFileItem,
+        };
+        use nsh_core::prelude::*;
+        use oarchat_ui::ViewportProfile;
+        use uuid::Uuid;
+
+        let ch_priv_id = Uuid::from_u128(0xC001_0001);
+        let ch_pub_id = Uuid::from_u128(0xC001_0002);
+        let ch_priv2_id = Uuid::from_u128(0xC001_0003);
+        let dm_bang_id = Uuid::from_u128(0xD001_0001);
+        let dm_xz_id = Uuid::from_u128(0xD001_0002);
+
+        // 1. Desktop (1280x800): Forward dialog + Pinyin search + Files popover + Palette + Mentions/Threads + Settings
+        #[component]
+        fn DesktopOrderRoot() -> impl IntoElement {
+            let vp = ViewportProfile {
+                width: 1280.0,
+                is_touch: false,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: Default::default(),
+            };
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            store.viewport.set(vp);
+            let ch_priv_id = Uuid::from_u128(0xC001_0001);
+            let ch_pub_id = Uuid::from_u128(0xC001_0002);
+            let ch_priv2_id = Uuid::from_u128(0xC001_0003);
+            let dm_bang_id = Uuid::from_u128(0xD001_0001);
+            let dm_xz_id = Uuid::from_u128(0xD001_0002);
+            let mut dm_bang = ChannelItem::new_basic(dm_bang_id, "!Alice", "shared topic", "dm");
+            dm_bang.notify_level = "none".into();
+            let mut ch_priv = ChannelItem::new_basic(
+                ch_priv_id,
+                "\u{9879}\u{76EE}\u{652F}\u{51FA}",
+                "shared topic",
+                "private",
+            );
+            ch_priv.notify_level = "mentions".into();
+            let dm_xz = ChannelItem::new_basic(dm_xz_id, "\u{8096}\u{632F}", "", "dm");
+            let ch_pub = ChannelItem::new_basic(
+                ch_pub_id,
+                "\u{5B66}\u{840C}\u{5C9B}\u{9700}\u{6C42}",
+                "",
+                "public",
+            );
+            let mut ch_priv2 = ChannelItem::new_basic(
+                ch_priv2_id,
+                "\u{5B9D}\u{5B9D}\u{8BC6}\u{852C}\u{83DC}",
+                "",
+                "private",
+            );
+            ch_priv2.notify_level = "all".into();
+            store
+                .channels
+                .set(vec![dm_bang, ch_priv, dm_xz, ch_pub, ch_priv2]);
+            store.channel_categories.set(vec![
+                ChannelCategoryItem {
+                    id: Uuid::from_u128(0xCA70_0001),
+                    name: "Finance".into(),
+                    kind: "custom".into(),
+                    name_is_default: false,
+                    channel_ids: vec![ch_priv_id],
+                    collapsed: false,
+                },
+                ChannelCategoryItem {
+                    id: Uuid::from_u128(0xCA70_0002),
+                    name: "Channels".into(),
+                    kind: "channels".into(),
+                    name_is_default: true,
+                    channel_ids: vec![ch_pub_id, ch_priv2_id],
+                    collapsed: false,
+                },
+                ChannelCategoryItem {
+                    id: Uuid::from_u128(0xCA70_0003),
+                    name: "Direct messages".into(),
+                    kind: "direct".into(),
+                    name_is_default: true,
+                    channel_ids: vec![dm_bang_id, dm_xz_id],
+                    collapsed: false,
+                },
+            ]);
+            store.workspace_files.set(vec![
+                WorkspaceFileItem {
+                    id: Uuid::from_u128(0xF001_0001),
+                    name: "dm-first.png".into(),
+                    mime: "image/png".into(),
+                    size_bytes: 1200,
+                    uploader_id: None,
+                    uploader: "Alice".into(),
+                    uploader_avatar_url: None,
+                    channel_id: Some(dm_bang_id),
+                    channel_name: "!Alice".into(),
+                    channel_kind: Some("dm".into()),
+                    message_id: None,
+                    parent_id: None,
+                    created_at: chrono::Utc::now(),
+                },
+                WorkspaceFileItem {
+                    id: Uuid::from_u128(0xF001_0002),
+                    name: "ch-second.pdf".into(),
+                    mime: "application/pdf".into(),
+                    size_bytes: 2400,
+                    uploader_id: None,
+                    uploader: "Bob".into(),
+                    uploader_avatar_url: None,
+                    channel_id: Some(ch_pub_id),
+                    channel_name: "\u{5B66}\u{840C}\u{5C9B}\u{9700}\u{6C42}".into(),
+                    channel_kind: Some("public".into()),
+                    message_id: None,
+                    parent_id: None,
+                    created_at: chrono::Utc::now(),
+                },
+            ]);
+            let dm_msg = ChatMessageItem {
+                id: Uuid::from_u128(0xA001_0001),
+                client_key: None,
+                channel_id: dm_xz_id,
+                seq: 1,
+                parent_id: None,
+                sender_id: None,
+                sender_name: "\u{8096}\u{632F}".into(),
+                sender_title: None,
+                sender_avatar_url: None,
+                is_webhook: false,
+                body: "hello from dm".into(),
+                attachments: Vec::new(),
+                created_at: chrono::Utc::now(),
+                edited: false,
+                edited_at: None,
+                pinned: false,
+                saved: false,
+                reply_count: 2,
+                reply_to: None,
+                reactions: Vec::new(),
+                date_group: "Today".into(),
+                pending_outbox: false,
+            };
+            let ch_msg = ChatMessageItem {
+                id: Uuid::from_u128(0xA001_0002),
+                client_key: None,
+                channel_id: ch_pub_id,
+                seq: 2,
+                parent_id: None,
+                sender_id: None,
+                sender_name: "Bob".into(),
+                sender_title: None,
+                sender_avatar_url: None,
+                is_webhook: false,
+                body: "hello from channel".into(),
+                attachments: Vec::new(),
+                created_at: chrono::Utc::now(),
+                edited: false,
+                edited_at: None,
+                pinned: false,
+                saved: false,
+                reply_count: 1,
+                reply_to: None,
+                reactions: Vec::new(),
+                date_group: "Today".into(),
+                pending_outbox: false,
+            };
+            store
+                .mentions_list
+                .set(vec![dm_msg.clone(), ch_msg.clone()]);
+            store.threads_list.set(vec![dm_msg, ch_msg]);
+
+            // Assert unit ordering invariants immediately inside reactive runtime
+            let (reg, dms) = store.ordered_channels_and_dms();
+            assert_eq!(
+                reg.iter().map(|c| c.id).collect::<Vec<_>>(),
+                vec![ch_priv_id, ch_pub_id, ch_priv2_id],
+                "channels must follow canonical sidebar category order"
+            );
+            assert_eq!(
+                dms.iter().map(|c| c.id).collect::<Vec<_>>(),
+                vec![dm_bang_id, dm_xz_id],
+                "DMs must follow canonical DM order"
+            );
+            let fopts = crate::files_view::available_file_channels(
+                store,
+                &store.workspace_files.get_untracked(),
+                None,
+            );
+            assert_eq!(
+                fopts.iter().map(|c| c.id).collect::<Vec<_>>(),
+                vec![ch_priv_id, ch_pub_id, ch_priv2_id, dm_bang_id, dm_xz_id],
+                "available_file_channels must place all channels strictly before all DMs even when DM starts with '!'"
+            );
+
+            let mode = signal(0u8);
+            store.overlay.set(Some(AO::ForwardAttachment {
+                file_id: Uuid::from_u128(0xF001_0001),
+                name: "photo.jpg".into(),
+                mime: "image/jpeg".into(),
+                size_bytes: 184_500,
+                width: Some(800),
+                height: Some(600),
+                thumbhash: None,
+            }));
+
+            view()
+                .relative()
+                .size_full()
+                .child(dynamic(move || match mode.get() {
+                    1 => crate::files_view::files_pane_view(store).into_element(),
+                    2 => crate::mentions_view::desktop_mentions_view(store).into_element(),
+                    3 => crate::threads_view::desktop_threads_view(store).into_element(),
+                    4 => crate::settings::settings_view(store).into_element(),
+                    _ => view().size_full().into_element(),
+                }))
+                .child(when(
+                    move || store.command_palette_open.get(),
+                    move || crate::panels::command_palette_overlay(store),
+                ))
+                .child(crate::panels::active_overlay_layer(store))
+                .child(
+                    view()
+                        .absolute()
+                        .top(px(2.0))
+                        .left(px(2.0))
+                        .flex_row()
+                        .gap(px(2.0))
+                        .child(
+                            view()
+                                .w(px(12.0))
+                                .h(px(12.0))
+                                .test_id("ord-go-files")
+                                .on_press(move |_: &()| {
+                                    store.overlay.set(None);
+                                    store.command_palette_open.set(false);
+                                    mode.set(1);
+                                }),
+                        )
+                        .child(
+                            view()
+                                .w(px(12.0))
+                                .h(px(12.0))
+                                .test_id("ord-go-palette")
+                                .on_press(move |_: &()| {
+                                    store.overlay.set(None);
+                                    mode.set(0);
+                                    store.open_command_palette();
+                                }),
+                        )
+                        .child(
+                            view()
+                                .w(px(12.0))
+                                .h(px(12.0))
+                                .test_id("ord-go-mentions")
+                                .on_press(move |_: &()| {
+                                    store.overlay.set(None);
+                                    store.command_palette_open.set(false);
+                                    mode.set(2);
+                                }),
+                        )
+                        .child(
+                            view()
+                                .w(px(12.0))
+                                .h(px(12.0))
+                                .test_id("ord-go-threads")
+                                .on_press(move |_: &()| {
+                                    store.overlay.set(None);
+                                    store.command_palette_open.set(false);
+                                    mode.set(3);
+                                }),
+                        )
+                        .child(
+                            view()
+                                .w(px(12.0))
+                                .h(px(12.0))
+                                .test_id("ord-go-settings")
+                                .on_press(move |_: &()| {
+                                    store.overlay.set(None);
+                                    store.command_palette_open.set(false);
+                                    store.settings_section.set(SettingsSection::Notifications);
+                                    mode.set(4);
+                                }),
+                        ),
+                )
+        }
+
+        let y_of = |app: &mut Headless, tid: &str| -> f32 {
+            app.screen()
+                .layout(&format!("id:{tid}"))
+                .unwrap_or_else(|e| panic!("query layout {tid}: {e:?}"))
+                .unwrap_or_else(|| panic!("expected element {tid} to be laid out"))
+                .bounds
+                .origin
+                .y
+                .0
+        };
+        let x_of = |app: &mut Headless, tid: &str| -> f32 {
+            app.screen()
+                .layout(&format!("id:{tid}"))
+                .unwrap_or_else(|e| panic!("query layout {tid}: {e:?}"))
+                .unwrap_or_else(|| panic!("expected element {tid} to be laid out"))
+                .bounds
+                .origin
+                .x
+                .0
+        };
+
+        let mut dcfg = EngineConfig::new(windowed_root::<DesktopOrderRoot>());
+        dcfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut app = Headless::start(dcfg).expect("start DesktopOrderRoot");
+
+        // Forward dialog: Channels section strictly above DM section in sidebar order
+        app.wait_for("id:forward-section-channels")
+            .expect("desktop forward channels header");
+        app.wait_for("id:forward-section-dms")
+            .expect("desktop forward DMs header");
+        let ys_fwd = [
+            y_of(&mut app, "forward-section-channels"),
+            y_of(&mut app, &format!("forward-target-{ch_priv_id}")),
+            y_of(&mut app, &format!("forward-target-{ch_pub_id}")),
+            y_of(&mut app, &format!("forward-target-{ch_priv2_id}")),
+            y_of(&mut app, "forward-section-dms"),
+            y_of(&mut app, &format!("forward-target-{dm_bang_id}")),
+            y_of(&mut app, &format!("forward-target-{dm_xz_id}")),
+        ];
+        assert!(
+            ys_fwd.windows(2).all(|w| w[0] < w[1]),
+            "desktop forward dialog must order Channels strictly above DMs: {ys_fwd:?}"
+        );
+
+        // Pinyin search ("xz" -> 肖振) hides empty Channels header and surfaces matching DM
+        app.type_text("id:forward-attachment-search", "xz")
+            .expect("type pinyin query");
+        app.wait_for(&format!("id:forward-target-{dm_xz_id}"))
+            .expect("pinyin match surfaces DM target");
+        assert!(
+            app.screen()
+                .layout("id:forward-section-channels")
+                .unwrap()
+                .is_none(),
+            "empty Channels section header must be hidden during search"
+        );
+        app.press("id:forward-attachment-cancel")
+            .expect("close forward dialog");
+
+        // Files desktop popover: Channels strictly above DMs with headers
+        app.press("id:ord-go-files").expect("switch to files");
+        app.wait_for("id:files-channel-filter")
+            .expect("files filter button");
+        app.press("id:files-channel-filter")
+            .expect("open files channel popover");
+        app.wait_for("id:files-channel-sec-channels")
+            .expect("files popover channels header");
+        app.wait_for("id:files-channel-sec-dms")
+            .expect("files popover DMs header");
+        let ys_files = [
+            y_of(&mut app, "files-channel-sec-channels"),
+            y_of(&mut app, &format!("files-channel-opt-{ch_priv_id}")),
+            y_of(&mut app, &format!("files-channel-opt-{ch_pub_id}")),
+            y_of(&mut app, &format!("files-channel-opt-{ch_priv2_id}")),
+            y_of(&mut app, "files-channel-sec-dms"),
+            y_of(&mut app, &format!("files-channel-opt-{dm_bang_id}")),
+            y_of(&mut app, &format!("files-channel-opt-{dm_xz_id}")),
+        ];
+        assert!(
+            ys_files.windows(2).all(|w| w[0] < w[1]),
+            "desktop files channel popover must order Channels strictly above DMs: {ys_files:?}"
+        );
+
+        // Command Palette channel filter dropdown & search results: Channels strictly above DMs
+        app.press("id:ord-go-palette").expect("open palette");
+        app.wait_for("id:palette-filter-channel")
+            .expect("palette filter button");
+        app.press("id:palette-filter-channel")
+            .expect("open palette channel filter");
+        app.wait_for("id:palette-filter-sec-channels")
+            .expect("palette channels header");
+        app.wait_for("id:palette-filter-sec-dms")
+            .expect("palette DMs header");
+        let ys_pal = [
+            y_of(&mut app, "palette-filter-sec-channels"),
+            y_of(
+                &mut app,
+                "palette-filter-ch-\u{9879}\u{76EE}\u{652F}\u{51FA}",
+            ),
+            y_of(
+                &mut app,
+                "palette-filter-ch-\u{5B66}\u{840C}\u{5C9B}\u{9700}\u{6C42}",
+            ),
+            y_of(
+                &mut app,
+                "palette-filter-ch-\u{5B9D}\u{5B9D}\u{8BC6}\u{852C}\u{83DC}",
+            ),
+            y_of(&mut app, "palette-filter-sec-dms"),
+            y_of(&mut app, "palette-filter-ch-!Alice"),
+            y_of(&mut app, "palette-filter-ch-\u{8096}\u{632F}"),
+        ];
+        assert!(
+            ys_pal.windows(2).all(|w| w[0] < w[1]),
+            "command palette channel filter must order Channels strictly above DMs: {ys_pal:?}"
+        );
+        app.press("id:palette-filter-ch-all")
+            .expect("dismiss filter menu");
+        app.type_text("id:cmd-palette-input", "shared topic")
+            .expect("search shared topic matching both channel and DM");
+        app.wait_for("id:cmd-ch-\u{9879}\u{76EE}\u{652F}\u{51FA}")
+            .expect("channel match shown");
+        app.wait_for("id:cmd-ch-!Alice").expect("DM match shown");
+        assert!(
+            y_of(&mut app, "cmd-ch-\u{9879}\u{76EE}\u{652F}\u{51FA}")
+                < y_of(&mut app, "cmd-ch-!Alice"),
+            "command palette search results must place matching Channel strictly above matching DM"
+        );
+
+        // Mentions channel filter bar: Channel chip precedes DM chip horizontally
+        app.press("id:ord-go-mentions").expect("switch to mentions");
+        app.wait_for(&format!("id:mentions-ch-filter-{ch_pub_id}"))
+            .expect("mentions channel chip");
+        app.wait_for(&format!("id:mentions-ch-filter-{dm_xz_id}"))
+            .expect("mentions DM chip");
+        assert!(
+            x_of(&mut app, &format!("mentions-ch-filter-{ch_pub_id}"))
+                < x_of(&mut app, &format!("mentions-ch-filter-{dm_xz_id}")),
+            "mentions filter bar must place Channel chips before DM chips"
+        );
+
+        // Threads channel filter bar: Channel chip precedes DM chip horizontally
+        app.press("id:ord-go-threads").expect("switch to threads");
+        app.wait_for(&format!("id:threads-channel-chip-{ch_pub_id}"))
+            .expect("threads channel chip");
+        app.wait_for(&format!("id:threads-channel-chip-{dm_xz_id}"))
+            .expect("threads DM chip");
+        assert!(
+            x_of(&mut app, &format!("threads-channel-chip-{ch_pub_id}"))
+                < x_of(&mut app, &format!("threads-channel-chip-{dm_xz_id}")),
+            "threads filter bar must place Channel chips before DM chips"
+        );
+
+        // Settings Notification Exceptions: Channels strictly above DMs
+        app.press("id:ord-go-settings").expect("switch to settings");
+        app.wait_for("id:settings-notify-exc-sec-channels")
+            .expect("settings exceptions channels header");
+        app.wait_for("id:settings-notify-exc-sec-dms")
+            .expect("settings exceptions DMs header");
+        let ys_exc = [
+            y_of(&mut app, "settings-notify-exc-sec-channels"),
+            y_of(&mut app, &format!("settings-notify-exception-{ch_priv_id}")),
+            y_of(
+                &mut app,
+                &format!("settings-notify-exception-{ch_priv2_id}"),
+            ),
+            y_of(&mut app, "settings-notify-exc-sec-dms"),
+            y_of(&mut app, &format!("settings-notify-exception-{dm_bang_id}")),
+        ];
+        assert!(
+            ys_exc.windows(2).all(|w| w[0] < w[1]),
+            "settings notification exceptions must order Channels strictly above DMs: {ys_exc:?}"
+        );
+
+        // 2. Mobile (390x844 touch): Forward dialog & Files bottom sheet ordering + >= 44pt targets
+        #[component]
+        fn MobileOrderRoot() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            store.viewport.set(ViewportProfile {
+                width: 390.0,
+                is_touch: true,
+                text_scale: 1.0,
+                reduce_motion: true,
+                chrome: Default::default(),
+            });
+            let ch_priv_id = Uuid::from_u128(0xC001_0001);
+            let ch_pub_id = Uuid::from_u128(0xC001_0002);
+            let dm_bang_id = Uuid::from_u128(0xD001_0001);
+            let dm_xz_id = Uuid::from_u128(0xD001_0002);
+            store.channels.set(vec![
+                ChannelItem::new_basic(dm_bang_id, "!Alice", "", "dm"),
+                ChannelItem::new_basic(
+                    ch_priv_id,
+                    "\u{9879}\u{76EE}\u{652F}\u{51FA}",
+                    "",
+                    "private",
+                ),
+                ChannelItem::new_basic(dm_xz_id, "\u{8096}\u{632F}", "", "dm"),
+                ChannelItem::new_basic(
+                    ch_pub_id,
+                    "\u{5B66}\u{840C}\u{5C9B}\u{9700}\u{6C42}",
+                    "",
+                    "public",
+                ),
+            ]);
+            store.overlay.set(Some(AO::ForwardAttachment {
+                file_id: Uuid::from_u128(0xF001_0001),
+                name: "photo.jpg".into(),
+                mime: "image/jpeg".into(),
+                size_bytes: 184_500,
+                width: Some(800),
+                height: Some(600),
+                thumbhash: None,
+            }));
+            view()
+                .relative()
+                .size_full()
+                .child(crate::panels::active_overlay_layer(store))
+                .child(
+                    view()
+                        .absolute()
+                        .top(px(2.0))
+                        .left(px(2.0))
+                        .w(px(14.0))
+                        .h(px(14.0))
+                        .test_id("mob-ord-files-sheet")
+                        .on_press(move |_: &()| {
+                            store.overlay.set(Some(AO::FilesChannelPickerSheet));
+                        }),
+                )
+        }
+        let mut mcfg = EngineConfig::new(windowed_root::<MobileOrderRoot>());
+        mcfg.viewport = Size::new(Points(390.0), Points(844.0));
+        let mut mapp = Headless::start(mcfg).expect("start MobileOrderRoot");
+
+        mapp.wait_for("id:forward-section-channels")
+            .expect("mobile forward channels header");
+        mapp.wait_for("id:forward-section-dms")
+            .expect("mobile forward DMs header");
+        let ys_mfwd = [
+            y_of(&mut mapp, "forward-section-channels"),
+            y_of(&mut mapp, &format!("forward-target-{ch_priv_id}")),
+            y_of(&mut mapp, &format!("forward-target-{ch_pub_id}")),
+            y_of(&mut mapp, "forward-section-dms"),
+            y_of(&mut mapp, &format!("forward-target-{dm_bang_id}")),
+            y_of(&mut mapp, &format!("forward-target-{dm_xz_id}")),
+        ];
+        assert!(
+            ys_mfwd.windows(2).all(|w| w[0] < w[1]),
+            "mobile forward dialog must order Channels strictly above DMs: {ys_mfwd:?}"
+        );
+        for tid in [
+            format!("forward-target-{ch_priv_id}"),
+            format!("forward-target-{dm_xz_id}"),
+        ] {
+            let b = mapp
+                .screen()
+                .layout(&format!("id:{tid}"))
+                .unwrap()
+                .unwrap()
+                .bounds;
+            assert!(
+                b.size.height.0 >= 44.0 - 0.5,
+                "mobile forward row {tid} must be >= 44pt tall, got {}",
+                b.size.height.0
+            );
+            assert!(
+                b.origin.x.0 >= -0.5 && b.origin.x.0 + b.size.width.0 <= 390.5,
+                "mobile forward row {tid} must stay inside 390pt viewport"
+            );
+        }
+
+        // Mobile Files channel picker bottom sheet: Channels strictly above DMs
+        mapp.press("id:forward-attachment-cancel")
+            .expect("close mobile forward");
+        mapp.press("id:mob-ord-files-sheet")
+            .expect("open mobile files channel sheet");
+        mapp.wait_for("id:files-channel-sheet-sec-channels")
+            .expect("mobile files sheet channels header");
+        mapp.wait_for("id:files-channel-sheet-sec-dms")
+            .expect("mobile files sheet DMs header");
+        let ys_msheet = [
+            y_of(&mut mapp, "files-channel-sheet-sec-channels"),
+            y_of(&mut mapp, &format!("files-channel-sheet-{ch_priv_id}")),
+            y_of(&mut mapp, &format!("files-channel-sheet-{ch_pub_id}")),
+            y_of(&mut mapp, "files-channel-sheet-sec-dms"),
+            y_of(&mut mapp, &format!("files-channel-sheet-{dm_bang_id}")),
+            y_of(&mut mapp, &format!("files-channel-sheet-{dm_xz_id}")),
+        ];
+        assert!(
+            ys_msheet.windows(2).all(|w| w[0] < w[1]),
+            "mobile files channel bottom sheet must order Channels strictly above DMs: {ys_msheet:?}"
+        );
+
+        // 3. Compact Mobile (320x640 @ 130% text scale): zero horizontal overflow in Forward dialog
+        #[component]
+        fn Compact320ForwardRoot() -> impl IntoElement {
+            let store = ClientStore::init_with_fixture(Some("chat_light"));
+            store.viewport.set(ViewportProfile {
+                width: 320.0,
+                is_touch: true,
+                text_scale: 1.3,
+                reduce_motion: true,
+                chrome: Default::default(),
+            });
+            let ch_priv_id = Uuid::from_u128(0xC001_0001);
+            let dm_xz_id = Uuid::from_u128(0xD001_0002);
+            store.channels.set(vec![
+                ChannelItem::new_basic(dm_xz_id, "\u{8096}\u{632F}", "", "dm"),
+                ChannelItem::new_basic(
+                    ch_priv_id,
+                    "\u{9879}\u{76EE}\u{652F}\u{51FA}",
+                    "",
+                    "private",
+                ),
+            ]);
+            store.overlay.set(Some(AO::ForwardAttachment {
+                file_id: Uuid::from_u128(0xF001_0001),
+                name: "very-long-attachment-filename-example-2026.jpg".into(),
+                mime: "image/jpeg".into(),
+                size_bytes: 184_500,
+                width: Some(800),
+                height: Some(600),
+                thumbhash: None,
+            }));
+            view()
+                .relative()
+                .size_full()
+                .child(crate::panels::active_overlay_layer(store))
+        }
+        let mut ccfg = EngineConfig::new(windowed_root::<Compact320ForwardRoot>());
+        ccfg.viewport = Size::new(Points(320.0), Points(640.0));
+        let mut capp = Headless::start(ccfg).expect("start Compact320ForwardRoot");
+        capp.wait_for("id:forward-section-channels")
+            .expect("320pt forward channels header");
+        capp.wait_for("id:forward-section-dms")
+            .expect("320pt forward DMs header");
+        assert!(
+            y_of(&mut capp, &format!("forward-target-{ch_priv_id}"))
+                < y_of(&mut capp, &format!("forward-target-{dm_xz_id}")),
+            "320pt compact forward dialog must order Channel above DM"
+        );
+        let dlg_b = capp
+            .screen()
+            .layout("id:dialog-forward-attachment")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        assert!(
+            dlg_b.origin.x.0 >= -0.5 && dlg_b.origin.x.0 + dlg_b.size.width.0 <= 320.5,
+            "320pt compact forward dialog must fit within 320pt width, got x={} w={}",
+            dlg_b.origin.x.0,
+            dlg_b.size.width.0
+        );
+    }
+
+    #[test]
+    fn unread_read_cursor_persists_without_stacking_across_select_ws_jump_scroll_and_threads() {
+        let _guard = GLOBAL_SESSION_STORAGE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        #[component]
+        fn UnreadStackingRegressionFixture() -> impl IntoElement {
+            use crate::live_api::{
+                apply_thread_summary_dtos, reconcile_workspace_channels_with_categories,
+            };
+            use crate::live_api_ext::{
+                ChannelReadPutDecision, reconcile_channel_read_put_result,
+            };
+            use crate::state::{
+                ChannelItem, ChatMessageItem, RightPanel, WorkspaceItem,
+                load_workspace_sidebar_snapshot, save_workspace_sidebar_snapshot,
+            };
+            use chrono::Utc;
+            use oarchat_protocol::models::{ChannelDto, MessageDto, ThreadSummaryDto};
+            use oarchat_protocol::WsServerEvent;
+            use uuid::Uuid;
+
+            let store = ClientStore::build_base(None, true);
+            let ws_id = Uuid::from_u128(0xF501_0001);
+            let me_id = Uuid::from_u128(0xF501_0002);
+            let other_id = Uuid::from_u128(0xF501_0003);
+            let ch_other = Uuid::from_u128(0xF501_0010);
+            let ch_bugs = Uuid::from_u128(0xF501_0011);
+            let ch_jump = Uuid::from_u128(0xF501_0012);
+            let ch_gap = Uuid::from_u128(0xF501_0013);
+            let ch_race = Uuid::from_u128(0xF501_0014);
+            let ch_cold = Uuid::from_u128(0xF501_0015);
+            let now = Utc::now();
+            let origin = "http://127.0.0.1:9";
+
+            store.api_base_url.set(origin.into());
+            store.auth_stage.set(AuthStage::Authenticated);
+            store.access_token.set(Some("tok".into()));
+            store.session_identity_verified.set(true);
+            store.current_user_id.set(Some(me_id));
+            store.current_user_name.set("Alice".into());
+            store.desktop_window_focused.set(true);
+            store.workspaces.set(vec![WorkspaceItem::new_member(
+                ws_id,
+                "Acme".into(),
+                "acme".into(),
+            )]);
+            store.active_workspace_id.set(ws_id);
+
+            let mk_ch = |id: Uuid, name: &str, last_seq: i64, last_read: i64, unread: u32, mentions: u32| {
+                let mut c = ChannelItem::new_basic(id, name, "", "public");
+                c.last_seq = last_seq;
+                c.last_read_seq = last_read;
+                c.unread_count = unread;
+                c.mention_count = mentions;
+                c
+            };
+            let mk_dto = |id: Uuid, name: &str, last_seq: i64, last_read: i64, unread: i64, mentions: i64| {
+                ChannelDto {
+                    id,
+                    workspace_id: ws_id,
+                    name: name.into(),
+                    topic: String::new(),
+                    kind: "public".into(),
+                    created_by: None,
+                    is_default: id == ch_other,
+                    can_manage: true,
+                    pinned_count: 0,
+                    last_seq,
+                    last_read_seq: last_read,
+                    unread_count: unread,
+                    unread_mention_count: mentions,
+                    last_message_at: Some(now),
+                    last_message_preview: None,
+                    participants: Vec::new(),
+                    cleared_before_seq: 0,
+                    is_group_dm: false,
+                }
+            };
+            let mk_ws_msg = |cid: Uuid, id: Uuid, parent_id: Option<Uuid>, seq: i64, body_text: &str| {
+                MessageDto {
+                    id,
+                    channel_id: cid,
+                    parent_id,
+                    sender_id: other_id,
+                    sender_name: "Bob".into(),
+                    webhook: false,
+                    seq,
+                    body: serde_json::json!({ "text": body_text }),
+                    client_msg_id: Uuid::new_v4(),
+                    created_at: now,
+                    edited_at: None,
+                    reactions: Vec::new(),
+                    mentions: Vec::new(),
+                    reply_count: 0,
+                    rank: None,
+                    pinned: false,
+                    saved: false,
+                }
+            };
+
+            store.channels.set(vec![
+                mk_ch(ch_other, "general", 10, 10, 0, 0),
+                mk_ch(ch_bugs, "bug-feedback", 129, 100, 29, 2),
+                mk_ch(ch_jump, "jump-target", 50, 40, 10, 0),
+                mk_ch(ch_gap, "archive-gap", 50, 10, 40, 0),
+                mk_ch(ch_race, "race-ch", 130, 100, 30, 0),
+                mk_ch(ch_cold, "cold-ch", 20, 10, 10, 0),
+            ]);
+            store.active_channel_id.set(ch_other);
+            save_workspace_sidebar_snapshot(
+                me_id,
+                ws_id,
+                origin,
+                Some(vec![
+                    mk_dto(ch_other, "general", 10, 10, 0, 0),
+                    mk_dto(ch_bugs, "bug-feedback", 129, 100, 29, 2),
+                    mk_dto(ch_jump, "jump-target", 50, 40, 10, 0),
+                    mk_dto(ch_gap, "archive-gap", 50, 10, 40, 0),
+                    mk_dto(ch_race, "race-ch", 130, 100, 30, 0),
+                    mk_dto(ch_cold, "cold-ch", 20, 10, 10, 0),
+                ]),
+                None,
+                None,
+            );
+
+            let first_unread_id = Uuid::from_u128(0xF501_1101);
+            let m_jump_id = Uuid::from_u128(0xF501_1248);
+            let m_gap_id = Uuid::from_u128(0xF501_1320);
+            let thread_root_id = Uuid::from_u128(0xF501_1400);
+            let mut m100 = ChatMessageItem::new_base(
+                Uuid::from_u128(0xF501_1100),
+                ch_bugs,
+                Some(other_id),
+                "Bob",
+                "read message",
+                now,
+                "Today",
+            );
+            m100.seq = 100;
+            let mut m101 = ChatMessageItem::new_base(
+                first_unread_id,
+                ch_bugs,
+                Some(other_id),
+                "Bob",
+                "first unread",
+                now,
+                "Today",
+            );
+            m101.seq = 101;
+            let mut m_jump = ChatMessageItem::new_base(
+                m_jump_id,
+                ch_jump,
+                Some(other_id),
+                "Bob",
+                "jump target",
+                now,
+                "Today",
+            );
+            m_jump.seq = 48;
+            let mut m_gap = ChatMessageItem::new_base(
+                m_gap_id,
+                ch_gap,
+                Some(other_id),
+                "Bob",
+                "archive target",
+                now,
+                "Today",
+            );
+            m_gap.seq = 20;
+            let mut m_root = ChatMessageItem::new_base(
+                thread_root_id,
+                ch_bugs,
+                Some(other_id),
+                "Bob",
+                "thread root",
+                now,
+                "Today",
+            );
+            m_root.seq = 105;
+            store.messages.set(vec![m100, m101, m_jump, m_gap, m_root]);
+
+            let sgen = crate::local_cache::current_session_generation();
+
+            // 1. Clicking unread channel from tray/sidebar MUST preserve unread divider,
+            //    clear local badge, AND dispatch PUT /read(129) with confirmed_seq=100.
+            store.open_conversation_from_desktop_chrome(ch_bugs);
+            assert_eq!(
+                store.first_unread_message_id.get_untracked(),
+                Some(first_unread_id),
+                "selecting unread channel must preserve New messages divider"
+            );
+            let bugs_after_sel = store
+                .channels
+                .with_untracked(|chs| chs.iter().find(|c| c.id == ch_bugs).cloned().unwrap());
+            assert_eq!(bugs_after_sel.unread_count, 0);
+            assert_eq!(bugs_after_sel.mention_count, 0);
+            assert_eq!(bugs_after_sel.last_read_seq, 129);
+            let sync_after_sel = store
+                .channel_read_sync
+                .with(|m| m.get(&ch_bugs).copied().expect("ch_bugs read sync entry"));
+            assert_eq!(
+                sync_after_sel.confirmed_seq, 100,
+                "confirmed_seq must retain pre-switch server cursor 100 until PUT succeeds"
+            );
+            assert_eq!(
+                sync_after_sel.inflight_seq, 129,
+                "select_channel must dispatch PUT /read for ch.last_seq=129 instead of silently skipping"
+            );
+
+            // 1b. Stale GET /channels arriving while PUT(129) is in flight must NOT flash 29 back,
+            //     and must NOT prematurely promote confirmed_seq past 100.
+            reconcile_workspace_channels_with_categories(
+                store,
+                ws_id,
+                vec![
+                    mk_dto(ch_other, "general", 10, 10, 0, 0),
+                    mk_dto(ch_bugs, "bug-feedback", 129, 100, 29, 2),
+                    mk_dto(ch_jump, "jump-target", 50, 40, 10, 0),
+                    mk_dto(ch_gap, "archive-gap", 50, 10, 40, 0),
+                    mk_dto(ch_race, "race-ch", 130, 100, 30, 0),
+                    mk_dto(ch_cold, "cold-ch", 20, 10, 10, 0),
+                ],
+                None,
+                Some(me_id),
+                None,
+                false,
+                crate::local_cache::next_cache_op_seq(),
+            );
+            let bugs_inflight = store
+                .channels
+                .with_untracked(|chs| chs.iter().find(|c| c.id == ch_bugs).cloned().unwrap());
+            assert_eq!(
+                bugs_inflight.unread_count, 0,
+                "stale GET /channels while PUT(129) is in flight must not flash unread back to 29"
+            );
+            assert_eq!(
+                store.channel_read_sync.with(|m| m[&ch_bugs].confirmed_seq),
+                100
+            );
+
+            // 1c. Confirm PUT(129), verify cached sidebar snapshot is updated so restarts never flash 29.
+            assert_eq!(
+                reconcile_channel_read_put_result(
+                    store,
+                    ch_bugs,
+                    ws_id,
+                    Some(me_id),
+                    sgen,
+                    129,
+                    false,
+                    Ok(()),
+                ),
+                ChannelReadPutDecision::Settled
+            );
+            let snap_after_confirm = load_workspace_sidebar_snapshot(me_id, ws_id, origin)
+                .expect("cached sidebar snapshot");
+            let snap_bugs = snap_after_confirm
+                .channels
+                .iter()
+                .find(|c| c.id == ch_bugs)
+                .unwrap();
+            assert_eq!(snap_bugs.last_read_seq, 129);
+            assert_eq!(snap_bugs.unread_count, 0);
+
+            // 2. Live incoming WS message while actively viewing ch_bugs at bottom MUST advance
+            //    last_read_seq to 130 and dispatch PUT /read(130) (never leaving server behind).
+            store.apply_ws_event(WsServerEvent::MessageCreated {
+                channel_id: ch_bugs,
+                message: Box::new(mk_ws_msg(
+                    ch_bugs,
+                    Uuid::from_u128(0xF501_1130),
+                    None,
+                    130,
+                    "live message while watching",
+                )),
+                direct_mentions: Vec::new(),
+                parent_reply_count: None,
+            });
+            let bugs_after_live = store
+                .channels
+                .with_untracked(|chs| chs.iter().find(|c| c.id == ch_bugs).cloned().unwrap());
+            assert_eq!(bugs_after_live.unread_count, 0);
+            assert_eq!(bugs_after_live.last_seq, 130);
+            assert_eq!(bugs_after_live.last_read_seq, 130);
+            assert_eq!(
+                store.channel_read_sync.with(|m| m[&ch_bugs].inflight_seq),
+                130,
+                "live WS message while viewing active channel tail must dispatch PUT /read(130)"
+            );
+            assert_eq!(
+                reconcile_channel_read_put_result(
+                    store,
+                    ch_bugs,
+                    ws_id,
+                    Some(me_id),
+                    sgen,
+                    130,
+                    false,
+                    Ok(()),
+                ),
+                ChannelReadPutDecision::Settled
+            );
+
+            // 2b. Incoming WS message while SCROLLED UP must increment unread_count + unread_below_count
+            //     and NOT prematurely mark read; returning to bottom MUST dispatch PUT /read(131).
+            store.show_scroll_to_bottom.set(true);
+            store.unread_below_count.set(0);
+            store.apply_ws_event(WsServerEvent::MessageCreated {
+                channel_id: ch_bugs,
+                message: Box::new(mk_ws_msg(
+                    ch_bugs,
+                    Uuid::from_u128(0xF501_1131),
+                    None,
+                    131,
+                    "message while scrolled up",
+                )),
+                direct_mentions: Vec::new(),
+                parent_reply_count: None,
+            });
+            let bugs_scrolled = store
+                .channels
+                .with_untracked(|chs| chs.iter().find(|c| c.id == ch_bugs).cloned().unwrap());
+            assert_eq!(bugs_scrolled.unread_count, 1);
+            assert_eq!(bugs_scrolled.last_read_seq, 130);
+            assert_eq!(store.unread_below_count.get_untracked(), 1);
+            assert_eq!(store.channel_read_sync.with(|m| m[&ch_bugs].inflight_seq), 0);
+
+            // Return to bottom -> mark_active_channel_read_if_visible clears & dispatches PUT(131).
+            store.show_scroll_to_bottom.set(false);
+            store.unread_below_count.set(0);
+            store.mark_active_channel_read_if_visible();
+            assert_eq!(
+                store
+                    .channels
+                    .with_untracked(|chs| chs.iter().find(|c| c.id == ch_bugs).unwrap().unread_count),
+                0
+            );
+            assert_eq!(
+                store.channel_read_sync.with(|m| m[&ch_bugs].inflight_seq),
+                131
+            );
+            let _ = reconcile_channel_read_put_result(
+                store,
+                ch_bugs,
+                ws_id,
+                Some(me_id),
+                sgen,
+                131,
+                false,
+                Ok(()),
+            );
+
+            // 2c. Switch away to ch_other and receive 1 new message in ch_bugs -> unread is 1 (NEVER 30+!).
+            store.select_channel(ch_other);
+            store.apply_ws_event(WsServerEvent::MessageCreated {
+                channel_id: ch_bugs,
+                message: Box::new(mk_ws_msg(
+                    ch_bugs,
+                    Uuid::from_u128(0xF501_1132),
+                    None,
+                    132,
+                    "one new message after leaving",
+                )),
+                direct_mentions: Vec::new(),
+                parent_reply_count: None,
+            });
+            assert_eq!(
+                store
+                    .channels
+                    .with_untracked(|chs| chs.iter().find(|c| c.id == ch_bugs).unwrap().unread_count),
+                1,
+                "after viewing ch_bugs and leaving, 1 new message must show unread=1 (never stacked 30+)"
+            );
+
+            // 3. Cross-channel jump_to_message (need_switch == true) MUST persist PUT /read!
+            let mut m_jump_live = ChatMessageItem::new_base(
+                m_jump_id,
+                ch_jump,
+                Some(other_id),
+                "Bob",
+                "jump target",
+                now,
+                "Today",
+            );
+            m_jump_live.seq = 48;
+            store.messages.update(|all| {
+                all.retain(|m| m.id != m_jump_id);
+                all.push(m_jump_live);
+            });
+            store.jump_to_message(ch_jump, m_jump_id);
+            assert_eq!(store.active_channel_id.get_untracked(), ch_jump);
+            assert_eq!(
+                store
+                    .channels
+                    .with_untracked(|chs| chs.iter().find(|c| c.id == ch_jump).unwrap().unread_count),
+                0
+            );
+            assert_eq!(
+                store.channel_read_sync.with(|m| m[&ch_jump].inflight_seq),
+                50,
+                "cross-channel jump_to_message to tail RAM message must dispatch PUT /read(50)"
+            );
+
+            // 3b. Jump inside a channel with a newer archive gap MUST only partial-read up to seq 20.
+            let mut m_gap_live = ChatMessageItem::new_base(
+                m_gap_id,
+                ch_gap,
+                Some(other_id),
+                "Bob",
+                "archive target",
+                now,
+                "Today",
+            );
+            m_gap_live.seq = 20;
+            store.messages.update(|all| {
+                all.retain(|m| m.id != m_gap_id);
+                all.push(m_gap_live);
+            });
+            store.active_channel_id.set(ch_gap);
+            store.channel_has_newer_gap.set(Some(ch_gap));
+            store.jump_to_message(ch_gap, m_gap_id);
+            let gap_after = store
+                .channels
+                .with_untracked(|chs| chs.iter().find(|c| c.id == ch_gap).cloned().unwrap());
+            assert_eq!(gap_after.last_read_seq, 20);
+            assert!(
+                gap_after.unread_count > 0,
+                "archive-gap jump must not falsely wipe newer unread messages"
+            );
+            assert_eq!(
+                store.channel_read_sync.with(|m| m[&ch_gap].inflight_seq),
+                20
+            );
+
+            // 4. Multi-device WsServerEvent::ChannelRead(129) when local last_seq=130 & unread=30
+            //    MUST clamp unread_count to 1 (never stuck at 30!).
+            store.apply_ws_event(WsServerEvent::ChannelRead {
+                channel_id: ch_race,
+                user_id: me_id,
+                last_read_seq: 129,
+            });
+            let race_after = store
+                .channels
+                .with_untracked(|chs| chs.iter().find(|c| c.id == ch_race).cloned().unwrap());
+            assert_eq!(race_after.last_read_seq, 129);
+            assert_eq!(
+                race_after.unread_count, 1,
+                "ChannelRead(129) on last_seq=130 must clamp stale unread 30 down to 1"
+            );
+
+            // 4b. Reconcile PUT(129) Ok when last_seq grew to 130 must request counts refresh & clamp.
+            store.channels.update(|chs| {
+                if let Some(c) = chs.iter_mut().find(|c| c.id == ch_race) {
+                    c.last_read_seq = 100;
+                    c.unread_count = 30;
+                }
+            });
+            assert_eq!(
+                reconcile_channel_read_put_result(
+                    store,
+                    ch_race,
+                    ws_id,
+                    Some(me_id),
+                    sgen,
+                    129,
+                    false,
+                    Ok(()),
+                ),
+                ChannelReadPutDecision::CoalescedChannelCountsRefresh
+            );
+            assert_eq!(
+                store
+                    .channels
+                    .with_untracked(|chs| chs.iter().find(|c| c.id == ch_race).unwrap().unread_count),
+                1
+            );
+
+            // 5. send_message while active channel has unread messages MUST dispatch PUT /read.
+            store.channels.update(|chs| {
+                if let Some(c) = chs.iter_mut().find(|c| c.id == ch_other) {
+                    c.last_seq = 15;
+                    c.last_read_seq = 10;
+                    c.unread_count = 5;
+                }
+            });
+            store.channel_read_sync.with(|m| {
+                m.remove(&ch_other);
+            });
+            store.active_channel_id.set(ch_other);
+            store.channel_has_newer_gap.set(None);
+            store.composer_draft.set("replying at tail".into());
+            assert!(store.try_send_composer(false));
+            assert_eq!(
+                store
+                    .channels
+                    .with_untracked(|chs| chs.iter().find(|c| c.id == ch_other).unwrap().unread_count),
+                0
+            );
+            assert_eq!(
+                store.channel_read_sync.with(|m| m[&ch_other].inflight_seq),
+                15,
+                "send_message must persist PUT /read for existing unread messages"
+            );
+
+            // 6. Thread scrolled up vs bottom + stale fetch_threads protection.
+            store.active_channel_id.set(ch_bugs);
+            store.active_thread_root_id.set(Some(thread_root_id));
+            store.right_panel.set(RightPanel::Thread);
+            store.followed_thread_ids.update(|s| {
+                s.insert(thread_root_id);
+            });
+            store.thread_show_scroll_to_bottom.set(true);
+            store.thread_unread_below_count.set(0);
+            store.apply_ws_event(WsServerEvent::MessageCreated {
+                channel_id: ch_bugs,
+                message: Box::new(mk_ws_msg(
+                    ch_bugs,
+                    Uuid::from_u128(0xF501_1401),
+                    Some(thread_root_id),
+                    200,
+                    "thread reply while scrolled up",
+                )),
+                direct_mentions: Vec::new(),
+                parent_reply_count: Some(1),
+            });
+            assert_eq!(store.thread_unread_below_count.get_untracked(), 1);
+            assert_eq!(
+                store
+                    .thread_unread_counts
+                    .with_untracked(|m| m.get(&thread_root_id).copied().unwrap_or(0)),
+                1
+            );
+            assert_eq!(
+                store
+                    .thread_read_sync
+                    .with(|m| m.get(&thread_root_id).map_or(0, |s| s.inflight_seq)),
+                0,
+                "thread reply arriving while scrolled up must not prematurely mark thread read"
+            );
+
+            // Scroll thread back to bottom -> mark_active_channel_read_if_visible dispatches PUT(200).
+            store.thread_show_scroll_to_bottom.set(false);
+            store.thread_unread_below_count.set(0);
+            store.mark_active_channel_read_if_visible();
+            assert_eq!(
+                store
+                    .thread_unread_counts
+                    .with_untracked(|m| m.get(&thread_root_id).copied().unwrap_or(0)),
+                0
+            );
+            assert_eq!(
+                store.thread_read_sync.with(|m| m[&thread_root_id].inflight_seq),
+                200
+            );
+            // Stale /v1/threads summary arriving while PUT(200) is in flight must NOT resurrect badge.
+            apply_thread_summary_dtos(
+                store,
+                vec![ThreadSummaryDto {
+                    parent: mk_ws_msg(ch_bugs, thread_root_id, None, 105, "thread root"),
+                    channel_name: "bug-feedback".into(),
+                    unread_reply_count: 1,
+                    following: true,
+                    last_reply_text: "thread reply while scrolled up".into(),
+                    last_reply_sender_name: "Bob".into(),
+                    last_reply_sender_id: Some(other_id),
+                    last_reply_attachment_kind: None,
+                    last_reply_seq: 200,
+                    last_reply_id: Some(Uuid::from_u128(0xF501_1401)),
+                    last_reply_at: now,
+                    participant_ids: vec![other_id],
+                    participant_names: vec!["Bob".into()],
+                }],
+                store.locale.get_untracked(),
+                now,
+            );
+            assert_eq!(
+                store
+                    .thread_unread_counts
+                    .with_untracked(|m| m.get(&thread_root_id).copied().unwrap_or(0)),
+                0,
+                "stale thread summary while PUT /threads/:id/read is in flight must not resurrect unread count"
+            );
+
+            // 7. Cold-start session restoring: clicking unread channel while session_identity_verified=false
+            //    records confirmed_seq=10 so once session verifies, mark_active_channel_read_if_visible sends PUT(20)!
+            store.session_identity_verified.set(false);
+            store.select_channel(ch_cold);
+            assert_eq!(
+                store
+                    .channels
+                    .with_untracked(|chs| chs.iter().find(|c| c.id == ch_cold).unwrap().unread_count),
+                0
+            );
+            let cold_sync = store
+                .channel_read_sync
+                .with(|m| m.get(&ch_cold).copied().expect("cold channel read sync"));
+            assert_eq!(cold_sync.confirmed_seq, 10);
+            assert_eq!(cold_sync.inflight_seq, 0);
+            store.session_identity_verified.set(true);
+            assert!(store.needs_channel_read_sync(ch_cold));
+            store.mark_active_channel_read_if_visible();
+            assert_eq!(
+                store.channel_read_sync.with(|m| m[&ch_cold].inflight_seq),
+                20,
+                "once session finishes verifying, previously viewed channel must sync PUT /read(20)"
+            );
+
+            view().child(text("unread-stacking-regression-ok"))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<UnreadStackingRegressionFixture>());
+        cfg.viewport = Size::new(Points(1280.0), Points(800.0));
+        let mut app = Headless::start(cfg).expect("start UnreadStackingRegressionFixture");
+        app.wait_for("text:unread-stacking-regression-ok")
+            .expect("unread stacking regression fixture must pass");
+    }
+
+    #[test]
+    fn live_http_select_channel_and_ws_message_persist_put_read_on_wire() {
+        use nsh_engine::{
+            FetchEvent, FetchEvents, FetchTask, HttpBody, HttpHead, HttpRequest, Network,
+        };
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        struct NoopFetchTask;
+        impl FetchTask for NoopFetchTask {
+            fn send(&mut self, _chunk: Vec<u8>) {}
+            fn finish(&mut self) {}
+            fn pause(&mut self, _paused: bool) {}
+            fn cancel(self: Box<Self>) {}
+        }
+
+        struct MockReadNetwork {
+            put_reads: Arc<Mutex<Vec<(String, i64)>>>,
+            me_id: uuid::Uuid,
+            ch_bugs: uuid::Uuid,
+        }
+        impl Network for MockReadNetwork {
+            fn fetch(&self, request: HttpRequest, mut events: FetchEvents) -> Box<dyn FetchTask> {
+                let method = request.method.clone();
+                let url = request.url.clone();
+                let body_bytes = match request.body {
+                    HttpBody::Bytes(b) => b,
+                    _ => Vec::new(),
+                };
+                let resp_body = if method == "PUT" && url.ends_with("/read") {
+                    let seq = serde_json::from_slice::<serde_json::Value>(&body_bytes)
+                        .ok()
+                        .and_then(|v| v.get("seq").and_then(|s| s.as_i64()))
+                        .unwrap_or(0);
+                    self.put_reads.lock().unwrap().push((url.clone(), seq));
+                    serde_json::json!({
+                        "channel_id": self.ch_bugs,
+                        "user_id": self.me_id,
+                        "last_read_seq": seq
+                    })
+                    .to_string()
+                } else if method == "GET" && url.contains("/messages") {
+                    serde_json::json!({ "messages": [], "has_more": false }).to_string()
+                } else {
+                    "{}".to_string()
+                };
+                std::thread::spawn(move || {
+                    events(FetchEvent::Head(HttpHead {
+                        status: 200,
+                        status_text: "OK".into(),
+                        headers: vec![("content-type".into(), "application/json".into())],
+                        url,
+                        redirected: false,
+                    }));
+                    events(FetchEvent::Data(resp_body.into_bytes()));
+                    events(FetchEvent::End);
+                });
+                Box::new(NoopFetchTask)
+            }
+        }
+
+        let put_reads: Arc<Mutex<Vec<(String, i64)>>> = Arc::new(Mutex::new(Vec::new()));
+        let me_id = uuid::Uuid::from_u128(0xF601_0002);
+        let ch_bugs = uuid::Uuid::from_u128(0xF601_0011);
+
+        let api_url = "https://api.oarchat.test".to_string();
+        let confirmed_sig: Arc<Mutex<i64>> = Arc::new(Mutex::new(0));
+        static WIRE_TEST_CTX: Mutex<Option<(String, Arc<Mutex<i64>>)>> = Mutex::new(None);
+        *WIRE_TEST_CTX.lock().unwrap() = Some((api_url.clone(), Arc::clone(&confirmed_sig)));
+
+        #[component]
+        fn WirePutReadRoot() -> impl IntoElement {
+            let (api_url, confirmed_poll) = WIRE_TEST_CTX
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("wire test context");
+            let ws_id = uuid::Uuid::from_u128(0xF601_0001);
+            let me_id = uuid::Uuid::from_u128(0xF601_0002);
+            let other_id = uuid::Uuid::from_u128(0xF601_0003);
+            let ch_other = uuid::Uuid::from_u128(0xF601_0010);
+            let ch_bugs = uuid::Uuid::from_u128(0xF601_0011);
+
+            let store = ClientStore::build_base(None, true);
+            store.api_base_url.set(api_url);
+            store.auth_stage.set(AuthStage::Authenticated);
+            store.access_token.set(Some("wire-tok".into()));
+            store.session_identity_verified.set(true);
+            store.current_user_id.set(Some(me_id));
+            store.current_user_name.set("Alice".into());
+            store.desktop_window_focused.set(true);
+            store
+                .workspaces
+                .set(vec![crate::state::WorkspaceItem::new_member(
+                    ws_id,
+                    "Acme".into(),
+                    "acme".into(),
+                )]);
+            store.active_workspace_id.set(ws_id);
+            let mut c_other = ChannelItem::new_basic(ch_other, "general", "", "public");
+            c_other.last_seq = 5;
+            c_other.last_read_seq = 5;
+            let mut c_bugs = ChannelItem::new_basic(ch_bugs, "bug-feedback", "", "public");
+            c_bugs.last_seq = 129;
+            c_bugs.last_read_seq = 100;
+            c_bugs.unread_count = 29;
+            store.channels.set(vec![c_other, c_bugs]);
+            store.active_channel_id.set(ch_other);
+
+            let select_btn = view()
+                .test_id("wire-select-bugs")
+                .w(px(80.0))
+                .h(px(32.0))
+                .role(AccessibilityRole::Button)
+                .child(text("select-bugs"))
+                .on_press(move |_: &()| {
+                    store.select_channel(ch_bugs);
+                });
+            let ws_btn = view()
+                .test_id("wire-ws-msg-130")
+                .w(px(80.0))
+                .h(px(32.0))
+                .role(AccessibilityRole::Button)
+                .child(text("ws-130"))
+                .on_press(move |_: &()| {
+                    store.apply_ws_event(oarchat_protocol::WsServerEvent::MessageCreated {
+                        channel_id: ch_bugs,
+                        message: Box::new(oarchat_protocol::models::MessageDto {
+                            id: uuid::Uuid::from_u128(0xF601_0130),
+                            channel_id: ch_bugs,
+                            parent_id: None,
+                            sender_id: other_id,
+                            sender_name: "Bob".into(),
+                            webhook: false,
+                            seq: 130,
+                            body: serde_json::json!({ "text": "live msg 130" }),
+                            client_msg_id: uuid::Uuid::new_v4(),
+                            created_at: chrono::Utc::now(),
+                            edited_at: None,
+                            reactions: Vec::new(),
+                            mentions: Vec::new(),
+                            reply_count: 0,
+                            rank: None,
+                            pinned: false,
+                            saved: false,
+                        }),
+                        direct_mentions: Vec::new(),
+                        parent_reply_count: None,
+                    });
+                });
+            let check_btn = view()
+                .test_id("wire-sync-check")
+                .w(px(80.0))
+                .h(px(32.0))
+                .role(AccessibilityRole::Button)
+                .child(text("check"))
+                .on_press(move |_: &()| {
+                    let cseq = store
+                        .channel_read_sync
+                        .with(|m| m.get(&ch_bugs).map_or(0, |s| s.confirmed_seq));
+                    *confirmed_poll.lock().unwrap() = cseq;
+                });
+            view()
+                .size_full()
+                .flex_col()
+                .child(select_btn)
+                .child(ws_btn)
+                .child(check_btn)
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<WirePutReadRoot>());
+        cfg.viewport = Size::new(Points(400.0), Points(300.0));
+        cfg.network = Some(Arc::new(MockReadNetwork {
+            put_reads: Arc::clone(&put_reads),
+            me_id,
+            ch_bugs,
+        }));
+        let mut app = Headless::start(cfg).expect("start wire PUT /read test");
+        app.wait_for("id:wire-select-bugs")
+            .expect("wire-select-bugs rendered");
+
+        // 1. Click unread channel -> verify real HTTP PUT /v1/channels/{ch_bugs}/read { seq: 129 }
+        app.press("id:wire-select-bugs")
+            .expect("press select unread channel");
+        let expected_url = format!("{api_url}/v1/channels/{ch_bugs}/read");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            app.press("id:wire-sync-check").expect("poll sync state");
+            if *confirmed_sig.lock().unwrap() >= 129 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(
+            *confirmed_sig.lock().unwrap(),
+            129,
+            "select_channel must send real HTTP PUT /read(129) and confirm confirmed_seq=129"
+        );
+        assert!(
+            put_reads
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(u, s)| u == &expected_url && *s == 129),
+            "wire HTTP network must have received PUT {expected_url} seq=129, got {:?}",
+            *put_reads.lock().unwrap()
+        );
+
+        // 2. Receive live WS message 130 while viewing -> verify real HTTP PUT /read { seq: 130 }
+        app.press("id:wire-ws-msg-130")
+            .expect("deliver live WS msg 130");
+        let deadline2 = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline2 {
+            app.press("id:wire-sync-check").expect("poll sync state 2");
+            if *confirmed_sig.lock().unwrap() >= 130 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(
+            *confirmed_sig.lock().unwrap(),
+            130,
+            "live WS message on active channel must send real HTTP PUT /read(130) and confirm confirmed_seq=130"
+        );
+        assert!(
+            put_reads
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(u, s)| u == &expected_url && *s == 130),
+            "wire HTTP network must have received PUT {expected_url} seq=130, got {:?}",
+            *put_reads.lock().unwrap()
+        );
+    }
+
+    #[test]
+    fn live_http_mobile_push_devices_register_dedupe_and_unregister_on_wire() {
+        use nsh_engine::{
+            FetchEvent, FetchEvents, FetchTask, HttpBody, HttpHead, HttpRequest, Network,
+        };
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        struct NoopFetchTask;
+        impl FetchTask for NoopFetchTask {
+            fn send(&mut self, _chunk: Vec<u8>) {}
+            fn finish(&mut self) {}
+            fn pause(&mut self, _paused: bool) {}
+            fn cancel(self: Box<Self>) {}
+        }
+
+        struct MockPushNetwork {
+            calls: Arc<Mutex<Vec<(String, String, serde_json::Value)>>>,
+        }
+        impl Network for MockPushNetwork {
+            fn fetch(&self, request: HttpRequest, mut events: FetchEvents) -> Box<dyn FetchTask> {
+                let method = request.method.clone();
+                let url = request.url.clone();
+                let body_bytes = match request.body {
+                    HttpBody::Bytes(b) => b,
+                    _ => Vec::new(),
+                };
+                let parsed: serde_json::Value =
+                    serde_json::from_slice(&body_bytes).unwrap_or(serde_json::Value::Null);
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((method.clone(), url.clone(), parsed.clone()));
+                let resp_body = if method == "PUT" && url.ends_with("/v1/me/push_devices") {
+                    serde_json::json!({
+                        "id": uuid::Uuid::new_v4(),
+                        "platform": parsed.get("platform").and_then(|v| v.as_str()).unwrap_or("ios"),
+                        "provider": parsed.get("provider").and_then(|v| v.as_str()).unwrap_or("apns"),
+                        "environment": parsed.get("environment").and_then(|v| v.as_str()).unwrap_or("production"),
+                        "locale": parsed.get("locale").and_then(|v| v.as_str()).unwrap_or("en"),
+                        "updated_at": chrono::Utc::now(),
+                        "endpoint": parsed.get("endpoint").cloned().unwrap_or(serde_json::Value::Null),
+                    })
+                    .to_string()
+                } else {
+                    serde_json::json!({ "ok": true }).to_string()
+                };
+                std::thread::spawn(move || {
+                    events(FetchEvent::Head(HttpHead {
+                        status: 200,
+                        status_text: "OK".into(),
+                        headers: vec![("content-type".into(), "application/json".into())],
+                        url,
+                        redirected: false,
+                    }));
+                    events(FetchEvent::Data(resp_body.into_bytes()));
+                    events(FetchEvent::End);
+                });
+                Box::new(NoopFetchTask)
+            }
+        }
+
+        crate::live_api_ext::clear_synced_apns_registration_cache();
+        crate::live_api_ext::clear_synced_fcm_registration_cache();
+
+        let apns_token = "A1B2C3D4E5F60718293A4B5C6D7E8F90A1B2C3D4E5F60718293A4B5C6D7E8F90";
+        let apns_reg = oarchat_nshm::record_apns_registration(
+            apns_token.into(),
+            "development".into(),
+            "com.oarchat.app".into(),
+            "iPhone 16 Pro".into(),
+        )
+        .expect("record APNs reg");
+        let fcm_token = "fcm_wire_token_0123456789abcdef_ABCDEF";
+        let fcm_reg =
+            oarchat_nshm::record_fcm_registration(fcm_token.into(), "Google Pixel 9".into())
+                .expect("record FCM reg");
+
+        let calls: Arc<Mutex<Vec<(String, String, serde_json::Value)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let api_url = "https://api.oarchat.test".to_string();
+        static PUSH_WIRE_CTX: Mutex<
+            Option<(
+                String,
+                oarchat_nshm::ApnsDeviceRegistration,
+                oarchat_nshm::FcmDeviceRegistration,
+            )>,
+        > = Mutex::new(None);
+        *PUSH_WIRE_CTX.lock().unwrap() = Some((api_url.clone(), apns_reg, fcm_reg));
+
+        #[component]
+        fn WirePushRoot() -> impl IntoElement {
+            let (api_url, apns_reg, fcm_reg) = PUSH_WIRE_CTX
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("push wire test context");
+            let me_id = uuid::Uuid::from_u128(0xF701_0002);
+            let store = ClientStore::build_base(None, true);
+            store.api_base_url.set(api_url);
+            store.auth_stage.set(AuthStage::Authenticated);
+            store.access_token.set(Some("wire-push-tok".into()));
+            store.refresh_token.set(Some("rt-mobile-push".into()));
+            store.session_identity_verified.set(true);
+            store.desktop_notifications_enabled.set(true);
+            store.current_user_id.set(Some(me_id));
+
+            let apns_reg_dup = apns_reg.clone();
+            let apns_sync_btn = view()
+                .test_id("wire-apns-sync")
+                .w(px(80.0))
+                .h(px(28.0))
+                .role(AccessibilityRole::Button)
+                .child(text("apns-sync"))
+                .on_press(move |_: &()| {
+                    crate::live_api_ext::sync_ios_apns_device(store, apns_reg.clone());
+                });
+            let apns_dup_btn = view()
+                .test_id("wire-apns-dup")
+                .w(px(80.0))
+                .h(px(28.0))
+                .role(AccessibilityRole::Button)
+                .child(text("apns-dup"))
+                .on_press(move |_: &()| {
+                    crate::live_api_ext::sync_ios_apns_device(store, apns_reg_dup.clone());
+                });
+            let apns_unreg_btn = view()
+                .test_id("wire-apns-unreg")
+                .w(px(80.0))
+                .h(px(28.0))
+                .role(AccessibilityRole::Button)
+                .child(text("apns-unreg"))
+                .on_press(move |_: &()| {
+                    crate::live_api_ext::unregister_ios_apns_device(store);
+                });
+            let fcm_sync_btn = view()
+                .test_id("wire-fcm-sync")
+                .w(px(80.0))
+                .h(px(28.0))
+                .role(AccessibilityRole::Button)
+                .child(text("fcm-sync"))
+                .on_press(move |_: &()| {
+                    crate::live_api_ext::sync_android_fcm_device(store, fcm_reg.clone());
+                });
+            let fcm_unreg_btn = view()
+                .test_id("wire-fcm-unreg")
+                .w(px(80.0))
+                .h(px(28.0))
+                .role(AccessibilityRole::Button)
+                .child(text("fcm-unreg"))
+                .on_press(move |_: &()| {
+                    crate::live_api_ext::unregister_android_fcm_device(store);
+                });
+            let up_save_btn = view()
+                .test_id("wire-up-save")
+                .w(px(80.0))
+                .h(px(28.0))
+                .role(AccessibilityRole::Button)
+                .child(text("up-save"))
+                .on_press(move |_: &()| {
+                    crate::live_api_ext::save_unifiedpush_endpoint(
+                        store,
+                        "https://ntfy.example.com/up-123".into(),
+                    );
+                });
+
+            view()
+                .size_full()
+                .flex_col()
+                .child(apns_sync_btn)
+                .child(apns_dup_btn)
+                .child(apns_unreg_btn)
+                .child(fcm_sync_btn)
+                .child(fcm_unreg_btn)
+                .child(up_save_btn)
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<WirePushRoot>());
+        cfg.viewport = Size::new(Points(400.0), Points(300.0));
+        cfg.network = Some(Arc::new(MockPushNetwork {
+            calls: Arc::clone(&calls),
+        }));
+        let mut app = Headless::start(cfg).expect("start mobile push wire test");
+        app.wait_for("id:wire-apns-sync")
+            .expect("wire-apns-sync rendered");
+
+        let wait_for_len = |target_len: usize| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if calls.lock().unwrap().len() >= target_len {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        };
+
+        let expected_tz =
+            i64::from((chrono::Local::now().offset().local_minus_utc() / 60).clamp(-720, 840));
+
+        // 1. iOS APNs register + dedupe + unregister
+        app.press("id:wire-apns-sync").expect("press apns sync");
+        wait_for_len(1);
+        // Allow async completion to record `LAST_SYNCED_APNS_REGISTRATION`
+        std::thread::sleep(Duration::from_millis(60));
+        app.press("id:wire-apns-dup")
+            .expect("press duplicate apns sync");
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            1,
+            "duplicate APNs sync with identical state must be deduplicated"
+        );
+        app.press("id:wire-apns-unreg").expect("press apns unreg");
+        wait_for_len(2);
+
+        // 2. Android FCM register + unregister
+        app.press("id:wire-fcm-sync").expect("press fcm sync");
+        wait_for_len(3);
+        app.press("id:wire-fcm-unreg").expect("press fcm unreg");
+        wait_for_len(4);
+
+        // 3. Android UnifiedPush save uses Android application_id + dynamic local timezone
+        app.press("id:wire-up-save").expect("press up save");
+        wait_for_len(5);
+
+        let recorded = calls.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 5, "expected 5 wire calls, got {recorded:?}");
+
+        assert_eq!(recorded[0].0, "PUT");
+        assert!(recorded[0].1.ends_with("/v1/me/push_devices"));
+        assert_eq!(recorded[0].2["platform"], "ios");
+        assert_eq!(recorded[0].2["provider"], "apns");
+        assert_eq!(recorded[0].2["token"], apns_token.to_ascii_lowercase());
+        assert_eq!(recorded[0].2["environment"], "sandbox");
+        assert_eq!(recorded[0].2["bundle_id"], "com.oarchat.app");
+        assert_eq!(recorded[0].2["timezone_offset_minutes"], expected_tz);
+        assert_eq!(recorded[0].2["refresh_token"], "rt-mobile-push");
+
+        assert_eq!(recorded[1].0, "POST");
+        assert!(recorded[1].1.ends_with("/v1/me/push_devices/unregister"));
+        assert_eq!(recorded[1].2["provider"], "apns");
+        assert_eq!(recorded[1].2["token"], apns_token.to_ascii_lowercase());
+
+        assert_eq!(recorded[2].0, "PUT");
+        assert_eq!(recorded[2].2["platform"], "android");
+        assert_eq!(recorded[2].2["provider"], "fcm");
+        assert_eq!(recorded[2].2["bundle_id"], "com.omachat.omachat_app");
+        assert_eq!(recorded[2].2["timezone_offset_minutes"], expected_tz);
+
+        assert_eq!(recorded[3].0, "POST");
+        assert!(recorded[3].1.ends_with("/v1/me/push_devices/unregister"));
+        assert_eq!(recorded[3].2["provider"], "fcm");
+        assert_eq!(recorded[3].2["token"], fcm_token);
+
+        assert_eq!(recorded[4].0, "PUT");
+        assert_eq!(recorded[4].2["platform"], "android");
+        assert_eq!(recorded[4].2["provider"], "unifiedpush");
+        assert_eq!(recorded[4].2["bundle_id"], "com.omachat.omachat_app");
+        assert_eq!(recorded[4].2["timezone_offset_minutes"], expected_tz);
+        assert_eq!(recorded[4].2["endpoint"], "https://ntfy.example.com/up-123");
     }
 }
 

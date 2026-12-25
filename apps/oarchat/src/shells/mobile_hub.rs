@@ -189,7 +189,19 @@ fn render_tab_btn(store: ClientStore, (id, tab, icon, key, badge_fn): TabSpec) -
     let badge_id = format!("{id}-badge");
     let on_tap = move || {
         dismiss_keyboard();
-        if store.mobile_tab.get_untracked() != tab {
+        let on_hub_root = !store.mobile_chat_open.get_untracked()
+            && store.right_panel.get_untracked() == RightPanel::None
+            && store.rail_view.get_untracked() == RailView::Home
+            && !store.settings_open.get_untracked()
+            && !store.command_palette_open.get_untracked();
+        let same_tab = store.mobile_tab.get_untracked() == tab;
+        if same_tab && on_hub_root {
+            store.trigger_haptic(nsh_core::Haptic::Selection);
+            store.workspace_menu_open.set(false);
+            store.trigger_mobile_tab_scroll_to_top(tab);
+            return;
+        }
+        if !same_tab {
             store.trigger_haptic(nsh_core::Haptic::Selection);
         }
         batch(|| {
@@ -639,7 +651,19 @@ fn render_duo_outer_vertical_bar(
                 );
                 let item = ui_pressable(id, move || {
                     dismiss_keyboard();
-                    if store.mobile_tab.get_untracked() != tab {
+                    let on_hub_root = !store.mobile_chat_open.get_untracked()
+                        && store.right_panel.get_untracked() == RightPanel::None
+                        && store.rail_view.get_untracked() == RailView::Home
+                        && !store.settings_open.get_untracked()
+                        && !store.command_palette_open.get_untracked();
+                    let same_tab = store.mobile_tab.get_untracked() == tab;
+                    if same_tab && on_hub_root {
+                        store.trigger_haptic(nsh_core::Haptic::Selection);
+                        store.workspace_menu_open.set(false);
+                        store.trigger_mobile_tab_scroll_to_top(tab);
+                        return;
+                    }
+                    if !same_tab {
                         store.trigger_haptic(nsh_core::Haptic::Selection);
                     }
                     batch(|| {
