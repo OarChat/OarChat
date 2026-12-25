@@ -40,7 +40,53 @@
 
 <p><sub><strong>OarChat Desktop (100% Pure Rust via <code>longbridge/nsh</code>)</strong> · Automatically adapts between Alabaster Light and Obsidian Dark.</sub></p>
 
+<table>
+  <tr>
+    <td align="center" width="25%">
+      <img src="docs/screenshots/en/mobile-01-hub-light.png" alt="OarChat Mobile — Open-Source Calm Team Chat (Alabaster Light)" width="220" />
+      <br />
+      <sub><strong>Workspace Hub</strong><br />Alabaster Light</sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="docs/screenshots/en/mobile-02-chat-dark.png" alt="OarChat Mobile — Crisp Channels Built for Code (Obsidian Dark)" width="220" />
+      <br />
+      <sub><strong>Channels &amp; Code</strong><br />Obsidian Dark</sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="docs/screenshots/en/mobile-03-focus-light.png" alt="OarChat Mobile — Guard Focus and Own Your Data (Alabaster Light)" width="220" />
+      <br />
+      <sub><strong>Focus &amp; Zero-Peek</strong><br />Cloud or Self-Host</sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="docs/screenshots/en/mobile-04-search-dark.png" alt="OarChat Mobile — Instant Search That Works Offline (Obsidian Dark)" width="220" />
+      <br />
+      <sub><strong>0ms Offline Search</strong><br />Local SQLite FTS5</sub>
+    </td>
+  </tr>
+</table>
+
+<p><sub><strong>OarChat Mobile (iOS &amp; Android · <code>92%+</code> shared Pure Rust codebase)</strong> · Native Alabaster Light &amp; Obsidian Dark surfaces with <code>>= 14.1:1</code> AAA contrast.</sub></p>
+
 </div>
+
+<details>
+<summary><strong>Preview both Desktop themes side by side (Alabaster Light &amp; Obsidian Dark)</strong></summary>
+<br />
+<div align="center">
+  <table>
+    <tr>
+      <td align="center" width="50%">
+        <img src="docs/screenshots/en/desktop-light.png" alt="OarChat Desktop Showcase in Alabaster Light" width="460" />
+        <br /><sub><strong>Alabaster Light</strong> · Warm ceramic canvas</sub>
+      </td>
+      <td align="center" width="50%">
+        <img src="docs/screenshots/en/desktop-dark.png" alt="OarChat Desktop Showcase in Obsidian Dark" width="460" />
+        <br /><sub><strong>Obsidian Dark</strong> · 14.1:1 AAA text contrast</sub>
+      </td>
+    </tr>
+  </table>
+</div>
+</details>
 
 ---
 
@@ -140,58 +186,6 @@ Unlimited members, unlimited channels, and permanent searchable history on every
 
 - **Honest Trade-Offs**: Choose **OarChat** for flat workspace pricing, uncapped AGPLv3 self-hosting or EU Cloud sovereignty, 6-platform portability, and a fast `~55 MB` native client. Stick with **Slack / Mattermost** if you depend daily on cross-company Slack Connect, closed-source Slack Marketplace apps, or built-in 1,000-person video webinars.
 - **1v1 Guides & Machine-Readable Markdown (`.md`)**: [vs Slack](https://oarchat.com/compare/slack/) ([`.md`](https://oarchat.com/compare/slack.md)) · [vs Teams](https://oarchat.com/compare/microsoft-teams/) ([`.md`](https://oarchat.com/compare/microsoft-teams.md)) · [vs Discord](https://oarchat.com/compare/discord/) ([`.md`](https://oarchat.com/compare/discord.md)) · [vs Mattermost](https://oarchat.com/compare/mattermost/) ([`.md`](https://oarchat.com/compare/mattermost.md)) · [vs Zulip](https://oarchat.com/compare/zulip/) ([`.md`](https://oarchat.com/compare/zulip.md)) · [vs Rocket.Chat](https://oarchat.com/compare/rocketchat/) ([`.md`](https://oarchat.com/compare/rocketchat.md)) · [vs Pumble](https://oarchat.com/compare/pumble/) ([`.md`](https://oarchat.com/compare/pumble.md)) · [vs Campfire](https://oarchat.com/compare/campfire/) ([`.md`](https://oarchat.com/compare/campfire.md)) · [2026 Buyer's Guide](https://oarchat.com/guides/open-source-slack-alternatives-2026/) · [Todoist Comms & Twist Guide](https://oarchat.com/guides/twist-alternatives-2027/) · [Agency Guest Pricing](https://oarchat.com/guides/slack-guest-pricing-for-agencies/) · [Nonprofit Guide](https://oarchat.com/guides/slack-alternatives-for-nonprofits/) · [Security & EU GDPR](https://oarchat.com/security/) · [`llms.txt`](https://oarchat.com/llms.txt) · [`llms-full.txt`](https://oarchat.com/llms-full.txt)
-
----
-
-## Native Mobile & Desktop Showcase
-
-Built from one **100% Pure Rust `longbridge/nsh`** codebase (`92%+` code shared across desktop and mobile), featuring native Alabaster Light and Obsidian Dark themes with `>= 14.1:1` AAA contrast:
-
-<div align="center">
-  <table>
-    <tr>
-      <td align="center" width="25%">
-        <img src="docs/screenshots/en/mobile-01-hub-light.png" alt="OarChat Mobile — Open-Source Calm Team Chat (Alabaster Light)" width="220" />
-        <br />
-        <sub><strong>Workspace Hub</strong><br />Alabaster Light</sub>
-      </td>
-      <td align="center" width="25%">
-        <img src="docs/screenshots/en/mobile-02-chat-dark.png" alt="OarChat Mobile — Crisp Channels Built for Code (Obsidian Dark)" width="220" />
-        <br />
-        <sub><strong>Channels &amp; Code</strong><br />Obsidian Dark</sub>
-      </td>
-      <td align="center" width="25%">
-        <img src="docs/screenshots/en/mobile-03-focus-light.png" alt="OarChat Mobile — Guard Focus and Own Your Data (Alabaster Light)" width="220" />
-        <br />
-        <sub><strong>Focus &amp; Zero-Peek</strong><br />Cloud or Self-Host</sub>
-      </td>
-      <td align="center" width="25%">
-        <img src="docs/screenshots/en/mobile-04-search-dark.png" alt="OarChat Mobile — Instant Search That Works Offline (Obsidian Dark)" width="220" />
-        <br />
-        <sub><strong>0ms Offline Search</strong><br />Local SQLite FTS5</sub>
-      </td>
-    </tr>
-  </table>
-</div>
-
-<details>
-<summary><strong>Preview both Desktop themes side by side (Alabaster Light &amp; Obsidian Dark)</strong></summary>
-<br />
-<div align="center">
-  <table>
-    <tr>
-      <td align="center" width="50%">
-        <img src="docs/screenshots/en/desktop-light.png" alt="OarChat Desktop Showcase in Alabaster Light" width="460" />
-        <br /><sub><strong>Alabaster Light</strong> · Warm ceramic canvas</sub>
-      </td>
-      <td align="center" width="50%">
-        <img src="docs/screenshots/en/desktop-dark.png" alt="OarChat Desktop Showcase in Obsidian Dark" width="460" />
-        <br /><sub><strong>Obsidian Dark</strong> · 14.1:1 AAA text contrast</sub>
-      </td>
-    </tr>
-  </table>
-</div>
-</details>
 
 ---
 
