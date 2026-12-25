@@ -3,10 +3,8 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/brand/oarchat-lockup-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="docs/brand/oarchat-lockup-light.svg" />
-  <img src="docs/brand/oarchat-lockup-light.svg" alt="OarChat — Open-Source Slack Alternative" width="200" />
+  <img src="docs/brand/oarchat-lockup-light.svg" alt="OarChat — Open-Source Slack Alternative" width="220" />
 </picture>
-
-<h1 align="center">OarChat</h1>
 
 <p align="center">
   <strong>Open-source Slack alternative. Flat pricing. Unlimited seats.</strong><br />
