@@ -1,7 +1,7 @@
 import type { APIRoute } from 'astro';
 import { COMPARISONS } from '../data/comparisons';
 import { DOCS_DATA } from '../data/docs';
-import { LATEST_RELEASE_PAGE, LATEST_TAG, RELEASE_ASSETS, UPDATER_PUBLIC_KEY } from '../data/downloads';
+import { LATEST_RELEASE_PAGE, LATEST_TAG, MOBILE_STORE_STATUS, RELEASE_ASSETS, UPDATER_PUBLIC_KEY } from '../data/downloads';
 import {
   BENCHMARK_PAGE,
   GUIDE_ALTERNATIVES_PAGE,
@@ -83,7 +83,7 @@ ${home.metrics.map((m) => `- **${m.value} (${m.label})**: ${m.detail}`).join('\n
 - **macOS (Universal)**: ${RELEASE_ASSETS['macos-universal'].url} (${RELEASE_ASSETS['macos-universal'].size}, Apple Silicon + Intel \`.dmg\`)
 - **Windows (x64 Win32/Direct2D)**: ${RELEASE_ASSETS['windows-x64'].url} (${RELEASE_ASSETS['windows-x64'].size}); **Windows ARM64**: ${RELEASE_ASSETS['windows-arm64'].url}
 - **Linux (x64 GTK 4)**: ${RELEASE_ASSETS['linux-x64'].url} (${RELEASE_ASSETS['linux-x64'].size}); **Linux ARM64**: ${RELEASE_ASSETS['linux-arm64'].url}
-- **Android (Signed APK, API 26+)**: ${RELEASE_ASSETS['android-apk'].url} (${RELEASE_ASSETS['android-apk'].size}; Google Play in review)
+- **Android (Google Play & Signed APK, API 26+)**: ${MOBILE_STORE_STATUS.googlePlayLive && MOBILE_STORE_STATUS.googlePlayUrl ? `Google Play (${MOBILE_STORE_STATUS.googlePlayUrl}) & ` : ''}Signed APK ${RELEASE_ASSETS['android-apk'].url} (${RELEASE_ASSETS['android-apk'].size}${MOBILE_STORE_STATUS.googlePlayLive ? '' : '; Google Play in review'})
 - **iOS & iPadOS (UIKit Native)**: App Store review in progress
 - **Ed25519 Auto-Updater Public Key**: \`${UPDATER_PUBLIC_KEY}\`
 

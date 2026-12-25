@@ -83,7 +83,7 @@ export const GUIDE_PLAYBOOKS: Record<GuidePlaybookSlug, GuidePlaybookData> = {
       {
         tag: 'PURE RUST NATIVE',
         title: '~55 MB idle RAM & 0ms offline SQLite search',
-        body: 'Built in Pure Rust (92%+ shared core) for notarized macOS 14+, Windows 10 1903+/11, Linux GTK 4.14+, Web, and signed Android 8.0+ APK (iOS App Store & Google Play currently in store review) with local offline history.',
+        body: 'Built in Pure Rust (92%+ shared core) for notarized macOS 14+, Windows 10 1903+/11, Linux GTK 4.14+, Web, and Android 8.0+ (Google Play live + signed APK; iOS App Store in review) with local offline history.',
       },
     ],
     tables: [
@@ -242,7 +242,7 @@ curl -fsSL https://oarchat.com/install.sh | sh
       {
         tag: 'CLIENT-READY SPEED',
         title: 'Zero downloads for clients + 55 MB native app for staff',
-        body: 'Clients click a Magic Link and join directly in the browser via the Pure Rust Web Client. Your staff runs ~55 MB native desktop apps (macOS 14+, Win10 1903+/11, Linux GTK 4) and signed Android APK (iOS App Store & Google Play in review).',
+        body: 'Clients click a Magic Link and join directly in the browser via the Pure Rust Web Client. Your staff runs ~55 MB native desktop apps (macOS 14+, Win10 1903+/11, Linux GTK 4) and Android (Google Play live + signed APK; iOS App Store in review).',
       },
     ],
     tables: [
@@ -417,7 +417,7 @@ curl -fsSL https://oarchat.com/install.sh | sh
       {
         tag: 'LIGHTWEIGHT ON OLD HARDWARE',
         title: '~55 MB Pure Rust app runs smoothly on older laptops',
-        body: 'Many NGOs, schools, and community labs run 8 GB laptops where 1.24 GB Slack Electron lags badly. OarChat runs natively at ~55 MB RAM on macOS 14+, Windows 10 1903+/11, Linux GTK 4, Web, and signed Android APK (iOS App Store & Google Play in review).',
+        body: 'Many NGOs, schools, and community labs run 8 GB laptops where 1.24 GB Slack Electron lags badly. OarChat runs natively at ~55 MB RAM on macOS 14+, Windows 10 1903+/11, Linux GTK 4, Web, and Android (Google Play live + signed APK; iOS App Store in review).',
       },
       {
         tag: '60-SECOND SELF-HOSTING',

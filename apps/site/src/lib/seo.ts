@@ -1,4 +1,4 @@
-import { LATEST_VERSION } from '../data/downloads';
+import { LATEST_VERSION, MOBILE_STORE_STATUS } from '../data/downloads';
 import {
   APP_URL,
   GITHUB_URL,
@@ -62,7 +62,25 @@ export function buildCoreGraph(locale: Locale, origin = SITE_URL) {
         width: 512,
         height: 512,
       },
-      sameAs: [GITHUB_URL, 'https://github.com/OarChat', APP_URL],
+      sameAs: [
+        GITHUB_URL,
+        'https://github.com/OarChat',
+        APP_URL,
+        ...(MOBILE_STORE_STATUS.googlePlayLive && MOBILE_STORE_STATUS.googlePlayUrl
+          ? [MOBILE_STORE_STATUS.googlePlayUrl]
+          : []),
+        ...(MOBILE_STORE_STATUS.iosAppStoreLive && MOBILE_STORE_STATUS.iosAppStoreUrl
+          ? [MOBILE_STORE_STATUS.iosAppStoreUrl]
+          : []),
+        'https://www.g2.com/products/oarchat/reviews',
+        'https://www.capterra.com/p/10323664/OarChat/',
+        'https://www.getapp.com/all-software/a/oarchat/',
+        'https://www.softwareadvice.com/product/831209-OarChat/',
+        'https://railway.com/deploy/oarchat',
+        'https://dev.to/oarchat',
+        'https://www.libhunt.com/r/OarChat',
+        'https://www.youtube.com/@OarChat',
+      ],
       knowsAbout: [
         'Slack alternative',
         'Best team communication app',

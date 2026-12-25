@@ -1,6 +1,6 @@
 import type { APIRoute } from 'astro';
 import { HOME_DATA } from '../data/home';
-import { LATEST_TAG } from '../data/downloads';
+import { LATEST_TAG, MOBILE_STORE_STATUS } from '../data/downloads';
 import { PRICING_DATA } from '../data/pricing';
 import { APP_URL, GITHUB_URL, SITE_LAST_MODIFIED, SITE_URL, SUPPORT_EMAIL } from '../lib/site';
 
@@ -49,7 +49,7 @@ Full reproducible benchmarks: ${origin}/benchmarks/team-chat-ram-2026.md
 
 ## Native Clients (${LATEST_TAG}) & Pure Rust Web App
 - **Instant Web Client (Zero Install)**: ${APP_URL}
-- **Native Downloads (macOS .dmg arm64/x64/Universal · Windows x64/ARM64 · Linux x64/ARM64 · Android APK · iOS)**: ${origin}/download/ (Markdown: ${origin}/download.md)
+- **Native Downloads (macOS .dmg arm64/x64/Universal · Windows x64/ARM64 · Linux x64/ARM64 · Android Google Play & Signed APK · iOS in review)**: ${origin}/download/ (Markdown: ${origin}/download.md${MOBILE_STORE_STATUS.googlePlayLive && MOBILE_STORE_STATUS.googlePlayUrl ? ` · Google Play: ${MOBILE_STORE_STATUS.googlePlayUrl}` : ''})
 
 ## Machine & Agent Discovery Endpoints
 - API Catalog (RFC 9727): ${origin}/.well-known/api-catalog

@@ -17,8 +17,8 @@ export const UPDATER_PUBLIC_KEY = 'Bg/waAazy9NHwqmRPPS+1FzWGhjzyh9vie9WnFJdA1Q='
 export const MOBILE_STORE_STATUS = {
   iosAppStoreLive: false,
   iosAppStoreUrl: '',
-  googlePlayLive: false,
-  googlePlayUrl: '',
+  googlePlayLive: true,
+  googlePlayUrl: 'https://play.google.com/store/apps/details?id=com.omachat.omachat_app',
 } as const;
 
 export type AssetKind =
@@ -289,7 +289,7 @@ export const DOWNLOAD_DATA: Record<Locale, DownloadPageContent> = {
     androidNote: 'Offline SQLite cache with UnifiedPush & FCM.',
     androidBtnLabel: 'Download for Android',
     androidBtnSub: '',
-    androidStoreNote: 'Google Play in review · Official signed package ready now',
+    androidStoreNote: 'Google Play live · Official signed APK also available',
     iosTitle: 'iOS & iPadOS',
     iosMeta: 'iOS 15+ · Native UIKit',
     iosNote: 'Native UIKit gestures, APNs push, and offline sync.',
@@ -329,7 +329,7 @@ export const DOWNLOAD_DATA: Record<Locale, DownloadPageContent> = {
         osVersion: 'Android 8.0 Oreo+ (API 26+)',
         nativeBackend: 'Android Views + Rust Core',
         idleRam: '~45 MB',
-        packageFormat: 'Signed .apk (Google Play pending)',
+        packageFormat: 'Google Play / Signed .apk',
       },
       {
         platform: 'iOS & iPadOS',
@@ -366,7 +366,7 @@ export const DOWNLOAD_DATA: Record<Locale, DownloadPageContent> = {
       {
         question: 'When will OarChat be available on the Apple App Store and Google Play?',
         answer:
-          'Both the iOS App Store and Google Play listings are currently in store review. Android users can install the official signed APK right now from this page or GitHub Releases, and App Store links will appear here immediately upon approval.',
+          'OarChat is live on Google Play today (with the official signed APK also available on this page and GitHub Releases). The iOS App Store listing is currently in store review, and the App Store link will appear here immediately upon approval.',
       },
       {
         question: 'Does the official client work offline?',
@@ -443,7 +443,7 @@ export const DOWNLOAD_DATA: Record<Locale, DownloadPageContent> = {
     androidNote: '原生离线 SQLite 缓存，支持实时推送通知。',
     androidBtnLabel: '下载 Android 客户端',
     androidBtnSub: '',
-    androidStoreNote: 'Google Play 审核中 · 官方签名安装包可直接使用',
+    androidStoreNote: 'Google Play 已上线 · 同时提供官方签名安装包',
     iosTitle: 'iOS & iPadOS',
     iosMeta: 'iOS 15+ · 原生 UIKit',
     iosNote: '原生 UIKit 触控手势、锁屏推送与离线队列。',
@@ -483,7 +483,7 @@ export const DOWNLOAD_DATA: Record<Locale, DownloadPageContent> = {
         osVersion: 'Android 8.0+ (API 26+)',
         nativeBackend: 'Android Views + Rust 核心',
         idleRam: '~45 MB',
-        packageFormat: '官方签名 .apk（Google Play 审核中）',
+        packageFormat: 'Google Play / 官方签名 .apk',
       },
       {
         platform: 'iOS & iPadOS',
@@ -520,7 +520,7 @@ export const DOWNLOAD_DATA: Record<Locale, DownloadPageContent> = {
       {
         question: 'Apple App Store 和 Google Play 什么时候上架？',
         answer:
-          'iOS App Store 与 Google Play 商店页面目前均处于官方审核流程中。Android 用户现在即可直接从本页下载官方正式签名 APK 安装使用，商店过审后本页会第一时间同步直达链接。',
+          'Google Play 商店现已正式上线（同时提供官方签名 APK 直接下载）；iOS App Store 仍在官方审核中，过审后本页会第一时间同步直达链接。',
       },
       {
         question: '断网或飞机上也能查看和搜索历史消息吗？',
