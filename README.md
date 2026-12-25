@@ -17,7 +17,7 @@
   <a href="https://oarchat.com"><strong>Website</strong></a> ·
   <a href="https://oarchat.com/pricing/"><strong>Pricing</strong></a> ·
   <a href="https://oarchat.com/download/"><strong>Download</strong></a> ·
-  <a href="https://demo.oarchat.com"><strong>Live Sandbox</strong></a> ·
+  <a href="https://app.oarchat.com"><strong>Web App</strong></a> ·
   <a href="https://oarchat.com/docs/"><strong>Self-Host Docs</strong></a> ·
   <a href="https://oarchat.com/tools/slack-cost-calculator/"><strong>Slack Calculator</strong></a>
 </p>
