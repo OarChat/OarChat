@@ -50,6 +50,10 @@ package-macos-dmg: nsh-version-check
 	if [ -n "$${SIGN:-}" ] && [ "$$sign_id" != "-" ]; then \
 		set -- "$$@" --sign "$$sign_id"; \
 		if [ "$${NOTARIZE:-0}" = "1" ]; then set -- "$$@" --notarize; fi; \
+	elif [ "$${NOTARIZE:-0}" = "1" ]; then \
+		set -- "$$@" --notarize; \
+	else \
+		set -- "$$@" --allow-unsigned; \
 	fi; \
 	bash scripts/package_macos_dmg.sh "$$@"; \
 	echo "Built macOS DMG: $$out_dir/OarChat-$$ver-macos-$$arch.dmg"

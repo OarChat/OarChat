@@ -77,6 +77,110 @@ fn dedup_channel_ids(raw: &[Uuid]) -> ApiResult<Vec<Uuid>> {
     Ok(out)
 }
 
+async fn effective_guest_capabilities_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+    snap: &crate::dynamic_config::RuntimeSnapshot,
+) -> ApiResult<ee::EffectiveWorkspaceCapabilities> {
+    if snap.plans.is_self_hosted_unrestricted(snap.billing.enabled) {
+        return Ok(ee::EffectiveWorkspaceCapabilities::unrestricted_self_hosted());
+    }
+    let q_row: Option<(String, String, Option<serde_json::Value>)> = sqlx::query_as(
+        "SELECT plan_tier, lifecycle_status, entitlements_override
+         FROM workspace_quotas
+         WHERE workspace_id = $1",
+    )
+    .bind(workspace_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let (raw_tier, lifecycle, ent_json) =
+        q_row.unwrap_or_else(|| ("free".into(), "active".into(), None));
+    let eff_tier = match lifecycle.as_str() {
+        "trialing" => "team",
+        "sponsored" if crate::billing::plan_tier_rank(&raw_tier) < 1 => "team",
+        _ => raw_tier.as_str(),
+    };
+    let ent = crate::billing::entitlements_for_plan(eff_tier, ent_json.as_ref());
+    if snap.billing.enabled {
+        return Ok(ee::EffectiveWorkspaceCapabilities {
+            single_channel_guests: ent.single_channel_guests,
+            multi_channel_guests: ent.multi_channel_guests,
+            guest_hide_branding: ent.multi_channel_guests,
+            official_integrations: ent.managed_integrations,
+            sso_scim: ent.sso_oidc_saml,
+            white_label_login: false,
+        });
+    }
+    let raw_blob = std::env::var("OARCHAT_LICENSE_FILE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("OARCHAT_LICENSE_KEY")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+    let raw_blob = match raw_blob {
+        Some(b) => Some(b),
+        None => {
+            sqlx::query_scalar::<_, String>(
+                "SELECT license_blob FROM instance_license_state WHERE id = 1",
+            )
+            .fetch_optional(&mut **tx)
+            .await?
+        }
+    };
+    let mut lic_single = false;
+    let mut lic_multi = false;
+    let mut lic_integrations = false;
+    let mut lic_sso = false;
+    let mut lic_wl = false;
+    if let Some(raw) = raw_blob.filter(|s| !s.trim().is_empty()) {
+        let norm = oarchat_license::normalize_license_blob(&raw);
+        let expected_inst = (!snap.push.relay_instance_id.trim().is_empty())
+            .then_some(snap.push.relay_instance_id.trim());
+        let pk = ee::resolve_verifying_public_key(None);
+        if let Ok(verified) = oarchat_license::verify_offline(&norm, &pk, expected_inst, Utc::now())
+        {
+            let revoked: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM revoked_license_jtis WHERE jti = $1)",
+            )
+            .bind(verified.payload.jti)
+            .fetch_one(&mut **tx)
+            .await?;
+            if !revoked {
+                lic_single = verified.capabilities.magic_link_single_channel;
+                lic_multi = verified.capabilities.magic_link_multi_channel;
+                lic_integrations = verified.capabilities.ee_integrations;
+                lic_sso = verified.capabilities.sso_scim;
+                lic_wl = verified.capabilities.white_label_login;
+            }
+        }
+    }
+    Ok(ee::EffectiveWorkspaceCapabilities {
+        single_channel_guests: ent.single_channel_guests || lic_single,
+        multi_channel_guests: ent.multi_channel_guests || lic_multi,
+        guest_hide_branding: ent.multi_channel_guests || lic_multi,
+        official_integrations: ent.managed_integrations || lic_integrations,
+        sso_scim: ent.sso_oidc_saml || lic_sso,
+        white_label_login: lic_wl,
+    })
+}
+
+async fn publish_guest_realtime_event(st: &AppState, event: serde_json::Value) {
+    if let Some(mut redis) = st.redis.clone() {
+        if let Err(error) = crate::realtime::publish(&mut redis, &event).await {
+            tracing::warn!(?error, "redis publish failed in guests; delivering locally");
+            let _ = st.hub.send(event);
+        }
+    } else {
+        let _ = st.hub.send(event);
+    }
+}
+
 async fn require_workspace_admin(
     pool: &PgPool,
     workspace_id: Uuid,
@@ -373,6 +477,7 @@ pub async fn create_or_invite_guest(
             .await?;
 
     let mut active_existing_guest_uid: Option<Uuid> = None;
+    let mut removed_channels_for_active_guest: Vec<Uuid> = Vec::new();
     if let Some((uid, user_deact_hint)) = existing_user_hint {
         // 2. Lock `memberships` BEFORE `users`.
         let existing_role: Option<(String, Option<DateTime<Utc>>)> = sqlx::query_as(
@@ -414,20 +519,28 @@ pub async fn create_or_invite_guest(
                     .execute(&mut *tx)
                     .await?;
                 }
-                sqlx::query(
+                removed_channels_for_active_guest = sqlx::query_scalar(
                     "DELETE FROM channel_members cm
                      USING channels c
                      WHERE cm.channel_id = c.id
                        AND c.workspace_id = $1
                        AND c.kind IN ('public', 'private')
                        AND cm.user_id = $2
-                       AND NOT (cm.channel_id = ANY($3))",
+                       AND NOT (cm.channel_id = ANY($3))
+                     RETURNING cm.channel_id",
                 )
                 .bind(workspace_id)
                 .bind(uid)
                 .bind(&channel_ids)
-                .execute(&mut *tx)
+                .fetch_all(&mut *tx)
                 .await?;
+                if !removed_channels_for_active_guest.is_empty() {
+                    sqlx::query("DELETE FROM drafts WHERE user_id = $1 AND channel_id = ANY($2)")
+                        .bind(uid)
+                        .bind(&removed_channels_for_active_guest)
+                        .execute(&mut *tx)
+                        .await?;
+                }
                 active_existing_guest_uid = Some(uid);
             }
         }
@@ -508,6 +621,22 @@ pub async fn create_or_invite_guest(
     .await?;
 
     tx.commit().await?;
+    // Security (F-7dbc75f5a9): Immediately broadcast `channel.revoked` events for any channels
+    // removed when re-inviting an active guest so live WebSocket clients drop stale access.
+    if let Some(uid) = active_existing_guest_uid {
+        for cid in removed_channels_for_active_guest {
+            publish_guest_realtime_event(
+                st,
+                serde_json::json!({
+                    "type": "channel.revoked",
+                    "channel_id": cid,
+                    "user_id": uid,
+                    "target_user_id": uid,
+                }),
+            )
+            .await;
+        }
+    }
     let (guest, granted_channels) = if let Some(uid) = active_existing_guest_uid {
         (
             load_guest_dto(&st.db, workspace_id, uid).await?,
@@ -690,6 +819,27 @@ pub async fn update_guest_channels(
     .execute(&mut *tx)
     .await?;
 
+    // Security (X-14e35be84e & X-1f659e8d71): Revoke all unconsumed magic links for this guest
+    // (keyed by user_id or lower(email)) so stale links cannot restore revoked channels.
+    let guest_email: Option<String> =
+        sqlx::query_scalar("SELECT lower(email) FROM users WHERE id = $1")
+            .bind(guest_user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    sqlx::query(
+        "UPDATE guest_magic_links
+         SET revoked_at = now()
+         WHERE workspace_id = $1
+           AND consumed_at IS NULL
+           AND revoked_at IS NULL
+           AND (user_id = $2 OR ($3::text IS NOT NULL AND lower(email) = $3))",
+    )
+    .bind(workspace_id)
+    .bind(guest_user_id)
+    .bind(guest_email.as_deref())
+    .execute(&mut *tx)
+    .await?;
+
     tx.commit().await?;
     let dto = load_guest_dto(&st.db, workspace_id, guest_user_id).await?;
     Ok((dto, added, removed))
@@ -806,6 +956,12 @@ pub async fn revoke_guest(
         .bind(guest_user_id)
         .fetch_one(&mut *tx)
         .await?;
+        sqlx::query(
+            "UPDATE email_tokens SET used_at = now() WHERE user_id = $1 AND used_at IS NULL",
+        )
+        .bind(guest_user_id)
+        .execute(&mut *tx)
+        .await?;
         crate::auth::revoke_all_user_sessions_in_tx(&mut tx, guest_user_id).await?;
         Some(tv)
     };
@@ -906,7 +1062,7 @@ pub async fn redeem_magic_link(
     // 3. Lock `guest_magic_links` SECOND and re-verify state under lock.
     let row = sqlx::query(
         "SELECT gml.id, gml.workspace_id, gml.user_id, gml.email, gml.display_name,
-                gml.guest_kind, gml.channel_ids, gml.created_at, gml.expires_at,
+                gml.guest_kind, gml.channel_ids, gml.created_by, gml.created_at, gml.expires_at,
                 gml.consumed_at, gml.revoked_at
          FROM guest_magic_links gml
          WHERE gml.token_hash = $1 AND gml.workspace_id = $2
@@ -920,6 +1076,7 @@ pub async fn redeem_magic_link(
 
     let link_id: Uuid = row.get("id");
     let workspace_id: Uuid = row.get("workspace_id");
+    let link_created_by: Option<Uuid> = row.get("created_by");
     let link_created_at: DateTime<Utc> = row.get("created_at");
     let expires_at: DateTime<Utc> = row.get("expires_at");
     if row.get::<Option<DateTime<Utc>>, _>("revoked_at").is_some() {
@@ -947,6 +1104,47 @@ pub async fn redeem_magic_link(
     let ch_ids: Vec<Uuid> = row.get("channel_ids");
     let snap = st.runtime.load();
     crate::billing::ensure_workspace_writable_in_tx(&mut tx, workspace_id).await?;
+    // Security (F-277525629f): Recheck live guest plan capabilities inside the workspace lock.
+    let caps = effective_guest_capabilities_in_tx(&mut tx, workspace_id, &snap).await?;
+    if !caps.single_channel_guests {
+        return Err(ApiError::forbidden(
+            "guest_plan_required",
+            "外部访客免密登录需要 Cloud Team / Self-Hosted Pro 或更高方案",
+        ));
+    }
+    if (guest_kind == "multi_channel" || ch_ids.len() > 1) && !caps.multi_channel_guests {
+        return Err(ApiError::forbidden(
+            "multi_channel_guest_requires_business",
+            "多频道外部访客需要 Cloud Business 或 Self-Hosted Business 方案",
+        ));
+    }
+    // Security (X-2af15c5865): When issued by an admin/owner, require the issuer to STILL be an
+    // active owner or admin in this workspace (reject links issued by removed/demoted admins).
+    if let Some(issuer_id) = link_created_by {
+        let issuer_ok: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1
+                 FROM memberships m
+                 JOIN users u ON u.id = m.user_id
+                 WHERE m.workspace_id = $1
+                   AND m.user_id = $2
+                   AND m.role IN ('owner', 'admin')
+                   AND m.deactivated_at IS NULL
+                   AND u.deactivated_at IS NULL
+                   AND u.platform_deactivated_at IS NULL
+             )",
+        )
+        .bind(workspace_id)
+        .bind(issuer_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !issuer_ok {
+            return Err(ApiError::gone(
+                "magic_link_revoked",
+                "签发该免密登录链接的管理员权限已变更，链接已失效",
+            ));
+        }
+    }
     let mut effective_plans = snap.plans.clone();
     effective_plans.self_hosted_unrestricted =
         snap.plans.is_self_hosted_unrestricted(snap.billing.enabled);
@@ -991,8 +1189,35 @@ pub async fn redeem_magic_link(
             .bind(uid)
             .fetch_optional(&mut *tx)
             .await?;
+            // Security (X-52b6d6204c & X-ba3f3ff5a9): Check `workspace_member_removals` so
+            // pre-removal or self-service magic links cannot recreate a removed membership.
+            let removed_at: Option<DateTime<Utc>> = sqlx::query_scalar(
+                "SELECT removed_at FROM workspace_member_removals
+                 WHERE workspace_id = $1 AND user_id = $2
+                 FOR UPDATE",
+            )
+            .bind(workspace_id)
+            .bind(uid)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(removed_at) = removed_at
+                && (link_created_by.is_none() || link_created_at <= removed_at)
+            {
+                return Err(ApiError::forbidden(
+                    "guest_access_revoked",
+                    "该成员已被移出此工作区，原有免密登录链接已失效",
+                ));
+            }
             let needs_new_seat = match existing_mem {
-                None => true,
+                None => {
+                    if link_created_by.is_none() {
+                        return Err(ApiError::forbidden(
+                            "guest_access_revoked",
+                            "该外部访客访问权限已被撤回",
+                        ));
+                    }
+                    true
+                }
                 Some((ref role, deact)) => {
                     if deact.is_none() && role != "guest" {
                         return Err(ApiError::conflict(
@@ -1001,7 +1226,9 @@ pub async fn redeem_magic_link(
                         ));
                     }
                     if let Some(deact_at) = deact
-                        && (role != "guest" || deact_at >= link_created_at)
+                        && (role != "guest"
+                            || link_created_by.is_none()
+                            || deact_at >= link_created_at)
                     {
                         return Err(ApiError::forbidden(
                             "guest_access_revoked",
@@ -1029,17 +1256,53 @@ pub async fn redeem_magic_link(
             .bind(workspace_id)
             .fetch_one(&mut *tx)
             .await?;
-            sqlx::query(
-                "INSERT INTO memberships (workspace_id, user_id, role, guest_kind, deactivated_at)
-                 VALUES ($1, $2, 'guest', $3, NULL)
-                 ON CONFLICT (workspace_id, user_id)
-                 DO UPDATE SET role = 'guest', guest_kind = EXCLUDED.guest_kind, deactivated_at = NULL",
-            )
-            .bind(workspace_id)
-            .bind(uid)
-            .bind(&guest_kind)
-            .execute(&mut *tx)
-            .await?;
+            // Security (X-14e35be84e & X-1f659e8d71): Self-service login links (`created_by IS NULL`)
+            // must NEVER mutate `guest_kind` or re-grant revoked channels; verify all link channels
+            // are still currently authorized before accepting the link.
+            if link_created_by.is_none() {
+                let current_channels: Vec<Uuid> = sqlx::query_scalar(
+                    "SELECT cm.channel_id
+                     FROM channel_members cm
+                     JOIN channels c ON c.id = cm.channel_id
+                     WHERE c.workspace_id = $1 AND c.kind IN ('public', 'private') AND cm.user_id = $2",
+                )
+                .bind(workspace_id)
+                .bind(uid)
+                .fetch_all(&mut *tx)
+                .await?;
+                let cur_set: HashSet<Uuid> = current_channels.into_iter().collect();
+                if cur_set.is_empty()
+                    || ch_ids.is_empty()
+                    || !ch_ids.iter().all(|cid| cur_set.contains(cid))
+                {
+                    return Err(ApiError::gone(
+                        "magic_link_revoked",
+                        "该访客的频道访问权限已变更，请重新申请免密登录链接",
+                    ));
+                }
+            } else {
+                sqlx::query(
+                    "INSERT INTO memberships (workspace_id, user_id, role, guest_kind, deactivated_at)
+                     VALUES ($1, $2, 'guest', $3, NULL)
+                     ON CONFLICT (workspace_id, user_id)
+                     DO UPDATE SET role = 'guest', guest_kind = EXCLUDED.guest_kind, deactivated_at = NULL",
+                )
+                .bind(workspace_id)
+                .bind(uid)
+                .bind(&guest_kind)
+                .execute(&mut *tx)
+                .await?;
+                if removed_at.is_some() {
+                    sqlx::query(
+                        "DELETE FROM workspace_member_removals
+                         WHERE workspace_id = $1 AND user_id = $2",
+                    )
+                    .bind(workspace_id)
+                    .bind(uid)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            }
 
             // 5. Lock `users` LAST and verify email + platform/global deactivation + SSO/recovery lock status (any Err rolls back tx).
             let locked_user: Option<RedeemUserRow> = sqlx::query_as(
@@ -1112,6 +1375,12 @@ pub async fn redeem_magic_link(
             (uid, dname, tv, av, t, pv, has_other_ws)
         }
         None => {
+            if link_created_by.is_none() {
+                return Err(ApiError::forbidden(
+                    "guest_access_revoked",
+                    "该外部访客访问权限已被撤回",
+                ));
+            }
             crate::db::enforce_workspace_seat_quota_in_tx(&mut tx, workspace_id, &effective_plans)
                 .await?;
             let uid = Uuid::new_v4();
@@ -1176,40 +1445,40 @@ pub async fn redeem_magic_link(
             .await?;
     }
 
-    // Sync guest channel memberships strictly for `public`/`private` channels in the link
-    // (preserving any existing `direct` DM channels). Insert BEFORE deleting so the
-    // statement-level insert trigger locks `notebook_notes` prior to any `oarchat_nb_sync_seq`
-    // advisory lock taken by the delete trigger.
-    if !ch_ids.is_empty() {
+    // Sync guest channel memberships ONLY for admin-issued links (`created_by IS NOT NULL`);
+    // self-service login links never modify channel grants (already revalidated above).
+    if link_created_by.is_some() {
+        if !ch_ids.is_empty() {
+            sqlx::query(
+                "INSERT INTO channel_members (channel_id, user_id)
+                 SELECT c.id, $2
+                 FROM channels c
+                 JOIN (SELECT DISTINCT cid FROM unnest($1::uuid[]) AS cid) req ON req.cid = c.id
+                 WHERE c.workspace_id = $3 AND c.kind IN ('public', 'private')
+                 ORDER BY c.id ASC
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(&ch_ids)
+            .bind(user_id)
+            .bind(workspace_id)
+            .execute(&mut *tx)
+            .await?;
+        }
         sqlx::query(
-            "INSERT INTO channel_members (channel_id, user_id)
-             SELECT c.id, $2
-             FROM channels c
-             JOIN (SELECT DISTINCT cid FROM unnest($1::uuid[]) AS cid) req ON req.cid = c.id
-             WHERE c.workspace_id = $3 AND c.kind IN ('public', 'private')
-             ORDER BY c.id ASC
-             ON CONFLICT DO NOTHING",
+            "DELETE FROM channel_members cm
+             USING channels c
+             WHERE cm.channel_id = c.id
+               AND c.workspace_id = $1
+               AND c.kind IN ('public', 'private')
+               AND cm.user_id = $2
+               AND NOT (cm.channel_id = ANY($3))",
         )
-        .bind(&ch_ids)
-        .bind(user_id)
         .bind(workspace_id)
+        .bind(user_id)
+        .bind(&ch_ids)
         .execute(&mut *tx)
         .await?;
     }
-    sqlx::query(
-        "DELETE FROM channel_members cm
-         USING channels c
-         WHERE cm.channel_id = c.id
-           AND c.workspace_id = $1
-           AND c.kind IN ('public', 'private')
-           AND cm.user_id = $2
-           AND NOT (cm.channel_id = ANY($3))",
-    )
-    .bind(workspace_id)
-    .bind(user_id)
-    .bind(&ch_ids)
-    .execute(&mut *tx)
-    .await?;
 
     let user = UserDto {
         id: user_id,
@@ -1236,7 +1505,12 @@ pub async fn redeem_magic_link(
 }
 
 /// Allows an existing external guest to request a fresh 15-minute Magic Link.
-/// Rejects invalid emails, non-guest emails, or disabled plans with actionable errors.
+/// Security (F-21e8e4e940, X-dedf16fe57, F-277525629f):
+/// - Returns uniform accepted (`Ok(false)`) without revealing guest existence, workspace state, or
+///   plan capabilities to unauthenticated callers.
+/// - Re-verifies membership, global deactivation, removal tombstones, authorized channels, and live
+///   guest capabilities (`single_channel_guests` / `multi_channel_guests`) AFTER acquiring the
+///   workspace `FOR UPDATE` lock.
 pub async fn request_guest_magic_link(
     st: &AppState,
     req: &RequestMagicLinkRequest,
@@ -1249,9 +1523,8 @@ pub async fn request_guest_magic_link(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let row = sqlx::query(
-        "SELECT m.workspace_id, m.user_id, COALESCE(m.guest_kind, 'single_channel') AS guest_kind,
-                u.display_name, w.name AS workspace_name
+    let pre_row = sqlx::query(
+        "SELECT m.workspace_id, m.user_id
          FROM memberships m
          JOIN users u ON u.id = m.user_id
          JOIN workspaces w ON w.id = m.workspace_id
@@ -1270,41 +1543,74 @@ pub async fn request_guest_magic_link(
     .fetch_optional(&st.db)
     .await?;
 
-    let Some(row) = row else {
-        return Err(ApiError::bad_request(
-            "magic_link_guest_not_found",
-            "未找到该邮箱对应的有效外部访客邀请，请联系工作区管理员",
-        ));
+    let Some(pre_row) = pre_row else {
+        return Ok(false);
     };
-    let workspace_id: Uuid = row.get("workspace_id");
-    let user_id: Uuid = row.get("user_id");
-    let guest_kind: String = row.get("guest_kind");
-    let display_name: String = row.get("display_name");
-    let ws_name: String = row.get("workspace_name");
-
+    let workspace_id: Uuid = pre_row.get("workspace_id");
+    let user_id: Uuid = pre_row.get("user_id");
     let snap = st.runtime.load();
-    let caps =
-        ee::effective_workspace_capabilities_for_snap(&st.db, workspace_id, &snap, None).await?;
-    if !caps.single_channel_guests {
-        return Err(ApiError::forbidden(
-            "guest_plan_required",
-            "外部访客免密登录需要 Cloud Team / Self-Hosted Pro 或更高方案",
-        ));
-    }
 
     let mut tx = st.db.begin().await?;
-    // Strict global lock order: `workspaces -> guest_magic_links`.
-    let ws_susp: Option<Option<DateTime<Utc>>> =
-        sqlx::query_scalar("SELECT suspended_at FROM workspaces WHERE id = $1 FOR UPDATE")
-            .bind(workspace_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-    match ws_susp {
-        None => return Err(ApiError::NotFound),
-        Some(Some(_)) => return Err(ApiError::Forbidden),
-        Some(None) => {}
+    // Strict global lock order: `workspaces -> guest_magic_links / memberships -> users`.
+    let ws_row = sqlx::query("SELECT name, suspended_at FROM workspaces WHERE id = $1 FOR UPDATE")
+        .bind(workspace_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let Some(ws_row) = ws_row else {
+        return Ok(false);
+    };
+    if ws_row
+        .get::<Option<DateTime<Utc>>, _>("suspended_at")
+        .is_some()
+    {
+        return Ok(false);
     }
-    crate::billing::ensure_workspace_writable_in_tx(&mut tx, workspace_id).await?;
+    let ws_name: String = ws_row.get("name");
+    if crate::billing::ensure_workspace_writable_in_tx(&mut tx, workspace_id)
+        .await
+        .is_err()
+    {
+        return Ok(false);
+    }
+
+    // Security (X-dedf16fe57): Re-select membership and user AFTER acquiring the workspace lock
+    // and require active guest membership + active global user + no removal tombstone.
+    let locked_guest = sqlx::query(
+        "SELECT COALESCE(m.guest_kind, 'single_channel') AS guest_kind, u.display_name
+         FROM memberships m
+         JOIN users u ON u.id = m.user_id
+         WHERE m.workspace_id = $1
+           AND m.user_id = $2
+           AND m.role = 'guest'
+           AND m.deactivated_at IS NULL
+           AND u.deactivated_at IS NULL
+           AND u.platform_deactivated_at IS NULL
+           AND lower(u.email) = $3
+         FOR SHARE OF m",
+    )
+    .bind(workspace_id)
+    .bind(user_id)
+    .bind(&email)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(locked_guest) = locked_guest else {
+        return Ok(false);
+    };
+    let removed_tombstone: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM workspace_member_removals
+             WHERE workspace_id = $1 AND user_id = $2
+         )",
+    )
+    .bind(workspace_id)
+    .bind(user_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if removed_tombstone {
+        return Ok(false);
+    }
+    let guest_kind: String = locked_guest.get("guest_kind");
+    let display_name: String = locked_guest.get("display_name");
 
     let ch_rows = sqlx::query(
         "SELECT c.id, c.name FROM channel_members cm JOIN channels c ON c.id = cm.channel_id
@@ -1316,13 +1622,19 @@ pub async fn request_guest_magic_link(
     .fetch_all(&mut *tx)
     .await?;
     if ch_rows.is_empty() {
-        return Err(ApiError::bad_request(
-            "magic_link_guest_not_found",
-            "该访客账号暂无授权访问频道，请联系工作区管理员",
-        ));
+        return Ok(false);
     }
     let ch_ids: Vec<Uuid> = ch_rows.iter().map(|r| r.get("id")).collect();
     let ch_names: Vec<String> = ch_rows.iter().map(|r| r.get("name")).collect();
+
+    // Security (F-277525629f): Recheck live guest capabilities under the workspace lock,
+    // including `multi_channel_guests` for multi-channel guests.
+    let caps = effective_guest_capabilities_in_tx(&mut tx, workspace_id, &snap).await?;
+    if !caps.single_channel_guests
+        || ((guest_kind == "multi_channel" || ch_ids.len() > 1) && !caps.multi_channel_guests)
+    {
+        return Ok(false);
+    }
 
     // Supersede any previously unconsumed magic links for this guest in this workspace
     // before issuing a fresh link.

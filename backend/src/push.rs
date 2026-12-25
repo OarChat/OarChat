@@ -13,7 +13,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Datelike, Duration, Timelike, Utc};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use ring::rand::SystemRandom;
-use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, Ed25519KeyPair, KeyPair};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -43,9 +43,371 @@ const APNS_JWT_TTL_SECS: u64 = 45 * 60;
 const APNS_EXPIRATION_SECS: i64 = 24 * 60 * 60;
 const MAX_DEVICES_PER_USER: i64 = 20;
 const PUSH_BATCH_SIZE: usize = 32;
+const PUSH_MAX_CONCURRENCY: usize = if cfg!(test) { 2 } else { 8 };
+const PUSH_USER_ENDPOINT_TIMEOUT: StdDuration = StdDuration::from_secs(4);
+const PUSH_SLOW_ENDPOINT_THRESHOLD: StdDuration = StdDuration::from_millis(1500);
+const PUSH_TIMEOUT_CIRCUIT_THRESHOLD: u32 = 3;
+const PUSH_TIMEOUT_CIRCUIT_COOLDOWN: StdDuration = StdDuration::from_secs(300);
+const PUSH_TIMEOUT_BREAKER_MAX_ENTRIES: usize = 4096;
 const PUSH_MAX_ATTEMPTS: i32 = 5;
 const PUSH_STALE_HOURS: i64 = 24;
 const PUSH_CLEANUP_RETENTION_DAYS: i64 = 7;
+
+static PUSH_TIMEOUT_BREAKER: std::sync::LazyLock<Mutex<HashMap<String, (u32, Instant)>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+static PUSH_RELAY_REGISTER_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+static PUSH_NO_LOOPBACK_HTTP: std::sync::LazyLock<reqwest::Client> =
+    std::sync::LazyLock::new(|| {
+        reqwest::Client::builder()
+            .connect_timeout(PUSH_USER_ENDPOINT_TIMEOUT)
+            .timeout(StdDuration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .dns_resolver(Arc::new(crate::net_guard::SsrfSafeDnsResolver::new(false)))
+            .build()
+            .expect("build no-loopback push HTTP client")
+    });
+
+fn push_endpoint_http_client(http: &reqwest::Client, allow_loopback: bool) -> &reqwest::Client {
+    if allow_loopback {
+        http
+    } else {
+        &PUSH_NO_LOOPBACK_HTTP
+    }
+}
+
+fn cache_auto_registered_relay_secret_in_runtime(
+    rt: &RtSwap,
+    reg_push_ver: i64,
+    expected_base: &str,
+    expected_initial_instance_id: &str,
+    eff_inst_id: &str,
+    tok: &str,
+    upgraded_ed_pkcs8: Option<&str>,
+) {
+    let tok_trimmed = tok.trim();
+    if tok_trimmed.is_empty() {
+        return;
+    }
+    let exp_base = expected_base.trim().trim_end_matches('/');
+    let exp_init_inst = expected_initial_instance_id.trim();
+    let eff_inst = eff_inst_id.trim();
+    let ed_key_opt = upgraded_ed_pkcs8.map(str::trim).filter(|s| !s.is_empty());
+
+    rt.rcu(|cur| {
+        let mut next = (**cur).clone();
+        let cur_ver = next.domain_versions.get("push").copied().unwrap_or(0);
+        let cur_base = next.push.relay_url.trim().trim_end_matches('/');
+        let cur_inst = next.push.relay_instance_id.trim();
+        let ver_ok = cur_ver == reg_push_ver;
+        let base_ok = cur_base.eq_ignore_ascii_case(exp_base);
+        let init_inst_ok = exp_init_inst.is_empty() || cur_inst == exp_init_inst;
+        let secret_empty = next
+            .push_relay_auth_secret
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty();
+        if ver_ok && base_ok && init_inst_ok && secret_empty {
+            let can_apply_ed = ed_key_opt.is_some()
+                && eff_inst.starts_with(PUSH_RELAY_PUBKEY_INSTANCE_ID_PREFIX)
+                && !cur_inst.starts_with(PUSH_RELAY_PUBKEY_INSTANCE_ID_PREFIX)
+                && next
+                    .push_relay_ed25519_pkcs8
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty();
+            if can_apply_ed {
+                next.push.relay_instance_id = eff_inst.to_string();
+                next.push_relay_ed25519_pkcs8 = ed_key_opt.map(str::to_string);
+            }
+            if eff_inst.is_empty() || next.push.relay_instance_id.trim() == eff_inst {
+                next.push_relay_auth_secret = Some(tok_trimmed.to_string());
+            }
+        }
+        next
+    });
+}
+
+const DEFAULT_PINNED_PUSH_RELAY_URL: &str = "https://push.oarchat.com";
+
+fn normalized_url_origin_and_path(raw: &str) -> Option<(String, String, Option<u16>, String)> {
+    let parsed = reqwest::Url::parse(raw.trim()).ok()?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host = parsed
+        .host_str()?
+        .trim_matches(['[', ']'])
+        .to_ascii_lowercase();
+    let path = parsed.path().trim_end_matches('/').to_string();
+    Some((
+        parsed.scheme().to_ascii_lowercase(),
+        host,
+        parsed.port_or_known_default(),
+        path,
+    ))
+}
+
+/// Returns the env-configured `PUSH_RELAY_ENROLLMENT_SECRET` ONLY when `relay_url` strictly
+/// matches the env-pinned `PUSH_RELAY_URL` (or the default official relay origin), preventing
+/// dynamic `push.relay_url` changes from exfiltrating the deployment enrollment secret.
+fn pinned_push_relay_enrollment_secret_with_env(
+    relay_url: &str,
+    env_relay_url: Option<&str>,
+    env_enrollment_secret: Option<&str>,
+) -> Option<String> {
+    let secret = env_enrollment_secret
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let pinned_url = env_relay_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_PINNED_PUSH_RELAY_URL);
+    let actual_key = normalized_url_origin_and_path(relay_url)?;
+    let pinned_key = normalized_url_origin_and_path(pinned_url)?;
+    if actual_key == pinned_key {
+        Some(secret.to_string())
+    } else {
+        tracing::warn!(
+            relay_url = %relay_url.trim(),
+            pinned_url = %pinned_url,
+            "refusing to send PUSH_RELAY_ENROLLMENT_SECRET to non-pinned push relay URL"
+        );
+        None
+    }
+}
+
+fn pinned_push_relay_enrollment_secret(relay_url: &str) -> Option<String> {
+    let env_url = std::env::var("PUSH_RELAY_URL").ok();
+    let env_secret = std::env::var("PUSH_RELAY_ENROLLMENT_SECRET").ok();
+    pinned_push_relay_enrollment_secret_with_env(
+        relay_url,
+        env_url.as_deref(),
+        env_secret.as_deref(),
+    )
+}
+
+struct PreparedOfficialRelay {
+    parsed_push_url: reqwest::Url,
+    eff_inst_id: String,
+    bearer_secret: Option<String>,
+    license_key: Option<String>,
+}
+
+struct RelayQuotaNotice {
+    ym: String,
+    instance_id: String,
+    used: i64,
+    limit: i64,
+    reset_at: Option<UtcDt>,
+}
+
+const PUSH_RELAY_PUBKEY_INSTANCE_ID_PREFIX: &str = "inst_ed25519_";
+const PUSH_RELAY_PUBKEY_ID_HASH_DOMAIN: &str = "oarchat-push-relay-instance-v1:";
+const PUSH_RELAY_REGISTRATION_SIGNING_DOMAIN: &str = "oarchat-relay-register-v1";
+
+/// Derives the self-certifying `inst_ed25519_<32-hex>` instance ID matching `oarchat-push-relay`.
+pub fn derive_push_relay_pubkey_instance_id(public_key: &[u8; 32]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(PUSH_RELAY_PUBKEY_ID_HASH_DOMAIN.as_bytes());
+    hasher.update(public_key);
+    let digest = hasher.finalize();
+    format!(
+        "{PUSH_RELAY_PUBKEY_INSTANCE_ID_PREFIX}{}",
+        hex::encode(&digest[..16])
+    )
+}
+
+/// Generates an Ed25519 PKCS#8 keypair for self-hosted Push Relay PoP registration, returning
+/// `(pkcs8_b64url, inst_ed25519_<sha256(pk)>)`.
+pub fn generate_push_relay_ed25519_keypair() -> Result<(String, String), String> {
+    let rng = SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng)
+        .map_err(|_| "failed to generate push relay Ed25519 keypair".to_string())?;
+    let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
+        .map_err(|e| format!("failed to parse generated push relay Ed25519 keypair: {e}"))?;
+    let pk_arr: [u8; 32] = kp
+        .public_key()
+        .as_ref()
+        .try_into()
+        .map_err(|_| "unexpected Ed25519 public key length".to_string())?;
+    Ok((
+        URL_SAFE_NO_PAD.encode(pkcs8.as_ref()),
+        derive_push_relay_pubkey_instance_id(&pk_arr),
+    ))
+}
+
+/// Signs an Ed25519 proof-of-possession payload for `POST /v1/relay/register`, returning
+/// `(instance_id, public_key_b64url, nonce, signature_b64url)`.
+pub fn build_push_relay_ed25519_registration_proof(
+    pkcs8_b64: &str,
+    now_ts: i64,
+) -> Result<(String, String, String, String), String> {
+    let trimmed = pkcs8_b64.trim();
+    let raw = URL_SAFE_NO_PAD
+        .decode(trimmed.as_bytes())
+        .or_else(|_| base64::engine::general_purpose::STANDARD.decode(trimmed.as_bytes()))
+        .map_err(|e| format!("invalid push relay Ed25519 key encoding: {e}"))?;
+    let kp = Ed25519KeyPair::from_pkcs8_maybe_unchecked(&raw)
+        .map_err(|e| format!("invalid push relay Ed25519 PKCS#8 key: {e}"))?;
+    let pk_arr: [u8; 32] = kp
+        .public_key()
+        .as_ref()
+        .try_into()
+        .map_err(|_| "unexpected Ed25519 public key length".to_string())?;
+    let instance_id = derive_push_relay_pubkey_instance_id(&pk_arr);
+    let nonce = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let msg = format!("{PUSH_RELAY_REGISTRATION_SIGNING_DOMAIN}\n{instance_id}\n{now_ts}\n{nonce}");
+    let sig = kp.sign(msg.as_bytes());
+    Ok((
+        instance_id,
+        URL_SAFE_NO_PAD.encode(pk_arr),
+        nonce,
+        URL_SAFE_NO_PAD.encode(sig.as_ref()),
+    ))
+}
+
+/// Defense-in-depth gate for loopback push endpoints (X-be2ba8864e):
+/// `snap.allow_loopback_endpoints` is `false` whenever `APP_ENV` is `production`, `staging`,
+/// or unset (since `parse_app_env(None)` fails closed to `production`), and operators in
+/// `development`/`test` can also disable loopback push endpoints explicitly via
+/// `ALLOW_LOOPBACK_PUSH_ENDPOINTS=false`.
+fn allow_loopback_push_endpoints(snap: &RuntimeSnapshot) -> bool {
+    if !snap.allow_loopback_endpoints {
+        return false;
+    }
+    !std::env::var("ALLOW_LOOPBACK_PUSH_ENDPOINTS")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
+}
+
+fn push_dev_breaker_key(dev_id: Uuid) -> String {
+    format!("dev:{dev_id}")
+}
+
+/// Per-user normalized endpoint origin key (`user_origin:{user_id}:{scheme}://{host}:{port}`).
+/// Scoping the origin breaker strictly per user prevents one tenant's 429/5xx or slow gateway
+/// responses from tripping shared public push hosts (`ntfy.sh`, `fcm.googleapis.com`,
+/// `web.push.apple.com`, `updates.push.services.mozilla.com`) for unrelated tenants, while still
+/// blocking a single attacker rotating multiple device IDs against a slow domain.
+fn push_user_origin_breaker_key(user_id: Uuid, endpoint_opt: Option<&str>) -> Option<String> {
+    let ep = endpoint_opt.map(str::trim).filter(|s| !s.is_empty())?;
+    let parsed = reqwest::Url::parse(ep).ok()?;
+    let host = parsed
+        .host_str()?
+        .trim_matches(['[', ']'])
+        .to_ascii_lowercase();
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    Some(format!(
+        "user_origin:{user_id}:{}://{host}:{port}",
+        parsed.scheme().to_ascii_lowercase()
+    ))
+}
+
+fn push_endpoint_circuit_open(user_id: Uuid, dev_id: Uuid, endpoint_opt: Option<&str>) -> bool {
+    let mut g = PUSH_TIMEOUT_BREAKER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut open = false;
+    let keys = [
+        Some(push_dev_breaker_key(dev_id)),
+        push_user_origin_breaker_key(user_id, endpoint_opt),
+    ];
+    for key in keys.into_iter().flatten() {
+        match g.get(&key).copied() {
+            Some((cnt, ts)) if ts.elapsed() < PUSH_TIMEOUT_CIRCUIT_COOLDOWN => {
+                if cnt >= PUSH_TIMEOUT_CIRCUIT_THRESHOLD {
+                    open = true;
+                }
+            }
+            Some(_) => {
+                g.remove(&key);
+            }
+            None => {}
+        }
+    }
+    open
+}
+
+fn record_push_endpoint_timeout_in_map(
+    g: &mut HashMap<String, (u32, Instant)>,
+    user_id: Uuid,
+    dev_id: Uuid,
+    endpoint_opt: Option<&str>,
+    include_user_origin: bool,
+    now: Instant,
+) -> u32 {
+    let mut max_cnt = 0u32;
+    let keys = [
+        Some(push_dev_breaker_key(dev_id)),
+        include_user_origin
+            .then(|| push_user_origin_breaker_key(user_id, endpoint_opt))
+            .flatten(),
+    ];
+    for key in keys.iter().flatten() {
+        if !g.contains_key(key) && g.len() >= PUSH_TIMEOUT_BREAKER_MAX_ENTRIES {
+            g.retain(|_, (_, ts)| {
+                now.saturating_duration_since(*ts) < PUSH_TIMEOUT_CIRCUIT_COOLDOWN
+            });
+            while g.len() >= PUSH_TIMEOUT_BREAKER_MAX_ENTRIES {
+                let Some(old) = g
+                    .iter()
+                    .filter(|(k, _)| !keys.iter().flatten().any(|cur| cur.as_str() == k.as_str()))
+                    .min_by_key(|(_, (_, ts))| *ts)
+                    .map(|(k, _)| k.clone())
+                    .or_else(|| {
+                        g.iter()
+                            .min_by_key(|(_, (_, ts))| *ts)
+                            .map(|(k, _)| k.clone())
+                    })
+                else {
+                    break;
+                };
+                g.remove(&old);
+            }
+        }
+        let entry = g.entry(key.clone()).or_insert((0, now));
+        if now.saturating_duration_since(entry.1) >= PUSH_TIMEOUT_CIRCUIT_COOLDOWN {
+            entry.0 = 1;
+        } else {
+            entry.0 = entry.0.saturating_add(1);
+        }
+        entry.1 = now;
+        max_cnt = max_cnt.max(entry.0);
+    }
+    max_cnt
+}
+
+fn record_push_endpoint_timeout(
+    user_id: Uuid,
+    dev_id: Uuid,
+    endpoint_opt: Option<&str>,
+    include_user_origin: bool,
+) -> u32 {
+    let mut g = PUSH_TIMEOUT_BREAKER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    record_push_endpoint_timeout_in_map(
+        &mut g,
+        user_id,
+        dev_id,
+        endpoint_opt,
+        include_user_origin,
+        Instant::now(),
+    )
+}
+
+/// Clears ONLY the per-device breaker entry on a fast 2xx. Deliberately leaves `user_origin`
+/// intact so an attacker cannot use a decoy fast-200 device on their own slow domain to keep
+/// resetting the per-user origin breaker.
+fn clear_push_endpoint_timeout(dev_id: Uuid) {
+    PUSH_TIMEOUT_BREAKER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&push_dev_breaker_key(dev_id));
+}
 const SQL_ABANDON: &str = "UPDATE push_outbox SET abandoned_at = now(), last_error = $2, claim_lease = NULL WHERE id = $1 AND claim_lease = $3";
 #[cfg(test)]
 const SQL_RELEASE: &str = "UPDATE push_outbox SET claim_lease = NULL, next_attempt_at = now(), attempts = GREATEST(attempts - 1, 0) WHERE id = $1 AND claim_lease = $2";
@@ -414,6 +776,15 @@ impl FcmClient {
         Ok(tok)
     }
 
+    pub async fn prepare_bearer_token(&self) -> Result<String, ApnsDeliveryResult> {
+        match self.bearer_token().await {
+            Ok(t) => Ok(t),
+            Err((Some(s @ (429 | 500..=599)), msg)) => Err(rerr(Some(s), msg)),
+            Err((None, msg)) => Err(rerr(None, msg)),
+            Err((Some(s), msg)) => Err(perr(s, msg)),
+        }
+    }
+
     pub async fn send_alert(
         &self,
         device_token: &str,
@@ -422,12 +793,30 @@ impl FcmClient {
         ch_id: Uuid,
         msg_id: Uuid,
     ) -> ApnsDeliveryResult {
-        let access_token = match self.bearer_token().await {
+        let access_token = match self.prepare_bearer_token().await {
             Ok(t) => t,
-            Err((Some(s @ (429 | 500..=599)), msg)) => return rerr(Some(s), msg),
-            Err((None, msg)) => return rerr(None, msg),
-            Err((Some(s), msg)) => return perr(s, msg),
+            Err(res) => return res,
         };
+        self.send_alert_with_token(
+            &access_token,
+            device_token,
+            apns_payload,
+            ws_id,
+            ch_id,
+            msg_id,
+        )
+        .await
+    }
+
+    pub async fn send_alert_with_token(
+        &self,
+        access_token: &str,
+        device_token: &str,
+        apns_payload: &Value,
+        ws_id: Uuid,
+        ch_id: Uuid,
+        msg_id: Uuid,
+    ) -> ApnsDeliveryResult {
         let title = apns_payload
             .pointer("/aps/alert/title")
             .and_then(Value::as_str)
@@ -463,7 +852,7 @@ impl FcmClient {
         let resp = match self
             .http
             .post(&url)
-            .bearer_auth(&access_token)
+            .bearer_auth(access_token)
             .json(&fcm_body)
             .send()
             .await
@@ -822,11 +1211,28 @@ fns! {
                 _ = wakeup.notified() => {}
                 _ = poll.tick() => {}
             }
-            while process_push_intents_batch(&pool, &rt).await.is_ok_and(|(n, _)| n >= PUSH_BATCH_SIZE) {}
-            while process_push_outbox_batch_inner(&pool, &rt, None, None).await.is_ok_and(|n| n >= PUSH_BATCH_SIZE) {}
-            if last_gc.elapsed() >= StdDuration::from_secs(3600) {
-                last_gc = Instant::now();
-                let _ = cleanup_old_push_outbox(&pool, &rt).await;
+            // Fairly interleave intent expansion and outbox delivery on every cycle while checking
+            // shutdown between batches so slow/503 outbox floods can never starve push intents.
+            loop {
+                if *sd.borrow() {
+                    return;
+                }
+                let intents_full = process_push_intents_batch(&pool, &rt)
+                    .await
+                    .is_ok_and(|(n, _)| n >= PUSH_BATCH_SIZE);
+                if *sd.borrow() {
+                    return;
+                }
+                let outbox_full = process_push_outbox_batch_inner(&pool, &rt, None, None)
+                    .await
+                    .is_ok_and(|n| n >= PUSH_BATCH_SIZE);
+                if last_gc.elapsed() >= StdDuration::from_secs(3600) {
+                    last_gc = Instant::now();
+                    let _ = cleanup_old_push_outbox(&pool, &rt).await;
+                }
+                if !intents_full && !outbox_full {
+                    break;
+                }
             }
         }
     });
@@ -847,11 +1253,33 @@ fns! {
                 _ = state.push_wakeup.notified() => {}
                 _ = poll.tick() => {}
             }
-            while process_push_intents_batch(&state.db, &state.runtime).await.is_ok_and(|(n, _)| n >= PUSH_BATCH_SIZE) {}
-            while process_push_outbox_batch_inner(&state.db, &state.runtime, None, Some(&persist_ctx)).await.is_ok_and(|n| n >= PUSH_BATCH_SIZE) {}
-            if last_gc.elapsed() >= StdDuration::from_secs(3600) {
-                last_gc = Instant::now();
-                let _ = cleanup_old_push_outbox(&state.db, &state.runtime).await;
+            // Fairly interleave intent expansion and outbox delivery on every cycle while checking
+            // shutdown between batches so slow/503 outbox floods can never starve push intents.
+            loop {
+                if *sd.borrow() {
+                    return;
+                }
+                let intents_full = process_push_intents_batch(&state.db, &state.runtime)
+                    .await
+                    .is_ok_and(|(n, _)| n >= PUSH_BATCH_SIZE);
+                if *sd.borrow() {
+                    return;
+                }
+                let outbox_full = process_push_outbox_batch_inner(
+                    &state.db,
+                    &state.runtime,
+                    None,
+                    Some(&persist_ctx),
+                )
+                .await
+                .is_ok_and(|n| n >= PUSH_BATCH_SIZE);
+                if last_gc.elapsed() >= StdDuration::from_secs(3600) {
+                    last_gc = Instant::now();
+                    let _ = cleanup_old_push_outbox(&state.db, &state.runtime).await;
+                }
+                if !intents_full && !outbox_full {
+                    break;
+                }
             }
         }
     });
@@ -1080,7 +1508,7 @@ afns! {
     pub async fn list_user_push_devices(p: &PgPool, uid: Uuid, kids: &[String]) -> ApiResult<Vec<PushDeviceDto>> => Ok(qa!(p, sqlx::AssertSqlSafe(format!("SELECT pd.id, pd.platform, pd.provider, pd.environment, pd.locale, pd.updated_at, pd.endpoint FROM push_devices pd JOIN users u ON u.id = pd.user_id LEFT JOIN user_sessions us ON us.id = pd.session_id WHERE pd.user_id = $1 AND u.deactivated_at IS NULL AND {} ORDER BY pd.last_seen_at DESC", live_pd_sql("$2"))), uid, kids)?.into_iter().map(|r| from_row!(r => PushDeviceDto { id: 0, platform: 1, provider: 2, environment: 3, locale: 4, updated_at: 5, endpoint: 6 })).collect());
     pub async fn test_push_device(state: &AppState, sess: &AuthSession, req: &TestPushDeviceRequest) -> ApiResult<TestPushDeviceResponse> => {
         let snap = state.runtime.load();
-        let allow_loopback = snap.allow_loopback_endpoints;
+        let allow_loopback = allow_loopback_push_endpoints(&snap);
         let requested_provider = req.provider.as_deref().map(|s| s.trim().to_ascii_lowercase());
         let (provider, endpoint) = if let Some(ep) = req.endpoint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let prov = requested_provider.unwrap_or_else(|| "unifiedpush".into());
@@ -1146,6 +1574,7 @@ afns! {
             !matches!(env.as_str(), "production" | "sandbox") => bad_err("invalid_push_environment", "推送环境仅支持 production 或 sandbox");
         }
         let snap = rt.load();
+        let allow_loopback = allow_loopback_push_endpoints(&snap);
         let (endpoint_opt, p256dh_opt, auth_secret_opt, tok) = if matches!(prov.as_str(), "webpush" | "unifiedpush") {
             let raw_ep = req.endpoint.as_deref().map(str::trim).filter(|v| !v.is_empty())
                 .or_else(|| {
@@ -1153,12 +1582,22 @@ afns! {
                     (t.starts_with("https://") || t.starts_with("http://")).then_some(t)
                 })
                 .ok_or_else(|| bad_err("invalid_push_endpoint", "Web Push / UnifiedPush 必须提供有效的 HTTPS 推送端点 URL"))?;
-            let valid_ep = validate_push_endpoint_url(raw_ep, snap.allow_loopback_endpoints)?;
-            let derived = if req.token.trim().is_empty() || req.token.trim() == raw_ep {
-                derive_endpoint_token(&prov, &valid_ep)
-            } else {
-                normalize_device_token(&prov, &req.token)?
-            };
+            let valid_ep = validate_push_endpoint_url(raw_ep, allow_loopback)?;
+            // F-dc5e52ae68: Always derive WebPush/UnifiedPush tokens from the validated endpoint
+            // and reject mismatched client-supplied tokens.
+            let expected_derived = derive_endpoint_token(&prov, &valid_ep);
+            let raw_tok = req.token.trim();
+            if !raw_tok.is_empty()
+                && raw_tok != raw_ep
+                && raw_tok != valid_ep
+                && raw_tok != expected_derived
+            {
+                return Err(bad_err(
+                    "invalid_push_token",
+                    "Web Push / UnifiedPush 设备令牌与推送端点不匹配",
+                ));
+            }
+            let derived = expected_derived;
             let p256dh = req.p256dh.as_deref().map(str::trim).filter(|v| !v.is_empty()).map(|v| sanitize_label(v, 512));
             let auth_sec = req.auth_secret.as_deref().map(str::trim).filter(|v| !v.is_empty()).map(|v| sanitize_label(v, 256));
             (Some(valid_ep), p256dh, auth_sec, derived)
@@ -1200,7 +1639,10 @@ afns! {
                         let matched_current = cand_hash == rt_hash;
                         let matched_grace = !matched_current
                             && prev_rt_hash.as_deref() == Some(cand_hash.as_str())
-                            && prev_rot_at.is_some_and(|t| (now - t).num_seconds() <= 15);
+                            && prev_rot_at.is_some_and(|t| {
+                                let elapsed = now - t;
+                                elapsed >= Duration::zero() && elapsed <= Duration::seconds(15)
+                            });
                         if !matched_current && !matched_grace {
                             return Err(ApiError::Unauthorized);
                         }
@@ -1219,7 +1661,10 @@ afns! {
             }
             s.expires_at
         };
-        let q_ins = "INSERT INTO push_devices (user_id, platform, provider, token, environment, bundle_id, locale, timezone_offset_minutes, device_name, app_version, session_token_hash, session_token_version, session_expires_at, session_jwt_kid, session_issued_at, session_id, refresh_bound, endpoint, p256dh, auth_secret, updated_at, last_seen_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $18, $19, $20, $21, now(), now()) ON CONFLICT (provider, token) DO UPDATE SET user_id = EXCLUDED.user_id, platform = EXCLUDED.platform, environment = EXCLUDED.environment, bundle_id = EXCLUDED.bundle_id, locale = EXCLUDED.locale, timezone_offset_minutes = EXCLUDED.timezone_offset_minutes, device_name = EXCLUDED.device_name, app_version = EXCLUDED.app_version, session_token_hash = EXCLUDED.session_token_hash, session_token_version = EXCLUDED.session_token_version, session_expires_at = EXCLUDED.session_expires_at, session_jwt_kid = EXCLUDED.session_jwt_kid, session_issued_at = EXCLUDED.session_issued_at, session_id = EXCLUDED.session_id, refresh_bound = EXCLUDED.refresh_bound, endpoint = EXCLUDED.endpoint, p256dh = EXCLUDED.p256dh, auth_secret = EXCLUDED.auth_secret, updated_at = now(), last_seen_at = now() WHERE (push_devices.session_token_hash = EXCLUDED.session_token_hash AND (EXCLUDED.refresh_bound OR NOT push_devices.refresh_bound)) OR ((EXCLUDED.refresh_bound OR NOT push_devices.refresh_bound) AND ((push_devices.session_id IS NOT NULL AND push_devices.session_id = EXCLUDED.session_id) OR push_devices.session_issued_at IS NULL OR EXCLUDED.session_issued_at >= push_devices.session_issued_at)) OR push_devices.session_expires_at IS NULL OR push_devices.session_expires_at <= now() OR (push_devices.session_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM user_sessions prev_s WHERE prev_s.id = push_devices.session_id AND prev_s.revoked_at IS NULL AND prev_s.expires_at > now() AND (prev_s.absolute_expires_at IS NULL OR prev_s.absolute_expires_at > now()))) OR ((push_devices.session_id IS NULL OR NOT push_devices.refresh_bound) AND (push_devices.session_jwt_kid IS NULL OR NOT (push_devices.session_jwt_kid = ANY($17::text[])))) OR EXISTS (SELECT 1 FROM session_revocations sr WHERE sr.token_hash = push_devices.session_token_hash AND sr.expires_at > now()) OR EXISTS (SELECT 1 FROM users prev_u WHERE prev_u.id = push_devices.user_id AND (prev_u.deactivated_at IS NOT NULL OR (push_devices.session_token_version IS NOT NULL AND prev_u.token_version <> push_devices.session_token_version))) RETURNING id, platform, provider, environment, locale, updated_at, endpoint";
+        // F-dc5e52ae68: Never allow another user's newer session to overwrite an active device
+        // binding; live updates require `push_devices.user_id = EXCLUDED.user_id`, while cross-user
+        // reassignment is permitted only after the previous binding is expired, revoked, or deactivated.
+        let q_ins = "INSERT INTO push_devices (user_id, platform, provider, token, environment, bundle_id, locale, timezone_offset_minutes, device_name, app_version, session_token_hash, session_token_version, session_expires_at, session_jwt_kid, session_issued_at, session_id, refresh_bound, endpoint, p256dh, auth_secret, updated_at, last_seen_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $18, $19, $20, $21, now(), now()) ON CONFLICT (provider, token) DO UPDATE SET user_id = EXCLUDED.user_id, platform = EXCLUDED.platform, environment = EXCLUDED.environment, bundle_id = EXCLUDED.bundle_id, locale = EXCLUDED.locale, timezone_offset_minutes = EXCLUDED.timezone_offset_minutes, device_name = EXCLUDED.device_name, app_version = EXCLUDED.app_version, session_token_hash = EXCLUDED.session_token_hash, session_token_version = EXCLUDED.session_token_version, session_expires_at = EXCLUDED.session_expires_at, session_jwt_kid = EXCLUDED.session_jwt_kid, session_issued_at = EXCLUDED.session_issued_at, session_id = EXCLUDED.session_id, refresh_bound = EXCLUDED.refresh_bound, endpoint = EXCLUDED.endpoint, p256dh = EXCLUDED.p256dh, auth_secret = EXCLUDED.auth_secret, updated_at = now(), last_seen_at = now() WHERE (push_devices.user_id = EXCLUDED.user_id AND ((push_devices.session_token_hash = EXCLUDED.session_token_hash AND (EXCLUDED.refresh_bound OR NOT push_devices.refresh_bound)) OR ((EXCLUDED.refresh_bound OR NOT push_devices.refresh_bound) AND ((push_devices.session_id IS NOT NULL AND push_devices.session_id = EXCLUDED.session_id) OR push_devices.session_issued_at IS NULL OR EXCLUDED.session_issued_at >= push_devices.session_issued_at)))) OR push_devices.session_expires_at IS NULL OR push_devices.session_expires_at <= now() OR (push_devices.session_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM user_sessions prev_s WHERE prev_s.id = push_devices.session_id AND prev_s.revoked_at IS NULL AND prev_s.expires_at > now() AND (prev_s.absolute_expires_at IS NULL OR prev_s.absolute_expires_at > now()))) OR ((push_devices.session_id IS NULL OR NOT push_devices.refresh_bound) AND (push_devices.session_jwt_kid IS NULL OR NOT (push_devices.session_jwt_kid = ANY($17::text[])))) OR EXISTS (SELECT 1 FROM session_revocations sr WHERE sr.token_hash = push_devices.session_token_hash AND sr.expires_at > now()) OR EXISTS (SELECT 1 FROM users prev_u WHERE prev_u.id = push_devices.user_id AND (prev_u.deactivated_at IS NOT NULL OR (push_devices.session_token_version IS NOT NULL AND prev_u.token_version <> push_devices.session_token_version))) RETURNING id, platform, provider, environment, locale, updated_at, endpoint";
         let Some(row) = qb!(sqlx::query(q_ins), uid, &plat, &prov, &tok, &env, &bid, loc, tz, &dname, &ver, &s.token_hash, s.token_version, eff_exp, &s.jwt_kid, s.issued_at, s.session_id, &kids, refresh_bound, &endpoint_opt, &p256dh_opt, &auth_secret_opt).fetch_optional(&mut *tx).await? else {
             tx.rollback().await?;
             return Err(ApiError::conflict("session_expired", "当前设备已绑定更新的登录会话"));
@@ -1263,24 +1708,43 @@ afns! {
         let parsed = reqwest::Url::parse(&valid_ep).map_err(|e| (Some(400), e.to_string()))?;
         let auth = build_vapid_authorization_header(&valid_ep, subject, priv_b64)
             .map_err(|msg| (Some(500), msg))?;
-        let resp = http
-            .post(parsed)
-            .header("authorization", auth)
-            .header("ttl", "86400")
-            .header("urgency", "high")
-            .header("content-length", "0")
-            .send()
-            .await
-            .map_err(|e| (None, format!("WebPush network error: {}", e.without_url())))?;
-        let status = resp.status().as_u16();
-        if (200..300).contains(&status) {
-            Ok(status)
-        } else {
-            let body = crate::net_guard::read_bounded_response_text(resp, 32 * 1024)
+        let client = push_endpoint_http_client(http, allow_loopback);
+        let fut = async {
+            let resp = client
+                .post(parsed)
+                .timeout(PUSH_USER_ENDPOINT_TIMEOUT)
+                .header("authorization", auth)
+                .header("ttl", "86400")
+                .header("urgency", "high")
+                .header("content-length", "0")
+                .send()
                 .await
-                .unwrap_or_default();
-            Err((Some(status), format!("WebPush {status}: {}", body.trim().chars().take(180).collect::<String>())))
-        }
+                .map_err(|e| {
+                    if e.is_timeout() {
+                        (None, "WebPush timeout".into())
+                    } else {
+                        (None, format!("WebPush network error: {}", e.without_url()))
+                    }
+                })?;
+            let status = resp.status().as_u16();
+            if (200..300).contains(&status) {
+                Ok(status)
+            } else {
+                let body = crate::net_guard::read_bounded_response_text(resp, 32 * 1024)
+                    .await
+                    .unwrap_or_default();
+                Err((
+                    Some(status),
+                    format!(
+                        "WebPush {status}: {}",
+                        body.trim().chars().take(180).collect::<String>()
+                    ),
+                ))
+            }
+        };
+        tokio::time::timeout(PUSH_USER_ENDPOINT_TIMEOUT, fut)
+            .await
+            .unwrap_or_else(|_| Err((None, "WebPush timeout".into())))
     };
     async fn deliver_unifiedpush_wake(
         http: &reqwest::Client,
@@ -1299,49 +1763,66 @@ afns! {
             "channel_id": ch_id.to_string(),
             "message_id": msg_id.to_string(),
         });
-        let resp = http
-            .post(parsed)
-            .header("content-type", "application/json")
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| (None, format!("UnifiedPush network error: {}", e.without_url())))?;
-        let status = resp.status().as_u16();
-        if (200..300).contains(&status) {
-            Ok(status)
-        } else {
-            let body = crate::net_guard::read_bounded_response_text(resp, 32 * 1024)
+        let client = push_endpoint_http_client(http, allow_loopback);
+        let fut = async {
+            let resp = client
+                .post(parsed)
+                .timeout(PUSH_USER_ENDPOINT_TIMEOUT)
+                .header("content-type", "application/json")
+                .json(&payload)
+                .send()
                 .await
-                .unwrap_or_default();
-            Err((Some(status), format!("UnifiedPush {status}: {}", body.trim().chars().take(180).collect::<String>())))
-        }
+                .map_err(|e| {
+                    if e.is_timeout() {
+                        (None, "UnifiedPush timeout".into())
+                    } else {
+                        (
+                            None,
+                            format!("UnifiedPush network error: {}", e.without_url()),
+                        )
+                    }
+                })?;
+            let status = resp.status().as_u16();
+            if (200..300).contains(&status) {
+                Ok(status)
+            } else {
+                let body = crate::net_guard::read_bounded_response_text(resp, 32 * 1024)
+                    .await
+                    .unwrap_or_default();
+                Err((
+                    Some(status),
+                    format!(
+                        "UnifiedPush {status}: {}",
+                        body.trim().chars().take(180).collect::<String>()
+                    ),
+                ))
+            }
+        };
+        tokio::time::timeout(PUSH_USER_ENDPOINT_TIMEOUT, fut)
+            .await
+            .unwrap_or_else(|_| Err((None, "UnifiedPush timeout".into())))
     };
-    #[allow(clippy::too_many_arguments)]
-    async fn deliver_via_official_relay(
+    /// Prepares official Push Relay delivery credentials, license blob, and one-time
+    /// singleflight registration BEFORE opening `lock_tx` so we never borrow nested `PgPool`
+    /// connections while holding `FOR SHARE` row locks.
+    async fn prepare_official_relay_delivery(
         pool: &PgPool,
         rt: &RtSwap,
-        snap: &RuntimeSnapshot,
         persist_ctx: Option<&RelayAutoRegCtx>,
-        provider: &str,
-        device_token: &str,
-        device_env: &str,
-        ws_id: Uuid,
-        ch_id: Uuid,
-        msg_id: Uuid,
-        badge: Option<i64>,
-    ) -> ApnsDeliveryResult => {
-        let base = snap.push.relay_url.trim().trim_end_matches('/');
-        let inst_id = snap.push.relay_instance_id.trim();
-        if base.is_empty() || inst_id.is_empty() {
-            return perr(400, "push_relay_unconfigured");
+    ) -> Result<PreparedOfficialRelay, ApnsDeliveryResult> => {
+        let mut snap = rt.load();
+        let mut base = snap.push.relay_url.trim().trim_end_matches('/').to_string();
+        let mut eff_inst_id = snap.push.relay_instance_id.trim().to_string();
+        if base.is_empty() || eff_inst_id.is_empty() {
+            return Err(perr(400, "push_relay_unconfigured"));
         }
         let target = format!("{base}/v1/relay/push");
-        let parsed = match reqwest::Url::parse(&target) {
+        let parsed_push_url = match reqwest::Url::parse(&target) {
             Ok(u) => u,
-            Err(e) => return perr(400, format!("invalid relay URL: {e}")),
+            Err(e) => return Err(perr(400, format!("invalid relay URL: {e}"))),
         };
-        if let Err(msg) = crate::net_guard::ensure_ssrf_safe_url(&parsed, snap.allow_loopback_endpoints) {
-            return perr(403, msg);
+        if let Err(msg) = crate::net_guard::ensure_ssrf_safe_url(&parsed_push_url, snap.allow_loopback_endpoints) {
+            return Err(perr(403, msg));
         }
         let license_key = crate::ee::load_active_raw_license_blob(pool)
             .await
@@ -1349,9 +1830,10 @@ afns! {
             .flatten()
             .map(|(blob, _, _, _)| blob);
 
-        // P0-4 / P0-6: Self-hosted instances without a stored relay_auth_secret (whether Community
-        // OR carrying a commercial `.oar-license`) automatically perform one-time TOFU registration
-        // with `POST {relay_url}/v1/relay/register` and persist the returned high-entropy bearer token.
+        // Self-hosted instances without a stored `relay_auth_secret` perform singleflight
+        // authenticated registration with `POST {relay_url}/v1/relay/register` using Ed25519
+        // proof-of-possession (`inst_ed25519_<sha256(pk)>`), bound commercial `.oar-license`,
+        // or origin-pinned operator enrollment bearer secret, and persist the returned bearer token.
         let mut bearer_secret = snap
             .push_relay_auth_secret
             .as_deref()
@@ -1359,97 +1841,274 @@ afns! {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         if bearer_secret.is_none() {
-            let reg_target = format!("{base}/v1/relay/register");
-            if let Ok(reg_url) = reqwest::Url::parse(&reg_target)
-                && crate::net_guard::ensure_ssrf_safe_url(&reg_url, snap.allow_loopback_endpoints).is_ok()
-                && let Ok(reg_resp) = snap
-                    .push_http
-                    .post(reg_url)
-                    .json(&json!({ "instance_id": inst_id }))
-                    .send()
-                    .await
-            {
-                if reg_resp.status().is_success() {
-                    let reg_text = crate::net_guard::read_bounded_response_text(reg_resp, 16 * 1024)
-                        .await
-                        .unwrap_or_default();
-                    if let Ok(reg_json) = serde_json::from_str::<Value>(&reg_text)
-                        && let Some(tok) = reg_json
-                            .get("auth_token")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
+            let _reg_guard = PUSH_RELAY_REGISTER_LOCK.lock().await;
+            // Re-check runtime after acquiring singleflight lock in case a sibling task registered.
+            snap = rt.load();
+            base = snap.push.relay_url.trim().trim_end_matches('/').to_string();
+            eff_inst_id = snap.push.relay_instance_id.trim().to_string();
+            if base.is_empty() || eff_inst_id.is_empty() {
+                return Err(perr(400, "push_relay_unconfigured"));
+            }
+            bearer_secret = snap
+                .push_relay_auth_secret
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
+            if bearer_secret.is_none() {
+                let reg_push_ver = snap.domain_versions.get("push").copied().unwrap_or(0);
+                let initial_inst_id = eff_inst_id.clone();
+                let reg_target = format!("{base}/v1/relay/register");
+                let enrollment_bearer = pinned_push_relay_enrollment_secret(&base);
+                let mut upgraded_ed_pkcs8: Option<String> = None;
+
+                let build_reg_body = |inst: &str, ed_key: Option<&str>, lic: Option<&str>| -> Value {
+                    let now_ts = Utc::now().timestamp();
+                    if let Some(pkcs8) = ed_key
+                        && let Ok((derived_id, pub_b64, nonce, sig_b64)) =
+                            build_push_relay_ed25519_registration_proof(pkcs8, now_ts)
+                        && derived_id == inst
                     {
-                        let tok_owned = tok.to_string();
-                        bearer_secret = Some(tok_owned.clone());
-                        // Always update in-memory runtime immediately so concurrent/subsequent pushes reuse it.
-                        let tok_mem = tok_owned.clone();
-                        rt.rcu(|cur| {
-                            let mut next = (**cur).clone();
-                            if next.push_relay_auth_secret.as_deref().map(str::trim).unwrap_or("").is_empty() {
-                                next.push_relay_auth_secret = Some(tok_mem.clone());
-                            }
-                            next
+                        let mut body = json!({
+                            "instance_id": inst,
+                            "public_key": pub_b64,
+                            "timestamp": now_ts,
+                            "nonce": nonce,
+                            "signature": sig_b64,
                         });
-                        if let Some(ctx) = persist_ctx
-                            && let Err(err) = crate::dynamic_config::persist_push_relay_auth_secret(
-                                pool,
-                                &ctx.crypto,
-                                &ctx.app_env,
-                                &ctx.fallback_jwt_secret,
-                                rt,
-                                &ctx.reload_lock,
-                                inst_id,
-                                &tok_owned,
-                            )
-                            .await
-                        {
-                            tracing::warn!(%err, "failed to persist auto-registered TOFU push relay bearer token");
+                        if let Some(l) = lic {
+                            body["license_key"] = json!(l);
                         }
+                        return body;
                     }
-                } else if reg_resp.status() == reqwest::StatusCode::CONFLICT {
-                    // Multi-replica TOFU race (P1-2 / P1-3): a sibling replica may have just
-                    // received 200 OK from `/v1/relay/register` and still be committing
-                    // `relay_auth_secret` to PostgreSQL. Retry reloading with bounded backoff
-                    // so we pick up the committed secret instead of hitting a permanent 401.
-                    if let Some(ctx) = persist_ctx {
-                        for attempt in 0..=4 {
-                            if attempt > 0 {
-                                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                    let mut body = json!({ "instance_id": inst });
+                    if let Some(l) = lic {
+                        body["license_key"] = json!(l);
+                    }
+                    body
+                };
+
+                if let Ok(reg_url) = reqwest::Url::parse(&reg_target)
+                    && crate::net_guard::ensure_ssrf_safe_url(&reg_url, snap.allow_loopback_endpoints).is_ok()
+                {
+                    let initial_ed = snap.push_relay_ed25519_pkcs8.as_deref();
+                    let mut reg_body =
+                        build_reg_body(&eff_inst_id, initial_ed, license_key.as_deref());
+                    let mut req_builder = snap.push_http.post(reg_url.clone()).json(&reg_body);
+                    if let Some(ref enroll) = enrollment_bearer {
+                        req_builder = req_builder.bearer_auth(enroll);
+                    }
+                    let mut reg_resp_opt = req_builder.send().await.ok();
+
+                    // If an upgraded/unmigrated instance still held a legacy bare `inst_<uuid>`
+                    // without an Ed25519 keypair and the hardened relay rejected bare TOFU (401),
+                    // mint an Ed25519 self-certifying identity and register with PoP unless an
+                    // operator explicitly pinned `PUSH_RELAY_INSTANCE_ID` or a bound commercial license.
+                    let env_inst_pinned = std::env::var("PUSH_RELAY_INSTANCE_ID")
+                        .ok()
+                        .is_some_and(|s| !s.trim().is_empty());
+                    if let Some(ref resp) = reg_resp_opt
+                        && resp.status() == reqwest::StatusCode::UNAUTHORIZED
+                        && initial_ed.is_none()
+                        && enrollment_bearer.is_none()
+                        && !env_inst_pinned
+                        && !eff_inst_id.starts_with(PUSH_RELAY_PUBKEY_INSTANCE_ID_PREFIX)
+                        && license_key.as_deref().is_none_or(|b| {
+                            crate::ee::parse_license_instance_id_hint(b)
+                                .is_none_or(|lid| lid != eff_inst_id)
+                        })
+                        && let Ok((pkcs8_b64, ed_inst_id)) = generate_push_relay_ed25519_keypair()
+                    {
+                        eff_inst_id = ed_inst_id;
+                        reg_body =
+                            build_reg_body(&eff_inst_id, Some(&pkcs8_b64), license_key.as_deref());
+                        upgraded_ed_pkcs8 = Some(pkcs8_b64);
+                        reg_resp_opt = snap.push_http.post(reg_url).json(&reg_body).send().await.ok();
+                    }
+
+                    if let Some(reg_resp) = reg_resp_opt {
+                        if reg_resp.status().is_success() {
+                            let reg_text = crate::net_guard::read_bounded_response_text(reg_resp, 16 * 1024)
+                                .await
+                                .unwrap_or_default();
+                            if let Ok(reg_json) = serde_json::from_str::<Value>(&reg_text)
+                                && let Some(tok) = reg_json
+                                    .get("auth_token")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                            {
+                                let tok_owned = tok.to_string();
+                                if let Some(ctx) = persist_ctx {
+                                    // Persist to PostgreSQL FIRST before touching in-memory runtime
+                                    // so DB truth is authoritative; on conflict `persist_push_relay_auth_secret`
+                                    // reloads DB state into `rt`.
+                                    match crate::dynamic_config::persist_push_relay_auth_secret(
+                                        pool,
+                                        &ctx.crypto,
+                                        &ctx.app_env,
+                                        &ctx.fallback_jwt_secret,
+                                        rt,
+                                        &ctx.reload_lock,
+                                        reg_push_ver,
+                                        &base,
+                                        &initial_inst_id,
+                                        &eff_inst_id,
+                                        &tok_owned,
+                                        upgraded_ed_pkcs8.as_deref(),
+                                    )
+                                    .await
+                                    {
+                                        Ok(true) => {
+                                            bearer_secret = Some(tok_owned);
+                                        }
+                                        Ok(false) => {
+                                            let reloaded = rt.load();
+                                            let reloaded_base =
+                                                reloaded.push.relay_url.trim().trim_end_matches('/');
+                                            if !reloaded_base.eq_ignore_ascii_case(&base) {
+                                                return Err(rerr(
+                                                    Some(409),
+                                                    "PushRelay URL changed concurrently during registration; retrying",
+                                                ));
+                                            }
+                                            bearer_secret = reloaded
+                                                .push_relay_auth_secret
+                                                .as_deref()
+                                                .map(str::trim)
+                                                .filter(|s| !s.is_empty())
+                                                .map(str::to_string);
+                                            if !reloaded.push.relay_instance_id.trim().is_empty() {
+                                                eff_inst_id = reloaded
+                                                    .push
+                                                    .relay_instance_id
+                                                    .trim()
+                                                    .to_string();
+                                            }
+                                            if bearer_secret.is_none() {
+                                                return Err(rerr(
+                                                    Some(409),
+                                                    "PushRelay config changed concurrently during registration; retrying",
+                                                ));
+                                            }
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!(%err, "failed to persist auto-registered push relay bearer token; caching in memory");
+                                            cache_auto_registered_relay_secret_in_runtime(
+                                                rt,
+                                                reg_push_ver,
+                                                &base,
+                                                &initial_inst_id,
+                                                &eff_inst_id,
+                                                &tok_owned,
+                                                upgraded_ed_pkcs8.as_deref(),
+                                            );
+                                            bearer_secret = Some(tok_owned);
+                                        }
+                                    }
+                                } else {
+                                    // Test/ephemeral mode without DB persistence context: update in-memory runtime.
+                                    cache_auto_registered_relay_secret_in_runtime(
+                                        rt,
+                                        reg_push_ver,
+                                        &base,
+                                        &initial_inst_id,
+                                        &eff_inst_id,
+                                        &tok_owned,
+                                        upgraded_ed_pkcs8.as_deref(),
+                                    );
+                                    bearer_secret = Some(tok_owned);
+                                }
                             }
-                            let _ = crate::dynamic_config::reload_runtime_serialized(
-                                pool,
-                                &ctx.crypto,
-                                &ctx.app_env,
-                                &ctx.fallback_jwt_secret,
-                                rt,
-                                &ctx.reload_lock,
-                            )
-                            .await;
-                            bearer_secret = rt
-                                .load()
-                                .push_relay_auth_secret
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_string);
-                            if bearer_secret.is_some() {
-                                break;
+                        } else if reg_resp.status() == reqwest::StatusCode::CONFLICT {
+                            // Multi-replica race (P1-2 / P1-3): a sibling replica may have just
+                            // received 200 OK from `/v1/relay/register` and still be committing
+                            // `relay_auth_secret` to PostgreSQL. Retry reloading with bounded backoff
+                            // so we pick up the committed secret instead of hitting a permanent 401.
+                            if let Some(ctx) = persist_ctx {
+                                for attempt in 0..=4 {
+                                    if attempt > 0 {
+                                        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                                    }
+                                    let _ = crate::dynamic_config::reload_runtime_serialized(
+                                        pool,
+                                        &ctx.crypto,
+                                        &ctx.app_env,
+                                        &ctx.fallback_jwt_secret,
+                                        rt,
+                                        &ctx.reload_lock,
+                                    )
+                                    .await;
+                                    let reloaded = rt.load();
+                                    let reloaded_base = reloaded.push.relay_url.trim().trim_end_matches('/');
+                                    if !reloaded_base.eq_ignore_ascii_case(&base) {
+                                        // REG-push-relay-autoreg: Operator switched `relay_url`
+                                        // concurrently; abort this delivery attempt cleanly so we
+                                        // NEVER transmit the new relay's bearer token to old `base`.
+                                        return Err(rerr(
+                                            Some(409),
+                                            "PushRelay URL changed concurrently during registration; retrying",
+                                        ));
+                                    }
+                                    bearer_secret = reloaded
+                                        .push_relay_auth_secret
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string);
+                                    if !reloaded.push.relay_instance_id.trim().is_empty() {
+                                        eff_inst_id = reloaded.push.relay_instance_id.trim().to_string();
+                                    }
+                                    if bearer_secret.is_some() {
+                                        break;
+                                    }
+                                }
+                            }
+                            if bearer_secret.is_none() {
+                                return Err(rerr(
+                                    Some(409),
+                                    "PushRelay registration secret commit pending on sibling replica; retrying",
+                                ));
                             }
                         }
-                    }
-                    if bearer_secret.is_none() {
-                        return rerr(
-                            Some(409),
-                            "PushRelay TOFU secret commit pending on sibling replica; retrying",
-                        );
                     }
                 }
             }
         }
 
+        // Re-parse push URL in case `base` changed after lock re-read.
+        let final_target = format!("{base}/v1/relay/push");
+        let final_url = match reqwest::Url::parse(&final_target) {
+            Ok(u) => u,
+            Err(e) => return Err(perr(400, format!("invalid relay URL: {e}"))),
+        };
+        if let Err(msg) = crate::net_guard::ensure_ssrf_safe_url(&final_url, snap.allow_loopback_endpoints) {
+            return Err(perr(403, msg));
+        }
+
+        Ok(PreparedOfficialRelay {
+            parsed_push_url: final_url,
+            eff_inst_id,
+            bearer_secret,
+            license_key,
+        })
+    };
+    /// Pure-HTTP push relay send executed while `lock_tx` holds `FOR SHARE` row locks (zero DB borrows).
+    #[allow(clippy::too_many_arguments)]
+    async fn send_via_official_relay_http(
+        snap: &RuntimeSnapshot,
+        prepared: &PreparedOfficialRelay,
+        provider: &str,
+        device_token: &str,
+        device_env: &str,
+        ws_id: Uuid,
+        ch_id: Uuid,
+        msg_id: Uuid,
+        badge: Option<i64>,
+    ) -> (ApnsDeliveryResult, Option<RelayQuotaNotice>) => {
         let body = json!({
-            "instance_id": inst_id,
+            "instance_id": prepared.eff_inst_id,
             "workspace_id": ws_id,
             "channel_id": ch_id,
             "message_id": msg_id,
@@ -1457,19 +2116,19 @@ afns! {
             "device_token": device_token,
             "device_env": device_env,
             "badge": badge.map(|b| b.clamp(1, 9999) as u32),
-            "license_key": license_key,
+            "license_key": prepared.license_key,
         });
-        let mut rb = snap.push_http.post(parsed).json(&body);
-        if let Some(ref secret) = bearer_secret {
+        let mut rb = snap.push_http.post(prepared.parsed_push_url.clone()).json(&body);
+        if let Some(ref secret) = prepared.bearer_secret {
             rb = rb.bearer_auth(secret.as_str());
         }
         let resp = match rb.send().await {
             Ok(r) => r,
-            Err(e) => return rerr(None, format!("PushRelay network error: {}", e.without_url())),
+            Err(e) => return (rerr(None, format!("PushRelay network error: {}", e.without_url())), None),
         };
         let status = resp.status().as_u16();
         if status == 200 {
-            return ApnsDeliveryResult::Delivered { apns_id: None };
+            return (ApnsDeliveryResult::Delivered { apns_id: None }, None);
         }
         let text = crate::net_guard::read_bounded_response_text(resp, 32 * 1024)
             .await
@@ -1486,28 +2145,27 @@ afns! {
                 .and_then(Value::as_str)
                 .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
                 .map(|d| d.with_timezone(&Utc));
-            let _ = crate::email_tokens::enqueue_push_relay_quota_notice_once_per_month(
-                pool,
-                &ym,
-                inst_id,
-                used,
-                limit,
-                reset_at,
-                &snap.release.app_base_url,
-                snap.mail.max_pending_jobs,
-            )
-            .await;
-            return perr(429, "push_relay_quota_exceeded");
+            return (
+                perr(429, "push_relay_quota_exceeded"),
+                Some(RelayQuotaNotice {
+                    ym,
+                    instance_id: prepared.eff_inst_id.clone(),
+                    used,
+                    limit,
+                    reset_at,
+                }),
+            );
         }
-        match status {
-            401 if bearer_secret.is_none() => rerr(
+        let res = match status {
+            401 if prepared.bearer_secret.is_none() => rerr(
                 Some(status),
                 "PushRelay 401 before TOFU bearer token available; retrying",
             ),
             410 => ApnsDeliveryResult::InvalidToken { status, reason: "push_device_token_invalid".into() },
             429 | 500 | 502 | 503 | 504 => rerr(Some(status), format!("PushRelay {status}: {code}")),
             _ => perr(status, format!("PushRelay {status}: {}", text.trim().chars().take(180).collect::<String>())),
-        }
+        };
+        (res, None)
     };
     async fn prepare_authorized_delivery(p: &PgPool, job: &PgRow, snap: &RuntimeSnapshot) -> Res<Result<(Value, Uuid, Option<i64>), (&'static str, bool)>> => {
         let (dev_id, uid, ch_id, msg_id): (Uuid, Uuid, Uuid, Uuid) = (job.get(1), job.get(2), job.get(3), job.get(4));
@@ -1525,6 +2183,438 @@ afns! {
         let (t, a) = format_push_alert(&r.get::<String, _>("device_locale"), snap.push.privacy_redact_lockscreen, &r.get::<String, _>("sender_name"), &r.get::<String, _>("channel_display_name"), dm, ment, &body);
         Ok(Ok((build_apns_payload(&t, &a, badge, ws_id, ch_id, msg_id), ws_id, badge)))
     };
+    /// X-5e512c9839: Immediately before sending to a push provider, lock `users`, `user_sessions`,
+    /// and `push_devices` with `FOR SHARE` in canonical lock order (`users -> user_sessions -> push_devices`)
+    /// and re-verify that the device binding, owner, token/endpoint, environment, session, and message
+    /// are still live and unchanged. Holding the transaction across the provider send serializes
+    /// concurrent device rebinding / logout / unregistration against in-flight delivery.
+    async fn verify_and_lock_push_device_for_send_in_tx(
+        tx: &mut PgTx<'_>,
+        job: &PgRow,
+        snap: &RuntimeSnapshot,
+    ) -> Res<Result<(), (&'static str, bool)>> => {
+        let dev_id: Uuid = job.get(1);
+        let uid: Uuid = job.get(2);
+        let msg_id: Uuid = job.get(4);
+        let tok: String = job.get(9);
+        let env: String = job.get(10);
+        let bid: String = job.get(11);
+        let dev_updated_at: UtcDt = job.get(12);
+        let provider: String = job.get(13);
+        let endpoint_opt: Option<String> = job.get(14);
+        let claimed_session_id: Option<Uuid> = job.get(15);
+        let now = Utc::now();
+        let kids = valid_jwt_kids(snap);
+
+        let urow: Option<(i32, Option<UtcDt>)> = sqlx::query_as(
+            "SELECT token_version, deactivated_at FROM users WHERE id = $1 FOR SHARE",
+        )
+        .bind(uid)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let Some((user_tv, None)) = urow else {
+            return Ok(Err(("user_deactivated", true)));
+        };
+
+        if let Some(sid) = claimed_session_id {
+            let srow: Option<(i32, UtcDt, Option<UtcDt>, Option<UtcDt>)> = sqlx::query_as(
+                "SELECT token_version, expires_at, absolute_expires_at, revoked_at
+                 FROM user_sessions
+                 WHERE id = $1 AND user_id = $2
+                 FOR SHARE",
+            )
+            .bind(sid)
+            .bind(uid)
+            .fetch_optional(&mut **tx)
+            .await?;
+            let valid_sess = matches!(
+                srow,
+                Some((tv, exp, abs, None))
+                    if tv == user_tv && exp > now && abs.is_none_or(|a| a > now)
+            );
+            if !valid_sess {
+                return Ok(Err(("session_revoked_or_expired", true)));
+            }
+        }
+
+        let Some(pd_row) = qo!(
+            &mut **tx,
+            "SELECT user_id, token, environment, bundle_id, provider, endpoint, updated_at,
+                    session_id, refresh_bound, session_expires_at, session_token_version,
+                    session_jwt_kid, session_token_hash
+             FROM push_devices
+             WHERE id = $1
+             FOR SHARE",
+            dev_id
+        )?
+        else {
+            return Ok(Err(("device_unregistered", false)));
+        };
+        let pd_uid: Uuid = pd_row.get("user_id");
+        let pd_tok: String = pd_row.get("token");
+        let pd_env: String = pd_row.get("environment");
+        let pd_bid: String = pd_row.get("bundle_id");
+        let pd_prov: String = pd_row.get("provider");
+        let pd_ep: Option<String> = pd_row.get("endpoint");
+        let pd_sid: Option<Uuid> = pd_row.get("session_id");
+        let pd_refresh_bound: bool = pd_row.get("refresh_bound");
+        let pd_sess_exp: Option<UtcDt> = pd_row.get("session_expires_at");
+        let pd_sess_tv: Option<i32> = pd_row.get("session_token_version");
+        let pd_kid: Option<String> = pd_row.get("session_jwt_kid");
+        let pd_tok_hash: Option<String> = pd_row.get("session_token_hash");
+
+        // Do not reject routine same-session heartbeat refreshes (`updated_at` bump) when the
+        // owner, token, environment, bundle_id, provider, endpoint, and session_id are unchanged.
+        let _ = dev_updated_at;
+        if pd_uid != uid
+            || pd_tok != tok
+            || pd_env != env
+            || pd_bid != bid
+            || pd_prov != provider
+            || pd_ep != endpoint_opt
+            || pd_sid != claimed_session_id
+        {
+            return Ok(Err(("device_rebound_before_send", false)));
+        }
+        if pd_sid.is_none() || !pd_refresh_bound {
+            if pd_sess_exp.is_none_or(|e| e <= now) {
+                return Ok(Err(("session_revoked_or_expired", true)));
+            }
+            if pd_sid.is_none() && pd_sess_tv != Some(user_tv) {
+                return Ok(Err(("session_revoked_or_expired", true)));
+            }
+            if pd_kid.as_deref().is_none_or(|k| !kids.iter().any(|vk| vk == k)) {
+                return Ok(Err(("session_jwt_key_retired", true)));
+            }
+            let Some(ref th) = pd_tok_hash else {
+                return Ok(Err(("session_revoked_or_expired", true)));
+            };
+            let revoked: bool = qs1!(
+                &mut **tx,
+                "SELECT EXISTS(SELECT 1 FROM session_revocations WHERE token_hash = $1 AND expires_at > now())",
+                th
+            )?;
+            if revoked {
+                return Ok(Err(("session_revoked_or_expired", true)));
+            }
+        }
+        let msg_alive: bool = qs1!(
+            &mut **tx,
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE id = $1 AND deleted_at IS NULL)",
+            msg_id
+        )?;
+        if !msg_alive {
+            return Ok(Err(("message_deleted", false)));
+        }
+        Ok(Ok(()))
+    };
+    async fn deliver_single_claimed_push_job(
+        p: &PgPool,
+        rt: &RtSwap,
+        ovr: Option<&ApnsClient>,
+        persist_ctx: Option<&RelayAutoRegCtx>,
+        job: PgRow,
+    ) -> Res<()> => {
+        let cap = |s: String| -> String { s.chars().take(500).collect() };
+        let (jid, dev_id, uid, ch_id, msg_id, att, lease, created, m_created): (Uuid, Uuid, Uuid, Uuid, Uuid, i32, Uuid, UtcDt, Option<UtcDt>) =
+            (job.get(0), job.get(1), job.get(2), job.get(3), job.get(4), job.get(5), job.get(6), job.get(7), job.get(8));
+        let (tok, env, bid, provider, endpoint_opt): (String, String, String, String, Option<String>) =
+            (job.get(9), job.get(10), job.get(11), job.get(13), job.get(14));
+        let snap = rt.load();
+        if m_created.map_or(created, |t| t.min(created)) < Utc::now() - Duration::hours(PUSH_STALE_HOURS) {
+            abandon_push_job(p, jid, lease, "expired_before_delivery").await?;
+            return Ok(());
+        }
+        if matches!(provider.as_str(), "webpush" | "unifiedpush")
+            && push_endpoint_circuit_open(uid, dev_id, endpoint_opt.as_deref())
+        {
+            if att >= PUSH_MAX_ATTEMPTS {
+                abandon_push_job(p, jid, lease, "push_endpoint_timeout_circuit_open").await?;
+            } else {
+                qx!(
+                    p,
+                    "UPDATE push_outbox SET next_attempt_at = now() + interval '5 minutes', last_error = $2, claim_lease = NULL WHERE id = $1 AND claim_lease = $3",
+                    jid,
+                    "push_endpoint_timeout_circuit_open",
+                    lease
+                )?;
+            }
+            return Ok(());
+        }
+        let (payload, ws_id, badge) = match prepare_authorized_delivery(p, &job, &snap).await? {
+            Ok(pl) => pl,
+            Err((reason, prune)) => {
+                if !prune || !delete_device_if_unchanged(p, &job).await { abandon_push_job(p, jid, lease, reason).await?; }
+                return Ok(());
+            }
+        };
+        if snap.billing.enabled && matches!(provider.as_str(), "apns" | "fcm") {
+            let ent = crate::billing::workspace_entitlements(p, ws_id).await?;
+            if should_gate_cloud_mobile_push(snap.billing.enabled, &provider, ent.native_mobile_push) {
+                abandon_push_job(p, jid, lease, "mobile_push_requires_team_plan").await?;
+                return Ok(());
+            }
+        }
+
+        // Prepare official relay credentials OR pre-fetch FCM OAuth bearer token BEFORE opening
+        // `lock_tx` so we never borrow nested `PgPool` connections or hold DB locks across a
+        // 10-second Google OAuth token exchange.
+        let use_official_relay = matches!(provider.as_str(), "apns" | "fcm")
+            && rt.load().push.delivery_mode == "relay"
+            && ovr.is_none();
+        let prepared_relay = if use_official_relay {
+            Some(prepare_official_relay_delivery(p, rt, persist_ctx).await)
+        } else {
+            None
+        };
+
+        let send_snap = rt.load();
+        let allow_loopback = allow_loopback_push_endpoints(&send_snap);
+        let prepared_fcm_token: Option<Result<String, ApnsDeliveryResult>> =
+            if provider == "fcm" && !use_official_relay {
+                match send_snap.fcm_client.clone() {
+                    Some(client) => Some(client.prepare_bearer_token().await),
+                    None => Some(Err(rerr(None, "fcm_client_not_ready"))),
+                }
+            } else {
+                None
+            };
+
+        // X-5e512c9839 & F-8a89d5187f:
+        // - For plaintext direct mobile pushes (`apns`/`fcm` direct, talking ONLY to trusted Apple/
+        //   Google push gateways with OAuth already pre-fetched), hold `FOR SHARE` row locks on
+        //   `users -> user_sessions -> push_devices` across the send so concurrent logout/unbind/
+        //   cross-user rebind cannot race plaintext delivery.
+        // - For wake-only/ID-only channels (`webpush`, `unifiedpush`, `relay`), commit `lock_tx`
+        //   immediately after verification BEFORE external HTTP I/O so slow untrusted endpoints
+        //   never pin DB connections or row locks.
+        let hold_lock_across_plaintext_send =
+            matches!(provider.as_str(), "apns" | "fcm") && !use_official_relay;
+        let mut held_lock_tx = Some(p.begin().await?);
+        if let Err((reason, prune)) = verify_and_lock_push_device_for_send_in_tx(
+            held_lock_tx.as_mut().unwrap(),
+            &job,
+            &send_snap,
+        )
+        .await?
+        {
+            let _ = held_lock_tx.take().unwrap().rollback().await;
+            if !prune || !delete_device_if_unchanged(p, &job).await {
+                abandon_push_job(p, jid, lease, reason).await?;
+            }
+            return Ok(());
+        }
+        if !hold_lock_across_plaintext_send {
+            let _ = held_lock_tx.take().unwrap().commit().await;
+        }
+
+        let mut record_endpoint_circuit = false;
+        let mut is_slow_or_timeout_failure = false;
+        let mut apns_prune_mismatch_msg: Option<String> = None;
+        let mut pending_quota_notice: Option<RelayQuotaNotice> = None;
+        let outcome: ApnsDeliveryResult = match provider.as_str() {
+            "webpush" => {
+                if !send_snap.push.vapid_enabled {
+                    rerr(None, "webpush_temporarily_disabled")
+                } else {
+                    match (endpoint_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()), send_snap.vapid_private_key_pkcs8.as_deref()) {
+                        (Some(ep), Some(priv_b64)) => {
+                            let started = Instant::now();
+                            let res = deliver_webpush_vapid(&send_snap.push_http, ep, &send_snap.push.vapid_subject, priv_b64, allow_loopback).await;
+                            let slow = started.elapsed() >= PUSH_SLOW_ENDPOINT_THRESHOLD;
+                            match res {
+                                Ok(_) => {
+                                    if slow {
+                                        let _ = record_push_endpoint_timeout(uid, dev_id, Some(ep), true);
+                                    } else {
+                                        clear_push_endpoint_timeout(dev_id);
+                                    }
+                                    ApnsDeliveryResult::Delivered { apns_id: None }
+                                }
+                                Err((Some(404 | 410), msg)) => {
+                                    if slow {
+                                        let _ = record_push_endpoint_timeout(uid, dev_id, Some(ep), true);
+                                    }
+                                    ApnsDeliveryResult::InvalidToken { status: 410, reason: msg }
+                                }
+                                Err((Some(s @ (429 | 500..=599)), msg)) => {
+                                    record_endpoint_circuit = true;
+                                    is_slow_or_timeout_failure = slow;
+                                    rerr(Some(s), msg)
+                                }
+                                Err((None, msg)) => {
+                                    record_endpoint_circuit = true;
+                                    is_slow_or_timeout_failure = slow || msg.contains("timeout");
+                                    rerr(None, msg)
+                                }
+                                Err((Some(s), msg)) => {
+                                    if slow {
+                                        let _ = record_push_endpoint_timeout(uid, dev_id, Some(ep), true);
+                                    }
+                                    perr(s, msg)
+                                }
+                            }
+                        }
+                        _ => perr(400, "webpush_missing_endpoint_or_vapid_key"),
+                    }
+                }
+            }
+            "unifiedpush" => {
+                if !send_snap.push.unifiedpush_enabled {
+                    rerr(None, "unifiedpush_temporarily_disabled")
+                } else {
+                    match endpoint_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        Some(ep) => {
+                            let started = Instant::now();
+                            let res = deliver_unifiedpush_wake(&send_snap.push_http, ep, ws_id, ch_id, msg_id, allow_loopback).await;
+                            let slow = started.elapsed() >= PUSH_SLOW_ENDPOINT_THRESHOLD;
+                            match res {
+                                Ok(_) => {
+                                    if slow {
+                                        let _ = record_push_endpoint_timeout(uid, dev_id, Some(ep), true);
+                                    } else {
+                                        clear_push_endpoint_timeout(dev_id);
+                                    }
+                                    ApnsDeliveryResult::Delivered { apns_id: None }
+                                }
+                                Err((Some(404 | 410), msg)) => {
+                                    if slow {
+                                        let _ = record_push_endpoint_timeout(uid, dev_id, Some(ep), true);
+                                    }
+                                    ApnsDeliveryResult::InvalidToken { status: 410, reason: msg }
+                                }
+                                Err((Some(s @ (429 | 500..=599)), msg)) => {
+                                    record_endpoint_circuit = true;
+                                    is_slow_or_timeout_failure = slow;
+                                    rerr(Some(s), msg)
+                                }
+                                Err((None, msg)) => {
+                                    record_endpoint_circuit = true;
+                                    is_slow_or_timeout_failure = slow || msg.contains("timeout");
+                                    rerr(None, msg)
+                                }
+                                Err((Some(s), msg)) => {
+                                    if slow {
+                                        let _ = record_push_endpoint_timeout(uid, dev_id, Some(ep), true);
+                                    }
+                                    perr(s, msg)
+                                }
+                            }
+                        }
+                        None => perr(400, "unifiedpush_missing_endpoint"),
+                    }
+                }
+            }
+            "apns" | "fcm" if use_official_relay => match prepared_relay {
+                Some(Ok(ref prep)) => {
+                    let (res, notice) = send_via_official_relay_http(
+                        &send_snap, prep, &provider, &tok, &env, ws_id, ch_id, msg_id, badge,
+                    )
+                    .await;
+                    pending_quota_notice = notice;
+                    res
+                }
+                Some(Err(err_res)) => err_res,
+                None => rerr(None, "push_relay_unconfigured"),
+            },
+            "apns" => {
+                let owned;
+                match (send_snap.push.apns_enabled, ovr, send_snap.apns_client.clone()) {
+                    (true, Some(c), _) => {
+                        let res = c.send_alert(&ApnsSendRequest { device_token: tok, device_environment: env.clone(), device_bundle_id: bid.clone(), payload, collapse_id: Some(format!("msg-{msg_id}")) }).await;
+                        if let ApnsDeliveryResult::InvalidToken { status, ref reason } = res
+                            && !c.should_prune_invalid_token_device(&env, &bid)
+                        {
+                            apns_prune_mismatch_msg = Some(cap(format!("APNs {status}: {reason} (skipped device prune due to env/topic mismatch: cfg_env={}, dev_env={env}, cfg_topic={}, dev_topic={bid})", c.env_mode().as_str(), c.bundle_id())));
+                        }
+                        res
+                    }
+                    (true, None, Some(c)) => {
+                        owned = c;
+                        let res = owned.send_alert(&ApnsSendRequest { device_token: tok, device_environment: env.clone(), device_bundle_id: bid.clone(), payload, collapse_id: Some(format!("msg-{msg_id}")) }).await;
+                        if let ApnsDeliveryResult::InvalidToken { status, ref reason } = res
+                            && !owned.should_prune_invalid_token_device(&env, &bid)
+                        {
+                            apns_prune_mismatch_msg = Some(cap(format!("APNs {status}: {reason} (skipped device prune due to env/topic mismatch: cfg_env={}, dev_env={env}, cfg_topic={}, dev_topic={bid})", owned.env_mode().as_str(), owned.bundle_id())));
+                        }
+                        res
+                    }
+                    _ => rerr(None, "apns_client_not_ready"),
+                }
+            }
+            "fcm" => match (send_snap.fcm_client.clone(), prepared_fcm_token) {
+                (Some(client), Some(Ok(access_token))) => {
+                    client
+                        .send_alert_with_token(&access_token, &tok, &payload, ws_id, ch_id, msg_id)
+                        .await
+                }
+                (_, Some(Err(err_res))) => err_res,
+                _ => rerr(None, "fcm_client_not_ready"),
+            },
+            _ => perr(400, format!("unsupported_push_provider:{provider}")),
+        };
+
+        // Release held `FOR SHARE` row locks BEFORE mutating `push_devices` or `push_outbox`.
+        if let Some(tx) = held_lock_tx.take() {
+            let _ = tx.commit().await;
+        }
+
+        if let Some(notice) = pending_quota_notice {
+            let _ = crate::email_tokens::enqueue_push_relay_quota_notice_once_per_month(
+                p,
+                &notice.ym,
+                &notice.instance_id,
+                notice.used,
+                notice.limit,
+                notice.reset_at,
+                &send_snap.release.app_base_url,
+                send_snap.mail.max_pending_jobs,
+            )
+            .await;
+        }
+
+        if let Some(mismatch_msg) = apns_prune_mismatch_msg {
+            abandon_push_job(p, jid, lease, &mismatch_msg).await?;
+            return Ok(());
+        }
+
+        match outcome {
+            ApnsDeliveryResult::Delivered { .. } => { qx!(p, "UPDATE push_outbox SET sent_at = now(), last_error = NULL, claim_lease = NULL WHERE id = $1 AND claim_lease = $2", jid, lease)?; }
+            ApnsDeliveryResult::InvalidToken { status, reason } => {
+                if !delete_device_if_unchanged(p, &job).await {
+                    abandon_push_job(p, jid, lease, &cap(format!("{provider} {status}: {reason} (device refreshed concurrently)"))).await?;
+                }
+            }
+            ApnsDeliveryResult::PermanentError { status, reason } => abandon_push_job(p, jid, lease, &cap(format!("{provider} {status}: {reason}"))).await?,
+            ApnsDeliveryResult::RetryableError { status, reason } => {
+                let m = cap(match status { Some(c) => format!("{provider} {c}: {reason}"), None => reason });
+                if record_endpoint_circuit {
+                    let consecutive = record_push_endpoint_timeout(
+                        uid,
+                        dev_id,
+                        endpoint_opt.as_deref(),
+                        is_slow_or_timeout_failure,
+                    );
+                    if consecutive >= PUSH_TIMEOUT_CIRCUIT_THRESHOLD {
+                        if is_slow_or_timeout_failure || att >= PUSH_MAX_ATTEMPTS {
+                            abandon_push_job(p, jid, lease, &cap(format!("{m} (endpoint circuit open)"))).await?;
+                            return Ok(());
+                        }
+                        qx!(
+                            p,
+                            "UPDATE push_outbox SET next_attempt_at = now() + interval '5 minutes', last_error = $2, claim_lease = NULL WHERE id = $1 AND claim_lease = $3",
+                            jid,
+                            &cap(format!("{m} (endpoint circuit open)")),
+                            lease
+                        )?;
+                        return Ok(());
+                    }
+                }
+                if att >= PUSH_MAX_ATTEMPTS { abandon_push_job(p, jid, lease, &m).await?; } else { qx!(p, "UPDATE push_outbox SET next_attempt_at = now() + ($2::bigint * interval '1 second'), last_error = $3, claim_lease = NULL WHERE id = $1 AND claim_lease = $4", jid, i64::from((att * att * 5).min(600)), &m, lease)?; }
+            }
+        }
+        Ok(())
+    };
     pub async fn process_push_outbox_batch_all(p: &PgPool, rt: &RtSwap) -> Res<usize> => process_push_outbox_batch_inner(p, rt, None, None).await;
     async fn process_push_outbox_batch_inner(
         p: &PgPool,
@@ -1532,136 +2622,73 @@ afns! {
         ovr: Option<&ApnsClient>,
         persist_ctx: Option<&RelayAutoRegCtx>,
     ) -> Res<usize> => {
-        let (mut proc_n, cap) = (0usize, |s: String| -> String { s.chars().take(500).collect() });
-        // P0-7: Only claim jobs whose provider is currently deliverable so an unconfigured provider
-        // (e.g. missing FCM/APNs credentials) can NEVER head-of-line starve WebPush/UnifiedPush/other channels.
-        let q_claim = "WITH next_job AS (SELECT po.id FROM push_outbox po JOIN push_devices pd ON pd.id = po.device_id AND pd.user_id = po.user_id WHERE po.sent_at IS NULL AND po.abandoned_at IS NULL AND po.next_attempt_at <= now() AND pd.provider = ANY($1::text[]) ORDER BY po.next_attempt_at ASC LIMIT 1 FOR UPDATE OF po SKIP LOCKED), claimed AS (UPDATE push_outbox po SET attempts = po.attempts + 1, claim_lease = gen_random_uuid(), next_attempt_at = now() + interval '2 minutes' FROM next_job nj WHERE po.id = nj.id RETURNING po.id, po.device_id, po.user_id, po.channel_id, po.message_id, po.attempts, po.claim_lease, po.created_at) SELECT c.id, c.device_id, c.user_id, c.channel_id, c.message_id, c.attempts, c.claim_lease, c.created_at, m.created_at, pd.token, pd.environment, pd.bundle_id, pd.updated_at, pd.provider, pd.endpoint FROM claimed c JOIN push_devices pd ON pd.id = c.device_id AND pd.user_id = c.user_id LEFT JOIN messages m ON m.id = c.message_id";
-        for _ in 0..PUSH_BATCH_SIZE {
-            let pre = rt.load();
-            let mut deliverable: Vec<&'static str> = enabled_push_providers(&pre);
-            if ovr.is_some() && pre.push.apns_enabled && !deliverable.contains(&"apns") {
-                deliverable.push("apns");
-            }
-            if deliverable.is_empty() { break; }
-            let deliverable_owned: Vec<String> = deliverable.iter().map(|s| (*s).to_string()).collect();
-            let Some(job) = qo!(p, q_claim, &deliverable_owned)? else { break };
-            let (jid, ch_id, msg_id, att, lease, created, m_created): (Uuid, Uuid, Uuid, i32, Uuid, UtcDt, Option<UtcDt>) =
-                (job.get(0), job.get(3), job.get(4), job.get(5), job.get(6), job.get(7), job.get(8));
-            let (tok, env, bid, provider, endpoint_opt): (String, String, String, String, Option<String>) =
-                (job.get(9), job.get(10), job.get(11), job.get(13), job.get(14));
-            let snap = rt.load();
-            if m_created.map_or(created, |t| t.min(created)) < Utc::now() - Duration::hours(PUSH_STALE_HOURS) {
-                abandon_push_job(p, jid, lease, "expired_before_delivery").await?;
-                proc_n += 1;
-                continue;
-            }
-            let (payload, ws_id, badge) = match prepare_authorized_delivery(p, &job, &snap).await? {
-                Ok(pl) => pl,
-                Err((reason, prune)) => {
-                    if !prune || !delete_device_if_unchanged(p, &job).await { abandon_push_job(p, jid, lease, reason).await?; }
-                    proc_n += 1;
-                    continue;
-                }
-            };
-            if snap.billing.enabled && matches!(provider.as_str(), "apns" | "fcm") {
-                let ent = crate::billing::workspace_entitlements(p, ws_id).await?;
-                if should_gate_cloud_mobile_push(snap.billing.enabled, &provider, ent.native_mobile_push) {
-                    abandon_push_job(p, jid, lease, "mobile_push_requires_team_plan").await?;
-                    proc_n += 1;
-                    continue;
-                }
-            }
+        use futures_util::StreamExt as _;
+        // P0-7 & F-8a89d5187f: Claim deliverable jobs concurrently across distinct users (bounded
+        // by `PUSH_MAX_CONCURRENCY`, at most 1 in-flight job per user) so one recipient's slow
+        // WebPush/UnifiedPush endpoints can never head-of-line starve other tenants while preserving
+        // per-user live-config ordering.
+        let q_claim = "WITH next_job AS (SELECT po.id FROM push_outbox po JOIN push_devices pd ON pd.id = po.device_id AND pd.user_id = po.user_id WHERE po.sent_at IS NULL AND po.abandoned_at IS NULL AND po.next_attempt_at <= now() AND pd.provider = ANY($1::text[]) AND NOT (po.user_id = ANY($2::uuid[])) ORDER BY po.next_attempt_at ASC LIMIT 1 FOR UPDATE OF po SKIP LOCKED), claimed AS (UPDATE push_outbox po SET attempts = po.attempts + 1, claim_lease = gen_random_uuid(), next_attempt_at = now() + interval '2 minutes' FROM next_job nj WHERE po.id = nj.id RETURNING po.id, po.device_id, po.user_id, po.channel_id, po.message_id, po.attempts, po.claim_lease, po.created_at) SELECT c.id, c.device_id, c.user_id, c.channel_id, c.message_id, c.attempts, c.claim_lease, c.created_at, m.created_at, pd.token, pd.environment, pd.bundle_id, pd.updated_at, pd.provider, pd.endpoint, pd.session_id FROM claimed c JOIN push_devices pd ON pd.id = c.device_id AND pd.user_id = c.user_id LEFT JOIN messages m ON m.id = c.message_id";
+        let mut in_flight = futures_util::stream::FuturesUnordered::new();
+        let mut active_users: HashSet<Uuid> = HashSet::new();
+        let mut claimed_n = 0usize;
+        let mut proc_n = 0usize;
+        let mut queue_exhausted = false;
+        let mut first_err: Option<anyhow::Error> = None;
 
-            let outcome: ApnsDeliveryResult = match provider.as_str() {
-                "webpush" => {
-                    if !snap.push.vapid_enabled {
-                        rerr(None, "webpush_temporarily_disabled")
-                    } else {
-                        match (endpoint_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()), snap.vapid_private_key_pkcs8.as_deref()) {
-                            (Some(ep), Some(priv_b64)) => match deliver_webpush_vapid(&snap.push_http, ep, &snap.push.vapid_subject, priv_b64, snap.allow_loopback_endpoints).await {
-                                Ok(_) => ApnsDeliveryResult::Delivered { apns_id: None },
-                                Err((Some(404 | 410), msg)) => ApnsDeliveryResult::InvalidToken { status: 410, reason: msg },
-                                Err((Some(s @ (429 | 500..=599)), msg)) => rerr(Some(s), msg),
-                                Err((None, msg)) => rerr(None, msg),
-                                Err((Some(s), msg)) => perr(s, msg),
-                            },
-                            _ => perr(400, "webpush_missing_endpoint_or_vapid_key"),
-                        }
+        loop {
+            while !queue_exhausted
+                && first_err.is_none()
+                && claimed_n < PUSH_BATCH_SIZE
+                && in_flight.len() < PUSH_MAX_CONCURRENCY
+            {
+                let pre = rt.load();
+                let mut deliverable: Vec<&'static str> = enabled_push_providers(&pre);
+                if ovr.is_some() && pre.push.apns_enabled && !deliverable.contains(&"apns") {
+                    deliverable.push("apns");
+                }
+                if deliverable.is_empty() {
+                    queue_exhausted = true;
+                    break;
+                }
+                let deliverable_owned: Vec<String> = deliverable.iter().map(|s| (*s).to_string()).collect();
+                let excluded_users: Vec<Uuid> = active_users.iter().copied().collect();
+                match qo!(p, q_claim, &deliverable_owned, &excluded_users) {
+                    Ok(Some(job)) => {
+                        let uid: Uuid = job.get(2);
+                        active_users.insert(uid);
+                        claimed_n += 1;
+                        in_flight.push(async move {
+                            let res = deliver_single_claimed_push_job(p, rt, ovr, persist_ctx, job).await;
+                            (uid, res)
+                        });
                     }
-                }
-                "unifiedpush" => {
-                    if !snap.push.unifiedpush_enabled {
-                        rerr(None, "unifiedpush_temporarily_disabled")
-                    } else {
-                        match endpoint_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                            Some(ep) => match deliver_unifiedpush_wake(&snap.push_http, ep, ws_id, ch_id, msg_id, snap.allow_loopback_endpoints).await {
-                                Ok(_) => ApnsDeliveryResult::Delivered { apns_id: None },
-                                Err((Some(404 | 410), msg)) => ApnsDeliveryResult::InvalidToken { status: 410, reason: msg },
-                                Err((Some(s @ (429 | 500..=599)), msg)) => rerr(Some(s), msg),
-                                Err((None, msg)) => rerr(None, msg),
-                                Err((Some(s), msg)) => perr(s, msg),
-                            },
-                            None => perr(400, "unifiedpush_missing_endpoint"),
+                    Ok(None) => {
+                        if active_users.is_empty() {
+                            queue_exhausted = true;
                         }
+                        break;
                     }
-                }
-                "apns" | "fcm" if snap.push.delivery_mode == "relay" && ovr.is_none() => {
-                    deliver_via_official_relay(p, rt, &snap, persist_ctx, &provider, &tok, &env, ws_id, ch_id, msg_id, badge).await
-                }
-                "apns" => {
-                    let owned;
-                    match (snap.push.apns_enabled, ovr, snap.apns_client.clone()) {
-                        (true, Some(c), _) => {
-                            let res = c.send_alert(&ApnsSendRequest { device_token: tok, device_environment: env.clone(), device_bundle_id: bid.clone(), payload, collapse_id: Some(format!("msg-{msg_id}")) }).await;
-                            if let ApnsDeliveryResult::InvalidToken { status, reason } = res {
-                                if !c.should_prune_invalid_token_device(&env, &bid) {
-                                    abandon_push_job(p, jid, lease, &cap(format!("APNs {status}: {reason} (skipped device prune due to env/topic mismatch: cfg_env={}, dev_env={env}, cfg_topic={}, dev_topic={bid})", c.env_mode().as_str(), c.bundle_id()))).await?;
-                                } else if !delete_device_if_unchanged(p, &job).await {
-                                    abandon_push_job(p, jid, lease, &format!("APNs {status}: {reason} (device refreshed concurrently)")).await?;
-                                }
-                                proc_n += 1;
-                                continue;
-                            }
-                            res
-                        }
-                        (true, None, Some(c)) => {
-                            owned = c;
-                            let res = owned.send_alert(&ApnsSendRequest { device_token: tok, device_environment: env.clone(), device_bundle_id: bid.clone(), payload, collapse_id: Some(format!("msg-{msg_id}")) }).await;
-                            if let ApnsDeliveryResult::InvalidToken { status, reason } = res {
-                                if !owned.should_prune_invalid_token_device(&env, &bid) {
-                                    abandon_push_job(p, jid, lease, &cap(format!("APNs {status}: {reason} (skipped device prune due to env/topic mismatch: cfg_env={}, dev_env={env}, cfg_topic={}, dev_topic={bid})", owned.env_mode().as_str(), owned.bundle_id()))).await?;
-                                } else if !delete_device_if_unchanged(p, &job).await {
-                                    abandon_push_job(p, jid, lease, &format!("APNs {status}: {reason} (device refreshed concurrently)")).await?;
-                                }
-                                proc_n += 1;
-                                continue;
-                            }
-                            res
-                        }
-                        _ => rerr(None, "apns_client_not_ready"),
+                    Err(err) => {
+                        first_err = Some(err.into());
+                        break;
                     }
-                }
-                "fcm" => match snap.fcm_client.clone() {
-                    Some(client) => client.send_alert(&tok, &payload, ws_id, ch_id, msg_id).await,
-                    None => rerr(None, "fcm_client_not_ready"),
-                },
-                _ => perr(400, format!("unsupported_push_provider:{provider}")),
-            };
-
-            match outcome {
-                ApnsDeliveryResult::Delivered { .. } => { qx!(p, "UPDATE push_outbox SET sent_at = now(), last_error = NULL, claim_lease = NULL WHERE id = $1 AND claim_lease = $2", jid, lease)?; }
-                ApnsDeliveryResult::InvalidToken { status, reason } => {
-                    if !delete_device_if_unchanged(p, &job).await {
-                        abandon_push_job(p, jid, lease, &cap(format!("{provider} {status}: {reason} (device refreshed concurrently)"))).await?;
-                    }
-                }
-                ApnsDeliveryResult::PermanentError { status, reason } => abandon_push_job(p, jid, lease, &cap(format!("{provider} {status}: {reason}"))).await?,
-                ApnsDeliveryResult::RetryableError { status, reason } => {
-                    let m = cap(match status { Some(c) => format!("{provider} {c}: {reason}"), None => reason });
-                    if att >= PUSH_MAX_ATTEMPTS { abandon_push_job(p, jid, lease, &m).await?; } else { qx!(p, "UPDATE push_outbox SET next_attempt_at = now() + ($2::bigint * interval '1 second'), last_error = $3, claim_lease = NULL WHERE id = $1 AND claim_lease = $4", jid, i64::from((att * att * 5).min(600)), &m, lease)?; }
                 }
             }
-            proc_n += 1;
+            let Some((done_uid, res)) = in_flight.next().await else {
+                break;
+            };
+            active_users.remove(&done_uid);
+            match res {
+                Ok(()) => proc_n += 1,
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
         Ok(proc_n)
     };
@@ -2504,5 +3531,302 @@ mod tests {
         })
         .to_string();
         assert!(FcmClient::from_service_account_json(&evil_uri_sa, None).is_err());
+    }
+
+    #[test]
+    fn push_relay_ed25519_keypair_and_registration_proof_verify() {
+        let (pkcs8_b64, inst_id) =
+            generate_push_relay_ed25519_keypair().expect("generate ed25519 keypair");
+        assert!(inst_id.starts_with("inst_ed25519_"));
+        assert_eq!(inst_id.len(), "inst_ed25519_".len() + 32);
+
+        let now_ts = Utc::now().timestamp();
+        let (derived_id, pub_b64, nonce, sig_b64) =
+            build_push_relay_ed25519_registration_proof(&pkcs8_b64, now_ts)
+                .expect("build registration proof");
+        assert_eq!(derived_id, inst_id);
+        assert!(nonce.len() >= 16);
+
+        let pk_bytes = URL_SAFE_NO_PAD.decode(pub_b64.as_bytes()).unwrap();
+        assert_eq!(pk_bytes.len(), 32);
+        let sig_bytes = URL_SAFE_NO_PAD.decode(sig_b64.as_bytes()).unwrap();
+        assert_eq!(sig_bytes.len(), 64);
+
+        let msg = format!("oarchat-relay-register-v1\n{derived_id}\n{now_ts}\n{nonce}");
+        ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &pk_bytes)
+            .verify(msg.as_bytes(), &sig_bytes)
+            .expect("Ed25519 registration proof must verify with oarchat-push-relay format");
+    }
+
+    #[test]
+    fn push_endpoint_circuit_breaker_opens_on_repeated_failures_and_clears() {
+        let user_a = Uuid::new_v4();
+        let user_b = Uuid::new_v4();
+        let dev_a1 = Uuid::new_v4();
+        let dev_a2 = Uuid::new_v4();
+        let dev_b1 = Uuid::new_v4();
+        let ep_a1 = "https://ntfy.shared-test.example/push/dev-a1";
+        let ep_a2 = "https://ntfy.shared-test.example/push/dev-a2";
+        let ep_b1 = "https://ntfy.shared-test.example/push/dev-b1";
+
+        assert!(!push_endpoint_circuit_open(user_a, dev_a1, Some(ep_a1)));
+        assert_eq!(
+            record_push_endpoint_timeout(user_a, dev_a1, Some(ep_a1), true),
+            1
+        );
+        assert_eq!(
+            record_push_endpoint_timeout(user_a, dev_a1, Some(ep_a1), true),
+            2
+        );
+        assert_eq!(
+            record_push_endpoint_timeout(user_a, dev_a1, Some(ep_a1), true),
+            3
+        );
+
+        // User A's rotated device on the same slow origin trips, while User B on the same
+        // shared gateway (`ntfy.shared-test.example`) is COMPLETELY UNAFFECTED!
+        assert!(push_endpoint_circuit_open(user_a, dev_a1, Some(ep_a1)));
+        assert!(push_endpoint_circuit_open(user_a, dev_a2, Some(ep_a2)));
+        assert!(!push_endpoint_circuit_open(user_b, dev_b1, Some(ep_b1)));
+
+        // Fast 2xx on a single device clears ONLY that device's entry, NEVER resetting
+        // `user_origin` so a decoy fast-200 device cannot bypass slow-origin tripping.
+        clear_push_endpoint_timeout(dev_a1);
+        assert!(push_endpoint_circuit_open(user_a, dev_a2, Some(ep_a2)));
+
+        // Fast 429/5xx (`include_user_origin = false`) trips ONLY that specific device, never
+        // other devices of the same user or other tenants.
+        let dev_fast1 = Uuid::new_v4();
+        let dev_fast2 = Uuid::new_v4();
+        for _ in 0..3 {
+            record_push_endpoint_timeout(user_b, dev_fast1, Some(ep_b1), false);
+        }
+        assert!(push_endpoint_circuit_open(user_b, dev_fast1, Some(ep_b1)));
+        assert!(!push_endpoint_circuit_open(user_b, dev_fast2, Some(ep_b1)));
+        clear_push_endpoint_timeout(dev_fast1);
+        assert!(!push_endpoint_circuit_open(user_b, dev_fast1, Some(ep_b1)));
+    }
+
+    #[test]
+    fn push_relay_enrollment_secret_is_strictly_origin_pinned() {
+        // Matches default official relay URL when PUSH_RELAY_URL env is unset
+        assert_eq!(
+            pinned_push_relay_enrollment_secret_with_env(
+                "https://push.oarchat.com/",
+                None,
+                Some("enroll-secret-123"),
+            )
+            .as_deref(),
+            Some("enroll-secret-123")
+        );
+        // Custom dynamic relay URL must NEVER receive the env enrollment secret
+        assert_eq!(
+            pinned_push_relay_enrollment_secret_with_env(
+                "https://attacker.example/relay",
+                None,
+                Some("enroll-secret-123"),
+            ),
+            None
+        );
+        // Scheme/port/subdomain/userinfo tricks must also be rejected
+        for bad in [
+            "http://push.oarchat.com",
+            "https://push.oarchat.com:8443",
+            "https://push.oarchat.com.evil.example",
+            "https://user@push.oarchat.com",
+            "https://push.oarchat.com/other-prefix",
+        ] {
+            assert_eq!(
+                pinned_push_relay_enrollment_secret_with_env(bad, None, Some("enroll-secret-123")),
+                None,
+                "must refuse enrollment secret for {bad}"
+            );
+        }
+        // Matches when operator explicitly pins PUSH_RELAY_URL in env
+        assert_eq!(
+            pinned_push_relay_enrollment_secret_with_env(
+                "https://relay.corp.internal:8443/push/",
+                Some("https://relay.corp.internal:8443/push"),
+                Some("corp-enroll-secret"),
+            )
+            .as_deref(),
+            Some("corp-enroll-secret")
+        );
+        // Dynamic override away from env-pinned PUSH_RELAY_URL is refused
+        assert_eq!(
+            pinned_push_relay_enrollment_secret_with_env(
+                "https://evil.example/push",
+                Some("https://relay.corp.internal:8443/push"),
+                Some("corp-enroll-secret"),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn push_timeout_breaker_stays_bounded_at_4096_and_skips_eviction_for_existing_keys() {
+        let mut map: HashMap<String, (u32, Instant)> = HashMap::new();
+        let base_now = Instant::now();
+        let mut existing_user = Uuid::nil();
+        let mut existing_dev = Uuid::nil();
+        let oldest_key = "dev:00000000-0000-0000-0000-000000000000".to_string();
+        map.insert(oldest_key.clone(), (1, base_now));
+
+        for i in 1..PUSH_TIMEOUT_BREAKER_MAX_ENTRIES {
+            let dev_id = Uuid::new_v4();
+            let user_id = Uuid::new_v4();
+            if i == 1 {
+                existing_user = user_id;
+                existing_dev = dev_id;
+            }
+            map.insert(
+                push_dev_breaker_key(dev_id),
+                (1, base_now + StdDuration::from_millis(i as u64)),
+            );
+        }
+        assert_eq!(map.len(), PUSH_TIMEOUT_BREAKER_MAX_ENTRIES);
+
+        // Incrementing an existing key at full capacity must NOT evict `oldest_key`.
+        let upd_now = base_now + StdDuration::from_secs(10);
+        let cnt = record_push_endpoint_timeout_in_map(
+            &mut map,
+            existing_user,
+            existing_dev,
+            None,
+            false,
+            upd_now,
+        );
+        assert_eq!(cnt, 2);
+        assert_eq!(map.len(), PUSH_TIMEOUT_BREAKER_MAX_ENTRIES);
+        assert!(
+            map.contains_key(&oldest_key),
+            "existing-key update must not evict unrelated entries"
+        );
+
+        // Inserting pairs `(dev, user_origin)` at full capacity must never exceed 4096 entries
+        // and must retain both newly inserted keys.
+        for i in 0..32u64 {
+            let user_id = Uuid::new_v4();
+            let dev_id = Uuid::new_v4();
+            let ep = format!("https://slow-{i}.example/push");
+            let ts = upd_now + StdDuration::from_millis(i + 1);
+            let res =
+                record_push_endpoint_timeout_in_map(&mut map, user_id, dev_id, Some(&ep), true, ts);
+            assert_eq!(res, 1);
+            assert!(
+                map.len() <= PUSH_TIMEOUT_BREAKER_MAX_ENTRIES,
+                "breaker exceeded max entries: {}",
+                map.len()
+            );
+            assert!(map.contains_key(&push_dev_breaker_key(dev_id)));
+            assert!(map.contains_key(&push_user_origin_breaker_key(user_id, Some(&ep)).unwrap()));
+        }
+    }
+
+    #[test]
+    fn cache_auto_registered_relay_secret_respects_version_url_and_ed25519_guards() {
+        let mut snap = RuntimeSnapshot::default_from_state(
+            "test-jwt-secret-0123456789abcdef",
+            "https://app.example.com",
+            "https://api.example.com",
+            &crate::oauth::OAuthConfig::default(),
+        );
+        snap.push.relay_url = "https://push.oarchat.com".into();
+        snap.push.relay_instance_id = "inst_legacy_1234".into();
+        snap.domain_versions.insert("push".into(), 7);
+        let rt = RtSwap::from_pointee(snap);
+
+        // Stale version or mismatched URL/initial ID must NOT mutate runtime.
+        cache_auto_registered_relay_secret_in_runtime(
+            &rt,
+            6,
+            "https://push.oarchat.com",
+            "inst_legacy_1234",
+            "inst_legacy_1234",
+            "stale-tok",
+            None,
+        );
+        assert!(rt.load().push_relay_auth_secret.is_none());
+
+        cache_auto_registered_relay_secret_in_runtime(
+            &rt,
+            7,
+            "https://other.relay.example",
+            "inst_legacy_1234",
+            "inst_legacy_1234",
+            "wrong-url-tok",
+            None,
+        );
+        assert!(rt.load().push_relay_auth_secret.is_none());
+
+        cache_auto_registered_relay_secret_in_runtime(
+            &rt,
+            7,
+            "https://push.oarchat.com",
+            "inst_different",
+            "inst_legacy_1234",
+            "wrong-init-tok",
+            None,
+        );
+        assert!(rt.load().push_relay_auth_secret.is_none());
+
+        // Matching version + URL + legacy initial ID with Ed25519 upgrade caches cleanly.
+        let (pkcs8_b64, ed_inst_id) = generate_push_relay_ed25519_keypair().unwrap();
+        cache_auto_registered_relay_secret_in_runtime(
+            &rt,
+            7,
+            "https://push.oarchat.com/",
+            "inst_legacy_1234",
+            &ed_inst_id,
+            "tok-cached-after-db-err",
+            Some(&pkcs8_b64),
+        );
+        let updated = rt.load();
+        assert_eq!(updated.push.relay_instance_id, ed_inst_id);
+        assert_eq!(
+            updated.push_relay_ed25519_pkcs8.as_deref(),
+            Some(pkcs8_b64.as_str())
+        );
+        assert_eq!(
+            updated.push_relay_auth_secret.as_deref(),
+            Some("tok-cached-after-db-err")
+        );
+
+        // Already-Ed25519 instance ID must NEVER be paired with a mismatched upgrade tuple.
+        let mut ed_snap = (**updated).clone();
+        ed_snap.push_relay_auth_secret = None;
+        ed_snap.push_relay_ed25519_pkcs8 = None;
+        let rt_ed = RtSwap::from_pointee(ed_snap);
+        let (other_pkcs8, other_ed_id) = generate_push_relay_ed25519_keypair().unwrap();
+        cache_auto_registered_relay_secret_in_runtime(
+            &rt_ed,
+            7,
+            "https://push.oarchat.com",
+            &ed_inst_id,
+            &other_ed_id,
+            "mismatched-tok",
+            Some(&other_pkcs8),
+        );
+        let after = rt_ed.load();
+        assert_eq!(after.push.relay_instance_id, ed_inst_id);
+        assert!(after.push_relay_ed25519_pkcs8.is_none());
+        assert!(after.push_relay_auth_secret.is_none());
+    }
+
+    #[test]
+    fn push_endpoint_http_client_uses_no_loopback_client_when_disallowed() {
+        let dev_http = reqwest::Client::new();
+        assert!(std::ptr::eq(
+            push_endpoint_http_client(&dev_http, true),
+            &dev_http
+        ));
+        assert!(std::ptr::eq(
+            push_endpoint_http_client(&dev_http, false),
+            &*PUSH_NO_LOOPBACK_HTTP
+        ));
+        assert!(!std::ptr::eq(
+            push_endpoint_http_client(&dev_http, false),
+            &dev_http
+        ));
     }
 }

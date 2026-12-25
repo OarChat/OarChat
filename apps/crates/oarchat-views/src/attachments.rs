@@ -293,9 +293,24 @@ att_fns! {
     pub fn file_extension_lower(name: &str) -> String => split_filename_and_extension(name).1.trim_start_matches('.').to_ascii_lowercase();
     pub fn is_raster_image_attachment(name: &str, mime: &str) -> bool => {
         let m = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-        if m == "image/svg+xml" || m == "image/vnd.adobe.photoshop" { return false; }
-        matches!(m.as_str(), "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp" | "image/bmp")
-            || RASTER_IMG_EXTS.contains(&file_extension_lower(name).as_str())
+        let ext = file_extension_lower(name);
+        // Reject vector / active / non-raster extensions regardless of declared MIME.
+        if matches!(
+            ext.as_str(),
+            "svg" | "svgz" | "psd" | "ai" | "eps" | "html" | "htm" | "xhtml" | "xml" | "js" | "mjs"
+        ) {
+            return false;
+        }
+        // Check explicit MIME type strictly whenever declared (including `application/octet-stream`
+        // / `binary/octet-stream`, which the server uses when downgrading active web content) so
+        // non-raster or generic MIMEs cannot be smuggled via a spoofed `.png` filename (F-e882f04236).
+        if !m.is_empty() {
+            return matches!(
+                m.as_str(),
+                "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp" | "image/bmp"
+            );
+        }
+        RASTER_IMG_EXTS.contains(&ext.as_str())
     };
     pub fn is_image_attachment(name: &str, mime: &str) -> bool => {
         mime.to_ascii_lowercase().starts_with("image/") || IMG_EXTS.contains(&file_extension_lower(name).as_str())

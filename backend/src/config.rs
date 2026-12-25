@@ -71,12 +71,12 @@ define_config_struct! {
     billing_seed: Option<WaffoBillingSeed> => show,
 }
 
-/// Strictly validates `APP_ENV` so typos such as `prod`, `PRODUCTION`, or
-/// whitespace-padded strings fail fast at startup instead of silently entering
-/// development mode with weakened security checks.
+/// Strictly validates `APP_ENV` so unset values fail closed to `production` and typos
+/// such as `prod`, `PRODUCTION`, or whitespace-padded strings fail fast at startup instead
+/// of silently entering development mode with weakened security checks.
 pub fn parse_app_env(raw: Option<&str>) -> Result<String> {
     match raw {
-        None => Ok("development".into()),
+        None => Ok("production".into()),
         Some(v) if matches!(v, "development" | "test" | "staging" | "production") => {
             Ok(v.to_owned())
         }
@@ -92,6 +92,15 @@ pub fn is_production_env(app_env: &str) -> bool {
 
 pub fn is_deployed_env(app_env: &str) -> bool {
     matches!(app_env, "production" | "staging")
+}
+
+/// Returns the process `APP_ENV`, failing closed to `"production"` when unset or invalid.
+pub fn current_app_env_fail_closed() -> String {
+    parse_app_env(std::env::var("APP_ENV").ok().as_deref()).unwrap_or_else(|_| "production".into())
+}
+
+pub fn is_deployed_env_from_process_env() -> bool {
+    is_deployed_env(&current_app_env_fail_closed())
 }
 
 pub fn default_trusted_proxy_cidrs() -> Vec<String> {
@@ -350,24 +359,13 @@ pub(crate) fn validate_base_url(raw: &str, setting: &str, app_env: &str) -> Resu
         .filter(|h| !h.is_empty())
         .with_context(|| format!("{setting} must include a host"))?;
     let h = host.trim_matches(['[', ']']).to_ascii_lowercase();
-    let allow_coolify_sslip_http = matches!(setting, "APP_BASE_URL" | "PUBLIC_API_BASE_URL")
-        && h.ends_with(".sslip.io")
-        && env::var("OARCHAT_SELF_HOSTED")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
     ensure_all! {
         matches!(parsed.scheme(), "http" | "https") => ("{setting} must use http or https");
-        !(is_deployed_env(app_env) && parsed.scheme() != "https" && !allow_coolify_sslip_http) => ("{setting} must use https in production/staging");
+        !(is_deployed_env(app_env) && parsed.scheme() != "https") => ("{setting} must use https in production/staging");
         !auth.is_empty() && !auth.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b == b'\\') => ("{setting} must include a valid URL authority");
         parsed.username().is_empty() && parsed.password().is_none() => ("{setting} must not contain credentials");
         parsed.query().is_none() && parsed.fragment().is_none() => ("{setting} must not contain a query or fragment");
         !(is_deployed_env(app_env) && (matches!(h.as_str(), "localhost" | "0.0.0.0" | "::1") || h.starts_with("127."))) => ("{setting} must not be a loopback address in production/staging");
-    }
-    if is_deployed_env(app_env) && parsed.scheme() == "http" && allow_coolify_sslip_http {
-        tracing::warn!(
-            setting,
-            url = %raw,
-            "allowing temporary http://*.sslip.io bootstrap URL on self-hosted Coolify deployment; attach a custom HTTPS domain as soon as possible"
-        );
     }
     Ok(parsed.as_str().trim_end_matches('/').to_string())
 }
@@ -803,7 +801,7 @@ mod tests {
 
     #[test]
     fn parse_app_env_rejects_typos_and_case_variants() {
-        assert_eq!(parse_app_env(None).unwrap(), "development");
+        assert_eq!(parse_app_env(None).unwrap(), "production");
         for valid in ["development", "test", "staging", "production"] {
             assert_eq!(parse_app_env(Some(valid)).unwrap(), valid);
         }
@@ -827,6 +825,14 @@ mod tests {
     fn validate_base_url_rejects_plain_http_in_prod() {
         assert!(
             validate_base_url("http://chat.example.com", "APP_BASE_URL", "production").is_err()
+        );
+        assert!(
+            validate_base_url(
+                "http://demo.127.0.0.1.sslip.io",
+                "APP_BASE_URL",
+                "production"
+            )
+            .is_err()
         );
         assert_eq!(
             validate_base_url("https://chat.example.com/", "APP_BASE_URL", "production").unwrap(),

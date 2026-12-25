@@ -49,14 +49,20 @@ macro_rules! ed_fns {
 }
 
 ed_fns! {
-    pub fn byte_to_utf16_offset(text: &str, byte_off: usize) -> usize => {
+    fn clamp_char_boundary(text: &str, byte_off: usize) -> usize => {
         let mut idx = byte_off.min(text.len());
         while idx > 0 && !text.is_char_boundary(idx) {
             idx -= 1;
         }
+        idx
+    };
+    pub fn byte_to_utf16_offset(text: &str, byte_off: usize) -> usize => {
+        let idx = clamp_char_boundary(text, byte_off);
         text[..idx].encode_utf16().count()
     };
     fn res_bytes(message: String, bs: usize, be: usize) -> ApplyMarkdownResult => {
+        let bs = clamp_char_boundary(&message, bs);
+        let be = clamp_char_boundary(&message, be).max(bs);
         let s16 = byte_to_utf16_offset(&message, bs);
         ApplyMarkdownResult { sel_start_u16: s16, sel_end_u16: s16 + message[bs..be].encode_utf16().count(), message }
     };
@@ -220,13 +226,15 @@ fn toggle_lines<'a>(
             out.push('\n');
             cur += 1;
         }
-        let pl = if rem {
+        if rem {
             let (pl, rest) = strip(line).unwrap_or((0, line));
             out.push_str(rest);
             if cur <= s {
                 dp += pl.min(s - cur);
             }
-            pl
+            if cur <= e {
+                dt += pl.min(e - cur);
+            }
         } else {
             let b0 = out.len();
             add(idx, &mut out);
@@ -235,9 +243,11 @@ fn toggle_lines<'a>(
             if cur <= s {
                 dp += pl;
             }
-            pl
-        };
-        (dt, cur) = (dt + pl, cur + line.len());
+            if cur <= e {
+                dt += pl;
+            }
+        }
+        cur += line.len();
     }
     out.push_str(&msg[le..]);
     let ns = (if rem {
@@ -333,5 +343,28 @@ mod tests {
         assert_eq!(byte_to_utf16_offset(s, 7), 3);
         assert_eq!(byte_to_utf16_offset(s, 8), 4);
         assert_eq!(byte_to_utf16_offset(s, 999), 5);
+    }
+
+    #[test]
+    fn toggle_lines_unformat_selection_inside_prefix_never_panics_on_multibyte_text() {
+        // F-a2f6376d78: unformatting quoted multibyte lines with selection ending at or inside
+        // the next line's stripped prefix must map cleanly without slicing mid-codepoint.
+        let quoted = "> 中\n> b";
+        let line2_start_u16 = "> 中\n".encode_utf16().count();
+        for end_u16 in [line2_start_u16, line2_start_u16 + 1, line2_start_u16 + 2] {
+            let res = apply_markdown(quoted, 0, end_u16, MarkdownMode::Quote);
+            assert_eq!(res.message, "中\nb");
+            assert_eq!(res.sel_start_u16, 0);
+            assert_eq!(res.sel_end_u16, "中\n".encode_utf16().count());
+        }
+
+        let headed = "### 🚀\n### title";
+        let h_line2_u16 = "### 🚀\n".encode_utf16().count();
+        for delta in 0..=4 {
+            let res = apply_markdown(headed, 1, h_line2_u16 + delta, MarkdownMode::Heading);
+            assert_eq!(res.message, "🚀\ntitle");
+            assert_eq!(res.sel_start_u16, 0);
+            assert_eq!(res.sel_end_u16, "🚀\n".encode_utf16().count());
+        }
     }
 }

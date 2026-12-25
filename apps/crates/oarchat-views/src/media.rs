@@ -498,7 +498,14 @@ pub fn detect_mime_from_magic_bytes(bytes: &[u8]) -> Option<&'static str> {
             _ => None,
         };
     }
-    if bytes.len() >= 2 && bytes[0] == b'B' && bytes[1] == b'M' {
+    if bytes.len() >= 18
+        && bytes[0] == b'B'
+        && bytes[1] == b'M'
+        && matches!(
+            u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]),
+            12 | 40 | 52 | 56 | 64 | 108 | 124
+        )
+    {
         return Some("image/bmp");
     }
     if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {

@@ -376,7 +376,7 @@ async fn non_members_cannot_read_send_react_or_reply() {
     assert!(matches!(send, Err(ApiError::NotChannelMember)));
 
     let reaction = messages::toggle_reaction(&pool, message.id, fx.user2, "👍").await;
-    assert!(matches!(reaction, Err(ApiError::NotChannelMember)));
+    assert!(matches!(reaction, Err(ApiError::NotFound)));
 
     let reply = messages::create_message(
         &pool,
@@ -541,7 +541,7 @@ async fn revoked_member_loses_rest_access() {
     let read = messages::list_messages(&pool, fx.channel, fx.user2, None, None, 50).await;
     assert!(matches!(read, Err(ApiError::NotChannelMember)));
     let edit = messages::edit_message(&pool, message.id, fx.user2, json!({ "text": "no" })).await;
-    assert!(matches!(edit, Err(ApiError::NotChannelMember)));
+    assert!(matches!(edit, Err(ApiError::NotFound)));
 }
 
 #[tokio::test]
@@ -744,7 +744,7 @@ async fn non_members_cannot_save_later_and_deleted_messages_disappear() {
     .unwrap();
 
     let forbidden = messages::save_later(&pool, message.id, fx.user2).await;
-    assert!(matches!(forbidden, Err(ApiError::NotChannelMember)));
+    assert!(matches!(forbidden, Err(ApiError::NotFound)));
 
     messages::save_later(&pool, message.id, fx.user1)
         .await
@@ -1354,7 +1354,7 @@ async fn pins_require_membership_are_idempotent_and_visible_in_dtos() {
     .unwrap();
 
     let denied = messages::pin_message(&pool, message.id, fx.user2).await;
-    assert!(matches!(denied, Err(ApiError::NotChannelMember)));
+    assert!(matches!(denied, Err(ApiError::NotFound)));
 
     messages::pin_message(&pool, message.id, fx.user1)
         .await
@@ -2922,7 +2922,7 @@ async fn mail_outbox_persists_coalesces_and_retries() {
             .unwrap();
     assert!(sent.is_some());
 
-    // Unknown addresses complete without revealing whether the user exists.
+    // Unknown addresses complete silently without revealing whether the user exists or polluting mail_outbox (F-f46255ddcb).
     email_tokens::enqueue_password_reset(&pool, base, "ghost@test.local")
         .await
         .unwrap();
@@ -2930,12 +2930,12 @@ async fn mail_outbox_persists_coalesces_and_retries() {
         .await
         .unwrap();
     assert_eq!(mailer.messages.lock().unwrap().len(), 1);
-    let ghost_sent: Option<chrono::DateTime<chrono::Utc>> =
+    let ghost_row: Option<Option<chrono::DateTime<chrono::Utc>>> =
         sqlx::query_scalar("SELECT sent_at FROM mail_outbox WHERE email = 'ghost@test.local'")
-            .fetch_one(&pool)
+            .fetch_optional(&pool)
             .await
             .unwrap();
-    assert!(ghost_sent.is_some());
+    assert!(ghost_row.is_none());
 
     // Provider failures stay queued with backoff and can be retried.
     let second_email = format!("{}@test.local", fx.user2);
@@ -3792,7 +3792,7 @@ async fn thread_follow_requires_membership_and_root() {
     let outsider = messages::follow_thread(&pool, fx.user2, root.id)
         .await
         .unwrap_err();
-    assert_eq!(outsider.code(), "not_channel_member");
+    assert_eq!(outsider.code(), "not_found");
 
     let (reply, _) = messages::create_message(
         &pool,
@@ -4867,11 +4867,10 @@ async fn messages_security_idempotency_attachments_search_and_fetch_membership()
     .unwrap();
     assert!(created);
 
-    // Same-workspace non-channel-member receives `NotChannelMember` (so client cleanup paths and
-    // v1 semantics trigger), while cross-workspace outsiders still receive uniform `NotFound` (L25).
+    // Same-workspace non-channel-member and cross-workspace outsiders both receive uniform `NotFound` (F-3b5a67535f).
     assert!(matches!(
         messages::fetch_message(&pool, msg.id, fx.user2).await,
-        Err(ApiError::NotChannelMember)
+        Err(ApiError::NotFound)
     ));
     let outsider_id = Uuid::new_v4();
     sqlx::query(
@@ -9223,7 +9222,7 @@ async fn auth_register_login_and_deactivation_security_invariants() {
         crate::email_tokens::reset_password(&pool, &pre_deact_reset, "new-password-5678")
             .await
             .unwrap_err();
-    assert_eq!(reset_err.code(), "account_deactivated");
+    assert_eq!(reset_err.code(), "token_invalid");
 
     // 5. Concurrent password reset between password verification and login tx commit
     //    must reject login AND roll back any uncommitted invite acceptance.
@@ -10257,8 +10256,9 @@ async fn login_policy_uses_locked_email_verified_after_concurrent_recovery_email
     );
 
     // 3. Before `finalize_login_with_policy_in_tx` locks the user row, an operator
-    //    concurrently rebinds the user's recovery email: `email_verified` becomes
-    //    `false`, while `password_hash` and `token_version` stay unchanged!
+    //    concurrently rebinds the user's recovery email: `X-a83208a995` bumps
+    //    `token_version`, invalidates `password_hash`, and revokes all sessions so
+    //    the stale in-flight password login MUST be rejected cleanly!
     {
         let mut rebind_tx = pool.begin().await.unwrap();
         let (rebound_user, _, _, _) =
@@ -10269,13 +10269,50 @@ async fn login_policy_uses_locked_email_verified_after_concurrent_recovery_email
         assert!(!rebound_user.email_verified);
     }
 
-    // 4. Now `finalize_login_with_policy_in_tx` acquires `FOR NO KEY UPDATE` under
-    //    `require_verify_for_create_ws = true`. It MUST read the locked
-    //    `email_verified = false`, NOT auto-create a workspace, and return the
-    //    fresh locked `UserDto`!
+    let mut rejected_login_tx = pool.begin().await.unwrap();
+    let rejected_err = crate::api::finalize_login_with_policy_in_tx(
+        &mut rejected_login_tx,
+        &stale_found,
+        None,
+        true,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(rejected_err.code(), "login_invalid_credentials");
+    rejected_login_tx.rollback().await.unwrap();
+
+    // 4. Now test an ordinary concurrent `email_verified = false` flip (without
+    //    password/token_version invalidation): `finalize_login_with_policy_in_tx`
+    //    acquires `FOR NO KEY UPDATE` under `require_verify_for_create_ws = true`,
+    //    reads locked `email_verified = false`, does NOT auto-create a workspace,
+    //    and returns the fresh locked `UserDto`.
+    let (user_flip, _) = db::register_user_with_workspace_policy(
+        &pool,
+        "verified-flip-race@oarchat.io",
+        "RaceLoginPass#2026",
+        "RaceFlipUser",
+        true,
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE users SET email_verified = true WHERE id = $1")
+        .bind(user_flip.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let stale_flip = db::find_user_by_email(&pool, "verified-flip-race@oarchat.io")
+        .await
+        .unwrap()
+        .expect("flip user exists");
+    sqlx::query("UPDATE users SET email_verified = false WHERE id = $1")
+        .bind(user_flip.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
     let mut login_tx = pool.begin().await.unwrap();
     let (_tok_ver, locked_user, workspaces, accepted_invite) =
-        crate::api::finalize_login_with_policy_in_tx(&mut login_tx, &stale_found, None, true)
+        crate::api::finalize_login_with_policy_in_tx(&mut login_tx, &stale_flip, None, true)
             .await
             .unwrap();
     login_tx.commit().await.unwrap();
@@ -10285,12 +10322,12 @@ async fn login_policy_uses_locked_email_verified_after_concurrent_recovery_email
         !locked_user.email_verified,
         "returned UserDto must reflect locked email_verified = false"
     );
-    assert_eq!(locked_user.email, "rebound-after-race@oarchat.io");
+    assert_eq!(locked_user.email, "verified-flip-race@oarchat.io");
     assert!(
         workspaces.is_empty(),
         "password login must NOT auto-create a workspace from stale pre-lock email_verified"
     );
-    let persisted_ws = db::workspaces_for_user(&pool, user.id).await.unwrap();
+    let persisted_ws = db::workspaces_for_user(&pool, user_flip.id).await.unwrap();
     assert!(persisted_ws.is_empty());
 }
 
@@ -24207,17 +24244,21 @@ async fn auth_duplicate_registration_password_reset_and_magic_link_feedback() {
         "invalid_email"
     );
 
+    // F-f46255ddcb: password-reset preflight returns a uniform 200 OK without revealing account existence or status.
     let reset_unreg = http
         .post(format!("http://{addr}/v1/auth/password/reset/send"))
         .json(&json!({ "email": "never-registered@example.com" }))
         .send()
         .await
         .unwrap();
-    assert_eq!(reset_unreg.status(), 400);
-    assert_eq!(
-        reset_unreg.json::<serde_json::Value>().await.unwrap()["code"],
-        "email_not_registered"
-    );
+    assert_eq!(reset_unreg.status(), 200);
+    let unreg_outbox: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM mail_outbox WHERE email = 'never-registered@example.com'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(unreg_outbox, 0);
 
     // Deactivated account
     let mut tx = pool.begin().await.unwrap();
@@ -24275,10 +24316,10 @@ async fn auth_duplicate_registration_password_reset_and_magic_link_feedback() {
         "email_taken"
     );
 
-    for (em, expected_code) in [
-        ("deact-reset@example.com", "account_deactivated"),
-        ("unver-oauth@example.com", "oauth_email_not_verified"),
-        ("blocked-reset@example.com", "recovery_email_required"),
+    for em in [
+        "deact-reset@example.com",
+        "unver-oauth@example.com",
+        "blocked-reset@example.com",
     ] {
         let r = http
             .post(format!("http://{addr}/v1/auth/password/reset/send"))
@@ -24286,15 +24327,17 @@ async fn auth_duplicate_registration_password_reset_and_magic_link_feedback() {
             .send()
             .await
             .unwrap();
-        assert_eq!(r.status(), 400, "reset send for {em}");
-        assert_eq!(
-            r.json::<serde_json::Value>().await.unwrap()["code"],
-            expected_code,
-            "reset send code for {em}"
-        );
+        assert_eq!(r.status(), 200, "uniform reset send for {em}");
+        let enqueued: i64 = sqlx::query_scalar("SELECT count(*) FROM mail_outbox WHERE email = $1")
+            .bind(em)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(enqueued, 0, "ineligible account {em} must not enqueue mail");
     }
 
-    // Active registered account succeeds once, then immediate resend hits 60s cooldown.
+    // Active registered account succeeds once, then immediate resend hits 60s cooldown
+    // (identically to unknown emails so cooldown never reveals account existence).
     let reset_ok = http
         .post(format!("http://{addr}/v1/auth/password/reset/send"))
         .json(&json!({ "email": "already-reg@example.com" }))
@@ -24313,8 +24356,26 @@ async fn auth_duplicate_registration_password_reset_and_magic_link_feedback() {
         reset_cd.json::<serde_json::Value>().await.unwrap()["code"],
         "verification_code_cooldown"
     );
+    let unreg_cd = http
+        .post(format!("http://{addr}/v1/auth/password/reset/send"))
+        .json(&json!({ "email": "never-registered@example.com" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unreg_cd.status(), 400);
+    assert_eq!(
+        unreg_cd.json::<serde_json::Value>().await.unwrap()["code"],
+        "verification_code_cooldown"
+    );
+    let reset_outbox_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM mail_outbox WHERE email = 'already-reg@example.com'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(reset_outbox_count, 1);
 
-    // 6. Magic link request rejects invalid email and non-guest emails explicitly.
+    // 6. Magic link request rejects invalid email syntax, while unknown/non-guest emails return uniform 200 without creating links (F-21e8e4e940).
     let ml_bad = http
         .post(format!("http://{addr}/v1/auth/magic-link/request"))
         .json(&json!({ "email": "bad-email" }))
@@ -24333,11 +24394,14 @@ async fn auth_duplicate_registration_password_reset_and_magic_link_feedback() {
         .send()
         .await
         .unwrap();
-    assert_eq!(ml_unknown.status(), 400);
-    assert_eq!(
-        ml_unknown.json::<serde_json::Value>().await.unwrap()["code"],
-        "magic_link_guest_not_found"
-    );
+    assert_eq!(ml_unknown.status(), 200);
+    let ml_links: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM guest_magic_links WHERE lower(email) = lower($1)")
+            .bind(format!("{}@test.local", fx.user1))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(ml_links, 0);
 
     server.abort();
 }

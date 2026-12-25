@@ -1,13 +1,15 @@
 use crate::error::{ApiError, ApiResult};
 use crate::files::generate_bounded_webp_thumbnail;
+use axum::body::Bytes;
 use futures_util::StreamExt as _;
 use reqwest::header as hdr;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
+use uuid::Uuid;
 
 const MAX_HTML_BYTES: usize = 512 * 1024;
 const BODY_FALLBACK_SCAN_BYTES: usize = 192 * 1024;
@@ -15,6 +17,9 @@ const MAX_OEMBED_BYTES: usize = 64 * 1024;
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CONCURRENT_PREVIEW_IMAGE_FETCHES: usize = 4;
 const MAX_CONCURRENT_UNFURL_FETCHES: usize = 16;
+const MAX_CONCURRENT_UNFURL_PER_USER: usize = 4;
+const MAX_CONCURRENT_IMAGE_PER_USER: usize = 2;
+const SEMAPHORE_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_REDIRECTS: usize = 6;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -24,6 +29,7 @@ const PREVIEW_CACHE_MAX: usize = 512;
 const PREVIEW_TTL: Duration = Duration::from_secs(15 * 60);
 const NEGATIVE_TTL: Duration = Duration::from_secs(2 * 60);
 const IMAGE_CACHE_MAX: usize = 128;
+const IMAGE_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 const IMAGE_TTL: Duration = Duration::from_secs(30 * 60);
 const IMAGE_ORIGIN_MAX: usize = 512;
 const IMAGE_ORIGIN_TTL: Duration = Duration::from_secs(30 * 60);
@@ -90,35 +96,85 @@ pub struct LinkPreviewDto {
     pub theme_color: Option<String>,
 }
 
-struct TtlMap<V>(HashMap<String, (V, Instant)>);
+struct TtlMap<V> {
+    entries: HashMap<String, (V, Instant, usize)>,
+    total_bytes: usize,
+}
 impl<V> Default for TtlMap<V> {
     fn default() -> Self {
-        Self(HashMap::new())
+        Self {
+            entries: HashMap::new(),
+            total_bytes: 0,
+        }
     }
 }
 impl<V: Clone> TtlMap<V> {
     mmfns! {
-        fn get(&mut self, k: &str) -> Option<V> => match self.0.get(k) {
-            Some((v, exp)) if *exp > Instant::now() => Some(v.clone()),
-            Some(_) => { self.0.remove(k); None }
+        fn get(&mut self, k: &str) -> Option<V> => match self.entries.get(k) {
+            Some((v, exp, _)) if *exp > Instant::now() => Some(v.clone()),
+            Some(_) => {
+                if let Some((_, _, sz)) = self.entries.remove(k) {
+                    self.total_bytes = self.total_bytes.saturating_sub(sz);
+                }
+                None
+            }
             None => None,
         };
         fn insert(&mut self, k: String, v: V, max: usize, ttl: Duration) => {
+            self.insert_sized(k, v, 0, max, None, ttl);
+        };
+        fn insert_sized(&mut self, k: String, v: V, entry_bytes: usize, max: usize, max_bytes: Option<usize>, ttl: Duration) => {
+            if let Some((_, _, prev_sz)) = self.entries.remove(&k) {
+                self.total_bytes = self.total_bytes.saturating_sub(prev_sz);
+            }
+            if max_bytes.is_some_and(|cap| entry_bytes > cap) {
+                return;
+            }
             let now = Instant::now();
-            if self.0.len() >= max {
-                self.0.retain(|_, (_, exp)| *exp > now);
-                if self.0.len() >= max && let Some(old) = self.0.iter().min_by_key(|(_, (_, e))| *e).map(|(k, _)| k.clone()) {
-                    self.0.remove(&old);
+            let over_budget = |map: &Self| {
+                map.entries.len() >= max
+                    || max_bytes.is_some_and(|cap| map.total_bytes.saturating_add(entry_bytes) > cap)
+            };
+            if over_budget(self) {
+                let mut expired_bytes = 0usize;
+                self.entries.retain(|_, (_, exp, sz)| {
+                    if *exp > now {
+                        true
+                    } else {
+                        expired_bytes = expired_bytes.saturating_add(*sz);
+                        false
+                    }
+                });
+                self.total_bytes = self.total_bytes.saturating_sub(expired_bytes);
+                while over_budget(self) {
+                    let Some(old) = self
+                        .entries
+                        .iter()
+                        .min_by_key(|(_, (_, e, _))| *e)
+                        .map(|(k, _)| k.clone())
+                    else {
+                        break;
+                    };
+                    if let Some((_, _, sz)) = self.entries.remove(&old) {
+                        self.total_bytes = self.total_bytes.saturating_sub(sz);
+                    }
                 }
             }
-            self.0.insert(k, (v, now + ttl));
+            self.entries.insert(k, (v, now + ttl, entry_bytes));
+            self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
         };
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+enum FlightOutcome<V> {
+    Cached(Option<V>),
+    TransientFailure,
+}
+
 struct FlightState<V> {
     cache: TtlMap<Option<V>>,
-    inflight: HashMap<String, watch::Receiver<Option<Option<V>>>>,
+    inflight: HashMap<String, watch::Receiver<Option<FlightOutcome<V>>>>,
 }
 impl<V> Default for FlightState<V> {
     fn default() -> Self {
@@ -131,27 +187,32 @@ impl<V> Default for FlightState<V> {
 
 enum Flight<'a, V: Clone> {
     Hit(Option<V>),
-    Wait(watch::Receiver<Option<Option<V>>>),
+    Wait(watch::Receiver<Option<FlightOutcome<V>>>),
     Leader(FlightGuard<'a, V>),
 }
 type PreviewFlight<'a> = Flight<'a, LinkPreviewDto>;
-type ImageFlight<'a> = Flight<'a, Vec<u8>>;
+type ImageFlight<'a> = Flight<'a, Arc<Bytes>>;
 
 struct FlightGuard<'a, V: Clone> {
     state: &'a Mutex<FlightState<V>>,
     max: usize,
+    max_bytes: Option<usize>,
+    size_fn: fn(&Option<V>) -> usize,
     pos_ttl: Duration,
     key: String,
-    tx: Option<watch::Sender<Option<Option<V>>>>,
+    tx: Option<watch::Sender<Option<FlightOutcome<V>>>>,
 }
 impl<V: Clone> FlightGuard<'_, V> {
     fn complete(mut self, val: Option<V>) {
         if let Some(tx) = self.tx.take() {
+            let sz = (self.size_fn)(&val);
             let mut st = lk(self.state);
-            st.cache.insert(
+            st.cache.insert_sized(
                 self.key.clone(),
                 val.clone(),
+                sz,
                 self.max,
+                self.max_bytes,
                 if val.is_some() {
                     self.pos_ttl
                 } else {
@@ -160,7 +221,14 @@ impl<V: Clone> FlightGuard<'_, V> {
             );
             st.inflight.remove(&self.key);
             drop(st);
-            let _ = tx.send(Some(val));
+            let _ = tx.send(Some(FlightOutcome::Cached(val)));
+        }
+    }
+
+    fn fail_transient(mut self) {
+        if let Some(tx) = self.tx.take() {
+            lk(self.state).inflight.remove(&self.key);
+            let _ = tx.send(Some(FlightOutcome::TransientFailure));
         }
     }
 }
@@ -173,10 +241,20 @@ impl<V: Clone> Drop for FlightGuard<'_, V> {
     }
 }
 
+fn zero_size<V>(_: &Option<V>) -> usize {
+    0
+}
+
+fn arc_bytes_size(val: &Option<Arc<Bytes>>) -> usize {
+    val.as_ref().map_or(0, |b| b.len())
+}
+
 fn begin_flight<'a, V: Clone>(
     st: &'a Mutex<FlightState<V>>,
     k: &str,
     max: usize,
+    max_bytes: Option<usize>,
+    size_fn: fn(&Option<V>) -> usize,
     ttl: Duration,
 ) -> Flight<'a, V> {
     let mut g = lk(st);
@@ -191,6 +269,8 @@ fn begin_flight<'a, V: Clone>(
     Flight::Leader(FlightGuard {
         state: st,
         max,
+        max_bytes,
+        size_fn,
         pos_ttl: ttl,
         key: k.into(),
         tx: Some(tx),
@@ -198,22 +278,66 @@ fn begin_flight<'a, V: Clone>(
 }
 
 #[derive(Default)]
+struct PerUserFlightLimiter {
+    active: Mutex<HashMap<Uuid, usize>>,
+}
+
+struct UserFlightPermit<'a> {
+    limiter: &'a PerUserFlightLimiter,
+    user_id: Uuid,
+}
+
+impl Drop for UserFlightPermit<'_> {
+    fn drop(&mut self) {
+        let mut g = lk(&self.limiter.active);
+        if let Some(cnt) = g.get_mut(&self.user_id) {
+            if *cnt <= 1 {
+                g.remove(&self.user_id);
+            } else {
+                *cnt -= 1;
+            }
+        }
+    }
+}
+
+impl PerUserFlightLimiter {
+    fn try_acquire(&self, user_id: Uuid, max_concurrent: usize) -> Option<UserFlightPermit<'_>> {
+        let mut g = lk(&self.active);
+        let cur = g.get(&user_id).copied().unwrap_or(0);
+        if cur >= max_concurrent {
+            return None;
+        }
+        g.insert(user_id, cur + 1);
+        Some(UserFlightPermit {
+            limiter: self,
+            user_id,
+        })
+    }
+}
+
+#[derive(Default)]
 pub struct LinkPreviewCache {
     preview_state: Mutex<FlightState<LinkPreviewDto>>,
-    image_state: Mutex<FlightState<Vec<u8>>>,
+    image_state: Mutex<FlightState<Arc<Bytes>>>,
     image_origins: Mutex<TtlMap<String>>,
+    unfurl_user_limiter: PerUserFlightLimiter,
+    image_user_limiter: PerUserFlightLimiter,
 }
 
 impl LinkPreviewCache {
     mfns! {
         pub fn get_preview(&self, u: &str) -> Option<Option<LinkPreviewDto>> => lk(&self.preview_state).cache.get(u);
         pub fn put_preview(&self, u: String, v: Option<LinkPreviewDto>) => lk(&self.preview_state).cache.insert(u, v.clone(), PREVIEW_CACHE_MAX, if v.is_some() { PREVIEW_TTL } else { NEGATIVE_TTL });
-        pub fn get_image(&self, u: &str) -> Option<Option<Vec<u8>>> => lk(&self.image_state).cache.get(u);
-        pub fn put_image(&self, u: String, b: Option<Vec<u8>>) => lk(&self.image_state).cache.insert(u, b.clone(), IMAGE_CACHE_MAX, if b.is_some() { IMAGE_TTL } else { NEGATIVE_TTL });
+        pub fn get_image(&self, u: &str) -> Option<Option<Arc<Bytes>>> => lk(&self.image_state).cache.get(u);
+        pub fn put_image(&self, u: String, b: Option<Arc<Bytes>>) => {
+            let sz = arc_bytes_size(&b);
+            let ttl = if b.is_some() { IMAGE_TTL } else { NEGATIVE_TTL };
+            lk(&self.image_state).cache.insert_sized(u, b, sz, IMAGE_CACHE_MAX, Some(IMAGE_CACHE_MAX_BYTES), ttl);
+        };
         fn remember_image_origin(&self, img: String, orig: String) => lk(&self.image_origins).insert(img, orig, IMAGE_ORIGIN_MAX, IMAGE_ORIGIN_TTL);
         fn get_image_origin(&self, img: &str) -> Option<String> => lk(&self.image_origins).get(img);
-        fn begin_preview(&self, k: &str) -> PreviewFlight<'_> => begin_flight(&self.preview_state, k, PREVIEW_CACHE_MAX, PREVIEW_TTL);
-        fn begin_image(&self, k: &str) -> ImageFlight<'_> => begin_flight(&self.image_state, k, IMAGE_CACHE_MAX, IMAGE_TTL);
+        fn begin_preview(&self, k: &str) -> PreviewFlight<'_> => begin_flight(&self.preview_state, k, PREVIEW_CACHE_MAX, None, zero_size, PREVIEW_TTL);
+        fn begin_image(&self, k: &str) -> ImageFlight<'_> => begin_flight(&self.image_state, k, IMAGE_CACHE_MAX, Some(IMAGE_CACHE_MAX_BYTES), arc_bytes_size, IMAGE_TTL);
     }
 }
 
@@ -382,11 +506,13 @@ async fn safe_get_bounded_with_ua(
     ua_override: Option<&str>,
 ) -> ApiResult<(reqwest::Url, String, Vec<u8>)> {
     let cur = validate_target_url(init_url)?;
-    let _fetch_permit = shared_unfurl_fetch_semaphore()
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| ApiError::Internal(anyhow::anyhow!("link unfurl fetch semaphore closed")))?;
+    let _fetch_permit = tokio::time::timeout(
+        SEMAPHORE_ACQUIRE_TIMEOUT,
+        shared_unfurl_fetch_semaphore().clone().acquire_owned(),
+    )
+    .await
+    .map_err(|_| ApiError::service_unavailable("unfurl_busy", "链接预览服务繁忙，请稍后重试", 2))?
+    .map_err(|_| ApiError::Internal(anyhow::anyhow!("link unfurl fetch semaphore closed")))?;
     let mode = if stop_html {
         FetchMode::HtmlUnfurl
     } else {
@@ -2299,32 +2425,32 @@ async fn parse_fetched_html_with_oembed(
 async fn unfurl_url_uncached(
     cache: &LinkPreviewCache,
     validated: &reqwest::Url,
-) -> Option<LinkPreviewDto> {
+) -> ApiResult<Option<LinkPreviewDto>> {
     // 1. Official public oEmbed / metadata APIs for major platforms whose raw
     // HTML is JS-rendered, sparse, or gated by consent/WAF interstitials.
     if is_youtube_watch_or_short(validated)
         && let Some(preview) = fetch_youtube_oembed(validated).await
     {
         record_preview_image_origin(cache, validated, &preview);
-        return Some(preview);
+        return Ok(Some(preview));
     }
     if is_vimeo_video_url(validated)
         && let Some(preview) = fetch_vimeo_oembed(validated).await
     {
         record_preview_image_origin(cache, validated, &preview);
-        return Some(preview);
+        return Ok(Some(preview));
     }
     if is_spotify_share_url(validated)
         && let Some(preview) = fetch_spotify_oembed(validated).await
     {
         record_preview_image_origin(cache, validated, &preview);
-        return Some(preview);
+        return Ok(Some(preview));
     }
     if is_soundcloud_track_url(validated)
         && let Some(preview) = fetch_soundcloud_oembed(validated).await
     {
         record_preview_image_origin(cache, validated, &preview);
-        return Some(preview);
+        return Ok(Some(preview));
     }
     if is_reddit_post_url(validated) {
         let reddit_json = fetch_reddit_post_json(validated).await;
@@ -2338,36 +2464,36 @@ async fn unfurl_url_uncached(
         };
         if let Some(preview) = preview {
             record_preview_image_origin(cache, validated, &preview);
-            return Some(preview);
+            return Ok(Some(preview));
         }
     }
     if let Some((site, qid, site_name)) = extract_stackexchange_question(validated)
         && let Some(preview) = fetch_stackexchange_question(validated, &site, &qid, site_name).await
     {
-        return Some(preview);
+        return Ok(Some(preview));
     }
     if let Some(pkg) = extract_npm_package(validated)
         && let Some(preview) = fetch_npm_package_meta(validated, &pkg).await
     {
-        return Some(preview);
+        return Ok(Some(preview));
     }
     if let Some(crate_name) = extract_crates_io_name(validated)
         && let Some(preview) = fetch_crates_io_meta(validated, &crate_name).await
     {
         record_preview_image_origin(cache, validated, &preview);
-        return Some(preview);
+        return Ok(Some(preview));
     }
     if let Some((lang, wiki_title)) = extract_wikipedia_article(validated)
         && let Some(preview) = fetch_wikipedia_summary(validated, &lang, &wiki_title).await
     {
         record_preview_image_origin(cache, validated, &preview);
-        return Some(preview);
+        return Ok(Some(preview));
     }
     if let Some(vid) = extract_bilibili_video_id(validated)
         && let Some(preview) = fetch_bilibili_video_meta(&vid, validated).await
     {
         record_preview_image_origin(cache, validated, &preview);
-        return Some(preview);
+        return Ok(Some(preview));
     }
     let mut x_oembed_preview = None;
     if let Some(tweet_id) = extract_x_status_id(validated) {
@@ -2388,7 +2514,7 @@ async fn unfurl_url_uncached(
         };
         if let Some(preview) = rich_x {
             record_preview_image_origin(cache, validated, &preview);
-            return Some(preview);
+            return Ok(Some(preview));
         }
         x_oembed_preview = fetch_x_oembed(validated).await;
     }
@@ -2397,7 +2523,15 @@ async fn unfurl_url_uncached(
     let fetch_url = html_target.as_ref().unwrap_or(validated);
     let html_accept = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
 
-    let mut preview = fetch_and_parse_html_preview(cache, fetch_url, html_accept).await;
+    let mut preview = match fetch_and_parse_html_preview(cache, fetch_url, html_accept).await {
+        Ok(p) => p,
+        Err(err) => {
+            if let Some(x_preview) = x_oembed_preview {
+                return Ok(Some(x_preview));
+            }
+            return Err(err);
+        }
+    };
     if html_target.is_some()
         && let Some(ref mut p) = preview
     {
@@ -2418,22 +2552,39 @@ async fn unfurl_url_uncached(
         };
     }
 
-    preview
+    Ok(preview)
+}
+
+async fn safe_get_html_preview_bounded(
+    url: &str,
+    html_accept: &str,
+) -> ApiResult<Option<(reqwest::Url, String, Vec<u8>)>> {
+    match safe_get_bounded(url, html_accept, MAX_HTML_BYTES, true, None).await {
+        Ok(v) => Ok(Some(v)),
+        Err(err @ ApiError::ServiceUnavailable { .. }) => Err(err),
+        Err(err) if err.code() == "unfurl_timeout" => Err(ApiError::service_unavailable(
+            "unfurl_timeout",
+            "链接解析超时，请稍后重试",
+            2,
+        )),
+        Err(_) => Ok(None),
+    }
 }
 
 async fn fetch_and_parse_html_preview(
     cache: &LinkPreviewCache,
     fetch_url: &reqwest::Url,
     html_accept: &str,
-) -> Option<LinkPreviewDto> {
-    let (final_url, content_type, bytes) =
-        safe_get_bounded(fetch_url.as_str(), html_accept, MAX_HTML_BYTES, true, None)
-            .await
-            .ok()?;
+) -> ApiResult<Option<LinkPreviewDto>> {
+    let Some((final_url, content_type, bytes)) =
+        safe_get_html_preview_bounded(fetch_url.as_str(), html_accept).await?
+    else {
+        return Ok(None);
+    };
 
     if let Some(img_preview) = build_direct_image_preview(&final_url, &content_type) {
         record_preview_image_origin(cache, &final_url, &img_preview);
-        return Some(img_preview);
+        return Ok(Some(img_preview));
     }
 
     // Shortened Bilibili links (e.g. b23.tv) land on bilibili.com/video/BV... or av...
@@ -2441,47 +2592,49 @@ async fn fetch_and_parse_html_preview(
         && let Some(bili_preview) = fetch_bilibili_video_meta(&vid, &final_url).await
     {
         record_preview_image_origin(cache, &final_url, &bili_preview);
-        return Some(bili_preview);
+        return Ok(Some(bili_preview));
     }
 
     if !is_html_like_content_type(&content_type) {
-        return None;
+        return Ok(None);
     }
 
     let (parsed, refresh_target) =
         parse_fetched_html_with_oembed(&final_url, &content_type, &bytes).await;
     if let Some(p) = parsed {
         record_preview_image_origin(cache, &final_url, &p);
-        return Some(p);
+        return Ok(Some(p));
     }
     if let Some(refresh_url) = refresh_target
-        && let Ok((ref_final, ref_ct, ref_bytes)) = safe_get_bounded(
-            refresh_url.as_str(),
-            html_accept,
-            MAX_HTML_BYTES,
-            true,
-            None,
-        )
-        .await
+        && let Some((ref_final, ref_ct, ref_bytes)) =
+            safe_get_html_preview_bounded(refresh_url.as_str(), html_accept).await?
     {
         if let Some(img_preview) = build_direct_image_preview(&ref_final, &ref_ct) {
             record_preview_image_origin(cache, &ref_final, &img_preview);
-            return Some(img_preview);
+            return Ok(Some(img_preview));
         }
         if !is_html_like_content_type(&ref_ct) {
-            return None;
+            return Ok(None);
         }
         let (ref_parsed, _) = parse_fetched_html_with_oembed(&ref_final, &ref_ct, &ref_bytes).await;
         if let Some(p) = ref_parsed {
             record_preview_image_origin(cache, &ref_final, &p);
-            return Some(p);
+            return Ok(Some(p));
         }
     }
-    None
+    Ok(None)
 }
 
 pub async fn unfurl_url(
     cache: &LinkPreviewCache,
+    raw_url: &str,
+) -> ApiResult<Option<LinkPreviewDto>> {
+    unfurl_url_for_user(cache, None, raw_url).await
+}
+
+pub async fn unfurl_url_for_user(
+    cache: &LinkPreviewCache,
+    user_id: Option<Uuid>,
     raw_url: &str,
 ) -> ApiResult<Option<LinkPreviewDto>> {
     let validated = validate_target_url(raw_url)?;
@@ -2492,28 +2645,67 @@ pub async fn unfurl_url(
             PreviewFlight::Hit(cached) => return Ok(cached),
             PreviewFlight::Wait(mut rx) => {
                 let received = loop {
-                    if let Some(val) = rx.borrow_and_update().clone() {
-                        break Some(val);
+                    if let Some(outcome) = rx.borrow_and_update().clone() {
+                        break Some(outcome);
                     }
                     if rx.changed().await.is_err() {
                         break None;
                     }
                 };
-                if let Some(val) = received {
-                    return Ok(val);
+                match received {
+                    Some(FlightOutcome::Cached(val)) => return Ok(val),
+                    Some(FlightOutcome::TransientFailure) => {
+                        return Err(ApiError::service_unavailable(
+                            "unfurl_timeout",
+                            "链接预览繁忙或超时，请稍后重试",
+                            2,
+                        ));
+                    }
+                    None => {}
                 }
-                // Leader task was dropped before completing; retry cleanly.
             }
             PreviewFlight::Leader(guard) => {
-                let preview = tokio::time::timeout(
+                let _user_permit = match user_id {
+                    Some(uid) => match cache
+                        .unfurl_user_limiter
+                        .try_acquire(uid, MAX_CONCURRENT_UNFURL_PER_USER)
+                    {
+                        Some(p) => Some(p),
+                        None => {
+                            drop(guard);
+                            return Err(ApiError::service_unavailable(
+                                "link_preview_busy",
+                                "链接预览并发请求过多，请稍后重试",
+                                2,
+                            ));
+                        }
+                    },
+                    None => None,
+                };
+                match tokio::time::timeout(
                     TOTAL_UNFURL_TIMEOUT,
                     unfurl_url_uncached(cache, &validated),
                 )
                 .await
-                .ok()
-                .flatten();
-                guard.complete(preview.clone());
-                return Ok(preview);
+                {
+                    Ok(Ok(preview)) => {
+                        guard.complete(preview.clone());
+                        return Ok(preview);
+                    }
+                    Ok(Err(err)) => {
+                        // F-dc2729d41d: Never negatively cache semaphore or fetch timeouts.
+                        guard.fail_transient();
+                        return Err(err);
+                    }
+                    Err(_) => {
+                        guard.fail_transient();
+                        return Err(ApiError::service_unavailable(
+                            "unfurl_timeout",
+                            "链接解析超时，请稍后重试",
+                            2,
+                        ));
+                    }
+                }
             }
         }
     }
@@ -2596,14 +2788,20 @@ async fn fetch_preview_image_uncached(
     cache: &LinkPreviewCache,
     thumbnail_semaphore: &std::sync::Arc<tokio::sync::Semaphore>,
     validated: &reqwest::Url,
-) -> ApiResult<Option<Vec<u8>>> {
+) -> ApiResult<Option<Arc<Bytes>>> {
     // Bound concurrent upstream image fetches + buffered raw payloads BEFORE acquiring
     // `thumbnail_semaphore` so distinct URLs cannot stack unbounded 8 MiB buffers in heap.
-    let fetch_permit = shared_preview_image_fetch_semaphore()
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| ApiError::Internal(anyhow::anyhow!("preview image fetch semaphore closed")))?;
+    let fetch_permit = tokio::time::timeout(
+        SEMAPHORE_ACQUIRE_TIMEOUT,
+        shared_preview_image_fetch_semaphore()
+            .clone()
+            .acquire_owned(),
+    )
+    .await
+    .map_err(|_| {
+        ApiError::service_unavailable("link_preview_busy", "预览图片服务繁忙，请稍后重试", 2)
+    })?
+    .map_err(|_| ApiError::Internal(anyhow::anyhow!("preview image fetch semaphore closed")))?;
     let referer = cache
         .get_image_origin(validated.as_str())
         .or_else(|| origin_string(validated));
@@ -2623,18 +2821,24 @@ async fn fetch_preview_image_uncached(
             } else {
                 // Share the file-thumbnail decode budget so parallel unfurls
                 // cannot stack multi-megapixel decodes in heap memory.
-                let permit = thumbnail_semaphore
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| {
-                        ApiError::Internal(anyhow::anyhow!("thumbnail semaphore closed"))
-                    })?;
+                let permit = tokio::time::timeout(
+                    SEMAPHORE_ACQUIRE_TIMEOUT,
+                    thumbnail_semaphore.clone().acquire_owned(),
+                )
+                .await
+                .map_err(|_| {
+                    ApiError::service_unavailable(
+                        "link_preview_busy",
+                        "预览图片解码繁忙，请稍后重试",
+                        2,
+                    )
+                })?
+                .map_err(|_| ApiError::Internal(anyhow::anyhow!("thumbnail semaphore closed")))?;
                 let webp = tokio::task::spawn_blocking(move || {
                     let _fetch_permit = fetch_permit;
                     let _permit = permit;
                     generate_bounded_webp_thumbnail(&bytes, crate::files::DEFAULT_THUMBNAIL_MAX_DIM)
-                        .map(|(webp, _)| webp)
+                        .map(|(webp, _)| Arc::new(Bytes::from(webp)))
                 })
                 .await
                 .ok()
@@ -2642,6 +2846,15 @@ async fn fetch_preview_image_uncached(
                 Ok(webp)
             }
         }
+        Err(
+            FetchFailure::Timeout
+            | FetchFailure::Transport
+            | FetchFailure::HttpStatus(429 | 500..=599),
+        ) => Err(ApiError::service_unavailable(
+            "link_preview_timeout",
+            "预览图片获取超时，请稍后重试",
+            2,
+        )),
         Err(_) => Ok(None),
     }
 }
@@ -2650,7 +2863,16 @@ pub async fn fetch_preview_image(
     cache: &LinkPreviewCache,
     thumbnail_semaphore: &std::sync::Arc<tokio::sync::Semaphore>,
     raw_url: &str,
-) -> ApiResult<Vec<u8>> {
+) -> ApiResult<Arc<Bytes>> {
+    fetch_preview_image_for_user(cache, thumbnail_semaphore, None, raw_url).await
+}
+
+pub async fn fetch_preview_image_for_user(
+    cache: &LinkPreviewCache,
+    thumbnail_semaphore: &std::sync::Arc<tokio::sync::Semaphore>,
+    user_id: Option<Uuid>,
+    raw_url: &str,
+) -> ApiResult<Arc<Bytes>> {
     let validated = validate_target_url(raw_url)?;
     let key = validated.as_str().to_string();
 
@@ -2659,30 +2881,67 @@ pub async fn fetch_preview_image(
             ImageFlight::Hit(cached) => return cached.ok_or(ApiError::NotFound),
             ImageFlight::Wait(mut rx) => {
                 let received = loop {
-                    if let Some(val) = rx.borrow_and_update().clone() {
-                        break Some(val);
+                    if let Some(outcome) = rx.borrow_and_update().clone() {
+                        break Some(outcome);
                     }
                     if rx.changed().await.is_err() {
                         break None;
                     }
                 };
-                if let Some(val) = received {
-                    return val.ok_or(ApiError::NotFound);
+                match received {
+                    Some(FlightOutcome::Cached(val)) => return val.ok_or(ApiError::NotFound),
+                    Some(FlightOutcome::TransientFailure) => {
+                        return Err(ApiError::service_unavailable(
+                            "link_preview_timeout",
+                            "预览图片繁忙或超时，请稍后重试",
+                            2,
+                        ));
+                    }
+                    None => {}
                 }
             }
             ImageFlight::Leader(guard) => {
-                let processed = match tokio::time::timeout(
+                let _user_permit = match user_id {
+                    Some(uid) => match cache
+                        .image_user_limiter
+                        .try_acquire(uid, MAX_CONCURRENT_IMAGE_PER_USER)
+                    {
+                        Some(p) => Some(p),
+                        None => {
+                            drop(guard);
+                            return Err(ApiError::service_unavailable(
+                                "link_preview_busy",
+                                "预览图片并发请求过多，请稍后重试",
+                                2,
+                            ));
+                        }
+                    },
+                    None => None,
+                };
+                match tokio::time::timeout(
                     TOTAL_IMAGE_TIMEOUT,
                     fetch_preview_image_uncached(cache, thumbnail_semaphore, &validated),
                 )
                 .await
                 {
-                    Ok(Ok(bytes)) => bytes,
-                    Ok(Err(e)) => return Err(e),
-                    Err(_) => None,
-                };
-                guard.complete(processed.clone());
-                return processed.ok_or(ApiError::NotFound);
+                    Ok(Ok(bytes)) => {
+                        guard.complete(bytes.clone());
+                        return bytes.ok_or(ApiError::NotFound);
+                    }
+                    Ok(Err(e)) => {
+                        // F-dc2729d41d: Do not negatively cache transient errors or timeouts.
+                        guard.fail_transient();
+                        return Err(e);
+                    }
+                    Err(_) => {
+                        guard.fail_transient();
+                        return Err(ApiError::service_unavailable(
+                            "link_preview_timeout",
+                            "预览图片获取超时，请稍后重试",
+                            2,
+                        ));
+                    }
+                }
             }
         }
     }
@@ -4183,11 +4442,11 @@ mod tests {
         leader2.complete(Some(expected.clone()));
         assert_eq!(
             rx_a.borrow_and_update().clone(),
-            Some(Some(expected.clone()))
+            Some(FlightOutcome::Cached(Some(expected.clone())))
         );
         assert_eq!(
             rx_b.borrow_and_update().clone(),
-            Some(Some(expected.clone()))
+            Some(FlightOutcome::Cached(Some(expected.clone())))
         );
         assert!(matches!(
             cache.begin_preview(key),

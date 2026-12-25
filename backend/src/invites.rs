@@ -149,7 +149,23 @@ afwd! {
     pub async fn create_with_policy(p: &Pool, ws: Uuid, actor: Uuid, ip: OptStr, ttl: i64, max: i32) -> Res<(String, InvDto)> => create_with_options(p, ws, actor, ip, CreateInviteOptions { role: "member", ttl_days: ttl, max_uses: max, note: None, target_email: None, crypto: None, base_url: None }).await;
     #[allow(dead_code)]
     pub async fn list(p: &Pool, ws: Uuid, actor: Uuid) -> Res<Vec<InvDto>> => list_with_crypto(p, ws, actor, None, None).await;
-    pub async fn list_with_crypto(p: &Pool, ws: Uuid, actor: Uuid, cr: Option<&ConfigCrypto>, base: Option<&str>) -> Res<Vec<InvDto>> => { require_mgr(p, ws, actor).await?; Ok(qall!(p, LIST_SQL, ws)?.iter().map(|r| row_to_dto(r, ws, cr, base)).collect()) };
+    pub async fn list_with_crypto(p: &Pool, ws: Uuid, actor: Uuid, cr: Option<&ConfigCrypto>, base: Option<&str>) -> Res<Vec<InvDto>> => {
+        let actor_role = require_mgr(p, ws, actor).await?;
+        let is_owner = actor_role == "owner";
+        Ok(qall!(p, LIST_SQL, ws)?
+            .iter()
+            .map(|r| {
+                let inv_role: String = r.get("role");
+                let can_read_secret = is_owner || inv_role != "admin";
+                row_to_dto(
+                    r,
+                    ws,
+                    if can_read_secret { cr } else { None },
+                    if can_read_secret { base } else { None },
+                )
+            })
+            .collect())
+    };
     pub async fn revoke(p: &Pool, ws: Uuid, inv_id: Uuid, actor: Uuid, ip: OptStr) -> Res => { require_mgr(p, ws, actor).await?; if qexec!(p, REVOKE_SQL, inv_id, ws)?.rows_affected() == 0 { return Err(not_found()); } audit_inv(p, ws, actor, "workspace.invite_revoked", inv_id, json!({}), ip).await; Ok(()) };
     pub async fn validate_usable(p: &Pool, code: &str) -> Res => validate_usable_for_email(p, code, None).await.map(|_| ());
     pub async fn accept(p: &Pool, code: &str, uid: Uuid, ip: OptStr) -> Res<(WorkspaceDto, bool)> => accept_with_plans(p, code, uid, ip, &PlansDomainConfig::default()).await;
@@ -381,7 +397,7 @@ pub async fn resend_email_invite(
     ready: bool,
     max_j: i64,
 ) -> Res<InvDto> {
-    require_mgr(p, ws, actor).await?;
+    let actor_role = require_mgr(p, ws, actor).await?;
     req!(ready, E_NO_MAIL);
     let mut tx = p.begin().await?;
     lock_ws(&mut tx, ws).await?;
@@ -391,6 +407,7 @@ pub async fn resend_email_invite(
         .get::<OptStr, _>("target_email")
         .ok_or_else(|| bad(E_NOT_EM))?;
     let inv_role: String = r.get("role");
+    validate_requested_invite_role(&actor_role, &inv_role)?;
     let creator_ok = r.get::<bool, _>("creator_user_active")
         && r.get::<bool, _>("creator_member_active")
         && creator_authorizes_invite_role(r.get::<OptStr, _>("creator_role").as_deref(), &inv_role);
@@ -725,7 +742,11 @@ pub(crate) async fn accept_pending_for_verified_user(
                     | "invite_email_mismatch",
                 ..
             })
-            | Err(ApiError::Forbidden) => {
+            | Err(ApiError::Forbidden)
+            | Err(ApiError::ForbiddenWithCode {
+                code: "sso_enforced",
+                ..
+            }) => {
                 let _ = tx.rollback().await;
                 let _ = sqlx::query(
                     "DELETE FROM pending_invite_acceptances
@@ -928,6 +949,53 @@ async fn accept_or_defer_by_lookup_in_tx(
         ));
     }
 
+    // Security (X-0f68ec87af): Never allow non-SSO invite acceptance, registration-with-invite,
+    // login-with-invite, or pending-invite redemption to bypass workspace enforced SSO.
+    if let Some((_, domain)) = user_state.email_lower.split_once('@') {
+        let require_verified = crate::sso::requires_dns_domain_verification_in_tx(tx).await?;
+        let target_ws_enforces_sso: bool = if require_verified {
+            sqlx::query_scalar(
+                "SELECT EXISTS (
+                     SELECT 1
+                     FROM workspace_sso_configs c
+                     WHERE c.workspace_id = $1
+                       AND c.enabled = TRUE
+                       AND c.enforce_sso = TRUE
+                       AND $2 = ANY(c.email_domains)
+                       AND $2 = ANY(c.verified_email_domains)
+                 )",
+            )
+            .bind(workspace_id)
+            .bind(domain)
+            .fetch_one(&mut **tx)
+            .await?
+        } else {
+            sqlx::query_scalar(
+                "SELECT EXISTS (
+                     SELECT 1
+                     FROM workspace_sso_configs c
+                     WHERE c.workspace_id = $1
+                       AND c.enabled = TRUE
+                       AND c.enforce_sso = TRUE
+                       AND $2 = ANY(c.email_domains)
+                 )",
+            )
+            .bind(workspace_id)
+            .bind(domain)
+            .fetch_one(&mut **tx)
+            .await?
+        };
+        if target_ws_enforces_sso
+            && crate::sso::workspace_has_live_sso_scim_in_tx(tx, workspace_id).await?
+        {
+            return Err(ApiError::forbidden(
+                "sso_enforced",
+                "您的企业工作区已开启强制企业单点登录（SSO），请使用企业 SSO 登录",
+            ));
+        }
+    }
+    crate::sso::ensure_user_not_sso_enforced_in_tx(tx, user_id, &user_state.email_lower).await?;
+
     // Another operation could have inserted a membership before we reached the
     // user lock. Read it again under that lock before consuming an invite use.
     let membership = match existing {
@@ -1043,6 +1111,8 @@ async fn accept_or_defer_by_lookup_in_tx(
         .bind(user_id)
         .execute(&mut **tx)
         .await?;
+        crate::sso::ensure_user_not_sso_enforced_in_tx(tx, user_id, &user_state.email_lower)
+            .await?;
     }
     if inserted.rows_affected() == 0 {
         if membership_deactivated_at(tx, workspace_id, user_id)

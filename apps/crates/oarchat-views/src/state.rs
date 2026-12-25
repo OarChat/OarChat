@@ -1013,11 +1013,38 @@ compact_items! {
     }
     impl MentionNameIndex {
         pub fn build(members: &[MemberItem], current_user_name: &str) -> Self {
-            let (mut seen, mut sorted) = (HashSet::with_capacity(members.len()), Vec::with_capacity(members.len()));
+            let (mut seen, mut sorted) = (HashSet::with_capacity(members.len() * 2), Vec::with_capacity(members.len() * 2));
+            let is_reserved_broadcast = |s: &str| {
+                s.eq_ignore_ascii_case("all") || s.eq_ignore_ascii_case("everyone") || s == "所有人"
+            };
+            // Pass 1: Insert every member's canonical raw display name first so crafted
+            // names (e.g. `$Alice`, `<Alice>`, zero-width chars) can never shadow a real
+            // member's exact display name via a derived variant.
             for m in members {
                 let n = m.display_name.trim();
-                if !n.is_empty() && !n.eq_ignore_ascii_case("all") && !n.eq_ignore_ascii_case("everyone") && n != "所有人" && seen.insert(n.to_lowercase()) {
+                if n.is_empty() || is_reserved_broadcast(n) {
+                    continue;
+                }
+                if seen.insert(n.to_lowercase()) {
                     sorted.push((n.chars().count(), n.to_string(), m.id));
+                }
+            }
+            // Pass 2: Also index escaped, sanitized, and WYSIWYG mention variants only when
+            // they do not collide with any canonical display name or earlier variant
+            // (X-6231267110 / F-e1e83199c4).
+            for m in members {
+                let n = m.display_name.trim();
+                if n.is_empty() || is_reserved_broadcast(n) {
+                    continue;
+                }
+                for tok in crate::composer::mention_token_variants(n) {
+                    if let Some(variant) = tok.strip_prefix('@').map(str::trim)
+                        && !variant.is_empty()
+                        && !is_reserved_broadcast(variant)
+                        && seen.insert(variant.to_lowercase())
+                    {
+                        sorted.push((variant.chars().count(), variant.to_string(), m.id));
+                    }
                 }
             }
             sorted.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -6145,6 +6172,18 @@ compact_items! {
             self.close_workspace_scoped_overlay();
             self.notebook.reset_for_workspace_switch();
         }
+        pub(crate) fn is_channel_purged_untracked(self, channel_id: Uuid) -> bool {
+            let purge_seq = self
+                .channel_purge_seq
+                .with(|m| m.get(&channel_id).copied().unwrap_or(0));
+            if purge_seq == 0 {
+                return false;
+            }
+            let rejoin_seq = self
+                .channel_rejoin_seq
+                .with(|m| m.get(&channel_id).copied().unwrap_or(0));
+            purge_seq > rejoin_seq
+        }
         fn clear_sensitive_auth_inputs_inner(self, preserve_deep_link_auth: bool) {
             if !preserve_deep_link_auth {
                 crate::live_api_ext::clear_persisted_auth_pkce();
@@ -6162,6 +6201,12 @@ compact_items! {
             }
             set_defaults!(
                 self.auth_password,
+                self.auth_password_confirm,
+                self.auth_show_password,
+                self.auth_show_password_confirm,
+                self.auth_register_code,
+                self.auth_register_sending_code,
+                self.auth_register_cooldown_secs,
                 self.password_current_input, self.password_new_input,
                 self.password_confirm_input, self.password_code_input,
                 self.forgot_reset_confirm_pw, self.forgot_reset_show_pw, self.forgot_reset_show_confirm,
@@ -6170,7 +6215,13 @@ compact_items! {
                 self.scim_last_created_token, self.integration_secret_input,
                 self.integration_created_url,
             );
+            self.auth_register_cooldown_gen.set(
+                self.auth_register_cooldown_gen
+                    .get_untracked()
+                    .wrapping_add(1),
+            );
             if !preserve_deep_link_auth {
+                self.auth_register_step.set(1);
                 self.forgot_reset_step.set(1);
                 set_defaults!(
                     self.forgot_reset_sending,
@@ -6192,7 +6243,7 @@ compact_items! {
                 );
             }
         }
-        fn clear_sensitive_auth_inputs(self) {
+        pub(crate) fn clear_sensitive_auth_inputs(self) {
             self.clear_sensitive_auth_inputs_inner(false);
         }
         pub fn has_active_unauthenticated_auth_flow(self) -> bool {
@@ -6290,6 +6341,10 @@ compact_items! {
                 } else {
                     set_defaults!(
                         self.auth_password,
+                        self.auth_password_confirm,
+                        self.auth_show_password,
+                        self.auth_show_password_confirm,
+                        self.auth_register_code,
                         self.password_current_input, self.password_new_input,
                         self.password_confirm_input, self.password_code_input,
                         self.forgot_reset_confirm_pw, self.forgot_reset_show_pw, self.forgot_reset_show_confirm,
@@ -6848,7 +6903,9 @@ compact_items! {
                 || self.current_user_id.with_untracked(Option::is_some)
                 || self.boot_restored_optimistically.with(|b| *b)
                 || self.session_token_origin.with(|o| o.is_some())
-                || self.pending_oauth_pkce.with_untracked(Option::is_some);
+                || self.pending_oauth_pkce.with_untracked(Option::is_some)
+                || self.pending_sso_verifier.with_untracked(Option::is_some)
+                || crate::live_api_ext::has_persisted_auth_pkce();
             if has_pending_state {
                 let _ = self.wipe_for_account_or_origin_switch();
             } else {
@@ -6857,6 +6914,10 @@ compact_items! {
                 self.session_restore_inflight.replace((next_gen, false));
             }
             batch(|| {
+                // Always clear every auth secret, password input, deep-link token/code,
+                // persisted OAuth/SSO PKCE verifier, and active auth form/overlay across
+                // every canonical API-origin change (F-8cb213853b, X-d84e567645).
+                self.clear_sensitive_auth_inputs();
                 set_defaults!(
                     self.access_token,
                     self.refresh_token,
@@ -6868,12 +6929,27 @@ compact_items! {
                     self.auth_loading,
                     self.auth_register_sending_code,
                     self.magic_link_busy,
-                    self.session_restore_retry_actions_visible
+                    self.session_restore_retry_actions_visible,
+                    self.auth_status_banner,
+                    self.auth_status_banner_is_error,
+                    self.auth_status_banner_go_signin,
+                    self.pending_unauth_auth_stage,
+                    self.pending_post_auth_action,
                 );
+                if matches!(
+                    self.overlay.get_untracked(),
+                    Some(
+                        ActiveOverlay::ForgotPassword
+                            | ActiveOverlay::VerifyEmail
+                            | ActiveOverlay::JoinWorkspace
+                    )
+                ) {
+                    self.close_overlay();
+                }
                 self.session_token_origin.replace(None);
                 self.deep_link_pinned_origin.replace(Some(target_canonical));
                 self.api_base_url.set(trimmed);
-                if was_restoring {
+                if self.auth_stage.get_untracked() != AuthStage::SignIn {
                     self.auth_stage.set(AuthStage::SignIn);
                 }
             });
@@ -9792,6 +9868,7 @@ compact_items! {
                 let e = m.entry(channel_id).or_insert(0);
                 *e = (*e).max(seq);
             });
+            clear_channel_purged_from_sidebar_snapshots(channel_id);
             crate::local_cache::record_channel_rejoin_at(channel_id, seq);
         }
         pub(crate) fn mark_workspace_channels_sync(self, workspace_id: Uuid, seq: u64) {
@@ -11301,10 +11378,14 @@ compact_items! {
         let utf16: Vec<u16> = text.encode_utf16().collect();
         let mut out = Vec::new();
         for m in mentions {
-            let (start, end, expected) = (m.start.0 as usize, (m.start.0 as usize).saturating_add(m.length.0 as usize), format!("@{}", m.display_name));
+            let (start, end) = (m.start.0 as usize, (m.start.0 as usize).saturating_add(m.length.0 as usize));
+            let variants = crate::composer::mention_token_variants(&m.display_name);
             if start < end
                 && end <= utf16.len()
-                && String::from_utf16(&utf16[start..end]).is_ok_and(|s| s == expected || s.trim_end() == expected)
+                && String::from_utf16(&utf16[start..end]).is_ok_and(|s| {
+                    let trimmed = s.trim_end();
+                    variants.iter().any(|tok| s == *tok || trimmed == *tok)
+                })
                 && crate::composer::is_valid_mention_at(text, start, &m.display_name)
                 && !out.contains(&m.user_id)
             {
@@ -11875,12 +11956,40 @@ compact_items! {
         categories: Option<Vec<ChannelCategoryDto>>,
         notify_levels: Option<HashMap<Uuid, String>>,
     }
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[derive(Clone)]
+    enum PendingSidebarOp {
+        Patch(SidebarSnapPatch),
+        PurgeChannel(Uuid),
+    }
     #[derive(Default)]
     struct SidebarSnapMem {
         clear_gen: u64,
         by_ws: HashMap<Uuid, WorkspaceSidebarSnapshot>,
         revs: HashMap<Uuid, u64>,
-        pending_loads: HashMap<Uuid, (u64, Vec<SidebarSnapPatch>)>,
+        pending_loads: HashMap<Uuid, (u64, Vec<PendingSidebarOp>)>,
+        purged_channels: HashSet<Uuid>,
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn replay_pending_sidebar_ops(
+        base: Option<WorkspaceSidebarSnapshot>,
+        workspace_id: Uuid,
+        ops: Vec<PendingSidebarOp>,
+    ) -> Option<WorkspaceSidebarSnapshot> {
+        let mut cur = base;
+        for op in ops {
+            match op {
+                PendingSidebarOp::Patch(p) => {
+                    cur = Some(apply_sidebar_patch(cur, workspace_id, p));
+                }
+                PendingSidebarOp::PurgeChannel(cid) => {
+                    if let Some(ref mut snap) = cur {
+                        remove_channel_from_sidebar_snap(snap, cid);
+                    }
+                }
+            }
+        }
+        cur
     }
     thread_local! {
         static SIDEBAR_SNAP_MEM: std::cell::RefCell<SidebarSnapMem> =
@@ -11995,19 +12104,31 @@ compact_items! {
         cgen: u64,
         snaps: Vec<WorkspaceSidebarSnapshot>,
     ) {
+        let mut scrubbed_writes = Vec::new();
         SIDEBAR_SNAP_MEM.with(|cell| {
             let mut mem = cell.borrow_mut();
             if mem.clear_gen != cgen {
                 return;
             }
-            for snap in snaps {
+            for mut snap in snaps {
                 if !mem.by_ws.contains_key(&snap.workspace_id)
                     && !mem.pending_loads.contains_key(&snap.workspace_id)
                 {
-                    mem.by_ws.insert(snap.workspace_id, snap);
+                    let wid = snap.workspace_id;
+                    let scrubbed =
+                        scrub_purged_channels_from_sidebar_snap(&mut snap, &mem.purged_channels);
+                    mem.by_ws.insert(wid, snap.clone());
+                    if scrubbed {
+                        let rev = mem.revs.entry(wid).or_insert(0);
+                        *rev = rev.wrapping_add(1);
+                        scrubbed_writes.push((wid, cgen, *rev, snap));
+                    }
                 }
             }
         });
+        for (wid, cgen_w, rev_w, snap) in scrubbed_writes {
+            persist_sidebar_snap_versioned(wid, cgen_w, rev_w, snap);
+        }
     }
     pub(crate) fn clear_all_boot_snapshots() {
         SIDEBAR_SNAP_MEM.with(|cell| {
@@ -12016,6 +12137,7 @@ compact_items! {
             mem.by_ws.clear();
             mem.revs.clear();
             mem.pending_loads.clear();
+            mem.purged_channels.clear();
         });
         nsh_core::storage::Storage::remove_item(BOOT_SNAPSHOT_KEY);
         if let Some(raw) = nsh_core::storage::Storage::get_item(WS_SIDEBAR_INDEX_KEY)
@@ -12057,6 +12179,26 @@ compact_items! {
             changed = true;
         }
         changed
+    }
+    fn scrub_purged_channels_from_sidebar_snap(
+        snap: &mut WorkspaceSidebarSnapshot,
+        purged_channels: &HashSet<Uuid>,
+    ) -> bool {
+        let mut changed = false;
+        for &cid in purged_channels {
+            if remove_channel_from_sidebar_snap(snap, cid) {
+                changed = true;
+            }
+        }
+        changed
+    }
+    pub(crate) fn clear_channel_purged_from_sidebar_snapshots(channel_id: Uuid) {
+        if channel_id.is_nil() {
+            return;
+        }
+        SIDEBAR_SNAP_MEM.with(|cell| {
+            cell.borrow_mut().purged_channels.remove(&channel_id);
+        });
     }
     fn filter_sidebar_snap_json_for_channel(raw: &str, channel_id: Uuid) -> Option<String> {
         let mut snap: WorkspaceSidebarSnapshot = serde_json::from_str(raw).ok()?;
@@ -12101,20 +12243,27 @@ compact_items! {
                     mem_updates.push((wid, cgen, *rev, snap));
                 }
             }
-            for (_, patches) in mem.pending_loads.values_mut() {
-                for p in patches.iter_mut() {
-                    if let Some(ref mut chs) = p.channels {
-                        chs.retain(|c| c.id != channel_id);
-                    }
-                    if let Some(ref mut cats) = p.categories {
-                        for cat in cats.iter_mut() {
-                            cat.channel_ids.retain(|id| *id != channel_id);
+            mem.purged_channels.insert(channel_id);
+            for (_, ops) in mem.pending_loads.values_mut() {
+                for op in ops.iter_mut() {
+                    if let PendingSidebarOp::Patch(p) = op {
+                        if let Some(ref mut chs) = p.channels {
+                            chs.retain(|c| c.id != channel_id);
+                        }
+                        if let Some(ref mut cats) = p.categories {
+                            for cat in cats.iter_mut() {
+                                cat.channel_ids.retain(|id| *id != channel_id);
+                            }
+                        }
+                        if let Some(ref mut nvs) = p.notify_levels {
+                            nvs.remove(&channel_id);
                         }
                     }
-                    if let Some(ref mut nvs) = p.notify_levels {
-                        nvs.remove(&channel_id);
-                    }
                 }
+                // Record the purge op so when the in-flight async disk decode completes,
+                // the decoded raw `base` snapshot also has `channel_id` scrubbed before
+                // persisting (F-8dc6bb5571).
+                ops.push(PendingSidebarOp::PurgeChannel(channel_id));
             }
             cgen
         });
@@ -12356,11 +12505,27 @@ compact_items! {
         }
         let expected_origin = normalize_api_origin(expected_api_base_url);
         let raw = read_workspace_sidebar_snapshot_raw(workspace_id)?;
-        let snap =
+        let mut snap =
             decode_workspace_sidebar_snapshot_raw(user_id, workspace_id, &expected_origin, &raw)?;
-        SIDEBAR_SNAP_MEM.with(|cell| {
-            cell.borrow_mut().by_ws.insert(workspace_id, snap.clone());
+        let persist = SIDEBAR_SNAP_MEM.with(|cell| {
+            let mut mem = cell.borrow_mut();
+            let scrubbed =
+                scrub_purged_channels_from_sidebar_snap(&mut snap, &mem.purged_channels);
+            mem.by_ws.insert(workspace_id, snap.clone());
+            if scrubbed {
+                let next_rev = {
+                    let rev = mem.revs.entry(workspace_id).or_insert(0);
+                    *rev = rev.wrapping_add(1);
+                    *rev
+                };
+                Some((mem.clear_gen, next_rev, snap.clone()))
+            } else {
+                None
+            }
         });
+        if let Some((cgen, rev, scrubbed_snap)) = persist {
+            persist_sidebar_snap_versioned(workspace_id, cgen, rev, scrubbed_snap);
+        }
         Some(snap)
     }
     /// Authoritatively merges sidebar snapshot updates in memory and serializes JSON
@@ -12430,24 +12595,32 @@ compact_items! {
         #[cfg(not(target_arch = "wasm32"))]
         if !cfg!(test) && !in_mem && let Some(raw) = existing_raw {
             // Cold-start miss with existing disk snapshot: decode once off-thread while
-            // queuing any concurrent patches in FIFO order so none are lost or overwritten.
+            // queuing any concurrent patches and channel purges in chronological FIFO order.
             let spawn_load = SIDEBAR_SNAP_MEM.with(|cell| {
                 let mut mem = cell.borrow_mut();
-                if let Some((_, patches)) = mem.pending_loads.get_mut(&workspace_id) {
-                    patches.push(patch);
+                if let Some((_, ops)) = mem.pending_loads.get_mut(&workspace_id) {
+                    ops.push(PendingSidebarOp::Patch(patch));
                     None
                 } else {
                     let cgen = mem.clear_gen;
                     let rev = mem.revs.entry(workspace_id).or_insert(0);
                     *rev = rev.wrapping_add(1);
                     let load_rev = *rev;
-                    mem.pending_loads.insert(workspace_id, (load_rev, vec![patch]));
+                    let mut initial_ops: Vec<PendingSidebarOp> = mem
+                        .purged_channels
+                        .iter()
+                        .copied()
+                        .map(PendingSidebarOp::PurgeChannel)
+                        .collect();
+                    initial_ops.push(PendingSidebarOp::Patch(patch));
+                    mem.pending_loads
+                        .insert(workspace_id, (load_rev, initial_ops));
                     Some((cgen, load_rev))
                 }
             });
             if let Some((cgen, load_rev)) = spawn_load {
                 crate::live_api::spawn_app(async move {
-                    let base = nsh_core::prelude::blocking(move || {
+                    let mut base = nsh_core::prelude::blocking(move || {
                         serde_json::from_str::<WorkspaceSidebarSnapshot>(&raw).ok()
                     })
                     .await
@@ -12465,12 +12638,11 @@ compact_items! {
                         if !matches_load {
                             return None;
                         }
-                        let (_, patches) = mem.pending_loads.remove(&workspace_id)?;
-                        let mut cur = base;
-                        for p in patches {
-                            cur = Some(apply_sidebar_patch(cur, workspace_id, p));
+                        if let Some(ref mut b) = base {
+                            scrub_purged_channels_from_sidebar_snap(b, &mem.purged_channels);
                         }
-                        let final_snap = cur?;
+                        let (_, ops) = mem.pending_loads.remove(&workspace_id)?;
+                        let final_snap = replay_pending_sidebar_ops(base, workspace_id, ops)?;
                         mem.by_ws.insert(workspace_id, final_snap.clone());
                         let rev = mem.revs.entry(workspace_id).or_insert(0);
                         *rev = rev.wrapping_add(1);
@@ -12490,6 +12662,10 @@ compact_items! {
                 existing_raw
                     .as_deref()
                     .and_then(|raw| serde_json::from_str::<WorkspaceSidebarSnapshot>(raw).ok())
+                    .map(|mut s| {
+                        scrub_purged_channels_from_sidebar_snap(&mut s, &mem.purged_channels);
+                        s
+                    })
             });
             let next = apply_sidebar_patch(base, workspace_id, patch);
             mem.by_ws.insert(workspace_id, next.clone());
@@ -13234,5 +13410,237 @@ mod tests {
         let mut app = Headless::start(cfg).expect("start R2AuthBusyResetFixture");
         app.wait_for("r2-auth-busy-reset-ok")
             .expect("R2-3 auth busy flag resets passed");
+    }
+
+    #[test]
+    fn f8dc6bb571_pending_sidebar_load_replays_channel_purge_against_unfiltered_base() {
+        let uid = Uuid::from_u128(0xB101);
+        let ws = Uuid::from_u128(0xB102);
+        let ch_keep = Uuid::from_u128(0xB103);
+        let ch_revoked = Uuid::from_u128(0xB104);
+        let origin = "https://api.example.test".to_string();
+        let mk_ch = |id: Uuid, name: &str| ChannelDto {
+            id,
+            workspace_id: ws,
+            name: name.into(),
+            topic: "secret".into(),
+            kind: "private".into(),
+            created_by: None,
+            is_default: false,
+            can_manage: false,
+            pinned_count: 0,
+            last_seq: 10,
+            last_read_seq: 10,
+            unread_count: 0,
+            unread_mention_count: 0,
+            last_message_at: Some(Utc::now()),
+            last_message_preview: None,
+            participants: Vec::new(),
+            cleared_before_seq: 0,
+            is_group_dm: false,
+        };
+        let mut base_notify = HashMap::new();
+        base_notify.insert(ch_keep, "all".into());
+        base_notify.insert(ch_revoked, "mentions".into());
+        let base = WorkspaceSidebarSnapshot {
+            api_base_url: origin.clone(),
+            user_id: uid,
+            workspace_id: ws,
+            channels: vec![mk_ch(ch_keep, "general"), mk_ch(ch_revoked, "secret-room")],
+            categories: vec![ChannelCategoryDto {
+                id: Uuid::from_u128(0xB105),
+                name: "Channels".into(),
+                kind: "default".into(),
+                name_is_default: true,
+                sort_order: 0,
+                channel_ids: vec![ch_keep, ch_revoked],
+            }],
+            notify_levels: base_notify,
+        };
+        let mut patched_notify = HashMap::new();
+        patched_notify.insert(ch_keep, "muted".into());
+        let ops = vec![
+            PendingSidebarOp::Patch(SidebarSnapPatch {
+                user_id: uid,
+                origin: origin.clone(),
+                channels: None,
+                categories: None,
+                notify_levels: Some(patched_notify),
+            }),
+            PendingSidebarOp::PurgeChannel(ch_revoked),
+        ];
+        let out = replay_pending_sidebar_ops(Some(base), ws, ops).expect("merged snapshot");
+        assert_eq!(out.channels.len(), 1);
+        assert_eq!(out.channels[0].id, ch_keep);
+        assert_eq!(out.categories[0].channel_ids, vec![ch_keep]);
+        assert!(!out.notify_levels.contains_key(&ch_revoked));
+    }
+
+    #[test]
+    fn mention_name_index_two_pass_prevents_crafted_names_from_shadowing_real_member() {
+        let attacker_dollar = Uuid::from_u128(0xC101);
+        let attacker_angle = Uuid::from_u128(0xC102);
+        let attacker_pipe = Uuid::from_u128(0xC103);
+        let attacker_zw = Uuid::from_u128(0xC104);
+        let real_alice = Uuid::from_u128(0xC105);
+
+        let mk_mem = |id: Uuid, display_name: &str| MemberItem {
+            id,
+            display_name: display_name.into(),
+            email: format!("{id}@example.test"),
+            role: "member".into(),
+            title: String::new(),
+            status_emoji: None,
+            status_text: None,
+            status_expires_at: None,
+            avatar_url: None,
+            online: false,
+            last_active: String::new(),
+            last_active_at: None,
+            deactivated: false,
+        };
+        // Crafted names sort lexicographically ahead of "Alice" (matching DB order).
+        let members = vec![
+            mk_mem(attacker_dollar, "$Alice"),
+            mk_mem(attacker_angle, "<Alice>"),
+            mk_mem(attacker_pipe, "|Alice"),
+            mk_mem(attacker_zw, "A\u{200B}lice"),
+            mk_mem(real_alice, "Alice"),
+        ];
+        let idx = MentionNameIndex::build(&members, "Bob");
+        assert_eq!(
+            idx.match_prefix("Alice hello"),
+            Some(("Alice", real_alice)),
+            "canonical member name 'Alice' must never be shadowed by derived variants"
+        );
+        assert_eq!(
+            idx.match_prefix("alice hello"),
+            Some(("Alice", real_alice)),
+            "case-insensitive canonical match must resolve to real Alice"
+        );
+        assert_eq!(
+            idx.match_prefix("$Alice hello"),
+            Some(("$Alice", attacker_dollar))
+        );
+        assert_eq!(
+            idx.match_prefix("\u{FF04}Alice hello"),
+            Some(("\u{FF04}Alice", attacker_dollar))
+        );
+    }
+
+    #[component]
+    fn SidebarSnapshotPurgeScrubFixture() -> impl IntoElement {
+        let store = ClientStore::init_with_fixture(Some("chat_light"));
+        clear_all_boot_snapshots();
+
+        let uid = Uuid::from_u128(0xD101);
+        let ws = Uuid::from_u128(0xD102);
+        let ch_keep = Uuid::from_u128(0xD103);
+        let ch_revoked = Uuid::from_u128(0xD104);
+        let origin = "https://api.example.test";
+        let mk_ch = |id: Uuid, name: &str| ChannelDto {
+            id,
+            workspace_id: ws,
+            name: name.into(),
+            topic: String::new(),
+            kind: "private".into(),
+            created_by: None,
+            is_default: false,
+            can_manage: false,
+            pinned_count: 0,
+            last_seq: 5,
+            last_read_seq: 5,
+            unread_count: 0,
+            unread_mention_count: 0,
+            last_message_at: Some(Utc::now()),
+            last_message_preview: None,
+            participants: Vec::new(),
+            cleared_before_seq: 0,
+            is_group_dm: false,
+        };
+        let mut init_notify = HashMap::new();
+        init_notify.insert(ch_keep, "all".into());
+        init_notify.insert(ch_revoked, "mentions".into());
+        let raw_unscrubbed = serde_json::to_string(&WorkspaceSidebarSnapshot {
+            api_base_url: origin.into(),
+            user_id: uid,
+            workspace_id: ws,
+            channels: vec![mk_ch(ch_keep, "general"), mk_ch(ch_revoked, "secret")],
+            categories: vec![ChannelCategoryDto {
+                id: Uuid::from_u128(0xD105),
+                name: "Channels".into(),
+                kind: "default".into(),
+                name_is_default: true,
+                sort_order: 0,
+                channel_ids: vec![ch_keep, ch_revoked],
+            }],
+            notify_levels: init_notify,
+        })
+        .unwrap();
+
+        // 1. Cold partial save after purge while disk still has unscrubbed JSON must scrub ch_revoked.
+        let key = format!("{WS_SIDEBAR_PREFIX}{ws}");
+        let _ = nsh_core::storage::Storage::set_item(&key, &raw_unscrubbed);
+        SIDEBAR_SNAP_MEM.with(|cell| {
+            let mut mem = cell.borrow_mut();
+            mem.by_ws.clear();
+            mem.purged_channels.insert(ch_revoked);
+        });
+        let mut next_notify = HashMap::new();
+        next_notify.insert(ch_keep, "muted".into());
+        save_workspace_sidebar_snapshot(uid, ws, origin, None, None, Some(next_notify));
+        let after_save = load_workspace_sidebar_snapshot(uid, ws, origin).expect("saved snapshot");
+        assert_eq!(after_save.channels.len(), 1);
+        assert_eq!(after_save.channels[0].id, ch_keep);
+        assert_eq!(after_save.categories[0].channel_ids, vec![ch_keep]);
+        assert!(!after_save.notify_levels.contains_key(&ch_revoked));
+
+        // 2. Cold load when disk still has unscrubbed JSON must scrub ch_revoked and persist scrubbed disk copy.
+        let _ = nsh_core::storage::Storage::set_item(&key, &raw_unscrubbed);
+        SIDEBAR_SNAP_MEM.with(|cell| {
+            let mut mem = cell.borrow_mut();
+            mem.by_ws.clear();
+            mem.purged_channels.insert(ch_revoked);
+        });
+        let loaded = load_workspace_sidebar_snapshot(uid, ws, origin).expect("loaded snapshot");
+        assert_eq!(loaded.channels.len(), 1);
+        assert_eq!(loaded.channels[0].id, ch_keep);
+        assert!(!loaded.notify_levels.contains_key(&ch_revoked));
+        let persisted_raw =
+            nsh_core::storage::Storage::get_item(&key).expect("scrubbed snapshot persisted");
+        let persisted: WorkspaceSidebarSnapshot = serde_json::from_str(&persisted_raw).unwrap();
+        assert_eq!(persisted.channels.len(), 1);
+        assert_eq!(persisted.channels[0].id, ch_keep);
+
+        // 3. Rejoining the channel via mark_channel_rejoined clears purged_channels so prewarm retains it.
+        let _ = nsh_core::storage::Storage::set_item(&key, &raw_unscrubbed);
+        store.mark_channel_rejoined(ch_revoked, 42);
+        SIDEBAR_SNAP_MEM.with(|cell| {
+            cell.borrow_mut().by_ws.clear();
+        });
+        let cgen = sidebar_snap_clear_gen();
+        let decoded = decode_sidebar_snapshots_batch(vec![raw_unscrubbed]);
+        insert_prewarmed_sidebar_snapshots(cgen, decoded);
+        let rejoined_snap = load_workspace_sidebar_snapshot_cached(uid, ws, origin)
+            .expect("prewarmed rejoined snapshot");
+        assert!(
+            rejoined_snap.channels.iter().any(|c| c.id == ch_revoked),
+            "rejoined channel must not be stripped by prewarm after mark_channel_rejoined"
+        );
+
+        clear_all_boot_snapshots();
+        view().child(text("sidebar-snap-purge-scrub-ok"))
+    }
+
+    #[test]
+    fn sidebar_snapshot_cold_save_and_load_scrub_purged_channels_and_rejoin_clears_purge() {
+        let _guard = crate::tests::GLOBAL_SESSION_STORAGE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut cfg = EngineConfig::new(windowed_root::<SidebarSnapshotPurgeScrubFixture>());
+        cfg.viewport = Size::new(Points(400.0), Points(200.0));
+        let mut app = Headless::start(cfg).expect("start SidebarSnapshotPurgeScrubFixture");
+        app.wait_for("sidebar-snap-purge-scrub-ok")
+            .expect("sidebar snapshot cold save/load purge scrub & rejoin assertions passed");
     }
 }

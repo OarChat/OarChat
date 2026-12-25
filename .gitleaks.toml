@@ -53,6 +53,7 @@ description = "Known non-secret config field names, public IndexNow verification
 stopwords = [
     "ci-dummy-",
     "vapid_private_key_pkcs8",
+    "relay_ed25519_pkcs8",
     "importSrcMattermostFormats",
     "QuietPrecision2026",
     "gml_secret123",
@@ -62,4 +63,6 @@ stopwords = [
     "oar_siem_0123456789abcdef",
     "f66add886a22d33030605495ce3e8f79",
     "XChaCha20-Poly1305",
+    "ROLLING_EVICT_SECRET_357159486",
+    "operator-enrollment-secret-strong-32chars",
 ]

@@ -19,10 +19,30 @@ use uuid::Uuid;
 pub const WAFFO_DEFAULT_TEST_WEBHOOK_PUBLIC_KEY: &str = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxnmRY6yMMA3lVqmAU6ZGb1sjL/+r/z6E+ZjkXaDAKiqOhk9rpazni0bNsGXwmftTPk9jy2wn+j6JHODD/WH/SCnSfvKkLIjy4Hk7BuCgB174C0ydan7J+KgXLkOwgCAxxB68t2tezldwo74ZpXgnF49opzMvQ9prEwIAWOE+kV9iK6gx/AckSMtHIHpUesoPDkldpmFHlB2qpf1vsFTZ5kD6DmGl+2GIVK01aChy2lk8pLv0yUMu18v44sLkO5M44TkGPJD9qG09wrvVG2wpOTVCn1n5pP8P+HRLcgzbUB3OlZVfdFurn6EZwtyL4ZD9kdkQ4EZE/9inKcp3c1h4xwIDAQAB";
 const WEBHOOK_TIMESTAMP_TOLERANCE_MS: i64 = 45 * 60 * 1000;
 const FOUNDING_LOCK_ADVISORY_KEY: i64 = 7_041_100;
+const MAX_ACTIVE_FOUNDING_RESERVATIONS_PER_USER: i64 = 1;
+const FOUNDING_RESERVATION_TTL_MINUTES: i64 = 30;
+const MAX_CONCURRENT_WAFFO_API_CALLS: usize = 8;
+const MAX_CONCURRENT_WEBHOOK_LIVE_KEY_READS: usize = 4;
 pub const BYTES_PER_MIB: i64 = 1024 * 1024;
 pub const BYTES_PER_GIB: i64 = 1024 * 1024 * 1024;
 pub const MAX_EXTRA_STORAGE_PACKS: i32 = 50;
 pub use oarchat_protocol::billing::*;
+
+fn shared_waffo_api_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+    static SEM: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> = std::sync::LazyLock::new(|| {
+        Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_WAFFO_API_CALLS))
+    });
+    &SEM
+}
+
+fn shared_webhook_live_key_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+    static SEM: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> = std::sync::LazyLock::new(|| {
+        Arc::new(tokio::sync::Semaphore::new(
+            MAX_CONCURRENT_WEBHOOK_LIVE_KEY_READS,
+        ))
+    });
+    &SEM
+}
 
 type PgTx<'a> = Transaction<'a, Postgres>;
 type PlanClass = (&'static str, &'static str, &'static str, i32);
@@ -197,7 +217,7 @@ fn_defs! {
         Ok(BASE64.encode(&sig))
     }
 
-    pub fn verify_waffo_webhook_signature(raw_body: &[u8], signature_header: &str, public_key_pkcs1: &[u8], now_ms: i64) -> Result<i64, &'static str> => {
+    fn parse_waffo_webhook_signature_header(signature_header: &str, now_ms: i64) -> Result<(&str, i64, Vec<u8>), &'static str> => {
         let (mut t_str, mut v1_str) = (None, None);
         for (k, v) in signature_header.split(',').filter_map(|p| p.split_once('=')) {
             match k.trim() {
@@ -213,9 +233,58 @@ fn_defs! {
             return Err("timestamp_out_of_window");
         }
         let sig_bytes = BASE64.decode(v1_raw.as_bytes()).map_err(|_| "invalid_signature_encoding")?;
+        Ok((t_raw, ts_ms, sig_bytes))
+    }
+
+    pub fn verify_waffo_webhook_signature(raw_body: &[u8], signature_header: &str, public_key_pkcs1: &[u8], now_ms: i64) -> Result<i64, &'static str> => {
+        let (t_raw, ts_ms, sig_bytes) = parse_waffo_webhook_signature_header(signature_header, now_ms)?;
         let signed = [t_raw.as_bytes(), b".", raw_body].concat();
         UnparsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, public_key_pkcs1).verify(&signed, &sig_bytes).map_err(|_| "signature_mismatch")?;
         Ok(ts_ms)
+    }
+
+    fn apply_live_billing_overrides(base: &BillingDomainConfig, cfg_json: Option<&Value>) -> (BillingDomainConfig, String, String) => {
+        let (expected_env, expected_store) = (norm_env(&base.environment), base.store_id.trim());
+        let mut live_billing = base.clone();
+        if let Some(obj) = cfg_json.and_then(Value::as_object) {
+            if let Some(er) = obj.get("environment").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                live_billing.environment = norm_env(er).to_string();
+            }
+            if let Some(sr) = obj.get("store_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                live_billing.store_id = sr.to_string();
+            }
+            if let Some(pk) = obj.get("webhook_public_key").and_then(Value::as_str) {
+                live_billing.webhook_public_key = pk.trim().to_string();
+            }
+            if let Some(lpk) = obj.get("local_webhook_public_key").and_then(Value::as_str) {
+                live_billing.local_webhook_public_key = lpk.trim().to_string();
+            }
+        }
+        if crate::config::is_deployed_env_from_process_env() {
+            if let Ok(pinned_env) = std::env::var("WAFFO_ENVIRONMENT") {
+                let norm = pinned_env.trim().to_ascii_lowercase();
+                if matches!(norm.as_str(), "test" | "prod") {
+                    live_billing.environment = norm;
+                }
+            }
+            if let Ok(pinned_pk) = std::env::var("WAFFO_WEBHOOK_PUBLIC_KEY") {
+                let trimmed = pinned_pk.trim();
+                if !trimmed.is_empty() {
+                    live_billing.webhook_public_key = trimmed.to_string();
+                }
+            }
+        }
+        let live_env = if live_billing.environment.trim().is_empty() {
+            expected_env.to_string()
+        } else {
+            norm_env(&live_billing.environment).to_string()
+        };
+        let live_store = if live_billing.store_id.trim().is_empty() {
+            expected_store.to_string()
+        } else {
+            live_billing.store_id.trim().to_string()
+        };
+        (live_billing, live_env, live_store)
     }
 
     pub fn webhook_verification_ready(cfg: &BillingDomainConfig) -> bool => {
@@ -487,6 +556,13 @@ impl WaffoClient {
 
     async_fn_defs! {
         fn post_signed(&self, path: &str, body: &Value, extra_env_header: bool) -> ApiResult<Value> => {
+            let _permit = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                shared_waffo_api_semaphore().clone().acquire_owned(),
+            )
+            .await
+            .map_err(|_| ApiError::service_unavailable("billing_busy", "支付服务当前请求繁忙，请稍后重试", 5))?
+            .map_err(|_| ApiError::Internal(anyhow!("waffo api semaphore closed")))?;
             let target_url = format!("{}{path}", self.api_base_url);
             let parsed_url = reqwest::Url::parse(&target_url)
                 .map_err(|e| ApiError::Internal(anyhow!("invalid Waffo request URL: {e}")))?;
@@ -1005,14 +1081,39 @@ async_fn_defs! {
         }
 
         if matches!(session_kind, "plan" | "plan_change" | "storage_addon" | "self_hosted_license")
-            && let Some(r) = q_opt! { &mut *tx, "SELECT status, waffo_session_id, waffo_product_id, founding_lock, origin_order_id, checkout_url, expires_at FROM billing_checkout_sessions WHERE workspace_id = $1 AND provider = 'waffo' AND environment = $2 AND kind = $3 AND status IN ('pending', 'open') AND expires_at > now() ORDER BY created_at DESC LIMIT 1", workspace_id, env, session_kind }?
+            && let Some(r) = q_opt! { &mut *tx, "SELECT id, status, waffo_session_id, waffo_product_id, founding_lock, origin_order_id, checkout_url, expires_at FROM billing_checkout_sessions WHERE workspace_id = $1 AND provider = 'waffo' AND environment = $2 AND kind = $3 AND status IN ('pending', 'open') AND expires_at > now() ORDER BY created_at DESC LIMIT 1", workspace_id, env, session_kind }?
         {
-            let (st, sid, pid, fl, orig, url, exp) = row_tuple! { r => "status": String, "waffo_session_id": String, "waffo_product_id": String, "founding_lock": bool, "origin_order_id": Option<String>, "checkout_url": String, "expires_at": DateTime<Utc> };
-            if st == "open" && pid == offer.product_id && fl == offer.founding_lock && orig == origin_oid && !url.is_empty() {
-                tx.commit().await?;
-                return Ok(CheckoutPrep::Reuse(sid, url, exp, origin_oid.is_some()));
+            let (ck_id, st, sid, pid, fl, orig, url, exp) = row_tuple! { r => "id": Uuid, "status": String, "waffo_session_id": String, "waffo_product_id": String, "founding_lock": bool, "origin_order_id": Option<String>, "checkout_url": String, "expires_at": DateTime<Utc> };
+            let live_exp: Option<DateTime<Utc>> = if fl {
+                let reserved_until: Option<DateTime<Utc>> = sc_opt! {
+                    &mut *tx,
+                    "SELECT reserved_until
+                     FROM billing_founding_claims
+                     WHERE workspace_id = $1
+                       AND environment = $2
+                       AND checkout_session_id = $3
+                       AND status = 'reserved'
+                       AND reserved_until > now()",
+                    workspace_id,
+                    env,
+                    ck_id
+                }?;
+                reserved_until.map(|ru| exp.min(ru))
+            } else {
+                Some(exp)
+            };
+            if let Some(reuse_exp) = live_exp {
+                if st == "open" && pid == offer.product_id && fl == offer.founding_lock && orig == origin_oid && !url.is_empty() {
+                    tx.commit().await?;
+                    return Ok(CheckoutPrep::Reuse(sid, url, reuse_exp, origin_oid.is_some()));
+                }
+                bail_api! { conflict "checkout_already_in_progress", "该工作区已有未完成的套餐结账会话，请先完成原订单或等待其过期后再试" };
             }
-            bail_api! { conflict "checkout_already_in_progress", "该工作区已有未完成的套餐结账会话，请先完成原订单或等待其过期后再试" };
+            q_exec! {
+                &mut *tx,
+                "UPDATE billing_checkout_sessions SET status = 'expired', updated_at = now() WHERE id = $1",
+                ck_id
+            }?;
         }
 
         let row_id = Uuid::new_v4();
@@ -1020,8 +1121,43 @@ async_fn_defs! {
         let pending_exp = Utc::now() + Duration::minutes(5);
         let mut res_founding = false;
         if offer.founding_lock {
+            // F-aa5d0b9d27: Reclaim expired/abandoned reservations before checking the global
+            // cap and enforce a strict per-user cap on unpaid founding reservations.
+            q_exec! {
+                &mut *tx,
+                "DELETE FROM billing_founding_claims bfc
+                 WHERE bfc.environment = $1
+                   AND bfc.status = 'reserved'
+                   AND (
+                       bfc.reserved_until IS NULL
+                       OR bfc.reserved_until <= now()
+                       OR (bfc.checkout_session_id IS NOT NULL AND EXISTS (
+                           SELECT 1 FROM billing_checkout_sessions bcs
+                           WHERE bcs.id = bfc.checkout_session_id
+                             AND (
+                                 bcs.status IN ('expired', 'failed')
+                                 OR (bcs.status IN ('pending', 'open') AND bcs.expires_at <= now())
+                             )
+                       ))
+                   )",
+                env
+            }?;
             let claim: Option<String> = sc_opt! { &mut *tx, "SELECT status FROM billing_founding_claims WHERE workspace_id = $1 AND environment = $2", workspace_id, env }?;
             if claim.as_deref() == Some("claimed") { bail_api! { conflict "founding_lock_already_claimed", "该工作区已领取过创始锁价名额，无法重复申领" }; }
+            let user_reserved: i64 = sc_one! {
+                &mut *tx,
+                "SELECT count(*)::bigint
+                 FROM billing_founding_claims
+                 WHERE environment = $1
+                   AND reserved_by_user_id = $2
+                   AND workspace_id <> $3
+                   AND status = 'reserved'
+                   AND reserved_until > now()",
+                env, actor_id, workspace_id
+            }?;
+            if user_reserved >= MAX_ACTIVE_FOUNDING_RESERVATIONS_PER_USER {
+                bail_api! { conflict "founding_reservation_limit_reached", "您已有未完成的创始锁价结账会话，请先完成原订单或等待其过期后再试" };
+            }
             let used: i64 = sc_one! { &mut *tx, "SELECT count(*)::bigint FROM billing_founding_claims WHERE environment = $1 AND workspace_id <> $2 AND (status = 'claimed' OR (status = 'reserved' AND reserved_until > now()))", env, workspace_id }?;
             let cap = billing.founding_lock_cap.max(0);
             if used >= cap {
@@ -1032,7 +1168,7 @@ async_fn_defs! {
         }
         q_exec! { &mut *tx, "INSERT INTO billing_checkout_sessions (id, workspace_id, actor_id, provider, environment, kind, target_plan_tier, billing_period, founding_lock, storage_packs, waffo_session_id, waffo_product_id, waffo_coupon_id, merchant_external_id, origin_order_id, checkout_url, buyer_email, buyer_identity, status, expires_at) VALUES ($1, $2, $3, 'waffo', $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, '', $15, $16, 'pending', $17)", row_id, workspace_id, actor_id, env, session_kind, offer.target_plan_tier, offer.billing_period, offer.founding_lock, offer.storage_packs, format!("pending_{}", row_id.simple()), &offer.product_id, &offer.coupon_id, &ext_id, &origin_oid, actor_email, buyer_identity, pending_exp }?;
         if res_founding {
-            q_exec! { &mut *tx, "INSERT INTO billing_founding_claims (workspace_id, environment, status, checkout_session_id, reserved_until, updated_at) VALUES ($1, $2, 'reserved', $3, $4, now()) ON CONFLICT (workspace_id, environment) DO UPDATE SET status = 'reserved', checkout_session_id = EXCLUDED.checkout_session_id, reserved_until = EXCLUDED.reserved_until, updated_at = now() WHERE billing_founding_claims.status <> 'claimed'", workspace_id, env, row_id, pending_exp }?;
+            q_exec! { &mut *tx, "INSERT INTO billing_founding_claims (workspace_id, environment, status, checkout_session_id, reserved_until, reserved_by_user_id, updated_at) VALUES ($1, $2, 'reserved', $3, $4, $5, now()) ON CONFLICT (workspace_id, environment) DO UPDATE SET status = 'reserved', checkout_session_id = EXCLUDED.checkout_session_id, reserved_until = EXCLUDED.reserved_until, reserved_by_user_id = EXCLUDED.reserved_by_user_id, updated_at = now() WHERE billing_founding_claims.status <> 'claimed'", workspace_id, env, row_id, pending_exp, actor_id }?;
         }
         tx.commit().await?;
         Ok(CheckoutPrep::New(row_id, ext_id, origin_oid, res_founding))
@@ -1094,14 +1230,21 @@ async_fn_defs! {
             }
         };
 
+        let session_expires_at = if res_founding {
+            expires_at.min(Utc::now() + Duration::minutes(FOUNDING_RESERVATION_TTL_MINUTES))
+        } else {
+            expires_at
+        };
         let mut tx = pool.begin().await?;
-        q_exec! { &mut *tx, "UPDATE billing_checkout_sessions SET status = 'open', waffo_session_id = $2, checkout_url = $3, expires_at = $4, updated_at = now() WHERE id = $1 AND status = 'pending'", row_id, &waffo_sid, &bare_url, expires_at }?;
-        if res_founding { q_exec! { &mut *tx, "UPDATE billing_founding_claims SET reserved_until = $2, updated_at = now() WHERE checkout_session_id = $1 AND status = 'reserved'", row_id, expires_at }?; }
+        q_exec! { &mut *tx, "UPDATE billing_checkout_sessions SET status = 'open', waffo_session_id = $2, checkout_url = $3, expires_at = $4, updated_at = now() WHERE id = $1 AND status = 'pending'", row_id, &waffo_sid, &bare_url, session_expires_at }?;
+        if res_founding {
+            q_exec! { &mut *tx, "UPDATE billing_founding_claims SET reserved_until = $2, updated_at = now() WHERE checkout_session_id = $1 AND status = 'reserved'", row_id, session_expires_at }?;
+        }
         tx.commit().await?;
 
         Ok(mk! { => CreateBillingCheckoutResponse {
             session_id: waffo_sid, checkout_url: build_authenticated_checkout_url(&bare_url, env, &tok),
-            expires_at, environment: env.into(), plan_change: origin_oid.is_some(),
+            expires_at: session_expires_at, environment: env.into(), plan_change: origin_oid.is_some(),
         } })
     }
 
@@ -1323,10 +1466,26 @@ async_fn_defs! {
         } else {
             ("free".into(), "system", false, normalize_lifecycle_status(Some(&ex_lifecycle)), ex_trial_ends, ex_grace_ends, ex_frozen_at, ex_cleanup_warned)
         };
+        // X-18696df860: Only count extra storage packs when the workspace holds an active/canceling
+        // (or still-writable grace_period) paid base plan (Team/Business) or an active
+        // sponsored/manual paid tier.
+        let addon_eligible_base = ((has_active_or_canceling_plan
+            || (has_past_due_plan && next_lifecycle == "grace_period"))
+            && w_tier.is_some_and(|t| plan_tier_rank(t) >= 1))
+            || ((is_sponsored || f_src == "manual")
+                && plan_tier_rank(&f_tier) >= 1
+                && !matches!(next_lifecycle, "trialing" | "read_only_frozen"));
+        let effective_extra_packs = if addon_eligible_base {
+            extra_packs.clamp(0, MAX_EXTRA_STORAGE_PACKS)
+        } else {
+            0
+        };
+        // X-9902bcc3b9: Clear `storage_cleaned_at` whenever the workspace reactivates out of
+        // `read_only_frozen` so any subsequent freeze runs a fresh 83-day warning and 90-day purge.
         q_exec! {
             &mut **tx,
-            "INSERT INTO workspace_quotas (workspace_id, plan_tier, plan_source, extra_storage_packs, founding_lock, lifecycle_status, trial_ends_at, grace_ends_at, frozen_at, cleanup_warned_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now())
+            "INSERT INTO workspace_quotas (workspace_id, plan_tier, plan_source, extra_storage_packs, founding_lock, lifecycle_status, trial_ends_at, grace_ends_at, frozen_at, cleanup_warned_at, storage_cleaned_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NULL, now())
              ON CONFLICT (workspace_id) DO UPDATE SET
                  plan_tier = EXCLUDED.plan_tier,
                  plan_source = EXCLUDED.plan_source,
@@ -1337,11 +1496,33 @@ async_fn_defs! {
                  grace_ends_at = EXCLUDED.grace_ends_at,
                  frozen_at = EXCLUDED.frozen_at,
                  cleanup_warned_at = EXCLUDED.cleanup_warned_at,
+                 storage_cleaned_at = CASE
+                     WHEN EXCLUDED.lifecycle_status = 'read_only_frozen' THEN workspace_quotas.storage_cleaned_at
+                     ELSE NULL
+                 END,
                  updated_at = now()",
-            workspace_id, &f_tier, f_src, extra_packs, f_founding, next_lifecycle, next_trial, next_grace, next_frozen, next_warned
+            workspace_id, &f_tier, f_src, effective_extra_packs, f_founding, next_lifecycle, next_trial, next_grace, next_frozen, next_warned
         }?;
+        if next_lifecycle == "read_only_frozen" {
+            cancel_active_import_jobs_for_frozen_workspace_in_tx(tx, workspace_id).await?;
+        }
         let _ = crate::webhooks::enforce_workspace_webhook_limit_in_tx(tx, workspace_id, &plans_cfg).await?;
         Ok((next_lifecycle.to_string(), next_grace))
+    }
+
+    fn cancel_active_import_jobs_for_frozen_workspace_in_tx(tx: &mut PgTx<'_>, workspace_id: Uuid) -> ApiResult<()> => {
+        q_exec! {
+            &mut **tx,
+            "UPDATE data_import_jobs
+             SET status = 'canceled',
+                 stage = 'canceled',
+                 error_message = COALESCE(error_message, 'workspace_read_only_frozen'),
+                 completed_at = COALESCE(completed_at, now())
+             WHERE workspace_id = $1
+               AND status IN ('queued', 'running')",
+            workspace_id
+        }?;
+        Ok(())
     }
 
     pub fn recompute_all_billing_quotas_for_env_in_tx(tx: &mut PgTx<'_>, active_environment: &str) -> ApiResult<usize> => {
@@ -1831,44 +2012,116 @@ async_fn_defs! {
 
     #[allow(clippy::too_many_arguments)]
     pub fn process_waffo_webhook_with_options(pool: &PgPool, raw_body: &[u8], signature_header: Option<&str>, billing: &BillingDomainConfig, use_local_key: bool, now_ms: i64, app_base_url: Option<&str>, max_pending_mail: i64) -> ApiResult<WebhookProcessOutcome> => {
+        // Step 1 (pure memory, no DB): validate signature header syntax, timestamp window,
+        // base64 decoding, and RSA signature length before touching PostgreSQL.
         let sig_header = signature_header.map(str::trim).filter(|s| !s.is_empty()).ok_or(ApiError::Unauthorized)?;
-        let pub_pkcs1 = resolve_webhook_public_key_pkcs1(billing, use_local_key)?;
-        let sig_ts_ms = verify_waffo_webhook_signature(raw_body, sig_header, &pub_pkcs1, now_ms).map_err(|reason| {
+        let (t_raw, sig_ts_ms, sig_bytes) = parse_waffo_webhook_signature_header(sig_header, now_ms).map_err(|reason| {
             tracing::warn!(reason, "rejected Waffo webhook with invalid signature");
             ApiError::Unauthorized
         })?;
+        if !(256..=1024).contains(&sig_bytes.len()) {
+            tracing::warn!(sig_len = sig_bytes.len(), "rejected Waffo webhook with invalid signature length");
+            return Err(ApiError::Unauthorized);
+        }
+        let signed = [t_raw.as_bytes(), b".", raw_body].concat();
 
-        let event: Value = serde_json::from_slice(raw_body).map_err(|_| ApiError::bad_request("invalid_webhook_payload", "Webhook 请求体不是有效 JSON"))?;
+        // Step 2 (outside any transaction): verify RSA signature against the in-memory runtime
+        // snapshot key first; only on mismatch for valid webhook JSON fall back to a bounded
+        // unlocked live read of `platform_settings` so rotated keys work without ever opening
+        // a DB transaction or holding `FOR SHARE` on unauthenticated traffic.
+        let (snap_billing, _, _) = apply_live_billing_overrides(billing, None);
+        let snap_pub_res = resolve_webhook_public_key_pkcs1(&snap_billing, use_local_key);
+        if matches!(snap_pub_res, Err(ApiError::Forbidden)) {
+            return Err(ApiError::Forbidden);
+        }
+        let snap_verified_pk = match &snap_pub_res {
+            Ok(pk)
+                if UnparsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, pk)
+                    .verify(&signed, &sig_bytes)
+                    .is_ok() =>
+            {
+                Some(pk.clone())
+            }
+            _ => None,
+        };
+
+        let (verified_pub_pkcs1, event, event_type, event_id) = if let Some(pk) = snap_verified_pk {
+            let event: Value = serde_json::from_slice(raw_body).map_err(|_| ApiError::bad_request("invalid_webhook_payload", "Webhook 请求体不是有效 JSON"))?;
+            let event_type = str_at(&event, "eventType").ok_or_else(|| ApiError::bad_request("invalid_webhook_payload", "缺少 eventType"))?.to_string();
+            let event_id = str_at(&event, "eventId").or_else(|| str_at(&event, "id")).ok_or_else(|| ApiError::bad_request("invalid_webhook_payload", "缺少 eventId"))?.to_string();
+            (pk, event, event_type, event_id)
+        } else {
+            let parsed_event = serde_json::from_slice::<Value>(raw_body).ok().and_then(|event| {
+                let event_type = str_at(&event, "eventType")?.to_string();
+                let event_id = str_at(&event, "eventId").or_else(|| str_at(&event, "id"))?.to_string();
+                Some((event, event_type, event_id))
+            });
+            let Some((event, event_type, event_id)) = parsed_event else {
+                match snap_pub_res {
+                    Ok(_) => {
+                        tracing::warn!(reason = "signature_mismatch", "rejected Waffo webhook with invalid signature");
+                        return Err(ApiError::Unauthorized);
+                    }
+                    Err(err) => return Err(err),
+                }
+            };
+            let live_cfg_unlocked: Option<Value> = {
+                let _permit = tokio::time::timeout(
+                    std::time::Duration::from_millis(250),
+                    shared_webhook_live_key_semaphore().clone().acquire_owned(),
+                )
+                .await
+                .map_err(|_| ApiError::service_unavailable("billing_busy", "支付服务当前请求繁忙，请稍后重试", 5))?
+                .map_err(|_| ApiError::Internal(anyhow!("waffo webhook live key semaphore closed")))?;
+                sc_opt! { pool, "SELECT config_public FROM platform_settings WHERE domain = 'billing'" }?
+            };
+            let (fallback_billing, _, _) = apply_live_billing_overrides(billing, live_cfg_unlocked.as_ref());
+            let fallback_pk = resolve_webhook_public_key_pkcs1(&fallback_billing, use_local_key)?;
+            if snap_pub_res.as_deref().ok() == Some(fallback_pk.as_slice()) {
+                tracing::warn!(reason = "signature_mismatch", "rejected Waffo webhook with invalid signature");
+                return Err(ApiError::Unauthorized);
+            }
+            if UnparsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, &fallback_pk)
+                .verify(&signed, &sig_bytes)
+                .is_err()
+            {
+                tracing::warn!(reason = "signature_mismatch", "rejected Waffo webhook with invalid signature");
+                return Err(ApiError::Unauthorized);
+            }
+            (fallback_pk, event, event_type, event_id)
+        };
+
         let event_at = parse_waffo_datetime(raw_str(&event, "timestamp")).or_else(|| DateTime::from_timestamp_millis(sig_ts_ms)).unwrap_or_else(Utc::now);
-        let event_type = str_at(&event, "eventType").ok_or_else(|| ApiError::bad_request("invalid_webhook_payload", "缺少 eventType"))?.to_string();
-        let event_id = str_at(&event, "eventId").or_else(|| str_at(&event, "id")).ok_or_else(|| ApiError::bad_request("invalid_webhook_payload", "缺少 eventId"))?.to_string();
         let store_id = str_at(&event, "storeId").unwrap_or("").to_string();
         let mode = str_at(&event, "mode").map_or_else(|| "test".into(), str::to_ascii_lowercase);
 
-        let (expected_env, expected_store) = (norm_env(&billing.environment), billing.store_id.trim());
-        if mode != expected_env || (!expected_store.is_empty() && store_id != expected_store) {
-            tracing::warn!(mode, expected_env, store_id, expected_store, "rejected Waffo webhook for mismatched env or store");
+        // Step 3 (only AFTER cryptographic signature verification succeeds): open the DB
+        // transaction, acquire `FOR SHARE` on the live `billing` row, and assert that live
+        // `(environment, store_id, webhook_public_key, local_webhook_public_key)` still match
+        // the verified key/env/store so rotations or clears take effect immediately (X-d00ea42afa).
+        let mut tx = pool.begin().await?;
+        let live_cfg: Option<Value> = sc_opt! { &mut *tx, "SELECT config_public FROM platform_settings WHERE domain = 'billing' FOR SHARE" }?;
+        let (live_billing, live_env, live_store) = apply_live_billing_overrides(billing, live_cfg.as_ref());
+        let live_pub_pkcs1 = match resolve_webhook_public_key_pkcs1(&live_billing, use_local_key) {
+            Ok(pk) => pk,
+            Err(ApiError::Forbidden) => return Err(ApiError::Forbidden),
+            Err(_) => {
+                tracing::warn!("rejected Waffo webhook because live webhook public key was cleared or invalid");
+                return Err(ApiError::Unauthorized);
+            }
+        };
+        if live_pub_pkcs1 != verified_pub_pkcs1 {
+            tracing::warn!("rejected Waffo webhook because live webhook public key changed concurrently");
+            return Err(ApiError::Unauthorized);
+        }
+
+        if mode != live_env || (use_local_key && live_env == "prod") || (!live_store.is_empty() && store_id != live_store) {
+            tracing::warn!(mode, live_env, store_id, live_store, "rejected Waffo webhook for mismatched live env or store");
             return Err(ApiError::Forbidden);
         }
 
         let data = event.get("data").cloned().unwrap_or_else(|| json!({}));
         let order_id = str_at(&data, "orderId").map(str::to_owned);
-        let mut tx = pool.begin().await?;
-
-        let (live_env, live_store) = match q_opt! { &mut *tx, "SELECT COALESCE(config_public->>'environment', '') AS env, COALESCE(config_public->>'store_id', '') AS store_id FROM platform_settings WHERE domain = 'billing' FOR SHARE" }? {
-            Some(r) => {
-                let (er, sr) = row_tuple! { r => "env": String, "store_id": String };
-                (
-                    if er.trim().is_empty() { expected_env.to_string() } else { norm_env(er.trim()).to_string() },
-                    if sr.trim().is_empty() { expected_store.to_string() } else { sr.trim().to_string() },
-                )
-            }
-            None => (expected_env.to_string(), expected_store.to_string()),
-        };
-        if mode != live_env || (use_local_key && live_env == "prod") || (!live_store.is_empty() && store_id != live_store) {
-            tracing::warn!(mode, live_env, store_id, live_store, "rejected in-flight Waffo webhook after billing config switched");
-            return Err(ApiError::Forbidden);
-        }
 
         let effective_base_url: String = match app_base_url.map(str::trim).filter(|s| !s.is_empty()) {
             Some(s) => s.to_string(),
@@ -1998,7 +2251,7 @@ async_fn_defs! {
                 ws_id
             }?;
             if has_paid {
-                q_exec! { &mut *tx, "UPDATE workspace_quotas SET lifecycle_status = 'active', trial_ends_at = NULL, updated_at = now() WHERE workspace_id = $1", ws_id }?;
+                q_exec! { &mut *tx, "UPDATE workspace_quotas SET lifecycle_status = 'active', trial_ends_at = NULL, storage_cleaned_at = NULL, updated_at = now() WHERE workspace_id = $1", ws_id }?;
                 tx.commit().await?;
                 continue;
             }
@@ -2009,11 +2262,13 @@ async_fn_defs! {
                      SET lifecycle_status = 'read_only_frozen',
                          plan_tier = 'free',
                          plan_source = 'system',
+                         extra_storage_packs = 0,
                          frozen_at = COALESCE(frozen_at, now()),
                          updated_at = now()
                      WHERE workspace_id = $1",
                     ws_id
                 }?;
+                cancel_active_import_jobs_for_frozen_workspace_in_tx(&mut tx, ws_id).await?;
                 out.trials_frozen += 1;
             } else {
                 q_exec! {
@@ -2022,8 +2277,10 @@ async_fn_defs! {
                      SET lifecycle_status = 'active',
                          plan_tier = 'free',
                          plan_source = 'system',
+                         extra_storage_packs = 0,
                          trial_ends_at = NULL,
                          frozen_at = NULL,
+                         storage_cleaned_at = NULL,
                          updated_at = now()
                      WHERE workspace_id = $1",
                     ws_id
@@ -2084,7 +2341,7 @@ async_fn_defs! {
                 ws_id
             }?;
             if has_paid {
-                q_exec! { &mut *tx, "UPDATE workspace_quotas SET lifecycle_status = 'active', grace_ends_at = NULL, updated_at = now() WHERE workspace_id = $1", ws_id }?;
+                q_exec! { &mut *tx, "UPDATE workspace_quotas SET lifecycle_status = 'active', grace_ends_at = NULL, storage_cleaned_at = NULL, updated_at = now() WHERE workspace_id = $1", ws_id }?;
                 tx.commit().await?;
                 continue;
             }
@@ -2095,12 +2352,14 @@ async_fn_defs! {
                      SET lifecycle_status = 'read_only_frozen',
                          plan_tier = 'free',
                          plan_source = 'system',
+                         extra_storage_packs = 0,
                          grace_ends_at = NULL,
                          frozen_at = COALESCE(frozen_at, now()),
                          updated_at = now()
                      WHERE workspace_id = $1",
                     ws_id
                 }?;
+                cancel_active_import_jobs_for_frozen_workspace_in_tx(&mut tx, ws_id).await?;
                 out.grace_frozen += 1;
             } else {
                 q_exec! {
@@ -2109,8 +2368,10 @@ async_fn_defs! {
                      SET lifecycle_status = 'active',
                          plan_tier = 'free',
                          plan_source = 'system',
+                         extra_storage_packs = 0,
                          grace_ends_at = NULL,
                          frozen_at = NULL,
+                         storage_cleaned_at = NULL,
                          updated_at = now()
                      WHERE workspace_id = $1",
                     ws_id

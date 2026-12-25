@@ -43,8 +43,11 @@ services:
       APP_BASE_URL: ${APP_BASE_URL:-${SERVICE_URL_OARCHAT_8091}}
       PUBLIC_API_BASE_URL: ${PUBLIC_API_BASE_URL:-${SERVICE_URL_OARCHAT_8091}}
       OARCHAT_ADMIN_BIND: ${OARCHAT_ADMIN_BIND:-127.0.0.1:9091}
-      TRUST_PROXY_HEADERS: ${TRUST_PROXY_HEADERS:-true}
-      TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-172.16.0.0/12,10.0.0.0/8,192.168.0.0/16,127.0.0.1/32}
+      # Least-privilege default: keep TRUST_PROXY_HEADERS=false until TRUSTED_PROXY_CIDRS is
+      # pinned to your exact Coolify reverse-proxy (Traefik/Caddy) /32 IP. Never trust broad
+      # RFC1918 supernets, which lets sibling containers spoof X-Forwarded-For client IPs.
+      TRUST_PROXY_HEADERS: ${TRUST_PROXY_HEADERS:-false}
+      TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-}
       STORAGE_BACKEND: ${STORAGE_BACKEND:-local}
       FILES_DIR: /data/files
       S3_ENDPOINT: ${S3_ENDPOINT:-}

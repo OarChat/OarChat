@@ -76,6 +76,25 @@ const MAX_NATIVE_FETCH_FALLBACK_BYTES: usize = 256 * 1024 * 1024;
 const MAX_ANDROID_APK_BYTES: u64 = 256 * 1024 * 1024;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_NOTES_BYTES: usize = 512 * 1024;
+const MAX_FALLBACK_NOTES_LINES: usize = 200;
+const MAX_FALLBACK_NOTES_BYTES: usize = 64 * 1024;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn bound_release_notes(notes: Option<String>) -> Option<String> {
+    let raw = notes?;
+    if raw.trim().is_empty() {
+        return None;
+    }
+    if raw.len() <= MAX_NOTES_BYTES {
+        return Some(raw);
+    }
+    let mut end = MAX_NOTES_BYTES;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    let truncated = raw[..end].trim_end();
+    (!truncated.is_empty()).then(|| truncated.to_string())
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 struct SharedWithTimeout<F, D> {
@@ -387,6 +406,56 @@ fn parse_strict_https_url(url: &str) -> Option<(String, &str)> {
         }
     }
     Some((authority.to_ascii_lowercase(), path))
+}
+
+/// Resolves an HTTP redirect `Location` header (absolute `https://...`, origin-relative
+/// `/...`, or path-relative) against `cur_url`, rejecting scheme-relative `//`, non-HTTPS
+/// schemes, backslashes, control/whitespace chars, and dot-segment traversal. Callers must
+/// still validate the returned absolute URL with `is_trusted_updater_url`.
+#[cfg_attr(
+    not(any(
+        target_os = "macos",
+        target_os = "windows",
+        all(target_os = "linux", not(target_env = "ohos")),
+        test
+    )),
+    allow(dead_code)
+)]
+fn resolve_updater_redirect_url(cur_url: &str, location: &str) -> Option<String> {
+    let loc = location.trim();
+    if loc.is_empty()
+        || loc
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'\\')
+    {
+        return None;
+    }
+    let (cur_host, cur_path) = parse_strict_https_url(cur_url)?;
+    let resolved = if loc.starts_with("https://") {
+        loc.to_string()
+    } else {
+        if loc.starts_with("//") || loc.contains("://") || loc.starts_with('#') {
+            return None;
+        }
+        let first_seg = loc.split(['/', '?', '#']).next().unwrap_or("");
+        if first_seg.contains(':') {
+            return None;
+        }
+        if loc.starts_with('/') {
+            format!("https://{cur_host}{loc}")
+        } else if loc.starts_with('?') {
+            let base_path = if cur_path.is_empty() { "/" } else { cur_path };
+            format!("https://{cur_host}{base_path}{loc}")
+        } else {
+            let dir = match cur_path.rfind('/') {
+                Some(pos) => &cur_path[..=pos],
+                None => "/",
+            };
+            format!("https://{cur_host}{dir}{loc}")
+        }
+    };
+    parse_strict_https_url(&resolved)?;
+    Some(resolved)
 }
 
 /// Returns `true` iff `url` is a canonical `https://github.com/OarChat/OarChat/releases` URL
@@ -1228,6 +1297,10 @@ mod engine {
 
     async fn parse_notes_off_engine(notes: Option<String>) -> Option<Arc<ParsedMessageContent>> {
         let raw = notes.filter(|s| !s.trim().is_empty())?;
+        // Bound notes size before Markdown parsing as defense-in-depth (F-ddaf7ae00a).
+        if raw.len() > MAX_NOTES_BYTES {
+            return None;
+        }
         run_off_engine(move || Arc::new(oarchat_markdown::parse_message(&raw))).await
     }
 
@@ -1292,6 +1365,102 @@ mod engine {
         });
     }
 
+    enum BoundedUreqErr {
+        Fatal(String),
+        Transport,
+    }
+
+    fn parse_content_range_total(header_val: &str) -> Option<u64> {
+        let (_, total) = header_val.rsplit_once('/')?;
+        let total = total.trim();
+        (total != "*").then(|| total.parse::<u64>().ok()).flatten()
+    }
+
+    /// Streams an updater GET response via `ureq` while strictly bounding memory to
+    /// `max_bytes + 1` bytes BEFORE buffering and validating every redirect hop against
+    /// `is_trusted_updater_url` (F-ddaf7ae00a).
+    fn fetch_url_bytes_bounded_ureq(
+        url: &str,
+        timeout: Duration,
+        max_bytes: usize,
+        allow_signed_custom_https: bool,
+    ) -> Result<(u16, Vec<u8>), BoundedUreqErr> {
+        use std::io::Read as _;
+        if !is_trusted_updater_url(url, allow_signed_custom_https) {
+            return Err(BoundedUreqErr::Fatal(
+                "i18n:updaterErrorInvalidUrl".to_string(),
+            ));
+        }
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                    .build(),
+            )
+            .proxy(ureq::Proxy::try_from_env())
+            .timeout_global(Some(timeout))
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .max_redirects_will_error(false)
+            .build()
+            .into();
+
+        let mut cur_url = url.to_string();
+        let mut resp = None;
+        for _ in 0..=10 {
+            let r = agent
+                .get(&cur_url)
+                .header("User-Agent", "OarChat-Desktop")
+                .call()
+                .map_err(|_| BoundedUreqErr::Transport)?;
+            let st = r.status().as_u16();
+            if matches!(st, 301 | 302 | 303 | 307 | 308) {
+                let loc = r
+                    .headers()
+                    .get("location")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|raw| resolve_updater_redirect_url(&cur_url, raw))
+                    .filter(|resolved| is_trusted_updater_url(resolved, allow_signed_custom_https))
+                    .ok_or_else(|| {
+                        BoundedUreqErr::Fatal("i18n:updaterErrorInvalidUrl".to_string())
+                    })?;
+                cur_url = loc;
+                continue;
+            }
+            resp = Some(r);
+            break;
+        }
+        let mut r = resp.ok_or_else(|| {
+            BoundedUreqErr::Fatal("i18n:updaterErrorTooManyRedirects".to_string())
+        })?;
+        let status = r.status().as_u16();
+        if let Some(cl) = r
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            && cl > max_bytes as u64
+        {
+            return Err(BoundedUreqErr::Fatal(
+                "i18n:updaterErrorTooLarge".to_string(),
+            ));
+        }
+        let cap = max_bytes.min(64 * 1024);
+        let mut body = Vec::with_capacity(cap);
+        let limit = (max_bytes as u64).saturating_add(1);
+        r.body_mut()
+            .as_reader()
+            .take(limit)
+            .read_to_end(&mut body)
+            .map_err(|_| BoundedUreqErr::Transport)?;
+        if body.len() > max_bytes {
+            return Err(BoundedUreqErr::Fatal(
+                "i18n:updaterErrorTooLarge".to_string(),
+            ));
+        }
+        Ok((status, body))
+    }
+
     async fn fetch_url_bytes(
         url: &str,
         timeout: Duration,
@@ -1302,10 +1471,37 @@ mod engine {
         if !is_trusted_updater_url(url, allow_signed_custom_https) {
             return Err("i18n:updaterErrorInvalidUrl".to_string());
         }
+        if !cfg!(test) {
+            let url_owned = url.to_string();
+            let ureq_res = with_timeout(
+                timeout,
+                run_off_engine(move || {
+                    fetch_url_bytes_bounded_ureq(
+                        &url_owned,
+                        timeout,
+                        max_bytes,
+                        allow_signed_custom_https,
+                    )
+                }),
+            )
+            .await;
+            match ureq_res {
+                Ok(Some(Ok(v))) => return Ok(v),
+                Ok(Some(Err(BoundedUreqErr::Fatal(e)))) => return Err(e),
+                Err(()) => return Err(timeout_msg.to_string()),
+                // System-proxy-aware fallback via NSH OS HTTP stack when direct ureq fails to connect,
+                // bounded with an explicit `Range` request so Range-capable servers never stream an
+                // unbounded body into memory.
+                Ok(Some(Err(BoundedUreqErr::Transport))) | Ok(None) => {}
+            }
+        }
         let req = fetch(HttpRequest {
             method: "GET".to_string(),
             url: url.to_string(),
-            headers: vec![("User-Agent".to_string(), "OarChat-Desktop".to_string())],
+            headers: vec![
+                ("User-Agent".to_string(), "OarChat-Desktop".to_string()),
+                ("Range".to_string(), format!("bytes=0-{max_bytes}")),
+            ],
             body: HttpBody::Empty,
             follow_redirects: true,
             cache: HttpCache::NoStore,
@@ -1320,10 +1516,22 @@ mod engine {
         {
             return Err("i18n:updaterErrorInvalidUrl".to_string());
         }
-        if resp.body.len() > max_bytes {
+        let range_exceeds = resp
+            .head
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-range"))
+            .and_then(|(_, v)| parse_content_range_total(v))
+            .is_some_and(|total| total > max_bytes as u64);
+        if range_exceeds || resp.body.len() > max_bytes {
             return Err("i18n:updaterErrorTooLarge".to_string());
         }
-        Ok((resp.status(), resp.body))
+        let status = if resp.status() == 206 {
+            200
+        } else {
+            resp.status()
+        };
+        Ok((status, resp.body))
     }
 
     enum ManifestOutcome {
@@ -1515,15 +1723,11 @@ mod engine {
                     .headers()
                     .get("location")
                     .and_then(|v| v.to_str().ok())
-                    .map(|s| s.trim().to_string())
+                    .and_then(|raw| resolve_updater_redirect_url(&cur_url, raw))
+                    .filter(|resolved| is_trusted_updater_url(resolved, allow_signed_custom_https))
                     .ok_or_else(|| {
                         DownloadStageErr::Fatal("i18n:updaterErrorInvalidUrl".to_string())
                     })?;
-                if !is_trusted_updater_url(&loc, allow_signed_custom_https) {
-                    return Err(DownloadStageErr::Fatal(
-                        "i18n:updaterErrorInvalidUrl".to_string(),
-                    ));
-                }
                 cur_url = loc;
                 continue;
             }
@@ -1781,6 +1985,10 @@ mod engine {
                 headers: vec![
                     ("User-Agent".to_string(), "OarChat-Desktop".to_string()),
                     ("Accept-Encoding".to_string(), "identity".to_string()),
+                    (
+                        "Range".to_string(),
+                        format!("bytes=0-{MAX_NATIVE_FETCH_FALLBACK_BYTES}"),
+                    ),
                 ],
                 body: HttpBody::Empty,
                 follow_redirects: true,
@@ -1804,7 +2012,14 @@ mod engine {
             if !(200..300).contains(&resp.status()) {
                 return Err(format!("HTTP {}", resp.status()));
             }
-            if resp.body.len() > MAX_NATIVE_FETCH_FALLBACK_BYTES {
+            let range_exceeds = resp
+                .head
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-range"))
+                .and_then(|(_, v)| parse_content_range_total(v))
+                .is_some_and(|total| total > MAX_NATIVE_FETCH_FALLBACK_BYTES as u64);
+            if range_exceeds || resp.body.len() > MAX_NATIVE_FETCH_FALLBACK_BYTES {
                 return Err("i18n:updaterErrorTooLarge".to_string());
             }
             Ok(resp.body)
@@ -2407,7 +2622,7 @@ mod engine {
         let info = DesktopUpdateInfo {
             version: payload.version.to_string(),
             current_version: cur_ver,
-            notes: payload.notes.map(ToOwned::to_owned),
+            notes: bound_release_notes(payload.notes.map(ToOwned::to_owned)),
             parsed_notes: prefetched_notes,
             url: prefetched_url
                 .unwrap_or_else(|| direct_installer_fallback_url(payload.version, signed, None)),
@@ -2631,7 +2846,8 @@ mod engine {
                 store
                     .desktop_update_last_checked_at
                     .set(Some(chrono::Utc::now()));
-                let parsed_notes = parse_notes_off_engine(avail.notes.clone()).await;
+                let bounded_notes = bound_release_notes(avail.notes.clone());
+                let parsed_notes = parse_notes_off_engine(bounded_notes.clone()).await;
                 let is_delta = avail.delta.is_some();
                 let download_size = avail.delta.as_ref().map(|d| d.size).or(avail.size);
                 let packaged_clone =
@@ -2661,7 +2877,7 @@ mod engine {
                     let info = DesktopUpdateInfo {
                         version: avail.version,
                         current_version,
-                        notes: avail.notes,
+                        notes: bounded_notes,
                         parsed_notes,
                         url: safe_url,
                         can_install: verified_installable,
@@ -3111,13 +3327,17 @@ mod mobile_engine {
         if !is_trusted_github_asset_url(url) {
             return Err("i18n:updaterErrorInvalidUrl".to_string());
         }
+        let mut headers = vec![
+            ("User-Agent".to_string(), user_agent.to_string()),
+            ("Accept-Encoding".to_string(), "identity".to_string()),
+        ];
+        if method.eq_ignore_ascii_case("GET") && max_bytes > 0 {
+            headers.push(("Range".to_string(), format!("bytes=0-{max_bytes}")));
+        }
         let req = fetch(HttpRequest {
             method: method.to_string(),
             url: url.to_string(),
-            headers: vec![
-                ("User-Agent".to_string(), user_agent.to_string()),
-                ("Accept-Encoding".to_string(), "identity".to_string()),
-            ],
+            headers,
             body: HttpBody::Empty,
             follow_redirects: true,
             cache: HttpCache::NoStore,
@@ -3130,7 +3350,18 @@ mod mobile_engine {
         if !resp.head.url.trim().is_empty() && !is_trusted_github_asset_url(&resp.head.url) {
             return Err("i18n:updaterErrorInvalidUrl".to_string());
         }
-        if resp.body.len() > max_bytes {
+        let range_exceeds = resp
+            .head
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-range"))
+            .and_then(|(_, v)| {
+                let (_, total) = v.rsplit_once('/')?;
+                let total = total.trim();
+                (total != "*").then(|| total.parse::<u64>().ok()).flatten()
+            })
+            .is_some_and(|total| total > max_bytes as u64);
+        if range_exceeds || resp.body.len() > max_bytes {
             return Err("i18n:updaterErrorTooLarge".to_string());
         }
         Ok(resp)
@@ -3435,7 +3666,11 @@ mod mobile_engine {
                             notes = Some(verified_txt);
                         }
                     }
-                    let parsed_notes = match notes.clone().filter(|n| !n.trim().is_empty()) {
+                    let notes = bound_release_notes(notes);
+                    let parsed_notes = match notes
+                        .clone()
+                        .filter(|n| !n.trim().is_empty() && n.len() <= MAX_NOTES_BYTES)
+                    {
                         Some(raw) => blocking(move || Arc::new(oarchat_markdown::parse_message(&raw)))
                             .await
                             .ok(),
@@ -5225,13 +5460,36 @@ fn render_release_notes_box(
         }
         Some(i) if i.notes.as_deref().is_some_and(|n| !n.trim().is_empty()) => {
             // Plain line fallback before async background parse lands (never runs pulldown-cmark on UI thread).
+            // Cap rendered lines and bytes so synchronous UI rendering is always strictly bounded.
             let raw = i.notes.as_deref().unwrap_or_default();
             let mut col = ui_col(8.0).w_full();
+            let mut rendered_lines = 0usize;
+            let mut rendered_bytes = 0usize;
             for line in raw.lines() {
+                if rendered_lines >= MAX_FALLBACK_NOTES_LINES
+                    || rendered_bytes >= MAX_FALLBACK_NOTES_BYTES
+                {
+                    break;
+                }
                 let t = line.trim();
                 if t.is_empty() {
                     continue;
                 }
+                let budget = MAX_FALLBACK_NOTES_BYTES.saturating_sub(rendered_bytes);
+                let t = if t.len() > budget {
+                    let mut end = budget;
+                    while end > 0 && !t.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    &t[..end]
+                } else {
+                    t
+                };
+                if t.is_empty() {
+                    break;
+                }
+                rendered_lines += 1;
+                rendered_bytes = rendered_bytes.saturating_add(t.len());
                 if let Some(h) = t
                     .strip_prefix("### ")
                     .or_else(|| t.strip_prefix("## "))
@@ -7357,7 +7615,76 @@ mod tests {
                 true
             ));
             assert!(!is_trusted_updater_url("https://[::1]/latest.json", true));
+
+            // Relative redirect resolution against cur_url before trust check.
+            let rel_custom = resolve_updater_redirect_url(
+                "https://updates.oarchat.com/beta/latest.json",
+                "/updates/v2/latest.json",
+            );
+            assert_eq!(
+                rel_custom.as_deref(),
+                Some("https://updates.oarchat.com/updates/v2/latest.json")
+            );
+            assert!(is_trusted_updater_url(rel_custom.as_deref().unwrap(), true));
+
+            let rel_path = resolve_updater_redirect_url(
+                "https://updates.oarchat.com/beta/latest.json",
+                "v2/latest.json",
+            );
+            assert_eq!(
+                rel_path.as_deref(),
+                Some("https://updates.oarchat.com/beta/v2/latest.json")
+            );
+            assert!(is_trusted_updater_url(rel_path.as_deref().unwrap(), true));
+
+            let rel_gh = resolve_updater_redirect_url(
+                "https://github.com/OarChat/OarChat/releases/latest/download/latest.json",
+                "/OarChat/OarChat/releases/download/v1.0.3/latest.json",
+            );
+            assert_eq!(
+                rel_gh.as_deref(),
+                Some("https://github.com/OarChat/OarChat/releases/download/v1.0.3/latest.json")
+            );
+            assert!(is_trusted_updater_url(rel_gh.as_deref().unwrap(), false));
+
+            // Relative redirect escaping trusted GitHub path must still be rejected by is_trusted_updater_url.
+            let rel_gh_escape = resolve_updater_redirect_url(
+                "https://github.com/OarChat/OarChat/releases/latest/download/latest.json",
+                "/attacker/evil/releases/download/v1/latest.json",
+            );
+            assert!(!is_trusted_updater_url(
+                rel_gh_escape.as_deref().unwrap(),
+                false
+            ));
+
+            // Unsafe redirect locations must be rejected during resolution.
+            for bad_loc in [
+                "//evil.example/latest.json",
+                "http://updates.oarchat.com/latest.json",
+                "javascript:alert(1)",
+                "/updates/..\\evil.json",
+                "/updates/../secret.json",
+                "../secret.json",
+                "/%2e%2e/secret.json",
+                "/updates/latest.json\r\nX-Injected: 1",
+                "#frag",
+            ] {
+                assert_eq!(
+                    resolve_updater_redirect_url(
+                        "https://updates.oarchat.com/beta/latest.json",
+                        bad_loc
+                    ),
+                    None,
+                    "must reject unsafe redirect Location: {bad_loc:?}"
+                );
+            }
         }
+        // Release notes size bounding truncates cleanly on a valid UTF-8 boundary.
+        let oversized_utf8 = "\u{1F680}".repeat((MAX_NOTES_BYTES / 4) + 128);
+        let bounded = bound_release_notes(Some(oversized_utf8)).expect("bounded notes");
+        assert!(bounded.len() <= MAX_NOTES_BYTES);
+        assert!(bounded.len() >= MAX_NOTES_BYTES - 4);
+        assert_eq!(bound_release_notes(Some("   \n\t  ".to_string())), None);
         assert!(!is_trusted_github_release_url(
             "https://github.com/OarChat/OarChat/releases/../../../attacker/repo/releases/download/v1/x"
         ));

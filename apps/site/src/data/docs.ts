@@ -108,8 +108,8 @@ curl -fsSL https://oarchat.com/install.sh | sh -s -- \\
   --mode caddy --domain chat.yourcompany.com --non-interactive
 
 # Non-interactive Cloudflare Tunnel (zero open inbound ports):
-curl -fsSL https://oarchat.com/install.sh | sh -s -- \\
-  --mode tunnel --domain chat.yourcompany.com --tunnel-token "<CF_TOKEN>" --non-interactive`,
+curl -fsSL https://oarchat.com/install.sh | OARCHAT_TUNNEL_TOKEN="<CF_TOKEN>" sh -s -- \\
+  --mode tunnel --domain chat.yourcompany.com --non-interactive`,
       },
       {
         name: '2. Or run manual 2-container Docker Compose',
@@ -158,7 +158,7 @@ curl -fsS http://127.0.0.1:8091/readyz`,
       {
         question: 'Can I deploy OarChat with zero open ports using Cloudflare Tunnel?',
         answer:
-          'Yes. Run curl -fsSL https://oarchat.com/install.sh | sh and choose Mode 2 (Cloudflare Tunnel), or pass --mode tunnel --domain chat.yourcompany.com --tunnel-token <TOKEN>. The installer wires a cloudflared sidecar to http://omachat:8091 so your server needs zero open inbound ports while keeping PostgreSQL 16 and your data 100% on your own machine.',
+          'Yes. Run curl -fsSL https://oarchat.com/install.sh | sh and choose Mode 2 (Cloudflare Tunnel), or run curl -fsSL https://oarchat.com/install.sh | OARCHAT_TUNNEL_TOKEN="<TOKEN>" sh -s -- --mode tunnel --domain chat.yourcompany.com --non-interactive (or supply --tunnel-token-file <path>). The installer wires a cloudflared sidecar to http://omachat:8091 so your server needs zero open inbound ports while keeping PostgreSQL 16 and your data 100% on your own machine.',
       },
       {
         question: 'Does self-hosted OarChat actually have a good mobile app and push notifications?',
@@ -247,8 +247,8 @@ curl -fsSL https://oarchat.com/install.sh | sh -s -- \\
   --mode caddy --domain chat.yourcompany.com --non-interactive
 
 # 无交互 Cloudflare Tunnel（零开放入站端口）：
-curl -fsSL https://oarchat.com/install.sh | sh -s -- \\
-  --mode tunnel --domain chat.yourcompany.com --tunnel-token "<CF_TOKEN>" --non-interactive`,
+curl -fsSL https://oarchat.com/install.sh | OARCHAT_TUNNEL_TOKEN="<CF_TOKEN>" sh -s -- \\
+  --mode tunnel --domain chat.yourcompany.com --non-interactive`,
       },
       {
         name: '2. 或使用原生 2 容器 Docker Compose 手动启动',
@@ -296,7 +296,7 @@ curl -fsS http://127.0.0.1:8091/readyz`,
       {
         question: '服务器没有公网 IP 或不想开端口，能用 Cloudflare Tunnel 一键部署吗？',
         answer:
-          '完全可以。执行 curl -fsSL https://oarchat.com/install.sh | sh 并选择模式 2（Cloudflare Tunnel），或传参 --mode tunnel --domain chat.yourcompany.com --tunnel-token <TOKEN>。脚本会自动拉起 cloudflared 侧车将流量转发至内网 http://omachat:8091，全程零入站端口暴露，同时 PostgreSQL 16 与聊天数据 100% 留在你自己的机器上。',
+          '完全可以。执行 curl -fsSL https://oarchat.com/install.sh | sh 并选择模式 2（Cloudflare Tunnel），或执行 curl -fsSL https://oarchat.com/install.sh | OARCHAT_TUNNEL_TOKEN="<TOKEN>" sh -s -- --mode tunnel --domain chat.yourcompany.com --non-interactive（亦可使用 --tunnel-token-file <path>）。脚本会自动拉起 cloudflared 侧车将流量转发至内网 http://omachat:8091，全程零入站端口暴露，同时 PostgreSQL 16 与聊天数据 100% 留在你自己的机器上。',
       },
       {
         question: '私有部署 OarChat，手机端体验好用吗？锁屏推送怎么解决？',

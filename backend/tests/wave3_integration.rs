@@ -414,13 +414,14 @@ async fn wave3_offline_oar_license_grace_fallback_never_locks_data_and_revocatio
     rtx.commit().await.unwrap();
     assert_eq!(revoked_jtis, vec![jti]);
 
-    let synced = ee::sync_revocation_to_relay(
+    let synced = ee::sync_revocation_to_relay_for_env(
         &state.http,
         &tdb.pool,
         &relay_url,
         "relay-internal-topsecret",
         jti,
         "chargeback",
+        &state.app_env,
     )
     .await
     .unwrap();
@@ -624,13 +625,14 @@ async fn wave3_push_relay_id_only_quota_429_at_most_once_admin_mail_and_pro_lice
     assert_eq!(forwarder.seen.lock().unwrap().len(), 2);
 
     // Revoke JTI on push relay -> Message #5 is denied commercial quota!
-    ee::sync_revocation_to_relay(
+    ee::sync_revocation_to_relay_for_env(
         &state.http,
         &tdb.pool,
         &relay_url,
         "relay-admin-sec",
         pro_jti,
         "refund",
+        &state.app_env,
     )
     .await
     .unwrap();
@@ -1030,4 +1032,194 @@ async fn wave3_upgraded_db_backfills_and_persists_vapid_keypair_across_restarts(
         db_ver, 2,
         "backfill should bump version once and never re-write on second boot"
     );
+}
+
+#[tokio::test]
+async fn self_hosted_push_relay_auto_registers_with_ed25519_pop_and_legacy_ops_self_fails_closed() {
+    let tdb = TestDb::new().await;
+    let crypto = ConfigCrypto::new(TEST_MASTER_KEY);
+    let seed = BootstrapSeed {
+        app_env: "development".into(),
+        fallback_jwt_secret: TEST_JWT_SECRET.into(),
+        app_base_url: "http://127.0.0.1:8080".into(),
+        public_api_base_url: "http://127.0.0.1:8080".into(),
+        mail_transport: MailTransport::Log,
+        mail_from: "oarchat@localhost".into(),
+        oauth: OAuthConfig::default(),
+        s3: None,
+        billing: None,
+    };
+
+    // 1. Seed a hardened real Push Relay server (`allow_unverified_tofu = false` by default).
+    let (_priv_b64, pub_b64) = generate_keypair_b64().unwrap();
+    let pk = parse_public_key_bytes(&pub_b64).unwrap();
+
+    #[derive(Default)]
+    struct CaptureForwarder {
+        seen: Mutex<Vec<RelayPushRequest>>,
+    }
+    #[async_trait]
+    impl RelayForwarder for CaptureForwarder {
+        async fn forward(&self, req: &RelayPushRequest) -> Result<ForwardResult, ForwardError> {
+            self.seen.lock().unwrap().push(req.clone());
+            Ok(ForwardResult {
+                provider_message_id: Some("rel-ed25519-1".into()),
+            })
+        }
+    }
+
+    let forwarder = Arc::new(CaptureForwarder::default());
+    let relay_cfg = RelayConfig::with_defaults(pk, "relay-admin-sec-0123456789abcdef0123".into());
+    assert!(!relay_cfg.allow_unverified_tofu);
+    assert!(relay_cfg.allow_pubkey_self_registration);
+    assert!(relay_cfg.require_instance_auth);
+
+    let relay_state = RelayState::new(relay_cfg, forwarder.clone(), Arc::new(SystemRelayClock));
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_url = format!("http://{}", relay_listener.local_addr().unwrap());
+    let relay_srv = tokio::spawn(async move {
+        let _ = axum::serve(
+            relay_listener,
+            oarchat_push_relay::router(relay_state)
+                .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await;
+    });
+
+    // 2. Simulate an upgraded legacy self-hosted DB:
+    //    - `ops_self` v1 with fail-open `require_four_eyes_on_suspend = false` (no operator revision)
+    //    - `plans` v1 with `self_hosted_unrestricted = true`
+    //    - `push` v1 with legacy bare `inst_<uuid>` and NO `relay_auth_secret`
+    sqlx::query(
+        "INSERT INTO platform_settings (domain, config_public, version)
+         VALUES
+           ('ops_self', '{\"require_four_eyes_on_suspend\":false}'::jsonb, 1),
+           ('plans', '{\"self_hosted_unrestricted\":true}'::jsonb, 1),
+           ('push', jsonb_build_object('delivery_mode', 'relay', 'relay_url', $1, 'relay_instance_id', 'inst_00112233445566778899aabbccddeeff'), 1)
+         ON CONFLICT (domain) DO UPDATE SET config_public = EXCLUDED.config_public, secrets_enc = NULL, secrets_masked = '{}'::jsonb, version = 1",
+    )
+    .bind(&relay_url)
+    .execute(&tdb.pool)
+    .await
+    .unwrap();
+
+    let snap = seed_and_load_runtime(&tdb.pool, &crypto, &seed)
+        .await
+        .expect("seed_and_load_runtime on upgraded self-hosted DB");
+
+    // X-3664e02921: Legacy unedited `ops_self` v1 MUST load fail-closed (`true`).
+    assert!(
+        snap.ops_self.require_four_eyes_on_suspend,
+        "legacy unedited ops_self v1 must fail closed to require_four_eyes_on_suspend = true"
+    );
+    // Self-hosted legacy `inst_<uuid>` MUST upgrade to an Ed25519 self-certifying identity.
+    assert!(
+        snap.push.relay_instance_id.starts_with("inst_ed25519_"),
+        "expected Ed25519 relay_instance_id, got {}",
+        snap.push.relay_instance_id
+    );
+    assert!(snap.push_relay_ed25519_pkcs8.is_some());
+    assert!(snap.push_relay_auth_secret.is_none());
+
+    // 3. Spin up public server with this runtime and trigger a real push -> auto-registers via Ed25519 PoP!
+    let (base, state, _shutdown, _mailer, srv) = spawn_public_server(tdb.pool.clone(), false).await;
+    state.runtime.store(Arc::new(snap));
+
+    let http = reqwest::Client::new();
+    let alice = register_user(&http, &tdb.pool, &base, "alice-ed@acme.dev", "Alice").await;
+    let bob = register_user(&http, &tdb.pool, &base, "bob-ed@acme.dev", "Bob").await;
+    let alice_tok = alice["token"].as_str().unwrap();
+    let bob_tok = bob["token"].as_str().unwrap();
+    let ws_id = Uuid::parse_str(alice["workspaces"][0]["id"].as_str().unwrap()).unwrap();
+    let bob_id = Uuid::parse_str(bob["user"]["id"].as_str().unwrap()).unwrap();
+
+    assert!(
+        http.post(format!("{base}/v1/workspaces/{ws_id}/members/{bob_id}"))
+            .bearer_auth(alice_tok)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    let chs: Vec<Value> = http
+        .get(format!("{base}/v1/workspaces/{ws_id}/channels"))
+        .bearer_auth(alice_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ch_id = chs[0]["id"].as_str().unwrap();
+    assert!(
+        http.post(format!("{base}/v1/channels/{ch_id}/members/{bob_id}"))
+            .bearer_auth(alice_tok)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    assert!(
+        http.put(format!("{base}/v1/me/push_devices"))
+            .bearer_auth(bob_tok)
+            .json(&json!({
+                "platform": "ios",
+                "provider": "apns",
+                "token": "cd".repeat(32),
+                "environment": "production",
+                "bundle_id": "com.oarchat.app",
+                "locale": "en",
+                "timezone_offset_minutes": 0
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    assert!(
+        http.post(format!("{base}/v1/channels/{ch_id}/messages"))
+            .bearer_auth(alice_tok)
+            .json(
+                &json!({ "text": "@Bob Hello Ed25519 Push Relay!", "mention_user_ids": [bob_id] })
+            )
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+
+    let (intents, enq) = push::process_push_intents_batch(&tdb.pool, &state.runtime)
+        .await
+        .unwrap();
+    assert_eq!((intents, enq), (1, 1));
+    let delivered = push::process_push_outbox_batch_all(&tdb.pool, &state.runtime)
+        .await
+        .unwrap();
+    assert_eq!(delivered, 1);
+
+    let seen = forwarder.seen.lock().unwrap().clone();
+    assert_eq!(
+        seen.len(),
+        1,
+        "push must succeed on first attempt via Ed25519 PoP auto-registration"
+    );
+    assert!(seen[0].instance_id.starts_with("inst_ed25519_"));
+    assert!(
+        state
+            .runtime
+            .load()
+            .push_relay_auth_secret
+            .as_deref()
+            .is_some_and(|s| !s.is_empty()),
+        "auto-registered bearer secret must be cached in runtime"
+    );
+
+    srv.abort();
+    relay_srv.abort();
 }

@@ -146,6 +146,20 @@ fn verified_to_dto(
     }
 }
 
+/// Extracts the declared `instance_id` from a raw `.oar-license` payload without failing if
+/// expired, used to preserve legacy commercial license `instance_id` bindings during push-relay
+/// identity auto-migration.
+pub fn parse_license_instance_id_hint(raw_blob: &str) -> Option<String> {
+    let pk = resolve_verifying_public_key(None);
+    let verified = verify_offline(raw_blob, &pk, None, Utc::now()).ok()?;
+    let id = verified.payload.instance_id.trim();
+    if id.is_empty() || id == "*" {
+        None
+    } else {
+        Some(id.to_string())
+    }
+}
+
 /// Loads the currently active raw `.oar-license` blob (if any) from env or DB.
 /// Used by the push relay dispatcher so self-hosted Pro/Business instances automatically
 /// present their signed `.oar-license` without any extra operator step.
@@ -183,6 +197,67 @@ pub async fn load_active_raw_license_blob(
     }))
 }
 
+/// Checks whether `jti` has been revoked in `revoked_license_jtis`.
+async fn is_license_jti_revoked(pool: &PgPool, jti: Uuid) -> ApiResult<bool> {
+    let revoked: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM revoked_license_jtis WHERE jti = $1)")
+            .bind(jti)
+            .fetch_one(pool)
+            .await?;
+    Ok(revoked)
+}
+
+/// Checks inside an existing transaction whether the active instance `.oar-license` (env or DB)
+/// is cryptographically valid, unrevoked, and grants `ee_integrations` (official integrations).
+pub(crate) async fn instance_license_allows_official_integrations_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+) -> ApiResult<bool> {
+    let raw_blob = if let Some(path) = env_nonempty("OARCHAT_LICENSE_FILE") {
+        std::fs::read_to_string(&path)
+            .ok()
+            .map(|raw| normalize_license_blob(&raw))
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    }
+    .or_else(|| env_nonempty("OARCHAT_LICENSE_KEY").map(|raw| normalize_license_blob(&raw)))
+    .or(
+        match sqlx::query_scalar::<_, String>(
+            "SELECT license_blob FROM instance_license_state WHERE id = 1",
+        )
+        .fetch_optional(&mut **tx)
+        .await?
+        {
+            Some(raw) => {
+                let norm = normalize_license_blob(&raw);
+                (!norm.is_empty()).then_some(norm)
+            }
+            None => None,
+        },
+    );
+    let Some(blob) = raw_blob else {
+        return Ok(false);
+    };
+    let expected_inst: Option<String> = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT config_public->>'relay_instance_id' FROM platform_settings WHERE domain = 'push'",
+    )
+    .fetch_optional(&mut **tx)
+    .await?
+    .flatten()
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty());
+    let pk = resolve_verifying_public_key(None);
+    let Ok(verified) = verify_offline(&blob, &pk, expected_inst.as_deref(), Utc::now()) else {
+        return Ok(false);
+    };
+    let revoked: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM revoked_license_jtis WHERE jti = $1)")
+            .bind(verified.payload.jti)
+            .fetch_one(&mut **tx)
+            .await?;
+    Ok(!revoked && verified.capabilities.ee_integrations)
+}
+
 /// Loads and verifies the active `.oar-license` 100% locally offline at `now`.
 /// Never errors or blocks operations on expiry or invalid env blobs; falls back to Community.
 pub async fn load_effective_license_at(
@@ -198,12 +273,17 @@ pub async fn load_effective_license_at(
     };
     let pk = resolve_verifying_public_key(pk_override);
     match verify_offline(&blob, &pk, expected_instance_id, now) {
-        Ok(verified) => Ok(verified_to_dto(
-            &verified,
-            source,
-            installed_at,
-            installed_by_email,
-        )),
+        Ok(verified) => {
+            if is_license_jti_revoked(pool, verified.payload.jti).await? {
+                return Ok(community_status(source, Some("license_revoked".into())));
+            }
+            Ok(verified_to_dto(
+                &verified,
+                source,
+                installed_at,
+                installed_by_email,
+            ))
+        }
         Err(err) => Ok(community_status(source, Some(err.to_string()))),
     }
 }
@@ -229,6 +309,12 @@ pub async fn install_license_in_db(
     let verified = verify_offline(&cleaned, &pk, expected_instance_id, now).map_err(|err| {
         ApiError::bad_request("invalid_license_key", format!("授权文件验签失败：{err}"))
     })?;
+    if is_license_jti_revoked(pool, verified.payload.jti).await? {
+        return Err(ApiError::bad_request(
+            "license_revoked",
+            "该商业授权已被吊销，无法安装",
+        ));
+    }
     sqlx::query(
         "INSERT INTO instance_license_state (id, license_blob, installed_by_email, installed_at, updated_at)
          VALUES (1, $1, $2, now(), now())
@@ -294,7 +380,36 @@ pub async fn issue_license_in_tx(
     let expires_at = now + Duration::days(duration_days);
     if let Some(ref oid) = params.order_id
         && !oid.trim().is_empty()
-        && let Some(existing) = sqlx::query(
+    {
+        let clean_oid = oid.trim();
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtext('oarchat_license_order'), hashtext($1))",
+        )
+        .bind(clean_oid)
+        .execute(&mut **tx)
+        .await?;
+        let hard_revoked: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM issued_licenses
+                 WHERE order_id = $1
+                   AND revoked_at IS NOT NULL
+                   AND COALESCE(revoked_reason, '') <> 'superseded_by_renewal'
+             ) OR EXISTS (
+                 SELECT 1 FROM revoked_license_jtis
+                 WHERE order_id = $1
+                   AND COALESCE(reason, '') <> 'superseded_by_renewal'
+             )",
+        )
+        .bind(clean_oid)
+        .fetch_one(&mut **tx)
+        .await?;
+        if hard_revoked {
+            return Err(ApiError::conflict(
+                "license_order_revoked",
+                "该订单的商业授权已被永久吊销，无法重新签发",
+            ));
+        }
+        if let Some(existing) = sqlx::query(
             "SELECT jti, tier, instance_id, customer_name, customer_email, order_id,
                     issued_at, expires_at, grace_days, air_gapped, license_blob,
                     revoked_at, revoked_reason, created_at
@@ -303,40 +418,41 @@ pub async fn issue_license_in_tx(
              ORDER BY created_at DESC LIMIT 1
              FOR UPDATE",
         )
-        .bind(oid.trim())
+        .bind(clean_oid)
         .fetch_optional(&mut **tx)
         .await?
-    {
-        let existing_exp: DateTime<Utc> = existing.get("expires_at");
-        let existing_tier: String = existing.get("tier");
-        let needs_rotation = params.force_rotate_order
-            || expires_at > existing_exp + Duration::days(1)
-            || existing_tier != params.tier.as_str();
-        if !needs_rotation {
-            if let Some(ws_id) = params.workspace_id {
-                let existing_jti: Uuid = existing.get("jti");
-                let _ = sqlx::query(
-                    "UPDATE issued_licenses SET workspace_id = COALESCE(workspace_id, $2) WHERE jti = $1",
-                )
-                .bind(existing_jti)
-                .bind(ws_id)
-                .execute(&mut **tx)
-                .await;
+        {
+            let existing_exp: DateTime<Utc> = existing.get("expires_at");
+            let existing_tier: String = existing.get("tier");
+            let needs_rotation = params.force_rotate_order
+                || expires_at > existing_exp + Duration::days(1)
+                || existing_tier != params.tier.as_str();
+            if !needs_rotation {
+                if let Some(ws_id) = params.workspace_id {
+                    let existing_jti: Uuid = existing.get("jti");
+                    let _ = sqlx::query(
+                        "UPDATE issued_licenses SET workspace_id = COALESCE(workspace_id, $2) WHERE jti = $1",
+                    )
+                    .bind(existing_jti)
+                    .bind(ws_id)
+                    .execute(&mut **tx)
+                    .await;
+                }
+                return Ok(row_to_issued_license_item(&existing));
             }
-            return Ok(row_to_issued_license_item(&existing));
+            // Supersede previous active row for this order so the partial unique index
+            // `idx_issued_licenses_active_order_id_unique` allows inserting the renewed certificate.
+            let old_jti: Uuid = existing.get("jti");
+            sqlx::query(
+                "UPDATE issued_licenses
+                 SET revoked_at = now(),
+                     revoked_reason = 'superseded_by_renewal'
+                 WHERE jti = $1 AND revoked_at IS NULL",
+            )
+            .bind(old_jti)
+            .execute(&mut **tx)
+            .await?;
         }
-        // Supersede previous active row for this order so the partial unique index
-        // `idx_issued_licenses_active_order_id_unique` allows inserting the renewed certificate.
-        let old_jti: Uuid = existing.get("jti");
-        sqlx::query(
-            "UPDATE issued_licenses
-             SET revoked_at = now(),
-                 revoked_reason = 'superseded_by_renewal'
-             WHERE jti = $1 AND revoked_at IS NULL",
-        )
-        .bind(old_jti)
-        .execute(&mut **tx)
-        .await?;
     }
 
     let jti = Uuid::new_v4();
@@ -434,7 +550,7 @@ pub async fn maybe_auto_issue_for_waffo_order_in_tx(
         .map(|pe| (pe - now).num_days().max(1))
         .filter(|&d| d >= default_days - 2)
         .unwrap_or(default_days);
-    let item = issue_license_in_tx(
+    match issue_license_in_tx(
         tx,
         &kp,
         IssueLicenseParams {
@@ -452,8 +568,22 @@ pub async fn maybe_auto_issue_for_waffo_order_in_tx(
         },
         now,
     )
-    .await?;
-    Ok(Some(item))
+    .await
+    {
+        Ok(item) => Ok(Some(item)),
+        Err(ApiError::Conflict {
+            code: "license_order_revoked",
+            ..
+        }) => {
+            tracing::warn!(
+                order_id,
+                tier = tier.as_str(),
+                "refusing to auto-reissue .oar-license for hard-revoked Waffo order"
+            );
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Revokes a specific `jti` inside a DB transaction (recording into both `issued_licenses` and
@@ -471,6 +601,28 @@ pub async fn revoke_license_jti_in_tx(
     } else {
         clean_reason
     };
+    let resolved_order_id: Option<String> = match order_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    {
+        Some(oid) => Some(oid),
+        None => sqlx::query_scalar("SELECT order_id FROM issued_licenses WHERE jti = $1")
+            .bind(jti)
+            .fetch_optional(&mut **tx)
+            .await?
+            .flatten()
+            .map(|s: String| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+    };
+    if let Some(ref oid) = resolved_order_id {
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtext('oarchat_license_order'), hashtext($1))",
+        )
+        .bind(oid)
+        .execute(&mut **tx)
+        .await?;
+    }
     sqlx::query(
         "UPDATE issued_licenses
          SET revoked_at = COALESCE(revoked_at, now()),
@@ -490,7 +642,7 @@ pub async fn revoke_license_jti_in_tx(
              order_id = COALESCE(revoked_license_jtis.order_id, EXCLUDED.order_id)",
     )
     .bind(jti)
-    .bind(order_id)
+    .bind(resolved_order_id.as_deref())
     .bind(final_reason)
     .bind(revoked_by_operator_id)
     .execute(&mut **tx)
@@ -507,18 +659,134 @@ pub async fn revoke_licenses_for_order_in_tx(
     order_id: &str,
     reason: &str,
 ) -> ApiResult<Vec<Uuid>> {
+    let clean_oid = order_id.trim();
+    if !clean_oid.is_empty() {
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtext('oarchat_license_order'), hashtext($1))",
+        )
+        .bind(clean_oid)
+        .execute(&mut **tx)
+        .await?;
+    }
     let jtis: Vec<Uuid> = sqlx::query_scalar(
         "SELECT jti FROM issued_licenses
          WHERE order_id = $1
            AND (revoked_at IS NULL OR revoked_reason = 'superseded_by_renewal')",
     )
-    .bind(order_id)
+    .bind(clean_oid)
     .fetch_all(&mut **tx)
     .await?;
     for &jti in &jtis {
-        revoke_license_jti_in_tx(tx, jti, Some(order_id), reason, None).await?;
+        revoke_license_jti_in_tx(tx, jti, Some(clean_oid), reason, None).await?;
     }
     Ok(jtis)
+}
+
+const MAX_RELAY_REVOCATION_REASON_BYTES: usize = 512;
+
+fn truncate_utf8_bytes(raw: &str, max_bytes: usize) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    &trimmed[..end]
+}
+
+fn is_non_retryable_relay_client_error(status: reqwest::StatusCode) -> bool {
+    status.is_client_error()
+        && !matches!(
+            status,
+            reqwest::StatusCode::UNAUTHORIZED
+                | reqwest::StatusCode::FORBIDDEN
+                | reqwest::StatusCode::REQUEST_TIMEOUT
+                | reqwest::StatusCode::TOO_MANY_REQUESTS
+        )
+}
+
+enum RelayRevocationSyncOutcome {
+    Synced,
+    Unconfigured,
+    NonRetryableClientError {
+        status: reqwest::StatusCode,
+        body: String,
+    },
+}
+
+async fn sync_revocation_to_relay_detailed(
+    http: &reqwest::Client,
+    pool: &PgPool,
+    relay_url: &str,
+    internal_secret: &str,
+    jti: Uuid,
+    reason: &str,
+    app_env: &str,
+) -> anyhow::Result<RelayRevocationSyncOutcome> {
+    let base = relay_url.trim().trim_end_matches('/');
+    if base.is_empty() || internal_secret.trim().is_empty() {
+        return Ok(RelayRevocationSyncOutcome::Unconfigured);
+    }
+    let url = format!("{base}/internal/v1/revocations");
+    let parsed = reqwest::Url::parse(&url)?;
+    let allow_loopback = !crate::config::is_deployed_env(app_env);
+    crate::net_guard::ensure_ssrf_safe_url(&parsed, allow_loopback)
+        .map_err(|msg| anyhow::anyhow!("push relay revocation URL rejected: {msg}"))?;
+    let bounded_reason = truncate_utf8_bytes(reason, MAX_RELAY_REVOCATION_REASON_BYTES);
+    let resp = http
+        .post(parsed)
+        .bearer_auth(internal_secret.trim())
+        .json(&json!({ "jti": jti, "reason": bounded_reason }))
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        let st = resp.status();
+        let body = crate::net_guard::read_bounded_response_text(resp, 16 * 1024)
+            .await
+            .unwrap_or_default();
+        if is_non_retryable_relay_client_error(st) {
+            return Ok(RelayRevocationSyncOutcome::NonRetryableClientError {
+                status: st,
+                body: body.trim().to_string(),
+            });
+        }
+        anyhow::bail!("push relay revocation returned {st}: {}", body.trim());
+    }
+    sqlx::query("UPDATE revoked_license_jtis SET synced_to_relay_at = now() WHERE jti = $1")
+        .bind(jti)
+        .execute(pool)
+        .await?;
+    Ok(RelayRevocationSyncOutcome::Synced)
+}
+
+pub async fn sync_revocation_to_relay_for_env(
+    http: &reqwest::Client,
+    pool: &PgPool,
+    relay_url: &str,
+    internal_secret: &str,
+    jti: Uuid,
+    reason: &str,
+    app_env: &str,
+) -> anyhow::Result<bool> {
+    match sync_revocation_to_relay_detailed(
+        http,
+        pool,
+        relay_url,
+        internal_secret,
+        jti,
+        reason,
+        app_env,
+    )
+    .await?
+    {
+        RelayRevocationSyncOutcome::Synced => Ok(true),
+        RelayRevocationSyncOutcome::Unconfigured => Ok(false),
+        RelayRevocationSyncOutcome::NonRetryableClientError { status, body } => {
+            anyhow::bail!("push relay revocation returned {status}: {body}")
+        }
+    }
 }
 
 /// Pushes a JTI revocation notification to the configured official `oarchat-push-relay`
@@ -531,35 +799,89 @@ pub async fn sync_revocation_to_relay(
     jti: Uuid,
     reason: &str,
 ) -> anyhow::Result<bool> {
-    let base = relay_url.trim().trim_end_matches('/');
-    if base.is_empty() || internal_secret.trim().is_empty() {
-        return Ok(false);
+    let app_env = crate::config::current_app_env_fail_closed();
+    sync_revocation_to_relay_for_env(
+        http,
+        pool,
+        relay_url,
+        internal_secret,
+        jti,
+        reason,
+        &app_env,
+    )
+    .await
+}
+
+/// Periodically retries unsynced license JTI revocations (`revoked_license_jtis.synced_to_relay_at IS NULL`)
+/// against the configured push relay so transient relay outages or crashes never drop revocations.
+pub async fn sync_pending_relay_revocations(
+    state: &crate::state::AppState,
+) -> anyhow::Result<usize> {
+    let Some(relay_url) = env_nonempty("PUSH_RELAY_URL") else {
+        return Ok(0);
+    };
+    let Some(secret) = env_nonempty("PUSH_RELAY_INTERNAL_SECRET") else {
+        return Ok(0);
+    };
+    let rows: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT jti, reason
+         FROM revoked_license_jtis
+         WHERE synced_to_relay_at IS NULL
+         ORDER BY revoked_at ASC
+         LIMIT 64",
+    )
+    .fetch_all(&state.db)
+    .await?;
+    if rows.is_empty() {
+        return Ok(0);
     }
-    let url = format!("{base}/internal/v1/revocations");
-    let parsed = reqwest::Url::parse(&url)?;
-    let allow_loopback = !crate::config::is_deployed_env(
-        &std::env::var("APP_ENV").unwrap_or_else(|_| "development".into()),
-    );
-    crate::net_guard::ensure_ssrf_safe_url(&parsed, allow_loopback)
-        .map_err(|msg| anyhow::anyhow!("push relay revocation URL rejected: {msg}"))?;
-    let resp = http
-        .post(parsed)
-        .bearer_auth(internal_secret.trim())
-        .json(&json!({ "jti": jti, "reason": reason }))
-        .send()
-        .await?;
-    if !resp.status().is_success() {
-        let st = resp.status();
-        let body = crate::net_guard::read_bounded_response_text(resp, 16 * 1024)
-            .await
-            .unwrap_or_default();
-        anyhow::bail!("push relay revocation returned {st}: {}", body.trim());
+    let safe_http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .dns_resolver(Arc::new(crate::net_guard::SsrfSafeDnsResolver::for_env(
+            &state.app_env,
+        )))
+        .build()?;
+    let mut synced = 0usize;
+    let mut consecutive_failures = 0usize;
+    for (jti, reason) in rows {
+        match sync_revocation_to_relay_detailed(
+            &safe_http,
+            &state.db,
+            &relay_url,
+            &secret,
+            jti,
+            &reason,
+            &state.app_env,
+        )
+        .await
+        {
+            Ok(RelayRevocationSyncOutcome::Synced) => {
+                synced += 1;
+                consecutive_failures = 0;
+            }
+            Ok(RelayRevocationSyncOutcome::Unconfigured) => break,
+            Ok(RelayRevocationSyncOutcome::NonRetryableClientError { status, body }) => {
+                // Non-retryable payload/client 4xx (e.g., 400/413/422) must not trip the
+                // relay-outage circuit breaker and head-of-line block newer unsynced revocations.
+                tracing::warn!(
+                    %jti,
+                    %status,
+                    %body,
+                    "push relay rejected revocation payload with non-retryable 4xx; skipping row without tripping outage breaker"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(%jti, %err, "periodic retry failed to sync revoked license JTI to push relay");
+                consecutive_failures += 1;
+                if consecutive_failures >= 3 {
+                    break;
+                }
+            }
+        }
     }
-    sqlx::query("UPDATE revoked_license_jtis SET synced_to_relay_at = now() WHERE jti = $1")
-        .bind(jti)
-        .execute(pool)
-        .await?;
-    Ok(true)
+    Ok(synced)
 }
 
 /// Resolves relay URL + internal revocation secret strictly from env (`PUSH_RELAY_URL` /
@@ -581,7 +903,7 @@ pub async fn notify_relay_revocations_best_effort(
     let Some(secret) = env_nonempty("PUSH_RELAY_INTERNAL_SECRET") else {
         return;
     };
-    let app_env = std::env::var("APP_ENV").unwrap_or_else(|_| "development".into());
+    let app_env = crate::config::current_app_env_fail_closed();
     let Ok(safe_http) = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
@@ -594,8 +916,10 @@ pub async fn notify_relay_revocations_best_effort(
         return;
     };
     for &jti in jtis {
-        if let Err(err) =
-            sync_revocation_to_relay(&safe_http, pool, &relay_url, &secret, jti, reason).await
+        if let Err(err) = sync_revocation_to_relay_for_env(
+            &safe_http, pool, &relay_url, &secret, jti, reason, &app_env,
+        )
+        .await
         {
             tracing::warn!(%jti, %err, "failed to sync revoked license JTI to push relay");
         }
@@ -776,5 +1100,66 @@ fn row_to_issued_license_item(r: &sqlx::postgres::PgRow) -> OpsIssuedLicenseItem
             .map(|t| t.to_rfc3339()),
         revoked_reason: r.get("revoked_reason"),
         created_at: r.get::<DateTime<Utc>, _>("created_at").to_rfc3339(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_utf8_bytes_bounds_cjk_and_emoji_reasons_on_char_boundary() {
+        // 200 3-byte CJK characters = 600 UTF-8 bytes (> 512).
+        let cjk = "吊".repeat(200);
+        assert_eq!(cjk.len(), 600);
+        let truncated = truncate_utf8_bytes(&cjk, MAX_RELAY_REVOCATION_REASON_BYTES);
+        assert!(truncated.len() <= MAX_RELAY_REVOCATION_REASON_BYTES);
+        assert_eq!(truncated.len(), 510);
+        assert_eq!(truncated.chars().count(), 170);
+        assert!(cjk.starts_with(truncated));
+
+        // 4-byte emoji crossing the 512-byte boundary must not split mid-codepoint.
+        let emoji_boundary = format!("{}🔥tail", "a".repeat(510));
+        let truncated_emoji =
+            truncate_utf8_bytes(&emoji_boundary, MAX_RELAY_REVOCATION_REASON_BYTES);
+        assert_eq!(truncated_emoji.len(), 510);
+        assert_eq!(truncated_emoji, "a".repeat(510));
+
+        // Short strings are trimmed and returned unchanged.
+        assert_eq!(
+            truncate_utf8_bytes("  chargeback  ", MAX_RELAY_REVOCATION_REASON_BYTES),
+            "chargeback"
+        );
+    }
+
+    #[test]
+    fn relay_client_error_classification_distinguishes_malformed_4xx_from_retryable() {
+        assert!(is_non_retryable_relay_client_error(
+            reqwest::StatusCode::BAD_REQUEST
+        ));
+        assert!(is_non_retryable_relay_client_error(
+            reqwest::StatusCode::PAYLOAD_TOO_LARGE
+        ));
+        assert!(is_non_retryable_relay_client_error(
+            reqwest::StatusCode::UNPROCESSABLE_ENTITY
+        ));
+        assert!(!is_non_retryable_relay_client_error(
+            reqwest::StatusCode::UNAUTHORIZED
+        ));
+        assert!(!is_non_retryable_relay_client_error(
+            reqwest::StatusCode::FORBIDDEN
+        ));
+        assert!(!is_non_retryable_relay_client_error(
+            reqwest::StatusCode::REQUEST_TIMEOUT
+        ));
+        assert!(!is_non_retryable_relay_client_error(
+            reqwest::StatusCode::TOO_MANY_REQUESTS
+        ));
+        assert!(!is_non_retryable_relay_client_error(
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR
+        ));
+        assert!(!is_non_retryable_relay_client_error(
+            reqwest::StatusCode::SERVICE_UNAVAILABLE
+        ));
     }
 }

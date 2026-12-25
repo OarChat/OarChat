@@ -8,8 +8,11 @@ use rusqlite::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use uuid::Uuid;
+
+const FTS_PRUNE_COMPACT_THRESHOLD: usize = 128;
 
 fn se(e: rusqlite::Error) -> CoreError {
     CoreError::Storage(e.to_string())
@@ -40,7 +43,7 @@ fn has_col(c: &Connection, tbl: &str, col: &str) -> CoreResult<bool> {
 
 macro_rules! sql_consts { ($($k:ident : $v:literal);* $(;)?) => { $(const $k: &str = $v;)* }; }
 sql_consts!(
-    S_PRAGMAS: "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=134217728; PRAGMA foreign_keys=ON;";
+    S_PRAGMAS: "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=134217728; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;";
     S_SCHEMA: "CREATE TABLE IF NOT EXISTS channels(id TEXT PRIMARY KEY,workspace_id TEXT NOT NULL,name TEXT NOT NULL,sort_index INTEGER NOT NULL DEFAULT 0,payload_json TEXT NOT NULL); DROP INDEX IF EXISTS idx_channels_workspace; CREATE INDEX IF NOT EXISTS idx_channels_workspace_name ON channels(workspace_id,name); CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY,channel_id TEXT NOT NULL,parent_id TEXT,seq INTEGER NOT NULL,body_text TEXT NOT NULL,payload_json TEXT NOT NULL); DROP INDEX IF EXISTS idx_messages_ch_seq; CREATE INDEX IF NOT EXISTS idx_messages_ch_root_seq ON messages(channel_id,seq DESC) WHERE parent_id IS NULL; CREATE INDEX IF NOT EXISTS idx_messages_parent_id ON messages(parent_id) WHERE parent_id IS NOT NULL; CREATE INDEX IF NOT EXISTS idx_messages_channel_id ON messages(channel_id); CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(body_text); CREATE TABLE IF NOT EXISTS deleted_message_tombstones(message_id TEXT PRIMARY KEY,deleted_at INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS outbox(client_msg_id TEXT PRIMARY KEY,channel_id TEXT NOT NULL DEFAULT '',created_at TEXT NOT NULL,payload_json TEXT NOT NULL); CREATE INDEX IF NOT EXISTS idx_outbox_created ON outbox(created_at); CREATE TABLE IF NOT EXISTS drafts(channel_id TEXT PRIMARY KEY,payload_json TEXT NOT NULL); CREATE TABLE IF NOT EXISTS preferences(key TEXT PRIMARY KEY,value TEXT NOT NULL);";
     S_IDX_MSG_EXTRA: "CREATE INDEX IF NOT EXISTS idx_messages_parent_id ON messages(parent_id) WHERE parent_id IS NOT NULL; CREATE INDEX IF NOT EXISTS idx_messages_channel_id ON messages(channel_id);";
     S_UPG_TOMBSTONES: "CREATE TABLE IF NOT EXISTS deleted_message_tombstones(message_id TEXT PRIMARY KEY,deleted_at INTEGER NOT NULL DEFAULT 0);";
@@ -55,6 +58,7 @@ sql_consts!(
     S_EX_MSG: "SELECT rowid,body_text,payload_json FROM messages WHERE id=?1";
     S_UP_MSG: "INSERT INTO messages(id,channel_id,parent_id,seq,body_text,payload_json) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(id) DO UPDATE SET seq=excluded.seq,body_text=excluded.body_text,payload_json=excluded.payload_json RETURNING rowid";
     S_DEL_FTS: "DELETE FROM messages_fts WHERE rowid=?1";
+    S_OPTIMIZE_FTS: "INSERT INTO messages_fts(messages_fts) VALUES('optimize')";
     S_INS_FTS: "INSERT INTO messages_fts(rowid,body_text) VALUES(?1,?2)";
     S_DEL_MSG: "DELETE FROM messages WHERE rowid=?1";
     S_LS_MSG: "SELECT payload_json FROM (SELECT seq,payload_json FROM messages WHERE channel_id=?1 AND parent_id IS NULL ORDER BY seq DESC LIMIT ?2) ORDER BY seq ASC";
@@ -77,12 +81,13 @@ sql_consts!(
     S_UP_NB_FOLDER: "INSERT INTO notebook_folders_cache(id,workspace_id,sort_order,payload_json) VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO UPDATE SET workspace_id=excluded.workspace_id,sort_order=excluded.sort_order,payload_json=excluded.payload_json";
     S_LS_NB_FOLDERS: "SELECT payload_json FROM notebook_folders_cache WHERE workspace_id=?1 ORDER BY sort_order ASC";
     S_CLEAR_NB: "DELETE FROM notebook_vault_cache; DELETE FROM notebook_notes_cache; DELETE FROM notebook_folders_cache;";
-    S_CLEAR_MSG_CACHE: "DELETE FROM messages; DELETE FROM messages_fts;";
-    S_CLEAR: "DELETE FROM channels; DELETE FROM messages; DELETE FROM messages_fts; DELETE FROM deleted_message_tombstones; DELETE FROM outbox; DELETE FROM drafts; DELETE FROM notebook_vault_cache; DELETE FROM notebook_notes_cache; DELETE FROM notebook_folders_cache;";
+    S_CLEAR_MSG_CACHE: "DELETE FROM messages; DELETE FROM messages_fts; INSERT INTO messages_fts(messages_fts) VALUES('rebuild');";
+    S_CLEAR: "DELETE FROM channels; DELETE FROM messages; DELETE FROM messages_fts; INSERT INTO messages_fts(messages_fts) VALUES('rebuild'); DELETE FROM deleted_message_tombstones; DELETE FROM outbox; DELETE FROM drafts; DELETE FROM notebook_vault_cache; DELETE FROM notebook_notes_cache; DELETE FROM notebook_folders_cache;";
 );
 
 pub struct SqliteLocalStore {
     conn: Mutex<Connection>,
+    pending_fts_evictions: AtomicUsize,
 }
 
 macro_rules! sql_methods {
@@ -141,6 +146,7 @@ impl SqliteLocalStore {
         if ver >= 7 {
             return Ok(Self {
                 conn: Mutex::new(c),
+                pending_fts_evictions: AtomicUsize::new(0),
             });
         }
         {
@@ -172,6 +178,7 @@ impl SqliteLocalStore {
         }
         Ok(Self {
             conn: Mutex::new(c),
+            pending_fts_evictions: AtomicUsize::new(0),
         })
     }
 
@@ -227,9 +234,12 @@ impl SqliteLocalStore {
             Ok(())
         })
     }
-    fn delete_channel_data_tx(tx: &Transaction<'_>, cid_str: &str) -> CoreResult<()> {
+    fn delete_channel_data_tx(tx: &Transaction<'_>, cid_str: &str) -> CoreResult<bool> {
         let rids: Vec<i64> = {
-            let mut s = prep(tx, "SELECT rowid FROM messages WHERE channel_id=?1")?;
+            let mut s = prep(
+                tx,
+                "SELECT rowid FROM messages WHERE channel_id=?1 AND body_text!=''",
+            )?;
             let rows = s.query_map(params![cid_str], |r| r.get(0)).map_err(se)?;
             rows.collect::<Result<_, _>>().map_err(se)?
         };
@@ -238,10 +248,10 @@ impl SqliteLocalStore {
             for r in &rids {
                 df.execute(params![r]).map_err(se)?;
             }
-            prep(tx, "DELETE FROM messages WHERE channel_id=?1")?
-                .execute(params![cid_str])
-                .map_err(se)?;
         }
+        prep(tx, "DELETE FROM messages WHERE channel_id=?1")?
+            .execute(params![cid_str])
+            .map_err(se)?;
         prep(tx, "DELETE FROM drafts WHERE channel_id=?1")?
             .execute(params![cid_str])
             .map_err(se)?;
@@ -251,7 +261,7 @@ impl SqliteLocalStore {
         prep(tx, "DELETE FROM channels WHERE id=?1")?
             .execute(params![cid_str])
             .map_err(se)?;
-        Ok(())
+        Ok(!rids.is_empty())
     }
 }
 
@@ -280,16 +290,26 @@ impl LocalStore for SqliteLocalStore {
         };
         fn purge_channel(&self, ch: Uuid) -> CoreResult<()> => {
             let cid = ch.to_string();
-            self.with_tx(|tx| Self::delete_channel_data_tx(tx, &cid))
+            let compacted = self.with_tx(|tx| {
+                let fts_deleted = Self::delete_channel_data_tx(tx, &cid)?;
+                if fts_deleted {
+                    prep(tx, S_OPTIMIZE_FTS)?.execute([]).map_err(se)?;
+                }
+                Ok(fts_deleted)
+            })?;
+            if compacted {
+                self.pending_fts_evictions.store(0, Ordering::Relaxed);
+            }
+            Ok(())
         };
         fn remove_channel_listing(&self, ch: Uuid) -> CoreResult<()> => {
             self.exec("DELETE FROM channels WHERE id=?1", params![ch.to_string()])
         };
         fn clear_channel_messages_up_to(&self, ch: Uuid, max_seq: i64) -> CoreResult<()> => {
             let cid = ch.to_string();
-            self.with_tx(|tx| {
+            let compacted = self.with_tx(|tx| {
                 let rids: Vec<i64> = {
-                    let mut s = prep(tx, "SELECT rowid FROM messages WHERE channel_id=?1 AND seq<=?2")?;
+                    let mut s = prep(tx, "SELECT rowid FROM messages WHERE channel_id=?1 AND seq<=?2 AND body_text!=''")?;
                     let rows = s.query_map(params![&cid, max_seq], |r| r.get(0)).map_err(se)?;
                     rows.collect::<Result<_, _>>().map_err(se)?
                 };
@@ -298,18 +318,27 @@ impl LocalStore for SqliteLocalStore {
                     for r in &rids {
                         df.execute(params![r]).map_err(se)?;
                     }
-                    prep(tx, "DELETE FROM messages WHERE channel_id=?1 AND seq<=?2")?
-                        .execute(params![&cid, max_seq])
-                        .map_err(se)?;
+                    prep(tx, S_OPTIMIZE_FTS)?.execute([]).map_err(se)?;
                 }
-                Ok(())
-            })
+                prep(tx, "DELETE FROM messages WHERE channel_id=?1 AND seq<=?2")?
+                    .execute(params![&cid, max_seq])
+                    .map_err(se)?;
+                Ok(!rids.is_empty())
+            })?;
+            if compacted {
+                self.pending_fts_evictions.store(0, Ordering::Relaxed);
+            }
+            Ok(())
         };
         fn list_channels(&self, ws: Uuid) -> CoreResult<Vec<ChannelDto>> => self.q_json(S_LS_CH, params![ws.to_string()]);
         fn list_channel_messages(&self, ch: Uuid, lim: usize) -> CoreResult<Vec<MessageDto>> => self.q_json(S_LS_MSG, params![ch.to_string(), usize_to_i64(lim)]);
         fn list_thread_replies(&self, parent_id: Uuid, lim: usize) -> CoreResult<Vec<MessageDto>> => self.q_json(S_LS_REPLIES, params![parent_id.to_string(), usize_to_i64(lim)]);
         fn checkpoint_wal(&self, truncate: bool) -> CoreResult<()> => {
             let c = self.lock()?;
+            if truncate && self.pending_fts_evictions.load(Ordering::Relaxed) > 0 {
+                prep(&c, S_OPTIMIZE_FTS)?.execute([]).map_err(se)?;
+                self.pending_fts_evictions.store(0, Ordering::Relaxed);
+            }
             let sql = if truncate {
                 "PRAGMA wal_checkpoint(TRUNCATE);"
             } else {
@@ -410,20 +439,40 @@ impl LocalStore for SqliteLocalStore {
                 )
             }
         };
-        fn clear_message_cache(&self) -> CoreResult<()> => self.with_tx(|tx| {
-            tx.execute_batch(S_CLEAR_MSG_CACHE).map_err(se)
-        });
-        fn clear_all(&self) -> CoreResult<()> => self.with_tx(|tx| {
-            tx.execute_batch(S_CLEAR).map_err(se)?;
-            tx.execute("DELETE FROM preferences WHERE key!=?1", params![crate::legacy_migration::MIGRATION_PREF_KEY]).map_err(se).map(|_| ())
-        });
-        fn reset_for_owner(&self, owner_pref_key: &str, owner_value: &str, adopted_pref_key: &str) -> CoreResult<()> => self.with_tx(|tx| {
-            tx.execute_batch(S_CLEAR).map_err(se)?;
-            tx.execute("DELETE FROM preferences WHERE key!=?1", params![crate::legacy_migration::MIGRATION_PREF_KEY]).map_err(se)?;
-            prep(tx, S_UP_PREF)?.execute(params![adopted_pref_key, "1"]).map_err(se)?;
-            prep(tx, S_UP_PREF)?.execute(params![owner_pref_key, owner_value]).map_err(se)?;
-            Ok(())
-        });
+        fn clear_message_cache(&self) -> CoreResult<()> => {
+            let mut c = self.lock()?;
+            {
+                let tx = c.transaction().map_err(se)?;
+                tx.execute_batch(S_CLEAR_MSG_CACHE).map_err(se)?;
+                tx.commit().map_err(se)?;
+            }
+            self.pending_fts_evictions.store(0, Ordering::Relaxed);
+            c.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);").map_err(se)
+        };
+        fn clear_all(&self) -> CoreResult<()> => {
+            let mut c = self.lock()?;
+            {
+                let tx = c.transaction().map_err(se)?;
+                tx.execute_batch(S_CLEAR).map_err(se)?;
+                tx.execute("DELETE FROM preferences WHERE key!=?1", params![crate::legacy_migration::MIGRATION_PREF_KEY]).map_err(se)?;
+                tx.commit().map_err(se)?;
+            }
+            self.pending_fts_evictions.store(0, Ordering::Relaxed);
+            c.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);").map_err(se)
+        };
+        fn reset_for_owner(&self, owner_pref_key: &str, owner_value: &str, adopted_pref_key: &str) -> CoreResult<()> => {
+            let mut c = self.lock()?;
+            {
+                let tx = c.transaction().map_err(se)?;
+                tx.execute_batch(S_CLEAR).map_err(se)?;
+                tx.execute("DELETE FROM preferences WHERE key!=?1", params![crate::legacy_migration::MIGRATION_PREF_KEY]).map_err(se)?;
+                prep(&tx, S_UP_PREF)?.execute(params![adopted_pref_key, "1"]).map_err(se)?;
+                prep(&tx, S_UP_PREF)?.execute(params![owner_pref_key, owner_value]).map_err(se)?;
+                tx.commit().map_err(se)?;
+            }
+            self.pending_fts_evictions.store(0, Ordering::Relaxed);
+            c.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);").map_err(se)
+        };
     }
 
     fn sync_workspace_channels(&self, ws: Uuid, chs: &[ChannelDto]) -> CoreResult<Vec<Uuid>> {
@@ -443,21 +492,27 @@ impl LocalStore for SqliteLocalStore {
             .collect::<CoreResult<_>>()?;
         let keep_ids: std::collections::HashSet<Uuid> =
             keep_rows.iter().map(|(id, ..)| *id).collect();
-        self.with_tx(|tx| {
+        let (removed, compacted) = self.with_tx(|tx| {
             let existing_ids: Vec<String> = {
                 let mut s = prep(tx, "SELECT id FROM channels WHERE workspace_id=?1")?;
                 let rows = s.query_map(params![&ws_str], |r| r.get(0)).map_err(se)?;
                 rows.collect::<Result<_, _>>().map_err(se)?
             };
             let mut removed = Vec::new();
+            let mut any_fts_deleted = false;
             for raw_id in existing_ids {
                 let parsed = Uuid::parse_str(&raw_id).ok();
                 if parsed.is_none_or(|id| !keep_ids.contains(&id)) {
-                    Self::delete_channel_data_tx(tx, &raw_id)?;
+                    if Self::delete_channel_data_tx(tx, &raw_id)? {
+                        any_fts_deleted = true;
+                    }
                     if let Some(id) = parsed {
                         removed.push(id);
                     }
                 }
+            }
+            if any_fts_deleted {
+                prep(tx, S_OPTIMIZE_FTS)?.execute([]).map_err(se)?;
             }
             if !keep_rows.is_empty() {
                 let mut up = prep(tx, S_UP_CH)?;
@@ -466,8 +521,12 @@ impl LocalStore for SqliteLocalStore {
                         .map_err(se)?;
                 }
             }
-            Ok(removed)
-        })
+            Ok((removed, any_fts_deleted))
+        })?;
+        if compacted {
+            self.pending_fts_evictions.store(0, Ordering::Relaxed);
+        }
+        Ok(removed)
     }
 
     fn upsert_messages(&self, msgs: &[MessageDto]) -> CoreResult<()> {
@@ -493,9 +552,10 @@ impl LocalStore for SqliteLocalStore {
                 ))
             })
             .collect::<CoreResult<_>>()?;
-        self.with_tx(|tx| {
+        let compacted = self.with_tx(|tx| {
             let (mut ex, mut up) = (prep(tx, S_EX_MSG)?, prep(tx, S_UP_MSG)?);
             let (mut df, mut inf) = (prep(tx, S_DEL_FTS)?, prep(tx, S_INS_FTS)?);
+            let mut fts_deleted = false;
             let mut is_del = prep(
                 tx,
                 "SELECT 1 FROM deleted_message_tombstones WHERE message_id=?1",
@@ -531,26 +591,39 @@ impl LocalStore for SqliteLocalStore {
                     .query_row(params![id, ch, pid, seq, bt, json], |r| r.get(0))
                     .map_err(se)?;
                 if prev.as_ref().is_none_or(|(_, pb, _)| pb != bt) {
-                    if prev.is_some() {
+                    if prev.as_ref().is_some_and(|(_, pb, _)| !pb.is_empty()) {
                         df.execute(params![rid]).map_err(se)?;
+                        fts_deleted = true;
                     }
                     if !bt.is_empty() {
                         inf.execute(params![rid, bt]).map_err(se)?;
                     }
                 }
             }
-            Ok(())
-        })
+            if fts_deleted {
+                prep(tx, S_OPTIMIZE_FTS)?.execute([]).map_err(se)?;
+            }
+            Ok(fts_deleted)
+        })?;
+        if compacted {
+            self.pending_fts_evictions.store(0, Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     fn delete_message(&self, message_id: Uuid) -> CoreResult<()> {
         let mid_str = message_id.to_string();
         let now_ts = chrono::Utc::now().timestamp();
-        self.with_tx(|tx| {
-            let rows: Vec<(i64, String)> = {
-                let mut s = prep(tx, "SELECT rowid, id FROM messages WHERE id=?1 OR parent_id=?1")?;
+        let compacted = self.with_tx(|tx| {
+            let rows: Vec<(i64, String, bool)> = {
+                let mut s = prep(
+                    tx,
+                    "SELECT rowid, id, body_text != '' FROM messages WHERE id=?1 OR parent_id=?1",
+                )?;
                 let iter = s
-                    .query_map(params![&mid_str], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .query_map(params![&mid_str], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0))
+                    })
                     .map_err(se)?;
                 iter.collect::<Result<_, _>>().map_err(se)?
             };
@@ -560,10 +633,19 @@ impl LocalStore for SqliteLocalStore {
                 "INSERT OR IGNORE INTO deleted_message_tombstones(message_id,deleted_at) VALUES(?1,?2)",
             )?;
             ins_tomb.execute(params![&mid_str, now_ts]).map_err(se)?;
-            for (rid, id_str) in &rows {
-                df.execute(params![rid]).map_err(se)?;
+            let mut any_fts_deleted = false;
+            for (rid, id_str, has_fts) in &rows {
+                if *has_fts {
+                    df.execute(params![rid]).map_err(se)?;
+                    any_fts_deleted = true;
+                }
                 dm.execute(params![rid]).map_err(se)?;
                 ins_tomb.execute(params![id_str, now_ts]).map_err(se)?;
+            }
+            if any_fts_deleted {
+                // Physically purge deleted terms from FTS5 `messages_fts_data` segments so
+                // deleted message words cannot persist in the SQLite database file.
+                prep(tx, S_OPTIMIZE_FTS)?.execute([]).map_err(se)?;
             }
             prep(
                 tx,
@@ -571,8 +653,12 @@ impl LocalStore for SqliteLocalStore {
             )?
             .execute([])
             .map_err(se)?;
-            Ok(())
-        })
+            Ok(any_fts_deleted)
+        })?;
+        if compacted {
+            self.pending_fts_evictions.store(0, Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     fn list_deleted_message_ids(&self) -> CoreResult<Vec<Uuid>> {
@@ -611,15 +697,22 @@ impl LocalStore for SqliteLocalStore {
         let c = self.lock()?;
         let has: i64 = prep(
             &c,
-            "SELECT (EXISTS(SELECT 1 FROM messages) OR EXISTS(SELECT 1 FROM drafts) OR EXISTS(SELECT 1 FROM outbox) OR EXISTS(SELECT 1 FROM channels) OR EXISTS(SELECT 1 FROM notebook_vault_cache) OR EXISTS(SELECT 1 FROM notebook_notes_cache) OR EXISTS(SELECT 1 FROM notebook_folders_cache))",
+            "SELECT (EXISTS(SELECT 1 FROM messages) OR EXISTS(SELECT 1 FROM drafts) OR EXISTS(SELECT 1 FROM outbox) OR EXISTS(SELECT 1 FROM channels) OR EXISTS(SELECT 1 FROM notebook_vault_cache) OR EXISTS(SELECT 1 FROM notebook_notes_cache) OR EXISTS(SELECT 1 FROM notebook_folders_cache) OR EXISTS(SELECT 1 FROM preferences WHERE key NOT IN (?1, ?2) AND value != ''))",
         )?
-        .query_row([], |r| r.get(0))
+        .query_row(
+            params![
+                crate::LEGACY_MIGRATION_PREF_KEY,
+                crate::KEYCHAIN_UNSYNCED_REFRESH_PREF_KEY
+            ],
+            |r| r.get(0),
+        )
         .map_err(se)?;
         Ok(has != 0)
     }
 
     fn prune_channel_messages(&self, ch: Uuid, keep: usize) -> CoreResult<usize> {
-        self.with_tx(|tx| {
+        let prev_pending = self.pending_fts_evictions.load(Ordering::Relaxed);
+        let (pruned, compacted) = self.with_tx(|tx| {
             let ch_s = ch.to_string();
             let mut s = prep(tx, S_PRUNE)?;
             let roots: Vec<(i64, String)> = s
@@ -662,8 +755,26 @@ impl LocalStore for SqliteLocalStore {
                     dm.execute(params![r]).map_err(se)?;
                 }
             }
-            Ok(rids_to_del.len() + orphan_rids.len())
-        })
+            let total_pruned = rids_to_del.len() + orphan_rids.len();
+            // Throttle FTS5 compaction on rolling cache evictions so 1-row evictions in
+            // 1,000-message channels do not rewrite the full-DB inverted index on every message.
+            let did_compact = if total_pruned > 0
+                && prev_pending.saturating_add(total_pruned) >= FTS_PRUNE_COMPACT_THRESHOLD
+            {
+                prep(tx, S_OPTIMIZE_FTS)?.execute([]).map_err(se)?;
+                true
+            } else {
+                false
+            };
+            Ok((total_pruned, did_compact))
+        })?;
+        if compacted {
+            self.pending_fts_evictions.store(0, Ordering::Relaxed);
+        } else if pruned > 0 {
+            self.pending_fts_evictions
+                .fetch_add(pruned, Ordering::Relaxed);
+        }
+        Ok(pruned)
     }
 
     fn adopt_outbox_owner(&self, owner: Uuid) -> CoreResult<usize> {
@@ -1699,5 +1810,323 @@ mod tests {
             hits[1].id, today_older.id,
             "second today message must rank second despite large older history backfill"
         );
+    }
+
+    #[test]
+    fn sqlite_clear_all_and_reset_for_owner_scrub_free_pages_and_wal_bytes() {
+        let dir = std::env::temp_dir().join(format!("oarchat_sqlite_scrub_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("cache.sqlite");
+        let wal_path = dir.join("cache.sqlite-wal");
+
+        let secret = "ULTRA_SECRET_MESSAGE_PAYLOAD_9876543210_CLEAR_TEST";
+        let store = SqliteLocalStore::open(&db_path).expect("open file sqlite");
+        let ch = Uuid::new_v4();
+        let now = Utc::now();
+        let msg = MessageDto {
+            id: Uuid::new_v4(),
+            channel_id: ch,
+            parent_id: None,
+            sender_id: Uuid::new_v4(),
+            sender_name: "Alice".into(),
+            webhook: false,
+            seq: 1,
+            body: serde_json::json!({"text": secret}),
+            client_msg_id: Uuid::new_v4(),
+            created_at: now,
+            edited_at: None,
+            reactions: Vec::new(),
+            mentions: Vec::new(),
+            reply_count: 0,
+            rank: None,
+            pinned: false,
+            saved: false,
+        };
+        store.upsert_messages(&[msg]).unwrap();
+        store.set_preference("oarchat.files.ws1", secret).unwrap();
+
+        store.clear_all().unwrap();
+
+        let contains_needle = |path: &Path, needle: &[u8]| -> bool {
+            std::fs::read(path)
+                .map(|bytes| bytes.windows(needle.len()).any(|w| w == needle))
+                .unwrap_or(false)
+        };
+        assert!(
+            !contains_needle(&db_path, secret.as_bytes()),
+            "clear_all must scrub deleted data from SQLite pages via secure_delete + VACUUM"
+        );
+        assert!(
+            !contains_needle(&wal_path, secret.as_bytes()),
+            "clear_all must truncate WAL frames so deleted data cannot be recovered"
+        );
+
+        let secret2 = "SECOND_SECRET_FOR_OWNER_RESET_1234567890";
+        store
+            .set_preference("oarchat.threads.ws1", secret2)
+            .unwrap();
+        store
+            .reset_for_owner(
+                "oarchat.cache_owner",
+                &Uuid::new_v4().to_string(),
+                "oarchat.adopted",
+            )
+            .unwrap();
+        assert!(!contains_needle(&db_path, secret2.as_bytes()));
+        assert!(!contains_needle(&wal_path, secret2.as_bytes()));
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sqlite_has_any_user_data_counts_non_migration_preferences() {
+        let store = SqliteLocalStore::open_in_memory().expect("in-memory sqlite");
+        assert!(!store.has_any_user_data().unwrap());
+
+        // Legacy migration marker alone is not user data.
+        store
+            .set_preference(crate::LEGACY_MIGRATION_PREF_KEY, "1")
+            .unwrap();
+        assert!(!store.has_any_user_data().unwrap());
+
+        // Internal keychain unsynced marker (both "1" and cleared "") is not user data.
+        store
+            .set_preference(crate::KEYCHAIN_UNSYNCED_REFRESH_PREF_KEY, "1")
+            .unwrap();
+        assert!(!store.has_any_user_data().unwrap());
+        store
+            .set_preference(crate::KEYCHAIN_UNSYNCED_REFRESH_PREF_KEY, "")
+            .unwrap();
+        assert!(!store.has_any_user_data().unwrap());
+
+        // Empty-value preference is not user data.
+        store.set_preference("oarchat.empty_pref", "").unwrap();
+        assert!(!store.has_any_user_data().unwrap());
+
+        // Any other non-empty preference (e.g., cached link previews or workspace summaries) IS user data.
+        store
+            .set_preference("oarchat.files.00000000-0000-0000-0000-000000000001", "[{}]")
+            .unwrap();
+        assert!(store.has_any_user_data().unwrap());
+
+        store.clear_all().unwrap();
+        assert!(!store.has_any_user_data().unwrap());
+    }
+
+    #[test]
+    fn fts5_rebuild_physically_purges_deleted_message_terms_from_db_file() {
+        let dir = std::env::temp_dir().join(format!("oarchat-fts-purge-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("cache.db");
+        let wal_path = dir.join("cache.db-wal");
+        let store = SqliteLocalStore::open(&db_path).expect("open sqlite");
+
+        let ch_id = Uuid::new_v4();
+        let sender_id = Uuid::new_v4();
+        let secret_a = "FTS_PURGE_SECRET_NEEDLE_ALPHA_918273645";
+        let secret_b = "FTS_PURGE_SECRET_NEEDLE_BETA_564738291";
+        let msg_a_id = Uuid::new_v4();
+        let msg_b_id = Uuid::new_v4();
+        let mk_msg = |id: Uuid, seq: i64, text: &str| MessageDto {
+            id,
+            channel_id: ch_id,
+            parent_id: None,
+            sender_id,
+            sender_name: "Alice".into(),
+            webhook: false,
+            seq,
+            body: serde_json::json!({ "text": text }),
+            client_msg_id: Uuid::new_v4(),
+            created_at: chrono::Utc::now(),
+            edited_at: None,
+            reactions: Vec::new(),
+            mentions: Vec::new(),
+            reply_count: 0,
+            rank: None,
+            pinned: false,
+            saved: false,
+        };
+        store
+            .upsert_messages(&[mk_msg(msg_a_id, 1, secret_a), mk_msg(msg_b_id, 2, secret_b)])
+            .unwrap();
+        store.checkpoint_wal(true).unwrap();
+
+        let contains_needle = |path: &Path, needle: &[u8]| -> bool {
+            std::fs::read(path)
+                .map(|bytes| bytes.windows(needle.len()).any(|w| w == needle))
+                .unwrap_or(false)
+        };
+        assert!(contains_needle(&db_path, secret_a.as_bytes()));
+
+        // Deleting a single message must rebuild FTS5 so its inverted-index terms are scrubbed.
+        store.delete_message(msg_a_id).unwrap();
+        store.checkpoint_wal(true).unwrap();
+        assert!(
+            !contains_needle(&db_path, secret_a.as_bytes()),
+            "deleted message FTS5 terms must not linger in SQLite DB pages"
+        );
+        assert!(
+            !contains_needle(&wal_path, secret_a.as_bytes()),
+            "deleted message FTS5 terms must not linger in WAL after TRUNCATE checkpoint"
+        );
+        assert_eq!(store.search_local_messages(secret_b, 10).unwrap().len(), 1);
+
+        // Clearing message cache must also rebuild FTS5 + VACUUM so zero FTS terms remain.
+        store.clear_message_cache().unwrap();
+        assert!(!contains_needle(&db_path, secret_b.as_bytes()));
+        assert!(!contains_needle(&wal_path, secret_b.as_bytes()));
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fts5_optimize_scrubs_empty_table_edits_and_sync_while_throttling_rolling_prunes() {
+        let dir = std::env::temp_dir().join(format!("oarchat-fts-opt-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("cache.db");
+        let wal_path = dir.join("cache.db-wal");
+        let store = SqliteLocalStore::open(&db_path).expect("open sqlite");
+
+        let ws = Uuid::new_v4();
+        let (ch1, ch2, ch3) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let sender_id = Uuid::new_v4();
+        let mk_ch = |id: Uuid, name: &str| ChannelDto {
+            id,
+            workspace_id: ws,
+            name: name.into(),
+            topic: String::new(),
+            kind: "private".into(),
+            created_by: None,
+            can_manage: false,
+            is_default: false,
+            last_seq: 1,
+            last_read_seq: 1,
+            unread_count: 0,
+            unread_mention_count: 0,
+            pinned_count: 0,
+            last_message_at: None,
+            last_message_preview: None,
+            participants: Vec::new(),
+            cleared_before_seq: 0,
+            is_group_dm: false,
+        };
+        let mk_msg = |ch: Uuid, id: Uuid, seq: i64, text: &str| MessageDto {
+            id,
+            channel_id: ch,
+            parent_id: None,
+            sender_id,
+            sender_name: "Alice".into(),
+            webhook: false,
+            seq,
+            body: serde_json::json!({ "text": text }),
+            client_msg_id: Uuid::new_v4(),
+            created_at: chrono::Utc::now(),
+            edited_at: None,
+            reactions: Vec::new(),
+            mentions: Vec::new(),
+            reply_count: 0,
+            rank: None,
+            pinned: false,
+            saved: false,
+        };
+        let contains_needle = |path: &Path, needle: &[u8]| -> bool {
+            std::fs::read(path)
+                .map(|bytes| bytes.windows(needle.len()).any(|w| w == needle))
+                .unwrap_or(false)
+        };
+
+        // 1. Deleting the sole message leaves an empty FTS5 table and physically scrubs its term.
+        let sole_id = Uuid::new_v4();
+        let sole_secret = "SOLE_FTS_SECRET_TERM_741852963";
+        store
+            .upsert_messages(&[mk_msg(ch1, sole_id, 1, sole_secret)])
+            .unwrap();
+        store.checkpoint_wal(true).unwrap();
+        assert!(contains_needle(&db_path, sole_secret.as_bytes()));
+        store.delete_message(sole_id).unwrap();
+        store.checkpoint_wal(true).unwrap();
+        assert!(!contains_needle(&db_path, sole_secret.as_bytes()));
+        assert!(!contains_needle(&wal_path, sole_secret.as_bytes()));
+
+        // 2. Editing a message physically scrubs the old term from FTS5 segments.
+        let edit_id = Uuid::new_v4();
+        let old_secret = "EDITED_OUT_SECRET_TOKEN_963852741";
+        store
+            .upsert_messages(&[mk_msg(ch1, edit_id, 2, old_secret)])
+            .unwrap();
+        store.checkpoint_wal(true).unwrap();
+        assert!(contains_needle(&db_path, old_secret.as_bytes()));
+        store
+            .upsert_messages(&[mk_msg(ch1, edit_id, 2, "benign replacement text")])
+            .unwrap();
+        store.checkpoint_wal(true).unwrap();
+        assert!(!contains_needle(&db_path, old_secret.as_bytes()));
+        assert!(!contains_needle(&wal_path, old_secret.as_bytes()));
+
+        // 3. Multi-channel removal in sync_workspace_channels compacts FTS5 once and scrubs all removed terms.
+        store
+            .upsert_channels(&[mk_ch(ch1, "keep"), mk_ch(ch2, "drop1"), mk_ch(ch3, "drop2")])
+            .unwrap();
+        let drop1_secret = "SYNC_DROP_ONE_SECRET_159357246";
+        let drop2_secret = "SYNC_DROP_TWO_SECRET_852456951";
+        store
+            .upsert_messages(&[
+                mk_msg(ch2, Uuid::new_v4(), 1, drop1_secret),
+                mk_msg(ch3, Uuid::new_v4(), 1, drop2_secret),
+            ])
+            .unwrap();
+        store.checkpoint_wal(true).unwrap();
+        let removed = store
+            .sync_workspace_channels(ws, &[mk_ch(ch1, "keep")])
+            .unwrap();
+        assert_eq!(removed.len(), 2);
+        store.checkpoint_wal(true).unwrap();
+        assert!(!contains_needle(&db_path, drop1_secret.as_bytes()));
+        assert!(!contains_needle(&db_path, drop2_secret.as_bytes()));
+        assert!(!contains_needle(&wal_path, drop1_secret.as_bytes()));
+        assert!(!contains_needle(&wal_path, drop2_secret.as_bytes()));
+
+        // 4. Rolling 1-row eviction in prune_channel_messages throttles FTS compaction instead of
+        //    compacting on every eviction, empty->non-empty upsert does not force compaction, and
+        //    checkpoint_wal(true) flushes deferred FTS compaction.
+        let pruned_secret = "ROLLING_EVICT_SECRET_357159486";
+        let empty_msg_id = Uuid::new_v4();
+        store
+            .upsert_messages(&[
+                mk_msg(ch1, Uuid::new_v4(), 10, pruned_secret),
+                mk_msg(ch1, Uuid::new_v4(), 11, "retained recent message"),
+                mk_msg(ch1, empty_msg_id, 12, ""),
+            ])
+            .unwrap();
+        let pruned = store.prune_channel_messages(ch1, 2).unwrap();
+        assert_eq!(pruned, 2);
+        assert!(
+            store.pending_fts_evictions.load(Ordering::Relaxed) >= 2,
+            "small rolling prune should defer FTS compaction"
+        );
+        assert!(
+            store
+                .search_local_messages(pruned_secret, 10)
+                .unwrap()
+                .is_empty()
+        );
+        // Empty -> non-empty body_text update must not trigger FTS delete/compaction.
+        store
+            .upsert_messages(&[mk_msg(ch1, empty_msg_id, 12, "now has caption text")])
+            .unwrap();
+        assert!(
+            store.pending_fts_evictions.load(Ordering::Relaxed) >= 2,
+            "empty->non-empty upsert must not trigger unnecessary FTS compaction"
+        );
+        // Truncate WAL checkpoint flushes deferred FTS compaction and physically scrubs pruned terms.
+        store.checkpoint_wal(true).unwrap();
+        assert_eq!(store.pending_fts_evictions.load(Ordering::Relaxed), 0);
+        assert!(!contains_needle(&db_path, pruned_secret.as_bytes()));
+        assert!(!contains_needle(&wal_path, pruned_secret.as_bytes()));
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

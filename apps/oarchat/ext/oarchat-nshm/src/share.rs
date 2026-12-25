@@ -201,6 +201,191 @@ pub fn detect_clipboard_raster_mime(bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
+/// Verified gallery media classification derived strictly from file content magic bytes
+/// (never trusting caller-supplied MIME hints or filenames).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedGalleryMedia {
+    pub mime: &'static str,
+    pub is_video: bool,
+    pub default_ext: &'static str,
+}
+
+/// Detects a safe, supported gallery image or video format strictly from leading file bytes.
+pub fn detect_verified_gallery_media_from_bytes(bytes: &[u8]) -> Option<VerifiedGalleryMedia> {
+    if bytes.is_empty() {
+        return None;
+    }
+    if let Some(mime) = detect_clipboard_raster_mime(bytes) {
+        let default_ext = match mime {
+            "image/png" => "png",
+            "image/jpeg" => "jpg",
+            "image/gif" => "gif",
+            "image/webp" => "webp",
+            "image/bmp" => "bmp",
+            "image/tiff" => "tiff",
+            "image/heic" => "heic",
+            "image/heif" => "heif",
+            _ => "png",
+        };
+        return Some(VerifiedGalleryMedia {
+            mime,
+            is_video: false,
+            default_ext,
+        });
+    }
+    // ISO BMFF (`ftyp` box): AVIF image or MP4/MOV/3GPP2 video.
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        let box_size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        if box_size >= 12 {
+            match &bytes[8..12] {
+                b"avif" | b"avis" => {
+                    return Some(VerifiedGalleryMedia {
+                        mime: "image/avif",
+                        is_video: false,
+                        default_ext: "avif",
+                    });
+                }
+                b"qt  " => {
+                    return Some(VerifiedGalleryMedia {
+                        mime: "video/quicktime",
+                        is_video: true,
+                        default_ext: "mov",
+                    });
+                }
+                b"3g2a" | b"3g2b" | b"3g2c" => {
+                    return Some(VerifiedGalleryMedia {
+                        mime: "video/3gpp2",
+                        is_video: true,
+                        default_ext: "3g2",
+                    });
+                }
+                b"isom" | b"iso2" | b"iso5" | b"iso6" | b"mp41" | b"mp42" | b"mp71" | b"M4V "
+                | b"M4VH" | b"M4VP" | b"f4v " | b"avc1" | b"hev1" | b"hvc1" | b"dash" | b"msdh"
+                | b"msix" | b"3gp4" | b"3gp5" | b"3gp6" => {
+                    return Some(VerifiedGalleryMedia {
+                        mime: "video/mp4",
+                        is_video: true,
+                        default_ext: "mp4",
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    // EBML container (WebM / Matroska video).
+    if bytes.len() >= 4 && bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        let head = &bytes[..bytes.len().min(64)];
+        if head.windows(4).any(|w| w == b"webm") {
+            return Some(VerifiedGalleryMedia {
+                mime: "video/webm",
+                is_video: true,
+                default_ext: "webm",
+            });
+        }
+        if head.windows(8).any(|w| w == b"matroska") {
+            return Some(VerifiedGalleryMedia {
+                mime: "video/x-matroska",
+                is_video: true,
+                default_ext: "mkv",
+            });
+        }
+    }
+    // RIFF AVI video.
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"AVI " {
+        return Some(VerifiedGalleryMedia {
+            mime: "video/x-msvideo",
+            is_video: true,
+            default_ext: "avi",
+        });
+    }
+    // FLV video.
+    if bytes.len() >= 4 && bytes.starts_with(b"FLV\x01") {
+        return Some(VerifiedGalleryMedia {
+            mime: "video/x-flv",
+            is_video: true,
+            default_ext: "flv",
+        });
+    }
+    // ASF / WMV video.
+    if bytes.len() >= 16
+        && bytes.starts_with(&[
+            0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62,
+            0xCE, 0x6C,
+        ])
+    {
+        return Some(VerifiedGalleryMedia {
+            mime: "video/x-ms-wmv",
+            is_video: true,
+            default_ext: "wmv",
+        });
+    }
+    None
+}
+
+/// Probes a local file before MediaStore/Photos insertion: rejects symlinks, non-regular
+/// files, empty files, unsupported/non-media payloads, and mismatches between detected
+/// media kind (image vs video) and `expected_is_video` (F-d74d400aa7).
+pub fn probe_verified_gallery_media_file(
+    path: &Path,
+    expected_is_video: bool,
+) -> Result<VerifiedGalleryMedia, String> {
+    use std::io::Read as _;
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|_| "failed to inspect local media file".to_string())?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err("refusing non-regular media file".into());
+    }
+    let mut f =
+        std::fs::File::open(path).map_err(|_| "failed to open local media file".to_string())?;
+    let mut head = [0u8; 64];
+    let mut read_len = 0usize;
+    while read_len < head.len() {
+        match f.read(&mut head[read_len..]) {
+            Ok(0) => break,
+            Ok(n) => read_len += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err("failed to read local media header".into()),
+        }
+    }
+    if read_len == 0 {
+        return Err("empty local media file".into());
+    }
+    let verified = detect_verified_gallery_media_from_bytes(&head[..read_len])
+        .ok_or_else(|| "unsupported or unverified media content".to_string())?;
+    if verified.is_video != expected_is_video {
+        return Err("detected media kind does not match requested gallery collection".into());
+    }
+    Ok(verified)
+}
+
+#[cfg(any(target_os = "android", test))]
+fn build_verified_gallery_display_name(path: &Path, media: VerifiedGalleryMedia) -> String {
+    let raw = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let fallback = if media.is_video {
+        format!("oarchat-video.{}", media.default_ext)
+    } else {
+        format!("oarchat-image.{}", media.default_ext)
+    };
+    let Some(name) = raw else {
+        return fallback;
+    };
+    let stem = Path::new(name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if media.is_video {
+            "oarchat-video"
+        } else {
+            "oarchat-image"
+        });
+    format!("{stem}.{}", media.default_ext)
+}
+
 #[cfg(any(target_os = "macos", target_os = "ios", test))]
 fn resolve_verified_apple_clipboard_uti(bytes: &[u8]) -> Result<&'static str, String> {
     if bytes.is_empty() {
@@ -1538,33 +1723,25 @@ mod android_impl {
 
     pub(super) fn save_to_media_store(
         path: &Path,
-        mime: &str,
+        _mime: &str,
         is_video: bool,
     ) -> NativeShareResult {
+        let verified = match crate::share::probe_verified_gallery_media_file(path, is_video) {
+            Ok(v) => v,
+            Err(msg) => return NativeShareResult::Failed(msg),
+        };
         let mut file = match std::fs::File::open(path) {
             Ok(f) => f,
             Err(_) => return NativeShareResult::Failed("failed to open local media file".into()),
         };
-        let display_name = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(if is_video {
-                "oarchat-video.mp4"
-            } else {
-                "oarchat-image.png"
-            })
-            .to_string();
-        let eff_mime = if mime.trim().is_empty() || mime == "application/octet-stream" {
-            if is_video { "video/mp4" } else { "image/png" }
-        } else {
-            mime
-        };
-        let collection_cls = if is_video {
+        let display_name = crate::share::build_verified_gallery_display_name(path, verified);
+        let eff_mime = verified.mime;
+        let collection_cls = if verified.is_video {
             "android/provider/MediaStore$Video$Media"
         } else {
             "android/provider/MediaStore$Images$Media"
         };
-        let rel_path = if is_video {
+        let rel_path = if verified.is_video {
             "Movies/OarChat"
         } else {
             "Pictures/OarChat"
@@ -2044,5 +2221,66 @@ mod android_impl {
             Ok(outcome) => outcome,
             Err(err) => AndroidApkInstallOutcome::Failed(err),
         }
+    }
+}
+
+#[cfg(test)]
+mod gallery_media_validation_tests {
+    use super::*;
+
+    #[test]
+    fn probe_verified_gallery_media_accepts_real_images_and_videos_and_rejects_spoofs() {
+        let dir =
+            std::env::temp_dir().join(format!("oarchat_nshm_gallery_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+
+        let png_path = dir.join("photo.jpg");
+        std::fs::write(&png_path, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").unwrap();
+        let v_png = probe_verified_gallery_media_file(&png_path, false).expect("valid png");
+        assert_eq!(v_png.mime, "image/png");
+        assert!(!v_png.is_video);
+        assert_eq!(
+            build_verified_gallery_display_name(&png_path, v_png),
+            "photo.png"
+        );
+        // Mismatched kind (image requested as video) must be rejected.
+        assert!(probe_verified_gallery_media_file(&png_path, true).is_err());
+
+        let mp4_path = dir.join("clip.mp4");
+        std::fs::write(&mp4_path, b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00").unwrap();
+        let v_mp4 = probe_verified_gallery_media_file(&mp4_path, true).expect("valid mp4");
+        assert_eq!(v_mp4.mime, "video/mp4");
+        assert!(v_mp4.is_video);
+        // Video requested as image must be rejected.
+        assert!(probe_verified_gallery_media_file(&mp4_path, false).is_err());
+
+        let webm_path = dir.join("clip.webm");
+        std::fs::write(&webm_path, b"\x1A\x45\xDF\xA3\x9F\x42\x82\x84webm\x42\x87").unwrap();
+        let v_webm = probe_verified_gallery_media_file(&webm_path, true).expect("valid webm");
+        assert_eq!(v_webm.mime, "video/webm");
+
+        // Spoofed SVG, HTML, PDF, and arbitrary bytes with `.png`/`.mp4` extensions must be rejected.
+        for (name, payload) in [
+            (
+                "spoof.png",
+                b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>" as &[u8],
+            ),
+            ("spoof.jpg", b"<!DOCTYPE html><script>alert(1)</script>"),
+            ("spoof.mp4", b"%PDF-1.7\n1 0 obj"),
+            ("spoof.webp", b"plain text pretending to be media"),
+        ] {
+            let p = dir.join(name);
+            std::fs::write(&p, payload).unwrap();
+            assert!(
+                probe_verified_gallery_media_file(&p, false).is_err(),
+                "must reject spoofed image {name}"
+            );
+            assert!(
+                probe_verified_gallery_media_file(&p, true).is_err(),
+                "must reject spoofed video {name}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

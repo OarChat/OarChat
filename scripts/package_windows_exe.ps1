@@ -9,8 +9,11 @@
     SHA-256 verification when the host image lacks it or carries an older version.
   - Compiles `scripts/installer/oarchat-windows.iss` targeting native `x86_64` (`x64compatible`)
     or native `aarch64` (`arm64`) with `{app}\app\` isolation for 100% zstd delta compatibility.
-  - Supports optional Authenticode code signing (`signtool.exe`) via `-CertPfxBase64` /
-    `-CertPassword` (or env vars `WINDOWS_CERT_PFX_BASE64` / `WINDOWS_CERT_PASSWORD`).
+  - Enforces Authenticode code signing (`signtool.exe`) by default (fail closed for releases);
+    pass `-AllowUnsigned` explicitly only for local non-release development builds.
+  - Imports the PFX into `Cert:\CurrentUser\My` via `X509Certificate2Collection.Import`
+    and signs by SHA-1 certificate thumbprint (`/sha1`), never passing PFX passwords on process argv
+    or writing unencrypted password arguments to `signtool.exe` / `ISCC.exe`.
 
 .EXAMPLE
   pwsh -File scripts/package_windows_exe.ps1 `
@@ -38,7 +41,8 @@ param(
   [string]$CertPfxBase64 = $env:WINDOWS_CERT_PFX_BASE64,
   [string]$CertPassword = $env:WINDOWS_CERT_PASSWORD,
   [string]$TimestampUrl = 'http://timestamp.digicert.com',
-  [string]$UpdaterZipPath = ''
+  [string]$UpdaterZipPath = '',
+  [switch]$AllowUnsigned
 )
 
 Set-StrictMode -Version Latest
@@ -125,7 +129,20 @@ function Find-SignTool {
   throw 'Windows signing credentials were provided, but signtool.exe could not be located.'
 }
 
-# 1. Validate packaged app directory & brand assets
+# 1. Fail-closed signing credential check (before downloading Inno Setup or compiling)
+$HasCertPfx = -not [string]::IsNullOrWhiteSpace($CertPfxBase64)
+$HasCertPass = -not [string]::IsNullOrWhiteSpace($CertPassword)
+if ($HasCertPfx -and -not $HasCertPass) {
+  throw 'WINDOWS_CERT_PFX_BASE64 is set, but WINDOWS_CERT_PASSWORD is empty.'
+}
+if (-not $HasCertPfx) {
+  if (-not $AllowUnsigned) {
+    throw 'Authenticode code signing is required for Windows release builds (set WINDOWS_CERT_PFX_BASE64 and WINDOWS_CERT_PASSWORD). Pass -AllowUnsigned explicitly only for local non-release development builds.'
+  }
+  Write-Warning 'Explicit -AllowUnsigned specified without WINDOWS_CERT_PFX_BASE64; building unsigned local development installer.'
+}
+
+# 2. Validate packaged app directory & brand assets
 $AppDirFull = (Resolve-Path $AppDir).Path
 foreach ($rel in @('OarChat.exe', 'nsh\icon.ico', 'nsh\app.json', 'nsh\assets\nsh-updater.json')) {
   $req = Join-Path $AppDirFull $rel
@@ -150,8 +167,9 @@ $NumericVersion = ConvertTo-FourPartVersion $Version
 
 $IsccExe = Find-IsccExecutable
 
-# 2. Optional Authenticode code signing (PFX)
-$tempPfx = $null
+# 3. Authenticode code signing via ephemeral CurrentUser\My store (no /p password on argv)
+$importedThumbprints = [System.Collections.Generic.List[string]]::new()
+$certCollection = $null
 $IsccArgs = @(
   "/DAppVersion=$Version",
   "/DAppNumericVersion=$NumericVersion",
@@ -162,21 +180,59 @@ $IsccArgs = @(
 )
 
 try {
-  if ($CertPfxBase64) {
-    if (-not $CertPassword) {
-      throw 'WINDOWS_CERT_PFX_BASE64 is set, but WINDOWS_CERT_PASSWORD is empty.'
-    }
+  if ($HasCertPfx) {
     $SignTool = Find-SignTool
-    $tempRoot = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [System.IO.Path]::GetTempPath() }
-    $tempPfx = Join-Path $tempRoot "oarchat-win-sign-$([Guid]::NewGuid().ToString('N')).pfx"
-    [System.IO.File]::WriteAllBytes($tempPfx, [Convert]::FromBase64String($CertPfxBase64.Trim()))
 
-    # Sign OarChat.exe in place so both the setup installer and the updater .zip share
-    # byte-identical signed binaries (required for nsh-updater zstd delta SHA-256 parity).
+    $pfxBytes = [Convert]::FromBase64String($CertPfxBase64.Trim())
+    try {
+      $certCollection = [System.Security.Cryptography.X509Certificates.X509Certificate2Collection]::new()
+      $storageFlags = [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::UserKeySet `
+        -bor [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::PersistKeySet
+      $certCollection.Import($pfxBytes, $CertPassword, $storageFlags)
+    } finally {
+      [Array]::Clear($pfxBytes, 0, $pfxBytes.Length)
+    }
+
+    $leafCert = $certCollection | Where-Object { $_.HasPrivateKey } | Select-Object -First 1
+    if (-not $leafCert) {
+      throw 'Provided WINDOWS_CERT_PFX_BASE64 does not contain a certificate with a private key.'
+    }
+    $certThumbprint = $leafCert.Thumbprint
+    if ($certThumbprint -notmatch '^[0-9A-Fa-f]{40}$') {
+      throw "Unexpected signing certificate thumbprint format: $certThumbprint"
+    }
+
+    $userStore = [System.Security.Cryptography.X509Certificates.X509Store]::new(
+      [System.Security.Cryptography.X509Certificates.StoreName]::My,
+      [System.Security.Cryptography.X509Certificates.StoreLocation]::CurrentUser
+    )
+    $userStore.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
+    try {
+      $existingThumbprints = @{}
+      foreach ($existingCert in $userStore.Certificates) {
+        $existingThumbprints[$existingCert.Thumbprint] = $true
+      }
+      foreach ($cert in $certCollection) {
+        if (-not $existingThumbprints.ContainsKey($cert.Thumbprint)) {
+          $userStore.Add($cert)
+          $importedThumbprints.Add($cert.Thumbprint)
+        }
+      }
+    } finally {
+      $userStore.Close()
+    }
+
+    # Sign OarChat.exe in place using store thumbprint (/s My /sha1) so both the setup installer
+    # and the updater .zip share byte-identical signed binaries with zero secrets in process argv.
     $appExe = Join-Path $AppDirFull 'OarChat.exe'
-    Write-Host "Signing $appExe with signtool.exe ..."
-    & $SignTool sign /fd SHA256 /f $tempPfx /p $CertPassword /tr $TimestampUrl /td SHA256 /d 'OarChat' $appExe
+    Write-Host "Signing $appExe with signtool.exe (thumbprint $certThumbprint) ..."
+    & $SignTool sign /fd SHA256 /s My /sha1 $certThumbprint /tr $TimestampUrl /td SHA256 /d 'OarChat' $appExe
     if ($LASTEXITCODE -ne 0) { throw "signtool failed signing OarChat.exe (exit $LASTEXITCODE)" }
+
+    $appSig = Get-AuthenticodeSignature -FilePath $appExe
+    if ($appSig.Status -ne 'Valid') {
+      throw "Authenticode signature verification failed on $appExe (Status=$($appSig.Status): $($appSig.StatusMessage))"
+    }
 
     if ($UpdaterZipPath -and (Test-Path $UpdaterZipPath)) {
       Write-Host "Repackaging signed updater archive $UpdaterZipPath ..."
@@ -184,11 +240,9 @@ try {
       Compress-Archive -Path $AppDirFull -DestinationPath $UpdaterZipPath -CompressionLevel Optimal
     }
 
-    $signSpec = "`"$SignTool`" sign /fd SHA256 /f `"$tempPfx`" /p `"$CertPassword`" /tr $TimestampUrl /td SHA256 /d `"OarChat Setup`" `$f"
+    $signSpec = "`"$SignTool`" sign /fd SHA256 /s My /sha1 $certThumbprint /tr $TimestampUrl /td SHA256 /d `"OarChat Setup`" `$f"
     $IsccArgs += "/Soarchat_sign=$signSpec"
     $IsccArgs += '/DSignToolName=oarchat_sign'
-  } else {
-    Write-Host 'WINDOWS_CERT_PFX_BASE64 not configured; building unsigned Windows setup .exe (SmartScreen signing hook ready).'
   }
 
   $IsccArgs += "/DSourceDir=$AppDirFull"
@@ -204,7 +258,7 @@ try {
     throw "Expected Windows installer not produced at $ExpectedExe"
   }
 
-  if ($CertPfxBase64) {
+  if ($HasCertPfx -or -not $AllowUnsigned) {
     $sig = Get-AuthenticodeSignature -FilePath $ExpectedExe
     if ($sig.Status -ne 'Valid') {
       throw "Authenticode signature verification failed on $ExpectedExe (Status=$($sig.Status): $($sig.StatusMessage))"
@@ -215,5 +269,19 @@ try {
   $sizeMb = [Math]::Round((Get-Item $ExpectedExe).Length / 1MB, 2)
   Write-Host "Created Windows installer: $ExpectedExe ($sizeMb MB)"
 } finally {
-  if ($tempPfx -and (Test-Path $tempPfx)) { Remove-Item -Force -ErrorAction SilentlyContinue $tempPfx }
+  foreach ($tp in $importedThumbprints) {
+    $certItemPath = "Cert:\CurrentUser\My\$tp"
+    if (Test-Path $certItemPath) {
+      try {
+        Remove-Item -Path $certItemPath -DeleteKey -Force -ErrorAction Stop
+      } catch {
+        Remove-Item -Path $certItemPath -Force -ErrorAction SilentlyContinue
+      }
+    }
+  }
+  if ($null -ne $certCollection) {
+    foreach ($cert in $certCollection) {
+      $cert.Dispose()
+    }
+  }
 }

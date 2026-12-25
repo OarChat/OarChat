@@ -189,33 +189,43 @@ fn xml_escape(s: &str) -> String {
     out
 }
 
+const MAX_XML_ENTITY_LEN: usize = 16;
+const MAX_SAML_XML_BYTES: usize = 300 * 1024;
+const MAX_SAML_XML_AMPERSANDS: usize = 4096;
+const MAX_SAML_XML_ELEMENTS: usize = 2048;
+
 fn xml_unescape(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'&'
-            && let Some(semi_rel) = s[i + 1..].find(';')
-        {
-            let ent = &s[i + 1..i + 1 + semi_rel];
-            let decoded = match ent {
-                "quot" => Some('"'),
-                "apos" => Some('\''),
-                "lt" => Some('<'),
-                "gt" => Some('>'),
-                "amp" => Some('&'),
-                _ if ent.starts_with("#x") || ent.starts_with("#X") => {
-                    u32::from_str_radix(&ent[2..], 16)
-                        .ok()
-                        .and_then(char::from_u32)
+        if bytes[i] == b'&' {
+            // Security (F-f3efd60adf): Bound entity lookahead to MAX_XML_ENTITY_LEN bytes
+            // so adversarial `&`-heavy inputs run in strictly linear O(n) time.
+            let search_end = (i + 1 + MAX_XML_ENTITY_LEN).min(bytes.len());
+            if let Some(semi_rel) = bytes[i + 1..search_end].iter().position(|&b| b == b';') {
+                let ent = &s[i + 1..i + 1 + semi_rel];
+                let decoded = match ent {
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "amp" => Some('&'),
+                    _ if ent.starts_with("#x") || ent.starts_with("#X") => {
+                        u32::from_str_radix(&ent[2..], 16)
+                            .ok()
+                            .and_then(char::from_u32)
+                    }
+                    _ if ent.starts_with('#') => {
+                        ent[1..].parse::<u32>().ok().and_then(char::from_u32)
+                    }
+                    _ => None,
+                };
+                if let Some(ch) = decoded {
+                    out.push(ch);
+                    i += semi_rel + 2;
+                    continue;
                 }
-                _ if ent.starts_with('#') => ent[1..].parse::<u32>().ok().and_then(char::from_u32),
-                _ => None,
-            };
-            if let Some(ch) = decoded {
-                out.push(ch);
-                i += semi_rel + 2;
-                continue;
             }
         }
         let ch = s[i..].chars().next().unwrap();
@@ -397,8 +407,9 @@ pub async fn update_workspace_sso_config(
     actor_id: Uuid,
     req: &UpdateWorkspaceSsoConfigRequest,
 ) -> ApiResult<WorkspaceSsoConfigDto> {
+    // Security (F-cf06f5260c): Only workspace owners may mutate SSO IdP trust configuration.
     let role = db::workspace_role(&st.db, workspace_id, actor_id).await?;
-    if !matches!(role.as_deref(), Some("owner" | "admin")) {
+    if role.as_deref() != Some("owner") {
         return Err(ApiError::Forbidden);
     }
     let snap = st.runtime.load();
@@ -537,7 +548,8 @@ pub async fn update_workspace_sso_config(
     }
 
     let existing_row = sqlx::query(
-        "SELECT oidc_client_secret_enc, verified_email_domains, domain_verification_token
+        "SELECT oidc_issuer, oidc_client_id, oidc_token_url,
+                oidc_client_secret_enc, verified_email_domains, domain_verification_token
          FROM workspace_sso_configs
          WHERE workspace_id = $1 FOR UPDATE",
     )
@@ -548,6 +560,16 @@ pub async fn update_workspace_sso_config(
     let existing_secret: Option<Vec<u8>> = existing_row
         .as_ref()
         .and_then(|r| r.get::<Option<Vec<u8>>, _>("oidc_client_secret_enc"));
+    // Security (F-5150005173): Never forward an existing stored OIDC client_secret to a newly
+    // changed token endpoint, issuer, or client_id without explicitly re-entering the secret.
+    let oidc_secret_binding_changed = existing_row.as_ref().is_some_and(|r| {
+        let prev_issuer: String = r.get("oidc_issuer");
+        let prev_client_id: String = r.get("oidc_client_id");
+        let prev_token_url: String = r.get("oidc_token_url");
+        prev_issuer.trim() != req.oidc_issuer.trim()
+            || prev_client_id.trim() != req.oidc_client_id.trim()
+            || prev_token_url.trim() != oidc_token_url.trim()
+    });
     let existing_verified: Vec<String> = existing_row
         .as_ref()
         .map(|r| r.get::<Vec<String>, _>("verified_email_domains"))
@@ -584,6 +606,89 @@ pub async fn update_workspace_sso_config(
         }
     }
 
+    // Prevent multi-workspace owner self-lockout: `enforce_sso` applies to owners, while
+    // `finalize_sso_login` blocks accounts that belong to other active workspaces. Refuse to
+    // enable `enforce_sso` when any active workspace owner whose email domain is covered would
+    // be rejected by cross-workspace SSO protection.
+    if req.enabled && req.enforce_sso {
+        let active_owners: Vec<(Uuid, String)> = sqlx::query_as(
+            "SELECT u.id, lower(u.email)
+             FROM memberships m
+             JOIN users u ON u.id = m.user_id
+             WHERE m.workspace_id = $1
+               AND m.role = 'owner'
+               AND m.deactivated_at IS NULL
+               AND u.deactivated_at IS NULL",
+        )
+        .bind(workspace_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        for (owner_id, owner_email_lower) in active_owners {
+            let Some((_, owner_domain)) = owner_email_lower.split_once('@') else {
+                continue;
+            };
+            let covered = email_domains.iter().any(|d| d == owner_domain)
+                && (!require_dns_verification
+                    || verified_domains.iter().any(|v| v == owner_domain));
+            if !covered {
+                continue;
+            }
+            let owner_domain_verified = verified_domains.iter().any(|v| v == owner_domain);
+            let has_other_non_guest_ws: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                     SELECT 1 FROM memberships
+                     WHERE user_id = $1 AND workspace_id <> $2
+                       AND deactivated_at IS NULL AND role <> 'guest'
+                 )",
+            )
+            .bind(owner_id)
+            .bind(workspace_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            let has_other_pending_invite: bool = if !has_other_non_guest_ws {
+                sqlx::query_scalar(
+                    "SELECT EXISTS (
+                         SELECT 1
+                         FROM pending_invite_acceptances pia
+                         JOIN workspace_invites wi ON wi.id = pia.invite_id
+                         WHERE pia.user_id = $1
+                           AND wi.workspace_id <> $2
+                           AND wi.revoked_at IS NULL
+                           AND (wi.expires_at IS NULL OR wi.expires_at > now())
+                     )",
+                )
+                .bind(owner_id)
+                .bind(workspace_id)
+                .fetch_one(&mut *tx)
+                .await?
+            } else {
+                false
+            };
+            let has_other_guest_ws: bool =
+                if !has_other_non_guest_ws && !has_other_pending_invite && !owner_domain_verified {
+                    sqlx::query_scalar(
+                        "SELECT EXISTS (
+                             SELECT 1 FROM memberships
+                             WHERE user_id = $1 AND workspace_id <> $2
+                               AND deactivated_at IS NULL AND role = 'guest'
+                         )",
+                    )
+                    .bind(owner_id)
+                    .bind(workspace_id)
+                    .fetch_one(&mut *tx)
+                    .await?
+                } else {
+                    false
+                };
+            if has_other_non_guest_ws || has_other_pending_invite || has_other_guest_ws {
+                return Err(ApiError::conflict(
+                    "sso_enforce_owner_lockout",
+                    "无法开启强制 SSO：工作区所有者账号同时关联了其他活跃工作区，开启强制 SSO 后将同时拦截本地密码登录与跨工作区 SSO 登录导致账号自锁。请先退出或转移其他工作区，或保持关闭强制 SSO。",
+                ));
+            }
+        }
+    }
+
     let next_secret_enc = match req.oidc_client_secret.as_deref() {
         Some(raw) if !raw.trim().is_empty() => {
             let mut m = Map::new();
@@ -597,6 +702,7 @@ pub async fn update_workspace_sso_config(
                     .map_err(ApiError::Internal)?,
             )
         }
+        _ if oidc_secret_binding_changed => None,
         _ => existing_secret,
     };
 
@@ -675,6 +781,13 @@ pub async fn verify_workspace_sso_domains(
     workspace_id: Uuid,
     actor_id: Uuid,
 ) -> ApiResult<SsoDomainVerifyResponse> {
+    // Security (REG-sso-owner-lockout & F-cf06f5260c): Restrict DNS domain verification to
+    // workspace owners only (matching `update_workspace_sso_config`), so a non-owner admin
+    // cannot flip a domain to verified and activate `enforce_sso` against a multi-workspace owner.
+    let role = db::workspace_role(&st.db, workspace_id, actor_id).await?;
+    if role.as_deref() != Some("owner") {
+        return Err(ApiError::Forbidden);
+    }
     let cfg = get_workspace_sso_config(st, workspace_id, actor_id).await?;
     if !cfg.entitled_sso {
         return Err(ApiError::forbidden(
@@ -698,15 +811,116 @@ pub async fn verify_workspace_sso_domains(
             Ok(txts) => txts.iter().any(|t| t.trim() == expected),
             Err(_) => false,
         };
-        if matched || cfg.verified_email_domains.iter().any(|v| v == domain) {
-            if matched {
-                verified.push(domain.clone());
-            } else {
-                // Re-check failed; drop from verified if TXT record was removed
-                pending.push(domain.clone());
-            }
+        if matched {
+            verified.push(domain.clone());
         } else {
             pending.push(domain.clone());
+        }
+    }
+
+    let mut tx = st.db.begin().await?;
+    let actor_still_owner: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM memberships
+             WHERE workspace_id = $1 AND user_id = $2
+               AND role = 'owner' AND deactivated_at IS NULL
+         )",
+    )
+    .bind(workspace_id)
+    .bind(actor_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !actor_still_owner {
+        return Err(ApiError::Forbidden);
+    }
+    let locked_row = sqlx::query(
+        "SELECT enabled, enforce_sso, email_domains, domain_verification_token
+         FROM workspace_sso_configs
+         WHERE workspace_id = $1
+         FOR UPDATE",
+    )
+    .bind(workspace_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| {
+        ApiError::bad_request(
+            "sso_email_domains_required",
+            "请先保存需要验证的企业邮箱域名",
+        )
+    })?;
+    let cur_token: String = locked_row.get("domain_verification_token");
+    if cur_token.trim() != expected {
+        return Err(ApiError::conflict(
+            "sso_config_changed",
+            "SSO 域名校验令牌已发生并发变更，请重新验证",
+        ));
+    }
+    let cur_domains: Vec<String> = locked_row.get("email_domains");
+    let verified: Vec<String> = verified
+        .into_iter()
+        .filter(|d| cur_domains.iter().any(|cd| cd == d))
+        .collect();
+    let pending: Vec<String> = cur_domains
+        .iter()
+        .filter(|d| !verified.iter().any(|v| v == *d))
+        .cloned()
+        .collect();
+    let enabled: bool = locked_row.get("enabled");
+    let enforce_sso: bool = locked_row.get("enforce_sso");
+    if enabled && enforce_sso && !verified.is_empty() {
+        let owner_rows: Vec<(Uuid, String)> = sqlx::query_as(
+            "SELECT m.user_id, lower(u.email)
+             FROM memberships m
+             JOIN users u ON u.id = m.user_id
+             WHERE m.workspace_id = $1 AND m.role = 'owner' AND m.deactivated_at IS NULL
+             ORDER BY m.user_id ASC",
+        )
+        .bind(workspace_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        for (owner_id, owner_email) in owner_rows {
+            let Some((_, owner_domain)) = owner_email.split_once('@') else {
+                continue;
+            };
+            if !verified.iter().any(|v| v == owner_domain) {
+                continue;
+            }
+            let has_other_non_guest_ws: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                     SELECT 1 FROM memberships
+                     WHERE user_id = $1 AND workspace_id <> $2
+                       AND deactivated_at IS NULL AND role <> 'guest'
+                 )",
+            )
+            .bind(owner_id)
+            .bind(workspace_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            let has_other_pending_invite: bool = if !has_other_non_guest_ws {
+                sqlx::query_scalar(
+                    "SELECT EXISTS (
+                         SELECT 1
+                         FROM pending_invite_acceptances pia
+                         JOIN workspace_invites wi ON wi.id = pia.invite_id
+                         WHERE pia.user_id = $1
+                           AND wi.workspace_id <> $2
+                           AND wi.revoked_at IS NULL
+                           AND (wi.expires_at IS NULL OR wi.expires_at > now())
+                     )",
+                )
+                .bind(owner_id)
+                .bind(workspace_id)
+                .fetch_one(&mut *tx)
+                .await?
+            } else {
+                false
+            };
+            if has_other_non_guest_ws || has_other_pending_invite {
+                return Err(ApiError::conflict(
+                    "sso_enforce_owner_lockout",
+                    "无法完成域名验证：当前已开启强制 SSO 且工作区所有者账号仍关联其他活跃工作区，验证通过将立即导致账号自锁。请先关闭强制 SSO 或退出其他工作区。",
+                ));
+            }
         }
     }
 
@@ -717,8 +931,9 @@ pub async fn verify_workspace_sso_domains(
     )
     .bind(workspace_id)
     .bind(&verified)
-    .execute(&st.db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
 
     Ok(SsoDomainVerifyResponse {
         verified_email_domains: verified,
@@ -2117,13 +2332,43 @@ async fn finalize_sso_login(
             .bind(uid)
             .fetch_optional(&mut *tx)
             .await?;
-            // Security (P1-4): Only skip cross-workspace takeover checks for existing active
-            // members when the domain is DNS-verified; otherwise verify no other active workspace
-            // exists (single-workspace self-hosted has none, while multi-workspace unverified
-            // tenants cannot invite another tenant's owner and hijack their global account).
-            let already_active_here = matches!(mem.as_ref(), Some((r, None)) if r != "guest");
-            if !(already_active_here && domain_is_dns_verified) {
-                // Security (P0): Prevent cross-tenant account takeover via self-configured IdP.
+            // Security (F-cf06f5260c): Always enforce cross-workspace membership checks even
+            // for DNS-verified domains, and never allow a non-owner-configured IdP to mint
+            // sessions for a workspace owner.
+            if matches!(mem.as_ref(), Some((r, None)) if r == "owner") {
+                let cfg_updated_by: Option<Uuid> = sqlx::query_scalar(
+                    "SELECT updated_by FROM workspace_sso_configs WHERE workspace_id = $1",
+                )
+                .bind(workspace_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .flatten();
+                let Some(updater_id) = cfg_updated_by else {
+                    return Err(ApiError::forbidden(
+                        "sso_owner_config_required",
+                        "工作区所有者账号仅允许通过由所有者本人配置的 SSO IdP 登录",
+                    ));
+                };
+                let updater_is_owner: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (
+                         SELECT 1 FROM memberships
+                         WHERE workspace_id = $1 AND user_id = $2
+                           AND role = 'owner' AND deactivated_at IS NULL
+                     )",
+                )
+                .bind(workspace_id)
+                .bind(updater_id)
+                .fetch_one(&mut *tx)
+                .await?;
+                if !updater_is_owner {
+                    return Err(ApiError::forbidden(
+                        "sso_owner_config_required",
+                        "工作区所有者账号仅允许通过由所有者本人配置的 SSO IdP 登录",
+                    ));
+                }
+            }
+            {
+                // Security (P0 & F-cf06f5260c): Prevent cross-tenant account takeover via self-configured IdP.
                 // 1. Refuse if the email belongs to ANY other active non-guest workspace.
                 let has_other_active_non_guest_ws: bool = sqlx::query_scalar(
                     "SELECT EXISTS (
@@ -2195,6 +2440,23 @@ async fn finalize_sso_login(
                 }
                 Some(_) => {}
                 None => {
+                    // Security (X-9f83aea9f7): Block SSO auto-provisioning when a removal
+                    // tombstone exists; explicit re-adds go through `add_workspace_member`.
+                    let removed_at: Option<DateTime<Utc>> = sqlx::query_scalar(
+                        "SELECT removed_at FROM workspace_member_removals
+                         WHERE workspace_id = $1 AND user_id = $2
+                         FOR UPDATE",
+                    )
+                    .bind(workspace_id)
+                    .bind(uid)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    if removed_at.is_some() {
+                        return Err(ApiError::forbidden(
+                            "member_removed",
+                            "该成员已被移出此工作区，无法通过企业 SSO 自动重新加入，请联系管理员重新添加",
+                        ));
+                    }
                     crate::billing::ensure_workspace_writable_in_tx(&mut tx, workspace_id).await?;
                     let mut effective_plans = snap.plans.clone();
                     effective_plans.self_hosted_unrestricted =
@@ -2399,9 +2661,7 @@ pub async fn requires_dns_domain_verification_in_tx(
     {
         return Ok(false);
     }
-    let deployed = crate::config::is_deployed_env(
-        &std::env::var("APP_ENV").unwrap_or_else(|_| "development".into()),
-    );
+    let deployed = crate::config::is_deployed_env_from_process_env();
     Ok(deployed || billing_enabled)
 }
 
@@ -2478,7 +2738,17 @@ pub async fn ensure_user_not_sso_enforced_in_tx(
          JOIN workspace_sso_configs c ON c.workspace_id = m.workspace_id
          WHERE m.user_id = $1
            AND m.deactivated_at IS NULL
-           AND m.role IN ('admin', 'member')
+           AND m.role <> 'guest'
+           AND (
+               m.role <> 'owner'
+               OR EXISTS (
+                   SELECT 1 FROM memberships mo
+                   WHERE mo.workspace_id = c.workspace_id
+                     AND mo.user_id = c.updated_by
+                     AND mo.role = 'owner'
+                     AND mo.deactivated_at IS NULL
+               )
+           )
            AND w.suspended_at IS NULL
            AND c.enabled = TRUE
            AND c.enforce_sso = TRUE
@@ -2491,7 +2761,17 @@ pub async fn ensure_user_not_sso_enforced_in_tx(
          JOIN workspace_sso_configs c ON c.workspace_id = m.workspace_id
          WHERE m.user_id = $1
            AND m.deactivated_at IS NULL
-           AND m.role IN ('admin', 'member')
+           AND m.role <> 'guest'
+           AND (
+               m.role <> 'owner'
+               OR EXISTS (
+                   SELECT 1 FROM memberships mo
+                   WHERE mo.workspace_id = c.workspace_id
+                     AND mo.user_id = c.updated_by
+                     AND mo.role = 'owner'
+                     AND mo.deactivated_at IS NULL
+               )
+           )
            AND w.suspended_at IS NULL
            AND c.enabled = TRUE
            AND c.enforce_sso = TRUE
@@ -2507,6 +2787,64 @@ pub async fn ensure_user_not_sso_enforced_in_tx(
             return Err(ApiError::forbidden(
                 "sso_enforced",
                 "您的企业工作区已开启强制企业单点登录（SSO），请使用企业 SSO 登录",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Rejects forcibly adding an `enforce_sso`-bound user (including a workspace Owner) into a
+/// DIFFERENT workspace, preventing an external workspace admin from breaking the victim's
+/// single-workspace SSO login invariant (`sso_cross_workspace_account_blocked`).
+pub async fn ensure_user_not_sso_enforced_outside_workspace_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user_id: Uuid,
+    email_lower: &str,
+    target_workspace_id: Uuid,
+) -> ApiResult<()> {
+    let Some((_, domain)) = email_lower.trim().split_once('@') else {
+        return Ok(());
+    };
+    let require_verified = requires_dns_domain_verification_in_tx(tx).await?;
+    let sql = if require_verified {
+        "SELECT m.workspace_id
+         FROM memberships m
+         JOIN workspaces w ON w.id = m.workspace_id
+         JOIN workspace_sso_configs c ON c.workspace_id = m.workspace_id
+         WHERE m.user_id = $1
+           AND m.workspace_id <> $3
+           AND m.deactivated_at IS NULL
+           AND m.role <> 'guest'
+           AND w.suspended_at IS NULL
+           AND c.enabled = TRUE
+           AND c.enforce_sso = TRUE
+           AND $2 = ANY(c.email_domains)
+           AND $2 = ANY(c.verified_email_domains)"
+    } else {
+        "SELECT m.workspace_id
+         FROM memberships m
+         JOIN workspaces w ON w.id = m.workspace_id
+         JOIN workspace_sso_configs c ON c.workspace_id = m.workspace_id
+         WHERE m.user_id = $1
+           AND m.workspace_id <> $3
+           AND m.deactivated_at IS NULL
+           AND m.role <> 'guest'
+           AND w.suspended_at IS NULL
+           AND c.enabled = TRUE
+           AND c.enforce_sso = TRUE
+           AND $2 = ANY(c.email_domains)"
+    };
+    let enforced_ws_ids: Vec<Uuid> = sqlx::query_scalar(sql)
+        .bind(user_id)
+        .bind(domain)
+        .bind(target_workspace_id)
+        .fetch_all(&mut **tx)
+        .await?;
+    for ws_id in enforced_ws_ids {
+        if workspace_has_live_sso_scim_in_tx(tx, ws_id).await? {
+            return Err(ApiError::forbidden(
+                "sso_enforced",
+                "目标用户已受其他企业工作区的强制 SSO 策略约束，禁止跨工作区强制加入",
             ));
         }
     }
@@ -2532,7 +2870,17 @@ pub async fn workspace_enforcing_sso_for_user(
          JOIN workspace_sso_configs c ON c.workspace_id = m.workspace_id
          WHERE m.user_id = $1
            AND m.deactivated_at IS NULL
-           AND m.role IN ('admin', 'member')
+           AND m.role <> 'guest'
+           AND (
+               m.role <> 'owner'
+               OR EXISTS (
+                   SELECT 1 FROM memberships mo
+                   WHERE mo.workspace_id = c.workspace_id
+                     AND mo.user_id = c.updated_by
+                     AND mo.role = 'owner'
+                     AND mo.deactivated_at IS NULL
+               )
+           )
            AND w.suspended_at IS NULL
            AND c.enabled = TRUE
            AND c.enforce_sso = TRUE
@@ -2545,7 +2893,17 @@ pub async fn workspace_enforcing_sso_for_user(
          JOIN workspace_sso_configs c ON c.workspace_id = m.workspace_id
          WHERE m.user_id = $1
            AND m.deactivated_at IS NULL
-           AND m.role IN ('admin', 'member')
+           AND m.role <> 'guest'
+           AND (
+               m.role <> 'owner'
+               OR EXISTS (
+                   SELECT 1 FROM memberships mo
+                   WHERE mo.workspace_id = c.workspace_id
+                     AND mo.user_id = c.updated_by
+                     AND mo.role = 'owner'
+                     AND mo.deactivated_at IS NULL
+               )
+           )
            AND w.suspended_at IS NULL
            AND c.enabled = TRUE
            AND c.enforce_sso = TRUE
@@ -2588,12 +2946,22 @@ pub async fn is_local_password_blocked_for_user_in_tx(
          JOIN workspace_sso_configs c ON c.workspace_id = m.workspace_id
          WHERE m.user_id = $1
            AND m.deactivated_at IS NULL
-           AND m.role IN ('admin', 'member')
+           AND m.role <> 'guest'
+           AND (
+               m.role <> 'owner'
+               OR EXISTS (
+                   SELECT 1 FROM memberships mo
+                   WHERE mo.workspace_id = c.workspace_id
+                     AND mo.user_id = c.updated_by
+                     AND mo.role = 'owner'
+                     AND mo.deactivated_at IS NULL
+               )
+           )
            AND w.suspended_at IS NULL
            AND c.enabled = TRUE
            AND $2 = ANY(c.email_domains)
            AND $2 = ANY(c.verified_email_domains)
-           AND (c.enforce_sso = TRUE OR $3 = '!oauth')"
+           AND (c.enforce_sso = TRUE OR $3 IN ('!oauth', '!recovery'))"
     } else {
         "SELECT m.workspace_id
          FROM memberships m
@@ -2601,11 +2969,21 @@ pub async fn is_local_password_blocked_for_user_in_tx(
          JOIN workspace_sso_configs c ON c.workspace_id = m.workspace_id
          WHERE m.user_id = $1
            AND m.deactivated_at IS NULL
-           AND m.role IN ('admin', 'member')
+           AND m.role <> 'guest'
+           AND (
+               m.role <> 'owner'
+               OR EXISTS (
+                   SELECT 1 FROM memberships mo
+                   WHERE mo.workspace_id = c.workspace_id
+                     AND mo.user_id = c.updated_by
+                     AND mo.role = 'owner'
+                     AND mo.deactivated_at IS NULL
+               )
+           )
            AND w.suspended_at IS NULL
            AND c.enabled = TRUE
            AND $2 = ANY(c.email_domains)
-           AND (c.enforce_sso = TRUE OR $3 = '!oauth')"
+           AND (c.enforce_sso = TRUE OR $3 IN ('!oauth', '!recovery'))"
     };
     let ws_ids: Vec<Uuid> = sqlx::query_scalar(sql)
         .bind(user_id)
@@ -2853,6 +3231,19 @@ impl XmlElem {
 }
 
 fn parse_xml_strict(xml: &str) -> Result<XmlElem, ApiError> {
+    // Security (F-f3efd60adf): Bound XML size and entity density before normalization or DOM parsing.
+    if xml.len() > MAX_SAML_XML_BYTES {
+        return Err(ApiError::bad_request(
+            "saml_response_invalid",
+            "SAML XML 体积超出安全限制",
+        ));
+    }
+    if xml.as_bytes().iter().filter(|&&b| b == b'&').count() > MAX_SAML_XML_AMPERSANDS {
+        return Err(ApiError::bad_request(
+            "saml_xml_invalid",
+            "SAML XML 包含过多实体字符",
+        ));
+    }
     // XML 1.0 §2.11 end-of-line normalization: normalize raw CRLF and CR to LF before parsing
     // while leaving character references (`&#13;` / `&#xD;`) untouched for ADFS/.NET compatibility.
     let normalized_xml = xml.replace("\r\n", "\n").replace('\r', "\n");
@@ -2869,10 +3260,19 @@ fn parse_xml_strict(xml: &str) -> Result<XmlElem, ApiError> {
         ));
     }
 
+    const MAX_SAML_XML_ATTRS_PER_ELEM: usize = 64;
+    const MAX_SAML_XML_TOTAL_ATTRS: usize = 2048;
+    const MAX_SAML_XML_NS_DECLS: usize = 64;
+    const MAX_SAML_XML_NS_URI_BYTES: usize = 512;
+    const MAX_SAML_XML_NAME_BYTES: usize = 256;
+
     struct Parser<'a> {
         src: &'a [u8],
         pos: usize,
         depth: usize,
+        elem_count: usize,
+        total_attrs: usize,
+        total_ns_decls: usize,
     }
     impl<'a> Parser<'a> {
         fn peek(&self) -> Option<u8> {
@@ -2906,12 +3306,17 @@ fn parse_xml_strict(xml: &str) -> Result<XmlElem, ApiError> {
             Ok(())
         }
         fn find_str(&self, needle: &str) -> Result<usize, ApiError> {
-            let s = std::str::from_utf8(&self.src[self.pos..])
-                .map_err(|_| ApiError::bad_request("saml_xml_invalid", "XML 编码错误"))?;
-            let rel = s
-                .find(needle)
-                .ok_or_else(|| ApiError::bad_request("saml_xml_invalid", "XML 标签未闭合"))?;
-            Ok(self.pos + rel)
+            // Security (F-f3efd60adf): `self.src` is already validated UTF-8 and `needle` is ASCII;
+            // scan only up to the delimiter instead of re-validating the entire remaining suffix.
+            let nb = needle.as_bytes();
+            if nb.is_empty() {
+                return Ok(self.pos);
+            }
+            self.src[self.pos..]
+                .windows(nb.len())
+                .position(|w| w == nb)
+                .map(|rel| self.pos + rel)
+                .ok_or_else(|| ApiError::bad_request("saml_xml_invalid", "XML 标签未闭合"))
         }
         fn read_name(&mut self) -> Result<String, ApiError> {
             let start = self.pos;
@@ -2928,18 +3333,25 @@ fn parse_xml_strict(xml: &str) -> Result<XmlElem, ApiError> {
                     "XML 缺少有效名称",
                 ));
             }
+            if self.pos - start > MAX_SAML_XML_NAME_BYTES {
+                return Err(ApiError::bad_request(
+                    "saml_xml_invalid",
+                    "XML 名称长度超限",
+                ));
+            }
             String::from_utf8(self.src[start..self.pos].to_vec())
                 .map_err(|_| ApiError::bad_request("saml_xml_invalid", "XML 名称非法"))
         }
         fn parse_elem(
             &mut self,
-            inherited_ns: &BTreeMap<String, String>,
+            scope_ns: &mut BTreeMap<String, String>,
         ) -> Result<XmlElem, ApiError> {
             self.depth += 1;
-            if self.depth > 64 {
+            self.elem_count += 1;
+            if self.depth > 64 || self.elem_count > MAX_SAML_XML_ELEMENTS {
                 return Err(ApiError::bad_request(
                     "saml_xml_invalid",
-                    "XML 嵌套深度超限",
+                    "XML 嵌套深度或元素数量超限",
                 ));
             }
             if self.peek() != Some(b'<') {
@@ -2966,6 +3378,14 @@ fn parse_xml_strict(xml: &str) -> Result<XmlElem, ApiError> {
                 if self.peek() == Some(b'>') {
                     self.pos += 1;
                     break;
+                }
+                if attrs.len() >= MAX_SAML_XML_ATTRS_PER_ELEM
+                    || self.total_attrs >= MAX_SAML_XML_TOTAL_ATTRS
+                {
+                    return Err(ApiError::bad_request(
+                        "saml_xml_invalid",
+                        "XML 属性数量超限",
+                    ));
                 }
                 let attr_name = self.read_name()?;
                 if !seen_raw_attrs.insert(attr_name.clone()) {
@@ -3008,18 +3428,17 @@ fn parse_xml_strict(xml: &str) -> Result<XmlElem, ApiError> {
                 let raw_val = std::str::from_utf8(&self.src[val_start..self.pos])
                     .map_err(|_| ApiError::bad_request("saml_xml_invalid", "XML 属性编码非法"))?;
                 self.pos += 1;
+                self.total_attrs += 1;
                 attrs.push((attr_name, xml_unescape(raw_val)));
             }
 
             // Enforce XML Namespaces 1.0 uniqueness on expanded `(namespace_uri, local_name)`
-            // so duplicate attributes via aliased prefixes cannot diverge between C14N and lookup.
-            let mut scope_ns = inherited_ns.clone();
-            scope_ns
-                .entry("xml".to_string())
-                .or_insert_with(|| "http://www.w3.org/XML/1998/namespace".to_string());
+            // using in-place scoped mutation + undo log (zero `BTreeMap` cloning per element)
+            // and a strict total `xmlns` declaration cap to prevent quadratic memory/CPU DoS.
+            let mut ns_undo: Vec<(String, Option<String>)> = Vec::new();
             for (k, v) in &attrs {
-                if k == "xmlns" {
-                    scope_ns.insert(String::new(), v.clone());
+                let ns_key = if k == "xmlns" {
+                    Some(String::new())
                 } else if let Some(pfx) = k.strip_prefix("xmlns:") {
                     if pfx.is_empty() || pfx.contains(':') {
                         return Err(ApiError::bad_request(
@@ -3027,30 +3446,51 @@ fn parse_xml_strict(xml: &str) -> Result<XmlElem, ApiError> {
                             "XML 命名空间前缀非法",
                         ));
                     }
-                    scope_ns.insert(pfx.to_string(), v.clone());
+                    Some(pfx.to_string())
+                } else {
+                    None
+                };
+                if let Some(key) = ns_key {
+                    if v.len() > MAX_SAML_XML_NS_URI_BYTES {
+                        return Err(ApiError::bad_request(
+                            "saml_xml_invalid",
+                            "XML 命名空间 URI 长度超限",
+                        ));
+                    }
+                    self.total_ns_decls += 1;
+                    if self.total_ns_decls > MAX_SAML_XML_NS_DECLS {
+                        return Err(ApiError::bad_request(
+                            "saml_xml_invalid",
+                            "XML 命名空间声明数量超限",
+                        ));
+                    }
+                    let prev = scope_ns.insert(key.clone(), v.clone());
+                    ns_undo.push((key, prev));
                 }
             }
-            let mut seen_expanded: HashSet<(String, String)> = HashSet::new();
-            for (k, _) in &attrs {
-                if k == "xmlns" || k.starts_with("xmlns:") {
-                    continue;
-                }
-                let key = if let Some((pfx, loc)) = k.split_once(':') {
-                    let uri = scope_ns.get(pfx).ok_or_else(|| {
-                        ApiError::bad_request(
+            {
+                let mut seen_expanded: HashSet<(&str, &str)> = HashSet::new();
+                for (k, _) in &attrs {
+                    if k == "xmlns" || k.starts_with("xmlns:") {
+                        continue;
+                    }
+                    let key = if let Some((pfx, loc)) = k.split_once(':') {
+                        let uri = scope_ns.get(pfx).ok_or_else(|| {
+                            ApiError::bad_request(
+                                "saml_xml_invalid",
+                                "XML 属性引用了未声明的命名空间前缀",
+                            )
+                        })?;
+                        (uri.as_str(), loc)
+                    } else {
+                        ("", k.as_str())
+                    };
+                    if !seen_expanded.insert(key) {
+                        return Err(ApiError::bad_request(
                             "saml_xml_invalid",
-                            "XML 属性引用了未声明的命名空间前缀",
-                        )
-                    })?;
-                    (uri.clone(), loc.to_string())
-                } else {
-                    (String::new(), k.clone())
-                };
-                if !seen_expanded.insert(key) {
-                    return Err(ApiError::bad_request(
-                        "saml_xml_invalid",
-                        "XML 元素包含命名空间展开后冲突的重复属性",
-                    ));
+                            "XML 元素包含命名空间展开后冲突的重复属性",
+                        ));
+                    }
                 }
             }
 
@@ -3083,7 +3523,7 @@ fn parse_xml_strict(xml: &str) -> Result<XmlElem, ApiError> {
                         children.push(XmlNode::Text(txt.to_string()));
                         self.pos = end + 3;
                     } else if self.peek() == Some(b'<') {
-                        children.push(XmlNode::Elem(self.parse_elem(&scope_ns)?));
+                        children.push(XmlNode::Elem(self.parse_elem(scope_ns)?));
                     } else {
                         let start = self.pos;
                         while let Some(b) = self.peek() {
@@ -3100,6 +3540,13 @@ fn parse_xml_strict(xml: &str) -> Result<XmlElem, ApiError> {
                     }
                 }
             }
+            for (k, prev) in ns_undo.into_iter().rev() {
+                if let Some(old) = prev {
+                    scope_ns.insert(k, old);
+                } else {
+                    scope_ns.remove(&k);
+                }
+            }
             self.depth -= 1;
             Ok(XmlElem {
                 qname,
@@ -3114,9 +3561,17 @@ fn parse_xml_strict(xml: &str) -> Result<XmlElem, ApiError> {
         src: xml.as_bytes(),
         pos: 0,
         depth: 0,
+        elem_count: 0,
+        total_attrs: 0,
+        total_ns_decls: 0,
     };
     p.skip_prolog_and_comments()?;
-    let root = p.parse_elem(&BTreeMap::new())?;
+    let mut scope_ns: BTreeMap<String, String> = BTreeMap::new();
+    scope_ns.insert(
+        "xml".to_string(),
+        "http://www.w3.org/XML/1998/namespace".to_string(),
+    );
+    let root = p.parse_elem(&mut scope_ns)?;
     p.skip_prolog_and_comments()?;
     if p.pos != p.src.len() {
         return Err(ApiError::bad_request(
@@ -3127,12 +3582,83 @@ fn parse_xml_strict(xml: &str) -> Result<XmlElem, ApiError> {
     Ok(root)
 }
 
+const MAX_SAML_C14N_OUTPUT_BYTES: usize = 512 * 1024;
+const MAX_SAML_INCLUSIVE_PREFIXES: usize = 64;
+const MAX_SAML_INCLUSIVE_PREFIX_BYTES: usize = 256;
+const MAX_SAML_INCLUSIVE_PREFIX_LIST_BYTES: usize = 4096;
+const MAX_SAML_SIGNED_INFO_ELEMENTS: usize = 128;
+
+fn count_xml_elements(elem: &XmlElem, cap: usize) -> usize {
+    let mut total = 1usize;
+    for child in &elem.children {
+        if let XmlNode::Elem(e) = child {
+            total += count_xml_elements(e, cap.saturating_sub(total));
+            if total > cap {
+                return total;
+            }
+        }
+    }
+    total
+}
+
+fn c14n_push_str(out: &mut String, s: &str) -> ApiResult<()> {
+    if out.len().saturating_add(s.len()) > MAX_SAML_C14N_OUTPUT_BYTES {
+        return Err(ApiError::bad_request(
+            "saml_xml_invalid",
+            "SAML XML 规范化输出超过安全上限",
+        ));
+    }
+    out.push_str(s);
+    Ok(())
+}
+
+fn c14n_push_char(out: &mut String, c: char) -> ApiResult<()> {
+    if out.len().saturating_add(c.len_utf8()) > MAX_SAML_C14N_OUTPUT_BYTES {
+        return Err(ApiError::bad_request(
+            "saml_xml_invalid",
+            "SAML XML 规范化输出超过安全上限",
+        ));
+    }
+    out.push(c);
+    Ok(())
+}
+
+fn c14n_push_escaped_attr(out: &mut String, s: &str) -> ApiResult<()> {
+    for c in s.chars() {
+        match c {
+            '&' => c14n_push_str(out, "&amp;")?,
+            '<' => c14n_push_str(out, "&lt;")?,
+            '"' => c14n_push_str(out, "&quot;")?,
+            '\t' => c14n_push_str(out, "&#x9;")?,
+            '\n' => c14n_push_str(out, "&#xA;")?,
+            '\r' => c14n_push_str(out, "&#xD;")?,
+            _ => c14n_push_char(out, c)?,
+        }
+    }
+    Ok(())
+}
+
+fn c14n_push_escaped_text(out: &mut String, s: &str) -> ApiResult<()> {
+    for c in s.chars() {
+        match c {
+            '&' => c14n_push_str(out, "&amp;")?,
+            '<' => c14n_push_str(out, "&lt;")?,
+            '>' => c14n_push_str(out, "&gt;")?,
+            '\r' => c14n_push_str(out, "&#xD;")?,
+            _ => c14n_push_char(out, c)?,
+        }
+    }
+    Ok(())
+}
+
 /// Exclusive XML Canonicalization (W3C exc-c14n) serializer for XMLDSIG DigestValue and SignedInfo.
+/// Strictly bounds serialized output to `MAX_SAML_C14N_OUTPUT_BYTES` to prevent pre-auth
+/// namespace/entity amplification DoS (F-f3efd60adf).
 fn canonicalize_xml_element(
     elem: &XmlElem,
     inherited_ns: &BTreeMap<String, String>,
     rendered_ns: &BTreeMap<String, String>,
-) -> String {
+) -> ApiResult<String> {
     canonicalize_xml_element_with_inclusive(elem, inherited_ns, rendered_ns, &HashSet::new())
 }
 
@@ -3141,139 +3667,147 @@ fn canonicalize_xml_element_with_inclusive(
     inherited_ns: &BTreeMap<String, String>,
     rendered_ns: &BTreeMap<String, String>,
     inclusive_prefixes: &HashSet<String>,
-) -> String {
-    let mut scope_ns = inherited_ns.clone();
-    for (k, v) in &elem.attrs {
-        if k == "xmlns" {
-            scope_ns.insert(String::new(), v.clone());
-        } else if let Some(pfx) = k.strip_prefix("xmlns:") {
-            scope_ns.insert(pfx.to_string(), v.clone());
-        }
-    }
-
-    // Determine visibly utilized namespace prefixes on this element + exc-c14n InclusiveNamespaces
-    let mut used_prefixes: HashSet<String> = HashSet::new();
-    let elem_prefix = elem
-        .qname
-        .split_once(':')
-        .map_or_else(String::new, |(p, _)| p.to_string());
-    used_prefixes.insert(elem_prefix);
-    for ipfx in inclusive_prefixes {
-        let key = if ipfx == "#default" {
-            String::new()
-        } else {
-            ipfx.clone()
-        };
-        if scope_ns.contains_key(&key) {
-            used_prefixes.insert(key);
-        }
-    }
-
-    // W3C C14N §2.2 attribute ordering:
-    // 1) Unprefixed attributes sorted lexicographically by local name.
-    // 2) Prefixed attributes sorted lexicographically by `(namespace_uri, local_name)`.
-    let mut unprefixed_attrs: BTreeMap<String, String> = BTreeMap::new();
-    let mut prefixed_attrs: BTreeMap<(String, String), (String, String)> = BTreeMap::new();
-    for (k, v) in &elem.attrs {
-        if k == "xmlns" || k.starts_with("xmlns:") {
-            continue;
-        }
-        if let Some((apfx, alocal)) = k.split_once(':') {
-            used_prefixes.insert(apfx.to_string());
-            let ns_uri = scope_ns.get(apfx).cloned().unwrap_or_default();
-            prefixed_attrs.insert((ns_uri, alocal.to_string()), (k.clone(), v.clone()));
-        } else {
-            unprefixed_attrs.insert(k.clone(), v.clone());
-        }
-    }
-
-    let mut next_rendered = rendered_ns.clone();
-    let mut ns_to_emit: BTreeMap<String, String> = BTreeMap::new();
-    for pfx in used_prefixes {
-        if let Some(uri) = scope_ns.get(&pfx)
-            && rendered_ns.get(&pfx) != Some(uri)
-        {
-            ns_to_emit.insert(pfx.clone(), uri.clone());
-            next_rendered.insert(pfx, uri.clone());
-        }
-    }
-
-    let mut out = String::new();
-    out.push('<');
-    out.push_str(&elem.qname);
-    for (pfx, uri) in ns_to_emit {
-        if pfx.is_empty() {
-            out.push_str(" xmlns=\"");
-        } else {
-            out.push_str(" xmlns:");
-            out.push_str(&pfx);
-            out.push_str("=\"");
-        }
-        out.push_str(&c14n_escape_attr(&uri));
-        out.push('"');
-    }
-    for (k, v) in unprefixed_attrs {
-        out.push(' ');
-        out.push_str(&k);
-        out.push_str("=\"");
-        out.push_str(&c14n_escape_attr(&v));
-        out.push('"');
-    }
-    for (_, (k, v)) in prefixed_attrs {
-        out.push(' ');
-        out.push_str(&k);
-        out.push_str("=\"");
-        out.push_str(&c14n_escape_attr(&v));
-        out.push('"');
-    }
-    out.push('>');
-    for child in &elem.children {
-        match child {
-            XmlNode::Text(t) => out.push_str(&c14n_escape_text(t)),
-            XmlNode::Elem(e) => {
-                out.push_str(&canonicalize_xml_element_with_inclusive(
-                    e,
-                    &scope_ns,
-                    &next_rendered,
-                    inclusive_prefixes,
-                ));
+) -> ApiResult<String> {
+    fn write_elem(
+        elem: &XmlElem,
+        scope_ns: &mut BTreeMap<String, String>,
+        rendered_ns: &mut BTreeMap<String, String>,
+        inclusive_prefixes: &HashSet<String>,
+        out: &mut String,
+    ) -> ApiResult<()> {
+        let mut scope_undo: Vec<(String, Option<String>)> = Vec::new();
+        for (k, v) in &elem.attrs {
+            let key = if k == "xmlns" {
+                Some(String::new())
+            } else {
+                k.strip_prefix("xmlns:").map(str::to_string)
+            };
+            if let Some(key) = key {
+                let prev = scope_ns.insert(key.clone(), v.clone());
+                scope_undo.push((key, prev));
             }
         }
-    }
-    out.push_str("</");
-    out.push_str(&elem.qname);
-    out.push('>');
-    out
-}
 
-fn c14n_escape_attr(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '"' => out.push_str("&quot;"),
-            '\t' => out.push_str("&#x9;"),
-            '\n' => out.push_str("&#xA;"),
-            '\r' => out.push_str("&#xD;"),
-            _ => out.push(c),
+        // Determine visibly utilized namespace prefixes on this element + exc-c14n InclusiveNamespaces
+        // without allocating/cloning prefix strings on non-matching lookups (F-f3efd60adf).
+        let mut used_prefixes: HashSet<&str> = HashSet::new();
+        let elem_prefix = elem.qname.split_once(':').map_or("", |(p, _)| p);
+        used_prefixes.insert(elem_prefix);
+        for ipfx in inclusive_prefixes {
+            let key = if ipfx == "#default" {
+                ""
+            } else {
+                ipfx.as_str()
+            };
+            if scope_ns.contains_key(key) {
+                used_prefixes.insert(key);
+            }
         }
-    }
-    out
-}
 
-fn c14n_escape_text(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '\r' => out.push_str("&#xD;"),
-            _ => out.push(c),
+        // W3C C14N §2.2 attribute ordering:
+        // 1) Unprefixed attributes sorted lexicographically by local name.
+        // 2) Prefixed attributes sorted lexicographically by `(namespace_uri, local_name)`.
+        let mut unprefixed_attrs: BTreeMap<&str, &str> = BTreeMap::new();
+        let sorted_prefixed_attrs: Vec<(&str, &str)> = {
+            let mut prefixed_attrs: BTreeMap<(&str, &str), (&str, &str)> = BTreeMap::new();
+            for (k, v) in &elem.attrs {
+                if k == "xmlns" || k.starts_with("xmlns:") {
+                    continue;
+                }
+                if let Some((apfx, alocal)) = k.split_once(':') {
+                    used_prefixes.insert(apfx);
+                    let ns_uri = scope_ns.get(apfx).map_or("", String::as_str);
+                    prefixed_attrs.insert((ns_uri, alocal), (k.as_str(), v.as_str()));
+                } else {
+                    unprefixed_attrs.insert(k.as_str(), v.as_str());
+                }
+            }
+            prefixed_attrs.into_values().collect()
+        };
+
+        let mut ns_to_emit: BTreeMap<String, String> = BTreeMap::new();
+        for pfx in used_prefixes {
+            if let Some(uri) = scope_ns.get(pfx)
+                && rendered_ns.get(pfx) != Some(uri)
+            {
+                ns_to_emit.insert(pfx.to_string(), uri.clone());
+            }
         }
+        let mut rendered_undo: Vec<(String, Option<String>)> = Vec::with_capacity(ns_to_emit.len());
+
+        let write_result: ApiResult<()> = (|| {
+            c14n_push_char(out, '<')?;
+            c14n_push_str(out, &elem.qname)?;
+            for (pfx, uri) in ns_to_emit {
+                if pfx.is_empty() {
+                    c14n_push_str(out, " xmlns=\"")?;
+                } else {
+                    c14n_push_str(out, " xmlns:")?;
+                    c14n_push_str(out, &pfx)?;
+                    c14n_push_str(out, "=\"")?;
+                }
+                c14n_push_escaped_attr(out, &uri)?;
+                c14n_push_char(out, '"')?;
+                let prev = rendered_ns.insert(pfx.clone(), uri);
+                rendered_undo.push((pfx, prev));
+            }
+            for (k, v) in unprefixed_attrs {
+                c14n_push_char(out, ' ')?;
+                c14n_push_str(out, k)?;
+                c14n_push_str(out, "=\"")?;
+                c14n_push_escaped_attr(out, v)?;
+                c14n_push_char(out, '"')?;
+            }
+            for (k, v) in sorted_prefixed_attrs {
+                c14n_push_char(out, ' ')?;
+                c14n_push_str(out, k)?;
+                c14n_push_str(out, "=\"")?;
+                c14n_push_escaped_attr(out, v)?;
+                c14n_push_char(out, '"')?;
+            }
+            c14n_push_char(out, '>')?;
+            for child in &elem.children {
+                match child {
+                    XmlNode::Text(t) => c14n_push_escaped_text(out, t)?,
+                    XmlNode::Elem(e) => {
+                        write_elem(e, scope_ns, rendered_ns, inclusive_prefixes, out)?;
+                    }
+                }
+            }
+            c14n_push_str(out, "</")?;
+            c14n_push_str(out, &elem.qname)?;
+            c14n_push_char(out, '>')?;
+            Ok(())
+        })();
+
+        for (k, prev) in rendered_undo.into_iter().rev() {
+            if let Some(old) = prev {
+                rendered_ns.insert(k, old);
+            } else {
+                rendered_ns.remove(&k);
+            }
+        }
+        for (k, prev) in scope_undo.into_iter().rev() {
+            if let Some(old) = prev {
+                scope_ns.insert(k, old);
+            } else {
+                scope_ns.remove(&k);
+            }
+        }
+        write_result
     }
-    out
+
+    let mut scope_ns = inherited_ns.clone();
+    let mut rendered_ns = rendered_ns.clone();
+    let mut out = String::new();
+    write_elem(
+        elem,
+        &mut scope_ns,
+        &mut rendered_ns,
+        inclusive_prefixes,
+        &mut out,
+    )?;
+    Ok(out)
 }
 
 fn merge_elem_ns(elem: &XmlElem, acc: &BTreeMap<String, String>) -> BTreeMap<String, String> {
@@ -3288,16 +3822,36 @@ fn merge_elem_ns(elem: &XmlElem, acc: &BTreeMap<String, String>) -> BTreeMap<Str
     next
 }
 
-fn extract_inclusive_prefixes(elem: &XmlElem) -> HashSet<String> {
-    elem.child_by_local("InclusiveNamespaces")
+fn extract_inclusive_prefixes(elem: &XmlElem) -> ApiResult<HashSet<String>> {
+    let Some(raw) = elem
+        .child_by_local("InclusiveNamespaces")
         .and_then(|e| e.attr("PrefixList"))
-        .map(|raw| {
-            raw.split_whitespace()
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
+    else {
+        return Ok(HashSet::new());
+    };
+    if raw.len() > MAX_SAML_INCLUSIVE_PREFIX_LIST_BYTES {
+        return Err(ApiError::bad_request(
+            "saml_xml_invalid",
+            "SAML InclusiveNamespaces PrefixList 长度超限",
+        ));
+    }
+    let mut out = HashSet::new();
+    for token in raw.split_whitespace().filter(|s| !s.is_empty()) {
+        if token.len() > MAX_SAML_INCLUSIVE_PREFIX_BYTES {
+            return Err(ApiError::bad_request(
+                "saml_xml_invalid",
+                "SAML InclusiveNamespaces 前缀长度超限",
+            ));
+        }
+        out.insert(token.to_string());
+        if out.len() > MAX_SAML_INCLUSIVE_PREFIXES {
+            return Err(ApiError::bad_request(
+                "saml_xml_invalid",
+                "SAML InclusiveNamespaces 前缀数量超限",
+            ));
+        }
+    }
+    Ok(out)
 }
 
 fn is_allowed_exc_c14n_alg(alg: &str) -> bool {
@@ -3360,39 +3914,39 @@ pub fn verify_saml_response_xml(
 
     // Strict Anti-XSW DOM binding: <Signature> MUST be a direct child of <Response> OR a direct
     // child of a direct-child <Assertion> of <Response> (never an arbitrary nested decoy).
+    // Resolve the first valid candidate directly in O(1) without cloning `root_ns` per decoy Assertion.
     let root_ns = merge_elem_ns(&root, &BTreeMap::new());
-    type SigCandidate<'a> = (
-        &'a XmlElem,
-        &'a XmlElem,
-        BTreeMap<String, String>,
-        BTreeMap<String, String>,
-    );
-    let mut sig_candidates: Vec<SigCandidate<'_>> = Vec::new();
-    if let Some(sig) = root.child_by_local("Signature") {
-        let sig_ns = merge_elem_ns(sig, &root_ns);
-        sig_candidates.push((&root, sig, BTreeMap::new(), sig_ns));
-    }
-    for child in &root.children {
-        if let XmlNode::Elem(a) = child
-            && a.local == "Assertion"
-            && let Some(sig) = a.child_by_local("Signature")
-        {
+    let (sig_parent, sig_elem, parent_inherited_ns, sig_inherited_ns) =
+        if let Some(sig) = root.child_by_local("Signature") {
+            let sig_ns = merge_elem_ns(sig, &root_ns);
+            (&root, sig, BTreeMap::new(), sig_ns)
+        } else if let Some((a, sig)) = root.children.iter().find_map(|child| match child {
+            XmlNode::Elem(a) if a.local == "Assertion" => {
+                a.child_by_local("Signature").map(|sig| (a, sig))
+            }
+            _ => None,
+        }) {
             let a_ns = merge_elem_ns(a, &root_ns);
             let sig_ns = merge_elem_ns(sig, &a_ns);
-            sig_candidates.push((a, sig, root_ns.clone(), sig_ns));
-        }
-    }
-    if sig_candidates.is_empty() {
-        return Err(ApiError::unauthorized(
-            "saml_signature_missing",
-            "SAMLResponse 缺少直接附着在 Response 或 Assertion 上的 XML Signature 签名",
-        ));
-    }
-    let (sig_parent, sig_elem, parent_inherited_ns, sig_inherited_ns) = sig_candidates[0].clone();
+            (a, sig, root_ns, sig_ns)
+        } else {
+            return Err(ApiError::unauthorized(
+                "saml_signature_missing",
+                "SAMLResponse 缺少直接附着在 Response 或 Assertion 上的 XML Signature 签名",
+            ));
+        };
 
     let signed_info = sig_elem.child_by_local("SignedInfo").ok_or_else(|| {
         ApiError::unauthorized("saml_signature_invalid", "Signature 缺少 SignedInfo")
     })?;
+    if count_xml_elements(signed_info, MAX_SAML_SIGNED_INFO_ELEMENTS)
+        > MAX_SAML_SIGNED_INFO_ELEMENTS
+    {
+        return Err(ApiError::bad_request(
+            "saml_xml_invalid",
+            "SAML SignedInfo 子元素数量超限",
+        ));
+    }
     // Validate CanonicalizationMethod whitelist + optional InclusiveNamespaces PrefixList
     let c14n_elem = signed_info
         .child_by_local("CanonicalizationMethod")
@@ -3409,7 +3963,7 @@ pub fn verify_saml_response_xml(
             "仅支持 W3C Exclusive C14N 规范化算法",
         ));
     }
-    let si_inclusive = extract_inclusive_prefixes(c14n_elem);
+    let si_inclusive = extract_inclusive_prefixes(c14n_elem)?;
 
     let sig_method = signed_info
         .child_by_local("SignatureMethod")
@@ -3439,7 +3993,13 @@ pub fn verify_saml_response_xml(
                 if alg == "http://www.w3.org/2000/09/xmldsig#enveloped-signature" {
                     saw_enveloped = true;
                 } else if is_allowed_exc_c14n_alg(alg) {
-                    ref_inclusive.extend(extract_inclusive_prefixes(t));
+                    ref_inclusive.extend(extract_inclusive_prefixes(t)?);
+                    if ref_inclusive.len() > MAX_SAML_INCLUSIVE_PREFIXES {
+                        return Err(ApiError::bad_request(
+                            "saml_xml_invalid",
+                            "SAML InclusiveNamespaces 前缀数量超限",
+                        ));
+                    }
                 } else {
                     return Err(ApiError::unauthorized(
                         "saml_transform_unsupported",
@@ -3498,7 +4058,7 @@ pub fn verify_saml_response_xml(
         &sig_inherited_ns,
         &BTreeMap::new(),
         &si_inclusive,
-    );
+    )?;
     verify_xml_signature_bytes(
         &pub_key,
         sig_method,
@@ -3531,7 +4091,7 @@ pub fn verify_saml_response_xml(
         &parent_inherited_ns,
         &BTreeMap::new(),
         &ref_inclusive,
-    );
+    )?;
     let actual_digest = Sha256::digest(canonical_ref.as_bytes());
     if !ct_eq(actual_digest.as_slice(), &expected_digest) {
         return Err(ApiError::unauthorized(
@@ -3964,7 +4524,8 @@ pub fn sign_test_saml_response_ec_p256(
 
     let parsed_assertion = parse_xml_strict(&unsigned_assertion).expect("valid assertion xml");
     let c14n_assertion =
-        canonicalize_xml_element(&parsed_assertion, &BTreeMap::new(), &BTreeMap::new());
+        canonicalize_xml_element(&parsed_assertion, &BTreeMap::new(), &BTreeMap::new())
+            .expect("valid c14n assertion");
     let digest_b64 = B64_STD.encode(Sha256::digest(c14n_assertion.as_bytes()));
 
     let signed_info_xml = format!(
@@ -3983,7 +4544,8 @@ pub fn sign_test_saml_response_ec_p256(
         aid = xml_escape(assertion_id),
     );
     let parsed_si = parse_xml_strict(&signed_info_xml).expect("valid signed info xml");
-    let c14n_si = canonicalize_xml_element(&parsed_si, &BTreeMap::new(), &BTreeMap::new());
+    let c14n_si = canonicalize_xml_element(&parsed_si, &BTreeMap::new(), &BTreeMap::new())
+        .expect("valid c14n signed info");
     let sig = kp.sign(&rng, c14n_si.as_bytes()).expect("ecdsa sign");
     let sig_b64 = B64_STD.encode(sig.as_ref());
 
@@ -4122,7 +4684,8 @@ mod tests {
             .expect("valid P-256 PKCS8 key");
         let parsed_assertion = parse_xml_strict(unsigned_assertion).expect("valid assertion xml");
         let c14n_assertion =
-            canonicalize_xml_element(&parsed_assertion, &BTreeMap::new(), &BTreeMap::new());
+            canonicalize_xml_element(&parsed_assertion, &BTreeMap::new(), &BTreeMap::new())
+                .expect("valid c14n assertion");
         let digest_b64 = B64_STD.encode(Sha256::digest(c14n_assertion.as_bytes()));
         let signed_info_xml = format!(
             "<ds:SignedInfo xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">\
@@ -4140,7 +4703,8 @@ mod tests {
             aid = xml_escape(assertion_id),
         );
         let parsed_si = parse_xml_strict(&signed_info_xml).expect("valid signed info xml");
-        let c14n_si = canonicalize_xml_element(&parsed_si, &BTreeMap::new(), &BTreeMap::new());
+        let c14n_si = canonicalize_xml_element(&parsed_si, &BTreeMap::new(), &BTreeMap::new())
+            .expect("valid c14n signed info");
         let sig = kp.sign(&rng, c14n_si.as_bytes()).expect("ecdsa sign");
         let sig_b64 = B64_STD.encode(sig.as_ref());
         let signature_xml = format!(
@@ -4389,7 +4953,7 @@ mod tests {
             "<root xmlns:b=\"urn:b\" xmlns:a=\"urn:a\" b:z=\"1\" a:a=\"2\" y=\"3\" x=\"4\"/>",
         )
         .unwrap();
-        let out = canonicalize_xml_element(&elem, &BTreeMap::new(), &BTreeMap::new());
+        let out = canonicalize_xml_element(&elem, &BTreeMap::new(), &BTreeMap::new()).unwrap();
         assert_eq!(
             out,
             "<root xmlns:a=\"urn:a\" xmlns:b=\"urn:b\" x=\"4\" y=\"3\" a:a=\"2\" b:z=\"1\"></root>"
@@ -4503,5 +5067,118 @@ mod tests {
             256
         );
         assert_eq!(compute_sso_attempt_ip_cap("203.0.113.10", 4096, Some(1)), 4);
+    }
+
+    #[test]
+    fn saml_xml_parser_caps_xmlns_declarations_and_canonicalizes_linearly() {
+        // Exceeding MAX_SAML_XML_NS_DECLS (64) must fail closed.
+        let mut excess_ns = String::from("<root");
+        for i in 0..65 {
+            excess_ns.push_str(&format!(" xmlns:p{i}=\"urn:ns:{i}\""));
+        }
+        excess_ns.push_str("/>");
+        let err = parse_xml_strict(&excess_ns).unwrap_err();
+        assert_eq!(err.code(), "saml_xml_invalid");
+
+        // 50 xmlns declarations on root with 500 children must parse and C14N linearly without cloning DoS.
+        let mut xml = String::from("<root");
+        for i in 0..50 {
+            xml.push_str(&format!(" xmlns:p{i}=\"urn:example:ns:{i}\""));
+        }
+        xml.push('>');
+        for _ in 0..500 {
+            xml.push_str("<p0:item p1:attr=\"v\"/>");
+        }
+        xml.push_str("</root>");
+        let root = parse_xml_strict(&xml).expect("valid bounded xmlns XML should parse");
+        assert_eq!(root.children.len(), 500);
+        let c14n = canonicalize_xml_element(&root, &BTreeMap::new(), &BTreeMap::new()).unwrap();
+        assert!(c14n.contains("xmlns:p0=\"urn:example:ns:0\""));
+        assert!(c14n.contains("xmlns:p1=\"urn:example:ns:1\""));
+        assert!(!c14n.contains("xmlns:p49="));
+    }
+
+    #[test]
+    fn saml_rejects_oversized_xmlns_uri_and_caps_c14n_output_f3efd60adf() {
+        // 1. Oversized single `xmlns` URI (> 512 bytes) is rejected at parse time before c14n.
+        let huge_uri = "u".repeat(4096);
+        let huge_ns_xml = format!("<root xmlns:p0=\"{huge_uri}\"><p0:a/></root>");
+        assert_eq!(
+            parse_xml_strict(&huge_ns_xml).unwrap_err().code(),
+            "saml_xml_invalid"
+        );
+
+        // 2. Sibling exc-c14n amplification using max-allowed 512-byte distinct URIs across 60
+        //    prefixes visibly utilized on sibling elements (so `rendered_ns` is reset between
+        //    siblings) would expand past 1 MiB without output cap -> hard-capped at 512 KiB.
+        let pad = "a".repeat(495);
+        let mut amp_xml = String::from("<root");
+        let mut sibling_attrs = String::new();
+        for i in 0..60 {
+            amp_xml.push_str(&format!(" xmlns:p{i}=\"urn:{i:02}:{pad}\""));
+            sibling_attrs.push_str(&format!(" p{i}:k=\"1\""));
+        }
+        amp_xml.push('>');
+        for _ in 0..25 {
+            amp_xml.push_str(&format!("<child{sibling_attrs}/>"));
+        }
+        amp_xml.push_str("</root>");
+        let root = parse_xml_strict(&amp_xml).expect("within parse limits");
+        let err = canonicalize_xml_element(&root, &BTreeMap::new(), &BTreeMap::new()).unwrap_err();
+        assert_eq!(err.code(), "saml_xml_invalid");
+
+        // 3. InclusiveNamespaces with > 64 prefixes OR an oversized single token (> 256 bytes)
+        //    is rejected before canonicalization (F-f3efd60adf ~558 MiB churn PoC).
+        let many_pfx = (0..65)
+            .map(|i| format!("p{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let inc_elem = parse_xml_strict(&format!(
+            "<CanonicalizationMethod><InclusiveNamespaces PrefixList=\"{many_pfx}\"/></CanonicalizationMethod>"
+        ))
+        .unwrap();
+        assert_eq!(
+            extract_inclusive_prefixes(&inc_elem).unwrap_err().code(),
+            "saml_xml_invalid"
+        );
+
+        let giant_tok = "p".repeat(16_384);
+        let giant_inc = parse_xml_strict(&format!(
+            "<CanonicalizationMethod><InclusiveNamespaces PrefixList=\"{giant_tok}\"/></CanonicalizationMethod>"
+        ))
+        .unwrap();
+        assert_eq!(
+            extract_inclusive_prefixes(&giant_inc).unwrap_err().code(),
+            "saml_xml_invalid"
+        );
+
+        // 4. <SignedInfo> containing > 128 child elements is rejected prior to canonicalization.
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
+            .unwrap();
+        let cert_pem = build_test_ec_p256_x509_pem(kp.public_key().as_ref());
+        let mut bloated_si = String::from(
+            "<samlp:Response xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\">\
+             <samlp:Status><samlp:StatusCode Value=\"urn:oasis:names:tc:SAML:2.0:status:Success\"/></samlp:Status>\
+             <ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo>",
+        );
+        for _ in 0..200 {
+            bloated_si.push_str("<x/>");
+        }
+        bloated_si.push_str("</ds:SignedInfo></ds:Signature></samlp:Response>");
+        assert_eq!(
+            verify_saml_response_xml(
+                &bloated_si,
+                &cert_pem,
+                "https://idp.acme.example",
+                "https://sp.acme.example",
+                "https://sp.acme.example/acs",
+                Utc::now(),
+            )
+            .unwrap_err()
+            .code(),
+            "saml_xml_invalid"
+        );
     }
 }
