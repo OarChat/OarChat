@@ -109,6 +109,8 @@ pub const VERIFY_EMAIL_OTP_MAX_ATTEMPTS: i32 = 5;
 pub const RESET_TTL_MINUTES: i64 = 30;
 pub const PASSWORD_RESET_OTP_MAX_TTL_MINUTES: i64 = 60;
 pub const PASSWORD_RESET_OTP_MAX_ATTEMPTS: i32 = 5;
+pub const PASSWORD_RESET_OTP_ACCOUNT_MAX_ATTEMPTS: i32 = 10;
+pub const PASSWORD_RESET_OTP_LOCKOUT_WINDOW_MINUTES: i64 = 30;
 pub const PASSWORD_CHANGE_OTP_TTL_MINUTES: i64 = 10;
 pub const PASSWORD_CHANGE_OTP_COOLDOWN_SECONDS: i64 = 60;
 pub const PASSWORD_CHANGE_OTP_MAX_ATTEMPTS: i32 = 5;
@@ -518,7 +520,15 @@ afwd! {
     pub async fn reset_password_for_state(s: &AppState, t: &str, pw: &str, mc: usize, bw: bool) -> Res<Uuid> => { crate::auth::validate_password_with_policy(pw, mc, bw)?; let u = validate_reset_token(&s.db, t).await?; reset_with_hash(&s.db, t, u, &crate::auth::hash_password_for_state(s, pw).await?).await };
     async fn purge_count_outbox(tx: &mut Tx<'_>) -> Res<i64> => { qexec!(&mut **tx, PURGE_OUTBOX_SQL)?; Ok(qsc!(&mut **tx, COUNT_OUTBOX_SQL)?) };
     pub async fn enqueue_password_reset(p: &Pool, b: &str, e: &str) -> Res => enqueue_password_reset_with_limit(p, b, e, MAX_PENDING_MAIL_JOBS).await;
-    pub async fn enqueue_password_reset_with_limit(p: &Pool, b: &str, e: &str, max: i64) -> Res => match crate::auth::normalize_lookup_email(e) { Some(em) => enqueue_job(p, "password_reset", Some(&em), None, b, max.clamp(100, 500_000)).await, None => Ok(()) };
+    pub async fn enqueue_password_reset_with_limit(p: &Pool, b: &str, e: &str, max: i64) -> Res => {
+        let Some(em) = crate::auth::normalize_lookup_email(e) else {
+            return Ok(());
+        };
+        if !is_password_reset_eligible_for_enqueue(p, &em).await? {
+            return Ok(());
+        }
+        enqueue_job(p, "password_reset", Some(&em), None, b, max.clamp(100, 500_000)).await
+    };
     pub async fn enqueue_email_verification(p: &Pool, b: &str, uid: Uuid) -> Res => enqueue_email_verification_with_limit(p, b, uid, MAX_PENDING_MAIL_JOBS).await;
     pub async fn enqueue_email_verification_with_limit(p: &Pool, b: &str, u: Uuid, max: i64) -> Res => enqueue_job(p, "verify", None, Some(u), b, max.clamp(100, 500_000)).await;
     pub async fn enqueue_password_changed_notice(p: &Pool, u: Uuid, b: &str, mth: &str, dev: &str, max: i64) -> Res => { let mut tx = p.begin().await?; if purge_count_outbox(&mut tx).await? >= max.clamp(100, 500_000) { return Ok(()); } qexec!(&mut *tx, "INSERT INTO mail_outbox (id, kind, email, user_id, base_url, payload) VALUES ($1, 'password_changed_notice', NULL, $2, $3, $4)", Uuid::new_v4(), u, b, json!({ "method": mth, "device": dev, "changed_at": Utc::now().to_rfc3339() }))?; tx.commit().await?; Ok(()) };
@@ -766,66 +776,57 @@ async fn lock_tok(tx: &mut Tx<'_>, tok: &str, kinds: &[&str]) -> Res<LockedTok> 
     Ok(LockedTok { uid, kind, em, ev })
 }
 
-pub async fn preflight_password_reset_send(p: &Pool, raw_email: &str) -> Res<String> {
-    let norm = crate::auth::normalize_lookup_email(raw_email)
-        .ok_or_else(|| ApiError::bad_request("invalid_email", "请输入有效邮箱"))?;
-    let mut tx = p.begin().await?;
-    type ResetPreflightRow = (Uuid, String, String, bool, bool, bool);
-    let sql = "SELECT u.id, lower(u.email) AS email_lower, u.password_hash, u.email_verified,
-                      (u.deactivated_at IS NOT NULL OR u.platform_deactivated_at IS NOT NULL) AS deactivated,
-                      (u.email_reset_blocked OR (
-                          u.email_version = 1
-                          AND u.password_hash = '!oauth'
-                          AND EXISTS (SELECT 1 FROM oauth_identities oi WHERE oi.user_id = u.id AND oi.provider = 'github')
-                          AND NOT EXISTS (SELECT 1 FROM oauth_identities oi WHERE oi.user_id = u.id AND oi.provider = 'google')
-                      )) AS effective_email_reset_blocked
-               FROM users u
-               WHERE lower(u.email) = lower($1)";
-    let Some((uid, email_lower, password_hash, email_verified, deactivated, reset_blocked)): Option<
-        ResetPreflightRow,
-    > = qas_opt!(&mut *tx, sql, &norm)?
-    else {
-        return Err(ApiError::bad_request(
-            "email_not_registered",
-            "该邮箱尚未注册，请先创建账户",
-        ));
+fn reset_otp_window_state(failed_attempts: i32, window_started_at: OptDT, now: DT) -> (bool, i32) {
+    let window_active = window_started_at.is_some_and(|started| {
+        now - started < Duration::minutes(PASSWORD_RESET_OTP_LOCKOUT_WINDOW_MINUTES)
+    });
+    let effective = if window_active {
+        failed_attempts.max(0)
+    } else {
+        0
     };
-    if deactivated {
-        return Err(ApiError::bad_request(
-            "account_deactivated",
-            "该账号已被管理员停用",
-        ));
-    }
-    if reset_blocked {
-        return ebad(E_REC_REQ);
-    }
-    if password_hash == "!oauth" && !email_verified {
-        return Err(ApiError::bad_request(
-            "oauth_email_not_verified",
-            "该第三方账号邮箱尚未验证，请先通过第三方登录并验证邮箱",
-        ));
-    }
-    if crate::sso::is_local_password_blocked_for_user_in_tx(
-        &mut tx,
-        uid,
-        &email_lower,
-        &password_hash,
-    )
-    .await?
+    (window_active, effective)
+}
+
+async fn is_password_reset_eligible_for_enqueue(p: &Pool, norm_email: &str) -> Res<bool> {
+    let mut tx = p.begin().await?;
+    let Some(u) = lock_mu_em(&mut tx, norm_email).await? else {
+        tx.commit().await?;
+        return Ok(false);
+    };
+    if u.email_reset_blocked
+        || (u.password_hash == "!oauth" && !u.email_verified)
+        || crate::sso::is_local_password_blocked_for_user_in_tx(
+            &mut tx,
+            u.id,
+            &u.email_lower,
+            &u.password_hash,
+        )
+        .await?
     {
-        return Err(ApiError::forbidden(
-            "sso_enforced",
-            "该企业账号受企业 SSO 策略保护，无法通过密码找回设置本地密码",
-        ));
+        tx.commit().await?;
+        return Ok(false);
     }
-    let last_reset: OptDT = qsc_opt!(
+    let (acct_failed, acct_window): (i32, OptDT) = qas!(
         &mut *tx,
-        "SELECT created_at FROM email_tokens WHERE user_id = $1 AND kind IN ('reset', 'reset_otp') ORDER BY created_at DESC LIMIT 1",
-        uid
+        "SELECT reset_otp_failed_attempts, reset_otp_window_started_at FROM users WHERE id = $1",
+        u.id
     )?;
-    check_cooldown(last_reset, PASSWORD_RESET_COOLDOWN_SECONDS)?;
+    let (_, effective_failed) = reset_otp_window_state(acct_failed, acct_window, Utc::now());
+    if effective_failed >= PASSWORD_RESET_OTP_ACCOUNT_MAX_ATTEMPTS {
+        tx.commit().await?;
+        return Ok(false);
+    }
     tx.commit().await?;
-    Ok(norm)
+    Ok(true)
+}
+
+pub async fn preflight_password_reset_send(_p: &Pool, raw_email: &str) -> Res<String> {
+    // Security (F-f46255ddcb): Validate syntax only and return a uniform success response
+    // regardless of whether the email exists, is deactivated, is recovery-blocked, or is
+    // SSO-enforced. Actual eligibility checks run silently during enqueue and delivery.
+    crate::auth::normalize_lookup_email(raw_email)
+        .ok_or_else(|| ApiError::bad_request("invalid_email", "请输入有效邮箱"))
 }
 
 pub async fn request_password_reset(p: &Pool, m: &dyn Mailer, _b: &str, e: &str) -> Res {
@@ -844,6 +845,18 @@ pub async fn request_password_reset(p: &Pool, m: &dyn Mailer, _b: &str, e: &str)
         )
         .await?
     {
+        tx.commit().await?;
+        return Ok(());
+    }
+    // Security (X-329236aa4f): Enforce account-level rolling reset-OTP failure cap across
+    // successive challenges so requesting a fresh OTP never resets the brute-force budget.
+    let (acct_failed, acct_window): (i32, OptDT) = qas!(
+        &mut *tx,
+        "SELECT reset_otp_failed_attempts, reset_otp_window_started_at FROM users WHERE id = $1",
+        u.id
+    )?;
+    let (_, effective_failed) = reset_otp_window_state(acct_failed, acct_window, Utc::now());
+    if effective_failed >= PASSWORD_RESET_OTP_ACCOUNT_MAX_ATTEMPTS {
         tx.commit().await?;
         return Ok(());
     }
@@ -1013,7 +1026,10 @@ pub async fn request_password_change_code(
     let u = lock_mu_id(&mut tx, u_id)
         .await?
         .ok_or(ApiError::Unauthorized)?;
-    req!(u.password_hash != "!oauth", E_PWD_UNSET);
+    req!(
+        !matches!(u.password_hash.as_str(), "!oauth" | "!recovery"),
+        E_PWD_UNSET
+    );
     req!(!u.blocked_no_rec(), E_REC_REQ);
     req!(u.email_verified, E_UNVER);
     if crate::sso::is_local_password_blocked_for_user_in_tx(
@@ -1086,7 +1102,7 @@ async fn reset_with_hash(p: &Pool, tok: &str, uid: Uuid, ph: &str) -> Res<Uuid> 
     req!(ok, E_TOK_INV);
     let nblk = (lk.kind == "recovery" && (!st.email_verified || st.email_reset_blocked))
         || st.email_reset_blocked;
-    let upd = "UPDATE users SET password_hash = $2, token_version = token_version + 1, email_reset_blocked = $3 WHERE id = $1";
+    let upd = "UPDATE users SET password_hash = $2, token_version = token_version + 1, auth_revoked_at = clock_timestamp(), email_reset_blocked = $3, reset_otp_failed_attempts = 0, reset_otp_window_started_at = NULL WHERE id = $1";
     qexec!(&mut *tx, upd, uid, ph, nblk)?;
     let ks: &[&str] = if lk.kind == "recovery" && nblk {
         &[
@@ -1107,6 +1123,11 @@ async fn reset_with_hash(p: &Pool, tok: &str, uid: Uuid, ph: &str) -> Res<Uuid> 
         "DELETE FROM oauth_identities WHERE user_id = $1",
         uid
     )?;
+    qexec!(
+        &mut *tx,
+        "DELETE FROM oauth_login_attempts WHERE lower(identity->'email'->>'address') = $1",
+        &st.email_lower
+    )?;
     crate::auth::revoke_all_user_sessions_in_tx(&mut tx, uid).await?;
     tx.commit().await?;
     Ok(uid)
@@ -1125,6 +1146,23 @@ async fn precheck_password_reset_otp(p: &Pool, email: &str, raw_code: &str) -> R
     let st = lock_active_user_auth_state(&mut tx, uid).await?;
     let sblk = st.email_reset_blocked || (st.password_hash == "!oauth" && !st.email_verified);
     req!(!sblk, E_OTP_INV);
+    let now = Utc::now();
+    let (acct_failed, acct_window): (i32, OptDT) = qas!(
+        &mut *tx,
+        "SELECT reset_otp_failed_attempts, reset_otp_window_started_at FROM users WHERE id = $1",
+        uid
+    )?;
+    let (window_active, effective_acct_failed) =
+        reset_otp_window_state(acct_failed, acct_window, now);
+    if effective_acct_failed >= PASSWORD_RESET_OTP_ACCOUNT_MAX_ATTEMPTS {
+        qexec!(
+            &mut *tx,
+            "UPDATE email_tokens SET used_at = now() WHERE user_id = $1 AND kind IN ('reset', 'reset_otp') AND used_at IS NULL",
+            uid
+        )?;
+        tx.commit().await?;
+        return ebad(E_OTP_INV);
+    }
     let (tid, sh, exp, em, ev, att): PcPreRow = qas_opt!(
         &mut *tx,
         "SELECT id, token_hash, expires_at, target_email, email_version, attempts FROM email_tokens WHERE user_id = $1 AND kind = 'reset_otp' AND used_at IS NULL ORDER BY created_at DESC LIMIT 1 FOR UPDATE",
@@ -1132,7 +1170,7 @@ async fn precheck_password_reset_otp(p: &Pool, email: &str, raw_code: &str) -> R
     )?
     .ok_or_else(|| bad(E_OTP_INV))?;
     let ok = em.as_deref() == Some(st.email_lower.as_str()) && ev == Some(st.email_version);
-    if exp <= Utc::now() || !ok {
+    if exp <= now || !ok {
         qexec!(
             &mut *tx,
             "UPDATE email_tokens SET used_at = now() WHERE id = $1",
@@ -1144,13 +1182,35 @@ async fn precheck_password_reset_otp(p: &Pool, email: &str, raw_code: &str) -> R
     let eq = constant_time_eq_hex(&hash_reset_otp(tid, uid, &code), &sh);
     if !eq {
         let next = att.saturating_add(1);
-        let col = if next >= PASSWORD_RESET_OTP_MAX_ATTEMPTS {
+        let next_acct_failed = effective_acct_failed.saturating_add(1);
+        let next_window_start = if window_active {
+            acct_window.unwrap_or(now)
+        } else {
+            now
+        };
+        let col = if next >= PASSWORD_RESET_OTP_MAX_ATTEMPTS
+            || next_acct_failed >= PASSWORD_RESET_OTP_ACCOUNT_MAX_ATTEMPTS
+        {
             ", used_at = now()"
         } else {
             ""
         };
         let sql = format!("UPDATE email_tokens SET attempts = $2{col} WHERE id = $1");
         qexec!(&mut *tx, sqlx::AssertSqlSafe(sql), tid, next)?;
+        qexec!(
+            &mut *tx,
+            "UPDATE users SET reset_otp_failed_attempts = $2, reset_otp_window_started_at = $3 WHERE id = $1",
+            uid,
+            next_acct_failed,
+            next_window_start
+        )?;
+        if next_acct_failed >= PASSWORD_RESET_OTP_ACCOUNT_MAX_ATTEMPTS {
+            qexec!(
+                &mut *tx,
+                "UPDATE email_tokens SET used_at = now() WHERE user_id = $1 AND kind IN ('reset', 'reset_otp') AND used_at IS NULL",
+                uid
+            )?;
+        }
         tx.commit().await?;
         return ebad(E_OTP_INV);
     }
@@ -1184,6 +1244,17 @@ async fn reset_with_otp_hash(
     let st = lock_active_user_auth_state(&mut tx, uid).await?;
     let sblk = st.email_reset_blocked || (st.password_hash == "!oauth" && !st.email_verified);
     req!(!sblk, E_OTP_INV);
+    let now = Utc::now();
+    let (acct_failed, acct_window): (i32, OptDT) = qas!(
+        &mut *tx,
+        "SELECT reset_otp_failed_attempts, reset_otp_window_started_at FROM users WHERE id = $1",
+        uid
+    )?;
+    let (_, effective_acct_failed) = reset_otp_window_state(acct_failed, acct_window, now);
+    req!(
+        effective_acct_failed < PASSWORD_RESET_OTP_ACCOUNT_MAX_ATTEMPTS,
+        E_OTP_INV
+    );
     let (sh, exp, used, em, ev): PcConRow = qas_opt!(
         &mut *tx,
         "SELECT token_hash, expires_at, used_at, target_email, email_version FROM email_tokens WHERE id = $1 AND user_id = $2 AND kind = 'reset_otp' FOR UPDATE",
@@ -1193,7 +1264,7 @@ async fn reset_with_otp_hash(
     .ok_or_else(|| bad(E_OTP_INV))?;
     let ok = em.as_deref() == Some(st.email_lower.as_str()) && ev == Some(st.email_version);
     if used.is_some()
-        || exp <= Utc::now()
+        || exp <= now
         || !ok
         || !constant_time_eq_hex(&hash_reset_otp(tid, uid, &code), &sh)
     {
@@ -1212,8 +1283,7 @@ async fn reset_with_otp_hash(
             "该企业账号受企业 SSO 策略保护，无法通过密码找回设置本地密码",
         ));
     }
-    let upd =
-        "UPDATE users SET password_hash = $2, token_version = token_version + 1 WHERE id = $1";
+    let upd = "UPDATE users SET password_hash = $2, token_version = token_version + 1, auth_revoked_at = clock_timestamp(), reset_otp_failed_attempts = 0, reset_otp_window_started_at = NULL WHERE id = $1";
     qexec!(&mut *tx, upd, uid, ph)?;
     let ks: &[&str] = &["reset", "reset_otp", "recovery", "password_change"];
     let rev = "UPDATE email_tokens SET used_at = now() WHERE user_id = $1 AND kind = ANY($2) AND used_at IS NULL";
@@ -1222,6 +1292,11 @@ async fn reset_with_otp_hash(
         &mut *tx,
         "DELETE FROM oauth_identities WHERE user_id = $1",
         uid
+    )?;
+    qexec!(
+        &mut *tx,
+        "DELETE FROM oauth_login_attempts WHERE lower(identity->'email'->>'address') = $1",
+        &st.email_lower
     )?;
     crate::auth::revoke_all_user_sessions_in_tx(&mut tx, uid).await?;
     tx.commit().await?;

@@ -412,7 +412,7 @@ domain_structs! {
         slow_ack_threshold_ms: u64 = 500, outbox_alert_threshold: i64 = 5,
         ops_alert_webhook_url: String = String::new(), soft_deleted_purge_days: i64 = 30,
         audit_retention_days: i64 = 365, admin_session_ttl_hours: i64 = 4,
-        admin_allowed_cidrs: Vec<String> = Vec::new(), require_four_eyes_on_suspend: bool = false,
+        admin_allowed_cidrs: Vec<String> = Vec::new(), require_four_eyes_on_suspend: bool = true,
     }
 }
 
@@ -480,6 +480,7 @@ pub_structs! {
         apns_client: Option<Arc<crate::push::ApnsClient>>,
         fcm_client: Option<Arc<crate::push::FcmClient>>,
         push_relay_auth_secret: Option<String>,
+        push_relay_ed25519_pkcs8: Option<String>,
         vapid_private_key_pkcs8: Option<String>,
         push_http: reqwest::Client,
         allow_loopback_endpoints: bool,
@@ -538,7 +539,7 @@ impl RuntimeSnapshot {
                 ratelimit: RateLimitDomainConfig::default(), release, ops_self: OpsSelfDomainConfig::default(),
                 billing: BillingDomainConfig::default(), active_jwt_secret: jwt_secret.into(), previous_jwt_secret: None,
                 resolved_oauth: oauth.clone(), mailer: Arc::new(LogMailer { log_body: true }),
-                apns_client: None, fcm_client: None, push_relay_auth_secret: None, vapid_private_key_pkcs8,
+                apns_client: None, fcm_client: None, push_relay_auth_secret: None, push_relay_ed25519_pkcs8: None, vapid_private_key_pkcs8,
                 push_http: reqwest::Client::builder()
                     .timeout(std::time::Duration::from_secs(10))
                     .redirect(reqwest::redirect::Policy::none())
@@ -689,6 +690,13 @@ async_fn_defs! {
         Ok(())
     }
     async fn backfill_self_hosted_push_relay_defaults(pool: &PgPool, crypto: &ConfigCrypto) -> Result<()> => {
+        // Load active license blob BEFORE starting `tx` so we never borrow a nested `PgPool`
+        // connection while holding a `FOR UPDATE` lock on `platform_settings`.
+        let active_license_instance_hint = crate::ee::load_active_raw_license_blob(pool)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|(blob, _, _, _)| crate::ee::parse_license_instance_id_hint(&blob));
         let mut tx = pool.begin().await?;
         let plans_val: Option<Value> =
             sc_opt! { &mut *tx, "SELECT config_public FROM platform_settings WHERE domain = 'plans'" }?;
@@ -718,12 +726,19 @@ async_fn_defs! {
         }?;
         let pub_val: Value = row.get("config_public");
         let enc: Option<Vec<u8>> = row.get("secrets_enc");
-        let masked: Value = row.get("secrets_masked");
+        let mut masked: Value = row.get("secrets_masked");
         let version: i64 = row.get("version");
         let mut push_cfg: PushDomainConfig = serde_json::from_value(pub_val)
             .context("invalid config_public JSON for domain `push` during relay backfill")?;
+        let mut secrets = match enc.as_deref() {
+            Some(b) if !b.is_empty() => crypto
+                .decrypt_json("push", b)
+                .context("failed to decrypt secrets_enc for domain `push` during relay backfill")?,
+            _ => Map::new(),
+        };
 
         let mut changed = false;
+        let mut secrets_changed = false;
         if self_hosted
             && !push_cfg.apns_enabled
             && !push_cfg.fcm_enabled
@@ -739,10 +754,45 @@ async_fn_defs! {
                     .unwrap_or_else(|| "https://push.oarchat.com".into());
                 changed = true;
             }
+            let env_inst = env_nonempty("PUSH_RELAY_INSTANCE_ID");
+            let has_auth_secret = !sec_str(&secrets, "relay_auth_secret").is_empty()
+                || env_nonempty("PUSH_RELAY_AUTH_SECRET").is_some();
+            let has_ed_key = !sec_str(&secrets, "relay_ed25519_pkcs8").is_empty();
             if push_cfg.relay_instance_id.trim().is_empty() {
-                push_cfg.relay_instance_id = env_nonempty("PUSH_RELAY_INSTANCE_ID")
-                    .unwrap_or_else(|| format!("inst_{}", Uuid::new_v4().simple()));
+                if let Some(id) = env_inst {
+                    push_cfg.relay_instance_id = id;
+                } else if let Ok((pkcs8_b64, ed_inst_id)) =
+                    crate::push::generate_push_relay_ed25519_keypair()
+                {
+                    push_cfg.relay_instance_id = ed_inst_id;
+                    secrets.insert("relay_ed25519_pkcs8".to_string(), Value::String(pkcs8_b64));
+                    secrets_changed = true;
+                } else {
+                    push_cfg.relay_instance_id = format!("inst_{}", Uuid::new_v4().simple());
+                }
                 changed = true;
+            } else if !has_auth_secret
+                && !has_ed_key
+                && env_inst.is_none()
+                && !has_operator_push_edit
+                && !push_cfg.relay_instance_id.trim().starts_with("inst_ed25519_")
+            {
+                // Upgrade unregistered legacy auto-generated `inst_<uuid>` to an Ed25519
+                // self-certifying `inst_ed25519_<sha256(pk)>` identity so hardened Push Relay
+                // auto-registration succeeds out of the box (skipping if an active commercial
+                // `.oar-license` is already pinned to this exact legacy `instance_id`).
+                let license_bound_to_legacy = active_license_instance_hint
+                    .as_deref()
+                    .is_some_and(|lic_id| lic_id == push_cfg.relay_instance_id.trim());
+                if !license_bound_to_legacy
+                    && let Ok((pkcs8_b64, ed_inst_id)) =
+                        crate::push::generate_push_relay_ed25519_keypair()
+                {
+                    push_cfg.relay_instance_id = ed_inst_id;
+                    secrets.insert("relay_ed25519_pkcs8".to_string(), Value::String(pkcs8_b64));
+                    secrets_changed = true;
+                    changed = true;
+                }
             }
         }
         if !changed {
@@ -750,17 +800,21 @@ async_fn_defs! {
         }
         let new_pub = serde_json::to_value(&push_cfg)?;
         let next_version = version + 1;
-        // Keep secrets untouched; only persist non-guessable relay_instance_id / default relay mode.
-        let _ = crypto;
+        let new_enc = if secrets_changed {
+            masked = build_masked_map(&secrets);
+            Some(crypto.encrypt_json("push", &secrets)?)
+        } else {
+            enc
+        };
         q_exec! {
             &mut *tx,
-            "UPDATE platform_settings SET config_public = $1, version = $2, updated_at = now() WHERE domain = 'push'",
-            &new_pub, next_version
+            "UPDATE platform_settings SET config_public = $1, secrets_enc = $2, secrets_masked = $3, version = $4, updated_at = now() WHERE domain = 'push'",
+            &new_pub, &new_enc, &masked, next_version
         }?;
         q_exec! {
             &mut *tx,
-            "INSERT INTO platform_setting_revisions (domain, version, config_public, secrets_enc, secrets_masked, change_note) VALUES ('push', $1, $2, $3, $4, 'Auto-persist self-hosted push relay instance ID') ON CONFLICT (domain, version) DO NOTHING",
-            next_version, &new_pub, &enc, &masked
+            "INSERT INTO platform_setting_revisions (domain, version, config_public, secrets_enc, secrets_masked, change_note) VALUES ('push', $1, $2, $3, $4, 'Auto-persist self-hosted push relay Ed25519 identity') ON CONFLICT (domain, version) DO NOTHING",
+            next_version, &new_pub, &new_enc, &masked
         }?;
         tx.commit().await?;
         Ok(())
@@ -773,12 +827,16 @@ async_fn_defs! {
         fallback_jwt_secret: &str,
         runtime: &ArcSwap<RuntimeSnapshot>,
         reload_lock: &tokio::sync::Mutex<()>,
+        expected_version: i64,
+        expected_relay_url: &str,
+        expected_initial_instance_id: &str,
         instance_id: &str,
         relay_auth_secret: &str,
-    ) -> Result<()> => {
+        relay_ed25519_pkcs8: Option<&str>,
+    ) -> Result<bool> => {
         let secret_trimmed = relay_auth_secret.trim();
         if secret_trimmed.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let mut tx = pool.begin().await?;
         let Some(row) = sqlx::query(
@@ -787,13 +845,36 @@ async_fn_defs! {
         .fetch_optional(&mut *tx)
         .await?
         else {
-            return Ok(());
+            return Ok(false);
         };
         let pub_val: Value = row.get("config_public");
         let enc: Option<Vec<u8>> = row.get("secrets_enc");
         let version: i64 = row.get("version");
         let mut push_cfg: PushDomainConfig = serde_json::from_value(pub_val)
             .context("invalid config_public JSON for domain `push` during relay secret persist")?;
+        let exp_url = expected_relay_url.trim().trim_end_matches('/');
+        let cur_url = push_cfg.relay_url.trim().trim_end_matches('/');
+        let exp_init_inst = expected_initial_instance_id.trim();
+        let cur_inst = push_cfg.relay_instance_id.trim();
+        let version_mismatch = expected_version > 0 && version != expected_version;
+        let url_mismatch =
+            !exp_url.is_empty() && !cur_url.is_empty() && !cur_url.eq_ignore_ascii_case(exp_url);
+        let inst_mismatch =
+            !exp_init_inst.is_empty() && !cur_inst.is_empty() && cur_inst != exp_init_inst;
+        if version_mismatch || url_mismatch || inst_mismatch {
+            // Concurrent operator or replica update mutated `push`; drop tx and reload DB truth.
+            drop(tx);
+            let _ = reload_runtime_serialized(
+                pool,
+                crypto,
+                app_env,
+                fallback_jwt_secret,
+                runtime,
+                reload_lock,
+            )
+            .await;
+            return Ok(false);
+        }
         let mut secrets = match enc.as_deref() {
             Some(b) if !b.is_empty() => crypto
                 .decrypt_json("push", b)
@@ -801,10 +882,66 @@ async_fn_defs! {
             _ => Map::new(),
         };
         if !sec_str(&secrets, "relay_auth_secret").is_empty() {
-            return Ok(());
+            drop(tx);
+            let _ = reload_runtime_serialized(
+                pool,
+                crypto,
+                app_env,
+                fallback_jwt_secret,
+                runtime,
+                reload_lock,
+            )
+            .await;
+            return Ok(false);
         }
-        if push_cfg.relay_instance_id.trim().is_empty() && !instance_id.trim().is_empty() {
-            push_cfg.relay_instance_id = instance_id.trim().to_string();
+        let inst_trimmed = instance_id.trim();
+        let has_ed_key = !sec_str(&secrets, "relay_ed25519_pkcs8").is_empty();
+        let incoming_ed_key = relay_ed25519_pkcs8
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if !inst_trimmed.is_empty()
+            && (cur_inst.is_empty()
+                || (incoming_ed_key.is_some()
+                    && !has_ed_key
+                    && inst_trimmed.starts_with("inst_ed25519_")
+                    && !cur_inst.starts_with("inst_ed25519_")))
+        {
+            push_cfg.relay_instance_id = inst_trimmed.to_string();
+        }
+        // Strict invariant (#13 / #30): never persist `relay_auth_secret` or `relay_ed25519_pkcs8`
+        // under a mismatched `relay_instance_id`.
+        if (!inst_trimmed.is_empty() && push_cfg.relay_instance_id.trim() != inst_trimmed)
+            || (incoming_ed_key.is_some()
+                && !push_cfg.relay_instance_id.trim().starts_with("inst_ed25519_"))
+        {
+            drop(tx);
+            let _ = reload_runtime_serialized(
+                pool,
+                crypto,
+                app_env,
+                fallback_jwt_secret,
+                runtime,
+                reload_lock,
+            )
+            .await;
+            return Ok(false);
+        }
+        if let Some(ed_key) = incoming_ed_key {
+            if !has_ed_key {
+                secrets.insert("relay_ed25519_pkcs8".to_string(), Value::String(ed_key.to_string()));
+            } else if sec_str(&secrets, "relay_ed25519_pkcs8") != ed_key {
+                drop(tx);
+                let _ = reload_runtime_serialized(
+                    pool,
+                    crypto,
+                    app_env,
+                    fallback_jwt_secret,
+                    runtime,
+                    reload_lock,
+                )
+                .await;
+                return Ok(false);
+            }
         }
         secrets.insert("relay_auth_secret".to_string(), Value::String(secret_trimmed.to_string()));
         let new_pub = serde_json::to_value(&push_cfg)?;
@@ -824,7 +961,7 @@ async_fn_defs! {
         q_exec! { &mut *tx, "SELECT pg_notify($1, 'push')", NOTIFY_CHANNEL }?;
         tx.commit().await?;
         let _ = reload_runtime_serialized(pool, crypto, app_env, fallback_jwt_secret, runtime, reload_lock).await?;
-        Ok(())
+        Ok(true)
     }
     async fn backfill_missing_push_vapid_keypair(pool: &PgPool, crypto: &ConfigCrypto) -> Result<()> => {
         if env_nonempty("VAPID_PRIVATE_KEY_PKCS8").is_some() {
@@ -941,6 +1078,21 @@ async_fn_defs! {
                 validate_cidr_entries(entries, "ADMIN_ALLOWED_CIDRS")
                     .map_err(|e| anyhow!(e.message()))?;
         }
+        // X-3664e02921: Defense-in-depth fail-closed safeguard for legacy unedited `ops_self`
+        // `version = 1` rows that still have `require_four_eyes_on_suspend = false` from pre-0078
+        // bootstrap seeding (never overrides an explicit operator edit).
+        if !snap.ops_self.require_four_eyes_on_suspend
+            && snap.domain_versions.get("ops_self").copied().unwrap_or(1) <= 1
+        {
+            let has_operator_ops_self_edit: bool = sc_one! {
+                pool,
+                "SELECT EXISTS(SELECT 1 FROM platform_setting_revisions WHERE domain = 'ops_self' AND operator_id IS NOT NULL)"
+            }
+            .unwrap_or(false);
+            if !has_operator_ops_self_edit {
+                snap.ops_self.require_four_eyes_on_suspend = true;
+            }
+        }
         if crate::config::is_deployed_env(app_env) {
             if let Some(pinned_env) = env_nonempty("WAFFO_ENVIRONMENT") {
                 let norm = pinned_env.trim().to_ascii_lowercase();
@@ -986,8 +1138,16 @@ async_fn_defs! {
                     .unwrap_or_else(|| "https://push.oarchat.com".into());
             }
             if snap.push.relay_instance_id.trim().is_empty() {
-                snap.push.relay_instance_id = env_nonempty("PUSH_RELAY_INSTANCE_ID")
-                    .unwrap_or_else(|| format!("inst_{}", Uuid::new_v4().simple()));
+                if let Some(id) = env_nonempty("PUSH_RELAY_INSTANCE_ID") {
+                    snap.push.relay_instance_id = id;
+                } else if let Ok((pkcs8_b64, ed_inst_id)) =
+                    crate::push::generate_push_relay_ed25519_keypair()
+                {
+                    snap.push.relay_instance_id = ed_inst_id;
+                    snap.push_relay_ed25519_pkcs8 = Some(pkcs8_b64);
+                } else {
+                    snap.push.relay_instance_id = format!("inst_{}", Uuid::new_v4().simple());
+                }
             }
         }
         let empty = Map::new();
@@ -1003,6 +1163,12 @@ async_fn_defs! {
             .unwrap_or_default();
         snap.apns_client = build_apns_client_from_domain(&snap.push, sec("push"));
         snap.fcm_client = build_fcm_client_from_domain(&snap.push, sec("push"), app_env);
+        if snap.push_relay_ed25519_pkcs8.is_none() {
+            let s = sec_str(sec("push"), "relay_ed25519_pkcs8");
+            if !s.is_empty() {
+                snap.push_relay_ed25519_pkcs8 = Some(s.to_string());
+            }
+        }
         snap.push_relay_auth_secret = {
             let s = sec_str(sec("push"), "relay_auth_secret");
             if !s.is_empty() {
@@ -1163,6 +1329,12 @@ fn_defs! {
                     && !p.fcm_project_id.trim().is_empty()
                     && std::env::var("FCM_ENABLED")
                         .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+                if let Some(url) = env_nonempty("PUSH_RELAY_URL") {
+                    p.relay_url = url;
+                }
+                if let Some(inst) = env_nonempty("PUSH_RELAY_INSTANCE_ID") {
+                    p.relay_instance_id = inst;
+                }
                 if let Some(mode) = env_nonempty("PUSH_DELIVERY_MODE")
                     && matches!(mode.to_ascii_lowercase().as_str(), "direct" | "relay")
                 {
@@ -1177,14 +1349,15 @@ fn_defs! {
                         p.relay_url = "https://push.oarchat.com".into();
                     }
                     if p.relay_instance_id.trim().is_empty() {
-                        p.relay_instance_id = format!("inst_{}", Uuid::new_v4().simple());
+                        if let Ok((pkcs8_b64, ed_inst_id)) =
+                            crate::push::generate_push_relay_ed25519_keypair()
+                        {
+                            p.relay_instance_id = ed_inst_id;
+                            ins("relay_ed25519_pkcs8", pkcs8_b64);
+                        } else {
+                            p.relay_instance_id = format!("inst_{}", Uuid::new_v4().simple());
+                        }
                     }
-                }
-                if let Some(url) = env_nonempty("PUSH_RELAY_URL") {
-                    p.relay_url = url;
-                }
-                if let Some(inst) = env_nonempty("PUSH_RELAY_INSTANCE_ID") {
-                    p.relay_instance_id = inst;
                 }
                 if let Some(sec_tok) = env_nonempty("PUSH_RELAY_AUTH_SECRET") {
                     ins("relay_auth_secret", sec_tok);

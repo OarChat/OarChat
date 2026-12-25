@@ -93,10 +93,100 @@ fn fmt_cap99(n: usize) -> String {
         false => n.to_string(),
     }
 }
-fn dm_peer_of(st: ClientStore, is_dm: bool, nm: &str) -> Option<Arc<MemberItem>> {
-    is_dm
-        .then(|| st.member_index_memo.with(|ix| ix.by_name(nm).cloned()))
-        .flatten()
+enum DmPeerLookup<'a> {
+    Resolved(&'a crate::state::ChannelParticipantItem),
+    GroupDm,
+    NoParticipantMetadata,
+}
+
+fn classify_dm_peer<'a>(
+    ch: &'a crate::state::ChannelItem,
+    me_id: Option<uuid::Uuid>,
+    me_name: &str,
+) -> DmPeerLookup<'a> {
+    if ch.is_group_direct() {
+        return DmPeerLookup::GroupDm;
+    }
+    if ch.participants.is_empty() {
+        return DmPeerLookup::NoParticipantMetadata;
+    }
+    let mut single: Option<&'a crate::state::ChannelParticipantItem> = None;
+    let mut non_self_count = 0usize;
+    for p in &ch.participants {
+        if !is_self_user(me_id, me_name, p.id, &p.display_name) {
+            non_self_count += 1;
+            if non_self_count == 1 {
+                single = Some(p);
+            } else {
+                return DmPeerLookup::GroupDm;
+            }
+        }
+    }
+    if let Some(peer) = single {
+        DmPeerLookup::Resolved(peer)
+    } else if let Some(first) = ch.participants.first() {
+        // Self-DM (only participant is self).
+        DmPeerLookup::Resolved(first)
+    } else {
+        DmPeerLookup::NoParticipantMetadata
+    }
+}
+
+pub(crate) fn dm_peer_of(
+    st: ClientStore,
+    cid: uuid::Uuid,
+    is_dm: bool,
+    nm: &str,
+) -> Option<Arc<MemberItem>> {
+    if !is_dm {
+        return None;
+    }
+    let me_id = st.current_user_id.get();
+    let me_name = st.current_user_name.get();
+    // Resolve 1:1 DM peers by stable participant user_id first so another member who
+    // renames themselves to a colleague's display name cannot spoof that colleague's
+    // avatar, title, status, or profile card (F-7a71496f0f).
+    enum OwnedPeerLookup {
+        Resolved(crate::state::ChannelParticipantItem),
+        GroupDm,
+        NoParticipantMetadata,
+    }
+    let lookup = st.channels.with(|chs| {
+        let Some(ch) = chs.iter().find(|c| c.id == cid) else {
+            return OwnedPeerLookup::NoParticipantMetadata;
+        };
+        match classify_dm_peer(ch, me_id, &me_name) {
+            DmPeerLookup::GroupDm => OwnedPeerLookup::GroupDm,
+            DmPeerLookup::Resolved(p) => OwnedPeerLookup::Resolved(p.clone()),
+            DmPeerLookup::NoParticipantMetadata => OwnedPeerLookup::NoParticipantMetadata,
+        }
+    });
+    match lookup {
+        OwnedPeerLookup::GroupDm => None,
+        OwnedPeerLookup::Resolved(peer) => st
+            .member_index_memo
+            .with(|ix| ix.by_id(peer.id).cloned())
+            .or_else(|| {
+                Some(Arc::new(MemberItem {
+                    id: peer.id,
+                    display_name: peer.display_name,
+                    email: String::new(),
+                    role: "member".into(),
+                    title: peer.title.unwrap_or_default(),
+                    status_emoji: peer.status_emoji,
+                    status_text: peer.status_text,
+                    status_expires_at: peer.status_expires_at,
+                    avatar_url: peer.avatar_url,
+                    online: peer.online,
+                    last_active: String::new(),
+                    last_active_at: None,
+                    deactivated: false,
+                }))
+            }),
+        OwnedPeerLookup::NoParticipantMetadata => {
+            st.member_index_memo.with(|ix| ix.by_name(nm).cloned())
+        }
+    }
 }
 fn active_ws_name(st: ClientStore) -> String {
     st.active_workspace()
@@ -1743,63 +1833,76 @@ fn render_sidebar_dm_row(
     let peer_memo = computed(move || {
         let me_id = store.current_user_id.get();
         let me_name = store.current_user_name.get();
-        let (muted, single_part) = store.channels.with(|chs| {
+        enum SidebarPeerLookup {
+            Resolved(
+                uuid::Uuid,
+                Option<String>,
+                Option<String>,
+                Option<chrono::DateTime<chrono::Utc>>,
+            ),
+            GroupDm,
+            NoParticipantMetadata,
+        }
+        let (muted, lookup) = store.channels.with(|chs| {
             let Some(c) = chs.iter().find(|c| c.id == cid) else {
-                return (false, None);
+                return (false, SidebarPeerLookup::NoParticipantMetadata);
             };
             let muted = matches!(c.notify_level.as_str(), "none" | "mute" | "muted");
-            let mut single = None;
-            let mut count = 0usize;
-            for p in &c.participants {
-                if !is_self_user(me_id, &me_name, p.id, &p.display_name) {
-                    count += 1;
-                    if count == 1 {
-                        single = Some((
-                            p.id,
-                            p.avatar_url.clone(),
-                            p.status_emoji.clone(),
-                            p.status_expires_at,
-                        ));
-                    } else {
-                        single = None;
-                        break;
-                    }
-                }
-            }
-            (muted, single)
+            let res = match classify_dm_peer(c, me_id, &me_name) {
+                DmPeerLookup::GroupDm => SidebarPeerLookup::GroupDm,
+                DmPeerLookup::Resolved(p) => SidebarPeerLookup::Resolved(
+                    p.id,
+                    p.avatar_url.clone(),
+                    p.status_emoji.clone(),
+                    p.status_expires_at,
+                ),
+                DmPeerLookup::NoParticipantMetadata => SidebarPeerLookup::NoParticipantMetadata,
+            };
+            (muted, res)
         });
-        let single_id = single_part.as_ref().map(|(id, _, _, _)| *id);
-        let mem = store.member_index_memo.with(|ix| {
-            single_id
-                .and_then(|id| ix.by_id(id))
-                .or_else(|| ix.by_name(&nm_m))
-                .map(|m| {
-                    (
-                        m.id,
-                        m.avatar_url.clone(),
-                        m.status_emoji.clone(),
-                        m.status_expires_at,
-                    )
-                })
-        });
-        let uid = mem.as_ref().map(|m| m.0).or(single_id);
-        let raw_av = mem
-            .as_ref()
-            .and_then(|m| m.1.clone())
-            .or_else(|| single_part.as_ref().and_then(|p| p.1.clone()));
         let pick_emoji = |emoji: Option<&str>, expires: Option<chrono::DateTime<chrono::Utc>>| {
             let trimmed = emoji.map(str::trim).filter(|s| !s.is_empty())?;
             let alive = expires.is_none_or(|exp| exp > chrono::Utc::now());
             alive.then(|| trimmed.to_owned())
         };
-        let active_emoji = mem
-            .as_ref()
-            .and_then(|m| pick_emoji(m.2.as_deref(), m.3))
-            .or_else(|| {
-                single_part
+        let (uid, raw_av, active_emoji) = match lookup {
+            SidebarPeerLookup::GroupDm => (None, None, None),
+            SidebarPeerLookup::Resolved(pid, p_av, p_emoji, p_exp) => {
+                let mem = store.member_index_memo.with(|ix| {
+                    ix.by_id(pid).map(|m| {
+                        (
+                            m.id,
+                            m.avatar_url.clone(),
+                            m.status_emoji.clone(),
+                            m.status_expires_at,
+                        )
+                    })
+                });
+                let uid = Some(mem.as_ref().map_or(pid, |m| m.0));
+                let raw_av = mem.as_ref().and_then(|m| m.1.clone()).or(p_av);
+                let active_emoji = mem
                     .as_ref()
-                    .and_then(|p| pick_emoji(p.2.as_deref(), p.3))
-            });
+                    .and_then(|m| pick_emoji(m.2.as_deref(), m.3))
+                    .or_else(|| pick_emoji(p_emoji.as_deref(), p_exp));
+                (uid, raw_av, active_emoji)
+            }
+            SidebarPeerLookup::NoParticipantMetadata => {
+                let mem = store.member_index_memo.with(|ix| {
+                    ix.by_name(&nm_m).map(|m| {
+                        (
+                            m.id,
+                            m.avatar_url.clone(),
+                            m.status_emoji.clone(),
+                            m.status_expires_at,
+                        )
+                    })
+                });
+                let uid = mem.as_ref().map(|m| m.0);
+                let raw_av = mem.as_ref().and_then(|m| m.1.clone());
+                let active_emoji = mem.as_ref().and_then(|m| pick_emoji(m.2.as_deref(), m.3));
+                (uid, raw_av, active_emoji)
+            }
+        };
         (uid, raw_av, active_emoji, muted)
     });
     let has_draft = computed(move || {
@@ -2390,7 +2493,7 @@ fn render_island_left_inner(store: ClientStore, show_topic_memo: Memo<bool>) -> 
     let dm_peer = if is_group_dm {
         None
     } else {
-        dm_peer_of(store, is_dm, &name)
+        dm_peer_of(store, cid, is_dm, &name)
     };
     let unset = store.tr("settingsAccountTitleUnset");
     let dm_ttl = dm_peer
@@ -3856,7 +3959,7 @@ fn render_mobile_chat_title(store: ClientStore) -> View {
         let peer = if is_group_dm {
             None
         } else {
-            dm_peer_of(store, is_dm, &ch_name)
+            dm_peer_of(store, cid, is_dm, &ch_name)
         };
         let pid = peer.as_ref().map(|m| m.id);
         let raw_av = peer.as_ref().and_then(|m| m.avatar_url.clone());
@@ -4426,17 +4529,16 @@ fn render_mobile_dm_row(
     let show_muted_dot = !focus_active && muted && dm_unread > 0;
     let me_id = store.current_user_id.get_untracked();
     let me_name = store.current_user_name.get_untracked();
-    let peers: Vec<_> = dm
-        .participants
-        .iter()
-        .filter(|p| !is_self_user(me_id, &me_name, p.id, &p.display_name))
-        .collect();
-    let is_group = peers.len() > 1;
-    let single_peer = (peers.len() == 1).then(|| peers[0]);
-    let mem = store.member_index_memo.with(|ix| {
-        single_peer
-            .and_then(|p| ix.by_id(p.id).cloned())
-            .or_else(|| (!is_group).then(|| ix.by_name(&dm_name).cloned()).flatten())
+    let peer_lookup = classify_dm_peer(&dm, me_id, &me_name);
+    let is_group = matches!(peer_lookup, DmPeerLookup::GroupDm);
+    let single_peer = match peer_lookup {
+        DmPeerLookup::Resolved(p) => Some(p),
+        DmPeerLookup::GroupDm | DmPeerLookup::NoParticipantMetadata => None,
+    };
+    let mem = store.member_index_memo.with(|ix| match peer_lookup {
+        DmPeerLookup::GroupDm => None,
+        DmPeerLookup::Resolved(p) => ix.by_id(p.id).cloned(),
+        DmPeerLookup::NoParticipantMetadata => ix.by_name(&dm_name).cloned(),
     });
     let p_uid = mem
         .as_ref()
@@ -5870,4 +5972,108 @@ pub(crate) fn overlay_confirm_mark_all_dms_read(store: ClientStore, vp: Viewport
             );
         },
     )
+}
+
+#[cfg(test)]
+mod dm_peer_lookup_tests {
+    use super::{DmPeerLookup, classify_dm_peer};
+    use crate::state::{ChannelItem, ChannelParticipantItem};
+    use uuid::Uuid;
+
+    fn mk_part(id: Uuid, name: &str) -> ChannelParticipantItem {
+        ChannelParticipantItem {
+            id,
+            display_name: name.into(),
+            avatar_url: None,
+            online: false,
+            title: None,
+            status_emoji: None,
+            status_text: None,
+            status_expires_at: None,
+        }
+    }
+
+    fn mk_dm(
+        name: &str,
+        is_group_dm: bool,
+        participants: Vec<ChannelParticipantItem>,
+    ) -> ChannelItem {
+        ChannelItem {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            topic: String::new(),
+            kind: "dm".into(),
+            is_default: false,
+            can_manage: false,
+            unread_count: 0,
+            mention_count: 0,
+            pinned_count: 0,
+            notify_level: "inherit".into(),
+            last_seq: 0,
+            last_read_seq: 0,
+            last_message_at: None,
+            last_message_preview: None,
+            participants,
+            cleared_before_seq: 0,
+            is_group_dm,
+        }
+    }
+
+    #[test]
+    fn classify_dm_peer_distinguishes_group_dm_self_dm_one_to_one_and_empty_metadata() {
+        let me_id = Uuid::new_v4();
+        let peer_a = Uuid::new_v4();
+        let peer_b = Uuid::new_v4();
+
+        // 1. Group DM with multiple non-self participants -> GroupDm (never falls back to by_name).
+        let g1 = mk_dm(
+            "Alice",
+            false,
+            vec![
+                mk_part(me_id, "Me"),
+                mk_part(peer_a, "PeerA"),
+                mk_part(peer_b, "PeerB"),
+            ],
+        );
+        assert!(matches!(
+            classify_dm_peer(&g1, Some(me_id), "Me"),
+            DmPeerLookup::GroupDm
+        ));
+
+        // 2. Explicit is_group_dm flag even with empty or 1 participant -> GroupDm.
+        let g2 = mk_dm(
+            "Alice",
+            true,
+            vec![mk_part(me_id, "Me"), mk_part(peer_a, "PeerA")],
+        );
+        assert!(matches!(
+            classify_dm_peer(&g2, Some(me_id), "Me"),
+            DmPeerLookup::GroupDm
+        ));
+
+        // 3. Self-DM (only self in participants) -> Resolved(self), never by_name.
+        let self_dm = mk_dm("Me", false, vec![mk_part(me_id, "Me")]);
+        match classify_dm_peer(&self_dm, Some(me_id), "Me") {
+            DmPeerLookup::Resolved(p) => assert_eq!(p.id, me_id),
+            _ => panic!("expected Self-DM to resolve to self participant id"),
+        }
+
+        // 4. 1:1 DM -> Resolved(peer_a).
+        let one_to_one = mk_dm(
+            "PeerA",
+            false,
+            vec![mk_part(me_id, "Me"), mk_part(peer_a, "PeerA")],
+        );
+        match classify_dm_peer(&one_to_one, Some(me_id), "Me") {
+            DmPeerLookup::Resolved(p) => assert_eq!(p.id, peer_a),
+            _ => panic!("expected 1:1 DM to resolve to peer_a"),
+        }
+
+        // 5. Missing participant metadata on non-group DM -> NoParticipantMetadata.
+        let legacy = mk_dm("PeerA", false, Vec::new());
+        assert!(matches!(
+            classify_dm_peer(&legacy, Some(me_id), "Me"),
+            DmPeerLookup::NoParticipantMetadata
+        ));
+    }
 }

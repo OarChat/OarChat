@@ -1,4 +1,5 @@
 pub const LEGACY_MIGRATION_PREF_KEY: &str = "oarchat.nsh_legacy_drift_migrated_v1";
+pub const KEYCHAIN_UNSYNCED_REFRESH_PREF_KEY: &str = "oarchat.cred_keychain_unsynced_v1";
 
 pub mod endpoint_router;
 pub mod engine;

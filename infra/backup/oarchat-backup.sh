@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # OarChat Daily Offsite Encrypted Backup Script (PostgreSQL 16 + Optional Local Attachments)
 # - Strict `set -euo pipefail`, `umask 077`, single-instance lock, and automatic temp cleanup.
-# - Encrypts archives via OpenSSL AES-256-CBC + PBKDF2-SHA256 (zero secrets passed in argv).
-# - Writes SHA-256 digest + JSON manifest and uploads to Cloudflare R2 (EU) / S3 via awscli or rclone.
-# - Retains 30 daily snapshots + 12 monthly snapshots (1st of each month) and sends webhook/mail alert on failure.
+# - Encrypt-then-MAC v2: AES-256-CBC + PBKDF2-SHA256 (600k iter) + independent PBKDF2-derived
+#   HMAC-SHA256 authenticating format version, archive name, salt, and ciphertext (zero secrets in argv).
+# - Writes `.hmac` tag + `.sha256` digest + JSON manifest and uploads to Cloudflare R2 (EU) / S3
+#   via awscli or rclone.
+# - Enforces <= 30-day default retention both locally and offsite (within the 35-day deletion window)
+#   and sends webhook/mail alert on failure (webhook URL passed via curl --config - over stdin).
 
 set -euo pipefail
 umask 077
@@ -25,7 +28,7 @@ fi
 : "${BACKUP_S3_ENDPOINT_URL:=}"       # e.g. https://<account>.eu.r2.cloudflarestorage.com
 : "${BACKUP_RCLONE_REMOTE:=}"         # e.g. r2-eu:oarchat-eu-backups/prod
 : "${BACKUP_DAILY_RETENTION_DAYS:=30}"
-: "${BACKUP_MONTHLY_RETENTION_MONTHS:=12}"
+: "${BACKUP_MONTHLY_RETENTION_DAYS:=30}"
 : "${BACKUP_ALERT_WEBHOOK_URL:=}"
 : "${BACKUP_ALERT_EMAIL:=}"
 : "${BACKUP_LOCK_FILE:=${BACKUP_LOCAL_DIR}/.oarchat-backup.flock}"
@@ -46,11 +49,17 @@ send_alert() {
   host="$(hostname -f 2>/dev/null || hostname)"
 
   if [[ -n "$BACKUP_ALERT_WEBHOOK_URL" ]] && command -v curl >/dev/null 2>&1; then
-    local payload
+    local payload escaped_url
     payload="$(printf '{"username":"OarChat Backup","text":"[%s] Host %s: %s"}' \
       "$severity" "$host" "${message//\"/\'}")"
-    curl -fsS --max-time 10 -H 'Content-Type: application/json' \
-      -d "$payload" "$BACKUP_ALERT_WEBHOOK_URL" >/dev/null 2>&1 || true
+    # Never expose webhook URL (which may contain a bearer token) in curl process arguments
+    escaped_url="${BACKUP_ALERT_WEBHOOK_URL//[$'\r\n']/}"
+    escaped_url="${escaped_url//\\/\\\\}"
+    escaped_url="${escaped_url//\"/\\\"}"
+    printf 'url = "%s"\n' "$escaped_url" \
+      | curl -fsS --max-time 10 --config - \
+          -H 'Content-Type: application/json' \
+          -d "$payload" >/dev/null 2>&1 || true
   fi
 
   if [[ -n "$BACKUP_ALERT_EMAIL" ]] && command -v mail >/dev/null 2>&1; then
@@ -123,17 +132,77 @@ sha256_file() {
   fi
 }
 
+derive_enc_passphrase_file() {
+  local master_pass_file="$1"
+  local enc_pass_file="$2"
+  { printf 'oarchat-backup-v2-enc\n'; cat "$master_pass_file"; } \
+    | openssl dgst -sha256 | awk '{print $NF}' > "$enc_pass_file"
+  chmod 600 "$enc_pass_file"
+  if [[ ! -s "$enc_pass_file" ]]; then
+    log "Failed to derive encryption passphrase"
+    exit 1
+  fi
+}
+
 encrypt_file() {
   local src="$1"
   local dst="$2"
-  local pass_file="$3"
-  if openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -salt -md sha256 \
-      -in "$src" -out "$dst" -pass "file:${pass_file}" 2>/dev/null; then
-    return 0
-  fi
-  # Compatibility fallback for older LibreSSL builds lacking -iter
-  openssl enc -aes-256-cbc -pbkdf2 -salt -md sha256 \
-    -in "$src" -out "$dst" -pass "file:${pass_file}"
+  local enc_pass_file="$3"
+  # Fail closed if OpenSSL lacks PBKDF2 -iter 600000 support (no silent legacy fallback)
+  openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -salt -md sha256 \
+    -in "$src" -out "$dst" -pass "file:${enc_pass_file}"
+}
+
+compute_hmac_v2() {
+  local enc_file="$1"
+  local master_pass_file="$2"
+  local archive_name="$3"
+  command -v python3 >/dev/null 2>&1 || {
+    log "python3 is required for Encrypt-then-MAC (PBKDF2-HMAC-SHA256) authentication"
+    exit 1
+  }
+  python3 - "$enc_file" "$master_pass_file" "$archive_name" <<'PY'
+import hashlib, hmac, sys
+
+enc_path, pass_path, archive_name = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(pass_path, "rb") as f:
+    master_pass = f.read()
+if not master_pass:
+    sys.stderr.write("Empty master passphrase file\n")
+    sys.exit(1)
+
+with open(enc_path, "rb") as f:
+    header = f.read(16)
+    if len(header) != 16 or header[:8] != b"Salted__":
+        sys.stderr.write("Invalid ciphertext header (missing OpenSSL Salted__ prefix)\n")
+        sys.exit(1)
+    salt = header[8:16]
+    mac_key = hashlib.pbkdf2_hmac(
+        "sha256",
+        b"oarchat-backup-v2-mac\n" + master_pass,
+        salt,
+        600000,
+        dklen=32,
+    )
+    mac = hmac.new(mac_key, digestmod="sha256")
+    mac.update(b"oarchat-backup-etm-v2\x00")
+    mac.update(archive_name.encode("utf-8"))
+    mac.update(b"\x00")
+    mac.update(header)
+    total_ct = 0
+    while True:
+        chunk = f.read(1024 * 1024)
+        if not chunk:
+            break
+        total_ct += len(chunk)
+        mac.update(chunk)
+
+if total_ct < 16:
+    sys.stderr.write("Ciphertext truncated\n")
+    sys.exit(1)
+
+print(mac.hexdigest())
+PY
 }
 
 resolve_passphrase_file() {
@@ -171,7 +240,7 @@ upload_artifact() {
       if [[ -n "$BACKUP_S3_ENDPOINT_URL" ]]; then
         extra+=(--endpoint-url "$BACKUP_S3_ENDPOINT_URL")
       fi
-      aws s3 cp "${extra[@]}" "$local_file" "$dest" --only-show-errors
+      aws s3 cp ${extra[@]+"${extra[@]}"} "$local_file" "$dest" --only-show-errors
       ;;
     rclone)
       [[ -n "$BACKUP_RCLONE_REMOTE" ]] || { log "BACKUP_RCLONE_REMOTE required for rclone upload"; exit 1; }
@@ -184,16 +253,104 @@ upload_artifact() {
   esac
 }
 
+validate_retention_days() {
+  local name="$1"
+  local val="$2"
+  if [[ ! "$val" =~ ^[0-9]+$ ]]; then
+    log "${name} must be a non-negative integer (got: ${val})"
+    exit 1
+  fi
+  if (( val > 30 )); then
+    log "WARNING: ${name}=${val} exceeds the 30-day default retention window (35-day user deletion policy)"
+  fi
+}
+
 prune_local_tier() {
   local dir="$1"
   local keep_days="$2"
   if [[ -d "$dir" ]]; then
-    find "$dir" -maxdepth 1 -type f -name 'oarchat-backup-*' -mtime "+${keep_days}" -delete || true
+    local mtime_arg="$keep_days"
+    if (( keep_days > 0 )); then
+      mtime_arg=$((keep_days - 1))
+    fi
+    find "$dir" -maxdepth 1 -type f -name 'oarchat-backup-*' -mtime "+${mtime_arg}" -delete || true
   fi
+}
+
+prune_remote_tier() {
+  local tier="$1"
+  local keep_days="$2"
+  case "$BACKUP_REMOTE_TOOL" in
+    none)
+      return 0
+      ;;
+    aws)
+      [[ -n "$BACKUP_S3_URI" ]] || return 0
+      command -v python3 >/dev/null 2>&1 || { log "python3 is required for remote aws s3 pruning"; exit 1; }
+      local extra=()
+      if [[ -n "$BACKUP_S3_ENDPOINT_URL" ]]; then
+        extra+=(--endpoint-url "$BACKUP_S3_ENDPOINT_URL")
+      fi
+      local prefix="${BACKUP_S3_URI%/}/${tier}/"
+      local listing expired_key
+      listing="$(aws s3 ls ${extra[@]+"${extra[@]}"} "$prefix" 2>/dev/null || true)"
+      [[ -n "$listing" ]] || return 0
+      local expired_keys
+      expired_keys="$(
+        printf '%s\n' "$listing" | python3 -c '
+import datetime, re, sys
+
+keep_days = int(sys.argv[1])
+cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=keep_days)
+key_re = re.compile(r"^oarchat-backup-(\d{8}T\d{6}Z)\.(?:tar\.gz\.enc(?:\.(?:hmac|sha256))?|manifest\.json)$")
+line_re = re.compile(r"^\s*\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+\d+\s+(\S+)\s*$")
+
+for line in sys.stdin:
+    m = line_re.match(line)
+    if not m:
+        continue
+    key = m.group(1)
+    km = key_re.match(key)
+    if not km:
+        continue
+    obj_dt = datetime.datetime.strptime(km.group(1), "%Y%m%dT%H%M%SZ").replace(tzinfo=datetime.timezone.utc)
+    if obj_dt < cutoff:
+        print(key)
+' "$keep_days"
+      )"
+      while IFS= read -r expired_key; do
+        [[ -n "$expired_key" ]] || continue
+        log "Pruning expired remote backup (${tier}): ${expired_key}"
+        aws s3 rm ${extra[@]+"${extra[@]}"} "${prefix}${expired_key}" --only-show-errors
+      done <<< "$expired_keys"
+      ;;
+    rclone)
+      [[ -n "$BACKUP_RCLONE_REMOTE" ]] || return 0
+      log "Pruning expired remote backups (${tier}, >${keep_days}d) via rclone..."
+      local rc=0
+      rclone delete "${BACKUP_RCLONE_REMOTE%/}/${tier}" \
+        --min-age "${keep_days}d" \
+        --include 'oarchat-backup-*' || rc=$?
+      if (( rc == 3 )); then
+        log "Remote backup tier '${tier}' does not exist yet on rclone remote; skipping prune."
+      elif (( rc != 0 )); then
+        exit "$rc"
+      fi
+      ;;
+    *)
+      log "Unsupported BACKUP_REMOTE_TOOL: ${BACKUP_REMOTE_TOOL}"
+      exit 1
+      ;;
+  esac
 }
 
 main() {
   acquire_lock
+  if [[ -n "${BACKUP_MONTHLY_RETENTION_MONTHS:-}" ]]; then
+    log "WARNING: BACKUP_MONTHLY_RETENTION_MONTHS is deprecated and ignored; configure BACKUP_MONTHLY_RETENTION_DAYS instead (current: ${BACKUP_MONTHLY_RETENTION_DAYS} days)."
+  fi
+  validate_retention_days "BACKUP_DAILY_RETENTION_DAYS" "$BACKUP_DAILY_RETENTION_DAYS"
+  validate_retention_days "BACKUP_MONTHLY_RETENTION_DAYS" "$BACKUP_MONTHLY_RETENTION_DAYS"
 
   if [[ "$BACKUP_SKIP_PG_DUMP" != "1" && -z "$DATABASE_URL" ]]; then
     log "DATABASE_URL is required unless BACKUP_SKIP_PG_DUMP=1"
@@ -204,7 +361,9 @@ main() {
   chmod 700 "$TMP_DIR"
 
   local pass_file="${TMP_DIR}/pass.key"
+  local enc_pass_file="${TMP_DIR}/enc.key"
   resolve_passphrase_file "$pass_file"
+  derive_enc_passphrase_file "$pass_file" "$enc_pass_file"
 
   local utc_ts utc_day tier
   utc_ts="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -235,63 +394,76 @@ main() {
   fi
 
   local base_name="oarchat-backup-${utc_ts}"
+  local archive_name="${base_name}.tar.gz.enc"
   local raw_tar="${TMP_DIR}/${base_name}.tar.gz"
-  local enc_file="${TMP_DIR}/${base_name}.tar.gz.enc"
-  local sha_file="${TMP_DIR}/${base_name}.tar.gz.enc.sha256"
+  local enc_file="${TMP_DIR}/${archive_name}"
+  local hmac_file="${TMP_DIR}/${archive_name}.hmac"
+  local sha_file="${TMP_DIR}/${archive_name}.sha256"
   local manifest_file="${TMP_DIR}/${base_name}.manifest.json"
 
   tar -C "$stage_dir" -czf "$raw_tar" .
-  log "Encrypting archive with AES-256-CBC + PBKDF2-SHA256..."
-  encrypt_file "$raw_tar" "$enc_file" "$pass_file"
+  log "Encrypting archive with AES-256-CBC + PBKDF2-SHA256 (600k iter) + HMAC-SHA256 Encrypt-then-MAC..."
+  encrypt_file "$raw_tar" "$enc_file" "$enc_pass_file"
   rm -f "$raw_tar"
 
-  local digest size_bytes
+  local mac_tag digest size_bytes
+  mac_tag="$(compute_hmac_v2 "$enc_file" "$pass_file" "$archive_name")"
+  printf 'v2 hmac-sha256 %s %s\n' "$mac_tag" "$archive_name" > "$hmac_file"
+
   digest="$(sha256_file "$enc_file")"
   size_bytes="$(wc -c < "$enc_file" | tr -d '[:space:]')"
-  printf '%s  %s.tar.gz.enc\n' "$digest" "$base_name" > "$sha_file"
+  printf '%s  %s\n' "$digest" "$archive_name" > "$sha_file"
 
   cat > "$manifest_file" <<EOF
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "created_at_utc": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
   "tier": "${tier}",
-  "archive_name": "${base_name}.tar.gz.enc",
+  "archive_name": "${archive_name}",
+  "hmac_sidecar": "${archive_name}.hmac",
+  "hmac_sha256": "${mac_tag}",
   "sha256": "${digest}",
   "size_bytes": ${size_bytes},
-  "cipher": "aes-256-cbc-pbkdf2-sha256",
+  "cipher": "aes-256-cbc-pbkdf2-sha256+hmac-sha256-etm",
   "pg_dump_included": ${pg_dump_included},
   "attachments_included": ${attachments_included}
 }
 EOF
 
   mkdir -p "${BACKUP_LOCAL_DIR}/daily" "${BACKUP_LOCAL_DIR}/monthly"
-  cp "$enc_file" "${BACKUP_LOCAL_DIR}/daily/${base_name}.tar.gz.enc"
-  cp "$sha_file" "${BACKUP_LOCAL_DIR}/daily/${base_name}.tar.gz.enc.sha256"
+  cp "$enc_file" "${BACKUP_LOCAL_DIR}/daily/${archive_name}"
+  cp "$hmac_file" "${BACKUP_LOCAL_DIR}/daily/${archive_name}.hmac"
+  cp "$sha_file" "${BACKUP_LOCAL_DIR}/daily/${archive_name}.sha256"
   cp "$manifest_file" "${BACKUP_LOCAL_DIR}/daily/${base_name}.manifest.json"
-  ln -sfn "daily/${base_name}.tar.gz.enc" "${BACKUP_LOCAL_DIR}/latest.tar.gz.enc"
+  ln -sfn "daily/${archive_name}" "${BACKUP_LOCAL_DIR}/latest.tar.gz.enc"
 
   if [[ "$tier" == "monthly" ]]; then
-    cp "$enc_file" "${BACKUP_LOCAL_DIR}/monthly/${base_name}.tar.gz.enc"
-    cp "$sha_file" "${BACKUP_LOCAL_DIR}/monthly/${base_name}.tar.gz.enc.sha256"
+    cp "$enc_file" "${BACKUP_LOCAL_DIR}/monthly/${archive_name}"
+    cp "$hmac_file" "${BACKUP_LOCAL_DIR}/monthly/${archive_name}.hmac"
+    cp "$sha_file" "${BACKUP_LOCAL_DIR}/monthly/${archive_name}.sha256"
     cp "$manifest_file" "${BACKUP_LOCAL_DIR}/monthly/${base_name}.manifest.json"
   fi
 
   if [[ "$BACKUP_REMOTE_TOOL" != "none" ]]; then
     log "Uploading encrypted backup artifacts via ${BACKUP_REMOTE_TOOL}..."
-    upload_artifact "$enc_file" "daily/${base_name}.tar.gz.enc"
-    upload_artifact "$sha_file" "daily/${base_name}.tar.gz.enc.sha256"
+    upload_artifact "$enc_file" "daily/${archive_name}"
+    upload_artifact "$hmac_file" "daily/${archive_name}.hmac"
+    upload_artifact "$sha_file" "daily/${archive_name}.sha256"
     upload_artifact "$manifest_file" "daily/${base_name}.manifest.json"
     if [[ "$tier" == "monthly" ]]; then
-      upload_artifact "$enc_file" "monthly/${base_name}.tar.gz.enc"
-      upload_artifact "$sha_file" "monthly/${base_name}.tar.gz.enc.sha256"
+      upload_artifact "$enc_file" "monthly/${archive_name}"
+      upload_artifact "$hmac_file" "monthly/${archive_name}.hmac"
+      upload_artifact "$sha_file" "monthly/${archive_name}.sha256"
       upload_artifact "$manifest_file" "monthly/${base_name}.manifest.json"
     fi
+    prune_remote_tier "daily" "$BACKUP_DAILY_RETENTION_DAYS"
+    prune_remote_tier "monthly" "$BACKUP_MONTHLY_RETENTION_DAYS"
   fi
 
   prune_local_tier "${BACKUP_LOCAL_DIR}/daily" "$BACKUP_DAILY_RETENTION_DAYS"
-  prune_local_tier "${BACKUP_LOCAL_DIR}/monthly" "$((BACKUP_MONTHLY_RETENTION_MONTHS * 31))"
+  prune_local_tier "${BACKUP_LOCAL_DIR}/monthly" "$BACKUP_MONTHLY_RETENTION_DAYS"
 
-  log "Backup complete: ${base_name}.tar.gz.enc (${size_bytes} bytes, sha256=${digest})"
+  log "Backup complete: ${archive_name} (${size_bytes} bytes, hmac=${mac_tag:0:16}..., sha256=${digest})"
 }
 
 main "$@"

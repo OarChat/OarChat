@@ -123,7 +123,12 @@ impl LocalStore for MemoryLocalStore {
                 || !s.channels.is_empty()
                 || !s.notebook_vaults.is_empty()
                 || !s.notebook_notes.is_empty()
-                || !s.notebook_folders.is_empty())
+                || !s.notebook_folders.is_empty()
+                || s.prefs.iter().any(|(k, v)| {
+                    k != crate::LEGACY_MIGRATION_PREF_KEY
+                        && k != crate::KEYCHAIN_UNSYNCED_REFRESH_PREF_KEY
+                        && !v.is_empty()
+                }))
         };
         fn enqueue_outbox(&self, e: &OutboxEntry) -> CoreResult<()> => { self.w()?.outbox.insert(e.client_msg_id, e.clone()); Ok(()) };
         fn remove_outbox(&self, id: Uuid) -> CoreResult<()> => { self.w()?.outbox.remove(&id); Ok(()) };
@@ -468,5 +473,33 @@ mod tests {
         // clear_all resets tombstones.
         store.clear_all().unwrap();
         assert!(store.list_deleted_message_ids().unwrap().is_empty());
+    }
+
+    #[test]
+    fn memory_store_has_any_user_data_counts_non_migration_preferences() {
+        let store = MemoryLocalStore::default();
+        assert!(!store.has_any_user_data().unwrap());
+        store
+            .set_preference(crate::LEGACY_MIGRATION_PREF_KEY, "1")
+            .unwrap();
+        assert!(!store.has_any_user_data().unwrap());
+        // Internal keychain unsynced marker (both "1" and cleared "") is not user data.
+        store
+            .set_preference(crate::KEYCHAIN_UNSYNCED_REFRESH_PREF_KEY, "1")
+            .unwrap();
+        assert!(!store.has_any_user_data().unwrap());
+        store
+            .set_preference(crate::KEYCHAIN_UNSYNCED_REFRESH_PREF_KEY, "")
+            .unwrap();
+        assert!(!store.has_any_user_data().unwrap());
+        // Empty-value preference is not user data.
+        store.set_preference("oarchat.empty_pref", "").unwrap();
+        assert!(!store.has_any_user_data().unwrap());
+        store
+            .set_preference("oarchat.link_previews.v1", "{}")
+            .unwrap();
+        assert!(store.has_any_user_data().unwrap());
+        store.clear_all().unwrap();
+        assert!(!store.has_any_user_data().unwrap());
     }
 }

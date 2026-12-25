@@ -42,10 +42,10 @@ Use this skill when a user or engineering team wants to deploy private, self-hos
    curl -fsSL ${base}/install.sh | sh -s -- --mode caddy --domain chat.yourcompany.com --non-interactive
 
    # Headless Cloudflare Tunnel (zero open inbound ports):
-   curl -fsSL ${base}/install.sh | sh -s -- --mode tunnel --domain chat.yourcompany.com --tunnel-token "<CF_TOKEN>" --non-interactive
+   curl -fsSL ${base}/install.sh | OARCHAT_TUNNEL_TOKEN="<CF_TOKEN>" sh -s -- --mode tunnel --domain chat.yourcompany.com --non-interactive
    \`\`\`
 2. **Or 1-click PaaS templates (standard PostgreSQL 16, zero vendor lock-in)**:
-   - **Railway**: \`https://railway.com/new/github?repo=${GITHUB_URL}\` (auto-reads root \`railway.toml\`, builds \`backend/Dockerfile\`, pairs with Managed PostgreSQL 16 + \`/data/files\` volume or Cloudflare R2).
+   - **Railway**: \`https://railway.com/deploy/oarchat\` (official Railway Marketplace template: pulls prebuilt multi-arch GHCR image, pairs with Managed PostgreSQL over private networking, mounts \`/data/files\` volume, auto-generates 64-hex \`JWT_SECRET\`, and configures \`/readyz\` healthchecks).
    - **Coolify**: New Resource -> Public Repository -> \`${GITHUB_URL}\` -> Build Pack: Docker Compose -> Location: \`/deploy/coolify/docker-compose.yml\` (auto-generates HTTPS via \`SERVICE_URL_OARCHAT_8091\`, DB password, and 64-char \`JWT_SECRET\`).
 3. **Or manual 2-container Docker Compose**:
    \`\`\`bash

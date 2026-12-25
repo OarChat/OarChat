@@ -444,8 +444,27 @@ const c = COPY[kind][locale];
       var readParam = function (k) {
         return (hashParams.get(k) || searchParams.get(k) || '').trim();
       };
+      var utf8ByteLength = function (s) {
+        if (typeof TextEncoder === 'function') {
+          return new TextEncoder().encode(s).length;
+        }
+        return unescape(encodeURIComponent(s)).length;
+      };
+      var UNSAFE_UNICODE_RE = (function () {
+        try {
+          return new RegExp('[\\p{Cc}\\p{Cf}\\p{Default_Ignorable_Code_Point}\\uFFFD]', 'u');
+        } catch (_) {
+          return /[\u0000-\u001F\u007F-\u009F\u00AD\u034F\u0600-\u0605\u061C\u06DD\u070F\u0890-\u0891\u08E2\u115F-\u1160\u17B4-\u17B5\u180E\u200B-\u200F\u202A-\u202E\u2060-\u206F\u3164\uFE00-\uFE0F\uFEFF\uFFA0\uFFF9-\uFFFB\uFFFD]|\uD82F[\uDCA0-\uDCA3]|\uD834[\uDD73-\uDD7A]|\uDB40[\uDC00-\uDDEF]/;
+        }
+      })();
       var isSafeParam = function (v) {
-        return Boolean(v) && v.length <= 2048 && !/[\s/\\?#]|\.\./.test(v);
+        return (
+          Boolean(v) &&
+          v.length <= 2048 &&
+          utf8ByteLength(v) <= 2048 &&
+          !/[\s/\\?#]|\.\./.test(v) &&
+          !UNSAFE_UNICODE_RE.test(v)
+        );
       };
 
       // Resolve language: explicit ?lang= / #lang= wins; on /zh/* default zh; on /* auto-detect zh browser
@@ -472,8 +491,11 @@ const c = COPY[kind][locale];
       var inviteCode = /^[A-Z0-9_-]{1,128}$/.test(rawInvite) ? rawInvite : '';
       var rawOauthCode = readParam('handoff') || readParam('code');
       var oauthCode = isSafeParam(rawOauthCode) ? rawOauthCode : '';
-      var oauthError = readParam('error');
-      var oauthProvider = readParam('provider');
+      var rawOauthError = readParam('error');
+      var hasOauthError = Boolean(rawOauthError);
+      var oauthError = isSafeParam(rawOauthError) ? rawOauthError : '';
+      var rawOauthProvider = readParam('provider');
+      var oauthProvider = /^[A-Za-z0-9._-]{1,64}$/.test(rawOauthProvider) ? rawOauthProvider : '';
       var oauthState = isSafeParam(readParam('state')) ? readParam('state') : '';
 
       // Immediately strip secrets & query/hash from address bar
@@ -806,8 +828,8 @@ const c = COPY[kind][locale];
         var oOpenBtn = document.getElementById('oauth-open-app');
         var oCopyBtn = document.getElementById('oauth-copy');
 
-        if (oauthError || !oauthCode) {
-          statusKey = oauthError ? 'cancelled' : 'noCode';
+        if (hasOauthError || !oauthCode) {
+          statusKey = hasOauthError ? 'cancelled' : 'noCode';
           if (oBoxEl) oBoxEl.style.display = 'none';
           if (oCopyBtn) oCopyBtn.disabled = true;
         } else {

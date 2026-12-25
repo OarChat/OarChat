@@ -33,7 +33,7 @@ use oarchat_server::{api, ee, email_tokens, sso};
 use ring::rand::SystemRandom;
 use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
 use serde_json::{Value, json};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
@@ -340,9 +340,23 @@ async fn wave4_external_guests_magic_link_strict_isolation_and_business_branding
         .expect("mail_outbox magic_url must contain gml_ token in fragment")
         .to_string();
 
-    // Team preview keeps OarChat branding (hide_branding = false)
-    let team_prev: Value = http
+    // Legacy path-token preview route is removed so raw tokens never appear in proxy access logs (X-7f26fa3f3c).
+    let legacy_prev = http
         .get(format!("{base}/v1/auth/magic-link/{magic_token}/preview"))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        legacy_prev.status() == StatusCode::NOT_FOUND
+            || legacy_prev.status() == StatusCode::METHOD_NOT_ALLOWED,
+        "legacy path-token preview must be rejected, got {}",
+        legacy_prev.status()
+    );
+
+    // Team preview keeps OarChat branding (hide_branding = false) via POST body
+    let team_prev: Value = http
+        .post(format!("{base}/v1/auth/magic-link/preview"))
+        .json(&json!({ "token": magic_token }))
         .send()
         .await
         .unwrap()
@@ -355,7 +369,8 @@ async fn wave4_external_guests_magic_link_strict_isolation_and_business_branding
     // 3. Business preview hides OarChat branding (hide_branding = true)
     set_workspace_plan(&tdb.pool, ws_id, "business").await;
     let biz_prev: Value = http
-        .get(format!("{base}/v1/auth/magic-link/{magic_token}/preview"))
+        .post(format!("{base}/v1/auth/magic-link/preview"))
+        .json(&json!({ "token": magic_token }))
         .send()
         .await
         .unwrap()
@@ -2062,6 +2077,17 @@ async fn wave4_batch1_guest_magic_link_sso_callback_and_attempt_cap_hardening() 
         .await
         .unwrap();
     assert_eq!(put_sso.status(), StatusCode::OK);
+    // Populate verified_email_domains so fail-closed `APP_ENV` (unset -> production) enforces SSO
+    // consistently in transactional paths as well.
+    sqlx::query(
+        "UPDATE workspace_sso_configs
+         SET verified_email_domains = ARRAY['sso-corp.test']
+         WHERE workspace_id = $1",
+    )
+    .bind(ws_a)
+    .execute(&tdb.pool)
+    .await
+    .unwrap();
 
     // 1. Item #2a: Existing member of enforce_sso workspace cannot bypass SSO via Guest Magic Link.
     let corp_member = register_user(&http, &tdb.pool, &base, "emp@sso-corp.test", "Corp Emp").await;
@@ -2217,7 +2243,14 @@ async fn wave4_batch1_guest_magic_link_sso_callback_and_attempt_cap_hardening() 
         old_revoked.is_some(),
         "request_guest_magic_link must revoke prior unconsumed magic links for the same guest"
     );
-    // Freezing Workspace B blocks further magic-link requests via ensure_workspace_writable_in_tx.
+    // Freezing Workspace B silently blocks further unauthenticated magic-link requests
+    // (uniform 200 response per F-21e8e4e940 without issuing any new link row).
+    let links_before_freeze: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM guest_magic_links WHERE workspace_id = $1")
+            .bind(ws_b)
+            .fetch_one(&tdb.pool)
+            .await
+            .unwrap();
     sqlx::query(
         "UPDATE workspace_quotas SET lifecycle_status = 'read_only_frozen' WHERE workspace_id = $1",
     )
@@ -2231,10 +2264,16 @@ async fn wave4_batch1_guest_magic_link_sso_callback_and_attempt_cap_hardening() 
         .send()
         .await
         .unwrap();
-    assert_eq!(frozen_req.status(), StatusCode::FORBIDDEN);
+    assert_eq!(frozen_req.status(), StatusCode::OK);
+    let links_after_freeze: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM guest_magic_links WHERE workspace_id = $1")
+            .bind(ws_b)
+            .fetch_one(&tdb.pool)
+            .await
+            .unwrap();
     assert_eq!(
-        frozen_req.json::<Value>().await.unwrap()["code"],
-        "workspace_read_only_frozen"
+        links_after_freeze, links_before_freeze,
+        "frozen workspace must not issue new guest magic links"
     );
 
     // 4. Item #4a: Web authorize without handoff_challenge rejected upfront; HTML callback for API attempt
@@ -2412,6 +2451,763 @@ async fn wave4_batch1_guest_magic_link_sso_callback_and_attempt_cap_hardening() 
         .await
         .unwrap();
     assert_eq!(capped.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    let _ = state;
+    srv.abort();
+}
+
+#[tokio::test]
+async fn multi_workspace_owner_enforce_sso_prevents_self_lockout_and_oauth_handoff_is_single_use() {
+    let tdb = TestDb::new().await;
+    let (base, state, _shutdown, _mailer, srv) = spawn_public_server(tdb.pool.clone()).await;
+    let http = reqwest::Client::new();
+
+    // 1. Register an enterprise owner who owns TWO workspaces (ws1 + ws2).
+    let owner = register_user(&http, &tdb.pool, &base, "ceo@lockout-corp.test", "CEO").await;
+    let owner_tok = owner["token"].as_str().unwrap().to_string();
+    let owner_id = Uuid::parse_str(owner["user"]["id"].as_str().unwrap()).unwrap();
+    let ws1_id = Uuid::parse_str(owner["workspaces"][0]["id"].as_str().unwrap()).unwrap();
+    set_workspace_plan(&tdb.pool, ws1_id, "business").await;
+
+    let ws2_resp = http
+        .post(format!("{base}/v1/workspaces"))
+        .bearer_auth(&owner_tok)
+        .json(&json!({ "name": "Second Workspace" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ws2_resp.status(), StatusCode::CREATED);
+    let ws2: Value = ws2_resp.json().await.unwrap();
+    let ws2_id = Uuid::parse_str(ws2["id"].as_str().unwrap()).unwrap();
+
+    // Pre-populate a valid OIDC SSO config payload.
+    let sso_payload = |enforce_sso: bool| {
+        json!({
+            "protocol": "oidc",
+            "enabled": true,
+            "enforce_sso": enforce_sso,
+            "email_domains": ["lockout-corp.test"],
+            "oidc_issuer": "https://idp.lockout-corp.test",
+            "oidc_client_id": "oarchat-client",
+            "oidc_authorize_url": "https://idp.lockout-corp.test/authorize",
+            "oidc_token_url": "https://idp.lockout-corp.test/token",
+            "oidc_jwks_json": "{\"keys\":[]}"
+        })
+    };
+
+    // Multi-workspace owner enabling `enforce_sso = true` MUST fail with 409 sso_enforce_owner_lockout
+    // instead of locking themselves out of both password and SSO login!
+    let lockout_res = http
+        .put(format!("{base}/v1/workspaces/{ws1_id}/sso"))
+        .bearer_auth(&owner_tok)
+        .json(&sso_payload(true))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(lockout_res.status(), StatusCode::CONFLICT);
+    let lockout_body: Value = lockout_res.json().await.unwrap();
+    assert_eq!(lockout_body["code"], "sso_enforce_owner_lockout");
+
+    // 2. Now remove the owner from ws2 so they are a single-workspace owner; enabling `enforce_sso`
+    //    succeeds, password login is blocked (`sso_enforced`), AND creating a second workspace is
+    //    blocked (`sso_enforce_single_workspace_only`) so they cannot break or escape SSO.
+    sqlx::query("DELETE FROM memberships WHERE workspace_id = $1 AND user_id = $2")
+        .bind(ws2_id)
+        .bind(owner_id)
+        .execute(&tdb.pool)
+        .await
+        .unwrap();
+    let enable_ok = http
+        .put(format!("{base}/v1/workspaces/{ws1_id}/sso"))
+        .bearer_auth(&owner_tok)
+        .json(&sso_payload(true))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(enable_ok.status(), StatusCode::OK);
+    sqlx::query(
+        "UPDATE workspace_sso_configs
+         SET verified_email_domains = ARRAY['lockout-corp.test']
+         WHERE workspace_id = $1",
+    )
+    .bind(ws1_id)
+    .execute(&tdb.pool)
+    .await
+    .unwrap();
+
+    let pwd_blocked = http
+        .post(format!("{base}/v1/auth/login"))
+        .json(&json!({
+            "email": "ceo@lockout-corp.test",
+            "password": "Password123!"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pwd_blocked.status(), StatusCode::FORBIDDEN);
+    let pwd_body: Value = pwd_blocked.json().await.unwrap();
+    assert_eq!(pwd_body["code"], "sso_enforced");
+
+    let create_ws_blocked = http
+        .post(format!("{base}/v1/workspaces"))
+        .bearer_auth(&owner_tok)
+        .json(&json!({ "name": "Escape Workspace" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_ws_blocked.status(), StatusCode::CONFLICT);
+    let cws_body: Value = create_ws_blocked.json().await.unwrap();
+    assert_eq!(cws_body["code"], "sso_enforce_single_workspace_only");
+
+    // 2b. External workspace admin MUST NOT be able to force-add the `enforce_sso`-bound Owner
+    //     into another workspace (would otherwise break SSO login or attempt to bypass `enforce_sso`,
+    //     F-43df24a987).
+    let attacker = register_user(
+        &http,
+        &tdb.pool,
+        &base,
+        "admin@external-ws.test",
+        "ExtAdmin",
+    )
+    .await;
+    let attacker_tok = attacker["token"].as_str().unwrap().to_string();
+    let ext_ws_id = Uuid::parse_str(attacker["workspaces"][0]["id"].as_str().unwrap()).unwrap();
+    let force_add = http
+        .post(format!(
+            "{base}/v1/workspaces/{ext_ws_id}/members/{owner_id}"
+        ))
+        .bearer_auth(&attacker_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(force_add.status(), StatusCode::FORBIDDEN);
+    let force_add_body: Value = force_add.json().await.unwrap();
+    assert_eq!(force_add_body["code"], "sso_enforced");
+
+    // External workspace admin reactivating a dormant/deactivated membership of an
+    // `enforce_sso`-bound Owner MUST also be rejected (`403 sso_enforced`, REG-sso-owner-lockout).
+    sqlx::query(
+        "INSERT INTO memberships (workspace_id, user_id, role, deactivated_at)
+         VALUES ($1, $2, 'member', now())
+         ON CONFLICT (workspace_id, user_id) DO UPDATE SET deactivated_at = now()",
+    )
+    .bind(ext_ws_id)
+    .bind(owner_id)
+    .execute(&tdb.pool)
+    .await
+    .unwrap();
+    let force_reactivate = http
+        .post(format!(
+            "{base}/v1/workspaces/{ext_ws_id}/members/{owner_id}/reactivate"
+        ))
+        .bearer_auth(&attacker_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(force_reactivate.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        force_reactivate.json::<Value>().await.unwrap()["code"],
+        "sso_enforced"
+    );
+    sqlx::query("DELETE FROM memberships WHERE workspace_id = $1 AND user_id = $2")
+        .bind(ext_ws_id)
+        .bind(owner_id)
+        .execute(&tdb.pool)
+        .await
+        .unwrap();
+
+    // Non-owner workspace `admin` MUST be rejected from calling `POST /sso/verify-domains` (`403`).
+    let ws1_admin = register_user(&http, &tdb.pool, &base, "subadmin@other.test", "SubAdmin").await;
+    let ws1_admin_tok = ws1_admin["token"].as_str().unwrap().to_string();
+    let ws1_admin_id = Uuid::parse_str(ws1_admin["user"]["id"].as_str().unwrap()).unwrap();
+    sqlx::query("INSERT INTO memberships (workspace_id, user_id, role) VALUES ($1, $2, 'admin')")
+        .bind(ws1_id)
+        .bind(ws1_admin_id)
+        .execute(&tdb.pool)
+        .await
+        .unwrap();
+    let admin_verify = http
+        .post(format!("{base}/v1/workspaces/{ws1_id}/sso/verify-domains"))
+        .bearer_auth(&ws1_admin_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_verify.status(), StatusCode::FORBIDDEN);
+
+    // Password login remains strictly blocked for the Owner.
+    let pwd_still_blocked = http
+        .post(format!("{base}/v1/auth/login"))
+        .json(&json!({
+            "email": "ceo@lockout-corp.test",
+            "password": "Password123!"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pwd_still_blocked.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        pwd_still_blocked.json::<Value>().await.unwrap()["code"],
+        "sso_enforced"
+    );
+
+    // 2c. Fail-closed `updated_by IS NULL` check: configure SAML as Owner, confirm valid SAML login
+    //     works when `updated_by = owner_id`, then NULL out `updated_by` and verify Owner SSO login
+    //     is hard-rejected (`403 sso_owner_config_required`).
+    let rng = SystemRandom::new();
+    let saml_pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+    let saml_kp =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, saml_pkcs8.as_ref(), &rng)
+            .unwrap();
+    let saml_cert = sso::build_test_ec_p256_x509_pem(saml_kp.public_key().as_ref());
+    let ws1_slug = owner["workspaces"][0]["slug"].as_str().unwrap().to_string();
+    let put_saml = http
+        .put(format!("{base}/v1/workspaces/{ws1_id}/sso"))
+        .bearer_auth(&owner_tok)
+        .json(&json!({
+            "protocol": "saml",
+            "enabled": true,
+            "enforce_sso": true,
+            "email_domains": ["lockout-corp.test"],
+            "saml_idp_entity_id": "https://idp.lockout-corp.test",
+            "saml_idp_sso_url": "https://idp.lockout-corp.test/saml/sso",
+            "saml_idp_cert_pem": saml_cert
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_saml.status(), StatusCode::OK);
+    let saml_cfg: Value = put_saml.json().await.unwrap();
+    let sp_entity_id = saml_cfg["saml_sp_entity_id"].as_str().unwrap().to_string();
+    let acs_url = saml_cfg["saml_acs_url"].as_str().unwrap().to_string();
+
+    let no_redir = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let login1 = no_redir
+        .get(format!("{base}/v1/auth/sso/{ws1_slug}/saml/login"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login1.status(), StatusCode::FOUND);
+    let req_id1 = login1
+        .headers()
+        .get("x-saml-request-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let ok_xml = sso::sign_test_saml_response_ec_p256(
+        saml_pkcs8.as_ref(),
+        "_assert_owner_ok",
+        "https://idp.lockout-corp.test",
+        &sp_entity_id,
+        &acs_url,
+        &req_id1,
+        "ceo@lockout-corp.test",
+        "CEO",
+        Utc::now(),
+    );
+    let ok_acs = http
+        .post(&acs_url)
+        .form(&[("SAMLResponse", B64_STD.encode(ok_xml.as_bytes()))])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_acs.status(), StatusCode::OK);
+
+    // Clear `updated_by` to simulate a legacy/deleted updater -> Owner SSO login MUST fail closed.
+    sqlx::query("UPDATE workspace_sso_configs SET updated_by = NULL WHERE workspace_id = $1")
+        .bind(ws1_id)
+        .execute(&tdb.pool)
+        .await
+        .unwrap();
+    let login2 = no_redir
+        .get(format!("{base}/v1/auth/sso/{ws1_slug}/saml/login"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login2.status(), StatusCode::FOUND);
+    let req_id2 = login2
+        .headers()
+        .get("x-saml-request-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let null_updater_xml = sso::sign_test_saml_response_ec_p256(
+        saml_pkcs8.as_ref(),
+        "_assert_owner_null_updater",
+        "https://idp.lockout-corp.test",
+        &sp_entity_id,
+        &acs_url,
+        &req_id2,
+        "ceo@lockout-corp.test",
+        "CEO",
+        Utc::now(),
+    );
+    let blocked_acs = http
+        .post(&acs_url)
+        .form(&[("SAMLResponse", B64_STD.encode(null_updater_xml.as_bytes()))])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked_acs.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        blocked_acs.json::<Value>().await.unwrap()["code"],
+        "sso_owner_config_required"
+    );
+
+    // 3. OAuth handoff rollback retention fix: when `authenticate_external_identity_in_tx` fails
+    //    (e.g. `email_reset_blocked = true`), the single-use `oauth_login_attempts` row MUST stay
+    //    deleted so unblocking later cannot replay the exact same handoff.
+    let victim = register_user(
+        &http,
+        &tdb.pool,
+        &base,
+        "victim-oauth@example.test",
+        "Victim",
+    )
+    .await;
+    let victim_id = Uuid::parse_str(victim["user"]["id"].as_str().unwrap()).unwrap();
+    sqlx::query("UPDATE users SET email_reset_blocked = true WHERE id = $1")
+        .bind(victim_id)
+        .execute(&tdb.pool)
+        .await
+        .unwrap();
+
+    // Enable Google OAuth provider in runtime snapshot so `/v1/auth/oauth/google/exchange` runs.
+    {
+        let mut snap = (**state.runtime.load()).clone();
+        snap.oauth.google_enabled = true;
+        snap.resolved_oauth.google = Some(oarchat_server::oauth::OAuthProviderConfig {
+            client_id: "cid".into(),
+            client_secret: "csec".into(),
+            authorize_url: "https://accounts.google.com/o/oauth2/v2/auth".into(),
+            token_url: "https://oauth2.googleapis.com/token".into(),
+            userinfo_url: "https://openidconnect.googleapis.com/userinfo".into(),
+        });
+        state.runtime.store(Arc::new(snap));
+    }
+
+    let attempt_id = Uuid::new_v4();
+    let handoff = "0123456789abcdef0123456789abcdef";
+    let client_verifier = "client-verifier-0123456789abcdefghijklmnopqrstuvwxyzABC";
+    let handoff_hash = hex::encode(Sha256::digest(handoff.as_bytes()));
+    let client_challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(client_verifier.as_bytes()));
+    let identity_json = json!({
+        "provider": "google",
+        "provider_user_id": "google-sub-999",
+        "display_name": "Victim",
+        "email": {
+            "address": "victim-oauth@example.test",
+            "authoritative": true
+        }
+    });
+    sqlx::query(
+        "INSERT INTO oauth_login_attempts (
+            id, provider, redirect_uri, client_challenge, client_kind,
+            callback_started, handoff_hash, identity, expires_at
+         )
+         VALUES ($1, 'google', 'https://app.oarchat.com/cb', $2, 'web', true, $3, $4, now() + interval '5 minutes')",
+    )
+    .bind(attempt_id)
+    .bind(&client_challenge)
+    .bind(&handoff_hash)
+    .bind(&identity_json)
+    .execute(&tdb.pool)
+    .await
+    .unwrap();
+
+    // First exchange fails because `email_reset_blocked = true`.
+    let first_ex = http
+        .post(format!("{base}/v1/auth/oauth/google/exchange"))
+        .json(&json!({
+            "state": attempt_id,
+            "code": handoff,
+            "verifier": client_verifier
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first_ex.status(), StatusCode::CONFLICT);
+
+    // Even after the account is later unblocked, retrying the SAME handoff MUST fail because
+    // the attempt row was durably deleted BEFORE authentication.
+    sqlx::query("UPDATE users SET email_reset_blocked = false WHERE id = $1")
+        .bind(victim_id)
+        .execute(&tdb.pool)
+        .await
+        .unwrap();
+    let replay_ex = http
+        .post(format!("{base}/v1/auth/oauth/google/exchange"))
+        .json(&json!({
+            "state": attempt_id,
+            "code": handoff,
+            "verifier": client_verifier
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay_ex.status(), StatusCode::BAD_REQUEST);
+    let replay_body: Value = replay_ex.json().await.unwrap();
+    assert_eq!(replay_body["code"], "oauth_state_invalid");
+
+    // 4. X-9d6fa0b90b & X-2fef711017: An in-flight OAuth attempt created BEFORE `auth_revoked_at`
+    //    (e.g., callback completed after password reset/change so `DELETE` missed it) MUST be
+    //    rejected with `401 oauth_identity_revoked` instead of minting a session or auto-relinking!
+    let inflight_attempt_id = Uuid::new_v4();
+    let inflight_handoff = "fedcba9876543210fedcba9876543210";
+    let inflight_verifier = "inflight-verifier-0123456789abcdefghijklmnopqrstuvwxyz";
+    let inflight_hh = hex::encode(Sha256::digest(inflight_handoff.as_bytes()));
+    let inflight_cc = URL_SAFE_NO_PAD.encode(Sha256::digest(inflight_verifier.as_bytes()));
+    sqlx::query(
+        "INSERT INTO oauth_login_attempts (
+            id, provider, redirect_uri, client_challenge, client_kind,
+            callback_started, handoff_hash, identity, created_at, expires_at
+         )
+         VALUES ($1, 'google', 'https://app.oarchat.com/cb', $2, 'web', true, $3, $4, now() - interval '30 seconds', now() + interval '5 minutes')",
+    )
+    .bind(inflight_attempt_id)
+    .bind(&inflight_cc)
+    .bind(&inflight_hh)
+    .bind(&identity_json)
+    .execute(&tdb.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE users SET auth_revoked_at = clock_timestamp() WHERE id = $1")
+        .bind(victim_id)
+        .execute(&tdb.pool)
+        .await
+        .unwrap();
+    let stale_inflight = http
+        .post(format!("{base}/v1/auth/oauth/google/exchange"))
+        .json(&json!({
+            "state": inflight_attempt_id,
+            "code": inflight_handoff,
+            "verifier": inflight_verifier
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale_inflight.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        stale_inflight.json::<Value>().await.unwrap()["code"],
+        "oauth_identity_revoked"
+    );
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn import_public_channels_exclude_external_guests_and_cancel_enforces_locked_dm_auth() {
+    let tdb = TestDb::new().await;
+    let (base, state, _shutdown, _files, srv) = spawn_public_server(tdb.pool.clone()).await;
+    let http = reqwest::Client::new();
+
+    // 1. Register Owner, a regular Member, and an Admin in the workspace.
+    let owner = register_user(&http, &tdb.pool, &base, "owner@imp-guest.test", "Owner").await;
+    let owner_tok = owner["token"].as_str().unwrap().to_string();
+    let owner_id = Uuid::parse_str(owner["user"]["id"].as_str().unwrap()).unwrap();
+    let ws_id = Uuid::parse_str(owner["workspaces"][0]["id"].as_str().unwrap()).unwrap();
+    set_workspace_plan(&tdb.pool, ws_id, "business").await;
+
+    let member = register_user(&http, &tdb.pool, &base, "member@imp-guest.test", "Member").await;
+    let member_id = Uuid::parse_str(member["user"]["id"].as_str().unwrap()).unwrap();
+    let add_member = http
+        .post(format!("{base}/v1/workspaces/{ws_id}/members/{member_id}"))
+        .bearer_auth(&owner_tok)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(add_member.status(), StatusCode::OK);
+
+    let admin = register_user(&http, &tdb.pool, &base, "admin@imp-guest.test", "Admin").await;
+    let admin_tok = admin["token"].as_str().unwrap().to_string();
+    let admin_id = Uuid::parse_str(admin["user"]["id"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        http.post(format!("{base}/v1/workspaces/{ws_id}/members/{admin_id}"))
+            .bearer_auth(&owner_tok)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        http.patch(format!("{base}/v1/workspaces/{ws_id}/members/{admin_id}"))
+            .bearer_auth(&owner_tok)
+            .json(&json!({ "role": "admin" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // 2. Provision an active single-channel external guest confined to `#partner-room`.
+    let partner_ch: Value = http
+        .post(format!("{base}/v1/workspaces/{ws_id}/channels"))
+        .bearer_auth(&owner_tok)
+        .json(&json!({ "name": "partner-room", "kind": "private" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let partner_ch_id = Uuid::parse_str(partner_ch["id"].as_str().unwrap()).unwrap();
+    let guest_invite = http
+        .post(format!("{base}/v1/workspaces/{ws_id}/guests"))
+        .bearer_auth(&owner_tok)
+        .json(&json!({
+            "email": "guest@external-partner.test",
+            "display_name": "External Guest",
+            "channel_ids": [partner_ch_id],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(guest_invite.status(), StatusCode::CREATED);
+    let guest_magic_url: String = sqlx::query_scalar(
+        "SELECT payload->>'magic_url' FROM mail_outbox
+         WHERE kind = 'guest_magic_link' AND lower(email) = 'guest@external-partner.test'
+         ORDER BY created_at DESC LIMIT 1",
+    )
+    .fetch_one(&tdb.pool)
+    .await
+    .unwrap();
+    let guest_tok = guest_magic_url.split("#token=").nth(1).unwrap().to_string();
+    let redeem_resp = http
+        .post(format!("{base}/v1/auth/magic-link/redeem"))
+        .json(&json!({ "token": guest_tok }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(redeem_resp.status(), StatusCode::OK);
+    let redeem_json: Value = redeem_resp.json().await.unwrap();
+    let guest_id = Uuid::parse_str(redeem_json["user"]["id"].as_str().unwrap()).unwrap();
+
+    // 3. Build a minimal Slack ZIP archive with one new public channel `#imported-engineering`.
+    let build_stored_zip = |entries: &[(&str, &[u8])]| -> Vec<u8> {
+        let mut buf = Vec::new();
+        let mut cd = Vec::new();
+        for &(name, data) in entries {
+            let offset = buf.len() as u32;
+            let crc = crc32fast::hash(data);
+            let nb = name.as_bytes();
+            let sz = data.len() as u32;
+            buf.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            buf.extend_from_slice(&20u16.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&crc.to_le_bytes());
+            buf.extend_from_slice(&sz.to_le_bytes());
+            buf.extend_from_slice(&sz.to_le_bytes());
+            buf.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(nb);
+            buf.extend_from_slice(data);
+
+            cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&sz.to_le_bytes());
+            cd.extend_from_slice(&sz.to_le_bytes());
+            cd.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&offset.to_le_bytes());
+            cd.extend_from_slice(nb);
+        }
+        let cd_offset = buf.len() as u32;
+        let cd_size = cd.len() as u32;
+        buf.extend_from_slice(&cd);
+        buf.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&cd_size.to_le_bytes());
+        buf.extend_from_slice(&cd_offset.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf
+    };
+    let slack_zip = build_stored_zip(&[
+        (
+            "users.json",
+            br#"[{"id":"U1","name":"owner","profile":{"email":"owner@imp-guest.test","real_name":"Owner"}}]"#,
+        ),
+        (
+            "channels.json",
+            br#"[{"id":"C1","name":"imported-engineering","created":1700000000,"creator":"U1","is_archived":false,"members":["U1"]}]"#,
+        ),
+        (
+            "imported-engineering/2026-01-01.json",
+            br#"[{"type":"message","user":"U1","text":"internal roadmap","ts":"1700000100.000000"}]"#,
+        ),
+    ]);
+
+    let upload_resp = http
+        .post(format!(
+            "{base}/v1/workspaces/{ws_id}/imports/upload?source=slack&filename=slack.zip"
+        ))
+        .bearer_auth(&owner_tok)
+        .body(slack_zip.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(upload_resp.status(), StatusCode::OK);
+    let upload_json: Value = upload_resp.json().await.unwrap();
+    let job_id = Uuid::parse_str(upload_json["job"]["id"].as_str().unwrap()).unwrap();
+
+    let start_resp = http
+        .post(format!("{base}/v1/imports/{job_id}/start"))
+        .bearer_auth(&owner_tok)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start_resp.status(), StatusCode::OK);
+
+    for _ in 0..80 {
+        let j: Value = http
+            .get(format!("{base}/v1/imports/{job_id}"))
+            .bearer_auth(&owner_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if j["status"] == "completed" {
+            break;
+        }
+        assert_ne!(j["status"], "failed", "import failed unexpectedly: {j}");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    let imported_ch_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM channels WHERE workspace_id = $1 AND name = 'imported-engineering'",
+    )
+    .bind(ws_id)
+    .fetch_one(&tdb.pool)
+    .await
+    .unwrap();
+    let member_in_ch: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM channel_members WHERE channel_id = $1 AND user_id = $2)",
+    )
+    .bind(imported_ch_id)
+    .bind(member_id)
+    .fetch_one(&tdb.pool)
+    .await
+    .unwrap();
+    let owner_in_ch: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM channel_members WHERE channel_id = $1 AND user_id = $2)",
+    )
+    .bind(imported_ch_id)
+    .bind(owner_id)
+    .fetch_one(&tdb.pool)
+    .await
+    .unwrap();
+    let guest_in_ch: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM channel_members WHERE channel_id = $1 AND user_id = $2)",
+    )
+    .bind(imported_ch_id)
+    .bind(guest_id)
+    .fetch_one(&tdb.pool)
+    .await
+    .unwrap();
+    assert!(
+        owner_in_ch,
+        "owner must be enrolled in imported public channel"
+    );
+    assert!(
+        member_in_ch,
+        "active workspace member must be enrolled in imported public channel"
+    );
+    assert!(
+        !guest_in_ch,
+        "external workspace guest MUST NOT be enrolled in newly imported public channel"
+    );
+
+    // 4. Round 4 #4: `cancel_import_job` locks workspace + job and re-verifies DM owner-only
+    //    authorization and workspace suspension inside the mutating transaction.
+    let admin_upload = http
+        .post(format!(
+            "{base}/v1/workspaces/{ws_id}/imports/upload?source=slack&filename=slack2.zip"
+        ))
+        .bearer_auth(&admin_tok)
+        .body(slack_zip)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_upload.status(), StatusCode::OK);
+    let admin_job_id = Uuid::parse_str(
+        admin_upload.json::<Value>().await.unwrap()["job"]["id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+
+    // Simulate Owner enabling DM import on the previewed job: non-owner Admin MUST get 403 on cancel.
+    sqlx::query(
+        "UPDATE data_import_jobs SET options_json = '{\"include_direct_messages\":true}'::jsonb WHERE id = $1",
+    )
+    .bind(admin_job_id)
+    .execute(&tdb.pool)
+    .await
+    .unwrap();
+    let admin_cancel_dm = http
+        .post(format!("{base}/v1/imports/{admin_job_id}/cancel"))
+        .bearer_auth(&admin_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_cancel_dm.status(), StatusCode::FORBIDDEN);
+
+    // Owner can cancel a DM-enabled job while workspace is active, but NOT when suspended.
+    sqlx::query("UPDATE workspaces SET suspended_at = now() WHERE id = $1")
+        .bind(ws_id)
+        .execute(&tdb.pool)
+        .await
+        .unwrap();
+    let suspended_cancel = http
+        .post(format!("{base}/v1/imports/{admin_job_id}/cancel"))
+        .bearer_auth(&owner_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(suspended_cancel.status(), StatusCode::FORBIDDEN);
+
+    sqlx::query("UPDATE workspaces SET suspended_at = NULL WHERE id = $1")
+        .bind(ws_id)
+        .execute(&tdb.pool)
+        .await
+        .unwrap();
+    let owner_cancel = http
+        .post(format!("{base}/v1/imports/{admin_job_id}/cancel"))
+        .bearer_auth(&owner_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(owner_cancel.status(), StatusCode::OK);
+    assert_eq!(
+        owner_cancel.json::<Value>().await.unwrap()["status"],
+        "canceled"
+    );
 
     let _ = state;
     srv.abort();

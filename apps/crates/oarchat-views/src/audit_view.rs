@@ -53,34 +53,10 @@ fn copy_clip(store: ClientStore, val: String, ok_key: &'static str) {
 }
 
 /// Escapes a CSV cell according to RFC 4180 and neutralizes spreadsheet formula
-/// injection (`=`, `+`, `-`, `@`, leading whitespace/control chars + formula trigger).
+/// injection (`=`, `+`, `-`, `@`, leading whitespace/control/BOM/Unicode format chars,
+/// and embedded tab/semicolon/newline-delimited formula fragments).
 pub fn escape_audit_csv_cell(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len() + 4);
-    let trimmed = raw.trim_start_matches(|c: char| c.is_whitespace() || c.is_control());
-    let pfx = raw.chars().next().is_some_and(char::is_control)
-        || trimmed.starts_with(['=', '+', '-', '@']);
-    let qt = raw.contains([',', '"', '\n', '\r']);
-    if qt {
-        out.push('"');
-    }
-    if pfx {
-        out.push('\'');
-    }
-    if qt && raw.contains('"') {
-        for ch in raw.chars() {
-            if ch == '"' {
-                out.push_str("\"\"");
-            } else {
-                out.push(ch);
-            }
-        }
-    } else {
-        out.push_str(raw);
-    }
-    if qt {
-        out.push('"');
-    }
-    out
+    oarchat_markdown::escape_csv_cell(raw, false)
 }
 
 fn append_audit_csv_row(csv: &mut String, log: &AuditLogItem) {

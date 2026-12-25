@@ -288,6 +288,84 @@ comp_fns! {
         }
         apply_composer_block(store, kind);
     };
+    fn is_broadcast_mention_word_after(ch: char) -> bool => {
+        ch.is_ascii_alphanumeric() || ch == '_' || ('\u{4E00}'..='\u{9FFF}').contains(&ch)
+    };
+    fn matches_broadcast_mention_prefix(s: &str) -> Option<&'static str> => {
+        // Unicode-escaped CJK broadcast token to comply with `oarchat-design-guard` zero-raw-CJK rule.
+        const BROADCAST_ALL_ZH: &str = "\u{6240}\u{6709}\u{4EBA}";
+        [BROADCAST_ALL_ZH, "all", "everyone"].into_iter().find(|&kw| {
+            s.len() >= kw.len()
+                && s.is_char_boundary(kw.len())
+                && s[..kw.len()].eq_ignore_ascii_case(kw)
+                && !s[kw.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(is_broadcast_mention_word_after)
+        })
+    };
+    fn neutralize_mention_urls(s: &str) -> String => {
+        // X-6231267110: Neutralize `://` scheme separators and `www.` domain prefixes so remote
+        // display names like `https://phish.example` or `www.evil.example` cannot inject clickable
+        // autolinked hyperlinks when inserted into markdown or WYSIWYG drafts.
+        let mut out = s.replace("://", ":\u{FF0F}\u{FF0F}");
+        let mut rebuilt = String::with_capacity(out.len());
+        let bytes = out.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let at_boundary = i == 0
+                || !out[..i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric());
+            if at_boundary
+                && i + 4 <= bytes.len()
+                && bytes[i..i + 4].eq_ignore_ascii_case(b"www.")
+            {
+                rebuilt.push_str(&out[i..i + 3]);
+                rebuilt.push('\u{FF0E}');
+                i += 4;
+            } else if let Some(ch) = out[i..].chars().next() {
+                rebuilt.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        out = rebuilt;
+        out
+    };
+    fn escape_markdown_metachars(s: &str) -> String => {
+        let mut out = String::with_capacity(s.len() + 8);
+        for ch in s.chars() {
+            if matches!(ch, '\\' | '[' | ']' | '(' | ')' | '*' | '_' | '~' | '`' | '<' | '>' | '|' | '$' | '#' | '!') {
+                out.push('\\');
+            }
+            out.push(ch);
+        }
+        out
+    };
+    fn neutralize_broadcast_leading_char(s: &str) -> Option<String> => {
+        const BROADCAST_ALL_ZH: &str = "\u{6240}\u{6709}\u{4EBA}";
+        if s.starts_with(BROADCAST_ALL_ZH) {
+            return Some(format!("\u{00B7}{s}"));
+        }
+        let mut chars = s.chars();
+        if let Some(first) = chars.next()
+            && first.is_ascii_alphabetic()
+            && let Some(fw) = char::from_u32(first as u32 + 0xFEE0)
+        {
+            let mut neutralized = String::with_capacity(s.len() + 3);
+            neutralized.push(fw);
+            neutralized.push_str(chars.as_str());
+            return Some(neutralized);
+        }
+        None
+    };
+    fn neutralize_broadcast_mention_prefix(s: &str) -> Option<String> => {
+        let _kw = matches_broadcast_mention_prefix(s)?;
+        neutralize_broadcast_leading_char(s)
+    };
     pub(crate) fn sanitize_mention_label(raw: &str) -> String => {
         let mut out = String::with_capacity(raw.len());
         let mut prev_space = false;
@@ -298,43 +376,87 @@ comp_fns! {
                     prev_space = true;
                 }
             } else if ch.is_control()
-                || matches!(
-                    ch,
-                    '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-                )
+                || oarchat_markdown::is_csv_ignorable_unicode_char(ch)
+                || ch == '\u{FFFD}'
             {
                 continue;
+            } else if ch == '|' {
+                // Replace WYSIWYG extension metacharacters with fullwidth lookalikes rather than
+                // deleting them, so mode round-trips can never resurrect `||spoiler||`,
+                // `<details>/<summary>`, or `$math$` markup (F-e1e83199c4) AND names like `a|ll`
+                // cannot collapse into a broadcast keyword.
+                out.push('\u{FF5C}');
+                prev_space = false;
+            } else if ch == '<' {
+                out.push('\u{FF1C}');
+                prev_space = false;
+            } else if ch == '>' {
+                out.push('\u{FF1E}');
+                prev_space = false;
+            } else if ch == '$' {
+                out.push('\u{FF04}');
+                prev_space = false;
             } else if ch == '@' {
                 // Prevent remote display names from smuggling `@all` / `@everyone` broadcast mentions (M3).
                 out.push('\u{FF20}');
+                prev_space = false;
+            } else if ch == '&' {
+                // Neutralize HTML named/numeric character references (e.g. `&commat;all`,
+                // `&#64;all`, `&lt;details&gt;`) so Markdown/HTML entity decoding on
+                // source-to-rich round-trip can never recreate `@all` or active markup (X-6231267110).
+                out.push('\u{FF06}');
                 prev_space = false;
             } else {
                 out.push(ch);
                 prev_space = ch.is_whitespace();
             }
         }
-        out.trim().to_string()
+        let clean_owned = neutralize_mention_urls(out.trim());
+        let clean = clean_owned.as_str();
+        // Prevent sanitized display names (e.g. `all|`, `a\u{200B}ll`, `everyone$`) from folding
+        // into broadcast mentions (`@all` / `@everyone` / localized broadcast token) when the
+        // sanitized text no longer equals the member's raw display name (which otherwise fails
+        // exact member lookup on the server and falls through to a channel-wide broadcast).
+        if clean != raw.trim()
+            && let Some(neutralized) = neutralize_broadcast_mention_prefix(clean)
+        {
+            return neutralized;
+        }
+        clean_owned
     };
     /// Sanitizes a remote display name for WYSIWYG rich-editor insertion where
-    /// `serialize_doc_to_markdown` subsequently runs `unescape_wysiwyg_extensions`
-    /// (which restores `||spoiler||` and `<details>/<summary>` tags) and leaves
-    /// `$math$` unescaped (M3, M8).
+    /// `serialize_doc_to_markdown` subsequently runs `MarkdownFormat::serialize` (which
+    /// backslash-escapes `*`, `[`, `~`, `\`, `_`, etc.) and `unescape_wysiwyg_extensions`
+    /// (M3, M8, X-6231267110, F-e1e83199c4).
     pub(crate) fn sanitize_wysiwyg_mention_label(raw: &str) -> String => {
-        sanitize_mention_label(raw)
-            .chars()
-            .filter(|ch| !matches!(ch, '|' | '<' | '>' | '$'))
-            .collect::<String>()
-            .trim()
-            .to_string()
+        let clean = sanitize_mention_label(raw);
+        let md_escaped = escape_markdown_metachars(&clean);
+        // If `MarkdownFormat::serialize` will backslash-escape characters in `clean` AND the
+        // escaped form starts with a broadcast token (e.g. `all*` -> `all\*`, `all[` -> `all\[`,
+        // `all~` -> `all\~`, `all\` -> `all\\`, `all_ops` -> `all\_ops`, `all (dev)` -> `all \(dev\)`,
+        // `\u{6240}\u{6709}\u{4EBA}*` -> `\u{6240}\u{6709}\u{4EBA}\*`), neutralize the leading
+        // character up front so serialized markdown can NEVER resolve as a channel-wide broadcast.
+        if md_escaped != raw.trim()
+            && matches_broadcast_mention_prefix(&md_escaped).is_some()
+            && let Some(neutralized) = neutralize_broadcast_leading_char(&clean)
+        {
+            return neutralized;
+        }
+        clean
     };
     pub(crate) fn escape_markdown_mention_label(raw: &str) -> String => {
         let clean = sanitize_mention_label(raw);
-        let mut out = String::with_capacity(clean.len() + 8);
-        for ch in clean.chars() {
-            if matches!(ch, '\\' | '[' | ']' | '(' | ')' | '*' | '_' | '~' | '`' | '<' | '>' | '|' | '$' | '#' | '!') {
-                out.push('\\');
-            }
-            out.push(ch);
+        let out = escape_markdown_metachars(&clean);
+        // X-6231267110 / F-e1e83199c4: Backslash-escaping punctuation immediately after a
+        // broadcast word (e.g. `all!` -> `all\!`, `all*` -> `all\*`, `all_ops` -> `all\_ops`,
+        // `all (dev)` -> `all \(dev\)`, `\u{6240}\u{6709}\u{4EBA}!` -> `\u{6240}\u{6709}\u{4EBA}\!`)
+        // alters the token so it no longer matches the raw display name on the server while
+        // terminating the broadcast prefix with `\` or space. Neutralize the prefix so it can
+        // never resolve as a channel-wide broadcast.
+        if out != raw.trim()
+            && let Some(neutralized) = neutralize_broadcast_mention_prefix(&out)
+        {
+            return neutralized;
         }
         out
     };
@@ -359,8 +481,33 @@ comp_fns! {
         let wysiwyg_label = sanitize_wysiwyg_mention_label(display_name);
         let wysiwyg = format!("@{wysiwyg_label}");
         let wysiwyg_esc = format!("@{}", escape_markdown_mention_label(&wysiwyg_label));
-        let mut out = Vec::with_capacity(5);
-        for tok in [esc, wysiwyg_esc, raw, clean, wysiwyg] {
+        // Compatibility for pre-existing persisted drafts created when `|<>$` were stripped
+        // instead of mapped to fullwidth lookalikes (never admitting folded broadcast keywords).
+        let legacy_stripped_label: String = display_name
+            .chars()
+            .filter(|c| {
+                !c.is_control()
+                    && !oarchat_markdown::is_csv_ignorable_unicode_char(*c)
+                    && *c != '\u{FFFD}'
+                    && !matches!(*c, '|' | '<' | '>' | '$')
+            })
+            .map(|c| match c {
+                '@' => '\u{FF20}',
+                '&' => '\u{FF06}',
+                other => other,
+            })
+            .collect::<String>()
+            .trim()
+            .to_string();
+        let legacy_tok = (legacy_stripped_label != display_name.trim()
+            && !legacy_stripped_label.is_empty()
+            && matches_broadcast_mention_prefix(&legacy_stripped_label).is_none())
+        .then(|| format!("@{legacy_stripped_label}"));
+        let mut out = Vec::with_capacity(6);
+        for tok in [esc, wysiwyg_esc, raw, clean, wysiwyg]
+            .into_iter()
+            .chain(legacy_tok)
+        {
             if tok.len() > 1 && !out.contains(&tok) {
                 out.push(tok);
             }
@@ -3706,5 +3853,98 @@ mod tests {
         let mut app = Headless::start(cfg).expect("start U5LargePasteValidationFixture");
         app.wait_for("text:u5-large-paste-ok")
             .expect("U5 large paste validation assertions must pass");
+    }
+
+    #[test]
+    fn neutralize_mention_urls_blocks_underscore_www_in_markdown_and_wysiwyg() {
+        use nsh_base::rich_editor::extensions::{ExtensionManager, kit};
+        use nsh_base::rich_editor::formats::{DocFormat, MarkdownFormat};
+        use nsh_base::rich_editor::model::Node;
+        use oarchat_markdown::{InlineNode, MarkdownBlock};
+
+        fn has_any_link_in_inlines(inlines: &[InlineNode]) -> bool {
+            inlines.iter().any(|n| match n {
+                InlineNode::Link { .. } => true,
+                InlineNode::Strong(c)
+                | InlineNode::Emphasis(c)
+                | InlineNode::Strikethrough(c)
+                | InlineNode::Spoiler(c) => has_any_link_in_inlines(c),
+                _ => false,
+            })
+        }
+        fn has_any_link(blocks: &[MarkdownBlock]) -> bool {
+            blocks.iter().any(|b| match b {
+                MarkdownBlock::Paragraph(ins) | MarkdownBlock::Heading { inlines: ins, .. } => {
+                    has_any_link_in_inlines(ins)
+                }
+                MarkdownBlock::BlockQuote(bs)
+                | MarkdownBlock::Callout { blocks: bs, .. }
+                | MarkdownBlock::Details { blocks: bs, .. } => has_any_link(bs),
+                MarkdownBlock::List { items, .. } => {
+                    items.iter().any(|it| has_any_link(&it.blocks))
+                }
+                MarkdownBlock::Table(t) => {
+                    t.headers.iter().any(|c| has_any_link_in_inlines(c))
+                        || t.rows
+                            .iter()
+                            .any(|r| r.iter().any(|c| has_any_link_in_inlines(c)))
+                }
+                _ => false,
+            })
+        }
+
+        let starter = kit::starter_kit().configure(serde_json::json!({
+            "trailingNode": false,
+            "typography": false
+        }));
+        let manager = ExtensionManager::with_core(vec![starter]).expect("valid schema");
+        let schema = manager.schema().clone();
+
+        for hostile in [
+            "_www.evil.example/login_now",
+            "a_www.evil.example/a_b",
+            "*www.evil.example/login*",
+            "www.evil.example/login",
+        ] {
+            // 1. Markdown source mode flow
+            let md_source = format!(
+                "hi @{} please check",
+                escape_markdown_mention_label(hostile)
+            );
+            let parsed_md = oarchat_markdown::parse_message(&md_source);
+            assert!(
+                !has_any_link(&parsed_md.blocks),
+                "Markdown mention for {hostile:?} produced clickable link: md={md_source:?}, blocks={:?}",
+                parsed_md.blocks
+            );
+
+            // 2. WYSIWYG rich editor serialization flow
+            let wysiwyg_label = sanitize_wysiwyg_mention_label(hostile);
+            let doc = Node::from_json(
+                &schema,
+                &serde_json::json!({
+                    "type": "doc",
+                    "content": [{
+                        "type": "paragraph",
+                        "content": [{
+                            "type": "text",
+                            "text": format!("hi @{wysiwyg_label} please check")
+                        }]
+                    }]
+                }),
+            )
+            .expect("build wysiwyg doc");
+            let raw = MarkdownFormat::default()
+                .serialize(&doc)
+                .expect("serialize wysiwyg doc");
+            let trimmed = raw.strip_suffix('\n').unwrap_or(&raw);
+            let wysiwyg_md = oarchat_markdown::unescape_wysiwyg_extensions(trimmed);
+            let parsed_wysiwyg = oarchat_markdown::parse_message(&wysiwyg_md);
+            assert!(
+                !has_any_link(&parsed_wysiwyg.blocks),
+                "WYSIWYG mention for {hostile:?} produced clickable link: md={wysiwyg_md:?}, blocks={:?}",
+                parsed_wysiwyg.blocks
+            );
+        }
     }
 }

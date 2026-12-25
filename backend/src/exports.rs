@@ -31,6 +31,46 @@ use uuid::Uuid;
 pub const EXPORT_ARCHIVE_TTL_HOURS: i64 = 24;
 pub const EXPORT_DOWNLOAD_URL_TTL_SECS: u64 = 15 * 60;
 pub const PERSONAL_EXPORT_COOLDOWN_HOURS: i64 = 24;
+/// Computes the most recent personal-export cooldown anchor in the active 24h window:
+/// - Strict 1-per-24h cooldown on `queued`/`running`/`ready`, started `canceled`/`expired`,
+///   and started non-transient `failed` jobs (excluding `server_restarted` and
+///   `memory_budget_exceeded`).
+/// - Separate bounded retry cap of at most 3 `failed` personal export attempts per 24h
+///   (anchored on the 3rd-most-recent failed job via `OFFSET 2 LIMIT 1`).
+const SQL_PERSONAL_EXPORT_COOLDOWN_ANCHOR: &str = "SELECT GREATEST(
+    (
+        SELECT created_at
+        FROM data_export_jobs
+        WHERE requested_by = $1
+          AND scope = 'personal'
+          AND created_at > $2
+          AND (
+              status IN ('queued', 'running', 'ready')
+              OR (
+                  status IN ('canceled', 'expired')
+                  AND (started_at IS NOT NULL OR size_bytes IS NOT NULL)
+              )
+              OR (
+                  status = 'failed'
+                  AND (started_at IS NOT NULL OR size_bytes IS NOT NULL)
+                  AND COALESCE(progress_detail, '') NOT IN ('server_restarted', 'memory_budget_exceeded')
+              )
+          )
+        ORDER BY created_at DESC
+        LIMIT 1
+    ),
+    (
+        SELECT created_at
+        FROM data_export_jobs
+        WHERE requested_by = $1
+          AND scope = 'personal'
+          AND created_at > $2
+          AND status = 'failed'
+        ORDER BY created_at DESC
+        OFFSET 2
+        LIMIT 1
+    )
+)";
 pub const MAX_EXPORT_ARCHIVE_BYTES: usize = 512 * 1024 * 1024;
 pub const EXPORT_MAX_SINGLE_ENTRY_BYTES: usize = 128 * 1024 * 1024;
 pub const EXPORT_JSONL_SHARD_BYTES: usize = 32 * 1024 * 1024;
@@ -94,6 +134,59 @@ pub fn encrypt_archive(plaintext: &[u8], passphrase: &str) -> Result<Vec<u8>> {
         .map_err(|_| anyhow::anyhow!("aead seal failed"))?;
     out.extend_from_slice(tag.as_ref());
     Ok(out)
+}
+
+/// Encrypts an already-budgeted plaintext archive buffer in place under `ExportMemTracker`,
+/// reserving only the 56-byte header + GCM tag overhead instead of duplicating the archive.
+fn encrypt_archive_in_place_budgeted(
+    mut plaintext: Vec<u8>,
+    passphrase: &str,
+    mem: &mut ExportMemTracker,
+) -> Result<Vec<u8>> {
+    ensure!(!passphrase.is_empty(), "passphrase must not be empty");
+    let plain_len = plaintext.len();
+    let overhead = OARENC_HEADER_LEN + AES_256_GCM.tag_len();
+    ensure!(
+        plain_len
+            .checked_add(overhead)
+            .is_some_and(|n| n <= MAX_EXPORT_ARCHIVE_BYTES),
+        "generated export archive exceeded 512 MB restore ceiling"
+    );
+    mem.reserve(overhead)?;
+
+    let mut salt = [0u8; 16];
+    let mut nonce_bytes = [0u8; 12];
+    rand::rngs::OsRng.fill_bytes(&mut salt);
+    rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
+    let mut key_bytes = [0u8; 32];
+    pbkdf2::derive(
+        pbkdf2::PBKDF2_HMAC_SHA256,
+        NonZeroU32::new(OARENC_PBKDF2_ITERS).unwrap(),
+        &salt,
+        passphrase.as_bytes(),
+        &mut key_bytes,
+    );
+    let mut header = [0u8; OARENC_HEADER_LEN];
+    header[..8].copy_from_slice(OARENC_MAGIC);
+    header[8..12].copy_from_slice(&OARENC_PBKDF2_ITERS.to_be_bytes());
+    header[12..28].copy_from_slice(&salt);
+    header[28..40].copy_from_slice(&nonce_bytes);
+
+    let key = LessSafeKey::new(
+        UnboundKey::new(&AES_256_GCM, &key_bytes).map_err(|_| anyhow::anyhow!("aead key init"))?,
+    );
+    plaintext.resize(plain_len + overhead, 0);
+    plaintext.copy_within(0..plain_len, OARENC_HEADER_LEN);
+    plaintext[..OARENC_HEADER_LEN].copy_from_slice(&header);
+    let tag = key
+        .seal_in_place_separate_tag(
+            Nonce::assume_unique_for_key(nonce_bytes),
+            Aad::from(header.as_slice()),
+            &mut plaintext[OARENC_HEADER_LEN..OARENC_HEADER_LEN + plain_len],
+        )
+        .map_err(|_| anyhow::anyhow!("aead seal failed"))?;
+    plaintext[OARENC_HEADER_LEN + plain_len..].copy_from_slice(tag.as_ref());
+    Ok(plaintext)
 }
 
 /// Exact plaintext byte length of an `OARENC1` AES-256-GCM ciphertext without allocating.
@@ -450,6 +543,588 @@ impl Default for ZipWriter {
     }
 }
 
+struct ExportMemTracker {
+    reservation: crate::state::SpoolReservation,
+    used_bytes: usize,
+    max_bytes: usize,
+    ceiling_msg: &'static str,
+}
+
+impl ExportMemTracker {
+    fn new(
+        budget: &std::sync::Arc<crate::state::SpoolBudget>,
+        max_bytes: usize,
+        ceiling_msg: &'static str,
+    ) -> Result<Self> {
+        let reservation = budget
+            .try_reserve(0)
+            .ok_or_else(|| anyhow::anyhow!("export memory budget exhausted"))?;
+        Ok(Self {
+            reservation,
+            used_bytes: 0,
+            max_bytes,
+            ceiling_msg,
+        })
+    }
+
+    fn reserve(&mut self, delta: usize) -> Result<()> {
+        if delta == 0 {
+            return Ok(());
+        }
+        let next = self
+            .used_bytes
+            .checked_add(delta)
+            .ok_or_else(|| anyhow::anyhow!("{}", self.ceiling_msg))?;
+        ensure!(next <= self.max_bytes, "{}", self.ceiling_msg);
+        ensure!(
+            self.reservation.try_grow(delta as u64),
+            "export memory budget exceeded; try again later"
+        );
+        self.used_bytes = next;
+        Ok(())
+    }
+
+    fn release(&mut self, delta: usize) {
+        if delta == 0 {
+            return;
+        }
+        self.used_bytes = self.used_bytes.saturating_sub(delta);
+        self.reservation.shrink_to(self.used_bytes as u64);
+    }
+}
+
+/// Write sink backed by `Vec<u8>` that reserves every byte in `ExportMemTracker`
+/// and checks `max_out_bytes` BEFORE growing the buffer. Automatically releases its
+/// reservation on drop unless converted via `into_inner`.
+struct BudgetedVecWriter<'a> {
+    buf: Vec<u8>,
+    written_bytes: usize,
+    max_out_bytes: usize,
+    mem: &'a mut ExportMemTracker,
+}
+
+impl<'a> BudgetedVecWriter<'a> {
+    fn new(mem: &'a mut ExportMemTracker, max_out_bytes: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            written_bytes: 0,
+            max_out_bytes,
+            mem,
+        }
+    }
+
+    fn into_inner(mut self) -> Vec<u8> {
+        self.written_bytes = 0;
+        std::mem::take(&mut self.buf)
+    }
+}
+
+impl Write for BudgetedVecWriter<'_> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let next = self
+            .buf
+            .len()
+            .checked_add(data.len())
+            .ok_or_else(|| std::io::Error::other("export archive size overflow"))?;
+        if next > self.max_out_bytes {
+            return Err(std::io::Error::other(
+                "generated export archive exceeded 512 MB restore ceiling",
+            ));
+        }
+        self.mem
+            .reserve(data.len())
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        self.buf.extend_from_slice(data);
+        self.written_bytes = self.written_bytes.saturating_add(data.len());
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for BudgetedVecWriter<'_> {
+    fn drop(&mut self) {
+        if self.written_bytes > 0 {
+            self.mem.release(self.written_bytes);
+            self.written_bytes = 0;
+        }
+    }
+}
+
+fn build_ustar_header(clean: &str, data_len: usize) -> Result<[u8; 512]> {
+    let (prefix, name) = if clean.len() <= 100 {
+        ("", clean)
+    } else if let Some(idx) = clean.rfind('/') {
+        let (p, n) = (&clean[..idx], &clean[idx + 1..]);
+        ensure!(
+            p.len() <= 155 && n.len() <= 100,
+            "tar path exceeds ustar limits: `{clean}`"
+        );
+        (p, n)
+    } else {
+        bail!("tar filename exceeds 100 bytes: `{clean}`");
+    };
+
+    let mut hdr = [0u8; 512];
+    hdr[..name.len()].copy_from_slice(name.as_bytes());
+    hdr[100..108].copy_from_slice(b"0000644\0");
+    hdr[108..116].copy_from_slice(b"0000000\0");
+    hdr[116..124].copy_from_slice(b"0000000\0");
+    let size_oct = format!("{data_len:011o}\0");
+    hdr[124..136].copy_from_slice(size_oct.as_bytes());
+    let mtime = Utc::now().timestamp().max(0) as u64;
+    let mtime_oct = format!("{mtime:011o}\0");
+    hdr[136..148].copy_from_slice(mtime_oct.as_bytes());
+    hdr[148..156].fill(b' ');
+    hdr[156] = b'0';
+    hdr[257..263].copy_from_slice(b"ustar\0");
+    hdr[263..265].copy_from_slice(b"00");
+    if !prefix.is_empty() {
+        hdr[345..345 + prefix.len()].copy_from_slice(prefix.as_bytes());
+    }
+    let cksum: u32 = hdr.iter().map(|&b| u32::from(b)).sum();
+    let ck_str = format!("{cksum:06o}\0 ");
+    hdr[148..156].copy_from_slice(ck_str.as_bytes());
+    Ok(hdr)
+}
+
+/// POSIX USTAR `.tar.gz` writer whose compressed output buffer is budgeted live in
+/// `ExportMemTracker` before every chunk append.
+struct BudgetedTarGzWriter<'a> {
+    gz: GzEncoder<BudgetedVecWriter<'a>>,
+    uncompressed_bytes: usize,
+}
+
+impl<'a> BudgetedTarGzWriter<'a> {
+    fn new(mem: &'a mut ExportMemTracker, max_out_bytes: usize) -> Self {
+        Self {
+            gz: GzEncoder::new(
+                BudgetedVecWriter::new(mem, max_out_bytes),
+                Compression::default(),
+            ),
+            uncompressed_bytes: 0,
+        }
+    }
+
+    fn mem_mut(&mut self) -> &mut ExportMemTracker {
+        self.gz.get_mut().mem
+    }
+
+    fn add_bytes(&mut self, path: &str, data: &[u8]) -> Result<()> {
+        let clean = validate_archive_entry_path(path)?;
+        ensure!(
+            data.len() <= EXPORT_MAX_SINGLE_ENTRY_BYTES,
+            "archive entry `{clean}` exceeds single-entry restore limit ({} bytes)",
+            EXPORT_MAX_SINGLE_ENTRY_BYTES
+        );
+        let padded = (data.len() + 511) & !511;
+        let next_uncompressed = self
+            .uncompressed_bytes
+            .checked_add(512)
+            .and_then(|v| v.checked_add(padded))
+            .context("tar uncompressed size overflow")?;
+        ensure!(
+            next_uncompressed.saturating_add(1024) <= MAX_EXPORT_ARCHIVE_BYTES,
+            "export archive uncompressed size exceeds 512 MiB restore ceiling; narrow date range or exclude large attachments"
+        );
+        let hdr = build_ustar_header(&clean, data.len())?;
+        self.gz.write_all(&hdr)?;
+        self.gz.write_all(data)?;
+        let rem = data.len() % 512;
+        if rem != 0 {
+            let pad = [0u8; 512];
+            self.gz.write_all(&pad[..512 - rem])?;
+        }
+        self.uncompressed_bytes = next_uncompressed;
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<Vec<u8>> {
+        self.gz.write_all(&[0u8; 1024])?;
+        let writer = self.gz.finish()?;
+        Ok(writer.into_inner())
+    }
+}
+
+/// Deflate ZIP writer whose compressed output, per-entry deflate buffer, and central directory
+/// metadata are budgeted live in `ExportMemTracker` before every allocation.
+struct BudgetedZipWriter<'a> {
+    buf: Vec<u8>,
+    entries: Vec<ZipCentralEntry>,
+    uncompressed_bytes: usize,
+    buf_reserved: usize,
+    entries_reserved: usize,
+    max_out_bytes: usize,
+    mem: &'a mut ExportMemTracker,
+}
+
+impl<'a> BudgetedZipWriter<'a> {
+    fn new(mem: &'a mut ExportMemTracker, max_out_bytes: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            entries: Vec::new(),
+            uncompressed_bytes: 0,
+            buf_reserved: 0,
+            entries_reserved: 0,
+            max_out_bytes,
+            mem,
+        }
+    }
+
+    fn mem_mut(&mut self) -> &mut ExportMemTracker {
+        self.mem
+    }
+
+    fn add_bytes(&mut self, path: &str, data: &[u8]) -> Result<()> {
+        let clean = validate_archive_entry_path(path)?;
+        ensure!(
+            data.len() <= EXPORT_MAX_SINGLE_ENTRY_BYTES,
+            "zip entry `{clean}` exceeds single-entry restore limit ({} bytes)",
+            EXPORT_MAX_SINGLE_ENTRY_BYTES
+        );
+        let next_uncompressed = self
+            .uncompressed_bytes
+            .checked_add(data.len())
+            .context("zip uncompressed size overflow")?;
+        ensure!(
+            next_uncompressed <= MAX_EXPORT_ARCHIVE_BYTES,
+            "export zip uncompressed size exceeds 512 MiB ceiling; narrow date range or exclude large attachments"
+        );
+        let name = clean.into_bytes();
+        let crc = crc32fast::hash(data);
+        let local_offset_usize = self.buf.len();
+        let local_offset = u32::try_from(local_offset_usize).context("zip exceeds 4GB limit")?;
+        let raw_len = u32::try_from(data.len()).context("zip entry exceeds 4GB")?;
+        let name_len = u16::try_from(name.len()).context("zip filename too long")?;
+        let header_bytes = 30usize
+            .checked_add(name.len())
+            .context("zip entry header size overflow")?;
+        ensure!(
+            local_offset_usize
+                .checked_add(header_bytes)
+                .is_some_and(|n| n <= self.max_out_bytes),
+            "generated export archive exceeded 512 MB restore ceiling"
+        );
+        self.mem.reserve(header_bytes)?;
+        self.buf_reserved = self.buf_reserved.saturating_add(header_bytes);
+
+        // Write the 30-byte local file header with placeholder `method = 0` and `comp_len = 0`
+        // so DEFLATE can stream directly into `self.buf` without a second full-entry buffer.
+        self.buf.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        self.buf.extend_from_slice(&20u16.to_le_bytes());
+        self.buf.extend_from_slice(&0x0800u16.to_le_bytes());
+        self.buf.extend_from_slice(&0u16.to_le_bytes()); // method placeholder at +8..+10
+        self.buf.extend_from_slice(&0u16.to_le_bytes());
+        self.buf.extend_from_slice(&0x5821u16.to_le_bytes());
+        self.buf.extend_from_slice(&crc.to_le_bytes());
+        self.buf.extend_from_slice(&0u32.to_le_bytes()); // comp_len placeholder at +18..+22
+        self.buf.extend_from_slice(&raw_len.to_le_bytes());
+        self.buf.extend_from_slice(&name_len.to_le_bytes());
+        self.buf.extend_from_slice(&0u16.to_le_bytes());
+        self.buf.extend_from_slice(&name);
+        let payload_start = self.buf.len();
+
+        struct DirectZipDeflateWriter<'b> {
+            buf: &'b mut Vec<u8>,
+            mem: &'b mut ExportMemTracker,
+            buf_reserved: &'b mut usize,
+            written: usize,
+            max_payload_bytes: usize,
+            max_total_buf_bytes: usize,
+            incompressible: bool,
+            hard_err: Option<anyhow::Error>,
+        }
+        impl std::io::Write for DirectZipDeflateWriter<'_> {
+            fn write(&mut self, chunk: &[u8]) -> std::io::Result<usize> {
+                if chunk.is_empty() {
+                    return Ok(0);
+                }
+                let next_written = self.written.saturating_add(chunk.len());
+                if next_written > self.max_payload_bytes {
+                    self.incompressible = true;
+                    return Err(std::io::Error::other("incompressible_zip_entry"));
+                }
+                if self
+                    .buf
+                    .len()
+                    .checked_add(chunk.len())
+                    .is_none_or(|n| n > self.max_total_buf_bytes)
+                {
+                    self.hard_err = Some(anyhow::anyhow!(
+                        "generated export archive exceeded 512 MB restore ceiling"
+                    ));
+                    return Err(std::io::Error::other("zip_ceiling_exceeded"));
+                }
+                if let Err(err) = self.mem.reserve(chunk.len()) {
+                    self.hard_err = Some(err);
+                    return Err(std::io::Error::other("zip_memory_budget_exceeded"));
+                }
+                *self.buf_reserved = self.buf_reserved.saturating_add(chunk.len());
+                self.written = next_written;
+                self.buf.extend_from_slice(chunk);
+                Ok(chunk.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let rollback_entry = |this: &mut Self, reserved_for_entry: usize| {
+            this.buf.truncate(local_offset_usize);
+            this.buf_reserved = this.buf_reserved.saturating_sub(reserved_for_entry);
+            this.mem.release(reserved_for_entry);
+        };
+
+        let (method, comp_len_usize): (u16, usize) = if data.is_empty() {
+            (0u16, 0usize)
+        } else {
+            let mut writer = DirectZipDeflateWriter {
+                buf: &mut self.buf,
+                mem: self.mem,
+                buf_reserved: &mut self.buf_reserved,
+                written: 0,
+                max_payload_bytes: data.len() - 1,
+                max_total_buf_bytes: self.max_out_bytes,
+                incompressible: false,
+                hard_err: None,
+            };
+            let deflate_res = {
+                let mut enc = DeflateEncoder::new(&mut writer, Compression::default());
+                match enc.write_all(data) {
+                    Ok(()) => enc.finish().map(|_| ()),
+                    Err(e) => Err(e),
+                }
+            };
+            let deflated_written = writer.written;
+            let is_incompressible = writer.incompressible;
+            let hard_err = writer.hard_err.take();
+
+            match deflate_res {
+                Ok(()) => (8u16, deflated_written),
+                Err(_) if is_incompressible => {
+                    // Abort DEFLATE and fall back to stored (method 0) directly in `self.buf`.
+                    self.buf.truncate(payload_start);
+                    self.buf_reserved = self.buf_reserved.saturating_sub(deflated_written);
+                    self.mem.release(deflated_written);
+                    if payload_start
+                        .checked_add(data.len())
+                        .is_none_or(|n| n > self.max_out_bytes)
+                    {
+                        rollback_entry(self, header_bytes);
+                        anyhow::bail!("generated export archive exceeded 512 MB restore ceiling");
+                    }
+                    if let Err(err) = self.mem.reserve(data.len()) {
+                        rollback_entry(self, header_bytes);
+                        return Err(err);
+                    }
+                    self.buf_reserved = self.buf_reserved.saturating_add(data.len());
+                    self.buf.extend_from_slice(data);
+                    (0u16, data.len())
+                }
+                Err(io_err) => {
+                    rollback_entry(self, header_bytes.saturating_add(deflated_written));
+                    return Err(hard_err.unwrap_or_else(|| io_err.into()));
+                }
+            }
+        };
+
+        let entry_payload_and_header = header_bytes.saturating_add(comp_len_usize);
+        let comp_len = match u32::try_from(comp_len_usize) {
+            Ok(v) => v,
+            Err(_) => {
+                rollback_entry(self, entry_payload_and_header);
+                anyhow::bail!("zip entry exceeds 4GB");
+            }
+        };
+        // Patch `method` and `comp_len` in place inside the local file header.
+        self.buf[local_offset_usize + 8..local_offset_usize + 10]
+            .copy_from_slice(&method.to_le_bytes());
+        self.buf[local_offset_usize + 18..local_offset_usize + 22]
+            .copy_from_slice(&comp_len.to_le_bytes());
+
+        let meta_bytes = name.len().saturating_add(64);
+        if let Err(err) = self.mem.reserve(meta_bytes) {
+            rollback_entry(self, entry_payload_and_header);
+            return Err(err);
+        }
+        self.entries_reserved = self.entries_reserved.saturating_add(meta_bytes);
+        self.entries.push(ZipCentralEntry {
+            name,
+            crc,
+            comp_len,
+            raw_len,
+            method,
+            local_offset,
+        });
+        self.uncompressed_bytes = next_uncompressed;
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<Vec<u8>> {
+        let count = u16::try_from(self.entries.len()).context("too many zip entries")?;
+        let cd_offset = u32::try_from(self.buf.len()).context("zip exceeds 4GB limit")?;
+        let cd_and_eocd_bytes = self
+            .entries
+            .iter()
+            .try_fold(22usize, |acc, e| {
+                acc.checked_add(46)
+                    .and_then(|v| v.checked_add(e.name.len()))
+            })
+            .context("zip central directory size overflow")?;
+        ensure!(
+            self.buf
+                .len()
+                .checked_add(cd_and_eocd_bytes)
+                .is_some_and(|n| n <= self.max_out_bytes),
+            "generated export archive exceeded 512 MB restore ceiling"
+        );
+        self.mem.reserve(cd_and_eocd_bytes)?;
+        self.buf_reserved = self.buf_reserved.saturating_add(cd_and_eocd_bytes);
+
+        for e in &self.entries {
+            let name_len = u16::try_from(e.name.len()).context("zip filename too long")?;
+            self.buf.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            self.buf.extend_from_slice(&20u16.to_le_bytes());
+            self.buf.extend_from_slice(&20u16.to_le_bytes());
+            self.buf.extend_from_slice(&0x0800u16.to_le_bytes());
+            self.buf.extend_from_slice(&e.method.to_le_bytes());
+            self.buf.extend_from_slice(&0u16.to_le_bytes());
+            self.buf.extend_from_slice(&0x5821u16.to_le_bytes());
+            self.buf.extend_from_slice(&e.crc.to_le_bytes());
+            self.buf.extend_from_slice(&e.comp_len.to_le_bytes());
+            self.buf.extend_from_slice(&e.raw_len.to_le_bytes());
+            self.buf.extend_from_slice(&name_len.to_le_bytes());
+            self.buf.extend_from_slice(&0u16.to_le_bytes());
+            self.buf.extend_from_slice(&0u16.to_le_bytes());
+            self.buf.extend_from_slice(&0u16.to_le_bytes());
+            self.buf.extend_from_slice(&0u16.to_le_bytes());
+            self.buf.extend_from_slice(&0u32.to_le_bytes());
+            self.buf.extend_from_slice(&e.local_offset.to_le_bytes());
+            self.buf.extend_from_slice(&e.name);
+        }
+        let cd_size = u32::try_from(self.buf.len()).context("zip exceeds 4GB limit")? - cd_offset;
+        self.buf.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        self.buf.extend_from_slice(&0u16.to_le_bytes());
+        self.buf.extend_from_slice(&0u16.to_le_bytes());
+        self.buf.extend_from_slice(&count.to_le_bytes());
+        self.buf.extend_from_slice(&count.to_le_bytes());
+        self.buf.extend_from_slice(&cd_size.to_le_bytes());
+        self.buf.extend_from_slice(&cd_offset.to_le_bytes());
+        self.buf.extend_from_slice(&0u16.to_le_bytes());
+
+        self.entries.clear();
+        if self.entries_reserved > 0 {
+            self.mem.release(self.entries_reserved);
+            self.entries_reserved = 0;
+        }
+        // Keep `buf_reserved` live in `self.mem` until the caller drops the returned `Vec<u8>`.
+        self.buf_reserved = 0;
+        Ok(std::mem::take(&mut self.buf))
+    }
+}
+
+impl Drop for BudgetedZipWriter<'_> {
+    fn drop(&mut self) {
+        let rem = self.buf_reserved.saturating_add(self.entries_reserved);
+        if rem > 0 {
+            self.mem.release(rem);
+            self.buf_reserved = 0;
+            self.entries_reserved = 0;
+        }
+    }
+}
+
+trait BudgetedArchiveSink {
+    fn mem_mut(&mut self) -> &mut ExportMemTracker;
+    fn add_entry(&mut self, path: &str, data: &[u8]) -> Result<()>;
+}
+
+impl BudgetedArchiveSink for BudgetedTarGzWriter<'_> {
+    fn mem_mut(&mut self) -> &mut ExportMemTracker {
+        BudgetedTarGzWriter::mem_mut(self)
+    }
+
+    fn add_entry(&mut self, path: &str, data: &[u8]) -> Result<()> {
+        self.add_bytes(path, data)
+    }
+}
+
+impl BudgetedArchiveSink for BudgetedZipWriter<'_> {
+    fn mem_mut(&mut self) -> &mut ExportMemTracker {
+        BudgetedZipWriter::mem_mut(self)
+    }
+
+    fn add_entry(&mut self, path: &str, data: &[u8]) -> Result<()> {
+        self.add_bytes(path, data)
+    }
+}
+
+/// Streams records into one bounded JSONL shard at a time (`{stem}.jsonl`, `{stem}-0002.jsonl`, ...)
+/// directly into `sink`, charging the active shard buffer in `ExportMemTracker` before every append
+/// and releasing it immediately after each shard is written to the archive.
+fn write_sharded_jsonl_to_sink<T: Serialize, S: BudgetedArchiveSink>(
+    sink: &mut S,
+    stem: &str,
+    items: impl IntoIterator<Item = T>,
+    max_shard_bytes: usize,
+    mut checksums: Option<&mut BTreeMap<String, String>>,
+) -> Result<()> {
+    let cap = max_shard_bytes.max(1024);
+    let mut cur: Vec<u8> = Vec::new();
+    let mut cur_reserved: usize = 0;
+    let mut idx = 1usize;
+    let mut emitted_any = false;
+
+    let shard_name = |i: usize| -> String {
+        if i == 1 {
+            format!("{stem}.jsonl")
+        } else {
+            format!("{stem}-{i:04}.jsonl")
+        }
+    };
+
+    let res: Result<()> = (|| {
+        for item in items {
+            let mut line = serde_json::to_vec(&item)?;
+            line.push(b'\n');
+            ensure!(
+                line.len() <= EXPORT_MAX_SINGLE_ENTRY_BYTES,
+                "single JSONL record exceeds archive entry size limit"
+            );
+            if !cur.is_empty() && cur.len().saturating_add(line.len()) > cap {
+                let name = shard_name(idx);
+                if let Some(ref mut cks) = checksums {
+                    cks.insert(name.clone(), sha256_hex(&cur));
+                }
+                sink.add_entry(&name, &cur)?;
+                cur.clear();
+                sink.mem_mut().release(cur_reserved);
+                cur_reserved = 0;
+                idx += 1;
+                emitted_any = true;
+            }
+            sink.mem_mut().reserve(line.len())?;
+            cur_reserved = cur_reserved.saturating_add(line.len());
+            cur.extend_from_slice(&line);
+        }
+        if !cur.is_empty() || !emitted_any {
+            let name = shard_name(idx);
+            if let Some(ref mut cks) = checksums {
+                cks.insert(name.clone(), sha256_hex(&cur));
+            }
+            sink.add_entry(&name, &cur)?;
+        }
+        Ok(())
+    })();
+    drop(cur);
+    if cur_reserved > 0 {
+        sink.mem_mut().release(cur_reserved);
+    }
+    res
+}
+
 // ============================================================================
 // Safe Formatters (Markdown, Offline Quiet Precision HTML, CSV, JSONL)
 // ============================================================================
@@ -469,19 +1144,71 @@ pub fn html_escape(raw: &str) -> String {
     out
 }
 
-pub fn csv_escape_cell(raw: &str) -> String {
-    let first_sig = raw.chars().find(|c| !c.is_whitespace() && !c.is_control());
-    let needs_prefix = raw
+/// Returns `true` for control characters, BOM, zero-width / bidi / Unicode format (`Cf`)
+/// characters that spreadsheets may strip or ignore before parsing a cell formula.
+#[inline]
+fn is_csv_ignorable_unicode_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{0600}'..='\u{0605}'
+                | '\u{061C}'
+                | '\u{06DD}'
+                | '\u{070F}'
+                | '\u{0890}'..='\u{0891}'
+                | '\u{08E2}'
+                | '\u{115F}'..='\u{1160}'
+                | '\u{17B4}'..='\u{17B5}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{3164}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{FEFF}'
+                | '\u{FFA0}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
+                | '\u{E0000}'..='\u{E01EF}'
+        )
+}
+
+#[inline]
+fn fragment_starts_with_formula_trigger(fragment: &str) -> bool {
+    fragment
         .chars()
-        .next()
-        .is_some_and(|c| c.is_control() || matches!(c, '=' | '+' | '-' | '@' | '\t' | '\r'))
-        || first_sig.is_some_and(|c| matches!(c, '=' | '+' | '-' | '@'));
-    let safe = if needs_prefix {
-        format!("'{raw}")
-    } else {
-        raw.to_string()
-    };
-    let needs_quote = safe.contains([',', '"', '\n', '\r']);
+        .find(|&c| !c.is_whitespace() && !is_csv_ignorable_unicode_char(c))
+        .is_some_and(|c| matches!(c, '=' | '+' | '-' | '@'))
+}
+
+pub fn csv_escape_cell(raw: &str) -> String {
+    let dangerous_lead = raw.starts_with(['\t', '\r'])
+        || raw
+            .chars()
+            .next()
+            .is_some_and(is_csv_ignorable_unicode_char)
+        || fragment_starts_with_formula_trigger(raw);
+
+    let mut safe = String::with_capacity(raw.len() + 4);
+    if dangerous_lead {
+        safe.push('\'');
+    }
+    for (idx, ch) in raw.char_indices() {
+        safe.push(ch);
+        if matches!(ch, '\t' | ';' | '\r' | '\n') {
+            let after = idx + ch.len_utf8();
+            let rest = &raw[after..];
+            let frag_end = rest.find(['\t', ';', '\r', '\n']).unwrap_or(rest.len());
+            if fragment_starts_with_formula_trigger(&rest[..frag_end]) {
+                safe.push('\'');
+            }
+        }
+    }
+
+    let needs_quote = safe.contains([',', '"', '\n', '\r', '\t', ';']);
     if !needs_quote {
         return safe;
     }
@@ -632,6 +1359,241 @@ fn message_text(body: &Value) -> String {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string()
+}
+
+fn estimate_json_bytes(v: &Value) -> usize {
+    match v {
+        Value::Null | Value::Bool(_) | Value::Number(_) => 24,
+        Value::String(s) => s.len().saturating_add(32),
+        Value::Array(xs) => xs
+            .iter()
+            .fold(32usize, |acc, x| acc.saturating_add(estimate_json_bytes(x))),
+        Value::Object(m) => m.iter().fold(64usize, |acc, (k, val)| {
+            acc.saturating_add(64)
+                .saturating_add(k.len())
+                .saturating_add(estimate_json_bytes(val))
+        }),
+    }
+}
+
+fn write_html_escaped(w: &mut impl Write, raw: &str) -> std::io::Result<()> {
+    let mut start = 0usize;
+    for (idx, ch) in raw.char_indices() {
+        let esc = match ch {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '"' => "&quot;",
+            '\'' => "&#39;",
+            _ => continue,
+        };
+        if idx > start {
+            w.write_all(&raw.as_bytes()[start..idx])?;
+        }
+        w.write_all(esc.as_bytes())?;
+        start = idx + ch.len_utf8();
+    }
+    if start < raw.len() {
+        w.write_all(&raw.as_bytes()[start..])?;
+    }
+    Ok(())
+}
+
+fn write_html_escaped_with_br(w: &mut impl Write, raw: &str) -> std::io::Result<()> {
+    let mut start = 0usize;
+    for (idx, ch) in raw.char_indices() {
+        let esc = match ch {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '"' => "&quot;",
+            '\'' => "&#39;",
+            '\n' => "<br/>",
+            _ => continue,
+        };
+        if idx > start {
+            w.write_all(&raw.as_bytes()[start..idx])?;
+        }
+        w.write_all(esc.as_bytes())?;
+        start = idx + ch.len_utf8();
+    }
+    if start < raw.len() {
+        w.write_all(&raw.as_bytes()[start..])?;
+    }
+    Ok(())
+}
+
+fn render_channel_markdown_budgeted(
+    channel_name: &str,
+    topic: &str,
+    messages: &[ExportedMessage],
+    max_bytes: usize,
+    mem: &mut ExportMemTracker,
+) -> Result<Vec<u8>> {
+    let mut w = BudgetedVecWriter::new(mem, max_bytes);
+    write!(&mut w, "# #{channel_name}\n\n")?;
+    if !topic.trim().is_empty() {
+        write!(&mut w, "> {}\n\n", topic.trim())?;
+    }
+    write!(
+        &mut w,
+        "_Exported from OarChat · {} messages_\n\n",
+        messages.len()
+    )?;
+    let mut last_day = String::new();
+    for m in messages {
+        let day = m.created_at.format("%Y-%m-%d").to_string();
+        if day != last_day {
+            write!(&mut w, "## {day}\n\n")?;
+            last_day = day;
+        }
+        let hm = m.created_at.format("%H:%M").to_string();
+        let edited = if m.edited_at.is_some() {
+            " _(edited)_"
+        } else {
+            ""
+        };
+        let txt = m.body.get("text").and_then(Value::as_str).unwrap_or("");
+        if m.parent_id.is_some() {
+            write!(&mut w, "  > **{}** `{hm}`{edited}: ", m.sender_name)?;
+            for (line_idx, seg) in txt.split('\n').enumerate() {
+                if line_idx > 0 {
+                    w.write_all(b"\n  > ")?;
+                }
+                w.write_all(seg.as_bytes())?;
+            }
+            w.write_all(b"\n\n")?;
+        } else {
+            write!(&mut w, "**{}** `{hm}`{edited}\n\n", m.sender_name)?;
+            w.write_all(txt.as_bytes())?;
+            w.write_all(b"\n\n")?;
+        }
+        if let Some(atts) = m.body.get("attachments").and_then(Value::as_array) {
+            for a in atts {
+                let name = a
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("attachment");
+                writeln!(&mut w, "- Attachment: `{name}`")?;
+            }
+            if !atts.is_empty() {
+                w.write_all(b"\n")?;
+            }
+        }
+    }
+    Ok(w.into_inner())
+}
+
+fn render_channel_html_budgeted(
+    title: &str,
+    subtitle: &str,
+    messages: &[ExportedMessage],
+    back_href: Option<&str>,
+    max_bytes: usize,
+    mem: &mut ExportMemTracker,
+) -> Result<Vec<u8>> {
+    let mut w = BudgetedVecWriter::new(mem, max_bytes);
+    let title_esc = html_escape(title);
+    let sub_esc = html_escape(subtitle);
+    let back = back_href
+        .map(|h| {
+            format!(
+                "<a class=\"back\" href=\"{}\">← All Channels</a>",
+                html_escape(h)
+            )
+        })
+        .unwrap_or_default();
+    write!(
+        &mut w,
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>{title_esc} — OarChat Archive</title>
+<style>
+:root{{--bg:#F2F1ED;--sf:#FFFFFF;--sub:#F7F6F3;--ink:#141413;--ink2:#555450;--ink3:#8A8883;--ln:rgba(20,20,19,.08);--ac:#2B5B84;}}
+@media(prefers-color-scheme:dark){{:root{{--bg:#0C0D0F;--sf:#131417;--sub:#1D2027;--ink:#ECEBE8;--ink2:#A6A5A0;--ink3:#74736E;--ln:rgba(255,255,255,.08);--ac:#6EA8DC;}}}}
+*{{box-sizing:border-box;margin:0;padding:0}}
+body{{background:var(--bg);color:var(--ink);font:15px/1.6 -apple-system,BlinkMacSystemFont,"Inter","PingFang SC",sans-serif;padding:24px 16px 64px}}
+.wrap{{max-width:780px;margin:0 auto;background:var(--sf);border:1px solid var(--ln);border-radius:14px;overflow:hidden}}
+header{{padding:18px 22px;border-bottom:1px solid var(--ln);display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}}
+h1{{font-size:18px;font-weight:700}} .sub{{font-size:12.5px;color:var(--ink3);margin-top:2px}}
+.back{{color:var(--ac);text-decoration:none;font-size:13px;font-weight:600}}
+.search{{padding:10px 22px;border-bottom:1px solid var(--ln);background:var(--sub)}}
+.search input{{width:100%;height:36px;padding:0 12px;border-radius:8px;border:1px solid var(--ln);background:var(--sf);color:var(--ink);font-size:13.5px}}
+main{{padding:16px 22px;display:flex;flex-direction:column;gap:14px}}
+.day{{display:flex;align-items:center;gap:12px;color:var(--ink3);font-size:12px;margin:6px 0}}
+.day::before,.day::after{{content:"";flex:1;height:1px;background:var(--ln)}}
+.msg{{padding:4px 0}} .msg.reply{{margin-left:20px;padding-left:12px;border-left:2px solid var(--ln)}}
+.meta{{display:flex;align-items:baseline;gap:8px;margin-bottom:2px}} .meta strong{{font-size:14.5px}} .meta time,.ed{{font-size:12px;color:var(--ink3)}}
+.body{{font-size:15px;line-height:1.55;word-break:break-word}}
+.att{{display:inline-block;margin-top:6px;padding:4px 10px;border-radius:8px;background:var(--sub);border:1px solid var(--ln);font-size:12.5px;color:var(--ink2)}}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header><div><h1>{title_esc}</h1><div class="sub">{sub_esc}</div></div>{back}</header>
+<div class="search"><input id="q" type="search" placeholder="Filter messages offline..." oninput="for(const e of document.querySelectorAll('.msg'))e.style.display=e.textContent.toLowerCase().includes(this.value.toLowerCase())?'':'none'"/></div>
+<main>"#
+    )?;
+    let mut last_day = String::new();
+    for m in messages {
+        let day = m.created_at.format("%Y-%m-%d").to_string();
+        if day != last_day {
+            write!(&mut w, "<div class=\"day\"><span>")?;
+            write_html_escaped(&mut w, &day)?;
+            w.write_all(b"</span></div>\n")?;
+            last_day = day;
+        }
+        let hm = m.created_at.format("%H:%M").to_string();
+        let cls = if m.parent_id.is_some() {
+            "msg reply"
+        } else {
+            "msg"
+        };
+        let edited = if m.edited_at.is_some() {
+            "<span class=\"ed\">(edited)</span>"
+        } else {
+            ""
+        };
+        write!(
+            &mut w,
+            "<article class=\"{cls}\"><div class=\"meta\"><strong>"
+        )?;
+        write_html_escaped(&mut w, &m.sender_name)?;
+        write!(
+            &mut w,
+            "</strong><time>{hm}</time>{edited}</div><div class=\"body\">"
+        )?;
+        let txt = m.body.get("text").and_then(Value::as_str).unwrap_or("");
+        write_html_escaped_with_br(&mut w, txt)?;
+        w.write_all(b"</div>")?;
+        if let Some(atts) = m.body.get("attachments").and_then(Value::as_array) {
+            for a in atts {
+                let name = a.get("name").and_then(Value::as_str).unwrap_or("file");
+                w.write_all(b"<div class=\"att\">")?;
+                write_html_escaped(&mut w, name)?;
+                w.write_all(b"</div>")?;
+            }
+        }
+        w.write_all(b"</article>\n")?;
+    }
+    w.write_all(b"</main>\n</div>\n</body>\n</html>")?;
+    Ok(w.into_inner())
+}
+
+fn write_jsonl_budgeted<T: Serialize>(
+    items: &[T],
+    max_bytes: usize,
+    mem: &mut ExportMemTracker,
+) -> Result<Vec<u8>> {
+    let mut w = BudgetedVecWriter::new(mem, max_bytes);
+    for it in items {
+        serde_json::to_writer(&mut w, it)?;
+        w.write_all(b"\n")?;
+    }
+    Ok(w.into_inner())
 }
 
 pub fn render_channel_markdown(
@@ -890,38 +1852,111 @@ pub fn build_slack_export_zip(
     exported_files: &[ExportedFile],
     file_blobs: &[(String, Vec<u8>)],
 ) -> Result<Vec<u8>> {
+    let local_budget = std::sync::Arc::new(crate::state::SpoolBudget::new(
+        MAX_EXPORT_ARCHIVE_BYTES as u64,
+    ));
+    let mut mem = ExportMemTracker::new(
+        &local_budget,
+        MAX_EXPORT_ARCHIVE_BYTES,
+        "slack export archive exceeded 512 MB ceiling",
+    )?;
+    let owned_channels: Vec<(ExportedChannel, Vec<ExportedMessage>, usize)> = msgs_by_channel
+        .iter()
+        .map(|(c, ms)| (c.clone(), ms.clone(), 0usize))
+        .collect();
+    let blobs_map: HashMap<String, (Vec<u8>, usize)> = file_blobs
+        .iter()
+        .map(|(p, b)| (p.clone(), (b.clone(), 0usize)))
+        .collect();
+    build_slack_export_zip_budgeted(
+        workspace_id,
+        users,
+        owned_channels,
+        reactions,
+        pins,
+        exported_files,
+        blobs_map,
+        true,
+        &mut mem,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_slack_export_zip_budgeted(
+    workspace_id: Uuid,
+    users: &[ExportedUser],
+    msgs_by_channel: Vec<(ExportedChannel, Vec<ExportedMessage>, usize)>,
+    reactions: &[ExportedReaction],
+    pins: &[ExportedPin],
+    exported_files: &[ExportedFile],
+    mut file_blobs: HashMap<String, (Vec<u8>, usize)>,
+    include_private_user_fields: bool,
+    mem: &mut ExportMemTracker,
+) -> Result<Vec<u8>> {
     let team_id = slack_prefixed_id('T', workspace_id);
-    let mut zip = ZipWriter::new();
+    let mut zip = BudgetedZipWriter::new(mem, MAX_EXPORT_ARCHIVE_BYTES);
 
     // 1. users.json
     let mut user_id_map: HashMap<Uuid, String> = HashMap::with_capacity(users.len());
-    let mut slack_users = Vec::with_capacity(users.len());
-    for u in users {
-        let sid = slack_prefixed_id('U', u.id);
-        user_id_map.insert(u.id, sid.clone());
-        let handle = safe_slug(
-            u.email.split('@').next().unwrap_or(&u.display_name),
-            &sid.to_ascii_lowercase(),
-        );
-        slack_users.push(json!({
-            "id": sid,
-            "team_id": team_id,
-            "name": handle,
-            "real_name": u.display_name,
-            "deleted": u.deactivated,
-            "is_owner": u.role == "owner",
-            "is_admin": matches!(u.role.as_str(), "owner" | "admin"),
-            "profile": {
-                "display_name": u.display_name,
-                "real_name": u.display_name,
-                "email": u.email,
-                "title": u.title.clone().unwrap_or_default(),
+    let users_bytes: Vec<u8> = {
+        let mut w = BudgetedVecWriter::new(zip.mem_mut(), EXPORT_MAX_SINGLE_ENTRY_BYTES);
+        w.write_all(b"[\n")?;
+        for (idx, u) in users.iter().enumerate() {
+            let sid = slack_prefixed_id('U', u.id);
+            user_id_map.insert(u.id, sid.clone());
+            let entry = if include_private_user_fields {
+                let handle = safe_slug(
+                    u.email.split('@').next().unwrap_or(&u.display_name),
+                    &sid.to_ascii_lowercase(),
+                );
+                json!({
+                    "id": sid,
+                    "team_id": team_id,
+                    "name": handle,
+                    "real_name": u.display_name,
+                    "deleted": u.deactivated,
+                    "is_owner": u.role == "owner",
+                    "is_admin": matches!(u.role.as_str(), "owner" | "admin"),
+                    "profile": {
+                        "display_name": u.display_name,
+                        "real_name": u.display_name,
+                        "email": u.email,
+                        "title": u.title.clone().unwrap_or_default(),
+                    }
+                })
+            } else {
+                // F-ad0846d300: workspace_public exports omit member email, title, role, and
+                // deactivated status so non-owner admins cannot exfiltrate the member directory.
+                let handle = safe_slug(&u.display_name, &sid.to_ascii_lowercase());
+                json!({
+                    "id": sid,
+                    "team_id": team_id,
+                    "name": handle,
+                    "real_name": u.display_name,
+                    "deleted": false,
+                    "is_owner": false,
+                    "is_admin": false,
+                    "profile": {
+                        "display_name": u.display_name,
+                        "real_name": u.display_name,
+                    }
+                })
+            };
+            if idx > 0 {
+                w.write_all(b",\n")?;
             }
-        }));
-    }
-    zip.add_bytes("users.json", &serde_json::to_vec_pretty(&slack_users)?)?;
+            serde_json::to_writer_pretty(&mut w, &entry)?;
+        }
+        w.write_all(b"\n]")?;
+        w.into_inner()
+    };
+    let users_len = users_bytes.len();
+    let users_res = zip.add_bytes("users.json", &users_bytes);
+    drop(users_bytes);
+    zip.mem_mut().release(users_len);
+    users_res?;
 
-    // Index reactions, pins, files, and blobs
+    // Index reactions, pins, and files (borrowing without cloning)
     let mut reactions_by_msg: HashMap<Uuid, Vec<&ExportedReaction>> = HashMap::new();
     for r in reactions {
         reactions_by_msg.entry(r.message_id).or_default().push(r);
@@ -930,19 +1965,56 @@ pub fn build_slack_export_zip(
         pins.iter().map(|p| (p.channel_id, p.message_id)).collect();
     let files_by_id: HashMap<Uuid, &ExportedFile> =
         exported_files.iter().map(|f| (f.id, f)).collect();
-    let blobs_by_path: HashMap<&str, &[u8]> = file_blobs
-        .iter()
-        .map(|(p, b)| (p.as_str(), b.as_slice()))
-        .collect();
 
-    // 2. channels.json, groups.json, dms.json + per-channel daily JSON files
+    // 2. channels.json, groups.json, dms.json + per-channel daily JSON files (streamed 1 day at a time)
     let mut public_channels = Vec::new();
     let mut private_groups = Vec::new();
     let mut direct_dms = Vec::new();
     let mut used_dirs: HashSet<String> = HashSet::new();
     let mut written_attachments: HashSet<String> = HashSet::new();
 
-    for (ch, msgs) in msgs_by_channel {
+    // Precompute how many distinct `(channel, file_id)` entries reference each `archived_path`
+    // so each blob can be dropped and released from `ExportMemTracker` immediately after its
+    // final ZIP write instead of holding up to 256 MiB across the entire channel loop.
+    let mut remaining_blob_refs: HashMap<String, usize> = HashMap::new();
+    for (_ch, msgs, _) in &msgs_by_channel {
+        let mut seen_fids_in_ch: HashSet<Uuid> = HashSet::new();
+        for m in msgs {
+            if let Some(atts) = m.body.get("attachments").and_then(Value::as_array) {
+                for a in atts {
+                    let Some(fid) = a
+                        .get("file_id")
+                        .and_then(Value::as_str)
+                        .and_then(|s| Uuid::parse_str(s).ok())
+                    else {
+                        continue;
+                    };
+                    if !seen_fids_in_ch.insert(fid) {
+                        continue;
+                    }
+                    if let Some(ef) = files_by_id.get(&fid)
+                        && let Some(ap) = ef.archived_path.as_deref()
+                        && file_blobs.contains_key(ap)
+                    {
+                        *remaining_blob_refs.entry(ap.to_string()).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+    }
+    let unreferenced_blob_paths: Vec<String> = file_blobs
+        .keys()
+        .filter(|k| !remaining_blob_refs.contains_key(k.as_str()))
+        .cloned()
+        .collect();
+    for ap in unreferenced_blob_paths {
+        if let Some((b_owned, b_res)) = file_blobs.remove(&ap) {
+            drop(b_owned);
+            zip.mem_mut().release(b_res);
+        }
+    }
+
+    for (ch, msgs, msgs_reserved) in msgs_by_channel {
         let prefix = match ch.kind.as_str() {
             "private" => 'G',
             "direct" => 'D',
@@ -1047,11 +2119,13 @@ pub fn build_slack_export_zip(
             })),
         }
 
-        // Precompute strictly monotonic per-channel Slack ts and reply counts.
+        // Precompute strictly monotonic per-channel Slack ts, reply counts, and day index buckets
+        // without duplicating message payloads into `BTreeMap<String, Vec<Value>>`.
         let mut msg_ts_map: HashMap<Uuid, String> = HashMap::with_capacity(msgs.len());
         let mut reply_counts: HashMap<Uuid, usize> = HashMap::new();
+        let mut by_day_indices: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         let mut last_us = i64::MIN;
-        for m in msgs {
+        for (idx, m) in msgs.iter().enumerate() {
             let raw_us = m.created_at.timestamp_micros();
             let ts_us = if raw_us <= last_us {
                 last_us + 1
@@ -1063,80 +2137,13 @@ pub fn build_slack_export_zip(
             if let Some(pid) = m.parent_id {
                 *reply_counts.entry(pid).or_insert(0) += 1;
             }
+            let day = m.created_at.format("%Y-%m-%d").to_string();
+            by_day_indices.entry(day).or_default().push(idx);
         }
 
-        // Group messages by UTC calendar date (`YYYY-MM-DD.json`).
-        let mut by_day: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-        for m in msgs {
-            let day = m.created_at.format("%Y-%m-%d").to_string();
-            let ts = msg_ts_map
-                .get(&m.id)
-                .cloned()
-                .unwrap_or_else(|| format_slack_ts_micros(m.created_at.timestamp_micros()));
-            let sender = user_id_map
-                .get(&m.sender_id)
-                .cloned()
-                .unwrap_or_else(|| slack_prefixed_id('U', m.sender_id));
-            let text = message_text(&m.body);
-
-            let mut obj = serde_json::Map::new();
-            obj.insert("type".into(), json!("message"));
-            obj.insert("user".into(), json!(sender));
-            obj.insert("text".into(), json!(text));
-            obj.insert("ts".into(), json!(ts));
-
-            if let Some(pid) = m.parent_id {
-                if let Some(parent_ts) = msg_ts_map.get(&pid) {
-                    obj.insert("thread_ts".into(), json!(parent_ts));
-                }
-            } else if let Some(&rc) = reply_counts.get(&m.id)
-                && rc > 0
-            {
-                obj.insert("thread_ts".into(), json!(ts));
-                obj.insert("reply_count".into(), json!(rc));
-            }
-
-            if let Some(ed) = m.edited_at {
-                obj.insert(
-                    "edited".into(),
-                    json!({
-                        "user": sender,
-                        "ts": format_slack_ts_micros(ed.timestamp_micros()),
-                    }),
-                );
-            }
-
-            if pinned_set.contains(&(ch.id, m.id)) {
-                obj.insert("pinned_to".into(), json!([ch_sid]));
-            }
-
-            if let Some(rxs) = reactions_by_msg.get(&m.id) {
-                let mut grouped: Vec<(String, Vec<String>)> = Vec::new();
-                for rx in rxs {
-                    let ename = unicode_to_slack_emoji(&rx.emoji);
-                    let u_sid = user_id_map
-                        .get(&rx.user_id)
-                        .cloned()
-                        .unwrap_or_else(|| slack_prefixed_id('U', rx.user_id));
-                    if let Some((_, users_vec)) = grouped.iter_mut().find(|(n, _)| n == &ename) {
-                        if !users_vec.contains(&u_sid) {
-                            users_vec.push(u_sid);
-                        }
-                    } else {
-                        grouped.push((ename, vec![u_sid]));
-                    }
-                }
-                if !grouped.is_empty() {
-                    let rx_json: Vec<Value> = grouped
-                        .into_iter()
-                        .map(|(name, us)| json!({ "name": name, "count": us.len(), "users": us }))
-                        .collect();
-                    obj.insert("reactions".into(), Value::Array(rx_json));
-                }
-            }
-
+        // Write referenced attachment blobs for this channel first.
+        for m in &msgs {
             if let Some(atts) = m.body.get("attachments").and_then(Value::as_array) {
-                let mut slack_files = Vec::new();
                 for a in atts {
                     let Some(fid) = a
                         .get("file_id")
@@ -1146,64 +2153,195 @@ pub fn build_slack_export_zip(
                         continue;
                     };
                     let f_sid = slack_prefixed_id('F', fid);
-                    let (raw_name, mime, size, archived_path) =
-                        if let Some(ef) = files_by_id.get(&fid) {
-                            (
-                                ef.name.as_str(),
-                                ef.mime.as_str(),
-                                ef.size,
-                                ef.archived_path.as_deref(),
-                            )
-                        } else {
-                            (
-                                a.get("name")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("attachment"),
-                                a.get("mime")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("application/octet-stream"),
-                                a.get("size").and_then(Value::as_i64).unwrap_or(0),
-                                None,
-                            )
-                        };
-                    let safe_fname = safe_attachment_filename(fid, raw_name);
-                    if let Some(ap) = archived_path
-                        && let Some(blob) = blobs_by_path.get(ap)
+                    if let Some(ef) = files_by_id.get(&fid)
+                        && let Some(ap) = ef.archived_path.as_deref()
                     {
+                        let safe_fname = safe_attachment_filename(fid, ef.name.as_str());
                         let att_entry = format!("{dir_name}/attachments/{f_sid}-{safe_fname}");
-                        if written_attachments.insert(att_entry.clone()) {
+                        if let Some((blob, _)) = file_blobs.get(ap)
+                            && written_attachments.insert(att_entry.clone())
+                        {
                             zip.add_bytes(&att_entry, blob)?;
+                            let release_now = match remaining_blob_refs.get_mut(ap) {
+                                Some(cnt) => {
+                                    *cnt = cnt.saturating_sub(1);
+                                    *cnt == 0
+                                }
+                                None => false,
+                            };
+                            if release_now {
+                                remaining_blob_refs.remove(ap);
+                                if let Some((b_owned, b_res)) = file_blobs.remove(ap) {
+                                    drop(b_owned);
+                                    zip.mem_mut().release(b_res);
+                                }
+                            }
                         }
                     }
-                    slack_files.push(json!({
-                        "id": f_sid,
-                        "name": safe_fname,
-                        "title": raw_name,
-                        "mimetype": mime,
-                        "size": size,
-                    }));
-                }
-                if !slack_files.is_empty() {
-                    obj.insert("files".into(), Value::Array(slack_files));
                 }
             }
-
-            by_day.entry(day).or_default().push(Value::Object(obj));
         }
 
-        for (day, day_msgs) in by_day {
+        // Serialize ONE day JSON file at a time directly into a budgeted writer.
+        for (day, indices) in by_day_indices {
+            let day_bytes: Vec<u8> = {
+                let mut w = BudgetedVecWriter::new(zip.mem_mut(), EXPORT_MAX_SINGLE_ENTRY_BYTES);
+                w.write_all(b"[\n")?;
+                for (pos, idx) in indices.into_iter().enumerate() {
+                    let m = &msgs[idx];
+                    let ts = msg_ts_map
+                        .get(&m.id)
+                        .cloned()
+                        .unwrap_or_else(|| format_slack_ts_micros(m.created_at.timestamp_micros()));
+                    let sender = user_id_map
+                        .get(&m.sender_id)
+                        .cloned()
+                        .unwrap_or_else(|| slack_prefixed_id('U', m.sender_id));
+                    let text = m.body.get("text").and_then(Value::as_str).unwrap_or("");
+
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("type".into(), json!("message"));
+                    obj.insert("user".into(), json!(sender));
+                    obj.insert("text".into(), json!(text));
+                    obj.insert("ts".into(), json!(ts));
+
+                    if let Some(pid) = m.parent_id {
+                        if let Some(parent_ts) = msg_ts_map.get(&pid) {
+                            obj.insert("thread_ts".into(), json!(parent_ts));
+                        }
+                    } else if let Some(&rc) = reply_counts.get(&m.id)
+                        && rc > 0
+                    {
+                        obj.insert("thread_ts".into(), json!(ts));
+                        obj.insert("reply_count".into(), json!(rc));
+                    }
+
+                    if let Some(ed) = m.edited_at {
+                        obj.insert(
+                            "edited".into(),
+                            json!({
+                                "user": sender,
+                                "ts": format_slack_ts_micros(ed.timestamp_micros()),
+                            }),
+                        );
+                    }
+
+                    if pinned_set.contains(&(ch.id, m.id)) {
+                        obj.insert("pinned_to".into(), json!([ch_sid]));
+                    }
+
+                    if let Some(rxs) = reactions_by_msg.get(&m.id) {
+                        let mut grouped: Vec<(String, Vec<String>)> = Vec::new();
+                        for rx in rxs {
+                            let ename = unicode_to_slack_emoji(&rx.emoji);
+                            let u_sid = user_id_map
+                                .get(&rx.user_id)
+                                .cloned()
+                                .unwrap_or_else(|| slack_prefixed_id('U', rx.user_id));
+                            if let Some((_, users_vec)) =
+                                grouped.iter_mut().find(|(n, _)| n == &ename)
+                            {
+                                if !users_vec.contains(&u_sid) {
+                                    users_vec.push(u_sid);
+                                }
+                            } else {
+                                grouped.push((ename, vec![u_sid]));
+                            }
+                        }
+                        if !grouped.is_empty() {
+                            let rx_json: Vec<Value> = grouped
+                                .into_iter()
+                                .map(|(name, us)| {
+                                    json!({ "name": name, "count": us.len(), "users": us })
+                                })
+                                .collect();
+                            obj.insert("reactions".into(), Value::Array(rx_json));
+                        }
+                    }
+
+                    if let Some(atts) = m.body.get("attachments").and_then(Value::as_array) {
+                        let mut slack_files = Vec::new();
+                        for a in atts {
+                            let Some(fid) = a
+                                .get("file_id")
+                                .and_then(Value::as_str)
+                                .and_then(|s| Uuid::parse_str(s).ok())
+                            else {
+                                continue;
+                            };
+                            let f_sid = slack_prefixed_id('F', fid);
+                            let (raw_name, mime, size) = if let Some(ef) = files_by_id.get(&fid) {
+                                (ef.name.as_str(), ef.mime.as_str(), ef.size)
+                            } else {
+                                (
+                                    a.get("name")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("attachment"),
+                                    a.get("mime")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("application/octet-stream"),
+                                    a.get("size").and_then(Value::as_i64).unwrap_or(0),
+                                )
+                            };
+                            let safe_fname = safe_attachment_filename(fid, raw_name);
+                            slack_files.push(json!({
+                                "id": f_sid,
+                                "name": safe_fname,
+                                "title": raw_name,
+                                "mimetype": mime,
+                                "size": size,
+                            }));
+                        }
+                        if !slack_files.is_empty() {
+                            obj.insert("files".into(), Value::Array(slack_files));
+                        }
+                    }
+
+                    if pos > 0 {
+                        w.write_all(b",\n")?;
+                    }
+                    serde_json::to_writer_pretty(&mut w, &Value::Object(obj))?;
+                }
+                w.write_all(b"\n]")?;
+                w.into_inner()
+            };
+            let day_len = day_bytes.len();
             let entry_path = format!("{dir_name}/{day}.json");
-            zip.add_bytes(&entry_path, &serde_json::to_vec_pretty(&day_msgs)?)?;
+            let add_res = zip.add_bytes(&entry_path, &day_bytes);
+            drop(day_bytes);
+            zip.mem_mut().release(day_len);
+            add_res?;
         }
+
+        // Release source messages for this channel before moving to the next channel.
+        drop(msgs);
+        zip.mem_mut().release(msgs_reserved);
     }
 
-    zip.add_bytes(
-        "channels.json",
-        &serde_json::to_vec_pretty(&public_channels)?,
-    )?;
-    zip.add_bytes("groups.json", &serde_json::to_vec_pretty(&private_groups)?)?;
+    // Release any unreferenced blobs so budget reflects only the zip output before writing metadata.
+    for (_, (b_owned, b_res)) in file_blobs.drain() {
+        drop(b_owned);
+        zip.mem_mut().release(b_res);
+    }
+
+    let write_meta_json =
+        |zip: &mut BudgetedZipWriter<'_>, path: &str, items: &[Value]| -> Result<()> {
+            let bytes: Vec<u8> = {
+                let mut w = BudgetedVecWriter::new(zip.mem_mut(), EXPORT_MAX_SINGLE_ENTRY_BYTES);
+                serde_json::to_writer_pretty(&mut w, items)?;
+                w.into_inner()
+            };
+            let len = bytes.len();
+            let res = zip.add_bytes(path, &bytes);
+            drop(bytes);
+            zip.mem_mut().release(len);
+            res
+        };
+
+    write_meta_json(&mut zip, "channels.json", &public_channels)?;
+    write_meta_json(&mut zip, "groups.json", &private_groups)?;
     if !direct_dms.is_empty() {
-        zip.add_bytes("dms.json", &serde_json::to_vec_pretty(&direct_dms)?)?;
+        write_meta_json(&mut zip, "dms.json", &direct_dms)?;
     }
 
     zip.finish()
@@ -1373,19 +2511,14 @@ pub async fn list_personal_exports(
     let prefs = crate::preferences::get(pool, user_id).await?;
     let self_consented = crate::preferences::export_dm_consent(&prefs.data);
     let cutoff = Utc::now() - ChronoDuration::hours(PERSONAL_EXPORT_COOLDOWN_HOURS);
-    let next_allowed_at: Option<DateTime<Utc>> = sqlx::query_scalar::<_, DateTime<Utc>>(
-        "SELECT created_at FROM data_export_jobs
-         WHERE requested_by = $1 AND scope = 'personal' AND created_at > $2
-           AND (status IN ('queued', 'running', 'ready')
-                OR (status IN ('canceled', 'expired') AND (started_at IS NOT NULL OR size_bytes IS NOT NULL)))
-         ORDER BY created_at DESC LIMIT 1",
-    )
-    .bind(user_id)
-    .bind(cutoff)
-    .fetch_optional(pool)
-    .await?
-    .map(|dt| dt + ChronoDuration::hours(PERSONAL_EXPORT_COOLDOWN_HOURS))
-    .filter(|dt| *dt > Utc::now());
+    let next_allowed_at: Option<DateTime<Utc>> =
+        sqlx::query_scalar::<_, Option<DateTime<Utc>>>(SQL_PERSONAL_EXPORT_COOLDOWN_ANCHOR)
+            .bind(user_id)
+            .bind(cutoff)
+            .fetch_one(pool)
+            .await?
+            .map(|dt| dt + ChronoDuration::hours(PERSONAL_EXPORT_COOLDOWN_HOURS))
+            .filter(|dt| *dt > Utc::now());
     Ok(PersonalExportsResponse {
         jobs,
         self_consented,
@@ -1559,7 +2692,10 @@ pub async fn create_workspace_export(
         return Err(ApiError::Forbidden);
     }
     let active_jobs: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM data_export_jobs WHERE workspace_id = $1 AND status IN ('queued', 'running')",
+        "SELECT count(*) FROM data_export_jobs
+         WHERE workspace_id = $1
+           AND scope IN ('workspace_migration', 'workspace_public')
+           AND status IN ('queued', 'running')",
     )
     .bind(workspace_id)
     .fetch_one(&mut *tx)
@@ -1570,13 +2706,15 @@ pub async fn create_workspace_export(
             "当前已有正在进行的工作区导出任务，请等待完成后再试",
         ));
     }
+    // Security (X-a00ae65655): Count EVERY workspace export that started execution or produced
+    // archive bytes toward the 24-hour quota regardless of any subsequent `consent_revoked`
+    // cancellation (blocking both self-revocation and colluding second-account quota resets).
     let (recent_ws_jobs, retained_ws_bytes): (i64, i64) = sqlx::query_as(
         "SELECT
              count(*) FILTER (
                  WHERE created_at > now() - interval '24 hours'
                    AND (status IN ('queued', 'running', 'ready')
-                        OR (status IN ('canceled', 'expired')
-                            AND progress_detail IS DISTINCT FROM 'consent_revoked'
+                        OR (status IN ('canceled', 'expired', 'failed')
                             AND (started_at IS NOT NULL OR size_bytes IS NOT NULL)))
              )::bigint,
              COALESCE(SUM(size_bytes) FILTER (WHERE status = 'ready' AND object_key IS NOT NULL), 0)::bigint
@@ -1724,7 +2862,7 @@ pub async fn create_channel_export(
                  count(*) FILTER (
                      WHERE created_at > now() - interval '24 hours'
                        AND (status IN ('queued', 'running', 'ready')
-                            OR (status IN ('canceled', 'expired') AND (started_at IS NOT NULL OR size_bytes IS NOT NULL)))
+                            OR (status IN ('canceled', 'expired', 'failed') AND (started_at IS NOT NULL OR size_bytes IS NOT NULL)))
                  )::bigint,
                  COALESCE(SUM(size_bytes) FILTER (WHERE status = 'ready' AND object_key IS NOT NULL), 0)::bigint
              FROM data_export_jobs
@@ -1813,31 +2951,43 @@ pub async fn create_personal_export(
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(ApiError::Unauthorized)?;
-    let recent: Option<DateTime<Utc>> = sqlx::query_scalar(
-        "SELECT created_at FROM data_export_jobs
-         WHERE requested_by = $1 AND scope = 'personal' AND created_at > $2
-           AND (status IN ('queued', 'running', 'ready')
-                OR (status IN ('canceled', 'expired') AND (started_at IS NOT NULL OR size_bytes IS NOT NULL)))
-         ORDER BY created_at DESC LIMIT 1",
-    )
-    .bind(actor_id)
-    .bind(cutoff)
-    .fetch_optional(&mut *tx)
-    .await?;
+    let recent: Option<DateTime<Utc>> =
+        sqlx::query_scalar::<_, Option<DateTime<Utc>>>(SQL_PERSONAL_EXPORT_COOLDOWN_ANCHOR)
+            .bind(actor_id)
+            .bind(cutoff)
+            .fetch_one(&mut *tx)
+            .await?;
     if recent.is_some() {
         return Err(ApiError::conflict(
             "personal_export_cooldown",
             "每 24 小时仅可发起一次个人数据包导出",
         ));
     }
+    let initial_source_ws_ids: Vec<Uuid> = if req.include_messages || req.include_attachments {
+        sqlx::query_scalar(
+            "SELECT DISTINCT m.workspace_id
+             FROM memberships m
+             JOIN workspaces w ON w.id = m.workspace_id
+             WHERE m.user_id = $1
+               AND m.deactivated_at IS NULL
+               AND w.suspended_at IS NULL
+             ORDER BY m.workspace_id ASC",
+        )
+        .bind(actor_id)
+        .fetch_all(&mut *tx)
+        .await?
+    } else {
+        Vec::new()
+    };
     sqlx::query(
-        "INSERT INTO data_export_jobs (id, requested_by, scope, format, status, progress_pct, progress_detail, encrypted, include_attachments)
-         VALUES ($1, $2, 'personal', $3, 'queued', 5, 'queued', false, $4)",
+        "INSERT INTO data_export_jobs (id, requested_by, scope, format, status, progress_pct, progress_detail, encrypted, include_attachments, source_workspace_ids)
+         VALUES ($1, $2, 'personal', $3, 'queued', 5, 'queued', false, $4, $5)",
     )
     .bind(job_id)
     .bind(actor_id)
     .bind(format)
     .bind(req.include_attachments)
+    .bind(&initial_source_ws_ids)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -1903,20 +3053,38 @@ async fn update_job_progress(pool: &PgPool, job_id: Uuid, pct: i32, detail: &str
 
 async fn mark_job_failed(pool: &PgPool, job_id: Uuid, err: &str) -> Result<()> {
     let msg: String = err.chars().take(400).collect();
+    let transient_detail: Option<&'static str> = if err.contains("export memory budget") {
+        Some("memory_budget_exceeded")
+    } else {
+        None
+    };
     sqlx::query(
-        "UPDATE data_export_jobs SET status = 'failed', error_message = $2, completed_at = now() WHERE id = $1 AND status IN ('queued', 'running')",
+        "UPDATE data_export_jobs
+         SET status = 'failed',
+             progress_detail = COALESCE($3, progress_detail),
+             error_message = $2,
+             completed_at = now()
+         WHERE id = $1 AND status IN ('queued', 'running')",
     )
     .bind(job_id)
     .bind(msg)
+    .bind(transient_detail)
     .execute(pool)
     .await?;
     Ok(())
 }
 
-async fn all_dm_users_still_consented(pool: &PgPool, user_ids: &[Uuid]) -> Result<bool> {
+async fn check_dm_users_consent_status(
+    pool: &PgPool,
+    job_id: Uuid,
+    user_ids: &[Uuid],
+) -> Result<(bool, Option<Uuid>)> {
     if user_ids.is_empty() {
-        return Ok(true);
+        return Ok((true, None));
     }
+    let mut uniq = user_ids.to_vec();
+    uniq.sort();
+    uniq.dedup();
     let sql = format!(
         "SELECT count(*)::bigint
          FROM users u
@@ -1926,12 +3094,61 @@ async fn all_dm_users_still_consented(pool: &PgPool, user_ids: &[Uuid]) -> Resul
            AND COALESCE({SQL_STRICT_DM_CONSENT}, false)"
     );
     let ok_count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
-        .bind(user_ids)
+        .bind(&uniq)
         .fetch_one(pool)
         .await?;
-    Ok(ok_count == user_ids.len() as i64)
+    if ok_count == uniq.len() as i64 {
+        return Ok((true, None));
+    }
+    // Prefer recording the requester if they are among the users who withdrew consent (X-a00ae65655).
+    let revoker_sql = format!(
+        "SELECT u.id
+         FROM users u
+         LEFT JOIN user_preferences up ON up.user_id = u.id
+         LEFT JOIN data_export_jobs j ON j.id = $2
+         WHERE u.id = ANY($1)
+           AND (u.deactivated_at IS NOT NULL OR NOT COALESCE({SQL_STRICT_DM_CONSENT}, false))
+         ORDER BY (u.id = j.requested_by) DESC, u.id ASC
+         LIMIT 1"
+    );
+    let revoker: Option<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(revoker_sql))
+        .bind(&uniq)
+        .bind(job_id)
+        .fetch_optional(pool)
+        .await?;
+    Ok((false, revoker))
 }
 
+async fn all_personal_workspaces_still_active(
+    pool: &PgPool,
+    job_id: Uuid,
+    source_workspace_ids: &[Uuid],
+) -> Result<bool> {
+    if source_workspace_ids.is_empty() {
+        return Ok(true);
+    }
+    let mut uniq = source_workspace_ids.to_vec();
+    uniq.sort();
+    uniq.dedup();
+    let ok_count: i64 = sqlx::query_scalar(
+        "SELECT count(DISTINCT m.workspace_id)::bigint
+         FROM data_export_jobs j
+         JOIN memberships m ON m.user_id = j.requested_by AND m.workspace_id = ANY($2)
+         JOIN workspaces w ON w.id = m.workspace_id
+         JOIN users u ON u.id = j.requested_by
+         WHERE j.id = $1
+           AND m.deactivated_at IS NULL
+           AND w.suspended_at IS NULL
+           AND u.deactivated_at IS NULL",
+    )
+    .bind(job_id)
+    .bind(&uniq)
+    .fetch_one(pool)
+    .await?;
+    Ok(ok_count == uniq.len() as i64)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn persist_export_archive(
     state: &AppState,
     job_id: Uuid,
@@ -1939,14 +3156,32 @@ async fn persist_export_archive(
     bytes: &[u8],
     counts: (i64, i64, i64, i64),
     consented_dm_user_ids: &[Uuid],
+    source_workspace_ids: &[Uuid],
 ) -> Result<()> {
     if is_job_canceled(&state.db, job_id).await? {
         return Ok(());
     }
-    if !all_dm_users_still_consented(&state.db, consented_dm_user_ids).await? {
+    let (consent_ok, revoker) =
+        check_dm_users_consent_status(&state.db, job_id, consented_dm_user_ids).await?;
+    if !consent_ok {
         let _ = sqlx::query(
             "UPDATE data_export_jobs
-             SET status = 'canceled', progress_detail = 'consent_revoked', completed_at = COALESCE(completed_at, now())
+             SET status = 'canceled',
+                 progress_detail = 'consent_revoked',
+                 consent_revoked_by = COALESCE(consent_revoked_by, $2),
+                 completed_at = COALESCE(completed_at, now())
+             WHERE id = $1 AND status IN ('queued', 'running')",
+        )
+        .bind(job_id)
+        .bind(revoker)
+        .execute(&state.db)
+        .await;
+        return Ok(());
+    }
+    if !all_personal_workspaces_still_active(&state.db, job_id, source_workspace_ids).await? {
+        let _ = sqlx::query(
+            "UPDATE data_export_jobs
+             SET status = 'canceled', progress_detail = 'membership_revoked', completed_at = COALESCE(completed_at, now())
              WHERE id = $1 AND status IN ('queued', 'running')",
         )
         .bind(job_id)
@@ -1964,7 +3199,7 @@ async fn persist_export_archive(
     let pre = sqlx::query(
         "UPDATE data_export_jobs
          SET object_key = $2, storage_backend = $3, storage_endpoint = $4, storage_bucket = $5,
-             consented_dm_user_ids = $6
+             consented_dm_user_ids = $6, source_workspace_ids = $7
          WHERE id = $1 AND status IN ('queued', 'running')",
     )
     .bind(job_id)
@@ -1973,6 +3208,7 @@ async fn persist_export_archive(
     .bind(&loc.endpoint)
     .bind(&loc.bucket)
     .bind(consented_dm_user_ids)
+    .bind(source_workspace_ids)
     .execute(&state.db)
     .await?;
     if pre.rows_affected() == 0 {
@@ -1980,15 +3216,19 @@ async fn persist_export_archive(
     }
 
     storage.put(&key, bytes).await?;
-    let still_consented = all_dm_users_still_consented(&state.db, consented_dm_user_ids).await?;
+    let (still_consented, post_revoker) =
+        check_dm_users_consent_status(&state.db, job_id, consented_dm_user_ids).await?;
+    let still_active_ws =
+        all_personal_workspaces_still_active(&state.db, job_id, source_workspace_ids).await?;
     let expires_at = Utc::now() + ChronoDuration::hours(EXPORT_ARCHIVE_TTL_HOURS);
-    let updated_rows = if still_consented {
+    let updated_rows = if still_consented && still_active_ws {
         sqlx::query(
             "UPDATE data_export_jobs
              SET status = 'ready', progress_pct = 100, progress_detail = 'ready',
                  file_name = $2, object_key = $3, storage_backend = $4, storage_endpoint = $5, storage_bucket = $6,
                  size_bytes = $7, sha256 = $8, message_count = $9, channel_count = $10, file_count = $11,
-                 consented_dm_users = $12, consented_dm_user_ids = $14, expires_at = $13, completed_at = now()
+                 consented_dm_users = $12, consented_dm_user_ids = $14, source_workspace_ids = $15,
+                 expires_at = $13, completed_at = now()
              WHERE id = $1 AND status IN ('queued', 'running')",
         )
         .bind(job_id)
@@ -2005,13 +3245,28 @@ async fn persist_export_archive(
         .bind(counts.3)
         .bind(expires_at)
         .bind(consented_dm_user_ids)
+        .bind(source_workspace_ids)
         .execute(&state.db)
         .await?
         .rows_affected()
+    } else if !still_consented {
+        let _ = sqlx::query(
+            "UPDATE data_export_jobs
+             SET status = 'canceled',
+                 progress_detail = 'consent_revoked',
+                 consent_revoked_by = COALESCE(consent_revoked_by, $2),
+                 completed_at = COALESCE(completed_at, now())
+             WHERE id = $1 AND status IN ('queued', 'running')",
+        )
+        .bind(job_id)
+        .bind(post_revoker)
+        .execute(&state.db)
+        .await;
+        0
     } else {
         let _ = sqlx::query(
             "UPDATE data_export_jobs
-             SET status = 'canceled', progress_detail = 'consent_revoked', completed_at = COALESCE(completed_at, now())
+             SET status = 'canceled', progress_detail = 'membership_revoked', completed_at = COALESCE(completed_at, now())
              WHERE id = $1 AND status IN ('queued', 'running')",
         )
         .bind(job_id)
@@ -2020,7 +3275,7 @@ async fn persist_export_archive(
         0
     };
     if updated_rows == 0 {
-        // Job was canceled or DM consent was revoked mid-upload: delete immediately, and enqueue durable cleanup retry if delete fails (M4).
+        // Job was canceled or DM consent/membership was revoked mid-upload: delete immediately, and enqueue durable cleanup retry if delete fails (M4).
         if storage.delete(&key).await.is_ok() {
             let _ = sqlx::query(
                 "UPDATE data_export_jobs SET object_key = NULL WHERE id = $1 AND object_key = $2",
@@ -2041,42 +3296,6 @@ async fn persist_export_archive(
         }
     }
     Ok(())
-}
-
-struct ExportMemTracker {
-    reservation: crate::state::SpoolReservation,
-    used_bytes: usize,
-    max_bytes: usize,
-    ceiling_msg: &'static str,
-}
-
-impl ExportMemTracker {
-    fn new(
-        budget: &std::sync::Arc<crate::state::SpoolBudget>,
-        max_bytes: usize,
-        ceiling_msg: &'static str,
-    ) -> Result<Self> {
-        let reservation = budget
-            .try_reserve(0)
-            .ok_or_else(|| anyhow::anyhow!("export memory budget exhausted"))?;
-        Ok(Self {
-            reservation,
-            used_bytes: 0,
-            max_bytes,
-            ceiling_msg,
-        })
-    }
-
-    fn reserve(&mut self, delta: usize) -> Result<()> {
-        let next = self.used_bytes.saturating_add(delta);
-        ensure!(next <= self.max_bytes, "{}", self.ceiling_msg);
-        ensure!(
-            self.reservation.try_grow(delta as u64),
-            "export memory budget exceeded; try again later"
-        );
-        self.used_bytes = next;
-        Ok(())
-    }
 }
 
 async fn acquire_export_permit(
@@ -2109,11 +3328,11 @@ async fn acquire_export_permit(
     }
 }
 
-/// Paginated channel message loader (#20, #33).
+/// Paginated channel message loader (#20, #33, X-f1f54e961b).
 /// Always applies `THREAD_ALIVE_CLAUSE` so replies under soft-deleted thread roots
 /// never leak into public, personal, channel, or migration exports.
-/// Enforces per-export byte ceiling and global `export_memory_budget` incrementally
-/// inside the pagination loop so large channels fail fast without unbounded RAM growth.
+/// Pre-reserves each page's estimated byte size in `ExportMemTracker` BEFORE fetching
+/// message `body` JSONB payloads, then reconciles to the exact heap footprint.
 async fn load_channel_messages(
     conn: &mut sqlx::PgConnection,
     channel_id: Uuid,
@@ -2121,41 +3340,71 @@ async fn load_channel_messages(
     _include_deleted_thread_replies: bool,
     after_seq_floor: i64,
     mem: &mut ExportMemTracker,
-) -> Result<Vec<ExportedMessage>> {
-    const PAGE_SIZE: i64 = 1000;
+) -> Result<(Vec<ExportedMessage>, usize)> {
+    const PAGE_SIZE: i64 = 250;
     let thread_clause = " AND (m.parent_id IS NULL OR EXISTS (SELECT 1 FROM messages pm WHERE pm.id = m.parent_id AND pm.deleted_at IS NULL AND pm.seq > $4))";
-    let sql = format!(
-        "SELECT m.id, m.channel_id, m.parent_id, m.sender_id, COALESCE(NULLIF(m.body ->> 'sender_name', ''), u.display_name, 'Member') AS sender_name, m.seq, m.body, m.created_at, m.edited_at
+    let size_sql = format!(
+        "SELECT m.seq, (COALESCE(octet_length(m.body::text), 0) + 256)::bigint AS est_bytes
          FROM messages m
-         LEFT JOIN users u ON u.id = m.sender_id
          WHERE m.channel_id = $1 AND m.deleted_at IS NULL AND m.seq > $2 AND ($3::timestamptz IS NULL OR m.created_at >= $3){thread_clause}
          ORDER BY m.seq ASC
          LIMIT {PAGE_SIZE}"
     );
+    let fetch_sql = format!(
+        "SELECT m.id, m.channel_id, m.parent_id, m.sender_id, COALESCE(NULLIF(m.body ->> 'sender_name', ''), u.display_name, 'Member') AS sender_name, m.seq, m.body, m.created_at, m.edited_at
+         FROM messages m
+         LEFT JOIN users u ON u.id = m.sender_id
+         WHERE m.channel_id = $1 AND m.deleted_at IS NULL AND m.seq > $2 AND m.seq <= $5 AND ($3::timestamptz IS NULL OR m.created_at >= $3){thread_clause}
+         ORDER BY m.seq ASC"
+    );
     let mut out = Vec::new();
+    let mut total_reserved = 0usize;
     let seq_floor = after_seq_floor.max(0);
     let mut after_seq = seq_floor;
     loop {
-        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
+        let size_rows: Vec<(i64, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(size_sql.clone()))
             .bind(channel_id)
             .bind(after_seq)
             .bind(since)
             .bind(seq_floor)
             .fetch_all(&mut *conn)
             .await?;
-        let fetched = rows.len();
-        let mut page_bytes = 0usize;
+        let planned_count = size_rows.len();
+        if planned_count == 0 {
+            break;
+        }
+        let page_max_seq = size_rows.last().map(|(s, _)| *s).unwrap_or(after_seq);
+        let page_est: usize = size_rows.iter().fold(0usize, |acc, (_, b)| {
+            acc.saturating_add(usize::try_from((*b).max(0)).unwrap_or(usize::MAX))
+        });
+
+        // Reserve estimated page budget BEFORE transferring or materializing `m.body` payloads.
+        mem.reserve(page_est)?;
+        let rows = match sqlx::query(sqlx::AssertSqlSafe(fetch_sql.clone()))
+            .bind(channel_id)
+            .bind(after_seq)
+            .bind(since)
+            .bind(seq_floor)
+            .bind(page_max_seq)
+            .fetch_all(&mut *conn)
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                mem.release(page_est);
+                return Err(e.into());
+            }
+        };
+
+        let mut actual_page_bytes = 0usize;
         for r in rows {
             let seq: i64 = r.get("seq");
-            after_seq = seq;
             let sender_name: String = r.get("sender_name");
             let body: Value = r.get("body");
-            let est_row = body
-                .to_string()
-                .len()
+            let est_row = estimate_json_bytes(&body)
                 .saturating_add(sender_name.len())
-                .saturating_add(160);
-            page_bytes = page_bytes.saturating_add(est_row);
+                .saturating_add(192);
+            actual_page_bytes = actual_page_bytes.saturating_add(est_row);
             out.push(ExportedMessage {
                 id: r.get("id"),
                 channel_id: r.get("channel_id"),
@@ -2168,14 +3417,22 @@ async fn load_channel_messages(
                 edited_at: r.get("edited_at"),
             });
         }
-        if page_bytes > 0 {
-            mem.reserve(page_bytes)?;
+
+        if actual_page_bytes > page_est {
+            if let Err(err) = mem.reserve(actual_page_bytes - page_est) {
+                mem.release(page_est);
+                return Err(err);
+            }
+        } else if page_est > actual_page_bytes {
+            mem.release(page_est - actual_page_bytes);
         }
-        if (fetched as i64) < PAGE_SIZE {
+        total_reserved = total_reserved.saturating_add(actual_page_bytes);
+        after_seq = page_max_seq;
+        if (planned_count as i64) < PAGE_SIZE {
             break;
         }
     }
-    Ok(out)
+    Ok((out, total_reserved))
 }
 
 async fn collect_referenced_file_ids(messages: &[ExportedMessage]) -> HashSet<Uuid> {
@@ -2196,20 +3453,79 @@ async fn collect_referenced_file_ids(messages: &[ExportedMessage]) -> HashSet<Uu
     ids
 }
 
-async fn read_file_blob(
+/// Reserves `declared_size` in `ExportMemTracker` BEFORE fetching an attachment from object
+/// storage and streams chunks under strict byte-cap and budget enforcement (X-c6f30f0039).
+#[allow(clippy::too_many_arguments)]
+async fn read_file_blob_budgeted(
     state: &AppState,
     object_key: &str,
     backend: Option<String>,
     endpoint: Option<String>,
     bucket: Option<String>,
+    declared_size: i64,
+    max_allowed_bytes: usize,
+    mem: &mut ExportMemTracker,
 ) -> Option<Vec<u8>> {
+    use futures_util::StreamExt as _;
+
+    if declared_size < 0 {
+        return None;
+    }
+    let declared = usize::try_from(declared_size).ok()?;
+    if declared > max_allowed_bytes {
+        return None;
+    }
+    if mem.reserve(declared).is_err() {
+        return None;
+    }
+    let mut reserved = declared;
     let loc = FileStorageLocation {
         backend,
         endpoint,
         bucket,
     };
-    let storage = state.resolve_storage_for_location(&loc).await.ok()?;
-    storage.get(object_key).await.ok()
+    let storage = match state.resolve_storage_for_location(&loc).await {
+        Ok(s) => s,
+        Err(_) => {
+            mem.release(reserved);
+            return None;
+        }
+    };
+    let mut stream = match storage.get_stream(object_key).await {
+        Ok(s) => s,
+        Err(_) => {
+            mem.release(reserved);
+            return None;
+        }
+    };
+    let mut out = Vec::new();
+    while let Some(chunk_res) = stream.next().await {
+        let Ok(chunk) = chunk_res else {
+            mem.release(reserved);
+            return None;
+        };
+        let Some(next_len) = out.len().checked_add(chunk.len()) else {
+            mem.release(reserved);
+            return None;
+        };
+        if next_len > max_allowed_bytes {
+            mem.release(reserved);
+            return None;
+        }
+        if next_len > reserved {
+            let delta = next_len - reserved;
+            if mem.reserve(delta).is_err() {
+                mem.release(reserved);
+                return None;
+            }
+            reserved = next_len;
+        }
+        out.extend_from_slice(&chunk);
+    }
+    if reserved > out.len() {
+        mem.release(reserved - out.len());
+    }
+    Some(out)
 }
 
 async fn run_workspace_export_job(
@@ -2260,7 +3576,6 @@ async fn run_workspace_export_job(
     let (
         ws_name,
         ws_slug,
-        consented_ids,
         consented_dm_users_in_bundle,
         msgs_by_channel,
         total_msg_count,
@@ -2320,16 +3635,40 @@ async fn run_workspace_export_job(
         let mut channels = Vec::new();
         let mut consented_dm_users_in_bundle = HashSet::new();
         for mut ch in all_channels {
-            let all_ch_members: Vec<Uuid> = sqlx::query_scalar(
-                "SELECT user_id FROM channel_members WHERE channel_id = $1 ORDER BY joined_at ASC",
-            )
-            .bind(ch.id)
-            .fetch_all(&mut *rtx)
-            .await?;
             if ch.kind == "public" {
-                ch.member_ids = all_ch_members;
+                let pub_members: Vec<Uuid> = if is_migration {
+                    sqlx::query_scalar(
+                        "SELECT user_id FROM channel_members WHERE channel_id = $1 ORDER BY joined_at ASC",
+                    )
+                    .bind(ch.id)
+                    .fetch_all(&mut *rtx)
+                    .await?
+                } else {
+                    // F-ad0846d300: workspace_public exports only expose active channel members.
+                    sqlx::query_scalar(
+                        "SELECT cm.user_id
+                         FROM channel_members cm
+                         JOIN memberships m ON m.workspace_id = $2 AND m.user_id = cm.user_id
+                         JOIN users u ON u.id = cm.user_id
+                         WHERE cm.channel_id = $1
+                           AND m.deactivated_at IS NULL
+                           AND u.deactivated_at IS NULL
+                         ORDER BY cm.joined_at ASC",
+                    )
+                    .bind(ch.id)
+                    .bind(ws_id)
+                    .fetch_all(&mut *rtx)
+                    .await?
+                };
+                ch.member_ids = pub_members;
                 channels.push(ch);
             } else if is_migration {
+                let all_ch_members: Vec<Uuid> = sqlx::query_scalar(
+                    "SELECT user_id FROM channel_members WHERE channel_id = $1 ORDER BY joined_at ASC",
+                )
+                .bind(ch.id)
+                .fetch_all(&mut *rtx)
+                .await?;
                 // Strict Zero-Peek (#04): verify EVERY participant, historical message author,
                 // reaction author, and pin author explicitly granted boolean consent within this snapshot.
                 let hist_authors: Vec<Uuid> = sqlx::query_scalar(
@@ -2370,8 +3709,8 @@ async fn run_workspace_export_job(
             return Ok(());
         }
 
-        // Paginate messages per channel inside the SAME consistent snapshot (#20, #33).
-        let mut msgs_by_channel: Vec<(ExportedChannel, Vec<ExportedMessage>)> =
+        // Paginate messages per channel inside the SAME consistent snapshot (#20, #33, X-f1f54e961b).
+        let mut msgs_by_channel: Vec<(ExportedChannel, Vec<ExportedMessage>, usize)> =
             Vec::with_capacity(channels.len());
         let mut exported_msg_ids: Vec<Uuid> = Vec::new();
         let mut total_msg_count = 0usize;
@@ -2379,15 +3718,16 @@ async fn run_workspace_export_job(
             if is_job_canceled(&state.db, job_id).await? {
                 return Ok(());
             }
-            let ms = load_channel_messages(&mut rtx, ch.id, since, false, 0, &mut mem).await?;
+            let (ms, ms_reserved) =
+                load_channel_messages(&mut rtx, ch.id, since, false, 0, &mut mem).await?;
             for m in &ms {
                 exported_msg_ids.push(m.id);
             }
             total_msg_count += ms.len();
-            msgs_by_channel.push((ch, ms));
+            msgs_by_channel.push((ch, ms, ms_reserved));
         }
 
-        let exported_ch_ids: Vec<Uuid> = msgs_by_channel.iter().map(|(c, _)| c.id).collect();
+        let exported_ch_ids: Vec<Uuid> = msgs_by_channel.iter().map(|(c, _, _)| c.id).collect();
         let reactions: Vec<ExportedReaction> = if (is_migration || is_slack_zip)
             && !exported_msg_ids.is_empty()
         {
@@ -2431,35 +3771,8 @@ async fn run_workspace_export_job(
             Vec::new()
         };
 
-        let mut users: Vec<ExportedUser> = sqlx::query(
-            "SELECT u.id, u.email, u.display_name, u.title, m.role,
-                    (m.deactivated_at IS NOT NULL OR u.deactivated_at IS NOT NULL) AS deactivated,
-                    COALESCE(m.deactivated_at, u.deactivated_at) AS deactivated_at,
-                    u.created_at
-             FROM memberships m
-             JOIN users u ON u.id = m.user_id
-             WHERE m.workspace_id = $1
-             ORDER BY m.joined_at ASC",
-        )
-        .bind(ws_id)
-        .fetch_all(&mut *rtx)
-        .await?
-        .into_iter()
-        .map(|r| ExportedUser {
-            id: r.get("id"),
-            email: r.get("email"),
-            display_name: r.get("display_name"),
-            title: r.get("title"),
-            role: r.get("role"),
-            deactivated: r.get("deactivated"),
-            created_at: r.get("created_at"),
-            is_member: true,
-            deactivated_at: r.get("deactivated_at"),
-        })
-        .collect();
-
         let mut ref_file_ids: HashSet<Uuid> = HashSet::new();
-        for (_, ms) in &msgs_by_channel {
+        for (_, ms, _) in &msgs_by_channel {
             ref_file_ids.extend(collect_referenced_file_ids(ms).await);
         }
 
@@ -2491,12 +3804,43 @@ async fn run_workspace_export_job(
             }
         }
 
-        // Include any departed historical users referenced by channels, messages, files,
-        // reactions, or pins so `--import-workspace` and `slack_zip` preserve user references cleanly.
-        if is_migration || is_slack_zip {
-            let existing_uids: HashSet<Uuid> = users.iter().map(|u| u.id).collect();
+        // F-ad0846d300: Only owner-only `workspace_migration` loads the full workspace member
+        // directory (including emails, titles, roles, and deactivated/departed accounts).
+        // `workspace_public` with `slack_zip` loads ONLY minimal display profiles for users
+        // referenced in the exported public channels (no emails, titles, roles, or deactivated flags).
+        let users: Vec<ExportedUser> = if is_migration {
+            let mut full_users: Vec<ExportedUser> = sqlx::query(
+                "SELECT u.id, u.email, u.display_name, u.title, m.role,
+                        (m.deactivated_at IS NOT NULL OR u.deactivated_at IS NOT NULL) AS deactivated,
+                        COALESCE(m.deactivated_at, u.deactivated_at) AS deactivated_at,
+                        u.created_at
+                 FROM memberships m
+                 JOIN users u ON u.id = m.user_id
+                 WHERE m.workspace_id = $1
+                 ORDER BY m.joined_at ASC",
+            )
+            .bind(ws_id)
+            .fetch_all(&mut *rtx)
+            .await?
+            .into_iter()
+            .map(|r| ExportedUser {
+                id: r.get("id"),
+                email: r.get("email"),
+                display_name: r.get("display_name"),
+                title: r.get("title"),
+                role: r.get("role"),
+                deactivated: r.get("deactivated"),
+                created_at: r.get("created_at"),
+                is_member: true,
+                deactivated_at: r.get("deactivated_at"),
+            })
+            .collect();
+
+            // Include departed historical users referenced by channels, messages, files,
+            // reactions, or pins so `--import-workspace` and migration `slack_zip` preserve user references.
+            let existing_uids: HashSet<Uuid> = full_users.iter().map(|u| u.id).collect();
             let mut missing_uids: HashSet<Uuid> = HashSet::new();
-            for (ch, ms) in &msgs_by_channel {
+            for (ch, ms, _) in &msgs_by_channel {
                 if !existing_uids.contains(&ch.created_by) {
                     missing_uids.insert(ch.created_by);
                 }
@@ -2536,7 +3880,7 @@ async fn run_workspace_export_job(
                 .await?;
                 for r in extra_rows {
                     let deact_at: Option<DateTime<Utc>> = r.get("deactivated_at");
-                    users.push(ExportedUser {
+                    full_users.push(ExportedUser {
                         id: r.get("id"),
                         email: r.get("email"),
                         display_name: r.get("display_name"),
@@ -2549,14 +3893,60 @@ async fn run_workspace_export_job(
                     });
                 }
             }
-        }
+            full_users
+        } else if is_slack_zip {
+            let mut pub_uids: HashSet<Uuid> = HashSet::new();
+            for (ch, ms, _) in &msgs_by_channel {
+                pub_uids.insert(ch.created_by);
+                for &mid in &ch.member_ids {
+                    pub_uids.insert(mid);
+                }
+                for m in ms {
+                    pub_uids.insert(m.sender_id);
+                }
+            }
+            for f in &pending_file_rows {
+                pub_uids.insert(f.uploader_id);
+            }
+            for r in &reactions {
+                pub_uids.insert(r.user_id);
+            }
+            for p in &pins {
+                pub_uids.insert(p.pinned_by);
+            }
+            if pub_uids.is_empty() {
+                Vec::new()
+            } else {
+                let uid_vec: Vec<Uuid> = pub_uids.into_iter().collect();
+                sqlx::query(
+                    "SELECT id, display_name, created_at FROM users WHERE id = ANY($1) ORDER BY created_at ASC",
+                )
+                .bind(&uid_vec)
+                .fetch_all(&mut *rtx)
+                .await?
+                .into_iter()
+                .map(|r| ExportedUser {
+                    id: r.get("id"),
+                    email: String::new(),
+                    display_name: r.get("display_name"),
+                    title: None,
+                    role: "member".into(),
+                    deactivated: false,
+                    created_at: r.get("created_at"),
+                    is_member: true,
+                    deactivated_at: None,
+                })
+                .collect()
+            }
+        } else {
+            Vec::new()
+        };
 
         // Release consistent read-only DB transaction BEFORE fetching storage objects.
         rtx.commit().await?;
         (
             ws_name,
             ws_slug,
-            consented_ids,
             consented_dm_users_in_bundle,
             msgs_by_channel,
             total_msg_count,
@@ -2584,27 +3974,33 @@ async fn run_workspace_export_job(
         if !update_job_progress(&state.db, job_id, 70, "packing_attachments").await? {
             return Ok(());
         }
+        let max_total_blob_bytes = MAX_EXPORT_ARCHIVE_BYTES / 2;
         for f in pending_file_rows {
             if is_job_canceled(&state.db, job_id).await? {
                 return Ok(());
             }
             let mut archived_path = None;
-            if f.size <= max_bytes
-                && f.size <= EXPORT_MAX_SINGLE_ENTRY_BYTES as i64
-                && total_blob_bytes + (f.size.max(0) as usize) <= MAX_EXPORT_ARCHIVE_BYTES / 2
-                && let Some(blob) = read_file_blob(
+            let rem_blob_cap = max_total_blob_bytes.saturating_sub(total_blob_bytes);
+            let per_file_cap = usize::try_from(max_bytes.max(0))
+                .unwrap_or(EXPORT_MAX_SINGLE_ENTRY_BYTES)
+                .min(EXPORT_MAX_SINGLE_ENTRY_BYTES)
+                .min(rem_blob_cap);
+            if f.size >= 0
+                && (f.size as usize) <= per_file_cap
+                && let Some(blob) = read_file_blob_budgeted(
                     &state,
                     &f.object_key,
                     f.storage_backend,
                     f.storage_endpoint,
                     f.storage_bucket,
+                    f.size,
+                    per_file_cap,
+                    &mut mem,
                 )
                 .await
-                && blob.len() <= EXPORT_MAX_SINGLE_ENTRY_BYTES
-                && mem.reserve(blob.len()).is_ok()
             {
                 let rel = format!("blobs/{}", f.id);
-                total_blob_bytes += blob.len();
+                total_blob_bytes = total_blob_bytes.saturating_add(blob.len());
                 file_blobs.push((rel.clone(), blob));
                 archived_path = Some(rel);
             }
@@ -2623,86 +4019,104 @@ async fn run_workspace_export_job(
 
     let date_tag = Utc::now().format("%Y%m%d").to_string();
     let slug = safe_slug(&ws_slug, "workspace");
-    let consented_count = if is_migration {
-        consented_ids.len() as i64
+    let ch_count = msgs_by_channel.len();
+    let file_count = file_blobs.len();
+    // F-9513283eac: persist exact count of DM-consented users whose private/DM data is actually in
+    // this bundle so `consented_dm_users > 0` matches `!consented_dm_user_ids.is_empty()`.
+    let consented_bundle_cnt = if is_migration {
+        consented_dm_users_in_bundle.len() as i64
     } else {
         0
     };
-    let ch_count = msgs_by_channel.len();
-    let file_count = file_blobs.len();
-    let consented_bundle_cnt = consented_dm_users_in_bundle.len() as i64;
     let scope_c = job.scope.clone();
 
     // Offload compression & encryption to blocking worker thread without blocking Tokio executor (#20).
+    // Move `mem` into the builder and return it alongside `final_bytes` so every serialized shard,
+    // rendered HTML page, compressed archive buffer, and encryption overhead stays strictly inside
+    // `ExportMemTracker` until persistence finishes (X-9199c6a39c, X-0628d72474).
     if !update_job_progress(&state.db, job_id, 88, "finalizing_archive").await? {
         return Ok(());
     }
-    let (file_name, final_bytes) =
-        tokio::task::spawn_blocking(move || -> Result<(String, Vec<u8>)> {
-            let channels_only: Vec<&ExportedChannel> =
-                msgs_by_channel.iter().map(|(c, _)| c).collect();
+    let (file_name, final_bytes, mem_guard) =
+        tokio::task::spawn_blocking(move || -> Result<(String, Vec<u8>, ExportMemTracker)> {
             if is_slack_zip {
-                let bytes = build_slack_export_zip(
+                let blobs_map: HashMap<String, (Vec<u8>, usize)> = file_blobs
+                    .into_iter()
+                    .map(|(p, b)| {
+                        let len = b.len();
+                        (p, (b, len))
+                    })
+                    .collect();
+                let bytes = build_slack_export_zip_budgeted(
                     ws_id,
                     &users,
-                    &msgs_by_channel,
+                    msgs_by_channel,
                     &reactions,
                     &pins,
                     &exported_files,
-                    &file_blobs,
+                    blobs_map,
+                    is_migration,
+                    &mut mem,
                 )?;
-                Ok((format!("{slug}-slack-{date_tag}.zip"), bytes))
+                Ok((format!("{slug}-slack-{date_tag}.zip"), bytes, mem))
             } else if is_migration {
-                let mut tar = TarGzWriter::new();
+                let mut tar = BudgetedTarGzWriter::new(&mut mem, MAX_EXPORT_ARCHIVE_BYTES);
                 let mut checksums = BTreeMap::new();
-                let mut add = |path: &str, data: &[u8]| -> Result<()> {
-                    checksums.insert(path.to_string(), sha256_hex(data));
-                    tar.add_bytes(path, data)
-                };
 
-                // Shard JSONL streams into <= 32 MiB entries so every archive entry stays well under
-                // the 128 MiB single-entry online restore limit while remaining 100% backward compatible.
-                for (p, b) in
-                    serialize_sharded_jsonl("data/users", users.iter(), EXPORT_JSONL_SHARD_BYTES)?
-                {
-                    add(&p, &b)?;
-                }
-                for (p, b) in serialize_sharded_jsonl(
+                // Stream one <= 32 MiB JSONL shard at a time directly into tar.gz under budget.
+                write_sharded_jsonl_to_sink(
+                    &mut tar,
+                    "data/users",
+                    users.iter(),
+                    EXPORT_JSONL_SHARD_BYTES,
+                    Some(&mut checksums),
+                )?;
+                write_sharded_jsonl_to_sink(
+                    &mut tar,
                     "data/channels",
-                    channels_only.iter().copied(),
+                    msgs_by_channel.iter().map(|(c, _, _)| c),
                     EXPORT_JSONL_SHARD_BYTES,
-                )? {
-                    add(&p, &b)?;
-                }
-                let all_msgs_iter = msgs_by_channel.iter().flat_map(|(_, ms)| ms.iter());
-                for (p, b) in serialize_sharded_jsonl(
+                    Some(&mut checksums),
+                )?;
+                write_sharded_jsonl_to_sink(
+                    &mut tar,
                     "data/messages",
-                    all_msgs_iter,
+                    msgs_by_channel.iter().flat_map(|(_, ms, _)| ms.iter()),
                     EXPORT_JSONL_SHARD_BYTES,
-                )? {
-                    add(&p, &b)?;
-                }
-                for (p, b) in serialize_sharded_jsonl(
+                    Some(&mut checksums),
+                )?;
+                let msgs_total_reserved: usize = msgs_by_channel.iter().map(|(_, _, r)| *r).sum();
+                drop(msgs_by_channel);
+                tar.mem_mut().release(msgs_total_reserved);
+
+                write_sharded_jsonl_to_sink(
+                    &mut tar,
                     "data/files",
                     exported_files.iter(),
                     EXPORT_JSONL_SHARD_BYTES,
-                )? {
-                    add(&p, &b)?;
-                }
-                for (p, b) in serialize_sharded_jsonl(
+                    Some(&mut checksums),
+                )?;
+                write_sharded_jsonl_to_sink(
+                    &mut tar,
                     "data/reactions",
                     reactions.iter(),
                     EXPORT_JSONL_SHARD_BYTES,
-                )? {
-                    add(&p, &b)?;
-                }
-                for (p, b) in
-                    serialize_sharded_jsonl("data/pins", pins.iter(), EXPORT_JSONL_SHARD_BYTES)?
-                {
-                    add(&p, &b)?;
-                }
-                for (path, blob) in &file_blobs {
-                    add(path, blob)?;
+                    Some(&mut checksums),
+                )?;
+                write_sharded_jsonl_to_sink(
+                    &mut tar,
+                    "data/pins",
+                    pins.iter(),
+                    EXPORT_JSONL_SHARD_BYTES,
+                    Some(&mut checksums),
+                )?;
+                for (path, blob) in file_blobs {
+                    let blen = blob.len();
+                    checksums.insert(path.clone(), sha256_hex(&blob));
+                    let r = tar.add_bytes(&path, &blob);
+                    drop(blob);
+                    tar.mem_mut().release(blen);
+                    r?;
                 }
                 let manifest = ExportManifest {
                     schema_version: 1,
@@ -2714,58 +4128,86 @@ async fn run_workspace_export_job(
                     message_count: total_msg_count,
                     channel_count: ch_count,
                     file_count,
-                    consented_dm_users: consented_count.max(consented_bundle_cnt),
+                    consented_dm_users: consented_bundle_cnt,
                     file_checksums: checksums,
                 };
-                tar.add_bytes("manifest.json", &serde_json::to_vec_pretty(&manifest)?)?;
+                let manifest_bytes: Vec<u8> = {
+                    let mut w =
+                        BudgetedVecWriter::new(tar.mem_mut(), EXPORT_MAX_SINGLE_ENTRY_BYTES);
+                    serde_json::to_writer_pretty(&mut w, &manifest)?;
+                    w.into_inner()
+                };
+                let mlen = manifest_bytes.len();
+                let mres = tar.add_bytes("manifest.json", &manifest_bytes);
+                drop(manifest_bytes);
+                tar.mem_mut().release(mlen);
+                mres?;
+
                 let raw_tar = tar.finish()?;
                 if let Some(ref pwd) = passphrase {
-                    Ok((
-                        format!("{slug}-{date_tag}.oar.tar.gz.enc"),
-                        encrypt_archive(&raw_tar, pwd)?,
-                    ))
+                    let enc = encrypt_archive_in_place_budgeted(raw_tar, pwd, &mut mem)?;
+                    Ok((format!("{slug}-{date_tag}.oar.tar.gz.enc"), enc, mem))
                 } else {
-                    Ok((format!("{slug}-{date_tag}.oar.tar.gz"), raw_tar))
+                    Ok((format!("{slug}-{date_tag}.oar.tar.gz"), raw_tar, mem))
                 }
             } else {
-                let mut zip = ZipWriter::new();
+                let mut zip = BudgetedZipWriter::new(&mut mem, MAX_EXPORT_ARCHIVE_BYTES);
                 let mut index_entries = Vec::new();
                 let mut checksums = BTreeMap::new();
-                for (ch, ms) in &msgs_by_channel {
+                for (ch, ms, _) in &msgs_by_channel {
                     let cslug = safe_slug(&ch.name, &ch.id.simple().to_string());
                     let html_rel =
                         format!("channels/{cslug}-{}.html", &ch.id.simple().to_string()[..8]);
-                    let html = render_channel_html(
+                    let html = render_channel_html_budgeted(
                         &format!("#{}", ch.name),
                         &ch.topic,
                         ms,
                         Some("../index.html"),
-                    );
-                    checksums.insert(html_rel.clone(), sha256_hex(html.as_bytes()));
-                    zip.add_bytes(&html_rel, html.as_bytes())?;
+                        EXPORT_MAX_SINGLE_ENTRY_BYTES,
+                        zip.mem_mut(),
+                    )?;
+                    let hlen = html.len();
+                    checksums.insert(html_rel.clone(), sha256_hex(&html));
+                    let hres = zip.add_bytes(&html_rel, &html);
+                    drop(html);
+                    zip.mem_mut().release(hlen);
+                    hres?;
                     index_entries.push((ch.name.clone(), html_rel, ms.len()));
                 }
                 let idx_html = render_workspace_index_html(&ws_name, &index_entries);
+                let idx_len = idx_html.len();
+                zip.mem_mut().reserve(idx_len)?;
                 checksums.insert("index.html".into(), sha256_hex(idx_html.as_bytes()));
-                zip.add_bytes("index.html", idx_html.as_bytes())?;
-                let all_msgs_iter = msgs_by_channel.iter().flat_map(|(_, ms)| ms.iter());
-                for (p, b) in
-                    serialize_sharded_jsonl("messages", all_msgs_iter, EXPORT_JSONL_SHARD_BYTES)?
-                {
-                    checksums.insert(p.clone(), sha256_hex(&b));
-                    zip.add_bytes(&p, &b)?;
-                }
-                for (p, b) in serialize_sharded_jsonl(
-                    "channels",
-                    channels_only.iter().copied(),
+                let idx_res = zip.add_bytes("index.html", idx_html.as_bytes());
+                drop(idx_html);
+                zip.mem_mut().release(idx_len);
+                idx_res?;
+
+                write_sharded_jsonl_to_sink(
+                    &mut zip,
+                    "messages",
+                    msgs_by_channel.iter().flat_map(|(_, ms, _)| ms.iter()),
                     EXPORT_JSONL_SHARD_BYTES,
-                )? {
-                    checksums.insert(p.clone(), sha256_hex(&b));
-                    zip.add_bytes(&p, &b)?;
-                }
-                for (path, blob) in &file_blobs {
-                    checksums.insert(path.clone(), sha256_hex(blob));
-                    zip.add_bytes(path, blob)?;
+                    Some(&mut checksums),
+                )?;
+                write_sharded_jsonl_to_sink(
+                    &mut zip,
+                    "channels",
+                    msgs_by_channel.iter().map(|(c, _, _)| c),
+                    EXPORT_JSONL_SHARD_BYTES,
+                    Some(&mut checksums),
+                )?;
+                let msgs_total_reserved: usize = msgs_by_channel.iter().map(|(_, _, r)| *r).sum();
+                drop(msgs_by_channel);
+                zip.mem_mut().release(msgs_total_reserved);
+
+                for (path, blob) in file_blobs {
+                    let blen = blob.len();
+                    checksums.insert(path.clone(), sha256_hex(&blob));
+                    let r = zip.add_bytes(&path, &blob);
+                    drop(blob);
+                    zip.mem_mut().release(blen);
+                    r?;
                 }
                 let manifest = ExportManifest {
                     schema_version: 1,
@@ -2780,8 +4222,20 @@ async fn run_workspace_export_job(
                     consented_dm_users: 0,
                     file_checksums: checksums,
                 };
-                zip.add_bytes("manifest.json", &serde_json::to_vec_pretty(&manifest)?)?;
-                Ok((format!("{slug}-public-{date_tag}.zip"), zip.finish()?))
+                let manifest_bytes: Vec<u8> = {
+                    let mut w =
+                        BudgetedVecWriter::new(zip.mem_mut(), EXPORT_MAX_SINGLE_ENTRY_BYTES);
+                    serde_json::to_writer_pretty(&mut w, &manifest)?;
+                    w.into_inner()
+                };
+                let mlen = manifest_bytes.len();
+                let mres = zip.add_bytes("manifest.json", &manifest_bytes);
+                drop(manifest_bytes);
+                zip.mem_mut().release(mlen);
+                mres?;
+
+                let out = zip.finish()?;
+                Ok((format!("{slug}-public-{date_tag}.zip"), out, mem))
             }
         })
         .await??;
@@ -2800,11 +4254,14 @@ async fn run_workspace_export_job(
             total_msg_count as i64,
             ch_count as i64,
             file_count as i64,
-            consented_count,
+            consented_bundle_cnt,
         ),
         &consented_dm_vec,
+        &[],
     )
     .await?;
+    drop(final_bytes);
+    drop(mem_guard);
     Ok(())
 }
 
@@ -2835,7 +4292,7 @@ async fn run_channel_export_job(state: AppState, job_id: Uuid) -> Result<()> {
 
     // Verify requester active membership + read channel metadata, messages, and file metadata
     // within ONE REPEATABLE READ READ ONLY snapshot so permission revocation never leaks messages.
-    let (cname, ctopic, msgs, pending_files) = {
+    let (cname, ctopic, msgs, msgs_reserved, pending_files) = {
         let mut rtx = state.db.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .execute(&mut *rtx)
@@ -2862,8 +4319,9 @@ async fn run_channel_export_job(state: AppState, job_id: Uuid) -> Result<()> {
             .fetch_one(&mut *rtx)
             .await?;
         let (cname, ctopic): (String, String) = (crow.get("name"), crow.get("topic"));
-        let msgs = load_channel_messages(&mut rtx, cid, since, false, cleared_before_seq, &mut mem)
-            .await?;
+        let (msgs, msgs_reserved) =
+            load_channel_messages(&mut rtx, cid, since, false, cleared_before_seq, &mut mem)
+                .await?;
 
         let mut pending = Vec::new();
         if job.include_attachments && max_bytes > 0 {
@@ -2891,7 +4349,7 @@ async fn run_channel_export_job(state: AppState, job_id: Uuid) -> Result<()> {
             }
         }
         rtx.commit().await?;
-        (cname, ctopic, msgs, pending)
+        (cname, ctopic, msgs, msgs_reserved, pending)
     };
 
     if !update_job_progress(&state.db, job_id, 45, "collecting_attachments").await? {
@@ -2899,19 +4357,23 @@ async fn run_channel_export_job(state: AppState, job_id: Uuid) -> Result<()> {
     }
     let mut file_blobs: Vec<(String, Vec<u8>)> = Vec::new();
     let mut total = 0usize;
+    const MAX_CH_ATTACH_BYTES: usize = 64 * 1024 * 1024;
     for (idx, (fid, okey, fname, fsize, sb, se, sbu)) in pending_files.into_iter().enumerate() {
         if idx > 0 && idx % 4 == 0 && is_job_canceled(&state.db, job_id).await? {
             return Ok(());
         }
-        if fsize > max_bytes || total + (fsize.max(0) as usize) > 64 * 1024 * 1024 {
+        let per_file_cap = usize::try_from(max_bytes.max(0))
+            .unwrap_or(MAX_CH_ATTACH_BYTES)
+            .min(EXPORT_MAX_SINGLE_ENTRY_BYTES)
+            .min(MAX_CH_ATTACH_BYTES.saturating_sub(total));
+        if fsize < 0 || (fsize as usize) > per_file_cap {
             continue;
         }
-        if let Some(blob) = read_file_blob(&state, &okey, sb, se, sbu).await {
-            if mem.reserve(blob.len()).is_err() {
-                continue;
-            }
+        if let Some(blob) =
+            read_file_blob_budgeted(&state, &okey, sb, se, sbu, fsize, per_file_cap, &mut mem).await
+        {
             let safe_f = safe_attachment_filename(fid, &fname);
-            total += blob.len();
+            total = total.saturating_add(blob.len());
             file_blobs.push((format!("attachments/{safe_f}"), blob));
         }
     }
@@ -2922,33 +4384,63 @@ async fn run_channel_export_job(state: AppState, job_id: Uuid) -> Result<()> {
     let msg_count = msgs.len() as i64;
     let file_count = file_blobs.len() as i64;
     let format_c = job.format.clone();
-    let (file_name, final_bytes) =
-        tokio::task::spawn_blocking(move || -> Result<(String, Vec<u8>)> {
+    let (file_name, final_bytes, mem_guard) =
+        tokio::task::spawn_blocking(move || -> Result<(String, Vec<u8>, ExportMemTracker)> {
             let cslug = safe_slug(&cname, "channel");
             let date_tag = Utc::now().format("%Y%m%d").to_string();
+            let primary_cap = if file_blobs.is_empty() {
+                MAX_EXPORT_ARCHIVE_BYTES
+            } else {
+                EXPORT_MAX_SINGLE_ENTRY_BYTES
+            };
             let (primary_name, primary_bytes) = match format_c.as_str() {
                 "markdown" => (
                     format!("{cslug}-{date_tag}.md"),
-                    render_channel_markdown(&cname, &ctopic, &msgs).into_bytes(),
+                    render_channel_markdown_budgeted(
+                        &cname,
+                        &ctopic,
+                        &msgs,
+                        primary_cap,
+                        &mut mem,
+                    )?,
                 ),
                 "html" => (
                     format!("{cslug}-{date_tag}.html"),
-                    render_channel_html(&format!("#{cname}"), &ctopic, &msgs, None).into_bytes(),
+                    render_channel_html_budgeted(
+                        &format!("#{cname}"),
+                        &ctopic,
+                        &msgs,
+                        None,
+                        primary_cap,
+                        &mut mem,
+                    )?,
                 ),
                 _ => (
                     format!("{cslug}-{date_tag}.jsonl"),
-                    to_jsonl(&msgs)?.into_bytes(),
+                    write_jsonl_budgeted(&msgs, primary_cap, &mut mem)?,
                 ),
             };
+            drop(msgs);
+            mem.release(msgs_reserved);
+
             if file_blobs.is_empty() {
-                Ok((primary_name, primary_bytes))
+                Ok((primary_name, primary_bytes, mem))
             } else {
-                let mut zip = ZipWriter::new();
-                zip.add_bytes(&primary_name, &primary_bytes)?;
-                for (p, b) in &file_blobs {
-                    zip.add_bytes(p, b)?;
+                let mut zip = BudgetedZipWriter::new(&mut mem, MAX_EXPORT_ARCHIVE_BYTES);
+                let plen = primary_bytes.len();
+                let pres = zip.add_bytes(&primary_name, &primary_bytes);
+                drop(primary_bytes);
+                zip.mem_mut().release(plen);
+                pres?;
+                for (p, b) in file_blobs {
+                    let blen = b.len();
+                    let r = zip.add_bytes(&p, &b);
+                    drop(b);
+                    zip.mem_mut().release(blen);
+                    r?;
                 }
-                Ok((format!("{cslug}-{date_tag}.zip"), zip.finish()?))
+                let out = zip.finish()?;
+                Ok((format!("{cslug}-{date_tag}.zip"), out, mem))
             }
         })
         .await??;
@@ -2965,8 +4457,11 @@ async fn run_channel_export_job(state: AppState, job_id: Uuid) -> Result<()> {
         &final_bytes,
         (msg_count, 1, file_count, 0),
         &[],
+        &[],
     )
     .await?;
+    drop(final_bytes);
+    drop(mem_guard);
     Ok(())
 }
 
@@ -2976,13 +4471,6 @@ async fn run_personal_export_job(
     include_messages: bool,
     include_profile: bool,
 ) -> Result<()> {
-    if !update_job_progress(&state.db, job_id, 20, "collecting_personal_data").await? {
-        return Ok(());
-    }
-    let job = get_export_job(&state.db, job_id)
-        .await
-        .map_err(|e| anyhow::anyhow!(e.to_string()))?
-        .context("personal export job disappeared")?;
     let Some(_export_permit) = acquire_export_permit(&state, job_id, None).await? else {
         return Ok(());
     };
@@ -2991,6 +4479,13 @@ async fn run_personal_export_job(
         MAX_EXPORT_ARCHIVE_BYTES,
         "personal export message payload exceeded 512 MB ceiling",
     )?;
+    if !update_job_progress(&state.db, job_id, 20, "collecting_personal_data").await? {
+        return Ok(());
+    }
+    let job = get_export_job(&state.db, job_id)
+        .await
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?
+        .context("personal export job disappeared")?;
     let uid = job.requested_by;
 
     // Collect profile, active-membership channels, messages, and file metadata in ONE
@@ -3026,12 +4521,8 @@ async fn run_personal_export_job(
             None
         };
 
-        let mut ch_data = Vec::new();
-        if include_messages {
-            if !update_job_progress(&state.db, job_id, 55, "exporting_messages").await? {
-                return Ok(());
-            }
-            let chs = sqlx::query(
+        let chs = if include_messages {
+            sqlx::query(
                 "SELECT c.id, c.workspace_id, c.name, c.topic, cm.cleared_before_seq, w.slug AS ws_slug, w.name AS ws_name
                  FROM channels c
                  JOIN channel_members cm ON cm.channel_id = c.id
@@ -3042,29 +4533,15 @@ async fn run_personal_export_job(
             )
             .bind(uid)
             .fetch_all(&mut *rtx)
-            .await?;
-            for ch in chs {
-                if is_job_canceled(&state.db, job_id).await? {
-                    return Ok(());
-                }
-                let cid: Uuid = ch.get("id");
-                let cws_id: Uuid = ch.get("workspace_id");
-                let cname: String = ch.get("name");
-                let ctopic: String = ch.get("topic");
-                let cleared_before_seq: i64 = ch.get("cleared_before_seq");
-                let ws_slug_raw: String = ch.get("ws_slug");
-                let ws_name_raw: String = ch.get("ws_name");
-                let ms =
-                    load_channel_messages(&mut rtx, cid, None, false, cleared_before_seq, &mut mem)
-                        .await?;
-                ch_data.push((cid, cws_id, cname, ctopic, ws_slug_raw, ws_name_raw, ms));
-            }
-        }
+            .await?
+        } else {
+            Vec::new()
+        };
 
         let mut pending_files = Vec::new();
         if job.include_attachments {
             let frows = sqlx::query(
-                "SELECT f.id, f.object_key, f.name, f.size, f.storage_backend, f.storage_endpoint, f.storage_bucket
+                "SELECT f.id, f.workspace_id, f.object_key, f.name, f.size, f.storage_backend, f.storage_endpoint, f.storage_bucket
                  FROM files f
                  JOIN memberships m ON m.workspace_id = f.workspace_id AND m.user_id = f.uploader_id
                  JOIN workspaces w ON w.id = f.workspace_id
@@ -3120,6 +4597,7 @@ async fn run_personal_export_job(
             for r in frows {
                 pending_files.push((
                     r.get::<Uuid, _>("id"),
+                    r.get::<Uuid, _>("workspace_id"),
                     r.get::<String, _>("object_key"),
                     r.get::<String, _>("name"),
                     r.get::<i64, _>("size"),
@@ -3129,9 +4607,83 @@ async fn run_personal_export_job(
                 ));
             }
         }
+
+        // X-67fb52a4c1: Union any newly discovered candidate workspaces into
+        // `data_export_jobs.source_workspace_ids` via `&state.db` BEFORE paginating messages
+        // so concurrent workspace offboarding transactions immediately see and cancel this job.
+        let mut discovered_ws_ids: Vec<Uuid> = chs
+            .iter()
+            .map(|ch| ch.get::<Uuid, _>("workspace_id"))
+            .chain(pending_files.iter().map(|f| f.1))
+            .collect();
+        discovered_ws_ids.sort();
+        discovered_ws_ids.dedup();
+        if !discovered_ws_ids.is_empty() {
+            sqlx::query(
+                "UPDATE data_export_jobs
+                 SET source_workspace_ids = ARRAY(
+                     SELECT DISTINCT ws_id
+                     FROM unnest(COALESCE(source_workspace_ids, '{}'::uuid[]) || $2::uuid[]) AS ws_id
+                     ORDER BY ws_id
+                 )
+                 WHERE id = $1 AND status IN ('queued', 'running')",
+            )
+            .bind(job_id)
+            .bind(&discovered_ws_ids)
+            .execute(&state.db)
+            .await?;
+            if is_job_canceled(&state.db, job_id).await? {
+                return Ok(());
+            }
+            if !all_personal_workspaces_still_active(&state.db, job_id, &discovered_ws_ids).await? {
+                let _ = sqlx::query(
+                    "UPDATE data_export_jobs
+                     SET status = 'canceled', progress_detail = 'membership_revoked', completed_at = COALESCE(completed_at, now())
+                     WHERE id = $1 AND status IN ('queued', 'running')",
+                )
+                .bind(job_id)
+                .execute(&state.db)
+                .await;
+                return Ok(());
+            }
+        }
+
+        let mut ch_data = Vec::new();
+        if include_messages {
+            if !update_job_progress(&state.db, job_id, 55, "exporting_messages").await? {
+                return Ok(());
+            }
+            for ch in chs {
+                if is_job_canceled(&state.db, job_id).await? {
+                    return Ok(());
+                }
+                let cid: Uuid = ch.get("id");
+                let cws_id: Uuid = ch.get("workspace_id");
+                let cname: String = ch.get("name");
+                let ctopic: String = ch.get("topic");
+                let cleared_before_seq: i64 = ch.get("cleared_before_seq");
+                let ws_slug_raw: String = ch.get("ws_slug");
+                let ws_name_raw: String = ch.get("ws_name");
+                let (ms, ms_reserved) =
+                    load_channel_messages(&mut rtx, cid, None, false, cleared_before_seq, &mut mem)
+                        .await?;
+                ch_data.push((
+                    cid,
+                    cws_id,
+                    cname,
+                    ctopic,
+                    ws_slug_raw,
+                    ws_name_raw,
+                    ms,
+                    ms_reserved,
+                ));
+            }
+        }
         rtx.commit().await?;
         (profile_opt, ch_data, pending_files)
     };
+
+    let mut source_ws_set: HashSet<Uuid> = ch_data.iter().map(|x| x.1).collect();
 
     let mut file_blobs: Vec<(String, Vec<u8>)> = Vec::new();
     if !pending_files.is_empty() {
@@ -3139,42 +4691,60 @@ async fn run_personal_export_job(
             return Ok(());
         }
         let mut total = 0usize;
-        for (fid, okey, fname, fsize, sb, se, sbu) in pending_files {
+        const MAX_PERSONAL_ATTACH_BYTES: usize = 64 * 1024 * 1024;
+        const MAX_PERSONAL_SINGLE_FILE: usize = 25 * 1024 * 1024;
+        for (fid, fws_id, okey, fname, fsize, sb, se, sbu) in pending_files {
             if is_job_canceled(&state.db, job_id).await? {
                 return Ok(());
             }
-            if fsize > 25 * 1024 * 1024 || total + (fsize.max(0) as usize) > 64 * 1024 * 1024 {
+            let per_file_cap =
+                MAX_PERSONAL_SINGLE_FILE.min(MAX_PERSONAL_ATTACH_BYTES.saturating_sub(total));
+            if fsize < 0 || (fsize as usize) > per_file_cap {
                 continue;
             }
-            if let Some(blob) = read_file_blob(&state, &okey, sb, se, sbu).await {
-                if mem.reserve(blob.len()).is_err() {
-                    continue;
-                }
+            if let Some(blob) =
+                read_file_blob_budgeted(&state, &okey, sb, se, sbu, fsize, per_file_cap, &mut mem)
+                    .await
+            {
                 let safe_f = safe_attachment_filename(fid, &fname);
-                total += blob.len();
+                total = total.saturating_add(blob.len());
+                source_ws_set.insert(fws_id);
                 file_blobs.push((format!("attachments/{safe_f}"), blob));
             }
         }
     }
 
+    let mut source_workspace_ids: Vec<Uuid> = source_ws_set.into_iter().collect();
+    source_workspace_ids.sort();
+
     let total_chs = ch_data.len();
-    let total_msgs: usize = ch_data.iter().map(|(_, _, _, _, _, _, ms)| ms.len()).sum();
+    let total_msgs: usize = ch_data.iter().map(|x| x.6.len()).sum();
     let total_files = file_blobs.len();
     let format_c = job.format.clone();
 
     if !update_job_progress(&state.db, job_id, 90, "finalizing_archive").await? {
         return Ok(());
     }
-    let (file_name, final_bytes) =
-        tokio::task::spawn_blocking(move || -> Result<(String, Vec<u8>)> {
-            let mut zip = ZipWriter::new();
+    let (file_name, final_bytes, mem_guard) =
+        tokio::task::spawn_blocking(move || -> Result<(String, Vec<u8>, ExportMemTracker)> {
+            let mut zip = BudgetedZipWriter::new(&mut mem, MAX_EXPORT_ARCHIVE_BYTES);
             if let Some(profile) = profile_opt {
-                zip.add_bytes("profile.json", &serde_json::to_vec_pretty(&profile)?)?;
+                let pbytes: Vec<u8> = {
+                    let mut w =
+                        BudgetedVecWriter::new(zip.mem_mut(), EXPORT_MAX_SINGLE_ENTRY_BYTES);
+                    serde_json::to_writer_pretty(&mut w, &profile)?;
+                    w.into_inner()
+                };
+                let plen = pbytes.len();
+                let pres = zip.add_bytes("profile.json", &pbytes);
+                drop(pbytes);
+                zip.mem_mut().release(plen);
+                pres?;
             }
             if include_messages {
                 let mut idx = Vec::new();
                 let mut ch_meta = Vec::with_capacity(ch_data.len());
-                for (cid, cws_id, cname, ctopic, ws_slug_raw, ws_name_raw, ms) in &ch_data {
+                for (cid, cws_id, cname, ctopic, ws_slug_raw, ws_name_raw, ms, _) in &ch_data {
                     let ws_seg = format!(
                         "{}-{}",
                         safe_slug(ws_slug_raw, "ws"),
@@ -3187,17 +4757,33 @@ async fn run_personal_export_job(
                     );
                     let display_title = format!("{ws_name_raw} / #{cname}");
                     if format_c == "markdown" {
-                        let md = render_channel_markdown(&display_title, ctopic, ms);
-                        zip.add_bytes(&format!("channels/{ws_seg}/{ch_seg}.md"), md.as_bytes())?;
+                        let md = render_channel_markdown_budgeted(
+                            &display_title,
+                            ctopic,
+                            ms,
+                            EXPORT_MAX_SINGLE_ENTRY_BYTES,
+                            zip.mem_mut(),
+                        )?;
+                        let md_len = md.len();
+                        let res = zip.add_bytes(&format!("channels/{ws_seg}/{ch_seg}.md"), &md);
+                        drop(md);
+                        zip.mem_mut().release(md_len);
+                        res?;
                     } else if format_c == "zip_html_jsonl" {
                         let rel = format!("channels/{ws_seg}/{ch_seg}.html");
-                        let html = render_channel_html(
+                        let html = render_channel_html_budgeted(
                             &display_title,
                             ctopic,
                             ms,
                             Some("../../index.html"),
-                        );
-                        zip.add_bytes(&rel, html.as_bytes())?;
+                            EXPORT_MAX_SINGLE_ENTRY_BYTES,
+                            zip.mem_mut(),
+                        )?;
+                        let hlen = html.len();
+                        let res = zip.add_bytes(&rel, &html);
+                        drop(html);
+                        zip.mem_mut().release(hlen);
+                        res?;
                         idx.push((display_title, rel, ms.len()));
                     }
                     ch_meta.push(json!({
@@ -3212,29 +4798,42 @@ async fn run_personal_export_job(
                 }
                 if format_c == "zip_html_jsonl" {
                     let html = render_workspace_index_html("My OarChat Data", &idx);
-                    zip.add_bytes("index.html", html.as_bytes())?;
+                    let hlen = html.len();
+                    zip.mem_mut().reserve(hlen)?;
+                    let res = zip.add_bytes("index.html", html.as_bytes());
+                    drop(html);
+                    zip.mem_mut().release(hlen);
+                    res?;
                 }
                 // Always include `channels.jsonl` so `json` personal exports resolve channel names (#21).
-                for (p, b) in
-                    serialize_sharded_jsonl("channels", ch_meta.iter(), EXPORT_JSONL_SHARD_BYTES)?
-                {
-                    zip.add_bytes(&p, &b)?;
-                }
-                let all_msgs_iter = ch_data.iter().flat_map(|(_, _, _, _, _, _, ms)| ms.iter());
-                for (p, b) in
-                    serialize_sharded_jsonl("messages", all_msgs_iter, EXPORT_JSONL_SHARD_BYTES)?
-                {
-                    zip.add_bytes(&p, &b)?;
-                }
+                write_sharded_jsonl_to_sink(
+                    &mut zip,
+                    "channels",
+                    ch_meta.iter(),
+                    EXPORT_JSONL_SHARD_BYTES,
+                    None,
+                )?;
+                write_sharded_jsonl_to_sink(
+                    &mut zip,
+                    "messages",
+                    ch_data.iter().flat_map(|x| x.6.iter()),
+                    EXPORT_JSONL_SHARD_BYTES,
+                    None,
+                )?;
+                let ch_total_reserved: usize = ch_data.iter().map(|x| x.7).sum();
+                drop(ch_data);
+                zip.mem_mut().release(ch_total_reserved);
             }
-            for (path, blob) in &file_blobs {
-                zip.add_bytes(path, blob)?;
+            for (path, blob) in file_blobs {
+                let blen = blob.len();
+                let r = zip.add_bytes(&path, &blob);
+                drop(blob);
+                zip.mem_mut().release(blen);
+                r?;
             }
             let date_tag = Utc::now().format("%Y%m%d").to_string();
-            Ok((
-                format!("oarchat-personal-data-{date_tag}.zip"),
-                zip.finish()?,
-            ))
+            let out = zip.finish()?;
+            Ok((format!("oarchat-personal-data-{date_tag}.zip"), out, mem))
         })
         .await??;
 
@@ -3250,11 +4849,15 @@ async fn run_personal_export_job(
         &final_bytes,
         (total_msgs as i64, total_chs as i64, total_files as i64, 0),
         &[],
+        &source_workspace_ids,
     )
     .await?;
+    drop(final_bytes);
+    drop(mem_guard);
     Ok(())
 }
 
+#[allow(dead_code)]
 fn to_jsonl<T: Serialize>(items: &[T]) -> Result<String> {
     let mut out = String::new();
     for it in items {
@@ -3267,6 +4870,7 @@ fn to_jsonl<T: Serialize>(items: &[T]) -> Result<String> {
 /// Serialize a stream of records into sharded JSONL entries capped at `max_shard_bytes`
 /// (`{stem}.jsonl`, then `{stem}-0002.jsonl`, `{stem}-0003.jsonl`, ...).
 /// Single-shard outputs preserve the exact `{stem}.jsonl` path for legacy compatibility.
+#[allow(dead_code)]
 pub(crate) fn serialize_sharded_jsonl<T: Serialize>(
     stem: &str,
     items: impl IntoIterator<Item = T>,
@@ -3314,7 +4918,7 @@ async fn authorize_export_access(
     actor_id: Uuid,
 ) -> ApiResult<(ExportJobDto, Option<String>, FileStorageLocation, Vec<Uuid>)> {
     let row = sqlx::query(
-        "SELECT j.id, j.workspace_id, j.channel_id, j.channel_name, j.requested_by, COALESCE(u.display_name, 'Member') AS requester_name, j.scope, j.format, j.status, j.progress_pct, j.progress_detail, j.encrypted, j.include_attachments, j.range_days, j.max_file_bytes, j.file_name, j.size_bytes, j.sha256, j.message_count, j.channel_count, j.file_count, j.consented_dm_users, j.consented_dm_user_ids, j.error_message, j.expires_at, j.created_at, j.completed_at, j.object_key, j.storage_backend, j.storage_endpoint, j.storage_bucket FROM data_export_jobs j LEFT JOIN users u ON u.id = j.requested_by WHERE j.id = $1",
+        "SELECT j.id, j.workspace_id, j.channel_id, j.channel_name, j.requested_by, COALESCE(u.display_name, 'Member') AS requester_name, j.scope, j.format, j.status, j.progress_pct, j.progress_detail, j.encrypted, j.include_attachments, j.range_days, j.max_file_bytes, j.file_name, j.size_bytes, j.sha256, j.message_count, j.channel_count, j.file_count, j.consented_dm_users, j.consented_dm_user_ids, j.source_workspace_ids, j.error_message, j.expires_at, j.created_at, j.completed_at, j.object_key, j.storage_backend, j.storage_endpoint, j.storage_bucket FROM data_export_jobs j LEFT JOIN users u ON u.id = j.requested_by WHERE j.id = $1",
     )
     .bind(job_id)
     .fetch_optional(pool)
@@ -3322,8 +4926,40 @@ async fn authorize_export_access(
     .ok_or(ApiError::NotFound)?;
 
     let job = row_to_export_job(&row);
+    let source_workspace_ids: Vec<Uuid> = row.get("source_workspace_ids");
     let allowed = match job.scope.as_str() {
-        "personal" => job.requested_by == actor_id,
+        // X-67fb52a4c1: personal exports must verify active membership in EVERY source workspace
+        // whose channel messages or files were included, and fail closed if untracked.
+        "personal" => {
+            if job.requested_by != actor_id
+                || ((job.message_count > 0 || job.file_count > 0 || job.channel_count > 0)
+                    && source_workspace_ids.is_empty())
+            {
+                false
+            } else if source_workspace_ids.is_empty() {
+                true
+            } else {
+                let mut uniq_ws = source_workspace_ids.clone();
+                uniq_ws.sort();
+                uniq_ws.dedup();
+                let active_ws_count: i64 = sqlx::query_scalar(
+                    "SELECT count(DISTINCT m.workspace_id)::bigint
+                     FROM memberships m
+                     JOIN workspaces w ON w.id = m.workspace_id
+                     JOIN users u ON u.id = m.user_id
+                     WHERE m.user_id = $1
+                       AND m.workspace_id = ANY($2)
+                       AND m.deactivated_at IS NULL
+                       AND w.suspended_at IS NULL
+                       AND u.deactivated_at IS NULL",
+                )
+                .bind(actor_id)
+                .bind(&uniq_ws)
+                .fetch_one(pool)
+                .await?;
+                active_ws_count == uniq_ws.len() as i64
+            }
+        }
         // Re-verify active channel & workspace membership on download/inspect (#06)!
         "channel" => {
             job.requested_by == actor_id
@@ -3401,20 +5037,54 @@ async fn ensure_migration_dm_consent_still_valid(
     job: &ExportJobDto,
     consented_dm_user_ids: &[Uuid],
 ) -> ApiResult<()> {
-    if job.scope != "workspace_migration" || consented_dm_user_ids.is_empty() {
+    if job.scope != "workspace_migration" {
         return Ok(());
     }
-    let still_ok = all_dm_users_still_consented(&state.db, consented_dm_user_ids)
-        .await
-        .map_err(ApiError::Internal)?;
+    // F-9513283eac: fail closed on legacy or untracked migration exports claiming consented DMs
+    // without a persisted `consented_dm_user_ids` roster.
+    if consented_dm_user_ids.is_empty() {
+        if job.consented_dm_users > 0 {
+            if let Some(row) = sqlx::query(
+                "UPDATE data_export_jobs
+                 SET status = 'canceled', progress_detail = 'consent_tracking_required', completed_at = COALESCE(completed_at, now())
+                 WHERE id = $1 AND status IN ('queued', 'running', 'ready')
+                 RETURNING object_key, storage_backend, storage_endpoint, storage_bucket",
+            )
+            .bind(job.id)
+            .fetch_optional(&state.db)
+            .await?
+                && let Some(key) = row.get::<Option<String>, _>("object_key")
+            {
+                let loc = FileStorageLocation {
+                    backend: row.get("storage_backend"),
+                    endpoint: row.get("storage_endpoint"),
+                    bucket: row.get("storage_bucket"),
+                };
+                delete_export_object_and_clear_key(state, job.id, &key, &loc).await;
+            }
+            return Err(ApiError::conflict(
+                "export_consent_revoked",
+                "该迁移归档缺少私密频道授权追踪记录，已失效并销毁，请重新发起导出",
+            ));
+        }
+        return Ok(());
+    }
+    let (still_ok, revoker) =
+        check_dm_users_consent_status(&state.db, job.id, consented_dm_user_ids)
+            .await
+            .map_err(ApiError::Internal)?;
     if !still_ok {
         if let Some(row) = sqlx::query(
             "UPDATE data_export_jobs
-             SET status = 'canceled', progress_detail = 'consent_revoked', completed_at = COALESCE(completed_at, now())
+             SET status = 'canceled',
+                 progress_detail = 'consent_revoked',
+                 consent_revoked_by = COALESCE(consent_revoked_by, $2),
+                 completed_at = COALESCE(completed_at, now())
              WHERE id = $1 AND status IN ('queued', 'running', 'ready')
              RETURNING object_key, storage_backend, storage_endpoint, storage_bucket",
         )
         .bind(job.id)
+        .bind(revoker)
         .fetch_optional(&state.db)
         .await?
             && let Some(key) = row.get::<Option<String>, _>("object_key")
@@ -3442,7 +5112,10 @@ pub async fn invalidate_migration_exports_for_revoked_consent(
 ) -> Result<usize> {
     let rows = sqlx::query(
         "UPDATE data_export_jobs j
-         SET status = 'canceled', progress_detail = 'consent_revoked', completed_at = COALESCE(completed_at, now())
+         SET status = 'canceled',
+             progress_detail = 'consent_revoked',
+             consent_revoked_by = COALESCE(j.consent_revoked_by, $1),
+             completed_at = COALESCE(j.completed_at, now())
          WHERE j.scope = 'workspace_migration'
            AND j.status IN ('queued', 'running', 'ready')
            AND (
@@ -4987,5 +6660,279 @@ mod tests {
 
         assert_eq!(csv_escape_cell("=CMD|' /C calc'!A0"), "'=CMD|' /C calc'!A0");
         assert_eq!(csv_escape_cell("a,b\"c"), "\"a,b\"\"c\"");
+        // BOM, zero-width, bidi, and embedded delimiter-separated formula fragments must be neutralized.
+        assert_eq!(csv_escape_cell("\u{FEFF}=1+1"), "'\u{FEFF}=1+1");
+        assert_eq!(csv_escape_cell("\u{200B}+SUM(A1)"), "'\u{200B}+SUM(A1)");
+        assert_eq!(csv_escape_cell("\u{202E}@SUM(A1)"), "'\u{202E}@SUM(A1)");
+        assert_eq!(csv_escape_cell("ok;=1+1"), "\"ok;'=1+1\"");
+        assert_eq!(csv_escape_cell("ok\t+1"), "\"ok\t'+1\"");
+        assert_eq!(csv_escape_cell("ok\n-2+3"), "\"ok\n'-2+3\"");
+        assert_eq!(csv_escape_cell("plain;text"), "\"plain;text\"");
+    }
+
+    #[test]
+    fn budgeted_zip_writer_does_not_double_charge_incompressible_entries() {
+        // Generate deterministic pseudo-random incompressible 256 KiB payload via SHA-256 chain.
+        let make_incompressible = |seed: u8, len: usize| -> Vec<u8> {
+            let mut out = Vec::with_capacity(len);
+            let mut block = [seed; 32];
+            while out.len() < len {
+                block = Sha256::digest(block).into();
+                let take = (len - out.len()).min(32);
+                out.extend_from_slice(&block[..take]);
+            }
+            out
+        };
+
+        // 1. Single 256 KiB incompressible entry inside a 340 KiB budget:
+        //    Double-charging deflated (256+ KiB) alongside stored record (256+ KiB) would need >512 KiB
+        //    and fail; dropping & releasing the discarded deflate buffer first keeps peak <= ~260 KiB.
+        let payload = make_incompressible(0xA5, 256 * 1024);
+        let budget = std::sync::Arc::new(crate::state::SpoolBudget::new(340 * 1024));
+        let mut mem = ExportMemTracker::new(&budget, 1024 * 1024, "test ceiling").unwrap();
+        let mut zip = BudgetedZipWriter::new(&mut mem, 1024 * 1024);
+        zip.add_bytes("attachments/photo.bin", &payload)
+            .expect("single incompressible entry must not double-charge budget");
+        let raw_zip = zip.finish().expect("finish zip");
+        let parsed = crate::imports::parsers::read_zip_safe(&raw_zip).expect("parse zip");
+        assert_eq!(parsed["attachments/photo.bin"].as_ref(), payload.as_slice());
+        drop(mem);
+        assert_eq!(budget.used_bytes(), 0);
+
+        // 2. Two 160 KiB incompressible entries (320 KiB total) inside a 400 KiB budget:
+        //    Without early release, adding entry #2 would require 160 + 160 + 160 = 480 KiB > 400 KiB.
+        let p1 = make_incompressible(0x11, 160 * 1024);
+        let p2 = make_incompressible(0x22, 160 * 1024);
+        let budget2 = std::sync::Arc::new(crate::state::SpoolBudget::new(400 * 1024));
+        let mut mem2 = ExportMemTracker::new(&budget2, 1024 * 1024, "test ceiling").unwrap();
+        let mut zip2 = BudgetedZipWriter::new(&mut mem2, 1024 * 1024);
+        zip2.add_bytes("attachments/a.bin", &p1).expect("entry 1");
+        zip2.add_bytes("attachments/b.bin", &p2).expect("entry 2");
+        let raw_zip2 = zip2.finish().expect("finish zip 2");
+        let parsed2 = crate::imports::parsers::read_zip_safe(&raw_zip2).expect("parse zip 2");
+        assert_eq!(parsed2["attachments/a.bin"].as_ref(), p1.as_slice());
+        assert_eq!(parsed2["attachments/b.bin"].as_ref(), p2.as_slice());
+        drop(mem2);
+        assert_eq!(budget2.used_bytes(), 0);
+
+        // 3. Round 3 #4: Barely-compressible entries (`deflated_len < raw_len` by ~1 KiB) MUST NOT
+        //    double-charge `deflated` + `self.buf`: streaming DEFLATE directly into `self.buf` keeps
+        //    two 160 KiB barely-compressible entries (320 KiB total) well within a 340 KiB budget
+        //    (double-charging entry #2 would require 160 + 160 + 160 = 480 KiB > 340 KiB).
+        let make_barely_compressible = |seed: u8, total_len: usize| -> Vec<u8> {
+            let mut v = make_incompressible(seed, total_len - 2048);
+            v.extend(std::iter::repeat_n(0u8, 2048));
+            v
+        };
+        let bc1 = make_barely_compressible(0x55, 160 * 1024);
+        let bc2 = make_barely_compressible(0x66, 160 * 1024);
+        let budget3 = std::sync::Arc::new(crate::state::SpoolBudget::new(340 * 1024));
+        let mut mem3 = ExportMemTracker::new(&budget3, 1024 * 1024, "test tight ceiling").unwrap();
+        let mut zip3 = BudgetedZipWriter::new(&mut mem3, 1024 * 1024);
+        zip3.add_bytes("attachments/empty.txt", b"")
+            .expect("empty stored entry");
+        zip3.add_bytes("attachments/bc1.bin", &bc1)
+            .expect("barely-compressible entry 1 must stream without double-charging");
+        zip3.add_bytes("attachments/bc2.bin", &bc2)
+            .expect("barely-compressible entry 2 must stream without double-charging");
+        assert_eq!(zip3.entries[0].method, 0);
+        assert_eq!(zip3.entries[1].method, 8);
+        assert_eq!(zip3.entries[2].method, 8);
+        let raw_zip3 = zip3.finish().expect("finish zip 3");
+        let parsed3 = crate::imports::parsers::read_zip_safe(&raw_zip3).expect("parse zip 3");
+        assert_eq!(parsed3["attachments/empty.txt"].as_ref(), b"");
+        assert_eq!(parsed3["attachments/bc1.bin"].as_ref(), bc1.as_slice());
+        assert_eq!(parsed3["attachments/bc2.bin"].as_ref(), bc2.as_slice());
+        drop(mem3);
+        assert_eq!(budget3.used_bytes(), 0);
+
+        // 4. Hard budget exhaustion mid-deflate cleanly rolls back `self.buf` and releases budget.
+        let budget4 = std::sync::Arc::new(crate::state::SpoolBudget::new(64 * 1024));
+        let mut mem4 = ExportMemTracker::new(&budget4, 1024 * 1024, "test tiny ceiling").unwrap();
+        {
+            let mut zip4 = BudgetedZipWriter::new(&mut mem4, 1024 * 1024);
+            assert!(zip4.add_bytes("attachments/too_big.bin", &bc1).is_err());
+            assert!(zip4.buf.is_empty());
+            assert_eq!(zip4.buf_reserved, 0);
+        }
+        drop(mem4);
+        assert_eq!(budget4.used_bytes(), 0);
+    }
+
+    #[test]
+    fn slack_export_zip_releases_file_blobs_immediately_after_last_channel_reference() {
+        let make_incompressible = |seed: u8, len: usize| -> Vec<u8> {
+            let mut out = Vec::with_capacity(len);
+            let mut block = [seed; 32];
+            while out.len() < len {
+                block = Sha256::digest(block).into();
+                let take = (len - out.len()).min(32);
+                out.extend_from_slice(&block[..take]);
+            }
+            out
+        };
+
+        let ws_id = Uuid::new_v4();
+        let uid = Uuid::new_v4();
+        let ch1_id = Uuid::new_v4();
+        let ch2_id = Uuid::new_v4();
+        let f1_id = Uuid::new_v4();
+        let f2_id = Uuid::new_v4();
+        let f_shared_id = Uuid::new_v4();
+        let now = Utc::now();
+
+        let users = vec![ExportedUser {
+            id: uid,
+            display_name: "Alice".into(),
+            email: "alice@example.test".into(),
+            role: "owner".into(),
+            title: None,
+            deactivated: false,
+            created_at: now,
+            is_member: true,
+            deactivated_at: None,
+        }];
+        let blob_sz = 200 * 1024;
+        let p1 = make_incompressible(0x31, blob_sz);
+        let p2 = make_incompressible(0x32, blob_sz);
+        let p_shared = make_incompressible(0x33, 16 * 1024);
+        let p_unused = make_incompressible(0x34, 150 * 1024);
+
+        let ap1 = format!("attachments/{f1_id}-a.bin");
+        let ap2 = format!("attachments/{f2_id}-b.bin");
+        let ap_shared = format!("attachments/{f_shared_id}-shared.bin");
+        let ap_unused = "attachments/unused.bin".to_string();
+
+        let exported_files = vec![
+            ExportedFile {
+                id: f1_id,
+                name: "a.bin".into(),
+                mime: "application/octet-stream".into(),
+                size: blob_sz as i64,
+                checksum: String::new(),
+                uploader_id: uid,
+                created_at: now,
+                archived_path: Some(ap1.clone()),
+            },
+            ExportedFile {
+                id: f2_id,
+                name: "b.bin".into(),
+                mime: "application/octet-stream".into(),
+                size: blob_sz as i64,
+                checksum: String::new(),
+                uploader_id: uid,
+                created_at: now,
+                archived_path: Some(ap2.clone()),
+            },
+            ExportedFile {
+                id: f_shared_id,
+                name: "shared.bin".into(),
+                mime: "application/octet-stream".into(),
+                size: p_shared.len() as i64,
+                checksum: String::new(),
+                uploader_id: uid,
+                created_at: now,
+                archived_path: Some(ap_shared.clone()),
+            },
+        ];
+
+        let mk_ch = |id: Uuid, name: &str| ExportedChannel {
+            id,
+            name: name.into(),
+            kind: "public".into(),
+            topic: String::new(),
+            created_by: uid,
+            created_at: now,
+            dm_key: None,
+            member_ids: vec![uid],
+        };
+        let mk_msg = |ch_id: Uuid, fids: &[Uuid]| ExportedMessage {
+            id: Uuid::new_v4(),
+            channel_id: ch_id,
+            parent_id: None,
+            sender_id: uid,
+            sender_name: "Alice".into(),
+            seq: 1,
+            body: json!({
+                "text": "att",
+                "attachments": fids.iter().map(|id| json!({ "file_id": id.to_string() })).collect::<Vec<_>>()
+            }),
+            created_at: now,
+            edited_at: None,
+        };
+
+        // Budget = 720 KiB:
+        // Initial pre-loaded blobs = 200 + 200 + 16 + 150 (unused) = 566 KiB.
+        // Without dropping unused (150 KiB) before zipping and dropping blob #1 (200 KiB) before
+        // blob #2, zipping blob #2 would peak at 566 + 200 (zip) + 200 (deflate) = 966 KiB > 720 KiB.
+        // With ref-counted early release, unused drops first (-150 KiB -> 416 KiB), blob #1 drops
+        // after ch1 (-200 KiB), keeping peak around ~640 KiB <= 720 KiB.
+        let budget = std::sync::Arc::new(crate::state::SpoolBudget::new(720 * 1024));
+        let mut mem = ExportMemTracker::new(&budget, 720 * 1024, "test slack ceiling").unwrap();
+        let mut file_blobs: HashMap<String, (Vec<u8>, usize)> = HashMap::new();
+        for (ap, data) in [
+            (ap1.clone(), p1.clone()),
+            (ap2.clone(), p2.clone()),
+            (ap_shared.clone(), p_shared.clone()),
+            (ap_unused.clone(), p_unused),
+        ] {
+            let len = data.len();
+            mem.reserve(len).unwrap();
+            file_blobs.insert(ap, (data, len));
+        }
+
+        let msgs_by_channel = vec![
+            (
+                mk_ch(ch1_id, "general"),
+                vec![mk_msg(ch1_id, &[f1_id, f_shared_id])],
+                0,
+            ),
+            (
+                mk_ch(ch2_id, "random"),
+                vec![mk_msg(ch2_id, &[f2_id, f_shared_id])],
+                0,
+            ),
+        ];
+
+        let raw_zip = build_slack_export_zip_budgeted(
+            ws_id,
+            &users,
+            msgs_by_channel,
+            &[],
+            &[],
+            &exported_files,
+            file_blobs,
+            true,
+            &mut mem,
+        )
+        .expect("slack_zip must succeed via ref-counted blob release");
+
+        let parsed = crate::imports::parsers::read_zip_safe(&raw_zip).expect("valid slack zip");
+        let f1_entry = format!(
+            "general/attachments/{}-{}",
+            slack_prefixed_id('F', f1_id),
+            safe_attachment_filename(f1_id, "a.bin")
+        );
+        let f2_entry = format!(
+            "random/attachments/{}-{}",
+            slack_prefixed_id('F', f2_id),
+            safe_attachment_filename(f2_id, "b.bin")
+        );
+        let sh1_entry = format!(
+            "general/attachments/{}-{}",
+            slack_prefixed_id('F', f_shared_id),
+            safe_attachment_filename(f_shared_id, "shared.bin")
+        );
+        let sh2_entry = format!(
+            "random/attachments/{}-{}",
+            slack_prefixed_id('F', f_shared_id),
+            safe_attachment_filename(f_shared_id, "shared.bin")
+        );
+        assert_eq!(parsed[&f1_entry].as_ref(), p1.as_slice());
+        assert_eq!(parsed[&f2_entry].as_ref(), p2.as_slice());
+        assert_eq!(parsed[&sh1_entry].as_ref(), p_shared.as_slice());
+        assert_eq!(parsed[&sh2_entry].as_ref(), p_shared.as_slice());
+        drop(mem);
+        assert_eq!(budget.used_bytes(), 0);
     }
 }

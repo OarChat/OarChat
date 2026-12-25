@@ -84,11 +84,35 @@ pub fn is_loopback_ip(ip: IpAddr) -> bool {
     canonicalize_ip(ip).is_loopback()
 }
 
+/// Returns `true` iff `ip` is a known cloud instance metadata IP address that must NEVER
+/// be contacted, even when private-LAN or loopback opt-in is enabled.
+pub fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
+    match canonicalize_ip(ip) {
+        IpAddr::V4(v4) => matches!(
+            v4.octets(),
+            [169, 254, 169, 254] // AWS / GCP / Azure / DigitalOcean / OpenStack IMDS
+                | [169, 254, 170, 2] // AWS ECS task metadata
+                | [169, 254, 169, 253] // AWS AmazonProvidedDNS / IMDS neighbor
+                | [169, 254, 169, 123] // AWS Time Sync
+                | [100, 100, 100, 200] // Alibaba Cloud metadata
+                | [192, 0, 0, 192] // Oracle Cloud legacy metadata
+        ),
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            // AWS EC2 IPv6 IMDSv2 / metadata / time / DNS ULA block (`fd00:ec2::/32`, incl. `fd00:ec2::254`)
+            s[0] == 0xfd00 && s[1] == 0x0ec2
+        }
+    }
+}
+
 /// Returns `true` iff `ip` is an RFC 1918 IPv4 private address (`10/8`, `172.16/12`, `192.168/16`)
 /// or IPv6 Unique Local Address (`fc00::/7`), explicitly EXCLUDING link-local / cloud metadata
-/// (`169.254.0.0/16`, `fe80::/10`), CGNAT (`100.64.0.0/10`), unspecified, multicast, and tunnel
-/// transition prefixes.
+/// (`169.254.0.0/16`, `fe80::/10`, `fd00:ec2::/32`), CGNAT (`100.64.0.0/10`), unspecified,
+/// multicast, and tunnel transition prefixes.
 pub fn is_private_lan_ip(ip: IpAddr) -> bool {
+    if is_cloud_metadata_ip(ip) {
+        return false;
+    }
     match canonicalize_ip(ip) {
         IpAddr::V4(v4) => v4.is_private(),
         IpAddr::V6(v6) => (v6.segments()[0] & 0xfe00) == 0xfc00,
@@ -109,9 +133,18 @@ pub fn is_cloud_metadata_hostname(host: &str) -> bool {
             | "metadata.goog"
             | "metadata"
             | "instance-data"
+            | "instance-data.ec2.internal"
             | "metadata.azure.internal"
             | "metadata.tencentyun.com"
-    )
+            | "metadata.aliyun.com"
+            | "metadata.nic.internal"
+            | "metadata.packet.net"
+            | "metadata.platformequinix.com"
+    ) || h.ends_with(".metadata.google.internal")
+        || h.ends_with(".metadata.goog")
+        || h.ends_with(".metadata.azure.internal")
+        || h.ends_with(".instance-data.ec2.internal")
+        || (h.starts_with("metadata.") && h.ends_with(".internal"))
 }
 
 pub fn is_blocked_internal_hostname(host: &str) -> bool {
@@ -125,6 +158,9 @@ pub fn is_blocked_internal_hostname(host: &str) -> bool {
 }
 
 fn ip_allowed_by_policy(ip: IpAddr, allow_loopback: bool, allow_private_lan: bool) -> bool {
+    if is_cloud_metadata_ip(ip) {
+        return false;
+    }
     is_public_ip(ip)
         || (allow_loopback && is_loopback_ip(ip))
         || (allow_private_lan && is_private_lan_ip(ip))
@@ -824,8 +860,14 @@ mod tests {
         );
         for always_blocked in [
             "http://169.254.169.254/latest/meta-data/",
+            "http://169.254.170.2/v2/credentials/",
+            "http://169.254.169.253/",
+            "http://100.100.100.200/latest/meta-data/",
+            "http://[fd00:ec2::254]/latest/meta-data/",
             "http://[fe80::1]/",
             "https://metadata.google.internal/",
+            "https://instance-data.ec2.internal/",
+            "https://metadata.azure.internal/",
             "https://metadata.tencentyun.com/",
         ] {
             let url = reqwest::Url::parse(always_blocked).unwrap();

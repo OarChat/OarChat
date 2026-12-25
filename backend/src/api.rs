@@ -270,12 +270,11 @@ pub fn router(state: AppState) -> Router {
         "/v1/workspaces/{workspace_id}/guests" => get(list_workspace_guests).post(create_workspace_guest),
         "/v1/workspaces/{workspace_id}/guests/{user_id}/channels" => patch(update_workspace_guest_channels),
         "/v1/workspaces/{workspace_id}/guests/{user_id}" => delete(revoke_workspace_guest),
-        "/v1/auth/magic-link/{token}/preview" => get(preview_guest_magic_link),
+        "/v1/auth/magic-link/preview" => post(preview_guest_magic_link),
         "/v1/auth/magic-link/redeem" => post(redeem_guest_magic_link),
         "/v1/auth/magic-link/request" => post(request_guest_magic_link),
         "/magic-link" => get(magic_link_landing_page),
         "/magic-link/" => get(magic_link_landing_page),
-        "/magic-link/{token}" => get(magic_link_token_redirect),
         "/sso" => get(sso_landing_page),
         "/sso/" => get(sso_landing_page),
         // Wave 4 (#17 Official One-Click Integrations)
@@ -395,12 +394,19 @@ fn is_allowed_cors_origin(
         return true;
     }
     let snap = state.runtime.load();
-    let configured_urls = [
-        state.app_base_url.as_str(),
-        state.public_api_base_url.as_str(),
-        snap.release.app_base_url.as_str(),
-        snap.release.public_api_base_url.as_str(),
-    ];
+    // X-63d3bfd4f0: Treat non-empty dynamic release URLs as replacing startup URLs so a
+    // retired startup origin is never left trusted for credentialed CORS after migration.
+    let effective_app = if snap.release.app_base_url.trim().is_empty() {
+        state.app_base_url.as_str()
+    } else {
+        snap.release.app_base_url.as_str()
+    };
+    let effective_api = if snap.release.public_api_base_url.trim().is_empty() {
+        state.public_api_base_url.as_str()
+    } else {
+        snap.release.public_api_base_url.as_str()
+    };
+    let configured_urls = [effective_app, effective_api];
     for candidate in configured_urls {
         if let Some((s, h, p)) = extract_url_origin_key(candidate)
             && s == scheme
@@ -477,18 +483,19 @@ fn is_allowed_web_return_origin(
         return true;
     }
     let snap = state.runtime.load();
-    let web_app_urls = [
-        state.app_base_url.as_str(),
-        snap.release.app_base_url.as_str(),
-    ];
-    for candidate in web_app_urls {
-        if let Some((s, h, p)) = extract_url_origin_key(candidate)
-            && s == scheme
-            && h == host
-            && p == port
-        {
-            return true;
-        }
+    // X-63d3bfd4f0: When a dynamic release app_base_url is configured, it supersedes the
+    // startup app_base_url so retired origins cannot receive OAuth/SSO login handoffs.
+    let effective_app = if snap.release.app_base_url.trim().is_empty() {
+        state.app_base_url.as_str()
+    } else {
+        snap.release.app_base_url.as_str()
+    };
+    if let Some((s, h, p)) = extract_url_origin_key(effective_app)
+        && s == scheme
+        && h == host
+        && p == port
+    {
+        return true;
     }
     !deployed && is_loopback_origin_host(&host)
 }
@@ -1426,7 +1433,12 @@ fn build_web_refresh_cookie(token: &str, max_age_secs: i64, is_secure: bool) -> 
 }
 
 fn should_set_secure_cookie(state: &AppState, headers: &HeaderMap) -> bool {
-    if headers
+    // X-906e4f6a1d: Always enforce the `Secure` attribute on refresh cookies in deployed
+    // environments (`production` / `staging`) with no plaintext HTTP bootstrap exception.
+    if state.is_deployed_env() {
+        return true;
+    }
+    headers
         .get(ORIGIN)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|o| o.starts_with("https://"))
@@ -1435,26 +1447,6 @@ fn should_set_secure_cookie(state: &AppState, headers: &HeaderMap) -> bool {
             .and_then(|v| v.to_str().ok())
             .and_then(|raw| raw.split(',').next())
             .is_some_and(|p| p.trim().eq_ignore_ascii_case("https"))
-    {
-        return true;
-    }
-    if state.is_deployed_env() {
-        let snap = state.runtime.load();
-        let base = if snap.release.app_base_url.trim().is_empty() {
-            state.app_base_url.as_str()
-        } else {
-            snap.release.app_base_url.as_str()
-        };
-        let is_temp_coolify_http = snap.plans.is_self_hosted_unrestricted(snap.billing.enabled)
-            && reqwest::Url::parse(base.trim()).ok().is_some_and(|u| {
-                u.scheme() == "http"
-                    && u.host_str()
-                        .map(|h| h.trim_matches(['[', ']']).to_ascii_lowercase())
-                        .is_some_and(|h| h.ends_with(".sslip.io"))
-            });
-        return !is_temp_coolify_http;
-    }
-    false
 }
 
 async fn rotate_web_cookie_session(state: &AppState, uri: &Uri, headers: &HeaderMap, rate_scope: &str, refresh_token: Option<&str>, attempt_id: Option<&str>) -> ApiResult<Response> {
@@ -1800,7 +1792,7 @@ raw_ep! { change_password(state, headers; Json(body): Json<ChangePasswordRequest
     if user_state.token_version != auth_session.token_version {
         return Err(ApiError::Unauthorized);
     }
-    if user_state.password_hash == "!oauth" {
+    if matches!(user_state.password_hash.as_str(), "!oauth" | "!recovery") {
         return Err(bad_req("password_not_set", "当前账号尚未设置本地密码，请通过「忘记密码」设置初始密码"));
     }
     if !user_state.email_verified {
@@ -2282,6 +2274,7 @@ user_ep! { presign_file(st, uid, headers; Json(body): Json<PresignFileRequest>) 
         if let Some(sup) = &df.superseded_object_key {
             let _ = storage.delete(sup).await;
             let _ = storage.delete(&files::thumbnail_object_key(sup)).await;
+            files::spawn_deleted_storage_object_flush(st.clone());
         }
         let exp_secs = (df.presign_expires_at - Utc::now()).num_seconds().clamp(60, 86_400) as u64;
         let exp_size = u64::try_from(df.size.max(0)).unwrap_or(0);
@@ -2314,6 +2307,26 @@ async fn analyze_small_raster_with_timeout(state: &AppState, source: Bytes) -> O
             files::analyze_raster_image_metadata_fast(&source)
         }).await.ok().flatten()
     }).await.ok().flatten()
+}
+
+async fn probe_raster_dimensions_from_path_with_timeout(
+    state: &AppState,
+    path: std::path::PathBuf,
+) -> Option<files::ImageMetadata> {
+    let sem = state.runtime.load().thumbnail_semaphore.clone();
+    tokio::time::timeout(Duration::from_millis(500), async move {
+        let permit = sem.acquire_owned().await.ok()?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            files::probe_raster_image_dimensions_from_path(&path)
+        })
+        .await
+        .ok()
+        .flatten()
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 async fn verify_uploaded_object_checksum(
@@ -2495,6 +2508,12 @@ user_ep! { upload_file(state, user_id, headers; Path(file_id): Path<Uuid>, reque
     let max_file_bytes = snap.storage.max_file_size_mb * 1024 * 1024;
     enforce_rate(&state, "upload", &user_id.to_string(), snap.ratelimit.upload_per_user_min, 60).await?;
     let file = files::claim_upload(&state.db, file_id, user_id).await?;
+    // X-86facafb49: `claim_upload` transactionally enqueues any superseded direct-upload object
+    // key into `deleted_storage_objects`; kick off an immediate flush BEFORE any early return
+    // (storage resolution or spool reservation failure).
+    if file.superseded_object_key.is_some() {
+        files::spawn_deleted_storage_object_flush(state.clone());
+    }
     let lease = file.upload_lease.ok_or_else(|| internal_err(anyhow::anyhow!("upload claim did not return a lease")))?;
     let storage = match state.resolve_storage_for_location(&file.storage_location).await {
         Ok(s) => s,
@@ -2604,8 +2623,7 @@ user_ep! { upload_file(state, user_id, headers; Path(file_id): Path<Uuid>, reque
         let is_raster = files::is_raster_thumbnail_mime(&file.mime) && received > 0 && received <= 64 * 1024 * 1024;
         let fast_threshold = 2 * 1024 * 1024;
         let header_dims = if is_raster && received > fast_threshold {
-            let p = spool_path.clone();
-            tokio::task::spawn_blocking(move || files::probe_raster_image_dimensions_from_path(&p)).await.ok().flatten()
+            probe_raster_dimensions_from_path_with_timeout(&state, spool_path.clone()).await
         } else {
             None
         };
@@ -3149,7 +3167,7 @@ user_ep! { unfurl_link(st, uid; Query(q): Query<LinkQuery>) -> Json<Value> {
         return Ok(Json(json!({ "preview": cached })));
     }
     enforce_rate(&st, "link_unfurl", &uid.to_string(), 120, 60).await?;
-    Ok(Json(json!({ "preview": crate::links::unfurl_url(&st.memory.link_previews, validated.as_str()).await? })))
+    Ok(Json(json!({ "preview": crate::links::unfurl_url_for_user(&st.memory.link_previews, Some(uid), validated.as_str()).await? })))
 } }
 
 user_ep! { proxy_link_image(st, uid; Query(q): Query<LinkQuery>) -> Response {
@@ -3157,14 +3175,16 @@ user_ep! { proxy_link_image(st, uid; Query(q): Query<LinkQuery>) -> Response {
     if !snap.release.flag_link_unfurl_preview {
         return Err(ApiError::NotFound);
     }
+    // X-1e1e077bf5: Apply rate limiting BEFORE the cache-hit fast path and serve cached
+    // `Arc<Bytes>` without cloning a full Vec<u8> per request.
+    enforce_rate(&st, "link_image", &uid.to_string(), 180, 60).await?;
     let validated = crate::links::validate_target_url(&q.url)?;
     let bytes = if let Some(cached) = st.memory.link_previews.get_image(validated.as_str()) {
         cached.ok_or(ApiError::NotFound)?
     } else {
-        enforce_rate(&st, "link_image", &uid.to_string(), 180, 60).await?;
-        crate::links::fetch_preview_image(&st.memory.link_previews, &snap.thumbnail_semaphore, validated.as_str()).await?
+        crate::links::fetch_preview_image_for_user(&st.memory.link_previews, &snap.thumbnail_semaphore, Some(uid), validated.as_str()).await?
     };
-    let mut resp = Response::new(Body::from(bytes));
+    let mut resp = Response::new(Body::from(bytes.as_ref().clone()));
     let h = resp.headers_mut();
     h.insert(CONTENT_TYPE, HeaderValue::from_static("image/webp"));
     h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
@@ -4783,11 +4803,28 @@ async fn enforce_rate(state: &AppState, scope: &str, id: &str, limit: u32, windo
 
 async fn enforce_message_rate(state: &AppState, user_id: Uuid, channel_id: Uuid) -> ApiResult<()> {
     let snap = state.runtime.load();
+    // F-90d3e56b7d: Only charge shared `message_channel` / `message_user_ws` buckets once
+    // active workspace + channel membership is confirmed so non-members cannot drain a channel's
+    // shared rate bucket before authorization runs.
     let ov_row: Option<(Uuid, Option<i32>)> = sqlx::query_as(
-        "SELECT c.workspace_id, wq.msg_per_min_override FROM channels c LEFT JOIN workspace_quotas wq ON wq.workspace_id = c.workspace_id WHERE c.id = $1",
-    ).bind(channel_id).fetch_optional(&state.db).await?;
+        "SELECT c.workspace_id, wq.msg_per_min_override
+         FROM channels c
+         JOIN workspaces w ON w.id = c.workspace_id AND w.suspended_at IS NULL
+         JOIN memberships wm ON wm.workspace_id = c.workspace_id
+           AND wm.user_id = $2
+           AND wm.deactivated_at IS NULL
+         JOIN channel_members cm ON cm.channel_id = c.id
+           AND cm.user_id = $2
+         LEFT JOIN workspace_quotas wq ON wq.workspace_id = c.workspace_id
+         WHERE c.id = $1",
+    )
+    .bind(channel_id)
+    .bind(user_id)
+    .fetch_optional(&state.db)
+    .await?;
     let Some((ws_id, ov)) = ov_row else {
-        // Nonexistent channel_id: charge user bucket only so random UUIDs cannot pollute `message_channel`.
+        // Nonexistent or unauthorized channel_id: charge user bucket only so non-members and
+        // random UUIDs cannot pollute or drain `message_channel`.
         return enforce_rate(state, "message_user", &user_id.to_string(), snap.ratelimit.msg_per_user_min, 60).await;
     };
     if let Some(ov) = ov.filter(|&v| v > 0) {
@@ -5219,8 +5256,10 @@ raw_ep! { receive_incoming_webhook(state, headers; Path(token): Path<String>, bo
     enforce_rate(&state, "webhook_post_ip", &request_ip(&headers), 120, 60).await?;
     let snap = state.runtime.load();
     let hook = webhooks::resolve_with_plans(&state.db, &token, &snap.plans).await?;
-    enforce_rate(&state, "webhook_post", &hook.id.to_string(), snap.ratelimit.webhook_per_token_min, 60).await?;
+    // X-e521476ed6: Verify provider signature BEFORE consuming the per-token delivery bucket so
+    // invalid-signature floods cannot suppress genuine signed deliveries.
     webhooks::verify_provider_webhook_signature(&hook, &headers, &body, &state.config_crypto)?;
+    enforce_rate(&state, "webhook_post", &hook.id.to_string(), snap.ratelimit.webhook_per_token_min, 60).await?;
     let payload = webhooks::parse_webhook_json_bounded(&body)?;
     let content = webhooks::normalize_provider_webhook_payload(&hook, &headers, &payload, snap.release.flag_declarative_blocks_v2)?;
     let outcome = messages::create_webhook_message_for_webhook_detailed(&state.db, hook.id, hook.channel_id, hook.created_by, Uuid::new_v4(), content, &snap.plans).await?;
@@ -5245,6 +5284,12 @@ fn billing_no_store_response(body: impl serde::Serialize) -> Response {
 }
 
 user_ep! { create_billing_checkout(st, actor_id, headers; Path(ws_id): Path<Uuid>, Json(body): Json<billing::CreateBillingCheckoutRequest>) -> Response {
+    let role = db::workspace_role(&st.db, ws_id, actor_id).await?;
+    if !matches!(role.as_deref(), Some("owner" | "admin")) {
+        return Err(ApiError::Forbidden);
+    }
+    enforce_rate(&st, "billing_checkout_user", &actor_id.to_string(), 10, 60).await?;
+    enforce_rate(&st, "billing_checkout_ws", &ws_id.to_string(), 10, 60).await?;
     let snap = st.runtime.load();
     let resp = billing::create_workspace_checkout(&st.db, ws_id, actor_id, &body, &snap.billing, snap.waffo_client.as_deref(), effective_app_base_raw(&st, &snap)).await?;
     audit_log!(&st, &headers, Some(ws_id), Some(actor_id), "billing.checkout_created", "workspace", ws_id, jmap! { "plan_code": body.plan_code, "session_id": resp.session_id, "environment": resp.environment, "plan_change": resp.plan_change });
@@ -5252,6 +5297,12 @@ user_ep! { create_billing_checkout(st, actor_id, headers; Path(ws_id): Path<Uuid
 } }
 
 user_ep! { create_billing_portal(st, actor_id; Path(ws_id): Path<Uuid>) -> Response {
+    let role = db::workspace_role(&st.db, ws_id, actor_id).await?;
+    if !matches!(role.as_deref(), Some("owner" | "admin")) {
+        return Err(ApiError::Forbidden);
+    }
+    enforce_rate(&st, "billing_portal_user", &actor_id.to_string(), 10, 60).await?;
+    enforce_rate(&st, "billing_portal_ws", &ws_id.to_string(), 10, 60).await?;
     let snap = st.runtime.load();
     Ok(billing_no_store_response(billing::create_workspace_portal(&st.db, ws_id, actor_id, &snap.billing, snap.waffo_client.as_deref()).await?))
 } }
@@ -5318,6 +5369,12 @@ async fn create_workspace_guest(
             "demo_sandbox_invite_disabled",
             "External guest invitations are disabled in the live demo sandbox",
         ));
+    }
+    // F-aef161570f: Authorize workspace admin role BEFORE trusting `ws_id` as a shared
+    // rate-limit bucket key.
+    let role = db::workspace_role(&st.db, ws_id, actor_id).await?;
+    if !matches!(role.as_deref(), Some("owner" | "admin")) {
+        return Err(ApiError::Forbidden);
     }
     enforce_rate(&st, "guest_invite", &ws_id.to_string(), 30, 3600).await?;
     let snap = st.runtime.load();
@@ -5421,13 +5478,18 @@ async fn revoke_workspace_guest(
     Ok(Json(json!({ "ok": true, "revoked": true })))
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct PreviewMagicLinkRequest {
+    token: String,
+}
+
 async fn preview_guest_magic_link(
     State(st): State<AppState>,
     headers: HeaderMap,
-    Path(token): Path<String>,
+    Json(body): Json<PreviewMagicLinkRequest>,
 ) -> ApiResult<Json<MagicLinkPreviewDto>> {
     enforce_rate(&st, "magic_link_preview", &request_ip(&headers), 60, 60).await?;
-    Ok(Json(guests::preview_magic_link(&st, &token).await?))
+    Ok(Json(guests::preview_magic_link(&st, &body.token).await?))
 }
 
 async fn redeem_guest_magic_link(
@@ -5550,8 +5612,7 @@ async fn magic_link_landing_page(State(state): St) -> Response {
   var rawHash = (location.hash || '').slice(1);
   var hq = rawHash.indexOf('?') >= 0 ? rawHash.slice(rawHash.indexOf('?') + 1) : (rawHash.indexOf('=') >= 0 ? rawHash : '');
   var hp = new URLSearchParams(hq);
-  var sp = new URLSearchParams(location.search || '');
-  var tok = (hp.get('token') || sp.get('token') || '').trim();
+  var tok = (hp.get('token') || '').trim();
   var ok = tok && tok.length <= 256 && !/[\s/\\?#]|\.\./.test(tok);
   var box = document.getElementById('magic-link-code');
   var openBtn = document.getElementById('magic-open-app');
@@ -5633,44 +5694,18 @@ async fn sso_landing_page(State(state): St) -> Response {
     html_security_response(StatusCode::OK, &csp, html)
 }
 
-async fn magic_link_token_redirect(
-    State(state): St,
-    Path(token): Path<String>,
-) -> ApiResult<Response> {
-    let clean = token.trim();
-    if clean.is_empty()
-        || clean.len() > 256
-        || clean
-            .chars()
-            .any(|c| c.is_ascii_control() || c.is_whitespace() || "/\\?#".contains(c))
-    {
-        return Err(ApiError::NotFound);
-    }
-    let app_base = resolve_app_base_url(&state);
-    let location = format!("{app_base}/magic-link/#token={clean}");
-    let loc_val = HeaderValue::from_str(&location)
-        .map_err(|e| internal_err(anyhow::anyhow!("invalid magic-link redirect location: {e}")))?;
-    Ok((
-        StatusCode::SEE_OTHER,
-        [
-            (LOCATION, loc_val),
-            (CACHE_CONTROL, HeaderValue::from_static("no-store")),
-            (REFERRER_POLICY, HeaderValue::from_static("no-referrer")),
-            (
-                CONTENT_SECURITY_POLICY,
-                HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'"),
-            ),
-        ],
-    )
-        .into_response())
-}
-
 async fn verify_workspace_sso_domains(
     State(st): State<AppState>,
     headers: HeaderMap,
     Path(ws_id): Path<Uuid>,
 ) -> ApiResult<Json<SsoDomainVerifyResponse>> {
     let actor_id = require_user(&headers, &st).await?;
+    // F-aef161570f & REG-sso-owner-lockout: Require workspace `owner` role BEFORE consuming
+    // the shared `sso_domain_verify` rate-limit bucket so a non-owner admin cannot exhaust it.
+    let role = db::workspace_role(&st.db, ws_id, actor_id).await?;
+    if role.as_deref() != Some("owner") {
+        return Err(ApiError::Forbidden);
+    }
     enforce_rate(&st, "sso_domain_verify", &ws_id.to_string(), 15, 300).await?;
     let res = sso::verify_workspace_sso_domains(&st, ws_id, actor_id).await?;
     audit_log!(
@@ -6271,7 +6306,15 @@ async fn scim_delete_user(
         Ok(c) => c,
         Err(resp) => return resp,
     };
-    match scim::offboard_scim_user(&st.db, ctx.workspace_id, uid, &ctx.creator_role).await {
+    match scim::offboard_scim_user_for_token(
+        &st.db,
+        ctx.workspace_id,
+        uid,
+        &ctx.creator_role,
+        ctx.token_id,
+    )
+    .await
+    {
         Ok(o) => {
             broadcast_scim_offboard(&st, &headers, &ctx, o).await;
             StatusCode::NO_CONTENT.into_response()

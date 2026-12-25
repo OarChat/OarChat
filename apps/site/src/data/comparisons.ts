@@ -1076,7 +1076,7 @@ export const COMPARISONS: Record<ComparisonSlug, Record<Locale, ComparisonPageDa
           heading: '55 MB Pure Rust native clients vs Chromium desktop wrappers',
           body: 'Switching away from Slack’s 1.24 GB Electron footprint only to land on another 520 MB Electron app leaves laptops warm and battery-drained:',
           bullets: [
-            '100% Pure Rust clients (92%+ shared core): Notarized macOS 14+ (AppKit), Windows 10 1903+/11 (Win32/Direct2D), Linux GTK 4.14+, signed Android 8.0+ APK live now (iOS App Store & Google Play currently in store review), plus instant WebAssembly.',
+            '100% Pure Rust clients (92%+ shared core): Notarized macOS 14+ (AppKit), Windows 10 1903+/11 (Win32/Direct2D), Linux GTK 4.14+, Android 8.0+ (Google Play live + signed APK; iOS App Store in review), plus instant WebAssembly.',
             '0ms local-first SQLite WAL + FTS5: Read channel history, search past decisions, and queue replies on flights or weak Wi-Fi without blank spinners.',
             'Calm by default: Docked 1-level threads, mention-only defaults, timed Focus Mode, scheduled Quiet Hours, and a built-in Later queue keep teams focused without noise.',
           ],
@@ -1164,7 +1164,7 @@ export const COMPARISONS: Record<ComparisonSlug, Record<Locale, ComparisonPageDa
       ],
       chooseOarChat: [
         'Your team relies on clean 1-level reply threads, quote replies, Later queue, and Focus Mode so parallel engineering or client discussions never collide in one flat stream.',
-        'You want true ~55 MB Pure Rust native clients (notarized macOS/Windows/Linux + signed Android APK live now; iOS App Store & Google Play in review) with 0ms offline switching.',
+        'You want true ~55 MB Pure Rust native clients (notarized macOS/Windows/Linux + Google Play & signed Android APK live; iOS App Store in review) with 0ms offline switching.',
         'You need $0 AGPLv3 open-source freedom, PostgreSQL 16 + S3/R2 scalability, SAML/OIDC SSO + SCIM, 6-platform Slack/Discord/Mattermost import, or a managed Germany/EU Cloud option.',
       ],
       chooseCompetitor: [

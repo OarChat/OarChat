@@ -364,6 +364,50 @@ const downloadPageHref = localizePath('/download/', locale);
       'android-apk': [/android.*\.apk$/i],
     };
 
+    function sanitizeReleaseDownloadUrl(raw) {
+      if (typeof raw !== 'string') return null;
+      var trimmed = raw.trim();
+      if (!trimmed) return null;
+      if (
+        trimmed.indexOf('\\') !== -1 ||
+        trimmed.indexOf('/./') !== -1 ||
+        trimmed.indexOf('/../') !== -1 ||
+        /\/\.\.?$/.test(trimmed)
+      ) {
+        return null;
+      }
+      try {
+        var parsed = new URL(trimmed);
+        if (parsed.protocol !== 'https:') return null;
+        if (parsed.username || parsed.password) return null;
+        if (parsed.hostname.toLowerCase() !== 'github.com') return null;
+        if (parsed.port || parsed.search || parsed.hash) return null;
+        var pathname = parsed.pathname;
+        var lowerPath = pathname.toLowerCase();
+        if (
+          lowerPath.indexOf('%2e') !== -1 ||
+          lowerPath.indexOf('%2f') !== -1 ||
+          lowerPath.indexOf('%5c') !== -1 ||
+          lowerPath.indexOf('..') !== -1 ||
+          pathname.indexOf('\\') !== -1
+        ) {
+          return null;
+        }
+        if (!/^\/OarChat\/OarChat\/releases\/download\/[^/]+\/[^/]+$/i.test(pathname)) {
+          return null;
+        }
+        var parts = pathname.split('/');
+        var tag = parts[5];
+        var asset = parts[6];
+        if (!tag || !asset || tag === '.' || tag === '..' || asset === '.' || asset === '..') {
+          return null;
+        }
+        return parsed.href;
+      } catch (_) {
+        return null;
+      }
+    }
+
     function fmtSize(bytes) {
       if (!bytes || typeof bytes !== 'number') return null;
       return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
@@ -384,6 +428,7 @@ const downloadPageHref = localizePath('/download/', locale);
         var preds = ASSET_MATCHERS[key];
         var current = assetState[key];
         var matched = null;
+        var matchedUrl = null;
         var matchedTag = '';
         for (var r = 0; r < stable.length && !matched; r++) {
           var rel = stable[r];
@@ -392,25 +437,34 @@ const downloadPageHref = localizePath('/download/', locale);
           }
           for (var i = 0; i < preds.length && !matched; i++) {
             var found = rel.assets.find(function (a) {
-              return a && a.name && a.browser_download_url && preds[i].test(a.name);
+              return (
+                a &&
+                a.name &&
+                preds[i].test(a.name) &&
+                Boolean(sanitizeReleaseDownloadUrl(a.browser_download_url))
+              );
             });
             if (found) {
-              matched = found;
-              matchedTag = rel.tag_name;
+              var safeUrl = sanitizeReleaseDownloadUrl(found.browser_download_url);
+              if (safeUrl) {
+                matched = found;
+                matchedUrl = safeUrl;
+                matchedTag = rel.tag_name;
+              }
             }
           }
         }
-        if (!matched) return;
+        if (!matched || !matchedUrl) return;
         assetState[key] = {
-          url: matched.browser_download_url,
+          url: matchedUrl,
           published: true,
           tag: matchedTag,
         };
         grid.querySelectorAll('[data-dl-asset="' + key + '"]').forEach(function (a) {
-          a.setAttribute('href', matched.browser_download_url);
+          a.setAttribute('href', matchedUrl);
         });
         grid.querySelectorAll('[data-dl-asset-opt="' + key + '"]').forEach(function (a) {
-          a.setAttribute('href', matched.browser_download_url);
+          a.setAttribute('href', matchedUrl);
         });
         var sz = fmtSize(matched.size);
         if (sz) {

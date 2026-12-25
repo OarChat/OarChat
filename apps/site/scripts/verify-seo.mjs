@@ -774,6 +774,7 @@ async function runDownloadScript(html, marker, { ua, platform, maxTouchPoints = 
     Number,
     JSON,
     RegExp,
+    URL,
     setTimeout,
   };
   vm.runInNewContext(script, sandbox);
@@ -1005,6 +1006,58 @@ for (const [label, html] of [['EN', homeEnHtml]]) {
   const homeWinHref = homeDoc.querySelector('[data-dl-asset="windows-x64"]')?.getAttribute('href') || '';
   if (!homeWinHref.endsWith(`OarChat-${nextVer}-windows-x86_64-setup.exe`)) {
     errors.push(`DownloadSection Windows x64 must prefer -setup.exe over .zip (got=${homeWinHref})`);
+  }
+}
+
+// 7b2. sanitizeReleaseDownloadUrl rejects non-github.com, wrong-repo, non-default-port, query/fragment,
+//      Object.prototype hostname, and path-traversal browser_download_url values in both DownloadView & DownloadSection
+{
+  const maliciousReleases = [
+    {
+      tag_name: next2Tag,
+      draft: false,
+      prerelease: false,
+      published_at: '2026-12-29T00:00:00Z',
+      assets: [
+        { name: `OarChat-${next2Ver}-macos-arm64.dmg`, browser_download_url: `https://objects.githubusercontent.com/attacker/OarChat-${next2Ver}-macos-arm64.dmg`, size: 26600000 },
+        { name: `OarChat-${next2Ver}-macos-x86_64.dmg`, browser_download_url: `https://github.com/Attacker/OarChat/releases/download/${next2Tag}/OarChat-${next2Ver}-macos-x86_64.dmg`, size: 29000000 },
+        { name: `OarChat-${next2Ver}-windows-x86_64-setup.exe`, browser_download_url: `https://github.com/OarChat/OarChat/releases/download/${next2Tag}/OarChat-${next2Ver}-windows-x86_64-setup.exe?evil=1`, size: 28200000 },
+        { name: `OarChat-${next2Ver}-windows-x86_64.zip`, browser_download_url: `https://github.com/OarChat/OarChat/releases/download/${next2Tag}/OarChat-${next2Ver}-windows-x86_64.zip#frag`, size: 40300000 },
+        { name: `OarChat-${next2Ver}-linux-x86_64.tar.gz`, browser_download_url: `https://github.com/OarChat/OarChat/releases/download/${next2Tag}/..%2f..%2fevil.tar.gz`, size: 27100000 },
+        { name: `OarChat-${next2Ver}-linux-aarch64.tar.gz`, browser_download_url: `https://constructor/OarChat/OarChat/releases/download/${next2Tag}/OarChat-${next2Ver}-linux-aarch64.tar.gz`, size: 26100000 },
+        { name: `OarChat-${next2Ver}-android-arm64.apk`, browser_download_url: `https://github.com:8443/OarChat/OarChat/releases/download/${next2Tag}/OarChat-${next2Ver}-android-arm64.apk`, size: 19500000 },
+      ],
+    },
+  ];
+  for (const [label, html] of [
+    ['DownloadView', dlEnHtml],
+    ['DownloadSection', homeEnHtml],
+  ]) {
+    const doc = await runDownloadScript(html, 'oarchat-gh-releases-v3', {
+      ua: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+      platform: 'MacIntel',
+      highEntropyArch: 'arm',
+      fetchPayload: maliciousReleases,
+    });
+    const checkedEls = [
+      doc.getElementById('dl-hero-primary-btn'),
+      ...doc.querySelectorAll('[data-dl-asset]'),
+    ].filter(Boolean);
+    for (const el of checkedEls) {
+      const href = el.getAttribute('href') || '';
+      if (
+        href.includes(next2Tag) ||
+        href.includes('objects.githubusercontent.com') ||
+        href.includes('/Attacker/') ||
+        href.includes('?evil=1') ||
+        href.includes('#frag') ||
+        href.includes('%2f') ||
+        href.includes('constructor') ||
+        href.includes(':8443')
+      ) {
+        errors.push(`${label} failed to reject malicious browser_download_url: ${href}`);
+      }
+    }
   }
 }
 

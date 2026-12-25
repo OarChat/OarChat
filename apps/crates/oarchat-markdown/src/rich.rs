@@ -827,6 +827,98 @@ pub fn table_to_markdown(table: &TableData) -> String {
     out.trim_end_matches('\n').to_string()
 }
 
+/// Returns `true` for control characters, BOM, zero-width / bidi / Unicode format (`Cf`)
+/// characters that spreadsheets may strip or ignore before parsing a cell formula.
+#[inline]
+pub fn is_csv_ignorable_unicode_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{0600}'..='\u{0605}'
+                | '\u{061C}'
+                | '\u{06DD}'
+                | '\u{070F}'
+                | '\u{0890}'..='\u{0891}'
+                | '\u{08E2}'
+                | '\u{115F}'..='\u{1160}'
+                | '\u{17B4}'..='\u{17B5}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{3164}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{FEFF}'
+                | '\u{FFA0}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
+                | '\u{E0000}'..='\u{E01EF}'
+        )
+}
+
+#[inline]
+fn fragment_starts_with_formula_trigger(fragment: &str) -> bool {
+    fragment
+        .chars()
+        .find(|&c| !c.is_whitespace() && !is_csv_ignorable_unicode_char(c))
+        .is_some_and(|c| matches!(c, '=' | '+' | '-' | '@'))
+}
+
+/// Escapes a CSV cell according to RFC 4180 while neutralizing spreadsheet formula
+/// injection across:
+/// - leading formula triggers (`=`, `+`, `-`, `@`) preceded by arbitrary whitespace,
+///   control characters, BOM (`U+FEFF`), or Unicode format/invisible characters;
+/// - formula triggers appearing after embedded field/record delimiters (`\t`, `;`, `\r`, `\n`);
+/// - always quoting cells containing `,`, `"`, `\n`, `\r`, `\t`, or `;`.
+pub fn escape_csv_cell(raw: &str, trim_whitespace: bool) -> String {
+    let val = if trim_whitespace { raw.trim() } else { raw };
+    let dangerous_lead = raw.starts_with(['\t', '\r'])
+        || val
+            .chars()
+            .next()
+            .is_some_and(is_csv_ignorable_unicode_char)
+        || fragment_starts_with_formula_trigger(val);
+
+    let mut neutralized = String::with_capacity(val.len() + 4);
+    if dangerous_lead {
+        neutralized.push('\'');
+    }
+    for (idx, ch) in val.char_indices() {
+        neutralized.push(ch);
+        if matches!(ch, '\t' | ';' | '\r' | '\n') {
+            let after = idx + ch.len_utf8();
+            let rest = &val[after..];
+            let frag_end = rest.find(['\t', ';', '\r', '\n']).unwrap_or(rest.len());
+            if fragment_starts_with_formula_trigger(&rest[..frag_end]) {
+                neutralized.push('\'');
+            }
+        }
+    }
+
+    let needs_quote = neutralized.contains([',', '"', '\n', '\r', '\t', ';']);
+    if !needs_quote {
+        return neutralized;
+    }
+    let mut out = String::with_capacity(neutralized.len() + 4);
+    out.push('"');
+    if neutralized.contains('"') {
+        for ch in neutralized.chars() {
+            if ch == '"' {
+                out.push_str("\"\"");
+            } else {
+                out.push(ch);
+            }
+        }
+    } else {
+        out.push_str(&neutralized);
+    }
+    out.push('"');
+    out
+}
+
 /// Serializes a parsed GFM table to RFC 4180 CSV with spreadsheet formula neutralization.
 pub fn table_to_csv(table: &TableData) -> String {
     let cols = table
@@ -845,25 +937,7 @@ pub fn table_to_csv(table: &TableData) -> String {
             let raw = cells
                 .get(ci)
                 .map_or_else(String::new, |c| inline_nodes_to_plain_text(c));
-            let trimmed = raw.trim();
-            let first_sig = trimmed
-                .chars()
-                .find(|c| !c.is_whitespace() && !c.is_control());
-            let dangerous_lead = raw.starts_with(['\t', '\r'])
-                || trimmed.chars().next().is_some_and(char::is_control)
-                || first_sig.is_some_and(|c| matches!(c, '=' | '+' | '-' | '@'));
-            let safe: std::borrow::Cow<'_, str> = if dangerous_lead {
-                std::borrow::Cow::Owned(format!("'{trimmed}"))
-            } else {
-                std::borrow::Cow::Borrowed(trimmed)
-            };
-            if safe.contains([',', '"', '\n', '\r']) {
-                buf.push('"');
-                buf.push_str(&safe.replace('"', "\"\""));
-                buf.push('"');
-            } else {
-                buf.push_str(&safe);
-            }
+            buf.push_str(&escape_csv_cell(&raw, true));
         }
         buf.push('\n');
     };

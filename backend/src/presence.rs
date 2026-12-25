@@ -31,10 +31,39 @@ pub struct InMemoryPresence {
 #[derive(Default)]
 struct PresenceTables {
     connections: HashMap<Uuid, HashMap<Uuid, Instant>>,
-    last_seen: HashMap<Uuid, DT>,
+    last_seen: HashMap<Uuid, (DT, Instant)>,
+    last_seen_pruned_at: Option<Instant>,
 }
 impl PresenceTables {
+    fn last_seen_ttl() -> Duration {
+        Duration::from_secs(u64::try_from(LAST_SEEN_TTL).unwrap_or(60 * 60 * 24 * 30))
+    }
+    fn maybe_prune_last_seen(&mut self, now: Instant) {
+        if self
+            .last_seen_pruned_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(300))
+        {
+            self.last_seen.retain(|_, (_, exp)| *exp > now);
+            self.last_seen_pruned_at = Some(now);
+        }
+    }
+    fn record_last_seen(&mut self, uid: Uuid, now_u: DT, now_i: Instant) {
+        self.maybe_prune_last_seen(now_i);
+        self.last_seen
+            .insert(uid, (now_u, now_i + Self::last_seen_ttl()));
+    }
+    fn get_last_seen(&mut self, uid: Uuid, now: Instant) -> Option<DT> {
+        match self.last_seen.get(&uid).copied() {
+            Some((dt, exp)) if exp > now => Some(dt),
+            Some(_) => {
+                self.last_seen.remove(&uid);
+                None
+            }
+            None => None,
+        }
+    }
     fn prune(&mut self, uid: Uuid, now: Instant, rm: Option<Uuid>) -> usize {
+        self.maybe_prune_last_seen(now);
         let Some(c) = self.connections.get_mut(&uid) else {
             return 0;
         };
@@ -66,14 +95,15 @@ impl InMemoryPresence {
         let c = g.connections.entry(uid).or_default();
         c.retain(|_, exp| *exp > now_i);
         c.insert(cid, now_i + Duration::from_secs(ttl));
-        g.last_seen.insert(uid, now_u);
+        g.record_last_seen(uid, now_u, now_i);
         now_u
     }
     pub fn mark_offline(&self, uid: Uuid, cid: Uuid) -> bool {
+        let now_i = Instant::now();
         let mut g = self.lock();
-        let rem = g.prune(uid, Instant::now(), Some(cid));
+        let rem = g.prune(uid, now_i, Some(cid));
         if rem == 0 {
-            g.last_seen.insert(uid, Utc::now());
+            g.record_last_seen(uid, Utc::now(), now_i);
         }
         rem > 0
     }
@@ -81,7 +111,10 @@ impl InMemoryPresence {
         self.lock().prune(uid, Instant::now(), None) > 0
     }
     pub fn last_seen(&self, uid: Uuid) -> Option<DT> {
-        self.lock().last_seen.get(&uid).copied()
+        let now = Instant::now();
+        let mut g = self.lock();
+        g.maybe_prune_last_seen(now);
+        g.get_last_seen(uid, now)
     }
     pub fn are_online_batch(&self, ids: &[Uuid]) -> HashMap<Uuid, bool> {
         let (now, mut g) = (Instant::now(), self.lock());
@@ -91,10 +124,11 @@ impl InMemoryPresence {
             .collect()
     }
     pub fn last_seen_batch(&self, ids: &[Uuid]) -> HashMap<Uuid, Option<DT>> {
-        let g = self.lock();
+        let (now, mut g) = (Instant::now(), self.lock());
+        g.maybe_prune_last_seen(now);
         dedup(ids)
             .into_iter()
-            .map(|id| (id, g.last_seen.get(&id).copied()))
+            .map(|id| (id, g.get_last_seen(id, now)))
             .collect()
     }
 }
@@ -153,4 +187,39 @@ pub async fn mark_offline(r: &mut Conn, uid: Uuid, cid: Uuid) -> Res<bool> {
         let (): () = rcmd!(r, "SETEX", lsk, LAST_SEEN_TTL, ts)?;
     }
     Ok(rem > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn in_memory_presence_expires_stale_last_seen_entries() {
+        let presence = InMemoryPresence::default();
+        let active_uid = Uuid::new_v4();
+        let stale_uid = Uuid::new_v4();
+        let cid = Uuid::new_v4();
+
+        presence.mark_online(active_uid, cid);
+        {
+            let mut g = presence.lock();
+            g.last_seen.insert(
+                stale_uid,
+                (
+                    Utc::now() - chrono::Duration::days(31),
+                    Instant::now()
+                        .checked_sub(Duration::from_secs(1))
+                        .unwrap_or_else(Instant::now),
+                ),
+            );
+            g.last_seen_pruned_at = None;
+        }
+
+        assert!(presence.last_seen(active_uid).is_some());
+        assert!(presence.last_seen(stale_uid).is_none());
+        let batch = presence.last_seen_batch(&[active_uid, stale_uid]);
+        assert!(batch.get(&active_uid).and_then(|v| *v).is_some());
+        assert!(batch.get(&stale_uid).and_then(|v| *v).is_none());
+        assert!(!presence.lock().last_seen.contains_key(&stale_uid));
+    }
 }

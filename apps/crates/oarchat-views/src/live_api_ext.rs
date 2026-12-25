@@ -87,7 +87,7 @@ compact_items! {
     pub(crate) fn toast_err(store: ClientStore, err: &ApiClientError) {
         store.show_toast(err.localized(store.locale.get_untracked()), OpsToastTone::Error);
     }
-    fn parse_scheme_host_port(raw: &str) -> Option<(String, String, u16)> {
+    pub(crate) fn parse_scheme_host_port(raw: &str) -> Option<(String, String, u16)> {
         let trimmed = raw.trim();
         if trimmed.is_empty()
             || trimmed
@@ -108,6 +108,10 @@ compact_items! {
         let default_port = if scheme == "https" { 443 } else { 80 };
         let (host_raw, port) = if let Some(rest_v6) = authority.strip_prefix('[') {
             let (addr, tail) = rest_v6.split_once(']')?;
+            // Reject zone IDs (`%`) or malformed IPv6 brackets.
+            if addr.is_empty() || addr.contains('%') || addr.parse::<std::net::Ipv6Addr>().is_err() {
+                return None;
+            }
             let p = if tail.is_empty() {
                 default_port
             } else {
@@ -120,7 +124,7 @@ compact_items! {
         } else {
             (authority.to_ascii_lowercase(), default_port)
         };
-        if host_raw.is_empty() {
+        if host_raw.is_empty() || !host_raw.is_ascii() {
             return None;
         }
         Some((scheme, host_raw, port))
@@ -131,9 +135,83 @@ compact_items! {
             _ => false,
         }
     }
-    fn is_private_or_loopback_host(host: &str) -> bool {
-        let h = host.trim().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    fn parse_whatwg_ipv4_number(part: &str) -> Option<u64> {
+        if part.is_empty() {
+            return None;
+        }
+        if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+            if hex.is_empty() {
+                return Some(0);
+            }
+            return u64::from_str_radix(hex, 16).ok();
+        }
+        if part.len() > 1 && part.starts_with('0') {
+            if part.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+                return u64::from_str_radix(part, 8).ok();
+            }
+            return None;
+        }
+        if part.bytes().all(|b| b.is_ascii_digit()) {
+            return part.parse::<u64>().ok();
+        }
+        None
+    }
+    fn parse_whatwg_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
+        let mut parts: Vec<&str> = host.split('.').collect();
+        if parts.last() == Some(&"") && parts.len() > 1 {
+            parts.pop();
+        }
+        if parts.is_empty() || parts.len() > 4 {
+            return None;
+        }
+        let mut nums = Vec::with_capacity(parts.len());
+        for p in &parts {
+            nums.push(parse_whatwg_ipv4_number(p)?);
+        }
+        let last_idx = nums.len() - 1;
+        for &n in &nums[..last_idx] {
+            if n > 255 {
+                return None;
+            }
+        }
+        let last = nums[last_idx];
+        let max_last = 1u64 << (8 * (5 - nums.len()));
+        if last >= max_last {
+            return None;
+        }
+        let mut ipv4 = last;
+        for (idx, &n) in nums[..last_idx].iter().enumerate() {
+            ipv4 += n << (8 * (3 - idx));
+        }
+        u32::try_from(ipv4).ok().map(std::net::Ipv4Addr::from)
+    }
+    fn is_non_public_v4(v4: std::net::Ipv4Addr) -> bool {
+        let o = v4.octets();
+        v4.is_loopback()
+            || v4.is_private()
+            || v4.is_link_local()
+            || v4.is_unspecified()
+            || v4.is_broadcast()
+            || v4.is_multicast()
+            || o[0] == 0
+            || (o[0] == 100 && (64..=127).contains(&o[1]))
+            || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+            || (o[0] == 192 && o[1] == 0 && o[2] == 2)
+            || (o[0] == 198 && matches!(o[1], 18 | 19))
+            || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+            || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+            || o[0] >= 240
+    }
+    pub(crate) fn is_private_or_loopback_host(host: &str) -> bool {
+        let h_raw = host
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_ascii_lowercase();
+        let h = h_raw.trim_end_matches('.');
         if h.is_empty()
+            || !h.is_ascii()
+            || h.contains('%')
             || h == "localhost"
             || h.ends_with(".localhost")
             || h.ends_with(".local")
@@ -141,33 +219,72 @@ compact_items! {
         {
             return true;
         }
-        let Ok(ip) = h.parse::<std::net::IpAddr>() else {
-            return false;
-        };
-        let is_non_public_v4 = |v4: std::net::Ipv4Addr| {
-            let o = v4.octets();
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                || (o[0] == 100 && (64..=127).contains(&o[1]))
-        };
-        match ip {
-            std::net::IpAddr::V4(v4) => is_non_public_v4(v4),
-            std::net::IpAddr::V6(v6) => {
-                if let Some(v4) = v6.to_ipv4_mapped() {
+        if let Ok(v6) = h.parse::<std::net::Ipv6Addr>() {
+            let segs = v6.segments();
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_non_public_v4(v4);
+            }
+            // IPv4-compatible `::/96` (e.g. `[::7f00:1]`, `[::127.0.0.1]`), IPv4-translated
+            // `::ffff:0:0:0/96`, NAT64 `64:ff9b::/96` & `64:ff9b:1::/48`, 6to4 `2002::/16`,
+            // Teredo `2001::/32`, discard `100::/64`, documentation `2001:db8::/32` (F-add22cf793).
+            if segs[0..6] == [0, 0, 0, 0, 0, 0] {
+                return true;
+            }
+            if segs[0..6] == [0, 0, 0, 0, 0xffff, 0] {
+                let v4 = std::net::Ipv4Addr::from(
+                    ((segs[6] as u32) << 16) | (segs[7] as u32),
+                );
+                return is_non_public_v4(v4);
+            }
+            if segs[0] == 0x0064 && segs[1] == 0xff9b {
+                if segs[2] == 0x0001 {
+                    return true;
+                }
+                if segs[2..6] == [0, 0, 0, 0] {
+                    let v4 = std::net::Ipv4Addr::from(
+                        ((segs[6] as u32) << 16) | (segs[7] as u32),
+                    );
                     return is_non_public_v4(v4);
                 }
-                let seg0 = v6.segments()[0];
-                v6.is_loopback()
-                    || v6.is_unspecified()
-                    || v6.is_multicast()
-                    || (seg0 & 0xfe00) == 0xfc00
-                    || (seg0 & 0xffc0) == 0xfe80
             }
+            if segs[0] == 0x2002 {
+                let v4 = std::net::Ipv4Addr::from(
+                    ((segs[1] as u32) << 16) | (segs[2] as u32),
+                );
+                return is_non_public_v4(v4);
+            }
+            if (segs[0] == 0x2001 && segs[1] == 0x0000)
+                || (segs[0] == 0x2001 && segs[1] == 0x0db8)
+                || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0)
+            {
+                return true;
+            }
+            let seg0 = segs[0];
+            return v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00
+                || (seg0 & 0xffc0) == 0xfe80
+                || (seg0 & 0xffc0) == 0xfec0;
         }
+        // Normalize non-canonical WHATWG IPv4 literals (octal `0177.0.0.1`, shorthand `127.1`,
+        // hex `0x7f.0.0.1` / `0x7f000001`, decimal `2130706433`) and reject any non-canonical
+        // numeric IPv4 form or private/loopback IPv4 address (F-add22cf793).
+        if let Some(v4) = parse_whatwg_ipv4(h) {
+            return is_non_public_v4(v4) || v4.to_string() != h;
+        }
+        // Per WHATWG URL spec, a host whose final label is purely numeric/hex-numeric cannot be
+        // a valid public DNS TLD and is treated as an invalid/non-public IPv4 host.
+        if let Some(last_label) = h.rsplit('.').next()
+            && !last_label.is_empty()
+            && (last_label.bytes().all(|b| b.is_ascii_digit())
+                || last_label
+                    .strip_prefix("0x")
+                    .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())))
+        {
+            return true;
+        }
+        false
     }
     pub(crate) fn is_allowed_external_url(url: &str, api_base_url: &str) -> bool {
         let trimmed = url.trim();
@@ -356,6 +473,29 @@ compact_items! {
         cache: HttpCache,
         max_bytes: usize,
     ) -> Result<Vec<u8>, u16> {
+        fetch_authed_bytes_bounded_with_refresh_inner(store, base_url, url, cache, max_bytes, false)
+            .await
+    }
+    /// Fetches a bounded leading byte prefix (`allow_partial_truncation = true`) with
+    /// single-flight 401 refresh for magic-byte sniffing of oversized (>16 MiB) images.
+    pub(crate) async fn fetch_authed_bytes_prefix_with_refresh(
+        store: ClientStore,
+        base_url: &str,
+        url: String,
+        cache: HttpCache,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, u16> {
+        fetch_authed_bytes_bounded_with_refresh_inner(store, base_url, url, cache, max_bytes, true)
+            .await
+    }
+    async fn fetch_authed_bytes_bounded_with_refresh_inner(
+        store: ClientStore,
+        base_url: &str,
+        url: String,
+        cache: HttpCache,
+        max_bytes: usize,
+        allow_partial_truncation: bool,
+    ) -> Result<Vec<u8>, u16> {
         let sgen = current_session_generation();
         let expected_origin = crate::state::normalize_api_origin(base_url);
         let sent = store.access_token.get_untracked();
@@ -365,7 +505,7 @@ compact_items! {
             sent.clone(),
             cache,
             max_bytes,
-            false,
+            allow_partial_truncation,
         )
         .await;
         if res != Err(401) {
@@ -386,7 +526,7 @@ compact_items! {
             Some(fresh),
             cache,
             max_bytes,
-            false,
+            allow_partial_truncation,
         )
         .await
     }
@@ -1125,7 +1265,7 @@ compact_items! {
                         return;
                     }
                     store.pending_oauth_pkce.set(Some((provider.clone(), resp.state.to_string(), verifier.clone())));
-                    persist_session_oauth_pkce(&provider, &resp.state.to_string(), &verifier);
+                    persist_session_oauth_pkce(&base_url, &provider, &resp.state.to_string(), &verifier);
                     launch_external_auth_session(store, resp.authorize_url.trim().to_string(), false, sgen, base_url).await;
                 }
                 Err(e) => {
@@ -1144,10 +1284,11 @@ compact_items! {
             return;
         }
         let trimmed_state = state_str.trim();
+        let cur_base_url = store.api_base_url.get_untracked();
         let pkce_slot = store
             .pending_oauth_pkce
             .get_untracked()
-            .or_else(load_session_oauth_pkce);
+            .or_else(|| load_session_oauth_pkce_for_origin(&cur_base_url));
         let (Ok(state_uuid), Some((provider, verifier))) = (
             Uuid::parse_str(trimmed_state),
             pkce_slot.and_then(|(p, s, v)| (s == trimmed_state).then_some((p, v))),
@@ -3117,29 +3258,7 @@ compact_items! {
         None
     }
 
-    /// Dedicated Zero-Peek DM consent toggle: ONLY mutates `privacy.export_dm_consent`,
-    /// serializes rapid toggles in-order (at most 1 PATCH in flight), and reconciles
-    /// strictly against the latest user intent & server-confirmed value (#12, M4).
-    pub fn set_export_dm_consent(store: ClientStore, next: bool) {
-        store.preferences_authoritative.replace(true);
-        let prev = store.privacy_export_dm_consent.get_untracked();
-        if store.dm_consent_confirmed.with(|v| v.is_none()) {
-            store.dm_consent_confirmed.replace(Some(prev));
-        }
-        batch(|| {
-            store.privacy_export_dm_consent.set(next);
-            adjust_consent_counter(store, prev, next);
-        });
-        let my_gen = store.dm_consent_gen.with(|g| {
-            *g = g.wrapping_add(1);
-            *g
-        });
-        store.dm_consent_desired.replace(Some(next));
-        if !store.is_live_connected_untracked() {
-            store.dm_consent_confirmed.replace(Some(next));
-            store.dm_consent_desired.replace(None);
-            return;
-        }
+    fn spawn_dm_consent_patch(store: ClientStore, first_val: bool, my_gen: u64) {
         let sgen = current_session_generation();
         if store.dm_consent_inflight.with(|f| *f)
             && store.dm_consent_inflight_sgen.with(|g| *g == Some(sgen))
@@ -3149,7 +3268,6 @@ compact_items! {
         store.dm_consent_inflight.replace(true);
         store.dm_consent_inflight_sgen.replace(Some(sgen));
         let me_id = store.current_user_id.get_untracked();
-        let first_val = store.dm_consent_desired.with(Option::take).unwrap_or(next);
         spawn_app(async move {
             let mut cur_val = first_val;
             let mut cur_gen = my_gen;
@@ -3186,6 +3304,65 @@ compact_items! {
                 }
             }
         });
+    }
+
+    /// Flushes any DM export consent change queued while the client was restoring
+    /// a live session (before `/v1/me` verified identity) (F-9dca0be362).
+    pub(crate) fn flush_pending_dm_consent(store: ClientStore) {
+        if !store.is_live_connected_untracked() {
+            return;
+        }
+        let sgen = current_session_generation();
+        if store.dm_consent_inflight.with(|f| *f)
+            && store.dm_consent_inflight_sgen.with(|g| *g == Some(sgen))
+        {
+            return;
+        }
+        let Some(next_val) = store.dm_consent_desired.with(Option::take) else {
+            return;
+        };
+        let cur_gen = store.dm_consent_gen.with(|g| *g);
+        spawn_dm_consent_patch(store, next_val, cur_gen);
+    }
+
+    /// Dedicated Zero-Peek DM consent toggle: ONLY mutates `privacy.export_dm_consent`,
+    /// serializes rapid toggles in-order (at most 1 PATCH in flight), and reconciles
+    /// strictly against the latest user intent & server-confirmed value (#12, M4).
+    pub fn set_export_dm_consent(store: ClientStore, next: bool) {
+        store.preferences_authoritative.replace(true);
+        let prev = store.privacy_export_dm_consent.get_untracked();
+        if store.dm_consent_confirmed.with(|v| v.is_none()) {
+            store.dm_consent_confirmed.replace(Some(prev));
+        }
+        batch(|| {
+            store.privacy_export_dm_consent.set(next);
+            adjust_consent_counter(store, prev, next);
+        });
+        let my_gen = store.dm_consent_gen.with(|g| {
+            *g = g.wrapping_add(1);
+            *g
+        });
+        store.dm_consent_desired.replace(Some(next));
+        // Only treat the toggle as locally confirmed in offline demo/fixture mode.
+        // In live mode during session restore (`session_identity_verified == false`),
+        // retain `dm_consent_desired` so `flush_pending_dm_consent` sends the PATCH
+        // as soon as `/v1/me` verification finishes (F-9dca0be362).
+        if !store.live_mode.get_untracked() {
+            store.dm_consent_confirmed.replace(Some(next));
+            store.dm_consent_desired.replace(None);
+            return;
+        }
+        if !store.is_live_connected_untracked() {
+            return;
+        }
+        let sgen = current_session_generation();
+        if store.dm_consent_inflight.with(|f| *f)
+            && store.dm_consent_inflight_sgen.with(|g| *g == Some(sgen))
+        {
+            return;
+        }
+        let first_val = store.dm_consent_desired.with(Option::take).unwrap_or(next);
+        spawn_dm_consent_patch(store, first_val, my_gen);
     }
     pub fn sync_preferences(store: ClientStore) {
         store.preferences_authoritative.replace(true);
@@ -5935,11 +6112,14 @@ compact_items! {
         if !crate::attachments::is_raster_image_attachment("", mime) || bytes.is_empty() {
             return None;
         }
+        // F-e882f04236: Verify actual raster magic bytes BEFORE constructing any local `blob:`
+        // or `data:` preview URI, never trusting caller-supplied MIME metadata.
+        let safe_mime = oarchat_ui::detect_safe_raster_image_mime(bytes)?;
         #[cfg(target_arch = "wasm32")]
         {
             (bytes.len() <= 16 * 1024 * 1024)
                 .then(|| {
-                    bytes_to_blob_object_url(mime, bytes)
+                    bytes_to_blob_object_url(safe_mime, bytes)
                         .map(|u| (SharedString::from(u), bytes.len(), MediaVariant::Original))
                 })
                 .flatten()
@@ -5955,7 +6135,7 @@ compact_items! {
             } else {
                 MediaVariant::Thumbnail
             };
-            let (b, m) = (bytes.to_vec(), mime.to_string());
+            let (b, m) = (bytes.to_vec(), safe_mime.to_string());
             nsh_core::prelude::blocking(move || {
                 crate::media::make_thumbnail_data_uri(&m, &b, crate::media::RETINA_PREVIEW_MAX_DIM)
             })
@@ -6067,16 +6247,42 @@ compact_items! {
     }
 
     #[cfg(target_arch = "wasm32")]
+    enum WebActiveUploadHandle {
+        Xhr(web_sys::XmlHttpRequest),
+        FetchAbort(web_sys::AbortController),
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    impl WebActiveUploadHandle {
+        fn abort(&self) {
+            match self {
+                Self::Xhr(xhr) => {
+                    let _ = xhr.abort();
+                }
+                Self::FetchAbort(ctrl) => {
+                    ctrl.abort();
+                }
+            }
+        }
+        fn same_xhr(&self, other: &web_sys::XmlHttpRequest) -> bool {
+            matches!(self, Self::Xhr(cur) if cur == other)
+        }
+        fn same_abort(&self, other: &web_sys::AbortController) -> bool {
+            matches!(self, Self::FetchAbort(cur) if cur == other)
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
     thread_local! {
-        static WEB_ACTIVE_UPLOAD_XHRS: std::cell::RefCell<HashMap<Uuid, web_sys::XmlHttpRequest>> =
+        static WEB_ACTIVE_UPLOAD_XHRS: std::cell::RefCell<HashMap<Uuid, WebActiveUploadHandle>> =
             std::cell::RefCell::new(HashMap::new());
     }
 
     pub(crate) fn abort_web_upload_if_active(upload_id: Uuid) {
         #[cfg(target_arch = "wasm32")]
         {
-            if let Some(xhr) = WEB_ACTIVE_UPLOAD_XHRS.with(|m| m.borrow_mut().remove(&upload_id)) {
-                let _ = xhr.abort();
+            if let Some(handle) = WEB_ACTIVE_UPLOAD_XHRS.with(|m| m.borrow_mut().remove(&upload_id)) {
+                handle.abort();
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -6097,9 +6303,10 @@ compact_items! {
     pub(crate) fn abort_all_web_uploads() {
         #[cfg(target_arch = "wasm32")]
         {
-            let xhrs: Vec<_> = WEB_ACTIVE_UPLOAD_XHRS.with(|m| m.borrow_mut().drain().map(|(_, x)| x).collect());
-            for xhr in xhrs {
-                let _ = xhr.abort();
+            let handles: Vec<_> = WEB_ACTIVE_UPLOAD_XHRS
+                .with(|m| m.borrow_mut().drain().map(|(_, h)| h).collect());
+            for handle in handles {
+                handle.abort();
             }
         }
     }
@@ -6712,6 +6919,189 @@ compact_items! {
     }
 
     #[cfg(target_arch = "wasm32")]
+    async fn build_upload_blob_web(
+        mime: &str,
+        bytes: &[u8],
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<web_sys::Blob, ApiClientError> {
+        use std::sync::atomic::Ordering;
+        // Copy into Blob in <= 2 MiB cooperative chunks (respecting <= 4ms frame budget on wasm32)
+        // instead of duplicating the entire buffer in WASM linear memory or stalling the UI thread.
+        let parts = js_sys::Array::new();
+        let perf_blob = web_sys::window().and_then(|w| w.performance());
+        let mut t_slice = perf_blob.as_ref().map_or(0.0, |p| p.now());
+        for chunk in bytes.chunks(2 * 1024 * 1024) {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err(ApiClientError {
+                    status: 0,
+                    code: "upload_cancelled".into(),
+                    message: String::new(),
+                });
+            }
+            let arr = js_sys::Uint8Array::from(chunk);
+            parts.push(&arr);
+            if let Some(ref p) = perf_blob
+                && p.now() - t_slice >= 3.5
+            {
+                nsh_core::prelude::next_frame().await;
+                if cancelled.load(Ordering::Relaxed) {
+                    return Err(ApiClientError {
+                        status: 0,
+                        code: "upload_cancelled".into(),
+                        message: String::new(),
+                    });
+                }
+                t_slice = p.now();
+            }
+        }
+        let bag = web_sys::BlobPropertyBag::new();
+        bag.set_type(mime);
+        web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &bag).map_err(|_| {
+            ApiClientError {
+                status: 0,
+                code: "network_error".into(),
+                message: "blob_create_failed".into(),
+            }
+        })
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    async fn upload_bytes_fetch_direct_web(
+        url: &str,
+        headers: &[(String, String)],
+        mime: &str,
+        bytes: &[u8],
+        upload_id: Option<Uuid>,
+        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<u16, ApiClientError> {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        use std::sync::atomic::Ordering;
+        use wasm_bindgen::JsCast as _;
+
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(ApiClientError {
+                status: 0,
+                code: "upload_cancelled".into(),
+                message: String::new(),
+            });
+        }
+        let total_bytes = bytes.len() as u64;
+        let blob = build_upload_blob_web(mime, bytes, &cancelled).await?;
+        let win = web_sys::window().ok_or_else(|| ApiClientError {
+            status: 0,
+            code: "network_error".into(),
+            message: "window_unavailable".into(),
+        })?;
+        let abort_ctrl = web_sys::AbortController::new().map_err(|_| ApiClientError {
+            status: 0,
+            code: "network_error".into(),
+            message: "abort_controller_unavailable".into(),
+        })?;
+        let init = web_sys::RequestInit::new();
+        init.set_method("PUT");
+        init.set_redirect(web_sys::RequestRedirect::Manual);
+        init.set_cache(web_sys::RequestCache::NoStore);
+        init.set_signal(Some(&abort_ctrl.signal()));
+        let js_headers = web_sys::Headers::new().map_err(|_| ApiClientError {
+            status: 0,
+            code: "network_error".into(),
+            message: "headers_unavailable".into(),
+        })?;
+        for (k, v) in headers {
+            if k.eq_ignore_ascii_case("content-length") || k.eq_ignore_ascii_case("host") {
+                continue;
+            }
+            let _ = js_headers.append(k, v);
+        }
+        init.set_headers(&js_headers);
+        init.set_body(&blob.into());
+
+        let done = Rc::new(Cell::new(false));
+        let timed_out = Rc::new(Cell::new(false));
+        struct FetchUploadCleanup {
+            ctrl: web_sys::AbortController,
+            done: Rc<Cell<bool>>,
+            upload_id: Option<Uuid>,
+        }
+        impl Drop for FetchUploadCleanup {
+            fn drop(&mut self) {
+                if !self.done.get() {
+                    self.done.set(true);
+                    self.ctrl.abort();
+                }
+                if let Some(uid) = self.upload_id {
+                    WEB_ACTIVE_UPLOAD_XHRS.with(|m| {
+                        let mut map = m.borrow_mut();
+                        if map.get(&uid).is_some_and(|cur| cur.same_abort(&self.ctrl)) {
+                            map.remove(&uid);
+                        }
+                    });
+                }
+            }
+        }
+        if let Some(uid) = upload_id {
+            WEB_ACTIVE_UPLOAD_XHRS.with(|m| {
+                m.borrow_mut()
+                    .insert(uid, WebActiveUploadHandle::FetchAbort(abort_ctrl.clone()));
+            });
+        }
+        let _cleanup = FetchUploadCleanup {
+            ctrl: abort_ctrl.clone(),
+            done: Rc::clone(&done),
+            upload_id,
+        };
+        let timeout_secs = 120u64
+            .saturating_add(total_bytes / (128 * 1024))
+            .clamp(120, 1800);
+        {
+            let ctrl_t = abort_ctrl.clone();
+            let done_t = Rc::clone(&done);
+            let timed_out_t = Rc::clone(&timed_out);
+            spawn_app(async move {
+                timer(Duration::from_secs(timeout_secs)).await;
+                if !done_t.get() {
+                    timed_out_t.set(true);
+                    ctrl_t.abort();
+                }
+            });
+        }
+        let res = crate::media::await_js_promise(win.fetch_with_str_and_init(url, &init)).await;
+        done.set(true);
+        match res {
+            Ok(resp_val) => {
+                let resp: web_sys::Response = resp_val.dyn_into().map_err(|_| ApiClientError {
+                    status: 0,
+                    code: "network_error".into(),
+                    message: "invalid_fetch_response".into(),
+                })?;
+                Ok(resp.status())
+            }
+            Err(e) => {
+                if timed_out.get() {
+                    Err(ApiClientError {
+                        status: 0,
+                        code: "upload_timeout".into(),
+                        message: "fetch_timeout".into(),
+                    })
+                } else if cancelled.load(Ordering::Relaxed) || abort_ctrl.signal().aborted() {
+                    Err(ApiClientError {
+                        status: 0,
+                        code: "upload_cancelled".into(),
+                        message: String::new(),
+                    })
+                } else {
+                    Err(ApiClientError {
+                        status: 0,
+                        code: "network_error".into(),
+                        message: format!("{e:?}"),
+                    })
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
     async fn upload_bytes_xhr_web(
         url: &str,
         headers: &[(String, String)],
@@ -6759,44 +7149,7 @@ compact_items! {
             let _ = xhr.set_request_header(k, v);
         }
 
-        // Copy into Blob in <= 2 MiB cooperative chunks (respecting <= 4ms frame budget on wasm32)
-        // instead of a single synchronous multi-hundred-MiB `Uint8Array::from(bytes)` stall.
-        let parts = js_sys::Array::new();
-        let perf_blob = web_sys::window().and_then(|w| w.performance());
-        let mut t_slice = perf_blob.as_ref().map_or(0.0, |p| p.now());
-        for chunk in bytes.chunks(2 * 1024 * 1024) {
-            if cancelled.load(Ordering::Relaxed) {
-                return Err(ApiClientError {
-                    status: 0,
-                    code: "upload_cancelled".into(),
-                    message: String::new(),
-                });
-            }
-            let arr = js_sys::Uint8Array::from(chunk);
-            parts.push(&arr);
-            if let Some(ref p) = perf_blob
-                && p.now() - t_slice >= 3.5
-            {
-                nsh_core::prelude::next_frame().await;
-                if cancelled.load(Ordering::Relaxed) {
-                    return Err(ApiClientError {
-                        status: 0,
-                        code: "upload_cancelled".into(),
-                        message: String::new(),
-                    });
-                }
-                t_slice = p.now();
-            }
-        }
-        let bag = web_sys::BlobPropertyBag::new();
-        bag.set_type(mime);
-        let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &bag).map_err(
-            |_| ApiClientError {
-                status: 0,
-                code: "network_error".into(),
-                message: "blob_create_failed".into(),
-            },
-        )?;
+        let blob = build_upload_blob_web(mime, bytes, &cancelled).await?;
 
         struct XhrState {
             result: Option<Result<(u16, String), ApiClientError>>,
@@ -6850,7 +7203,7 @@ compact_items! {
                 if let Some(uid) = self.upload_id {
                     WEB_ACTIVE_UPLOAD_XHRS.with(|m| {
                         let mut map = m.borrow_mut();
-                        if map.get(&uid).is_some_and(|cur| cur == &self.xhr) {
+                        if map.get(&uid).is_some_and(|cur| cur.same_xhr(&self.xhr)) {
                             map.remove(&uid);
                         }
                     });
@@ -6962,7 +7315,8 @@ compact_items! {
 
         if let Some(uid) = upload_id {
             WEB_ACTIVE_UPLOAD_XHRS.with(|m| {
-                m.borrow_mut().insert(uid, xhr.clone());
+                m.borrow_mut()
+                    .insert(uid, WebActiveUploadHandle::Xhr(xhr.clone()));
             });
         }
         let _cleanup = XhrCleanup {
@@ -7278,14 +7632,18 @@ compact_items! {
                 if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
                     headers.push(("Content-Type".into(), mime.clone()));
                 }
-                let direct_res = upload_bytes_xhr_web(
+                // Use `web_sys::Window::fetch_with_str_and_init` with `RequestRedirect::Manual`,
+                // an abort controller registered in `WEB_ACTIVE_UPLOAD_XHRS`, and cooperative
+                // 2 MiB Blob chunking so direct object-storage PUTs block unvalidated 3xx
+                // redirects, support cancel/sign-out/timeout abort, and avoid duplicating large
+                // buffers in WASM linear memory (F-dd51e156c1).
+                let direct_res = upload_bytes_fetch_direct_web(
                     &direct_url,
                     &headers,
                     &mime,
                     &bytes,
                     upload_id,
                     std::sync::Arc::clone(&cancelled),
-                    std::rc::Rc::clone(&on_progress),
                 )
                 .await;
                 if !is_alive() {
@@ -7295,7 +7653,7 @@ compact_items! {
                     return UploadStepOutcome::AbortedStale;
                 }
                 match direct_res {
-                    Ok((st, _)) if (200..300).contains(&st) => {
+                    Ok(st) if (200..300).contains(&st) => {
                         on_progress(total_u64, total_u64);
                         on_phase(Phase::Finalizing);
                         let req = CompleteFileUploadRequest { lease, width: dims.map(|(w, _)| w), height: dims.map(|(_, h)| h) };
@@ -10948,7 +11306,7 @@ compact_items! {
                 url: trimmed.clone(),
                 headers: Vec::new(),
                 body: HttpBody::Empty,
-                follow_redirects: true,
+                follow_redirects: false,
                 cache: HttpCache::NoStore,
             })
             .await
@@ -10973,7 +11331,7 @@ compact_items! {
                 url: trimmed.clone(),
                 headers: Vec::new(),
                 body: HttpBody::Empty,
-                follow_redirects: true,
+                follow_redirects: false,
                 cache: HttpCache::NoStore,
             })
             .await
@@ -11194,15 +11552,36 @@ compact_items! {
                 }
                 #[cfg(any(target_os = "ios", target_os = "android"))]
                 {
-                    let is_img =
+                    let want_img =
                         crate::attachments::is_raster_image_attachment(&eff_name, &eff_mime);
-                    let is_vid = crate::attachments::is_video_attachment(&eff_name, &eff_mime);
-                    if is_img || is_vid {
+                    let want_vid = crate::attachments::is_video_attachment(&eff_name, &eff_mime);
+                    // Probe the actual staged file content before inserting into system Photos /
+                    // Android MediaStore so arbitrary or mismatched non-media bytes cannot be
+                    // persisted into Pictures/Movies under a spoofed MIME/extension (F-d74d400aa7).
+                    let probe_path = staged_path.clone();
+                    let verified_media = if want_img || want_vid {
+                        nsh_core::prelude::blocking(move || {
+                            oarchat_nshm::probe_verified_gallery_media_file(&probe_path, want_vid)
+                                .or_else(|_| {
+                                    oarchat_nshm::probe_verified_gallery_media_file(
+                                        &probe_path,
+                                        !want_vid,
+                                    )
+                                })
+                                .ok()
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                    } else {
+                        None
+                    };
+                    if let Some(verified) = verified_media {
                         let (tx, rx) = tokio::sync::oneshot::channel();
                         oarchat_nshm::save_media_to_photos(
                             staged_path.clone(),
-                            eff_mime.clone(),
-                            is_vid,
+                            verified.mime.to_string(),
+                            verified.is_video,
                             move |res| {
                                 let _ = tx.send(res);
                             },
@@ -12099,7 +12478,7 @@ compact_items! {
                         store.toast_err("mediaCopyImageFailedToast");
                         return;
                     };
-                    let Ok((_, eff_mime, bytes)) =
+                    let Ok((_, _fetched_mime, bytes)) =
                         fetch_original_file_bytes_wasm(store, fid, None, None).await
                     else {
                         clear_dl();
@@ -12108,9 +12487,18 @@ compact_items! {
                         }
                         return;
                     };
+                    // F-e882f04236: Verify safe raster magic bytes BEFORE caching, creating a
+                    // `blob:` URL, or copying image bytes to clipboard on wasm32.
+                    let Some(safe_mime) = oarchat_ui::detect_safe_raster_image_mime(&bytes) else {
+                        clear_dl();
+                        if is_same_live_session(store, sgen, expected_uid) {
+                            store.toast_err("mediaCopyImageFailedToast");
+                        }
+                        return;
+                    };
+                    let eff_mime = safe_mime.to_string();
                     if let Some(uid) = expected_uid
                         && !norm_origin.is_empty()
-                        && oarchat_ui::detect_safe_raster_image_mime(&bytes).is_some()
                     {
                         let cache_key = file_img_cache_key(fid, "original");
                         web_media_cache_write(uid, &norm_origin, &cache_key, &eff_mime, &bytes)
@@ -15369,10 +15757,14 @@ compact_items! {
         let base_url = store.api_base_url.get_untracked();
         let expected_origin = crate::state::normalize_api_origin(&base_url);
         store.magic_link_busy.set(true);
-        let path = format!("/v1/auth/magic-link/{}/preview", url_encode(&token));
+        let req_body = json!({ "token": token });
         spawn_app(async move {
             let res = api_request_typed::<oarchat_protocol::models::MagicLinkPreviewDto>(
-                &base_url, "GET", &path, None, None,
+                &base_url,
+                "POST",
+                "/v1/auth/magic-link/preview",
+                None,
+                Some(req_body),
             )
             .await;
             if current_session_generation() != sgen
@@ -15897,12 +16289,16 @@ compact_items! {
         provider: String,
         state: String,
         verifier: String,
+        #[serde(default)]
+        origin: String,
         expires_at_ms: i64,
     }
 
     #[derive(serde::Serialize, serde::Deserialize)]
     struct PersistedSsoVerifier {
         verifier: String,
+        #[serde(default)]
+        origin: String,
         expires_at_ms: i64,
     }
 
@@ -15944,11 +16340,21 @@ compact_items! {
         }
     }
 
-    pub(crate) fn persist_session_oauth_pkce(provider: &str, state: &str, verifier: &str) {
+    pub(crate) fn persist_session_oauth_pkce(
+        origin: &str,
+        provider: &str,
+        state: &str,
+        verifier: &str,
+    ) {
+        let norm_origin = crate::state::normalize_api_origin(origin);
+        if norm_origin.is_empty() {
+            return;
+        }
         let payload = PersistedOAuthPkce {
             provider: provider.to_string(),
             state: state.to_string(),
             verifier: verifier.to_string(),
+            origin: norm_origin,
             expires_at_ms: chrono::Utc::now().timestamp_millis() + AUTH_PKCE_TTL_MS,
         };
         if let Ok(raw) = serde_json::to_string(&payload) {
@@ -15956,30 +16362,47 @@ compact_items! {
         }
     }
 
-    pub(crate) fn load_session_oauth_pkce() -> Option<(String, String, String)> {
-        let raw = read_ephemeral_auth_item(AUTH_PKCE_STORAGE_KEY)?;
-        if let Ok(p) = serde_json::from_str::<PersistedOAuthPkce>(&raw) {
-            if p.expires_at_ms <= chrono::Utc::now().timestamp_millis()
-                || p.provider.trim().is_empty()
-                || p.state.trim().is_empty()
-                || p.verifier.trim().is_empty()
-            {
-                remove_ephemeral_auth_item(AUTH_PKCE_STORAGE_KEY);
-                return None;
-            }
-            return Some((p.provider, p.state, p.verifier));
+    pub(crate) fn load_session_oauth_pkce_for_origin(
+        expected_origin: &str,
+    ) -> Option<(String, String, String)> {
+        let expected_norm = crate::state::normalize_api_origin(expected_origin);
+        if expected_norm.is_empty() {
+            return None;
         }
-        // Backwards compatibility with legacy 3-tuple sessionStorage entries.
-        serde_json::from_str::<(String, String, String)>(&raw).ok()
+        let raw = read_ephemeral_auth_item(AUTH_PKCE_STORAGE_KEY)?;
+        let Ok(p) = serde_json::from_str::<PersistedOAuthPkce>(&raw) else {
+            // Fail closed on legacy originless records that cannot be bound to an origin.
+            remove_ephemeral_auth_item(AUTH_PKCE_STORAGE_KEY);
+            return None;
+        };
+        let stored_norm = crate::state::normalize_api_origin(&p.origin);
+        if p.expires_at_ms <= chrono::Utc::now().timestamp_millis()
+            || p.provider.trim().is_empty()
+            || p.state.trim().is_empty()
+            || p.verifier.trim().is_empty()
+            || stored_norm.is_empty()
+        {
+            remove_ephemeral_auth_item(AUTH_PKCE_STORAGE_KEY);
+            return None;
+        }
+        if stored_norm != expected_norm {
+            return None;
+        }
+        Some((p.provider, p.state, p.verifier))
     }
 
     pub(crate) fn clear_session_oauth_pkce() {
         remove_ephemeral_auth_item(AUTH_PKCE_STORAGE_KEY);
     }
 
-    pub(crate) fn persist_session_sso_verifier(verifier: &str) {
+    pub(crate) fn persist_session_sso_verifier(origin: &str, verifier: &str) {
+        let norm_origin = crate::state::normalize_api_origin(origin);
+        if norm_origin.is_empty() {
+            return;
+        }
         let payload = PersistedSsoVerifier {
             verifier: verifier.to_string(),
+            origin: norm_origin,
             expires_at_ms: chrono::Utc::now().timestamp_millis() + AUTH_PKCE_TTL_MS,
         };
         if let Ok(raw) = serde_json::to_string(&payload) {
@@ -15987,19 +16410,56 @@ compact_items! {
         }
     }
 
-    pub(crate) fn load_session_sso_verifier() -> Option<String> {
-        let raw = read_ephemeral_auth_item(AUTH_SSO_STORAGE_KEY)?;
-        if let Ok(p) = serde_json::from_str::<PersistedSsoVerifier>(&raw) {
-            if p.expires_at_ms <= chrono::Utc::now().timestamp_millis()
-                || p.verifier.trim().is_empty()
-            {
-                remove_ephemeral_auth_item(AUTH_SSO_STORAGE_KEY);
-                return None;
-            }
-            return Some(p.verifier);
+    pub(crate) fn load_session_sso_verifier_for_origin(expected_origin: &str) -> Option<String> {
+        let expected_norm = crate::state::normalize_api_origin(expected_origin);
+        if expected_norm.is_empty() {
+            return None;
         }
-        let trimmed = raw.trim();
-        (!trimmed.is_empty()).then(|| trimmed.to_string())
+        let raw = read_ephemeral_auth_item(AUTH_SSO_STORAGE_KEY)?;
+        let Ok(p) = serde_json::from_str::<PersistedSsoVerifier>(&raw) else {
+            // Fail closed on legacy originless verifier records (X-d84e567645).
+            remove_ephemeral_auth_item(AUTH_SSO_STORAGE_KEY);
+            return None;
+        };
+        let stored_norm = crate::state::normalize_api_origin(&p.origin);
+        if p.expires_at_ms <= chrono::Utc::now().timestamp_millis()
+            || p.verifier.trim().is_empty()
+            || stored_norm.is_empty()
+        {
+            remove_ephemeral_auth_item(AUTH_SSO_STORAGE_KEY);
+            return None;
+        }
+        if stored_norm != expected_norm {
+            return None;
+        }
+        Some(p.verifier)
+    }
+
+    pub(crate) fn has_persisted_auth_pkce() -> bool {
+        read_ephemeral_auth_item(AUTH_PKCE_STORAGE_KEY).is_some()
+            || read_ephemeral_auth_item(AUTH_SSO_STORAGE_KEY).is_some()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn has_persisted_auth_pkce_for_other_origin(origin: &str) -> bool {
+        let norm = crate::state::normalize_api_origin(origin);
+        let oauth_mismatch = read_ephemeral_auth_item(AUTH_PKCE_STORAGE_KEY).is_some_and(|raw| {
+            serde_json::from_str::<PersistedOAuthPkce>(&raw)
+                .map(|p| {
+                    let s = crate::state::normalize_api_origin(&p.origin);
+                    s.is_empty() || s != norm
+                })
+                .unwrap_or(true)
+        });
+        let sso_mismatch = read_ephemeral_auth_item(AUTH_SSO_STORAGE_KEY).is_some_and(|raw| {
+            serde_json::from_str::<PersistedSsoVerifier>(&raw)
+                .map(|p| {
+                    let s = crate::state::normalize_api_origin(&p.origin);
+                    s.is_empty() || s != norm
+                })
+                .unwrap_or(true)
+        });
+        oauth_mismatch || sso_mismatch
     }
 
     pub(crate) fn clear_session_sso_verifier() {
@@ -16056,13 +16516,14 @@ compact_items! {
     }
 
     pub fn hydrate_pending_auth_flows_from_session(store: ClientStore) {
+        let cur_origin = store.api_base_url.get_untracked();
         if store.pending_oauth_pkce.with_untracked(Option::is_none)
-            && let Some(pkce) = load_session_oauth_pkce()
+            && let Some(pkce) = load_session_oauth_pkce_for_origin(&cur_origin)
         {
             store.pending_oauth_pkce.set(Some(pkce));
         }
         if store.pending_sso_verifier.with_untracked(Option::is_none)
-            && let Some(ver) = load_session_sso_verifier()
+            && let Some(ver) = load_session_sso_verifier_for_origin(&cur_origin)
         {
             store.pending_sso_verifier.set(Some(ver));
         }
@@ -16224,15 +16685,16 @@ compact_items! {
             return;
         }
         let trimmed = authorize_url.trim();
-        if trimmed.is_empty() {
+        let base_url = store.api_base_url.get_untracked();
+        if !crate::auth::is_allowed_sso_launch_url(trimmed, &base_url) {
+            store.toast_err("toastSsoFailed");
             return;
         }
         let sgen = current_session_generation();
-        let base_url = store.api_base_url.get_untracked();
         let verifier = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
         let kind = oauth_client_kind();
-        persist_session_sso_verifier(&verifier);
+        persist_session_sso_verifier(&base_url, &verifier);
         batch(|| {
             store.auth_status_banner.set(None);
             store.auth_status_banner_is_error.set(false);
@@ -16263,10 +16725,11 @@ compact_items! {
             return;
         }
         let trimmed_state = state_str.trim();
+        let cur_base_url = store.api_base_url.get_untracked();
         let verifier_opt = store
             .pending_sso_verifier
             .get_untracked()
-            .or_else(load_session_sso_verifier);
+            .or_else(|| load_session_sso_verifier_for_origin(&cur_base_url));
         let (Ok(state_uuid), Some(verifier)) = (Uuid::parse_str(trimmed_state), verifier_opt)
         else {
             let msg = store.tr("toastSsoFailed");
@@ -16334,5 +16797,46 @@ compact_items! {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod url_ssrf_guard_tests {
+    use super::{is_allowed_external_url, is_private_or_loopback_host, parse_scheme_host_port};
+
+    #[test]
+    fn rejects_unicode_dot_and_fullwidth_host_ssrf_bypasses() {
+        for bad_host in [
+            "127\u{3002}0\u{3002}0\u{3002}1",
+            "169\u{3002}254\u{3002}169\u{3002}254",
+            "\u{FF11}\u{FF12}\u{FF17}.\u{FF10}.\u{FF10}.\u{FF11}",
+            "\u{FF4C}\u{FF4F}\u{FF43}\u{FF41}\u{FF4C}\u{FF48}\u{FF4F}\u{FF53}\u{FF54}",
+            "foo\u{3002}localhost",
+            "admin\u{3002}internal",
+            "gitlab\u{FF0E}local",
+            "127\u{FF61}0\u{FF61}0\u{FF61}1",
+        ] {
+            assert!(
+                is_private_or_loopback_host(bad_host),
+                "is_private_or_loopback_host must treat non-ASCII host as blocked: {bad_host:?}"
+            );
+            let url = format!("https://{bad_host}/secret");
+            assert!(
+                parse_scheme_host_port(&url).is_none(),
+                "parse_scheme_host_port must reject non-ASCII hostname: {url:?}"
+            );
+            assert!(
+                !is_allowed_external_url(&url, "https://api.oarchat.com"),
+                "is_allowed_external_url must reject non-ASCII hostname: {url:?}"
+            );
+            assert!(
+                !crate::auth::is_safe_sso_launch_url(&url),
+                "is_safe_sso_launch_url must reject non-ASCII hostname: {url:?}"
+            );
+        }
+        assert!(is_allowed_external_url(
+            "https://cdn.example.com/assets/file.png",
+            "https://api.oarchat.com"
+        ));
     }
 }

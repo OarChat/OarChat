@@ -1,6 +1,6 @@
 use crate::db::{
     channel_display_name_sql, channel_member_cleared_before_seq, is_channel_member,
-    lock_channel_membership_access,
+    lock_channel_membership_access, lock_channel_membership_access_with_kind,
 };
 use crate::error::{ApiError, ApiResult};
 use crate::models::{
@@ -864,21 +864,20 @@ async fn load_accessible_message_meta_full(
     require_thread_alive: bool,
 ) -> ApiResult<AccessibleMessageMeta> {
     let where_clause = if require_thread_alive {
-        visible_thread_clause("m", "COALESCE(cm.cleared_before_seq, 0)")
+        visible_thread_clause("m", "cm.cleared_before_seq")
     } else {
         "m.deleted_at IS NULL".to_string()
     };
     let sql = format!(
         "SELECT m.channel_id, m.parent_id, m.sender_id, m.seq,
-                (cm.user_id IS NOT NULL) AS is_channel_member,
-                COALESCE(cm.cleared_before_seq, 0) AS cleared_before_seq
+                cm.cleared_before_seq
          FROM messages m
          JOIN channels c ON c.id = m.channel_id
          JOIN workspaces w ON w.id = c.workspace_id AND w.suspended_at IS NULL
          JOIN memberships wm ON wm.workspace_id = c.workspace_id
            AND wm.user_id = $2
            AND wm.deactivated_at IS NULL
-         LEFT JOIN channel_members cm ON cm.channel_id = m.channel_id
+         JOIN channel_members cm ON cm.channel_id = m.channel_id
            AND cm.user_id = $2
          WHERE m.id = $1 AND {where_clause}"
     );
@@ -888,9 +887,6 @@ async fn load_accessible_message_meta_full(
         .fetch_optional(pool)
         .await?
         .ok_or(ApiError::NotFound)?;
-    if !row.get::<bool, _>("is_channel_member") {
-        return Err(ApiError::NotChannelMember);
-    }
     Ok(AccessibleMessageMeta {
         channel_id: row.get("channel_id"),
         parent_id: row.get("parent_id"),
@@ -1221,8 +1217,8 @@ pub async fn create_message_detailed(
         .await?;
     let mut tx = pool.begin().await?;
 
-    let (workspace_id, cleared_before_seq) =
-        lock_channel_membership_access(&mut tx, channel_id, user_id).await?;
+    let (workspace_id, cleared_before_seq, initial_channel_kind) =
+        lock_channel_membership_access_with_kind(&mut tx, channel_id, user_id).await?;
     crate::billing::ensure_workspace_writable_in_tx(&mut tx, workspace_id).await?;
 
     // Lock the thread root before touching attachment rows. Deleting a root
@@ -1304,6 +1300,19 @@ pub async fn create_message_detailed(
             unhidden_members: Vec::new(),
             suppressed_user_ids: Vec::new(),
         });
+    }
+
+    // For direct channels, lock all DM `channel_members` rows in deterministic `user_id`
+    // order BEFORE `UPDATE channels SET last_seq = ...` so unhiding hidden participants obeys
+    // the canonical `workspaces -> memberships -> channel_members -> channels` lock order and
+    // cannot AB-BA deadlock with `leave_channel_detailed_with_default` or `hide_direct_channel`.
+    if initial_channel_kind == "direct" {
+        sqlx::query_scalar::<_, Uuid>(
+            "SELECT user_id FROM channel_members WHERE channel_id = $1 ORDER BY user_id ASC FOR NO KEY UPDATE",
+        )
+        .bind(channel_id)
+        .fetch_all(&mut *tx)
+        .await?;
     }
 
     // The event log is the durable backfill sequence. A stale event left at the
@@ -1502,18 +1511,22 @@ pub async fn create_message_detailed(
         Vec::new()
     };
 
-    let unhidden_members: Vec<(Uuid, String)> = sqlx::query_as(
-        "UPDATE channel_members
-         SET hidden_at = NULL
-         WHERE channel_id = $1
-           AND hidden_at IS NOT NULL
-           AND cleared_before_seq < $2
-         RETURNING user_id, notify_level",
-    )
-    .bind(channel_id)
-    .bind(visibility_seq)
-    .fetch_all(&mut *tx)
-    .await?;
+    let unhidden_members: Vec<(Uuid, String)> = if channel_kind == "direct" {
+        sqlx::query_as(
+            "UPDATE channel_members
+             SET hidden_at = NULL
+             WHERE channel_id = $1
+               AND hidden_at IS NOT NULL
+               AND cleared_before_seq < $2
+             RETURNING user_id, notify_level",
+        )
+        .bind(channel_id)
+        .bind(visibility_seq)
+        .fetch_all(&mut *tx)
+        .await?
+    } else {
+        Vec::new()
+    };
 
     tx.commit().await?;
     // The message was just created, so reactions/pins/saves are empty and the
@@ -2269,8 +2282,9 @@ pub async fn delete_message_with_files(
         // Reclaim any candidate `purpose = 'attachment'` file in this workspace
         // once zero live messages and zero user avatars reference it, even when
         // the last surviving reference was a cross-user forward (`f.uploader_id != user_id`).
-        // M30 ("deleting a root never destroys another user's reply attachments")
-        // remains enforced above because `reply_bodies` only collects `sender_id = $2`.
+        // Never delete a file that is still referenced by another user's non-deleted reply
+        // (even under a deleted root) or a non-deleted reply when the file was uploaded by
+        // another user (`f.uploader_id <> $3`), enforcing M30 / F-9325e2d135.
         let deleted_rows = sqlx::query(
             "DELETE FROM files f
              WHERE f.id = ANY($1::uuid[])
@@ -2285,10 +2299,15 @@ pub async fn delete_message_with_files(
                    JOIN channels c ON c.id = m.channel_id
                    WHERE c.workspace_id = f.workspace_id
                      AND m.deleted_at IS NULL
-                     AND (m.parent_id IS NULL OR EXISTS (
-                         SELECT 1 FROM messages pm
-                         WHERE pm.id = m.parent_id AND pm.deleted_at IS NULL
-                     ))
+                     AND (
+                         m.parent_id IS NULL
+                         OR EXISTS (
+                             SELECT 1 FROM messages pm
+                             WHERE pm.id = m.parent_id AND pm.deleted_at IS NULL
+                         )
+                         OR m.sender_id <> $3
+                         OR f.uploader_id <> $3
+                     )
                      AND (m.body -> 'attachments')
                          @> jsonb_build_array(jsonb_build_object('file_id', f.id::text))
                )
@@ -2299,6 +2318,7 @@ pub async fn delete_message_with_files(
         )
         .bind(&lock_ids)
         .bind(workspace_id)
+        .bind(user_id)
         .fetch_all(&mut *tx)
         .await?;
         deleted_rows
@@ -3478,16 +3498,15 @@ pub async fn fetch_message(
     message_id: Uuid,
     user_id: Uuid,
 ) -> ApiResult<MessageDto> {
-    let select_prefix = message_select_with_extra("(cm.user_id IS NOT NULL) AS is_channel_member");
-    let visible = visible_thread_clause("m", "COALESCE(cm.cleared_before_seq, 0)");
+    let visible = visible_thread_clause("m", "cm.cleared_before_seq");
     let sql = format!(
-        "{select_prefix}
+        "{MESSAGE_SELECT}
          JOIN channels c ON c.id = m.channel_id
          JOIN workspaces w ON w.id = c.workspace_id AND w.suspended_at IS NULL
          JOIN memberships wm ON wm.workspace_id = c.workspace_id
            AND wm.user_id = $2
            AND wm.deactivated_at IS NULL
-         LEFT JOIN channel_members cm ON cm.channel_id = m.channel_id
+         JOIN channel_members cm ON cm.channel_id = m.channel_id
            AND cm.user_id = $2
          WHERE m.id = $1 AND {visible}"
     );
@@ -3497,9 +3516,6 @@ pub async fn fetch_message(
         .fetch_optional(pool)
         .await?
         .ok_or(ApiError::NotFound)?;
-    if !row.get::<bool, _>("is_channel_member") {
-        return Err(ApiError::NotChannelMember);
-    }
     hydrate_messages(pool, vec![row], user_id)
         .await?
         .pop()

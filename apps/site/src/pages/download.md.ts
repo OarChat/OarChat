@@ -35,7 +35,8 @@ ${en.verdict}
 | Windows (ARM64) | aarch64 · Win32 / Direct2D Native (Win10 1903+/11) | ${RELEASE_ASSETS['windows-arm64'].format} | ${RELEASE_ASSETS['windows-arm64'].size} | ${RELEASE_ASSETS['windows-arm64'].url} |
 | Linux (x64) | x86_64 · GTK 4.14+ Native | ${RELEASE_ASSETS['linux-x64'].format} | ${RELEASE_ASSETS['linux-x64'].size} | ${RELEASE_ASSETS['linux-x64'].url} |
 | Linux (ARM64) | aarch64 · GTK 4.14+ Native | ${RELEASE_ASSETS['linux-arm64'].format} | ${RELEASE_ASSETS['linux-arm64'].size} | ${RELEASE_ASSETS['linux-arm64'].url} |
-| Android | Official Signed APK (Android 8.0+ / API 26+) | ${RELEASE_ASSETS['android-apk'].format} | ${RELEASE_ASSETS['android-apk'].size} | ${RELEASE_ASSETS['android-apk'].url} |
+| Android (Google Play) | Native Android Views (Android 8.0+ / API 26+) | Google Play | ${MOBILE_STORE_STATUS.googlePlayLive ? 'Live' : 'In Review'} | ${MOBILE_STORE_STATUS.googlePlayLive && MOBILE_STORE_STATUS.googlePlayUrl ? MOBILE_STORE_STATUS.googlePlayUrl : `${origin}/download/#android`} |
+| Android (Signed APK) | Official Signed APK (Android 8.0+ / API 26+) | ${RELEASE_ASSETS['android-apk'].format} | ${RELEASE_ASSETS['android-apk'].size} | ${RELEASE_ASSETS['android-apk'].url} |
 | iOS & iPadOS | UIKit Native (iOS 15.0+ / iPadOS 15.0+) | App Store | ${MOBILE_STORE_STATUS.iosAppStoreLive ? 'Live' : 'In Review'} | ${MOBILE_STORE_STATUS.iosAppStoreLive && MOBILE_STORE_STATUS.iosAppStoreUrl ? MOBILE_STORE_STATUS.iosAppStoreUrl : `${origin}/download/#ios`} |
 | Web Client | Pure Rust WebAssembly (\`longbridge/nsh\`) | Browser (No Install) | ~5.3 MB (br) | ${APP_URL} |
 | Self-Hosted Server (AGPLv3) | 2 Containers (Rust + PG 16) | Docker / 1-Line Script | $0 Forever | \`curl -fsSL ${origin}/install.sh | sh\` |

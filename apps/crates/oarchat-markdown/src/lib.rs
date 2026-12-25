@@ -10,10 +10,11 @@ pub use editor::{
 };
 pub use emoji::{JumboEmojiMetrics, K_MAX_JUMBO_EMOJI_COUNT, analyze_jumbo_emoji};
 pub use rich::{
-    CalloutKind, SmartLinkChip, SmartLinkKind, detect_smart_link_chip, format_latex_display,
-    inline_nodes_to_plain_text, should_suggest_code_attachment, suggest_code_filename,
-    table_to_csv, table_to_markdown, toggle_task_checkbox, tsv_or_csv_to_markdown_table,
-    unescape_bare_url_escapes, unescape_wysiwyg_extensions,
+    CalloutKind, SmartLinkChip, SmartLinkKind, detect_smart_link_chip, escape_csv_cell,
+    format_latex_display, inline_nodes_to_plain_text, is_csv_ignorable_unicode_char,
+    should_suggest_code_attachment, suggest_code_filename, table_to_csv, table_to_markdown,
+    toggle_task_checkbox, tsv_or_csv_to_markdown_table, unescape_bare_url_escapes,
+    unescape_wysiwyg_extensions,
 };
 
 use pulldown_cmark::{
@@ -2046,6 +2047,15 @@ fn protect_bare_urls_in_plain_line(
                         continue;
                     }
                 }
+                // Advance past the entire scanned URL span even when sentinel protection
+                // is unnecessary so nested bare URLs such as repeated `https://a.example/(`
+                // never trigger quadratic suffix rescanning (F-8ecba56731).
+                if end > i {
+                    seen_md.observe(&bytes[i..end]);
+                    out.push_str(&line[i..end]);
+                    i = end;
+                    continue;
+                }
             }
         }
         let ch = line[i..].chars().next().unwrap();
@@ -2057,6 +2067,58 @@ fn protect_bare_urls_in_plain_line(
     out
 }
 
+/// Returns `true` if `raw` contains literal sentinel characters (`U+E000`/`U+E001`) or
+/// numeric HTML character references (`&#57344;`, `&#xE000;`, `&#57345;`, `&#xE001;`) that
+/// CommonMark entity decoding would turn into those sentinel characters (F-8e29562cf1).
+fn contains_sentinel_char_or_entity(raw: &str) -> bool {
+    if raw.contains(URL_SENTINEL_START) || raw.contains(URL_SENTINEL_END) {
+        return true;
+    }
+    if !raw.contains("&#") {
+        return false;
+    }
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i + 2 < bytes.len() {
+        let Some(rel) = raw[i..].find("&#") else {
+            break;
+        };
+        let start = i + rel + 2;
+        if start >= bytes.len() {
+            break;
+        }
+        let (is_hex, mut p) = if matches!(bytes[start], b'x' | b'X') {
+            (true, start + 1)
+        } else {
+            (false, start)
+        };
+        let dstart = p;
+        while p < bytes.len()
+            && p - dstart < 12
+            && if is_hex {
+                bytes[p].is_ascii_hexdigit()
+            } else {
+                bytes[p].is_ascii_digit()
+            }
+        {
+            p += 1;
+        }
+        if p > dstart && p < bytes.len() && bytes[p] == b';' {
+            let digits = &raw[dstart..p];
+            let radix = if is_hex { 16 } else { 10 };
+            if let Ok(cp) = u32::from_str_radix(digits, radix)
+                && (cp == URL_SENTINEL_START as u32 || cp == URL_SENTINEL_END as u32)
+            {
+                return true;
+            }
+            i = p + 1;
+        } else {
+            i = start;
+        }
+    }
+    false
+}
+
 /// Protects bare URLs containing Markdown-active characters (`&`, `_`, `*`, `~`, `$`, `[`, `]`),
 /// non-ASCII IRI paths, or legacy WYSIWYG backslash escapes (`\&`, `\_`) from being split or
 /// mangled by `pulldown-cmark`, while leaving fenced code blocks (including inside blockquotes),
@@ -2064,10 +2126,7 @@ fn protect_bare_urls_in_plain_line(
 /// multi-line explicit Markdown links, and single- and multi-line link reference definitions
 /// untouched.
 fn protect_bare_urls_for_markdown(raw: &str) -> (std::borrow::Cow<'_, str>, Vec<(String, String)>) {
-    if raw.contains(URL_SENTINEL_START)
-        || raw.contains(URL_SENTINEL_END)
-        || !contains_url_hint_ci(raw)
-    {
+    if contains_sentinel_char_or_entity(raw) || !contains_url_hint_ci(raw) {
         return (std::borrow::Cow::Borrowed(raw), Vec::new());
     }
     let lines: Vec<&str> = raw.split('\n').collect();
@@ -2262,6 +2321,27 @@ fn protect_bare_urls_for_markdown(raw: &str) -> (std::borrow::Cow<'_, str>, Vec<
     }
 }
 
+/// Matches a single `\u{E000}U<digits>\u{E001}` sentinel immediately starting at `after_s`
+/// in O(1) time without scanning the rest of `s` (F-8e29562cf1).
+#[inline]
+fn parse_sentinel_at(s: &str, after_s: usize, protected_len: usize) -> Option<(usize, usize)> {
+    let rest = s.get(after_s..)?;
+    let digits_start = rest.strip_prefix('U')?;
+    let digit_len = digits_start.bytes().take_while(u8::is_ascii_digit).count();
+    if digit_len == 0 || digit_len > 20 {
+        return None;
+    }
+    if !digits_start[digit_len..].starts_with(URL_SENTINEL_END) {
+        return None;
+    }
+    let idx = digits_start[..digit_len].parse::<usize>().ok()?;
+    if idx >= protected_len {
+        return None;
+    }
+    let end = after_s + 1 + digit_len + URL_SENTINEL_END.len_utf8();
+    Some((idx, end))
+}
+
 fn restore_protected_urls_plain(s: &str, protected: &[(String, String)]) -> String {
     if !s.contains(URL_SENTINEL_START) {
         return s.to_string();
@@ -2272,13 +2352,11 @@ fn restore_protected_urls_plain(s: &str, protected: &[(String, String)]) -> Stri
         let start = cur + rel_s;
         out.push_str(&s[cur..start]);
         let after_s = start + URL_SENTINEL_START.len_utf8();
-        if let Some(rel_e) = s[after_s..].find(URL_SENTINEL_END)
-            && let Some(num) = s[after_s..after_s + rel_e].strip_prefix('U')
-            && let Ok(idx) = num.parse::<usize>()
+        if let Some((idx, end)) = parse_sentinel_at(s, after_s, protected.len())
             && let Some((display, _)) = protected.get(idx)
         {
             out.push_str(display);
-            cur = after_s + rel_e + URL_SENTINEL_END.len_utf8();
+            cur = end;
             continue;
         }
         out.push(URL_SENTINEL_START);
@@ -2301,9 +2379,7 @@ fn expand_sentinel_text(
             out.push(InlineNode::Text(s[cur..start].to_string()));
         }
         let after_s = start + URL_SENTINEL_START.len_utf8();
-        if let Some(rel_e) = s[after_s..].find(URL_SENTINEL_END)
-            && let Some(num) = s[after_s..after_s + rel_e].strip_prefix('U')
-            && let Ok(idx) = num.parse::<usize>()
+        if let Some((idx, end)) = parse_sentinel_at(s, after_s, protected.len())
             && let Some((display, url)) = protected.get(idx)
         {
             if in_link {
@@ -2314,7 +2390,7 @@ fn expand_sentinel_text(
                     label: vec![InlineNode::Text(display.clone())],
                 });
             }
-            cur = after_s + rel_e + URL_SENTINEL_END.len_utf8();
+            cur = end;
             continue;
         }
         out.push(InlineNode::Text(URL_SENTINEL_START.to_string()));
@@ -4583,5 +4659,105 @@ mod tests {
             }
             other => panic!("expected BlockQuote, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn table_to_csv_neutralizes_bom_format_chars_and_tab_semicolon_formulas() {
+        let td = TableData {
+            alignments: vec![TableAlignment::None; 5],
+            headers: vec![
+                vec![InlineNode::Text("\u{FEFF}=cmd|' /C calc'!A0".into())],
+                vec![InlineNode::Text("\u{200B}+1+1".into())],
+                vec![InlineNode::Text("\u{2060}@SUM(A1)".into())],
+                vec![InlineNode::Text("x\t=1+1".into())],
+                vec![InlineNode::Text("y;=2+2".into())],
+            ],
+            rows: vec![vec![
+                vec![InlineNode::Text("a; \u{FEFF}=3+3".into())],
+                vec![InlineNode::Text("b\n=4+4".into())],
+                vec![InlineNode::Text("c\r-5+5".into())],
+                vec![InlineNode::Text("plain;text".into())],
+                vec![InlineNode::Text("ok".into())],
+            ]],
+        };
+        let csv = table_to_csv(&td);
+        assert!(
+            csv.starts_with("'\u{FEFF}=cmd"),
+            "leading BOM before formula must be prefixed with apostrophe, got {csv:?}"
+        );
+        assert!(csv.contains(",'\u{200B}+1+1,"));
+        assert!(csv.contains(",'\u{2060}@SUM(A1),"));
+        assert!(
+            csv.contains("\"x\t'=1+1\""),
+            "tab-delimited formula must be double-quoted and neutralized: {csv:?}"
+        );
+        assert!(
+            csv.contains("\"y;'=2+2\""),
+            "semicolon-delimited formula must be double-quoted and neutralized: {csv:?}"
+        );
+        assert!(csv.contains("\"a;' \u{FEFF}=3+3\""));
+        assert!(csv.contains("\"b\n'=4+4\""));
+        assert!(csv.contains("\"c\r'-5+5\""));
+        assert!(csv.contains("\"plain;text\""));
+    }
+
+    #[test]
+    fn nested_bare_urls_and_entity_decoded_sentinels_parse_in_linear_time() {
+        // F-8ecba56731: repeated nested `https://a.example/(` must stay strictly linear.
+        let nested = "https://a.example/(".repeat(4_000);
+        let t0 = std::time::Instant::now();
+        let _ = parse_message(&nested);
+        let elapsed_nested = t0.elapsed();
+        assert!(
+            elapsed_nested < std::time::Duration::from_millis(500),
+            "nested bare-URL prescan went super-linear: {elapsed_nested:?}"
+        );
+
+        // F-8e29562cf1: forged entity-decoded U+E000 sentinels must neither forge links nor go quadratic.
+        let forged_many = format!(
+            "https://a.example/x_y {} &#57344;U0&#57345; &#xE000;U0&#xE001;",
+            "&#57344;".repeat(4_000)
+        );
+        let t1 = std::time::Instant::now();
+        let parsed = parse_message(&forged_many);
+        let elapsed_forged = t1.elapsed();
+        assert!(
+            elapsed_forged < std::time::Duration::from_millis(500),
+            "entity-decoded sentinel restore went super-linear: {elapsed_forged:?}"
+        );
+        let link_count = parsed
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                MarkdownBlock::Paragraph(inlines) => Some(
+                    inlines
+                        .iter()
+                        .filter(|n| matches!(n, InlineNode::Link { .. }))
+                        .count(),
+                ),
+                _ => None,
+            })
+            .sum::<usize>();
+        assert!(
+            link_count <= 1,
+            "forged &#57344;U0&#57345; entities must never expand into extra links: {link_count}"
+        );
+
+        // Also directly test expand_sentinel_text and restore_protected_urls_plain with unmatched U+E000.
+        let raw_unmatched = "\u{E000}".repeat(20_000);
+        let protected = vec![(
+            "https://a.example/x_y".to_string(),
+            "https://a.example/x_y".to_string(),
+        )];
+        let t2 = std::time::Instant::now();
+        let plain = restore_protected_urls_plain(&raw_unmatched, &protected);
+        let mut nodes = Vec::new();
+        expand_sentinel_text(&raw_unmatched, &protected, false, &mut nodes);
+        let elapsed_direct = t2.elapsed();
+        assert_eq!(plain.len(), raw_unmatched.len());
+        assert!(
+            elapsed_direct < std::time::Duration::from_millis(200),
+            "direct sentinel restoration must be strictly linear: {elapsed_direct:?}"
+        );
     }
 }

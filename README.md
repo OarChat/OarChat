@@ -23,6 +23,7 @@
 <p align="center">
   <a href="https://github.com/OarChat/OarChat/actions/workflows/ci.yml"><img src="https://github.com/OarChat/OarChat/actions/workflows/ci.yml/badge.svg" alt="CI Status" /></a>
   <a href="https://github.com/OarChat/OarChat/releases/latest"><img src="https://img.shields.io/github/v/release/OarChat/OarChat?style=flat-square&color=2B5B84&label=Release" alt="Latest Release" /></a>
+  <a href="https://play.google.com/store/apps/details?id=com.omachat.omachat_app"><img src="https://img.shields.io/badge/Google%20Play-Live-16794C?style=flat-square&logo=googleplay&logoColor=white" alt="OarChat on Google Play" /></a>
   <a href="https://github.com/OarChat/OarChat/pkgs/container/oarchat"><img src="https://img.shields.io/badge/GHCR-amd64%20%2B%20arm64-1C1C1B?style=flat-square&logo=docker&logoColor=white" alt="Multi-arch Docker Image on GHCR" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPLv3-2B5B84?style=flat-square" alt="AGPL-3.0-only License" /></a>
   <img src="https://img.shields.io/badge/Pricing-%240%2Fseat%20%C2%B7%20Unlimited-16794C?style=flat-square" alt="$0/seat Unlimited Members & History" />
@@ -129,10 +130,9 @@ curl -fsSL https://oarchat.com/install.sh | sh
 | **1-Line Linux Installer** | `curl -fsSL https://oarchat.com/install.sh \| sh` | Pulls `ghcr.io/oarchat/oarchat:latest` (30s startup, auto source fallback), auto secrets (`chmod 600`), **Caddy TLS 1.3** or zero-port **Cloudflare Tunnel** (`--mode tunnel`) | [`scripts/install.sh`](scripts/install.sh) |
 | **Docker Compose** | `docker compose pull && docker compose up -d --no-build` | Official `linux/amd64` + `linux/arm64` image with SLSA provenance + standard PostgreSQL 16 | [`docker-compose.yml`](docker-compose.yml) |
 | **Render (1-Click)** | [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/OarChat/OarChat) | EU Frankfurt Blueprint (`render.yaml`), prebuilt GHCR pull, Managed PostgreSQL 16, auto `JWT_SECRET`, `/readyz` health checks | [`deploy/render/README.md`](deploy/render/README.md) |
-| **Railway (1-Click)** | [![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/new/github?repo=https://github.com/OarChat/OarChat) | Auto-detects [`railway.toml`](railway.toml) + Managed PostgreSQL 16 + `/data/files` Volume or R2 + Auto-HTTPS | [`deploy/railway/README.md`](deploy/railway/README.md) |
+| **Railway (1-Click)** | [![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy/oarchat) | Official [Railway Marketplace template](https://railway.com/deploy/oarchat): prebuilt multi-arch GHCR pull, Managed PostgreSQL (private network), `/data/files` Volume, `/readyz` health checks, auto `JWT_SECRET` & Auto-HTTPS | [`deploy/railway/README.md`](deploy/railway/README.md) |
 | **Coolify (1-Click)** | Public Repo → `/deploy/coolify/docker-compose.yml` | Prebuilt multi-arch pull (`amd64` + `arm64`) + zero manual secrets via Coolify magic vars (`SERVICE_URL_OARCHAT_8091`, `SERVICE_PASSWORD_64_JWT`) | [`deploy/coolify/README.md`](deploy/coolify/README.md) |
 | **Dokploy** | Compose Path → `deploy/dokploy/docker-compose.yml` | Prebuilt multi-arch pull + Traefik HTTPS + blueprint [`template.toml`](deploy/dokploy/template.toml) & [`meta.json`](deploy/dokploy/meta.json) | [`deploy/dokploy/README.md`](deploy/dokploy/README.md) |
-| **Zeabur** | `npx zeabur template deploy -f deploy/zeabur/template.yaml` | 1-click prebuilt template with Managed PostgreSQL 16, persistent `/data/files`, and automatic HTTPS domain binding | [`deploy/zeabur/README.md`](deploy/zeabur/README.md) |
 
 Full deployment index and SLSA image verification commands: **[`deploy/README.md`](deploy/README.md)**.
 
@@ -257,7 +257,7 @@ flowchart LR
 | [`crates/oarchat-license/`](crates/oarchat-license/) | Local Ed25519 offline `.oar-license` verification for optional push relay pack & commercial exemptions. |
 | [`crates/oarchat-design-guard/`](crates/oarchat-design-guard/) | Static guard enforcing Quiet Precision tokens, symmetrical i18n, and client/ops isolation. |
 | [`crates/xtask/`](crates/xtask/) | Build & verification tasks (`site-build`, `verify-seo`, `ops-manifest`, `ops-verify`, `visual-check`). |
-| [`scripts/install.sh`](scripts/install.sh) & [`deploy/`](deploy/) | 1-line VPS installer (prebuilt GHCR + Caddy / Cloudflare Tunnel), [`render.yaml`](render.yaml), [`railway.toml`](railway.toml), Coolify, Dokploy, and Zeabur templates. |
+| [`scripts/install.sh`](scripts/install.sh) & [`deploy/`](deploy/) | 1-line VPS installer (prebuilt GHCR + Caddy / Cloudflare Tunnel), [`render.yaml`](render.yaml), [`railway.toml`](railway.toml), Coolify, and Dokploy templates. |
 | [`.github/workflows/release-docker.yml`](.github/workflows/release-docker.yml) | Native `linux/amd64` + `linux/arm64` GHCR multi-arch release pipeline with SBOM and SLSA provenance attestations. |
 | [`contracts/`](contracts/) & [`tests/visual_baselines/`](tests/visual_baselines/) | Snapshot-tested wire contracts & 2× Retina NSH visual baselines. |
 
@@ -303,7 +303,7 @@ make fmt-check && make lint && make test-nsh && make test-contract && make site-
 <details>
 <summary><strong>How do self-hosted teams get reliable iOS &amp; Android lock-screen push without building custom apps?</strong></summary>
 
-Teammates install the official OarChat Pure Rust native mobile clients (signed Android APK available today; iOS App Store &amp; Google Play currently in store review). Self-hosted servers receive **1,500 free monthly** ID-Only zero-payload push-relay pings (UTC reset), plus free VAPID Web Push and Android UnifiedPush (ntfy). Higher-volume teams can optionally subscribe to the **`$9/mo` (`$90/yr`) Official Push Relay Pack** for 500,000 alerts/month. Message text and attachments never leave your server.
+Teammates install the official OarChat Pure Rust native mobile clients ([Google Play](https://play.google.com/store/apps/details?id=com.omachat.omachat_app) &amp; signed Android APK live today; iOS App Store currently in store review). Self-hosted servers receive **1,500 free monthly** ID-Only zero-payload push-relay pings (UTC reset), plus free VAPID Web Push and Android UnifiedPush (ntfy). Higher-volume teams can optionally subscribe to the **`$9/mo` (`$90/yr`) Official Push Relay Pack** for 500,000 alerts/month. Message text and attachments never leave your server.
 </details>
 
 <details>

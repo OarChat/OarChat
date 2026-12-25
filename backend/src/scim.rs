@@ -676,6 +676,73 @@ pub struct ScimOffboardOutcome {
     pub channel_ids: Vec<Uuid>,
 }
 
+/// Security (X-f05c34deef): Inside every SCIM mutation transaction, lock the SCIM bearer token
+/// row and its creator's workspace membership `FOR SHARE`, re-verifying that the token has not
+/// been revoked and that its creator is still an active owner/admin. Returns the live creator role.
+async fn verify_scim_token_active_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    workspace_id: Uuid,
+    token_id: Option<Uuid>,
+    expected_role: &str,
+) -> Result<String, Response> {
+    let live_role: Option<String> = if let Some(tid) = token_id {
+        sqlx::query_scalar(
+            "SELECT m.role
+             FROM workspace_scim_tokens t
+             JOIN memberships m
+               ON m.workspace_id = t.workspace_id
+              AND m.user_id = t.created_by
+             JOIN users u
+               ON u.id = m.user_id
+             WHERE t.id = $1
+               AND t.workspace_id = $2
+               AND t.revoked_at IS NULL
+               AND m.deactivated_at IS NULL
+               AND m.role IN ('owner', 'admin')
+               AND u.deactivated_at IS NULL
+               AND u.platform_deactivated_at IS NULL
+             FOR SHARE OF t, m",
+        )
+        .bind(tid)
+        .bind(workspace_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|_| scim_error_response(StatusCode::INTERNAL_SERVER_ERROR, "DB error"))?
+    } else {
+        sqlx::query_scalar(
+            "SELECT m.role
+             FROM workspace_scim_tokens t
+             JOIN memberships m
+               ON m.workspace_id = t.workspace_id
+              AND m.user_id = t.created_by
+             JOIN users u
+               ON u.id = m.user_id
+             WHERE t.workspace_id = $1
+               AND t.revoked_at IS NULL
+               AND m.deactivated_at IS NULL
+               AND m.role IN ('owner', 'admin')
+               AND ($2 <> 'owner' OR m.role = 'owner')
+               AND u.deactivated_at IS NULL
+               AND u.platform_deactivated_at IS NULL
+             ORDER BY CASE WHEN m.role = 'owner' THEN 0 ELSE 1 END, t.id ASC
+             LIMIT 1
+             FOR SHARE OF t, m",
+        )
+        .bind(workspace_id)
+        .bind(expected_role)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|_| scim_error_response(StatusCode::INTERNAL_SERVER_ERROR, "DB error"))?
+    };
+
+    live_role.ok_or_else(|| {
+        scim_error_response(
+            StatusCode::UNAUTHORIZED,
+            "SCIM token has been revoked or creator is no longer an active workspace admin",
+        )
+    })
+}
+
 /// Immediately deactivates a workspace member. When the user belongs solely to this workspace,
 /// performs instant offboarding kill-switch (`token_version += 1`, revokes all sessions and push
 /// devices); when the user also belongs to another active workspace, revokes only this workspace's
@@ -686,27 +753,70 @@ pub async fn offboard_scim_user(
     target_user_id: Uuid,
     actor_role: &str,
 ) -> Result<ScimOffboardOutcome, Response> {
+    offboard_scim_user_with_token(pool, workspace_id, target_user_id, actor_role, None).await
+}
+
+pub async fn offboard_scim_user_for_token(
+    pool: &PgPool,
+    workspace_id: Uuid,
+    target_user_id: Uuid,
+    actor_role: &str,
+    token_id: Uuid,
+) -> Result<ScimOffboardOutcome, Response> {
+    offboard_scim_user_with_token(
+        pool,
+        workspace_id,
+        target_user_id,
+        actor_role,
+        Some(token_id),
+    )
+    .await
+}
+
+async fn offboard_scim_user_with_token(
+    pool: &PgPool,
+    workspace_id: Uuid,
+    target_user_id: Uuid,
+    actor_role: &str,
+    token_id: Option<Uuid>,
+) -> Result<ScimOffboardOutcome, Response> {
     let mut tx = pool
         .begin()
         .await
         .map_err(|_| scim_error_response(StatusCode::INTERNAL_SERVER_ERROR, "DB error"))?;
 
     // Strict global lock order (P1-1): `workspaces -> memberships -> users`.
-    let ws_exists: Option<Uuid> =
-        sqlx::query_scalar("SELECT id FROM workspaces WHERE id = $1 FOR UPDATE")
+    let ws_susp: Option<Option<DateTime<Utc>>> =
+        sqlx::query_scalar("SELECT suspended_at FROM workspaces WHERE id = $1 FOR UPDATE")
             .bind(workspace_id)
             .fetch_optional(&mut *tx)
             .await
             .map_err(|_| scim_error_response(StatusCode::INTERNAL_SERVER_ERROR, "DB error"))?;
-    if ws_exists.is_none() {
-        return Err(scim_error_response(
-            StatusCode::NOT_FOUND,
-            "Workspace not found",
-        ));
+    match ws_susp {
+        None => {
+            return Err(scim_error_response(
+                StatusCode::NOT_FOUND,
+                "Workspace not found",
+            ));
+        }
+        Some(Some(_)) => {
+            return Err(scim_error_response(
+                StatusCode::FORBIDDEN,
+                "Workspace is suspended",
+            ));
+        }
+        Some(None) => {}
     }
 
+    let live_actor_role =
+        verify_scim_token_active_in_tx(&mut tx, workspace_id, token_id, actor_role).await?;
+
+    // Security (F-75e0b11fce): Exclude external `role = 'guest'` memberships so SCIM DELETE
+    // cannot globally offboard workspace guests.
     let role: Option<String> = sqlx::query_scalar(
-        "SELECT role FROM memberships WHERE workspace_id = $1 AND user_id = $2 FOR UPDATE",
+        "SELECT role FROM memberships
+         WHERE workspace_id = $1 AND user_id = $2 AND role <> 'guest'
+         FOR UPDATE",
     )
     .bind(workspace_id)
     .bind(target_user_id)
@@ -723,7 +833,7 @@ pub async fn offboard_scim_user(
             "Cannot deactivate workspace owner via SCIM",
         ));
     }
-    if role == "admin" && actor_role != "owner" {
+    if role == "admin" && live_actor_role != "owner" {
         return Err(scim_error_response(
             StatusCode::FORBIDDEN,
             "Admin-created SCIM token cannot deactivate another admin; use an owner-created SCIM token",
@@ -756,6 +866,80 @@ pub async fn offboard_scim_user(
             .fetch_optional(&mut *tx)
             .await
             .map_err(|_| scim_error_response(StatusCode::INTERNAL_SERVER_ERROR, "DB error"))?;
+
+    // Security (X-7e2a1ad002, X-2af15c5865, X-52b6d6204c, X-67fb52a4c1, X-28c82daa66):
+    // Durably revoke workspace invites, SIEM tokens, unconsumed guest magic links,
+    // personal exports sourcing this workspace, and in-flight imports requested by the offboarded
+    // user in canonical lock order (`workspace_invites -> siem_audit_tokens -> guest_magic_links ->
+    // data_export_jobs -> data_import_jobs -> users`, matching `db.rs` and `ops_web.rs`).
+    sqlx::query(
+        "UPDATE workspace_invites
+         SET revoked_at = COALESCE(revoked_at, now())
+         WHERE workspace_id = $1 AND created_by = $2 AND revoked_at IS NULL",
+    )
+    .bind(workspace_id)
+    .bind(target_user_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|_| scim_error_response(StatusCode::INTERNAL_SERVER_ERROR, "DB error"))?;
+
+    sqlx::query(
+        "UPDATE siem_audit_tokens
+         SET revoked_at = COALESCE(revoked_at, now())
+         WHERE workspace_id = $1 AND created_by = $2 AND revoked_at IS NULL",
+    )
+    .bind(workspace_id)
+    .bind(target_user_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|_| scim_error_response(StatusCode::INTERNAL_SERVER_ERROR, "DB error"))?;
+
+    sqlx::query(
+        "UPDATE guest_magic_links
+         SET revoked_at = COALESCE(revoked_at, now())
+         WHERE workspace_id = $1
+           AND revoked_at IS NULL
+           AND consumed_at IS NULL
+           AND (created_by = $2 OR user_id = $2 OR ($3::text IS NOT NULL AND lower(email) = $3))",
+    )
+    .bind(workspace_id)
+    .bind(target_user_id)
+    .bind(target_email.as_deref())
+    .execute(&mut *tx)
+    .await
+    .map_err(|_| scim_error_response(StatusCode::INTERNAL_SERVER_ERROR, "DB error"))?;
+
+    sqlx::query(
+        "UPDATE data_export_jobs
+         SET status = 'canceled',
+             error_message = COALESCE(error_message, 'membership_revoked'),
+             completed_at = COALESCE(completed_at, now())
+         WHERE scope = 'personal'
+           AND requested_by = $1
+           AND status IN ('queued', 'running', 'ready')
+           AND $2 = ANY(source_workspace_ids)",
+    )
+    .bind(target_user_id)
+    .bind(workspace_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|_| scim_error_response(StatusCode::INTERNAL_SERVER_ERROR, "DB error"))?;
+
+    sqlx::query(
+        "UPDATE data_import_jobs
+         SET status = 'canceled',
+             error_message = COALESCE(error_message, 'membership_revoked'),
+             completed_at = COALESCE(completed_at, now())
+         WHERE workspace_id = $1
+           AND requested_by = $2
+           AND status IN ('queued', 'running')",
+    )
+    .bind(workspace_id)
+    .bind(target_user_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|_| scim_error_response(StatusCode::INTERNAL_SERVER_ERROR, "DB error"))?;
+
     let target_domain = target_email
         .as_deref()
         .and_then(|e| e.split_once('@').map(|(_, d)| d))
@@ -829,6 +1013,16 @@ pub async fn offboard_scim_user(
             .execute(&mut *tx)
             .await
             .map_err(|_| scim_error_response(StatusCode::INTERNAL_SERVER_ERROR, "DB error"))?;
+
+        // Security (X-03740e0111): Invalidate unused email OTP/reset/recovery tokens on global deactivation.
+        sqlx::query(
+            "UPDATE email_tokens SET used_at = COALESCE(used_at, now())
+             WHERE user_id = $1 AND used_at IS NULL",
+        )
+        .bind(target_user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| scim_error_response(StatusCode::INTERNAL_SERVER_ERROR, "DB error"))?;
 
         Some(tv)
     };
@@ -933,6 +1127,13 @@ pub async fn create_scim_user(
             "Workspace is read-only frozen",
         ));
     }
+    let live_creator_role = verify_scim_token_active_in_tx(
+        &mut tx,
+        ctx.workspace_id,
+        Some(ctx.token_id),
+        &ctx.creator_role,
+    )
+    .await?;
     let mut effective_plans = snap.plans.clone();
     effective_plans.self_hosted_unrestricted =
         snap.plans.is_self_hosted_unrestricted(snap.billing.enabled);
@@ -976,6 +1177,45 @@ pub async fn create_scim_user(
                     StatusCode::CONFLICT,
                     "User already exists in workspace",
                 ));
+            }
+            // Security (X-ef71e5af10): Reject SCIM auto-reprovisioning when a workspace member
+            // removal tombstone exists; explicit re-adds must go through add_workspace_member.
+            let removed_at: Option<DateTime<Utc>> = sqlx::query_scalar(
+                "SELECT removed_at FROM workspace_member_removals
+                 WHERE workspace_id = $1 AND user_id = $2
+                 FOR UPDATE",
+            )
+            .bind(ctx.workspace_id)
+            .bind(uid)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|_| scim_error_response(StatusCode::INTERNAL_SERVER_ERROR, "DB error"))?;
+            if removed_at.is_some() {
+                return Err(scim_error_response(
+                    StatusCode::FORBIDDEN,
+                    "Previously removed workspace member cannot be re-provisioned via SCIM without explicit re-add",
+                ));
+            }
+            if let Err(err) = crate::sso::ensure_user_not_sso_enforced_outside_workspace_in_tx(
+                &mut tx,
+                uid,
+                &email,
+                ctx.workspace_id,
+            )
+            .await
+            {
+                return match err {
+                    ApiError::Forbidden | ApiError::ForbiddenWithCode { .. } => {
+                        Err(scim_error_response(
+                            StatusCode::FORBIDDEN,
+                            "User is bound by another workspace's enforced SSO policy",
+                        ))
+                    }
+                    _ => Err(scim_error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "DB error",
+                    )),
+                };
             }
             // Security (P0-4 & P0-5): Exclude external `role = 'guest'` memberships so a partner
             // guest invite never blocks enterprise SCIM onboarding. When this domain is DNS-verified,
@@ -1186,7 +1426,16 @@ pub async fn create_scim_user(
         .map_err(|_| scim_error_response(StatusCode::INTERNAL_SERVER_ERROR, "DB commit error"))?;
 
     let offboard = if !active {
-        Some(offboard_scim_user(&st.db, ctx.workspace_id, uid, &ctx.creator_role).await?)
+        Some(
+            offboard_scim_user_with_token(
+                &st.db,
+                ctx.workspace_id,
+                uid,
+                &live_creator_role,
+                Some(ctx.token_id),
+            )
+            .await?,
+        )
     } else {
         None
     };
@@ -1338,8 +1587,14 @@ async fn apply_scim_user_mutations(
     // of global profile skip so Okta PUT/PATCH payloads carrying both `active: false` and profile
     // attributes NEVER abort offboarding!
     if active == Some(false) {
-        let outcome =
-            offboard_scim_user(&st.db, ctx.workspace_id, user_id, &ctx.creator_role).await?;
+        let outcome = offboard_scim_user_with_token(
+            &st.db,
+            ctx.workspace_id,
+            user_id,
+            &ctx.creator_role,
+            Some(ctx.token_id),
+        )
+        .await?;
         let dto = get_scim_user(st, ctx, user_id).await?;
         return Ok((dto, Some(outcome)));
     }
@@ -1431,6 +1686,13 @@ async fn apply_scim_user_mutations(
             "Workspace is read-only frozen",
         ));
     }
+    let live_creator_role = verify_scim_token_active_in_tx(
+        &mut tx,
+        ctx.workspace_id,
+        Some(ctx.token_id),
+        &ctx.creator_role,
+    )
+    .await?;
     // Strict global lock order (P1-1): `workspaces -> memberships -> users`.
     // Lock and mutate `memberships` BEFORE locking/mutating `users`.
     let locked_mem: Option<(String, Option<DateTime<Utc>>)> = sqlx::query_as(
@@ -1445,13 +1707,13 @@ async fn apply_scim_user_mutations(
     let Some((locked_role, locked_deact)) = locked_mem else {
         return Err(scim_error_response(StatusCode::NOT_FOUND, "User not found"));
     };
-    if locked_role == "owner" && ctx.creator_role != "owner" {
+    if locked_role == "owner" && live_creator_role != "owner" {
         return Err(scim_error_response(
             StatusCode::FORBIDDEN,
             "Admin-created SCIM token cannot modify workspace owner",
         ));
     }
-    if locked_role == "admin" && ctx.creator_role != "owner" {
+    if locked_role == "admin" && live_creator_role != "owner" {
         return Err(scim_error_response(
             StatusCode::FORBIDDEN,
             "Admin-created SCIM token cannot modify or deactivate another admin; use an owner-created SCIM token",
@@ -1459,6 +1721,23 @@ async fn apply_scim_user_mutations(
     }
 
     if active == Some(true) {
+        // Security (X-ef71e5af10): Do not reactivate a user if a removal tombstone exists.
+        let removed_at: Option<DateTime<Utc>> = sqlx::query_scalar(
+            "SELECT removed_at FROM workspace_member_removals
+             WHERE workspace_id = $1 AND user_id = $2
+             FOR UPDATE",
+        )
+        .bind(ctx.workspace_id)
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| scim_error_response(StatusCode::INTERNAL_SERVER_ERROR, "DB error"))?;
+        if removed_at.is_some() {
+            return Err(scim_error_response(
+                StatusCode::FORBIDDEN,
+                "Previously removed workspace member cannot be reactivated via SCIM without explicit re-add",
+            ));
+        }
         let mut effective_plans = snap.plans.clone();
         effective_plans.self_hosted_unrestricted =
             snap.plans.is_self_hosted_unrestricted(snap.billing.enabled);
@@ -1503,13 +1782,42 @@ async fn apply_scim_user_mutations(
     let needs_user_lock = active == Some(true)
         || (!has_other_active_ws_for_profile && (display_name.is_some() || title.is_some()));
     if needs_user_lock {
-        let user_deact: Option<DateTime<Utc>> =
-            sqlx::query_scalar("SELECT deactivated_at FROM users WHERE id = $1 FOR UPDATE")
-                .bind(user_id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|_| scim_error_response(StatusCode::INTERNAL_SERVER_ERROR, "DB error"))?
-                .flatten();
+        let user_row: Option<(Option<DateTime<Utc>>, String)> = sqlx::query_as(
+            "SELECT deactivated_at, lower(email) FROM users WHERE id = $1 FOR UPDATE",
+        )
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| scim_error_response(StatusCode::INTERNAL_SERVER_ERROR, "DB error"))?;
+        let (user_deact, target_email_lower) = match user_row {
+            Some(row) => row,
+            None => return Err(scim_error_response(StatusCode::NOT_FOUND, "User not found")),
+        };
+        // Security (REG-sso-owner-lockout & F-43df24a987): Block SCIM reactivation of a dormant
+        // membership when the user is bound by another workspace's active `enforce_sso` policy.
+        if active == Some(true)
+            && locked_deact.is_some()
+            && let Err(err) = crate::sso::ensure_user_not_sso_enforced_outside_workspace_in_tx(
+                &mut tx,
+                user_id,
+                &target_email_lower,
+                ctx.workspace_id,
+            )
+            .await
+        {
+            return match err {
+                ApiError::Forbidden | ApiError::ForbiddenWithCode { .. } => {
+                    Err(scim_error_response(
+                        StatusCode::FORBIDDEN,
+                        "User is bound by another workspace's enforced SSO policy",
+                    ))
+                }
+                _ => Err(scim_error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "DB error",
+                )),
+            };
+        }
         if active == Some(true) && has_other_active_ws_for_profile && user_deact.is_some() {
             return Err(scim_error_response(
                 StatusCode::FORBIDDEN,
@@ -1538,6 +1846,19 @@ async fn apply_scim_user_mutations(
                 .map_err(|_| scim_error_response(StatusCode::INTERNAL_SERVER_ERROR, "DB error"))?;
             }
             if active == Some(true) {
+                if user_deact.is_some() {
+                    // Security (X-03740e0111): Invalidate pre-existing unused email tokens on reactivation.
+                    sqlx::query(
+                        "UPDATE email_tokens SET used_at = COALESCE(used_at, now())
+                         WHERE user_id = $1 AND used_at IS NULL",
+                    )
+                    .bind(user_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|_| {
+                        scim_error_response(StatusCode::INTERNAL_SERVER_ERROR, "DB error")
+                    })?;
+                }
                 sqlx::query(
                     "UPDATE users SET deactivated_at = NULL WHERE id = $1 AND platform_deactivated_at IS NULL",
                 )
@@ -1688,6 +2009,27 @@ pub async fn create_scim_group(
         .begin()
         .await
         .map_err(|_| scim_error_response(StatusCode::INTERNAL_SERVER_ERROR, "DB error"))?;
+    let ws_susp: Option<Option<DateTime<Utc>>> =
+        sqlx::query_scalar("SELECT suspended_at FROM workspaces WHERE id = $1 FOR SHARE")
+            .bind(ctx.workspace_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|_| scim_error_response(StatusCode::INTERNAL_SERVER_ERROR, "DB error"))?;
+    match ws_susp {
+        None => {
+            return Err(scim_error_response(
+                StatusCode::NOT_FOUND,
+                "Workspace not found",
+            ));
+        }
+        Some(Some(_)) => {
+            return Err(scim_error_response(
+                StatusCode::FORBIDDEN,
+                "Workspace is suspended",
+            ));
+        }
+        Some(None) => {}
+    }
     if crate::billing::ensure_workspace_writable_in_tx(&mut tx, ctx.workspace_id)
         .await
         .is_err()
@@ -1697,6 +2039,13 @@ pub async fn create_scim_group(
             "Workspace is read-only frozen",
         ));
     }
+    let _ = verify_scim_token_active_in_tx(
+        &mut tx,
+        ctx.workspace_id,
+        Some(ctx.token_id),
+        &ctx.creator_role,
+    )
+    .await?;
     let gid = Uuid::new_v4();
     let ins = sqlx::query(
         "INSERT INTO workspace_scim_groups (id, workspace_id, external_id, display_name)
@@ -1770,6 +2119,27 @@ pub async fn patch_scim_group(
         .begin()
         .await
         .map_err(|_| scim_error_response(StatusCode::INTERNAL_SERVER_ERROR, "DB error"))?;
+    let ws_susp: Option<Option<DateTime<Utc>>> =
+        sqlx::query_scalar("SELECT suspended_at FROM workspaces WHERE id = $1 FOR SHARE")
+            .bind(ctx.workspace_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|_| scim_error_response(StatusCode::INTERNAL_SERVER_ERROR, "DB error"))?;
+    match ws_susp {
+        None => {
+            return Err(scim_error_response(
+                StatusCode::NOT_FOUND,
+                "Workspace not found",
+            ));
+        }
+        Some(Some(_)) => {
+            return Err(scim_error_response(
+                StatusCode::FORBIDDEN,
+                "Workspace is suspended",
+            ));
+        }
+        Some(None) => {}
+    }
     if crate::billing::ensure_workspace_writable_in_tx(&mut tx, ctx.workspace_id)
         .await
         .is_err()
@@ -1779,6 +2149,13 @@ pub async fn patch_scim_group(
             "Workspace is read-only frozen",
         ));
     }
+    let _ = verify_scim_token_active_in_tx(
+        &mut tx,
+        ctx.workspace_id,
+        Some(ctx.token_id),
+        &ctx.creator_role,
+    )
+    .await?;
 
     for op in ops {
         let kind = op
@@ -1951,6 +2328,27 @@ pub async fn delete_scim_group(
         .begin()
         .await
         .map_err(|_| scim_error_response(StatusCode::INTERNAL_SERVER_ERROR, "DB error"))?;
+    let ws_susp: Option<Option<DateTime<Utc>>> =
+        sqlx::query_scalar("SELECT suspended_at FROM workspaces WHERE id = $1 FOR SHARE")
+            .bind(ctx.workspace_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|_| scim_error_response(StatusCode::INTERNAL_SERVER_ERROR, "DB error"))?;
+    match ws_susp {
+        None => {
+            return Err(scim_error_response(
+                StatusCode::NOT_FOUND,
+                "Workspace not found",
+            ));
+        }
+        Some(Some(_)) => {
+            return Err(scim_error_response(
+                StatusCode::FORBIDDEN,
+                "Workspace is suspended",
+            ));
+        }
+        Some(None) => {}
+    }
     if crate::billing::ensure_workspace_writable_in_tx(&mut tx, ctx.workspace_id)
         .await
         .is_err()
@@ -1960,6 +2358,13 @@ pub async fn delete_scim_group(
             "Workspace is read-only frozen",
         ));
     }
+    let _ = verify_scim_token_active_in_tx(
+        &mut tx,
+        ctx.workspace_id,
+        Some(ctx.token_id),
+        &ctx.creator_role,
+    )
+    .await?;
     let res = sqlx::query("DELETE FROM workspace_scim_groups WHERE id = $1 AND workspace_id = $2")
         .bind(group_id)
         .bind(ctx.workspace_id)

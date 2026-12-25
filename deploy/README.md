@@ -15,8 +15,7 @@ docker pull ghcr.io/oarchat/oarchat:latest
 | **Coolify** | Self-hosted PaaS on Hetzner (x86_64 or ARM64) with auto-HTTPS and auto-secrets | [`deploy/coolify/docker-compose.yml`](coolify/docker-compose.yml) | [Coolify Guide](coolify/README.md) |
 | **Dokploy** | Self-hosted Docker/Swarm PaaS with Traefik HTTPS and blueprint variables | [`deploy/dokploy/docker-compose.yml`](dokploy/docker-compose.yml) | [Dokploy Guide](dokploy/README.md) |
 | **Render** | Managed EU cloud PaaS with 1-click Blueprint + Managed PostgreSQL 16 | [`render.yaml`](../render.yaml) | [Render Guide](render/README.md) |
-| **Railway** | Managed cloud PaaS with 1-click PostgreSQL 16 + Volume / R2 | [`railway.toml`](../railway.toml) | [Railway Guide](railway/README.md) |
-| **Zeabur** | Multi-region PaaS with 1-click prebuilt template marketplace | [`deploy/zeabur/template.yaml`](zeabur/template.yaml) | [Zeabur Guide](zeabur/README.md) |
+| **Railway** | Official 1-click Marketplace template (prebuilt GHCR + Managed PostgreSQL + `/data/files` Volume) | [`railway.com/deploy/oarchat`](https://railway.com/deploy/oarchat) · [`railway.toml`](../railway.toml) | [Railway Guide](railway/README.md) |
 
 ## Prebuilt Image Tags & Verification
 
@@ -44,4 +43,4 @@ oarchat-server --create-admin \
   --role owner
 ```
 
-All self-hosted deployments run **AGPL-3.0-only ($0 forever)** with unlimited members, unlimited history, SSO, 6-platform lossless imports (Slack, Mattermost, Zulip, Rocket.Chat, Discord, Campfire/CSV), and **1,500 free monthly official ID-Only mobile push relay alerts**.
+All self-hosted deployments run **AGPL-3.0-only ($0 forever)** with unlimited members, unlimited history, SSO, 6-platform lossless imports (Slack, Mattermost, Zulip, Rocket.Chat, Discord, OarChat), and **1,500 free monthly official ID-Only mobile push relay alerts**.

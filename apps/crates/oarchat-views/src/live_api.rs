@@ -2,8 +2,8 @@
 use crate::live_api_ext::{
     authed_request, authed_request_typed, created_invite_to_item,
     fetch_authed_bytes_bounded_with_refresh, fetch_authed_bytes_bounded_with_status,
-    is_allowed_external_url, make_offline_invite, resolve_backend_url, spawn_authed_typed_ok,
-    to_val, toast_err,
+    fetch_authed_bytes_prefix_with_refresh, is_allowed_external_url, make_offline_invite,
+    resolve_backend_url, spawn_authed_typed_ok, to_val, toast_err,
 };
 use crate::local_cache::current_session_generation;
 use crate::state::{
@@ -15,8 +15,8 @@ use crate::state::{
 };
 use chrono::{DateTime, Local, Utc};
 use nsh_core::element::Owner;
-use nsh_core::platform::{HttpBody, HttpCache, HttpRequest};
-use nsh_core::prelude::{SharedString, batch, fetch, spawn, timer};
+use nsh_core::platform::HttpCache;
+use nsh_core::prelude::{SharedString, batch, spawn, timer};
 use oarchat_i18n::Locale;
 use oarchat_i18n::api_error_text::api_error_text;
 use oarchat_i18n::formatters::{
@@ -145,6 +145,307 @@ compact_items! {
         web_sys::Url::create_object_url_with_blob(&blob).ok()
     }
 
+    pub(crate) const MAX_API_JSON_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+    pub(crate) const MAX_WEB_WS_QUEUE_ITEMS: usize = 512;
+    pub(crate) const MAX_WEB_WS_FRAME_BYTES: usize = 1024 * 1024;
+    pub(crate) const MAX_WEB_WS_QUEUE_BYTES: usize = 8 * 1024 * 1024;
+
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) enum WebWsMsg {
+        Connected,
+        Disconnected,
+        RawText(String),
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) struct WebWsQueueState {
+        pub(crate) items: std::collections::VecDeque<WebWsMsg>,
+        pub(crate) queued_bytes: usize,
+        pub(crate) waker: Option<std::task::Waker>,
+        pub(crate) closed: bool,
+        pub(crate) overflowed: bool,
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    impl WebWsQueueState {
+        pub(crate) fn new() -> Self {
+            Self {
+                items: std::collections::VecDeque::new(),
+                queued_bytes: 0,
+                waker: None,
+                closed: false,
+                overflowed: false,
+            }
+        }
+
+        /// Enqueues an inbound browser WebSocket message while strictly capping frame size,
+        /// queued frame count, and total buffered bytes (F-debdc58b3b). Returns `false` if
+        /// limits were exceeded so the caller can immediately close the socket and reconnect.
+        pub(crate) fn push(&mut self, msg: WebWsMsg, close: bool) -> bool {
+            match &msg {
+                WebWsMsg::RawText(txt) => {
+                    if self.closed || self.overflowed {
+                        return false;
+                    }
+                    if txt.len() > MAX_WEB_WS_FRAME_BYTES
+                        || self.items.len() >= MAX_WEB_WS_QUEUE_ITEMS
+                        || self.queued_bytes.saturating_add(txt.len()) > MAX_WEB_WS_QUEUE_BYTES
+                    {
+                        self.items.clear();
+                        self.queued_bytes = 0;
+                        self.overflowed = true;
+                        self.closed = true;
+                        self.items.push_back(WebWsMsg::Disconnected);
+                        if let Some(w) = self.waker.take() {
+                            w.wake();
+                        }
+                        return false;
+                    }
+                    self.queued_bytes = self.queued_bytes.saturating_add(txt.len());
+                    self.items.push_back(msg);
+                }
+                WebWsMsg::Connected | WebWsMsg::Disconnected => {
+                    if close {
+                        self.closed = true;
+                    }
+                    if !(matches!(msg, WebWsMsg::Disconnected)
+                        && matches!(self.items.back(), Some(WebWsMsg::Disconnected)))
+                    {
+                        self.items.push_back(msg);
+                    }
+                }
+            }
+            if close {
+                self.closed = true;
+            }
+            if let Some(w) = self.waker.take() {
+                w.wake();
+            }
+            true
+        }
+
+        pub(crate) fn pop_front(&mut self) -> Option<WebWsMsg> {
+            let item = self.items.pop_front()?;
+            if let WebWsMsg::RawText(ref s) = item {
+                self.queued_bytes = self.queued_bytes.saturating_sub(s.len());
+            }
+            Some(item)
+        }
+
+        pub(crate) fn pop_front_raw_text(&mut self) -> Option<String> {
+            if !matches!(self.items.front(), Some(WebWsMsg::RawText(_))) {
+                return None;
+            }
+            match self.pop_front() {
+                Some(WebWsMsg::RawText(s)) => Some(s),
+                _ => None,
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn native_json_http_agent() -> &'static ureq::Agent {
+        static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+        AGENT.get_or_init(|| {
+            ureq::Agent::config_builder()
+                .tls_config(
+                    ureq::tls::TlsConfig::builder()
+                        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                        .build(),
+                )
+                .proxy(ureq::Proxy::try_from_env())
+                .timeout_resolve(Some(Duration::from_secs(10)))
+                .timeout_connect(Some(Duration::from_secs(15)))
+                .timeout_send_request(Some(Duration::from_secs(20)))
+                .timeout_recv_response(Some(Duration::from_secs(45)))
+                .timeout_per_read(Some(Duration::from_secs(30)))
+                .http_status_as_error(false)
+                .max_redirects(0)
+                .max_redirects_will_error(false)
+                .build()
+                .into()
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn send_json_http_native_bounded(
+        url: &str,
+        method: &str,
+        headers: &[(String, String)],
+        body: Option<Vec<u8>>,
+        max_bytes: usize,
+    ) -> Result<(u16, Vec<u8>), ApiClientError> {
+        use std::io::Read as _;
+        let mut builder = ureq::http::Request::builder().method(method).uri(url);
+        for (k, v) in headers {
+            builder = builder.header(k.as_str(), v.as_str());
+        }
+        let map_net_err = |msg: String| ApiClientError {
+            status: 0,
+            code: "network_error".into(),
+            message: msg,
+        };
+        let mut resp = match body {
+            Some(bytes) => {
+                let req = builder.body(bytes).map_err(|e| map_net_err(e.to_string()))?;
+                native_json_http_agent()
+                    .run(req)
+                    .map_err(|e| map_net_err(e.to_string()))?
+            }
+            None => {
+                // RFC 9110 §8.6: bodyless GET/HEAD/DELETE omit `Content-Length`, while
+                // POST/PUT/PATCH emit `Content-Length: 0` so strict CDNs/proxies never return 411.
+                let expects_body = method.eq_ignore_ascii_case("POST")
+                    || method.eq_ignore_ascii_case("PUT")
+                    || method.eq_ignore_ascii_case("PATCH");
+                if expects_body {
+                    let req = builder
+                        .body(b"".as_slice())
+                        .map_err(|e| map_net_err(e.to_string()))?;
+                    native_json_http_agent()
+                        .run(req)
+                        .map_err(|e| map_net_err(e.to_string()))?
+                } else {
+                    let req = builder.body(()).map_err(|e| map_net_err(e.to_string()))?;
+                    native_json_http_agent()
+                        .run(req)
+                        .map_err(|e| map_net_err(e.to_string()))?
+                }
+            }
+        };
+        let status = resp.status().as_u16();
+        if let Some(cl) = resp
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            && cl > max_bytes as u64
+        {
+            return Err(ApiClientError {
+                status: 413,
+                code: "response_too_large".into(),
+                message: "API response exceeded size limit".into(),
+            });
+        }
+        let mut out = Vec::new();
+        let limit = (max_bytes as u64).saturating_add(1);
+        resp.body_mut()
+            .as_reader()
+            .take(limit)
+            .read_to_end(&mut out)
+            .map_err(|e| ApiClientError {
+                status: 0,
+                code: "network_error".into(),
+                message: e.to_string(),
+            })?;
+        if out.len() > max_bytes {
+            return Err(ApiClientError {
+                status: 413,
+                code: "response_too_large".into(),
+                message: "API response exceeded size limit".into(),
+            });
+        }
+        Ok((status, out))
+    }
+
+    /// Streams a browser Fetch API response via `ReadableStreamDefaultReader` with strict
+    /// pre-buffering byte capping (`Content-Length` pre-check + per-chunk limit + `AbortController`
+    /// cancel) so oversized API JSON responses are aborted before exhausting memory (F-3978abf6a4).
+    #[cfg(target_arch = "wasm32")]
+    async fn send_json_http_wasm_bounded(
+        url: &str,
+        method: &str,
+        headers: &[(String, String)],
+        body_bytes: Option<Vec<u8>>,
+        max_bytes: usize,
+    ) -> Result<(u16, Vec<u8>), ApiClientError> {
+        use wasm_bindgen::JsCast as _;
+        let net_err = |msg: String| ApiClientError {
+            status: 0,
+            code: "network_error".into(),
+            message: msg,
+        };
+        let too_large = || ApiClientError {
+            status: 413,
+            code: "response_too_large".into(),
+            message: "API response exceeded size limit".into(),
+        };
+        let win = web_sys::window().ok_or_else(|| net_err("window unavailable".into()))?;
+        let abort_ctrl = web_sys::AbortController::new()
+            .map_err(|_| net_err("AbortController unavailable".into()))?;
+        let init = web_sys::RequestInit::new();
+        init.set_method(method);
+        init.set_redirect(web_sys::RequestRedirect::Manual);
+        init.set_cache(web_sys::RequestCache::NoStore);
+        init.set_signal(Some(&abort_ctrl.signal()));
+        let js_headers = web_sys::Headers::new()
+            .map_err(|_| net_err("Headers unavailable".into()))?;
+        for (k, v) in headers {
+            let _ = js_headers.append(k, v);
+        }
+        init.set_headers(&js_headers);
+        if let Some(bytes) = body_bytes {
+            let arr = js_sys::Uint8Array::from(bytes.as_slice());
+            init.set_body(&arr.into());
+        }
+        let resp_val = crate::media::await_js_promise(win.fetch_with_str_and_init(url, &init))
+            .await
+            .map_err(|e| net_err(format!("{e:?}")))?;
+        let resp: web_sys::Response = resp_val
+            .dyn_into()
+            .map_err(|_| net_err("invalid fetch Response".into()))?;
+        let status = resp.status();
+        if let Ok(Some(cl_raw)) = resp.headers().get("content-length")
+            && let Ok(cl) = cl_raw.trim().parse::<u64>()
+            && cl > max_bytes as u64
+        {
+            abort_ctrl.abort();
+            return Err(too_large());
+        }
+        let Some(stream) = resp.body() else {
+            return Ok((status, Vec::new()));
+        };
+        let reader_val = stream.get_reader();
+        let reader: web_sys::ReadableStreamDefaultReader = reader_val
+            .dyn_into()
+            .map_err(|_| net_err("ReadableStreamDefaultReader unavailable".into()))?;
+        let mut out = Vec::new();
+        loop {
+            let next_val = crate::media::await_js_promise(reader.read())
+                .await
+                .map_err(|e| {
+                    abort_ctrl.abort();
+                    net_err(format!("{e:?}"))
+                })?;
+            let done = js_sys::Reflect::get(&next_val, &wasm_bindgen::JsValue::from_str("done"))
+                .ok()
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            if done {
+                break;
+            }
+            let val = js_sys::Reflect::get(&next_val, &wasm_bindgen::JsValue::from_str("value"))
+                .map_err(|_| net_err("stream chunk missing value".into()))?;
+            if val.is_undefined() || val.is_null() {
+                continue;
+            }
+            let chunk: js_sys::Uint8Array = val
+                .dyn_into()
+                .map_err(|_| net_err("stream chunk is not Uint8Array".into()))?;
+            let chunk_len = chunk.byte_length() as usize;
+            if out.len().saturating_add(chunk_len) > max_bytes {
+                let _ = reader.cancel();
+                abort_ctrl.abort();
+                return Err(too_large());
+            }
+            let prev = out.len();
+            out.resize(prev + chunk_len, 0);
+            chunk.copy_to(&mut out[prev..]);
+        }
+        Ok((status, out))
+    }
+
     async fn send_json_http(
         base_url: &str, method: &str, path: &str, token: Option<&str>, extra_headers: &[(&str, &str)], body: Option<&Value>,
     ) -> Result<Vec<u8>, ApiClientError> {
@@ -153,20 +454,44 @@ compact_items! {
             headers.push(("Authorization".into(), format!("Bearer {tok}")));
         }
         headers.extend(extra_headers.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())));
-        let http_body = match body {
+        let body_bytes = match body {
             Some(v) => {
                 headers.push(("Content-Type".into(), "application/json".into()));
-                HttpBody::Bytes(serde_json::to_vec(v).unwrap_or_default())
+                Some(serde_json::to_vec(v).unwrap_or_default())
             }
-            None => HttpBody::Empty,
+            None => None,
         };
-        let resp = fetch(HttpRequest {
-            method: method.to_string(), url: format!("{}{}", base_url.trim_end_matches('/'), path),
-            headers, body: http_body, follow_redirects: false, cache: HttpCache::NoStore,
-        }).await.map_err(|e| ApiClientError { status: 0, code: "network_error".into(), message: e.to_string() })?;
-        let status = resp.status();
-        if (200..300).contains(&status) { return Ok(resp.body); }
-        let parsed = decode_json_bytes_off_engine::<Value>(resp.body).await.unwrap_or_else(|_| json!({}));
+        let url = format!("{}{}", base_url.trim_end_matches('/'), path);
+        #[cfg(not(target_arch = "wasm32"))]
+        let (status, resp_body) = {
+            let method_owned = method.to_string();
+            nsh_core::prelude::blocking(move || {
+                send_json_http_native_bounded(
+                    &url,
+                    &method_owned,
+                    &headers,
+                    body_bytes,
+                    MAX_API_JSON_RESPONSE_BYTES,
+                )
+            })
+            .await
+            .map_err(|e| ApiClientError {
+                status: 0,
+                code: "network_error".into(),
+                message: format!("{e:?}"),
+            })??
+        };
+        #[cfg(target_arch = "wasm32")]
+        let (status, resp_body) = send_json_http_wasm_bounded(
+            &url,
+            method,
+            &headers,
+            body_bytes,
+            MAX_API_JSON_RESPONSE_BYTES,
+        )
+        .await?;
+        if (200..300).contains(&status) { return Ok(resp_body); }
+        let parsed = decode_json_bytes_off_engine::<Value>(resp_body).await.unwrap_or_else(|_| json!({}));
         let fallback = match status {
             401 => "unauthorized", 403 => "forbidden", 404 => "not_found", 409 => "conflict", 429 => "rate_limited", _ => "request_failed",
         };
@@ -721,6 +1046,22 @@ compact_items! {
         }
         spawn_media_fetch_worker(store, job);
     }
+    pub(crate) fn should_fallback_to_direct_media_url(
+        is_av_media: bool,
+        last_err_status: u16,
+        oversized_raster_head_verified: bool,
+    ) -> bool {
+        if is_av_media {
+            !matches!(last_err_status, 403 | 404 | 410 | 415)
+        } else {
+            // Defense-in-depth (F-e882f04236): non-AV raster images (both avatars and chat
+            // attachments) MUST NEVER fall back to an unvalidated presigned direct URL after
+            // sniffing rejects the payload (415) or on arbitrary fetch errors; only genuine
+            // oversized (>16 MiB) images whose leading bytes pass raster magic-byte verification
+            // may fall back to `direct_url`.
+            last_err_status == 413 && oversized_raster_head_verified
+        }
+    }
     async fn process_media_fetch_job(store: ClientStore, job: MediaFetchJob) -> MediaFetchOutcome {
         let key = (job.file_id, job.variant);
         let valid = || {
@@ -823,10 +1164,27 @@ compact_items! {
                 if !valid() {
                     return MediaFetchOutcome::Cancelled;
                 }
-                let valid_web_entry = !bytes.is_empty()
-                    && (!(job.is_avatar || is_video_thumb)
-                        || oarchat_ui::detect_safe_raster_image_mime(&bytes).is_some());
-                if valid_web_entry {
+                // F-e882f04236: On Stage 1 wasm cache reads:
+                // - For AV media (`video/*` / `audio/*`), verify non-empty bytes and safe AV MIME
+                //   (never HTML/SVG/JS) so cached audio/video playback continues working offline.
+                // - For all non-AV raster images (avatars, chat images, and video poster thumbs),
+                //   strictly sniff safe raster magic bytes and use the sniffed MIME directly.
+                let safe_eff_mime = if is_av_media {
+                    if bytes.is_empty() {
+                        None
+                    } else {
+                        let sniffed = crate::media::detect_mime_from_magic_bytes(&bytes)
+                            .map(str::to_string)
+                            .or(cached_mime);
+                        sniffed.filter(|m| {
+                            let low = m.to_ascii_lowercase();
+                            low.starts_with("video/") || low.starts_with("audio/")
+                        })
+                    }
+                } else {
+                    oarchat_ui::detect_safe_raster_image_mime(&bytes).map(str::to_string)
+                };
+                if let Some(eff_mime) = safe_eff_mime {
                     if is_video_thumb
                         && let Some((w, h)) = crate::media::probe_image_dimensions(&bytes)
                         && w > 0
@@ -835,16 +1193,6 @@ compact_items! {
                         store.insert_media_dimensions(job.file_id, w as u32, h as u32);
                     }
                     let byte_len = bytes.len();
-                    let eff_mime = crate::media::detect_mime_from_magic_bytes(&bytes)
-                        .map(str::to_string)
-                        .or(cached_mime)
-                        .unwrap_or_else(|| {
-                            if job.variant == MediaVariant::Thumbnail {
-                                "image/webp".into()
-                            } else {
-                                job.mime.clone()
-                            }
-                        });
                     let uri = match bytes_to_blob_object_url(&eff_mime, &bytes) {
                         Some(blob) => Some(blob),
                         None => Some(
@@ -862,7 +1210,7 @@ compact_items! {
                         return MediaFetchOutcome::Cancelled;
                     }
                 }
-                // Corrupt/empty cached entry: fall through to Stage 2 network fetch instead of aborting.
+                // Corrupt/empty/unverified cached entry: fall through to Stage 2 validated fetch.
             }
         }
 
@@ -971,9 +1319,19 @@ compact_items! {
                     // `direct_url` instead of wasting 3 transient retry rounds.
                     return Err(413);
                 }
+            } else if !is_av_media {
+                // Defense-in-depth (F-e882f04236): non-AV previews routed through the raster
+                // image/lightbox pipeline must carry verified raster image magic bytes so
+                // spoofed SVG/HTML payloads can never reach the image decoder or data URI.
+                let is_verified_raster = crate::media::detect_mime_from_magic_bytes(b)
+                    .is_some_and(|m| m.starts_with("image/") && m != "image/svg+xml");
+                if !is_verified_raster {
+                    return Err(415);
+                }
             }
             Ok(())
         };
+        let fallback_url = resolve_backend_url(&base, resp.fallback_url);
         let mut fetched_bytes: Option<Vec<u8>> = None;
         let mut last_err_status: u16 = 0;
         if let Some(ref direct) = direct_opt {
@@ -994,11 +1352,15 @@ compact_items! {
                 Err(st) => last_err_status = st,
             }
         }
-        if fetched_bytes.is_none() && valid() && !(job.is_avatar && last_err_status == 413) {
+        if fetched_bytes.is_none()
+            && valid()
+            && last_err_status != 415
+            && !(job.is_avatar && last_err_status == 413)
+        {
             match fetch_authed_bytes_bounded_with_refresh(
                 store,
                 &base,
-                resolve_backend_url(&base, resp.fallback_url),
+                fallback_url.clone(),
                 HttpCache::Default,
                 fetch_cap,
             )
@@ -1011,13 +1373,14 @@ compact_items! {
                 Err(st) => last_err_status = st,
             }
         }
-        // If thumbnail generation/fetch failed with a non-permission error, automatically fall
-        // back to the original file endpoint for raster images & avatars (NEVER for videos).
+        // If thumbnail generation/fetch failed with a non-permission, non-sniffing error,
+        // automatically fall back to the original file endpoint for raster images & avatars
+        // (NEVER for videos).
         if fetched_bytes.is_none()
             && valid()
             && job.variant == MediaVariant::Thumbnail
             && !is_av_mime
-            && !matches!(last_err_status, 403 | 404 | 410 | 413)
+            && !matches!(last_err_status, 403 | 404 | 410 | 413 | 415)
         {
             let orig_url = resolve_backend_url(&base, format!("/v1/files/{}", job.file_id));
             match fetch_authed_bytes_bounded_with_refresh(
@@ -1266,15 +1629,67 @@ compact_items! {
         } else if let Some(direct) = direct_opt
             && valid()
             && !is_video_thumb
-            && (!job.is_avatar || last_err_status == 413)
+            && (is_av_media || last_err_status == 413)
         {
-            // Oversized original (>16 MiB image or >64 MiB Web video) falls back to direct URL.
-            let len = direct.len();
-            store.direct_url_expiries.with(|m| {
-                m.insert(key, direct_exp);
-            });
-            store_resolved(SharedString::from(direct), len);
-            return MediaFetchOutcome::Loaded;
+            // Defense-in-depth (F-e882f04236): For oversized (>16 MiB) non-AV images, sniff the
+            // leading 4 KiB header before handing `direct_url` to the renderer so oversized spoofed
+            // SVG/HTML payloads cannot bypass byte sniffing via 413 fallback either.
+            let oversized_raster_head_verified = if !is_av_media {
+                let head_opt = match fetch_authed_bytes_bounded_with_status(
+                    &base,
+                    direct.clone(),
+                    None,
+                    HttpCache::Default,
+                    4096,
+                    true,
+                )
+                .await
+                {
+                    Ok(h) if !h.is_empty() => Some(h),
+                    _ => fetch_authed_bytes_prefix_with_refresh(
+                        store,
+                        &base,
+                        fallback_url.clone(),
+                        HttpCache::Default,
+                        4096,
+                    )
+                    .await
+                    .ok()
+                    .filter(|h| !h.is_empty()),
+                };
+                match head_opt {
+                    Some(head) => {
+                        let ok = if job.is_avatar {
+                            oarchat_ui::detect_safe_raster_image_mime(&head).is_some()
+                        } else {
+                            crate::media::detect_mime_from_magic_bytes(&head)
+                                .is_some_and(|m| m.starts_with("image/") && m != "image/svg+xml")
+                        };
+                        if !ok {
+                            last_err_status = 415;
+                        }
+                        ok
+                    }
+                    None => false,
+                }
+            } else {
+                false
+            };
+            if valid()
+                && should_fallback_to_direct_media_url(
+                    is_av_media,
+                    last_err_status,
+                    oversized_raster_head_verified,
+                )
+            {
+                // Verified oversized original (>16 MiB raster image or Web video) falls back to direct URL.
+                let len = direct.len();
+                store.direct_url_expiries.with(|m| {
+                    m.insert(key, direct_exp);
+                });
+                store_resolved(SharedString::from(direct), len);
+                return MediaFetchOutcome::Loaded;
+            }
         }
         if !valid() {
             MediaFetchOutcome::Cancelled
@@ -1823,6 +2238,17 @@ compact_items! {
                 || (!effective_origin.is_empty()
                     && crate::state::normalize_api_origin(&snap.api_base_url) != effective_origin)
         });
+        let cur_origin = crate::state::normalize_api_origin(&store.api_base_url.get_untracked());
+        let cur_origin_differs =
+            !effective_origin.is_empty() && !cur_origin.is_empty() && cur_origin != effective_origin;
+        let has_pending_cross_origin_auth = (cur_origin_differs
+            && (store.has_active_unauthenticated_auth_flow()
+                || crate::live_api_ext::has_persisted_auth_pkce()))
+            || (!effective_origin.is_empty()
+                && crate::live_api_ext::has_persisted_auth_pkce_for_other_origin(
+                    &effective_origin,
+                ));
+
         let mem_origin_mismatch = !saved_origin.is_empty()
             && boot_origin
                 .as_deref()
@@ -1830,7 +2256,11 @@ compact_items! {
         let mem_user_mismatch =
             creds_user_id.is_some() && prev_uid.is_some() && creds_user_id != prev_uid;
 
-        if mem_origin_mismatch || mem_user_mismatch || disk_mismatches_creds {
+        if mem_origin_mismatch
+            || mem_user_mismatch
+            || disk_mismatches_creds
+            || has_pending_cross_origin_auth
+        {
             let was_in_flight = store
                 .session_restore_inflight
                 .with(|(g, active)| *g == sgen && *active);
@@ -1850,6 +2280,12 @@ compact_items! {
         }
 
         if !actual_base.is_empty() && store.api_base_url.get_untracked() != actual_base {
+            // Even when cold-start disk snapshot matches the saved origin, clear all
+            // in-memory/persisted unauthenticated auth secrets & PKCE verifiers before
+            // changing `api_base_url` (X-37bd533505).
+            if cur_origin_differs {
+                store.clear_sensitive_auth_inputs();
+            }
             store.api_base_url.set(actual_base.to_string());
         }
 
@@ -1938,6 +2374,11 @@ compact_items! {
         store.session_identity_verified.set(true);
         crate::local_cache::bind_cache_owner_for_origin(me_resp.user.id, &cur_origin);
         store.apply_user_dto(&me_resp.user);
+        // Flush any DM export consent change toggled while restoring before `/v1/me` verified
+        // identity so revocations are never silently dropped (F-9dca0be362).
+        if !switched {
+            crate::live_api_ext::flush_pending_dm_consent(store);
+        }
         if (prev_uid.is_none() || switched)
             && let Some(rt) = store.refresh_token.get_untracked().filter(|s| !s.is_empty())
         {
@@ -5537,7 +5978,9 @@ compact_items! {
         let mut items = Vec::with_capacity(dtos.len());
         let mut meta = HashMap::with_capacity(dtos.len());
         for dto in dtos {
-            if filter_channels && !allowed_ch.contains(&dto.message.channel_id) {
+            if store.is_channel_purged_untracked(dto.message.channel_id)
+                || (filter_channels && !allowed_ch.contains(&dto.message.channel_id))
+            {
                 continue;
             }
             let mut msg = message_from_dto_at(&dto.message, locale, now);
@@ -5719,7 +6162,9 @@ compact_items! {
         let mut returned_ids: HashSet<Uuid> = HashSet::with_capacity(dtos.len());
         for dto in dtos {
             let rid = dto.parent.id;
-            if filter_channels && !allowed_ch.contains(&dto.parent.channel_id) {
+            if store.is_channel_purged_untracked(dto.parent.channel_id)
+                || (filter_channels && !allowed_ch.contains(&dto.parent.channel_id))
+            {
                 disallowed_ids.insert(rid);
                 continue;
             }
@@ -5879,7 +6324,9 @@ compact_items! {
         let mut items = Vec::with_capacity(dtos.len());
         let mut meta = HashMap::with_capacity(dtos.len());
         for dto in dtos {
-            if filter_channels && !allowed_ch.contains(&dto.message.channel_id) {
+            if store.is_channel_purged_untracked(dto.message.channel_id)
+                || (filter_channels && !allowed_ch.contains(&dto.message.channel_id))
+            {
                 continue;
             }
             let msg = message_from_dto_at(&dto.message, locale, now);
@@ -6010,9 +6457,22 @@ compact_items! {
     pub fn apply_file_dtos(store: ClientStore, dtos: Vec<FileDto>, append: bool) {
         let raw_len = dtos.len();
         let last_cursor = dtos.last().map(|f| (f.created_at, f.id));
+        let allowed_ch: HashSet<Uuid> = store
+            .channels
+            .with_untracked(|chs| chs.iter().map(|c| c.id).collect());
+        let filter_channels = !allowed_ch.is_empty();
+        let filtered_dtos: Vec<FileDto> = dtos
+            .into_iter()
+            .filter(|f| {
+                f.channel_id.is_none_or(|cid| {
+                    !store.is_channel_purged_untracked(cid)
+                        && (!filter_channels || allowed_ch.contains(&cid))
+                })
+            })
+            .collect();
         let mut thumbhashes = Vec::new();
         let mut dims = Vec::new();
-        for f in &dtos {
+        for f in &filtered_dtos {
             if let Some(ref th) = f.thumbhash
                 && !th.is_empty()
             {
@@ -6025,7 +6485,10 @@ compact_items! {
                 dims.push((f.id, w as u32, h as u32));
             }
         }
-        let mapped: Vec<WorkspaceFileItem> = dtos.into_iter().map(workspace_file_from_dto).collect();
+        let mapped: Vec<WorkspaceFileItem> = filtered_dtos
+            .into_iter()
+            .map(workspace_file_from_dto)
+            .collect();
         batch(|| {
             for (fid, w, h) in dims {
                 store.insert_media_dimensions(fid, w, h);
@@ -6513,7 +6976,9 @@ compact_items! {
         let mut items = Vec::with_capacity(dtos.len());
         let mut meta = HashMap::with_capacity(dtos.len());
         for dto in dtos {
-            if filter_channels && !allowed_ch.contains(&dto.message.channel_id) {
+            if store.is_channel_purged_untracked(dto.message.channel_id)
+                || (filter_channels && !allowed_ch.contains(&dto.message.channel_id))
+            {
                 continue;
             }
             let msg = message_from_dto_at(&dto.message, locale, now);
@@ -7480,18 +7945,14 @@ compact_items! {
         #[cfg(target_arch = "wasm32")]
         {
             use std::cell::RefCell;
-            use std::collections::VecDeque;
             use std::rc::Rc;
-            use std::task::Waker;
             use wasm_bindgen::{JsCast, closure::Closure};
-            enum WebWsMsg { Connected, Disconnected, RawText(String) }
-            struct QueueState { items: VecDeque<WebWsMsg>, waker: Option<Waker>, closed: bool }
-            struct NextMsg(Rc<RefCell<QueueState>>);
+            struct NextMsg(Rc<RefCell<WebWsQueueState>>);
             impl Future for NextMsg {
                 type Output = Option<WebWsMsg>;
                 fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
                     let mut st = self.0.borrow_mut();
-                    if let Some(item) = st.items.pop_front() { Poll::Ready(Some(item)) }
+                    if let Some(item) = st.pop_front() { Poll::Ready(Some(item)) }
                     else if st.closed { Poll::Ready(None) }
                     else { st.waker = Some(cx.waker().clone()); Poll::Pending }
                 }
@@ -7528,29 +7989,31 @@ compact_items! {
                         backoff_secs = (backoff_secs * 2).min(15);
                         continue;
                     };
-                    let queue = Rc::new(RefCell::new(QueueState { items: VecDeque::new(), waker: None, closed: false }));
-                    let push = |q: &Rc<RefCell<QueueState>>, msg: WebWsMsg, close: bool| {
-                        let mut st = q.borrow_mut();
-                        st.items.push_back(msg);
-                        if close { st.closed = true; }
-                        if let Some(w) = st.waker.take() { w.wake(); }
-                    };
+                    let queue = Rc::new(RefCell::new(WebWsQueueState::new()));
                     WEB_WS_ACTIVE.with(|cell| { if let Some(old) = cell.borrow_mut().replace(ws.clone()) { let _ = old.close(); } });
                     let last_rx_ms = Rc::new(RefCell::new(js_sys::Date::now()));
                     let (q_open, rx_open) = (queue.clone(), last_rx_ms.clone());
                     let onopen = Closure::<dyn FnMut(web_sys::Event)>::new(move |_: web_sys::Event| {
                         *rx_open.borrow_mut() = js_sys::Date::now();
-                        push(&q_open, WebWsMsg::Connected, false);
+                        let _ = q_open.borrow_mut().push(WebWsMsg::Connected, false);
                     });
                     ws.set_onopen(Some(onopen.as_ref().unchecked_ref()));
-                    let (q_msg, rx_msg) = (queue.clone(), last_rx_ms.clone());
+                    let (q_msg, rx_msg, ws_msg) = (queue.clone(), last_rx_ms.clone(), ws.clone());
                     let onmessage = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |ev: web_sys::MessageEvent| {
                         *rx_msg.borrow_mut() = js_sys::Date::now();
-                        if let Some(txt) = ev.data().as_string() { push(&q_msg, WebWsMsg::RawText(txt), false); }
+                        if let Some(txt) = ev.data().as_string()
+                            && !q_msg.borrow_mut().push(WebWsMsg::RawText(txt), false)
+                        {
+                            // Frame or inbound queue exceeded cap: close socket immediately
+                            // to enforce backpressure and reconnect cleanly (F-debdc58b3b).
+                            let _ = ws_msg.close();
+                        }
                     });
                     ws.set_onmessage(Some(onmessage.as_ref().unchecked_ref()));
                     let q_close = queue.clone();
-                    let onclose = Closure::<dyn FnMut(web_sys::CloseEvent)>::new(move |_: web_sys::CloseEvent| push(&q_close, WebWsMsg::Disconnected, true));
+                    let onclose = Closure::<dyn FnMut(web_sys::CloseEvent)>::new(move |_: web_sys::CloseEvent| {
+                        let _ = q_close.borrow_mut().push(WebWsMsg::Disconnected, true);
+                    });
                     ws.set_onclose(Some(onclose.as_ref().unchecked_ref()));
                     let (ws_hb, rx_hb) = (ws.clone(), last_rx_ms.clone());
                     spawn_app(async move {
@@ -7592,13 +8055,7 @@ compact_items! {
                                 push_ws_raw(&first_txt, &mut expired, &mut ip_blocked, &mut ev_batch);
                                 while !expired && !ip_blocked && ev_batch.len() < 12 {
                                     if perf.as_ref().is_some_and(|p| p.now() - t0 >= 3.0) { break; }
-                                    let next_raw = {
-                                        let mut st = queue.borrow_mut();
-                                        matches!(st.items.front(), Some(WebWsMsg::RawText(_))).then(|| match st.items.pop_front() {
-                                            Some(WebWsMsg::RawText(s)) => Some(s),
-                                            _ => None,
-                                        }).flatten()
-                                    };
+                                    let next_raw = queue.borrow_mut().pop_front_raw_text();
                                     let Some(raw) = next_raw else { break };
                                     push_ws_raw(&raw, &mut expired, &mut ip_blocked, &mut ev_batch);
                                 }
@@ -7848,5 +8305,146 @@ mod tests {
         let mut app = Headless::start(cfg).expect("start ThreadSummaryGhostScrubFixture");
         app.wait_for("v8-ghost-scrub-ok")
             .expect("ghost thread unread key scrubbed");
+    }
+
+    #[test]
+    fn native_bounded_http_omits_content_length_on_bodyless_requests() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server = std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            for _ in 0..5 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                    .ok();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                loop {
+                    let n = stream.read(&mut tmp).expect("read request");
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hdr_str = String::from_utf8_lossy(&buf[..hdr_end]).to_string();
+                        let expected_body: usize = hdr_str
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if buf.len() >= hdr_end + 4 + expected_body {
+                            break;
+                        }
+                    }
+                }
+                captured.push(String::from_utf8_lossy(&buf).into_owned());
+                let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                stream.write_all(resp).expect("write response");
+            }
+            captured
+        });
+
+        let url = format!("http://{addr}/v1/test");
+        let (st_get, body_get) = send_json_http_native_bounded(
+            &url,
+            "GET",
+            &[("Accept".into(), "application/json".into())],
+            None,
+            1024,
+        )
+        .expect("GET request");
+        assert_eq!(st_get, 200);
+        assert_eq!(body_get, b"{}");
+
+        let (st_del, body_del) = send_json_http_native_bounded(
+            &url,
+            "DELETE",
+            &[("Accept".into(), "application/json".into())],
+            None,
+            1024,
+        )
+        .expect("DELETE request");
+        assert_eq!(st_del, 200);
+        assert_eq!(body_del, b"{}");
+
+        let (st_post_empty, body_post_empty) = send_json_http_native_bounded(
+            &url,
+            "POST",
+            &[("Accept".into(), "application/json".into())],
+            None,
+            1024,
+        )
+        .expect("bodyless POST request");
+        assert_eq!(st_post_empty, 200);
+        assert_eq!(body_post_empty, b"{}");
+
+        let (st_put_empty, body_put_empty) = send_json_http_native_bounded(
+            &url,
+            "PUT",
+            &[("Accept".into(), "application/json".into())],
+            None,
+            1024,
+        )
+        .expect("bodyless PUT request");
+        assert_eq!(st_put_empty, 200);
+        assert_eq!(body_put_empty, b"{}");
+
+        let (st_post, body_post) = send_json_http_native_bounded(
+            &url,
+            "POST",
+            &[("Content-Type".into(), "application/json".into())],
+            Some(b"{\"a\":1}".to_vec()),
+            1024,
+        )
+        .expect("POST request");
+        assert_eq!(st_post, 200);
+        assert_eq!(body_post, b"{}");
+
+        let reqs = server.join().expect("server thread");
+        let header_block = |raw: &str| {
+            raw.split("\r\n\r\n")
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+        };
+        let get_headers = header_block(&reqs[0]);
+        assert!(
+            !get_headers.contains("content-length"),
+            "bodyless GET must not emit Content-Length header, got:\n{}",
+            reqs[0]
+        );
+        let del_headers = header_block(&reqs[1]);
+        assert!(
+            !del_headers.contains("content-length"),
+            "bodyless DELETE must not emit Content-Length header, got:\n{}",
+            reqs[1]
+        );
+        let post_empty_headers = header_block(&reqs[2]);
+        assert!(
+            post_empty_headers.contains("content-length: 0"),
+            "bodyless POST must emit Content-Length: 0, got:\n{}",
+            reqs[2]
+        );
+        let put_empty_headers = header_block(&reqs[3]);
+        assert!(
+            put_empty_headers.contains("content-length: 0"),
+            "bodyless PUT must emit Content-Length: 0, got:\n{}",
+            reqs[3]
+        );
+        let post_headers = header_block(&reqs[4]);
+        assert!(
+            post_headers.contains("content-length: 7"),
+            "POST with body must emit exact Content-Length header, got:\n{}",
+            reqs[4]
+        );
     }
 }

@@ -283,7 +283,10 @@ pub async fn create_webhook_with_options(
     .ok_or(ApiError::NotFound)?;
     let max_ws = effective_workspace_webhook_limit_in_tx(&mut tx, ws, &effective_plans).await?;
     let q_wc = "SELECT count(*) FROM incoming_webhooks WHERE workspace_id = $1 AND revoked_at IS NULL AND quota_suspended_at IS NULL";
-    let q_cc = "SELECT count(*) FROM incoming_webhooks WHERE channel_id = $1 AND revoked_at IS NULL AND quota_suspended_at IS NULL";
+    // X-4116e30a6e: Include non-revoked quota-suspended webhooks in the per-channel 25 cap
+    // so downgrade -> create -> upgrade cycles cannot exceed 25 webhooks in a single channel.
+    let q_cc =
+        "SELECT count(*) FROM incoming_webhooks WHERE channel_id = $1 AND revoked_at IS NULL";
     err_if! {
         qs1!(&mut *tx, q_wc, ws).map(|n: i64| n >= i64::from(max_ws))? => bad_err("webhook_limit", format!("当前工作区有效 Webhook 数量已达套餐配额上限（{max_ws} 个）"));
         qs1!(&mut *tx, q_cc, ch).map(|n: i64| n >= 25)? => bad_err("webhook_limit", "每个频道最多创建 25 个有效 Webhook");
@@ -368,12 +371,104 @@ pub(crate) async fn effective_workspace_webhook_limit_in_tx(
     Ok(eff.webhook_limit.max(0))
 }
 
+async fn workspace_official_integrations_entitled_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    workspace_id: Uuid,
+    plans: &PlansDomainConfig,
+) -> ApiResult<bool> {
+    let billing_val: Option<Value> = qso!(
+        &mut **tx,
+        "SELECT config_public FROM platform_settings WHERE domain = 'billing'"
+    )?;
+    let billing_enabled = billing_val
+        .and_then(|v| v.get("enabled").and_then(Value::as_bool))
+        .unwrap_or(false);
+    if plans.is_self_hosted_unrestricted(billing_enabled) {
+        return Ok(true);
+    }
+    let q_row = qo!(
+        &mut **tx,
+        "SELECT plan_tier, lifecycle_status, entitlements_override FROM workspace_quotas WHERE workspace_id = $1",
+        workspace_id
+    )?;
+    let (raw_tier, ls, ent_ov) = match q_row {
+        Some(r) => (
+            r.get::<String, _>("plan_tier"),
+            r.get::<String, _>("lifecycle_status"),
+            r.get::<Option<Value>, _>("entitlements_override"),
+        ),
+        None => ("free".into(), "active".into(), None),
+    };
+    let eff_tier = match ls.as_str() {
+        "trialing" => "team",
+        "sponsored" if oarchat_protocol::billing::plan_tier_rank(&raw_tier) < 1 => "team",
+        _ => raw_tier.as_str(),
+    };
+    let ent = oarchat_protocol::billing::entitlements_for_plan(eff_tier, ent_ov.as_ref());
+    if ent.managed_integrations {
+        return Ok(true);
+    }
+    if billing_enabled {
+        return Ok(false);
+    }
+    crate::ee::instance_license_allows_official_integrations_in_tx(tx).await
+}
+
+async fn workspace_official_integrations_entitled(
+    pool: &PgPool,
+    workspace_id: Uuid,
+    plans: &PlansDomainConfig,
+) -> ApiResult<bool> {
+    let billing_val: Option<Value> = qso!(
+        pool,
+        "SELECT config_public FROM platform_settings WHERE domain = 'billing'"
+    )?;
+    let billing_enabled = billing_val
+        .and_then(|v| v.get("enabled").and_then(Value::as_bool))
+        .unwrap_or(false);
+    if plans.is_self_hosted_unrestricted(billing_enabled) {
+        return Ok(true);
+    }
+    let ent = crate::billing::workspace_entitlements(pool, workspace_id).await?;
+    if ent.managed_integrations {
+        return Ok(true);
+    }
+    if billing_enabled {
+        return Ok(false);
+    }
+    let push_val: Option<Value> = qso!(
+        pool,
+        "SELECT config_public FROM platform_settings WHERE domain = 'push'"
+    )?;
+    let inst_id = push_val
+        .and_then(|v| {
+            v.get("relay_instance_id")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+        })
+        .filter(|s| !s.is_empty());
+    let lic =
+        crate::ee::load_effective_license_at(pool, inst_id.as_deref(), None, Utc::now()).await?;
+    Ok(lic.capabilities.ee_integrations)
+}
+
 pub async fn enforce_workspace_webhook_limit_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     workspace_id: Uuid,
     plans: &PlansDomainConfig,
 ) -> ApiResult<u64> {
     let max_ws = effective_workspace_webhook_limit_in_tx(tx, workspace_id, plans).await?;
+    let official_entitled =
+        workspace_official_integrations_entitled_in_tx(tx, workspace_id, plans).await?;
+    // Acquire deterministic row locks before running window-function ranking CTEs
+    // (PostgreSQL disallows `FOR UPDATE` directly alongside `ROW_NUMBER()`).
+    sqlx::query(
+        "SELECT id FROM incoming_webhooks WHERE workspace_id = $1 AND revoked_at IS NULL ORDER BY id FOR UPDATE",
+    )
+    .bind(workspace_id)
+    .execute(&mut **tx)
+    .await?;
+
     let suspended = if max_ws <= 0 {
         // Reversibly suspend all non-revoked webhooks when quota is 0; never set `revoked_at`
         // so re-upgrading the workspace restores existing webhook URLs automatically.
@@ -387,15 +482,27 @@ pub async fn enforce_workspace_webhook_limit_in_tx(
         .await?
         .rows_affected()
     } else {
-        // 1. Restore the top `max_ws` non-revoked webhooks if they were previously suspended by downgrade.
+        // 1. Restore the top `max_ws` eligible non-revoked webhooks while strictly enforcing
+        //    both the per-channel 25-webhook cap (X-4116e30a6e) and official-provider
+        //    entitlements (X-6525ddc3a1).
         sqlx::query(
-            "WITH allowed AS (
-                 SELECT id
+            "WITH per_channel AS (
+                 SELECT id, created_at,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY channel_id
+                            ORDER BY created_at DESC, id DESC
+                        ) AS ch_rn
                  FROM incoming_webhooks
-                 WHERE workspace_id = $1 AND revoked_at IS NULL
+                 WHERE workspace_id = $1
+                   AND revoked_at IS NULL
+                   AND ($3::bool OR provider = 'generic')
+             ),
+             allowed AS (
+                 SELECT id
+                 FROM per_channel
+                 WHERE ch_rn <= 25
                  ORDER BY created_at DESC, id DESC
                  LIMIT $2
-                 FOR UPDATE
              )
              UPDATE incoming_webhooks w
              SET quota_suspended_at = NULL
@@ -404,26 +511,41 @@ pub async fn enforce_workspace_webhook_limit_in_tx(
         )
         .bind(workspace_id)
         .bind(i64::from(max_ws))
+        .bind(official_entitled)
         .execute(&mut **tx)
         .await?;
 
-        // 2. Reversibly suspend any non-revoked webhooks beyond the active quota ceiling.
+        // 2. Reversibly suspend any non-revoked webhooks beyond the workspace quota, beyond
+        //    the per-channel 25-webhook cap, or requiring official integration entitlement.
         sqlx::query(
-            "WITH excess AS (
-                 SELECT id
+            "WITH per_channel AS (
+                 SELECT id, created_at,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY channel_id
+                            ORDER BY created_at DESC, id DESC
+                        ) AS ch_rn
                  FROM incoming_webhooks
-                 WHERE workspace_id = $1 AND revoked_at IS NULL
+                 WHERE workspace_id = $1
+                   AND revoked_at IS NULL
+                   AND ($3::bool OR provider = 'generic')
+             ),
+             allowed AS (
+                 SELECT id
+                 FROM per_channel
+                 WHERE ch_rn <= 25
                  ORDER BY created_at DESC, id DESC
-                 OFFSET $2
-                 FOR UPDATE
+                 LIMIT $2
              )
              UPDATE incoming_webhooks w
              SET quota_suspended_at = COALESCE(w.quota_suspended_at, now())
-             FROM excess e
-             WHERE w.id = e.id AND w.revoked_at IS NULL AND w.quota_suspended_at IS NULL",
+             WHERE w.workspace_id = $1
+               AND w.revoked_at IS NULL
+               AND w.quota_suspended_at IS NULL
+               AND NOT EXISTS (SELECT 1 FROM allowed a WHERE a.id = w.id)",
         )
         .bind(workspace_id)
         .bind(i64::from(max_ws))
+        .bind(official_entitled)
         .execute(&mut **tx)
         .await?
         .rows_affected()
@@ -436,33 +558,100 @@ pub(crate) async fn lock_and_verify_webhook_for_delivery_in_tx(
     webhook_id: Uuid,
     plans: &PlansDomainConfig,
 ) -> ApiResult<()> {
-    let ws_id: Option<Uuid> = sqlx::query_scalar(
-        "SELECT w.workspace_id
-         FROM incoming_webhooks w
-         JOIN workspaces ws ON ws.id = w.workspace_id
-         JOIN channels c ON c.id = w.channel_id AND c.workspace_id = w.workspace_id
-         JOIN users u ON u.id = w.created_by
-         JOIN memberships m ON m.workspace_id = w.workspace_id AND m.user_id = w.created_by
-         WHERE w.id = $1
-           AND w.revoked_at IS NULL
-           AND w.quota_suspended_at IS NULL
-           AND ws.suspended_at IS NULL
-           AND u.deactivated_at IS NULL
-           AND u.platform_deactivated_at IS NULL
-           AND m.deactivated_at IS NULL
-           AND (m.role IN ('owner', 'admin') OR EXISTS (
-               SELECT 1 FROM channel_members cm
-               WHERE cm.channel_id = w.channel_id AND cm.user_id = w.created_by
-           ))
-         FOR SHARE OF w, m",
-    )
-    .bind(webhook_id)
-    .fetch_optional(&mut **tx)
-    .await?;
-    let Some(ws_id) = ws_id else {
+    // Acquire row locks in canonical order (`workspaces -> memberships -> users ->
+    // incoming_webhooks -> channel_members`) so concurrent workspace suspension, quota
+    // enforcement, or creator deactivation serializes without AB-BA deadlocks (X-8017eda6e4).
+    let pre: Option<(Uuid, Uuid)> = qsa!(
+        &mut **tx,
+        "SELECT workspace_id, created_by FROM incoming_webhooks WHERE id = $1",
+        webhook_id
+    )?;
+    let Some((ws_id, created_by)) = pre else {
         return Err(ApiError::NotFound);
     };
+    let ws_suspended: Option<bool> = qso!(
+        &mut **tx,
+        "SELECT suspended_at IS NOT NULL FROM workspaces WHERE id = $1 FOR SHARE",
+        ws_id
+    )?;
+    if ws_suspended != Some(false) {
+        return Err(ApiError::NotFound);
+    }
+    let mem_row: Option<(String, bool)> = qsa!(
+        &mut **tx,
+        "SELECT role, deactivated_at IS NOT NULL
+         FROM memberships
+         WHERE workspace_id = $1 AND user_id = $2
+         FOR SHARE",
+        ws_id,
+        created_by
+    )?;
+    let Some((role, mem_deactivated)) = mem_row else {
+        return Err(ApiError::NotFound);
+    };
+    if mem_deactivated {
+        return Err(ApiError::NotFound);
+    }
+    let user_active: Option<bool> = qso!(
+        &mut **tx,
+        "SELECT (deactivated_at IS NULL AND platform_deactivated_at IS NULL)
+         FROM users
+         WHERE id = $1
+         FOR SHARE",
+        created_by
+    )?;
+    if user_active != Some(true) {
+        return Err(ApiError::NotFound);
+    }
+    let wh_row = qo!(
+        &mut **tx,
+        "SELECT w.workspace_id, w.channel_id, w.created_by, w.provider,
+                (w.revoked_at IS NULL AND w.quota_suspended_at IS NULL) AS active
+         FROM incoming_webhooks w
+         WHERE w.id = $1
+         FOR SHARE",
+        webhook_id
+    )?;
+    let Some(wh_row) = wh_row else {
+        return Err(ApiError::NotFound);
+    };
+    let locked_ws_id: Uuid = wh_row.get("workspace_id");
+    let channel_id: Uuid = wh_row.get("channel_id");
+    let locked_created_by: Uuid = wh_row.get("created_by");
+    let provider: String = wh_row.get("provider");
+    let active: bool = wh_row.get("active");
+    if !active || locked_ws_id != ws_id || locked_created_by != created_by {
+        return Err(ApiError::NotFound);
+    }
+    let ch_exists: Option<i32> = qso!(
+        &mut **tx,
+        "SELECT 1 FROM channels WHERE id = $1 AND workspace_id = $2",
+        channel_id,
+        ws_id
+    )?;
+    if ch_exists.is_none() {
+        return Err(ApiError::NotFound);
+    }
+    if !matches!(role.as_str(), "owner" | "admin") {
+        let cm_locked: Option<i32> = qso!(
+            &mut **tx,
+            "SELECT 1 FROM channel_members WHERE channel_id = $1 AND user_id = $2 FOR SHARE",
+            channel_id,
+            created_by
+        )?;
+        if cm_locked.is_none() {
+            return Err(ApiError::NotFound);
+        }
+    }
     crate::billing::ensure_workspace_writable_in_tx(tx, ws_id).await?;
+    if provider != "generic"
+        && !workspace_official_integrations_entitled_in_tx(tx, ws_id, plans).await?
+    {
+        return Err(ApiError::forbidden(
+            "integration_plan_required",
+            "官方一键集成需要有效商业方案授权",
+        ));
+    }
     let max_ws = effective_workspace_webhook_limit_in_tx(tx, ws_id, plans).await?;
     if max_ws <= 0 {
         return Err(ApiError::NotFound);
@@ -516,6 +705,14 @@ pub async fn resolve_with_plans(
             signing_secret_hash: 7
         }
     );
+    if resolved.provider != "generic"
+        && !workspace_official_integrations_entitled(p, resolved.workspace_id, plans).await?
+    {
+        return Err(ApiError::forbidden(
+            "integration_plan_required",
+            "官方一键集成需要有效商业方案授权",
+        ));
+    }
     let qr: Option<(String, Option<i32>, String)> = qsa!(
         p,
         "SELECT plan_tier, webhook_limit, lifecycle_status FROM workspace_quotas WHERE workspace_id = $1",
@@ -884,7 +1081,16 @@ pub fn verify_provider_webhook_signature(
                 _ => false,
             }
         }
-        _ => true,
+        "generic" => {
+            let sig = header_str(headers, "x-oarchat-signature-256")
+                .or_else(|| header_str(headers, "x-hub-signature-256"))
+                .map(|s| s.strip_prefix("sha256=").unwrap_or(s));
+            match (secret.as_deref(), sig) {
+                (Some(sec), Some(hex_sig)) => verify_hmac_sha256_hex(sec, raw_body, hex_sig),
+                _ => false,
+            }
+        }
+        _ => false,
     };
     if !ok {
         return Err(ApiError::unauthorized(

@@ -30619,18 +30619,31 @@ mod tests {
         assert!(escaped.contains("\\`code\\`"));
         assert!(!escaped.contains("@all"));
 
-        // M42: CSV export neutralizes leading whitespace/control + formula injection.
+        // M42 / F-a2cb942fda / F-ab1dccfc9b / X-a0baae0944: CSV export neutralizes leading
+        // whitespace/control/BOM/Unicode format chars and tab/semicolon-delimited formula injection.
         assert_eq!(
             crate::audit_view::escape_audit_csv_cell("  =cmd|' /C calc'!A0"),
             "'  =cmd|' /C calc'!A0"
         );
         assert_eq!(
             crate::audit_view::escape_audit_csv_cell("\t+1+1"),
-            "'\t+1+1"
+            "\"'\t'+1+1\""
         );
         assert_eq!(
             crate::audit_view::escape_audit_csv_cell("\x01normal"),
             "'\x01normal"
+        );
+        assert_eq!(
+            crate::audit_view::escape_audit_csv_cell("\u{FEFF}=cmd|' /C calc'!A0"),
+            "'\u{FEFF}=cmd|' /C calc'!A0"
+        );
+        assert_eq!(
+            crate::audit_view::escape_audit_csv_cell("x\t=1+1"),
+            "\"x\t'=1+1\""
+        );
+        assert_eq!(
+            crate::audit_view::escape_audit_csv_cell("y;=2+2"),
+            "\"y;'=2+2\""
         );
 
         // M46 / L35: CLI & SIEM curl helpers safely POSIX single-quote hostile inputs.
@@ -36862,27 +36875,42 @@ mod tests {
             )));
             store.auth_loading.set(true);
 
-            // 1. Native PKCE & SSO persistence survives process suspension with TTL
+            // 1. Native PKCE & SSO persistence survives process suspension with TTL & origin binding
+            let cur_origin = store.api_base_url.get_untracked();
             crate::live_api_ext::persist_session_oauth_pkce(
+                &cur_origin,
                 "google",
                 "00000000-0000-4000-8000-00000000aa01",
                 "verifier-test-123",
             );
             assert_eq!(
-                crate::live_api_ext::load_session_oauth_pkce(),
+                crate::live_api_ext::load_session_oauth_pkce_for_origin(&cur_origin),
                 Some((
                     "google".into(),
                     "00000000-0000-4000-8000-00000000aa01".into(),
                     "verifier-test-123".into(),
                 ))
             );
-            crate::live_api_ext::persist_session_sso_verifier("sso-verifier-456");
             assert_eq!(
-                crate::live_api_ext::load_session_sso_verifier(),
+                crate::live_api_ext::load_session_oauth_pkce_for_origin("https://other.example"),
+                None,
+                "persisted OAuth PKCE must be bound to initiating API origin"
+            );
+            crate::live_api_ext::persist_session_sso_verifier(&cur_origin, "sso-verifier-456");
+            assert_eq!(
+                crate::live_api_ext::load_session_sso_verifier_for_origin(&cur_origin),
                 Some("sso-verifier-456".into())
             );
+            assert_eq!(
+                crate::live_api_ext::load_session_sso_verifier_for_origin("https://other.example"),
+                None,
+                "persisted SSO PKCE verifier must be bound to initiating API origin"
+            );
             crate::live_api_ext::clear_session_sso_verifier();
-            assert_eq!(crate::live_api_ext::load_session_sso_verifier(), None);
+            assert_eq!(
+                crate::live_api_ext::load_session_sso_verifier_for_origin(&cur_origin),
+                None
+            );
 
             // 2. `email_taken` during Google OAuth NEVER shows registration error `该邮箱已注册，请直接登录`;
             //    it switches Register -> SignIn and renders clear actionable guidance in auth_status_banner.
@@ -36896,7 +36924,10 @@ mod tests {
             assert_eq!(store.auth_register_step.get_untracked(), 1);
             assert!(!store.auth_loading.get_untracked());
             assert!(store.pending_oauth_pkce.with_untracked(Option::is_none));
-            assert_eq!(crate::live_api_ext::load_session_oauth_pkce(), None);
+            assert_eq!(
+                crate::live_api_ext::load_session_oauth_pkce_for_origin(&cur_origin),
+                None
+            );
             assert!(store.auth_status_banner_is_error.get_untracked());
             let banner = store
                 .auth_status_banner
@@ -47746,6 +47777,600 @@ mod tests {
         assert_eq!(recorded[4].2["bundle_id"], "com.omachat.omachat_app");
         assert_eq!(recorded[4].2["timezone_offset_minutes"], expected_tz);
         assert_eq!(recorded[4].2["endpoint"], "https://ntfy.example.com/up-123");
+    }
+
+    #[test]
+    fn group5_security_audit_fixes_regression_suite() {
+        let _storage_guard = GLOBAL_SESSION_STORAGE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use chrono::Utc;
+        use nsh_core::prelude::*;
+        use oarchat_protocol::models::{
+            FileDto, LaterItemDto, MentionDto, MessageDto, SavedItemDto, ThreadSummaryDto,
+        };
+        use uuid::Uuid;
+
+        // 1. HIGH F-e882f04236: raster-image predicate checks explicit MIME first and rejects
+        //    non-raster MIMEs & active extensions even with a spoofed `.png` filename.
+        assert!(crate::attachments::is_raster_image_attachment(
+            "photo.png",
+            "image/png"
+        ));
+        assert!(crate::attachments::is_raster_image_attachment(
+            "photo.png",
+            ""
+        ));
+        assert!(!crate::attachments::is_raster_image_attachment(
+            "spoofed.png",
+            "application/octet-stream"
+        ));
+        assert!(!crate::attachments::is_raster_image_attachment(
+            "spoofed.png",
+            "binary/octet-stream"
+        ));
+        assert!(!crate::attachments::is_raster_image_attachment(
+            "spoofed.png",
+            "image/svg+xml"
+        ));
+        assert!(!crate::attachments::is_raster_image_attachment(
+            "spoofed.png",
+            "text/html"
+        ));
+        assert!(!crate::attachments::is_raster_image_attachment(
+            "spoofed.png",
+            "application/xml"
+        ));
+        assert!(!crate::attachments::is_raster_image_attachment(
+            "spoofed.png",
+            "text/plain"
+        ));
+        assert!(!crate::attachments::is_raster_image_attachment(
+            "evil.svg",
+            "image/png"
+        ));
+        assert!(!crate::attachments::is_raster_image_attachment(
+            "evil.html",
+            "image/png"
+        ));
+
+        // 2. MEDIUM X-6231267110 & F-e1e83199c4: mention sanitizers neutralize HTML character
+        //    references (`&commat;all`, `&#64;all`) and strip `|<>$` on every insertion path.
+        for hostile in [
+            "&commat;all",
+            "&#64;all",
+            "&#x40;everyone",
+            "<details><summary>s</summary>x</details>",
+            "||spoiler||",
+            "$a+b$",
+        ] {
+            let clean = crate::composer::sanitize_mention_label(hostile);
+            let esc = crate::composer::escape_markdown_mention_label(hostile);
+            for out in [&clean, &esc] {
+                assert!(!out.contains('&'), "must neutralize `&` in {out:?}");
+                assert!(!out.contains('@'), "must neutralize `@` in {out:?}");
+                assert!(
+                    !out.contains('<') && !out.contains('>'),
+                    "must strip `<`/`>` in {out:?}"
+                );
+                assert!(!out.contains('|'), "must strip `|` in {out:?}");
+                assert!(!out.contains('$'), "must strip `$` in {out:?}");
+            }
+        }
+        // Sanitized display names must NEVER fold into `@all` / `@everyone` / `@所有人` broadcasts.
+        for smuggled in [
+            "all|",
+            "a|ll",
+            "all<>",
+            "all$",
+            "a\u{200B}ll",
+            "ALL|",
+            "all| hands",
+            "everyone|",
+            "everyone$",
+            "所有人|",
+            "所有\u{200B}人",
+        ] {
+            let clean = crate::composer::sanitize_mention_label(smuggled);
+            let low = clean.to_ascii_lowercase();
+            assert!(
+                !low.starts_with("all")
+                    && !low.starts_with("everyone")
+                    && !clean.starts_with("所有人"),
+                "sanitizing {smuggled:?} folded into broadcast prefix: {clean:?}"
+            );
+        }
+        // Unmodified explicit broadcast labels remain intact.
+        assert_eq!(crate::composer::sanitize_mention_label("all"), "all");
+        assert_eq!(
+            crate::composer::sanitize_mention_label("everyone"),
+            "everyone"
+        );
+        assert_eq!(crate::composer::sanitize_mention_label("所有人"), "所有人");
+
+        // X-6231267110 / F-e1e83199c4: Both markdown AND WYSIWYG mention insertion must neutralize
+        // broadcast prefixes before/after escaping (e.g. `all!`, `all*`, `all[`, `all~`, `all\`,
+        // `all_ops`, `all (dev)`, `所有人*`), neutralize `https://`/`www.` link injection, AND preserve
+        // `user_id` via BOTH `validate_draft_mentions` and `MentionNameIndex` (`append_body_mention_ids`).
+        for tricky_name in [
+            "all!",
+            "all*",
+            "all[",
+            "all~",
+            "all\\",
+            "all_ops",
+            "all (dev)",
+            "\u{6240}\u{6709}\u{4EBA}!",
+            "\u{6240}\u{6709}\u{4EBA}*",
+            "everyone*",
+            "Alice|Bob",
+        ] {
+            let esc = crate::composer::escape_markdown_mention_label(tricky_name);
+            let wysiwyg = crate::composer::sanitize_wysiwyg_mention_label(tricky_name);
+            for label in [&esc, &wysiwyg] {
+                let low = label.to_ascii_lowercase();
+                assert!(
+                    !low.starts_with("all")
+                        && !low.starts_with("everyone")
+                        && !label.starts_with("\u{6240}\u{6709}\u{4EBA}"),
+                    "mention label for {tricky_name:?} must neutralize broadcast prefix, got {label:?}"
+                );
+            }
+            let uid = Uuid::new_v4();
+            let draft_text = format!("hi @{esc} please review");
+            let start_u16 = "hi ".encode_utf16().count() as u32;
+            let len_u16 = format!("@{esc}").encode_utf16().count() as u32;
+            let mentions = vec![crate::state::DraftMention {
+                user_id: uid,
+                display_name: tricky_name.to_string(),
+                start: oarchat_protocol::Utf16Offset(start_u16),
+                length: oarchat_protocol::Utf16Offset(len_u16),
+            }];
+            assert_eq!(
+                crate::state::validate_draft_mentions(&draft_text, &mentions),
+                vec![uid],
+                "validate_draft_mentions must preserve user_id for escaped mention {tricky_name:?} ({esc:?})"
+            );
+            let member = crate::state::MemberItem {
+                id: uid,
+                display_name: tricky_name.to_string(),
+                email: "m@example.com".into(),
+                role: "member".into(),
+                title: String::new(),
+                status_emoji: None,
+                status_text: None,
+                status_expires_at: None,
+                avatar_url: None,
+                online: true,
+                last_active: String::new(),
+                last_active_at: None,
+                deactivated: false,
+            };
+            let idx = crate::state::MentionNameIndex::build(&[member], "Me");
+            assert_eq!(
+                idx.match_prefix(&esc).map(|(_, id)| id),
+                Some(uid),
+                "MentionNameIndex must resolve escaped mention {esc:?} for {tricky_name:?}"
+            );
+            assert_eq!(
+                idx.match_prefix(&wysiwyg).map(|(_, id)| id),
+                Some(uid),
+                "MentionNameIndex must resolve wysiwyg mention {wysiwyg:?} for {tricky_name:?}"
+            );
+        }
+        // URL/domain display names must never inject clickable links (`://` / `www.`).
+        for url_name in [
+            "https://phish.example/login",
+            "http://evil.test",
+            "www.evil.example",
+            "go www.bad.test",
+        ] {
+            let clean = crate::composer::sanitize_mention_label(url_name);
+            assert!(!clean.contains("://"), "must neutralize `://` in {clean:?}");
+            assert!(
+                !clean.to_ascii_lowercase().contains("www."),
+                "must neutralize `www.` in {clean:?}"
+            );
+        }
+
+        // F-e882f04236: Non-avatar raster images MUST NOT fall back to presigned direct URLs
+        // after sniffing rejects the payload (415) or on unverified 413 / transient errors.
+        assert!(!crate::live_api::should_fallback_to_direct_media_url(
+            false, 415, false
+        ));
+        assert!(!crate::live_api::should_fallback_to_direct_media_url(
+            false, 415, true
+        ));
+        assert!(!crate::live_api::should_fallback_to_direct_media_url(
+            false, 403, true
+        ));
+        assert!(!crate::live_api::should_fallback_to_direct_media_url(
+            false, 500, true
+        ));
+        assert!(!crate::live_api::should_fallback_to_direct_media_url(
+            false, 413, false
+        ));
+        assert!(crate::live_api::should_fallback_to_direct_media_url(
+            false, 413, true
+        ));
+        assert!(crate::live_api::should_fallback_to_direct_media_url(
+            true, 413, false
+        ));
+        assert!(!crate::live_api::should_fallback_to_direct_media_url(
+            true, 415, false
+        ));
+
+        // 3. LOW F-add22cf793: private-host allowlist rejects non-canonical IPv4 and
+        //    IPv4-compatible / NAT64 / 6to4 IPv6 literals.
+        for blocked in [
+            "https://0177.0.0.1/secret",
+            "https://127.1/secret",
+            "https://127.0.1/secret",
+            "https://0x7f.0.0.1/secret",
+            "https://0x7f000001/secret",
+            "https://2130706433/secret",
+            "https://10.1/internal",
+            "https://192.168.1/internal",
+            "https://localhost./secret",
+            "https://[::7f00:1]/secret",
+            "https://[::127.0.0.1]/secret",
+            "https://[64:ff9b::127.0.0.1]/secret",
+            "https://[2002:7f00:0001::]/secret",
+            "https://[fe80::1%25eth0]/secret",
+        ] {
+            assert!(
+                !crate::live_api_ext::is_allowed_external_url(blocked, "https://api.oarchat.com"),
+                "must reject non-canonical/private URL: {blocked}"
+            );
+        }
+        assert!(crate::live_api_ext::is_allowed_external_url(
+            "https://cdn.example.com/files/a.png",
+            "https://api.oarchat.com"
+        ));
+
+        // 4. LOW F-debdc58b3b: browser WebSocket queue enforces frame size, count, and byte caps.
+        {
+            use crate::live_api::{
+                MAX_WEB_WS_FRAME_BYTES, MAX_WEB_WS_QUEUE_ITEMS, WebWsMsg, WebWsQueueState,
+            };
+            let mut q_big = WebWsQueueState::new();
+            assert!(!q_big.push(
+                WebWsMsg::RawText("x".repeat(MAX_WEB_WS_FRAME_BYTES + 1)),
+                false
+            ));
+            assert!(q_big.overflowed && q_big.closed);
+            assert!(matches!(q_big.pop_front(), Some(WebWsMsg::Disconnected)));
+
+            let mut q_cnt = WebWsQueueState::new();
+            for _ in 0..MAX_WEB_WS_QUEUE_ITEMS {
+                assert!(q_cnt.push(WebWsMsg::RawText("{}".into()), false));
+            }
+            assert!(!q_cnt.push(WebWsMsg::RawText("{}".into()), false));
+            assert!(q_cnt.overflowed && q_cnt.closed);
+        }
+
+        // 5. Headless store tests: F-8cb213853b, X-d84e567645, X-37bd533505, F-9dca0be362,
+        //    F-6c591bc095, F-7a71496f0f.
+        #[component]
+        fn Group5SecurityStoreFixture() -> impl IntoElement {
+            let store = ClientStore::build_base(None, true);
+            let origin_a = "https://origin-a.example.test";
+            let origin_b = "https://origin-b.example.test";
+
+            // 5a. HIGH F-8cb213853b & MEDIUM X-d84e567645: no-pending-state branch of
+            //     `switch_unauthenticated_api_origin` must clear ALL auth tokens, codes,
+            //     password inputs, persisted SSO/OAuth PKCE verifiers, and active auth forms.
+            store.api_base_url.set(origin_a.into());
+            store.auth_stage.set(AuthStage::Register);
+            store.auth_register_step.set(2);
+            store.magic_link_token.set("gml_secret_origin_a".into());
+            store.auth_reset_token.set("rst_secret_origin_a".into());
+            store.verify_code_input.set("123456".into());
+            store.auth_password.set("SuperSecretPw!".into());
+            store.auth_password_confirm.set("SuperSecretPw!".into());
+            store.password_new_input.set("NewSecretPw!".into());
+            store.password_confirm_input.set("NewSecretPw!".into());
+            store.auth_register_code.set("654321".into());
+            store.pending_sso_verifier.set(Some("sso-ver-a".into()));
+            store.overlay.set(Some(ActiveOverlay::ForgotPassword));
+            crate::live_api_ext::persist_session_sso_verifier(origin_a, "sso-ver-a");
+            crate::live_api_ext::persist_session_oauth_pkce(
+                origin_a,
+                "google",
+                "00000000-0000-4000-8000-00000000ab01",
+                "oauth-ver-a",
+            );
+
+            assert!(store.switch_unauthenticated_api_origin(origin_b.into()));
+            assert_eq!(store.api_base_url.get_untracked(), origin_b);
+            assert_eq!(store.auth_stage.get_untracked(), AuthStage::SignIn);
+            assert_eq!(store.auth_register_step.get_untracked(), 1);
+            assert!(store.overlay.get_untracked().is_none());
+            assert!(store.magic_link_token.get_untracked().is_empty());
+            assert!(store.auth_reset_token.get_untracked().is_empty());
+            assert!(store.verify_code_input.get_untracked().is_empty());
+            assert!(store.auth_password.get_untracked().is_empty());
+            assert!(store.auth_password_confirm.get_untracked().is_empty());
+            assert!(store.password_new_input.get_untracked().is_empty());
+            assert!(store.password_confirm_input.get_untracked().is_empty());
+            assert!(store.auth_register_code.get_untracked().is_empty());
+            assert!(store.pending_sso_verifier.get_untracked().is_none());
+            assert!(store.pending_oauth_pkce.get_untracked().is_none());
+            assert_eq!(
+                crate::live_api_ext::load_session_sso_verifier_for_origin(origin_a),
+                None
+            );
+            assert_eq!(
+                crate::live_api_ext::load_session_sso_verifier_for_origin(origin_b),
+                None
+            );
+            assert_eq!(
+                crate::live_api_ext::load_session_oauth_pkce_for_origin(origin_a),
+                None
+            );
+
+            // 5b. MEDIUM X-37bd533505: native credential restore switching API origin clears
+            //     persisted & in-memory OAuth/SSO verifiers and bumps session generation.
+            store.api_base_url.set(origin_b.into());
+            store.auth_stage.set(AuthStage::Restoring);
+            store.pending_sso_verifier.set(Some("sso-ver-b".into()));
+            crate::live_api_ext::persist_session_sso_verifier(origin_b, "sso-ver-b");
+            let sgen_before = crate::local_cache::current_session_generation();
+            let (sgen_after, hydrated) = crate::live_api::reconcile_native_loaded_credentials(
+                store,
+                sgen_before,
+                Some(Uuid::from_u128(0xABCD)),
+                origin_a,
+            );
+            assert!(!hydrated);
+            assert!(sgen_after > sgen_before);
+            assert_eq!(store.api_base_url.get_untracked(), origin_a);
+            assert!(store.pending_sso_verifier.get_untracked().is_none());
+            assert_eq!(
+                crate::live_api_ext::load_session_sso_verifier_for_origin(origin_b),
+                None
+            );
+            assert_eq!(
+                crate::live_api_ext::load_session_sso_verifier_for_origin(origin_a),
+                None
+            );
+
+            // 5c. MEDIUM F-9dca0be362: DM export consent revocation during live session restore
+            //     must NOT be silently discarded as offline; it stays queued in `dm_consent_desired`.
+            store.live_mode.set(true);
+            store.auth_stage.set(AuthStage::Authenticated);
+            store.session_identity_verified.set(false);
+            store.privacy_export_dm_consent.set(true);
+            store.dm_consent_confirmed.replace(Some(true));
+            store.dm_consent_desired.replace(None);
+            crate::live_api_ext::set_export_dm_consent(store, false);
+            assert!(!store.privacy_export_dm_consent.get_untracked());
+            assert_eq!(
+                store.dm_consent_desired.with(|v| *v),
+                Some(false),
+                "live restore revocation must remain queued in dm_consent_desired"
+            );
+            assert_eq!(
+                store.dm_consent_confirmed.with(|v| *v),
+                Some(true),
+                "dm_consent_confirmed must not advance to false until server PATCH confirms"
+            );
+
+            // 5d. MEDIUM F-6c591bc095: purged channel records are rejected by apply_*_dtos
+            //     even when `store.channels` is empty.
+            store.channels.set(Vec::new());
+            let ch_revoked = Uuid::from_u128(0xC001);
+            let ch_ok = Uuid::from_u128(0xC002);
+            store.channel_purge_seq.with(|m| {
+                m.insert(ch_revoked, 50);
+            });
+            let mk_msg_dto = |cid: Uuid| MessageDto {
+                id: Uuid::new_v4(),
+                channel_id: cid,
+                parent_id: None,
+                sender_id: Uuid::new_v4(),
+                sender_name: "Alice".into(),
+                webhook: false,
+                seq: 1,
+                body: serde_json::json!({"text": "secret"}),
+                client_msg_id: Uuid::new_v4(),
+                created_at: Utc::now(),
+                edited_at: None,
+                reactions: Vec::new(),
+                mentions: Vec::new(),
+                reply_count: 0,
+                rank: None,
+                pinned: false,
+                saved: false,
+            };
+            crate::live_api::apply_file_dtos(
+                store,
+                vec![
+                    FileDto {
+                        id: Uuid::new_v4(),
+                        name: "revoked.pdf".into(),
+                        mime: "application/pdf".into(),
+                        size: 100,
+                        created_at: Utc::now(),
+                        uploader_id: Uuid::new_v4(),
+                        uploader_name: "Alice".into(),
+                        uploader_avatar_file_id: None,
+                        channel_id: Some(ch_revoked),
+                        channel_kind: Some("private".into()),
+                        channel_name: Some("secret".into()),
+                        message_id: None,
+                        parent_id: None,
+                        width: None,
+                        height: None,
+                        thumbhash: None,
+                    },
+                    FileDto {
+                        id: Uuid::new_v4(),
+                        name: "allowed.pdf".into(),
+                        mime: "application/pdf".into(),
+                        size: 100,
+                        created_at: Utc::now(),
+                        uploader_id: Uuid::new_v4(),
+                        uploader_name: "Bob".into(),
+                        uploader_avatar_file_id: None,
+                        channel_id: Some(ch_ok),
+                        channel_kind: Some("public".into()),
+                        channel_name: Some("general".into()),
+                        message_id: None,
+                        parent_id: None,
+                        width: None,
+                        height: None,
+                        thumbhash: None,
+                    },
+                ],
+                false,
+            );
+            assert_eq!(store.workspace_files.with_untracked(Vec::len), 1);
+            assert_eq!(
+                store.workspace_files.with_untracked(|v| v[0].name.clone()),
+                "allowed.pdf"
+            );
+
+            crate::live_api::apply_saved_dtos(
+                store,
+                vec![SavedItemDto {
+                    message: mk_msg_dto(ch_revoked),
+                    channel_name: "secret".into(),
+                    saved_at: Utc::now(),
+                }],
+                oarchat_i18n::Locale::En,
+                Utc::now(),
+            );
+            assert!(store.saved_items.with_untracked(Vec::is_empty));
+
+            crate::live_api::apply_later_dtos(
+                store,
+                vec![LaterItemDto {
+                    message: mk_msg_dto(ch_revoked),
+                    channel_name: "secret".into(),
+                    saved_at: Utc::now(),
+                }],
+                oarchat_i18n::Locale::En,
+                Utc::now(),
+            );
+            assert!(store.later_items.with_untracked(Vec::is_empty));
+
+            crate::live_api::apply_mention_dtos(
+                store,
+                vec![MentionDto {
+                    message: mk_msg_dto(ch_revoked),
+                    channel_name: "secret".into(),
+                    unread: true,
+                }],
+                oarchat_i18n::Locale::En,
+                Utc::now(),
+            );
+            assert!(store.mentions_list.with_untracked(Vec::is_empty));
+
+            crate::live_api::apply_thread_summary_dtos(
+                store,
+                vec![ThreadSummaryDto {
+                    parent: mk_msg_dto(ch_revoked),
+                    channel_name: "secret".into(),
+                    last_reply_text: "reply".into(),
+                    last_reply_sender_name: "Alice".into(),
+                    last_reply_sender_id: None,
+                    last_reply_attachment_kind: None,
+                    last_reply_seq: 2,
+                    last_reply_id: None,
+                    last_reply_at: Utc::now(),
+                    unread_reply_count: 1,
+                    following: true,
+                    participant_ids: Vec::new(),
+                    participant_names: Vec::new(),
+                }],
+                oarchat_i18n::Locale::En,
+                Utc::now(),
+            );
+            assert!(store.threads_list.with_untracked(Vec::is_empty));
+
+            // 5e. LOW F-7a71496f0f: `dm_peer_of` resolves 1:1 DM peer by stable participant
+            //     user_id rather than display name so duplicate display names cannot spoof owner.
+            let me_id = Uuid::from_u128(0x1000);
+            let owner_id = Uuid::from_u128(0x2000);
+            let attacker_id = Uuid::from_u128(0x3000);
+            let dm_cid = Uuid::from_u128(0x4000);
+            store.current_user_id.set(Some(me_id));
+            store.members.set(vec![
+                crate::state::MemberItem {
+                    id: owner_id,
+                    display_name: "CEO Alice".into(),
+                    email: "ceo@acme.test".into(),
+                    role: "owner".into(),
+                    title: "Chief Executive Officer".into(),
+                    status_emoji: None,
+                    status_text: None,
+                    status_expires_at: None,
+                    avatar_url: Some("file:owner".into()),
+                    online: true,
+                    last_active: String::new(),
+                    last_active_at: None,
+                    deactivated: false,
+                },
+                crate::state::MemberItem {
+                    id: attacker_id,
+                    display_name: "CEO Alice".into(),
+                    email: "attacker@acme.test".into(),
+                    role: "member".into(),
+                    title: "Intern".into(),
+                    status_emoji: None,
+                    status_text: None,
+                    status_expires_at: None,
+                    avatar_url: Some("file:attacker".into()),
+                    online: false,
+                    last_active: String::new(),
+                    last_active_at: None,
+                    deactivated: false,
+                },
+            ]);
+            let mut dm_ch = crate::state::ChannelItem::new_basic(dm_cid, "CEO Alice", "", "dm");
+            dm_ch.participants = vec![
+                crate::state::ChannelParticipantItem {
+                    id: me_id,
+                    display_name: "Victim".into(),
+                    online: true,
+                    avatar_url: None,
+                    title: None,
+                    status_emoji: None,
+                    status_text: None,
+                    status_expires_at: None,
+                },
+                crate::state::ChannelParticipantItem {
+                    id: attacker_id,
+                    display_name: "CEO Alice".into(),
+                    online: false,
+                    avatar_url: Some("file:attacker".into()),
+                    title: Some("Intern".into()),
+                    status_emoji: None,
+                    status_text: None,
+                    status_expires_at: None,
+                },
+            ];
+            store.channels.set(vec![dm_ch]);
+            let resolved_peer =
+                crate::workspace_chrome::dm_peer_of(store, dm_cid, true, "CEO Alice")
+                    .expect("DM peer must resolve");
+            assert_eq!(
+                resolved_peer.id, attacker_id,
+                "DM header peer must resolve to participant user_id, never first duplicate by_name"
+            );
+            assert_eq!(resolved_peer.title, "Intern");
+
+            crate::state::clear_all_boot_snapshots();
+            crate::live_api_ext::clear_persisted_auth_pkce();
+            view().child(text("group5-security-suite-ok"))
+        }
+
+        let mut cfg = EngineConfig::new(windowed_root::<Group5SecurityStoreFixture>());
+        cfg.viewport = Size::new(Points(400.0), Points(200.0));
+        let mut app = Headless::start(cfg).expect("start Group5SecurityStoreFixture");
+        app.wait_for("text:group5-security-suite-ok")
+            .expect("Group 5 security regression suite passed");
     }
 }
 
