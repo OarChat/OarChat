@@ -1,6 +1,7 @@
 *
 !Cargo.toml
 !Cargo.lock
+!THIRD_PARTY_NOTICES
 !rust-toolchain.toml
 !backend/
 !backend/**

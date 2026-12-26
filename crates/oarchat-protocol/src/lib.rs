@@ -18,6 +18,7 @@ pub(crate) fn deserialize_double_option<
     serde::Deserialize::deserialize(d).map(Some)
 }
 
+pub mod analytics;
 pub mod billing;
 pub mod exports;
 pub mod imports;
@@ -28,6 +29,7 @@ pub mod ops;
 pub mod support;
 pub mod utf16;
 
+pub use analytics::*;
 pub use billing::*;
 pub use exports::*;
 pub use imports::*;

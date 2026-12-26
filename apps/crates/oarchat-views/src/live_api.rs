@@ -5585,6 +5585,7 @@ compact_items! {
         let mut parsed_em: Vec<(Uuid, Uuid, oarchat_protocol::EmailMessageMetaDto)> = Vec::new();
         let mut parsed_internal: Vec<(Uuid, Uuid)> = Vec::new();
         let mut parsed_icons: Vec<(Uuid, Uuid, String)> = Vec::new();
+        let mut parsed_an: Vec<(Uuid, Uuid, oarchat_protocol::AnalyticsCardDto)> = Vec::new();
         for dto in dtos {
             if let Some(val) = dto.body.get("meeting")
                 && let Ok(card) =
@@ -5615,6 +5616,12 @@ compact_items! {
             if let Some(em) = dto.body.get("icon_emoji").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
                 parsed_icons.push((dto.id, dto.client_msg_id, em.to_string()));
             }
+            if let Some(val) = dto.body.get("analytics_card")
+                && let Ok(card) =
+                    serde_json::from_value::<oarchat_protocol::AnalyticsCardDto>(val.clone())
+            {
+                parsed_an.push((dto.id, dto.client_msg_id, card));
+            }
         }
         if !parsed.is_empty() {
             store.meeting_cards.update(|m| {
@@ -5639,6 +5646,16 @@ compact_items! {
         if !parsed_sc.is_empty() {
             store.structured_cards.update(|m| {
                 for (id, cid, card) in parsed_sc {
+                    if !cid.is_nil() {
+                        m.insert(cid, card.clone());
+                    }
+                    m.insert(id, card);
+                }
+            });
+        }
+        if !parsed_an.is_empty() {
+            store.analytics_cards.update(|m| {
+                for (id, cid, card) in parsed_an {
                     if !cid.is_nil() {
                         m.insert(cid, card.clone());
                     }
@@ -5755,6 +5772,21 @@ compact_items! {
                                 let ckey = confirmed.stable_key();
                                 let sid = dto.id;
                                 store.notebook_cards.update(|m| {
+                                    m.insert(ckey, card.clone());
+                                    m.insert(sid, card.clone());
+                                    if !optimistic_id.is_nil() {
+                                        m.insert(optimistic_id, card);
+                                    }
+                                });
+                            }
+                            if let Some(an_val) = dto.body.get("analytics_card")
+                                && let Ok(card) = serde_json::from_value::<
+                                    oarchat_protocol::AnalyticsCardDto,
+                                >(an_val.clone())
+                            {
+                                let ckey = confirmed.stable_key();
+                                let sid = dto.id;
+                                store.analytics_cards.update(|m| {
                                     m.insert(ckey, card.clone());
                                     m.insert(sid, card.clone());
                                     if !optimistic_id.is_nil() {

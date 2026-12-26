@@ -383,17 +383,34 @@ async fn main() -> Result<()> {
         let _ = conn.close().await;
     }
 
-    let mut pool_opts = PgPoolOptions::new().max_connections(cfg.db_max_connections);
-    if let Some(s) = db_schema {
-        pool_opts = pool_opts.after_connect(move |conn, _| {
-            let q = format!("SET search_path TO \"{s}\", public; SET application_name = '{s}';");
-            Box::pin(async move { conn.execute(sqlx::AssertSqlSafe(q)).await.map(|_| ()) })
-        });
-    }
-    let db = pool_opts
+    let make_pg_opts = |max_conns: u32, schema_opt: Option<String>| {
+        let mut opts = PgPoolOptions::new().max_connections(max_conns);
+        if let Some(s) = schema_opt {
+            opts = opts.after_connect(move |conn, _| {
+                let q =
+                    format!("SET search_path TO \"{s}\", public; SET application_name = '{s}';");
+                Box::pin(async move { conn.execute(sqlx::AssertSqlSafe(q)).await.map(|_| ()) })
+            });
+        }
+        opts
+    };
+    let db = make_pg_opts(cfg.db_max_connections, db_schema.clone())
         .connect(&cfg.database_url)
         .await
         .context("failed to connect to Postgres")?;
+    let analytics_ingest_pool = make_pg_opts(cfg.analytics.ingest_pool_max, db_schema.clone())
+        .connect(&cfg.database_url)
+        .await
+        .context("failed to connect analytics ingest Postgres pool")?;
+    let analytics_query_pool = make_pg_opts(cfg.analytics.query_pool_max, db_schema)
+        .connect(&cfg.database_url)
+        .await
+        .context("failed to connect analytics query Postgres pool")?;
+    let (analytics_runtime, analytics_rx) = oarchat_server::analytics::AnalyticsRuntime::new(
+        cfg.analytics.clone(),
+        analytics_ingest_pool,
+        analytics_query_pool,
+    );
     sqlx::migrate!("./migrations")
         .run(&db)
         .await
@@ -525,7 +542,17 @@ async fn main() -> Result<()> {
         .with_public_api_base_url(public_api_base_url)
         .with_runtime(runtime, crypto, cfg.app_env)
         .with_demo_sandbox(cfg.demo_sandbox_mode, cfg.demo_reset_interval_hours)
-        .with_config_reload_lock(reload_lock);
+        .with_config_reload_lock(reload_lock)
+        .with_analytics(analytics_runtime.clone());
+
+    let (writer_shutdown_tx, writer_shutdown_rx) = watch::channel(false);
+    let analytics_writer = oarchat_server::analytics::ingest::spawn_batch_writer(
+        analytics_runtime,
+        analytics_rx,
+        writer_shutdown_rx,
+    );
+    let analytics_jobs =
+        oarchat_server::analytics::jobs::spawn_analytics_jobs(state.clone(), shutdown_rx.clone());
 
     if cfg.demo_sandbox_mode {
         match db::ensure_demo_sandbox_seeded(&state.db).await {
@@ -655,17 +682,47 @@ async fn main() -> Result<()> {
         None => None,
     };
 
+    let analytics_ingest_handle = match cfg.analytics.ingest_bind {
+        Some(ref addr) => {
+            let al = TcpListener::bind(addr.as_str())
+                .await
+                .with_context(|| format!("failed to bind ANALYTICS_INGEST_BIND `{addr}`"))?;
+            let bound_addr = al.local_addr()?;
+            tracing::info!(addr = %bound_addr, "OarChat Pulse dedicated ingest listener active");
+            let (app, mut stop) = (
+                oarchat_server::analytics::ingest::dedicated_ingest_router(state.clone()),
+                shutdown_rx.clone(),
+            );
+            Some(tokio::spawn(async move {
+                let _ = serve_tcp(al, app, async move {
+                    let _ = stop.wait_for(|&s| s).await;
+                })
+                .await;
+            }))
+        }
+        None => None,
+    };
+
     let ws_metrics = state.metrics.clone();
     tracing::info!(port = bound_port, "OarChat API listening");
     serve_tcp(listener, api::router(state), shutdown_signal(shutdown_tx))
         .await
         .context("server failed")?;
 
-    for h in admin_handle.into_iter().chain(demo_reset_worker).chain([
+    // Wait for HTTP listeners (main + optional dedicated :8092 ingest + admin) to stop accepting
+    // requests BEFORE signaling `analytics_writer` to drain and exit (prevents dropping late in-flight events).
+    for h in admin_handle.into_iter().chain(analytics_ingest_handle) {
+        let _ = tokio::time::timeout(Duration::from_secs(5), h).await;
+    }
+    let _ = writer_shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(10), analytics_writer).await;
+
+    for h in demo_reset_worker.into_iter().chain([
         lease_sweeper,
         push_worker,
         schedules_worker,
         purge_handle,
+        analytics_jobs,
     ]) {
         let _ = tokio::time::timeout(Duration::from_secs(5), h).await;
     }

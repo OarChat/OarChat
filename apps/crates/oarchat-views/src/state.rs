@@ -244,7 +244,7 @@ define_types! {
         ThemePreference { System, Light, Dark }
         MessageDensity { Cozy, Compact }
         AuthStage { Restoring, SignIn, Register, VerifyEmail, ForgotPassword, ResetPassword, Authenticated }
-        RailView { Home, Mentions, Threads, Files, Saved, Later, Notebook, Support }
+        RailView { Home, Mentions, Threads, Files, Saved, Later, Notebook, Support, Analytics }
         MobileTab { Home, Dms, Threads, Me }
         MobileMessagesSegment { Directs, Mentions }
         ThreadsFilter { All, Unread, Following }
@@ -1460,6 +1460,8 @@ compact_items! {
         structured_cards_sig: Signal<HashMap<Uuid, oarchat_protocol::StructuredCardDto>>,
         email_metas_sig: Signal<HashMap<Uuid, oarchat_protocol::EmailMessageMetaDto>>,
         notebook: crate::notebook_state::NotebookClientState,
+        analytics_cards_sig: Signal<HashMap<Uuid, oarchat_protocol::AnalyticsCardDto>>,
+        analytics: crate::analytics_state::AnalyticsClientState,
         initial_md_cache: ByteBoundedLru<(u64, u64), CachedMarkdownEntry>,
         active_channel_messages_memo: Memo<Arc<Vec<ChatMessageItem>>>, member_index_memo: Memo<Arc<MemberIndex>>,
         mention_names_memo: Memo<Arc<MentionNameIndex>>, active_channel_meta_memo: Memo<Option<ActiveChannelMeta>>,
@@ -1471,6 +1473,7 @@ compact_items! {
         has_any_notebook_cards_memo: Memo<bool>,
         has_any_structured_cards_memo: Memo<bool>,
         has_any_email_metas_memo: Memo<bool>,
+        has_any_analytics_cards_memo: Memo<bool>,
     }
 }
 
@@ -2065,6 +2068,9 @@ define_client_store! {
         pub has_any_email_metas_memo: Memo<bool> = c.has_any_email_metas_memo,
         pub notebook: crate::notebook_state::NotebookClientState = c.notebook,
         pub support: crate::support_state::SupportClientState = crate::support_state::SupportClientState::new(),
+        pub analytics_cards: Signal<HashMap<Uuid, oarchat_protocol::AnalyticsCardDto>> = c.analytics_cards_sig,
+        pub has_any_analytics_cards_memo: Memo<bool> = c.has_any_analytics_cards_memo,
+        pub analytics: crate::analytics_state::AnalyticsClientState = c.analytics,
         pub auth_stage: Signal<AuthStage> = signal(c.initial_auth),
         pub rail_view: Signal<RailView> = signal(RailView::Home),
         pub mobile_tab: Signal<MobileTab> = signal(MobileTab::Home),
@@ -2596,6 +2602,7 @@ impl_store_inlines! {
     pub fn trigger_haptic(self, kind: nsh_core::Haptic) { if self.viewport.get_untracked().is_touch || cfg!(any(target_os = "ios", target_os = "android")) { nsh_core::prelude::haptic(kind); } }
     pub fn dismiss_toast(self) { self.toast_generation.set(self.toast_generation.get().wrapping_add(1)); self.toast.set(None); }
     pub fn current_workspace_generation(self) -> u64 { self.workspace_generation.get() }
+    pub fn current_workspace_generation_untracked(self) -> u64 { self.workspace_generation.get() }
     pub fn bump_workspace_generation(self) -> u64 { self.workspace_generation.with(|g| { *g = g.wrapping_add(1); *g }) }
     pub fn current_cache_generation(self) -> u64 { self.cache_generation.get() }
     pub fn bump_cache_generation(self) -> u64 { self.cache_generation.with(|g| { *g = g.wrapping_add(1); *g }) }
@@ -6074,6 +6081,8 @@ compact_items! {
             let notebook_cards_sig = signal(HashMap::new());
             let structured_cards_sig = signal(HashMap::new());
             let email_metas_sig = signal(HashMap::new());
+            let analytics_cards_sig = signal(HashMap::new());
+            let analytics = crate::analytics_state::AnalyticsClientState::new();
             let demo_owner_id = seed.members.first().map(|m| m.id).unwrap_or_else(Uuid::nil);
             let notebook = crate::notebook_state::NotebookClientState::new(
                 live_mode,
@@ -6326,6 +6335,7 @@ compact_items! {
             let has_any_notebook_cards_memo = computed(move || notebook_cards_sig.with(|m| !m.is_empty()));
             let has_any_structured_cards_memo = computed(move || structured_cards_sig.with(|m| !m.is_empty()));
             let has_any_email_metas_memo = computed(move || email_metas_sig.with(|m| !m.is_empty()));
+            let has_any_analytics_cards_memo = computed(move || analytics_cards_sig.with(|m| !m.is_empty()));
 
             let store = Self::from_init(StoreInit {
                 live_mode, base_url, initial_locale_pref, initial_locale, initial_theme, initial_density, initial_auth,
@@ -6335,11 +6345,11 @@ compact_items! {
                 mentions_list_sig, mentions_meta_sig, threads_list_sig, threads_meta_sig, followed_thread_ids_sig,
                 channels_sig,
                 active_channel_id_sig, messages_sig, online_user_ids_sig, members_sig, current_user_name_sig, meeting_cards_sig,
-                notebook_cards_sig, structured_cards_sig, email_metas_sig, notebook,
+                notebook_cards_sig, structured_cards_sig, email_metas_sig, notebook, analytics_cards_sig, analytics,
                 initial_md_cache, active_channel_messages_memo, member_index_memo, mention_names_memo,
                 active_channel_meta_memo, channel_unread_map_memo, unread_summary_memo, viewport_flags_memo,
                 viewport_chrome_memo, reduce_motion_memo, has_any_meeting_cards_memo, has_any_notebook_cards_memo,
-                has_any_structured_cards_memo, has_any_email_metas_memo,
+                has_any_structured_cards_memo, has_any_email_metas_memo, has_any_analytics_cards_memo,
             });
             store
                 .notebook
@@ -7346,7 +7356,7 @@ compact_items! {
                 self.sso_oidc_jwks_uri, self.sso_saml_idp_entity, self.sso_saml_sso_url,
                 self.sso_saml_cert, self.sso_wl_title, self.sso_wl_subtitle, self.sso_wl_logo,
                 self.sso_wl_hide_brand, self.sso_busy, self.scim_tokens, self.scim_token_name_input,
-                self.scim_last_created_token, self.scim_busy, self.workspace_subview, self.meeting_cards, self.notebook_cards,
+                self.scim_last_created_token, self.scim_busy, self.workspace_subview, self.meeting_cards, self.notebook_cards, self.analytics_cards,
                 self.structured_cards, self.email_metas, self.internal_only_msg_ids, self.message_icon_emojis,
                 self.ephemeral_messages, self.card_action_inflight, self.email_reply_open_msg, self.email_reply_draft,
                 self.email_reply_busy, self.channel_integrations_tab, self.channel_email_inboxes,
@@ -7360,6 +7370,7 @@ compact_items! {
                 self.slash_form_cmd, self.slash_form_desc, self.slash_form_hint, self.slash_form_url,
                 self.slash_form_ephemeral, self.slash_form_enabled, self.slash_form_busy,
             );
+            self.analytics.reset();
             self.audit_category.set("all".to_string());
             self.audit_actor_filter.set("all".to_string());
             self.audit_time_filter.set("all".to_string());
@@ -9051,6 +9062,20 @@ compact_items! {
                     }
                 });
             }
+            if let Some(an_val) = message.body.get("analytics_card")
+                && let Ok(card) =
+                    serde_json::from_value::<oarchat_protocol::AnalyticsCardDto>(an_val.clone())
+            {
+                let mkey = msg.stable_key();
+                let mid = msg.id;
+                self.analytics_cards.update(|m| {
+                    m.insert(mkey, card.clone());
+                    m.insert(mid, card.clone());
+                    if !client_id.is_nil() {
+                        m.insert(client_id, card);
+                    }
+                });
+            }
             if let Some(em_val) = message.body.get("email_meta")
                 && let Ok(meta) =
                     serde_json::from_value::<oarchat_protocol::EmailMessageMetaDto>(em_val.clone())
@@ -9426,6 +9451,22 @@ compact_items! {
             let parsed_card = crate::live_api::extract_structured_card_from_body(&message.body);
             self.structured_cards.update(|m| {
                 if let Some(card) = parsed_card {
+                    m.insert(updated.id, card.clone());
+                    if let Some(ck) = updated.client_key {
+                        m.insert(ck, card);
+                    }
+                } else {
+                    m.remove(&updated.id);
+                    if let Some(ck) = updated.client_key {
+                        m.remove(&ck);
+                    }
+                }
+            });
+            let parsed_analytics = message.body.get("analytics_card").and_then(|an_val| {
+                serde_json::from_value::<oarchat_protocol::AnalyticsCardDto>(an_val.clone()).ok()
+            });
+            self.analytics_cards.update(|m| {
+                if let Some(card) = parsed_analytics {
                     m.insert(updated.id, card.clone());
                     if let Some(ck) = updated.client_key {
                         m.insert(ck, card);
@@ -10110,6 +10151,7 @@ compact_items! {
                     self.workspaces.update(|list| { list.retain(|w| w.id != workspace_id); next_first = list.first().cloned(); });
                     if was_active {
                         self.clear_active_workspace_view_state();
+                        self.analytics.reset();
                         if let Some(first) = next_first {
                             self.active_workspace_id.set(first.id);
                             self.rename_workspace_input.set(first.name);
@@ -10122,6 +10164,13 @@ compact_items! {
                                     || self.notebook.is_unlocked_untracked())
                             {
                                 crate::notebook_api::hydrate_notebook(self);
+                            }
+                            if self.rail_view.get_untracked() == RailView::Analytics {
+                                if self.is_workspace_guest_untracked() {
+                                    self.rail_view.set(RailView::Home);
+                                } else {
+                                    crate::analytics_api::hydrate_analytics(self, true);
+                                }
                             }
                         } else {
                             self.active_workspace_id.set(Uuid::nil());
@@ -13045,6 +13094,36 @@ compact_items! {
                     .is_some_and(|w| matches!(w.role.as_str(), "owner" | "admin"))
             })
         }
+        pub fn is_workspace_guest(self) -> bool {
+            if let Some(uid) = self.current_user_id.get()
+                && let Some(role) = self
+                    .member_index_memo
+                    .with(|idx| idx.by_id(uid).map(|m| m.role.clone()))
+            {
+                return role == "guest";
+            }
+            let active_ws = self.active_workspace_id.get();
+            self.workspaces.with(|ws| {
+                ws.iter()
+                    .find(|w| w.id == active_ws)
+                    .is_some_and(|w| w.role == "guest")
+            })
+        }
+        pub fn is_workspace_guest_untracked(self) -> bool {
+            if let Some(uid) = self.current_user_id.get_untracked()
+                && let Some(role) = self
+                    .member_index_memo
+                    .with_untracked(|idx| idx.by_id(uid).map(|m| m.role.clone()))
+            {
+                return role == "guest";
+            }
+            let active_ws = self.active_workspace_id.get_untracked();
+            self.workspaces.with_untracked(|ws| {
+                ws.iter()
+                    .find(|w| w.id == active_ws)
+                    .is_some_and(|w| w.role == "guest")
+            })
+        }
         pub fn open_workspace_files(self, channel_id: Option<Uuid>) {
             let prev_channel = self.files_channel_filter.get_untracked();
             let prev_mine = self.files_only_mine.get_untracked();
@@ -13607,6 +13686,7 @@ compact_items! {
                 "mod+5",
                 "mod+6",
                 "mod+7",
+                "mod+8",
                 "mod+shift+l",
                 "mod+shift+d",
                 "mod+shift+n",

@@ -52,7 +52,7 @@ pub struct AuditEntry<'a> {
 fwd! {
     fn category_action_patterns(cat: Option<&str>) -> Res<Option<Vec<&'static str>>> => { let Some(raw) = cat.map(str::trim).filter(|v| !v.is_empty() && *v != "all") else { return Ok(None) }; let p: &'static [&'static str] = match raw { "members" => &["workspace.%", "user.%", "auth.%"], "channels" => &["channel.%"], "messages" | "messages_files" => &["message.%", "file.%"], "integrations" => &["webhook.%", "billing.%"], "exports" | "data_export" => &["workspace.export.%", "workspace.import.%", "channel.export.%", "user.export_%", "audit.export%", "siem.%"], "security" => &["auth.%", "user.password%", "user.session%", "user.export_%", "siem.%"], _ => return Err(ApiError::bad_request("invalid_audit_category", "Unknown audit log category")) }; Ok(Some(p.to_vec())) };
     fn escape_like_pattern(input: &str) -> String => { let mut out = String::from("%"); for ch in input.chars().take(120) { if matches!(ch, '\\' | '%' | '_') { out.push('\\'); } out.push(ch); } out.push('%'); out };
-    fn resolve_trusted_client_ip(h: &HeaderMap, trusted_cidrs: &[String]) -> Option<IpAddr> => {
+    pub fn resolve_trusted_client_ip(h: &HeaderMap, trusted_cidrs: &[String]) -> Option<IpAddr> => {
         let mut saw_xff = false;
         for xff in h.get_all("x-forwarded-for").iter().rev() {
             saw_xff = true;

@@ -3431,7 +3431,15 @@ pub async fn edit_message_detailed_with_limit(
     let has_notebook_card = original_body
         .get("notebook_card")
         .is_some_and(|v| !v.is_null());
-    if raw_text.is_empty() && !has_attachments && !has_blocks && !has_notebook_card {
+    let has_analytics_card = original_body
+        .get("analytics_card")
+        .is_some_and(|v| !v.is_null());
+    if raw_text.is_empty()
+        && !has_attachments
+        && !has_blocks
+        && !has_notebook_card
+        && !has_analytics_card
+    {
         return Err(ApiError::bad_request("message_empty", "消息不能为空"));
     }
     if original_body.is_object() {
@@ -5313,8 +5321,12 @@ async fn hydrate_messages_with_conn(
     }
 
     let mut messages = Vec::with_capacity(rows.len());
+    let mut analytics_channel_ids: HashSet<Uuid> = HashSet::new();
     for row in rows {
         let mut message = message_from_row(&row);
+        if message.body.get("analytics_card").is_some() {
+            analytics_channel_ids.insert(message.channel_id);
+        }
         message.reactions = grouped
             .remove(&message.id)
             .unwrap_or_default()
@@ -5325,6 +5337,30 @@ async fn hydrate_messages_with_conn(
         message.pinned = pinned_ids.contains(&message.id);
         message.saved = saved_ids.contains(&message.id);
         messages.push(message);
+    }
+
+    // Strict Guest Redaction (P0-1): redact any `analytics_card` payload before returning
+    // over REST history, replies, search, mentions, later, pinned, saved, or threads.
+    if !analytics_channel_ids.is_empty() {
+        let ch_vec: Vec<Uuid> = analytics_channel_ids.into_iter().collect();
+        let guest_channels: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT c.id
+             FROM channels c
+             JOIN memberships m ON m.workspace_id = c.workspace_id
+             WHERE c.id = ANY($1) AND m.user_id = $2 AND m.role = 'guest'",
+        )
+        .bind(&ch_vec)
+        .bind(user_id)
+        .fetch_all(&mut *conn)
+        .await?;
+        if !guest_channels.is_empty() {
+            let guest_set: HashSet<Uuid> = guest_channels.into_iter().collect();
+            for msg in &mut messages {
+                if guest_set.contains(&msg.channel_id) {
+                    crate::models::redact_analytics_card_in_body(&mut msg.body);
+                }
+            }
+        }
     }
     Ok(messages)
 }

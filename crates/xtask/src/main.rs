@@ -45,6 +45,12 @@ fn main() -> Result<()> {
         Some("ops-verify") => verify_ops_manifest(&dir_or("backend/assets/ops_console_dist")),
         Some("web-manifest") => generate_web_manifest(&dir_or("backend/assets/web_client_dist")),
         Some("web-verify") => verify_web_manifest(&dir_or("backend/assets/web_client_dist")),
+        Some("analytics-sdk-manifest") => {
+            generate_analytics_sdk_manifest(&dir_or("backend/assets/analytics_sdk"))
+        }
+        Some("analytics-sdk-verify") => {
+            verify_analytics_sdk_manifest(&dir_or("backend/assets/analytics_sdk"))
+        }
         Some("visual-check") => {
             let mut skip_tests = false;
             let mut compare_dir: Option<&Path> = None;
@@ -59,7 +65,7 @@ fn main() -> Result<()> {
         }
         _ => {
             eprintln!(
-                "Usage: cargo run -p xtask -- <site-build [dist]|verify-seo [dist]|ops-manifest [dist]|ops-verify [dist]|web-manifest [dist]|web-verify [dist]|visual-check [--skip-tests] [compare_dir]>"
+                "Usage: cargo run -p xtask -- <site-build [dist]|verify-seo [dist]|ops-manifest [dist]|ops-verify [dist]|web-manifest [dist]|web-verify [dist]|analytics-sdk-manifest [dir]|analytics-sdk-verify [dir]|visual-check [--skip-tests] [compare_dir]>"
             );
             std::process::exit(2);
         }
@@ -765,6 +771,63 @@ fn verify_ops_manifest(dist_dir: &Path) -> Result<()> {
     verify_wasm_no_host_paths(dist_dir, "ops_console", "make ops-build")?;
     println!(
         "ops-verify PASSED ({} embedded ops_console assets + source fingerprint verified).",
+        actual.len()
+    );
+    Ok(())
+}
+
+fn generate_analytics_sdk_manifest(sdk_dir: &Path) -> Result<()> {
+    ensure!(
+        sdk_dir.is_dir(),
+        "analytics_sdk directory not found: {}",
+        sdk_dir.display()
+    );
+    let fjs = sdk_dir.join("f.js");
+    ensure!(
+        fjs.is_file(),
+        "analytics_sdk missing f.js at {}",
+        fjs.display()
+    );
+    let files = hash_dist_files(sdk_dir)?;
+    let mf = sdk_dir.join("manifest.json");
+    fs::write(&mf, format!("{}\n", serde_json::to_string_pretty(&files)?))?;
+    println!(
+        "Wrote analytics_sdk manifest ({} assets) to {}",
+        files.len(),
+        mf.display()
+    );
+    Ok(())
+}
+
+fn verify_analytics_sdk_manifest(sdk_dir: &Path) -> Result<()> {
+    let mf = sdk_dir.join("manifest.json");
+    ensure!(
+        mf.is_file(),
+        "analytics_sdk manifest missing: {} (run `cargo run -p xtask -- analytics-sdk-manifest`)",
+        mf.display()
+    );
+    let expected: BTreeMap<String, String> = serde_json::from_str(&fs::read_to_string(&mf)?)?;
+    ensure!(
+        expected.contains_key("f.js"),
+        "analytics_sdk manifest missing required f.js digest"
+    );
+    let actual = hash_dist_files(sdk_dir)?;
+    ensure!(
+        expected == actual,
+        "analytics_sdk assets do not match manifest.json (modified or stale — run `cargo run -p xtask -- analytics-sdk-manifest`)"
+    );
+    let notices = repo_root().join("THIRD_PARTY_NOTICES");
+    ensure!(
+        notices.is_file(),
+        "Missing root THIRD_PARTY_NOTICES preserving pvuv.ai MIT attribution"
+    );
+    let notices_txt = fs::read_to_string(&notices)?;
+    ensure!(
+        notices_txt.contains("pvuv.ai") && notices_txt.contains("MIT License"),
+        "THIRD_PARTY_NOTICES must preserve pvuv.ai MIT copyright and license text"
+    );
+    println!(
+        "analytics-sdk-verify PASSED ({} analytics SDK asset(s) + THIRD_PARTY_NOTICES verified).",
         actual.len()
     );
     Ok(())

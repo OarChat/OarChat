@@ -297,6 +297,7 @@ fn show_and_focus_window(win: &nsh_core::element::desktop::WindowRef) {
 struct DesktopMenuSnapshot {
     locale: oarchat_i18n::Locale,
     authenticated: bool,
+    is_workspace_guest: bool,
     updater_label: String,
     rail_view: RailView,
     settings_open: bool,
@@ -362,13 +363,17 @@ fn sync_desktop_application_menu(
     };
     let rail_item = |k: &str, sc: &str, target: RailView| {
         let w = show_win.clone();
-        let active = authed && !snap.settings_open && snap.rail_view == target;
+        let blocked_guest = target == RailView::Analytics && snap.is_workspace_guest;
+        let active = authed && !blocked_guest && !snap.settings_open && snap.rail_view == target;
         MI::new(store.tr(k))
             .shortcut(sc)
-            .disabled(!authed)
+            .disabled(!authed || blocked_guest)
             .checked(active)
             .on_select(move || {
                 if store.auth_stage.get_untracked() == AuthStage::Authenticated {
+                    if target == RailView::Analytics && store.is_workspace_guest_untracked() {
+                        return;
+                    }
                     show_and_focus_window(&w);
                     if store.settings_open.get_untracked() {
                         store.close_settings();
@@ -484,6 +489,7 @@ fn sync_desktop_application_menu(
         rail_item("railFiles", "mod+5", RailView::Files),
         rail_item("railSaved", "mod+6", RailView::Saved),
         rail_item("railNotebook", "mod+7", RailView::Notebook),
+        rail_item("railAnalytics", "mod+8", RailView::Analytics),
     ];
 
     let show_from_win_menu = win.clone();
@@ -1367,6 +1373,7 @@ fn wire_live_runtime(
 
         let menu_snap = computed(move || {
             let authenticated = store.auth_stage.get() == AuthStage::Authenticated;
+            let is_workspace_guest = authenticated && store.is_workspace_guest();
             let locale = store.locale.get();
             let _ = store.desktop_update_state.get();
             let updater_label = oarchat_views::desktop_updater::desktop_updater_menu_label(store);
@@ -1378,6 +1385,7 @@ fn wire_live_runtime(
             DesktopMenuSnapshot {
                 locale,
                 authenticated,
+                is_workspace_guest,
                 updater_label,
                 rail_view,
                 settings_open,
@@ -11675,6 +11683,7 @@ mod tests {
             let unauth_menu = DesktopMenuSnapshot {
                 locale: oarchat_i18n::Locale::ZhCn,
                 authenticated: false,
+                is_workspace_guest: false,
                 updater_label: oarchat_views::desktop_updater::desktop_updater_menu_label(store),
                 rail_view: RailView::Home,
                 settings_open: false,

@@ -1141,15 +1141,46 @@ pub fn workspace_icon_rail(store: ClientStore, _top_inset: f32) -> View {
                 .child(n8)
         },
     );
+    let analytics_slot = when(
+        move || !store.is_workspace_guest(),
+        move || {
+            rail_nav_button(
+                (
+                    "rail-nav-analytics",
+                    I::TrendingUp,
+                    RV::Analytics,
+                    "railAnalytics",
+                ),
+                store,
+                zero_u,
+                touch,
+            )
+        },
+    );
     let nav_gap = if touch { 2.0 } else { 4.0 };
     let navs = ui_col(nav_gap)
+        .w_full()
         .items_center()
         .child([n1, n2, n3, n4, n5, n6, n7])
-        .child(support_slot);
-    let top_col = view().flex_col().items_center().child(ws_logo);
-    let top_col = top_col
-        .child(view().h(px(if touch { 6.0 } else { 8.0 })))
+        .child(support_slot)
+        .child(analytics_slot);
+    // Scrollable nav column with `.bounces(false)` prevents vertical overflow at
+    // 520pt minimum desktop height and 501..610pt iPad / foldable split-screen (P2-11).
+    let nav_scroll = scroll()
+        .flex_1()
+        .min_h(px(0.0))
+        .w_full()
+        .bounces(false)
         .child(navs);
+    let top_col = view()
+        .flex_1()
+        .min_h(px(0.0))
+        .w_full()
+        .flex_col()
+        .items_center()
+        .child(ws_logo)
+        .child(view().h(px(if touch { 6.0 } else { 8.0 })).flex_shrink_0())
+        .child(nav_scroll);
 
     let util_sz = if touch { 44.0 } else { 32.0 };
     let rail_ic = |id: &str, tip_k: &'static str, body: View, cb: Box<dyn Fn()>| {
@@ -1230,7 +1261,7 @@ pub fn workspace_icon_rail(store: ClientStore, _top_inset: f32) -> View {
         desktop_user_menu_overlay(store, &av_ref, Align::Start)
     });
     let av_slot = view().child(av_btn).child(av_pop);
-    let bot_col = view().flex_col().items_center();
+    let bot_col = view().flex_shrink_0().flex_col().items_center();
     let bot_col = bot_col.child([
         crate::desktop_updater::desktop_updater_rail_button(store),
         th_btn,
@@ -3648,11 +3679,54 @@ pub fn mobile_home_hub_view(store: ClientStore) -> View {
     let q3 = quick_card("mobile-quick-saved", I::Saved, "railSaved", RV::Saved);
     let quick_r1 = view().w_full().flex_row().gap(px(8.0)).child([q0, q1]);
     let quick_r2 = view().w_full().flex_row().gap(px(8.0)).child([q2, q3]);
+    // Compact 5th Pulse entry row below untouched 2x2 quick grid; completely hidden for Guests (P2-11).
+    let pulse_entry = when(
+        move || !store.is_workspace_guest(),
+        move || {
+            let row = ui_pressable("mobile-quick-analytics", move || {
+                store.rail_view.set(RV::Analytics);
+            })
+            .w_full()
+            .min_h(px(48.0))
+            .px(px(14.0))
+            .py(px(10.0))
+            .rounded(px(R::MD))
+            .bg(P::surface())
+            .border_1()
+            .border_color(P::line())
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .child(
+                ui_row(10.0)
+                    .items_center()
+                    .child(tide_icon(I::TrendingUp, 18.0, P::accent()))
+                    .child(
+                        ui_col(1.0)
+                            .child(ui_txt(
+                                store.tr("railAnalytics"),
+                                T::SUBHEAD,
+                                FontWeight::SEMIBOLD,
+                                P::ink(),
+                            ))
+                            .child(ui_txt(
+                                store.tr("pulseMobileQuickSub"),
+                                T::CAPTION,
+                                FontWeight::NORMAL,
+                                P::ink3(),
+                            )),
+                    ),
+            )
+            .child(tide_icon(I::ChevronRight, 16.0, P::ink4()));
+            crate::with_row_press_feedback(row, store)
+        },
+    );
     let quick = view()
         .w_full()
         .flex_col()
         .gap(px(8.0))
-        .child([quick_r1, quick_r2]);
+        .child([quick_r1, quick_r2])
+        .child(pulse_entry);
 
     let body_top = ui_col(14.0)
         .w_full()

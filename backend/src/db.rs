@@ -810,6 +810,18 @@ pub async fn add_channel_member(
     target_user_id: Uuid,
     actor_id: Uuid,
 ) -> ApiResult<bool> {
+    let (added, _) =
+        add_channel_member_with_analytics_unlinks(pool, channel_id, target_user_id, actor_id)
+            .await?;
+    Ok(added)
+}
+
+pub async fn add_channel_member_with_analytics_unlinks(
+    pool: &PgPool,
+    channel_id: Uuid,
+    target_user_id: Uuid,
+    actor_id: Uuid,
+) -> ApiResult<(bool, Vec<String>)> {
     let brief = channel_brief(pool, channel_id).await?;
     bad_if! { brief.kind == "direct" => ("direct_channel_membership_immutable", "私信参与者不能通过频道成员接口修改"); }
     let mut tx = pool.begin().await?;
@@ -822,6 +834,9 @@ pub async fn add_channel_member(
     .bind(target_user_id)
     .fetch_optional(&mut *tx)
     .await?;
+    let is_guest = target_role
+        .as_ref()
+        .is_some_and(|(role, _)| role == "guest");
     if let Some((role, guest_kind)) = target_role
         && role == "guest"
     {
@@ -838,10 +853,30 @@ pub async fn add_channel_member(
                 "单频道外部访客不能加入多个频道，请升级至 Business 方案并通过访客管理调整频道权限",
             ));
         }
+        // Obey global lock order (`workspaces -> memberships -> channels -> analytics_sites`)
+        // to serialize cleanly with Pulse `update_site` (Round-2 High #6).
+        sqlx::query("SELECT id FROM channels WHERE id = $1 FOR UPDATE")
+            .bind(channel_id)
+            .fetch_optional(&mut *tx)
+            .await?;
     }
     let ins = q_opt! { &mut *tx, "INSERT INTO channel_members (channel_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING RETURNING 1", channel_id, target_user_id }?;
+    let unlinked_analytics_sites: Vec<String> = if is_guest {
+        sqlx::query_scalar(
+            "UPDATE analytics_sites
+             SET linked_channel_id = NULL, push_alerts_enabled = false, updated_at = now()
+             WHERE workspace_id = $1 AND linked_channel_id = $2 AND deleted_at IS NULL
+             RETURNING id",
+        )
+        .bind(brief.workspace_id)
+        .bind(channel_id)
+        .fetch_all(&mut *tx)
+        .await?
+    } else {
+        Vec::new()
+    };
     tx.commit().await?;
-    Ok(ins.is_some())
+    Ok((ins.is_some(), unlinked_analytics_sites))
 }
 
 pub async fn remove_channel_member(
@@ -2316,6 +2351,24 @@ pub async fn reactivate_workspace_member_with_plans(
     actor_id: Uuid,
     plans: &PlansDomainConfig,
 ) -> ApiResult<Vec<Uuid>> {
+    let (cids, _) = reactivate_workspace_member_with_plans_and_analytics_unlinks(
+        pool,
+        workspace_id,
+        target_user_id,
+        actor_id,
+        plans,
+    )
+    .await?;
+    Ok(cids)
+}
+
+pub async fn reactivate_workspace_member_with_plans_and_analytics_unlinks(
+    pool: &PgPool,
+    workspace_id: Uuid,
+    target_user_id: Uuid,
+    actor_id: Uuid,
+    plans: &PlansDomainConfig,
+) -> ApiResult<(Vec<Uuid>, Vec<String>)> {
     let mut tx = pool.begin().await?;
     let roles =
         lock_workspace_roles_for_seat_change(&mut tx, workspace_id, actor_id, target_user_id)
@@ -2326,6 +2379,7 @@ pub async fn reactivate_workspace_member_with_plans(
     if actor_role == "admin" && target.name != "member" {
         return Err(ApiError::Forbidden);
     }
+    let is_guest = target.name == "guest";
     if target.deactivated {
         enforce_workspace_seat_quota_in_tx(&mut tx, workspace_id, plans).await?;
     }
@@ -2361,9 +2415,31 @@ pub async fn reactivate_workspace_member_with_plans(
     if reactivated_user > 0 {
         q_exec! { &mut *tx, "UPDATE email_tokens SET used_at = now() WHERE user_id = $1 AND used_at IS NULL", target_user_id }?;
     }
-    let cids = sc_all! { &mut *tx, "SELECT cm.channel_id FROM channel_members cm JOIN channels c ON c.id = cm.channel_id WHERE c.workspace_id = $1 AND cm.user_id = $2", workspace_id, target_user_id }?;
+    let cids = sc_all! { &mut *tx, "SELECT cm.channel_id FROM channel_members cm JOIN channels c ON c.id = cm.channel_id WHERE c.workspace_id = $1 AND cm.user_id = $2 ORDER BY cm.channel_id ASC", workspace_id, target_user_id }?;
+    // Reactivating a Guest with retained channel memberships must unlink Pulse alert channels
+    // on those channels to prevent alert leakage (Round-2 High #6).
+    let unlinked_analytics_sites: Vec<String> = if is_guest && !cids.is_empty() {
+        sqlx::query(
+            "SELECT id FROM channels WHERE id = ANY($1::uuid[]) ORDER BY id ASC FOR UPDATE",
+        )
+        .bind(&cids)
+        .fetch_all(&mut *tx)
+        .await?;
+        sqlx::query_scalar(
+            "UPDATE analytics_sites
+             SET linked_channel_id = NULL, push_alerts_enabled = false, updated_at = now()
+             WHERE workspace_id = $1 AND linked_channel_id = ANY($2::uuid[]) AND deleted_at IS NULL
+             RETURNING id",
+        )
+        .bind(workspace_id)
+        .bind(&cids)
+        .fetch_all(&mut *tx)
+        .await?
+    } else {
+        Vec::new()
+    };
     tx.commit().await?;
-    Ok(cids)
+    Ok((cids, unlinked_analytics_sites))
 }
 
 pub async fn user_privacy_flags(pool: &PgPool, user_id: Uuid) -> ApiResult<(bool, bool)> {

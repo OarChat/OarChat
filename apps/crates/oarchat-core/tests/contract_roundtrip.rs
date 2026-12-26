@@ -7,11 +7,12 @@ use oarchat_core::{
     store::MemoryLocalStore,
 };
 use oarchat_protocol::{
-    ChannelDto, CreatedSiemTokenDto, ExportConsentRemindResponse, ExportDownloadUrlResponse,
-    ImportPreviewResponse, ImportReportResponse, NotebookBlobDto, NotebookCardDto,
-    NotebookListResponse, NotebookVaultDto, PersonalExportsResponse, PublicSupportMessagesResponse,
-    PublicSupportWidgetConfigDto, SupportConfigDto, SupportSessionsResponse,
-    WorkspaceExportsResponse, WorkspaceImportsResponse, WsClientMessage, WsServerEvent,
+    AnalyticsCardDto, AnalyticsOverviewResponse, AnalyticsSiteDto, ChannelDto, CreatedSiemTokenDto,
+    ExportConsentRemindResponse, ExportDownloadUrlResponse, ImportPreviewResponse,
+    ImportReportResponse, NotebookBlobDto, NotebookCardDto, NotebookListResponse, NotebookVaultDto,
+    PersonalExportsResponse, PublicSupportMessagesResponse, PublicSupportWidgetConfigDto,
+    SendMessageRequest, SupportConfigDto, SupportSessionsResponse, WorkspaceExportsResponse,
+    WorkspaceImportsResponse, WsClientMessage, WsServerEvent,
 };
 use serde_json::Value;
 
@@ -185,4 +186,36 @@ fn deserializes_http_export_and_siem_contracts() {
             "PublicSupportMessageDto must omit internal field `{forbidden_key}`"
         );
     }
+
+    let an_card: AnalyticsCardDto =
+        serde_json::from_value(root["analytics_card"].clone()).expect("AnalyticsCardDto");
+    assert!(!an_card.redacted);
+    assert_eq!(an_card.site_id.as_deref(), Some("oarchat-web"));
+
+    let an_redacted: AnalyticsCardDto =
+        serde_json::from_value(root["analytics_card_redacted"].clone())
+            .expect("Redacted AnalyticsCardDto");
+    assert!(an_redacted.redacted);
+    assert!(an_redacted.site_id.is_none());
+    assert!(an_redacted.summary.is_empty());
+
+    let an_site: AnalyticsSiteDto =
+        serde_json::from_value(root["analytics_site"].clone()).expect("AnalyticsSiteDto");
+    assert_eq!(an_site.id, "oarchat-web");
+
+    let an_ov: AnalyticsOverviewResponse =
+        serde_json::from_value(root["analytics_overview"].clone())
+            .expect("AnalyticsOverviewResponse");
+    assert_eq!(
+        an_ov.clean_pv + an_ov.suspect_pv + an_ov.bot_pv + an_ov.crawler_pv,
+        an_ov.pv
+    );
+
+    // P0-1 Anti-Forgery invariant: SendMessageRequest must NEVER carry analytics_card.
+    let send_val = serde_json::to_value(SendMessageRequest {
+        text: "hello".to_string(),
+        ..Default::default()
+    })
+    .expect("serialize SendMessageRequest");
+    assert!(send_val.get("analytics_card").is_none());
 }

@@ -169,6 +169,31 @@ pub fn attach_notebook_card(body: &mut Value, card: &oarchat_protocol::NotebookC
     }
 }
 
+/// Attaches a server-generated Pulse analytics card onto `messages.body`.
+/// Deliberately NEVER indexes card metrics into `search_text` so Guest search
+/// cannot match or extract hidden analytics metrics (P0-1).
+pub fn attach_analytics_card(body: &mut Value, card: &oarchat_protocol::AnalyticsCardDto) {
+    if let Some(m) = body.as_object_mut()
+        && let Ok(v) = serde_json::to_value(card)
+    {
+        m.insert("analytics_card".into(), v);
+    }
+}
+
+/// Replaces any `analytics_card` inside `messages.body` with a stripped
+/// `AnalyticsCardDto::redacted_placeholder()` before delivering to a Guest user (P0-1).
+pub fn redact_analytics_card_in_body(body: &mut Value) -> bool {
+    if let Some(m) = body.as_object_mut()
+        && m.contains_key("analytics_card")
+        && let Ok(placeholder) =
+            serde_json::to_value(oarchat_protocol::AnalyticsCardDto::redacted_placeholder())
+    {
+        m.insert("analytics_card".into(), placeholder);
+        return true;
+    }
+    false
+}
+
 fn detect_meeting_provider(host: &str) -> &'static str {
     let h = host.to_ascii_lowercase();
     if h == "meet.google.com" {

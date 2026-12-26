@@ -3342,6 +3342,7 @@ async fn load_channel_messages(
     after_seq_floor: i64,
     exclude_internal_only: bool,
     viewer_user_id: Option<Uuid>,
+    redact_analytics_cards: bool,
     mem: &mut ExportMemTracker,
 ) -> Result<(Vec<ExportedMessage>, usize)> {
     const PAGE_SIZE: i64 = 250;
@@ -3424,6 +3425,9 @@ async fn load_channel_messages(
             let sender_name: String = r.get("sender_name");
             let mut body: Value = r.get("body");
             crate::messages::sanitize_message_body_for_client(&mut body);
+            if redact_analytics_cards {
+                crate::models::redact_analytics_card_in_body(&mut body);
+            }
             let est_row = estimate_json_bytes(&body)
                 .saturating_add(sender_name.len())
                 .saturating_add(192);
@@ -3742,7 +3746,7 @@ async fn run_workspace_export_job(
                 return Ok(());
             }
             let (ms, ms_reserved) =
-                load_channel_messages(&mut rtx, ch.id, since, false, 0, false, None, &mut mem)
+                load_channel_messages(&mut rtx, ch.id, since, false, 0, false, None, false, &mut mem)
                     .await?;
             for m in &ms {
                 exported_msg_ids.push(m.id);
@@ -4337,6 +4341,7 @@ async fn run_channel_export_job(state: AppState, job_id: Uuid) -> Result<()> {
         .await?;
         let (cleared_before_seq, requester_role) =
             access_row.context("requester no longer has active access to channel")?;
+        let is_guest_requester = requester_role == "guest";
 
         let crow = sqlx::query("SELECT name, topic FROM channels WHERE id = $1")
             .bind(cid)
@@ -4349,8 +4354,9 @@ async fn run_channel_export_job(state: AppState, job_id: Uuid) -> Result<()> {
             since,
             false,
             cleared_before_seq,
-            requester_role == "guest",
+            is_guest_requester,
             Some(job.requested_by),
+            is_guest_requester,
             &mut mem,
         )
         .await?;
@@ -4703,14 +4709,16 @@ async fn run_personal_export_job(
                 let ws_role: String = ch.get("ws_role");
                 let ws_slug_raw: String = ch.get("ws_slug");
                 let ws_name_raw: String = ch.get("ws_name");
+                let is_guest_in_ws = ws_role == "guest";
                 let (ms, ms_reserved) = load_channel_messages(
                     &mut rtx,
                     cid,
                     None,
                     false,
                     cleared_before_seq,
-                    ws_role == "guest",
+                    is_guest_in_ws,
                     Some(uid),
+                    is_guest_in_ws,
                     &mut mem,
                 )
                 .await?;

@@ -694,6 +694,7 @@ pub fn rail_workspace_view(s: ClientStore) -> View {
         RV::Saved => 5u8,
         RV::Notebook => 6u8,
         RV::Support => 7u8,
+        RV::Analytics => 8u8,
         RV::Home => 0u8,
     });
     view()
@@ -708,6 +709,7 @@ pub fn rail_workspace_view(s: ClientStore) -> View {
             5 => crate::saved_view::saved_pane_view(s).key("rail-view-saved"),
             6 => crate::notebook_view::notebook_pane_view(s).key("rail-view-notebook"),
             7 => crate::support_view::support_pane_view(s).key("rail-view-support"),
+            8 => crate::analytics_view::analytics_pane_view(s).key("rail-view-analytics"),
             _ => view().key("rail-view-none"),
         }))
 }
@@ -1160,6 +1162,9 @@ fn render_thread_msg_card(
         s, stable_key, touch,
     ));
     col = col.child(crate::notebook_view::render_notebook_card_el(
+        s, stable_key, touch,
+    ));
+    col = col.child(crate::analytics_view::render_analytics_card_el(
         s, stable_key, touch,
     ));
     if !m.attachments.is_empty() {

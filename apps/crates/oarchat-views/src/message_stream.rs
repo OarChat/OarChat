@@ -4403,6 +4403,11 @@ ms_fns! {
             stable_key,
             touch,
         ));
+        col = col.child(crate::analytics_view::render_analytics_card_el(
+            store,
+            stable_key,
+            touch,
+        ));
         if !msg.attachments.is_empty() {
             col = col.child(crate::attachments::render_message_attachments_with_origin(
                 store,

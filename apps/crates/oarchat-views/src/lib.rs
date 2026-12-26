@@ -2,6 +2,9 @@
 //! macOS, Windows, Linux, iOS, Android, and Web (`>= 92%` shared client code).
 
 pub mod account_dialogs;
+pub mod analytics_api;
+pub mod analytics_state;
+pub mod analytics_view;
 pub mod attachments;
 pub mod audit_view;
 pub mod auth;
@@ -42,6 +45,11 @@ pub mod threads_view;
 pub mod workspace_chrome;
 pub mod workspace_enterprise;
 
+pub use analytics_state::{
+    AnalyticsChartMetric, AnalyticsClientState, AnalyticsModal, AnalyticsSection,
+    AnalyticsSettingsDraft,
+};
+pub use analytics_view::analytics_pane_view;
 pub use attachments::WorkspaceFileCategory;
 pub use auth::auth_screen;
 pub use billing_view::workspace_lifecycle_banner;
