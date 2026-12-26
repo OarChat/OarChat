@@ -161,9 +161,14 @@ jobs:
             echo "::error::Missing required Apple notarization secrets (configure APPLE_API_KEY_BASE64 + APPLE_API_KEY_ID + APPLE_API_ISSUER_ID, or APPLE_ID + APPLE_TEAM_ID + APPLE_APP_SPECIFIC_PASSWORD)."
             MISSING=1
           fi
-          if [ -z "${WINDOWS_CERT_PFX_BASE64}" ] || [ -z "${WINDOWS_CERT_PASSWORD}" ]; then
-            echo "::error::Missing required WINDOWS_CERT_PFX_BASE64 or WINDOWS_CERT_PASSWORD secret; refusing to publish unsigned Windows installers."
+          if [ -n "${WINDOWS_CERT_PFX_BASE64}" ] && [ -z "${WINDOWS_CERT_PASSWORD}" ]; then
+            echo "::error::WINDOWS_CERT_PFX_BASE64 is set without WINDOWS_CERT_PASSWORD."
             MISSING=1
+          elif [ -z "${WINDOWS_CERT_PFX_BASE64}" ] && [ -n "${WINDOWS_CERT_PASSWORD}" ]; then
+            echo "::error::WINDOWS_CERT_PASSWORD is set without WINDOWS_CERT_PFX_BASE64."
+            MISSING=1
+          elif [ -z "${WINDOWS_CERT_PFX_BASE64}" ] && [ -z "${WINDOWS_CERT_PASSWORD}" ]; then
+            echo "::warning::WINDOWS_CERT_PFX_BASE64 / WINDOWS_CERT_PASSWORD not configured; Windows installers will be built with -AllowUnsigned (macOS Developer ID notarization and Ed25519 update manifests remain strictly enforced)."
           fi
 
           if [ "${MISSING}" -ne 0 ]; then
@@ -518,8 +523,10 @@ jobs:
           WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
           WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
         run: |
-          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PFX_BASE64) -or [string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PASSWORD)) {
-            throw 'WINDOWS_CERT_PFX_BASE64 and WINDOWS_CERT_PASSWORD secrets are required for Windows release packaging.'
+          $hasCert = -not [string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PFX_BASE64)
+          $hasPass = -not [string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PASSWORD)
+          if ($hasCert -xor $hasPass) {
+            throw 'WINDOWS_CERT_PFX_BASE64 and WINDOWS_CERT_PASSWORD must either both be set or both be empty.'
           }
           $outDir = Join-Path $env:RUNNER_TEMP 'oarchat-dist'
           $exeDir = Join-Path $env:RUNNER_TEMP 'oarchat-win-exe'
@@ -527,19 +534,29 @@ jobs:
           $appDir = Join-Path $outDir 'OarChat'
           $zipFile = Join-Path $outDir "OarChat-$($env:RELEASE_VERSION)-windows-$($env:WIN_ARCH).zip"
           $exeOut = Join-Path $exeDir "OarChat-$($env:RELEASE_VERSION)-windows-$($env:WIN_ARCH)-setup.exe"
-          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/package_windows_exe.ps1 `
-            -AppDir $appDir `
-            -OutFile $exeOut `
-            -Version $env:RELEASE_VERSION `
-            -Arch $env:WIN_ARCH `
-            -UpdaterZipPath $zipFile
+          $pkgArgs = @(
+            '-NoProfile', '-ExecutionPolicy', 'Bypass',
+            '-File', 'scripts/package_windows_exe.ps1',
+            '-AppDir', $appDir,
+            '-OutFile', $exeOut,
+            '-Version', $env:RELEASE_VERSION,
+            '-Arch', $env:WIN_ARCH,
+            '-UpdaterZipPath', $zipFile
+          )
+          if (-not $hasCert) {
+            Write-Warning 'WINDOWS_CERT_PFX_BASE64 not configured; packaging Windows installer with -AllowUnsigned.'
+            $pkgArgs += '-AllowUnsigned'
+          }
+          pwsh @pkgArgs
           if ($LASTEXITCODE -ne 0) {
             throw "package_windows_exe.ps1 failed with exit code $LASTEXITCODE"
           }
-          foreach ($signedBin in @((Join-Path $appDir 'OarChat.exe'), $exeOut)) {
-            $sig = Get-AuthenticodeSignature -FilePath $signedBin
-            if ($sig.Status -ne 'Valid') {
-              throw "Refusing to upload unsigned or invalidly signed Windows binary: $signedBin (Status=$($sig.Status))"
+          if ($hasCert) {
+            foreach ($signedBin in @((Join-Path $appDir 'OarChat.exe'), $exeOut)) {
+              $sig = Get-AuthenticodeSignature -FilePath $signedBin
+              if ($sig.Status -ne 'Valid') {
+                throw "Refusing to upload unsigned or invalidly signed Windows binary: $signedBin (Status=$($sig.Status))"
+              }
             }
           }
           Get-Item $exeOut | Format-Table Name, Length
