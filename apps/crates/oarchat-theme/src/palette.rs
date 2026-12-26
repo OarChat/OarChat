@@ -92,6 +92,12 @@ def_colors!(
     OBSIDIAN_SHEET_ACCENT_FG: 0xFF8FC0EB, OBSIDIAN_SHEET_AMBER_BG: 0x33FBBF24,
     OBSIDIAN_SHEET_AMBER_FG: 0xFFFCD34D, OBSIDIAN_SHEET_DANGER_BG: 0x29F87171,
     OBSIDIAN_SHEET_DANGER_FG: 0xFFF87171,
+    SUPPORT_PRESET_OARCHAT: 0xFF2B5B84, SUPPORT_PRESET_OARCHAT_DARK: 0xFF3B6E9C,
+    SUPPORT_PRESET_MINIMAL: 0xFF141413, SUPPORT_PRESET_MINIMAL_DARK: 0xFFEAE8E2,
+    SUPPORT_PRESET_WARM: 0xFFA44A2A, SUPPORT_PRESET_WARM_DARK: 0xFFAC4E2D,
+    SUPPORT_PRESET_EMERALD: 0xFF0F766E, SUPPORT_PRESET_EMERALD_DARK: 0xFF0E7D73,
+    SUPPORT_PRESET_WARM_STREAM: 0xFFF6EFE6, SUPPORT_PRESET_WARM_STREAM_DARK: 0xFF1A1613,
+    SUPPORT_PRESET_EMERALD_STREAM: 0xFFF5FAF9, SUPPORT_PRESET_EMERALD_STREAM_DARK: 0xFF101918,
 );
 
 pub const GOOGLE_G_MARK_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/><path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/><path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"/><path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"/></svg>"##;
@@ -240,9 +246,179 @@ pal_methods!(
     }
 );
 
+/// Parsed visual override tokens extracted from the Live Support Settings `custom_css`
+/// editor so the client-side Live Widget Preview reflects manual CSS edits in real time
+/// (hex parsing stays encapsulated inside `oarchat-theme` to keep client crates color-literal-free).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SupportCssPreviewOverrides {
+    pub primary: Option<Rgba8>,
+    pub on_primary: Option<Rgba8>,
+    pub header_bg: Option<Rgba8>,
+    pub header_text: Option<Rgba8>,
+    pub stream_bg: Option<Rgba8>,
+    pub surface_bg: Option<Rgba8>,
+    pub text_color: Option<Rgba8>,
+    pub muted_color: Option<Rgba8>,
+    pub radius: Option<f32>,
+    pub bubble_radius: Option<f32>,
+}
+
+fn strip_preview_css_comments(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            if i + 1 < bytes.len() {
+                i += 2;
+            } else {
+                break;
+            }
+        } else {
+            let ch = raw[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+pub fn parse_css_hex_color(raw: &str) -> Option<Rgba8> {
+    let idx = raw.find('#')?;
+    let rest = &raw[idx + 1..];
+    let hex_len = rest.bytes().take_while(|b| b.is_ascii_hexdigit()).count();
+    let hex = &rest[..hex_len];
+    match hex.len() {
+        3 => {
+            let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+            let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+            let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+            Some(Rgba8::rgb(r, g, b))
+        }
+        6 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            Some(Rgba8::rgb(r, g, b))
+        }
+        8 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
+            Some(Rgba8::rgba(r, g, b, a))
+        }
+        _ => None,
+    }
+}
+
+fn parse_css_px(raw: &str) -> Option<f32> {
+    let trimmed = raw.trim().trim_end_matches("px").trim();
+    let v: f32 = trimmed.parse().ok()?;
+    v.is_finite().then(|| v.clamp(0.0, 28.0))
+}
+
+pub fn parse_support_css_preview(css: &str) -> SupportCssPreviewOverrides {
+    let cleaned = strip_preview_css_comments(css);
+    let mut out = SupportCssPreviewOverrides::default();
+    for decl in cleaned.split([';', '{', '}']) {
+        let Some((k, v)) = decl.split_once(':') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        match key {
+            "--oarchat-primary" => {
+                if let Some(c) = parse_css_hex_color(val) {
+                    out.primary = Some(c);
+                }
+            }
+            "--oarchat-on-primary" => {
+                if let Some(c) = parse_css_hex_color(val) {
+                    out.on_primary = Some(c);
+                }
+            }
+            "--oarchat-header-bg" => {
+                if let Some(c) = parse_css_hex_color(val) {
+                    out.header_bg = Some(c);
+                }
+            }
+            "--oarchat-header-text" => {
+                if let Some(c) = parse_css_hex_color(val) {
+                    out.header_text = Some(c);
+                }
+            }
+            "--oarchat-stream-bg" => {
+                if let Some(c) = parse_css_hex_color(val) {
+                    out.stream_bg = Some(c);
+                }
+            }
+            "--oarchat-bg" => {
+                if let Some(c) = parse_css_hex_color(val) {
+                    out.surface_bg = Some(c);
+                }
+            }
+            "--oarchat-text" => {
+                if let Some(c) = parse_css_hex_color(val) {
+                    out.text_color = Some(c);
+                }
+            }
+            "--oarchat-muted" => {
+                if let Some(c) = parse_css_hex_color(val) {
+                    out.muted_color = Some(c);
+                }
+            }
+            "--oarchat-radius" => {
+                if let Some(r) = parse_css_px(val) {
+                    out.radius = Some(r);
+                }
+            }
+            "--oarchat-bubble-radius" => {
+                if let Some(r) = parse_css_px(val) {
+                    out.bubble_radius = Some(r);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_live_support_custom_css_preview_variables() {
+        let ov = parse_support_css_preview(
+            "/* --oarchat-primary: #FF0000; */\n:root {\n  --oarchat-primary: #0F766E;\n  --oarchat-header-bg: linear-gradient(135deg, #0F766E 0%, #059669 100%);\n  --oarchat-header-text: #FFF;\n  --oarchat-stream-bg: #F5FAF9;\n  --oarchat-text: #141413;\n  --oarchat-muted: #5F6B68;\n  --oarchat-radius: 20px;\n}",
+        );
+        assert_eq!(ov.primary, Some(Rgba8::rgb(0x0F, 0x76, 0x6E)));
+        assert_eq!(ov.header_bg, Some(Rgba8::rgb(0x0F, 0x76, 0x6E)));
+        assert_eq!(ov.header_text, Some(Rgba8::rgb(0xFF, 0xFF, 0xFF)));
+        assert_eq!(ov.stream_bg, Some(Rgba8::rgb(0xF5, 0xFA, 0xF9)));
+        assert_eq!(ov.text_color, Some(Rgba8::rgb(0x14, 0x14, 0x13)));
+        assert_eq!(ov.muted_color, Some(Rgba8::rgb(0x5F, 0x6B, 0x68)));
+        assert_eq!(ov.radius, Some(20.0));
+
+        // Verify dark/light support preset button contrast meets WCAG AA (>= 4.5:1)
+        assert!(
+            TideColors::WHITE.contrast_ratio(TideColors::SUPPORT_PRESET_WARM_DARK) >= 4.5,
+            "warm dark preset primary must satisfy WCAG AA with white text"
+        );
+        assert!(
+            TideColors::WHITE.contrast_ratio(TideColors::SUPPORT_PRESET_EMERALD_DARK) >= 4.5,
+            "emerald dark preset primary must satisfy WCAG AA with white text"
+        );
+        assert!(
+            TideColors::DARK_ON_INK.contrast_ratio(TideColors::SUPPORT_PRESET_MINIMAL_DARK) >= 10.0,
+            "minimal dark preset primary must use dark on_ink text"
+        );
+    }
 
     #[test]
     fn light_and_dark_palettes_meet_quiet_precision_v5_wcag_contrast() {

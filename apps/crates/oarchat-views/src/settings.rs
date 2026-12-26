@@ -259,6 +259,7 @@ const WORKSPACE_SECTIONS: &[(S, I, &str)] = &[
     (S::Workspace, I::Building, "settingsNavWorkspace"),
     (S::Billing, I::CreditCard, "settingsNavBilling"),
     (S::Members, I::Users, "settingsNavMembers"),
+    (S::LiveSupport, I::Headset, "settingsNavLiveSupport"),
     (S::DataExport, I::Download, "settingsNavDataExport"),
     (S::AuditLogs, I::FileText, "settingsNavAudit"),
 ];
@@ -286,6 +287,7 @@ fn section_heading(sec: S, mobile: bool) -> (&'static str, &'static str) {
         ),
         S::Billing => ("settingsNavBilling", "settingsBillingSubtitle"),
         S::Members => ("settingsNavMembers", "settingsMembersDescription"),
+        S::LiveSupport => ("settingsNavLiveSupport", "settingsLiveSupportHint"),
         S::DataExport => ("settingsNavDataExport", "settingsDataExportHint"),
         S::AuditLogs => ("settingsNavAudit", "settingsAuditDescription"),
     }
@@ -312,6 +314,7 @@ fn render_section_body(store: ClientStore, sec: S) -> View {
         S::Workspace => workspace_section(store),
         S::Billing => crate::billing_view::billing_section(store),
         S::Members => crate::members_view::members_invites_section(store),
+        S::LiveSupport => crate::support_view::live_support_settings_section(store),
         S::DataExport => data_export_section(store),
         S::AuditLogs => crate::audit_view::audit_section(store),
     }
@@ -348,15 +351,22 @@ pub fn wire_settings_hydration(store: ClientStore) {
 
 pub fn settings_view(store: ClientStore) -> View {
     wire_settings_hydration(store);
-    view().size_full().child(dynamic(move || {
-        let compact = settings_uses_single_column(store);
-        if !compact {
-            render_desktop_settings(store).key("settings-desktop-shell")
-        } else {
-            let vp = store.viewport.get_untracked();
-            render_mobile_settings(store, vp).key("settings-mobile-shell")
-        }
-    }))
+    view()
+        .relative()
+        .size_full()
+        .child(dynamic(move || {
+            let compact = settings_uses_single_column(store);
+            if !compact {
+                render_desktop_settings(store).key("settings-desktop-shell")
+            } else {
+                let vp = store.viewport.get_untracked();
+                render_mobile_settings(store, vp).key("settings-mobile-shell")
+            }
+        }))
+        .child(when(
+            move || store.settings_section.get() == S::LiveSupport,
+            move || crate::support_view::support_settings_overlays(store),
+        ))
 }
 
 /// Mobile Level-2 Settings Index page (`mobile_hub_shell` native `NavStack` route).
@@ -379,10 +389,15 @@ pub fn mobile_settings_index_view(store: ClientStore) -> View {
 pub fn mobile_settings_detail_view(store: ClientStore) -> View {
     view()
         .test_id("settings-scaffold")
+        .relative()
         .size_full()
         .bg(P::canvas())
         .flex_col()
         .child(render_mobile_detail(store))
+        .child(when(
+            move || store.settings_section.get() == S::LiveSupport,
+            move || crate::support_view::support_settings_overlays(store),
+        ))
 }
 
 fn render_desktop_settings(store: ClientStore) -> View {
@@ -394,6 +409,7 @@ fn render_desktop_settings(store: ClientStore) -> View {
         let act = move || (store.settings_section.get() == sec) as usize;
         let b = ui_pressable(&format!("settings-nav-{sec:?}"), move || {
             batch(|| {
+                store.support.rotate_hmac_confirm_open.set(false);
                 store.settings_section.set(sec);
                 if store.workspace_subview.with_untracked(Option::is_some) {
                     store.force_dismiss_workspace_subview();
@@ -886,6 +902,7 @@ fn render_mobile_index(store: ClientStore, vp: ViewportProfile) -> View {
     let idx_row = |sec: S, ic: I, lbl: &'static str| {
         let b = ui_pressable(&format!("settings-nav-{sec:?}"), move || {
             batch(|| {
+                store.support.rotate_hmac_confirm_open.set(false);
                 store.settings_section.set(sec);
                 if store.workspace_subview.with_untracked(Option::is_some) {
                     store.force_dismiss_workspace_subview();

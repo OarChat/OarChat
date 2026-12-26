@@ -56,6 +56,9 @@
     "notebook.folders_updated",
     "notebook.note_upserted",
     "notebook.note_deleted",
+    "support.config_updated",
+    "support.session_upserted",
+    "support.message_created",
     "pong",
     "error"
   ],
@@ -273,6 +276,41 @@
       "note_id": "55555555-5555-4555-8555-555555555555",
       "target_user_id": "11111111-1111-4111-8111-111111111111",
       "type": "notebook.note_deleted",
+      "workspace_id": "33333333-3333-4333-8333-333333333333"
+    },
+    {
+      "enabled": true,
+      "target_user_id": "11111111-1111-4111-8111-111111111111",
+      "type": "support.config_updated",
+      "workspace_id": "33333333-3333-4333-8333-333333333333"
+    },
+    {
+      "assignee_id": "11111111-1111-4111-8111-111111111111",
+      "current_page": "/pricing",
+      "session_id": "55555555-5555-4555-8555-555555555555",
+      "status": "open",
+      "target_user_id": "11111111-1111-4111-8111-111111111111",
+      "type": "support.session_upserted",
+      "unread_count": 1,
+      "visitor_online": true,
+      "workspace_id": "33333333-3333-4333-8333-333333333333"
+    },
+    {
+      "message": {
+        "attachments": [],
+        "author_name": "Alice Visitor",
+        "body": "Hello support",
+        "created_at": "2026-12-06T12:00:00Z",
+        "id": "66666666-6666-4666-8666-666666666666",
+        "is_internal": false,
+        "mentioned_user_ids": [],
+        "sender_kind": "visitor",
+        "session_id": "55555555-5555-4555-8555-555555555555",
+        "workspace_id": "33333333-3333-4333-8333-333333333333"
+      },
+      "session_id": "55555555-5555-4555-8555-555555555555",
+      "target_user_id": "11111111-1111-4111-8111-111111111111",
+      "type": "support.message_created",
       "workspace_id": "33333333-3333-4333-8333-333333333333"
     },
     {

@@ -3131,6 +3131,11 @@ compact_items! {
         let pending_push_ws = store
             .pending_notification_jump
             .with(|slot| slot.map(|(ws_id, _, _, _)| ws_id))
+            .or_else(|| {
+                store
+                    .pending_support_deep_link
+                    .with(|slot| slot.map(|(ws_id, _)| ws_id))
+            })
             .filter(|ws_id| !ws_id.is_nil() && list.iter().any(|w| w.id == *ws_id));
         let target = if let Some(confirmed_id) = confirmed_invite_target {
             Some(confirmed_id)
@@ -3590,6 +3595,7 @@ compact_items! {
             }
         }
         let _ = store.consume_pending_notification_jump_if_ready();
+        let _ = store.consume_pending_support_deep_link_if_ready();
     }
 
     pub(crate) fn refresh_workspace_members_and_presence(store: ClientStore, ws_id: Uuid) {
@@ -3606,6 +3612,7 @@ compact_items! {
                 && store.active_workspace_id.get_untracked() == ws_id
                 && store.current_user_id.get_untracked() == me_id
         };
+        crate::support_api::hydrate_support_config(store);
         spawn_app(async move {
             let (pres_res, mem_res) = join2(
                 authed_request_typed::<Vec<PresenceDto>>(
@@ -4211,6 +4218,11 @@ compact_items! {
                     && !store.guests_loading.get_untracked()
                 {
                     crate::live_api_ext::fetch_workspace_guests(store);
+                }
+            }
+            SettingsSection::LiveSupport => {
+                if is_ws_admin {
+                    crate::support_api::hydrate_support_config(store);
                 }
             }
             SettingsSection::DataExport => {

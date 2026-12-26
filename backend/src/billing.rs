@@ -932,7 +932,7 @@ async_fn_defs! {
         let webhook_limit = eff_quota.webhook_limit;
 
         let active_members: i64 = sc_one! { pool, "SELECT count(*)::bigint FROM memberships WHERE workspace_id = $1 AND deactivated_at IS NULL", workspace_id }?;
-        let storage_used_bytes: i64 = sc_one! { pool, "SELECT ((SELECT COALESCE(SUM(obj_size), 0)::bigint FROM (SELECT MAX(size) AS obj_size FROM files WHERE workspace_id = $1 AND uploaded_at IS NOT NULL GROUP BY object_key, COALESCE(storage_backend, ''), COALESCE(storage_endpoint, ''), COALESCE(storage_bucket, '')) dedup_files) + (SELECT COALESCE(SUM(size_bytes), 0)::bigint FROM notebook_blobs WHERE workspace_id = $1 AND uploaded_at IS NOT NULL) + (SELECT COALESCE(SUM(content_size_bytes), 0)::bigint FROM notebook_notes WHERE workspace_id = $1))::bigint", workspace_id }?;
+        let storage_used_bytes: i64 = sc_one! { pool, "SELECT ((SELECT COALESCE(SUM(obj_size), 0)::bigint FROM (SELECT MAX(size) AS obj_size FROM files WHERE workspace_id = $1 AND uploaded_at IS NOT NULL GROUP BY object_key, COALESCE(storage_backend, ''), COALESCE(storage_endpoint, ''), COALESCE(storage_bucket, '')) dedup_files) + (SELECT COALESCE(SUM(size_bytes), 0)::bigint FROM notebook_blobs WHERE workspace_id = $1 AND uploaded_at IS NOT NULL) + (SELECT COALESCE(SUM(content_size_bytes), 0)::bigint FROM notebook_notes WHERE workspace_id = $1) + (SELECT COALESCE(SUM(size_bytes), 0)::bigint FROM support_attachments WHERE workspace_id = $1))::bigint", workspace_id }?;
         let active_webhooks: i64 = sc_one! { pool, "SELECT count(*)::bigint FROM incoming_webhooks WHERE workspace_id = $1 AND revoked_at IS NULL AND quota_suspended_at IS NULL", workspace_id }?;
         let active_env = norm_env(&billing.environment);
 
@@ -2537,15 +2537,21 @@ async_fn_defs! {
                 q_exec! { &mut *tx, "DELETE FROM notebook_blobs WHERE workspace_id = $1", ws_id }?;
             }
             let nb_notes_deleted = q_exec! { &mut *tx, "DELETE FROM notebook_notes WHERE workspace_id = $1", ws_id }?.rows_affected() as usize;
+            let sup_atts_deleted =
+                crate::support::enqueue_workspace_support_attachments_deletion_tx(&mut tx, &[ws_id])
+                    .await?;
+            if sup_atts_deleted > 0 {
+                q_exec! { &mut *tx, "DELETE FROM support_attachments WHERE workspace_id = $1", ws_id }?;
+            }
             q_exec! { &mut *tx, "UPDATE workspace_quotas SET storage_cleaned_at = now(), updated_at = now() WHERE workspace_id = $1", ws_id }?;
             record_billing_audit_in_tx(&mut tx, ws_id, "billing.frozen_storage_cleaned", &ws_id.to_string(), json!({
                 "frozen_at": frozen_at,
-                "files_deleted": file_ids.len() + nb_blobs_deleted,
+                "files_deleted": file_ids.len() + nb_blobs_deleted + sup_atts_deleted,
                 "notebook_notes_deleted": nb_notes_deleted,
             })).await?;
             tx.commit().await?;
             out.storages_cleaned += 1;
-            out.files_queued_for_deletion += file_ids.len() + nb_blobs_deleted;
+            out.files_queued_for_deletion += file_ids.len() + nb_blobs_deleted + sup_atts_deleted;
         }
 
         Ok(out)

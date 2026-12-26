@@ -31,6 +31,8 @@ pub struct FcmDeviceRegistration {
 pub struct PushDeepLinkTarget {
     pub workspace_id: Uuid,
     pub channel_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub support_session_id: Option<Uuid>,
     pub message_id: Option<Uuid>,
 }
 
@@ -108,15 +110,33 @@ fn parse_uuid_field(obj: &serde_json::Map<String, Value>, key: &str) -> Option<U
 }
 
 /// Extracts OarChat push notification deep-link coordinates (`workspace_id`,
-/// `channel_id`, optional `message_id`) from Android `Intent` extras JSON.
+/// `channel_id` or `support_session_id`, optional `message_id`) from Android `Intent`
+/// extras or iOS APNs `userInfo` JSON.
 pub fn parse_push_deep_link_extras(extras: &Value) -> Option<PushDeepLinkTarget> {
     let obj = extras.as_object()?;
     let workspace_id = parse_uuid_field(obj, "workspace_id")?;
-    let channel_id = parse_uuid_field(obj, "channel_id")?;
     let message_id = parse_uuid_field(obj, "message_id");
+    let is_support = obj
+        .get("target_kind")
+        .and_then(Value::as_str)
+        .is_some_and(|k| k.eq_ignore_ascii_case("support"));
+    if let Some(sid) = parse_uuid_field(obj, "support_session_id").or_else(|| {
+        is_support
+            .then(|| parse_uuid_field(obj, "channel_id"))
+            .flatten()
+    }) {
+        return Some(PushDeepLinkTarget {
+            workspace_id,
+            channel_id: Uuid::nil(),
+            support_session_id: Some(sid),
+            message_id,
+        });
+    }
+    let channel_id = parse_uuid_field(obj, "channel_id")?;
     Some(PushDeepLinkTarget {
         workspace_id,
         channel_id,
+        support_session_id: None,
         message_id,
     })
 }
@@ -479,7 +499,21 @@ mod tests {
         .expect("valid full deep-link payload");
         assert_eq!(full.workspace_id, ws);
         assert_eq!(full.channel_id, ch);
+        assert_eq!(full.support_session_id, None);
         assert_eq!(full.message_id, Some(msg));
+
+        let sid = Uuid::new_v4();
+        let support_link = parse_push_deep_link_extras(&json!({
+            "target_kind": "support",
+            "workspace_id": ws.to_string(),
+            "support_session_id": sid.to_string(),
+            "message_id": msg.to_string(),
+        }))
+        .expect("valid Live Support deep-link payload");
+        assert_eq!(support_link.workspace_id, ws);
+        assert!(support_link.channel_id.is_nil());
+        assert_eq!(support_link.support_session_id, Some(sid));
+        assert_eq!(support_link.message_id, Some(msg));
 
         let no_msg = parse_push_deep_link_extras(&json!({
             "workspace_id": ws.to_string(),

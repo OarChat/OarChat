@@ -244,7 +244,7 @@ define_types! {
         ThemePreference { System, Light, Dark }
         MessageDensity { Cozy, Compact }
         AuthStage { Restoring, SignIn, Register, VerifyEmail, ForgotPassword, ResetPassword, Authenticated }
-        RailView { Home, Mentions, Threads, Files, Saved, Later, Notebook }
+        RailView { Home, Mentions, Threads, Files, Saved, Later, Notebook, Support }
         MobileTab { Home, Dms, Threads, Me }
         MobileMessagesSegment { Directs, Mentions }
         ThreadsFilter { All, Unread, Following }
@@ -254,7 +254,7 @@ define_types! {
         RightPanel { None, Thread, Members, Files, Pinned, ChannelSettings, ChannelNotebook }
         MembersFilter { All, Online, Admins }
         SearchCategory { All, Messages, Channels, Members }
-        SettingsSection { Account, Notifications, Appearance, Messages, Privacy, Language, Shortcuts, About, Workspace, Billing, Members, DataExport, AuditLogs }
+        SettingsSection { Account, Notifications, Appearance, Messages, Privacy, Language, Shortcuts, About, Workspace, Billing, Members, LiveSupport, DataExport, AuditLogs }
         DesktopUpdateChannel { Stable, Beta }
         SidebarDragPayload { Channel(Uuid), Direct(Uuid), Category(Uuid) }
         SidebarDropTarget {
@@ -1886,6 +1886,7 @@ define_client_store! {
         pub channel_notify_levels: HashMap<Uuid, (String, bool)>,
         pub notification_click_targets: VecDeque<(String, Uuid, Uuid, Option<Uuid>, Uuid)>,
         pub pending_notification_jump: Option<(Uuid, Uuid, Option<Uuid>, Uuid)>,
+        pub pending_support_deep_link: Option<(Uuid, Uuid)>,
         pub jump_context_req_seq: u64,
         pub message_edit_seq: u64,
         pub message_edit_versions: HashMap<Uuid, u64>,
@@ -1982,6 +1983,7 @@ define_client_store! {
         pub notebook_cards: Signal<HashMap<Uuid, oarchat_protocol::notebook::NotebookCardDto>> = c.notebook_cards_sig,
         pub has_any_notebook_cards_memo: Memo<bool> = c.has_any_notebook_cards_memo,
         pub notebook: crate::notebook_state::NotebookClientState = c.notebook,
+        pub support: crate::support_state::SupportClientState = crate::support_state::SupportClientState::new(),
         pub auth_stage: Signal<AuthStage> = signal(c.initial_auth),
         pub rail_view: Signal<RailView> = signal(RailView::Home),
         pub mobile_tab: Signal<MobileTab> = signal(MobileTab::Home),
@@ -4271,6 +4273,7 @@ impl_store_inlines! {
     pub fn open_settings_index(self) {
         dismiss_keyboard();
         batch(|| {
+            self.support.rotate_hmac_confirm_open.set(false);
             self.pad_sidebar_drawer_open.set(false);
             self.mobile_settings_direct_detail.set(false);
             self.mobile_settings_detail_open.set(false);
@@ -4301,6 +4304,7 @@ impl_store_inlines! {
         }
         dismiss_keyboard();
         batch(|| {
+            self.support.rotate_hmac_confirm_open.set(false);
             self.settings_section.set(section);
             self.workspace_subview.set(None);
             self.clear_workspace_subview_ephemeral();
@@ -4318,6 +4322,7 @@ impl_store_inlines! {
         batch(|| {
             self.workspace_subview.set(None);
             self.clear_workspace_subview_ephemeral();
+            self.support.rotate_hmac_confirm_open.set(false);
             self.mobile_settings_direct_detail.set(false);
             self.mobile_settings_detail_open.set(false);
             self.settings_open.set(false);
@@ -4374,6 +4379,7 @@ impl_store_inlines! {
     // caller when opened via a shortcut, or back to `SettingsIndex` when
     // drilled down from the index.
     pub fn back_from_mobile_settings_detail(self) {
+        self.support.rotate_hmac_confirm_open.set(false);
         if self.workspace_subview.with_untracked(Option::is_some) {
             let _ = self.dismiss_workspace_subview();
         } else if self.mobile_settings_direct_detail.get_untracked() {
@@ -5205,6 +5211,9 @@ impl_store_inlines! {
         parent_id: Option<Uuid>,
         message_id: Uuid,
     ) {
+        self.pending_support_deep_link.replace(None);
+        self.support.dismiss_all_popovers();
+        self.support.mobile_chat_open.set(false);
         if let Some(root_id) = parent_id {
             let need_switch = self.active_channel_id.get_untracked() != channel_id;
             batch(|| {
@@ -5284,10 +5293,106 @@ impl_store_inlines! {
             .channels
             .with_untracked(|chs| chs.iter().any(|c| c.id == channel_id))
         {
+            // Push Relay / UnifiedPush carries `support_session_id` inside `channel_id` to
+            // preserve the strict ID-only relay schema. Never hijack unknown UUIDs solely because
+            // channels are non-empty (which could preempt a brand-new DM/private channel); only
+            // route to Live Support once confirmed in `support.sessions`, triggering at most one
+            // parallel `fetch_support_sessions` probe per unknown UUID.
+            if self
+                .support
+                .sessions
+                .with_untracked(|list| list.iter().any(|s| s.id == channel_id))
+            {
+                self.pending_notification_jump.with(|slot| *slot = None);
+                return self.handle_support_push_deep_link(
+                    if target_ws_id.is_nil() {
+                        self.active_workspace_id.get_untracked()
+                    } else {
+                        target_ws_id
+                    },
+                    channel_id,
+                );
+            }
+            if self.support.is_entry_visible_untracked()
+                && !self.support.loading_sessions.get_untracked()
+                && self.support.probed_push_session_id.get_untracked() != Some(channel_id)
+            {
+                self.support.probed_push_session_id.set(Some(channel_id));
+                crate::support_api::fetch_support_sessions(self);
+            }
             return false;
         }
         self.pending_notification_jump.with(|slot| *slot = None);
         self.navigate_to_notification_target(channel_id, parent_id, message_id);
+        true
+    }
+    pub(crate) fn consume_pending_support_deep_link_if_ready(self) -> bool {
+        let Some((target_ws_id, session_id)) =
+            self.pending_support_deep_link.with(|slot| *slot)
+        else {
+            return false;
+        };
+        if self.auth_stage.get_untracked() != AuthStage::Authenticated
+            || self.is_live_restoring_untracked()
+        {
+            return false;
+        }
+        let cur_ws = self.active_workspace_id.get_untracked();
+        if !target_ws_id.is_nil() && cur_ws != target_ws_id {
+            let ws_exists = self
+                .workspaces
+                .with_untracked(|ws| ws.iter().any(|w| w.id == target_ws_id));
+            if ws_exists {
+                self.switch_workspace_auto(target_ws_id);
+            }
+            if self.active_workspace_id.get_untracked() != target_ws_id {
+                return false;
+            }
+        }
+        self.pending_support_deep_link.replace(None);
+        let is_compact = self.viewport_flags_memo.get_untracked().is_compact_shell;
+        batch(|| {
+            if self.settings_open.get_untracked() {
+                self.close_settings();
+            }
+            if self.command_palette_open.get_untracked() {
+                self.close_command_palette();
+            }
+            set_defaults!(
+                self.overlay,
+                self.command_palette_filter_menu_open,
+                self.workspace_menu_open,
+                self.channel_notify_menu_open,
+                self.pad_sidebar_drawer_open,
+                self.composer_plus_menu_open,
+                self.composer_emoji_open,
+                self.thread_emoji_open,
+                self.emoji_picker_for_thread,
+                self.hover_menu_open,
+                self.context_menu_message_id,
+                self.context_menu_in_thread,
+                self.image_context_menu_key,
+                self.link_context_menu_key,
+                self.reaction_picker_anchor,
+            );
+            self.notebook.close_popovers();
+            self.right_panel.set(RightPanel::None);
+            self.mobile_chat_open.set(false);
+            self.support.dismiss_all_popovers();
+            self.rail_view.set(RailView::Support);
+        });
+        crate::support_api::select_support_session(self, session_id, is_compact);
+        crate::support_api::fetch_support_sessions(self);
+        true
+    }
+    pub fn handle_support_push_deep_link(self, workspace_id: Uuid, session_id: Uuid) -> bool {
+        if workspace_id.is_nil() || session_id.is_nil() {
+            return false;
+        }
+        self.pending_notification_jump.replace(None);
+        self.pending_support_deep_link
+            .replace(Some((workspace_id, session_id)));
+        let _ = self.consume_pending_support_deep_link_if_ready();
         true
     }
     // Routes a push notification tap (Android FCM / iOS APNs) directly to the
@@ -5304,6 +5409,7 @@ impl_store_inlines! {
         if workspace_id.is_nil() || channel_id.is_nil() {
             return false;
         }
+        self.pending_support_deep_link.replace(None);
         let msg_id = message_id.unwrap_or_else(Uuid::nil);
         if self.auth_stage.get_untracked() != AuthStage::Authenticated {
             self.pending_notification_jump
@@ -5337,8 +5443,23 @@ impl_store_inlines! {
             .channels
             .with_untracked(|chs| chs.iter().any(|c| c.id == channel_id))
         {
+            // Push Relay wakes carry `support_session_id` inside `channel_id`. Confirm against
+            // loaded support sessions or trigger a parallel fetch when already on this workspace.
+            if self
+                .support
+                .sessions
+                .with_untracked(|list| list.iter().any(|s| s.id == channel_id))
+            {
+                return self.handle_support_push_deep_link(workspace_id, channel_id);
+            }
             self.pending_notification_jump
                 .replace(Some((workspace_id, channel_id, None, msg_id)));
+            if self.support.is_entry_visible_untracked()
+                && !self.support.loading_sessions.get_untracked()
+            {
+                self.support.probed_push_session_id.set(Some(channel_id));
+                crate::support_api::fetch_support_sessions(self);
+            }
             return true;
         }
         self.pending_notification_jump.replace(None);
@@ -5361,6 +5482,7 @@ impl_store_inlines! {
         if channel_id.is_nil() {
             return false;
         }
+        self.pending_support_deep_link.replace(None);
         let cur_ws = self.active_workspace_id.get_untracked();
         if !target_ws_id.is_nil() && cur_ws != target_ws_id {
             let ws_exists = self
@@ -7138,6 +7260,7 @@ compact_items! {
             self.clear_active_channel_ephemeral_state(None);
             self.close_workspace_scoped_overlay();
             self.notebook.reset_for_workspace_switch();
+            self.support.reset_for_workspace_switch();
         }
         pub(crate) fn is_channel_purged_untracked(self, channel_id: Uuid) -> bool {
             let purge_seq = self
@@ -7301,6 +7424,7 @@ compact_items! {
                 }
             }
             self.notebook.reset_for_logout();
+            self.support.reset_for_workspace_switch();
             batch(|| {
                 self.active_workspace_id.set(Uuid::nil());
                 if touch_disk_caches {
@@ -7406,6 +7530,7 @@ compact_items! {
                 self.channel_notify_levels.with(HashMap::clear);
                 self.notification_click_targets.with(VecDeque::clear);
                 self.pending_notification_jump.replace(None);
+                self.pending_support_deep_link.replace(None);
                 self.invalidate_jump_context_requests();
                 self.message_edit_versions.with(HashMap::clear);
                 self.message_edit_confirmed_base.with(HashMap::clear);
@@ -9688,6 +9813,47 @@ compact_items! {
                 } => {
                     crate::notebook_api::handle_ws_note_deleted(self, workspace_id, note_id);
                 }
+                WsServerEvent::SupportConfigUpdated {
+                    workspace_id,
+                    enabled,
+                    target_user_id,
+                } => {
+                    if let (Some(target), Some(me)) =
+                        (target_user_id, self.current_user_id.get_untracked())
+                        && target != me
+                    {
+                        return;
+                    }
+                    crate::support_api::handle_ws_support_config_updated(
+                        self,
+                        workspace_id,
+                        enabled,
+                    );
+                }
+                WsServerEvent::SupportSessionUpserted {
+                    workspace_id,
+                    session_id,
+                    ..
+                } => {
+                    crate::support_api::handle_ws_support_session_upserted(
+                        self,
+                        workspace_id,
+                        session_id,
+                    );
+                }
+                WsServerEvent::SupportMessageCreated {
+                    workspace_id,
+                    session_id,
+                    message,
+                    ..
+                } => {
+                    crate::support_api::handle_ws_support_message_created(
+                        self,
+                        workspace_id,
+                        session_id,
+                        *message,
+                    );
+                }
                 WsServerEvent::Error { code, message, .. } => self.show_toast(api_error_text(locale, &code, Some(&message)), OpsToastTone::Error),
                 WsServerEvent::SessionRevoked { target_user_id, reason, .. } => {
                     if let (Some(target), Some(me)) = (target_user_id, self.current_user_id.get_untracked())
@@ -9826,6 +9992,8 @@ compact_items! {
                 // Stash active thread attachments BEFORE mutating `active_channel_id` so the
                 // fallback `channel_id` attributes the thread to `prev_cid` when its root is not in RAM.
                 self.stash_active_thread_attachments(self.active_thread_root_id.get_untracked());
+                self.support.dismiss_all_popovers();
+                self.support.mobile_chat_open.set(false);
                 self.rail_view.set(RailView::Home);
                 self.active_channel_id.set(channel_id);
                 if self.channel_has_newer_gap.get_untracked() != Some(channel_id) {
@@ -12070,8 +12238,18 @@ compact_items! {
                         *slot = None;
                     }
                 });
+                self.pending_support_deep_link.with(|slot| {
+                    if slot.is_some_and(|(wid, _)| wid != workspace_id) {
+                        *slot = None;
+                    }
+                });
             }
-            if self.active_workspace_id.get_untracked() == workspace_id { self.rail_view.set(RailView::Home); return; }
+            if self.active_workspace_id.get_untracked() == workspace_id {
+                self.support.dismiss_all_popovers();
+                self.support.mobile_chat_open.set(false);
+                self.rail_view.set(RailView::Home);
+                return;
+            }
             self.flush_prev_channel_draft(self.active_channel_id.get_untracked(), false);
             // Flush any debounced/in-flight notebook edits and Markdown source draft into
             // encrypted local cache + persisted offline queue BEFORE switching workspaces (#2).
@@ -12261,6 +12439,8 @@ compact_items! {
                     }))
             {
                 batch(|| {
+                    self.support.dismiss_all_popovers();
+                    self.support.mobile_chat_open.set(false);
                     set_defaults!(
                         self.overlay, self.command_palette_open,
                         self.settings_open, self.mobile_settings_detail_open, self.mobile_settings_direct_detail,
@@ -12299,6 +12479,8 @@ compact_items! {
             let need_switch = self.active_channel_id.get_untracked() != channel_id;
             let mut target = message_id;
             batch(|| {
+                self.support.dismiss_all_popovers();
+                self.support.mobile_chat_open.set(false);
                 set_defaults!(
                     self.overlay, self.command_palette_open,
                     self.settings_open, self.mobile_settings_detail_open, self.mobile_settings_direct_detail,
@@ -12407,6 +12589,8 @@ compact_items! {
             batch(|| {
                 self.workspace_menu_open.set(false);
                 self.notebook.panel_editing.set(false);
+                self.support.dismiss_all_popovers();
+                self.support.mobile_chat_open.set(false);
                 self.right_panel.set(RightPanel::None);
                 self.pad_sidebar_drawer_open.set(false);
                 if channel_id.is_none() {

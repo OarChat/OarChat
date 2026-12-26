@@ -2490,6 +2490,33 @@ afns! {
     async fn finish_stale_notebook_blob_row(p: &PgPool, bid: Uuid, key: &str, ok: bool) -> Result<usize, sqlx::Error> => if ok { let _ = qx!(p, "DELETE FROM notebook_blobs WHERE id = $1 AND uploaded_at IS NULL AND upload_started_at IS NULL AND upload_lease IS NULL AND presign_expires_at <= now()", bid); Ok(1) } else { qx!(p, "UPDATE notebook_blobs SET upload_started_at = now() - interval '6 minutes', upload_lease = NULL WHERE id = $1 AND uploaded_at IS NULL AND upload_started_at IS NULL AND upload_lease IS NULL AND object_key = $2", bid, key).map(|_| 0) };
     async fn purge_expired_unclaimed_notebook_blobs(p: &PgPool) -> Result<usize, sqlx::Error> => Ok(qx!(p, "DELETE FROM notebook_blobs WHERE id IN (SELECT id FROM notebook_blobs WHERE uploaded_at IS NULL AND upload_started_at IS NULL AND upload_lease IS NULL AND presign_expires_at <= now() ORDER BY presign_expires_at ASC LIMIT 500 FOR UPDATE SKIP LOCKED)")?.rows_affected() as usize);
     async fn purge_expired_notebook_tombstones(p: &PgPool) -> Result<usize, sqlx::Error> => Ok(qx!(p, "DELETE FROM notebook_note_tombstones WHERE id IN (SELECT id FROM notebook_note_tombstones WHERE created_at < now() - interval '90 days' ORDER BY created_at ASC LIMIT 1000 FOR UPDATE SKIP LOCKED)")?.rows_affected() as usize);
+    async fn purge_expired_orphan_support_attachments(p: &PgPool) -> Result<usize, sqlx::Error> => {
+        let count: i64 = qs1!(
+            p,
+            "WITH victim AS (
+                 SELECT id, storage_key, storage_backend, storage_endpoint, storage_bucket
+                 FROM support_attachments
+                 WHERE message_id IS NULL
+                   AND created_at < now() - interval '24 hours'
+                 ORDER BY created_at ASC
+                 LIMIT 500
+                 FOR UPDATE SKIP LOCKED
+             ),
+             removed AS (
+                 DELETE FROM support_attachments sa
+                 USING victim v
+                 WHERE sa.id = v.id
+                 RETURNING v.id, v.storage_key, v.storage_backend, v.storage_endpoint, v.storage_bucket
+             ),
+             queued AS (
+                 INSERT INTO deleted_storage_objects (id, file_id, object_key, storage_backend, storage_endpoint, storage_bucket)
+                 SELECT gen_random_uuid(), r.id, r.storage_key, r.storage_backend, r.storage_endpoint, r.storage_bucket
+                 FROM removed r
+             )
+             SELECT count(*)::bigint FROM removed"
+        )?;
+        Ok(usize::try_from(count.max(0)).unwrap_or(0))
+    };
     pub async fn all_object_keys(p: &PgPool) -> Res<Vec<String>> => Ok(qa!(p, "SELECT DISTINCT object_key FROM files")?.into_iter().flat_map(|r| { let k: String = r.get(0); [thumbnail_object_key(&k), k] }).collect());
     pub async fn reconcile_uploaded_files(p: &PgPool, st: &dyn Storage) -> Res<usize> => { let mut n = 0; for r in qa!(p, SQL_RECONCILE)? { n += usize::from(reconcile_row(p, st, &r).await?); } Ok(n) };
     pub async fn reconcile_uploaded_files_for_state(state: &AppState) -> Res<usize> => { let mut n = 0; for r in qa!(&state.db, SQL_RECONCILE)? { if let Some(st) = state.try_storage_for_location(&loc_from_row(&r)) { n += usize::from(reconcile_row(&state.db, st.as_ref(), &r).await?); } } Ok(n) };
@@ -2500,6 +2527,7 @@ afns! {
         for r in claim_stale_notebook_blob_rows(p).await? { let (bid, key): (Uuid, String) = (r.get("id"), r.get("object_key")); n += finish_stale_notebook_blob_row(p, bid, &key, st.delete(&key).await.is_ok()).await?; }
         n += purge_expired_unclaimed_notebook_blobs(p).await?;
         let _ = purge_expired_notebook_tombstones(p).await;
+        n += purge_expired_orphan_support_attachments(p).await?;
         Ok(n)
     };
     pub async fn cleanup_stale_uploads_for_state(state: &AppState) -> Res<usize> => {
@@ -2517,6 +2545,7 @@ afns! {
         }
         n += purge_expired_unclaimed_notebook_blobs(&state.db).await?;
         let _ = purge_expired_notebook_tombstones(&state.db).await;
+        n += purge_expired_orphan_support_attachments(&state.db).await?;
         Ok(n)
     };
     pub(crate) async fn lock_workspace_for_storage_quota_tx(tx: &mut PgTx<'_>, ws: Uuid) -> ApiResult<()> => {
@@ -2543,7 +2572,7 @@ afns! {
         };
         let (max_f, quota) = (eff.max_upload_bytes.min(gmax), eff.storage_quota_bytes);
         if delta_bytes > 0 {
-            let used: i64 = qs1!(&mut **tx, "SELECT ((SELECT COALESCE(SUM(obj_size), 0)::bigint FROM (SELECT MAX(size) AS obj_size FROM files WHERE workspace_id = $1 AND (uploaded_at IS NOT NULL OR presign_expires_at > now() OR (upload_started_at IS NOT NULL AND upload_started_at > now() - interval '15 minutes')) GROUP BY object_key, COALESCE(storage_backend, ''), COALESCE(storage_endpoint, ''), COALESCE(storage_bucket, '')) dedup_files) + (SELECT COALESCE(SUM(size_bytes), 0)::bigint FROM notebook_blobs WHERE workspace_id = $1 AND (uploaded_at IS NOT NULL OR presign_expires_at > now())) + (SELECT COALESCE(SUM(content_size_bytes), 0)::bigint FROM notebook_notes WHERE workspace_id = $1))::bigint", ws)?;
+            let used: i64 = qs1!(&mut **tx, "SELECT ((SELECT COALESCE(SUM(obj_size), 0)::bigint FROM (SELECT MAX(size) AS obj_size FROM files WHERE workspace_id = $1 AND (uploaded_at IS NOT NULL OR presign_expires_at > now() OR (upload_started_at IS NOT NULL AND upload_started_at > now() - interval '15 minutes')) GROUP BY object_key, COALESCE(storage_backend, ''), COALESCE(storage_endpoint, ''), COALESCE(storage_bucket, '')) dedup_files) + (SELECT COALESCE(SUM(size_bytes), 0)::bigint FROM notebook_blobs WHERE workspace_id = $1 AND (uploaded_at IS NOT NULL OR presign_expires_at > now())) + (SELECT COALESCE(SUM(content_size_bytes), 0)::bigint FROM notebook_notes WHERE workspace_id = $1) + (SELECT COALESCE(SUM(size_bytes), 0)::bigint FROM support_attachments WHERE workspace_id = $1))::bigint", ws)?;
             err_if! { used.saturating_add(delta_bytes) > quota => bad_err("storage_quota_exceeded", "工作区存储空间（含上传中预留配额）已达上限，请联系管理员扩容"); }
         }
         Ok(max_f)

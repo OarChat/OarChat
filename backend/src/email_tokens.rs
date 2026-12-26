@@ -1680,6 +1680,78 @@ async fn send_billing_lifecycle_notice(
         .await
 }
 
+async fn send_support_offline_reply_mail(
+    p: &Pool,
+    m: &dyn Mailer,
+    email_opt: Option<&str>,
+    base_url: &str,
+    pay: Option<Value>,
+) -> ARes {
+    let Some(target_email) = email_opt.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let ws_id = jstr(&pay, "workspace_id").and_then(|s| Uuid::parse_str(s).ok());
+    let mut allowed_domains: Vec<String> = Vec::new();
+    if let Some(wid) = ws_id {
+        let row = sqlx::query(
+            "SELECT w.suspended_at IS NULL AS active, c.enabled, c.allowed_domains
+             FROM workspaces w
+             JOIN workspace_support_configs c ON c.workspace_id = w.id
+             WHERE w.id = $1",
+        )
+        .bind(wid)
+        .fetch_optional(p)
+        .await?;
+        let Some(r) = row else {
+            return Ok(());
+        };
+        let active: bool = r.get("active");
+        let enabled: bool = r.get("enabled");
+        if !active || !enabled {
+            return Ok(());
+        }
+        let raw_domains: Value = r.get("allowed_domains");
+        allowed_domains = serde_json::from_value(raw_domains).unwrap_or_default();
+    }
+    let locale = jstr(&pay, "locale").unwrap_or("zh-CN");
+    let is_zh = locale.trim().is_empty() || locale.trim().to_ascii_lowercase().starts_with("zh");
+    let brand_name = jstr(&pay, "brand_name").unwrap_or(if is_zh {
+        "OarChat 在线客服"
+    } else {
+        "OarChat Live Support"
+    });
+    let visitor_name = jstr(&pay, "visitor_name").unwrap_or(if is_zh { "您好" } else { "there" });
+    let agent_name =
+        jstr(&pay, "agent_name").unwrap_or(if is_zh { "在线客服" } else { "Support" });
+    let reply_body = jstr(&pay, "reply_body").unwrap_or("");
+    let raw_page_url = jstr(&pay, "page_url").unwrap_or("");
+    let safe_page_url =
+        crate::support::sanitize_support_email_cta_url(raw_page_url, &allowed_domains, &[base_url])
+            .unwrap_or_default();
+    if reply_body.trim().is_empty() {
+        return Ok(());
+    }
+    let pol = m.delivery_policy();
+    let subj = format_mail_subject(
+        &pol.subject_prefix,
+        &if is_zh {
+            format!("{brand_name} 回复了您的咨询")
+        } else {
+            format!("New reply from {brand_name}")
+        },
+    );
+    let rendered = mt::render_support_offline_reply(
+        brand_name,
+        visitor_name,
+        agent_name,
+        reply_body,
+        &safe_page_url,
+        locale,
+    );
+    m.send_html(target_email, &subj, &rendered.text, &rendered.html)
+        .await
+}
+
 async fn send_push_relay_quota_notice(
     m: &dyn Mailer,
     email_opt: Option<&str>,
@@ -2172,6 +2244,9 @@ pub async fn process_mail_outbox_batch_with_crypto(
             }
             ("guest_magic_link", em_opt, _) => send_guest_magic_link_mail(m, em_opt, pay).await,
             ("license_issued", em_opt, _) => send_license_issued_mail(m, em_opt, &b, pay).await,
+            ("support_offline_reply", em_opt, _) => {
+                send_support_offline_reply_mail(p, m, em_opt, &b, pay).await
+            }
             _ => Ok(()),
         };
         match res {

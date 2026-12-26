@@ -24,6 +24,7 @@ pub mod imports;
 pub mod models;
 pub mod notebook;
 pub mod ops;
+pub mod support;
 pub mod utf16;
 
 pub use billing::*;
@@ -31,4 +32,5 @@ pub use exports::*;
 pub use imports::*;
 pub use models::*;
 pub use notebook::*;
+pub use support::*;
 pub use utf16::{Utf16Offset, utf8_byte_to_utf16_offset, utf16_len, utf16_offset_to_utf8_byte};

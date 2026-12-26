@@ -691,6 +691,7 @@ pub fn rail_workspace_view(s: ClientStore) -> View {
         RV::Files => 4u8,
         RV::Saved => 5u8,
         RV::Notebook => 6u8,
+        RV::Support => 7u8,
         RV::Home => 0u8,
     });
     view()
@@ -704,6 +705,7 @@ pub fn rail_workspace_view(s: ClientStore) -> View {
             4 => crate::files_view::files_pane_view(s).key("rail-view-files"),
             5 => crate::saved_view::saved_pane_view(s).key("rail-view-saved"),
             6 => crate::notebook_view::notebook_pane_view(s).key("rail-view-notebook"),
+            7 => crate::support_view::support_pane_view(s).key("rail-view-support"),
             _ => view().key("rail-view-none"),
         }))
 }

@@ -30,6 +30,9 @@ pub mod pinned_view;
 pub mod saved_view;
 pub mod settings;
 pub mod state;
+pub mod support_api;
+pub mod support_state;
+pub mod support_view;
 pub mod threads_view;
 pub mod workspace_chrome;
 pub mod workspace_enterprise;
@@ -68,6 +71,10 @@ pub use state::{
     SavedMeta, SearchCategory, SettingsSection, ThemePreference, ThreadSummaryMeta, ThreadsFilter,
     WorkspaceFileItem, WorkspaceInviteItem, WorkspaceItem, WorkspaceOverviewSubView,
     wire_system_locale_sync,
+};
+pub use support_view::{
+    mobile_hub_support_card, support_mobile_chat_screen, support_mobile_queue_screen,
+    support_pane_view,
 };
 pub use workspace_chrome::{
     SidebarChromeLayout, channel_island_header, channel_notify_menu_overlay,

@@ -199,6 +199,16 @@ pub fn api_error_text(locale: Locale, code: &str, fallback_message: Option<&str>
             "sso_config_changed" => ("SSO 域名校验令牌已发生变更，请刷新后重新校验", "The SSO domain verification token changed concurrently. Refresh and try again."),
             "invalid_scim_token_name" => ("SCIM 令牌名称需在 1–64 个字符之间", "SCIM token name must be between 1 and 64 characters."),
             "scim_token_limit" => ("每个工作区最多保留 10 个有效 SCIM 令牌", "Each workspace can have at most 10 active SCIM tokens."),
+            "support_admin_required" => ("仅工作区所有者或管理员可配置在线客服", "Only workspace owners or admins can configure Live Support."),
+            "support_primary_agent_not_designated" => ("主接待客服必须先被指定为客服成员", "The primary support agent must be a designated support agent first."),
+            "support_agent_not_member" => ("仅可将当前工作区的有效成员指定为客服", "Only active workspace members can be designated as support agents."),
+            "support_agent_required" => ("仅被指定为客服的工作区成员可访问在线客服工作台", "Only designated support agents can access the Live Support inbox."),
+            "support_message_empty" => ("发送的消息内容不能为空", "Message content cannot be empty."),
+            "support_assignee_not_agent" => ("目标成员不是当前工作区的指定客服", "The selected member is not a designated support agent in this workspace."),
+            "support_disabled" => ("该工作区当前未启用在线客服", "Live Support is currently disabled for this workspace."),
+            "support_domain_not_allowed" => ("当前网站域名不在客服允许嵌入的白名单内", "This website domain is not in the Live Support allowed domain list."),
+            "support_visitor_name_required" => ("请先填写您的姓名或称呼", "Please enter your name before starting the chat."),
+            "support_visitor_email_invalid" => ("请填写有效的电子邮箱地址", "Please enter a valid email address."),
         }
     );
     match (locale, fallback_message.filter(|m| !m.trim().is_empty())) {
@@ -254,6 +264,16 @@ mod tests {
             "waffo_unreachable",
             "session_expired",
             "session_revoked",
+            "support_admin_required",
+            "support_primary_agent_not_designated",
+            "support_agent_not_member",
+            "support_agent_required",
+            "support_message_empty",
+            "support_assignee_not_agent",
+            "support_disabled",
+            "support_domain_not_allowed",
+            "support_visitor_name_required",
+            "support_visitor_email_invalid",
         ];
         for code in codes {
             let zh = api_error_text(Locale::ZhCn, code, None);

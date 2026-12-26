@@ -33,6 +33,8 @@ pub mod scim;
 pub mod sso;
 pub mod state;
 pub mod storage;
+pub mod support;
+pub mod support_widget;
 pub mod thumbhash;
 pub mod web_client;
 pub mod webhooks;

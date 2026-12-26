@@ -114,4 +114,195 @@ def_adaptive!(l, d;
     obsidian_sheet_amber_fg: adaptive(l.obsidian_sheet_amber_fg(), d.obsidian_sheet_amber_fg()),
     obsidian_sheet_danger_bg: adaptive(l.obsidian_sheet_danger_bg(), d.obsidian_sheet_danger_bg()),
     obsidian_sheet_danger_fg: adaptive(l.obsidian_sheet_danger_fg(), d.obsidian_sheet_danger_fg()),
+    support_preset_oarchat: adaptive(
+        oarchat_theme::TideColors::SUPPORT_PRESET_OARCHAT,
+        oarchat_theme::TideColors::SUPPORT_PRESET_OARCHAT_DARK,
+    ),
+    support_preset_minimal: adaptive(
+        oarchat_theme::TideColors::SUPPORT_PRESET_MINIMAL,
+        oarchat_theme::TideColors::SUPPORT_PRESET_MINIMAL_DARK,
+    ),
+    support_preset_warm: adaptive(
+        oarchat_theme::TideColors::SUPPORT_PRESET_WARM,
+        oarchat_theme::TideColors::SUPPORT_PRESET_WARM_DARK,
+    ),
+    support_preset_emerald: adaptive(
+        oarchat_theme::TideColors::SUPPORT_PRESET_EMERALD,
+        oarchat_theme::TideColors::SUPPORT_PRESET_EMERALD_DARK,
+    ),
+    support_preset_warm_stream: adaptive(
+        oarchat_theme::TideColors::SUPPORT_PRESET_WARM_STREAM,
+        oarchat_theme::TideColors::SUPPORT_PRESET_WARM_STREAM_DARK,
+    ),
+    support_preset_emerald_stream: adaptive(
+        oarchat_theme::TideColors::SUPPORT_PRESET_EMERALD_STREAM,
+        oarchat_theme::TideColors::SUPPORT_PRESET_EMERALD_STREAM_DARK,
+    ),
 );
+
+impl TideAdaptivePalette {
+    #[inline]
+    pub fn support_preset_swatch(preset: &str) -> AdaptiveColor {
+        match preset {
+            "minimal-dark" => Self::support_preset_minimal(),
+            "warm-editorial" => Self::support_preset_warm(),
+            "brand-emerald" => Self::support_preset_emerald(),
+            _ => Self::support_preset_oarchat(),
+        }
+    }
+
+    #[inline]
+    pub fn support_preset_header_bg(preset: &str) -> AdaptiveColor {
+        match preset {
+            "brand-emerald" => Self::support_preset_emerald(),
+            _ => Self::surface(),
+        }
+    }
+
+    #[inline]
+    pub fn support_preset_header_text(preset: &str) -> AdaptiveColor {
+        match preset {
+            "brand-emerald" => Self::on_brand(),
+            _ => Self::ink(),
+        }
+    }
+
+    #[inline]
+    pub fn support_preset_stream_bg(preset: &str) -> AdaptiveColor {
+        match preset {
+            "warm-editorial" => Self::support_preset_warm_stream(),
+            "brand-emerald" => Self::support_preset_emerald_stream(),
+            _ => Self::sheet_bg(),
+        }
+    }
+
+    /// Resolves live preview colors & radii for Settings -> Live Support by layering any
+    /// valid `--oarchat-*` overrides typed into `custom_css` on top of the selected preset.
+    #[allow(clippy::type_complexity)]
+    pub fn support_preview_resolved(
+        preset: &str,
+        custom_css: &str,
+    ) -> (
+        AdaptiveColor,
+        AdaptiveColor,
+        AdaptiveColor,
+        AdaptiveColor,
+        AdaptiveColor,
+        AdaptiveColor,
+        AdaptiveColor,
+        AdaptiveColor,
+        f32,
+        f32,
+    ) {
+        let ov = oarchat_theme::parse_support_css_preview(custom_css);
+        let solid = |c: Rgba8| adaptive(c, c);
+        let primary = ov
+            .primary
+            .map(solid)
+            .unwrap_or_else(|| Self::support_preset_swatch(preset));
+        let on_primary = ov.on_primary.map(solid).unwrap_or_else(|| {
+            if preset == "minimal-dark" && ov.primary.is_none() {
+                Self::on_ink()
+            } else {
+                Self::on_brand()
+            }
+        });
+        let header_bg = ov
+            .header_bg
+            .map(solid)
+            .unwrap_or_else(|| Self::support_preset_header_bg(preset));
+        let header_text = ov.header_text.map(solid).unwrap_or_else(|| {
+            if let Some(bg) = ov.header_bg {
+                let dark_ink = oarchat_theme::TideColors::INK;
+                let light_ink = oarchat_theme::TideColors::WHITE;
+                let chosen = if dark_ink.contrast_ratio(bg) >= light_ink.contrast_ratio(bg) {
+                    dark_ink
+                } else {
+                    light_ink
+                };
+                solid(chosen)
+            } else {
+                Self::support_preset_header_text(preset)
+            }
+        });
+        let stream_bg = ov
+            .stream_bg
+            .map(solid)
+            .unwrap_or_else(|| Self::support_preset_stream_bg(preset));
+        let surface_bg = ov.surface_bg.map(solid).unwrap_or_else(Self::surface);
+        // If custom_css overrides `--oarchat-bg` to a light ceramic surface while the client is
+        // in dark mode and `--oarchat-text` is absent, pick high-contrast ink automatically.
+        let text_color = ov.text_color.map(solid).unwrap_or_else(|| {
+            if let Some(bg) = ov.surface_bg {
+                let dark_ink = oarchat_theme::TideColors::INK;
+                let light_ink = oarchat_theme::TideColors::WHITE;
+                let chosen = if dark_ink.contrast_ratio(bg) >= light_ink.contrast_ratio(bg) {
+                    dark_ink
+                } else {
+                    light_ink
+                };
+                solid(chosen)
+            } else {
+                Self::ink()
+            }
+        });
+        let muted_color = ov.muted_color.map(solid).unwrap_or_else(|| {
+            if let Some(bg) = ov.surface_bg {
+                let dark_m = oarchat_theme::TideColors::INK2;
+                let light_m = oarchat_theme::TideColors::WHITE;
+                let chosen = if dark_m.contrast_ratio(bg) >= light_m.contrast_ratio(bg) {
+                    dark_m
+                } else {
+                    light_m
+                };
+                solid(chosen)
+            } else {
+                Self::ink3()
+            }
+        });
+        let default_radius = match preset {
+            "minimal-dark" => 8.0,
+            "warm-editorial" | "brand-emerald" => 18.0,
+            _ => 14.0,
+        };
+        let default_bubble = match preset {
+            "minimal-dark" => 6.0,
+            "warm-editorial" | "brand-emerald" => 14.0,
+            _ => 12.0,
+        };
+        (
+            primary,
+            on_primary,
+            header_bg,
+            header_text,
+            stream_bg,
+            surface_bg,
+            text_color,
+            muted_color,
+            ov.radius.unwrap_or(default_radius),
+            ov.bubble_radius.unwrap_or(default_bubble),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn support_preview_auto_derives_contrasting_header_text_when_header_bg_is_overridden() {
+        let (_, _, hdr_bg, hdr_fg, _, _, _, _, _, _) =
+            TideAdaptivePalette::support_preview_resolved(
+                "brand-emerald",
+                ":root { --oarchat-header-bg: #FFFFFF; }",
+            );
+        assert!(
+            hdr_fg.light.contrast_ratio(hdr_bg.light) >= 7.0,
+            "light header_bg override without explicit header_text must derive dark contrasting ink"
+        );
+        assert!(
+            hdr_fg.dark.contrast_ratio(hdr_bg.dark) >= 7.0,
+            "dark theme preview with light header_bg override must also stay high contrast"
+        );
+    }
+}
