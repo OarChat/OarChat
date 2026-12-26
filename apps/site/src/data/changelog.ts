@@ -33,6 +33,21 @@ export const CHANGELOG_DATA: Record<Locale, ChangelogPageData> = {
       'Follow every milestone across OarChat’s 100% Pure Rust clients (longbridge/nsh), single-binary Rust/Axum + PostgreSQL 16 backend, Slack importer, EU GDPR infrastructure, and AgentReady discovery endpoints. Subscribe via RSS 2.0 (/rss.xml) or read in plain Markdown (/changelog.md).',
     entries: [
       {
+        id: 'v1-0-6',
+        version: 'v1.0.6',
+        date: '2026-12-26',
+        rfc822Date: 'Sat, 26 Dec 2026 08:00:00 GMT',
+        category: 'Enterprise, Push & Security',
+        title: 'Enterprise SSO/SCIM & White-Label Console, Native APNs/FCM Push, Video Posters, File Dedup & Security Hardening',
+        summary:
+          'Shipped all-platform v1.0.6 featuring full in-app Workspace Enterprise management (OIDC / SAML 2.0 SSO, DNS domain verification, SCIM 2.0 provisioning, white-label login branding), native iOS APNs & Android Google FCM HTTP v1 push notifications with deep-linking, cross-platform video posters, SHA-256 instant file deduplication, comprehensive security audit hardening, multi-arch GHCR Docker images, and official Google Play availability.',
+        highlights: [
+          'Added in-app Workspace Enterprise console for OIDC / SAML 2.0 SSO, DNS domain verification, SCIM 2.0 tokens, and white-label login customization across clients and Ops Console.',
+          'Shipped native iOS APNs and Android Firebase Cloud Messaging (FCM HTTP v1) push bridges with notification deep-linking, FCM-bundled official Android builds, and live Ops Console FCM credential probing.',
+          'Added cross-platform video poster extraction, workspace-scoped SHA-256 instant file deduplication, comprehensive security audit hardening, and multi-arch GHCR Docker releases with 1-click deploy templates.',
+        ],
+      },
+      {
         id: 'v1-0-5',
         version: 'v1.0.5',
         date: '2026-12-25',
@@ -160,6 +175,21 @@ export const CHANGELOG_DATA: Record<Locale, ChangelogPageData> = {
     verdict:
       '记录 OarChat 100% Pure Rust 六端客户端（longbridge/nsh）、单二进制 Rust/Axum + PostgreSQL 16 服务端、Slack 无损搬家工具、欧盟 GDPR 合规架构与 AgentReady 开放接口的每一次核心演进。支持 RSS 2.0（/rss.xml）与纯 Markdown（/changelog.md）订阅。',
     entries: [
+      {
+        id: 'v1-0-6',
+        version: 'v1.0.6',
+        date: '2026-12-26',
+        rfc822Date: 'Sat, 26 Dec 2026 08:00:00 GMT',
+        category: '企业级能力、推送与安全加固',
+        title: '企业级 SSO/SCIM 与白标控制台、原生 APNs/FCM 推送、视频封面、文件去重与安全审计加固',
+        summary:
+          '正式发布全平台 v1.0.6，新增应用内企业工作区管理控制台（OIDC / SAML 2.0 单点登录、DNS 域名校验、SCIM 2.0 目录同步、白标登录定制），原生 iOS APNs 与 Android Google FCM HTTP v1 推送及通知深链直达，跨平台视频封面提取、工作区级 SHA-256 文件秒传去重、全面安全审计加固、多架构 GHCR 容器镜像与 Google Play 正式上架。',
+        highlights: [
+          '客户端与 Ops 运维后台上线完整的企业工作区管理界面，覆盖 OIDC / SAML 2.0 SSO、DNS 域名验证、SCIM 2.0 令牌与白标登录配置。',
+          '上线原生 iOS APNs 与 Android Google FCM（HTTP v1）推送桥接与通知点击直达频道深链，官方 Android 包默认内置 FCM，Ops 后台新增实时 FCM 凭据探测。',
+          '新增跨平台视频首帧封面提取、工作区级 SHA-256 文件秒传去重、全面安全审计加固与多架构 GHCR Docker 镜像及一键部署模板。',
+        ],
+      },
       {
         id: 'v1-0-5',
         version: 'v1.0.5',
